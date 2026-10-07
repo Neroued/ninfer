@@ -65,6 +65,22 @@ Product presets omit tests and benchmarks. The `rtx5090-dev` / `dgx-spark-dev` p
 both; the corresponding `-ops` presets build only the lower-level libraries and their checks.
 See [build organization](docs/maintainer/build-system.md) for development options.
 
+### Windows (MSVC)
+
+Windows builds target the RTX 5090 profile with MSVC and vcpkg-managed dependencies
+(FFmpeg, libjpeg and libcurl are declared in `vcpkg.json` with a pinned baseline; the
+Linux-only `hwloc`/`liburing` facilities have Win32 counterparts in `src/core/cpu` and
+`src/core/io`). Install [vcpkg](https://github.com/microsoft/vcpkg) and set the `VCPKG_ROOT`
+environment variable, then:
+
+```bash
+cmake --preset windows-vcpkg
+cmake --build build-win -j
+```
+
+Distributed execution and the DGX Spark target are not available on Windows; the preset
+builds the same product binaries as `rtx5090-release`.
+
 ## Get weights
 
 The Engine reads v3 `.ninfer` artifacts containing weights, configuration, tokenizer, chat template,
@@ -80,6 +96,15 @@ and component resources. These official downloads are available:
 | Qwen3.8-Flash-Next | Mixed NVFP4/Q8/NF4 | `qwen3_8_flash_next.ninfer` + 3 parts | [Qwen3.8-Flash-Next](https://huggingface.co/neroued/Qwen3.8-Flash-Next-NInfer) |
 | GLM-5.3-Flash | Mixed NVFP4/Q8 | `glm5_3_flash.ninfer` + 5 parts | [GLM-5.3-Flash](https://huggingface.co/neroued/GLM-5.3-Flash-NInfer) |
 | Inkling-2-Mini | Native NVFP4_MUL/MXFP8 | `inkling2_mini.ninfer` | [Inkling-2-Mini](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) |
+
+Each v3 `.ninfer` artifact carries model configuration, encoded weights, logical bindings and
+frontend resources. Runtime execution uses those facts with the implemented model and Op
+capabilities. You can also [convert your own weights](docs/weight-conversion.md), reuse an official
+recipe or choose another supported mixture of formats.
+
+The current engine requires v3 artifacts. Existing official v2 downloads can be
+[upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact) without downloading
+the weights again.
 
 ```bash
 hf download neroued/Qwen3.8-27B-nvfp4-NInfer \

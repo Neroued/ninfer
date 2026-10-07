@@ -10,6 +10,12 @@
 
 #include <spdlog/logger.h>
 
+#ifdef _WIN32
+// Emit UTF-8 bytes to the console regardless of the legacy ANSI code page. The
+// activeCodePage=UTF-8 manifest fixes argv input; this fixes console display.
+#include <windows.h>
+#endif
+
 #include <chrono>
 #include <iomanip>
 #include <iostream>
@@ -184,6 +190,20 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
 }
 
 } // namespace
+
+#ifdef _WIN32
+namespace {
+// Set once before any output; harmless when stdout is redirected (it only affects
+// how the attached console decodes the byte stream).
+struct ConsoleUtf8Setup {
+    ConsoleUtf8Setup() {
+        SetConsoleOutputCP(CP_UTF8);
+        SetConsoleCP(CP_UTF8);
+    }
+};
+const ConsoleUtf8Setup console_utf8_setup;
+} // namespace
+#endif
 
 int main(int argc, char** argv) {
     ninfer::perplexity::Options options;

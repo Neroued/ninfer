@@ -77,9 +77,24 @@ void launch_int8_kv_tiled_mma(const CausalAttentionOperands& p, Int8KvReadView c
         }();
         const int shared = prepare_causal_shared<S::kSharedBytes, kernel, true>(ragged...);
         const dim3 grid(tiles, G::QHeads);
+#if defined(_MSC_VER)
+        // MSVC's cudafe cannot launch through the constexpr function-pointer variable
+        // captured by this lambda (C2326), so reference the kernel templates directly.
+        if constexpr (Packed)
+            int8_kv_ragged_tiled_mma_kernel<G, S>
+                <<<grid, S::kThreads, shared, stream>>>(
+                    p.q, cache.keys, cache.values, cache.key_scales, cache.value_scales, metadata,
+                    p.positions, p.scale, p.out, p.width);
+        else
+            int8_kv_tiled_mma_kernel<G, S, Metadata>
+                <<<grid, S::kThreads, shared, stream>>>(
+                    p.q, cache.keys, cache.values, cache.key_scales, cache.value_scales, metadata,
+                    p.positions, p.scale, p.out, p.width);
+#else
         kernel<<<grid, S::kThreads, shared, stream>>>(
             p.q, cache.keys, cache.values, cache.key_scales, cache.value_scales, metadata,
             p.positions, p.scale, p.out, p.width);
+#endif
         CUDA_CHECK(cudaGetLastError());
     };
     if constexpr (Packed) {

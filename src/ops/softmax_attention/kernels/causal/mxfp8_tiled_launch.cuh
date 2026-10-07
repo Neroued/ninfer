@@ -22,21 +22,35 @@ void launch_mxfp8_kv_tiled_mma(const CausalAttentionOperands& p, View cache,
         (!direct && (!partial.acc || !partial.maximum || !partial.sum)))
         throw std::invalid_argument("MXFP8 tiled attention: invalid batch or partial storage");
     const int tiles = [&] {
-        if constexpr (sizeof...(Ragged) != 0)
+        if constexpr (Packed)
             return (ragged.tile_count, ...);
         else
             return common::div_up(p.width, S::kQueryRows);
     }();
     const auto invoke = [&]<bool DirectOut, class Metadata>(Metadata metadata) {
         constexpr auto kernel = [] {
-            if constexpr (sizeof...(Ragged) != 0)
+            if constexpr (Packed)
                 return mxfp8_kv_ragged_tiled_mma_kernel<G, S, Values, DirectOut>;
             else
                 return mxfp8_kv_tiled_mma_kernel<G, S, Values, Metadata>;
         }();
         const int shared = prepare_causal_shared<S::kSharedBytes, kernel, true>(ragged...);
         const dim3 grid(tiles, G::QHeads, partition.capacity);
-        if constexpr (sizeof...(Ragged) != 0)
+#if defined(_MSC_VER)
+        // MSVC's cudafe cannot launch through the constexpr function-pointer variable
+        // captured by this lambda (C2326), so reference the kernel templates directly.
+        if constexpr (Packed)
+            mxfp8_kv_ragged_tiled_mma_kernel<G, S, Values, DirectOut>
+                <<<grid, S::kThreads, shared, stream>>>(
+                    p.q, cache.keys, cache.values, cache.key_scales, cache.value_scales, metadata,
+                    p.positions, p.scale, p.width, partition, partial, p.out);
+        else
+            mxfp8_kv_tiled_mma_kernel<G, S, Values, Metadata>
+                <<<grid, S::kThreads, shared, stream>>>(
+                    p.q, cache.keys, cache.values, cache.key_scales, cache.value_scales, metadata,
+                    p.positions, p.scale, p.width, partition, partial);
+#else
+        if constexpr (Packed)
             kernel<<<grid, S::kThreads, shared, stream>>>(
                 p.q, cache.keys, cache.values, cache.key_scales, cache.value_scales, metadata,
                 p.positions, p.scale, p.width, partition, partial, p.out);
@@ -44,6 +58,7 @@ void launch_mxfp8_kv_tiled_mma(const CausalAttentionOperands& p, View cache,
             kernel<<<grid, S::kThreads, shared, stream>>>(
                 p.q, cache.keys, cache.values, cache.key_scales, cache.value_scales, metadata,
                 p.positions, p.scale, p.width, partition, partial);
+#endif
         CUDA_CHECK(cudaGetLastError());
     };
     if constexpr (sizeof...(Ragged) != 0) {

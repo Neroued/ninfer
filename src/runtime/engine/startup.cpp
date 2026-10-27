@@ -2,7 +2,9 @@
 #include "runtime/engine/startup.inl"
 #include "models/qwen3_5/startup.h"
 #include "models/qwen3_5/measurement.h"
+#ifdef NINFER_QWEN4_EXP
 #include "models/qwen4_exp/startup.h"
+#endif
 #include "models/glm5next/startup.h"
 #include "models/inkling2/startup.h"
 #include "runtime/engine/prepared_startup.inl"
@@ -105,7 +107,9 @@ ConstructedModel construct_model(EngineOptions& options) {
             detail::build_prepared_local_model<models::inkling2::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
     }
-    case models::Architecture::Qwen4Exp: {
+    case models::Architecture::Qwen4Exp:
+#ifdef NINFER_QWEN4_EXP
+    {
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {
             auto built = detail::build_distributed_model<models::qwen4_exp::ParallelStartup>(
@@ -117,6 +121,9 @@ ConstructedModel construct_model(EngineOptions& options) {
         auto built = detail::build_local_model<models::qwen4_exp::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
     }
+#else
+    { throw std::invalid_argument("Qwen4-exp execution is not available in this build"); }
+#endif
     case models::Architecture::Qwen3_5:
     case models::Architecture::Qwen3_5Moe: {
         auto built = detail::build_local_model<models::qwen3_5::Startup>(reader, options, start);

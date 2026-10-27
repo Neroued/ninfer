@@ -182,9 +182,13 @@ public:
     using Qwen35         = runtime::InferenceInstance<models::qwen3_5::RuntimeTypes>;
     using GenerationCore = runtime::EngineCore<Qwen35>;
     using ScoringCore    = runtime::CausalScoreCore<Qwen35>;
-    using Qwen4          = runtime::InferenceInstance<models::qwen4_exp::RuntimeTypes>;
-    using Glm            = runtime::InferenceInstance<models::glm5next::RuntimeTypes>;
-    using Inkling        = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
+#ifdef NINFER_QWEN4_EXP
+    using Qwen4 = runtime::InferenceInstance<models::qwen4_exp::RuntimeTypes>;
+#endif
+    using Glm     = runtime::InferenceInstance<models::glm5next::RuntimeTypes>;
+    using Inkling = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
+#ifdef NINFER_QWEN4_EXP
+    // Qwen4-exp depends on the Linux CPU/offload facilities; Windows builds exclude it.
     using Core =
         std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                      std::unique_ptr<runtime::EngineCore<Qwen4>>,
@@ -193,6 +197,13 @@ public:
                      std::unique_ptr<runtime::CausalScoreCore<Glm>>,
                      std::unique_ptr<runtime::EngineCore<Inkling>>,
                      std::unique_ptr<runtime::CausalScoreCore<Inkling>>>;
+#else
+    using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
+                              std::unique_ptr<ScoringCore>, std::unique_ptr<runtime::EngineCore<Glm>>,
+                              std::unique_ptr<runtime::CausalScoreCore<Glm>>,
+                              std::unique_ptr<runtime::EngineCore<Inkling>>,
+                              std::unique_ptr<runtime::CausalScoreCore<Inkling>>>;
+#endif
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))) {

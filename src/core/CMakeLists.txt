@@ -70,7 +70,7 @@ target_sources(ninfer_core PRIVATE
   decode_graph.cu
 )
 if(WIN32)
-  target_sources(ninfer_core PRIVATE io/file_win.cpp)
+  target_sources(ninfer_core PRIVATE io/file_win.cpp io/read_queue_win.cpp)
 else()
   target_sources(ninfer_core PRIVATE io/file.cpp io/read_queue.cpp)
 endif()

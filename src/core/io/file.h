@@ -59,4 +59,12 @@ struct DirectReadWindow {
                                                   std::size_t bytes);
 void validate_direct_read(FileView file, std::uint64_t offset, std::span<std::byte> destination);
 
+#ifdef _WIN32
+// Windows direct-mode files register their HANDLE against their placeholder
+// descriptor (read_queue_win.cpp owns the table); an int cannot carry a HANDLE.
+void register_direct_file_handle(int descriptor, void* handle);
+void unregister_direct_file_handle(int descriptor);
+[[nodiscard]] void* resolve_direct_file_handle(int descriptor);
+#endif
+
 } // namespace ninfer::io

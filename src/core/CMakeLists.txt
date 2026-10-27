@@ -54,8 +54,6 @@ target_sources(ninfer_core PRIVATE
   dtype.cpp
   nf4.cpp
   q8_row.cpp
-  io/file.cpp
-  io/read_queue.cpp
   gdn_replay_records.cpp
   kda_replay_records.cpp
   cyclic_kv_cache.cpp
@@ -73,7 +71,7 @@ target_sources(ninfer_core PRIVATE
   decode_graph.cu
 )
 if(WIN32)
-  target_sources(ninfer_core PRIVATE io/file_win.cpp)
+  target_sources(ninfer_core PRIVATE io/file_win.cpp io/read_queue_win.cpp)
 else()
   target_sources(ninfer_core PRIVATE io/file.cpp io/read_queue.cpp)
 endif()

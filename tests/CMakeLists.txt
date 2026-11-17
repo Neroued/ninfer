@@ -149,6 +149,9 @@ ninfer_add_r9700_test(ninfer_frontend_test
   SOURCES targets/qwen3/test_frontend.cpp
   LIBRARIES ninfer_engine)
 target_compile_definitions(ninfer_frontend_test PRIVATE NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ninfer_add_r9700_test(ninfer_tool_validation_test
+  SOURCES targets/qwen3/test_tool_validation.cpp
+  LIBRARIES ninfer_engine)
 ninfer_add_r9700_test(ninfer_qwen3_adaptive_draft_test
   SOURCES targets/qwen3/test_adaptive_draft.cpp)
 ninfer_add_r9700_test(ninfer_qwen3_runtime_mechanisms_test

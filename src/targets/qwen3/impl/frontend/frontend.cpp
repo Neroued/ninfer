@@ -28,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <iostream>
 #include <vector>
 
 namespace ninfer::targets::qwen3 {
@@ -45,6 +46,70 @@ constexpr double kRescaleFactor             = 1.0 / 255.0;
 constexpr double kVideoFps                  = 2.0;
 constexpr int kVideoMinFrames               = 4;
 constexpr int kVideoMaxFrames               = 768;
+// Post-parse validation: ensure all required schema fields are present in the decoded
+// arguments. If required fields are missing (which can happen when the xgrammar
+// constraint is not fully enforced, e.g. with reasoning_effort=low in long conversations),
+// fill them with type-appropriate defaults and log a warning. Returns the (possibly
+// modified) arguments_json. This preserves the streaming prefix invariant because new
+// keys are appended to the end of the JSON object.
+static std::string validate_and_fill_tool_arguments(
+    std::string_view tool_name, std::string arguments_json,
+    std::span<const TokenGrammarData::Definition> definitions) {
+    const auto definition =
+        std::find_if(definitions.begin(), definitions.end(),
+                     [&](const TokenGrammarData::Definition& item) { return item.name == tool_name; });
+    if (definition == definitions.end()) { return arguments_json; }
+
+    const auto& schema = definition->parameters;
+    if (!schema.is_object() || !schema.contains("required") || !schema["required"].is_array()) {
+        return arguments_json;
+    }
+
+    nlohmann::ordered_json args;
+    try {
+        args = nlohmann::ordered_json::parse(arguments_json);
+    } catch (...) {
+        // Malformed JSON — leave as-is; downstream parsing will report the error.
+        return arguments_json;
+    }
+
+    if (!args.is_object()) { args = nlohmann::ordered_json::object(); }
+
+    bool modified = false;
+    for (const auto& required_key : schema["required"]) {
+        if (!required_key.is_string()) { continue; }
+        const std::string& key = required_key.get<std::string>();
+        if (args.contains(key)) { continue; }
+
+        // Determine default value from the property schema type.
+        nlohmann::ordered_json default_value = nullptr;
+        if (schema.contains("properties") && schema["properties"].is_object() &&
+            schema["properties"].contains(key)) {
+            const auto& prop = schema["properties"][key];
+            if (prop.is_object() && prop.contains("type") && prop["type"].is_string()) {
+                const std::string& type = prop["type"].get<std::string>();
+                if (type == "string") { default_value = ""; }
+                else if (type == "integer" || type == "number") { default_value = 0; }
+                else if (type == "boolean") { default_value = false; }
+                else if (type == "array") { default_value = nlohmann::ordered_json::array(); }
+                else if (type == "object") { default_value = nlohmann::ordered_json::object(); }
+            } else if (prop.contains("default")) {
+                default_value = prop["default"];
+            }
+        }
+
+        args[key] = default_value;
+        modified = true;
+    }
+
+    if (!modified) { return arguments_json; }
+
+    std::cerr << "[ninfer:tool-validation] WARNING: tool '" << tool_name
+              << "' missing required arguments; filled with defaults: " << args.dump()
+              << std::endl;
+    return args.dump();
+}
+
 
 constexpr std::array<std::pair<std::string_view, TokenId>, 4> kVisionSpecialTokens = {{
     {"<|vision_start|>", 248053},
@@ -1036,6 +1101,11 @@ public:
                         const auto end = close + kToolClose.size();
                         if (auto call =
                                 grammar.decode_call(std::string_view(pending).substr(0, end))) {
+                            // Post-parse validation: fill missing required arguments with
+                            // schema-typed defaults so the caller always receives a complete
+                            // argument object, even when the grammar constraint under-enforces.
+                            call->arguments_json = validate_and_fill_tool_arguments(
+                                call->name, call->arguments_json, grammar.definitions);
                             // stream_prefix publishes only a guaranteed prefix of this native
                             // decoder result, including literal closing markup and whitespace.
                             if (!call->arguments_json.starts_with(streamed_arguments))
@@ -1857,6 +1927,12 @@ PreparedPromptData PreparedPromptAccess::take(PreparedPrompt&& prompt) {
 
 const PreparedPromptData& FrontendTestAccess::inspect(const PreparedPrompt& prompt) {
     return PreparedPromptAccess::view(prompt);
+}
+
+std::string FrontendTestAccess::validate_tool_arguments(
+    std::string_view tool_name, std::string arguments_json,
+    std::span<const TokenGrammarData::Definition> definitions) {
+    return validate_and_fill_tool_arguments(tool_name, std::move(arguments_json), definitions);
 }
 
 PreparedPrompt Frontend::prepare(PromptInput input) const {

@@ -690,6 +690,27 @@ int main(int argc, char** argv) {
     optional["maxProperties"] = 0;
     accepts_call(optional, {}, true);
     accepts_call(optional, {{"a", "2"}}, false);
+    // Hermes' deferred-tool bridge declares nested arguments as a free-form object. Annotations
+    // matter: xgrammar maps only the bare {"type":"object"} to its any-object rule.
+    const Json bridge{
+        {"type", "object"},
+        {"properties",
+         Json{{"calls",
+               Json{{"type", "array"},
+                    {"items",
+                     Json{{"type", "object"},
+                          {"properties",
+                           Json{{"name", Json{{"type", "string"}}},
+                                {"arguments",
+                                 Json{{"type", "object"}, {"description", "Tool arguments."}}},
+                                {"tags", Json{{"type", "array"}, {"description", "Labels."}}}}},
+                          {"required", {"name", "arguments"}}}}}}}},
+        {"required", {"calls"}}};
+    accepts_call(bridge, {{"calls", R"([{"name":"recall","arguments":{"query":"x","n":[1]}}])"}},
+                 true);
+    accepts_call(bridge, {{"calls", R"([{"name":"recall","arguments":{},"tags":["a",2]}])"}},
+                 true);
+    accepts_call(bridge, {{"calls", R"([{"name":"recall"}])"}}, false);
     accepts_call(Json{{"type", "object"},
                       {"properties",
                        Json{{"quo\"te", numeric}, {"back\\slash", numeric}, {"café", numeric}}},

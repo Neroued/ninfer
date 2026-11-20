@@ -28,6 +28,15 @@ bool annotation(std::string_view key) {
            key == "writeOnly" || key == "$comment";
 }
 
+bool admits_type(const Json& schema, std::string_view type) {
+    if (!schema.contains("type")) { return false; }
+    const auto& declared = schema["type"];
+    if (declared.is_string()) { return declared.get<std::string>() == type; }
+    return declared.is_array() &&
+           std::any_of(declared.begin(), declared.end(),
+                       [&](const Json& item) { return item.is_string() && item == type; });
+}
+
 // Rewrites a client schema into one the grammar compiler enforces, accepting a superset of the
 // client's instances so a valid call is never masked out; the client still validates the
 // arguments it receives. `format` and the content keywords are annotations in JSON Schema 2020-12.
@@ -35,7 +44,7 @@ bool annotation(std::string_view key) {
 // single-branch `allOf` with annotation-only siblings is inlined. Keywords that grant instances
 // (`patternProperties`) stay and are checked by the shared schema
 // validator.
-void relax_schema(Json& schema) {
+void relax_schema(Json& schema, bool nested = false) {
     if (!schema.is_object()) { return; }
     // Inline first so the inlined keywords are relaxed below.
     if (schema.contains("allOf") && schema["allOf"].is_array() && schema["allOf"].size() == 1 &&
@@ -62,17 +71,27 @@ void relax_schema(Json& schema) {
         schema["anyOf"] = std::move(schema["oneOf"]);
         schema.erase("oneOf");
     }
+    // xgrammar's structural-tag JSON compiler runs in strict mode, which reads an unspecified
+    // member/item schema as forbidden: a free-form {"type":"object"} could only be {}.
+    if (nested && admits_type(schema, "object") && !schema.contains("properties") &&
+        !schema.contains("patternProperties") && !schema.contains("additionalProperties")) {
+        schema["additionalProperties"] = true;
+    }
+    if (admits_type(schema, "array") && !schema.contains("items") &&
+        !schema.contains("prefixItems")) {
+        schema["items"] = true;
+    }
     for (const char* map : {"properties", "$defs", "definitions"}) {
         if (schema.contains(map) && schema[map].is_object()) {
-            for (auto& child : schema[map]) { relax_schema(child); }
+            for (auto& child : schema[map]) { relax_schema(child, true); }
         }
     }
     for (const char* child : {"items", "additionalProperties"}) {
-        if (schema.contains(child)) { relax_schema(schema[child]); }
+        if (schema.contains(child)) { relax_schema(schema[child], true); }
     }
     for (const char* list : {"prefixItems", "anyOf", "allOf"}) {
         if (schema.contains(list) && schema[list].is_array()) {
-            for (auto& child : schema[list]) { relax_schema(child); }
+            for (auto& child : schema[list]) { relax_schema(child, true); }
         }
     }
 }

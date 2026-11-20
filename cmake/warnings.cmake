@@ -35,7 +35,11 @@ set(ninfer_common_warnings
   -Wimplicit-fallthrough
   -Wformat=2
   -Wmisleading-indentation
-  -Wno-missing-field-initializers)
+  -Wno-missing-field-initializers
+  # GCC 15/Ubuntu-26.04 emits spurious -Warray-bounds on inlined libstdc++
+  # (std::sort/make_heap over std::array<size_t,kMaximumConcurrency>). Suppress
+  # that class only; -Werror still gates genuine warnings.
+  -Wno-array-bounds)
 set(ninfer_host_warnings ${ninfer_common_warnings})
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   list(APPEND ninfer_host_warnings -Wduplicated-cond -Wduplicated-branches -Wlogical-op)

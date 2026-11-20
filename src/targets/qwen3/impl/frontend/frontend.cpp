@@ -47,70 +47,126 @@ constexpr double kVideoFps                  = 2.0;
 constexpr int kVideoMinFrames               = 4;
 constexpr int kVideoMaxFrames               = 768;
 // Post-parse validation: ensure all required schema fields are present in the decoded
-// arguments. If required fields are missing (which can happen when the xgrammar
-// constraint is not fully enforced, e.g. with reasoning_effort=low in long conversations),
-// fill them with type-appropriate defaults and log a warning. Returns the (possibly
-// modified) arguments_json. This preserves the streaming prefix invariant because new
-// keys are appended to the end of the JSON object.
-static std::string validate_and_fill_tool_arguments(
+// Recursively validate tool arguments against the schema, filling missing
+// required fields at ALL nesting levels (objects, array items, deep nesting).
+// If required fields are missing (which can happen when the xgrammar constraint
+// is not fully enforced, e.g. with reasoning_effort=low in long conversations),
+// fill them with type-appropriate defaults and log a warning.
+// Returns a pair: (modified_arguments_json, was_modified).
+static std::pair<std::string, bool> validate_and_fill_tool_arguments(
     std::string_view tool_name, std::string arguments_json,
     std::span<const TokenGrammarData::Definition> definitions) {
     const auto definition =
         std::find_if(definitions.begin(), definitions.end(),
                      [&](const TokenGrammarData::Definition& item) { return item.name == tool_name; });
-    if (definition == definitions.end()) { return arguments_json; }
-
-    const auto& schema = definition->parameters;
-    if (!schema.is_object() || !schema.contains("required") || !schema["required"].is_array()) {
-        return arguments_json;
-    }
+    if (definition == definitions.end()) { return {arguments_json, false}; }
 
     nlohmann::ordered_json args;
     try {
         args = nlohmann::ordered_json::parse(arguments_json);
     } catch (...) {
-        // Malformed JSON — leave as-is; downstream parsing will report the error.
-        return arguments_json;
+        return {arguments_json, false};
     }
 
     if (!args.is_object()) { args = nlohmann::ordered_json::object(); }
 
-    bool modified = false;
-    for (const auto& required_key : schema["required"]) {
-        if (!required_key.is_string()) { continue; }
-        const std::string& key = required_key.get<std::string>();
-        if (args.contains(key)) { continue; }
+    std::function<bool(nlohmann::ordered_json&, const Json&)> validate_recursive =
+        [&](nlohmann::ordered_json& value, const Json& schema) -> bool {
+        bool modified = false;
 
-        // Determine default value from the property schema type.
-        nlohmann::ordered_json default_value = nullptr;
-        if (schema.contains("properties") && schema["properties"].is_object() &&
-            schema["properties"].contains(key)) {
-            const auto& prop = schema["properties"][key];
-            if (prop.is_object() && prop.contains("type") && prop["type"].is_string()) {
-                const std::string& type = prop["type"].get<std::string>();
-                if (type == "string") { default_value = ""; }
-                else if (type == "integer" || type == "number") { default_value = 0; }
-                else if (type == "boolean") { default_value = false; }
-                else if (type == "array") { default_value = nlohmann::ordered_json::array(); }
-                else if (type == "object") { default_value = nlohmann::ordered_json::object(); }
-            } else if (prop.contains("default")) {
-                default_value = prop["default"];
+        if (value.is_object() && schema.is_object()) {
+            const bool has_required = schema.contains("required") && schema["required"].is_array();
+            const bool has_properties = schema.contains("properties") && schema["properties"].is_object();
+
+            if (has_properties && has_required) {
+                const Json& properties = schema["properties"];
+                for (const auto& field_name : schema["required"]) {
+                    if (!field_name.is_string()) { continue; }
+                    const std::string& key = field_name.get<std::string>();
+
+                    if (value.contains(key)) {
+                        if (properties.contains(key) && value[key].is_object()) {
+                            modified |= validate_recursive(value[key], properties[key]);
+                        }
+                        continue;
+                    }
+
+                    nlohmann::ordered_json default_value = nullptr;
+                    if (properties.contains(key)) {
+                        const auto& prop = properties[key];
+                        if (prop.is_object()) {
+                            if (prop.contains("default")) {
+                                default_value = prop["default"];
+                            } else if (prop.contains("type") && prop["type"].is_string()) {
+                                const std::string& type = prop["type"].get<std::string>();
+                                if (type == "string") { default_value = ""; }
+                                else if (type == "integer" || type == "number") { default_value = 0; }
+                                else if (type == "boolean") { default_value = false; }
+                                else if (type == "array") { default_value = nlohmann::ordered_json::array(); }
+                                else if (type == "object") { default_value = nlohmann::ordered_json::object(); }
+                            }
+                        }
+                    }
+
+                    value[key] = default_value;
+                    modified = true;
+
+                    if (properties.contains(key) && default_value.is_object()) {
+                        modified |= validate_recursive(value[key], properties[key]);
+                    }
+                }
+            }
+
+            if (has_properties) {
+                const Json& properties = schema["properties"];
+                for (auto& [key, val] : value.items()) {
+                    if (properties.contains(key) && val.is_object()) {
+                        modified |= validate_recursive(val, properties[key]);
+                    }
+                }
+            }
+
+            if (has_properties) {
+                const Json& properties = schema["properties"];
+                for (auto& [key, val] : value.items()) {
+                    if (properties.contains(key) && val.is_array() && properties[key].contains("items")) {
+                        const Json& item_schema = properties[key]["items"];
+                        if (item_schema.is_object()) {
+                            for (auto& item : val) {
+                                if (item.is_object()) {
+                                    modified |= validate_recursive(item, item_schema);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        args[key] = default_value;
-        modified = true;
-    }
+        if (value.is_array() && schema.is_object() && schema.contains("items")) {
+            const Json& item_schema = schema["items"];
+            if (item_schema.is_object()) {
+                for (auto& item : value) {
+                    if (item.is_object()) {
+                        modified |= validate_recursive(item, item_schema);
+                    }
+                }
+            }
+        }
 
-    if (!modified) { return arguments_json; }
+        return modified;
+    };
+
+    const Json& schema = definition->parameters;
+    bool modified = validate_recursive(args, schema);
+
+    if (!modified) { return {arguments_json, false}; }
 
     std::cerr << "[ninfer:tool-validation] WARNING: tool '" << tool_name
               << "' missing required arguments; filled with defaults: " << args.dump()
               << std::endl;
-    return args.dump();
+    return {args.dump(), true};
 }
-
-
 constexpr std::array<std::pair<std::string_view, TokenId>, 4> kVisionSpecialTokens = {{
     {"<|vision_start|>", 248053},
     {"<|vision_end|>", 248054},
@@ -1104,11 +1160,14 @@ public:
                             // Post-parse validation: fill missing required arguments with
                             // schema-typed defaults so the caller always receives a complete
                             // argument object, even when the grammar constraint under-enforces.
-                            call->arguments_json = validate_and_fill_tool_arguments(
+                            auto [validated_args, args_modified] = validate_and_fill_tool_arguments(
                                 call->name, call->arguments_json, grammar.definitions);
+                            call->arguments_json = validated_args;
                             // stream_prefix publishes only a guaranteed prefix of this native
                             // decoder result, including literal closing markup and whitespace.
-                            if (!call->arguments_json.starts_with(streamed_arguments))
+                            // When validation fills in missing arguments, the result no longer
+                            // starts with the streamed prefix — that is expected, not an error.
+                            if (!args_modified && !call->arguments_json.starts_with(streamed_arguments))
                                 throw std::logic_error(
                                     "tool argument stream lost its prefix invariant");
                             if (active_name.empty()) {
@@ -1929,7 +1988,7 @@ const PreparedPromptData& FrontendTestAccess::inspect(const PreparedPrompt& prom
     return PreparedPromptAccess::view(prompt);
 }
 
-std::string FrontendTestAccess::validate_tool_arguments(
+std::pair<std::string, bool> FrontendTestAccess::validate_tool_arguments(
     std::string_view tool_name, std::string arguments_json,
     std::span<const TokenGrammarData::Definition> definitions) {
     return validate_and_fill_tool_arguments(tool_name, std::move(arguments_json), definitions);

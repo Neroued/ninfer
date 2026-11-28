@@ -127,6 +127,8 @@ void encode(Encoder& out, const RankIdentity& r) {
         out.u32(c.rank);
         out.u32(c.size);
     }
+    out.u32(r.interconnect_domain);
+    out.boolean(r.has_explicit_fabric);
 }
 
 RankIdentity decode_rank_identity(Decoder& in) {
@@ -139,6 +141,8 @@ RankIdentity decode_rank_identity(Decoder& in) {
         c->rank = in.u32();
         c->size = in.u32();
     }
+    r.interconnect_domain = in.u32();
+    r.has_explicit_fabric = in.boolean();
     return r;
 }
 
@@ -151,6 +155,7 @@ void encode(Encoder& out, const ExecutionTopology& t) {
     for (const auto& g : t.groups) {
         out.u32(g.id);
         out.u8(static_cast<std::uint8_t>(g.usage));
+        out.u8(static_cast<std::uint8_t>(g.stream_domain));
         out.u64(g.members.size());
         for (auto r : g.members) out.u32(r);
     }
@@ -159,18 +164,45 @@ void encode(Encoder& out, const ExecutionTopology& t) {
         out.string(role.role);
         out.u32(role.group);
     }
+    out.u64(t.replicas.size());
+    for (const auto& rep : t.replicas) {
+        out.u32(rep.replica_id);
+        out.u32(rep.failure_domain_id);
+        out.u32(rep.pp_size);
+        out.u32(rep.tp_size);
+        out.u32(rep.adp_size);
+        out.u32(rep.ep_size);
+        out.u32(rep.output_rank);
+        out.u64(rep.ranks.size());
+        for (auto r : rep.ranks) out.u32(r);
+        out.u64(rep.stage_layers.size());
+        for (const auto& range : rep.stage_layers) {
+            out.u32(range.begin);
+            out.u32(range.end);
+        }
+    }
+    out.u64(t.domains.size());
+    for (const auto& dom : t.domains) {
+        out.u32(dom.domain_id);
+        out.boolean(dom.coupled_ep);
+        out.u64(dom.replica_ids.size());
+        for (auto rid : dom.replica_ids) out.u32(rid);
+        out.u64(dom.ranks.size());
+        for (auto r : dom.ranks) out.u32(r);
+    }
 }
 
 ExecutionTopology decode_topology(Decoder& in) {
     ExecutionTopology out;
     out.plan        = in.u64();
     out.output_rank = in.u32();
-    out.ranks.resize(in.count(56));
+    out.ranks.resize(in.count(61));
     for (auto& r : out.ranks) r = decode_rank_identity(in);
-    out.groups.resize(in.count(13));
+    out.groups.resize(in.count(14));
     for (auto& g : out.groups) {
-        g.id    = in.u32();
-        g.usage = static_cast<GroupUsage>(in.u8());
+        g.id            = in.u32();
+        g.usage         = static_cast<GroupUsage>(in.u8());
+        g.stream_domain = static_cast<StreamDomain>(in.u8());
         g.members.resize(in.count(4));
         for (auto& r : g.members) r = in.u32();
     }
@@ -178,6 +210,32 @@ ExecutionTopology decode_topology(Decoder& in) {
     for (auto& r : out.roles) {
         r.role  = in.string();
         r.group = in.u32();
+    }
+    out.replicas.resize(in.count(44));
+    for (auto& rep : out.replicas) {
+        rep.replica_id        = in.u32();
+        rep.failure_domain_id = in.u32();
+        rep.pp_size           = in.u32();
+        rep.tp_size           = in.u32();
+        rep.adp_size          = in.u32();
+        rep.ep_size           = in.u32();
+        rep.output_rank       = in.u32();
+        rep.ranks.resize(in.count(4));
+        for (auto& r : rep.ranks) r = in.u32();
+        rep.stage_layers.resize(in.count(8));
+        for (auto& range : rep.stage_layers) {
+            range.begin = in.u32();
+            range.end   = in.u32();
+        }
+    }
+    out.domains.resize(in.count(21));
+    for (auto& dom : out.domains) {
+        dom.domain_id  = in.u32();
+        dom.coupled_ep = in.boolean();
+        dom.replica_ids.resize(in.count(4));
+        for (auto& rid : dom.replica_ids) rid = in.u32();
+        dom.ranks.resize(in.count(4));
+        for (auto& r : dom.ranks) r = in.u32();
     }
     return out;
 }

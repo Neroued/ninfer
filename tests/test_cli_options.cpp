@@ -431,8 +431,20 @@ device = 0
                 d.parallel.dp == 1 && d.parallel.adp == 1 && d.ranks.size() == 2 &&
                 d.connect_timeout_ms == 15000 && d.shutdown_timeout_ms == 2000 &&
                 d.control_port == 0 &&
+                d.communication_policy == ninfer::CommunicationPolicy::Auto &&
+                !d.nodes[0].interconnect_domain &&
                 d.nodes[1].environment.at("NCCL_SOCKET_IFNAME") == "=enp1s0f0np0",
             "deployment values differ");
+    auto policy_source = source;
+    policy_source.insert(policy_source.find("[distributed.parallel]"),
+                         "communication_policy = 'native'\n");
+    policy_source.insert(policy_source.find("worker = '/home/neroued/ninfer/build/apps/ninfer-worker'"),
+                         "interconnect_domain = 3\n");
+    const auto policy_cli = parse({"ninfer", "--config", files.write(policy_source).string()});
+    require(policy_cli.launch.engine.deployment->communication_policy ==
+                    ninfer::CommunicationPolicy::Native &&
+                policy_cli.launch.engine.deployment->nodes[0].interconnect_domain == 3U,
+            "deployment communication_policy or interconnect_domain was lost");
     const auto printed =
         ninfer::product::format_configuration(ninfer::product::configuration_view(cli));
     require(printed.find("nodes[1].ssh") != std::string::npos &&

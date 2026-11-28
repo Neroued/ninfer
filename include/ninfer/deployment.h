@@ -1,20 +1,26 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace ninfer {
 
+enum class CommunicationPolicy : std::uint8_t { Nccl, Native, Auto };
+
 struct ParallelCoordinate {
     std::uint32_t rank = 0, size = 1;
+    friend bool operator==(ParallelCoordinate, ParallelCoordinate) noexcept = default;
 };
 
 struct ParallelOptions {
     // dp counts full-model replicas; adp counts attention DP owners within a replica.
     std::uint32_t tp = 1, ep = 1, dp = 1, pp = 1, adp = 1;
+    friend bool operator==(ParallelOptions, ParallelOptions) noexcept = default;
 };
 
 struct DeploymentNode {
@@ -24,6 +30,9 @@ struct DeploymentNode {
     std::filesystem::path worker;
     std::filesystem::path artifact;
     std::map<std::string, std::string, std::less<>> environment;
+    // Optional high-speed interconnect domain (e.g. NVLink/switch fabric). When unset,
+    // high-speed locality is scoped to the node itself.
+    std::optional<std::uint32_t> interconnect_domain;
 };
 
 struct DeploymentRank {
@@ -34,16 +43,20 @@ struct DeploymentRank {
 struct DeploymentOptions {
     std::uint32_t coordinator_node = 0;
     std::string control_host;
-    std::uint16_t control_port        = 0;
-    std::uint32_t connect_timeout_ms  = 60'000;
-    std::uint32_t shutdown_timeout_ms = 30'000;
+    std::uint16_t control_port               = 0;
+    std::uint32_t connect_timeout_ms         = 60'000;
+    std::uint32_t shutdown_timeout_ms        = 30'000;
     ParallelOptions parallel;
     std::vector<DeploymentNode> nodes;
     std::vector<DeploymentRank> ranks;
+    CommunicationPolicy communication_policy = CommunicationPolicy::Auto;
 };
 
-// Validates deployment identities, paths and references. Model parallel geometry is resolved
-// by the model planner, independently of this process/device mapping.
+// Validates orthogonal parallel geometry arithmetic without assuming model-specific limits.
+void validate_parallel_geometry(const ParallelOptions&, std::size_t world_size);
+
+// Validates deployment identities, paths, references, and parallel arithmetic geometry.
+// Model-specific capability limits are enforced by each model planner.
 void validate_deployment(const DeploymentOptions&);
 
 } // namespace ninfer

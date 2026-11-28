@@ -1,3 +1,17 @@
+if(NINFER_BUILD_ENGINE)
+  if(NINFER_ENABLE_DISTRIBUTED)
+    ninfer_add_test(ninfer_cluster_topology_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cluster_topology.cpp"
+      LIBRARIES ninfer_distributed_wire)
+    target_compile_definitions(ninfer_cluster_topology_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
+  else()
+    ninfer_add_test(ninfer_cluster_topology_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cluster_topology.cpp"
+      LIBRARIES ninfer_deployment)
+    target_compile_definitions(ninfer_cluster_topology_test PRIVATE NINFER_ENABLE_DISTRIBUTED=0)
+  endif()
+endif()
+
 if(NINFER_ENABLE_DISTRIBUTED AND NINFER_BUILD_ENGINE)
   ninfer_add_test(ninfer_distributed_protocol_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_protocol.cpp"

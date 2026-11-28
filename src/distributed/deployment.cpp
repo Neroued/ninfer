@@ -1,21 +1,54 @@
 #include "ninfer/deployment.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
 namespace ninfer {
+namespace {
+
+[[noreturn]] void fail(const char* message) {
+    throw std::invalid_argument(std::string("distributed: ") + message);
+}
+
+std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b) {
+    if (b && a > std::numeric_limits<std::uint64_t>::max() / b)
+        fail("parallel world size overflow");
+    return a * b;
+}
+
+} // namespace
+
+void validate_parallel_geometry(const ParallelOptions& p, std::size_t world_size) {
+    if (!p.tp || !p.ep || !p.dp || !p.pp || !p.adp) fail("parallel sizes must be positive");
+    const auto dp_tp   = checked_mul(p.dp, p.tp);
+    const auto product = checked_mul(dp_tp, p.pp);
+    if (product != world_size)
+        fail("world_size must equal dp * pp * tp");
+    if (p.tp % p.adp != 0)
+        fail("parallel.adp must divide parallel.tp");
+    if (p.ep > dp_tp || dp_tp % p.ep != 0)
+        fail("parallel.ep must divide dp * tp (EP cannot cross PP stages)");
+    if (p.ep <= p.tp) {
+        if (p.tp % p.ep != 0)
+            fail("intra-replica parallel.ep must divide parallel.tp");
+    } else {
+        if (p.ep % p.tp != 0 || p.dp % (p.ep / p.tp) != 0)
+            fail("cross-replica parallel.ep must be a multiple of parallel.tp and divide dp * tp");
+    }
+}
 
 void validate_deployment(const DeploymentOptions& options) {
-    const auto fail = [](const char* message) {
-        throw std::invalid_argument(std::string("distributed: ") + message);
-    };
     if (options.nodes.empty() || options.ranks.empty()) fail("nodes and ranks must not be empty");
     if (options.control_host.empty()) fail("control_host must not be empty");
     if (!options.connect_timeout_ms || !options.shutdown_timeout_ms)
         fail("connection and shutdown timeouts must be positive");
-    const auto& p = options.parallel;
-    if (!p.tp || !p.ep || !p.dp || !p.pp || !p.adp) fail("parallel sizes must be positive");
+    if (options.communication_policy > CommunicationPolicy::Auto)
+        fail("invalid communication policy");
+    validate_parallel_geometry(options.parallel, options.ranks.size());
+
     std::set<std::uint32_t> nodes;
     for (const auto& node : options.nodes) {
         if (!nodes.insert(node.id).second) fail("duplicate node ID");

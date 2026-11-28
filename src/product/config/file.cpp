@@ -79,16 +79,28 @@ public:
         : path_(path), result_(result) {}
 
     DeploymentOptions read(const toml::node& node) {
-        const auto& t =
-            table(node, "distributed",
-                  {"coordinator_node", "control_host", "control_port", "connect_timeout",
-                   "shutdown_timeout", "parallel", "nodes", "ranks"});
+        const auto& t = table(node, "distributed",
+                              {"coordinator_node", "control_host", "control_port",
+                               "connect_timeout", "shutdown_timeout", "communication_policy",
+                               "parallel", "nodes", "ranks"});
         DeploymentOptions out;
         out.coordinator_node    = number(t, "coordinator_node", "distributed", 0);
         out.control_host        = string(t, "control_host", "distributed", true);
         out.control_port        = number(t, "control_port", "distributed", 0, UINT16_MAX);
         out.connect_timeout_ms  = duration(t, "connect_timeout", out.connect_timeout_ms);
         out.shutdown_timeout_ms = duration(t, "shutdown_timeout", out.shutdown_timeout_ms);
+        if (const auto policy = string(t, "communication_policy", "distributed", false);
+            !policy.empty()) {
+            if (policy == "auto")
+                out.communication_policy = CommunicationPolicy::Auto;
+            else if (policy == "nccl")
+                out.communication_policy = CommunicationPolicy::Nccl;
+            else if (policy == "native")
+                out.communication_policy = CommunicationPolicy::Native;
+            else
+                error(*t.get("communication_policy"), "distributed.communication_policy",
+                      "expected auto, nccl, or native");
+        }
         if (const auto* p = t.get("parallel")) {
             const auto& values = table(*p, "distributed.parallel", {"tp", "ep", "dp", "pp", "adp"});
             out.parallel.tp    = number(values, "tp", "distributed.parallel", 1);
@@ -100,13 +112,16 @@ public:
         const auto& nodes = array(t, "nodes");
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             const auto prefix = "distributed.nodes[" + std::to_string(i) + "]";
-            const auto& n =
-                table(nodes[i], prefix, {"id", "ssh", "worker", "artifact", "environment"});
+            const auto& n     = table(nodes[i], prefix,
+                                      {"id", "ssh", "worker", "artifact", "environment",
+                                       "interconnect_domain"});
             DeploymentNode value;
             value.id       = required_number(n, "id", prefix);
             value.ssh      = string(n, "ssh", prefix, false);
             value.worker   = string(n, "worker", prefix, true);
             value.artifact = string(n, "artifact", prefix, true);
+            if (n.contains("interconnect_domain"))
+                value.interconnect_domain = number(n, "interconnect_domain", prefix, 0);
             for (const auto key : {"worker", "artifact"})
                 if (!std::filesystem::path(n[key].value<std::string>().value()).is_absolute())
                     error(*n.get(key), prefix + "." + key, "expected an absolute path on the node");

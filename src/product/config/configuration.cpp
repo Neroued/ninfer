@@ -332,6 +332,10 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
                ConfigurationUnit::Milliseconds);
         append("distributed.shutdown_timeout", std::uint64_t{d.shutdown_timeout_ms},
                ConfigurationUnit::Milliseconds);
+        append("distributed.communication_policy",
+               std::string(d.communication_policy == CommunicationPolicy::Nccl     ? "nccl"
+                           : d.communication_policy == CommunicationPolicy::Native ? "native"
+                                                                                   : "auto"));
         append("distributed.parallel.tp", std::uint64_t{d.parallel.tp});
         append("distributed.parallel.ep", std::uint64_t{d.parallel.ep});
         append("distributed.parallel.dp", std::uint64_t{d.parallel.dp});

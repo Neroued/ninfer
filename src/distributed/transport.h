@@ -2,10 +2,11 @@
 
 #include "distributed/wire.h"
 
-#include <chrono>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <optional>
+#include <span>
 #include <variant>
 
 namespace ninfer::distributed {
@@ -45,6 +46,8 @@ void send_message(const Socket&, const wire::Message&, Deadline);
 [[nodiscard]] wire::Message receive_message(const Socket&, Deadline,
                                             std::size_t maximum_bytes = 64ULL << 20);
 
+enum class Traffic { Work, Continuation, Input, Diagnostic, Telemetry };
+
 struct TransportLimits {
     std::size_t message_bytes         = 64ULL << 20;
     std::size_t queued_bytes          = 128ULL << 20;
@@ -58,9 +61,12 @@ struct TransportLimits {
     std::size_t received_messages   = 0;
     std::size_t diagnostic_bytes    = 64ULL << 10;
     std::size_t diagnostic_messages = 16;
+    std::size_t telemetry_bytes     = 4ULL << 20;
+    std::size_t telemetry_messages  = 16;
+    // Zero disables periodic heartbeats or lease expiration.
+    std::uint32_t heartbeat_interval_ms = 0;
+    std::uint32_t lease_timeout_ms      = 0;
 };
-
-enum class Traffic { Work, Continuation, Input, Diagnostic };
 
 struct OutgoingMessage {
     RankId peer;
@@ -81,18 +87,26 @@ struct PeerStatus {
 
 using TransportEvent = std::variant<IncomingMessage, PeerStatus>;
 
-// One I/O owner services every connection in this process. The caller consumes decoded frames;
+// One I/O owner services every connection in this transport. The caller consumes decoded frames;
 // model state and CUDA calls remain on its execution thread.
 class Transport {
 public:
+    struct SendBatch {
+        Transport* transport;
+        std::span<const OutgoingMessage> messages;
+    };
+
     explicit Transport(TransportLimits = {});
     ~Transport();
     Transport(const Transport&)            = delete;
     Transport& operator=(const Transport&) = delete;
     void add(RankId peer, Socket);
     void start();
-    // Takes all messages atomically or none. Continuations use dedicated queue headroom.
+    // Takes all messages atomically or none. Continuations use dedicated queue headroom;
+    // Telemetry coalesces per-peer and never consumes lossless Work/Continuation credits.
     [[nodiscard]] bool try_send(std::span<const OutgoingMessage>, Traffic = Traffic::Work);
+    // Atomically enqueues batches across multiple distinct transports in lock-order-safe fashion.
+    [[nodiscard]] static bool try_send_all(std::span<const SendBatch>, Traffic = Traffic::Work);
     // A peer's complete frames precede its end event. Other peers continue receiving.
     [[nodiscard]] std::optional<TransportEvent> poll();
     [[nodiscard]] bool receiving() const noexcept;
@@ -100,6 +114,9 @@ public:
     [[nodiscard]] bool sending() const;
     void reserve_capacity(const TransportLimits&);
     [[nodiscard]] TransportLimits limits() const;
+    // Level-triggered eventfd readable whenever incoming events or terminal state are pending.
+    [[nodiscard]] int poll_fd() const noexcept;
+    void wait(std::chrono::milliseconds timeout) const;
     [[nodiscard]] std::shared_ptr<std::atomic<bool>> failure_signal() const;
     void close() noexcept;
 private:

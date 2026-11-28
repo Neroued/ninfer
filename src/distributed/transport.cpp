@@ -13,15 +13,17 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <deque>
 #include <limits>
-#include <mutex>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace ninfer::distributed {
 namespace {
@@ -120,6 +122,64 @@ Socket make_socket(const Address& address) {
     return result;
 }
 
+Socket make_eventfd() {
+    Socket fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+    if (fd.fd() < 0) socket_error("eventfd");
+    return fd;
+}
+
+void write_eventfd(int fd) noexcept {
+    const std::uint64_t one = 1;
+    while (::write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+}
+
+void drain_eventfd(int fd) noexcept {
+    std::uint64_t value = 0;
+    while (::read(fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+}
+
+struct ReceiveCredits {
+    Socket wake{make_eventfd()};
+    std::atomic<std::size_t> bytes{0}, count{0};
+    std::atomic<std::size_t> diagnostic_bytes{0}, diagnostic_count{0};
+    std::atomic<std::size_t> telemetry_bytes{0}, telemetry_count{0};
+
+    void notify() noexcept { write_eventfd(wake.fd()); }
+};
+
+enum class ReceiveLane : std::uint8_t { Lossless, Diagnostic, Telemetry };
+
+struct ReceiveReservation {
+    std::shared_ptr<ReceiveCredits> owner;
+    std::size_t bytes;
+    ReceiveLane lane;
+
+    ReceiveReservation(std::shared_ptr<ReceiveCredits> owner, std::size_t bytes, ReceiveLane lane)
+        : owner(std::move(owner)), bytes(bytes), lane(lane) {
+        counter_bytes().fetch_add(bytes, std::memory_order_relaxed);
+        counter_count().fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ~ReceiveReservation() {
+        counter_bytes().fetch_sub(bytes, std::memory_order_relaxed);
+        counter_count().fetch_sub(1, std::memory_order_relaxed);
+        owner->notify();
+    }
+
+private:
+    std::atomic<std::size_t>& counter_bytes() noexcept {
+        return lane == ReceiveLane::Diagnostic ? owner->diagnostic_bytes
+               : lane == ReceiveLane::Telemetry ? owner->telemetry_bytes
+                                                : owner->bytes;
+    }
+
+    std::atomic<std::size_t>& counter_count() noexcept {
+        return lane == ReceiveLane::Diagnostic ? owner->diagnostic_count
+               : lane == ReceiveLane::Telemetry ? owner->telemetry_count
+                                                : owner->count;
+    }
+};
+
 } // namespace
 
 Socket::~Socket() { close(); }
@@ -151,7 +211,7 @@ Socket listen(Endpoint& endpoint) {
             last_error = errno;
             continue;
         }
-        if (::listen(socket.fd(), 32)) socket_error("listen");
+        if (::listen(socket.fd(), 64)) socket_error("listen");
         if (endpoint.kind == Endpoint::Kind::Tcp) {
             sockaddr_storage bound{};
             socklen_t size = sizeof(bound);
@@ -213,51 +273,13 @@ wire::Message receive_message(const Socket& socket, Deadline deadline, std::size
     return result;
 }
 
-namespace {
-struct ReceiveCredits {
-    Socket wake{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
-    std::atomic<std::size_t> bytes{0}, count{0};
-    std::atomic<std::size_t> diagnostic_bytes{0}, diagnostic_count{0};
-
-    ReceiveCredits() {
-        if (wake.fd() < 0) socket_error("eventfd");
-    }
-
-    void notify() noexcept {
-        std::uint64_t one = 1;
-        while (::write(wake.fd(), &one, sizeof(one)) < 0 && errno == EINTR) {}
-    }
-};
-
-struct ReceiveReservation {
-    std::shared_ptr<ReceiveCredits> owner;
-    std::size_t bytes;
-    bool diagnostic;
-
-    ReceiveReservation(std::shared_ptr<ReceiveCredits> owner, std::size_t bytes, bool diagnostic)
-        : owner(std::move(owner)), bytes(bytes), diagnostic(diagnostic) {
-        (diagnostic ? this->owner->diagnostic_bytes : this->owner->bytes)
-            .fetch_add(bytes, std::memory_order_relaxed);
-        (diagnostic ? this->owner->diagnostic_count : this->owner->count)
-            .fetch_add(1, std::memory_order_relaxed);
-    }
-
-    ~ReceiveReservation() {
-        (diagnostic ? owner->diagnostic_bytes : owner->bytes)
-            .fetch_sub(bytes, std::memory_order_relaxed);
-        (diagnostic ? owner->diagnostic_count : owner->count)
-            .fetch_sub(1, std::memory_order_relaxed);
-        owner->notify();
-    }
-};
-} // namespace
-
 struct Transport::Impl {
     struct Write {
         std::shared_ptr<const wire::Message> message;
         wire::Bytes header;
         std::size_t position = 0;
         Traffic traffic      = Traffic::Work;
+        bool internal        = false;
     };
 
     struct Peer {
@@ -269,6 +291,8 @@ struct Transport::Impl {
         std::optional<wire::Message> reading;
         bool blocked = false, stopped = false;
         bool receiving = false, discard = false, write_failed = false;
+        Deadline last_recv{};
+        Deadline last_heartbeat_sent{};
     };
 
     struct Pending {
@@ -294,14 +318,47 @@ struct Transport::Impl {
 
     ~Impl() { stop(); }
 
-    void notify() noexcept { receive->notify(); }
+    void notify_io() noexcept { receive->notify(); }
+
+    void signal_consumer_locked() noexcept {
+        if (!consumer_signaled) {
+            consumer_signaled = true;
+            write_eventfd(consumer_wake.fd());
+        }
+    }
+
+    void clear_consumer_if_idle_locked() noexcept {
+        if (consumer_signaled && incoming.empty() && error.empty() && !closed) {
+            drain_eventfd(consumer_wake.fd());
+            consumer_signaled = false;
+        }
+    }
+
+    void push_incoming_locked(TransportEvent event) {
+        if (auto* msg = std::get_if<IncomingMessage>(&event);
+            msg && msg->message.kind == wire::Kind::Observation) {
+            // Coalesce unconsumed telemetry snapshots per peer so stale samples never accumulate.
+            for (auto& existing : incoming) {
+                if (auto* prev = std::get_if<IncomingMessage>(&existing);
+                    prev && prev->peer == msg->peer &&
+                    prev->message.kind == wire::Kind::Observation) {
+                    prev->message = std::move(msg->message);
+                    signal_consumer_locked();
+                    return;
+                }
+            }
+        }
+        incoming.emplace_back(std::move(event));
+        signal_consumer_locked();
+    }
 
     void stop() noexcept {
         {
             std::lock_guard lock(mutex);
             closed = true;
+            signal_consumer_locked();
         }
-        notify();
+        notify_io();
         cpu_detail::join_workers(threads);
         threads.clear();
         std::lock_guard lock(mutex);
@@ -315,14 +372,19 @@ struct Transport::Impl {
         queued_bytes = queued_count = continuation_bytes = continuation_count = 0;
         input_bytes = input_count = 0;
         diagnostic_bytes = diagnostic_count = 0;
+        telemetry_bytes = telemetry_count = 0;
         receiving.store(0, std::memory_order_release);
     }
 
     void complete_locked(const Write& write) {
+        if (write.internal) return;
         const auto n = write.header.size() + write.message->payload.size();
         if (write.traffic == Traffic::Diagnostic) {
             diagnostic_bytes -= n;
             --diagnostic_count;
+        } else if (write.traffic == Traffic::Telemetry) {
+            telemetry_bytes -= n;
+            --telemetry_count;
         } else if (write.traffic == Traffic::Input) {
             input_bytes -= n;
             --input_count;
@@ -362,7 +424,7 @@ struct Transport::Impl {
         peer.position = 0;
         if (std::exchange(peer.receiving, false)) receiving.fetch_sub(1, std::memory_order_release);
         std::lock_guard lock(mutex);
-        incoming.emplace_back(PeerStatus{peer.rank, std::move(reason), true, peer.stopped});
+        push_incoming_locked(PeerStatus{peer.rank, std::move(reason), true, peer.stopped});
     }
 
     void receive_peer(Peer& peer) {
@@ -400,7 +462,12 @@ struct Transport::Impl {
         peer.blocked = false;
         for (;;) {
             if (!peer.reading && peer.position == peer.header.size()) {
-                const auto h = wire::decode_header(peer.header);
+                const auto h     = wire::decode_header(peer.header);
+                ReceiveLane lane = ReceiveLane::Lossless;
+                if (h.kind == wire::Kind::StartupProgress)
+                    lane = ReceiveLane::Diagnostic;
+                else if (h.kind == wire::Kind::Observation)
+                    lane = ReceiveLane::Telemetry;
                 {
                     std::lock_guard lock(mutex);
                     if (h.bytes > limits.message_bytes)
@@ -409,16 +476,30 @@ struct Transport::Impl {
                                                  " has " + std::to_string(h.bytes) +
                                                  " bytes; transport limit is " +
                                                  std::to_string(limits.message_bytes));
-                    const bool diagnostic = h.kind == wire::Kind::StartupProgress;
-                    if (diagnostic && h.bytes > limits.diagnostic_bytes)
-                        throw std::runtime_error(
-                            "startup diagnostic exceeds its transport capacity");
-                    if (diagnostic) {
+                    if (h.kind == wire::Kind::Heartbeat) {
+                        if (h.bytes != 0)
+                            throw std::runtime_error("heartbeat frame must have empty payload");
+                        peer.discard = true;
+                    } else if (lane == ReceiveLane::Diagnostic) {
+                        if (h.bytes > limits.diagnostic_bytes)
+                            throw std::runtime_error(
+                                "startup diagnostic exceeds its transport capacity");
                         peer.discard =
                             receive->diagnostic_count.load(std::memory_order_relaxed) >=
                                 limits.diagnostic_messages ||
                             h.bytes > limits.diagnostic_bytes -
                                           receive->diagnostic_bytes.load(std::memory_order_relaxed);
+                    } else if (lane == ReceiveLane::Telemetry) {
+                        if (h.bytes > limits.telemetry_bytes) {
+                            peer.discard = true;
+                        } else {
+                            peer.discard =
+                                receive->telemetry_count.load(std::memory_order_relaxed) >=
+                                    limits.telemetry_messages ||
+                                h.bytes >
+                                    limits.telemetry_bytes -
+                                        receive->telemetry_bytes.load(std::memory_order_relaxed);
+                        }
                     } else if (receive->count.load(std::memory_order_relaxed) >=
                                    limits.received_messages ||
                                h.bytes > limits.received_bytes -
@@ -427,11 +508,9 @@ struct Transport::Impl {
                         return;
                     }
                 }
-                const bool diagnostic = h.kind == wire::Kind::StartupProgress;
                 auto reservation =
-                    peer.discard
-                        ? nullptr
-                        : std::make_shared<ReceiveReservation>(receive, h.bytes, diagnostic);
+                    peer.discard ? nullptr
+                                 : std::make_shared<ReceiveReservation>(receive, h.bytes, lane);
                 peer.reading.emplace(
                     wire::Message{h.kind, h.epoch,
                                   wire::Payload(wire::Bytes(static_cast<std::size_t>(h.bytes)),
@@ -439,12 +518,15 @@ struct Transport::Impl {
                 peer.position = 0;
             }
             if (peer.reading && peer.position == peer.reading->payload.size()) {
-                std::lock_guard lock(mutex);
-                if (peer.reading->kind == wire::Kind::Failed)
-                    failure_signal->store(true, std::memory_order_release);
-                if (peer.reading->kind == wire::Kind::Stopped) peer.stopped = true;
-                if (!peer.discard)
-                    incoming.emplace_back(IncomingMessage{peer.rank, std::move(*peer.reading)});
+                peer.last_recv = std::chrono::steady_clock::now();
+                if (peer.reading->kind != wire::Kind::Heartbeat) {
+                    std::lock_guard lock(mutex);
+                    if (peer.reading->kind == wire::Kind::Failed)
+                        failure_signal->store(true, std::memory_order_release);
+                    if (peer.reading->kind == wire::Kind::Stopped) peer.stopped = true;
+                    if (!peer.discard)
+                        push_incoming_locked(IncomingMessage{peer.rank, std::move(*peer.reading)});
+                }
                 peer.reading.reset();
                 peer.position = 0;
                 peer.discard  = false;
@@ -457,6 +539,7 @@ struct Transport::Impl {
                              : std::span<std::byte>(peer.header).subspan(peer.position);
             const auto n = ::recv(peer.socket.fd(), data.data(), data.size(), 0);
             if (n > 0) {
+                peer.last_recv = std::chrono::steady_clock::now();
                 if (!std::exchange(peer.receiving, true))
                     receiving.fetch_add(1, std::memory_order_release);
                 peer.position += static_cast<std::size_t>(n);
@@ -476,47 +559,131 @@ struct Transport::Impl {
         }
     }
 
+    int compute_poll_timeout_ms(Deadline now, std::uint32_t hb_ms, std::uint32_t lease_ms) {
+        if (!hb_ms && !lease_ms) return -1;
+        std::int64_t next_ms = std::numeric_limits<std::int64_t>::max();
+        for (const auto& peer : peers) {
+            if (peer.socket.fd() < 0 || peer.stopped) continue;
+            if (hb_ms && !peer.write_failed) {
+                const auto due = peer.last_heartbeat_sent + std::chrono::milliseconds(hb_ms);
+                const auto rem =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(due - now).count();
+                next_ms = std::min<std::int64_t>(next_ms, std::max<std::int64_t>(0, rem));
+            }
+            if (lease_ms) {
+                const auto due = peer.last_recv + std::chrono::milliseconds(lease_ms);
+                const auto rem =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(due - now).count();
+                next_ms = std::min<std::int64_t>(next_ms, std::max<std::int64_t>(0, rem));
+            }
+        }
+        if (next_ms == std::numeric_limits<std::int64_t>::max()) return -1;
+        return static_cast<int>(std::min<std::int64_t>(next_ms + 1, 60'000));
+    }
+
+    void maintain_heartbeats(Deadline now, std::uint32_t hb_ms, std::uint32_t lease_ms) {
+        if (!hb_ms && !lease_ms) return;
+        for (auto& peer : peers) {
+            if (peer.socket.fd() < 0 || peer.stopped) continue;
+            if (lease_ms && now - peer.last_recv >= std::chrono::milliseconds(lease_ms)) {
+                end_peer(peer, "control heartbeat lease expired");
+                continue;
+            }
+            if (hb_ms && !peer.write_failed &&
+                now - peer.last_heartbeat_sent >= std::chrono::milliseconds(hb_ms)) {
+                peer.last_heartbeat_sent = now;
+                auto hb = std::make_shared<const wire::Message>(
+                    wire::Message{wire::Kind::Heartbeat, 0, {}});
+                auto header = wire::encode_header(*hb);
+                auto pos    = peer.writes.begin();
+                if (pos != peer.writes.end() && pos->position > 0) ++pos;
+                peer.writes.insert(
+                    pos, Write{std::move(hb), std::move(header), 0, Traffic::Continuation, true});
+            }
+        }
+    }
+
     void loop() noexcept {
         try {
+            const auto start_time = std::chrono::steady_clock::now();
+            for (auto& peer : peers) {
+                peer.last_recv           = start_time;
+                peer.last_heartbeat_sent = start_time;
+            }
             std::vector<pollfd> pollers(peers.size() + 1);
             for (;;) {
+                std::uint32_t hb_ms    = 0;
+                std::uint32_t lease_ms = 0;
                 {
                     std::lock_guard lock(mutex);
                     if (closed) break;
+                    hb_ms    = limits.heartbeat_interval_ms;
+                    lease_ms = limits.lease_timeout_ms;
                     for (auto& p : pending) {
                         const auto it =
                             std::find_if(peers.begin(), peers.end(),
                                          [&](const auto& peer) { return peer.rank == p.peer; });
+                        if (it == peers.end() || it->write_failed) {
+                            complete_locked(p.write);
+                            continue;
+                        }
+                        if (p.write.traffic == Traffic::Telemetry) {
+                            // Coalesce with any unsent telemetry frame for this peer.
+                            auto existing =
+                                std::find_if(it->writes.begin(), it->writes.end(), [](const auto& w) {
+                                    return w.position == 0 && w.traffic == Traffic::Telemetry;
+                                });
+                            if (existing != it->writes.end()) {
+                                complete_locked(*existing);
+                                *existing = std::move(p.write);
+                                continue;
+                            }
+                        }
                         auto position = it->writes.end();
-                        if (p.write.traffic != Traffic::Diagnostic)
+                        if (p.write.traffic != Traffic::Diagnostic &&
+                            p.write.traffic != Traffic::Telemetry) {
                             position = std::find_if(
                                 it->writes.begin(), it->writes.end(), [&](const auto& w) {
-                                    return w.position == 0 && (w.traffic == Traffic::Diagnostic ||
-                                                               (p.write.traffic != Traffic::Input &&
-                                                                w.traffic == Traffic::Input));
+                                    return w.position == 0 &&
+                                           (w.traffic == Traffic::Diagnostic ||
+                                            w.traffic == Traffic::Telemetry ||
+                                            (p.write.traffic != Traffic::Input &&
+                                             w.traffic == Traffic::Input));
                                 });
+                        }
                         it->writes.insert(position, std::move(p.write));
                     }
                     pending.clear();
                 }
+                const auto now = std::chrono::steady_clock::now();
+                maintain_heartbeats(now, hb_ms, lease_ms);
                 pollers[0] = {receive->wake.fd(), POLLIN, 0};
                 for (std::size_t i = 0; i < peers.size(); ++i) {
-                    receive_peer(peers[i]);
-                    pollers[i + 1] = {peers[i].socket.fd(),
-                                      static_cast<short>((peers[i].blocked ? 0 : POLLIN) |
-                                                         (peers[i].writes.empty() ? 0 : POLLOUT)),
+                    auto& peer = peers[i];
+                    if (peer.socket.fd() >= 0 && !peer.write_failed && !peer.writes.empty()) {
+                        try {
+                            write_peer(peer);
+                        } catch (const std::exception& e) {
+                            failure_signal->store(true, std::memory_order_release);
+                            stop_writes(peer, e.what());
+                            std::lock_guard lock(mutex);
+                            push_incoming_locked(PeerStatus{peer.rank, e.what(), false, false});
+                        }
+                    }
+                    receive_peer(peer);
+                    pollers[i + 1] = {peer.socket.fd(),
+                                      static_cast<short>((peer.blocked ? 0 : POLLIN) |
+                                                         (peer.writes.empty() ? 0 : POLLOUT)),
                                       0};
                 }
-                const int status = ::poll(pollers.data(), pollers.size(), -1);
+                const int timeout = compute_poll_timeout_ms(std::chrono::steady_clock::now(), hb_ms,
+                                                            lease_ms);
+                const int status  = ::poll(pollers.data(), pollers.size(), timeout);
                 if (status < 0) {
                     if (errno == EINTR) continue;
                     socket_error("control poll");
                 }
-                if (pollers[0].revents) {
-                    std::uint64_t count;
-                    while (::read(receive->wake.fd(), &count, sizeof(count)) < 0 &&
-                           errno == EINTR) {}
-                }
+                if (pollers[0].revents) drain_eventfd(receive->wake.fd());
                 for (std::size_t i = 0; i < peers.size(); ++i) {
                     const auto events = pollers[i + 1].revents;
                     auto& peer        = peers[i];
@@ -528,7 +695,7 @@ struct Transport::Impl {
                             failure_signal->store(true, std::memory_order_release);
                             stop_writes(peer, e.what());
                             std::lock_guard lock(mutex);
-                            incoming.emplace_back(PeerStatus{peer.rank, e.what(), false, false});
+                            push_incoming_locked(PeerStatus{peer.rank, e.what(), false, false});
                         }
                     }
                     if (events & POLLNVAL) end_peer(peer, "invalid control socket");
@@ -539,17 +706,145 @@ struct Transport::Impl {
             std::lock_guard lock(mutex);
             error  = e.what();
             closed = true;
+            signal_consumer_locked();
         } catch (...) {
             failure_signal->store(true, std::memory_order_release);
             std::lock_guard lock(mutex);
             error  = "unknown control transport failure";
             closed = true;
+            signal_consumer_locked();
         }
+    }
+
+    // Validates messages and returns required byte delta (accounting for telemetry coalescing).
+    // Must be called with mutex held.
+    struct QueueCheck {
+        bool fits           = false;
+        std::size_t bytes   = 0;
+        std::size_t count   = 0;
+    };
+
+    QueueCheck check_send_locked(std::span<const OutgoingMessage> messages, Traffic traffic) const {
+        if (closed)
+            throw std::runtime_error(error.empty() ? "control transport is closed" : error);
+        std::size_t bytes = 0;
+        for (const auto& item : messages) {
+            if (!item.message) throw std::invalid_argument("outgoing control message is empty");
+            if ((traffic == Traffic::Diagnostic) !=
+                (item.message->kind == wire::Kind::StartupProgress))
+                throw std::invalid_argument("diagnostic traffic kind differs");
+            if (traffic == Traffic::Telemetry && item.message->kind != wire::Kind::Observation)
+                throw std::invalid_argument("telemetry traffic requires Observation messages");
+            if (const auto err = send_errors.find(item.peer); err != send_errors.end())
+                throw std::runtime_error("rank " + std::to_string(item.peer) + ": " + err->second);
+            if (item.message->payload.size() > limits.message_bytes)
+                throw std::invalid_argument("rank " + std::to_string(item.peer) + " message " +
+                                            std::to_string(static_cast<unsigned>(item.message->kind)) +
+                                            " has " + std::to_string(item.message->payload.size()) +
+                                            " bytes; transport limit is " +
+                                            std::to_string(limits.message_bytes));
+            if (std::none_of(peers.begin(), peers.end(),
+                             [&](const auto& peer) { return peer.rank == item.peer; }))
+                throw std::invalid_argument("unknown control peer");
+            const auto n = wire::kHeaderBytes + item.message->payload.size();
+            if (n > SIZE_MAX - bytes) throw std::overflow_error("control batch size overflow");
+            bytes += n;
+        }
+        const auto used_bytes = traffic == Traffic::Diagnostic     ? diagnostic_bytes
+                                : traffic == Traffic::Telemetry    ? telemetry_bytes
+                                : traffic == Traffic::Input        ? input_bytes
+                                : traffic == Traffic::Continuation ? continuation_bytes
+                                                                   : queued_bytes;
+        const auto used_count = traffic == Traffic::Diagnostic     ? diagnostic_count
+                                : traffic == Traffic::Telemetry    ? telemetry_count
+                                : traffic == Traffic::Input        ? input_count
+                                : traffic == Traffic::Continuation ? continuation_count
+                                                                   : queued_count;
+        const auto max_bytes  = traffic == Traffic::Diagnostic     ? limits.diagnostic_bytes
+                                : traffic == Traffic::Telemetry    ? limits.telemetry_bytes
+                                : traffic == Traffic::Input        ? limits.input_bytes
+                                : traffic == Traffic::Continuation ? limits.continuation_bytes
+                                                                   : limits.queued_bytes;
+        const auto max_count  = traffic == Traffic::Diagnostic     ? limits.diagnostic_messages
+                                : traffic == Traffic::Telemetry    ? limits.telemetry_messages
+                                : traffic == Traffic::Input        ? limits.input_messages
+                                : traffic == Traffic::Continuation ? limits.continuation_messages
+                                                                   : limits.queued_messages;
+        if (traffic == Traffic::Telemetry) {
+            // Coalesce with pending unsent telemetry for the same peer.
+            std::size_t reclaim_bytes = 0, reclaim_count = 0;
+            for (const auto& item : messages) {
+                for (const auto& p : pending) {
+                    if (p.peer == item.peer && p.write.traffic == Traffic::Telemetry) {
+                        reclaim_bytes += p.write.header.size() + p.write.message->payload.size();
+                        ++reclaim_count;
+                        break;
+                    }
+                }
+            }
+            const auto net_used_bytes = used_bytes - reclaim_bytes;
+            const auto net_used_count = used_count - reclaim_count;
+            const bool fits =
+                bytes <= max_bytes && net_used_bytes <= max_bytes - bytes &&
+                messages.size() <= max_count && net_used_count <= max_count - messages.size();
+            return {fits, bytes, messages.size()};
+        }
+        const bool fits =
+            bytes <= max_bytes - used_bytes && messages.size() <= max_count - used_count;
+        return {fits, bytes, messages.size()};
+    }
+
+    void commit_send_locked(std::span<const OutgoingMessage> messages, Traffic traffic) {
+        if (traffic == Traffic::Telemetry) {
+            for (const auto& item : messages) {
+                auto encoded = wire::encode_header(*item.message);
+                const auto n = encoded.size() + item.message->payload.size();
+                auto existing =
+                    std::find_if(pending.begin(), pending.end(), [&](const auto& p) {
+                        return p.peer == item.peer && p.write.traffic == Traffic::Telemetry;
+                    });
+                if (existing != pending.end()) {
+                    complete_locked(existing->write);
+                    existing->write = {item.message, std::move(encoded), 0, traffic, false};
+                } else {
+                    pending.push_back(
+                        {item.peer, {item.message, std::move(encoded), 0, traffic, false}});
+                }
+                telemetry_bytes += n;
+                ++telemetry_count;
+            }
+            return;
+        }
+        const auto original_size = pending.size();
+        std::size_t bytes        = 0;
+        try {
+            for (const auto& item : messages) {
+                auto encoded = wire::encode_header(*item.message);
+                bytes += encoded.size() + item.message->payload.size();
+                pending.push_back(
+                    {item.peer, {item.message, std::move(encoded), 0, traffic, false}});
+            }
+        } catch (...) {
+            while (pending.size() != original_size) pending.pop_back();
+            throw;
+        }
+        auto& used_bytes = traffic == Traffic::Diagnostic     ? diagnostic_bytes
+                           : traffic == Traffic::Input        ? input_bytes
+                           : traffic == Traffic::Continuation ? continuation_bytes
+                                                              : queued_bytes;
+        auto& used_count = traffic == Traffic::Diagnostic     ? diagnostic_count
+                           : traffic == Traffic::Input        ? input_count
+                           : traffic == Traffic::Continuation ? continuation_count
+                                                              : queued_count;
+        used_bytes += bytes;
+        used_count += messages.size();
     }
 
     TransportLimits limits;
     std::shared_ptr<std::atomic<bool>> failure_signal = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<ReceiveCredits> receive           = std::make_shared<ReceiveCredits>();
+    Socket consumer_wake{make_eventfd()};
+    bool consumer_signaled = false;
     std::vector<Peer> peers;
     std::vector<std::thread> threads;
     mutable std::mutex mutex;
@@ -560,6 +855,7 @@ struct Transport::Impl {
     std::size_t queued_bytes = 0, queued_count = 0, continuation_bytes = 0, continuation_count = 0;
     std::size_t input_bytes = 0, input_count = 0;
     std::size_t diagnostic_bytes = 0, diagnostic_count = 0;
+    std::size_t telemetry_bytes = 0, telemetry_count = 0;
     bool started = false, closed = false;
     std::string error;
 };
@@ -586,66 +882,52 @@ void Transport::start() {
 bool Transport::try_send(std::span<const OutgoingMessage> messages, Traffic traffic) {
     auto& p = *impl_;
     std::lock_guard lock(p.mutex);
-    if (p.closed)
-        throw std::runtime_error(p.error.empty() ? "control transport is closed" : p.error);
-    std::size_t bytes = 0;
-    for (const auto& item : messages) {
-        if (!item.message) throw std::invalid_argument("outgoing control message is empty");
-        if ((traffic == Traffic::Diagnostic) != (item.message->kind == wire::Kind::StartupProgress))
-            throw std::invalid_argument("diagnostic traffic kind differs");
-        if (const auto error = p.send_errors.find(item.peer); error != p.send_errors.end())
-            throw std::runtime_error("rank " + std::to_string(item.peer) + ": " + error->second);
-        if (item.message->payload.size() > p.limits.message_bytes)
-            throw std::invalid_argument("rank " + std::to_string(item.peer) + " message " +
-                                        std::to_string(static_cast<unsigned>(item.message->kind)) +
-                                        " has " + std::to_string(item.message->payload.size()) +
-                                        " bytes; transport limit is " +
-                                        std::to_string(p.limits.message_bytes));
-        if (std::none_of(p.peers.begin(), p.peers.end(),
-                         [&](const auto& peer) { return peer.rank == item.peer; }))
-            throw std::invalid_argument("unknown control peer");
-        const auto n = wire::kHeaderBytes + item.message->payload.size();
-        if (n > SIZE_MAX - bytes) throw std::overflow_error("control batch size overflow");
-        bytes += n;
+    if (!p.check_send_locked(messages, traffic).fits) return false;
+    p.commit_send_locked(messages, traffic);
+    p.notify_io();
+    return true;
+}
+
+bool Transport::try_send_all(std::span<const SendBatch> batches, Traffic traffic) {
+    if (batches.empty()) return true;
+    std::vector<Impl*> unique;
+    unique.reserve(batches.size());
+    for (const auto& batch : batches) {
+        if (!batch.transport) throw std::invalid_argument("null transport in send batch");
+        unique.push_back(batch.transport->impl_.get());
     }
-    auto& used_bytes     = traffic == Traffic::Diagnostic     ? p.diagnostic_bytes
-                           : traffic == Traffic::Input        ? p.input_bytes
-                           : traffic == Traffic::Continuation ? p.continuation_bytes
-                                                              : p.queued_bytes;
-    auto& used_count     = traffic == Traffic::Diagnostic     ? p.diagnostic_count
-                           : traffic == Traffic::Input        ? p.input_count
-                           : traffic == Traffic::Continuation ? p.continuation_count
-                                                              : p.queued_count;
-    const auto max_bytes = traffic == Traffic::Diagnostic     ? p.limits.diagnostic_bytes
-                           : traffic == Traffic::Input        ? p.limits.input_bytes
-                           : traffic == Traffic::Continuation ? p.limits.continuation_bytes
-                                                              : p.limits.queued_bytes;
-    const auto max_count = traffic == Traffic::Diagnostic     ? p.limits.diagnostic_messages
-                           : traffic == Traffic::Input        ? p.limits.input_messages
-                           : traffic == Traffic::Continuation ? p.limits.continuation_messages
-                                                              : p.limits.queued_messages;
-    if (bytes > max_bytes - used_bytes || messages.size() > max_count - used_count) return false;
-    const auto original_size = p.pending.size();
-    try {
-        for (const auto& item : messages)
-            p.pending.push_back(
-                {item.peer, {item.message, wire::encode_header(*item.message), 0, traffic}});
-    } catch (...) {
-        while (p.pending.size() != original_size) p.pending.pop_back();
-        throw;
+    std::sort(unique.begin(), unique.end());
+    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
+
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(unique.size());
+    for (auto* impl : unique) locks.emplace_back(impl->mutex);
+
+    // Group checks per unique transport so duplicate transport entries in batches account cleanly.
+    std::map<Impl*, std::vector<OutgoingMessage>> combined;
+    for (const auto& batch : batches) {
+        auto& dst = combined[batch.transport->impl_.get()];
+        dst.insert(dst.end(), batch.messages.begin(), batch.messages.end());
     }
-    used_bytes += bytes;
-    used_count += messages.size();
-    p.notify();
+    for (const auto& [impl, msgs] : combined)
+        if (!impl->check_send_locked(msgs, traffic).fits) return false;
+    for (const auto& [impl, msgs] : combined) {
+        impl->commit_send_locked(msgs, traffic);
+        impl->notify_io();
+    }
     return true;
 }
 
 std::optional<TransportEvent> Transport::poll() {
     auto& p = *impl_;
     std::lock_guard lock(p.mutex);
-    if (p.incoming.empty()) return {};
+    if (p.incoming.empty()) {
+        p.clear_consumer_if_idle_locked();
+        return {};
+    }
     auto out = std::move(p.incoming.front());
     p.incoming.pop_front();
+    p.clear_consumer_if_idle_locked();
     return out;
 }
 
@@ -667,11 +949,11 @@ void Transport::close() noexcept { impl_->stop(); }
 
 void Transport::reserve_capacity(const TransportLimits& required) {
     std::lock_guard lock(impl_->mutex);
-    auto& limits              = impl_->limits;
-    limits.message_bytes      = std::max(limits.message_bytes, required.message_bytes);
-    limits.queued_bytes       = std::max(limits.queued_bytes, required.queued_bytes);
-    limits.queued_messages    = std::max(limits.queued_messages, required.queued_messages);
-    limits.continuation_bytes = std::max(limits.continuation_bytes, required.continuation_bytes);
+    auto& limits                 = impl_->limits;
+    limits.message_bytes         = std::max(limits.message_bytes, required.message_bytes);
+    limits.queued_bytes          = std::max(limits.queued_bytes, required.queued_bytes);
+    limits.queued_messages       = std::max(limits.queued_messages, required.queued_messages);
+    limits.continuation_bytes    = std::max(limits.continuation_bytes, required.continuation_bytes);
     limits.continuation_messages =
         std::max(limits.continuation_messages, required.continuation_messages);
     limits.input_bytes         = std::max(limits.input_bytes, required.input_bytes);
@@ -680,12 +962,27 @@ void Transport::reserve_capacity(const TransportLimits& required) {
     limits.received_messages   = std::max(limits.received_messages, required.received_messages);
     limits.diagnostic_bytes    = std::max(limits.diagnostic_bytes, required.diagnostic_bytes);
     limits.diagnostic_messages = std::max(limits.diagnostic_messages, required.diagnostic_messages);
-    impl_->notify();
+    limits.telemetry_bytes     = std::max(limits.telemetry_bytes, required.telemetry_bytes);
+    limits.telemetry_messages  = std::max(limits.telemetry_messages, required.telemetry_messages);
+    if (required.heartbeat_interval_ms)
+        limits.heartbeat_interval_ms = required.heartbeat_interval_ms;
+    if (required.lease_timeout_ms) limits.lease_timeout_ms = required.lease_timeout_ms;
+    impl_->notify_io();
 }
 
 TransportLimits Transport::limits() const {
     std::lock_guard lock(impl_->mutex);
     return impl_->limits;
+}
+
+int Transport::poll_fd() const noexcept { return impl_->consumer_wake.fd(); }
+
+void Transport::wait(std::chrono::milliseconds timeout) const {
+    const int ms = timeout.count() < 0
+                       ? -1
+                       : static_cast<int>(std::min<std::int64_t>(timeout.count(), INT_MAX));
+    pollfd p{impl_->consumer_wake.fd(), POLLIN, 0};
+    while (::poll(&p, 1, ms) < 0 && errno == EINTR) {}
 }
 
 std::shared_ptr<std::atomic<bool>> Transport::failure_signal() const {

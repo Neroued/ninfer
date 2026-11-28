@@ -4,10 +4,53 @@
 #include "distributed/launch.h"
 #include "distributed/startup.h"
 
+#include <chrono>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
 namespace ninfer::distributed {
 
-// Owns processes and control connections. Workers install logical group identities here;
-// communication resources are prepared explicitly before device execution.
+// Independent post-startup control handle for one DP replica, receiving atomic ownership
+// of that replica's dedicated Transport, buffered inbox, epoch, error priority state,
+// and shared failure-domain process supervisor.
+class ReplicaGroup {
+public:
+    ~ReplicaGroup();
+    ReplicaGroup(const ReplicaGroup&)            = delete;
+    ReplicaGroup& operator=(const ReplicaGroup&) = delete;
+
+    void reserve_control_capacity(const TransportLimits&);
+    [[nodiscard]] TransportLimits limits() const;
+    [[nodiscard]] bool try_send(std::span<const OutgoingMessage>, Traffic = Traffic::Work);
+    [[nodiscard]] std::optional<IncomingMessage> poll();
+    void progress();
+    [[nodiscard]] int poll_fd() const noexcept;
+    [[nodiscard]] int process_exit_fd() const noexcept;
+    void wait(std::chrono::milliseconds timeout) const;
+    [[nodiscard]] const ExecutionTopology& topology() const noexcept;
+    [[nodiscard]] const ReplicaTopology& replica() const noexcept;
+    [[nodiscard]] std::uint32_t failure_domain_id() const noexcept;
+    [[nodiscard]] std::uint64_t epoch() const noexcept;
+    [[nodiscard]] std::chrono::milliseconds shutdown_timeout() const noexcept;
+    [[nodiscard]] Transport& transport() noexcept;
+    void shutdown();
+    void fail(std::string_view) noexcept;
+
+private:
+    friend class ExecutionGroup;
+    struct Impl;
+    explicit ReplicaGroup(std::unique_ptr<Impl>);
+    std::unique_ptr<Impl> impl_;
+};
+
+// Owns processes and per-replica control connections during cluster startup and single-replica
+// execution. For multi-replica execution, each replica's dedicated Transport and protocol state
+// can be atomically handed off to a standalone ReplicaGroup via extract_replica().
 class ExecutionGroup {
 public:
     ExecutionGroup(DeploymentOptions, ExecutionTopology, StartupObserver = {},
@@ -22,9 +65,15 @@ public:
     [[nodiscard]] std::vector<IncomingMessage> receive_all(wire::Kind,
                                                            std::chrono::milliseconds timeout);
     void progress();
+    // For single-replica groups, returns the replica transport's eventfd directly.
+    [[nodiscard]] int poll_fd() const noexcept;
+    [[nodiscard]] int process_exit_fd() const noexcept;
+    void wait(std::chrono::milliseconds timeout) const;
     [[nodiscard]] const ExecutionTopology& topology() const noexcept;
     [[nodiscard]] std::uint64_t epoch() const noexcept;
     [[nodiscard]] std::chrono::milliseconds shutdown_timeout() const noexcept;
+    // Atomically extracts a replica's Transport, inbox, epoch, and error state.
+    [[nodiscard]] std::unique_ptr<ReplicaGroup> extract_replica(std::uint32_t replica_id);
     void shutdown();
     void fail(std::string_view) noexcept;
 private:
@@ -56,7 +105,10 @@ public:
     void reserve_control_capacity(const TransportLimits&);
     void send(wire::Kind, wire::Bytes = {}, bool continuation = true);
     [[nodiscard]] bool try_send(wire::Kind, wire::Bytes, bool continuation);
+    [[nodiscard]] bool try_send_telemetry(wire::Kind, wire::Bytes);
     [[nodiscard]] std::optional<wire::Message> poll();
+    [[nodiscard]] int poll_fd() const noexcept;
+    void wait(std::chrono::milliseconds timeout) const;
     void shutdown();
     void fail(std::string_view, bool device_allocation = false) noexcept;
 private:

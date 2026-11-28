@@ -4,18 +4,25 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/eventfd.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <array>
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <future>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 extern char** environ;
@@ -52,6 +59,8 @@ wire::Message bootstrap_message(const WorkerBootstrap& b, bool bind_launcher) {
         out.string(value);
     }
     out.u32(b.shutdown_timeout_ms);
+    out.u32(b.node_worker_count);
+    out.u8(static_cast<std::uint8_t>(b.communication_policy));
     out.boolean(bind_launcher);
     return {wire::Kind::Join, b.epoch, std::move(out).take()};
 }
@@ -93,6 +102,22 @@ struct SpawnAttributes {
     ~SpawnAttributes() { posix_spawnattr_destroy(&value); }
 };
 
+Socket make_eventfd() {
+    Socket fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+    if (fd.fd() < 0) check(errno, "supervisor eventfd");
+    return fd;
+}
+
+void notify_eventfd(int fd) noexcept {
+    const std::uint64_t one = 1;
+    while (::write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+}
+
+void drain_eventfd(int fd) noexcept {
+    std::uint64_t value = 0;
+    while (::read(fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
+}
+
 } // namespace
 
 WorkerBootstrap read_worker_bootstrap() {
@@ -125,10 +150,15 @@ WorkerBootstrap read_worker_bootstrap() {
             throw std::invalid_argument("invalid bootstrap environment");
     }
     out.shutdown_timeout_ms  = in.u32();
+    out.node_worker_count    = in.u32();
+    const auto policy        = static_cast<CommunicationPolicy>(in.u8());
+    if (policy > CommunicationPolicy::Auto)
+        throw std::invalid_argument("invalid bootstrap communication policy");
+    out.communication_policy = policy;
     const auto bind_launcher = in.boolean();
     in.finish();
     if (bind_launcher) {
-        // The remote SSH session owns this worker, including failed NCCL teardown.
+        // Bind lifetime to launcher (resident supervisor thread locally, SSH session remotely).
         if (::prctl(PR_SET_PDEATHSIG, SIGKILL)) check(errno, "bind worker to launcher lifetime");
         if (launcher <= 1 || ::getppid() != launcher) ::raise(SIGKILL);
     }
@@ -155,10 +185,11 @@ struct WorkerProcess::Impl {
     Socket output;
     std::string partial, tail;
     std::optional<int> status;
+    bool eof = false;
 };
 
 WorkerProcess::WorkerProcess(const DeploymentNode& node, WorkerBootstrap bootstrap, bool local,
-                             std::span<const std::string> extra)
+                             std::span<const std::string> extra, bool bind_launcher)
     : impl_(std::make_unique<Impl>()) {
     bootstrap.artifact = node.artifact;
     for (char** e = environ; *e; ++e) {
@@ -197,6 +228,12 @@ WorkerProcess::WorkerProcess(const DeploymentNode& node, WorkerBootstrap bootstr
                      "-o",
                      "BatchMode=yes",
                      "-o",
+                     "ServerAliveInterval=15",
+                     "-o",
+                     "ServerAliveCountMax=3",
+                     "-o",
+                     "ExitOnForwardFailure=yes",
+                     "-o",
                      "ConnectTimeout=" +
                          std::to_string((bootstrap.connect_timeout_ms + 999ULL) / 1000),
                      "--",
@@ -223,10 +260,8 @@ WorkerProcess::WorkerProcess(const DeploymentNode& node, WorkerBootstrap bootstr
     impl_->output = std::move(parent_output);
     child_input.close();
     child_output.close();
-    // Local workers are terminated directly by this process group owner. Do not bind them to
-    // the spawning thread: an Engine may outlive the thread that constructed it.
     try {
-        send_message(parent_input, bootstrap_message(bootstrap, !local),
+        send_message(parent_input, bootstrap_message(bootstrap, !local || bind_launcher),
                      std::chrono::steady_clock::now() +
                          std::chrono::milliseconds(bootstrap.connect_timeout_ms));
     } catch (const std::exception& e) {
@@ -244,6 +279,8 @@ WorkerProcess& WorkerProcess::operator=(WorkerProcess&&) noexcept = default;
 
 RankId WorkerProcess::rank() const noexcept { return impl_->rank; }
 
+int WorkerProcess::output_fd() const noexcept { return impl_->eof ? -1 : impl_->output.fd(); }
+
 std::string_view WorkerProcess::log_tail() const noexcept { return impl_->tail; }
 
 void WorkerProcess::terminate() noexcept { impl_->terminate(); }
@@ -260,6 +297,7 @@ std::optional<int> WorkerProcess::exit_status() {
 }
 
 void WorkerProcess::read_logs(const LogSink& sink) {
+    if (impl_->output.fd() < 0 || impl_->eof) return;
     const auto publish = [&](std::string_view line) noexcept {
         try {
             if (sink) sink(impl_->rank, line);
@@ -291,14 +329,273 @@ void WorkerProcess::read_logs(const LogSink& sink) {
             }
             continue;
         }
-        if (n == 0 && !impl_->partial.empty()) {
-            publish(impl_->partial);
-            impl_->partial.clear();
+        if (n == 0) {
+            if (!impl_->partial.empty()) {
+                publish(impl_->partial);
+                impl_->partial.clear();
+            }
+            impl_->eof = true;
+            impl_->output.close();
+            return;
         }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) check(errno, "worker log read");
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) check(errno, "worker log read");
         return;
     }
 }
+
+struct NodeProcessSupervisor::Impl {
+    struct Managed {
+        std::uint32_t failure_domain_id = 0;
+        WorkerProcess process;
+        bool exited = false;
+    };
+
+    struct LaunchCommand {
+        std::vector<WorkerSpawnSpec> specs;
+        std::vector<std::string> arguments;
+        std::promise<void> done;
+    };
+
+    struct TerminateDomainCommand {
+        std::uint32_t failure_domain_id = 0;
+        std::promise<void> done;
+    };
+
+    struct TerminateAllCommand {
+        std::promise<void> done;
+    };
+
+    using Command = std::variant<LaunchCommand, TerminateDomainCommand, TerminateAllCommand>;
+
+    explicit Impl(LogSink sink) : sink(std::move(sink)) {
+        thread = std::thread([this] { run(); });
+    }
+
+    ~Impl() {
+        terminate_all();
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        notify_eventfd(wake.fd());
+        if (thread.joinable()) thread.join();
+    }
+
+    void enqueue(Command command) {
+        {
+            std::lock_guard lock(mutex);
+            commands.push_back(std::move(command));
+        }
+        notify_eventfd(wake.fd());
+    }
+
+    void terminate_all() noexcept {
+        try {
+            std::promise<void> done;
+            auto future = done.get_future();
+            enqueue(TerminateAllCommand{std::move(done)});
+            future.wait();
+        } catch (...) {}
+    }
+
+    void record_exit(Managed& item, int code) {
+        if (item.exited) return;
+        try {
+            item.process.read_logs(sink);
+        } catch (...) {}
+        item.exited = true;
+        WorkerExitReport report{item.process.rank(), item.failure_domain_id, code,
+                                std::string(item.process.log_tail())};
+        {
+            std::lock_guard lock(mutex);
+            exits[report.rank] = std::move(report);
+            if (!exit_signaled) {
+                exit_signaled = true;
+                notify_eventfd(exit_wake.fd());
+            }
+        }
+        exit_cv.notify_all();
+    }
+
+    void terminate_matching(std::optional<std::uint32_t> domain) noexcept {
+        for (auto& item : workers) {
+            if (domain && item.failure_domain_id != *domain) continue;
+            if (item.exited) continue;
+            item.process.terminate();
+            try {
+                if (const auto code = item.process.exit_status()) record_exit(item, *code);
+            } catch (...) {}
+        }
+    }
+
+    void run() noexcept {
+        for (;;) {
+            std::deque<Command> batch;
+            bool stop_now = false;
+            {
+                std::lock_guard lock(mutex);
+                batch.swap(commands);
+                stop_now = stopping;
+            }
+            for (auto& cmd : batch) {
+                if (auto* launch = std::get_if<LaunchCommand>(&cmd)) {
+                    std::vector<Managed> newly_launched;
+                    newly_launched.reserve(launch->specs.size());
+                    try {
+                        for (auto& spec : launch->specs) {
+                            // Bind lifetime of both local and remote workers to this resident
+                            // supervisor thread (local via PR_SET_PDEATHSIG, remote via ssh).
+                            WorkerProcess proc(spec.node, std::move(spec.bootstrap), spec.local,
+                                               launch->arguments, true);
+                            newly_launched.push_back(
+                                {spec.failure_domain_id, std::move(proc), false});
+                        }
+                        {
+                            std::lock_guard lock(mutex);
+                            for (const auto& item : newly_launched) {
+                                ++domain_worker_counts[item.failure_domain_id];
+                                ++total_worker_count;
+                            }
+                        }
+                        for (auto& item : newly_launched) workers.push_back(std::move(item));
+                        launch->done.set_value();
+                    } catch (...) {
+                        for (auto& item : newly_launched) item.process.terminate();
+                        launch->done.set_exception(std::current_exception());
+                    }
+                } else if (auto* term = std::get_if<TerminateDomainCommand>(&cmd)) {
+                    terminate_matching(term->failure_domain_id);
+                    term->done.set_value();
+                } else if (auto* all = std::get_if<TerminateAllCommand>(&cmd)) {
+                    terminate_matching(std::nullopt);
+                    all->done.set_value();
+                }
+            }
+            if (stop_now) {
+                terminate_matching(std::nullopt);
+                workers.clear();
+                return;
+            }
+
+            bool any_alive = false;
+            for (auto& item : workers) {
+                if (item.exited) continue;
+                try {
+                    item.process.read_logs(sink);
+                    if (const auto code = item.process.exit_status()) {
+                        record_exit(item, *code);
+                        continue;
+                    }
+                } catch (...) {}
+                any_alive = true;
+            }
+
+            std::vector<pollfd> pollers;
+            pollers.reserve(1 + workers.size());
+            pollers.push_back({wake.fd(), POLLIN, 0});
+            std::vector<std::size_t> fd_indices;
+            for (std::size_t i = 0; i < workers.size(); ++i) {
+                const int fd = workers[i].process.output_fd();
+                if (fd >= 0) {
+                    pollers.push_back({fd, POLLIN, 0});
+                    fd_indices.push_back(i);
+                }
+            }
+            const int timeout_ms = any_alive ? 50 : -1;
+            const int ready      = ::poll(pollers.data(), pollers.size(), timeout_ms);
+            if (ready <= 0) continue;
+            if (pollers[0].revents & POLLIN) drain_eventfd(wake.fd());
+            for (std::size_t j = 0; j < fd_indices.size(); ++j) {
+                if (pollers[j + 1].revents) {
+                    auto& item = workers[fd_indices[j]];
+                    try {
+                        item.process.read_logs(sink);
+                        if (!item.exited)
+                            if (const auto code = item.process.exit_status())
+                                record_exit(item, *code);
+                    } catch (...) {}
+                }
+            }
+        }
+    }
+
+    LogSink sink;
+    Socket wake{make_eventfd()};
+    Socket exit_wake{make_eventfd()};
+    mutable std::mutex mutex;
+    std::condition_variable exit_cv;
+    std::deque<Command> commands;
+    std::map<RankId, WorkerExitReport> exits;
+    std::map<std::uint32_t, std::size_t> domain_worker_counts;
+    std::size_t total_worker_count = 0;
+    bool exit_signaled             = false;
+    bool stopping                  = false;
+    std::vector<Managed> workers;
+    std::thread thread;
+};
+
+NodeProcessSupervisor::NodeProcessSupervisor(LogSink sink)
+    : impl_(std::make_unique<Impl>(std::move(sink))) {}
+
+NodeProcessSupervisor::~NodeProcessSupervisor() = default;
+
+void NodeProcessSupervisor::launch_all(std::vector<WorkerSpawnSpec> specs,
+                                       std::span<const std::string> arguments) {
+    std::promise<void> done;
+    auto future = done.get_future();
+    impl_->enqueue(Impl::LaunchCommand{
+        std::move(specs), std::vector<std::string>(arguments.begin(), arguments.end()),
+        std::move(done)});
+    future.get();
+}
+
+std::optional<WorkerExitReport> NodeProcessSupervisor::exit_report(RankId rank) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto found = impl_->exits.find(rank);
+    if (found == impl_->exits.end()) return std::nullopt;
+    return found->second;
+}
+
+std::vector<WorkerExitReport>
+NodeProcessSupervisor::domain_exits(std::uint32_t failure_domain_id) const {
+    std::lock_guard lock(impl_->mutex);
+    std::vector<WorkerExitReport> out;
+    for (const auto& [rank, report] : impl_->exits)
+        if (report.failure_domain_id == failure_domain_id) out.push_back(report);
+    return out;
+}
+
+void NodeProcessSupervisor::terminate_domain(std::uint32_t failure_domain_id) noexcept {
+    try {
+        std::promise<void> done;
+        auto future = done.get_future();
+        impl_->enqueue(Impl::TerminateDomainCommand{failure_domain_id, std::move(done)});
+        future.wait();
+    } catch (...) {}
+}
+
+void NodeProcessSupervisor::terminate_all() noexcept { impl_->terminate_all(); }
+
+void NodeProcessSupervisor::wait_domain_exit(std::uint32_t failure_domain_id, Deadline until) {
+    std::unique_lock lock(impl_->mutex);
+    impl_->exit_cv.wait_until(lock, until, [&] {
+        const auto expected_it = impl_->domain_worker_counts.find(failure_domain_id);
+        const std::size_t expected =
+            expected_it == impl_->domain_worker_counts.end() ? 0U : expected_it->second;
+        std::size_t exited = 0;
+        for (const auto& [rank, report] : impl_->exits)
+            if (report.failure_domain_id == failure_domain_id) ++exited;
+        return exited >= expected;
+    });
+}
+
+void NodeProcessSupervisor::wait_all_exit(Deadline until) {
+    std::unique_lock lock(impl_->mutex);
+    impl_->exit_cv.wait_until(lock, until,
+                              [&] { return impl_->exits.size() >= impl_->total_worker_count; });
+}
+
+int NodeProcessSupervisor::exit_poll_fd() const noexcept { return impl_->exit_wake.fd(); }
 
 } // namespace ninfer::distributed

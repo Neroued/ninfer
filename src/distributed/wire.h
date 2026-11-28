@@ -46,6 +46,7 @@ enum class Kind : std::uint32_t {
     CommunicationWarmup,
     CommunicationReady,
     CommunicationComplete,
+    Heartbeat,
     Submit = 32,
     Supply,
     Commit,

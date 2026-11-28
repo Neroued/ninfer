@@ -13,6 +13,9 @@ if(NINFER_BUILD_ENGINE)
 endif()
 
 if(NINFER_ENABLE_DISTRIBUTED AND NINFER_BUILD_ENGINE)
+  ninfer_add_test(ninfer_transport_supervisor_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_transport_supervisor.cpp"
+    LIBRARIES ninfer_distributed_control)
   ninfer_add_test(ninfer_distributed_protocol_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_protocol.cpp"
     LIBRARIES ninfer_runtime_distributed ninfer_model_control)

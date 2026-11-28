@@ -37,6 +37,9 @@ struct DistributedMoeMemory {
 [[nodiscard]] std::size_t distributed_moe_max_peer_bytes(const DistributedMoeConfig&);
 [[nodiscard]] DistributedMoeMemory
 distributed_moe_memory_bytes(const DistributedMoeConfig&, const ops::RoutedSwiGLUProfile&);
+[[nodiscard]] std::size_t
+distributed_moe_shared_workspace_bytes(const ops::RoutedSwiGLUProfile&, const ops::SwiGLUProfile&,
+                                       std::int32_t min_tokens, std::int32_t max_tokens);
 
 #if NINFER_ENABLE_DISTRIBUTED
 [[nodiscard]] distributed::GroupRequirements

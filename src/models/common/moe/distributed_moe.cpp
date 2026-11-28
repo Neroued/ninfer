@@ -346,10 +346,23 @@ private:
             Tensor sh_out_t(MemorySpan{shared_out_p, std::size_t(local_tokens) * h * 2U, dev},
                             DType::BF16,
                             {static_cast<std::int32_t>(h), static_cast<std::int32_t>(local_tokens)});
-            ops::swiglu(*hidden, parameters.profile.shared, parameters.shared, sh_out_t, workspace,
-                        cuda);
+            if (parameters.profile.shared.clamp_limit.has_value()) {
+                ops::swiglu(*hidden, parameters.profile.shared, parameters.shared, sh_out_t,
+                            workspace, cuda);
+            } else {
+                Tensor sh_c_t(MemorySpan{shared_coeff_p,
+                                         std::size_t(local_tokens) * sizeof(float), dev},
+                              DType::FP32, {static_cast<std::int32_t>(local_tokens)});
+                ops::routed_swiglu(*hidden, parameters.profile.routed, ops::CudaSwiGLUExperts{},
+                                   ops::ExpertRoutes{},
+                                   ops::ExpertSubset{ops::ExpertSubsetKind::None, {}},
+                                   ops::ScaledSwiGLUTerm{parameters.shared, sh_c_t},
+                                   ops::MoeEpilogue::Write, sh_out_t, workspace, cuda);
+            }
         }
-        ops::ep_combine_outputs(shared_out_p, shared_coeff_p, partial_p,
+        // Scaled shared terms are already multiplied by sigmoid(shared_gate) inside routed_swiglu;
+        // clamped shared terms are unscaled. In both cases pass nullptr for shared_coeff here.
+        ops::ep_combine_outputs(shared_out_p, nullptr, partial_p,
                                 recv_table.unique_offsets[self], ret_table, peer_tok_idx_p,
                                 output->data, h, local_tokens, owned.begin, owned.count, self, ep,
                                 epilogue, cuda);
@@ -380,6 +393,17 @@ DistributedMoeMemory distributed_moe_memory_bytes(const DistributedMoeConfig& cf
                                                   const ops::RoutedSwiGLUProfile& routed) {
     const auto p = plan_buffers(cfg, routed);
     return {p.device_bytes, p.host_bytes};
+}
+
+std::size_t distributed_moe_shared_workspace_bytes(const ops::RoutedSwiGLUProfile& routed,
+                                                   const ops::SwiGLUProfile& shared,
+                                                   std::int32_t min_tokens,
+                                                   std::int32_t max_tokens) {
+    if (shared.clamp_limit.has_value())
+        return ops::swiglu_workspace_capacity_bytes(shared, min_tokens, max_tokens);
+    return ops::routed_swiglu_workspace_capacity_bytes(routed, shared, ops::ExpertSubsetKind::None,
+                                                       DType::BF16, ops::MoeEpilogue::Write,
+                                                       min_tokens, max_tokens);
 }
 
 #if NINFER_ENABLE_DISTRIBUTED

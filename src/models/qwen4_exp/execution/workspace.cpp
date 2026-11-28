@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/execution/workspace.h"
+#include "models/common/moe/distributed_moe.h"
 #include "models/common/vocabulary.h"
 #include "core/platform.h"
 #include "ninfer/ops/gdn_control.h"
@@ -116,7 +117,8 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
                                           dimension(p.config.text.moe.experts),
                                           dimension(p.config.text.moe.top_k)};
             scratch(ops::topk_softmax_route_workspace_capacity_bytes(rprof, minimum, columns));
-            scratch(ops::swiglu_workspace_capacity_bytes(layer.moe.math.shared, minimum, columns));
+            scratch(moe::distributed_moe_shared_workspace_bytes(
+                layer.moe.math.routed, layer.moe.math.shared, minimum, columns));
         }
         if (!mtp && offload) {
             scratch(offload->workspace_bytes(layer.moe.bank, minimum, columns, !prefill));

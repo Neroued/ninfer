@@ -48,8 +48,8 @@ struct BlockProfile {
 
 struct TextProfile {
     std::vector<BlockProfile> layers;
-    ops::HcBf16FinalMixProfile final_hc;
-    ops::LinearProfile ple, head;
+    std::optional<ops::HcBf16FinalMixProfile> final_hc;
+    std::optional<ops::LinearProfile> ple, head;
 };
 
 struct MtpHistoryProfile {
@@ -78,7 +78,21 @@ struct ModelProfile {
         GdnConfig gdn;
         QsaConfig qsa;
         std::uint32_t vocabulary_begin = 0, vocabulary = 0;
-        std::uint32_t rank = 0, size = 1;
+        std::uint32_t rank = 0, size = 1; // global rank, TP size
+        std::uint32_t world_size      = 1;
+        std::uint32_t tp_rank         = 0;
+        std::uint32_t ep_rank = 0, ep_size = 1;
+        std::uint32_t dp_rank = 0, dp_size = 1;
+        std::uint32_t pp_rank = 0, pp_size = 1;
+        std::uint32_t layer_begin = 0, layer_end = 0;
+        std::uint32_t gdn_layer_begin = 0, gdn_layers = 0;
+        std::uint32_t qsa_layer_begin = 0, qsa_layers = 0;
+        bool owns_embedding = true;
+        bool owns_ple       = true;
+        bool owns_head      = true;
+        bool owns_mtp       = false;
+        bool owns_vision    = false;
+        bool ple_sharded    = false;
     } local;
 
     LoadOptions options;
@@ -93,7 +107,7 @@ struct ModelProfile {
 [[nodiscard]] std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition&);
 [[nodiscard]] std::shared_ptr<const ModelProfile>
 describe_model(const ModelDefinition&, std::span<const BoundWeight>,
-               std::span<const moe::ExpertDescription>, const RankPlan&);
+               std::span<const std::optional<moe::ExpertDescription>>, const RankPlan&);
 [[nodiscard]] std::size_t qsa_projection_workspace_bytes(const QsaProfile&, std::int32_t first,
                                                          std::int32_t last);
 } // namespace execution

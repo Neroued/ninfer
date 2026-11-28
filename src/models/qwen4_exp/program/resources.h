@@ -7,6 +7,7 @@
 #include "models/common/context/transfer.h"
 #include "models/common/moe/schedule.h"
 #include "ninfer/ops/gdn_replay.h"
+#include "distributed/pipeline_link.h"
 
 namespace ninfer::models::qwen4_exp {
 // Fixed rank-local backing. Directory identities and allocation belong to the Session.
@@ -14,7 +15,9 @@ namespace ninfer::models::qwen4_exp {
 class Resources {
 public:
     Resources(const execution::Parameters&, ExecutionPlan, DeviceContext&,
-              const StartupObserver& observer = {});
+              const StartupObserver& observer = {},
+              const distributed::Group* pp_prev = nullptr,
+              const distributed::Group* pp_next = nullptr);
     ~Resources();
     Resources(const Resources&)            = delete;
     Resources& operator=(const Resources&) = delete;
@@ -26,6 +29,20 @@ public:
     [[nodiscard]] MemorySpan ingress() { return ingress_.span(); }
 
     [[nodiscard]] MemorySpan egress() { return egress_.span(); }
+
+    [[nodiscard]] MemorySpan egress_slot(std::uint32_t slot) {
+        if (!plan.pinned_output_slot_bytes) return egress_.span();
+        return egress_.span().subspan(std::size_t(slot) * plan.pinned_output_slot_bytes,
+                                      plan.pinned_output_slot_bytes);
+    }
+
+    [[nodiscard]] context::ContextMigration& compute_actions_slot(std::uint32_t slot) {
+        return *compute_actions_slots_.at(slot);
+    }
+
+    [[nodiscard]] const context::ContextMigration& compute_actions_slot(std::uint32_t slot) const {
+        return *compute_actions_slots_.at(slot);
+    }
 
     [[nodiscard]] MemorySpan sampling_ingress() { return sampling_.span(); }
 
@@ -89,7 +106,10 @@ public:
     std::unique_ptr<StateViews> states;
     std::unique_ptr<QsaCache> main, mtp;
     std::unique_ptr<context::ContextStorage> context;
-    std::unique_ptr<context::ContextMigration> compute_actions, context_actions;
+    context::ContextMigration* compute_actions = nullptr;
+    std::vector<std::unique_ptr<context::ContextMigration>> compute_actions_slots_;
+    std::unique_ptr<context::ContextMigration> context_actions;
+    std::unique_ptr<distributed::PpStageLink> pp_recv, pp_send;
     std::unique_ptr<moe::Schedule> experts;
     std::unique_ptr<ple::UploadSlots> ple_upload;
     std::unique_ptr<ple::disk::PrepareService> ple_prepare;

@@ -33,7 +33,7 @@ public:
 
     [[nodiscard]] std::span<const ExpertBankSource> expert_banks() const { return banks_; }
 
-    [[nodiscard]] std::span<const moe::ExpertDescription> expert_data() const {
+    [[nodiscard]] std::span<const std::optional<moe::ExpertDescription>> expert_data() const {
         return expert_descriptions_;
     }
 
@@ -46,7 +46,9 @@ public:
     [[nodiscard]] const RankPlan& rank_plan() const { return rank_; }
 
     [[nodiscard]] const moe::ResidentExpertBank* resident_experts(ExpertBankId id) const {
-        return local_banks_.empty() ? nullptr : &local_banks_.at(id.index);
+        return id.index < local_banks_.size() && local_banks_[id.index]
+                   ? &*local_banks_[id.index]
+                   : nullptr;
     }
 
     [[nodiscard]] std::size_t metadata_bytes() const;
@@ -64,9 +66,9 @@ private:
     std::vector<BoundWeight> bound_;
     std::vector<ExpertBankSource> banks_;
     RankPlan rank_;
-    std::vector<moe::ExpertDescription> expert_descriptions_;
+    std::vector<std::optional<moe::ExpertDescription>> expert_descriptions_;
     std::vector<WeightParent> local_parents_;
-    std::vector<moe::ResidentExpertBank> local_banks_;
+    std::vector<std::optional<moe::ResidentExpertBank>> local_banks_;
 };
 
 } // namespace ninfer::models::qwen4_exp

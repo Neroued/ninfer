@@ -49,11 +49,28 @@ PackedInputLayout packed_input_layout(std::size_t begin, int tokens, int segment
 BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions& o,
                           std::uint32_t chunk, std::uint32_t public_tokens, const GdnConfig& gdn,
                           std::uint32_t local_vocabulary, std::uint32_t ranks, bool device_ple) {
+    return plan_buffers(
+        b, c, o, chunk, public_tokens, gdn, local_vocabulary, ranks, device_ple,
+        StageBufferSpec{.gdn_layers  = c.text.gdn_layers,
+                        .qsa_layers  = c.text.qsa_layers,
+                        .pp_rank     = 0,
+                        .pp_size     = 1,
+                        .owns_ple    = true,
+                        .owns_head   = true,
+                        .owns_mtp    = c.mtp,
+                        .owns_vision = c.vision.has_value()});
+}
+
+BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions& o,
+                          std::uint32_t chunk, std::uint32_t public_tokens, const GdnConfig& gdn,
+                          std::uint32_t local_vocabulary, std::uint32_t ranks, bool device_ple,
+                          StageBufferSpec stage) {
     const auto hidden = dimension(c.text.hidden), channels = dimension(c.text.residual_width());
     const auto index_key = dimension(c.text.qsa.index_key_width());
     const auto batch     = dimension(o.max_concurrency);
-    const auto sequence  = execution::sequence_parallel_policy(ranks);
-    const auto width     = dimension(c.mtp ? std::uint64_t(o.speculative.draft_tokens) + 1 : 1);
+    const auto sequence =
+        stage.pp_size == 1 ? execution::sequence_parallel_policy(ranks) : SequenceParallelPolicy{};
+    const auto width = dimension(stage.owns_mtp ? std::uint64_t(o.speculative.draft_tokens) + 1 : 1);
     const auto positions = dimension(std::max<std::uint64_t>(chunk, std::uint64_t(batch) * width));
     const auto tensor    = [&](DType dtype, std::initializer_list<std::int32_t> shape,
                             const char* label) { return b.add_tensor(dtype, shape, 256, label); };
@@ -75,7 +92,7 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     out.batch.sampling_positions  = rows();
     out.batch.max_positions       = positions;
     const bool scoring            = o.purpose == EnginePurpose::CausalScoring;
-    if (!scoring)
+    if (!scoring && stage.owns_head)
         out.sampling =
             tensor(DType::I32, {static_cast<int>(sizeof(ops::SamplingConfig) / 4), batch},
                    "sampling config");
@@ -98,7 +115,7 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         return out;
     };
     TensorRegion last_ingress = out.sampling ? *out.sampling : out.batch.sampling_positions;
-    if (c.mtp) {
+    if (stage.owns_mtp) {
         auto& mtp         = out.mtp.emplace();
         mtp.extents       = rows();
         mtp.previous_rope = tensor(DType::I32, {3, batch}, "previous anchor coordinates");
@@ -133,13 +150,13 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     out.batch.ids             = tensor(DType::I32, {positions}, "sequence IDs");
     out.batch.positions       = tensor(DType::I32, {positions}, "sequence ordinals");
     out.batch.rope_positions  = tensor(DType::I32, {positions, 3}, "sequence coordinates");
-    if (c.vision)
+    if (stage.owns_vision)
         out.batch.visual_indices = tensor(DType::I32, {positions}, "visual embedding indices");
     TensorRegion last_host =
         out.batch.visual_indices ? *out.batch.visual_indices : out.batch.rope_positions;
     if (out.mtp) {
         out.mtp->history = metadata(positions, tensor(DType::I32, {positions}, "MTP history IDs"),
-                                    c.vision.has_value());
+                                    stage.owns_vision);
         last_host        = out.mtp->history.visual_indices ? *out.mtp->history.visual_indices
                                                            : out.mtp->history.record_offsets;
     }
@@ -153,22 +170,28 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
             out.host_region.bytes = region.offset + region.bytes - out.host_region.offset;
             return packed_input_layout(region.offset, dimension(chunk), batch, ple);
         };
-        out.packed_main = packed(device_ple);
-        if (c.mtp) out.packed_history = packed(false);
-        out.prefill_sampled_offsets =
-            tensor(DType::I64, {batch}, "prefill sampled State offsets");
-        out.host_region.bytes = out.prefill_sampled_offsets->region.offset +
-                                out.prefill_sampled_offsets->region.bytes - out.host_region.offset;
-        out.prefill_sampled_hidden = tensor(DType::BF16, {hidden, batch}, "prefill sampled hidden");
-        if (c.mtp)
+        out.packed_main = packed(stage.owns_ple && device_ple);
+        if (stage.owns_mtp) out.packed_history = packed(false);
+        if (stage.owns_head) {
+            out.prefill_sampled_offsets =
+                tensor(DType::I64, {batch}, "prefill sampled State offsets");
+            out.host_region.bytes = out.prefill_sampled_offsets->region.offset +
+                                    out.prefill_sampled_offsets->region.bytes -
+                                    out.host_region.offset;
+            out.prefill_sampled_hidden =
+                tensor(DType::BF16, {hidden, batch}, "prefill sampled hidden");
+        }
+        if (stage.owns_mtp)
             out.prefill_aligned =
                 tensor(DType::BF16, {channels, sequence.local_capacity(dimension(chunk))},
                        "packed MTP conditioning");
     }
     if (out.mtp) out.mtp->verify_ids = tensor(DType::I32, {width * batch}, "verify IDs");
-    out.prefill_sample = tensor(
-        DType::BF16, {hidden, sequence.partition(dimension(chunk), 0).padded}, "prefill sample");
-    out.pending_sample = tensor(DType::BF16, {hidden, width, batch}, "pending sample");
+    if (stage.owns_head) {
+        out.prefill_sample = tensor(
+            DType::BF16, {hidden, sequence.partition(dimension(chunk), 0).padded}, "prefill sample");
+        out.pending_sample = tensor(DType::BF16, {hidden, width, batch}, "pending sample");
+    }
     const auto records = [&](std::uint32_t layers, std::int32_t columns) {
         return QsaRecordLayout{
             tensor(DType::BF16, {index_key, columns, batch, static_cast<std::int32_t>(layers)},
@@ -177,16 +200,17 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
                    "QSA coordinate records"),
             layers, static_cast<std::uint32_t>(columns), o.max_concurrency};
     };
-    out.main_qsa    = records(c.text.qsa_layers, width);
-    out.ple_records = tensor(DType::BF16, {channels, width, batch}, "PLE pending records");
-    if (c.mtp) {
+    out.main_qsa = records(stage.qsa_layers, width);
+    if (stage.owns_ple)
+        out.ple_records = tensor(DType::BF16, {channels, width, batch}, "PLE pending records");
+    if (stage.owns_mtp) {
         out.prefill_conditioning =
             tensor(DType::BF16, {channels, sequence.local_capacity(dimension(chunk)) + 1},
                    "prefill conditioning");
         out.pending_conditioning =
             tensor(DType::BF16, {channels, width, batch}, "pending conditioning");
         out.gdn_records = plan_gdn_replay_records(
-            b, {static_cast<std::int32_t>(c.text.gdn_layers), batch, width,
+            b, {static_cast<std::int32_t>(stage.gdn_layers), batch, width,
                 dimension(gdn.conv_channels()), dimension(gdn.key_heads),
                 dimension(gdn.value_heads), dimension(gdn.key_dim), dimension(gdn.value_dim)});
         auto& mtp             = *out.mtp;
@@ -212,10 +236,10 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
             ids.region.alignment = alignof(TokenId);
         }
     }
-    if (device_ple)
+    if (stage.owns_ple && device_ple)
         out.ple_embedding = tensor(DType::BF16, {dimension(c.text.ple.embedding), positions},
                                    "PLE lookup and merge");
-    if (ranks > 1) {
+    if (stage.owns_head && ranks > 1) {
         const int candidates =
             width > 1 ? Vocabulary::candidates_with_lse : Vocabulary::candidates;
         out.vocabulary_local =
@@ -223,7 +247,7 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         out.vocabulary_gathered = tensor(DType::I64, {candidates, width, batch, dimension(ranks)},
                                          "gathered vocabulary candidates");
     }
-    if (!scoring) {
+    if (!scoring && stage.owns_head) {
         out.logits =
             tensor(DType::BF16, {static_cast<std::int32_t>(local_vocabulary), width * batch},
                    "head logits");
@@ -238,6 +262,17 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         out.grammar_masks =
             tensor(DType::I32, {static_cast<std::int32_t>((public_tokens + 31) / 32), width, batch},
                    "grammar masks");
+    }
+    if (stage.pp_size > 1) {
+        // Double-buffered staging for stream-isolated PpStageLink boundary residual [H, S, cols].
+        constexpr std::size_t kPpSlots = 2;
+        const std::size_t slot_bytes =
+            std::size_t(channels) * std::size_t(positions) * dtype_size(DType::BF16);
+        const std::size_t aligned_slot = (slot_bytes + 255U) & ~std::size_t(255U);
+        if (stage.pp_rank + 1 < stage.pp_size)
+            out.pp_send_staging = b.add(kPpSlots * aligned_slot, 256, "PP send staging");
+        if (stage.pp_rank > 0)
+            out.pp_recv_staging = b.add(kPpSlots * aligned_slot, 256, "PP recv staging");
     }
     return out;
 }

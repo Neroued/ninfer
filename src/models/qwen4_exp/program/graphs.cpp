@@ -96,7 +96,7 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                                              records.coordinates,
                                              records.ple,
                                              p.parallel ? &*p.parallel : nullptr,
-                                             p.parallel && !p.host_ple ? &p.ple_ready : nullptr};
+                                             nullptr};
     execution::StateUpdate update = execution::StepUpdate{};
     if (batch.tokens > 1) update.emplace<execution::VerifyRecords>(r.replay(batch.tokens).records);
     return execution::TextRun(p.parameters, execution, batch, update, cuda);
@@ -120,7 +120,7 @@ GraphBody bind_head(RankProgramImpl& p, execution::BatchView batch, const Tensor
     auto logits =
         r.packed(*r.buffers().logits, {dimension(p.parameters.profile->local.vocabulary), columns});
     return [&p, hidden = sample.view({sample.ne[0], columns}), logits]() mutable {
-        execution::project_head(hidden, p.parameters.text.head, logits, p.resources.workspace,
+        execution::project_head(hidden, *p.parameters.text.head, logits, p.resources.workspace,
                                 p.cuda);
     };
 }
@@ -304,7 +304,7 @@ void warmup_target(RankProgramImpl& p, execution::BatchView batch) {
 } // namespace
 
 GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode mode) {
-    if (!shape.cuda_graph) return {};
+    if (!shape.cuda_graph || parameters.profile->local.pp_size > 1) return {};
     if (graphs) throw std::logic_error("Qwen4Exp Graphs are already prepared");
     if (mode == GraphPreparationMode::Complete) {
         initialize_graphs(GraphPreparationMode::Warmup);

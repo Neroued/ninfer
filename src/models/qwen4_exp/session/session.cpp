@@ -151,11 +151,13 @@ void SessionImpl::cleanup() noexcept {
         // Rank teardown has attempted every reader stream before reporting a device failure.
     }
     try {
-        if (compute) {
-            compute->context.fail_after_drain();
-            if (compute->completion) compute->completion->fail_after_drain();
-            compute.reset();
+        for (auto& slot : computes) {
+            if (!slot) continue;
+            slot->context.fail_after_drain();
+            if (slot->completion) slot->completion->fail_after_drain();
+            slot.reset();
         }
+        zero_source_tickets.clear();
         if (operation) operation->migration.fail_after_drain();
         cancel_operation();
         scoring.reset();
@@ -305,7 +307,8 @@ PhysicalUsageSnapshot SessionImpl::usage() const noexcept { return directory.usa
 std::optional<qwen::VisionWork> SessionImpl::prepare_visual(const Sequence& s, std::uint32_t begin,
                                                             std::uint32_t end) {
     if (!s.request->vision || begin >= end) return {};
-    const auto ranks   = static_cast<std::uint32_t>(plan.context.ranks.size());
+    const auto ranks =
+        plan.vision_ranks ? plan.vision_ranks : static_cast<std::uint32_t>(plan.context.ranks.size());
     const auto* active = vision_window.current();
     if (active && active->owner.sequence == member(s).sequence &&
         active->owner.residency == member(s).residency)
@@ -341,6 +344,7 @@ Session::Session(PreparedSession&& prepared, runtime::Executor<ExecutionTypes>& 
         throw std::invalid_argument("invalid prepared Qwen4Exp Session");
     impl_->executor            = &executor;
     impl_->identity_generation = executor.epoch().value;
+    impl_->computes.resize(std::max<std::size_t>(1U, executor.capacity().compute_frames));
 }
 
 Session::~Session() = default;
@@ -392,8 +396,8 @@ speculative::CalibrationConstraints Session::calibration_constraints() const {
 
 std::optional<speculative::CostQuery>
 Session::decode_cost_query(runtime::ExecutionTicket ticket) const noexcept {
-    const auto& active = impl_->compute;
-    return active && active->ticket == ticket ? active->cost_query : std::nullopt;
+    const auto* active = impl_->find_compute(ticket);
+    return active ? active->cost_query : std::nullopt;
 }
 
 void Session::fit_speculative_cost_model(std::span<const speculative::TimedCostAnchor> anchors,
@@ -445,7 +449,7 @@ void Session::cancel_context() {
 }
 
 void Session::supply(runtime::ExecutionTicket ticket, runtime::DecisionInput&& input) {
-    if (!impl_->compute || impl_->compute->ticket != ticket)
+    if (!impl_->find_compute(ticket))
         throw std::logic_error("decision input has no active Qwen4Exp execution");
     impl_->executor->supply(ticket, std::move(input));
 }
@@ -469,14 +473,16 @@ std::optional<SessionEvent> Session::poll() {
                     if constexpr (std::is_same_v<T, runtime::ExecutionFailed>) {
                         throw std::runtime_error(value.message);
                     } else if constexpr (std::is_same_v<T, runtime::DecisionNeeded>) {
-                        if (!p.compute || p.compute->ticket != value.ticket)
+                        auto* tx = p.find_compute(value.ticket);
+                        if (!tx)
                             throw std::logic_error("decision request belongs to another execution");
                         p.events.push_back(
-                            {value.ticket, p.compute->members, std::move(value.request)});
+                            {value.ticket, tx->members, std::move(value.request)});
                     } else if constexpr (std::is_same_v<T, runtime::DecisionConsumed>) {
-                        if (!p.compute || p.compute->ticket != value.ticket)
+                        auto* tx = p.find_compute(value.ticket);
+                        if (!tx)
                             throw std::logic_error("decision upload belongs to another execution");
-                        p.events.push_back({value.ticket, p.compute->members, std::move(value)});
+                        p.events.push_back({value.ticket, tx->members, std::move(value)});
                     } else if constexpr (std::is_same_v<T, runtime::ResultReady<ExecutionTypes>>) {
                         if (p.release_ticket == value.ticket) {
                             if (!std::holds_alternative<ContextResult>(value.result))
@@ -486,13 +492,15 @@ std::optional<SessionEvent> Session::poll() {
                             p.operation->result.emplace(
                                 std::get<ContextResult>(std::move(value.result)));
                         } else {
-                            if (!p.compute || p.compute->ticket != value.ticket)
+                            auto* tx = p.find_compute(value.ticket);
+                            if (!tx)
                                 throw std::logic_error("result belongs to another execution");
-                            p.compute->observed_result = value.execution;
+                            tx->observed_result = value.execution;
                             if (auto* score = std::get_if<ScoreResult>(&value.result))
-                                p.finish_score(std::move(*score));
+                                p.finish_score(value.ticket, std::move(*score));
                             else
-                                p.finish_result(std::get<ComputeResult>(std::move(value.result)));
+                                p.finish_result(value.ticket,
+                                                std::get<ComputeResult>(std::move(value.result)));
                         }
                     } else if constexpr (std::is_same_v<T, runtime::DeviceRetired>) {
                         if (p.release_ticket == value.ticket) {
@@ -516,7 +524,10 @@ std::optional<SessionEvent> Session::poll() {
                             } else {
                                 p.events.push_back({value.ticket, {}, std::move(progress)});
                             }
-                        } else if (p.compute && p.compute->ticket == value.ticket) {
+                        } else if (p.zero_source_tickets.erase(value.ticket.id) > 0) {
+                            p.events.push_back(
+                                {value.ticket, {}, runtime::ExecutionComplete{value.execution, 0}});
+                        } else if (p.find_compute(value.ticket)) {
                             p.retire_compute(value);
                         } else {
                             throw std::logic_error("retirement belongs to another execution");

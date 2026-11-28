@@ -192,6 +192,11 @@ public:
         advance_all();
     }
 
+    [[nodiscard]] bool can_commit(ExecutionTicket ticket) const noexcept {
+        const auto* slot = try_find_slot(ticket);
+        return slot && slot->phase == FlightPhase::PendingCommit;
+    }
+
     void prepare_commit(ExecutionTicket ticket, Commit& commit) const {
         const auto& slot = find_slot(ticket);
         if (slot.phase != FlightPhase::PendingCommit)

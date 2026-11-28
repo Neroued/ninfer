@@ -26,7 +26,8 @@ std::size_t linear(const ops::LinearProfile& p, int first, int last) {
 std::size_t body(const ModelProfile& p, const EngineOptions& options, int first, int last,
                  int batch, bool prefill, bool mtp, int sm_count, const moe::Plan* offload,
                  bool ragged = false) {
-    const auto policy = sequence_parallel_policy(p.local.size);
+    const auto policy = p.local.pp_size == 1 ? sequence_parallel_policy(p.local.size)
+                                             : SequenceParallelPolicy{};
     if (prefill && !mtp && policy.minimum_columns && first < policy.minimum_columns &&
         last >= policy.minimum_columns)
         return std::max(body(p, options, first, policy.minimum_columns - 1, batch, prefill, mtp,
@@ -37,9 +38,9 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
     const auto columns = dimension(std::uint64_t(last) * batch),
                minimum = dimension(std::uint64_t(first) * batch);
     const auto partition =
-        prefill && !mtp ? policy.partition(columns, p.local.rank) : TokenPartition(columns);
+        prefill && !mtp ? policy.partition(columns, p.local.tp_rank) : TokenPartition(columns);
     const auto local_minimum =
-        partition.split() ? policy.partition(minimum, p.local.rank).count : minimum;
+        partition.split() ? policy.partition(minimum, p.local.tp_rank).count : minimum;
     (void)workspace::roots(a, p.config.text, columns, partition.padded);
     const auto scratch = [&](std::size_t bytes) {
         auto scope = a.scope();
@@ -52,10 +53,10 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
         scratch(linear(p.mtp->fc_hidden,
                        dimension(std::uint64_t(p.config.text.hc.streams) * minimum),
                        dimension(std::uint64_t(p.config.text.hc.streams) * columns)));
-    } else {
+    } else if (p.text.ple) {
         auto scope = a.scope();
         (void)workspace::ple(a, p.config.text, columns, prefill);
-        scratch(linear(p.text.ple, minimum, columns));
+        scratch(linear(*p.text.ple, minimum, columns));
     }
     const auto layer = [&](const BlockProfile& layer, bool local) {
         const int lo = local ? local_minimum : minimum;
@@ -118,11 +119,17 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
         layer(p.mtp->layer, false);
     else
         for (std::size_t i = 0; i < p.text.layers.size(); ++i)
-            layer(p.text.layers[i], partition.split() && i >= p.config.text.ple.layer);
-    scratch(ops::hc_mix_workspace_capacity_bytes(mtp ? p.mtp->final_hc : p.text.final_hc,
-                                                 local_minimum, partition.count));
-    if (!mtp && !prefill && options.purpose == EnginePurpose::Generation)
-        scratch(linear(p.text.head, minimum, columns));
+            layer(p.text.layers[i],
+                  partition.split() && p.local.layer_begin + i >= p.config.text.ple.layer);
+    if (mtp) {
+        scratch(ops::hc_mix_workspace_capacity_bytes(p.mtp->final_hc, local_minimum,
+                                                     partition.count));
+    } else if (p.text.final_hc) {
+        scratch(ops::hc_mix_workspace_capacity_bytes(*p.text.final_hc, local_minimum,
+                                                     partition.count));
+    }
+    if (!mtp && !prefill && options.purpose == EnginePurpose::Generation && p.text.head)
+        scratch(linear(*p.text.head, minimum, columns));
     return a.peak_bytes();
 }
 
@@ -133,7 +140,7 @@ std::size_t history(const ModelProfile& p, int first, int last, int batch, bool 
                minimum = dimension(std::uint64_t(first) * batch);
     const auto& mtp    = *p.mtp;
     const TokenPartition partition(columns, partitioned ? p.local.size : 1,
-                                   partitioned ? p.local.rank : 0);
+                                   partitioned ? p.local.tp_rank : 0);
     const int local_minimum = TokenPartition(minimum, partition.ranks, partition.rank).count;
     (void)workspace::history_roots(a, p.config.text, partition.count, partition.padded);
     const auto scratch = [&](std::size_t bytes) {
@@ -197,9 +204,9 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
         o.purpose == EnginePurpose::CausalScoring
             ? std::min(chunk, 1024U)
             : dimension(std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1));
-    out.finish = linear(p.text.head, 1, head_columns);
+    if (p.text.head) out.finish = linear(*p.text.head, 1, head_columns);
     if (p.mtp) out.finish = std::max(out.finish, linear(p.mtp->head, 1, o.max_concurrency));
-    if (o.purpose == EnginePurpose::Generation) {
+    if (o.purpose == EnginePurpose::Generation && p.text.head) {
         const bool distributed = p.local.size > 1;
         const int vocab        = dimension(p.local.vocabulary);
         if (o.speculative.draft_tokens) {
@@ -219,7 +226,7 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
                      Vocabulary::workspace_bytes(vocab, head_columns, Vocabulary::candidates,
                                                  ops::CandidateFormat::Keys, distributed));
     }
-    if (o.purpose == EnginePurpose::CausalScoring) {
+    if (o.purpose == EnginePurpose::CausalScoring && p.text.head) {
         WorkspaceLayoutBuilder a;
         (void)workspace::score(a, p.local.vocabulary, head_columns);
         if (p.local.size > 1) {

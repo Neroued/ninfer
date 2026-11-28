@@ -16,7 +16,8 @@ ExecutionPlan checked_plan(const execution::Parameters& p, ExecutionPlan plan) {
 } // namespace
 
 Resources::Resources(const execution::Parameters& p, ExecutionPlan input, DeviceContext& device,
-                     const StartupObserver& observer)
+                     const StartupObserver& observer, const distributed::Group* pp_prev,
+                     const distributed::Group* pp_next)
     : plan(checked_plan(p, std::move(input))), device_(device), buffers_(plan.persistent.buffers),
       context_(device.device(), plan.capacity.device_bytes),
       persistent_(device.device(), plan.persistent.bytes),
@@ -45,11 +46,29 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     for (std::uint32_t i = 0; i < pool_count(); ++i) pools.push_back({i, &pool(i).tables()});
     context = std::make_unique<context::ContextStorage>(context_.span(), host_context_.span(),
                                                         pools, p.profile->local.rank);
-    const auto mapping_elements = plan.pinned_context_bytes() / 2 / sizeof(std::int64_t);
-    compute_actions             = std::make_unique<context::ContextMigration>(
-        device, *context, device.execution_view(), mapping_elements);
+    const auto compute_slots    = std::max<std::size_t>(1U, p.profile->local.pp_size);
+    const auto mapping_elements = plan.pinned_context_bytes() / (compute_slots + 1U) / sizeof(std::int64_t);
+    compute_actions_slots_.reserve(compute_slots);
+    for (std::size_t s = 0; s < compute_slots; ++s) {
+        compute_actions_slots_.push_back(std::make_unique<context::ContextMigration>(
+            device, *context, device.execution_view(), mapping_elements));
+    }
+    compute_actions = compute_actions_slots_.front().get();
     context_actions =
         std::make_unique<context::ContextMigration>(device, *context, mapping_elements);
+#if NINFER_ENABLE_DISTRIBUTED
+    if (pp_prev && plan.persistent.buffers.pp_recv_staging) {
+        pp_recv = std::make_unique<distributed::PpStageLink>(
+            *pp_prev, device, plan.persistent.buffers.pp_recv_staging->bind(backing));
+    }
+    if (pp_next && plan.persistent.buffers.pp_send_staging) {
+        pp_send = std::make_unique<distributed::PpStageLink>(
+            *pp_next, device, plan.persistent.buffers.pp_send_staging->bind(backing));
+    }
+#else
+    (void)pp_prev;
+    (void)pp_next;
+#endif
     if (plan.persistent.buffers.gdn_records) {
         const auto& layout = *plan.persistent.buffers.gdn_records;
         replay_widths_.reserve(layout.spec.width - 1);
@@ -66,14 +85,17 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
                                    plan.graph_probe ? moe::ResourcePurpose::GraphCalibration
                                                     : moe::ResourcePurpose::Execution);
     }
-    if (const auto* table =
-            std::get_if<std::shared_ptr<const ple::disk::Table>>(&p.model.ple_table())) {
-        ple_upload  = std::make_unique<ple::UploadSlots>(device, plan.ple.max_positions, 2);
-        ple_prepare = std::make_unique<ple::disk::PrepareService>(
-            **table, p.profile->config.text.ple.eos, plan.ple, ple_upload->host_slots());
-        if (ple_prepare->memory_bytes() != plan.ple_prepare_bytes ||
-            ple_upload->memory().device_bytes != plan.ple_upload.device_bytes)
-            throw std::logic_error("PLE allocated capacity differs from the execution plan");
+    if (p.profile->local.owns_ple) {
+        if (const auto* table =
+                std::get_if<std::shared_ptr<const ple::disk::Table>>(&p.model.ple_table());
+            table && *table) {
+            ple_upload  = std::make_unique<ple::UploadSlots>(device, plan.ple.max_positions, 2);
+            ple_prepare = std::make_unique<ple::disk::PrepareService>(
+                **table, p.profile->config.text.ple.eos, plan.ple, ple_upload->host_slots());
+            if (ple_prepare->memory_bytes() != plan.ple_prepare_bytes ||
+                ple_upload->memory().device_bytes != plan.ple_upload.device_bytes)
+                throw std::logic_error("PLE allocated capacity differs from the execution plan");
+        }
     }
     if (plan.persistent.buffers.mtp) {
         const auto& tail = *plan.persistent.buffers.mtp;
@@ -113,8 +135,13 @@ void Resources::synchronize() const {
             if (!failure) failure = std::current_exception();
         }
     };
-    if (compute_actions) attempt([&] { compute_actions->drain(); });
+    for (auto& slot : compute_actions_slots_)
+        if (slot) attempt([&] { slot->drain(); });
     if (context_actions) attempt([&] { context_actions->drain(); });
+#if NINFER_ENABLE_DISTRIBUTED
+    if (pp_recv) attempt([&] { pp_recv->drain(); });
+    if (pp_send) attempt([&] { pp_send->drain(); });
+#endif
     if (experts) attempt([&] { experts->synchronize(); });
     const auto wait_stream = [](cudaStream_t stream) {
         const auto status = cudaStreamSynchronize(stream);
@@ -156,7 +183,9 @@ Resources::MainRecords Resources::main_records(std::int32_t width, std::int32_t 
     const auto layers = dimension(qsa.layers);
     return {packed(qsa.keys, {qsa.keys.shape[0], width, batch, layers}),
             packed(qsa.coordinates, {3, width, batch, layers}),
-            packed(buffers_.ple_records, {buffers_.ple_records.shape[0], width, batch})};
+            buffers_.ple_records.region.bytes
+                ? packed(buffers_.ple_records, {buffers_.ple_records.shape[0], width, batch})
+                : Tensor{}};
 }
 
 void Resources::select_batch(std::uint32_t rows) {

@@ -13,15 +13,28 @@ namespace {
 PersistentLayout persistent(const execution::ModelProfile& p, const EngineOptions& o) {
     LayoutBuilder b;
     PersistentLayout out;
-    out.state = plan_state_image(p.config, p.local.gdn, o.linear_state_dtype);
-    out.main  = plan_qsa_cache(b, p.local.qsa, p.config.text.qsa_layers, o.max_context,
-                               o.max_concurrency, o.kv_cache);
+    out.state = plan_state_image(p.config, p.local.gdn, o.linear_state_dtype,
+                                 {.gdn_layers = p.local.gdn_layers,
+                                  .qsa_layers = p.local.qsa_layers,
+                                  .owns_ple   = p.local.owns_ple,
+                                  .owns_head  = p.local.owns_head,
+                                  .owns_mtp   = p.local.owns_mtp});
+    out.main  = plan_qsa_cache(b, p.local.qsa, p.local.qsa_layers, o.max_context, o.max_concurrency,
+                               o.kv_cache);
     if (p.mtp)
         out.mtp = plan_qsa_cache(b, p.local.qsa, 1, o.max_context, o.max_concurrency, o.kv_cache);
-    out.buffers =
-        plan_buffers(b, p.config, o, o.prefill_chunk, p.public_tokens, p.local.gdn,
-                     p.local.vocabulary, p.local.size, p.ple_placement == ple::Placement::Device);
-    out.bytes = b.finish(256);
+    out.buffers = plan_buffers(b, p.config, o, o.prefill_chunk, p.public_tokens, p.local.gdn,
+                               p.local.vocabulary, p.local.size,
+                               p.ple_placement == ple::Placement::Device,
+                               {.gdn_layers  = p.local.gdn_layers,
+                                .qsa_layers  = p.local.qsa_layers,
+                                .pp_rank     = p.local.pp_rank,
+                                .pp_size     = p.local.pp_size,
+                                .owns_ple    = p.local.owns_ple,
+                                .owns_head   = p.local.owns_head,
+                                .owns_mtp    = p.local.owns_mtp,
+                                .owns_vision = p.local.owns_vision});
+    out.bytes   = b.finish(256);
     return out;
 }
 
@@ -95,23 +108,25 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     out.ple.max_rows      = o.max_concurrency;
     out.ple.max_positions = dimension(std::max<std::uint64_t>(
         o.prefill_chunk, std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1)));
-    if (out.profile->ple_placement == ple::Placement::Disk) {
+    if (out.profile->local.owns_ple && out.profile->ple_placement == ple::Placement::Disk) {
         out.ple_upload        = ple::UploadSlots::memory(out.ple.max_positions, 2);
         out.ple_prepare_bytes = ple::disk::PrepareService::memory_bytes(table, out.ple, 2);
     }
-    if (out.profile->local.size > 1 && o.context_cache.host_capacity_bytes.value_or(0)) {
+    if (out.profile->local.world_size > 1 && o.context_cache.host_capacity_bytes.value_or(0)) {
         throw std::invalid_argument("Qwen4Exp distributed context uses device-resident storage");
     }
     out.host_context_bytes =
-        out.profile->local.size > 1
+        out.profile->local.world_size > 1
             ? 0
             : context::host_context_capacity(o.context_cache.host_capacity_bytes,
                                              out.persistent.state.images.image_bytes);
     out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
-    if (out.persistent.buffers.mtp && out.profile->ple_placement == ple::Placement::Disk)
+    if (out.persistent.buffers.mtp && out.profile->local.owns_ple &&
+        out.profile->ple_placement == ple::Placement::Disk)
         out.pinned_ple_handoff_bytes =
             2ULL * o.speculative.draft_tokens * o.max_concurrency * sizeof(TokenId);
-    if (out.persistent.buffers.mtp && out.profile->ple_placement == ple::Placement::Device)
+    if (out.persistent.buffers.mtp && out.profile->local.owns_ple &&
+        out.profile->ple_placement == ple::Placement::Device)
         out.pinned_draft_bytes =
             (o.speculative.draft_tokens + 1) * o.max_concurrency * sizeof(TokenId);
     if (out.persistent.buffers.sampled_ids) {
@@ -119,11 +134,18 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
         const auto& buffers       = out.persistent.buffers;
         const auto& end =
             buffers.draft_confidences ? *buffers.draft_confidences : *buffers.output_counts;
-        out.pinned_output_bytes =
-            end.region.offset + end.region.bytes - buffers.sampled_ids->region.offset;
+        const auto slot_bytes =
+            (end.region.offset + end.region.bytes - buffers.sampled_ids->region.offset + 63U) &
+            ~std::size_t(63U);
+        out.pinned_output_slot_bytes = slot_bytes;
+        out.pinned_output_bytes      = slot_bytes * std::max<std::uint32_t>(1U, out.profile->local.pp_size);
     }
-    if (o.purpose == EnginePurpose::CausalScoring)
-        out.pinned_output_bytes = std::min(o.prefill_chunk, 1024U) * sizeof(float);
+    if (o.purpose == EnginePurpose::CausalScoring && out.profile->local.owns_head) {
+        const auto slot_bytes =
+            (std::min(o.prefill_chunk, 1024U) * sizeof(float) + 63U) & ~std::size_t(63U);
+        out.pinned_output_slot_bytes = slot_bytes;
+        out.pinned_output_bytes      = slot_bytes * std::max<std::uint32_t>(1U, out.profile->local.pp_size);
+    }
     return out;
 }
 } // namespace
@@ -138,7 +160,7 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.kv_cache,
             o.purpose,
             o.context_cache.enabled,
-            o.use_cuda_graph,
+            o.use_cuda_graph && profile.local.pp_size == 1,
             o.observability.gpu_timing,
             o.speculative.length_policy,
             o.linear_state_dtype};
@@ -156,7 +178,8 @@ std::size_t ExecutionPlan::pinned_context_bytes() const {
     };
     const auto elements = mapping_elements(persistent.main) +
                           (persistent.mtp ? mapping_elements(*persistent.mtp) : 0);
-    return 2 * elements * sizeof(std::int64_t);
+    const auto compute_slots = std::max<std::size_t>(1U, profile->local.pp_size);
+    return (compute_slots + 1U) * elements * sizeof(std::int64_t);
 }
 
 std::size_t ExecutionPlan::pinned_aux_bytes() const {
@@ -293,11 +316,12 @@ ExecutionPlan plan_graph_probe(std::shared_ptr<const execution::ModelProfile> pr
 
 runtime::ContextCapacityPlan describe_execution_capacity(
     std::shared_ptr<const execution::ModelProfile> profile, const EngineOptions& supplied,
-    std::shared_ptr<const BatchExecutionPlan> batches, DeviceContext& device) {
+    std::shared_ptr<const BatchExecutionPlan> batches, DeviceContext& device,
+    ple::disk::TableGeometry table) {
     const auto o = options(*profile, supplied);
-    if (profile->local.size == 1)
+    if (profile->local.world_size == 1)
         throw std::invalid_argument("resident rank capacity requires partitioned execution");
-    return capacity_plan(physical_plan(profile, {}, o, std::move(batches), device, nullptr), o);
+    return capacity_plan(physical_plan(profile, table, o, std::move(batches), device, nullptr), o);
 }
 
 } // namespace ninfer::models::qwen4_exp

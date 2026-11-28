@@ -46,31 +46,36 @@ SessionPlan plan_session(const ExecutionPlan& execution) {
         for (auto& pool : plan.context.pools)
             pool.histories = context::HistoryDirectory::capacity_for_metadata(
                 plan.context.metadata_budget_bytes);
-    if (execution.workspace.vision)
+    if (execution.workspace.vision) {
         plan.vision_max_features = execution.workspace.vision->max_features;
+        plan.vision_ranks        = execution.profile->local.size;
+    } else {
+        plan.vision_ranks = 0;
+    }
     return plan;
 }
 
 runtime::ContextMetadataPlan session_metadata_plan(const ExecutionPlan& execution,
                                                    const ContextPoolGeometry& geometry) {
-    auto schema           = plan_session(execution).context;
-    const auto rank       = execution.profile->local.rank;
-    const auto ranks      = execution.profile->local.size;
-    const auto local_rank = schema.ranks.front();
-    const auto state_part = schema.state.layouts.front().parts.front();
+    auto schema              = plan_session(execution).context;
+    const auto& local        = execution.profile->local;
+    const auto replica_ranks = std::max<std::uint32_t>(1U, local.size * local.pp_size);
+    const auto local_rank_id = local.pp_rank * local.size + local.tp_rank;
+    const auto local_rank    = schema.ranks.front();
+    const auto state_part    = schema.state.layouts.front().parts.front();
     schema.ranks.clear();
     schema.state.layouts.front().parts.clear();
     for (auto& pool : schema.pools) {
         const auto part = pool.parts.front();
         pool.parts.clear();
-        for (std::uint32_t i = 0; i < ranks; ++i) pool.parts.push_back({i, part.record});
+        for (std::uint32_t i = 0; i < replica_ranks; ++i) pool.parts.push_back({i, part.record});
     }
-    for (std::uint32_t i = 0; i < ranks; ++i) {
-        schema.ranks.push_back({i, 0, i == rank ? local_rank.host_bytes : 0});
+    for (std::uint32_t i = 0; i < replica_ranks; ++i) {
+        schema.ranks.push_back({i, 0, i == local_rank_id ? local_rank.host_bytes : 0});
         schema.state.layouts.front().parts.push_back(
             {i, state_part.image_bytes, state_part.alignment});
     }
-    auto metadata     = context::ContextDirectory::metadata_plan(schema, rank);
+    auto metadata     = context::ContextDirectory::metadata_plan(schema, local_rank_id);
     const bool vision = execution.workspace.vision.has_value();
     const context::PrefixMetadataLayout prefix_layout{
         vision, vision ? qwen::kMinimumMediaSpanTokens : 0, qwen::kMinimumMediaSpanTokens};
@@ -80,13 +85,14 @@ runtime::ContextMetadataPlan session_metadata_plan(const ExecutionPlan& executio
         detail::Checkpoints::metadata_bytes(1) - detail::Checkpoints::metadata_bytes(0);
     const auto recovery_cost = context::RecoveryIndex<>::metadata_bytes(1) -
                                context::RecoveryIndex<>::metadata_bytes(0) +
-                               context::recovery_value_metadata_bytes(1, concurrency, ranks) -
-                               context::recovery_value_metadata_bytes(0, concurrency, ranks);
+                               context::recovery_value_metadata_bytes(1, concurrency, replica_ranks) -
+                               context::recovery_value_metadata_bytes(0, concurrency, replica_ranks);
     std::size_t history_cost = 0;
     for (const auto& pool : schema.pools)
-        history_cost += context::HistoryDirectory::metadata_bytes(1, 0, pool.page_capacity, ranks) -
-                        context::HistoryDirectory::metadata_bytes(0, 0, pool.page_capacity, ranks);
-    if (rank == 0)
+        history_cost +=
+            context::HistoryDirectory::metadata_bytes(1, 0, pool.page_capacity, replica_ranks) -
+            context::HistoryDirectory::metadata_bytes(0, 0, pool.page_capacity, replica_ranks);
+    if (local_rank_id == 0)
         metadata.fixed_bytes +=
             TokenCountBuilder::capacity_bytes(execution.shape.purpose == EnginePurpose::Generation
                                                   ? execution.profile->public_tokens
@@ -94,7 +100,7 @@ runtime::ContextMetadataPlan session_metadata_plan(const ExecutionPlan& executio
             detail::Checkpoints::metadata_bytes(std::size_t(schema.state.logical_capacity)) +
             context::RecoveryIndex<>::metadata_bytes(std::size_t(schema.state.logical_capacity)) +
             context::recovery_value_metadata_bytes(schema.state.logical_capacity, concurrency,
-                                                   ranks) +
+                                                   replica_ranks) +
             context::PrefixStore::metadata_bytes(
                 std::size_t(execution.shape.prefill_chunk + context::PrefixStore::block_tokens) *
                     concurrency,
@@ -102,17 +108,17 @@ runtime::ContextMetadataPlan session_metadata_plan(const ExecutionPlan& executio
     metadata.bytes_per_record.at(geometry.spec_classes[0].index) +=
         (checkpoint_cost + recovery_cost + history_cost +
          context::PrefixStore::metadata_bytes(0, 1, prefix_layout) -
-         context::PrefixStore::metadata_bytes(0, 0, prefix_layout) + ranks - 1) /
-        ranks;
+         context::PrefixStore::metadata_bytes(0, 0, prefix_layout) + replica_ranks - 1) /
+        replica_ranks;
     const auto main_class = geometry.spec_classes.at(schema.state.layouts.size()).index;
     const auto prefix_page_cost =
         (context::PrefixStore::metadata_bytes(kPagedKVPageSize, 0, prefix_layout) -
-         context::PrefixStore::metadata_bytes(0, 0, prefix_layout) + ranks - 1) /
-        ranks;
+         context::PrefixStore::metadata_bytes(0, 0, prefix_layout) + replica_ranks - 1) /
+        replica_ranks;
     metadata.bytes_per_record.at(main_class) += prefix_page_cost;
     metadata.fixed_bytes += (local_rank.host_bytes / geometry.block_bytes) *
                             geometry.classes[main_class].records_per_block * prefix_page_cost;
-    if (rank == 0 && execution.workspace.vision)
+    if (local_rank_id == 0 && execution.workspace.vision)
         metadata.fixed_bytes +=
             ((std::size_t(execution.shape.max_context) + prefix_layout.span_stride - 1) /
              prefix_layout.span_stride) *

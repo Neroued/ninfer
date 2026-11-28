@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/observability/gpu_timing.h"
+#include "runtime/stage/stage_runtime.h"
 
 #include "models/qwen4_exp/program/program.h"
 #include "models/qwen4_exp/program/resources.h"
@@ -14,6 +15,7 @@
 #include "ninfer/ops/sampling.h"
 
 #include <deque>
+#include <memory>
 
 namespace ninfer::models::qwen4_exp::detail {
 
@@ -33,14 +35,17 @@ struct VerifyRound {
 
 enum class ComputePhase : std::uint8_t {
     Prepare,
-    AwaitPle,
+    PpRecv,
     Prefix,
+    AwaitPle,
     Suffix,
+    PpSend,
     AfterMain,
     Decision,
     AwaitResult,
     Score,
     AwaitScore,
+    ControlStepWait,
     ControlCounts,
     AwaitControl,
     PendingCommit,
@@ -54,7 +59,16 @@ struct PackedPrefill {
 };
 
 struct ComputeFrame {
+    explicit ComputeFrame(DeviceContext& d) : compute_done(d) {}
+
     runtime::ExecutionRequest<ExecutionTypes> request;
+    std::uint32_t frame_slot = 0;
+    bool zero_source         = false;
+    bool actions_submitted   = false;
+    std::uint64_t pp_sequence = 0;
+    std::optional<distributed::PpStageLink::Transfer> pp_recv_transfer;
+    std::optional<distributed::PpStageLink::Transfer> pp_send_transfer;
+    CudaCompletionEvent compute_done;
     ComputePhase phase = ComputePhase::Prepare;
     std::span<const WorkRow> rows;
     PhysicalBatchShape physical;
@@ -81,10 +95,12 @@ struct ComputeFrame {
     std::uint32_t control_offset = 0;
     std::optional<WorkRow> control_window;
     std::vector<std::uint32_t> dead_positions;
+    std::vector<TokenId> commit_sampled_tokens;
     runtime::CommandSequence retirement;
     GpuExecutionObservation gpu;
     AttentionWorkCounters attention;
     ComputeResult result;
+    std::optional<Result> collected_result;
 };
 
 struct ContextFrame {
@@ -92,26 +108,105 @@ struct ContextFrame {
     bool submitted = false;
 };
 
+class RankProgramImpl;
+
+struct FrameGuard {
+    ComputeFrame*& slot;
+    ComputeFrame* previous;
+    std::deque<runtime::ExecutionEvent<ExecutionTypes>>*& events_slot;
+    std::deque<runtime::ExecutionEvent<ExecutionTypes>>* prev_events;
+    FrameGuard(ComputeFrame*& s, ComputeFrame* next,
+               std::deque<runtime::ExecutionEvent<ExecutionTypes>>*& es,
+               std::deque<runtime::ExecutionEvent<ExecutionTypes>>* next_es = nullptr) noexcept
+        : slot(s), previous(s), events_slot(es), prev_events(es) {
+        slot        = next;
+        events_slot = next_es;
+    }
+    ~FrameGuard() noexcept {
+        slot        = previous;
+        events_slot = prev_events;
+    }
+    FrameGuard(const FrameGuard&)            = delete;
+    FrameGuard& operator=(const FrameGuard&) = delete;
+};
+
+struct Qwen4StageKernel {
+    using SlotState    = std::unique_ptr<ComputeFrame>;
+    using ContextState = ContextFrame;
+
+    explicit Qwen4StageKernel(RankProgramImpl& owner) : owner_(owner) {}
+
+    void validate_work(const Work&, runtime::FrameKind) const;
+    [[nodiscard]] bool is_auto_retire(const Work&) const noexcept;
+    [[nodiscard]] SlotState begin_compute(const runtime::ExecutionRequest<ExecutionTypes>&);
+    [[nodiscard]] runtime::stage::ForwardStepOutcome
+    advance_forward(SlotState&, std::deque<runtime::ExecutionEvent<ExecutionTypes>>&);
+    void validate_decision(const SlotState&, const runtime::DecisionInput&) const;
+    void supply_decision(SlotState&, runtime::CommandSequence, runtime::DecisionInput&&,
+                         std::deque<runtime::ExecutionEvent<ExecutionTypes>>&);
+    [[nodiscard]] bool result_ready(const SlotState&) const;
+    [[nodiscard]] Result collect_result(SlotState&);
+    void prepare_commit(const SlotState&, const Commit&) const;
+    void begin_commit(SlotState&, runtime::CommandSequence, Commit&&);
+    [[nodiscard]] bool can_discard(const SlotState&, runtime::stage::FlightPhase) const;
+    void begin_discard(SlotState&, runtime::CommandSequence);
+    [[nodiscard]] bool retire_ready(const SlotState&) const;
+    [[nodiscard]] RankExecutionObservation finish_retire(SlotState&);
+    [[nodiscard]] ContextState begin_context(const runtime::ExecutionRequest<ExecutionTypes>&);
+    [[nodiscard]] bool context_ready(const ContextState&) const;
+    [[nodiscard]] std::pair<Result, RankExecutionObservation> finish_context(ContextState&);
+    void drain_device();
+    [[nodiscard]] RankMemoryUsage observe_resources() const;
+    void reset_measurement_peaks() noexcept;
+    [[nodiscard]] MemorySpan input_storage();
+
+private:
+    RankProgramImpl& owner_;
+};
+
 class RankProgramImpl {
 public:
     RankProgramImpl(const execution::Parameters&, ExecutionPlan, DeviceContext&,
-                    const StartupObserver& observer = {}, ParallelBinding = {});
+                    const StartupObserver& observer = {}, StageParallelBindings = {});
     ~RankProgramImpl();
 
     GraphPreparationSample initialize_graphs(GraphPreparationMode = GraphPreparationMode::Complete);
     void release_graphs();
+
+    [[nodiscard]] runtime::ExecutionCapacity capacity() const noexcept {
+        return runtime_->capacity();
+    }
+
     void validate_work(const Work&, runtime::FrameKind) const;
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
     void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;
     void supply(runtime::ExecutionTicket, runtime::CommandSequence, runtime::DecisionInput&&);
-    void prepare_commit(runtime::ExecutionTicket, const Commit&) const;
-    [[nodiscard]] bool can_discard(runtime::ExecutionTicket) const;
+    [[nodiscard]] bool can_commit(runtime::ExecutionTicket) const noexcept;
+    void prepare_commit(runtime::ExecutionTicket, Commit&) const;
     void commit(runtime::ExecutionTicket, runtime::CommandSequence, Commit&&);
+    [[nodiscard]] bool can_discard(runtime::ExecutionTicket) const;
     void discard(runtime::ExecutionTicket, runtime::CommandSequence);
     [[nodiscard]] std::optional<runtime::ExecutionEvent<ExecutionTypes>> poll();
     void drain();
-    void advance_compute();
-    void advance_context();
+
+    // Per-flight kernel hooks invoked by Qwen4StageKernel with `compute` bound to active slot.
+    void validate_work_impl(const Work&, runtime::FrameKind) const;
+    std::unique_ptr<ComputeFrame>
+    begin_compute_frame(const runtime::ExecutionRequest<ExecutionTypes>&);
+    runtime::stage::ForwardStepOutcome
+    advance_compute_frame(std::deque<runtime::ExecutionEvent<ExecutionTypes>>& out);
+    void validate_decision_frame(const ComputeFrame&, const runtime::DecisionInput&) const;
+    void prepare_commit_frame(const ComputeFrame&, const Commit&) const;
+    void begin_commit_frame(runtime::CommandSequence, Commit&&);
+    void begin_discard_frame(runtime::CommandSequence);
+    [[nodiscard]] bool frame_retire_ready(const ComputeFrame&) const;
+    [[nodiscard]] RankExecutionObservation finish_retire_frame();
+    [[nodiscard]] Result collect_frame_result();
+    ContextFrame begin_context_frame(const runtime::ExecutionRequest<ExecutionTypes>&);
+    [[nodiscard]] bool context_frame_ready(const ContextFrame&) const;
+    [[nodiscard]] std::pair<Result, RankExecutionObservation> finish_context_frame(ContextFrame&);
+    void drain_device_impl();
+
     void prepare_forward();
     void prepare_mtp();
     void prepare_main();
@@ -125,7 +220,6 @@ public:
     void prepare_control_window();
     void finish_control_window();
     void enqueue_control_counts();
-    void retire_compute();
     [[nodiscard]] bool advance_layers(std::uint32_t end);
     void request_decision();
     void install_sampling(bool speculative);
@@ -178,6 +272,7 @@ public:
     DeviceContext& device;
     CudaExecutionView cuda;
     std::optional<ParallelExecution> parallel;
+    std::optional<ParallelExecution> ple_parallel;
     Resources resources;
     std::unique_ptr<PlePipeline> host_ple;
     CudaCompletionEvent ple_inputs, ple_ready, draft_copied;
@@ -189,14 +284,16 @@ public:
     std::size_t workspace_lifetime_peak = 0;
     CudaEventTimer prefill_timer;
     runtime::ExecutionGpuTimer gpu_timer;
-    CudaCompletionEvent compute_done, context_done;
+    CudaCompletionEvent context_done;
     std::vector<std::optional<ResidentBinding>> bindings;
     std::vector<ple::InputRow> input_rows;
     std::vector<MtpInputRow> mtp_rows;
     std::vector<std::uint32_t> valid_rows;
-    std::optional<ComputeFrame> compute;
-    std::optional<ContextFrame> context;
-    std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
+    std::vector<const ComputeFrame*> live_frames;
+    ComputeFrame* compute = nullptr;
+    std::deque<runtime::ExecutionEvent<ExecutionTypes>>* active_events = nullptr;
+    std::uint64_t next_pp_sequence = 0;
+    std::unique_ptr<runtime::stage::StageProgramRuntime<ExecutionTypes, Qwen4StageKernel>> runtime_;
     bool drained = false;
 };
 

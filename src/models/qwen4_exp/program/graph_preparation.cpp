@@ -40,20 +40,21 @@ GraphCalibration calibrate_graphs(const execution::Parameters& parameters, Devic
     result.plan = describe_graph_preparation(options, *batches, moe.get());
     if (!options.use_cuda_graph) return result;
     StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaGraphCalibration);
-    auto plan = plan_graph_probe(
-        parameters.profile,
-        std::get<std::shared_ptr<const ple::disk::Table>>(parameters.model.ple_table())->geometry(),
-        options, batches, device, moe);
+    ple::disk::TableGeometry ple_geometry{};
+    if (const auto* table =
+            std::get_if<std::shared_ptr<const ple::disk::Table>>(&parameters.model.ple_table());
+        table && *table) {
+        ple_geometry = (*table)->geometry();
+    }
+    auto plan     = plan_graph_probe(parameters.profile, ple_geometry, options, batches, device, moe);
     auto probe    = std::make_unique<detail::RankProgramImpl>(parameters, std::move(plan), device);
     result.memory = begin_graph_calibration(
         device, [&](GraphPreparationMode mode) { return probe->initialize_graphs(mode); },
         [&] { probe->release_graphs(); });
     probe.reset();
     device.synchronize();
-    plan = plan_graph_probe(
-        parameters.profile,
-        std::get<std::shared_ptr<const ple::disk::Table>>(parameters.model.ple_table())->geometry(),
-        options, batches, device, moe, GraphProbeBacking::StartupWorkingSet);
+    plan = plan_graph_probe(parameters.profile, ple_geometry, options, batches, device, moe,
+                            GraphProbeBacking::StartupWorkingSet);
     probe = std::make_unique<detail::RankProgramImpl>(parameters, std::move(plan), device);
     complete_graph_calibration(
         result.memory, device,

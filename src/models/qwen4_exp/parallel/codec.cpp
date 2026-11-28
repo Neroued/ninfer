@@ -43,21 +43,46 @@ runtime::protocol::ControlBudget control_budget(const ModelDefinition& definitio
 
 GroupExecutionPlan plan_group_execution(const ParallelPlan& parallel,
                                         std::span<const RankExecutionDescription> ranks) {
+    return plan_group_execution(parallel, ranks, 0);
+}
+
+GroupExecutionPlan plan_group_execution(const ParallelPlan& parallel,
+                                        std::span<const RankExecutionDescription> ranks,
+                                        std::uint32_t replica_id) {
     if (ranks.empty() || ranks.size() != parallel.ranks.size())
         throw std::invalid_argument("Qwen4Exp execution descriptions omit a rank");
-    GroupExecutionPlan plan{ranks.front().session, ranks.front().capacity};
+    const auto& rep = parallel.topology.replica(replica_id);
+    if (rep.ranks.empty()) throw std::invalid_argument("Qwen4Exp replica has no ranks");
+    const auto find_rank = [&](distributed::RankId id) -> const RankExecutionDescription& {
+        for (const auto& entry : ranks)
+            if (entry.observation.rank == id) return entry;
+        if (id >= ranks.size())
+            throw std::out_of_range("Qwen4Exp execution description rank out of range");
+        return ranks[id];
+    };
+    const auto& first = find_rank(rep.ranks.front());
+    GroupExecutionPlan plan{first.session, first.capacity};
     plan.session.context.ranks.clear();
     plan.session.context.state.layouts.front().parts.clear();
     plan.session.context.metadata_budget_bytes = 0;
+    plan.session.vision_max_features           = 0;
+    plan.session.vision_ranks                  = 0;
     for (auto& pool : plan.session.context.pools) pool.parts.clear();
-    for (const auto& rank : ranks) {
+    for (const auto global_rank : rep.ranks) {
+        const auto& rank    = find_rank(global_rank);
         const auto& session = rank.session;
         if (session.shape != plan.session.shape || !session.batches || !plan.session.batches ||
             session.batches->spec() != plan.session.batches->spec() ||
             session.checkpoint_interval != plan.session.checkpoint_interval ||
-            session.vision_max_features != plan.session.vision_max_features ||
             session.context.pools.size() != plan.session.context.pools.size())
             throw std::invalid_argument("Qwen4Exp rank execution semantics differ");
+        if (session.vision_max_features) {
+            if (plan.session.vision_max_features &&
+                plan.session.vision_max_features != session.vision_max_features)
+                throw std::invalid_argument("Qwen4Exp vision max features differ across stage-0 ranks");
+            plan.session.vision_max_features = session.vision_max_features;
+            plan.session.vision_ranks = std::max(plan.session.vision_ranks, session.vision_ranks);
+        }
         if (session.decode_path == ExecutionPath::Mixed)
             plan.session.decode_path = ExecutionPath::Mixed;
         auto& context = plan.session.context;
@@ -103,15 +128,23 @@ ExecutionCodec::ExecutionCodec(const ModelDefinition& definition,
                 static_cast<std::uint32_t>(definition.resources().text.control_tokens->size()),
                 rank.session.batches,
                 rank.session.decode_routes} {
-    rank_               = rank.observation.rank;
-    ranks_              = topology.ranks.size();
-    max_features_       = rank.session.vision_max_features;
-    scope_.result_owner = topology.output_rank;
-    for (const auto& r : topology.ranks) scope_.owners.push_back(r.rank);
+    const auto& identity = topology.rank(rank.observation.rank);
+    const auto& rep      = topology.replica_of(identity.rank);
+    rank_                = identity.tp.rank;
+    ranks_               = rep.tp_size;
+    replica_id_          = rep.replica_id;
+    max_features_        = rank.session.vision_max_features;
+    scope_.result_owner  = rep.output_rank;
+    scope_.owners        = rep.ranks;
     scope_.validate(topology);
     auto described = rank;
     described.observation.communication.clear();
     budget_ = qwen4_exp::control_budget(definition, described, scope_);
+}
+
+bool ExecutionCodec::is_auto_retire(const Work& work) const noexcept {
+    if (const auto* z = std::get_if<ZeroSourceWork>(&work.operation)) return z->auto_retire;
+    return false;
 }
 
 void ExecutionCodec::validate_work(const Work& work, runtime::FrameKind kind) const {

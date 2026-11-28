@@ -3,11 +3,18 @@
 namespace ninfer::models::qwen4_exp {
 StateLayout plan_state_image(const Config& config, const GdnConfig& gdn,
                              LinearStateDType linear_state_dtype) {
+    return plan_state_image(config, gdn, linear_state_dtype,
+                            {config.text.gdn_layers, config.text.qsa_layers, true, true,
+                             config.mtp});
+}
+
+StateLayout plan_state_image(const Config& config, const GdnConfig& gdn,
+                             LinearStateDType linear_state_dtype, StageStateSpec stage) {
     const auto& c = config.text;
     StateImageBuilder b;
     StateLayout out;
     out.gdn        = plan_linear_attention_state(
-        b, {c.gdn_layers, dimension(gdn.conv_channels()), dimension(gdn.conv_width - 1),
+        b, {stage.gdn_layers, dimension(gdn.conv_channels()), dimension(gdn.conv_width - 1),
             dimension(gdn.value_heads), dimension(gdn.value_dim), dimension(gdn.key_dim),
             DType::BF16, to_dtype(linear_state_dtype)});
     const auto qsa = [&](std::uint32_t layers) {
@@ -17,12 +24,14 @@ StateLayout plan_state_image(const Config& config, const GdnConfig& gdn,
                   "QSA raw tail"),
             b.add(DType::I32, {3}, layers, "QSA block coordinates")};
     };
-    out.main_qsa = qsa(c.qsa_layers);
-    out.ple_history =
-        b.add(DType::BF16, {dimension(c.residual_width()), dimension(c.ple.history_columns())}, 1,
-              "PLE history");
-    out.sample_hidden = b.add(DType::BF16, {dimension(c.hidden)}, 1, "Main sample hidden");
-    if (config.mtp) {
+    out.main_qsa = qsa(stage.qsa_layers);
+    if (stage.owns_ple)
+        out.ple_history =
+            b.add(DType::BF16, {dimension(c.residual_width()), dimension(c.ple.history_columns())},
+                  1, "PLE history");
+    if (stage.owns_head)
+        out.sample_hidden = b.add(DType::BF16, {dimension(c.hidden)}, 1, "Main sample hidden");
+    if (stage.owns_mtp) {
         out.conditioning =
             b.add(DType::BF16, {dimension(c.residual_width())}, 1, "Main MTP conditioning");
         out.mtp_qsa = qsa(1);
@@ -50,15 +59,15 @@ ops::QsaTailStateView StateViews::mtp_tail(Tensor offsets) const {
 }
 
 ops::PleConvStateView StateViews::ple(Tensor offsets) const {
-    return {storage_.field(layout_.ple_history, offsets)};
+    return {storage_.field(layout_.ple_history.value(), offsets)};
 }
 
 StateFieldView StateViews::sample_hidden(Tensor offsets) const {
-    return storage_.field(layout_.sample_hidden, offsets);
+    return storage_.field(layout_.sample_hidden.value(), offsets);
 }
 
 Tensor StateViews::sample_hidden(std::int64_t offset) const {
-    return storage_.tensor(layout_.sample_hidden, offset);
+    return storage_.tensor(layout_.sample_hidden.value(), offset);
 }
 
 StateFieldView StateViews::conditioning(Tensor offsets) const {

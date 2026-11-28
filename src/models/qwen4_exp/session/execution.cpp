@@ -8,8 +8,8 @@ namespace ninfer::models::qwen4_exp {
 namespace {
 using Kind = detail::ComputeTransaction::Kind;
 
-void submit(detail::SessionImpl& session, runtime::ExecutionReservation reservation, Work work) {
-    auto& tx = *session.compute;
+void submit(detail::SessionImpl& session, detail::ComputeTransaction& tx,
+            runtime::ExecutionReservation reservation, Work work) {
     plan_work_batch(work, *session.plan.batches);
     tx.context.prepare_actions();
     work.actions = session.actions(tx.context);
@@ -64,7 +64,6 @@ runtime::PrefillCandidateInfo Session::prefill_candidate(SequenceHandle handle) 
 
 std::optional<runtime::ExecutionTicket> Session::start_prefill(SequenceHandle handle,
                                                                bool constrained) {
-    if (impl_->compute) return {};
     const runtime::PrefillGrant grant{prefill_candidate(handle).unit_max_tokens, constrained};
     return start_prefill({&handle, 1}, {&grant, 1});
 }
@@ -73,7 +72,6 @@ std::optional<runtime::ExecutionTicket>
 Session::start_prefill(std::span<const SequenceHandle> members,
                        std::span<const runtime::PrefillGrant> grants) {
     auto& p = *impl_;
-    if (p.compute) return {};
     if (members.empty() || members.size() > p.shape.max_concurrency ||
         grants.size() != members.size())
         throw std::logic_error("invalid prefill membership");
@@ -84,7 +82,7 @@ Session::start_prefill(std::span<const SequenceHandle> members,
     for (std::size_t b = 0; b < members.size(); ++b) {
         auto& s = p.sequence(members[b]);
         if (s.phase != detail::Phase::Prefill || !s.permit ||
-            s.permit->kind != ExecutionUnitKind::Prefill || s.capture_pending ||
+            s.permit->kind != ExecutionUnitKind::Prefill || s.capture_pending || s.computing ||
             s.membership_mark == mark)
             throw std::logic_error("prefill has no distinct executable unit");
         s.membership_mark = mark;
@@ -101,8 +99,9 @@ Session::start_prefill(std::span<const SequenceHandle> members,
     }
     auto reservation = p.executor->try_reserve(runtime::FrameKind::Compute);
     if (!reservation) return {};
-    p.compute = std::make_unique<detail::ComputeTransaction>(Kind::Prefill, p.directory);
-    auto& tx  = *p.compute;
+    const auto slot = reservation->frame().index;
+    p.computes.at(slot) = std::make_unique<detail::ComputeTransaction>(Kind::Prefill, p.directory);
+    auto& tx            = *p.computes[slot];
     try {
         tx.members.assign(members.begin(), members.end());
         tx.rows.reserve(members.size());
@@ -128,9 +127,10 @@ Session::start_prefill(std::span<const SequenceHandle> members,
                 forward.prefetch = prefetch(p, s, end, s.request->summary.prompt_tokens);
         }
         forward.rows = tx.rows;
-        submit(p, std::move(*reservation), {{}, std::move(forward)});
+        submit(p, tx, std::move(*reservation), {{}, std::move(forward)});
         return tx.ticket;
     } catch (const std::exception& error) {
+        p.computes[slot].reset();
         p.executor->fail(error.what());
         throw;
     }
@@ -139,16 +139,16 @@ Session::start_prefill(std::span<const SequenceHandle> members,
 std::optional<runtime::ExecutionTicket> Session::start_replay(SequenceHandle handle) {
     auto& p = *impl_;
     auto& s = p.sequence(handle);
-    if (p.compute) return {};
-    if (s.phase != detail::Phase::Replay || !s.permit || s.capture_pending)
+    if (s.phase != detail::Phase::Replay || !s.permit || s.capture_pending || s.computing)
         throw std::logic_error("replay has no executable unit");
     const auto begin = s.continuation.metadata.main_frontier;
     const auto end   = p.window_end(s, begin, std::min(s.permitted_frontier, s.replay_target));
     if (end <= begin) throw std::logic_error("replay has no missing input window");
     auto reservation = p.executor->try_reserve(runtime::FrameKind::Compute);
     if (!reservation) return {};
-    p.compute = std::make_unique<detail::ComputeTransaction>(Kind::Replay, p.directory);
-    auto& tx  = *p.compute;
+    const auto slot = reservation->frame().index;
+    p.computes.at(slot) = std::make_unique<detail::ComputeTransaction>(Kind::Replay, p.directory);
+    auto& tx            = *p.computes[slot];
     tx.members.push_back(handle);
     try {
         if (end > begin) p.prepare_write(s, end, tx.context);
@@ -159,9 +159,10 @@ std::optional<runtime::ExecutionTicket> Session::start_replay(SequenceHandle han
         forward.visual = p.prepare_visual(s, begin, end);
         if (forward.visual) tx.vision_id = forward.visual->window.id;
         forward.prefetch = prefetch(p, s, end, s.replay_target);
-        submit(p, std::move(*reservation), {{}, std::move(forward)});
+        submit(p, tx, std::move(*reservation), {{}, std::move(forward)});
         return tx.ticket;
     } catch (const std::exception& error) {
+        p.computes[slot].reset();
         p.executor->fail(error.what());
         throw;
     }
@@ -179,16 +180,16 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                             speculative::DecodeRoundRequest selection,
                             std::span<const std::uint8_t> constrained) {
     auto& p = *impl_;
-    if (p.compute) return {};
     if (members.empty() || members.size() > p.shape.max_concurrency ||
         !selection.valid_membership(members.size()) ||
         (!constrained.empty() && constrained.size() != members.size()))
         throw std::logic_error("invalid decode members");
     auto reservation = p.executor->try_reserve(runtime::FrameKind::Compute);
     if (!reservation) return {};
-    auto pending  = std::make_unique<detail::ComputeTransaction>(Kind::Ordinary, p.directory);
-    auto& tx      = *pending;
-    bool prepared = false;
+    const auto slot = reservation->frame().index;
+    auto pending    = std::make_unique<detail::ComputeTransaction>(Kind::Ordinary, p.directory);
+    auto& tx        = *pending;
+    bool prepared   = false;
     try {
         tx.members.assign(members.begin(), members.end());
         const auto& options = p.definition->options();
@@ -209,7 +210,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             const auto f = s.continuation.metadata.main_frontier;
             if (s.phase != detail::Phase::Active || !s.permit ||
                 s.permit->kind != ExecutionUnitKind::Decode || s.ledger.size() != f + 1 ||
-                f >= p.shape.max_context || s.permitted_frontier < f + 1 ||
+                f >= p.shape.max_context || s.permitted_frontier < f + 1 || s.computing ||
                 s.membership_mark == mark)
                 throw std::logic_error("decode row is not executable");
             s.membership_mark = mark;
@@ -270,10 +271,11 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             ordinary.speculative = std::move(geometry);
             work.operation       = std::move(ordinary);
         }
-        p.compute = std::move(pending);
-        submit(p, std::move(*reservation), std::move(work));
-        return tx.ticket;
+        p.computes.at(slot) = std::move(pending);
+        submit(p, *p.computes[slot], std::move(*reservation), std::move(work));
+        return p.computes[slot]->ticket;
     } catch (const std::exception& error) {
+        p.computes[slot].reset();
         if (prepared) p.executor->fail(error.what());
         throw;
     }
@@ -283,7 +285,6 @@ std::optional<runtime::ExecutionTicket>
 Session::start_control(std::span<const SequenceHandle> members, std::span<const TokenId> tokens,
                        std::uint32_t stride) {
     auto& p = *impl_;
-    if (p.compute) return {};
     if (members.empty() || members.size() > p.shape.max_concurrency || !stride ||
         stride > p.definition->resources().text.control_tokens->size() ||
         tokens.size() != members.size() * stride)
@@ -296,7 +297,7 @@ Session::start_control(std::span<const SequenceHandle> members, std::span<const 
         if (s.phase != detail::Phase::Active || !s.permit ||
             s.permit->kind != ExecutionUnitKind::Control ||
             s.ledger.size() != s.continuation.metadata.main_frontier + 1 ||
-            s.continuation.metadata.main_frontier + stride > s.permitted_frontier)
+            s.continuation.metadata.main_frontier + stride > s.permitted_frontier || s.computing)
             throw std::logic_error("forced control row is not executable");
     }
     for (const auto id : tokens)
@@ -304,8 +305,9 @@ Session::start_control(std::span<const SequenceHandle> members, std::span<const 
             throw std::invalid_argument("forced token is outside vocabulary");
     auto reservation = p.executor->try_reserve(runtime::FrameKind::Compute);
     if (!reservation) return {};
-    p.compute = std::make_unique<detail::ComputeTransaction>(Kind::Control, p.directory);
-    auto& tx  = *p.compute;
+    const auto slot = reservation->frame().index;
+    p.computes.at(slot) = std::make_unique<detail::ComputeTransaction>(Kind::Control, p.directory);
+    auto& tx            = *p.computes[slot];
     tx.members.assign(members.begin(), members.end());
     try {
         for (std::size_t b = 0; b < members.size(); ++b) {
@@ -318,9 +320,26 @@ Session::start_control(std::span<const SequenceHandle> members, std::span<const 
             row.rope_positions.clear();
             tx.rows.push_back(std::move(row));
         }
-        submit(p, std::move(*reservation),
+        submit(p, tx, std::move(*reservation),
                {{}, ForwardWork{ForwardKind::Control, SampleKind::None, tx.rows, {}}});
         return tx.ticket;
+    } catch (const std::exception& error) {
+        p.computes[slot].reset();
+        p.executor->fail(error.what());
+        throw;
+    }
+}
+
+std::optional<runtime::ExecutionTicket> Session::start_zero_source(bool auto_retire) {
+    auto& p          = *impl_;
+    auto reservation = p.executor->try_reserve(runtime::FrameKind::Compute);
+    if (!reservation) return {};
+    try {
+        Work work;
+        work.operation    = ZeroSourceWork{auto_retire, {}};
+        const auto ticket = p.executor->submit(std::move(*reservation), std::move(work));
+        p.zero_source_tickets.insert(ticket.id);
+        return ticket;
     } catch (const std::exception& error) {
         p.executor->fail(error.what());
         throw;

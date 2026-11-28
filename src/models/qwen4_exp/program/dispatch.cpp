@@ -1,63 +1,76 @@
 #include "models/qwen4_exp/program/internal.h"
 #include "core/nvtx.h"
+#include "core/transfer.h"
 
 #include <algorithm>
 
 namespace ninfer::models::qwen4_exp::detail {
 
-void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request) {
-    if (request.ticket.frame.kind == runtime::FrameKind::Context) {
-        if (context) throw std::logic_error("Qwen4Exp context frame is occupied");
-        context.emplace(ContextFrame{std::move(request), false});
-        resources.context_actions->submit(
-            local_actions(context->request.work.actions, parameters.profile->local.rank));
-        advance_context();
-        return;
+std::unique_ptr<ComputeFrame>
+RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTypes>& request) {
+    auto f        = std::make_unique<ComputeFrame>(device);
+    f->request    = request;
+    f->frame_slot = request.ticket.frame.index;
+    f->retirement = request.command;
+    if (std::holds_alternative<ZeroSourceWork>(request.work.operation)) {
+        f->zero_source                = true;
+        live_frames.at(f->frame_slot) = f.get();
+        return f;
     }
-    if (compute) throw std::logic_error("Qwen4Exp compute frame is occupied");
-    gpu_timer.begin();
-    compute.emplace();
-    auto& f             = *compute;
-    f.request           = std::move(request);
-    f.physical          = work_shape(f.request.work);
-    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-    const auto* mtp     = std::get_if<MtpWork>(&f.request.work.operation);
+    f->physical         = work_shape(f->request.work);
+    f->pp_sequence      = ++next_pp_sequence;
+    const auto* forward = std::get_if<ForwardWork>(&f->request.work.operation);
+    const auto* mtp     = std::get_if<MtpWork>(&f->request.work.operation);
     if (graphs && (mtp || (forward && forward->kind == ForwardKind::Ordinary))) {
         const auto& geometry = mtp ? mtp->speculative : forward->speculative;
-        f.graph_route        = resources.plan.decode_routes->select_route(
-            f.physical, geometry ? SpeculativeBackend::Mtp : SpeculativeBackend::None,
+        f->graph_route       = resources.plan.decode_routes->select_route(
+            f->physical, geometry ? SpeculativeBackend::Mtp : SpeculativeBackend::None,
             geometry ? geometry->mtp_steps : 0);
     }
-    resources.select_batch(f.physical.rows);
-    f.retirement = f.request.command;
     std::visit(
         [&](const auto& work) {
             using T = std::decay_t<decltype(work)>;
             if constexpr (std::is_same_v<T, ForwardWork> || std::is_same_v<T, MtpWork>)
-                f.rows = work.rows;
+                f->rows = work.rows;
             else if constexpr (std::is_same_v<T, ScoreWork>)
-                f.rows = {&work.row, 1};
+                f->rows = {&work.row, 1};
         },
-        f.request.work.operation);
+        f->request.work.operation);
     if (forward && forward->kind == ForwardKind::Prefill && !forward->visual) {
-        auto& packed = f.packed.emplace();
-        packed.last_columns.reserve(f.rows.size());
-        for (std::uint32_t b = 0; b < f.rows.size(); ++b) {
-            const auto& row = f.rows[b];
-            f.tokens += row.ids.size();
+        auto& packed = f->packed.emplace();
+        packed.last_columns.reserve(f->rows.size());
+        for (std::uint32_t b = 0; b < f->rows.size(); ++b) {
+            const auto& row = f->rows[b];
+            f->tokens += row.ids.size();
             if (!row.ids.empty()) packed.segments.push_back(b);
             if (row.sample) packed.sampled_members.push_back(b);
-            packed.last_columns.push_back(row.ids.empty() ? -1 : dimension(f.tokens) - 1);
+            packed.last_columns.push_back(row.ids.empty() ? -1 : dimension(f->tokens) - 1);
         }
     }
-    resources.compute_actions->submit(
-        local_actions(f.request.work.actions, parameters.profile->local.rank));
-    advance_compute();
+    live_frames.at(f->frame_slot) = f.get();
+    return f;
 }
 
-void RankProgramImpl::advance_compute() {
-    if (!compute) return;
-    auto& f = *compute;
+runtime::stage::ForwardStepOutcome
+RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<ExecutionTypes>>&) {
+    using runtime::stage::ForwardStepOutcome;
+    auto& f           = *compute;
+    const auto& local = parameters.profile->local;
+    const bool pp     = local.pp_size > 1;
+
+    if (f.zero_source) {
+        f.compute_done.record(cuda.stream());
+        return ForwardStepOutcome::AutoRetire;
+    }
+
+    if (!f.actions_submitted) {
+        if (!pp) gpu_timer.begin();
+        resources.select_batch(f.physical.rows);
+        resources.compute_actions_slot(f.frame_slot)
+            .submit(local_actions(f.request.work.actions, local.rank));
+        f.actions_submitted = true;
+    }
+
     for (;;) {
         switch (f.phase) {
         case ComputePhase::Prepare:
@@ -65,16 +78,43 @@ void RankProgramImpl::advance_compute() {
                 prepare_mtp();
             else
                 prepare_forward();
-            if (f.phase == ComputePhase::Prepare) return;
+            if (f.phase == ComputePhase::Prepare) return ForwardStepOutcome::InProgress;
             break;
-        case ComputePhase::Prefix:
+
+        case ComputePhase::PpRecv: {
+#if NINFER_ENABLE_DISTRIBUTED
+            if (!resources.pp_recv)
+                throw std::logic_error("Qwen4Exp non-first PP stage lacks pp_recv link");
+            auto& res = f.run->stage_residual();
+            MemorySpan span{res.data, res.bytes(), cuda.device()};
+            auto xfer = resources.pp_recv->try_receive(f.pp_sequence, {&span, 1}, cuda);
+            if (!xfer) return ForwardStepOutcome::InProgress;
+            f.pp_recv_transfer = *xfer;
+            const auto ple_global = parameters.profile->config.text.ple.layer;
+            if (local.owns_ple && ple_global == local.layer_begin) {
+                f.phase = ComputePhase::AwaitPle;
+            } else {
+                f.run->normalize_stage_entry();
+                f.phase = local.owns_ple ? ComputePhase::Prefix : ComputePhase::Suffix;
+            }
+            break;
+#else
+            throw std::logic_error("Qwen4Exp pipeline receive requires distributed build");
+#endif
+        }
+
+        case ComputePhase::Prefix: {
+            const auto ple_local =
+                parameters.profile->config.text.ple.layer - local.layer_begin;
             if (f.graph ? f.graph->advance_until(*f.graph->hook_layer()) != TargetProgress::Complete
-                        : !advance_layers(parameters.profile->config.text.ple.layer))
-                return;
+                        : !advance_layers(ple_local))
+                return ForwardStepOutcome::InProgress;
             f.phase = ComputePhase::AwaitPle;
             break;
+        }
+
         case ComputePhase::AwaitPle: {
-            request_decision();
+            if (local.owns_head) request_decision();
             if (!host_ple) {
                 ple_ready.wait(cuda.stream());
                 f.run->consume_ple(device_embedding(f.tokens, f.sequence ? 1 : f.physical.rows));
@@ -82,8 +122,8 @@ void RankProgramImpl::advance_compute() {
                 break;
             }
             const auto embedding = host_ple->try_consume(*f.ple);
-            if (!embedding) return;
-            request_decision();
+            if (!embedding) return ForwardStepOutcome::InProgress;
+            if (local.owns_head) request_decision();
             if (f.graph) {
                 std::optional<nvtx::ScopedRange> range;
                 if (f.verify) range.emplace(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp);
@@ -112,74 +152,136 @@ void RankProgramImpl::advance_compute() {
                 f.graph && !f.graph->hook_layer() ? ComputePhase::AfterMain : ComputePhase::Suffix;
             break;
         }
+
         case ComputePhase::Suffix:
             if (f.graph) {
-                if (f.graph->poll() != TargetProgress::Complete) return;
+                if (f.graph->poll() != TargetProgress::Complete)
+                    return ForwardStepOutcome::InProgress;
+                f.phase = ComputePhase::AfterMain;
             } else {
-                if (!advance_layers(parameters.text.layers.size())) return;
-                Tensor logits;
-                const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-                if (f.verify || (forward && forward->sample == SampleKind::NextToken))
-                    logits = packed_tensor(*resources.buffers().logits,
-                                           {dimension(parameters.profile->local.vocabulary),
-                                            static_cast<int>(f.tokens),
-                                            static_cast<int>(f.sequence ? 1 : f.physical.rows)});
-                f.run->finish({f.sample, f.conditioning}, logits);
+                if (!advance_layers(parameters.text.layers.size()))
+                    return ForwardStepOutcome::InProgress;
+                if (!local.owns_head) {
+                    f.phase = ComputePhase::PpSend;
+                } else {
+                    Tensor logits;
+                    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+                    if (f.verify || (forward && forward->sample == SampleKind::NextToken))
+                        logits = packed_tensor(*resources.buffers().logits,
+                                               {dimension(local.vocabulary),
+                                                static_cast<int>(f.tokens),
+                                                static_cast<int>(f.sequence ? 1 : f.physical.rows)});
+                    f.run->finish({f.sample, f.conditioning}, logits);
+                    f.phase = ComputePhase::AfterMain;
+                }
             }
-            f.phase = ComputePhase::AfterMain;
             break;
+
+        case ComputePhase::PpSend: {
+            if (f.tokens > 0) {
+#if NINFER_ENABLE_DISTRIBUTED
+                if (!resources.pp_send)
+                    throw std::logic_error("Qwen4Exp non-final PP stage lacks pp_send link");
+                auto& res = f.run->stage_residual();
+                ConstMemorySpan span{res.data, res.bytes(), cuda.device()};
+                auto xfer = resources.pp_send->try_send(f.pp_sequence, {&span, 1}, cuda);
+                if (!xfer) return ForwardStepOutcome::InProgress;
+                f.pp_send_transfer = *xfer;
+#else
+                throw std::logic_error("Qwen4Exp pipeline send requires distributed build");
+#endif
+            }
+            f.run.reset();
+            if (f.timer_started) prefill_timer.record_stop();
+            // Multi-window control on non-final PP stage loops through all control windows cleanly.
+            if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+                forward && forward->kind == ForwardKind::Control && f.control_window) {
+                f.control_offset += f.tokens;
+                if (f.control_offset == forward->rows[f.control_row].ids.size()) {
+                    ++f.control_row;
+                    f.control_offset = 0;
+                }
+                if (f.control_row != forward->rows.size()) {
+                    f.pp_sequence = ++next_pp_sequence;
+                    f.phase       = ComputePhase::Prepare;
+                    f.ple.reset();
+                    f.visual.reset();
+                    break;
+                }
+                f.rows = forward->rows;
+            }
+            f.phase = ComputePhase::PendingCommit;
+            return ForwardStepOutcome::SentToNext;
+        }
+
         case ComputePhase::AfterMain:
             after_main();
             break;
+
         case ComputePhase::Decision:
             prepare_decision();
-            if (f.phase == ComputePhase::Decision) return;
+            if (f.phase == ComputePhase::Decision) return ForwardStepOutcome::NeedDecision;
             break;
+
         case ComputePhase::AwaitResult:
-            if (!compute_done.ready()) return;
-            if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-                forward && forward->kind == ForwardKind::Control)
-                finish_control_window();
-            else
-                finish_result();
-            return;
+            return ForwardStepOutcome::AwaitResult;
+
         case ComputePhase::Score:
             score_next();
-            if (f.phase == ComputePhase::Score) return;
+            if (f.phase == ComputePhase::Score) return ForwardStepOutcome::InProgress;
             break;
+
         case ComputePhase::AwaitScore:
-            if (!compute_done.ready()) return;
+            if (!f.compute_done.ready()) return ForwardStepOutcome::InProgress;
             {
-                const auto* values = static_cast<const float*>(resources.egress().data);
+                const auto* values =
+                    static_cast<const float*>(resources.egress_slot(f.frame_slot).data);
                 f.logprobs.insert(f.logprobs.end(), values, values + f.score_count);
                 f.score_at += f.score_count;
                 f.phase = ComputePhase::Score;
             }
             break;
+
+        case ComputePhase::ControlStepWait:
+            if (!f.compute_done.ready()) return ForwardStepOutcome::InProgress;
+            finish_control_window();
+            break;
+
         case ComputePhase::ControlCounts:
             enqueue_control_counts();
             break;
+
         case ComputePhase::AwaitControl:
-            if (!compute_done.ready()) return;
+            if (!f.compute_done.ready()) return ForwardStepOutcome::InProgress;
             if (f.control_row != std::get<ForwardWork>(f.request.work.operation).rows.size()) {
                 f.phase = ComputePhase::ControlCounts;
                 break;
             }
+            if (!pp) gpu_timer.observe_result(f.gpu);
+            f.collected_result.emplace(Result(f.result));
+            f.phase = ComputePhase::AwaitResult;
+            return ForwardStepOutcome::AwaitResult;
 
-            gpu_timer.observe_result(f.gpu);
-            events.emplace_back(
-                runtime::ResultReady<ExecutionTypes>{f.request.ticket, Result(f.result)});
-            if (resources.compute_actions->occupied()) resources.compute_actions->finish();
-            f.phase = ComputePhase::PendingCommit;
-            return;
         case ComputePhase::PendingCommit:
-            return;
         case ComputePhase::Retiring:
-            if (!compute_done.ready() || (host_ple && !host_ple->retired(f.request.ticket))) return;
-            retire_compute();
-            return;
+            return ForwardStepOutcome::InProgress;
         }
     }
+}
+
+Result RankProgramImpl::collect_frame_result() {
+    auto& f = *compute;
+    auto& actions = resources.compute_actions_slot(f.frame_slot);
+    if (actions.occupied()) actions.finish();
+    if (f.collected_result) {
+        auto out = std::move(*f.collected_result);
+        f.collected_result.reset();
+        f.phase = ComputePhase::PendingCommit;
+        return out;
+    }
+    finish_result();
+    f.phase = ComputePhase::PendingCommit;
+    return Result(f.result);
 }
 
 void RankProgramImpl::finish_result() {
@@ -187,14 +289,13 @@ void RankProgramImpl::finish_result() {
     auto& result = f.result;
     result.rows.resize(f.rows.size());
     const auto& buffers      = resources.buffers();
-    const auto* ids          = static_cast<const TokenId*>(resources.egress().data);
+    const auto egress        = resources.egress_slot(f.frame_slot);
+    const auto* ids          = static_cast<const TokenId*>(egress.data);
     const auto* forward      = std::get_if<ForwardWork>(&f.request.work.operation);
     const bool sampled       = f.verify || (forward && forward->sample != SampleKind::None);
     const auto probabilities = [&](const TensorRegion& region) {
         return static_cast<const float*>(
-            resources.egress()
-                .subspan(region.region.offset - buffers.sampled_ids->region.offset)
-                .data);
+            egress.subspan(region.region.offset - buffers.sampled_ids->region.offset).data);
     };
     const auto* top1 =
         forward && forward->sample == SampleKind::NextToken && buffers.top1_probabilities
@@ -204,10 +305,10 @@ void RankProgramImpl::finish_result() {
     const std::int32_t* counts = nullptr;
     if (f.verify) {
         counts = reinterpret_cast<const std::int32_t*>(
-            resources.egress()
-                .subspan(buffers.output_counts->region.offset - buffers.sampled_ids->region.offset)
+            egress.subspan(buffers.output_counts->region.offset - buffers.sampled_ids->region.offset)
                 .data);
     }
+    f.commit_sampled_tokens.clear();
     for (std::size_t b = 0; b < f.rows.size(); ++b) {
         auto& row     = result.rows[b];
         row.processed = f.verify ? 0 : f.rows[b].ids.size();
@@ -223,6 +324,7 @@ void RankProgramImpl::finish_result() {
             row.tokens.assign(ids + stride * b, ids + stride * b + count);
             row.accepted_drafts = count - 1;
             row.dead_positions  = f.dead_positions[b];
+            f.commit_sampled_tokens.push_back(row.tokens.front());
         }
         if (auto ns = collect_vision_timing(binding(f.rows[b].member.residency)))
             f.gpu.add_vision(*ns);
@@ -233,128 +335,139 @@ void RankProgramImpl::finish_result() {
             auto& row          = result.rows[members[i]];
             row.tokens         = {ids[i]};
             row.dead_positions = f.dead_positions[members[i]];
+            f.commit_sampled_tokens.push_back(ids[i]);
         }
     }
     if (f.timer_started)
         f.gpu.add_prefill(
             static_cast<std::uint64_t>(double(prefill_timer.elapsed_ms()) * 1.0e6 + 0.5));
 
-    gpu_timer.observe_result(f.gpu);
-    if (ExecutionTypes::describe_work(f.request.work).kind == ExecutionKind::Decode)
-        gpu_timer.observe_decode(f.gpu, f.verify.has_value());
-    events.emplace_back(runtime::ResultReady<ExecutionTypes>{f.request.ticket, Result(result)});
-    if (resources.compute_actions->occupied()) resources.compute_actions->finish();
-    f.phase = ComputePhase::PendingCommit;
+    if (parameters.profile->local.pp_size == 1) {
+        gpu_timer.observe_result(f.gpu);
+        if (ExecutionTypes::describe_work(f.request.work).kind == ExecutionKind::Decode)
+            gpu_timer.observe_decode(f.gpu, f.verify.has_value());
+    }
 }
 
-void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
-                             Commit&& commit) {
-    if (!compute || compute->request.ticket != ticket)
-        throw std::logic_error("Qwen4Exp commit refers to an inactive execution");
-    auto& f = *compute;
-    gpu_timer.resolve();
-    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-    if (f.verify || (parameters.mtp && forward && forward->kind == ForwardKind::Ordinary))
-        commit_mtp(commit);
-    else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
-             work && work->sample != SampleKind::None) {
-        const auto& io = resources.buffers();
-        const int batch =
-            f.packed ? dimension(f.packed->sampled_members.size()) : dimension(commit.rows.size());
-        auto* lengths = static_cast<std::int32_t*>(host_tensor(io.batch.count_columns).data);
-        bool any      = false;
-        for (int b = 0; b < batch; ++b) {
-            const auto member    = f.packed ? f.packed->sampled_members[b] : b;
-            const auto& sampling = f.rows[member].sampling;
-            lengths[b]           = sampling.presence_penalty || sampling.frequency_penalty
-                                       ? commit.rows[member].accepted
-                                       : 0;
-            any |= lengths[b] != 0;
-        }
-        if (any) {
-            auto columns = device_tensor(io.batch.count_columns).slice(0, 0, batch);
-            copy_bytes_async({columns.data, columns.bytes(), cuda.device()},
-                             {lengths, columns.bytes(), Device::cpu(), true}, cuda);
-            auto counts = device_tensor(*io.token_counts);
-            ops::increment_token_counts_batch(
-                packed_tensor(*io.sampled_ids, {1, batch}), columns,
-                device_tensor(io.batch.count_slots).slice(0, 0, batch), counts, cuda);
+void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commit&& commit) {
+    auto& f           = *compute;
+    const auto& local = parameters.profile->local;
+    const bool pp     = local.pp_size > 1;
+    if (!pp) gpu_timer.resolve();
+
+    if (local.owns_head) {
+        const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+        if (f.verify || (parameters.mtp && forward && forward->kind == ForwardKind::Ordinary))
+            commit_mtp(commit);
+        else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
+                 work && work->sample != SampleKind::None) {
+            const auto& io = resources.buffers();
+            const int batch =
+                f.packed ? dimension(f.packed->sampled_members.size()) : dimension(commit.rows.size());
+            auto* lengths = static_cast<std::int32_t*>(host_tensor(io.batch.count_columns).data);
+            auto* slots   = static_cast<std::int32_t*>(host_tensor(io.batch.count_slots).data);
+            bool any      = false;
+            for (int b = 0; b < batch; ++b) {
+                const auto member    = f.packed ? f.packed->sampled_members[b] : b;
+                const auto& sampling = f.rows[member].sampling;
+                lengths[b] =
+                    sampling.presence_penalty || sampling.frequency_penalty
+                        ? commit.rows[member].accepted
+                        : 0;
+                slots[b] = f.rows[member].member.residency.lane.value;
+                any |= lengths[b] != 0;
+            }
+            if (any) {
+                auto columns = device_tensor(io.batch.count_columns).slice(0, 0, batch);
+                copy_bytes_async({columns.data, columns.bytes(), cuda.device()},
+                                 {lengths, columns.bytes(), Device::cpu(), true}, cuda);
+                if (pp) {
+                    auto count_slots = device_tensor(io.batch.count_slots).slice(0, 0, batch);
+                    copy_bytes_async({count_slots.data, count_slots.bytes(), cuda.device()},
+                                     {slots, count_slots.bytes(), Device::cpu(), true}, cuda);
+                    auto* aux = static_cast<TokenId*>(resources.compute_aux().data);
+                    std::copy_n(f.commit_sampled_tokens.begin(), batch, aux);
+                    auto sampled_dev = packed_tensor(*io.sampled_ids, {1, batch});
+                    copy_bytes_async({sampled_dev.data, sampled_dev.bytes(), cuda.device()},
+                                     {aux, sampled_dev.bytes(), Device::cpu(), true}, cuda);
+                }
+                auto counts = device_tensor(*io.token_counts);
+                ops::increment_token_counts_batch(
+                    packed_tensor(*io.sampled_ids, {1, batch}), columns,
+                    device_tensor(io.batch.count_slots).slice(0, 0, batch), counts, cuda);
+            }
         }
     }
     for (const auto& row : commit.rows)
         f.release_vision |= row.cancelled || row.failed || row.terminal;
-    resources.compute_actions->submit(
-        local_actions(commit.actions, parameters.profile->local.rank));
-    gpu_timer.record_retirement();
-    compute_done.record(cuda.stream());
+    auto& actions = resources.compute_actions_slot(f.frame_slot);
+    if (actions.occupied()) actions.finish();
+    actions.submit(local_actions(commit.actions, local.rank));
+    if (!pp) gpu_timer.record_retirement();
+    f.compute_done.record(cuda.stream());
     f.retirement = command;
     f.phase      = ComputePhase::Retiring;
 }
 
-void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandSequence command) {
-    if (!compute || compute->request.ticket != ticket)
-        throw std::logic_error("Qwen4Exp discard refers to an inactive execution");
-    std::erase_if(events, [&](const auto& event) {
-        return std::visit(
-            [&](const auto& value) {
-                using Event = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<Event, runtime::DecisionNeeded> ||
-                              std::is_same_v<Event, runtime::ResultReady<ExecutionTypes>>)
-                    return value.ticket == ticket;
-                return false;
-            },
-            event);
-    });
-    auto& f = *compute;
-    gpu_timer.resolve();
+void RankProgramImpl::begin_discard_frame(runtime::CommandSequence command) {
+    auto& f       = *compute;
+    const bool pp = parameters.profile->local.pp_size > 1;
+    if (!pp) gpu_timer.resolve();
     f.release_vision = true;
     f.retirement     = command;
-    if (host_ple) host_ple->cancel(ticket);
+    if (host_ple && parameters.profile->local.owns_ple) host_ple->cancel(f.request.ticket);
     if (f.graph) f.graph->cancel();
     if (resources.experts) resources.experts->cancel();
     f.run.reset();
-    gpu_timer.record_retirement();
-    compute_done.record(cuda.stream());
+    if (!pp) gpu_timer.record_retirement();
+    f.compute_done.record(cuda.stream());
     f.phase = ComputePhase::Retiring;
 }
 
-void RankProgramImpl::retire_compute() {
-    const auto ticket  = compute->request.ticket;
-    const auto command = compute->retirement;
-    if (resources.compute_actions->occupied()) resources.compute_actions->finish();
+bool RankProgramImpl::frame_retire_ready(const ComputeFrame& f) const {
+    if (!f.compute_done.ready()) return false;
+#if NINFER_ENABLE_DISTRIBUTED
+    if (f.pp_send_transfer && resources.pp_send && !resources.pp_send->retired(*f.pp_send_transfer))
+        return false;
+    if (f.pp_recv_transfer && resources.pp_recv && !resources.pp_recv->retired(*f.pp_recv_transfer))
+        return false;
+#endif
+    if (host_ple && parameters.profile->local.owns_ple && !host_ple->retired(f.request.ticket))
+        return false;
+    return true;
+}
+
+RankExecutionObservation RankProgramImpl::finish_retire_frame() {
+    auto& f       = *compute;
+    const bool pp = parameters.profile->local.pp_size > 1;
+    auto& actions = resources.compute_actions_slot(f.frame_slot);
+    if (actions.occupied()) actions.finish();
     if (resources.vision) {
         const auto* active  = resources.vision->current();
-        const auto* forward = std::get_if<ForwardWork>(&compute->request.work.operation);
+        const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
         if (active && forward && forward->visual && forward->visual->window.id == active->id &&
-            (compute->release_vision ||
+            (f.release_vision ||
              forward->rows.front().main_frontier + forward->rows.front().ids.size() >=
                  active->plan->consume_end))
             resources.vision->release(active->id);
     }
     auto observation = retirement_observation();
-    gpu_timer.observe_retirement(compute->gpu);
-    observation.gpu = compute->gpu;
-    const auto work = ExecutionTypes::describe_work(compute->request.work);
-    if (compute->attention.forwards) observation.attention = {work.kind, compute->attention};
-    observation.path = !compute->graph     ? ExecutionPath::Eager
+    if (!pp && !f.zero_source) {
+        gpu_timer.observe_retirement(f.gpu);
+        observation.gpu = f.gpu;
+    }
+    const auto work = ExecutionTypes::describe_work(f.request.work);
+    if (f.attention.forwards) observation.attention = {work.kind, f.attention};
+    observation.path = !f.graph            ? ExecutionPath::Eager
                        : resources.experts ? ExecutionPath::Mixed
                                            : ExecutionPath::Graph;
-    compute.reset();
-    events.emplace_back(runtime::DeviceRetired{ticket, command, observation});
+    live_frames.at(f.frame_slot) = nullptr;
+    return observation;
 }
 
-std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
-    if (host_ple) host_ple->progress();
-    advance_context();
-    advance_compute();
-    if (events.empty()) return {};
-    auto event = std::move(events.front());
-    events.pop_front();
-    return event;
-}
-
-void RankProgramImpl::drain() {
+void RankProgramImpl::drain_device_impl() {
     if (drained) return;
+    drained = true;
     std::exception_ptr failure;
     const auto attempt = [&](auto&& action) {
         try {
@@ -363,21 +476,16 @@ void RankProgramImpl::drain() {
             if (!failure) failure = std::current_exception();
         }
     };
-    if (compute) {
-        if (host_ple) attempt([&] { host_ple->cancel(compute->request.ticket); });
-        if (compute->graph) attempt([&] { compute->graph->cancel(); });
+    for (const auto* f : live_frames) {
+        if (!f) continue;
+        if (host_ple && parameters.profile->local.owns_ple)
+            attempt([&] { host_ple->cancel(f->request.ticket); });
+        if (f->graph) attempt([&] { f->graph->cancel(); });
     }
-    if (resources.experts) attempt([&] { resources.experts->cancel(); });
     if (host_ple) attempt([&] { host_ple->drain(); });
+    if (resources.experts) attempt([&] { resources.experts->cancel(); });
     attempt([&] { resources.synchronize(); });
-    compute.reset();
-    context.reset();
-    events.clear();
-    for (auto& resident : bindings) {
-        if (resident) attempt([&] { retire_vision(*resident); });
-        resident.reset();
-    }
-    drained = true;
+    std::fill(live_frames.begin(), live_frames.end(), nullptr);
     if (failure) std::rethrow_exception(failure);
 }
 

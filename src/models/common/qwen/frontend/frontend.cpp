@@ -303,6 +303,11 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
     return data_->prepare.public_stats();
 }
 
+std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
+    if (data_ == nullptr) { return {}; }
+    return data_->token_ids;
+}
+
 PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
 
 Frontend::Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}

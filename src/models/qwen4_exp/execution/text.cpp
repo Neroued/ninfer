@@ -12,9 +12,10 @@ namespace ninfer::models::qwen4_exp::execution {
 TextRun::TextRun(const Parameters& p, TextExecution execution, BatchView batch, StateUpdate update,
                  CudaExecutionView cuda)
     : parameters_(p), execution_(execution), batch_(batch), update_(update), cuda_(cuda),
-      partition_(sequence_update(update) ? sequence_parallel_policy(p.profile->local.size)
-                                               .partition(batch.tokens, p.profile->local.rank)
-                                         : TokenPartition(batch.tokens * batch.batch)),
+      partition_(sequence_update(update) && p.profile->local.pp_size == 1
+                     ? sequence_parallel_policy(p.profile->local.size)
+                           .partition(batch.tokens, p.profile->local.tp_rank)
+                     : TokenPartition(batch.tokens * batch.batch)),
       scope_(execution.workspace.scope()),
       roots_(workspace::roots(execution.workspace, p.profile->config.text,
                               batch.tokens * batch.batch, partition_.padded)),
@@ -62,6 +63,12 @@ void TextRun::stem(std::optional<models::vision::EmbeddingView> visual) {
                         roots_.normalized, cuda_);
 }
 
+void TextRun::normalize_stage_entry() {
+    ops::hc_grouped_rmsnorm(roots_.residual, parameters_.text.layers.front().attention_hc.norm,
+                            parameters_.profile->config.text.norm_epsilon, roots_.normalized,
+                            cuda_);
+}
+
 bool TextRun::advance_layer(std::uint32_t i) {
     const nvtx::ScopedRange range(nvtx::Name::TextLayer, nvtx::Category::Runtime, i);
     const auto& p = parameters_.text.layers[i];
@@ -88,36 +95,40 @@ bool TextRun::advance_layer(std::uint32_t i) {
 }
 
 QsaRun TextRun::local_qsa(std::uint32_t i) {
-    const auto& state = parameters_.profile->config.text.layers[i];
-    const auto& p     = parameters_.text.layers[i];
-    auto& arena       = execution_.workspace;
+    const auto& local    = parameters_.profile->local;
+    const auto global_i  = local.layer_begin + i;
+    const auto& state    = parameters_.profile->config.text.layers[global_i];
+    const auto qsa_index = state.state_index - local.qsa_layer_begin;
+    const auto& p        = parameters_.text.layers[i];
+    auto& arena          = execution_.workspace;
     ops::QsaRawRecordWriteView records;
     if (!sequence_update(update_)) {
         records = {
-            execution_.qsa_raw_records.slice(3, state.state_index, 1).slice(2, 0, batch_.batch),
-            execution_.qsa_coordinate_records.slice(3, state.state_index, 1)
-                .slice(2, 0, batch_.batch),
+            execution_.qsa_raw_records.slice(3, qsa_index, 1).slice(2, 0, batch_.batch),
+            execution_.qsa_coordinate_records.slice(3, qsa_index, 1).slice(2, 0, batch_.batch),
             batch_.record_offsets};
     }
     const auto after = std::holds_alternative<VerifyRecords>(update_)
                            ? std::nullopt
-                           : std::optional{execution_.states.main_tail(state.state_index,
+                           : std::optional{execution_.states.main_tail(qsa_index,
                                                                        batch_.destination_offsets)};
     return QsaRun(roots_.input, parameters_.profile->local.qsa, std::get<QsaParameters>(p.mixer),
-                  batch_, execution_.states.main_tail(state.state_index, batch_.source_offsets),
-                  after, execution_.cache.layer(state.state_index), records, roots_.output, arena,
-                  cuda_, std::get_if<PackedPrefillState>(&update_));
+                  batch_, execution_.states.main_tail(qsa_index, batch_.source_offsets), after,
+                  execution_.cache.layer(qsa_index), records, roots_.output, arena, cuda_,
+                  std::get_if<PackedPrefillState>(&update_));
 }
 
 void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
-    const auto& config = parameters_.profile->config.text;
-    const auto& p      = parameters_.text.layers[i];
-    const auto& state  = config.layers[i];
+    const auto& config   = parameters_.profile->config.text;
+    const auto& local    = parameters_.profile->local;
+    const auto global_i  = local.layer_begin + i;
+    const auto& p        = parameters_.text.layers[i];
+    const auto& state    = config.layers[global_i];
     mix(p.attention_hc);
     if (const auto* g = std::get_if<GdnParameters>(&p.mixer)) {
+        const auto gdn_index = state.state_index - local.gdn_layer_begin;
         gdn(roots_.input, parameters_.profile->local.gdn, *g, batch_, execution_.states.gdn(),
-            state.state_index, update_, config.norm_epsilon, roots_.output, execution_.workspace,
-            cuda_);
+            gdn_index, update_, config.norm_epsilon, roots_.output, execution_.workspace, cuda_);
     } else {
         local_qsa(i).execute(submit);
     }
@@ -142,32 +153,37 @@ void TextRun::gpu_moe(const moe::GpuCall& call) {
 }
 
 void TextRun::combine(std::uint32_t i) {
-    const auto output  = reduce_output();
-    const auto& config = parameters_.profile->config.text;
-    if (i + 1 == config.ple.layer) {
+    const auto output   = reduce_output();
+    const auto& config  = parameters_.profile->config.text;
+    const auto& local   = parameters_.profile->local;
+    const auto global_i = local.layer_begin + i;
+    const bool stage_exit_to_next =
+        (i + 1 == parameters_.text.layers.size()) && !local.owns_head;
+    if (stage_exit_to_next || global_i + 1 == config.ple.layer) {
         ops::hc_combine(roots_.residual, output, roots_.injection, roots_.residual, cuda_);
     } else {
-        const auto& norm = i + 1 < config.layers.size()
+        const auto& norm = i + 1 < parameters_.text.layers.size()
                                ? parameters_.text.layers[i + 1].attention_hc.norm
-                               : parameters_.text.final_hc.norm;
+                               : parameters_.text.final_hc->norm;
         ops::hc_combine_norm(roots_.residual, output, roots_.injection, norm, config.norm_epsilon,
                              roots_.residual, roots_.normalized, cuda_);
     }
 }
 
 void TextRun::consume_ple(const Tensor& embedding) {
-    const auto& p    = parameters_.text;
-    const auto start = parameters_.profile->config.text.ple.layer;
+    const auto& p       = parameters_.text;
+    const auto& local   = parameters_.profile->local;
+    const auto local_st = parameters_.profile->config.text.ple.layer - local.layer_begin;
     ops::PleConvRecordWindowView records;
     if (!sequence_update(update_))
         records = {execution_.ple_records.slice(2, 0, batch_.batch), batch_.record_offsets};
     const auto after = std::holds_alternative<VerifyRecords>(update_)
                            ? std::nullopt
                            : std::optional{execution_.states.ple(batch_.destination_offsets)};
-    ple(embedding, parameters_.profile->config.text, p.ple, batch_,
-        execution_.states.ple(batch_.source_offsets), after, records, p.layers[start].attention_hc,
-        roots_.residual, roots_.normalized, execution_.workspace, cuda_,
-        std::get_if<PackedPrefillState>(&update_));
+    ple(embedding, parameters_.profile->config.text, *p.ple, batch_,
+        execution_.states.ple(batch_.source_offsets), after, records,
+        p.layers[local_st].attention_hc, roots_.residual, roots_.normalized, execution_.workspace,
+        cuda_, std::get_if<PackedPrefillState>(&update_));
     if (partition_.split()) {
         roots_.residual   = partition_.local(roots_.residual, 2);
         roots_.normalized = partition_.local(roots_.normalized, 2);
@@ -184,7 +200,7 @@ void TextRun::finish(TextOutputs output, Tensor logits) {
     auto sample =
         output.sample.view({dimension(parameters_.profile->config.text.hidden), partition_.padded});
     auto local = partitioned_ ? partition_.local(sample, 1) : sample;
-    ops::hc_mix(roots_.normalized, p.final_hc.mix, execution_.workspace, local, cuda_);
+    ops::hc_mix(roots_.normalized, p.final_hc->mix, execution_.workspace, local, cuda_);
     if (partitioned_) {
         partition_.clear_padding(sample, 1, cuda_);
         execution_.parallel->gather(partition_.exchange(sample, 1), sample, cuda_);
@@ -192,7 +208,7 @@ void TextRun::finish(TextOutputs output, Tensor logits) {
     sample = sample.slice(1, 0, partition_.columns);
     if (logits.data) {
         logits = logits.view({logits.ne[0], batch_.tokens * batch_.batch});
-        project_head(sample, p.head, logits, execution_.workspace, cuda_);
+        project_head(sample, *p.head, logits, execution_.workspace, cuda_);
     }
 }
 

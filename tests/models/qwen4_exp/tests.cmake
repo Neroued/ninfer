@@ -31,6 +31,14 @@ set_tests_properties(ninfer_qwen4_exp_loading_real_test PROPERTIES
 ninfer_add_test(ninfer_qwen4_exp_loading_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loading.cpp"
   LIBRARIES ninfer_model_loading)
+ninfer_add_test(ninfer_qwen4_exp_parallel_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_parallel_plan.cpp"
+  LIBRARIES ninfer_model_execution ninfer_model_control ninfer_model_loading)
+if(NINFER_ENABLE_DISTRIBUTED)
+  target_compile_definitions(ninfer_qwen4_exp_parallel_plan_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
+endif()
+set_tests_properties(ninfer_qwen4_exp_parallel_plan_test PROPERTIES
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
 ninfer_add_test(ninfer_qwen4_exp_state_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state.cpp"
   LIBRARIES ninfer_model_execution)

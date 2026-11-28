@@ -80,28 +80,33 @@ void RankProgramImpl::enqueue_control_counts() {
     const auto capacity = buffers.batch.max_positions;
     auto device_ids     = packed_tensor(buffers.batch.ids, {static_cast<int>(capacity)});
     std::uint32_t used  = 0;
-    while (f.control_row < work.rows.size() && used < capacity) {
-        const auto& row = work.rows[f.control_row];
-        const auto n    = std::min<std::size_t>(capacity - used, row.ids.size() - f.control_offset);
-        if (n) {
-            ControlTokens{row.ids, *row.control_last_token}.copy({host + used, n},
-                                                                 f.control_offset);
-            auto input = device_ids.slice(0, used, n);
-            copy_bytes_async({input.data, input.bytes(), cuda.device()},
-                             {host + used, input.bytes(), Device::cpu(), true}, cuda);
-            auto counts =
-                device_tensor(*buffers.token_counts).slice(1, row.member.residency.lane.value, 1);
-            ops::increment_token_counts(input, counts, cuda);
-            used += n;
-            f.control_offset += n;
+    if (buffers.token_counts) {
+        while (f.control_row < work.rows.size() && used < capacity) {
+            const auto& row = work.rows[f.control_row];
+            const auto n =
+                std::min<std::size_t>(capacity - used, row.ids.size() - f.control_offset);
+            if (n) {
+                ControlTokens{row.ids, *row.control_last_token}.copy({host + used, n},
+                                                                     f.control_offset);
+                auto input = device_ids.slice(0, used, n);
+                copy_bytes_async({input.data, input.bytes(), cuda.device()},
+                                 {host + used, input.bytes(), Device::cpu(), true}, cuda);
+                auto counts = device_tensor(*buffers.token_counts)
+                                  .slice(1, row.member.residency.lane.value, 1);
+                ops::increment_token_counts(input, counts, cuda);
+                used += n;
+                f.control_offset += n;
+            }
+            if (f.control_offset == row.ids.size()) {
+                ++f.control_row;
+                f.control_offset = 0;
+            }
         }
-        if (f.control_offset == row.ids.size()) {
-            ++f.control_row;
-            f.control_offset = 0;
-        }
+    } else {
+        f.control_row = work.rows.size();
     }
-    gpu_timer.record_result();
-    compute_done.record(cuda.stream());
+    if (parameters.profile->local.pp_size == 1) gpu_timer.record_result();
+    f.compute_done.record(cuda.stream());
     f.phase = ComputePhase::AwaitControl;
 }
 

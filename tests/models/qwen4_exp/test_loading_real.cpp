@@ -42,7 +42,8 @@ void rank_loading(const artifact::Reader& reader, DeviceContext& device, std::ui
     const auto& g           = std::get<q4::execution::GdnProfile>(profile->text.layers[0].mixer);
     require(g.output.n == 2560 && g.output.k == 3072 && profile->local.gdn.key_heads == 8 &&
                 profile->local.gdn.value_heads == 24 && profile->local.qsa.query_heads == 12 &&
-                profile->local.qsa.kv_heads == 1 && profile->text.head.n == 124160 &&
+                profile->local.qsa.kv_heads == 1 && profile->text.head &&
+                profile->text.head->n == 124160 &&
                 profile->text.layers[0].moe.math.routed.experts == 512,
             "rank-local geometry or global routing domain differs");
     for (std::size_t b = 0; b < r.experts.size(); ++b) {
@@ -78,7 +79,7 @@ void rank_loading(const artifact::Reader& reader, DeviceContext& device, std::ui
     if (!load) return;
     auto model = q4::materialize_model(std::move(selected), device);
     q4::execution::Parameters parameters(*model, profile);
-    require(parameters.mtp->head.weight.qdata == parameters.text.head.weight.qdata &&
+    require(parameters.text.head && parameters.mtp->head.weight.qdata == parameters.text.head->weight.qdata &&
                 parameters.mtp->embedding.qdata == parameters.text.embedding.qdata,
             "rank Main/MTP physical sharing");
     for (std::size_t b = 0; b < r.experts.size(); ++b) {
@@ -193,15 +194,15 @@ void check_parameters(const q4::ModelShard& model, const q4::execution::Paramete
                     "expert divisor addressing");
         }
     }
-    require(p.mtp && p.vision && p.mtp->embedding.qdata == p.text.embedding.qdata &&
-                p.mtp->head.weight.qdata == p.text.head.weight.qdata,
+    require(p.mtp && p.vision && p.text.head && p.mtp->embedding.qdata == p.text.embedding.qdata &&
+                p.mtp->head.weight.qdata == p.text.head->weight.qdata,
             "MTP shared matrices");
     require(p.mtp->layer.moe.resident.count == 512 &&
                 p.mtp->layer.moe.profile.routed.ffn.gate_up_policy == ops::LinearPolicy::AllowA8,
             "MTP resident FP8 bank");
     const auto& gdn = std::get<q4::execution::GdnParameters>(p.text.layers[0].mixer);
     require(gdn.convolution.ne[0] == 10240 && gdn.convolution.ne[1] == 4 &&
-                p.text.ple.convolution.ne[0] == 10240,
+                p.text.ple && p.text.ple->convolution.ne[0] == 10240,
             "stored convolution layout");
 }
 

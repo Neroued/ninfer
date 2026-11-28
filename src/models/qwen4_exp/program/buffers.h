@@ -63,6 +63,18 @@ struct BufferLayout {
     std::optional<TensorRegion> sampled_ids, output_counts;
     std::optional<TensorRegion> top1_probabilities, draft_confidences;
     std::optional<TensorRegion> token_counts, sampling, grammar_masks;
+    std::optional<LayoutRegion> pp_send_staging, pp_recv_staging;
+};
+
+struct StageBufferSpec {
+    std::uint32_t gdn_layers = 0;
+    std::uint32_t qsa_layers = 0;
+    std::uint32_t pp_rank    = 0;
+    std::uint32_t pp_size    = 1;
+    bool owns_ple            = true;
+    bool owns_head           = true;
+    bool owns_mtp            = false;
+    bool owns_vision         = false;
 };
 
 [[nodiscard]] MtpBatchLayout history_control_view(const MtpBatchLayout&, std::uint32_t tokens,
@@ -76,4 +88,8 @@ void select_buffer_rows(BufferLayout&, const BufferLayout& backing, std::uint32_
                                         std::uint32_t chunk, std::uint32_t public_tokens,
                                         const GdnConfig&, std::uint32_t local_vocabulary,
                                         std::uint32_t ranks, bool device_ple);
+[[nodiscard]] BufferLayout plan_buffers(LayoutBuilder&, const Config&, const EngineOptions&,
+                                        std::uint32_t chunk, std::uint32_t public_tokens,
+                                        const GdnConfig&, std::uint32_t local_vocabulary,
+                                        std::uint32_t ranks, bool device_ple, StageBufferSpec);
 } // namespace ninfer::models::qwen4_exp

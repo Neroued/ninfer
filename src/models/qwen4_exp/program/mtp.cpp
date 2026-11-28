@@ -169,11 +169,12 @@ void RankProgramImpl::align_mtp(std::span<const WorkRow> rows, std::uint32_t tok
     const auto first    = rows.front().main_frontier;
     const auto skip     = batch == 1 && first == 0 ? 1U : 0U;
     const auto width    = std::max(1U, tokens - skip);
-    const auto rank     = parameters.profile->local.rank;
+    const auto rank     = parameters.profile->local.tp_rank;
     const auto main_columns =
-        compute->sequence ? execution::sequence_parallel_policy(parameters.profile->local.size)
-                                .partition(dimension(tokens), rank)
-                          : TokenPartition(dimension(std::uint64_t(tokens) * batch));
+        compute->sequence && parameters.profile->local.pp_size == 1
+            ? execution::sequence_parallel_policy(parameters.profile->local.size)
+                  .partition(dimension(tokens), rank)
+            : TokenPartition(dimension(std::uint64_t(tokens) * batch));
     const auto history_columns = main_columns.split()
                                      ? TokenPartition(dimension(width), main_columns.ranks, rank)
                                      : TokenPartition(dimension(std::uint64_t(width) * batch));
@@ -250,8 +251,11 @@ void RankProgramImpl::align_packed_mtp() {
     const auto& packed  = *f.packed;
     const auto& buffers = resources.buffers();
     const auto rank     = parameters.profile->local.rank;
-    const auto policy   = execution::sequence_parallel_policy(parameters.profile->local.size);
-    const auto main     = policy.partition(f.tokens, rank);
+    const auto tp_rank  = parameters.profile->local.tp_rank;
+    const auto policy   = parameters.profile->local.pp_size == 1
+                              ? execution::sequence_parallel_policy(parameters.profile->local.size)
+                              : SequenceParallelPolicy{};
+    const auto main     = policy.partition(f.tokens, tp_rank);
     const auto copy     = [&](const Tensor& destination, const Tensor& source) {
         copy_bytes_async({destination.data, destination.bytes(), cuda.device()},
                              {source.data, source.bytes(), cuda.device()}, cuda);

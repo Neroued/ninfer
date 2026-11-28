@@ -96,9 +96,14 @@ struct ScoreWork {
     PhysicalBatchShape shape;
 };
 
+struct ZeroSourceWork {
+    bool auto_retire = true;
+    PhysicalBatchShape shape{};
+};
+
 struct Work {
     ContextActions actions;
-    std::variant<ForwardWork, MtpWork, ContextWork, ScoreWork> operation;
+    std::variant<ForwardWork, MtpWork, ContextWork, ScoreWork, ZeroSourceWork> operation;
 };
 
 struct RowResult {

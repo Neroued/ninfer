@@ -15,17 +15,27 @@ namespace detail {
 class RankProgramImpl;
 }
 
-// Owns one rank's physical execution resources. Work and commits carry already-resolved
-// context identities; logical sequence, checkpoint and allocation ownership stays in Session.
+struct StageParallelBindings {
+    ParallelBinding tensor;
+    ParallelBinding ple;
+    const distributed::Group* pp_prev = nullptr;
+    const distributed::Group* pp_next = nullptr;
+};
+
+// Owns one rank's physical execution resources, mounted on `runtime::stage::StageProgramRuntime`.
+// Work and commits carry already-resolved context identities; logical sequence, checkpoint and
+// allocation ownership stays in Session.
 class RankProgram {
 public:
     RankProgram(const execution::Parameters&, ExecutionPlan, DeviceContext&,
                 const StartupObserver& observer = {}, ParallelBinding = {});
+    RankProgram(const execution::Parameters&, ExecutionPlan, DeviceContext&,
+                const StartupObserver& observer, StageParallelBindings);
     ~RankProgram();
     RankProgram(const RankProgram&)            = delete;
     RankProgram& operator=(const RankProgram&) = delete;
 
-    [[nodiscard]] static constexpr runtime::ExecutionCapacity capacity() noexcept { return {1, 1}; }
+    [[nodiscard]] runtime::ExecutionCapacity capacity() const noexcept;
 
     [[nodiscard]] SessionPlan session_plan() const;
     GraphPreparationSample prepare_execution(GraphPreparationMode = GraphPreparationMode::Complete);
@@ -34,6 +44,7 @@ public:
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
     void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;
     void supply(runtime::ExecutionTicket, runtime::CommandSequence, runtime::DecisionInput&&);
+    [[nodiscard]] bool can_commit(runtime::ExecutionTicket) const noexcept;
     void prepare_commit(runtime::ExecutionTicket, Commit&) const;
     void commit(runtime::ExecutionTicket, runtime::CommandSequence, Commit&&);
     void discard(runtime::ExecutionTicket, runtime::CommandSequence);

@@ -32,6 +32,7 @@ public:
 
     // GPU bodies share the same activation frame in eager execution and graph capture.
     void stem(std::optional<models::vision::EmbeddingView> = {});
+    void normalize_stage_entry();
     [[nodiscard]] bool advance_layer(std::uint32_t layer);
     void mixer(std::uint32_t layer, const QsaSubmit& = {});
     [[nodiscard]] QsaRun local_qsa(std::uint32_t layer);
@@ -41,6 +42,7 @@ public:
     void finish(TextOutputs, Tensor logits = {});
 
     [[nodiscard]] Tensor& block_output() { return roots_.output; }
+    [[nodiscard]] Tensor& stage_residual() { return roots_.residual; }
 
 
 private:

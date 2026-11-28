@@ -22,10 +22,8 @@ public:
         return descriptions_.empty() ? definition_->weight_data() : descriptions_;
     }
 
-    [[nodiscard]] std::span<const moe::ExpertDescription> expert_data() const {
-        return selection_ ? std::span<const moe::ExpertDescription>(
-                                selection_->weights.expert_descriptions)
-                          : std::span<const moe::ExpertDescription>{};
+    [[nodiscard]] std::span<const std::optional<moe::ExpertDescription>> expert_data() const {
+        return expert_descriptions_;
     }
 
     [[nodiscard]] const artifact::MaterializationPlan& materialization() const {
@@ -36,6 +34,10 @@ public:
 
     [[nodiscard]] const std::shared_ptr<const ple::disk::Table>& ple_table_owner() const {
         return ple_;
+    }
+
+    [[nodiscard]] ple::disk::TableGeometry ple_table_geometry() const {
+        return ple_ ? ple_->geometry() : ple::disk::TableGeometry{};
     }
 
 private:
@@ -60,6 +62,7 @@ private:
     std::optional<WeightSelection> selection_;
     std::vector<WeightParent> parents_;
     std::vector<BoundWeight> descriptions_;
+    std::vector<std::optional<moe::ExpertDescription>> expert_descriptions_;
 };
 
 [[nodiscard]] ResolvedLoadPlan resolve_load(const artifact::Reader&,

@@ -172,11 +172,11 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
                 auto rep_exec  = std::make_unique<ReplicaDistributed>(
                     std::move(rep_group), setup.capacity(), std::move(rep_codec),
                     options.max_concurrency, all_obs);
-                const auto& domain = setup.topology().execution_domain(rep.domain_id);
+                const auto& domain = setup.topology().domain_of_replica(rep.replica_id);
                 specs.push_back(ReplicaInstanceSpec<Types>{
                     .replica_id        = rep.replica_id,
-                    .domain_id         = rep.domain_id,
-                    .failure_domain_id = domain.failure_domain_id,
+                    .domain_id         = domain.domain_id,
+                    .failure_domain_id = rep.failure_domain_id,
                     .coupled_ep        = domain.coupled_ep,
                     .pp_size           = rep.pp_size,
                     .executor          = std::move(rep_exec),

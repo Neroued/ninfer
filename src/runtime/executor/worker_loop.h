@@ -389,7 +389,21 @@ private:
                 (void)protocol::envelope(in);
                 bool ready = false;
                 switch (command.message.kind) {
-                case distributed::wire::Kind::Supply:
+                case distributed::wire::Kind::Supply: {
+                    const auto& id = connection_.bootstrap().identity;
+                    if (id.pp.size > 1 && id.pp.rank + 1 < id.pp.size) {
+                        // Non-final PP stages do not sample; acknowledge DecisionConsumed so
+                        // DistributedExecutor unblocks final-stage sampling without blocking PP.
+                        auto input = protocol::decision_input(in);
+                        in.finish();
+                        auto payload = protocol::encode_event<Types>(
+                            DecisionConsumed{envelope.ticket, input.stage, {}}, codec_);
+                        if (payload.size() > budget_.event)
+                            throw std::logic_error("decision ack exceeds prepared event capacity");
+                        connection_.send(distributed::wire::Kind::Event, std::move(payload));
+                        ready = true;
+                        break;
+                    }
                     if (flight->phase != Phase::Decision) break;
                     {
                         auto input = protocol::decision_input(in);
@@ -404,8 +418,18 @@ private:
                         ready         = true;
                     }
                     break;
+                }
                 case distributed::wire::Kind::Commit:
-                    if (flight->phase != Phase::Result) break;
+                    if (flight->phase != Phase::Result) {
+                        const auto& id          = connection_.bootstrap().identity;
+                        const bool non_final_pp = id.pp.size > 1 && id.pp.rank + 1 < id.pp.size;
+                        if (!non_final_pp || flight->phase != Phase::Running) break;
+                        if constexpr (requires { program_.can_commit(envelope.ticket); }) {
+                            if (!program_.can_commit(envelope.ticket)) break;
+                        } else {
+                            break;
+                        }
+                    }
                     {
                         auto commit = codec_.decode_commit(in);
                         in.finish();

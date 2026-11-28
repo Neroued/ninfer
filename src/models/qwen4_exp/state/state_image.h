@@ -15,13 +15,23 @@ struct StateLayout {
     StateImageLayout images;
     LinearAttentionStateLayout gdn;
     QsaTailLayout main_qsa;
-    StateField ple_history, sample_hidden;
+    std::optional<StateField> ple_history, sample_hidden;
     std::optional<StateField> conditioning;
     std::optional<QsaTailLayout> mtp_qsa;
 };
 
+struct StageStateSpec {
+    std::uint32_t gdn_layers = 0;
+    std::uint32_t qsa_layers = 0;
+    bool owns_ple            = true;
+    bool owns_head           = true;
+    bool owns_mtp            = false;
+};
+
 [[nodiscard]] StateLayout plan_state_image(const Config&, const GdnConfig&,
                                            LinearStateDType = LinearStateDType::Float32);
+[[nodiscard]] StateLayout plan_state_image(const Config&, const GdnConfig&, LinearStateDType,
+                                           StageStateSpec);
 
 class StateViews {
 public:

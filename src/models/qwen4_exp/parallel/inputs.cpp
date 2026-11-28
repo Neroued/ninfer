@@ -20,14 +20,18 @@ std::vector<runtime::InputResource>
 ExecutionCodec::prepare_inputs(const Work& work, const distributed::ExecutionTopology& topology) {
     const auto* forward = std::get_if<ForwardWork>(&work.operation);
     if (!forward || !forward->visual || !forward->visual->window.produce) return {};
-    const auto& visual = *forward->visual;
-    if (!visual.input || visual.input->batches.size() != topology.ranks.size())
-        throw std::logic_error("Vision production does not cover the execution ranks");
+    const auto& visual      = *forward->visual;
+    const auto& rep         = topology.replica(replica_id_);
+    const auto stage0_ranks = rep.stage_ranks(0);
+    if (!visual.input || visual.input->batches.size() != stage0_ranks.size())
+        throw std::logic_error("Vision production does not cover the stage-0 execution ranks");
     inputs_.install(visual);
     std::vector<runtime::InputResource> result;
-    for (const auto& rank : topology.ranks) {
-        const auto& batch = visual.input->batches.at(rank.rank);
-        runtime::InputResource resource{rank.rank, visual.window.id, {}, {}, visual.input};
+    result.reserve(stage0_ranks.size());
+    for (std::size_t tp_idx = 0; tp_idx < stage0_ranks.size(); ++tp_idx) {
+        const auto global_rank = stage0_ranks[tp_idx];
+        const auto& batch      = visual.input->batches.at(tp_idx);
+        runtime::InputResource resource{global_rank, visual.window.id, {}, {}, visual.input};
         wire::Encoder out;
         vision::encode_window(out, visual.window);
         out.u32(batch.features);

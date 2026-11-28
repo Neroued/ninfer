@@ -16,6 +16,9 @@ struct GroupExecutionPlan {
 
 [[nodiscard]] GroupExecutionPlan plan_group_execution(const ParallelPlan&,
                                                       std::span<const RankExecutionDescription>);
+[[nodiscard]] GroupExecutionPlan plan_group_execution(const ParallelPlan&,
+                                                      std::span<const RankExecutionDescription>,
+                                                      std::uint32_t replica_id);
 
 class ExecutionCodec {
 public:
@@ -32,6 +35,7 @@ public:
     void validate_decision(const Work&, const runtime::DecisionRequest&,
                            const runtime::DecisionInput&) const;
     void validate_commit(const Work&, const Result&, const Commit&) const;
+    [[nodiscard]] bool is_auto_retire(const Work&) const noexcept;
     [[nodiscard]] runtime::protocol::Scope scope(const Work&,
                                                  const distributed::ExecutionTopology&) const;
     [[nodiscard]] std::vector<runtime::InputResource>
@@ -63,7 +67,7 @@ private:
 
     vision::InputReceiver receiver_;
     std::optional<ReceivingInput> receiving_;
-    std::uint32_t rank_ = 0, ranks_ = 1, max_features_ = 0;
+    std::uint32_t rank_ = 0, ranks_ = 1, replica_id_ = 0, max_features_ = 0;
 };
 
 } // namespace ninfer::models::qwen4_exp

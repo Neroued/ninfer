@@ -13,8 +13,8 @@ bool reached_dead_end(const RowResult& row) {
 }
 } // namespace
 
-void SessionImpl::finish_result(ComputeResult result) {
-    auto& tx = *compute;
+void SessionImpl::finish_result(runtime::ExecutionTicket ticket, ComputeResult result) {
+    auto& tx = *computes.at(ticket.frame.index);
     if (result.rows.size() != tx.members.size())
         throw std::logic_error("Qwen4Exp result changed its membership");
     tx.result.emplace(std::move(result));
@@ -136,7 +136,8 @@ void SessionImpl::finish_result(ComputeResult result) {
 }
 
 void SessionImpl::retire_compute(const runtime::DeviceRetired& event) {
-    auto& tx = *compute;
+    const auto slot = event.ticket.frame.index;
+    auto& tx        = *computes.at(slot);
     for (auto h : tx.members) sequence(h).computing = false;
     if (tx.vision_id) {
         const auto* window = vision_window.current();
@@ -175,7 +176,7 @@ void SessionImpl::retire_compute(const runtime::DeviceRetired& event) {
     }
     if (tx.event) events.push_back(std::move(*tx.event));
     const bool score = tx.kind == Kind::Score;
-    compute.reset();
+    computes.at(slot).reset();
     if (score && scoring) (void)submit_score();
 }
 
@@ -185,11 +186,12 @@ namespace ninfer::models::qwen4_exp {
 
 CommitResult Session::commit(PendingBatch&& batch,
                              std::span<const runtime::CommitDecision> decisions) {
-    auto& p = *impl_;
-    if (!p.compute || batch.ticket_ != p.compute->ticket || batch.members_ != p.compute->members ||
-        !p.compute->result || p.compute->committed || decisions.size() != batch.row_count())
+    auto& p      = *impl_;
+    auto* active = p.find_compute(batch.ticket_);
+    if (!active || batch.members_ != active->members || !active->result || active->committed ||
+        decisions.size() != batch.row_count())
         throw std::logic_error("invalid pending Qwen4Exp transaction");
-    auto& tx = *p.compute;
+    auto& tx = *active;
     for (std::size_t b = 0; b < decisions.size(); ++b) {
         const auto& decision = decisions[b];
         const auto produced  = tx.result->rows[b].tokens.size();
@@ -305,15 +307,14 @@ CommitResult Session::commit(PendingBatch&& batch,
 }
 
 DiscardResult Session::discard(PendingBatch&& batch) noexcept {
-    auto& p = *impl_;
-    if (!p.compute || batch.ticket_ != p.compute->ticket || batch.members_ != p.compute->members ||
-        p.compute->committed)
-        return {};
+    auto& p      = *impl_;
+    auto* active = p.find_compute(batch.ticket_);
+    if (!active || batch.members_ != active->members || active->committed) return {};
     try {
-        p.executor->discard(p.compute->ticket);
-        p.compute->discarded = true;
-        p.compute->committed = true;
-        batch.ticket_        = {};
+        p.executor->discard(active->ticket);
+        active->discarded = true;
+        active->committed = true;
+        batch.ticket_     = {};
         return {runtime::ConsumeStatus::Consumed, batch.row_count()};
     } catch (...) { return {}; }
 }

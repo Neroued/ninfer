@@ -22,19 +22,131 @@ void check_table(context::TableRow row, std::uint32_t pool, const QsaCache& cach
 }
 } // namespace
 
+// --- Qwen4StageKernel forwarding into RankProgramImpl under RAII FrameGuard ---
+
+void Qwen4StageKernel::validate_work(const Work& work, runtime::FrameKind kind) const {
+    owner_.validate_work_impl(work, kind);
+}
+
+bool Qwen4StageKernel::is_auto_retire(const Work& work) const noexcept {
+    if (const auto* z = std::get_if<ZeroSourceWork>(&work.operation)) return z->auto_retire;
+    return false;
+}
+
+Qwen4StageKernel::SlotState
+Qwen4StageKernel::begin_compute(const runtime::ExecutionRequest<ExecutionTypes>& req) {
+    return owner_.begin_compute_frame(req);
+}
+
+runtime::stage::ForwardStepOutcome
+Qwen4StageKernel::advance_forward(SlotState& slot,
+                                  std::deque<runtime::ExecutionEvent<ExecutionTypes>>& out) {
+    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, &out);
+    return owner_.advance_compute_frame(out);
+}
+
+void Qwen4StageKernel::validate_decision(const SlotState& slot,
+                                         const runtime::DecisionInput& input) const {
+    owner_.validate_decision_frame(*slot, input);
+}
+
+void Qwen4StageKernel::supply_decision(SlotState& slot, runtime::CommandSequence command,
+                                       runtime::DecisionInput&& input,
+                                       std::deque<runtime::ExecutionEvent<ExecutionTypes>>&) {
+    slot->decision   = std::move(input);
+    slot->retirement = command;
+}
+
+bool Qwen4StageKernel::result_ready(const SlotState& slot) const {
+    return slot->compute_done.ready();
+}
+
+Result Qwen4StageKernel::collect_result(SlotState& slot) {
+    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
+    return owner_.collect_frame_result();
+}
+
+void Qwen4StageKernel::prepare_commit(const SlotState& slot, const Commit& commit) const {
+    owner_.prepare_commit_frame(*slot, commit);
+}
+
+void Qwen4StageKernel::begin_commit(SlotState& slot, runtime::CommandSequence command,
+                                    Commit&& commit) {
+    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
+    owner_.begin_commit_frame(command, std::move(commit));
+}
+
+bool Qwen4StageKernel::can_discard(const SlotState& slot, runtime::stage::FlightPhase phase) const {
+    if (phase == runtime::stage::FlightPhase::PendingCommit ||
+        phase == runtime::stage::FlightPhase::AwaitResult)
+        return true;
+    return phase == runtime::stage::FlightPhase::Decision && !slot->decision;
+}
+
+void Qwen4StageKernel::begin_discard(SlotState& slot, runtime::CommandSequence command) {
+    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
+    owner_.begin_discard_frame(command);
+}
+
+bool Qwen4StageKernel::retire_ready(const SlotState& slot) const {
+    return owner_.frame_retire_ready(*slot);
+}
+
+RankExecutionObservation Qwen4StageKernel::finish_retire(SlotState& slot) {
+    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
+    return owner_.finish_retire_frame();
+}
+
+Qwen4StageKernel::ContextState
+Qwen4StageKernel::begin_context(const runtime::ExecutionRequest<ExecutionTypes>& req) {
+    return owner_.begin_context_frame(req);
+}
+
+bool Qwen4StageKernel::context_ready(const ContextState& state) const {
+    return owner_.context_frame_ready(state);
+}
+
+std::pair<Result, RankExecutionObservation>
+Qwen4StageKernel::finish_context(ContextState& state) {
+    return owner_.finish_context_frame(state);
+}
+
+void Qwen4StageKernel::drain_device() { owner_.drain_device_impl(); }
+
+RankMemoryUsage Qwen4StageKernel::observe_resources() const { return owner_.observe_resources(); }
+
+void Qwen4StageKernel::reset_measurement_peaks() noexcept { owner_.reset_measurement_peaks(); }
+
+MemorySpan Qwen4StageKernel::input_storage() {
+    return owner_.resources.vision ? owner_.resources.vision->staging() : MemorySpan{};
+}
+
+// --- RankProgramImpl ---
+
 RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan plan,
                                  DeviceContext& d, const StartupObserver& observer,
-                                 ParallelBinding binding)
+                                 StageParallelBindings binding)
     : parameters(p), device(d), cuda(d.execution_view()),
-      resources(p, std::move(plan), d, observer), ple_inputs(d), ple_ready(d), draft_copied(d),
+      resources(p, std::move(plan), d, observer, binding.pp_prev, binding.pp_next),
+      ple_inputs(d), ple_ready(d), draft_copied(d),
       draft_output(resources.plan.pinned_draft_bytes), shape(resources.plan.shape),
-      prefill_timer(d), gpu_timer(d, shape.gpu_timing), compute_done(d), context_done(d),
+      prefill_timer(d), gpu_timer(d, shape.gpu_timing), context_done(d),
       bindings(shape.max_concurrency), input_rows(shape.max_concurrency),
-      mtp_rows(shape.max_concurrency), valid_rows(shape.max_concurrency) {
-    if (binding.group) parallel.emplace(binding);
+      mtp_rows(shape.max_concurrency), valid_rows(shape.max_concurrency),
+      live_frames(std::max<std::size_t>(1U, p.profile->local.pp_size), nullptr) {
+    if (binding.tensor.group) parallel.emplace(binding.tensor);
     if (parameters.profile->local.size != (parallel ? parallel->size() : 1))
         throw std::logic_error("Qwen4Exp Program communication differs from its weight partition");
+    if (binding.ple.group && parameters.profile->local.ple_sharded) ple_parallel.emplace(binding.ple);
+    if (parameters.profile->local.ple_sharded && !ple_parallel)
+        throw std::logic_error("Qwen4Exp DeviceSharded PLE requires its Transfer communicator");
     if (resources.ple_prepare) host_ple = std::make_unique<PlePipeline>(resources, d);
+    const auto& local = parameters.profile->local;
+    const runtime::stage::StageRole role{local.pp_rank, std::max<std::uint32_t>(1U, local.pp_size)};
+    const runtime::ExecutionCapacity cap{std::max<std::uint32_t>(1U, local.pp_size), 1U};
+    runtime_ = std::make_unique<
+        runtime::stage::StageProgramRuntime<ExecutionTypes, Qwen4StageKernel>>(
+        role, cap, Qwen4StageKernel(*this));
 }
 
 RankProgramImpl::~RankProgramImpl() {
@@ -42,6 +154,7 @@ RankProgramImpl::~RankProgramImpl() {
         drain();
     } catch (const std::logic_error&) { std::terminate(); } catch (...) {
     }
+    runtime_.reset();
     graphs.reset();
     for (auto& resident : bindings)
         if (resident) retire_vision(*resident);
@@ -57,6 +170,55 @@ ResidentBinding& RankProgramImpl::binding(runtime::ResidencyId residency) {
 }
 
 void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) const {
+    runtime_->validate_work(work, kind);
+}
+
+void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request) {
+    runtime_->start(std::move(request));
+}
+
+void RankProgramImpl::validate_decision(runtime::ExecutionTicket ticket,
+                                        const runtime::DecisionInput& input) const {
+    runtime_->validate_decision(ticket, input);
+}
+
+void RankProgramImpl::supply(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
+                             runtime::DecisionInput&& input) {
+    runtime_->supply(ticket, command, std::move(input));
+}
+
+bool RankProgramImpl::can_commit(runtime::ExecutionTicket ticket) const noexcept {
+    return runtime_->can_commit(ticket);
+}
+
+void RankProgramImpl::prepare_commit(runtime::ExecutionTicket ticket, Commit& commit) const {
+    runtime_->prepare_commit(ticket, commit);
+}
+
+void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
+                             Commit&& commit) {
+    runtime_->commit(ticket, command, std::move(commit));
+}
+
+bool RankProgramImpl::can_discard(runtime::ExecutionTicket ticket) const {
+    return runtime_->can_discard(ticket);
+}
+
+void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandSequence command) {
+    runtime_->discard(ticket, command);
+}
+
+std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
+    if (host_ple) host_ple->progress();
+    return runtime_->poll();
+}
+
+void RankProgramImpl::drain() {
+    if (runtime_) runtime_->drain();
+    else drain_device_impl();
+}
+
+void RankProgramImpl::validate_work_impl(const Work& work, runtime::FrameKind kind) const {
     WorkContract{shape,
                  parameters.profile->config.text.vocabulary,
                  parameters.profile->public_tokens,
@@ -66,6 +228,7 @@ void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) c
                  resources.plan.batches,
                  resources.plan.decode_routes}
         .validate(work, kind);
+    if (std::holds_alternative<ZeroSourceWork>(work.operation)) return;
     const auto check_resident = [&](const runtime::ExecutionMember& member) {
         const auto& resident = bindings[member.residency.lane.value];
         if (!resident || !same_member(resident->member, member))
@@ -88,10 +251,12 @@ void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) c
             if (!bindings[lane] || bindings[lane]->member.residency != residency)
                 throw std::logic_error("Qwen4Exp release refers to a stale resident");
             released.push_back(lane);
-            if (compute)
-                for (const auto& row : work_rows(compute->request.work))
+            for (const auto* active : live_frames) {
+                if (!active) continue;
+                for (const auto& row : work_rows(active->request.work))
                     if (row.member.residency == residency)
                         throw std::logic_error("Qwen4Exp resident still has live compute");
+            }
         }
         std::sort(released.begin(), released.end());
         const auto is_released = [&](std::uint32_t lane) {
@@ -109,17 +274,15 @@ void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) c
         }
     }
     const auto& actions =
-        kind == runtime::FrameKind::Context ? resources.context_actions : resources.compute_actions;
+        kind == runtime::FrameKind::Context ? resources.context_actions
+                                            : resources.compute_actions_slots_.front();
     actions->validate(local_actions(work.actions, parameters.profile->local.rank));
 }
 
-void RankProgramImpl::validate_decision(runtime::ExecutionTicket ticket,
-                                        const runtime::DecisionInput& input) const {
-    if (!compute || compute->request.ticket != ticket || !compute->decision_requested ||
-        compute->decision || input.stage != 0 || compute->phase == ComputePhase::PendingCommit ||
-        compute->phase == ComputePhase::Retiring)
+void RankProgramImpl::validate_decision_frame(const ComputeFrame& frame,
+                                              const runtime::DecisionInput& input) const {
+    if (!frame.decision_requested || frame.decision || input.stage != 0)
         throw std::logic_error("Qwen4Exp decision does not match the active execution");
-    const auto& frame = *compute;
     std::vector<std::uint32_t> positions(frame.rows.size());
     for (std::size_t b = 0; b < frame.rows.size(); ++b)
         if (frame.rows[b].constrained)
@@ -128,39 +291,23 @@ void RankProgramImpl::validate_decision(runtime::ExecutionTicket ticket,
                            {positions.data(), frame.rows.size()});
 }
 
-void RankProgramImpl::supply(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
-                             runtime::DecisionInput&& input) {
-    if (!compute || compute->request.ticket != ticket)
-        throw std::logic_error("Qwen4Exp decision refers to an inactive execution");
-    compute->decision   = std::move(input);
-    compute->retirement = command;
-}
-
-void RankProgramImpl::prepare_commit(runtime::ExecutionTicket ticket, const Commit& commit) const {
-    if (!compute || compute->request.ticket != ticket ||
-        compute->phase != ComputePhase::PendingCommit)
-        throw std::logic_error("Qwen4Exp commit does not match the pending execution");
-    const auto& frame = *compute;
-    WorkContract{shape,
-                 parameters.profile->config.text.vocabulary,
-                 parameters.profile->public_tokens,
-                 bool(parameters.mtp),
-                 bool(parameters.vision),
-                 parameters.profile->control_token_limit,
-                 resources.plan.batches,
-                 resources.plan.decode_routes}
-        .validate_commit(frame.request.work, frame.result.rows, commit);
+void RankProgramImpl::prepare_commit_frame(const ComputeFrame& frame, const Commit& commit) const {
+    if (frame.zero_source) return;
+    if (parameters.profile->local.owns_head) {
+        WorkContract{shape,
+                     parameters.profile->config.text.vocabulary,
+                     parameters.profile->public_tokens,
+                     bool(parameters.mtp),
+                     bool(parameters.vision),
+                     parameters.profile->control_token_limit,
+                     resources.plan.batches,
+                     resources.plan.decode_routes}
+            .validate_commit(frame.request.work, frame.result.rows, commit);
+    }
     for (const auto& row : commit.rows)
         check_selectors(row.states.at(parameters.profile->local.rank), resources.states->storage());
-    resources.compute_actions->validate(
-        local_actions(commit.actions, parameters.profile->local.rank));
-}
-
-bool RankProgramImpl::can_discard(runtime::ExecutionTicket ticket) const {
-    if (!compute || compute->request.ticket != ticket) return false;
-    return compute->phase == ComputePhase::PendingCommit ||
-           compute->phase == ComputePhase::AwaitResult ||
-           (compute->phase == ComputePhase::Decision && !compute->decision);
+    resources.compute_actions_slot(frame.frame_slot)
+        .validate(local_actions(commit.actions, parameters.profile->local.rank));
 }
 
 } // namespace ninfer::models::qwen4_exp::detail
@@ -169,8 +316,16 @@ namespace ninfer::models::qwen4_exp {
 RankProgram::RankProgram(const execution::Parameters& parameters, ExecutionPlan plan,
                          DeviceContext& device, const StartupObserver& observer,
                          ParallelBinding binding)
+    : RankProgram(parameters, std::move(plan), device, observer,
+                  StageParallelBindings{.tensor = binding}) {}
+
+RankProgram::RankProgram(const execution::Parameters& parameters, ExecutionPlan plan,
+                         DeviceContext& device, const StartupObserver& observer,
+                         StageParallelBindings binding)
     : impl_(std::make_unique<detail::RankProgramImpl>(parameters, std::move(plan), device, observer,
                                                       binding)) {}
+
+runtime::ExecutionCapacity RankProgram::capacity() const noexcept { return impl_->capacity(); }
 
 GraphPreparationSample RankProgram::prepare_execution(GraphPreparationMode mode) {
     return impl_->initialize_graphs(mode);
@@ -201,6 +356,10 @@ void RankProgram::validate_decision(runtime::ExecutionTicket ticket,
 void RankProgram::supply(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
                          runtime::DecisionInput&& input) {
     impl_->supply(ticket, command, std::move(input));
+}
+
+bool RankProgram::can_commit(runtime::ExecutionTicket ticket) const noexcept {
+    return impl_->can_commit(ticket);
 }
 
 void RankProgram::prepare_commit(runtime::ExecutionTicket ticket, Commit& commit) const {
@@ -247,5 +406,4 @@ MemorySpan RankProgram::input_storage() {
 }
 
 void RankProgram::reset_measurement_peaks() noexcept { impl_->reset_measurement_peaks(); }
-
 } // namespace ninfer::models::qwen4_exp

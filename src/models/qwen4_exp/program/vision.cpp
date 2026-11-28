@@ -21,7 +21,7 @@ RankProgramImpl::prepare_vision(const std::optional<qwen::VisionWork>& work, std
     auto& window = *resources.vision;
     if (window.begin(work->window)) {
         if (!work->input) throw std::logic_error("Vision production has no input batch");
-        const auto rank   = parameters.profile->local.rank;
+        const auto rank   = parameters.profile->local.tp_rank;
         const auto& batch = work->input->batches.at(rank);
         std::size_t bytes = 0;
         if (batch.features) {
@@ -37,9 +37,6 @@ RankProgramImpl::prepare_vision(const std::optional<qwen::VisionWork>& work, std
                 encoder.encode(batch, destination, resources.workspace_storage(), window.staging());
         }
         if (parallel) {
-            // PLE reduction uses the producer stream on this same group. Vision encoding can
-            // overlap it, but its broadcast must follow the reduction on every rank.
-            if (!host_ple) ple_ready.wait(cuda.stream());
             for (const auto& block : work->window.plan->outputs) {
                 auto destination = window.output(block.feature_begin, block.token_positions.size());
                 parallel->broadcast(destination, block.rank, cuda);

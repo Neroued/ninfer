@@ -99,18 +99,25 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
     : model(model), profile(std::move(profile)) {
     if (!this->profile) throw std::invalid_argument("Parameters require an execution profile");
     const Prepare p(model, *this->profile);
-    const auto& w  = model.definition().weights();
-    text.embedding = native_weight(model.weight(w.text.embedding).view);
-    text.head      = p.linear({w.text.head});
-    text.final_hc  = p.final_hc(w.text.final_hc);
-    for (std::size_t i = 0; i < w.text.layers.size(); ++i)
-        text.layers.push_back(p.block(w.text.layers[i], this->profile->text.layers.at(i), false));
-    const auto& ple = w.text.ple;
-    text.ple        = {p.linear({ple.key, ple.value}),
-                       {p.hc_norm(ple.norm_key), p.hc_norm(ple.norm_query), p.hc_norm(ple.norm_conv),
-                        this->profile->config.text.norm_epsilon},
-                       p.tensor(ple.convolution)};
-    if (w.mtp) {
+    const auto& w     = model.definition().weights();
+    const auto& local = this->profile->local;
+    if (local.owns_embedding) text.embedding = native_weight(model.weight(w.text.embedding).view);
+    if (local.owns_head) {
+        text.head     = p.linear({w.text.head});
+        text.final_hc = p.final_hc(w.text.final_hc);
+    }
+    for (std::uint32_t i = local.layer_begin; i < local.layer_end; ++i)
+        text.layers.push_back(
+            p.block(w.text.layers[i], this->profile->text.layers.at(i - local.layer_begin), false));
+    if (local.owns_ple) {
+        const auto& ple = w.text.ple;
+        text.ple        = PleParameters{p.linear({ple.key, ple.value}),
+                                        {p.hc_norm(ple.norm_key), p.hc_norm(ple.norm_query),
+                                         p.hc_norm(ple.norm_conv),
+                                         this->profile->config.text.norm_epsilon},
+                                        p.tensor(ple.convolution)};
+    }
+    if (w.mtp && local.owns_mtp) {
         const auto& m = *w.mtp;
         mtp           = {native_weight(model.weight(m.embedding).view),
                          p.linear({m.head}),
@@ -122,6 +129,6 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
                          p.final_hc(m.final_hc),
                          p.history(m.layer)};
     }
-    if (w.vision) vision = qwen::prepare_vision(model.weight_data(), *w.vision);
+    if (w.vision && local.owns_vision) vision = qwen::prepare_vision(model.weight_data(), *w.vision);
 }
 } // namespace ninfer::models::qwen4_exp::execution

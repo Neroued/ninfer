@@ -10,6 +10,7 @@
 
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ninfer::models::qwen4_exp::detail {
 using Image        = context::StateId;
@@ -290,8 +291,8 @@ public:
     void adopt_commit(Sequence&, const ContinuationMetadata&, bool state_written,
                       bool retain_recovery) noexcept;
     void retire_compute(const runtime::DeviceRetired&);
-    void finish_result(ComputeResult);
-    void finish_score(ScoreResult);
+    void finish_result(runtime::ExecutionTicket, ComputeResult);
+    void finish_score(runtime::ExecutionTicket, ScoreResult);
     [[nodiscard]] ResourceReservation reserve_units(std::span<const ExecutionUnit>);
     [[nodiscard]] bool submit_score();
 
@@ -366,8 +367,22 @@ public:
     std::unique_ptr<ContextOperation> operation;
     std::optional<ContextAssessment> pending_maintenance;
     std::optional<PauseReservation> pause_reservation;
-    std::unique_ptr<ComputeTransaction> compute;
+    std::vector<std::unique_ptr<ComputeTransaction>> computes;
+    std::unordered_set<std::uint64_t> zero_source_tickets;
     std::unique_ptr<Scoring> scoring;
+
+    [[nodiscard]] bool any_compute_active() const noexcept {
+        for (const auto& c : computes)
+            if (c) return true;
+        return !zero_source_tickets.empty();
+    }
+
+    [[nodiscard]] ComputeTransaction* find_compute(runtime::ExecutionTicket ticket) const noexcept {
+        const auto slot = ticket.frame.index;
+        if (slot < computes.size() && computes[slot] && computes[slot]->ticket == ticket)
+            return computes[slot].get();
+        return nullptr;
+    }
     std::deque<SessionEvent> events;
     std::vector<runtime::ResidencyId> releases;
     std::optional<runtime::ExecutionTicket> release_ticket;

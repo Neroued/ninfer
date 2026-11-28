@@ -42,7 +42,9 @@ private:
     EngineOptions options_;
     std::shared_ptr<const BatchExecutionPlan> batches_;
     DeviceContext& device_;
-    ParallelBinding binding_;
+    StageParallelBindings binding_;
+    std::optional<distributed::GroupDescription> pp_prev_desc_, pp_next_desc_;
+    ple::disk::TableGeometry ple_geometry_{};
     std::size_t host_reservation_bytes_ = 0;
     bool control_owner_                 = false;
     std::optional<ResolvedLoadPlan> load_;

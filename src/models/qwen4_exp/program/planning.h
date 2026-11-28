@@ -33,6 +33,7 @@ struct ExecutionPlan {
     ple::disk::PrepareOptions ple;
     ple::UploadMemory ple_upload{};
     std::size_t pinned_output_bytes      = 0;
+    std::size_t pinned_output_slot_bytes = 0;
     std::size_t ple_prepare_bytes        = 0;
     std::size_t host_context_bytes       = 0;
     std::size_t pinned_io_bytes          = 0;
@@ -81,5 +82,6 @@ plan_execution(std::shared_ptr<const execution::ModelProfile>, ple::disk::TableG
 
 [[nodiscard]] runtime::ContextCapacityPlan
 describe_execution_capacity(std::shared_ptr<const execution::ModelProfile>, const EngineOptions&,
-                            std::shared_ptr<const BatchExecutionPlan>, DeviceContext&);
+                            std::shared_ptr<const BatchExecutionPlan>, DeviceContext&,
+                            ple::disk::TableGeometry = {});
 } // namespace ninfer::models::qwen4_exp

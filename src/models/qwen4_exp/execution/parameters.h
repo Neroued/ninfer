@@ -60,10 +60,10 @@ struct PleParameters {
 
 struct TextParameters {
     Weight embedding;
-    LinearParameters head;
-    FinalHcParameters final_hc;
+    std::optional<LinearParameters> head;
+    std::optional<FinalHcParameters> final_hc;
     std::vector<BlockParameters> layers;
-    PleParameters ple;
+    std::optional<PleParameters> ple;
 };
 
 struct MtpParameters {

@@ -32,6 +32,10 @@ ExecutionWork ExecutionTypes::describe_work(const Work& work) {
                 result.kind         = ExecutionKind::Score;
                 result.rows         = 1;
                 result.input_tokens = result.scheduled_positions = op.row.ids.size();
+            } else if constexpr (std::is_same_v<T, ZeroSourceWork>) {
+                result.kind         = ExecutionKind::Decode;
+                result.rows         = 0;
+                result.input_tokens = result.scheduled_positions = 0;
             }
         },
         work.operation);
@@ -83,6 +87,7 @@ const PhysicalBatchShape& work_shape(const Work& work) {
 }
 
 void plan_work_batch(Work& work, const BatchExecutionPlan& plan) {
+    if (std::holds_alternative<ZeroSourceWork>(work.operation)) return;
     const auto count = work_rows(work).size();
     if (count > plan.resident_capacity())
         throw std::invalid_argument("Qwen4Exp work exceeds resident capacity");
@@ -149,6 +154,11 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
 }
 
 void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
+    if (std::holds_alternative<ZeroSourceWork>(work.operation)) {
+        if (kind != runtime::FrameKind::Compute)
+            throw std::invalid_argument("Qwen4Exp ZeroSourceWork requires a Compute frame");
+        return;
+    }
     const auto rows     = work_rows(work);
     const auto* forward = std::get_if<ForwardWork>(&work.operation);
     const bool control  = forward && forward->kind == ForwardKind::Control;
@@ -355,6 +365,8 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                     operation.row.constrained)
                     throw std::invalid_argument("invalid Qwen4Exp scoring work");
                 tokens(operation.targets, public_tokens);
+            } else if constexpr (std::is_same_v<T, ZeroSourceWork>) {
+                // Validated above.
             } else {
                 if (kind != runtime::FrameKind::Context || operation.bindings.size() > 1 ||
                     operation.releases.size() > shape.max_concurrency)

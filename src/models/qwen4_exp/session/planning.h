@@ -14,6 +14,7 @@ struct SessionPlan {
     std::shared_ptr<const BatchExecutionPlan> batches;
     context::ContextDirectorySpec context;
     std::uint32_t vision_max_features = 0;
+    std::uint32_t vision_ranks        = 1;
     std::uint32_t checkpoint_interval = 8192;
 
     std::shared_ptr<const speculative::DecodeGraphRoutes> decode_routes;
@@ -22,6 +23,7 @@ struct SessionPlan {
     bool operator==(const SessionPlan& other) const {
         return decode_path == other.decode_path && shape == other.shape &&
                context == other.context && vision_max_features == other.vision_max_features &&
+               vision_ranks == other.vision_ranks &&
                checkpoint_interval == other.checkpoint_interval && batches && other.batches &&
                batches->spec() == other.batches->spec();
     }

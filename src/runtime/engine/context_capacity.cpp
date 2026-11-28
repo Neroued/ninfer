@@ -80,9 +80,9 @@ struct CapacityOwner {
     }
 
     [[nodiscard]] std::size_t metadata_capacity(std::size_t backing) const {
-        return offer.shared_physical_memory
-                   ? usable - backing
-                   : offer.available_host_bytes - offer.plan.fixed_host_bytes;
+        if (offer.shared_physical_memory) return usable - backing;
+        const auto host_used = checked_add(offer.plan.fixed_host_bytes, offer.host_context_bytes);
+        return offer.available_host_bytes - host_used;
     }
 };
 
@@ -121,7 +121,8 @@ std::size_t ContextCapacityPlan::control_bytes(ContextCapacity capacity) const {
 std::vector<ContextCapacityResolution>
 resolve_group_context_capacity(const ContextCapacityPolicy& policy,
                                std::span<const RankCapacityOffer> offers,
-                               std::optional<std::size_t> control_memory_owner) {
+                               std::optional<std::size_t> control_memory_owner,
+                               std::optional<std::size_t> coordinator_host_available_bytes) {
     validate_policy(policy);
     if (offers.empty()) throw std::invalid_argument("Context capacity requires memory owners");
     if (control_memory_owner && *control_memory_owner >= offers.size())
@@ -134,24 +135,48 @@ resolve_group_context_capacity(const ContextCapacityPolicy& policy,
         const auto& offer  = offers[rank];
         auto geometry      = describe_context_pool(offer.plan.records);
         const auto minimum = minimum_bytes(offer.plan, geometry);
-        const auto fixed   = offer.plan.fixed_device_bytes;
+        const auto fixed   = offer.shared_physical_memory
+                                 ? checked_add(offer.plan.fixed_device_bytes, offer.host_context_bytes)
+                                 : offer.plan.fixed_device_bytes;
         const auto usable  = offer.available_bytes > fixed ? offer.available_bytes - fixed : 0;
         const auto selected =
             policy.mode == ContextCapacityMode::Explicit ? policy.explicit_bytes : minimum;
         if (selected < minimum || selected > usable)
             insufficient(rank, offer.plan, geometry, std::min(selected, usable));
-        if (!offer.shared_physical_memory &&
-            offer.plan.fixed_host_bytes > offer.available_host_bytes)
-            throw ContextBudgetError("Context rank " + std::to_string(rank) +
-                                     " fixed Host resources exceed available RAM");
+        if (!offer.shared_physical_memory) {
+            const auto host_used =
+                checked_add(offer.plan.fixed_host_bytes, offer.host_context_bytes);
+            if (host_used > offer.available_host_bytes)
+                throw ContextBudgetError("Context rank " + std::to_string(rank) +
+                                         " fixed Host resources and Host KV exceed available RAM");
+        }
         owners.push_back({offer, std::move(geometry), minimum, usable, selected});
         metadata_total = checked_add(metadata_total, owners.back().metadata(selected));
     }
+    const auto remote_metadata_limit = [&](const CapacityOwner& owner, std::size_t next_meta,
+                                           std::size_t before_meta) -> bool {
+        const auto other = metadata_total - before_meta;
+        if (control_memory_owner) {
+            const auto& control  = owners[*control_memory_owner];
+            const auto remaining = control.metadata_capacity(control.selected);
+            return other <= remaining && next_meta <= remaining - other;
+        }
+        if (coordinator_host_available_bytes) {
+            const auto remaining = *coordinator_host_available_bytes;
+            return other <= remaining && next_meta <= remaining - other;
+        }
+        (void)owner;
+        return true;
+    };
     if (control_memory_owner) {
         const auto& control = owners[*control_memory_owner];
         if (metadata_total > control.metadata_capacity(control.selected))
             throw ContextBudgetError("Context rank " + std::to_string(*control_memory_owner) +
                                      " directory metadata exceeds its available memory");
+    } else if (coordinator_host_available_bytes &&
+               metadata_total > *coordinator_host_available_bytes) {
+        throw ContextBudgetError(
+            "Coordinator directory metadata exceeds available coordinator Host RAM");
     }
 
     if (policy.mode == ContextCapacityMode::Automatic) {
@@ -164,12 +189,8 @@ resolve_group_context_capacity(const ContextCapacityPolicy& policy,
             const auto blocks =
                 largest(owner.minimum / owner.geometry.block_bytes,
                         owner.usable / owner.geometry.block_bytes, [&](std::size_t count) {
-                            if (!control_memory_owner) return true;
-                            const auto& control = owners[*control_memory_owner];
-                            const auto next  = owner.metadata(count * owner.geometry.block_bytes);
-                            const auto other = metadata_total - before;
-                            const auto remaining = control.metadata_capacity(control.selected);
-                            return other <= remaining && next <= remaining - other;
+                            const auto next = owner.metadata(count * owner.geometry.block_bytes);
+                            return remote_metadata_limit(owner, next, before);
                         });
             owner.selected = blocks * owner.geometry.block_bytes;
             metadata_total = checked_add(metadata_total - before, owner.metadata(owner.selected));
@@ -193,7 +214,11 @@ resolve_group_context_capacity(const ContextCapacityPolicy& policy,
     result.reserve(owners.size());
     for (std::size_t rank = 0; rank < owners.size(); ++rank) {
         const auto& owner        = owners[rank];
-        const auto runtime_bytes = checked_add(owner.offer.plan.fixed_device_bytes, owner.selected);
+        const auto fixed_device  = owner.offer.shared_physical_memory
+                                       ? checked_add(owner.offer.plan.fixed_device_bytes,
+                                                     owner.offer.host_context_bytes)
+                                       : owner.offer.plan.fixed_device_bytes;
+        const auto runtime_bytes = checked_add(fixed_device, owner.selected);
         const auto control_bytes = control_memory_owner == rank ? metadata_total : 0;
         const auto device_control = owner.offer.shared_physical_memory ? control_bytes : 0;
         result.push_back({
@@ -202,7 +227,7 @@ resolve_group_context_capacity(const ContextCapacityPolicy& policy,
             .minimum_device_bytes = owner.minimum,
             .block_bytes          = owner.geometry.block_bytes,
             .minimum_runtime_reservation_bytes =
-                checked_add(owner.offer.plan.fixed_device_bytes, owner.minimum),
+                checked_add(fixed_device, owner.minimum),
             .runtime_reservation_bytes     = runtime_bytes,
             .available_after_weights_bytes = owner.offer.available_bytes,
             .planned_slack_bytes   = owner.offer.available_bytes - runtime_bytes - device_control,
@@ -233,6 +258,21 @@ estimate_context_token_capacity(std::span<const ContextCapacityResolution> capac
         if (estimate < tokens) tokens = static_cast<std::uint64_t>(estimate);
     }
     return tokens;
+}
+
+std::uint64_t
+estimate_replica_context_token_capacity(std::span<const ContextCapacityResolution> cluster_capacities,
+                                        std::span<const std::uint32_t> replica_ranks) {
+    if (replica_ranks.empty())
+        throw std::invalid_argument("Replica context capacity requires at least one rank");
+    std::vector<ContextCapacityResolution> subset;
+    subset.reserve(replica_ranks.size());
+    for (const auto rank : replica_ranks) {
+        if (rank >= cluster_capacities.size())
+            throw std::invalid_argument("Replica rank out of range for cluster capacities");
+        subset.push_back(cluster_capacities[rank]);
+    }
+    return estimate_context_token_capacity(subset);
 }
 
 ContextCapacityResolution

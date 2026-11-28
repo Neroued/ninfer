@@ -151,6 +151,12 @@ void RankPreparation::release_resources() {
     }
 }
 
+void RankPreparation::reconfigure(std::span<const std::byte> payload) {
+    if (payload.size() != 1)
+        throw std::invalid_argument("GLM5Next Phase-2 reconfigure payload has invalid size");
+    select_narrow_targets(payload[0] != std::byte{0});
+}
+
 void RankPreparation::select_narrow_targets(bool enabled, GraphMemorySummary measured) {
     if ((enabled && !can_narrow_dflash_targets(options_)) || (instance_ && instance_->program))
         throw std::logic_error("GLM5Next cannot change the decode graph catalog");

@@ -149,12 +149,32 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
         const ContextCapacity capacity{command.u64()};
         const auto planned_control_bytes = command.u64();
         const auto planning_slack        = command.u64();
+        std::span<const std::byte> reconfigure_payload;
+        if (action == PreparationAction::Reconfigure) reconfigure_payload = command.bytes();
         command.finish();
         if (action == PreparationAction::PrepareCommunication) {
             if (!distributed::prepare_communication(connection,
                                                     preparing->communication_requirements(),
                                                     connection.bootstrap().communication_policy))
                 return std::nullopt;
+            report();
+            continue;
+        }
+        if (action == PreparationAction::Reconfigure) {
+            connection.startup_attempt(++attempt);
+            StartupPhaseScope phase(observer, StartupPhase::RuntimeRelease);
+            preparing->release_resources();
+            if constexpr (requires { preparing->reconfigure(reconfigure_payload); }) {
+                preparing->reconfigure(reconfigure_payload);
+            } else {
+                throw std::logic_error("rank preparation does not support Phase-2 reconfiguration");
+            }
+            device.synchronize();
+            failure.clear();
+            entered         = false;
+            accepted        = false;
+            maximum_runtime = SIZE_MAX;
+            phase.complete();
             report();
             continue;
         }
@@ -207,7 +227,6 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
             continue;
         }
         if (action == PreparationAction::Release) {
-            if (!entered) throw std::logic_error("rank has not entered this allocation attempt");
             connection.startup_attempt(++attempt);
             StartupPhaseScope phase(observer, StartupPhase::RuntimeRelease);
             preparing->release_resources();

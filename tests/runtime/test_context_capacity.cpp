@@ -248,6 +248,62 @@ int main() {
     failures += check(host_correction_rejected,
                       "separate Host shortage was treated as reclaimable Device capacity");
 
+    // Distributed Host KV accounting (discrete GPU vs unified memory) — must be budgeted, never
+    // banned at the framework layer.
+    {
+        auto discrete_kv_plan             = plan;
+        discrete_kv_plan.fixed_host_bytes = 400;
+        const std::array discrete_offers{
+            RankCapacityOffer{discrete_kv_plan, budget_bytes, 400 + 2 * block + metadata(10) * 2,
+                              false, 2 * block},
+            RankCapacityOffer{discrete_kv_plan, budget_bytes, 400 + 2 * block, false, 2 * block}};
+        const auto discrete_kv =
+            resolve_group_context_capacity(ContextCapacityPolicy::automatic(), discrete_offers, 0);
+        failures += check(discrete_kv[0].device_bytes == 10 * block &&
+                              discrete_kv[1].device_bytes == 10 * block,
+                          "discrete distributed Host KV unexpectedly reduced VRAM backing");
+        // Exceeding Host RAM with Host KV must fail cleanly via ContextBudgetError.
+        bool host_kv_overflow = false;
+        try {
+            const std::array bad{RankCapacityOffer{discrete_kv_plan, budget_bytes,
+                                                   400 + 2 * block - 1, false, 2 * block}};
+            (void)resolve_group_context_capacity(ContextCapacityPolicy::automatic(), bad, 0);
+        } catch (const ContextBudgetError&) { host_kv_overflow = true; }
+        failures += check(host_kv_overflow, "overflowing discrete Host KV was not rejected");
+
+        // On unified/shared physical memory, Host KV competes directly with the unified pool.
+        const std::array shared_offers{
+            RankCapacityOffer{plan, budget_bytes, SIZE_MAX, true, 2 * block}};
+        const auto shared_kv =
+            resolve_group_context_capacity(ContextCapacityPolicy::automatic(), shared_offers, 0);
+        failures += check(shared_kv[0].device_bytes == 7 * block &&
+                              shared_kv[0].runtime_reservation_bytes == 9 * block + 100,
+                          "shared-memory distributed Host KV was not charged against unified pool");
+    }
+
+    // Headless / remote coordinator (control_memory_owner == nullopt) must still bound total
+    // directory metadata against coordinator Host RAM.
+    {
+        const std::array headless_offers{
+            RankCapacityOffer{plan, 10 * block + 100, SIZE_MAX, false, 0},
+            RankCapacityOffer{plan, 10 * block + 100, SIZE_MAX, false, 0}};
+        const auto exact_meta = metadata(10) + metadata(6);
+        const auto bounded_headless = resolve_group_context_capacity(
+            ContextCapacityPolicy::automatic(), headless_offers, std::nullopt, exact_meta);
+        failures += check(bounded_headless[0].device_bytes == 10 * block &&
+                              bounded_headless[1].device_bytes == 6 * block &&
+                              bounded_headless[0].control_reservation_bytes == 0 &&
+                              bounded_headless[1].control_reservation_bytes == 0,
+                          "headless coordinator Host RAM did not bound multi-rank metadata");
+
+        // Per-replica token capacity estimation on a multi-replica cluster.
+        const std::array<std::uint32_t, 1> rep0{0}, rep1{1};
+        failures += check(estimate_replica_context_token_capacity(bounded_headless, rep0) == 3413 &&
+                              estimate_replica_context_token_capacity(bounded_headless, rep1) ==
+                                  2048,
+                          "per-replica token capacity estimate mismatch");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -46,6 +46,12 @@ bool ParallelStartup::narrow_targets(const EngineOptions& options) const noexcep
     return can_narrow_dflash_targets(options);
 }
 
+std::vector<distributed::wire::Bytes>
+ParallelStartup::reconfigure_requests(const EngineOptions&, bool narrow) const {
+    return std::vector<distributed::wire::Bytes>(
+        parallel_.ranks.size(), distributed::wire::Bytes{std::byte(narrow ? 1 : 0)});
+}
+
 void ParallelStartup::resolve(std::span<const distributed::wire::Payload> descriptions,
                               EngineOptions& options) {
     ranks_.clear();

@@ -21,72 +21,93 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto frontend = setup.frontend(options);
     frontend_phase.complete();
-    std::unique_ptr<distributed::ExecutionGroup> group;
+    auto group = std::make_unique<distributed::ExecutionGroup>(
+        *options.deployment, setup.topology(), options.startup_observer,
+        [](auto rank, std::string_view message) {
+            std::cerr << "[rank " << rank << "] " << message << '\n';
+        });
     std::optional<typename Types::PreparedSession> session;
-    const auto prepare = [&](bool narrow) {
-        group = std::make_unique<distributed::ExecutionGroup>(
-            *options.deployment, setup.topology(), options.startup_observer,
-            [](auto rank, std::string_view message) {
-                std::cerr << "[rank " << rank << "] " << message << '\n';
-            });
-        auto requests = [&] {
-            if constexpr (requires { setup.requests(options, narrow); })
-                return setup.requests(options, narrow);
-            else
-                return setup.requests(options);
-        }();
-        return prepare_execution_group(*group, requests, options.context_capacity,
-                                       options.memory_headroom_bytes, std::chrono::minutes(30),
-                                       {[&](auto descriptions) {
-                                            setup.resolve(descriptions, options);
-                                            session.emplace(setup.session());
-                                        },
-                                        [&] { session.reset(); }});
+    const auto initial_narrow = [&] {
+        if constexpr (requires { setup.narrow_targets(options); })
+            return setup.narrow_targets(options);
+        else
+            return false;
+    }();
+    auto initial_requests = [&] {
+        if constexpr (requires { setup.requests(options, initial_narrow); })
+            return setup.requests(options, initial_narrow);
+        else
+            return setup.requests(options);
+    }();
+    // Two-phase zero-restart startup: Phase 1 loads immutable weights & prepares persistent comms
+    // EXACTLY ONCE; all Phase-2 probes/reconfigurations run in-place via Release/Reconfigure.
+    auto phase1 = prepare_group_phase1(*group, initial_requests, options.memory_headroom_bytes,
+                                       std::chrono::minutes(30));
+    const auto make_control = [&]() -> ControlPreparation {
+        return {[&](auto descriptions) {
+                    setup.resolve(descriptions, options);
+                    session.emplace(setup.session());
+                },
+                [&] { session.reset(); }};
+    };
+    const auto run_phase2 = [&]() {
+        return prepare_group_phase2(*group, phase1, options.context_capacity,
+                                    std::chrono::minutes(30), make_control());
     };
     auto prepared = [&]() -> GroupPreparation {
-        if constexpr (requires { setup.narrow_targets(options); }) {
-            if (!setup.narrow_targets(options)) return prepare(false);
-            const auto requested = options;
-            const auto release = [&] {
-                session.reset();
-                if (group) group->shutdown();
-                group.reset();
-                options = requested;
-            };
-            const auto try_narrow = [&]() -> std::optional<GroupPreparation> {
-                try {
-                    return prepare(true);
-                } catch (const DeviceAllocationError&) {
-                } catch (const distributed::RankDeviceAllocationError&) {
-                } catch (const ContextBudgetError&) {
+        try {
+            if constexpr (requires {
+                              setup.narrow_targets(options);
+                              setup.reconfigure_requests(options, false);
+                          }) {
+                if (!initial_narrow) return run_phase2();
+                const auto requested    = options;
+                const auto switch_mode  = [&](bool narrow) {
+                    session.reset();
+                    options = requested;
+                    release_group_phase2(*group, phase1, std::chrono::minutes(30),
+                                         setup.reconfigure_requests(options, narrow));
+                };
+                const auto try_phase2 = [&]() -> std::optional<GroupPreparation> {
+                    try {
+                        return run_phase2();
+                    } catch (const DeviceAllocationError&) {
+                    } catch (const distributed::RankDeviceAllocationError&) {
+                    } catch (const ContextBudgetError&) {}
+                    return {};
+                };
+                auto narrow = try_phase2();
+                if (!narrow) {
+                    switch_mode(false);
+                    return run_phase2();
                 }
-                release();
-                return {};
-            };
-            auto narrow = try_narrow();
-            if (!narrow) return prepare(false);
-            if (requested.context_capacity.mode == ContextCapacityMode::Explicit)
-                return std::move(*narrow);
-            // A corrected offer is capped by a measured runtime limit. Use a measured
-            // baseline on that path.
-            if (!narrow->attempt &&
-                preserves_group_context_capacity(
-                    narrow->capacities,
-                    group_baseline_capacity_upper_bound(narrow->reports, setup.memory_budgets())))
-                return std::move(*narrow);
+                if (requested.context_capacity.mode == ContextCapacityMode::Explicit)
+                    return std::move(*narrow);
+                if (!narrow->attempt &&
+                    preserves_group_context_capacity(
+                        narrow->capacities,
+                        group_baseline_capacity_upper_bound(narrow->reports,
+                                                            setup.memory_budgets())))
+                    return std::move(*narrow);
 
-            release();
-            auto baseline = prepare(false);
-            if (!preserves_group_context_capacity(narrow->capacities, baseline.capacities))
-                return baseline;
-            release();
-            if (auto rebuilt = try_narrow()) {
-                if (preserves_group_context_capacity(rebuilt->capacities, baseline.capacities))
-                    return std::move(*rebuilt);
-                release();
+                switch_mode(false);
+                auto baseline = run_phase2();
+                if (!preserves_group_context_capacity(narrow->capacities, baseline.capacities))
+                    return baseline;
+                switch_mode(true);
+                if (auto rebuilt = try_phase2()) {
+                    if (preserves_group_context_capacity(rebuilt->capacities, baseline.capacities))
+                        return std::move(*rebuilt);
+                }
+                switch_mode(false);
+                return run_phase2();
             }
+            return run_phase2();
+        } catch (const std::exception& error) {
+            session.reset();
+            group->fail(error.what());
+            throw;
         }
-        return prepare(false);
     }();
     setup.resolve(prepared.layouts, options);
     auto codec = setup.codec();

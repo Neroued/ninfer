@@ -3,30 +3,68 @@
 #include "artifact/reader.h"
 
 #include <algorithm>
+#include <string>
 
 namespace ninfer::models {
+
+WeightSelectionPlan make_default_whole_plan(std::size_t parameter_count,
+                                            std::vector<ParameterAssembly> assemblies,
+                                            std::vector<ExpertWeightPartition> experts,
+                                            std::vector<WeightId> omitted) {
+    std::vector<bool> claimed(parameter_count, false);
+    const auto claim = [&](WeightId id) {
+        if (id.index >= parameter_count)
+            throw std::logic_error("parallel weight plan references out-of-range WeightId " +
+                                   std::to_string(id.index));
+        if (claimed[id.index])
+            throw std::logic_error("parallel weight plan classifies WeightId " +
+                                   std::to_string(id.index) + " more than once");
+        claimed[id.index] = true;
+    };
+    for (const auto& assembly : assemblies)
+        for (const auto& binding : assembly.bindings) claim(binding.parameter);
+    for (const auto& bank : experts)
+        for (const auto parameter : bank.parameters) claim(parameter);
+    for (const auto id : omitted) claim(id);
+
+    WeightSelectionPlan plan;
+    plan.assemblies = std::move(assemblies);
+    plan.experts    = std::move(experts);
+    plan.omitted    = std::move(omitted);
+    for (std::size_t i = 0; i < parameter_count; ++i)
+        if (!claimed[i]) plan.whole.push_back({i});
+    return plan;
+}
 
 SelectedWeights select_weights(const artifact::Reader& reader,
                                std::span<const artifact::ParameterReference> references,
                                std::span<const BoundWeight> descriptions,
-                               std::span<const ParameterAssembly> assemblies,
-                               std::span<const ExpertWeightPartition> experts, Device device) {
+                               const WeightSelectionPlan& plan, Device device) {
     if (descriptions.size() != references.size())
         throw std::logic_error("weight calibration descriptions differ from parameters");
     SelectedWeights out;
     out.bindings.resize(references.size());
-    std::vector<bool> selected(references.size());
+    out.ownership.resize(references.size(), WeightOwnership::Omitted);
+
+    std::vector<bool> assigned(references.size(), false);
     const auto add = [&](artifact::EncodedTensor tensor, std::uint64_t domain = 0) {
         const auto index = out.requests.size();
         out.requests.push_back({std::move(tensor), device, artifact::HostAccess::CpuOnly, domain});
         return index;
     };
-    const auto claim = [&](WeightId parameter) {
-        if (selected.at(parameter.index))
-            throw std::logic_error("parallel plan binds a parameter twice");
-        selected[parameter.index] = true;
+    const auto claim = [&](WeightId parameter, WeightOwnership role) {
+        if (parameter.index >= references.size())
+            throw std::logic_error("parallel weight plan references unknown WeightId " +
+                                   std::to_string(parameter.index));
+        if (assigned[parameter.index])
+            throw std::logic_error("parallel weight plan classifies parameter '" +
+                                   references[parameter.index].name + "' (WeightId " +
+                                   std::to_string(parameter.index) + ") more than once");
+        assigned[parameter.index]      = true;
+        out.ownership[parameter.index] = role;
     };
-    for (const auto& assembly : assemblies) {
+
+    for (const auto& assembly : plan.assemblies) {
         std::vector<artifact::MatrixSlice> slices;
         for (const auto& slice : assembly.slices) {
             if (slice.parameter.index >= references.size())
@@ -35,16 +73,18 @@ SelectedWeights select_weights(const artifact::Reader& reader,
         }
         const auto request = add(artifact::slice_tensor(reader, assembly.shape, slices));
         for (const auto& binding : assembly.bindings) {
-            claim(binding.parameter);
+            claim(binding.parameter, WeightOwnership::Sliced);
             out.bindings[binding.parameter.index] = {binding.shape,
                                                      {{request, binding.begin, binding.end}}};
         }
     }
-    out.experts.resize(experts.size());
-    for (std::size_t bank = 0; bank < experts.size(); ++bank) {
-        const auto& source    = experts[bank].bank;
-        const auto& partition = experts[bank].partition;
-        for (const auto parameter : experts[bank].parameters) claim(parameter);
+
+    out.experts.resize(plan.experts.size());
+    for (std::size_t bank = 0; bank < plan.experts.size(); ++bank) {
+        const auto& source    = plan.experts[bank].bank;
+        const auto& partition = plan.experts[bank].partition;
+        for (const auto parameter : plan.experts[bank].parameters)
+            claim(parameter, WeightOwnership::Expert);
         const auto count        = source.gate_up.layout.region.count;
         const auto hidden       = source.gate_up.layout.columns;
         const auto intermediate = source.down.layout.columns;
@@ -110,16 +150,28 @@ SelectedWeights select_weights(const artifact::Reader& reader,
             {out.requests[gu].tensor.geometry, out.requests[dn].tensor.geometry, count,
              complete ? ops::ExpertSubsetKind::All : ops::ExpertSubsetKind::MaskOnes});
     }
-    for (std::size_t i = 0; i < references.size(); ++i) {
-        if (selected[i]) continue;
-        const auto& reference = references[i];
-        auto& binding         = out.bindings[i];
+
+    for (const auto parameter : plan.whole) {
+        claim(parameter, WeightOwnership::Whole);
+        const auto& reference = references[parameter.index];
+        auto& binding         = out.bindings[parameter.index];
         binding.shape         = reference.shape;
         for (const auto& part : reference.binding.parts)
             binding.parts.push_back(
                 {add(artifact::whole_tensor(reader, part.object)), part.begin, part.end});
     }
+
+    for (const auto parameter : plan.omitted) claim(parameter, WeightOwnership::Omitted);
+
+    for (std::size_t i = 0; i < references.size(); ++i) {
+        if (!assigned[i])
+            throw std::logic_error("parallel weight plan left parameter '" + references[i].name +
+                                   "' (WeightId " + std::to_string(i) + ") unclassified");
+    }
+
+    // Materialize activation calibrations ONLY for parameters owned on this rank.
     for (std::size_t parameter = 0; parameter < descriptions.size(); ++parameter) {
+        if (out.ownership[parameter] == WeightOwnership::Omitted) continue;
         const auto& weight = descriptions[parameter];
         for (std::size_t use = 0; use < weight.uses.size(); ++use) {
             const auto& calibration = weight.uses[use];
@@ -142,14 +194,17 @@ std::vector<BoundWeight> bind_selected_weights(std::span<const BoundWeight> desc
                                                const SelectedWeights& selection,
                                                std::span<const artifact::StorageId> requests,
                                                std::span<const WeightParent> parents) {
-    if (descriptions.size() != selection.bindings.size())
+    if (descriptions.size() != selection.bindings.size() ||
+        descriptions.size() != selection.ownership.size())
         throw std::logic_error("selected weight count differs from bound descriptions");
     std::vector<BoundWeight> out;
     out.reserve(descriptions.size());
     for (std::size_t i = 0; i < descriptions.size(); ++i) {
         auto weight       = descriptions[i];
         const auto& local = selection.bindings[i];
-        if (!local.parts.empty()) {
+        if (selection.ownership[i] == WeightOwnership::Omitted) {
+            weight.view = {};
+        } else if (!local.parts.empty()) {
             weight.view = {local.shape, {}};
             for (const auto& part : local.parts)
                 weight.view.parts.push_back(

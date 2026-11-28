@@ -33,8 +33,10 @@ ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
                                       {m.gate, m.up, m.down},
                                       rank.experts[m.bank.index]};
     }
-    auto selection = select_weights(reader, definition->parameters(), definition->weight_data(),
-                                    rank.assemblies, experts, device);
+    const auto plan = make_default_whole_plan(definition->parameters().size(), rank.assemblies,
+                                              std::move(experts));
+    auto selection  = select_weights(reader, definition->parameters(), definition->weight_data(),
+                                     plan, device);
     auto storage   = artifact::plan_materialization(reader, selection.requests);
     return {reader,
             std::move(definition),

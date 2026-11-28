@@ -31,14 +31,25 @@ struct RankCapacityOffer {
     std::size_t available_bytes      = 0;
     std::size_t available_host_bytes = 0;
     bool shared_physical_memory      = false;
+    // Requested or planned Host KV tier backing bytes on this rank. Accounted against
+    // `available_host_bytes` on discrete GPUs and against the unified pool on shared-memory nodes.
+    std::size_t host_context_bytes = 0;
 };
 
-// Each rank keeps its own backing capacity. The control owner pays for all directories.
+// Each rank keeps its own backing capacity. When `control_memory_owner` is present, that rank
+// pays for all directories (on shared physical memory it competes with device backing; on
+// discrete GPUs it competes with host RAM). When `control_memory_owner` is absent (headless /
+// remote coordinator), `coordinator_host_available_bytes` bounds total directory metadata if set.
 [[nodiscard]] std::vector<ContextCapacityResolution>
 resolve_group_context_capacity(const ContextCapacityPolicy&, std::span<const RankCapacityOffer>,
-                               std::optional<std::size_t> control_memory_owner);
+                               std::optional<std::size_t> control_memory_owner,
+                               std::optional<std::size_t> coordinator_host_available_bytes = {});
 
 [[nodiscard]] std::uint64_t
 estimate_context_token_capacity(std::span<const ContextCapacityResolution> capacities);
+
+[[nodiscard]] std::uint64_t
+estimate_replica_context_token_capacity(std::span<const ContextCapacityResolution> cluster_capacities,
+                                        std::span<const std::uint32_t> replica_ranks);
 
 } // namespace ninfer::runtime

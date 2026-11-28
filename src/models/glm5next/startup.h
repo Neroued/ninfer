@@ -43,6 +43,7 @@ public:
     void prepare(runtime::ContextCapacity, std::size_t available_bytes,
                  std::size_t available_host_bytes);
     void release_resources();
+    void reconfigure(std::span<const std::byte> payload);
     void select_narrow_targets(bool enabled, GraphMemorySummary measured = {});
 
     [[nodiscard]] GraphMemorySummary graph_memory() const noexcept { return graph_memory_; }

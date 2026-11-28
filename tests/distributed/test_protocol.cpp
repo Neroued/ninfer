@@ -353,6 +353,7 @@ void model_preparation() {
     runtime::RankPreparationReport report;
     report.capacity.plan.reference  = {1048576, 2, 9ULL << 30};
     report.capacity.available_bytes = 30ULL << 30;
+    report.capacity.host_context_bytes = 4ULL << 30;
     wire::Encoder capacity_out;
     runtime::encode_preparation_report(capacity_out, report);
     const auto capacity_bytes = std::move(capacity_out).take();
@@ -360,8 +361,25 @@ void model_preparation() {
     const auto reported = runtime::decode_preparation_report(capacity_in);
     capacity_in.finish();
     require(reported.capacity.plan.reference == report.capacity.plan.reference &&
-                reported.capacity.available_bytes == report.capacity.available_bytes,
-            "preparation report lost the model's capacity reference");
+                reported.capacity.available_bytes == report.capacity.available_bytes &&
+                reported.capacity.host_context_bytes == report.capacity.host_context_bytes,
+            "preparation report lost the model's capacity reference or host_context_bytes");
+
+    // Verify optional host_capacity_bytes preserves nullopt vs 0 vs >0 faithfully over the wire.
+    for (const std::optional<std::size_t> val :
+         {std::optional<std::size_t>{}, std::optional<std::size_t>{0},
+          std::optional<std::size_t>{2ULL << 30}}) {
+        EngineOptions opt;
+        opt.context_cache.host_capacity_bytes = val;
+        wire::Encoder enc;
+        models::encode_rank_options(enc, opt);
+        const auto raw = std::move(enc).take();
+        wire::Decoder dec(raw);
+        const auto roundtrip = models::decode_rank_options(dec);
+        dec.finish();
+        require(roundtrip.context_cache.host_capacity_bytes == val,
+                "rank options mangled optional host_capacity_bytes over the wire");
+    }
 
     glm::RankLoadRequest request;
     request.artifact[3]              = std::byte{17};

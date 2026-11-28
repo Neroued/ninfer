@@ -148,7 +148,8 @@ void encode_rank_options(Encoder& out, const EngineOptions& o) {
     out.boolean(o.observability.gpu_timing);
     out.boolean(o.context_cache.enabled);
     out.u32(o.context_cache.checkpoint_interval);
-    out.u64(o.context_cache.host_capacity_bytes.value_or(0));
+    out.boolean(o.context_cache.host_capacity_bytes.has_value());
+    if (o.context_cache.host_capacity_bytes) out.u64(*o.context_cache.host_capacity_bytes);
 }
 
 EngineOptions decode_rank_options(Decoder& in) {
@@ -170,7 +171,10 @@ EngineOptions decode_rank_options(Decoder& in) {
     o.observability.gpu_timing          = in.boolean();
     o.context_cache.enabled             = in.boolean();
     o.context_cache.checkpoint_interval = in.u32();
-    o.context_cache.host_capacity_bytes = in.u64();
+    if (in.boolean())
+        o.context_cache.host_capacity_bytes = in.u64();
+    else
+        o.context_cache.host_capacity_bytes.reset();
     return o;
 }
 

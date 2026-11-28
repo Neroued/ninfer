@@ -6,6 +6,10 @@ ninfer_add_test(ninfer_sequence_parallel_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sequence_parallel.cpp"
   LIBRARIES ninfer_model_execution)
 
+ninfer_add_test(ninfer_parallel_weights_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_parallel_weights.cpp"
+  LIBRARIES ninfer_model_execution ninfer_artifact ninfer::json)
+
 ninfer_add_test(ninfer_qwen_frontend_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/qwen/test_frontend.cpp"
   NEEDS_SOURCE_DIR

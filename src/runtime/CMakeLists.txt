@@ -1,5 +1,8 @@
 add_library(ninfer_runtime_support STATIC
+  context/plane.cpp
   domain/reactor.cpp
+  domain/step_planner.cpp
+  router/cluster_router.cpp
   engine/context_cache/context_cost.cpp
   engine/context_cache/context_cost_defaults.cpp
   engine/context_cache/capture_policy.cpp

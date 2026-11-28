@@ -169,7 +169,7 @@ private:
                     throw std::logic_error("scoring measurement received an unsettled result");
                 }
                 instance_.executor->flush();
-                std::this_thread::yield();
+                instance_.executor->wait_for_activity(std::chrono::milliseconds(5));
             }
             instance_.executor->measure(request.command);
             publish();
@@ -251,7 +251,7 @@ private:
                             publish();
                             next_observation = now + 100'000'000;
                         }
-                        std::this_thread::yield();
+                        instance_.executor->wait_for_activity(std::chrono::milliseconds(5));
                     }
                 }
                 ++scoring_.completed_jobs;

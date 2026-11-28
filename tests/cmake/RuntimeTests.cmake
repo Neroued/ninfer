@@ -18,6 +18,14 @@ ninfer_add_test(ninfer_context_capacity_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_context_capacity.cpp"
   LIBRARIES ninfer_runtime_support)
 
+ninfer_add_test(ninfer_cluster_router_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_cluster_router.cpp"
+  LIBRARIES ninfer_runtime_support)
+
+ninfer_add_test(ninfer_domain_planner_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_domain_planner.cpp"
+  LIBRARIES ninfer_runtime_support)
+
 ninfer_add_test(ninfer_sampling_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sampling_defaults.cpp"
   LIBRARIES ninfer_engine ninfer_core)

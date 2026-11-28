@@ -19,6 +19,9 @@ if(NINFER_ENABLE_DISTRIBUTED AND NINFER_BUILD_ENGINE)
   ninfer_add_test(ninfer_hol_free_protocol_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hol_free_protocol.cpp"
     LIBRARIES ninfer_runtime_distributed)
+  ninfer_add_test(ninfer_domain_cluster_e2e_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_domain_cluster_e2e.cpp"
+    LIBRARIES ninfer_runtime_distributed)
   ninfer_add_test(ninfer_distributed_protocol_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_protocol.cpp"
     LIBRARIES ninfer_runtime_distributed ninfer_model_control)

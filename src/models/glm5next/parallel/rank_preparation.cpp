@@ -16,23 +16,28 @@ RankLoadRequest request(std::span<const std::byte> payload,
     auto r = decode_rank_load(in);
     in.finish();
     if (r.rank.rank != identity.rank || r.rank.size != identity.tp.size ||
-        identity.tp.rank != identity.rank || identity.ep.size != r.rank.ep_size ||
-        identity.ep.rank != (r.rank.ep_size == 1 ? 0U : r.rank.rank) ||
-        identity.adp.size != r.rank.size || identity.adp.rank != identity.rank ||
-        identity.dp.size != 1 || identity.pp.size != 1)
+        r.rank.tp_rank != identity.tp.rank || r.rank.ep_size != identity.ep.size ||
+        r.rank.ep_rank != identity.ep.rank || r.rank.adp_size != identity.adp.size ||
+        r.rank.adp_rank != identity.adp.rank || r.rank.dp_size != identity.dp.size ||
+        r.rank.dp_rank != identity.dp.rank || r.rank.pp_size != identity.pp.size ||
+        r.rank.pp_rank != identity.pp.rank)
         throw std::invalid_argument("GLM5Next rank plan differs from worker identity");
+    if (identity.pp.size != 1 || (identity.tp.size != 1 && identity.tp.size != 2) ||
+        identity.adp.size != identity.tp.size ||
+        (identity.ep.size != 1 && identity.ep.size != identity.tp.size))
+        throw std::invalid_argument(
+            "GLM5Next worker execution supports PP=1 with TP1/ADP1 or TP2/ADP2 (EP1 or EP=TP)");
     r.options.startup_observer = observer;
     return r;
 }
 
 ContextCommunication context_group(const distributed::ExecutionTopology& topology,
+                                   const distributed::RankIdentity& identity,
                                    distributed::CommunicationContext& communication) {
-    if (topology.ranks.size() == 1) return {};
-    const auto role = std::find_if(topology.roles.begin(), topology.roles.end(),
-                                   [](const auto& r) { return r.role == "context"; });
-    if (role == topology.roles.end())
-        throw std::invalid_argument("GLM5Next context group is absent");
-    const auto& group = topology.group(role->group);
+    if (identity.adp.size <= 1) return {};
+    const auto gid = topology.role_group("context", identity.rank);
+    if (!gid) throw std::invalid_argument("GLM5Next context group is absent");
+    const auto& group = topology.group(*gid);
     return {&communication.group(group.id), group.members};
 }
 
@@ -44,7 +49,8 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
                                  distributed::CommunicationContext& communication,
                                  const StartupObserver& observer)
     : RankPreparation(reader, request(payload, identity, observer), device,
-                      context_group(topology, communication)) {
+                      context_group(topology, identity, communication)) {
+    const auto& rep = topology.replica_of(identity.rank);
     const WorkContract contract{plan_.shape,
                                 plan_.batches,
                                 plan_.profile->config.text.vocabulary,
@@ -53,14 +59,14 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
                                 0,
                                 plan_.profile->control_token_limit};
     memory_.host_reservation_bytes +=
-        runtime::protocol::work_payload_memory(contract.payload_capacity(topology.ranks.size()),
-                                               {1, 1}, topology.ranks.size(), control_owner_);
-    const auto role = std::find_if(topology.roles.begin(), topology.roles.end(),
-                                   [](const auto& r) { return r.role == "tensor"; });
-    if (role == topology.roles.end())
-        throw std::invalid_argument("GLM5Next tensor group is absent");
-    const auto& group = topology.group(role->group);
-    binding_          = {&communication.group(group.id), group.index(topology.output_rank)};
+        runtime::protocol::work_payload_memory(contract.payload_capacity(rep.ranks.size()),
+                                               {1, 1}, rep.ranks.size(), control_owner_);
+    if (identity.tp.size > 1) {
+        const auto gid = topology.role_group("tensor", identity.rank);
+        if (!gid) throw std::invalid_argument("GLM5Next tensor group is absent");
+        const auto& group = topology.group(*gid);
+        binding_          = {&communication.group(group.id), group.index(rep.output_rank)};
+    }
 }
 
 ExecutionCodec RankPreparation::codec(const distributed::ExecutionTopology& topology) const {

@@ -26,7 +26,9 @@ public:
     [[nodiscard]] bool narrow_targets(const EngineOptions&) const noexcept;
     void resolve(std::span<const distributed::wire::Payload>, EngineOptions&);
     [[nodiscard]] PreparedSession session() const;
+    [[nodiscard]] PreparedSession replica_session(std::uint32_t replica_id) const;
     [[nodiscard]] Codec codec() const;
+    [[nodiscard]] Codec replica_codec(std::uint32_t replica_id) const;
     [[nodiscard]] std::vector<RankSnapshot> observations() const;
     [[nodiscard]] std::vector<RankMemoryBudget> memory_budgets() const;
 

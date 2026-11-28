@@ -45,9 +45,11 @@ struct PreparedContext {
 // Combines local record specifications; capacities remain independent. Construction of the
 // resulting directory is owned by the coordinator and precedes execution activation.
 [[nodiscard]] context::ContextDirectorySpec
-plan_group_context(const ParallelPlan&, std::span<const RankResourceDescription>);
+plan_group_context(const ParallelPlan&, std::span<const RankResourceDescription>,
+                   std::uint32_t replica_id = 0);
 
 [[nodiscard]] PreparedContext prepare_context(const ParallelPlan&,
-                                              std::span<const RankResourceDescription>);
+                                              std::span<const RankResourceDescription>,
+                                              std::uint32_t replica_id = 0);
 
 } // namespace ninfer::models::glm5next

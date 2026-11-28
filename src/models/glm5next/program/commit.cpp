@@ -8,10 +8,15 @@
 #include <algorithm>
 
 namespace ninfer::models::glm5next::detail {
-void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
-                             Commit&& commit) {
-    prepare_commit(ticket, commit);
+void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commit&& commit) {
     auto& f = *compute;
+    if (f.zero_source) {
+        compute_done.record(cuda.stream());
+        f.retirement = command;
+        f.phase      = ComputePhase::Retiring;
+        return;
+    }
+    prepare_commit_frame(f, commit);
     timer.resolve();
     f.release_vision    = std::any_of(commit.rows.begin(), commit.rows.end(),
                                       [](const auto& row) { return row.terminal; });

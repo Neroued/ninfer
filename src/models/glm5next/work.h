@@ -84,9 +84,14 @@ struct ScoreWork {
     BatchPlan batch;
 };
 
+struct ZeroSourceWork {
+    bool auto_retire = true;
+    BatchPlan batch;
+};
+
 struct Work {
     ContextActions actions;
-    std::variant<ForwardWork, SpeculativeWork, ContextWork, ScoreWork> operation;
+    std::variant<ForwardWork, SpeculativeWork, ContextWork, ScoreWork, ZeroSourceWork> operation;
 };
 
 struct RowResult {

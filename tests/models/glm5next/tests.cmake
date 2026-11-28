@@ -75,6 +75,18 @@ add_test(NAME ninfer_glm5next_session_test
     $<TARGET_FILE:ninfer_glm5next_session_test>)
 set_tests_properties(ninfer_glm5next_session_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
 
+add_executable(ninfer_glm5next_parallel_plan_test "${CMAKE_CURRENT_LIST_DIR}/test_parallel_plan.cpp")
+ninfer_test_includes(ninfer_glm5next_parallel_plan_test)
+target_link_libraries(ninfer_glm5next_parallel_plan_test PRIVATE ninfer_model_execution ninfer_model_control ninfer_model_loading)
+if(NINFER_ENABLE_DISTRIBUTED)
+  target_compile_definitions(ninfer_glm5next_parallel_plan_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
+endif()
+add_test(NAME ninfer_glm5next_parallel_plan_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_loading.py"
+    $<TARGET_FILE:ninfer_glm5next_parallel_plan_test>)
+set_tests_properties(ninfer_glm5next_parallel_plan_test PROPERTIES
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 60)
+
 if(NINFER_ENABLE_DISTRIBUTED)
   ninfer_add_test(ninfer_glm5next_dynamic_speculation_real_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_speculation_real.cpp"

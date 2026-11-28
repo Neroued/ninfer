@@ -18,8 +18,9 @@ Frontend ParallelStartup::frontend(const EngineOptions& options) const {
 std::vector<distributed::wire::Bytes> ParallelStartup::requests(const EngineOptions& options,
                                                                 bool narrow_targets) const {
     std::vector<distributed::wire::Bytes> payloads;
+    const auto tp      = parallel_.ranks.front().size;
     const auto batches = make_batch_execution_spec(
-        options.max_concurrency, parallel_.ranks.size(),
+        options.max_concurrency, tp,
         options.use_cuda_graph && options.purpose == EnginePurpose::Generation);
     const auto control =
         std::find_if(parallel_.ranks.begin(), parallel_.ranks.end(), [&](const auto& r) {
@@ -60,18 +61,25 @@ void ParallelStartup::resolve(std::span<const distributed::wire::Payload> descri
         ranks_.push_back(decode_rank_resources(in));
         in.finish();
     }
-    (void)plan_group_context(parallel_, ranks_);
+    for (const auto& rep : parallel_.topology.replicas)
+        (void)plan_group_context(parallel_, ranks_, rep.replica_id);
     options.prefill_chunk                     = ranks_.front().shape.prefill_chunk;
     options.context_cache.host_capacity_bytes = 0;
     checkpoint_interval_                      = options.context_cache.checkpoint_interval;
 }
 
-PreparedSession ParallelStartup::session() const {
-    return prepare_session(definition_, prepare_context(parallel_, ranks_), checkpoint_interval_);
+PreparedSession ParallelStartup::session() const { return replica_session(0); }
+
+PreparedSession ParallelStartup::replica_session(std::uint32_t replica_id) const {
+    return prepare_session(definition_, prepare_context(parallel_, ranks_, replica_id),
+                           checkpoint_interval_);
 }
 
-ParallelStartup::Codec ParallelStartup::codec() const {
-    return {*definition_, ranks_.front(), parallel_.topology};
+ParallelStartup::Codec ParallelStartup::codec() const { return replica_codec(0); }
+
+ParallelStartup::Codec ParallelStartup::replica_codec(std::uint32_t replica_id) const {
+    const auto& rep = parallel_.topology.replica(replica_id);
+    return {*definition_, ranks_.at(rep.output_rank), parallel_.topology};
 }
 
 std::vector<RankSnapshot> ParallelStartup::observations() const {
@@ -87,7 +95,7 @@ std::vector<RankMemoryBudget> ParallelStartup::memory_budgets() const {
 }
 
 std::string ParallelStartup::prefill_signature(std::uint32_t chunk) const {
-    return glm5next::prefill_signature(*definition_, chunk, parallel_.ranks.size(),
+    return glm5next::prefill_signature(*definition_, chunk, parallel_.ranks.front().size,
                                        parallel_.ranks.front().ep_size);
 }
 } // namespace ninfer::models::glm5next

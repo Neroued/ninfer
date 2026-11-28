@@ -91,8 +91,20 @@ struct ModelProfile {
     LoadOptions options;
 
     struct LocalGeometry {
-        std::uint32_t rank, size;
+        std::uint32_t rank        = 0; // replica-local TP/ADP rank [0, size)
+        std::uint32_t size        = 1; // TP size
         IndexRange kda_heads, vocabulary, dense_intermediate, shared_intermediate;
+        std::uint32_t global_rank = 0;
+        std::uint32_t world_size  = 1;
+        std::uint32_t tp_rank     = 0;
+        std::uint32_t ep_rank     = 0;
+        std::uint32_t ep_size     = 1;
+        std::uint32_t dp_rank     = 0;
+        std::uint32_t dp_size     = 1;
+        std::uint32_t pp_rank     = 0;
+        std::uint32_t pp_size     = 1;
+        std::uint32_t adp_rank    = 0;
+        std::uint32_t adp_size    = 1;
     } local;
 
     std::uint32_t public_tokens;

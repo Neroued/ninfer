@@ -152,6 +152,7 @@ void SessionImpl::cleanup() noexcept {
             if (compute->completion) compute->completion->fail_after_drain();
             compute.reset();
         }
+        zero_source_tickets.clear();
         if (operation) operation->migration.fail_after_drain();
         cancel_operation();
         scoring.reset();
@@ -375,6 +376,12 @@ std::optional<SessionEvent> Session::poll() {
                             }
                         } else if (p.compute && p.compute->ticket == value.ticket) {
                             p.retire_compute(value);
+                        } else if (auto it = std::find(p.zero_source_tickets.begin(),
+                                                       p.zero_source_tickets.end(), value.ticket);
+                                   it != p.zero_source_tickets.end()) {
+                            p.zero_source_tickets.erase(it);
+                            p.events.push_back({value.ticket, {},
+                                                runtime::ExecutionComplete{value.execution, 0}});
                         } else {
                             throw std::logic_error("retirement belongs to another execution");
                         }

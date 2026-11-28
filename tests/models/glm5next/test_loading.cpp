@@ -351,11 +351,13 @@ void packed_prefill_inputs(const glm::execution::Parameters& parameters, DeviceC
     forward.rows[1].sample            = true;
     forward.sample                    = glm::SampleKind::FirstToken;
 
+    std::unique_ptr<glm::detail::ComputeFrame> probe_frame;
     const auto prepare = [&](const glm::ForwardWork& prefill) {
         glm::Work work{{}, prefill};
         glm::prepare_batch(work, *rank.contract().batches);
         rank.contract().validate(work, runtime::FrameKind::Compute);
-        rank.compute = std::make_unique<glm::detail::ComputeFrame>();
+        probe_frame  = std::make_unique<glm::detail::ComputeFrame>();
+        rank.compute = probe_frame.get();
         rank.compute->result.rows.resize(prefill.rows.size());
         rank.prepare_packed_inputs(std::get<glm::ForwardWork>(work.operation));
         device.synchronize();
@@ -396,12 +398,14 @@ void packed_prefill_inputs(const glm::execution::Parameters& parameters, DeviceC
     glm::prepare_batch(hit, *rank.contract().batches);
     rank.bindings[cached.member.residency.lane.value] = cached.member;
     rank.validate_work(hit, runtime::FrameKind::Compute);
-    rank.compute.reset();
+    rank.compute = nullptr;
+    probe_frame.reset();
     const runtime::ExecutionTicket ticket{{1}, 1, {runtime::FrameKind::Compute, 0, 1}};
     rank.start({ticket, {1}, std::move(hit)});
     const auto event = rank.poll();
     require(event && std::holds_alternative<runtime::DecisionNeeded>(*event) &&
-                rank.compute->tokens == 0 && rank.compute->result.rows[0].processed == 0,
+                rank.live_compute && rank.live_compute->tokens == 0 &&
+                rank.live_compute->result.rows[0].processed == 0,
             "non-visual cache hit did not enter packed sampling");
     device.synchronize();
     std::vector<std::uint16_t> hidden(text.hidden);

@@ -83,10 +83,11 @@ const BatchPlan& work_batch(const Work& work) {
 }
 
 void prepare_batch(Work& work, const BatchExecutionPlan& plan) {
+    if (std::holds_alternative<ZeroSourceWork>(work.operation)) return;
     std::visit(
         [&](auto& operation) {
             using T = std::decay_t<decltype(operation)>;
-            if constexpr (!std::is_same_v<T, ContextWork>) {
+            if constexpr (!std::is_same_v<T, ContextWork> && !std::is_same_v<T, ZeroSourceWork>) {
                 const bool decode = [&] {
                     if constexpr (std::is_same_v<T, ForwardWork>)
                         return operation.kind == ForwardKind::Ordinary;
@@ -106,6 +107,10 @@ const context::ContextActions& local_actions(const ContextActions& actions, std:
 
 ExecutionWork ExecutionTypes::describe_work(const Work& work) {
     ExecutionWork out;
+    if (std::holds_alternative<ZeroSourceWork>(work.operation)) {
+        out.kind = ExecutionKind::Decode;
+        return out;
+    }
     if (const auto* f = std::get_if<ForwardWork>(&work.operation)) {
         out.speculative = f->speculative;
         out.kind        = f->kind == ForwardKind::Prefill   ? ExecutionKind::Prefill
@@ -163,6 +168,10 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
 }
 
 void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
+    if (std::holds_alternative<ZeroSourceWork>(work.operation)) {
+        require(kind == runtime::FrameKind::Compute, "ZeroSource requires Compute frame");
+        return;
+    }
     if (const auto* c = std::get_if<ContextWork>(&work.operation)) {
         require(kind == runtime::FrameKind::Context && c->bindings.size() <= 1 &&
                     c->releases.size() <= shape.max_concurrency,

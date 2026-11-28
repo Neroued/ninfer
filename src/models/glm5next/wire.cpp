@@ -244,12 +244,15 @@ void encode_work(Encoder& out, const Work& work, std::uint32_t rank) {
                 }
                 out.u64(v.releases.size());
                 for (auto id : v.releases) residency(out, id);
-            } else {
+            } else if constexpr (std::is_same_v<T, ScoreWork>) {
                 out.u8(4);
                 batch(out, v.batch);
                 row(out, v.row);
                 integers(out, v.targets);
                 out.u32(v.first_target_column);
+            } else {
+                out.u8(5);
+                out.boolean(v.auto_retire);
             }
         },
         work.operation);
@@ -302,6 +305,12 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         v.targets             = integers<TokenId>(in);
         v.first_target_column = in.u32();
         work.operation        = std::move(v);
+        break;
+    }
+    case 5: {
+        ZeroSourceWork v;
+        v.auto_retire  = in.boolean();
+        work.operation = std::move(v);
         break;
     }
     default:

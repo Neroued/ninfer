@@ -336,6 +336,7 @@ public:
     std::optional<PauseReservation> pause_reservation;
     models::vision::Window vision_window;
     std::unique_ptr<ComputeTransaction> compute;
+    std::vector<runtime::ExecutionTicket> zero_source_tickets;
     std::unique_ptr<Scoring> scoring;
     std::deque<SessionEvent> events;
     std::vector<runtime::ResidencyId> releases;

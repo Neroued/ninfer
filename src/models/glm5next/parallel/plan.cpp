@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <stdexcept>
 
 namespace ninfer::models::glm5next {
 namespace {
@@ -11,66 +12,125 @@ std::uint32_t dimension(std::uint64_t value) {
     return static_cast<std::uint32_t>(value);
 }
 
-RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::uint32_t rank,
-                   std::uint32_t ep_size) {
-    const auto& c = definition.config().text;
-    const auto& w = definition.weights();
+std::uint32_t vocabulary_alignment(std::uint32_t vocabulary, std::uint32_t tp_size) noexcept {
+    if (tp_size <= 1) return 1U;
+    return (vocabulary >= 128U * tp_size && vocabulary % 128U == 0) ? 128U : 1U;
+}
+
+RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::RankIdentity& id,
+                         std::uint32_t world_size, std::uint32_t replica_id,
+                         std::uint32_t domain_id, distributed::StageLayerRange stage_layers) {
+    const auto& c       = definition.config().text;
+    const auto& w       = definition.weights();
+    const auto tp_size  = id.tp.size;
+    const auto tp_rank  = id.tp.rank;
+    const auto ep_size  = id.ep.size;
+    const auto ep_rank  = id.ep.rank;
+    const auto pp_size  = id.pp.size;
+    const auto pp_rank  = id.pp.rank;
+    const auto adp_size = id.adp.size;
+    const auto adp_rank = id.adp.rank;
+
     RankPlan p;
-    p.rank                = rank;
-    p.size                = size;
-    p.ep_size             = ep_size;
-    p.kda_heads           = partition_range(c.kda.heads, size, rank);
-    p.vocabulary          = partition_range(c.vocabulary, size, rank);
-    p.dense_intermediate  = partition_range(c.dense_intermediate, size, rank);
-    p.shared_intermediate = partition_range(dimension(c.moe.shared_intermediate()), size, rank);
-    if (const auto& draft = definition.config().draft) {
-        p.draft = {partition_range(c.hidden, size, rank),
-                   partition_range(draft->attention.num_attention_heads, size, rank),
-                   partition_range(draft->attention.num_key_value_heads, size, rank),
-                   partition_range(draft->intermediate_size, size, rank)};
+    p.rank           = id.rank;
+    p.world_size     = world_size;
+    p.size           = tp_size;
+    p.tp_rank        = tp_rank;
+    p.ep_rank        = ep_rank;
+    p.ep_size        = ep_size;
+    p.dp_rank        = id.dp.rank;
+    p.dp_size        = id.dp.size;
+    p.pp_rank        = pp_rank;
+    p.pp_size        = pp_size;
+    p.adp_rank       = adp_rank;
+    p.adp_size       = adp_size;
+    p.replica_id     = replica_id;
+    p.domain_id      = domain_id;
+    p.layer_begin    = stage_layers.begin;
+    p.layer_end      = stage_layers.end;
+    p.owns_embedding = (pp_rank == 0);
+    p.owns_vision    = w.vision.has_value() && (pp_rank == 0);
+    p.owns_head      = (pp_rank + 1 == pp_size);
+    p.owns_mtp       = w.mtp.has_value() && (pp_rank + 1 == pp_size);
+    p.owns_draft     = w.draft.has_value() && (pp_rank + 1 == pp_size);
+
+    p.kda_heads = partition_range(c.kda.heads, tp_size, tp_rank);
+    const auto v_align = vocabulary_alignment(c.vocabulary, tp_size);
+    p.vocabulary =
+        p.owns_head ? partition_vocabulary_range(c.vocabulary, tp_size, tp_rank, v_align)
+                    : IndexRange{0, 0};
+    p.dense_intermediate  = partition_range(c.dense_intermediate, tp_size, tp_rank);
+    p.shared_intermediate = partition_range(dimension(c.moe.shared_intermediate()), tp_size, tp_rank);
+    if (const auto& draft = definition.config().draft; draft && p.owns_draft) {
+        p.draft = {partition_range(c.hidden, tp_size, tp_rank),
+                   partition_range(draft->attention.num_attention_heads, tp_size, tp_rank),
+                   partition_range(draft->attention.num_key_value_heads, tp_size, tp_rank),
+                   partition_range(draft->intermediate_size, tp_size, tp_rank)};
     }
-    const auto experts = partition_range(c.moe.experts, ep_size, ep_size == 1 ? 0 : rank);
+
+    const auto main_placement = expert_placement_for_layer(c, ep_size, tp_size, tp_rank);
+    const auto main_experts   = expert_partition_for_rank(main_placement, ep_rank);
+
     p.experts.resize(definition.expert_banks().size());
-    for (auto& bank : p.experts) {
-        bank.ids.resize(experts.size);
-        std::iota(bank.ids.begin(), bank.ids.end(), experts.begin);
-        bank.intermediate =
-            partition_range(c.moe.intermediate, size / ep_size, ep_size == 1 ? rank : 0);
+    for (std::uint32_t layer = p.layer_begin; layer < p.layer_end; ++layer) {
+        if (const auto* m = std::get_if<MoeWeights>(&w.text.layers[layer].ffn)) {
+            p.experts.at(m->bank.index) = main_experts;
+        }
     }
-    if (size == 1) return p;
+    if (p.owns_mtp) {
+        // Under cross-replica coupled EP (ep > tp), keep the MTP draft layer replica-local
+        // (ep_mtp = tp) so per-replica speculative drafting never deadlocks across replicas.
+        const auto mtp_ep_size  = (ep_size > tp_size) ? tp_size : ep_size;
+        const auto mtp_ep_rank  = (ep_size > tp_size) ? tp_rank : ep_rank;
+        const auto mtp_place    = expert_placement_for_layer(c, mtp_ep_size, tp_size, tp_rank);
+        p.experts.at(w.mtp->moe.bank.index) = expert_partition_for_rank(mtp_place, mtp_ep_rank);
+    }
+
+    if (tp_size == 1) return p;
 
     const auto rows =
         [&](std::initializer_list<std::pair<WeightId, bool>> weights) -> ParameterAssembly& {
         ParameterAssembly a;
         std::uint64_t n = 0, k = 0;
-        for (const auto& [id, split] : weights) {
-            const auto& shape = definition.parameter(id).shape;
+        for (const auto& [wid, split] : weights) {
+            const auto& shape = definition.parameter(wid).shape;
             k                 = shape.at(1);
             const auto r =
-                partition_range(dimension(shape.at(0)), split ? size : 1, split ? rank : 0);
-            a.slices.push_back({id, r.begin, 0, r.size, k, n, 0});
-            a.bindings.push_back({id, {r.size, k}, n * k, (n + r.size) * k});
+                partition_range(dimension(shape.at(0)), split ? tp_size : 1, split ? tp_rank : 0);
+            a.slices.push_back({wid, r.begin, 0, r.size, k, n, 0});
+            a.bindings.push_back({wid, {r.size, k}, n * k, (n + r.size) * k});
             n += r.size;
         }
         a.shape = {n, k};
         p.assemblies.push_back(std::move(a));
         return p.assemblies.back();
     };
-    const auto columns = [&](WeightId id) {
-        const auto& shape = definition.parameter(id).shape;
+    const auto vocab_rows = [&](WeightId wid) {
+        const auto& shape = definition.parameter(wid).shape;
+        const auto k      = shape.at(1);
+        const auto r      = p.vocabulary;
+        ParameterAssembly a;
+        a.shape = {r.size, k};
+        a.slices.push_back({wid, r.begin, 0, r.size, k, 0, 0});
+        a.bindings.push_back({wid, {r.size, k}, 0, std::uint64_t(r.size) * k});
+        p.assemblies.push_back(std::move(a));
+    };
+    const auto columns = [&](WeightId wid) {
+        const auto& shape = definition.parameter(wid).shape;
         const auto n      = shape.size() == 1 ? 1 : shape.at(0);
-        const auto r      = partition_range(dimension(shape.back()), size, rank);
+        const auto r      = partition_range(dimension(shape.back()), tp_size, tp_rank);
         ParameterAssembly a;
         a.shape = shape.size() == 1 ? artifact::Shape{r.size} : artifact::Shape{n, r.size};
-        a.slices.push_back({id, 0, r.begin, n, r.size});
-        a.bindings.push_back({id, a.shape, 0, n * r.size});
+        a.slices.push_back({wid, 0, r.begin, n, r.size});
+        a.bindings.push_back({wid, a.shape, 0, n * r.size});
         p.assemblies.push_back(std::move(a));
     };
     const auto dense = [&](const DenseWeights& d) {
         rows({{d.gate, true}, {d.up, true}});
         columns(d.down);
     };
-    for (const auto& layer : w.text.layers) {
+    for (std::uint32_t layer_idx = p.layer_begin; layer_idx < p.layer_end; ++layer_idx) {
+        const auto& layer = w.text.layers[layer_idx];
         if (const auto* k = std::get_if<KdaWeights>(&layer.mixer)) {
             rows({{k->query, true}, {k->key, true}, {k->value, true}});
             rows({{k->beta, true}, {k->forget_a, false}, {k->gate_a, false}});
@@ -81,10 +141,10 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
             columns(k->dt_bias);
             ParameterAssembly conv;
             const auto width = c.kda.width();
-            const auto local = width / size;
+            const auto local = width / tp_size;
             conv.shape       = {c.kda.conv_width, 3 * local};
             for (std::uint64_t field = 0; field < 3; ++field)
-                conv.slices.push_back({k->convolution, 0, field * width + rank * local,
+                conv.slices.push_back({k->convolution, 0, field * width + tp_rank * local,
                                        c.kda.conv_width, local, 0, field * local});
             conv.bindings.push_back(
                 {k->convolution, conv.shape, 0, std::uint64_t(c.kda.conv_width) * 3 * local});
@@ -95,12 +155,12 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
         else
             dense(std::get<MoeWeights>(layer.ffn).shared);
     }
-    rows({{w.text.head, true}});
-    if (w.mtp) {
+    if (p.owns_head) vocab_rows(w.text.head);
+    if (p.owns_mtp) {
         dense(w.mtp->moe.shared);
-        rows({{w.mtp->head, true}});
+        vocab_rows(w.mtp->head);
     }
-    if (w.draft) {
+    if (p.owns_draft) {
         rows({{w.draft->feature_projection, true}});
         for (const auto& layer : w.draft->layers) {
             const auto& a    = layer.attention;
@@ -114,45 +174,72 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
             columns(a.output);
             dense(layer.mlp);
         }
-        rows({{w.draft->output_head, true}});
+        vocab_rows(w.draft->output_head);
     }
     return p;
 }
 
 } // namespace
 
+ExpertPlacementTable expert_placement_for_layer(const TextConfig& c, std::uint32_t ep_size,
+                                                std::uint32_t tp_size, std::uint32_t tp_rank) {
+    const std::uint32_t tp_expert_parts = (ep_size < tp_size) ? (tp_size / ep_size) : 1U;
+    const std::uint32_t tp_expert_rank  = tp_rank % tp_expert_parts;
+    return make_uniform_expert_placement(c.moe.experts, c.moe.intermediate, ep_size,
+                                         tp_expert_parts, tp_expert_rank);
+}
+
 RankPlan plan_single_rank(const ModelDefinition& definition) {
-    return rank_plan(definition, 1, 0, 1);
+    distributed::RankIdentity id;
+    const auto total_layers = static_cast<std::uint32_t>(definition.config().text.layers.size());
+    return build_rank_plan(definition, id, 1, 0, 0, {0, total_layers});
 }
 
 ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOptions& deployment) {
-    const auto& o   = deployment.parallel;
-    const auto size = static_cast<std::uint32_t>(deployment.ranks.size());
-    if ((size != 1 && size != 2) || o.tp != size || (o.ep != 1 && o.ep != size) || o.adp != size ||
-        o.dp != 1 || o.pp != 1)
-        throw std::invalid_argument(
-            "GLM5Next weight placement supports one rank or TP2/ADP2 with EP1 or EP2 and DP1/PP1");
-    ParallelPlan out;
-    for (const auto& r : deployment.ranks) {
-        out.ranks.push_back(rank_plan(definition, size, r.rank, o.ep));
-        std::uint32_t local = 0;
-        for (const auto& other : deployment.ranks)
-            if (other.node == r.node && other.rank < r.rank) ++local;
-        out.topology.ranks.push_back({r.rank,
-                                      r.node,
-                                      local,
-                                      r.device,
-                                      {r.rank, size},
-                                      {o.ep == 1 ? 0U : r.rank, o.ep},
-                                      {0, 1},
-                                      {0, 1},
-                                      {r.rank, size}});
+    const auto& o           = deployment.parallel;
+    const auto& c           = definition.config().text;
+    const auto total_layers = static_cast<std::uint32_t>(c.layers.size());
+    if (!o.pp || o.pp > total_layers)
+        throw std::invalid_argument("GLM5Next PP stage count must be in [1, total_layers]");
+
+    std::vector<distributed::StageLayerRange> stage_layers(o.pp);
+    for (std::uint32_t stage = 0; stage < o.pp; ++stage) {
+        const auto r        = partition_pipeline_layers(total_layers, o.pp, stage);
+        stage_layers[stage] = {r.begin, r.begin + r.size};
     }
-    std::sort(out.ranks.begin(), out.ranks.end(),
-              [](const auto& a, const auto& b) { return a.rank < b.rank; });
-    std::sort(out.topology.ranks.begin(), out.topology.ranks.end(),
-              [](const auto& a, const auto& b) { return a.rank < b.rank; });
-    std::uint64_t identity = 14695981039346656037ULL;
+
+    ParallelPlan out;
+    out.topology = distributed::build_cluster_topology(deployment, stage_layers);
+
+    distributed::StandardRoleOptions role_opts;
+    role_opts.include_tensor     = true;
+    role_opts.include_expert     = true;
+    role_opts.include_attention  = true;
+    role_opts.include_vocabulary = true;
+    role_opts.include_vision     = definition.weights().vision.has_value();
+    role_opts.include_context    = (o.adp > 1);
+    role_opts.include_ple        = false;
+    role_opts.include_pipeline   = (o.pp > 1);
+    distributed::add_standard_roles(out.topology, role_opts);
+
+    const auto world_size = static_cast<std::uint32_t>(out.topology.ranks.size());
+    out.ranks.reserve(world_size);
+    for (const auto& id : out.topology.ranks) {
+        const auto& rep    = out.topology.replica_of(id.rank);
+        const auto& domain = out.topology.domain_of_replica(rep.replica_id);
+        out.ranks.push_back(build_rank_plan(definition, id, world_size, rep.replica_id,
+                                            domain.domain_id, stage_layers.at(id.pp.rank)));
+    }
+
+    const auto v_align = vocabulary_alignment(c.vocabulary, o.tp);
+    for (const auto& rep : out.topology.replicas) {
+        std::vector<IndexRange> vocab_slices;
+        for (auto r : rep.stage_ranks(o.pp - 1)) vocab_slices.push_back(out.ranks.at(r).vocabulary);
+        validate_vocabulary_partition(c.vocabulary, vocab_slices, v_align);
+    }
+
+    // Mix artifact + topology + rank-local placement into a deterministic plan identity.
+    std::uint64_t identity = out.topology.compute_digest();
     const auto mix         = [&](std::uint64_t value) {
         for (unsigned i = 0; i < 8; ++i) {
             identity ^= (value >> (i * 8)) & 255;
@@ -160,14 +247,16 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
         }
     };
     for (const auto byte : definition.artifact_id()) mix(std::to_integer<unsigned>(byte));
-    mix(size);
-    mix(o.ep);
     mix(definition.options().vision);
     mix(static_cast<std::uint64_t>(definition.options().purpose));
     mix(static_cast<std::uint64_t>(definition.options().speculative));
     mix(static_cast<std::uint64_t>(definition.options().proposal_head));
     for (const auto& rank : out.ranks) {
         mix(rank.rank);
+        mix(rank.layer_begin);
+        mix(rank.layer_end);
+        mix(rank.vocabulary.begin);
+        mix(rank.vocabulary.size);
         for (const auto& bank : rank.experts) {
             mix(bank.intermediate.begin);
             mix(bank.intermediate.size);
@@ -175,12 +264,6 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
         }
     }
     out.topology.plan = identity ? identity : 1;
-    if (size > 1) {
-        out.topology.groups.push_back({0, {0, 1}});
-        out.topology.groups.push_back({1, {0, 1}, distributed::GroupUsage::PeerExchange});
-        out.topology.roles = {{"tensor", 0},     {"expert", 0}, {"attention", 0},
-                              {"vocabulary", 0}, {"vision", 0}, {"context", 1}};
-    }
     out.topology.validate(deployment);
     return out;
 }

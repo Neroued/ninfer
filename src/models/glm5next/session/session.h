@@ -456,6 +456,7 @@ public:
     [[nodiscard]] std::uint32_t decode_frontier(SequenceHandle) const;
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_control(std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t stride);
+    [[nodiscard]] std::optional<runtime::ExecutionTicket> start_zero_source(bool auto_retire = true);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_score(PreparedPrompt&&,
                                                                       std::uint32_t first_target);
     [[nodiscard]] std::optional<SessionEvent> poll();

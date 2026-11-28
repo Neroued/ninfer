@@ -21,13 +21,16 @@ ExecutionCodec::prepare_inputs(const Work& work, const distributed::ExecutionTop
     const auto* forward = std::get_if<ForwardWork>(&work.operation);
     if (!forward || !forward->visual || !forward->visual->window.produce) return {};
     const auto& visual = *forward->visual;
-    if (!visual.input || visual.input->batches.size() != topology.ranks.size())
+    const auto& rep = topology.replica(replica_id_);
+    const auto stage0 = rep.stage_ranks(0);
+    if (!visual.input || visual.input->batches.size() != stage0.size())
         throw std::logic_error("Vision production does not cover the execution ranks");
     inputs_.install(visual);
     std::vector<runtime::InputResource> result;
-    for (const auto& rank : topology.ranks) {
-        const auto& batch = visual.input->batches.at(rank.rank);
-        runtime::InputResource resource{rank.rank, visual.window.id, {}, {}, visual.input};
+    for (std::size_t tp = 0; tp < stage0.size(); ++tp) {
+        const auto global_rank = stage0[tp];
+        const auto& batch      = visual.input->batches.at(tp);
+        runtime::InputResource resource{global_rank, visual.window.id, {}, {}, visual.input};
         wire::Encoder out;
         models::vision::encode_window(out, visual.window);
         out.u32(batch.features);

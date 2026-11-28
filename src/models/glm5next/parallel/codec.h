@@ -22,6 +22,7 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> receive_input(distributed::wire::Kind,
                                                              std::span<const std::byte>);
 
+    [[nodiscard]] bool is_auto_retire(const Work&) const noexcept;
     void validate_work(const Work&, runtime::FrameKind) const;
     void validate_decision(const Work&, const runtime::DecisionRequest&,
                            const runtime::DecisionInput&) const;
@@ -44,7 +45,8 @@ private:
     VisionInputBindings inputs_;
     models::vision::InputReceiver receiver_;
     std::optional<ReceivingInput> receiving_;
-    std::uint32_t rank_ = 0, ranks_ = 1;
+    std::uint32_t rank_ = 0, ranks_ = 1, replica_id_ = 0;
+    std::vector<std::uint32_t> rank_to_local_;
     WorkContract contract_;
     runtime::protocol::ControlBudget budget_;
     runtime::protocol::Scope scope_;

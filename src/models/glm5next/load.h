@@ -22,6 +22,10 @@ public:
         return selection_.expert_descriptions;
     }
 
+    [[nodiscard]] std::span<const WeightOwnership> weight_ownership() const noexcept {
+        return selection_.ownership;
+    }
+
     [[nodiscard]] const artifact::MaterializationPlan& materialization() const {
         return materialization_;
     }

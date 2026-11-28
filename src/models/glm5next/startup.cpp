@@ -171,12 +171,12 @@ RankResourceDescription RankPreparation::describe() const {
         throw std::logic_error("GLM5Next resources have not been prepared");
     const auto& p = instance_->program->plan();
     const auto& c = p.capacity;
-    RankResourceDescription out{.rank    = p.profile->local.rank,
+    RankResourceDescription out{.rank    = p.profile->local.global_rank,
                                 .shape   = p.shape,
                                 .batches = p.batches->spec(),
                                 .state   = describe_state(p.state),
                                 .context = describe_context(p)};
-    out.observation.rank     = out.rank;
+    out.observation.rank     = p.profile->local.global_rank;
     out.observation.hardware = device_.properties().name;
     out.observation.memory   = instance_->program->observe_resources();
 
@@ -222,7 +222,7 @@ Startup::Startup(const artifact::Reader& reader, const artifact::Reader& rank,
         throw artifact::ArtifactError("GLM5Next local artifact differs from coordinator");
     rank_ = options.deployment ? plan_parallel(*definition_, *options.deployment).ranks.at(0)
                                : plan_single_rank(*definition_);
-    if (rank_.size != 1) throw std::invalid_argument("GLM5Next local startup requires one rank");
+    if (rank_.world_size != 1) throw std::invalid_argument("GLM5Next local startup requires one rank");
 }
 
 Frontend Startup::frontend(const EngineOptions& options) const {

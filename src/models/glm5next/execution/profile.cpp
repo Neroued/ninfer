@@ -179,12 +179,23 @@ std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition& defini
     auto out                 = std::make_shared<ModelProfile>();
     out->config              = definition.config();
     out->options             = definition.options();
-    out->local               = {rank.rank,
+    out->local               = {rank.tp_rank,
                                 rank.size,
                                 rank.kda_heads,
                                 rank.vocabulary,
                                 rank.dense_intermediate,
-                                rank.shared_intermediate};
+                                rank.shared_intermediate,
+                                rank.rank,
+                                rank.world_size,
+                                rank.tp_rank,
+                                rank.ep_rank,
+                                rank.ep_size,
+                                rank.dp_rank,
+                                rank.dp_size,
+                                rank.pp_rank,
+                                rank.pp_size,
+                                rank.adp_rank,
+                                rank.adp_size};
     out->public_tokens       = definition.resources().text.public_token_count;
     out->control_token_limit = definition.resources().text.control_tokens->size();
     const auto& c            = out->config.text;

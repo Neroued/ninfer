@@ -7,6 +7,7 @@
 #include "models/glm5next/program/program.h"
 #include "ninfer/ops/sampling.h"
 #include "runtime/observability/gpu_timing.h"
+#include "runtime/stage/stage_runtime.h"
 
 #include <deque>
 
@@ -53,6 +54,9 @@ struct ComputeFrame {
     bool sequence = false, timed_prefill = false, counts_pending = false;
     bool head_ready     = false;
     bool release_vision = false;
+    bool zero_source    = false;
+    bool score_ready    = false;
+    bool decision_primed = false;
 
     [[nodiscard]] std::span<const std::uint32_t> sampling_members() const noexcept {
         return packed ? packed->sampled_members : physical.members;
@@ -64,6 +68,62 @@ struct ContextFrame {
     bool submitted = false;
 };
 
+class RankProgramImpl;
+
+struct FrameGuard {
+    ComputeFrame*& slot_ref;
+    ComputeFrame* prev_slot;
+    std::deque<runtime::ExecutionEvent<ExecutionTypes>>*& events_ref;
+    std::deque<runtime::ExecutionEvent<ExecutionTypes>>* prev_events;
+
+    FrameGuard(ComputeFrame*& slot, ComputeFrame* next,
+               std::deque<runtime::ExecutionEvent<ExecutionTypes>>*& ev,
+               std::deque<runtime::ExecutionEvent<ExecutionTypes>>* next_ev) noexcept
+        : slot_ref(slot), prev_slot(slot), events_ref(ev), prev_events(ev) {
+        slot_ref   = next;
+        events_ref = next_ev;
+    }
+
+    ~FrameGuard() noexcept {
+        slot_ref   = prev_slot;
+        events_ref = prev_events;
+    }
+};
+
+class Glm5StageKernel {
+public:
+    using SlotState    = std::unique_ptr<ComputeFrame>;
+    using ContextState = std::unique_ptr<ContextFrame>;
+
+    explicit Glm5StageKernel(RankProgramImpl& owner) noexcept : owner_(owner) {}
+
+    void validate_work(const Work&, runtime::FrameKind) const;
+    [[nodiscard]] bool is_auto_retire(const Work&) const noexcept;
+    [[nodiscard]] SlotState begin_compute(const runtime::ExecutionRequest<ExecutionTypes>&);
+    [[nodiscard]] runtime::stage::ForwardStepOutcome
+    advance_forward(SlotState&, std::deque<runtime::ExecutionEvent<ExecutionTypes>>& out);
+    void validate_decision(const SlotState&, const runtime::DecisionInput&) const;
+    void supply_decision(SlotState&, runtime::CommandSequence, runtime::DecisionInput&&,
+                         std::deque<runtime::ExecutionEvent<ExecutionTypes>>& out);
+    [[nodiscard]] bool result_ready(const SlotState&) const;
+    [[nodiscard]] Result collect_result(SlotState&);
+    void prepare_commit(const SlotState&, const Commit&) const;
+    void begin_commit(SlotState&, runtime::CommandSequence, Commit&&);
+    [[nodiscard]] bool can_discard(const SlotState&, runtime::stage::FlightPhase) const;
+    void begin_discard(SlotState&, runtime::CommandSequence);
+    [[nodiscard]] bool retire_ready(const SlotState&) const;
+    [[nodiscard]] RankExecutionObservation finish_retire(SlotState&);
+    [[nodiscard]] ContextState begin_context(const runtime::ExecutionRequest<ExecutionTypes>&);
+    [[nodiscard]] bool context_ready(const ContextState&) const;
+    [[nodiscard]] std::pair<Result, RankExecutionObservation> finish_context(ContextState&);
+    void drain_device();
+    [[nodiscard]] RankMemoryUsage observe_resources() const;
+    void reset_measurement_peaks() noexcept;
+
+private:
+    RankProgramImpl& owner_;
+};
+
 class RankProgramImpl {
 public:
     RankProgramImpl(const execution::Parameters&, std::unique_ptr<Resources>, DeviceContext&,
@@ -73,14 +133,29 @@ public:
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
     void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;
     void supply(runtime::ExecutionTicket, runtime::CommandSequence, runtime::DecisionInput&&);
-    void prepare_commit(runtime::ExecutionTicket, const Commit&) const;
+    [[nodiscard]] bool can_commit(runtime::ExecutionTicket) const noexcept;
+    void prepare_commit(runtime::ExecutionTicket, Commit&) const;
     void commit(runtime::ExecutionTicket, runtime::CommandSequence, Commit&&);
     void discard(runtime::ExecutionTicket, runtime::CommandSequence);
     bool can_discard(runtime::ExecutionTicket) const;
     std::optional<runtime::ExecutionEvent<ExecutionTypes>> poll();
     void drain();
-    void advance_compute();
-    void advance_context();
+
+    // StageKernel implementation hooks:
+    void validate_work_impl(const Work&, runtime::FrameKind) const;
+    [[nodiscard]] std::unique_ptr<ComputeFrame>
+    begin_compute_frame(const runtime::ExecutionRequest<ExecutionTypes>&);
+    [[nodiscard]] runtime::stage::ForwardStepOutcome advance_compute_frame();
+    void validate_decision_frame(const ComputeFrame&, const runtime::DecisionInput&) const;
+    [[nodiscard]] Result collect_frame_result();
+    void prepare_commit_frame(const ComputeFrame&, const Commit&) const;
+    void begin_commit_frame(runtime::CommandSequence, Commit&&);
+    void begin_discard_frame(runtime::CommandSequence);
+    [[nodiscard]] RankExecutionObservation finish_retire_frame();
+    [[nodiscard]] std::unique_ptr<ContextFrame>
+    begin_context_frame(const runtime::ExecutionRequest<ExecutionTypes>&);
+    [[nodiscard]] std::pair<Result, RankExecutionObservation> finish_context_frame(ContextFrame&);
+    void drain_device_impl();
     [[nodiscard]] std::optional<models::vision::EmbeddingView>
     prepare_vision(const std::optional<vision::Work>&, std::uint32_t begin, std::uint32_t tokens);
     void collect_vision_timing();
@@ -176,14 +251,15 @@ public:
     std::unique_ptr<GraphInputs> graph_inputs;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
     GraphMemorySummary graph_memory;
-    std::unique_ptr<ComputeFrame> compute;
-    std::unique_ptr<ContextFrame> context;
+    ComputeFrame* compute                                           = nullptr;
+    std::deque<runtime::ExecutionEvent<ExecutionTypes>>* active_events = nullptr;
+    ComputeFrame* live_compute                                      = nullptr;
     std::vector<std::optional<runtime::ExecutionMember>> bindings;
-    std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
     runtime::ExecutionGpuTimer timer;
     std::optional<CudaEventTimer> prefill_timer;
     CudaCompletionEvent compute_done, context_done, drafts_done;
     std::size_t lifetime_peak = 0;
     bool drained              = false;
+    std::unique_ptr<runtime::stage::StageProgramRuntime<ExecutionTypes, Glm5StageKernel>> runtime_;
 };
 } // namespace ninfer::models::glm5next::detail

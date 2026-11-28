@@ -76,6 +76,7 @@ public:
     }
 protected:
     void observe_execution(const ExecutionSample& sample) {
+        if (sample.work.rows == 0) return;
         accumulate(execution_statistics_, sample);
         if (sample.work.kind == ExecutionKind::Decode)
             decode_statistics_.at(sample.work.rows - 1).observe(sample);

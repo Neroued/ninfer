@@ -9,6 +9,7 @@
 #include "models/qwen4_exp/ple/upload.h"
 #include "runtime/engine/context_capacity.h"
 #include "models/common/graph_preparation.h"
+#include "models/common/moe/distributed_moe.h"
 #include "models/common/moe/schedule.h"
 #include "models/common/batch.h"
 #include "models/common/speculative/round_plan.h"
@@ -30,6 +31,8 @@ struct ExecutionPlan {
     PersistentLayout persistent;
     execution::WorkspacePlan workspace;
     std::shared_ptr<const moe::Plan> moe;
+    std::optional<moe::DistributedMoeConfig> distributed_moe;
+    moe::DistributedMoeMemory distributed_moe_memory{};
     ple::disk::PrepareOptions ple;
     ple::UploadMemory ple_upload{};
     std::size_t pinned_output_bytes      = 0;

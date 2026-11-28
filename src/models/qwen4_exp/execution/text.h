@@ -7,6 +7,7 @@
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/state/state_image.h"
 #include "models/qwen4_exp/state/kv_cache.h"
+#include "models/common/moe/distributed_moe.h"
 #include "models/common/moe/schedule.h"
 #include "models/common/parallel_execution.h"
 
@@ -16,7 +17,8 @@ struct TextExecution {
     MemoryArena& workspace;
     const StateViews& states;
     const QsaCache& cache;
-    moe::Schedule* experts = nullptr;
+    moe::Schedule* experts                 = nullptr;
+    moe::DistributedMoeBackend* distributed_moe = nullptr;
     Tensor qsa_raw_records, qsa_coordinate_records, ple_records;
     ParallelExecution* parallel = nullptr;
     // A preceding producer may use the same communicator on its own stream.

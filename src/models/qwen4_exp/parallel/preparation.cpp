@@ -43,6 +43,11 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
         const auto& group = topology.group(*gid);
         binding_.ple      = {&communication.group(group.id), 0U};
     }
+    if (identity.ep.size > identity.tp.size) {
+        const auto gid = topology.role_group("expert", identity.rank);
+        if (!gid) throw std::invalid_argument("Qwen4Exp expert group is absent");
+        binding_.expert = &communication.group(*gid);
+    }
     if (identity.pp.rank > 0) {
         const auto role = "pp_stage_" + std::to_string(identity.pp.rank - 1) + "_to_" +
                           std::to_string(identity.pp.rank);
@@ -162,6 +167,10 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
             {Collective::AllReduce, DType::U32, words, words * columns, words});
         requirements.push_back(std::move(ple_req));
     }
+    if (binding_.expert && binding_.expert->size() > 1 && plan.distributed_moe) {
+        requirements.push_back(
+            moe::distributed_moe_group_requirements(binding_.expert->id(), *plan.distributed_moe));
+    }
     if (pp_prev_desc_ && plan.persistent.buffers.pp_recv_staging) {
         const auto slot_bytes =
             plan.persistent.buffers.pp_recv_staging->bytes / distributed::PpStageLink::kDefaultSlots;
@@ -190,17 +199,22 @@ runtime::RankPreparationReport RankPreparation::report(std::size_t available) co
             .load_seconds         = s.upload_seconds,
             .device_objects       = s.device_object_count,
             .host_objects         = s.host_object_count,
-            .preparation_required = options_.use_cuda_graph && profile_->local.pp_size == 1,
+            .preparation_required = options_.use_cuda_graph && profile_->local.pp_size == 1 &&
+                                    profile_->local.ep_size <= profile_->local.size,
             .control_owner        = control_owner_};
 }
 
 void RankPreparation::prepare_probe() {
-    if (!options_.use_cuda_graph || profile_->local.pp_size > 1) return;
+    if (!options_.use_cuda_graph || profile_->local.pp_size > 1 ||
+        profile_->local.ep_size > profile_->local.size)
+        return;
     create_probe(GraphProbeBacking::Inputs);
 }
 
 void RankPreparation::prepare_rebuild_probe() {
-    if (!options_.use_cuda_graph || profile_->local.pp_size > 1) return;
+    if (!options_.use_cuda_graph || profile_->local.pp_size > 1 ||
+        profile_->local.ep_size > profile_->local.size)
+        return;
     create_probe(GraphProbeBacking::StartupWorkingSet);
 }
 
@@ -231,7 +245,7 @@ void RankPreparation::calibrate_rebuild() {
 }
 
 void RankPreparation::prepare_execution() {
-    if (profile_->local.pp_size > 1) return;
+    if (profile_->local.pp_size > 1 || profile_->local.ep_size > profile_->local.size) return;
     instance_->program->prepare_execution(GraphPreparationMode::Capture);
 }
 

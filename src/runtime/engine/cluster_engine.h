@@ -757,7 +757,8 @@ public:
     using PreparedPrompt = typename ModelContract::PreparedPrompt;
 
     explicit ClusterScoringCore(Instance& instance)
-        : instance_(instance), primary_(*instance.replicas.front()) {}
+        : instance_(instance),
+          primary_(*instance.replicas.front(), collect_coupled_peers(instance)) {}
 
     ~ClusterScoringCore() noexcept { request_stop(); }
 
@@ -781,6 +782,18 @@ public:
     }
 
 private:
+    static std::vector<ReplicaInst*> collect_coupled_peers(Instance& instance) {
+        std::vector<ReplicaInst*> peers;
+        if (instance.replicas.size() < 2) return peers;
+        const auto& primary = *instance.replicas.front();
+        if (!primary.coupled_ep) return peers;
+        for (std::size_t i = 1; i < instance.replicas.size(); ++i) {
+            if (instance.replicas[i]->domain_id == primary.domain_id)
+                peers.push_back(instance.replicas[i].get());
+        }
+        return peers;
+    }
+
     Instance& instance_;
     CausalScoreCore<ReplicaInst> primary_;
 };

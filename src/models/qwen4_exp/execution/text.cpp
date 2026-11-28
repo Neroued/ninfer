@@ -142,6 +142,12 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
 
 void TextRun::resident_moe(std::uint32_t i) {
     const auto& p = parameters_.text.layers[i].moe;
+    if (execution_.distributed_moe) {
+        execution_.distributed_moe->execute(i, roots_.input, p, ops::MoeEpilogue::Write,
+                                            roots_.output, {batch_.valid_columns, batch_.tokens},
+                                            execution_.workspace, cuda_);
+        return;
+    }
     moe::execute(roots_.input, p, p.resident, ops::MoeEpilogue::Write, roots_.output,
                  {batch_.valid_columns, batch_.tokens}, execution_.workspace, cuda_);
 }

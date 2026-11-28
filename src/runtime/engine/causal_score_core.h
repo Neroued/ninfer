@@ -27,7 +27,8 @@ public:
     using ModelContract  = typename Instance::ModelContract;
     using PreparedPrompt = typename ModelContract::PreparedPrompt;
 
-    explicit CausalScoreCore(Instance& instance) : instance_(instance) {
+    explicit CausalScoreCore(Instance& instance, std::vector<Instance*> coupled_peers = {})
+        : instance_(instance), coupled_peers_(std::move(coupled_peers)) {
         for (const auto& pool : instance_.session->kv_pools())
             published_snapshot_.runtime.kv_pools.push_back(
                 {pool.id.index, std::string(pool.label), 0});
@@ -40,6 +41,7 @@ public:
         worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
             try {
                 instance_.executor->bind_to_current_thread();
+                for (auto* peer : coupled_peers_) peer->executor->bind_to_current_thread();
                 publish();
                 startup.set_value();
             } catch (...) {
@@ -227,12 +229,30 @@ private:
                         instance_.executor->fail("scoring execution slot is occupied");
                         throw std::logic_error("scoring execution slot is occupied");
                     }
-                    execution_started = true;
+                    execution_started      = true;
+                    auto synced_submissions = instance_.executor->compute_submissions();
+                    const auto sync_coupled_peers = [&] {
+                        const auto cur = instance_.executor->compute_submissions();
+                        while (synced_submissions < cur) {
+                            ++synced_submissions;
+                            for (auto* peer : coupled_peers_) {
+                                if constexpr (requires { peer->session->start_zero_source(true); })
+                                    (void)peer->session->start_zero_source(true);
+                                peer->executor->flush();
+                            }
+                        }
+                        for (auto* peer : coupled_peers_) {
+                            while (peer->session->poll()) {}
+                            peer->executor->flush();
+                        }
+                    };
                     publish();
                     instance_.executor->flush();
+                    sync_coupled_peers();
                     auto next_observation = observation_time_ns() + 100'000'000;
                     for (;;) {
                         auto event = instance_.session->poll();
+                        sync_coupled_peers();
                         if (event) {
                             if (event->ticket != *ticket ||
                                 !std::holds_alternative<typename ModelContract::ScoreComplete>(
@@ -246,12 +266,21 @@ private:
                             break;
                         }
                         instance_.executor->flush();
+                        sync_coupled_peers();
                         const auto now = observation_time_ns();
                         if (now >= next_observation) {
                             publish();
                             next_observation = now + 100'000'000;
                         }
                         instance_.executor->wait_for_activity(std::chrono::milliseconds(5));
+                    }
+                    // Drain any retiring coupled-peer ZeroSource frames before returning.
+                    for (auto* peer : coupled_peers_) {
+                        while (peer->executor->has_pending_work()) {
+                            while (peer->session->poll()) {}
+                            peer->executor->flush();
+                            peer->executor->wait_for_activity(std::chrono::milliseconds(1));
+                        }
                     }
                 }
                 ++scoring_.completed_jobs;
@@ -280,6 +309,7 @@ private:
     }
 
     Instance& instance_;
+    std::vector<Instance*> coupled_peers_;
     mutable std::mutex stats_mutex_;
     EngineSnapshot published_snapshot_;
     ScoringStatistics scoring_;

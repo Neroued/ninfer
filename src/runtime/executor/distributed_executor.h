@@ -120,6 +120,7 @@ public:
         prepared.clock.start(Types::describe_work(*prepared.work), observation_time_ns());
         slot(id.frame) = std::move(prepared);
         ++next_execution_;
+        if (id.frame.kind == FrameKind::Compute) ++this->compute_submissions_;
         try {
             progress_inputs();
         } catch (const std::exception& e) { fail(e.what()); }

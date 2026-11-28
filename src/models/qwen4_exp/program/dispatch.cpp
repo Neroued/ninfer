@@ -59,6 +59,11 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
     const bool pp     = local.pp_size > 1;
 
     if (f.zero_source) {
+        if (resources.distributed_moe) {
+            for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
+                resources.distributed_moe->execute_zero_source(i, parameters.text.layers[i].moe,
+                                                               resources.workspace, cuda);
+        }
         f.compute_done.record(cuda.stream());
         return ForwardStepOutcome::AutoRetire;
     }

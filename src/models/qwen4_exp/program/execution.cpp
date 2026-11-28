@@ -200,6 +200,11 @@ void RankProgramImpl::prepare_packed_prefill() {
     auto& packed      = *f.packed;
     const auto& local = parameters.profile->local;
     if (!f.tokens) {
+        if (resources.distributed_moe) {
+            for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
+                resources.distributed_moe->execute_zero_source(i, parameters.text.layers[i].moe,
+                                                               resources.workspace, cuda);
+        }
         if (!local.owns_head) {
             f.phase = ComputePhase::PpSend;
             return;
@@ -246,6 +251,11 @@ void RankProgramImpl::prepare_forward() {
     f.first_sample = forward && forward->sample == SampleKind::FirstToken;
     resources.select_batch(f.sequence ? 1 : f.physical.rows);
     if (!f.tokens) {
+        if (resources.distributed_moe) {
+            for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
+                resources.distributed_moe->execute_zero_source(i, parameters.text.layers[i].moe,
+                                                               resources.workspace, cuda);
+        }
         if (!local.owns_head) {
             f.phase = ComputePhase::PpSend;
             return;
@@ -373,6 +383,7 @@ void RankProgramImpl::prepare_main() {
                                              *resources.states,
                                              *resources.main,
                                              resources.experts.get(),
+                                             resources.distributed_moe.get(),
                                              records.keys,
                                              records.coordinates,
                                              records.ple,

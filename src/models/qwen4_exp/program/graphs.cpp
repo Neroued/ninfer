@@ -92,6 +92,7 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                                              *r.states,
                                              *r.main,
                                              experts,
+                                             nullptr,
                                              records.keys,
                                              records.coordinates,
                                              records.ple,

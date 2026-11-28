@@ -57,6 +57,7 @@ public:
         worker_->program().validate_work(work, reservation.frame().kind);
         const ExecutionTicket ticket{epoch_, ++next_execution_,
                                      pool_.accept(std::move(reservation))};
+        if (ticket.frame.kind == FrameKind::Compute) ++this->compute_submissions_;
         auto& flight = slot(ticket.frame);
         flight       = {ticket, next_command(), Phase::Running, {}};
         flight.clock.start(Protocol::describe_work(work), observation_time_ns());

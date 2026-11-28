@@ -995,6 +995,24 @@ void EngineCore<Instance>::materialize_and_submit(const domain::ReplicaStepDecis
         case domain::StepMode::Idle:
             break;
         }
+        // Coupled-EP liveness invariant: if this replica was scheduled to participate in a
+        // collective step (Prefill/Decode/Control/Replay) and local materialization deferred
+        // (e.g. a semantic capture started a context op), fall back to auto-retire ZeroSource so
+        // peer replicas in the EP group NEVER deadlock waiting at the MoE collective!
+        if (!submitted && decision.coupled_ep && decision.mode != domain::StepMode::Idle) {
+            if constexpr (requires { instance_.session->start_zero_source(true); }) {
+                ExecutionCallScope call(*this);
+                const auto ticket = instance_.session->start_zero_source(true);
+                call.finish();
+                if (ticket) {
+                    ComputeFlight zf;
+                    zf.ticket = *ticket;
+                    zf.kind   = UnitKind::Decode;
+                    retiring_flights_.at(ticket->frame.index) = std::move(zf);
+                    submitted                                 = true;
+                }
+            }
+        }
         if (submitted) {
             publish_runtime_stats();
             emit_host_telemetry();

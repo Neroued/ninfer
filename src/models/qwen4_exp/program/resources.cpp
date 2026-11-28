@@ -16,8 +16,8 @@ ExecutionPlan checked_plan(const execution::Parameters& p, ExecutionPlan plan) {
 } // namespace
 
 Resources::Resources(const execution::Parameters& p, ExecutionPlan input, DeviceContext& device,
-                     const StartupObserver& observer, const distributed::Group* pp_prev,
-                     const distributed::Group* pp_next)
+                     const StartupObserver& observer, const distributed::Group* expert,
+                     const distributed::Group* pp_prev, const distributed::Group* pp_next)
     : plan(checked_plan(p, std::move(input))), device_(device), buffers_(plan.persistent.buffers),
       context_(device.device(), plan.capacity.device_bytes),
       persistent_(device.device(), plan.persistent.bytes),
@@ -57,6 +57,12 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     context_actions =
         std::make_unique<context::ContextMigration>(device, *context, mapping_elements);
 #if NINFER_ENABLE_DISTRIBUTED
+    if (plan.distributed_moe) {
+        if (!expert)
+            throw std::logic_error("Qwen4Exp cross-replica EP requires its expert communicator");
+        distributed_moe = moe::create_distributed_moe_backend(
+            *plan.distributed_moe, p.profile->text.layers.front().moe.math.routed, *expert, device);
+    }
     if (pp_prev && plan.persistent.buffers.pp_recv_staging) {
         pp_recv = std::make_unique<distributed::PpStageLink>(
             *pp_prev, device, plan.persistent.buffers.pp_recv_staging->bind(backing));
@@ -66,6 +72,7 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
             *pp_next, device, plan.persistent.buffers.pp_send_staging->bind(backing));
     }
 #else
+    (void)expert;
     (void)pp_prev;
     (void)pp_next;
 #endif

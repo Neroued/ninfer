@@ -127,7 +127,7 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
                                  DeviceContext& d, const StartupObserver& observer,
                                  StageParallelBindings binding)
     : parameters(p), device(d), cuda(d.execution_view()),
-      resources(p, std::move(plan), d, observer, binding.pp_prev, binding.pp_next),
+      resources(p, std::move(plan), d, observer, binding.expert, binding.pp_prev, binding.pp_next),
       ple_inputs(d), ple_ready(d), draft_copied(d),
       draft_output(resources.plan.pinned_draft_bytes), shape(resources.plan.shape),
       prefill_timer(d), gpu_timer(d, shape.gpu_timing), context_done(d),

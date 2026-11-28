@@ -5,6 +5,7 @@
 #include "models/qwen4_exp/execution/batch.h"
 #include "models/common/context/storage.h"
 #include "models/common/context/transfer.h"
+#include "models/common/moe/distributed_moe.h"
 #include "models/common/moe/schedule.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "distributed/pipeline_link.h"
@@ -15,7 +16,8 @@ namespace ninfer::models::qwen4_exp {
 class Resources {
 public:
     Resources(const execution::Parameters&, ExecutionPlan, DeviceContext&,
-              const StartupObserver& observer = {},
+              const StartupObserver& observer   = {},
+              const distributed::Group* expert  = nullptr,
               const distributed::Group* pp_prev = nullptr,
               const distributed::Group* pp_next = nullptr);
     ~Resources();
@@ -110,6 +112,7 @@ public:
     std::vector<std::unique_ptr<context::ContextMigration>> compute_actions_slots_;
     std::unique_ptr<context::ContextMigration> context_actions;
     std::unique_ptr<distributed::PpStageLink> pp_recv, pp_send;
+    std::unique_ptr<moe::DistributedMoeBackend> distributed_moe;
     std::unique_ptr<moe::Schedule> experts;
     std::unique_ptr<ple::UploadSlots> ple_upload;
     std::unique_ptr<ple::disk::PrepareService> ple_prepare;

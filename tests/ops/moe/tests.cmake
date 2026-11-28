@@ -70,6 +70,11 @@ ninfer_add_op_test(ninfer_moe_grouped_expert_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_grouped_expert_swiglu.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/ep_fixture.cpp"
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_distributed_moe_ep_test
+  PROCESSORS 2 COST 80
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_distributed_moe_ep.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/ep_fixture.cpp"
+  LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_sigmoid_route_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sigmoid_route.cpp"
   LIBRARIES ninfer_ops ninfer_linear_test_support)

@@ -254,9 +254,10 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
     plan.step_id = next_step_id_++;
     plan.decisions.resize(offers.size());
     for (std::size_t i = 0; i < offers.size(); ++i) {
-        plan.decisions[i].replica_id = offers[i].replica_id;
-        plan.decisions[i].mode       = StepMode::ZeroSource;
+        plan.decisions[i].replica_id  = offers[i].replica_id;
+        plan.decisions[i].mode        = StepMode::ZeroSource;
         plan.decisions[i].auto_retire = true;
+        plan.decisions[i].coupled_ep  = true;
     }
 
     const auto emit_pure_decode = [&]() {

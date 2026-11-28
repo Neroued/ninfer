@@ -42,5 +42,8 @@ plan_parallel(const ModelDefinition&, const DeploymentOptions&,
                                         PlePlacementPolicy ple_policy = PlePlacementPolicy::Auto);
 [[nodiscard]] std::span<const std::uint32_t> default_expert_priority(const TextConfig&,
                                                                      std::size_t layer);
+[[nodiscard]] ExpertPlacementTable
+expert_placement_for_layer(const TextConfig&, std::uint32_t global_layer, std::uint32_t ep_size,
+                           std::uint32_t tp_size = 1, std::uint32_t tp_rank = 0);
 
 } // namespace ninfer::models::qwen4_exp

@@ -88,24 +88,42 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
     const std::uint32_t tp_expert_rank  = tp_rank % tp_expert_parts;
 
     p.experts.resize(definition.expert_banks().size());
-    const auto fill_bank = [&](std::size_t bank_index, std::size_t priority_layer) {
-        auto& bank        = p.experts.at(bank_index);
-        bank.intermediate = partition_range(c.moe.intermediate, tp_expert_parts, tp_expert_rank);
-        if (ep_size == 1) {
+    const auto fill_bank = [&](std::size_t bank_index, std::size_t priority_layer,
+                               std::uint32_t bank_ep_size, std::uint32_t bank_ep_rank) {
+        auto& bank = p.experts.at(bank_index);
+        const std::uint32_t bank_tp_parts =
+            (bank_ep_size < tp_size) ? (tp_size / bank_ep_size) : 1U;
+        const std::uint32_t bank_tp_rank = tp_rank % bank_tp_parts;
+        bank.intermediate = partition_range(c.moe.intermediate, bank_tp_parts, bank_tp_rank);
+        if (bank_ep_size == 1) {
             bank.ids.resize(c.moe.experts);
             std::iota(bank.ids.begin(), bank.ids.end(), 0U);
+        } else if (priority_layer < w.text.layers.size()) {
+            const auto placement = expert_placement_for_layer(
+                c, static_cast<std::uint32_t>(priority_layer), bank_ep_size, tp_size, tp_rank);
+            for (std::uint32_t e = 0; e < c.moe.experts; ++e) {
+                for (auto owner : placement.entries[e].ep_ranks) {
+                    if (owner == bank_ep_rank) {
+                        bank.ids.push_back(e);
+                        break;
+                    }
+                }
+            }
         } else {
-            const auto priority = priority_layer < w.text.layers.size()
-                                      ? default_expert_priority(c, priority_layer)
-                                      : std::span<const std::uint32_t>{};
-            for (std::uint32_t index = ep_rank; index < c.moe.experts; index += ep_size)
-                bank.ids.push_back(priority.empty() ? index : priority[index]);
+            for (std::uint32_t index = bank_ep_rank; index < c.moe.experts; index += bank_ep_size)
+                bank.ids.push_back(index);
             std::sort(bank.ids.begin(), bank.ids.end());
         }
     };
     for (std::uint32_t layer = p.layer_begin; layer < p.layer_end; ++layer)
-        fill_bank(w.text.layers[layer].moe.bank.index, layer);
-    if (p.owns_mtp) fill_bank(w.mtp->layer.moe.bank.index, w.text.layers.size());
+        fill_bank(w.text.layers[layer].moe.bank.index, layer, ep_size, ep_rank);
+    // Under cross-replica coupled EP (ep > tp), keep the single MTP draft layer replica-local
+    // (ep_mtp = tp) so per-replica speculative drafting never deadlocks across DP replicas.
+    if (p.owns_mtp) {
+        const auto mtp_ep_size = (ep_size > tp_size) ? tp_size : ep_size;
+        const auto mtp_ep_rank = (ep_size > tp_size) ? tp_rank : ep_rank;
+        fill_bank(w.mtp->layer.moe.bank.index, w.text.layers.size(), mtp_ep_size, mtp_ep_rank);
+    }
 
     if (tp_size == 1) return p;
 
@@ -195,6 +213,33 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
 }
 
 } // namespace
+
+ExpertPlacementTable expert_placement_for_layer(const TextConfig& c, std::uint32_t global_layer,
+                                                std::uint32_t ep_size, std::uint32_t tp_size,
+                                                std::uint32_t tp_rank) {
+    if (!ep_size) throw std::invalid_argument("expert_placement_for_layer: ep_size must be > 0");
+    (void)partition_range(c.moe.experts, ep_size, 0);
+    const std::uint32_t tp_expert_parts = (ep_size < tp_size) ? (tp_size / ep_size) : 1U;
+    const std::uint32_t tp_expert_rank  = tp_rank % tp_expert_parts;
+    const auto inter = partition_range(c.moe.intermediate, tp_expert_parts, tp_expert_rank);
+
+    ExpertPlacementTable table;
+    table.expert_count      = c.moe.experts;
+    table.intermediate_size = c.moe.intermediate;
+    table.ep_size           = ep_size;
+    table.entries.resize(c.moe.experts);
+    const auto priority = global_layer < c.layers.size()
+                              ? default_expert_priority(c, global_layer)
+                              : std::span<const std::uint32_t>{};
+    for (std::uint32_t index = 0; index < c.moe.experts; ++index) {
+        const std::uint32_t expert_id = priority.empty() ? index : priority[index];
+        const std::uint32_t owner     = index % ep_size;
+        table.entries.at(expert_id)   = ExpertPlacementEntry{
+            .logical_expert = expert_id, .intermediate = inter, .ep_ranks = {owner}};
+    }
+    validate_expert_placement(table);
+    return table;
+}
 
 RankPlan plan_single_rank(const ModelDefinition& definition, PlePlacementPolicy ple_policy) {
     const auto total_layers = static_cast<std::uint32_t>(definition.config().text.layers.size());

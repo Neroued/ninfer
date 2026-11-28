@@ -18,6 +18,7 @@ class RankProgramImpl;
 struct StageParallelBindings {
     ParallelBinding tensor;
     ParallelBinding ple;
+    const distributed::Group* expert  = nullptr;
     const distributed::Group* pp_prev = nullptr;
     const distributed::Group* pp_next = nullptr;
 };

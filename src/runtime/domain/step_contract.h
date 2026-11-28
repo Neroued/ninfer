@@ -92,6 +92,9 @@ struct ReplicaStepDecision {
     std::uint32_t prefill_token_budget = 0;
     // True for lightweight ZeroSource service steps (direct DeviceRetired with zero Commit RTT).
     bool auto_retire = false;
+    // True when this decision belongs to a coupled EP domain (guarantees ZeroSource fallback if
+    // local materialization defers so coupled peers never deadlock on EP collectives).
+    bool coupled_ep = false;
     std::vector<MicroBatchSlice> micro_batches;
 };
 

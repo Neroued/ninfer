@@ -11,7 +11,8 @@ ParallelStartup::ParallelStartup(const artifact::Reader& reader, const EngineOpt
       batches_(std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
           options.max_concurrency, 1,
           options.use_cuda_graph && options.purpose == EnginePurpose::Generation &&
-              options.deployment->parallel.pp == 1))) {}
+              options.deployment->parallel.pp == 1 &&
+              options.deployment->parallel.ep <= options.deployment->parallel.tp))) {}
 
 qwen::Frontend ParallelStartup::frontend(const EngineOptions& options) const {
     return create_frontend(*definition_, options);

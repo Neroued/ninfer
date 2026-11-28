@@ -108,6 +108,32 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     out.ple.max_rows      = o.max_concurrency;
     out.ple.max_positions = dimension(std::max<std::uint64_t>(
         o.prefill_chunk, std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1)));
+    if (out.profile->local.ep_size > out.profile->local.size &&
+        !out.profile->text.layers.empty()) {
+        moe::DistributedMoeConfig dcfg;
+        dcfg.hidden           = out.profile->config.text.hidden;
+        dcfg.experts          = out.profile->config.text.moe.experts;
+        dcfg.top_k            = out.profile->config.text.moe.top_k;
+        dcfg.max_local_tokens = out.ple.max_positions;
+        dcfg.geometry         = {.tp_rank  = out.profile->local.tp_rank,
+                                 .tp_size  = out.profile->local.size,
+                                 .adp_rank = 0,
+                                 .adp_size = 1,
+                                 .ep_rank  = out.profile->local.ep_rank,
+                                 .ep_size  = out.profile->local.ep_size,
+                                 .dp_rank  = out.profile->local.dp_rank,
+                                 .dp_size  = out.profile->local.dp_size};
+        dcfg.layer_placements.reserve(out.profile->text.layers.size());
+        for (std::size_t i = 0; i < out.profile->text.layers.size(); ++i) {
+            const auto global_l = out.profile->local.layer_begin + static_cast<std::uint32_t>(i);
+            dcfg.layer_placements.push_back(expert_placement_for_layer(
+                out.profile->config.text, global_l, out.profile->local.ep_size,
+                out.profile->local.size, out.profile->local.tp_rank));
+        }
+        out.distributed_moe_memory = moe::distributed_moe_memory_bytes(
+            dcfg, out.profile->text.layers.front().moe.math.routed);
+        out.distributed_moe = std::move(dcfg);
+    }
     if (out.profile->local.owns_ple && out.profile->ple_placement == ple::Placement::Disk) {
         out.ple_upload        = ple::UploadSlots::memory(out.ple.max_positions, 2);
         out.ple_prepare_bytes = ple::disk::PrepareService::memory_bytes(table, out.ple, 2);
@@ -160,7 +186,8 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.kv_cache,
             o.purpose,
             o.context_cache.enabled,
-            o.use_cuda_graph && profile.local.pp_size == 1,
+            o.use_cuda_graph && profile.local.pp_size == 1 &&
+                profile.local.ep_size <= profile.local.size,
             o.observability.gpu_timing,
             o.speculative.length_policy,
             o.linear_state_dtype};
@@ -168,6 +195,7 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
 
 std::size_t ExecutionPlan::device_bytes() const {
     return capacity.device_bytes + persistent.bytes + workspace.bytes + ple_upload.device_bytes +
+           distributed_moe_memory.device_bytes +
            (workspace.vision ? workspace.vision->output_bytes : 0) +
            (moe ? moe->description().device_bytes : 0);
 }
@@ -198,7 +226,8 @@ std::size_t ExecutionPlan::host_reservation_bytes() const {
     return host_context_bytes + pinned_draft_bytes + ple_prepare_bytes +
            ple_upload.ordinary_host_bytes + ple_upload.pinned_host_bytes + pinned_io_bytes +
            pinned_output_bytes + pinned_sampling_bytes + pinned_ple_handoff_bytes +
-           pinned_context_bytes() + pinned_aux_bytes() + pinned_context_counts_bytes() + expert +
+           pinned_context_bytes() + pinned_aux_bytes() + pinned_context_counts_bytes() +
+           distributed_moe_memory.host_bytes + expert +
            (workspace.vision ? workspace.vision->encoder.host_staging_bytes : 0);
 }
 

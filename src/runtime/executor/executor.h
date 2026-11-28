@@ -70,6 +70,10 @@ public:
     [[nodiscard]] std::span<const ExecutionCounters> decode_statistics() const noexcept {
         return decode_statistics_;
     }
+
+    [[nodiscard]] std::uint64_t compute_submissions() const noexcept {
+        return compute_submissions_;
+    }
 protected:
     void observe_execution(const ExecutionSample& sample) {
         accumulate(execution_statistics_, sample);
@@ -104,6 +108,7 @@ protected:
     std::vector<RankDescriptor> rank_descriptions_;
     ExecutionStatistics execution_statistics_{};
     std::vector<ExecutionCounters> decode_statistics_;
+    std::uint64_t compute_submissions_ = 0;
 };
 
 } // namespace ninfer::runtime

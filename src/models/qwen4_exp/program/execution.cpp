@@ -18,7 +18,7 @@ Tensor RankProgramImpl::packed_tensor(const TensorRegion& r,
 Tensor RankProgramImpl::host_tensor(const TensorRegion& region) {
     auto r = region;
     r.region.offset -= resources.buffers().host_region.offset;
-    return r.bind(resources.ingress());
+    return r.bind(resources.ingress_slot(compute ? compute->frame_slot : 0U));
 }
 
 ops::SamplingConfig sampling_config(const ResolvedSamplingParameters& p) {
@@ -43,7 +43,7 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
         return static_cast<std::int64_t*>(host_tensor(r).data);
     };
     const auto batch = frame.sequence ? 1U : frame.physical.rows;
-    std::memset(resources.ingress().data, 0, buffers.ingress.bytes);
+    std::memset(resources.ingress_slot(frame.frame_slot).data, 0, buffers.ingress.bytes);
     for (std::size_t b = 0; b < batch; ++b) {
         offsets(io.source_offsets)[b]      = -1;
         offsets(io.destination_offsets)[b] = -1;
@@ -174,8 +174,8 @@ execution::BatchView RankProgramImpl::prepare_packed_inputs(const PackedInputLay
     ops::populate_ragged_host_metadata(lengths, offsets, lengths, i32(io.token_to_seq));
     copy_bytes_async(
         io.ingress.bind(resources.persistent()),
-        resources.ingress().subspan(io.ingress.offset - resources.buffers().host_region.offset,
-                                    io.ingress.bytes),
+        resources.ingress_slot(f.frame_slot)
+            .subspan(io.ingress.offset - resources.buffers().host_region.offset, io.ingress.bytes),
         cuda);
     ragged = {device_tensor(io.cu_seqlens), device_tensor(io.seq_lengths),
               device_tensor(io.token_to_seq), offsets};
@@ -536,7 +536,7 @@ void RankProgramImpl::install_sampling(bool speculative) {
     };
     const auto words = (parameters.profile->public_tokens + 31) / 32;
     const auto width = speculative ? f.verify->width : 1;
-    auto* masks      = static_cast<std::uint32_t*>(resources.sampling_ingress().data);
+    auto* masks      = static_cast<std::uint32_t*>(resources.sampling_ingress_slot(f.frame_slot).data);
     f.dead_positions.assign(f.rows.size(), 0);
     runtime::DecisionConsumed consumed{f.request.ticket, f.decision->stage, {}};
     for (std::size_t b = 0; b < batch; ++b) {

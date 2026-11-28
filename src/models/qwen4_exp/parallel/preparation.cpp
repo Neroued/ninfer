@@ -84,8 +84,8 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
                                 bool(profile_->vision),
                                 profile_->control_token_limit,
                                 batches_};
-    const runtime::ExecutionCapacity expected_capacity{std::max<std::uint32_t>(1U, identity.pp.size),
-                                                       1U};
+    const auto expected_capacity = runtime::ExecutionCapacity::pipeline(
+        identity.pp.size, options_.max_concurrency, options_.purpose == EnginePurpose::Generation);
     host_reservation_bytes_ += runtime::protocol::work_payload_memory(
         contract.payload_capacity(static_cast<std::uint32_t>(rep.ranks.size())), expected_capacity,
         static_cast<std::uint32_t>(topology.ranks.size()), control_owner_);

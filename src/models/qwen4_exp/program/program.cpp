@@ -133,7 +133,7 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
       prefill_timer(d), gpu_timer(d, shape.gpu_timing), context_done(d),
       bindings(shape.max_concurrency), input_rows(shape.max_concurrency),
       mtp_rows(shape.max_concurrency), valid_rows(shape.max_concurrency),
-      live_frames(std::max<std::size_t>(1U, p.profile->local.pp_size), nullptr) {
+      live_frames(std::max<std::size_t>(1U, resources.plan.compute_frame_slots), nullptr) {
     if (binding.tensor.group) parallel.emplace(binding.tensor);
     if (parameters.profile->local.size != (parallel ? parallel->size() : 1))
         throw std::logic_error("Qwen4Exp Program communication differs from its weight partition");
@@ -143,7 +143,8 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
     if (resources.ple_prepare) host_ple = std::make_unique<PlePipeline>(resources, d);
     const auto& local = parameters.profile->local;
     const runtime::stage::StageRole role{local.pp_rank, std::max<std::uint32_t>(1U, local.pp_size)};
-    const runtime::ExecutionCapacity cap{std::max<std::uint32_t>(1U, local.pp_size), 1U};
+    const runtime::ExecutionCapacity cap{
+        std::max<std::uint32_t>(1U, resources.plan.compute_frame_slots), 1U};
     runtime_ = std::make_unique<
         runtime::stage::StageProgramRuntime<ExecutionTypes, Qwen4StageKernel>>(
         role, cap, Qwen4StageKernel(*this));

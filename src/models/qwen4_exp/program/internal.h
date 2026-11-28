@@ -233,7 +233,7 @@ public:
     void align_packed_mtp();
     void align_mtp(std::span<const WorkRow>, std::uint32_t tokens, const Tensor& previous,
                    const Tensor& conditioning, std::optional<models::vision::EmbeddingView>);
-    void commit_mtp(const Commit&);
+    [[nodiscard]] bool commit_mtp(const Commit&);
     void execute_mtp_commit(std::int32_t batch, std::int32_t width, bool rebuild_history,
                             bool count_tokens, const SectionRecorder& repair = {},
                             const SectionRecorder& counts = {});

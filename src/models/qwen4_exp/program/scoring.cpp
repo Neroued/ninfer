@@ -27,7 +27,7 @@ void RankProgramImpl::score_next() {
     auto scope   = resources.workspace.scope();
     auto buffers =
         execution::workspace::score(resources.workspace, parameters.profile->local.vocabulary, n);
-    auto* host = static_cast<TokenId*>(resources.compute_aux().data);
+    auto* host = static_cast<TokenId*>(resources.compute_aux_slot(f.frame_slot).data);
     std::copy_n(work.targets.begin() + f.score_at, n, host);
     copy_bytes_async({buffers.targets.data, n * sizeof(TokenId), cuda.device()},
                      {host, n * sizeof(TokenId), Device::cpu(), true}, cuda);

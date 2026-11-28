@@ -57,6 +57,13 @@ struct CommandSequence {
 struct ExecutionCapacity {
     std::uint32_t compute_frames = 1;
     std::uint32_t context_frames = 1;
+
+    // One additional in-flight frame beyond `stages` hides coordinator Commit/Submit RTT.
+    static constexpr ExecutionCapacity pipeline(std::uint32_t stages, std::uint32_t lanes,
+                                                bool generation) noexcept {
+        return {stages <= 1 || !generation ? 1U : std::max<std::uint32_t>(1U, std::min(stages + 1U, lanes)),
+                1U};
+    }
 };
 
 struct ExecutionMember {

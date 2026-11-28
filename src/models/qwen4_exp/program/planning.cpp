@@ -146,7 +146,18 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
             ? 0
             : context::host_context_capacity(o.context_cache.host_capacity_bytes,
                                              out.persistent.state.images.image_bytes);
-    out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
+    const auto compute_slots = runtime::ExecutionCapacity::pipeline(
+                                   out.profile->local.pp_size, o.max_concurrency,
+                                   o.purpose == EnginePurpose::Generation)
+                                   .compute_frames;
+    const auto align_slot = [](std::size_t bytes, std::size_t alignment) {
+        const auto a = std::max<std::size_t>(256U, alignment);
+        return (bytes + a - 1U) & ~(a - 1U);
+    };
+    out.compute_frame_slots  = compute_slots;
+    out.pinned_io_slot_bytes = align_slot(out.persistent.buffers.host_region.bytes,
+                                          out.persistent.buffers.host_region.alignment);
+    out.pinned_io_bytes      = out.pinned_io_slot_bytes * compute_slots;
     if (out.persistent.buffers.mtp && out.profile->local.owns_ple &&
         out.profile->ple_placement == ple::Placement::Disk)
         out.pinned_ple_handoff_bytes =
@@ -156,21 +167,21 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
         out.pinned_draft_bytes =
             (o.speculative.draft_tokens + 1) * o.max_concurrency * sizeof(TokenId);
     if (out.persistent.buffers.sampled_ids) {
-        out.pinned_sampling_bytes = out.persistent.buffers.grammar_masks->region.bytes;
+        out.pinned_sampling_slot_bytes = align_slot(
+            out.persistent.buffers.grammar_masks->region.bytes, 256U);
+        out.pinned_sampling_bytes = out.pinned_sampling_slot_bytes * compute_slots;
         const auto& buffers       = out.persistent.buffers;
         const auto& end =
             buffers.draft_confidences ? *buffers.draft_confidences : *buffers.output_counts;
-        const auto slot_bytes =
-            (end.region.offset + end.region.bytes - buffers.sampled_ids->region.offset + 63U) &
-            ~std::size_t(63U);
+        const auto slot_bytes = align_slot(
+            end.region.offset + end.region.bytes - buffers.sampled_ids->region.offset, 256U);
         out.pinned_output_slot_bytes = slot_bytes;
-        out.pinned_output_bytes      = slot_bytes * std::max<std::uint32_t>(1U, out.profile->local.pp_size);
+        out.pinned_output_bytes      = slot_bytes * compute_slots;
     }
     if (o.purpose == EnginePurpose::CausalScoring && out.profile->local.owns_head) {
-        const auto slot_bytes =
-            (std::min(o.prefill_chunk, 1024U) * sizeof(float) + 63U) & ~std::size_t(63U);
+        const auto slot_bytes = align_slot(std::min(o.prefill_chunk, 1024U) * sizeof(float), 256U);
         out.pinned_output_slot_bytes = slot_bytes;
-        out.pinned_output_bytes      = slot_bytes * std::max<std::uint32_t>(1U, out.profile->local.pp_size);
+        out.pinned_output_bytes      = slot_bytes * compute_slots;
     }
     return out;
 }
@@ -206,12 +217,18 @@ std::size_t ExecutionPlan::pinned_context_bytes() const {
     };
     const auto elements = mapping_elements(persistent.main) +
                           (persistent.mtp ? mapping_elements(*persistent.mtp) : 0);
-    const auto compute_slots = std::max<std::size_t>(1U, profile->local.pp_size);
+    const auto compute_slots = std::max<std::size_t>(1U, compute_frame_slots);
     return (compute_slots + 1U) * elements * sizeof(std::int64_t);
 }
 
+std::size_t ExecutionPlan::pinned_aux_slot_bytes() const {
+    return (std::size_t(std::max(1024U, persistent.buffers.batch.max_positions)) * sizeof(TokenId) +
+            255U) &
+           ~std::size_t(255U);
+}
+
 std::size_t ExecutionPlan::pinned_aux_bytes() const {
-    return std::size_t(std::max(1024U, persistent.buffers.batch.max_positions)) * sizeof(TokenId);
+    return pinned_aux_slot_bytes() * std::max<std::size_t>(1U, compute_frame_slots);
 }
 
 std::size_t ExecutionPlan::pinned_context_counts_bytes() const {

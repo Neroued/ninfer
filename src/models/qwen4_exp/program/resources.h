@@ -28,7 +28,13 @@ public:
 
     [[nodiscard]] MemorySpan persistent() { return persistent_.span(); }
 
-    [[nodiscard]] MemorySpan ingress() { return ingress_.span(); }
+    [[nodiscard]] MemorySpan ingress() { return ingress_slot(0); }
+
+    [[nodiscard]] MemorySpan ingress_slot(std::uint32_t slot) {
+        if (!plan.pinned_io_slot_bytes) return ingress_.span();
+        return ingress_.span().subspan(std::size_t(slot) * plan.pinned_io_slot_bytes,
+                                       plan.pinned_io_slot_bytes);
+    }
 
     [[nodiscard]] MemorySpan egress() { return egress_.span(); }
 
@@ -46,11 +52,23 @@ public:
         return *compute_actions_slots_.at(slot);
     }
 
-    [[nodiscard]] MemorySpan sampling_ingress() { return sampling_.span(); }
+    [[nodiscard]] MemorySpan sampling_ingress() { return sampling_ingress_slot(0); }
+
+    [[nodiscard]] MemorySpan sampling_ingress_slot(std::uint32_t slot) {
+        if (!plan.pinned_sampling_slot_bytes) return sampling_.span();
+        return sampling_.span().subspan(std::size_t(slot) * plan.pinned_sampling_slot_bytes,
+                                        plan.pinned_sampling_slot_bytes);
+    }
 
     [[nodiscard]] MemorySpan ple_handoff() { return ple_handoff_.span(); }
 
-    [[nodiscard]] MemorySpan compute_aux() { return compute_aux_.span(); }
+    [[nodiscard]] MemorySpan compute_aux() { return compute_aux_slot(0); }
+
+    [[nodiscard]] MemorySpan compute_aux_slot(std::uint32_t slot) {
+        const auto per_slot = plan.pinned_aux_slot_bytes();
+        if (!per_slot) return compute_aux_.span();
+        return compute_aux_.span().subspan(std::size_t(slot) * per_slot, per_slot);
+    }
 
     [[nodiscard]] MemorySpan context_counts() { return context_counts_.span(); }
 

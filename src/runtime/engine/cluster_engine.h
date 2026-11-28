@@ -363,6 +363,30 @@ public:
             agg.runtime.reused_prompt_tokens += s.runtime.reused_prompt_tokens;
             agg.runtime.decode_rounds += s.runtime.decode_rounds;
             agg.runtime.decode_row_rounds += s.runtime.decode_row_rounds;
+            agg.runtime.host_work.prefill_units += s.runtime.host_work.prefill_units;
+            agg.runtime.host_work.control_units += s.runtime.host_work.control_units;
+            const auto merge_dur = [](DurationCounter& dst, const DurationCounter& src) {
+                dst.count += src.count;
+                dst.total_ns += src.total_ns;
+                dst.maximum_ns = std::max(dst.maximum_ns, src.maximum_ns);
+            };
+            const auto merge_counters = [&](ExecutionCounters& dst, const ExecutionCounters& src) {
+                dst.units += src.units;
+                dst.rows += src.rows;
+                dst.input_tokens += src.input_tokens;
+                dst.scheduled_positions += src.scheduled_positions;
+                merge_dur(dst.exposure.result, src.exposure.result);
+                merge_dur(dst.exposure.resolution, src.exposure.resolution);
+                merge_dur(dst.exposure.retirement, src.exposure.retirement);
+                merge_dur(dst.exposure.total, src.exposure.total);
+                for (std::size_t b = 0; b < dst.latency.bins.size(); ++b)
+                    dst.latency.bins[b] += src.latency.bins[b];
+            };
+            for (std::size_t k = 0; k < agg.executions.size(); ++k)
+                merge_counters(agg.executions[k], s.executions[k]);
+            for (std::size_t b = 0; b < std::min(agg.decode_by_batch.size(), s.decode_by_batch.size());
+                 ++b)
+                merge_counters(agg.decode_by_batch[b], s.decode_by_batch[b]);
             agg.runtime.context_pools.insert(agg.runtime.context_pools.end(),
                                              s.runtime.context_pools.begin(),
                                              s.runtime.context_pools.end());

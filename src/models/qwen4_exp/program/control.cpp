@@ -76,7 +76,7 @@ void RankProgramImpl::enqueue_control_counts() {
     auto& f             = *compute;
     const auto& work    = std::get<ForwardWork>(f.request.work.operation);
     const auto& buffers = resources.buffers();
-    auto* host          = static_cast<TokenId*>(resources.compute_aux().data);
+    auto* host          = static_cast<TokenId*>(resources.compute_aux_slot(f.frame_slot).data);
     const auto capacity = buffers.batch.max_positions;
     auto device_ids     = packed_tensor(buffers.batch.ids, {static_cast<int>(capacity)});
     std::uint32_t used  = 0;

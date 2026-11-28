@@ -71,8 +71,9 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
     if (!f.actions_submitted) {
         if (!pp) gpu_timer.begin();
         resources.select_batch(f.physical.rows);
-        resources.compute_actions_slot(f.frame_slot)
-            .submit(local_actions(f.request.work.actions, local.rank));
+        if (const auto work_actions = local_actions(f.request.work.actions, local.rank);
+            !work_actions.empty())
+            resources.compute_actions_slot(f.frame_slot).submit(work_actions);
         f.actions_submitted = true;
     }
 
@@ -215,6 +216,10 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
                 }
                 f.rows = forward->rows;
             }
+            // Record this flight's compute-stream completion BEFORE releasing forward_owner_ to
+            // the next micro-batch so an empty Commit can retire immediately without stalling
+            // behind Flight k+1 on the shared FIFO compute stream!
+            f.compute_done.record(cuda.stream());
             f.phase = ComputePhase::PendingCommit;
             return ForwardStepOutcome::SentToNext;
         }
@@ -355,15 +360,16 @@ void RankProgramImpl::finish_result() {
 }
 
 void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commit&& commit) {
-    auto& f           = *compute;
-    const auto& local = parameters.profile->local;
-    const bool pp     = local.pp_size > 1;
+    auto& f                = *compute;
+    const auto& local      = parameters.profile->local;
+    const bool pp          = local.pp_size > 1;
+    bool launched_gpu_work = false;
     if (!pp) gpu_timer.resolve();
 
     if (local.owns_head) {
         const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
         if (f.verify || (parameters.mtp && forward && forward->kind == ForwardKind::Ordinary))
-            commit_mtp(commit);
+            launched_gpu_work |= commit_mtp(commit);
         else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
                  work && work->sample != SampleKind::None) {
             const auto& io = resources.buffers();
@@ -390,7 +396,7 @@ void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commi
                     auto count_slots = device_tensor(io.batch.count_slots).slice(0, 0, batch);
                     copy_bytes_async({count_slots.data, count_slots.bytes(), cuda.device()},
                                      {slots, count_slots.bytes(), Device::cpu(), true}, cuda);
-                    auto* aux = static_cast<TokenId*>(resources.compute_aux().data);
+                    auto* aux = static_cast<TokenId*>(resources.compute_aux_slot(f.frame_slot).data);
                     std::copy_n(f.commit_sampled_tokens.begin(), batch, aux);
                     auto sampled_dev = packed_tensor(*io.sampled_ids, {1, batch});
                     copy_bytes_async({sampled_dev.data, sampled_dev.bytes(), cuda.device()},
@@ -400,16 +406,24 @@ void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commi
                 ops::increment_token_counts_batch(
                     packed_tensor(*io.sampled_ids, {1, batch}), columns,
                     device_tensor(io.batch.count_slots).slice(0, 0, batch), counts, cuda);
+                launched_gpu_work = true;
             }
         }
     }
     for (const auto& row : commit.rows)
         f.release_vision |= row.cancelled || row.failed || row.terminal;
     auto& actions = resources.compute_actions_slot(f.frame_slot);
-    if (actions.occupied()) actions.finish();
-    actions.submit(local_actions(commit.actions, local.rank));
+    if (actions.occupied() && actions.ready()) actions.finish();
+    const auto commit_actions = local_actions(commit.actions, local.rank);
+    if (!commit_actions.empty()) {
+        if (actions.occupied()) actions.drain();
+        actions.submit(commit_actions);
+        launched_gpu_work = true;
+    }
     if (!pp) gpu_timer.record_retirement();
-    f.compute_done.record(cuda.stream());
+    // In PP > 1, skip re-recording compute_done on a no-op Commit so retirement is NOT pushed
+    // behind the next overlapped micro-batch already enqueued on `cuda.stream()`!
+    if (!pp || launched_gpu_work) f.compute_done.record(cuda.stream());
     f.retirement = command;
     f.phase      = ComputePhase::Retiring;
 }
@@ -431,6 +445,7 @@ void RankProgramImpl::begin_discard_frame(runtime::CommandSequence command) {
 
 bool RankProgramImpl::frame_retire_ready(const ComputeFrame& f) const {
     if (!f.compute_done.ready()) return false;
+    if (!resources.compute_actions_slot(f.frame_slot).ready()) return false;
 #if NINFER_ENABLE_DISTRIBUTED
     if (f.pp_send_transfer && resources.pp_send && !resources.pp_send->retired(*f.pp_send_transfer))
         return false;

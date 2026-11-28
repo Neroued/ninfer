@@ -35,14 +35,17 @@ struct ExecutionPlan {
     moe::DistributedMoeMemory distributed_moe_memory{};
     ple::disk::PrepareOptions ple;
     ple::UploadMemory ple_upload{};
-    std::size_t pinned_output_bytes      = 0;
-    std::size_t pinned_output_slot_bytes = 0;
-    std::size_t ple_prepare_bytes        = 0;
-    std::size_t host_context_bytes       = 0;
-    std::size_t pinned_io_bytes          = 0;
-    std::size_t pinned_sampling_bytes    = 0;
-    std::size_t pinned_ple_handoff_bytes = 0;
-    std::size_t pinned_draft_bytes       = 0;
+    std::size_t pinned_output_bytes        = 0;
+    std::size_t pinned_output_slot_bytes   = 0;
+    std::size_t ple_prepare_bytes          = 0;
+    std::size_t host_context_bytes         = 0;
+    std::size_t pinned_io_bytes            = 0;
+    std::size_t pinned_io_slot_bytes       = 0;
+    std::size_t pinned_sampling_bytes      = 0;
+    std::size_t pinned_sampling_slot_bytes = 0;
+    std::size_t pinned_ple_handoff_bytes   = 0;
+    std::size_t pinned_draft_bytes         = 0;
+    std::uint32_t compute_frame_slots      = 1;
     runtime::ContextCapacityResolution capacity;
     std::uint32_t checkpoint_interval = 8192;
     bool graph_probe                  = false;
@@ -54,6 +57,7 @@ struct ExecutionPlan {
 
     [[nodiscard]] std::size_t pinned_context_bytes() const;
 
+    [[nodiscard]] std::size_t pinned_aux_slot_bytes() const;
     [[nodiscard]] std::size_t pinned_aux_bytes() const;
 
     [[nodiscard]] std::size_t pinned_context_counts_bytes() const;

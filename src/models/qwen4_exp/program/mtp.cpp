@@ -75,7 +75,8 @@ execution::BatchView RankProgramImpl::mtp_inputs(const MtpBatchLayout& layout,
     if (history)
         copy_bytes_async(
             resources.persistent().subspan(offset, bytes),
-            resources.ingress().subspan(offset - resources.buffers().host_region.offset, bytes),
+            resources.ingress_slot(compute ? compute->frame_slot : 0U)
+                .subspan(offset - resources.buffers().host_region.offset, bytes),
             cuda);
     return resources.mtp_batch(layout, t, batch, maximum);
 }
@@ -142,7 +143,9 @@ Tensor RankProgramImpl::draft_output_ids(std::uint32_t step, std::int32_t batch)
 void RankProgramImpl::install_decode(std::int32_t batch) {
     const auto& io = resources.buffers();
     copy_bytes_async(io.ingress.bind(resources.persistent()),
-                     resources.ingress().subspan(0, io.ingress.bytes), cuda);
+                     resources.ingress_slot(compute ? compute->frame_slot : 0U)
+                         .subspan(0, io.ingress.bytes),
+                     cuda);
     if (!io.mtp) return;
     const auto& mtp      = *io.mtp;
     const int channels   = dimension(parameters.profile->config.text.residual_width());
@@ -217,8 +220,9 @@ void RankProgramImpl::align_mtp(std::span<const WorkRow> rows, std::uint32_t tok
         const auto& forward = std::get<ForwardWork>(compute->request.work.operation);
         if (!forward.visual) throw std::logic_error("MTP visual history has no window mapping");
         const auto& region = *frame.history.visual_indices;
-        auto host          = resources.ingress().subspan(
-            region.region.offset - resources.buffers().host_region.offset, region.region.bytes);
+        auto host          = resources.ingress_slot(compute->frame_slot)
+                                 .subspan(region.region.offset - resources.buffers().host_region.offset,
+                                          region.region.bytes);
         visual =
             visual_view(*forward.visual->window.plan, first + skip, tokens - skip, region, host);
     }

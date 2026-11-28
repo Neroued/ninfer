@@ -36,7 +36,8 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     if (plan.workspace.vision) vision.emplace(device, *plan.workspace.vision);
     const auto backing = persistent_.span();
     std::memset(ingress_.data(), 0, ingress_.size());
-    copy_bytes_async(plan.persistent.buffers.host_region.bind(backing), ingress_.span(),
+    copy_bytes_async(plan.persistent.buffers.host_region.bind(backing),
+                     ingress_slot(0).subspan(0, plan.persistent.buffers.host_region.bytes),
                      device.execution_view());
     states = std::make_unique<StateViews>(context_.span(), plan.persistent.state);
     main   = std::make_unique<QsaCache>(context_.span(), backing, plan.persistent.main);
@@ -46,7 +47,7 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     for (std::uint32_t i = 0; i < pool_count(); ++i) pools.push_back({i, &pool(i).tables()});
     context = std::make_unique<context::ContextStorage>(context_.span(), host_context_.span(),
                                                         pools, p.profile->local.rank);
-    const auto compute_slots    = std::max<std::size_t>(1U, p.profile->local.pp_size);
+    const auto compute_slots    = std::max<std::size_t>(1U, plan.compute_frame_slots);
     const auto mapping_elements = plan.pinned_context_bytes() / (compute_slots + 1U) / sizeof(std::int64_t);
     compute_actions_slots_.reserve(compute_slots);
     for (std::size_t s = 0; s < compute_slots; ++s) {

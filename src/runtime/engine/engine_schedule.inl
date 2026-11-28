@@ -1343,6 +1343,12 @@ template <class Instance>
             break;
         }
     }
+    // For multi-flight PP pipelines, once every compute slot is filled, return to Boundary so
+    // the next slot completion immediately settles finished requests, admits waiting prompts,
+    // and refills the freed pipeline slot with zero drain bubble.
+    if (max_compute_flights_ > 1 && free_compute_slots() == 0) {
+        cycle_step_ = CycleStep::Boundary;
+    }
     return submitted;
 }
 

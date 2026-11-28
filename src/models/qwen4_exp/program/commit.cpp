@@ -7,7 +7,7 @@
 
 namespace ninfer::models::qwen4_exp::detail {
 
-void RankProgramImpl::commit_mtp(const Commit& commit) {
+bool RankProgramImpl::commit_mtp(const Commit& commit) {
     const auto rows     = compute->rows;
     const auto& buffers = resources.buffers();
     const auto batch    = static_cast<std::int32_t>(compute->physical.rows);
@@ -46,16 +46,18 @@ void RankProgramImpl::commit_mtp(const Commit& commit) {
         bases[b] = rows[b].mtp_frontier + reused;
         rebuild_history |= pairs > reused;
     }
-    if (!any) return;
+    if (!any) return false;
     copy_bytes_async(
         buffers.commit_ingress.bind(resources.persistent()),
-        resources.ingress().subspan(buffers.commit_ingress.offset - buffers.host_region.offset,
-                                    buffers.commit_ingress.bytes),
+        resources.ingress_slot(compute->frame_slot)
+            .subspan(buffers.commit_ingress.offset - buffers.host_region.offset,
+                     buffers.commit_ingress.bytes),
         cuda);
     if (compute->graph)
         graphs->commit(*compute->graph_route, rebuild_history, count_tokens);
     else
         execute_mtp_commit(batch, width, rebuild_history, count_tokens);
+    return true;
 }
 
 void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,

@@ -15,6 +15,99 @@ bool same_member(const runtime::ExecutionMember& a, const runtime::ExecutionMemb
 
 } // namespace
 
+// --- Inkling2StageKernel forwarding into RankProgramImpl under RAII FrameGuard ---
+
+void Inkling2StageKernel::validate_work(const Work& work, runtime::FrameKind kind) const {
+    owner_.validate_work_impl(work, kind);
+}
+
+Inkling2StageKernel::SlotState
+Inkling2StageKernel::begin_compute(const runtime::ExecutionRequest<ExecutionTypes>& req) {
+    return owner_.begin_compute_frame(req);
+}
+
+runtime::stage::ForwardStepOutcome
+Inkling2StageKernel::advance_forward(SlotState& slot,
+                                     std::deque<runtime::ExecutionEvent<ExecutionTypes>>& out) {
+    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, &out);
+    return owner_.advance_compute_frame();
+}
+
+void Inkling2StageKernel::validate_decision(const SlotState& slot,
+                                            const runtime::DecisionInput& input) const {
+    owner_.validate_decision_frame(*slot, input);
+}
+
+void Inkling2StageKernel::supply_decision(SlotState& slot, runtime::CommandSequence command,
+                                          runtime::DecisionInput&& input,
+                                          std::deque<runtime::ExecutionEvent<ExecutionTypes>>&) {
+    slot->decision   = std::move(input);
+    slot->retirement = command;
+}
+
+bool Inkling2StageKernel::result_ready(const SlotState& slot) const {
+    return slot->score_ready || owner_.compute_done.ready();
+}
+
+Result Inkling2StageKernel::collect_result(SlotState& slot) {
+    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
+    return owner_.collect_frame_result();
+}
+
+void Inkling2StageKernel::prepare_commit(const SlotState& slot, const Commit& commit) const {
+    owner_.prepare_commit_frame(*slot, commit);
+}
+
+void Inkling2StageKernel::begin_commit(SlotState& slot, runtime::CommandSequence command,
+                                       Commit&& commit) {
+    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
+    owner_.begin_commit_frame(command, std::move(commit));
+}
+
+bool Inkling2StageKernel::can_discard(const SlotState& slot,
+                                      runtime::stage::FlightPhase phase) const {
+    if (phase == runtime::stage::FlightPhase::PendingCommit ||
+        phase == runtime::stage::FlightPhase::AwaitResult)
+        return true;
+    return phase == runtime::stage::FlightPhase::Decision && !slot->decision;
+}
+
+void Inkling2StageKernel::begin_discard(SlotState& slot, runtime::CommandSequence command) {
+    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
+    owner_.begin_discard_frame(command);
+}
+
+bool Inkling2StageKernel::retire_ready(const SlotState&) const {
+    return owner_.compute_done.ready();
+}
+
+RankExecutionObservation Inkling2StageKernel::finish_retire(SlotState& slot) {
+    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
+    return owner_.finish_retire_frame();
+}
+
+Inkling2StageKernel::ContextState
+Inkling2StageKernel::begin_context(const runtime::ExecutionRequest<ExecutionTypes>& req) {
+    return owner_.begin_context_frame(req);
+}
+
+bool Inkling2StageKernel::context_ready(const ContextState&) const {
+    return owner_.context_done.ready();
+}
+
+std::pair<Result, RankExecutionObservation>
+Inkling2StageKernel::finish_context(ContextState& state) {
+    return owner_.finish_context_frame(*state);
+}
+
+void Inkling2StageKernel::drain_device() { owner_.drain_device_impl(); }
+
+RankMemoryUsage Inkling2StageKernel::observe_resources() const { return owner_.memory(); }
+
+void Inkling2StageKernel::reset_measurement_peaks() noexcept { owner_.reset_peaks(); }
+
+// --- RankProgramImpl ---
+
 RankProgramImpl::RankProgramImpl(const execution::Parameters& p, std::unique_ptr<Resources> r,
                                  DeviceContext& d)
     : parameters(p), device(d), cuda(d.execution_view()), owner(std::move(r)), resources(*owner),
@@ -24,6 +117,10 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, std::unique_ptr
     if (p.profile != resources.plan.profile)
         throw std::invalid_argument("Inkling2 resources have another profile");
     if (shape.gpu_timing) prefill_timer.emplace(d);
+    const runtime::stage::StageRole role{0U, 1U};
+    runtime_ = std::make_unique<
+        runtime::stage::StageProgramRuntime<ExecutionTypes, Inkling2StageKernel>>(
+        role, RankProgram::capacity(), Inkling2StageKernel(*this));
 }
 
 RankProgramImpl::~RankProgramImpl() {
@@ -31,6 +128,7 @@ RankProgramImpl::~RankProgramImpl() {
         drain();
     } catch (const std::logic_error&) { std::terminate(); } catch (...) {
     }
+    runtime_.reset();
     graphs.reset();
     graph_inputs.reset();
 }
@@ -47,6 +145,57 @@ WorkContract RankProgramImpl::contract() const {
 }
 
 void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) const {
+    runtime_->validate_work(work, kind);
+}
+
+void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request) {
+    if (drained) throw std::logic_error("Inkling2 Program is drained");
+    runtime_->start(std::move(request));
+}
+
+void RankProgramImpl::validate_decision(runtime::ExecutionTicket ticket,
+                                        const runtime::DecisionInput& in) const {
+    runtime_->validate_decision(ticket, in);
+}
+
+void RankProgramImpl::supply(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
+                             runtime::DecisionInput&& in) {
+    runtime_->supply(ticket, command, std::move(in));
+}
+
+bool RankProgramImpl::can_commit(runtime::ExecutionTicket ticket) const noexcept {
+    return runtime_->can_commit(ticket);
+}
+
+void RankProgramImpl::prepare_commit(runtime::ExecutionTicket ticket, Commit& commit) const {
+    runtime_->prepare_commit(ticket, commit);
+}
+
+void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
+                             Commit&& commit) {
+    runtime_->commit(ticket, command, std::move(commit));
+}
+
+bool RankProgramImpl::can_discard(runtime::ExecutionTicket ticket) const {
+    return runtime_->can_discard(ticket);
+}
+
+void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandSequence command) {
+    runtime_->discard(ticket, command);
+}
+
+std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
+    return runtime_->poll();
+}
+
+void RankProgramImpl::drain() {
+    if (runtime_)
+        runtime_->drain();
+    else
+        drain_device_impl();
+}
+
+void RankProgramImpl::validate_work_impl(const Work& work, runtime::FrameKind kind) const {
     contract().validate(work, kind);
     const auto rank   = parameters.profile->local.rank;
     const auto active = [&](const runtime::ExecutionMember& m) {
@@ -70,8 +219,8 @@ void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) c
         for (auto r : c->releases) {
             if (!bindings[r.lane.value] || bindings[r.lane.value]->residency != r)
                 throw std::logic_error("Inkling2 stale residency release");
-            if (compute)
-                for (const auto& row : work_rows(compute->request.work))
+            if (live_compute)
+                for (const auto& row : work_rows(live_compute->request.work))
                     if (row.member.residency == r)
                         throw std::logic_error("Inkling2 residency has live compute");
             released[r.lane.value] = true;
@@ -91,70 +240,104 @@ void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) c
     migration->validate(local_actions(work.actions, rank));
 }
 
-void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request) {
-    if (drained) throw std::logic_error("Inkling2 Program is drained");
-    const auto rank = parameters.profile->local.rank;
-    if (request.ticket.frame.kind == runtime::FrameKind::Context) {
-        if (context) throw std::logic_error("Inkling2 context frame is occupied");
-        context          = std::make_unique<ContextFrame>();
-        context->request = std::move(request);
-        resources.context_actions->submit(local_actions(context->request.work.actions, rank));
-        advance_context();
-    } else {
-        if (compute) throw std::logic_error("Inkling2 compute frame is occupied");
-        compute             = std::make_unique<ComputeFrame>();
-        compute->request    = std::move(request);
-        compute->retirement = compute->request.command;
-        compute->result.rows.resize(work_rows(compute->request.work).size());
-        resources.compute_actions->submit(local_actions(compute->request.work.actions, rank));
-        timer.begin();
-        request_decision();
-        advance_compute();
-    }
+std::unique_ptr<ComputeFrame>
+RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTypes>& request) {
+    auto f        = std::make_unique<ComputeFrame>();
+    f->request    = request;
+    f->retirement = request.command;
+    f->result.rows.resize(work_rows(f->request.work).size());
+    resources.compute_actions->submit(
+        local_actions(f->request.work.actions, parameters.profile->local.rank));
+    timer.begin();
+    live_compute = f.get();
+    return f;
 }
 
-void RankProgramImpl::validate_decision(runtime::ExecutionTicket ticket,
-                                        const runtime::DecisionInput& in) const {
-    if (!compute || compute->request.ticket != ticket || !compute->requested || compute->decision ||
-        compute->phase == ComputePhase::Retiring || compute->phase == ComputePhase::PendingCommit)
+void RankProgramImpl::validate_decision_frame(const ComputeFrame& f,
+                                              const runtime::DecisionInput& in) const {
+    if (!f.requested || f.decision || f.phase == ComputePhase::Retiring ||
+        f.phase == ComputePhase::PendingCommit)
         throw std::logic_error("Inkling2 decision has no pending request");
-    contract().validate(compute->request.work, *compute->requested, in);
+    contract().validate(f.request.work, *f.requested, in);
 }
 
-void RankProgramImpl::supply(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
-                             runtime::DecisionInput&& in) {
-    validate_decision(ticket, in);
-    compute->decision   = std::move(in);
-    compute->retirement = command;
-}
-
-void RankProgramImpl::prepare_commit(runtime::ExecutionTicket ticket, const Commit& commit) const {
-    if (!compute || compute->request.ticket != ticket ||
-        compute->phase != ComputePhase::PendingCommit)
-        throw std::logic_error("Inkling2 commit has no pending result");
-    contract().validate_commit(compute->request.work, compute->result.rows, commit);
+void RankProgramImpl::prepare_commit_frame(const ComputeFrame& f, const Commit& commit) const {
+    contract().validate_commit(f.request.work, f.result.rows, commit);
     resources.compute_actions->validate(
         local_actions(commit.actions, parameters.profile->local.rank));
 }
 
-bool RankProgramImpl::can_discard(runtime::ExecutionTicket ticket) const {
-    return compute && compute->request.ticket == ticket && compute->phase != ComputePhase::Retiring;
-}
-
-void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandSequence command) {
-    if (!can_discard(ticket)) throw std::logic_error("Inkling2 discard has no active execution");
-    std::erase_if(events, [&](const auto& e) {
-        return std::visit([&](const auto& v) { return v.ticket == ticket; }, e);
-    });
+void RankProgramImpl::begin_discard_frame(runtime::CommandSequence command) {
+    auto& f = *compute;
     timer.resolve();
     timer.record_retirement();
     compute_done.record(cuda.stream());
-    compute->release_vision = true;
-    compute->phase      = ComputePhase::Retiring;
-    compute->retirement = command;
+    f.release_vision = true;
+    f.phase          = ComputePhase::Retiring;
+    f.retirement     = command;
 }
 
-void RankProgramImpl::drain() {
+RankExecutionObservation RankProgramImpl::finish_retire_frame() {
+    auto& f = *compute;
+    if (resources.compute_actions->occupied()) resources.compute_actions->finish();
+    collect_vision_timing();
+    if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+        forward && forward->visual) {
+        const auto& use = forward->visual->window;
+        const auto& row = forward->rows.front();
+        if (f.release_vision || row.main_frontier + row.ids.size() >= use.plan->consume_end)
+            resources.vision->release(use.id);
+    }
+    auto observed = observation();
+    observed.path = f.graph_route ? ExecutionPath::Graph : ExecutionPath::Eager;
+    timer.observe_retirement(f.gpu);
+    observed.gpu       = f.gpu;
+    observed.attention = {ExecutionTypes::describe_work(f.request.work).kind, f.attention};
+    live_compute       = nullptr;
+    return observed;
+}
+
+std::unique_ptr<ContextFrame>
+RankProgramImpl::begin_context_frame(const runtime::ExecutionRequest<ExecutionTypes>& request) {
+    auto f          = std::make_unique<ContextFrame>();
+    f->request      = request;
+    const auto rank = parameters.profile->local.rank;
+    resources.context_actions->submit(local_actions(f->request.work.actions, rank));
+    const auto& work      = std::get<ContextWork>(f->request.work.operation);
+    const auto transfer   = device.transfer_view();
+    const auto vocabulary = parameters.profile->public_tokens;
+    for (auto r : work.releases) {
+        retire_vision(r);
+        bindings[r.lane.value].reset();
+    }
+    for (const auto& b : work.bindings) {
+        const auto lane = b.member.residency.lane.value;
+        bindings[lane]  = b.member;
+        if (!frame.token_counts) continue;
+        auto counts = resources.tensor(*frame.token_counts).slice(1, lane, 1);
+        if (b.counts.empty()) {
+            CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), transfer.stream()));
+        } else {
+            auto* host_buf = static_cast<std::int32_t*>(resources.context_counts().data);
+            b.counts.restore({host_buf, vocabulary});
+            copy_bytes_async({counts.data, counts.bytes(), transfer.device()},
+                             {host_buf, counts.bytes(), Device::cpu(), true}, transfer);
+        }
+    }
+    context_done.record(transfer.stream());
+    f->submitted = true;
+    return f;
+}
+
+std::pair<Result, RankExecutionObservation>
+RankProgramImpl::finish_context_frame(ContextFrame&) {
+    const auto transfers = resources.context_actions->observations();
+    ContextResult result{{transfers.begin(), transfers.end()}};
+    resources.context_actions->finish();
+    return {Result(std::move(result)), observation()};
+}
+
+void RankProgramImpl::drain_device_impl() {
     if (drained) return;
     std::exception_ptr error;
     try {
@@ -162,60 +345,10 @@ void RankProgramImpl::drain() {
     } catch (...) { error = std::current_exception(); }
     if (resources.vision)
         if (const auto* active = resources.vision->current()) resources.vision->release(active->id);
-    compute.reset();
-    context.reset();
-    events.clear();
+    live_compute = nullptr;
     for (auto& b : bindings) b.reset();
     drained = true;
     if (error) std::rethrow_exception(error);
-}
-
-std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
-    advance_context();
-    advance_compute();
-    if (events.empty()) return {};
-    auto out = std::move(events.front());
-    events.pop_front();
-    return out;
-}
-
-void RankProgramImpl::advance_context() {
-    if (!context) return;
-    auto& f          = *context;
-    const auto& work = std::get<ContextWork>(f.request.work.operation);
-    if (!f.submitted) {
-        const auto transfer   = device.transfer_view();
-        const auto vocabulary = parameters.profile->public_tokens;
-        for (auto r : work.releases) {
-            retire_vision(r);
-            bindings[r.lane.value].reset();
-        }
-        for (const auto& b : work.bindings) {
-            const auto lane = b.member.residency.lane.value;
-            bindings[lane]  = b.member;
-            if (!frame.token_counts) continue;
-            auto counts = resources.tensor(*frame.token_counts).slice(1, lane, 1);
-            if (b.counts.empty()) {
-                CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), transfer.stream()));
-            } else {
-                auto* host_buf = static_cast<std::int32_t*>(resources.context_counts().data);
-                b.counts.restore({host_buf, vocabulary});
-                copy_bytes_async({counts.data, counts.bytes(), transfer.device()},
-                                 {host_buf, counts.bytes(), Device::cpu(), true}, transfer);
-            }
-        }
-        context_done.record(transfer.stream());
-        f.submitted = true;
-    }
-    if (!context_done.ready()) return;
-    const auto transfers = resources.context_actions->observations();
-    ContextResult result{{transfers.begin(), transfers.end()}};
-    resources.context_actions->finish();
-    const auto ticket  = f.request.ticket;
-    const auto command = f.request.command;
-    context.reset();
-    events.emplace_back(runtime::ResultReady<ExecutionTypes>{ticket, Result(std::move(result))});
-    events.emplace_back(runtime::DeviceRetired{ticket, command, observation()});
 }
 
 RankExecutionObservation RankProgramImpl::observation() const {
@@ -231,7 +364,7 @@ RankExecutionObservation RankProgramImpl::observation() const {
 RankMemoryUsage RankProgramImpl::memory() const {
     auto out = resources.observe();
     out.allocations.device_weights_bytes = parameters.device_weight_bytes;
-    out.allocations.host_weights_bytes = parameters.host_weight_bytes;
+    out.allocations.host_weights_bytes   = parameters.host_weight_bytes;
     const auto execution                 = observation();
     out.workspace.required_peak_bytes    = execution.workspace_peak_bytes;
     out.workspace.measurement_peak_bytes = execution.measurement_peak_bytes;
@@ -282,6 +415,10 @@ void RankProgram::validate_decision(runtime::ExecutionTicket t,
 void RankProgram::supply(runtime::ExecutionTicket t, runtime::CommandSequence c,
                          runtime::DecisionInput&& d) {
     impl_->supply(t, c, std::move(d));
+}
+
+bool RankProgram::can_commit(runtime::ExecutionTicket t) const noexcept {
+    return impl_->can_commit(t);
 }
 
 void RankProgram::prepare_commit(runtime::ExecutionTicket t, Commit& c) const {

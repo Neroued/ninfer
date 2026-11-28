@@ -177,17 +177,29 @@ public:
 
     void validate_decision(ExecutionTicket ticket, const DecisionInput& input) const {
         const auto& slot = find_slot(ticket);
-        if (slot.phase != FlightPhase::Decision)
-            throw std::logic_error("StageProgramRuntime decision arrived outside Decision phase");
+        // Models may emit DecisionNeeded early during RunningForward so Host grammar mask
+        // generation overlaps with GPU forward; kernel_.validate_decision enforces whether
+        // a decision has actually been requested and not yet supplied.
+        if (slot.phase != FlightPhase::Decision && slot.phase != FlightPhase::RunningForward)
+            throw std::logic_error(
+                "StageProgramRuntime decision arrived outside RunningForward/Decision phase");
         kernel_.validate_decision(*slot.state, input);
     }
 
     void supply(ExecutionTicket ticket, CommandSequence command, DecisionInput&& input) {
-        auto& slot        = find_slot(ticket);
-        if (slot.phase != FlightPhase::Decision)
-            throw std::logic_error("StageProgramRuntime supply arrived outside Decision phase");
+        auto& slot = find_slot(ticket);
+        if (slot.phase != FlightPhase::Decision && slot.phase != FlightPhase::RunningForward)
+            throw std::logic_error(
+                "StageProgramRuntime supply arrived outside RunningForward/Decision phase");
         slot.last_command = command;
-        slot.phase        = FlightPhase::RunningForward;
+        if (slot.phase == FlightPhase::Decision) {
+            if (forward_owner_ == ticket.frame.index) {
+                slot.phase = FlightPhase::RunningForward;
+            } else {
+                slot.phase = FlightPhase::QueuedForward;
+                forward_queue_.push_front(ticket.frame.index);
+            }
+        }
         kernel_.supply_decision(*slot.state, command, std::move(input), events_);
         advance_all();
     }
@@ -286,6 +298,12 @@ public:
 
     [[nodiscard]] std::uint32_t active_compute_flights() const noexcept {
         return active_compute_count_;
+    }
+
+    [[nodiscard]] bool has_active_context() const noexcept { return context_slot_.has_value(); }
+
+    [[nodiscard]] bool has_active_work() const noexcept {
+        return active_compute_count_ != 0 || context_slot_.has_value();
     }
 
 private:

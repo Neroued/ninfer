@@ -747,7 +747,8 @@ void verify_proposal(ink::detail::RankProgramImpl& program,
     const auto work =
         speculative_work(program.contract(), std::move(rows), {Drafts, Drafts, Drafts});
     const auto& spec = std::get<ink::SpeculativeWork>(work.operation);
-    program.compute  = std::make_unique<ink::detail::ComputeFrame>();
+    ink::detail::ComputeFrame probe;
+    program.compute = &probe;
     program.prepare_inputs(spec.rows, spec.batch, Width, spec.draft_extents, Drafts);
     program.upload_region(program.frame.ingress, program.frame.ingress.bytes);
     const auto call       = program.compute->batch;
@@ -801,7 +802,7 @@ void verify_proposal(ink::detail::RankProgramImpl& program,
     const auto oldest = run();
     require(oldest[0] == flipped[0] && oldest[1] == flipped[1] && changed(oldest[2], baseline[2]),
             "wrapped oldest history slot did not affect the continued proposal");
-    program.compute.reset();
+    program.compute = nullptr;
 }
 
 void verify_partial_commit(DeviceContext& device, KvCacheStorage storage) {
@@ -848,7 +849,8 @@ void verify_partial_commit(DeviceContext& device, KvCacheStorage storage) {
     }
     expected.upload();
 
-    program.compute = std::make_unique<ink::detail::ComputeFrame>();
+    ink::detail::ComputeFrame probe;
+    program.compute = &probe;
     auto& f         = *program.compute;
     const rt::ExecutionTicket ticket{{1}, 1, {rt::FrameKind::Compute, 0, 1}};
     f.request = {ticket, {1}, speculative_work(program.contract(), rows, {Drafts, Drafts, Drafts})};
@@ -982,11 +984,10 @@ void verify_partial_commit(DeviceContext& device, KvCacheStorage storage) {
         adoption       = {work.rows[b].member, work.rows[b].states, std::uint32_t(Accepted[b]),
                           Accepted[b] == 0, Accepted[b] == 0};
     }
-    program.commit(ticket, {2}, std::move(commit));
+    program.begin_commit_frame({2}, std::move(commit));
     device.synchronize();
-    const auto retired = program.poll();
-    require(retired && std::holds_alternative<rt::DeviceRetired>(*retired),
-            "production partial commit did not retire");
+    (void)program.finish_retire_frame();
+    program.compute = nullptr;
     expected.verify();
     verify_proposal(program, rows);
 }

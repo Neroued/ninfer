@@ -37,9 +37,17 @@ void RankProgram::supply(runtime::ExecutionTicket ticket, runtime::CommandSequen
     impl_->supply(ticket, command, std::move(input));
 }
 
+bool RankProgram::can_commit(runtime::ExecutionTicket ticket) const noexcept {
+    return impl_->can_commit(ticket);
+}
+
 void RankProgram::commit(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
                          Commit&& commit) {
     impl_->commit(ticket, command, std::move(commit));
+}
+
+bool RankProgram::can_discard(runtime::ExecutionTicket ticket) const {
+    return impl_->can_discard(ticket);
 }
 
 void RankProgram::discard(runtime::ExecutionTicket ticket, runtime::CommandSequence command) {
@@ -164,7 +172,7 @@ void validate_prefill_work(const ForwardWork& op, std::uint32_t prefill_chunk) {
         throw std::invalid_argument("Qwen3.5 prefill sample purpose differs from its rows");
 }
 
-void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) const {
+void RankProgramImpl::validate_work_impl(const Work& work, runtime::FrameKind kind) const {
     const bool context = std::holds_alternative<ContextWork>(work.operation);
     if (kind != (context ? runtime::FrameKind::Context : runtime::FrameKind::Compute)) {
         throw std::invalid_argument("Qwen3.5 work is reserved in the wrong execution frame");
@@ -317,9 +325,8 @@ const ComputeOperation& RankProgramImpl::require_compute(runtime::ExecutionTicke
     return *compute;
 }
 
-void RankProgramImpl::validate_decision(runtime::ExecutionTicket ticket,
-                                        const runtime::DecisionInput& input) const {
-    const auto& op = require_compute(ticket);
+void RankProgramImpl::validate_decision_op(const ComputeOperation& op,
+                                           const runtime::DecisionInput& input) const {
     if (!op.decision_requested || op.decision_supplied || input.stage != op.decision_stage)
         throw std::logic_error("Qwen3.5 decision input does not match the pending stage");
     const auto mark       = next_validation_mark();
@@ -359,8 +366,7 @@ void validate_prefill_commit(const ForwardWork& work, std::span<const CommitRow>
     }
 }
 
-void RankProgramImpl::prepare_commit(runtime::ExecutionTicket ticket, Commit& value) const {
-    const auto& op = require_compute(ticket);
+void RankProgramImpl::prepare_commit_op(const ComputeOperation& op, Commit& value) const {
     if (op.stage != ComputeStage::AwaitCommit || !op.result_published)
         throw std::logic_error("Qwen3.5 commit does not match the pending result");
     const auto* forward  = std::get_if<ForwardWork>(&op.request.work.operation);

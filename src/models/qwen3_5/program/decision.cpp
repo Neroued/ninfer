@@ -49,7 +49,9 @@ void RankProgramImpl::request_decision(ComputeOperation& operation) {
         request.rows.push_back(std::move(member));
     }
     operation.decision_requested = true;
-    events.emplace_back(runtime::DecisionNeeded{operation.request.ticket, std::move(request)});
+    if (active_events)
+        active_events->emplace_back(
+            runtime::DecisionNeeded{operation.request.ticket, std::move(request)});
 }
 
 void RankProgramImpl::project_decode(std::uint32_t batch_value, std::uint32_t width_value) {
@@ -137,7 +139,7 @@ void RankProgramImpl::launch_decision(ComputeOperation& operation) {
             operation.dead_positions[row] = input.dead_positions;
             consumed.rows.push_back({input.member, bytes});
         }
-        events.emplace_back(std::move(consumed));
+        if (active_events) active_events->emplace_back(std::move(consumed));
     }
     resources.work.reset();
     if (std::holds_alternative<DecodeWork>(operation.request.work.operation)) {
@@ -214,7 +216,7 @@ void RankProgramImpl::launch_decision(ComputeOperation& operation) {
     operation.stage = ComputeStage::Readback;
 }
 
-void RankProgramImpl::publish_result(ComputeOperation& operation) {
+Result RankProgramImpl::build_result(ComputeOperation& operation) {
     gpu_timer.observe_result(operation.gpu);
     const auto* decode = std::get_if<DecodeWork>(&operation.request.work.operation);
     if (decode) gpu_timer.observe_decode(operation.gpu, operation.proposal_route().width > 1);
@@ -296,8 +298,7 @@ void RankProgramImpl::publish_result(ComputeOperation& operation) {
         result = std::move(*operation.result);
     operation.result_published = true;
     operation.stage            = ComputeStage::AwaitCommit;
-    events.emplace_back(
-        runtime::ResultReady<ExecutionTypes>{operation.request.ticket, std::move(result)});
+    return result;
 }
 
 } // namespace ninfer::models::qwen3_5::detail

@@ -9,6 +9,93 @@
 
 namespace ninfer::models::qwen3_5::detail {
 
+// --- Qwen35StageKernel forwarding into RankProgramImpl ---
+
+void Qwen35StageKernel::validate_work(const Work& work, runtime::FrameKind kind) const {
+    owner_.validate_work_impl(work, kind);
+}
+
+Qwen35StageKernel::SlotState
+Qwen35StageKernel::begin_compute(const runtime::ExecutionRequest<ExecutionTypes>& req) {
+    return owner_.begin_compute_op(req);
+}
+
+runtime::stage::ForwardStepOutcome
+Qwen35StageKernel::advance_forward(SlotState& slot,
+                                   std::deque<runtime::ExecutionEvent<ExecutionTypes>>& out) {
+    EventsGuard guard(owner_.active_events, &out);
+    return owner_.advance_compute_op(*slot);
+}
+
+void Qwen35StageKernel::validate_decision(const SlotState& slot,
+                                          const runtime::DecisionInput& input) const {
+    owner_.validate_decision_op(*slot, input);
+}
+
+void Qwen35StageKernel::supply_decision(SlotState& slot, runtime::CommandSequence command,
+                                        runtime::DecisionInput&& input,
+                                        std::deque<runtime::ExecutionEvent<ExecutionTypes>>&) {
+    slot->last_command      = command;
+    slot->decision          = std::move(input);
+    slot->decision_supplied = true;
+}
+
+bool Qwen35StageKernel::result_ready(const SlotState&) const {
+    return owner_.result_ready.ready();
+}
+
+Result Qwen35StageKernel::collect_result(SlotState& slot) {
+    return owner_.collect_compute_result(*slot);
+}
+
+void Qwen35StageKernel::prepare_commit(const SlotState& slot, Commit& commit) const {
+    owner_.prepare_commit_op(*slot, commit);
+}
+
+void Qwen35StageKernel::begin_commit(SlotState& slot, runtime::CommandSequence command,
+                                     Commit&& value) {
+    owner_.begin_commit_op(*slot, command, std::move(value));
+}
+
+bool Qwen35StageKernel::can_discard(const SlotState&, runtime::stage::FlightPhase phase) const {
+    return phase != runtime::stage::FlightPhase::Retiring &&
+           phase != runtime::stage::FlightPhase::Discarding;
+}
+
+void Qwen35StageKernel::begin_discard(SlotState& slot, runtime::CommandSequence command) {
+    owner_.begin_discard_op(*slot, command);
+}
+
+bool Qwen35StageKernel::retire_ready(const SlotState& slot) const {
+    return slot->retire_immediate || owner_.compute_retired.ready();
+}
+
+RankExecutionObservation Qwen35StageKernel::finish_retire(SlotState& slot) {
+    return owner_.finish_retire_op(*slot);
+}
+
+Qwen35StageKernel::ContextState
+Qwen35StageKernel::begin_context(const runtime::ExecutionRequest<ExecutionTypes>& req) {
+    return owner_.begin_context_op(req);
+}
+
+bool Qwen35StageKernel::context_ready(const ContextState&) const {
+    return owner_.context_ready.ready();
+}
+
+std::pair<Result, RankExecutionObservation>
+Qwen35StageKernel::finish_context(ContextState& state) {
+    return owner_.finish_context_op(*state);
+}
+
+void Qwen35StageKernel::drain_device() { owner_.drain_device_impl(); }
+
+RankMemoryUsage Qwen35StageKernel::observe_resources() const { return owner_.observe_resources(); }
+
+void Qwen35StageKernel::reset_measurement_peaks() noexcept { owner_.reset_measurement_peaks(); }
+
+// --- RankProgramImpl ---
+
 RankProgramImpl::RankProgramImpl(const execution::Parameters& values, const SequencePlanImpl& plan,
                                  DeviceContext& context, const StartupObserver& observer)
     : parameters(values), device(context), capacity(plan.capacity),
@@ -40,6 +127,10 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& values, const Sequ
                                          plan.graph_probe ? moe::ResourcePurpose::GraphCalibration
                                                           : moe::ResourcePurpose::Execution);
     }
+    const runtime::stage::StageRole role{0U, 1U};
+    runtime_ = std::make_unique<
+        runtime::stage::StageProgramRuntime<ExecutionTypes, Qwen35StageKernel>>(
+        role, runtime::ExecutionCapacity{1, 1}, Qwen35StageKernel(*this));
 }
 
 RankProgramImpl::~RankProgramImpl() {
@@ -50,6 +141,7 @@ RankProgramImpl::~RankProgramImpl() {
         (void)cudaStreamSynchronize(device.stream());
         (void)cudaStreamSynchronize(device.transfer_stream());
     }
+    runtime_.reset();
 }
 
 void RankProgramImpl::install_residencies(const ContextWork& work) {
@@ -92,61 +184,117 @@ void RankProgramImpl::install_residencies(const ContextWork& work) {
     }
 }
 
+void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) const {
+    runtime_->validate_work(work, kind);
+}
+
+void RankProgramImpl::validate_decision(runtime::ExecutionTicket ticket,
+                                        const runtime::DecisionInput& input) const {
+    runtime_->validate_decision(ticket, input);
+}
+
+bool RankProgramImpl::can_commit(runtime::ExecutionTicket ticket) const noexcept {
+    return runtime_->can_commit(ticket);
+}
+
+void RankProgramImpl::prepare_commit(runtime::ExecutionTicket ticket, Commit& value) const {
+    runtime_->prepare_commit(ticket, value);
+}
+
 void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request) {
-    if (request.ticket.frame.kind == runtime::FrameKind::Context) {
-        if (context_operation) throw std::logic_error("Qwen3.5 context frame is occupied");
-        context_operation =
-            std::make_unique<ContextOperation>(ContextOperation{std::move(request), {}});
-        context_operation->last_command = context_operation->request.command;
-        context_actions->submit(context_operation->request.work.context);
-        install_residencies(std::get<ContextWork>(context_operation->request.work.operation));
-        context_ready.record(device.transfer_stream());
-    } else {
-        if (compute) throw std::logic_error("Qwen3.5 compute frame is occupied");
-        gpu_timer.begin();
-        compute = std::make_unique<ComputeOperation>(std::move(request));
-        compute_actions->submit(compute->request.work.context);
-        initialize_inputs(*compute);
-    }
-    progress();
+    runtime_->start(std::move(request));
 }
 
 void RankProgramImpl::supply(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
                              runtime::DecisionInput&& input) {
-    auto& operation             = require_compute(ticket);
-    operation.last_command      = command;
-    operation.decision          = std::move(input);
-    operation.decision_supplied = true;
-    progress();
+    runtime_->supply(ticket, command, std::move(input));
 }
 
 void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
                              Commit&& value) {
-    auto& operation = require_compute(ticket);
+    runtime_->commit(ticket, command, std::move(value));
+}
+
+bool RankProgramImpl::can_discard(runtime::ExecutionTicket ticket) const {
+    return runtime_->can_discard(ticket);
+}
+
+void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandSequence command) {
+    runtime_->discard(ticket, command);
+}
+
+std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
+    return runtime_->poll();
+}
+
+void RankProgramImpl::drain() {
+    if (runtime_)
+        runtime_->drain();
+    else
+        drain_device_impl();
+}
+
+std::unique_ptr<ComputeOperation>
+RankProgramImpl::begin_compute_op(const runtime::ExecutionRequest<ExecutionTypes>& request) {
+    gpu_timer.begin();
+    auto op = std::make_unique<ComputeOperation>(runtime::ExecutionRequest<ExecutionTypes>(request));
+    compute = op.get();
+    compute_actions->submit(op->request.work.context);
+    initialize_inputs(*op);
+    return op;
+}
+
+void RankProgramImpl::begin_commit_op(ComputeOperation& operation,
+                                      runtime::CommandSequence command, Commit&& value) {
     gpu_timer.resolve();
     operation.last_command = command;
     operation.commit       = std::move(value);
     operation.stage        = ComputeStage::Commit;
-    progress();
+    launch_commit(operation);
 }
 
-void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandSequence command) {
-    auto& operation = require_compute(ticket);
+void RankProgramImpl::begin_discard_op(ComputeOperation& operation,
+                                       runtime::CommandSequence command) {
     gpu_timer.resolve();
     operation.last_command = command;
     operation.cancelled    = true;
-    progress();
+    if (operation.text) {
+        operation.text->cancel();
+        operation.text.reset();
+    }
+    if (operation.graph_target) {
+        operation.graph_target->cancel();
+        operation.graph_target = nullptr;
+    }
+    if (resources.moe) resources.moe->cancel();
+    gpu_timer.record_retirement();
+    compute_retired.record(device.stream());
+    operation.stage = ComputeStage::Retiring;
 }
 
-std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
-    progress();
-    if (events.empty()) return std::nullopt;
-    auto event = std::move(events.front());
-    events.pop_front();
-    return event;
+RankExecutionObservation RankProgramImpl::finish_retire_op(ComputeOperation& operation) {
+    return finalize_retire(operation);
 }
 
-void RankProgramImpl::drain() {
+std::unique_ptr<ContextOperation>
+RankProgramImpl::begin_context_op(const runtime::ExecutionRequest<ExecutionTypes>& request) {
+    auto op = std::make_unique<ContextOperation>(ContextOperation{request, request.command});
+    context_actions->submit(op->request.work.context);
+    install_residencies(std::get<ContextWork>(op->request.work.operation));
+    context_ready.record(device.transfer_stream());
+    return op;
+}
+
+std::pair<Result, RankExecutionObservation>
+RankProgramImpl::finish_context_op(ContextOperation&) {
+    const auto transfers = context_actions->observations();
+    ContextResult result;
+    result.transfers.assign(transfers.begin(), transfers.end());
+    context_actions->finish();
+    return {Result{std::move(result)}, retirement_observation()};
+}
+
+void RankProgramImpl::drain_device_impl() {
     std::exception_ptr failure;
     const auto attempt = [&](auto&& action) {
         try {
@@ -172,9 +320,7 @@ void RankProgramImpl::drain() {
     };
     attempt([&] { wait_stream(device.transfer_stream()); });
     attempt([&] { wait_stream(device.stream()); });
-    compute.reset();
-    context_operation.reset();
-    events.clear();
+    compute = nullptr;
     if (resources.vision)
         if (const auto* active = resources.vision->current()) resources.vision->release(active->id);
     if (failure) std::rethrow_exception(failure);

@@ -9,10 +9,9 @@
 
 namespace ninfer::models::inkling2::detail {
 
-void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSequence command,
-                             Commit&& commit) {
-    prepare_commit(ticket, commit);
+void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commit&& commit) {
     auto& f = *compute;
+    prepare_commit_frame(f, commit);
     timer.resolve();
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
     f.release_vision =

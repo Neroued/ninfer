@@ -75,35 +75,9 @@ void RankProgramImpl::finish_packed_prefill(ComputeOperation& operation) {
         device.execution_view());
 }
 
-void RankProgramImpl::progress() {
-    if (context_operation && context_ready.ready()) {
-        const auto ticket    = context_operation->request.ticket;
-        const auto command   = context_operation->last_command;
-        const auto transfers = context_actions->observations();
-        ContextResult result;
-        result.transfers.assign(transfers.begin(), transfers.end());
-        context_actions->finish();
-        events.emplace_back(
-            runtime::ResultReady<ExecutionTypes>{ticket, Result{std::move(result)}});
-        events.emplace_back(runtime::DeviceRetired{ticket, command, retirement_observation()});
-        context_operation.reset();
-    }
-    if (!compute) return;
-    auto& operation = *compute;
-    if (operation.cancelled && operation.stage != ComputeStage::Retiring) {
-        if (operation.text) {
-            operation.text->cancel();
-            operation.text.reset();
-        }
-        if (operation.graph_target) {
-            operation.graph_target->cancel();
-            operation.graph_target = nullptr;
-        }
-        if (resources.moe) resources.moe->cancel();
-        gpu_timer.record_retirement();
-        compute_retired.record(device.stream());
-        operation.stage = ComputeStage::Retiring;
-    }
+runtime::stage::ForwardStepOutcome
+RankProgramImpl::advance_compute_op(ComputeOperation& operation) {
+    using runtime::stage::ForwardStepOutcome;
     for (;;) {
         switch (operation.stage) {
         case ComputeStage::Inputs:
@@ -112,7 +86,7 @@ void RankProgramImpl::progress() {
                 gpu_timer.record_result();
                 result_ready.record(device.stream());
                 operation.stage = ComputeStage::Readback;
-                break;
+                return ForwardStepOutcome::AwaitResult;
             }
             if (const auto* decode = std::get_if<DecodeWork>(&operation.request.work.operation)) {
                 if (!operation.verifies_drafts() || !graphs) append_draft_history(operation);
@@ -131,7 +105,7 @@ void RankProgramImpl::progress() {
             operation.stage = ComputeStage::Forward;
             break;
         case ComputeStage::Proposal:
-            if (!drafts_ready.ready()) return;
+            if (!drafts_ready.ready()) return ForwardStepOutcome::InProgress;
             narrow_target(operation);
             begin_target(operation);
             request_decision(operation);
@@ -140,7 +114,7 @@ void RankProgramImpl::progress() {
         case ComputeStage::Forward:
             if (!advance_target(operation)) {
                 request_decision(operation);
-                return;
+                return ForwardStepOutcome::InProgress;
             }
             if (std::holds_alternative<DecodeWork>(operation.request.work.operation)) {
                 if (!operation.projected) {
@@ -184,7 +158,7 @@ void RankProgramImpl::progress() {
             operation.stage = ComputeStage::History;
             break;
         case ComputeStage::History:
-            if (!result_ready.ready()) return;
+            if (!result_ready.ready()) return ForwardStepOutcome::InProgress;
             if (operation.width)
                 operation.gpu.add_prefill(
                     static_cast<std::uint64_t>(prefill_timer.elapsed_ms() * 1.0e6));
@@ -193,6 +167,8 @@ void RankProgramImpl::progress() {
                     operation.stage = operation.packed_prefill->sampled_count
                                           ? ComputeStage::AwaitDecision
                                           : ComputeStage::Readback;
+                    if (operation.stage == ComputeStage::Readback)
+                        return ForwardStepOutcome::AwaitResult;
                     break;
                 }
                 auto& result       = std::get<ForwardResult>(operation.result->output);
@@ -215,6 +191,7 @@ void RankProgramImpl::progress() {
                     operation.stage = ComputeStage::AwaitDecision;
                 } else {
                     operation.stage = ComputeStage::Readback;
+                    return ForwardStepOutcome::AwaitResult;
                 }
             } else if (std::holds_alternative<ScoreWork>(operation.request.work.operation)) {
                 launch_score(operation);
@@ -222,36 +199,44 @@ void RankProgramImpl::progress() {
             break;
         case ComputeStage::AwaitDecision:
             request_decision(operation);
-            if (!operation.decision_supplied) return;
+            if (!operation.decision_supplied)
+                return operation.decision_requested ? ForwardStepOutcome::NeedDecision
+                                                    : ForwardStepOutcome::InProgress;
             launch_decision(operation);
-            break;
+            return ForwardStepOutcome::AwaitResult;
         case ComputeStage::Readback:
-            if (!result_ready.ready()) return;
             if (const auto* score = std::get_if<ScoreWork>(&operation.request.work.operation)) {
-                const auto* values =
-                    static_cast<const float*>(resources.frame.host_score_logprobs.data);
-                std::copy_n(values, operation.score_count,
-                            operation.scores.begin() + operation.score_cursor);
-                operation.score_cursor += operation.score_count;
-                if (operation.score_cursor < score->targets.size()) {
+                if (operation.score_cursor + operation.score_count < score->targets.size()) {
+                    if (!result_ready.ready()) return ForwardStepOutcome::InProgress;
+                    const auto* values =
+                        static_cast<const float*>(resources.frame.host_score_logprobs.data);
+                    std::copy_n(values, operation.score_count,
+                                operation.scores.begin() + operation.score_cursor);
+                    operation.score_cursor += operation.score_count;
                     launch_score(operation);
                     break;
                 }
             }
-            publish_result(operation);
-            return;
+            return ForwardStepOutcome::AwaitResult;
         case ComputeStage::AwaitCommit:
-            return;
         case ComputeStage::Commit:
-            launch_commit(operation);
-            if (!compute) return;
-            break;
         case ComputeStage::Retiring:
-            if (!compute_retired.ready()) return;
-            retire_compute();
-            return;
+            return ForwardStepOutcome::InProgress;
         }
     }
+}
+
+Result RankProgramImpl::collect_compute_result(ComputeOperation& operation) {
+    if (const auto* score = std::get_if<ScoreWork>(&operation.request.work.operation)) {
+        if (operation.score_count && operation.score_cursor < score->targets.size()) {
+            const auto* values =
+                static_cast<const float*>(resources.frame.host_score_logprobs.data);
+            std::copy_n(values, operation.score_count,
+                        operation.scores.begin() + operation.score_cursor);
+            operation.score_cursor += operation.score_count;
+        }
+    }
+    return build_result(operation);
 }
 
 } // namespace ninfer::models::qwen3_5::detail

@@ -48,12 +48,7 @@ void RankProgramImpl::score() {
     auto& f          = *compute;
     const auto& work = std::get<ScoreWork>(f.request.work.operation);
     if (f.score_at == work.targets.size()) {
-        timer.observe_result(f.gpu);
-        if (resources.compute_actions->occupied()) resources.compute_actions->finish();
-        events.emplace_back(runtime::ResultReady<ExecutionTypes>{
-            f.request.ticket, Result(ScoreResult{static_cast<std::uint32_t>(work.row.ids.size()),
-                                                 std::move(f.logprobs)})});
-        f.phase = ComputePhase::PendingCommit;
+        f.score_ready = true;
         return;
     }
     const int n       = static_cast<int>(std::min<std::size_t>(1024, work.targets.size() - f.score_at));

@@ -26,6 +26,7 @@ public:
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
     void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;
     void supply(runtime::ExecutionTicket, runtime::CommandSequence, runtime::DecisionInput&&);
+    [[nodiscard]] bool can_commit(runtime::ExecutionTicket) const noexcept;
     void prepare_commit(runtime::ExecutionTicket, Commit&) const;
     void commit(runtime::ExecutionTicket, runtime::CommandSequence, Commit&&);
     void discard(runtime::ExecutionTicket, runtime::CommandSequence);

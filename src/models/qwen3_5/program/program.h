@@ -25,7 +25,9 @@ public:
 
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
     void supply(runtime::ExecutionTicket, runtime::CommandSequence, runtime::DecisionInput&&);
+    [[nodiscard]] bool can_commit(runtime::ExecutionTicket) const noexcept;
     void commit(runtime::ExecutionTicket, runtime::CommandSequence, Commit&&);
+    [[nodiscard]] bool can_discard(runtime::ExecutionTicket) const;
     void discard(runtime::ExecutionTicket, runtime::CommandSequence);
     [[nodiscard]] std::optional<runtime::ExecutionEvent<ExecutionTypes>> poll();
     void drain();

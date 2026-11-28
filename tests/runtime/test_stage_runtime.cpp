@@ -22,6 +22,7 @@ struct StageWork {
     std::uint32_t tag         = 0;
     std::uint32_t stage_ms    = 0;
     bool needs_decision       = false;
+    bool early_decision       = false;
     bool auto_retire          = false;
 };
 
@@ -85,6 +86,7 @@ public:
         bool received     = false;
         bool decision_req = false;
         bool supplied     = false;
+        int forward_polls = 0;
         Clock::time_point gpu_done_at{};
         Clock::time_point retire_done_at{};
     };
@@ -143,8 +145,15 @@ public:
             return ForwardStepOutcome::SentToNext;
         }
 
-        // Final stage: optional Decision (e.g. XGrammar) before sampling D2H.
-        if (s.work.needs_decision && !s.supplied) {
+        // Final stage: optional early Decision overlapped with RunningForward, or blocking Decision.
+        if (s.work.early_decision && !s.decision_req) {
+            s.decision_req = true;
+            events.emplace_back(DecisionNeeded{s.ticket, {0, 32, {{0, {}}}}});
+        }
+        if (s.work.early_decision && ++s.forward_polls < 2) {
+            return ForwardStepOutcome::InProgress;
+        }
+        if ((s.work.needs_decision || s.work.early_decision) && !s.supplied) {
             if (!s.decision_req) {
                 s.decision_req = true;
                 events.emplace_back(DecisionNeeded{s.ticket, {0, 32, {{0, {}}}}});
@@ -335,7 +344,37 @@ void test_cancel_fsm_and_auto_retire_and_ple_policy() {
     require(t1_ret && t2_ret && stage.active_compute_flights() == 0,
             "cancel FSM leaked slot or blocked sibling flight");
 
-    // 3. PLE placement policy parsing & names (platform-independent).
+    // 3. Overlapped DecisionNeeded + supply arriving DURING RunningForward (before NeedDecision).
+    ExecutionTicket t3{{1}, 4, {FrameKind::Compute, 0}};
+    stage.start({t3, {6}, StageWork{.tag = 30, .stage_ms = 1, .early_decision = true}});
+    auto ev_dn = stage.poll();
+    require(ev_dn && std::holds_alternative<DecisionNeeded>(*ev_dn) &&
+                std::get<DecisionNeeded>(*ev_dn).ticket == t3,
+            "early_decision did not emit DecisionNeeded during RunningForward");
+    DecisionInput early_input{0, {}};
+    stage.validate_decision(t3, early_input);
+    stage.supply(t3, {7}, std::move(early_input));
+    bool t3_consumed = false, t3_result = false, t3_retired = false;
+    while (!t3_retired && std::chrono::steady_clock::now() < dl) {
+        if (auto ev = stage.poll()) {
+            if (std::holds_alternative<DecisionConsumed>(*ev))
+                t3_consumed = true;
+            else if (const auto* res = std::get_if<ResultReady<StageTypes>>(&*ev)) {
+                require(res->ticket == t3 && res->result.tag == 30, "early_decision result mismatch");
+                t3_result = true;
+                stage.commit(t3, {8}, {1});
+            } else if (const auto* ret = std::get_if<DeviceRetired>(&*ev)) {
+                require(ret->ticket == t3, "early_decision retire ticket mismatch");
+                t3_retired = true;
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    require(t3_consumed && t3_result && t3_retired && stage.active_compute_flights() == 0,
+            "overlapped early decision during RunningForward failed to complete cleanly");
+
+    // 4. PLE placement policy parsing & names (platform-independent).
     require(parse_ple_placement("auto") == PlePlacementPolicy::Auto &&
                 parse_ple_placement("disk") == PlePlacementPolicy::Disk &&
                 parse_ple_placement("device-replicated") == PlePlacementPolicy::DeviceReplicated &&

@@ -514,7 +514,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
 }
 
 void RankProgramImpl::release_graphs() {
-    if (compute || context_operation)
+    if (compute || (runtime_ && runtime_->has_active_work()))
         throw std::logic_error("cannot release graphs with active work");
     if (resources.moe) resources.moe->synchronize();
     device.synchronize();

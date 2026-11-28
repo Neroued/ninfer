@@ -366,7 +366,9 @@ void RankProgramImpl::request_decision() {
         f.decision.emplace();
     } else {
         f.requested = request;
-        events.emplace_back(runtime::DecisionNeeded{f.request.ticket, std::move(request)});
+        if (active_events)
+            active_events->emplace_back(
+                runtime::DecisionNeeded{f.request.ticket, std::move(request)});
     }
 }
 
@@ -397,7 +399,7 @@ void RankProgramImpl::upload_sampling() {
             consumed.rows.push_back({logical, bytes});
         }
     }
-    if (!consumed.rows.empty()) events.emplace_back(std::move(consumed));
+    if (!consumed.rows.empty() && active_events) active_events->emplace_back(std::move(consumed));
 }
 
 } // namespace ninfer::models::inkling2::detail

@@ -317,66 +317,76 @@ void RankProgramImpl::result() {
     if (ExecutionTypes::describe_work(f.request.work).kind == ExecutionKind::Decode)
         timer.observe_decode(f.gpu, spec != nullptr);
     if (resources.compute_actions->occupied()) resources.compute_actions->finish();
-    events.emplace_back(runtime::ResultReady<ExecutionTypes>{f.request.ticket, Result(f.result)});
     f.phase = ComputePhase::PendingCommit;
 }
 
-void RankProgramImpl::advance_compute() {
-    if (!compute) return;
+Result RankProgramImpl::collect_frame_result() {
     auto& f = *compute;
-    switch (f.phase) {
-    case ComputePhase::Forward:
-        forward();
-        break;
-    case ComputePhase::AwaitForward:
-        if (compute_done.ready()) finish_forward();
-        break;
-    case ComputePhase::Decision:
-        decide();
-        break;
-    case ComputePhase::AwaitResult:
-        if (compute_done.ready()) {
-            if (f.counts_pending)
-                control_counts();
-            else
-                result();
-        }
-        break;
-    case ComputePhase::Score:
-        score();
-        break;
-    case ComputePhase::AwaitScore:
-        if (compute_done.ready()) {
+    if (const auto* score = std::get_if<ScoreWork>(&f.request.work.operation)) {
+        timer.observe_result(f.gpu);
+        if (resources.compute_actions->occupied()) resources.compute_actions->finish();
+        f.phase = ComputePhase::PendingCommit;
+        return Result(ScoreResult{static_cast<std::uint32_t>(score->row.ids.size()),
+                                  std::move(f.logprobs)});
+    }
+    result();
+    return Result(f.result);
+}
+
+runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame() {
+    using runtime::stage::ForwardStepOutcome;
+    auto& f = *compute;
+    if (!f.decision_primed) {
+        f.decision_primed = true;
+        request_decision();
+    }
+    for (;;) {
+        switch (f.phase) {
+        case ComputePhase::Forward:
+            forward();
+            if (f.phase == ComputePhase::AwaitForward) return ForwardStepOutcome::InProgress;
+            if (f.phase == ComputePhase::Decision)
+                return f.requested ? ForwardStepOutcome::NeedDecision
+                                   : ForwardStepOutcome::InProgress;
+            if (f.phase == ComputePhase::AwaitResult && !f.counts_pending)
+                return ForwardStepOutcome::AwaitResult;
+            break;
+        case ComputePhase::AwaitForward:
+            if (!compute_done.ready()) return ForwardStepOutcome::InProgress;
+            finish_forward();
+            if (f.phase == ComputePhase::AwaitResult && !f.counts_pending)
+                return ForwardStepOutcome::AwaitResult;
+            break;
+        case ComputePhase::Decision:
+            decide();
+            if (f.phase == ComputePhase::Decision)
+                return f.requested ? ForwardStepOutcome::NeedDecision
+                                   : ForwardStepOutcome::InProgress;
+            if (f.phase == ComputePhase::AwaitResult && !f.counts_pending)
+                return ForwardStepOutcome::AwaitResult;
+            break;
+        case ComputePhase::AwaitResult:
+            if (!f.counts_pending) return ForwardStepOutcome::AwaitResult;
+            if (!compute_done.ready()) return ForwardStepOutcome::InProgress;
+            control_counts();
+            if (!f.counts_pending) return ForwardStepOutcome::AwaitResult;
+            return ForwardStepOutcome::InProgress;
+        case ComputePhase::Score:
+            score();
+            if (f.score_ready) return ForwardStepOutcome::AwaitResult;
+            return ForwardStepOutcome::InProgress;
+        case ComputePhase::AwaitScore: {
+            if (!compute_done.ready()) return ForwardStepOutcome::InProgress;
             const auto* words = static_cast<const float*>(resources.egress().data);
             f.logprobs.insert(f.logprobs.end(), words, words + f.score_count);
             f.score_at += f.score_count;
             f.phase = ComputePhase::Score;
+            break;
         }
-        break;
-    case ComputePhase::PendingCommit:
-        break;
-    case ComputePhase::Retiring:
-        if (compute_done.ready()) {
-            if (resources.compute_actions->occupied()) resources.compute_actions->finish();
-            collect_vision_timing();
-            if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-                forward && forward->visual) {
-                const auto& use = forward->visual->window;
-                const auto& row = forward->rows.front();
-                if (f.release_vision || row.main_frontier + row.ids.size() >= use.plan->consume_end)
-                    resources.vision->release(use.id);
-            }
-            auto observed = observation();
-            observed.path = f.graph_route ? ExecutionPath::Graph : ExecutionPath::Eager;
-            timer.observe_retirement(f.gpu);
-            observed.gpu       = f.gpu;
-            observed.attention = {ExecutionTypes::describe_work(f.request.work).kind, f.attention};
-            const auto ticket  = f.request.ticket;
-            const auto command = f.retirement;
-            compute.reset();
-            events.emplace_back(runtime::DeviceRetired{ticket, command, std::move(observed)});
+        case ComputePhase::PendingCommit:
+        case ComputePhase::Retiring:
+            return ForwardStepOutcome::InProgress;
         }
-        break;
     }
 }
 

@@ -92,7 +92,8 @@ void RankProgramImpl::launch_commit(ComputeOperation& operation) {
         device_work = true;
     }
     if (!device_work) {
-        retire_compute();
+        operation.retire_immediate = true;
+        operation.stage            = ComputeStage::Retiring;
         return;
     }
     gpu_timer.record_retirement();
@@ -134,42 +135,40 @@ void RankProgramImpl::execute_decode_commit(std::uint32_t batch, std::uint32_t w
         count();
 }
 
-void RankProgramImpl::retire_compute() {
-    auto ticket  = compute->request.ticket;
-    auto command = compute->last_command;
+RankExecutionObservation RankProgramImpl::finalize_retire(ComputeOperation& operation) {
     if (compute_actions->occupied()) compute_actions->finish();
     if (resources.vision) {
         const auto* active = resources.vision->current();
         if (active) {
             const bool reads_window =
-                std::any_of(compute->rows.begin(), compute->rows.end(), [&](const auto& row) {
+                std::any_of(operation.rows.begin(), operation.rows.end(), [&](const auto& row) {
                     return row.member.residency == active->owner.residency;
                 });
-            bool release = compute->cancelled && reads_window;
-            if (const auto* forward = std::get_if<ForwardWork>(&compute->request.work.operation))
+            bool release = operation.cancelled && reads_window;
+            if (const auto* forward = std::get_if<ForwardWork>(&operation.request.work.operation))
                 for (const auto& input : forward->inputs)
                     if (input.visual && input.visual->window.id == active->id)
                         release |=
                             input.prompt_begin + input.tokens.size() >= active->plan->consume_end;
-            if (compute->commit)
-                for (std::size_t i = 0; i < compute->commit->rows.size(); ++i)
-                    if (compute->rows[i].member.residency == active->owner.residency)
-                        release |=
-                            compute->commit->rows[i].terminal || compute->commit->rows[i].discarded;
+            if (operation.commit)
+                for (std::size_t i = 0; i < operation.commit->rows.size(); ++i)
+                    if (operation.rows[i].member.residency == active->owner.residency)
+                        release |= operation.commit->rows[i].terminal ||
+                                   operation.commit->rows[i].discarded;
             if (release) resources.vision->release(active->id);
         }
     }
     auto observation = retirement_observation();
-    gpu_timer.observe_retirement(compute->gpu);
-    observation.gpu = compute->gpu;
-    const auto work = ExecutionTypes::describe_work(compute->request.work);
-    if (compute->attention.forwards) observation.attention = {work.kind, compute->attention};
-    observation.path = compute->graph_started
+    gpu_timer.observe_retirement(operation.gpu);
+    observation.gpu = operation.gpu;
+    const auto work = ExecutionTypes::describe_work(operation.request.work);
+    if (operation.attention.forwards) observation.attention = {work.kind, operation.attention};
+    observation.path = operation.graph_started
                            ? (resources.moe ? ExecutionPath::Mixed : ExecutionPath::Graph)
                            : ExecutionPath::Eager;
-    compute.reset();
+    compute = nullptr;
     resources.work.reset();
-    events.emplace_back(runtime::DeviceRetired{ticket, command, observation});
+    return observation;
 }
 
 } // namespace ninfer::models::qwen3_5::detail

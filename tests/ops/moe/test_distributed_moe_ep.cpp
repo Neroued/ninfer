@@ -32,7 +32,8 @@ void require(bool cond, const std::string& msg) {
 // ep_accumulate_partial -> ep_cast_partial_bf16 -> return P2P copy -> ep_combine_outputs), and
 // verifies exact numerical match against single-GPU routed_swiglu(side0) + routed_swiglu(side1)!
 void run_ep2_simulation(DeviceContext& device, bool fp8, ops::EpWireCompression comp,
-                        std::uint32_t t0, std::uint32_t t1, std::uint32_t chunk_routes) {
+                        std::uint32_t t0, std::uint32_t t1, std::uint32_t chunk_routes,
+                        bool use_native_routed = false) {
     constexpr std::uint32_t kEp = 2;
     ep::Weights w0(device.device(), ep::Placement::Interleaved, 0, fp8);
     ep::Weights w1(device.device(), ep::Placement::Interleaved, 1, fp8);
@@ -72,11 +73,17 @@ void run_ep2_simulation(DeviceContext& device, bool fp8, ops::EpWireCompression 
         DeviceBuffer send_buf, recv_buf, partial_sum;
         DeviceBuffer counts, offsets, cursors;
         DeviceBuffer p_dest_u, p_weight, p_src_p, p_src_u, x_packed, y_packed, grouped_ws;
+        DeviceBuffer tok_cur, recv_rids, recv_rw, x_recv, y_recv, routed_ws;
         std::array<std::uint32_t, kEp * 2> meta_h{};
     };
 
     const auto gws_bytes = std::max<std::size_t>(
         ops::grouped_expert_swiglu_workspace_capacity_bytes(profile, DType::FP32, chunk_routes), 256);
+    const auto rws_bytes = std::max<std::size_t>(
+        ops::routed_swiglu_workspace_capacity_bytes(profile, ops::ExpertSubsetKind::MaskOnes,
+                                                    DType::BF16, ops::MoeEpilogue::Write, 1,
+                                                    static_cast<std::int32_t>(kEp * max_tok)),
+        256);
 
     std::array<std::unique_ptr<RankState>, kEp> rs;
     for (std::uint32_t r = 0; r < kEp; ++r) {
@@ -127,6 +134,12 @@ void run_ep2_simulation(DeviceContext& device, bool fp8, ops::EpWireCompression 
         s->x_packed     = DeviceBuffer(device.device(), std::size_t(chunk_routes) * ep::H * 2);
         s->y_packed     = DeviceBuffer(device.device(), std::size_t(chunk_routes) * ep::H * 4);
         s->grouped_ws   = DeviceBuffer(device.device(), gws_bytes);
+        s->tok_cur      = DeviceBuffer(device.device(), kEp * max_tok * 4);
+        s->recv_rids    = DeviceBuffer(device.device(), kEp * max_tok * ep::K * 4);
+        s->recv_rw      = DeviceBuffer(device.device(), kEp * max_tok * ep::K * 4);
+        s->x_recv       = DeviceBuffer(device.device(), kEp * max_tok * ep::H * 2);
+        s->y_recv       = DeviceBuffer(device.device(), kEp * max_tok * ep::H * 2);
+        s->routed_ws    = DeviceBuffer(device.device(), rws_bytes);
         rs[r]           = std::move(s);
     }
 
@@ -204,78 +217,130 @@ void run_ep2_simulation(DeviceContext& device, bool fp8, ops::EpWireCompression 
         }
     }
 
-    // Step 5: Chunked unpack + Tensor Core grouped_expert_swiglu + FP32 partial reduce on each rank.
-    for (std::uint32_t r = 0; r < kEp; ++r) {
-        auto& s = *rs[r];
-        if (total_recv_u[r] > 0)
-            CUDA_CHECK(cudaMemsetAsync(s.partial_sum.data(), 0,
-                                       std::size_t(total_recv_u[r]) * ep::H * 4, cuda.stream()));
-        Tensor counts_t(s.counts.span(), DType::I32, {ep::E});
-        Tensor offsets_t(s.offsets.span(), DType::I32, {ep::E + 1});
-        MemoryArena gws(s.grouped_ws.span());
-        for (std::uint32_t cb = 0; cb < total_recv_r[r]; cb += chunk_routes) {
-            const auto mc = std::min(chunk_routes, total_recv_r[r] - cb);
-            ops::ep_unpack_group_chunk(
-                recv_tables[r], kEp, ep::H, ep::E, cb, mc, comp,
-                static_cast<std::int32_t*>(s.counts.data()),
-                static_cast<std::int32_t*>(s.offsets.data()),
-                static_cast<std::int32_t*>(s.cursors.data()),
-                static_cast<std::uint32_t*>(s.p_dest_u.data()),
-                static_cast<float*>(s.p_weight.data()),
-                static_cast<std::uint32_t*>(s.p_src_p.data()),
-                static_cast<std::uint32_t*>(s.p_src_u.data()), s.x_packed.data(), cuda);
-            Tensor xt(MemorySpan{s.x_packed.data(), std::size_t(mc) * ep::H * 2, device.device()},
-                      DType::BF16, {ep::H, static_cast<std::int32_t>(mc)});
-            Tensor yt(MemorySpan{s.y_packed.data(), std::size_t(mc) * ep::H * 4, device.device()},
-                      DType::FP32, {ep::H, static_cast<std::int32_t>(mc)});
-            ops::grouped_expert_swiglu(xt, profile, experts[r], {counts_t, offsets_t}, yt, gws, cuda);
-            ops::ep_accumulate_partial(static_cast<const float*>(s.y_packed.data()),
-                                       static_cast<const std::uint32_t*>(s.p_dest_u.data()),
-                                       static_cast<const float*>(s.p_weight.data()),
-                                       static_cast<float*>(s.partial_sum.data()), ep::H, mc, cuda);
-        }
-    }
-
-    // Step 6: Cast remote partial sums -> BF16 & simulated return variable_all_to_all.
+    // Step 5 & 6 & 7: Execute either native single-pass routed_swiglu(MaskOnes) or chunked grouped_expert_swiglu.
     std::array<ops::EpPeerReturnTable, kEp> ret_tables{};
-    for (std::uint32_t r = 0; r < kEp; ++r) {
-        auto& s = *rs[r];
-        for (std::uint32_t p = 0; p < kEp; ++p) {
-            ret_tables[r].send_unique[p] = s.meta_h[p];
-            if (p == r) continue;
-            const auto ru = rs[p]->meta_h[r];
-            auto* tx_dst  = static_cast<std::byte*>(s.send_buf.data()) + p * peer_cap;
-            auto* rx_dst  = static_cast<std::byte*>(s.recv_buf.data()) + p * peer_cap;
-            ret_tables[r].recv_bf16[p] = rx_dst;
-            if (ru > 0) {
-                ops::ep_cast_partial_bf16(
-                    static_cast<const float*>(s.partial_sum.data()) +
-                        std::size_t(recv_tables[r].unique_offsets[p]) * ep::H,
-                    tx_dst, ep::H, ru, cuda);
+    if (use_native_routed) {
+        for (std::uint32_t r = 0; r < kEp; ++r) {
+            auto& s = *rs[r];
+            if (total_recv_u[r] == 0) continue;
+            ops::ep_unpack_routed_tokens(
+                recv_tables[r], kEp, ep::H, ep::K, total_recv_u[r], total_recv_r[r], comp,
+                static_cast<std::uint32_t*>(s.tok_cur.data()), s.x_recv.data(),
+                static_cast<std::int32_t*>(s.recv_rids.data()),
+                static_cast<float*>(s.recv_rw.data()), cuda);
+            Tensor xt(MemorySpan{s.x_recv.data(), std::size_t(total_recv_u[r]) * ep::H * 2,
+                                 device.device()},
+                      DType::BF16, {ep::H, static_cast<std::int32_t>(total_recv_u[r])});
+            Tensor yt(MemorySpan{s.y_recv.data(), std::size_t(total_recv_u[r]) * ep::H * 2,
+                                 device.device()},
+                      DType::BF16, {ep::H, static_cast<std::int32_t>(total_recv_u[r])});
+            Tensor rids_t(MemorySpan{s.recv_rids.data(),
+                                     std::size_t(total_recv_u[r]) * ep::K * 4, device.device()},
+                          DType::I32, {ep::K, static_cast<std::int32_t>(total_recv_u[r])});
+            Tensor rw_t(MemorySpan{s.recv_rw.data(), std::size_t(total_recv_u[r]) * ep::K * 4,
+                                   device.device()},
+                        DType::FP32, {ep::K, static_cast<std::int32_t>(total_recv_u[r])});
+            MemoryArena rws(s.routed_ws.span());
+            ops::routed_swiglu(xt, profile, experts[r], {rids_t, rw_t}, wptrs[r]->subset(),
+                               ops::MoeEpilogue::Write, yt, rws, cuda);
+        }
+        for (std::uint32_t r = 0; r < kEp; ++r) {
+            auto& s = *rs[r];
+            for (std::uint32_t p = 0; p < kEp; ++p) {
+                ret_tables[r].send_unique[p] = s.meta_h[p];
+                if (p != r)
+                    ret_tables[r].recv_bf16[p] = static_cast<std::byte*>(s.recv_buf.data()) + p * peer_cap;
             }
         }
-    }
-    for (std::uint32_t src = 0; src < kEp; ++src) {
-        for (std::uint32_t dst = 0; dst < kEp; ++dst) {
-            if (src == dst) continue;
-            const auto ru = rs[dst]->meta_h[src];
-            if (ru == 0) continue;
-            CUDA_CHECK(cudaMemcpyAsync(
-                static_cast<std::byte*>(rs[dst]->recv_buf.data()) + src * peer_cap,
-                static_cast<const std::byte*>(rs[src]->send_buf.data()) + dst * peer_cap,
-                std::size_t(ru) * ep::H * 2, cudaMemcpyDeviceToDevice, cuda.stream()));
+        for (std::uint32_t src = 0; src < kEp; ++src) {
+            for (std::uint32_t dst = 0; dst < kEp; ++dst) {
+                if (src == dst) continue;
+                const auto ru = rs[dst]->meta_h[src];
+                if (ru == 0) continue;
+                const auto* tx_src = static_cast<const std::byte*>(rs[src]->y_recv.data()) +
+                                     std::size_t(recv_tables[src].unique_offsets[dst]) * ep::H * 2;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<std::byte*>(rs[dst]->recv_buf.data()) + src * peer_cap, tx_src,
+                    std::size_t(ru) * ep::H * 2, cudaMemcpyDeviceToDevice, cuda.stream()));
+            }
         }
-    }
-
-    // Step 7: Combine outputs on each active rank.
-    for (std::uint32_t r = 0; r < kEp; ++r) {
-        if (toks[r] == 0) continue;
-        auto& s = *rs[r];
-        ops::ep_combine_outputs(nullptr, nullptr, static_cast<const float*>(s.partial_sum.data()),
-                                recv_tables[r].unique_offsets[r], ret_tables[r],
-                                static_cast<const std::int32_t*>(s.peer_tok_idx.data()),
-                                s.out_dev.data(), ep::H, toks[r], 0, toks[r], r, kEp,
-                                ops::MoeEpilogue::Write, cuda);
+        for (std::uint32_t r = 0; r < kEp; ++r) {
+            if (toks[r] == 0) continue;
+            auto& s = *rs[r];
+            ops::ep_combine_outputs_bf16(nullptr, nullptr, s.y_recv.data(),
+                                         recv_tables[r].unique_offsets[r], ret_tables[r],
+                                         static_cast<const std::int32_t*>(s.peer_tok_idx.data()),
+                                         s.out_dev.data(), ep::H, toks[r], 0, toks[r], r, kEp,
+                                         ops::MoeEpilogue::Write, cuda);
+        }
+    } else {
+        for (std::uint32_t r = 0; r < kEp; ++r) {
+            auto& s = *rs[r];
+            if (total_recv_u[r] > 0)
+                CUDA_CHECK(cudaMemsetAsync(s.partial_sum.data(), 0,
+                                           std::size_t(total_recv_u[r]) * ep::H * 4, cuda.stream()));
+            Tensor counts_t(s.counts.span(), DType::I32, {ep::E});
+            Tensor offsets_t(s.offsets.span(), DType::I32, {ep::E + 1});
+            MemoryArena gws(s.grouped_ws.span());
+            for (std::uint32_t cb = 0; cb < total_recv_r[r]; cb += chunk_routes) {
+                const auto mc = std::min(chunk_routes, total_recv_r[r] - cb);
+                ops::ep_unpack_group_chunk(
+                    recv_tables[r], kEp, ep::H, ep::E, cb, mc, comp,
+                    static_cast<std::int32_t*>(s.counts.data()),
+                    static_cast<std::int32_t*>(s.offsets.data()),
+                    static_cast<std::int32_t*>(s.cursors.data()),
+                    static_cast<std::uint32_t*>(s.p_dest_u.data()),
+                    static_cast<float*>(s.p_weight.data()),
+                    static_cast<std::uint32_t*>(s.p_src_p.data()),
+                    static_cast<std::uint32_t*>(s.p_src_u.data()), s.x_packed.data(), cuda);
+                Tensor xt(MemorySpan{s.x_packed.data(), std::size_t(mc) * ep::H * 2, device.device()},
+                          DType::BF16, {ep::H, static_cast<std::int32_t>(mc)});
+                Tensor yt(MemorySpan{s.y_packed.data(), std::size_t(mc) * ep::H * 4, device.device()},
+                          DType::FP32, {ep::H, static_cast<std::int32_t>(mc)});
+                ops::grouped_expert_swiglu(xt, profile, experts[r], {counts_t, offsets_t}, yt, gws, cuda);
+                ops::ep_accumulate_partial(static_cast<const float*>(s.y_packed.data()),
+                                           static_cast<const std::uint32_t*>(s.p_dest_u.data()),
+                                           static_cast<const float*>(s.p_weight.data()),
+                                           static_cast<float*>(s.partial_sum.data()), ep::H, mc, cuda);
+            }
+        }
+        for (std::uint32_t r = 0; r < kEp; ++r) {
+            auto& s = *rs[r];
+            for (std::uint32_t p = 0; p < kEp; ++p) {
+                ret_tables[r].send_unique[p] = s.meta_h[p];
+                if (p == r) continue;
+                const auto ru = rs[p]->meta_h[r];
+                auto* tx_dst  = static_cast<std::byte*>(s.send_buf.data()) + p * peer_cap;
+                auto* rx_dst  = static_cast<std::byte*>(s.recv_buf.data()) + p * peer_cap;
+                ret_tables[r].recv_bf16[p] = rx_dst;
+                if (ru > 0) {
+                    ops::ep_cast_partial_bf16(
+                        static_cast<const float*>(s.partial_sum.data()) +
+                            std::size_t(recv_tables[r].unique_offsets[p]) * ep::H,
+                        tx_dst, ep::H, ru, cuda);
+                }
+            }
+        }
+        for (std::uint32_t src = 0; src < kEp; ++src) {
+            for (std::uint32_t dst = 0; dst < kEp; ++dst) {
+                if (src == dst) continue;
+                const auto ru = rs[dst]->meta_h[src];
+                if (ru == 0) continue;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<std::byte*>(rs[dst]->recv_buf.data()) + src * peer_cap,
+                    static_cast<const std::byte*>(rs[src]->send_buf.data()) + dst * peer_cap,
+                    std::size_t(ru) * ep::H * 2, cudaMemcpyDeviceToDevice, cuda.stream()));
+            }
+        }
+        for (std::uint32_t r = 0; r < kEp; ++r) {
+            if (toks[r] == 0) continue;
+            auto& s = *rs[r];
+            ops::ep_combine_outputs(nullptr, nullptr, static_cast<const float*>(s.partial_sum.data()),
+                                    recv_tables[r].unique_offsets[r], ret_tables[r],
+                                    static_cast<const std::int32_t*>(s.peer_tok_idx.data()),
+                                    s.out_dev.data(), ep::H, toks[r], 0, toks[r], r, kEp,
+                                    ops::MoeEpilogue::Write, cuda);
+        }
     }
     device.synchronize();
 
@@ -345,7 +410,14 @@ int main() {
         // 3. FP8Group128 compressed wire mode on NVFP4 & FP8!
         run_ep2_simulation(device, false, ops::EpWireCompression::Fp8Group128, 17, 29, 8192);
         run_ep2_simulation(device, true, ops::EpWireCompression::Fp8Group128, 17, 29, 8192);
-        std::cout << "PASS: DistributedMoe EP2 GPU pipeline (BF16/FP8 wire, ZeroSource PROT_NONE, chunking)\n";
+        // 4. Native single-pass ops::routed_swiglu(MaskOnes) + zero-copy BF16 return path!
+        run_ep2_simulation(device, false, ops::EpWireCompression::Bf16, 13, 0, 8192, true);
+        run_ep2_simulation(device, true, ops::EpWireCompression::Bf16, 13, 0, 8192, true);
+        run_ep2_simulation(device, false, ops::EpWireCompression::Bf16, 17, 29, 8192, true);
+        run_ep2_simulation(device, true, ops::EpWireCompression::Bf16, 17, 29, 8192, true);
+        run_ep2_simulation(device, false, ops::EpWireCompression::Fp8Group128, 17, 29, 8192, true);
+        run_ep2_simulation(device, true, ops::EpWireCompression::Fp8Group128, 17, 29, 8192, true);
+        std::cout << "PASS: DistributedMoe EP2 GPU pipeline (grouped & native routed_swiglu, BF16/FP8 wire, ZeroSource PROT_NONE)\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

@@ -285,6 +285,122 @@ __global__ void combine_outputs_kernel(const __nv_bfloat16* shared_out, const fl
     }
 }
 
+__device__ __forceinline__ std::uint32_t find_unique_peer(const EpPeerRecvTable& table,
+                                                          std::uint32_t ep_size,
+                                                          std::uint32_t global_u) {
+    for (std::uint32_t p = 0; p < ep_size; ++p) {
+        if (global_u < table.unique_offsets[p + 1]) return p;
+    }
+    return ep_size - 1U;
+}
+
+__global__ void unpack_routed_tokens_bf16_kernel(EpPeerRecvTable table, std::uint32_t ep_size,
+                                                 std::uint32_t hidden, std::uint32_t top_k,
+                                                 std::uint32_t total_recv_u,
+                                                 std::uint32_t* token_route_cursor,
+                                                 __nv_bfloat16* x_recv_bf16,
+                                                 std::int32_t* recv_route_ids,
+                                                 float* recv_route_weights) {
+    const std::uint32_t g_u = blockIdx.x;
+    if (g_u >= total_recv_u) return;
+    if (threadIdx.x == 0) token_route_cursor[g_u] = 0U;
+    for (std::uint32_t k = threadIdx.x; k < top_k; k += blockDim.x) {
+        recv_route_ids[std::size_t(g_u) * top_k + k]     = -1;
+        recv_route_weights[std::size_t(g_u) * top_k + k] = 0.0f;
+    }
+    const std::uint32_t p    = find_unique_peer(table, ep_size, g_u);
+    const std::uint32_t u    = g_u - table.unique_offsets[p];
+    const auto* src          = static_cast<const __nv_bfloat16*>(table.token_src[p]) + std::size_t(u) * hidden;
+    auto* dst                = x_recv_bf16 + std::size_t(g_u) * hidden;
+    const std::uint32_t vecs = hidden / 8U;
+    const auto* src_v        = reinterpret_cast<const uint4*>(src);
+    auto* dst_v              = reinterpret_cast<uint4*>(dst);
+    for (std::uint32_t i = threadIdx.x; i < vecs; i += blockDim.x) dst_v[i] = src_v[i];
+    for (std::uint32_t h = vecs * 8U + threadIdx.x; h < hidden; h += blockDim.x) dst[h] = src[h];
+}
+
+__global__ void unpack_routed_tokens_fp8_kernel(EpPeerRecvTable table, std::uint32_t ep_size,
+                                                std::uint32_t hidden, std::uint32_t top_k,
+                                                std::uint32_t total_recv_u,
+                                                std::uint32_t* token_route_cursor,
+                                                __nv_bfloat16* x_recv_bf16,
+                                                std::int32_t* recv_route_ids,
+                                                float* recv_route_weights) {
+    const std::uint32_t g_u = blockIdx.x;
+    if (g_u >= total_recv_u) return;
+    if (threadIdx.x == 0) token_route_cursor[g_u] = 0U;
+    for (std::uint32_t k = threadIdx.x; k < top_k; k += blockDim.x) {
+        recv_route_ids[std::size_t(g_u) * top_k + k]     = -1;
+        recv_route_weights[std::size_t(g_u) * top_k + k] = 0.0f;
+    }
+    const std::uint32_t p       = find_unique_peer(table, ep_size, g_u);
+    const std::uint32_t u       = g_u - table.unique_offsets[p];
+    const std::uint32_t groups  = (hidden + 127U) / 128U;
+    const std::size_t tok_bytes = std::size_t(hidden) + std::size_t(groups) * sizeof(float);
+    const auto* src_base        = static_cast<const std::uint8_t*>(table.token_src[p]) + std::size_t(u) * tok_bytes;
+    const auto* src_scales      = reinterpret_cast<const float*>(src_base + hidden);
+    auto* dst                   = x_recv_bf16 + std::size_t(g_u) * hidden;
+    for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
+        const float s = src_scales[h >> 7];
+        const float v = __half2float(__nv_cvt_fp8_to_halfraw(src_base[h], __NV_E4M3)) * s;
+        dst[h]        = __float2bfloat16_rn(v);
+    }
+}
+
+__global__ void scatter_recv_routes_kernel(EpPeerRecvTable table, std::uint32_t ep_size,
+                                           std::uint32_t top_k, std::uint32_t total_recv_r,
+                                           std::uint32_t* token_route_cursor,
+                                           std::int32_t* recv_route_ids,
+                                           float* recv_route_weights) {
+    const std::uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= total_recv_r) return;
+    const std::uint32_t p   = find_route_peer(table, ep_size, g);
+    const std::uint32_t r   = g - table.route_offsets[p];
+    const auto rec          = static_cast<const EpWireRoute*>(table.route_src[p])[r];
+    const std::uint32_t g_u = table.unique_offsets[p] + rec.unique_u;
+    const std::uint32_t k   = atomicAdd(&token_route_cursor[g_u], 1U);
+    if (k < top_k) {
+        recv_route_ids[std::size_t(g_u) * top_k + k]     = rec.expert;
+        recv_route_weights[std::size_t(g_u) * top_k + k] = rec.weight;
+    }
+}
+
+__global__ void combine_outputs_bf16_kernel(const __nv_bfloat16* shared_out,
+                                            const float* shared_coeff,
+                                            const __nv_bfloat16* local_partial_bf16,
+                                            std::uint32_t local_unique_base,
+                                            EpPeerReturnTable ret_table,
+                                            const std::int32_t* peer_token_index,
+                                            __nv_bfloat16* output, std::uint32_t hidden,
+                                            std::uint32_t local_tokens, std::uint32_t owned_begin,
+                                            std::uint32_t owned_count, std::uint32_t ep_rank,
+                                            std::uint32_t ep_size, bool add_residual) {
+    const std::uint32_t t = blockIdx.x;
+    if (t >= local_tokens) return;
+    const float sh_c        = shared_out ? (shared_coeff ? shared_coeff[t] : 1.0f) : 0.0f;
+    const bool is_owned     = (t >= owned_begin && t < owned_begin + owned_count);
+    const std::uint32_t idx = is_owned ? (t - owned_begin) : 0U;
+    const std::size_t base  = std::size_t(t) * hidden;
+    for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
+        float acc = shared_out ? sh_c * __bfloat162float(shared_out[base + h]) : 0.0f;
+        if (is_owned) {
+            for (std::uint32_t p = 0; p < ep_size; ++p) {
+                const std::int32_t u = peer_token_index[p * owned_count + idx];
+                if (u < 0) continue;
+                if (p == ep_rank) {
+                    acc += __bfloat162float(
+                        local_partial_bf16[std::size_t(local_unique_base + u) * hidden + h]);
+                } else {
+                    const auto* peer_buf = static_cast<const __nv_bfloat16*>(ret_table.recv_bf16[p]);
+                    acc += __bfloat162float(peer_buf[std::size_t(u) * hidden + h]);
+                }
+            }
+        }
+        if (add_residual) acc += __bfloat162float(output[base + h]);
+        output[base + h] = __float2bfloat16_rn(acc);
+    }
+}
+
 } // namespace
 
 void ep_count_dispatch(const std::int32_t* route_ids, const std::int32_t* owner_table,
@@ -407,6 +523,49 @@ void ep_combine_outputs(const void* shared_out_bf16, const float* shared_coeff,
         local_unique_base, ret_table, peer_token_index, static_cast<__nv_bfloat16*>(output_bf16),
         hidden, local_tokens, owned_begin, owned_count, ep_rank, ep_size,
         epilogue == MoeEpilogue::AddResidual);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ep_unpack_routed_tokens(const EpPeerRecvTable& table, std::uint32_t ep_size,
+                             std::uint32_t hidden, std::uint32_t top_k,
+                             std::uint32_t total_recv_u, std::uint32_t total_recv_r,
+                             EpWireCompression compression, std::uint32_t* token_route_cursor,
+                             void* x_recv_bf16, std::int32_t* recv_route_ids,
+                             float* recv_route_weights, CudaExecutionView execution) {
+    if (total_recv_u == 0) return;
+    const auto stream = execution.stream();
+    if (compression == EpWireCompression::Fp8Group128) {
+        unpack_routed_tokens_fp8_kernel<<<total_recv_u, 256, 0, stream>>>(
+            table, ep_size, hidden, top_k, total_recv_u, token_route_cursor,
+            static_cast<__nv_bfloat16*>(x_recv_bf16), recv_route_ids, recv_route_weights);
+    } else {
+        unpack_routed_tokens_bf16_kernel<<<total_recv_u, 256, 0, stream>>>(
+            table, ep_size, hidden, top_k, total_recv_u, token_route_cursor,
+            static_cast<__nv_bfloat16*>(x_recv_bf16), recv_route_ids, recv_route_weights);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    if (total_recv_r > 0) {
+        scatter_recv_routes_kernel<<<(total_recv_r + 255U) / 256U, 256, 0, stream>>>(
+            table, ep_size, top_k, total_recv_r, token_route_cursor, recv_route_ids,
+            recv_route_weights);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+void ep_combine_outputs_bf16(const void* shared_out_bf16, const float* shared_coeff,
+                             const void* local_partial_bf16, std::uint32_t local_unique_base,
+                             const EpPeerReturnTable& ret_table,
+                             const std::int32_t* peer_token_index, void* output_bf16,
+                             std::uint32_t hidden, std::uint32_t local_tokens,
+                             std::uint32_t owned_begin, std::uint32_t owned_count,
+                             std::uint32_t ep_rank, std::uint32_t ep_size, MoeEpilogue epilogue,
+                             CudaExecutionView execution) {
+    if (local_tokens == 0) return;
+    combine_outputs_bf16_kernel<<<local_tokens, 256, 0, execution.stream()>>>(
+        static_cast<const __nv_bfloat16*>(shared_out_bf16), shared_coeff,
+        static_cast<const __nv_bfloat16*>(local_partial_bf16), local_unique_base, ret_table,
+        peer_token_index, static_cast<__nv_bfloat16*>(output_bf16), hidden, local_tokens,
+        owned_begin, owned_count, ep_rank, ep_size, epilogue == MoeEpilogue::AddResidual);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -83,6 +83,16 @@ void ep_unpack_group_chunk(const EpPeerRecvTable& table, std::uint32_t ep_size,
                            std::uint32_t* packed_src_peer, std::uint32_t* packed_src_u,
                            void* x_packed_bf16, CudaExecutionView execution);
 
+// 3b. Unpack received unique tokens & routes into contiguous buffers suitable for native
+//     ops::routed_swiglu: x_recv_bf16 [H, total_recv_u], recv_route_ids [top_k, total_recv_u]
+//     (unused slots = -1), recv_route_weights [top_k, total_recv_u] (unused slots = 0).
+void ep_unpack_routed_tokens(const EpPeerRecvTable& table, std::uint32_t ep_size,
+                             std::uint32_t hidden, std::uint32_t top_k,
+                             std::uint32_t total_recv_u, std::uint32_t total_recv_r,
+                             EpWireCompression compression, std::uint32_t* token_route_cursor,
+                             void* x_recv_bf16, std::int32_t* recv_route_ids,
+                             float* recv_route_weights, CudaExecutionView execution);
+
 // 4. Accumulate weighted FP32 expert outputs y_packed [H, chunk_routes] into partial_sum_fp32 [H, total_recv_unique].
 void ep_accumulate_partial(const float* y_packed_fp32, const std::uint32_t* packed_dest_unique,
                            const float* packed_weight, float* partial_sum_fp32,
@@ -103,5 +113,16 @@ void ep_combine_outputs(const void* shared_out_bf16, const float* shared_coeff,
                         std::uint32_t owned_begin, std::uint32_t owned_count,
                         std::uint32_t ep_rank, std::uint32_t ep_size, MoeEpilogue epilogue,
                         CudaExecutionView execution);
+
+// 6b. Combine returned remote BF16 partial sums + local BF16 partial sum + optional shared_out
+//     into final BF16 output [H, local_tokens] (Write or AddResidual).
+void ep_combine_outputs_bf16(const void* shared_out_bf16, const float* shared_coeff,
+                             const void* local_partial_bf16, std::uint32_t local_unique_base,
+                             const EpPeerReturnTable& ret_table,
+                             const std::int32_t* peer_token_index, void* output_bf16,
+                             std::uint32_t hidden, std::uint32_t local_tokens,
+                             std::uint32_t owned_begin, std::uint32_t owned_count,
+                             std::uint32_t ep_rank, std::uint32_t ep_size, MoeEpilogue epilogue,
+                             CudaExecutionView execution);
 
 } // namespace ninfer::ops

@@ -13,6 +13,7 @@ namespace {
 
 struct BufferPlan {
     LayoutRegion owner_tables;
+    LayoutRegion local_masks;
     LayoutRegion meta_local;
     LayoutRegion meta_all;
     LayoutRegion route_ids;
@@ -24,21 +25,15 @@ struct BufferPlan {
     LayoutRegion peer_route_cursor;
     LayoutRegion send_buf;
     LayoutRegion recv_buf;
-    LayoutRegion expert_counts;
-    LayoutRegion expert_offsets;
-    LayoutRegion expert_cursors;
-    LayoutRegion packed_dest_unique;
-    LayoutRegion packed_weight;
-    LayoutRegion packed_src_peer;
-    LayoutRegion packed_src_u;
-    LayoutRegion x_packed;
-    LayoutRegion y_packed;
-    LayoutRegion partial_sum;
-    LayoutRegion grouped_ws;
+    LayoutRegion token_route_cursor;
+    LayoutRegion recv_route_ids;
+    LayoutRegion recv_route_weights;
+    LayoutRegion x_recv;
+    LayoutRegion y_recv;
+    LayoutRegion routed_ws;
     std::size_t device_bytes = 0;
     std::size_t host_bytes   = 0;
     std::size_t peer_stride  = 0;
-    std::uint32_t chunk_cap  = 0;
 };
 
 void validate_config(const DistributedMoeConfig& cfg) {
@@ -58,14 +53,12 @@ BufferPlan plan_buffers(const DistributedMoeConfig& cfg, const ops::RoutedSwiGLU
     const auto ep        = cfg.geometry.ep_size;
     const auto layers    = static_cast<std::uint32_t>(cfg.layer_placements.size());
     const auto max_tok   = cfg.max_local_tokens;
-    const auto chunk     = std::min<std::uint32_t>(
-        cfg.chunk_routes,
-        std::max<std::uint32_t>(1U, ep * max_tok * cfg.top_k));
-    p.chunk_cap          = chunk;
+    const auto max_recv  = ep * max_tok;
     p.peer_stride        = distributed_moe_max_peer_bytes(cfg);
 
     LayoutBuilder b;
     p.owner_tables       = b.add(std::size_t(layers) * cfg.experts * sizeof(std::int32_t), 256, "ep owner tables");
+    p.local_masks        = b.add(std::size_t(layers) * cfg.experts * sizeof(std::int32_t), 256, "ep local masks");
     p.meta_local         = b.add(std::size_t(2U) * ep * sizeof(std::uint32_t), 256, "ep meta local");
     p.meta_all           = b.add(std::size_t(ep) * 2U * ep * sizeof(std::uint32_t), 256, "ep meta all");
     p.route_ids          = b.add(std::size_t(max_tok) * cfg.top_k * sizeof(std::int32_t), 256, "ep route ids");
@@ -77,19 +70,15 @@ BufferPlan plan_buffers(const DistributedMoeConfig& cfg, const ops::RoutedSwiGLU
     p.peer_route_cursor  = b.add(std::size_t(ep) * sizeof(std::uint32_t), 256, "ep peer route cur");
     p.send_buf           = b.add(std::size_t(ep) * p.peer_stride, 256, "ep send buf");
     p.recv_buf           = b.add(std::size_t(ep) * p.peer_stride, 256, "ep recv buf");
-    p.expert_counts      = b.add(std::size_t(cfg.experts) * sizeof(std::int32_t), 256, "ep expert counts");
-    p.expert_offsets     = b.add(std::size_t(cfg.experts + 1U) * sizeof(std::int32_t), 256, "ep expert offsets");
-    p.expert_cursors     = b.add(std::size_t(cfg.experts) * sizeof(std::int32_t), 256, "ep expert cursors");
-    p.packed_dest_unique = b.add(std::size_t(chunk) * sizeof(std::uint32_t), 256, "ep packed dest u");
-    p.packed_weight      = b.add(std::size_t(chunk) * sizeof(float), 256, "ep packed weight");
-    p.packed_src_peer    = b.add(std::size_t(chunk) * sizeof(std::uint32_t), 256, "ep packed src p");
-    p.packed_src_u       = b.add(std::size_t(chunk) * sizeof(std::uint32_t), 256, "ep packed src u");
-    p.x_packed           = b.add(std::size_t(chunk) * cfg.hidden * 2U, 256, "ep x packed");
-    p.y_packed           = b.add(std::size_t(chunk) * cfg.hidden * sizeof(float), 256, "ep y packed");
-    p.partial_sum        = b.add(std::size_t(ep) * max_tok * cfg.hidden * sizeof(float), 256, "ep partial sum");
-    const auto gws       = ops::grouped_expert_swiglu_workspace_capacity_bytes(
-        routed, DType::FP32, static_cast<std::int32_t>(chunk));
-    p.grouped_ws         = b.add(std::max<std::size_t>(gws, 256U), 256, "ep grouped ws");
+    p.token_route_cursor = b.add(std::size_t(max_recv) * sizeof(std::uint32_t), 256, "ep tok route cur");
+    p.recv_route_ids     = b.add(std::size_t(max_recv) * cfg.top_k * sizeof(std::int32_t), 256, "ep recv route ids");
+    p.recv_route_weights = b.add(std::size_t(max_recv) * cfg.top_k * sizeof(float), 256, "ep recv route weights");
+    p.x_recv             = b.add(std::size_t(max_recv) * cfg.hidden * 2U, 256, "ep x recv bf16");
+    p.y_recv             = b.add(std::size_t(max_recv) * cfg.hidden * 2U, 256, "ep y recv bf16");
+    const auto rws       = ops::routed_swiglu_workspace_capacity_bytes(
+        routed, ops::ExpertSubsetKind::MaskOnes, DType::BF16, ops::MoeEpilogue::Write, 1,
+        static_cast<std::int32_t>(max_recv));
+    p.routed_ws          = b.add(std::max<std::size_t>(rws, 256U), 256, "ep routed ws");
     p.device_bytes       = b.finish(256);
     p.host_bytes         = ops::ep_align16(std::size_t(ep) * 2U * ep * sizeof(std::uint32_t));
     return p;
@@ -105,17 +94,26 @@ public:
           policy_(cfg.geometry, cfg.layer_placements.front()) {
         if (group_.size() != cfg_.geometry.ep_size || group_.rank() != cfg_.geometry.ep_rank)
             throw std::invalid_argument("EagerVarlenMoeBackend group disagrees with rank geometry");
-        // Upload per-layer owner lookup tables [layers, experts] once at construction.
+        // Upload per-layer owner lookup tables & local binary masks [layers, experts] once at startup.
         const auto layers = cfg_.layer_placements.size();
+        const auto self   = static_cast<std::int32_t>(cfg_.geometry.ep_rank);
         std::vector<std::int32_t> host_owners(layers * cfg_.experts, -1);
+        std::vector<std::int32_t> host_masks(layers * cfg_.experts, 0);
         for (std::size_t l = 0; l < layers; ++l) {
             MoeDispatchPolicy layer_policy(cfg_.geometry, cfg_.layer_placements[l]);
             const auto table = layer_policy.build_primary_owner_table();
-            std::copy(table.begin(), table.end(), host_owners.begin() + l * cfg_.experts);
+            for (std::uint32_t e = 0; e < cfg_.experts; ++e) {
+                host_owners[l * cfg_.experts + e] = table[e];
+                host_masks[l * cfg_.experts + e]  = (table[e] == self) ? 1 : 0;
+            }
         }
-        auto span = plan_.owner_tables.bind(storage_.span());
-        CUDA_CHECK(cudaMemcpyAsync(span.data, host_owners.data(),
+        auto owner_span = plan_.owner_tables.bind(storage_.span());
+        CUDA_CHECK(cudaMemcpyAsync(owner_span.data, host_owners.data(),
                                    host_owners.size() * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, device.stream()));
+        auto mask_span = plan_.local_masks.bind(storage_.span());
+        CUDA_CHECK(cudaMemcpyAsync(mask_span.data, host_masks.data(),
+                                   host_masks.size() * sizeof(std::int32_t),
                                    cudaMemcpyHostToDevice, device.stream()));
         device.synchronize();
     }
@@ -268,51 +266,43 @@ private:
         }
         if (!transfers.empty()) group_.variable_all_to_all(transfers, cuda);
 
-        // Step 5: Chunked compact grouping + Blackwell Tensor Core grouped_expert_swiglu + FP32 partial reduce.
-        auto* partial_p = ptr<float>(plan_.partial_sum);
+        // Step 5: Unpack deduplicated unique tokens + local routes -> single-pass native tuned
+        // ops::routed_swiglu (zero multi-chunk weight reloads, direct BF16 partial output).
+        auto* y_recv_p = ptr<std::byte>(plan_.y_recv);
         if (total_recv_u > 0) {
-            CUDA_CHECK(cudaMemsetAsync(partial_p, 0,
-                                       std::size_t(total_recv_u) * h * sizeof(float), stream));
-        }
-        if (total_recv_r > 0) {
-            auto* counts_p   = ptr<std::int32_t>(plan_.expert_counts);
-            auto* offsets_p  = ptr<std::int32_t>(plan_.expert_offsets);
-            auto* cursors_p  = ptr<std::int32_t>(plan_.expert_cursors);
-            auto* dest_u_p   = ptr<std::uint32_t>(plan_.packed_dest_unique);
-            auto* weight_p   = ptr<float>(plan_.packed_weight);
-            auto* src_p_p    = ptr<std::uint32_t>(plan_.packed_src_peer);
-            auto* src_u_p    = ptr<std::uint32_t>(plan_.packed_src_u);
-            auto* x_packed_p = ptr<std::byte>(plan_.x_packed);
-            auto* y_packed_p = ptr<float>(plan_.y_packed);
+            auto* x_recv_p       = ptr<std::byte>(plan_.x_recv);
+            auto* recv_ids_p     = ptr<std::int32_t>(plan_.recv_route_ids);
+            auto* recv_weights_p = ptr<float>(plan_.recv_route_weights);
+            ops::ep_unpack_routed_tokens(recv_table, ep, h, k, total_recv_u, total_recv_r,
+                                         cfg_.compression,
+                                         ptr<std::uint32_t>(plan_.token_route_cursor), x_recv_p,
+                                         recv_ids_p, recv_weights_p, cuda);
 
-            Tensor counts_t(MemorySpan{counts_p, std::size_t(e_cnt) * sizeof(std::int32_t), dev},
-                            DType::I32, {static_cast<std::int32_t>(e_cnt)});
-            Tensor offsets_t(
-                MemorySpan{offsets_p, std::size_t(e_cnt + 1U) * sizeof(std::int32_t), dev},
-                DType::I32, {static_cast<std::int32_t>(e_cnt + 1U)});
+            Tensor x_t(MemorySpan{x_recv_p, std::size_t(total_recv_u) * h * 2U, dev}, DType::BF16,
+                       {static_cast<std::int32_t>(h), static_cast<std::int32_t>(total_recv_u)});
+            Tensor y_t(MemorySpan{y_recv_p, std::size_t(total_recv_u) * h * 2U, dev}, DType::BF16,
+                       {static_cast<std::int32_t>(h), static_cast<std::int32_t>(total_recv_u)});
+            Tensor r_ids_t(
+                MemorySpan{recv_ids_p, std::size_t(total_recv_u) * k * sizeof(std::int32_t), dev},
+                DType::I32,
+                {static_cast<std::int32_t>(k), static_cast<std::int32_t>(total_recv_u)});
+            Tensor r_w_t(
+                MemorySpan{recv_weights_p, std::size_t(total_recv_u) * k * sizeof(float), dev},
+                DType::FP32,
+                {static_cast<std::int32_t>(k), static_cast<std::int32_t>(total_recv_u)});
+            auto* local_mask_p =
+                ptr<std::int32_t>(plan_.local_masks) + std::size_t(layer_idx) * e_cnt;
+            Tensor mask_t(MemorySpan{local_mask_p, std::size_t(e_cnt) * sizeof(std::int32_t), dev},
+                          DType::I32, {static_cast<std::int32_t>(e_cnt)});
             const ops::CudaSwiGLUExperts experts_view{parameters.resident,
                                                       parameters.activation_calibration};
-            MemoryArena grouped_ws(plan_.grouped_ws.bind(storage_.span()));
-
-            for (std::uint32_t c_begin = 0; c_begin < total_recv_r; c_begin += plan_.chunk_cap) {
-                const std::uint32_t m_chunk = std::min(plan_.chunk_cap, total_recv_r - c_begin);
-                ops::ep_unpack_group_chunk(recv_table, ep, h, e_cnt, c_begin, m_chunk,
-                                           cfg_.compression, counts_p, offsets_p, cursors_p,
-                                           dest_u_p, weight_p, src_p_p, src_u_p, x_packed_p, cuda);
-
-                Tensor x_t(MemorySpan{x_packed_p, std::size_t(m_chunk) * h * 2U, dev}, DType::BF16,
-                           {static_cast<std::int32_t>(h), static_cast<std::int32_t>(m_chunk)});
-                Tensor y_t(MemorySpan{y_packed_p, std::size_t(m_chunk) * h * sizeof(float), dev},
-                           DType::FP32,
-                           {static_cast<std::int32_t>(h), static_cast<std::int32_t>(m_chunk)});
-                ops::grouped_expert_swiglu(x_t, parameters.profile.routed, experts_view,
-                                           {counts_t, offsets_t}, y_t, grouped_ws, cuda);
-                ops::ep_accumulate_partial(y_packed_p, dest_u_p, weight_p, partial_p, h, m_chunk,
-                                           cuda);
-            }
+            MemoryArena routed_ws(plan_.routed_ws.bind(storage_.span()));
+            ops::routed_swiglu(x_t, parameters.profile.routed, experts_view, {r_ids_t, r_w_t},
+                               ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, mask_t},
+                               ops::MoeEpilogue::Write, y_t, routed_ws, cuda);
         }
 
-        // Step 6: Cast remote peers' FP32 partial sums to BF16 and return via variable_all_to_all.
+        // Step 6: Zero-copy return of remote peers' contiguous BF16 partial sums via variable_all_to_all.
         transfers.clear();
         ops::EpPeerReturnTable ret_table{};
         for (std::uint32_t p = 0; p < ep; ++p) {
@@ -320,18 +310,14 @@ private:
             if (p == self) continue;
             const std::size_t ret_tx_bytes = std::size_t(recv_u[p]) * h * 2U;
             const std::size_t ret_rx_bytes = std::size_t(send_u[p]) * h * 2U;
-            auto* tx_dst                   = send_base + std::size_t(p) * plan_.peer_stride;
-            auto* rx_dst                   = recv_base + std::size_t(p) * plan_.peer_stride;
-            ret_table.recv_bf16[p]         = rx_dst;
-            if (recv_u[p] > 0) {
-                ops::ep_cast_partial_bf16(
-                    partial_p + std::size_t(recv_table.unique_offsets[p]) * h, tx_dst, h, recv_u[p],
-                    cuda);
-            }
+            const auto* tx_src =
+                y_recv_p + std::size_t(recv_table.unique_offsets[p]) * h * 2U;
+            auto* rx_dst           = recv_base + std::size_t(p) * plan_.peer_stride;
+            ret_table.recv_bf16[p] = rx_dst;
             if (!ret_tx_bytes && !ret_rx_bytes) continue;
             distributed::PeerTransfer xfer;
             xfer.peer = p;
-            if (ret_tx_bytes) xfer.send = ConstMemorySpan{tx_dst, ret_tx_bytes, dev};
+            if (ret_tx_bytes) xfer.send = ConstMemorySpan{tx_src, ret_tx_bytes, dev};
             if (ret_rx_bytes) xfer.receive = MemorySpan{rx_dst, ret_rx_bytes, dev};
             transfers.push_back(xfer);
         }
@@ -362,10 +348,10 @@ private:
         }
         // Scaled shared terms are already multiplied by sigmoid(shared_gate) inside routed_swiglu;
         // clamped shared terms are unscaled. In both cases pass nullptr for shared_coeff here.
-        ops::ep_combine_outputs(shared_out_p, nullptr, partial_p,
-                                recv_table.unique_offsets[self], ret_table, peer_tok_idx_p,
-                                output->data, h, local_tokens, owned.begin, owned.count, self, ep,
-                                epilogue, cuda);
+        ops::ep_combine_outputs_bf16(shared_out_p, nullptr, y_recv_p,
+                                     recv_table.unique_offsets[self], ret_table, peer_tok_idx_p,
+                                     output->data, h, local_tokens, owned.begin, owned.count, self,
+                                     ep, epilogue, cuda);
     }
 
     DistributedMoeConfig cfg_;

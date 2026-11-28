@@ -123,7 +123,8 @@ public:
 
         [[nodiscard]] StateId image() const noexcept { return image_; }
 
-        [[nodiscard]] StateSelectors begin_write(StateId source, std::uint32_t rank = 0);
+        [[nodiscard]] StateSelectors begin_write(StateId source,
+                                                 std::optional<std::uint32_t> rank = std::nullopt);
         [[nodiscard]] StateId release() noexcept;
 
     private:
@@ -247,7 +248,7 @@ public:
 
     void freeze(StateId image);
     [[nodiscard]] StateSelectors begin_write(StateId source, StateId destination,
-                                             std::uint32_t rank = 0);
+                                             std::optional<std::uint32_t> rank = std::nullopt);
     void complete_write(StateId source, StateId destination);
     void abort_write(StateId source, StateId destination);
     [[nodiscard]] bool can_abort_write(StateId source, StateId destination) const noexcept;

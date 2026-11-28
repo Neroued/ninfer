@@ -74,7 +74,8 @@ StateDirectory::Destination::Destination(Destination&& other) noexcept
     : directory_(std::exchange(other.directory_, nullptr)), image_(other.image_),
       write_source_(other.write_source_) {}
 
-StateSelectors StateDirectory::Destination::begin_write(StateId source, std::uint32_t rank) {
+StateSelectors StateDirectory::Destination::begin_write(StateId source,
+                                                        std::optional<std::uint32_t> rank) {
     const auto selectors = directory_->begin_write(source, image_, rank);
     write_source_        = source;
     return selectors;
@@ -686,7 +687,7 @@ void StateDirectory::freeze(StateId handle) {
 }
 
 StateSelectors StateDirectory::begin_write(StateId source, StateId destination,
-                                           std::uint32_t rank) {
+                                           std::optional<std::uint32_t> rank) {
     Object& source_object      = require(source);
     Object& destination_object = require(destination);
     if (source == destination || source_object.variant != destination_object.variant ||
@@ -697,7 +698,9 @@ StateSelectors StateDirectory::begin_write(StateId source, StateId destination,
         destination_object.destination_pinned || has_pending_replica(destination_object)) {
         throw std::logic_error("StateImage fork binding is invalid");
     }
-    const StateSelectors result{physical_offset(source, rank), physical_offset(destination, rank)};
+    const auto resolved_rank = rank.value_or(layout_spec(source_object.variant).parts.front().rank);
+    const StateSelectors result{physical_offset(source, resolved_rank),
+                                physical_offset(destination, resolved_rank)};
     ++source_object.source_pins;
     retain_request_reference(source, ContextMemory::Device);
     destination_object.destination_pinned = true;

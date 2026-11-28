@@ -30,6 +30,9 @@ public:
     virtual void discard(ExecutionTicket)                                                    = 0;
     [[nodiscard]] virtual std::optional<ExecutionEvent<Types>> poll()                        = 0;
     virtual void flush()                                                                     = 0;
+    // Optional eventfd for event-driven reactors (-1 when local polling is used).
+    [[nodiscard]] virtual int poll_fd() const noexcept { return -1; }
+    virtual void wait_for_activity(std::chrono::milliseconds timeout) const { (void)timeout; }
     // Closes submission and completes all physical readers before control owners are released.
     virtual void drain()                                                  = 0;
     virtual void fail(std::string message)                                = 0;

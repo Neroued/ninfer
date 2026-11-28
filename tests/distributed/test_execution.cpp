@@ -861,7 +861,7 @@ int worker(dist::CommunicationPolicy policy) {
             Program program(connection);
             connection.send(wire::Kind::Ready);
             rt::WorkerLoop<Types, Program, Codec> loop(connection, program, {});
-            while (loop.advance()) std::this_thread::yield();
+            while (loop.advance()) loop.wait_next();
         }
         // A periodic resource sample may already be in flight when Shutdown reaches a rank.
         RankSnapshot final_sample;

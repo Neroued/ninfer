@@ -5,31 +5,44 @@
 #include "runtime/executor/protocol.h"
 #include "runtime/observability/snapshot.h"
 
+#include <chrono>
 #include <deque>
 #include <map>
+#include <thread>
 
 namespace ninfer::runtime {
 
-// The caller destroys Program before closing the connection. Received continuations wait for
-// their local stage; a commit from the coordinator does not imply local ResultReady yet.
-template <class Types, class Program, class Codec>
+// HOL-free distributed rank worker loop.
+// Ordering contract:
+//  - transport command sequence (`envelope.command`) validates link integrity & measurement fences.
+//  - `Submit` commands enter Program strictly in `submit_seq` order (collective safety across ranks).
+//  - Per-ticket continuations (`Supply` / `Commit` / `Discard`) are partitioned by `ticket.id`
+//    and ordered only within their own ticket (`ticket_seq`), NEVER head-of-line blocked by
+//    unrelated slow tickets!
+//  - `auto_retire` service frames (e.g. ZeroSource) retire directly on completion without a
+//    ResultReady -> Commit socket RTT.
+//  - Waiting for Host socket commands (idle, Phase::Decision, Phase::Result) blocks directly on
+//    `connection_.wait(...)` with ~0% CPU burn.
+template <class Types, class Program, class Codec, class Connection = distributed::WorkerConnection>
 class WorkerLoop {
 public:
-    WorkerLoop(distributed::WorkerConnection& connection, Program& program, Codec codec)
+    WorkerLoop(Connection& connection, Program& program, Codec codec)
         : connection_(connection), program_(program), codec_(std::move(codec)),
-          budget_(protocol::with_communication_capacity(codec_.control_budget(),
-                                                        connection.communication().statistics())),
-          compute_(program.capacity().compute_frames), context_(program.capacity().context_frames) {
+          budget_(initial_budget()), compute_(program.capacity().compute_frames),
+          context_(program.capacity().context_frames) {
         connection_.reserve_control_capacity(protocol::control_transport_limits(
             budget_, program.capacity(), connection.topology().ranks.size(), false));
         if constexpr (requires { codec_.bind_input_storage(program_.input_storage()); })
             codec_.bind_input_storage(program_.input_storage());
-        connection_.communication().reset_statistics();
-        const auto& identity  = connection_.bootstrap().identity;
-        observation_.rank     = identity.rank;
-        observation_.node     = identity.node;
-        observation_.hardware = connection_.device().properties().name;
-        connection_.communication().set_active(false);
+        if constexpr (requires { connection_.communication().reset_statistics(); })
+            connection_.communication().reset_statistics();
+        const auto& identity = connection_.bootstrap().identity;
+        observation_.rank    = identity.rank;
+        observation_.node    = identity.node;
+        if constexpr (requires { connection_.device().properties().name; })
+            observation_.hardware = connection_.device().properties().name;
+        if constexpr (requires { connection_.communication().set_active(false); })
+            connection_.communication().set_active(false);
     }
 
     // False means orderly shutdown with every frame retired.
@@ -43,15 +56,57 @@ public:
         }
     }
 
+    // True strictly when at least one flight is actively running or retiring on the device.
+    // Waiting on remote Host commands (Phase::Decision / Phase::Result) returns false!
+    [[nodiscard]] bool needs_device_poll() const noexcept {
+        for (const auto* flights : {&compute_, &context_})
+            for (const auto& f : *flights)
+                if (f.phase == Phase::Running || f.phase == Phase::Retiring ||
+                    f.phase == Phase::Discarding)
+                    return true;
+        return false;
+    }
+
+    // Sleeps cleanly when idle or awaiting Host socket continuations; uses minimal yield/wait
+    // only while device kernels/events are genuinely active.
+    void wait_next(std::chrono::milliseconds idle_slice = std::chrono::milliseconds(50)) const {
+        if (last_progressed_) return;
+        if (needs_device_poll()) {
+            std::this_thread::sleep_for(std::chrono::microseconds(25));
+            return;
+        }
+        connection_.wait(idle_slice);
+    }
+
 private:
+    protocol::ControlBudget initial_budget() const {
+        if constexpr (requires { connection_.communication().statistics(); }) {
+            return protocol::with_communication_capacity(codec_.control_budget(),
+                                                         connection_.communication().statistics());
+        } else {
+            return codec_.control_budget();
+        }
+    }
+
+    std::size_t pending_command_count() const noexcept {
+        std::size_t total = submit_queue_.size();
+        for (const auto& [ticket_id, queue] : continuations_by_ticket_) total += queue.size();
+        return total;
+    }
+
     bool advance_impl() {
-        connection_.communication().check();
-        while (auto event = observe_host_call(host_.progress_ns, [&] { return program_.poll(); }))
+        last_progressed_ = false;
+        if constexpr (requires { connection_.communication().check(); })
+            connection_.communication().check();
+        while (auto event = observe_host_call(host_.progress_ns, [&] { return program_.poll(); })) {
+            last_progressed_ = true;
             consume(std::move(*event));
-        const auto command_capacity = 3 * compute_.size() + context_.size();
-        while (commands_.size() < command_capacity) {
+        }
+        const auto command_capacity = 4 * (compute_.size() + context_.size()) + 4;
+        while (pending_command_count() < command_capacity) {
             auto message = connection_.poll();
             if (!message) break;
+            last_progressed_ = true;
             if (message->epoch != connection_.bootstrap().epoch)
                 throw std::logic_error("worker received a stale epoch");
             if (message->kind == distributed::wire::Kind::InputBegin ||
@@ -83,7 +138,7 @@ private:
                 continue;
             }
             if (message->kind == distributed::wire::Kind::Shutdown) {
-                if (!commands_.empty() || active() || measurement_boundary_)
+                if (pending_command_count() != 0 || active() || measurement_boundary_)
                     throw std::logic_error("shutdown arrived before execution retirement");
                 program_.drain();
                 measurement_.cancel();
@@ -103,42 +158,61 @@ private:
             if (envelope.ticket.epoch.value != connection_.bootstrap().epoch ||
                 envelope.plan != connection_.topology().plan ||
                 envelope.command.value != received_ + 1)
-                throw std::logic_error("worker command identity or order differs");
+                throw std::logic_error("worker command identity or transport order differs");
             envelope.scope.validate(connection_.topology());
             ++received_;
-            commands_.push_back({std::move(envelope), std::move(*message)});
+            if (message->kind == distributed::wire::Kind::Submit) {
+                if (envelope.submit_seq != expected_received_submit_seq_ + 1 ||
+                    envelope.ticket_seq != 1)
+                    throw std::logic_error("worker Submit sequence is invalid");
+                ++expected_received_submit_seq_;
+                submit_queue_.push_back({std::move(envelope), std::move(*message)});
+            } else {
+                if (envelope.submit_seq != 0 || envelope.ticket_seq < 2)
+                    throw std::logic_error("worker continuation sequence is invalid");
+                const auto ticket_id = envelope.ticket.id;
+                continuations_by_ticket_[ticket_id].push_back(
+                    {std::move(envelope), std::move(*message)});
+            }
         }
-        if (!commands_.empty()) apply();
+        if (apply_ready_commands()) last_progressed_ = true;
         progress_measurement();
         sample_resources();
         if (communication_active_ && !active()) {
-            connection_.communication().set_active(false);
+            if constexpr (requires { connection_.communication().set_active(false); })
+                connection_.communication().set_active(false);
             communication_active_ = false;
         }
         return true;
     }
 
     void observe_resources(bool idle) {
-        observation_.memory        = program_.observe_resources();
-        observation_.host          = host_;
-        observation_.communication = connection_.communication().statistics();
-        if (idle)
-            observation_.physical_memory = sample_physical_memory(connection_.device().device());
+        observation_.memory = program_.observe_resources();
+        observation_.host   = host_;
+        if constexpr (requires { connection_.communication().statistics(); })
+            observation_.communication = connection_.communication().statistics();
+        if constexpr (requires { connection_.device().device(); }) {
+            if (idle)
+                observation_.physical_memory = sample_physical_memory(connection_.device().device());
+        } else {
+            (void)idle;
+        }
         observation_.stamp = {observation_.stamp.sequence + 1, observation_time_ns()};
     }
 
     void progress_measurement() {
         if (!measurement_boundary_) return;
         const auto& boundary = *measurement_boundary_;
-        if (applied_ < boundary.through_command || retired_prefix_ < boundary.through_command ||
-            active())
+        if (applied_prefix_ < boundary.through_command ||
+            retired_prefix_ < boundary.through_command || active())
             return;
         std::string error;
         try {
             measurement_.apply(boundary.command, program_);
             if (boundary.command.action == MeasurementAction::ResetStartup) {
                 host_ = {};
-                connection_.communication().reset_statistics();
+                if constexpr (requires { connection_.communication().reset_statistics(); })
+                    connection_.communication().reset_statistics();
             }
         } catch (const std::exception& e) { error = e.what(); }
         observe_resources(true);
@@ -158,18 +232,26 @@ private:
         observe_resources(!active());
         distributed::wire::Encoder out;
         protocol::encode(out, observation_);
-        // Cumulative samples may be skipped under pressure; execution continuations keep their
-        // reserved capacity and the next sample still contains all completed work.
-        (void)connection_.try_send(distributed::wire::Kind::Observation, std::move(out).take(),
-                                   false);
+        if constexpr (requires {
+                          connection_.try_send_telemetry(distributed::wire::Kind::Observation,
+                                                         std::move(out).take());
+                      }) {
+            (void)connection_.try_send_telemetry(distributed::wire::Kind::Observation,
+                                                 std::move(out).take());
+        } else {
+            (void)connection_.try_send(distributed::wire::Kind::Observation, std::move(out).take(),
+                                       false);
+        }
     }
 
     enum class Phase { Empty, Running, Decision, Result, Retiring, Discarding };
 
     struct Flight {
         protocol::Envelope envelope;
-        Phase phase                  = Phase::Empty;
-        std::uint32_t decision_stage = 0;
+        Phase phase                   = Phase::Empty;
+        std::uint32_t decision_stage  = 0;
+        std::uint32_t last_ticket_seq = 0;
+        bool auto_retire              = false;
         std::vector<std::uint64_t> commands;
     };
 
@@ -182,11 +264,15 @@ private:
         return (frame.kind == FrameKind::Compute ? compute_ : context_).at(frame.index);
     }
 
-    Flight& find(ExecutionTicket ticket) {
+    Flight* find_active(ExecutionTicket ticket) {
         auto& flight = slot(ticket.frame);
-        if (flight.phase == Phase::Empty || flight.envelope.ticket != ticket)
-            throw std::logic_error("worker command refers to a stale frame");
-        return flight;
+        if (flight.phase == Phase::Empty || flight.envelope.ticket != ticket) return nullptr;
+        return &flight;
+    }
+
+    Flight& find(ExecutionTicket ticket) {
+        if (auto* flight = find_active(ticket)) return *flight;
+        throw std::logic_error("worker command refers to a stale frame");
     }
 
     bool active() const {
@@ -196,6 +282,15 @@ private:
         return false;
     }
 
+    void mark_applied(std::uint64_t command_seq, bool already_completed) {
+        applied_set_.emplace(command_seq, true);
+        while (!applied_set_.empty() && applied_set_.begin()->first == applied_prefix_ + 1) {
+            ++applied_prefix_;
+            applied_set_.erase(applied_set_.begin());
+        }
+        completed_.emplace(command_seq, already_completed);
+    }
+
     void progress() {
         while (!completed_.empty() && completed_.begin()->first == retired_prefix_ + 1 &&
                completed_.begin()->second) {
@@ -203,89 +298,151 @@ private:
             completed_.erase(completed_.begin());
         }
         distributed::wire::Encoder out;
-        out.u64(applied_);
+        out.u64(applied_prefix_);
         out.u64(retired_prefix_);
         connection_.send(distributed::wire::Kind::Progress, std::move(out).take());
     }
 
-    void apply() {
-        auto& command        = commands_.front();
-        const auto& envelope = command.envelope;
-        if (measurement_boundary_ &&
-            envelope.command.value > measurement_boundary_->through_command)
-            return;
-        distributed::wire::Decoder in(command.message.payload);
-        (void)protocol::envelope(in);
-        const auto rank = connection_.bootstrap().identity.rank;
-        if (!envelope.scope.contains(rank)) {
-            in.finish();
-            applied_ = envelope.command.value;
-            completed_.emplace(applied_, true);
-            commands_.pop_front();
-            progress();
-            return;
-        }
-        if (command.message.kind == distributed::wire::Kind::Submit) {
+    bool within_measurement_gate(std::uint64_t command_seq) const noexcept {
+        return !measurement_boundary_ || command_seq <= measurement_boundary_->through_command;
+    }
+
+    bool apply_ready_commands() {
+        bool any_applied = false;
+        const auto rank  = connection_.bootstrap().identity.rank;
+
+        // 1. Apply pending Submit commands strictly in submit_seq order (collective safety).
+        while (!submit_queue_.empty()) {
+            auto& command        = submit_queue_.front();
+            const auto& envelope = command.envelope;
+            if (!within_measurement_gate(envelope.command.value)) break;
+            if (envelope.submit_seq != next_submit_seq_ + 1)
+                throw std::logic_error("worker Submit order diverged");
+            if (!envelope.scope.contains(rank)) {
+                distributed::wire::Decoder in(command.message.payload);
+                (void)protocol::envelope(in);
+                in.finish();
+                ++next_submit_seq_;
+                mark_applied(envelope.command.value, true);
+                submit_queue_.pop_front();
+                progress();
+                any_applied = true;
+                continue;
+            }
             auto& flight = slot(envelope.ticket.frame);
-            if (flight.phase != Phase::Empty) return;
+            if (flight.phase != Phase::Empty) break;
+            distributed::wire::Decoder in(command.message.payload);
+            (void)protocol::envelope(in);
             auto work = codec_.decode_work(in);
             in.finish();
             program_.validate_work(work, envelope.ticket.frame.kind);
-            flight = {envelope, Phase::Running, 0, {envelope.command.value}};
+            flight = {envelope,
+                      Phase::Running,
+                      0,
+                      envelope.ticket_seq,
+                      envelope.auto_retire,
+                      {envelope.command.value}};
             if (!communication_active_) {
-                connection_.communication().set_active(true);
+                if constexpr (requires { connection_.communication().set_active(true); })
+                    connection_.communication().set_active(true);
                 communication_active_ = true;
             }
             observe_host_call(host_.submit_ns, [&] {
                 program_.start(
                     ExecutionRequest<Types>{envelope.ticket, envelope.command, std::move(work)});
             });
-        } else {
-            auto& flight = find(envelope.ticket);
-            if (flight.envelope.scope.owners != envelope.scope.owners ||
-                flight.envelope.scope.result_owner != envelope.scope.result_owner)
-                throw std::logic_error("execution participants changed during a ticket");
-            switch (command.message.kind) {
-            case distributed::wire::Kind::Supply: {
-                if (flight.phase != Phase::Decision) return;
-                auto input = protocol::decision_input(in);
-                in.finish();
-                if (input.stage != flight.decision_stage)
-                    throw std::logic_error("worker decision stage differs");
-                program_.validate_decision(envelope.ticket, input);
-                observe_host_call(host_.supply_ns, [&] {
-                    program_.supply(envelope.ticket, envelope.command, std::move(input));
-                });
-                flight.phase = Phase::Running;
-                break;
-            }
-            case distributed::wire::Kind::Commit: {
-                if (flight.phase != Phase::Result) return;
-                auto commit = codec_.decode_commit(in);
-                in.finish();
-                program_.prepare_commit(envelope.ticket, commit);
-                observe_host_call(host_.commit_ns, [&] {
-                    program_.commit(envelope.ticket, envelope.command, std::move(commit));
-                });
-                flight.phase = Phase::Retiring;
-                break;
-            }
-            case distributed::wire::Kind::Discard:
-                if (!program_.can_discard(envelope.ticket)) return;
-                in.finish();
-                observe_host_call(host_.discard_ns,
-                                  [&] { program_.discard(envelope.ticket, envelope.command); });
-                flight.phase = Phase::Discarding;
-                break;
-            default:
-                throw std::logic_error("invalid worker continuation");
-            }
-            flight.envelope.command = envelope.command;
-            flight.commands.push_back(envelope.command.value);
+            ++next_submit_seq_;
+            mark_applied(envelope.command.value, false);
+            submit_queue_.pop_front();
+            any_applied = true;
         }
-        applied_ = envelope.command.value;
-        completed_.emplace(applied_, false);
-        commands_.pop_front();
+
+        // 2. Apply per-ticket continuations independently (HOL-free across distinct tickets!).
+        for (auto it = continuations_by_ticket_.begin(); it != continuations_by_ticket_.end();) {
+            auto& queue = it->second;
+            while (!queue.empty()) {
+                auto& command        = queue.front();
+                const auto& envelope = command.envelope;
+                if (!within_measurement_gate(envelope.command.value)) break;
+                if (!envelope.scope.contains(rank)) {
+                    distributed::wire::Decoder in(command.message.payload);
+                    (void)protocol::envelope(in);
+                    in.finish();
+                    mark_applied(envelope.command.value, true);
+                    queue.pop_front();
+                    progress();
+                    any_applied = true;
+                    continue;
+                }
+                auto* flight = find_active(envelope.ticket);
+                if (!flight) {
+                    // Submit for this ticket might still be queued waiting for its slot.
+                    break;
+                }
+                if (flight->envelope.scope.owners != envelope.scope.owners ||
+                    flight->envelope.scope.result_owner != envelope.scope.result_owner)
+                    throw std::logic_error("execution participants changed during a ticket");
+                if (envelope.ticket_seq != flight->last_ticket_seq + 1)
+                    throw std::logic_error("worker per-ticket continuation arrived out of order");
+
+                distributed::wire::Decoder in(command.message.payload);
+                (void)protocol::envelope(in);
+                bool ready = false;
+                switch (command.message.kind) {
+                case distributed::wire::Kind::Supply:
+                    if (flight->phase != Phase::Decision) break;
+                    {
+                        auto input = protocol::decision_input(in);
+                        in.finish();
+                        if (input.stage != flight->decision_stage)
+                            throw std::logic_error("worker decision stage differs");
+                        program_.validate_decision(envelope.ticket, input);
+                        observe_host_call(host_.supply_ns, [&] {
+                            program_.supply(envelope.ticket, envelope.command, std::move(input));
+                        });
+                        flight->phase = Phase::Running;
+                        ready         = true;
+                    }
+                    break;
+                case distributed::wire::Kind::Commit:
+                    if (flight->phase != Phase::Result) break;
+                    {
+                        auto commit = codec_.decode_commit(in);
+                        in.finish();
+                        program_.prepare_commit(envelope.ticket, commit);
+                        observe_host_call(host_.commit_ns, [&] {
+                            program_.commit(envelope.ticket, envelope.command, std::move(commit));
+                        });
+                        flight->phase = Phase::Retiring;
+                        ready         = true;
+                    }
+                    break;
+                case distributed::wire::Kind::Discard:
+                    if (!program_.can_discard(envelope.ticket)) break;
+                    in.finish();
+                    observe_host_call(host_.discard_ns, [&] {
+                        program_.discard(envelope.ticket, envelope.command);
+                    });
+                    flight->phase = Phase::Discarding;
+                    ready         = true;
+                    break;
+                default:
+                    throw std::logic_error("invalid worker continuation");
+                }
+                if (!ready) break;
+                flight->envelope.command = envelope.command;
+                flight->last_ticket_seq  = envelope.ticket_seq;
+                flight->commands.push_back(envelope.command.value);
+                mark_applied(envelope.command.value, false);
+                queue.pop_front();
+                any_applied = true;
+            }
+            if (queue.empty())
+                it = continuations_by_ticket_.erase(it);
+            else
+                ++it;
+        }
+        return any_applied;
     }
 
     void consume(ExecutionEvent<Types> event) {
@@ -308,16 +465,34 @@ private:
                             publish = false;
                             return;
                         }
+                        if (flight.auto_retire) {
+                            // Lightweight ZeroSource / auto-retire frame: skip ResultReady RTT.
+                            flight.phase = Phase::Retiring;
+                            publish      = false;
+                            return;
+                        }
                         flight.phase = value.ticket.frame.kind == FrameKind::Compute
                                            ? Phase::Result
                                            : Phase::Retiring;
                         publish = result_owner || value.ticket.frame.kind == FrameKind::Context;
                     } else if constexpr (std::is_same_v<T, DeviceRetired>) {
                         value.observed.host = host_;
-                        connection_.communication().observe_totals(
-                            value.observed.communication_eager, value.observed.communication_graph);
+                        if constexpr (requires {
+                                          connection_.communication().observe_totals(
+                                              value.observed.communication_eager,
+                                              value.observed.communication_graph);
+                                      }) {
+                            connection_.communication().observe_totals(
+                                value.observed.communication_eager,
+                                value.observed.communication_graph);
+                        }
+                        const bool valid_auto_retire =
+                            flight.auto_retire &&
+                            (flight.phase == Phase::Running || flight.phase == Phase::Retiring ||
+                             flight.phase == Phase::Discarding);
                         if (flight.envelope.command != value.command ||
-                            (flight.phase != Phase::Retiring && flight.phase != Phase::Discarding))
+                            (!valid_auto_retire && flight.phase != Phase::Retiring &&
+                             flight.phase != Phase::Discarding))
                             throw std::logic_error("worker retired an unresolved frame");
                         for (auto sequence : flight.commands) completed_.at(sequence) = true;
                         flight = {};
@@ -334,15 +509,18 @@ private:
         if (std::holds_alternative<DeviceRetired>(event)) progress();
     }
 
-    distributed::WorkerConnection& connection_;
+    Connection& connection_;
     Program& program_;
     Codec codec_;
     protocol::ControlBudget budget_;
     bool communication_active_ = false;
+    bool last_progressed_      = false;
     RankSnapshot observation_;
     RankHostStatistics host_;
     std::vector<Flight> compute_, context_;
-    std::deque<Command> commands_;
+    std::deque<Command> submit_queue_;
+    std::map<std::uint64_t, std::deque<Command>> continuations_by_ticket_;
+    std::map<std::uint64_t, bool> applied_set_;
     std::map<std::uint64_t, bool> completed_;
 
     struct MeasurementBoundary {
@@ -352,7 +530,11 @@ private:
 
     RankMeasurement measurement_;
     std::optional<MeasurementBoundary> measurement_boundary_;
-    std::uint64_t received_ = 0, applied_ = 0, retired_prefix_ = 0;
+    std::uint64_t received_                     = 0;
+    std::uint64_t expected_received_submit_seq_ = 0;
+    std::uint64_t next_submit_seq_              = 0;
+    std::uint64_t applied_prefix_               = 0;
+    std::uint64_t retired_prefix_               = 0;
 };
 
 } // namespace ninfer::runtime

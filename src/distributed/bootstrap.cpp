@@ -322,6 +322,10 @@ const ExecutionTopology& ReplicaGroup::topology() const noexcept {
 
 const ReplicaTopology& ReplicaGroup::replica() const noexcept { return impl_->channel->replica; }
 
+std::span<const RankId> ReplicaGroup::controlled_ranks() const noexcept {
+    return impl_->channel->ranks;
+}
+
 std::uint32_t ReplicaGroup::failure_domain_id() const noexcept {
     return impl_->channel->failure_domain_id;
 }
@@ -642,6 +646,10 @@ int ExecutionGroup::process_exit_fd() const noexcept {
 void ExecutionGroup::wait(std::chrono::milliseconds timeout) const { impl_->wait(timeout); }
 
 const ExecutionTopology& ExecutionGroup::topology() const noexcept { return impl_->topology; }
+
+std::span<const RankId> ExecutionGroup::controlled_ranks() const noexcept {
+    return impl_->all_ranks;
+}
 
 std::uint64_t ExecutionGroup::epoch() const noexcept { return impl_->epoch; }
 

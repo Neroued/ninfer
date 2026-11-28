@@ -33,7 +33,7 @@ struct ControlBudget {
                                                         std::span<const CommunicationStatistics>);
 
 [[nodiscard]] constexpr std::size_t envelope_capacity(std::size_t owners) {
-    return 57 + 4 * owners;
+    return 70 + 4 * owners;
 }
 
 [[nodiscard]] std::size_t work_payload_memory(const WorkPayloadCapacity&, ExecutionCapacity,
@@ -54,7 +54,14 @@ struct Scope {
 
 struct Envelope {
     ExecutionTicket ticket;
+    // Monotonic per-link transport sequence (integrity & measurement fence).
     CommandSequence command;
+    // Monotonic collective enqueue sequence for Submit commands only (0 for continuations).
+    std::uint64_t submit_seq = 0;
+    // Monotonic per-ticket command sequence (Submit=1, Supply=2.., Commit/Discard=next).
+    std::uint32_t ticket_seq = 0;
+    // Lightweight fire-and-forget service frame (e.g. ZeroSource): retires without ResultReady/Commit RTT.
+    bool auto_retire = false;
     std::uint64_t plan = 0;
     Scope scope;
 };

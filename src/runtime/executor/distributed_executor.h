@@ -2,19 +2,21 @@
 
 #include "distributed/bootstrap.h"
 #include "runtime/executor/executor.h"
-#include "runtime/executor/protocol.h"
 #include "runtime/executor/input.h"
+#include "runtime/executor/protocol.h"
 #include "runtime/observability/snapshot.h"
 
 #include <algorithm>
 #include <deque>
+#include <map>
 #include <thread>
 
 namespace ninfer::runtime {
 
 // Codec owns the model's address-free execution contract and rank-local encoding recipes.
 // It validates values before acceptance; workers validate actual physical bindings separately.
-template <class Types, class Codec>
+// Works uniformly with both single-replica ExecutionGroup and per-replica ReplicaGroup.
+template <class Types, class Codec, class Group = distributed::ExecutionGroup>
 class DistributedExecutor final : public Executor<Types> {
 public:
     using Event  = ExecutionEvent<Types>;
@@ -22,22 +24,36 @@ public:
     using Result = typename Types::Result;
     using Commit = typename Types::Commit;
 
-    DistributedExecutor(std::unique_ptr<distributed::ExecutionGroup> group,
-                        ExecutionCapacity capacity, Codec codec, std::uint32_t max_decode_rows,
+    DistributedExecutor(std::unique_ptr<Group> group, ExecutionCapacity capacity, Codec codec,
+                        std::uint32_t max_decode_rows,
                         std::vector<RankSnapshot> initial_observations = {})
         : Executor<Types>(max_decode_rows), group_(std::move(group)), pool_(capacity),
           codec_(std::move(codec)), budget_(codec_.control_budget()),
-          compute_(capacity.compute_frames), context_(capacity.context_frames),
-          progress_(group_->topology().ranks.size()), measurement_reports_(progress_.size()),
-          measurement_errors_(progress_.size()) {
-        this->observations_.resize(progress_.size());
-        if (!initial_observations.empty()) this->observations_ = std::move(initial_observations);
+          compute_(capacity.compute_frames), context_(capacity.context_frames) {
+        const auto controlled = group_->controlled_ranks();
+        controlled_.assign(controlled.begin(), controlled.end());
+        for (std::size_t i = 0; i < controlled_.size(); ++i)
+            rank_to_local_.emplace(controlled_[i], i);
+
+        progress_.resize(controlled_.size());
+        measurement_reports_.resize(controlled_.size());
+        measurement_errors_.resize(controlled_.size());
+        this->observations_.resize(controlled_.size());
+        if (!initial_observations.empty()) {
+            if (initial_observations.size() == controlled_.size()) {
+                this->observations_ = std::move(initial_observations);
+            } else {
+                for (std::size_t i = 0; i < controlled_.size(); ++i)
+                    this->observations_[i] = initial_observations.at(controlled_[i]);
+            }
+        }
         const auto model_budget = budget_;
-        for (const auto& rank : group_->topology().ranks) {
-            this->observations_[rank.rank].rank = rank.rank;
-            this->observations_[rank.rank].node = rank.node;
-            const auto& observed                = this->observations_[rank.rank];
-            budget_.report                      = std::max(
+        for (std::size_t i = 0; i < controlled_.size(); ++i) {
+            const auto& rank = group_->topology().rank(controlled_[i]);
+            this->observations_[i].rank = rank.rank;
+            this->observations_[i].node = rank.node;
+            const auto& observed        = this->observations_[i];
+            budget_.report              = std::max(
                 budget_.report,
                 protocol::with_communication_capacity(model_budget, observed.communication).report);
             this->rank_descriptions_.push_back(
@@ -45,26 +61,33 @@ public:
                  observed.physical_memory && observed.physical_memory->shared_physical_memory,
                  rank.tp, rank.ep, rank.dp, rank.pp, rank.adp});
             // Runtime communication counters start at activation, after preparation and capture.
-            for (auto& group : this->observations_[rank.rank].communication)
-                for (auto& backend : group.backends) {
+            for (auto& g : this->observations_[i].communication)
+                for (auto& backend : g.backends) {
                     backend.eager = {};
                     backend.graph = {};
                 }
         }
         group_->reserve_control_capacity(
-            protocol::control_transport_limits(budget_, pool_.capacity(), progress_.size(), true));
+            protocol::control_transport_limits(budget_, pool_.capacity(), controlled_.size(), true));
     }
 
     ~DistributedExecutor() override {
         if (!closed_) group_->fail("distributed executor released with live execution");
     }
 
-    // Coordinator calls are serialized by the Engine. CUDA affinity belongs to remote workers.
+    // Coordinator calls are serialized by the ExecutionDomain. CUDA affinity belongs to workers.
     void bind_to_current_thread() override {}
 
     [[nodiscard]] SessionEpoch epoch() const noexcept override { return {group_->epoch()}; }
 
     [[nodiscard]] ExecutionCapacity capacity() const noexcept override { return pool_.capacity(); }
+
+    [[nodiscard]] int poll_fd() const noexcept override { return group_->poll_fd(); }
+
+    void wait_for_activity(std::chrono::milliseconds timeout) const override {
+        if (!events_.empty() || failure_) return;
+        group_->wait(timeout);
+    }
 
     [[nodiscard]] std::optional<ExecutionReservation> try_reserve(FrameKind kind) override {
         require_available();
@@ -77,17 +100,22 @@ public:
         codec_.validate_work(work, reservation.frame().kind);
         auto scope = codec_.scope(work, group_->topology());
         scope.validate(group_->topology());
+        for (auto owner : scope.owners)
+            if (!rank_to_local_.contains(owner))
+                throw std::logic_error("execution scope includes rank outside controlled replica");
         ExecutionTicket id{epoch(), next_execution_ + 1, reservation.frame()};
         Flight prepared;
         prepared.ticket = id;
         prepared.scope  = std::move(scope);
+        if constexpr (requires { codec_.is_auto_retire(work); })
+            prepared.auto_retire = codec_.is_auto_retire(work);
         if constexpr (requires { codec_.prepare_inputs(work, group_->topology()); })
             prepared.inputs = inputs_.begin(codec_.prepare_inputs(work, group_->topology()));
         prepared.work.emplace(std::move(work));
         prepared.phase = Phase::Inputs;
-        prepared.retired.resize(group_->topology().ranks.size());
-        prepared.context_results.resize(group_->topology().ranks.size());
-        prepared.consumed.resize(group_->topology().ranks.size());
+        prepared.retired.resize(controlled_.size());
+        prepared.context_results.resize(controlled_.size());
+        prepared.consumed.resize(controlled_.size());
         (void)pool_.accept(std::move(reservation));
         prepared.clock.start(Types::describe_work(*prepared.work), observation_time_ns());
         slot(id.frame) = std::move(prepared);
@@ -105,12 +133,19 @@ public:
             input.stage != flight.decision->stage)
             throw std::logic_error("decision input does not match pending execution");
         codec_.validate_decision(*flight.work, *flight.decision, input);
-        protocol::Envelope envelope{id, {next_command_ + 1}, group_->topology().plan, flight.scope};
-        auto messages   = encode(envelope, distributed::wire::Kind::Supply,
-                                 [&](auto& out, auto) { protocol::encode(out, input); });
-        flight.command  = envelope.command;
-        flight.phase    = Phase::Running;
-        flight.supplied = true;
+        protocol::Envelope envelope{id,
+                                    {next_command_ + 1},
+                                    0,
+                                    flight.last_ticket_seq + 1,
+                                    false,
+                                    group_->topology().plan,
+                                    flight.scope};
+        auto messages          = encode(envelope, distributed::wire::Kind::Supply,
+                                        [&](auto& out, auto) { protocol::encode(out, input); });
+        flight.command         = envelope.command;
+        flight.last_ticket_seq = envelope.ticket_seq;
+        flight.phase           = Phase::Running;
+        flight.supplied        = true;
         ++next_command_;
         try {
             send(messages, true);
@@ -123,7 +158,13 @@ public:
         if (flight.phase != Phase::Result || !flight.result)
             throw std::logic_error("commit has no pending distributed result");
         codec_.validate_commit(*flight.work, *flight.result, decisions);
-        protocol::Envelope envelope{id, {next_command_ + 1}, group_->topology().plan, flight.scope};
+        protocol::Envelope envelope{id,
+                                    {next_command_ + 1},
+                                    0,
+                                    flight.last_ticket_seq + 1,
+                                    false,
+                                    group_->topology().plan,
+                                    flight.scope};
         auto messages =
             encode(envelope, distributed::wire::Kind::Commit,
                    [&](auto& out, auto rank) { codec_.encode_commit(out, decisions, rank); });
@@ -134,8 +175,9 @@ public:
             fail(e.what());
             throw;
         }
-        flight.command = envelope.command;
-        flight.phase   = Phase::Retiring;
+        flight.command         = envelope.command;
+        flight.last_ticket_seq = envelope.ticket_seq;
+        flight.phase           = Phase::Retiring;
         flight.clock.resolve(observation_time_ns());
         ++next_command_;
         return {id, flight.command};
@@ -149,10 +191,17 @@ public:
             flight.cancel_requested = true;
             return;
         }
-        protocol::Envelope envelope{id, {next_command_ + 1}, group_->topology().plan, flight.scope};
-        auto messages  = encode(envelope, distributed::wire::Kind::Discard, [](auto&, auto) {});
-        flight.command = envelope.command;
-        flight.phase   = Phase::Discarding;
+        protocol::Envelope envelope{id,
+                                    {next_command_ + 1},
+                                    0,
+                                    flight.last_ticket_seq + 1,
+                                    false,
+                                    group_->topology().plan,
+                                    flight.scope};
+        auto messages          = encode(envelope, distributed::wire::Kind::Discard, [](auto&, auto) {});
+        flight.command         = envelope.command;
+        flight.last_ticket_seq = envelope.ticket_seq;
+        flight.phase           = Phase::Discarding;
         flight.clock.resolve(observation_time_ns());
         ++next_command_;
         std::erase_if(events_, [&](const Event& event) {
@@ -174,7 +223,8 @@ public:
         if (failed_ || closed_) return {};
         try {
             while (auto incoming = group_->poll()) {
-                auto& message = incoming->message;
+                const auto local = local_index(incoming->peer);
+                auto& message    = incoming->message;
                 distributed::wire::Decoder in(message.payload);
                 if (message.kind == distributed::wire::Kind::Observation) {
                     auto snapshot = protocol::rank_snapshot(in);
@@ -182,7 +232,7 @@ public:
                     const auto& identity = group_->topology().rank(incoming->peer);
                     if (snapshot.rank != identity.rank || snapshot.node != identity.node)
                         throw std::logic_error("resource observation has an invalid rank");
-                    auto& previous = this->observations_.at(incoming->peer);
+                    auto& previous = this->observations_.at(local);
                     if (snapshot.stamp.sequence <= previous.stamp.sequence) continue;
                     snapshot.received_ns         = observation_time_ns();
                     snapshot.gpu_intervals       = previous.gpu_intervals;
@@ -219,7 +269,7 @@ public:
                     in.finish();
                     if (applied > next_command_ || retired > applied)
                         throw std::logic_error("rank progressed past accepted commands");
-                    auto& progress = progress_.at(incoming->peer);
+                    auto& progress = progress_.at(local);
                     if (applied < progress.applied || retired < progress.retired)
                         throw std::logic_error("rank progress moved backwards");
                     progress = {applied, retired};
@@ -231,23 +281,23 @@ public:
                         throw std::logic_error(
                             "rank resource report exceeded its prepared capacity");
                     if (!measurement_query_ || in.u64() != measurement_query_ ||
-                        measurement_reports_.at(incoming->peer))
+                        measurement_reports_.at(local))
                         throw std::logic_error("unexpected measurement acknowledgement");
-                    measurement_errors_.at(incoming->peer) = in.string();
-                    auto updated                           = protocol::rank_snapshot(in);
-                    const auto& identity = group_->topology().rank(incoming->peer);
+                    measurement_errors_.at(local) = in.string();
+                    auto updated                  = protocol::rank_snapshot(in);
+                    const auto& identity          = group_->topology().rank(incoming->peer);
                     if (updated.rank != identity.rank || updated.node != identity.node)
                         throw std::logic_error("measurement report has an invalid rank");
-                    auto& previous              = this->observations_[incoming->peer];
+                    auto& previous              = this->observations_[local];
                     updated.gpu_intervals       = previous.gpu_intervals;
                     updated.communication_eager = previous.communication_eager;
                     updated.communication_graph = previous.communication_graph;
                     updated.compute_paths       = previous.compute_paths;
                     updated.attention           = previous.attention;
                     merge_host_observations(updated.host, previous.host);
-                    previous                                        = std::move(updated);
-                    this->observations_[incoming->peer].received_ns = observation_time_ns();
-                    measurement_reports_[incoming->peer]            = true;
+                    previous                             = std::move(updated);
+                    this->observations_[local].received_ns = observation_time_ns();
+                    measurement_reports_[local]          = true;
                     in.finish();
                     continue;
                 }
@@ -289,16 +339,22 @@ public:
         }
         for (auto* flights : {&compute_, &context_})
             for (const auto& flight : *flights)
-                if (flight.phase != Phase::Empty && flight.ticket.frame.kind == FrameKind::Compute)
+                if (flight.phase != Phase::Empty && !flight.auto_retire &&
+                    flight.ticket.frame.kind == FrameKind::Compute)
                     discard(flight.ticket);
         const auto until = std::chrono::steady_clock::now() + group_->shutdown_timeout();
         while (pool_.in_flight() && !failed_) {
-            if (std::chrono::steady_clock::now() >= until) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= until) {
                 fail("distributed execution drain timed out");
                 break;
             }
-            (void)poll();
-            std::this_thread::yield();
+            if (!poll()) {
+                const auto rem =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
+                group_->wait(
+                    std::min(rem + std::chrono::milliseconds(1), std::chrono::milliseconds(20)));
+            }
         }
         if (failed_)
             group_->fail("execution failed while draining");
@@ -354,6 +410,8 @@ private:
     struct Flight {
         ExecutionTicket ticket;
         CommandSequence command;
+        std::uint32_t last_ticket_seq = 0;
+        bool auto_retire              = false;
         protocol::Scope scope;
         Phase phase = Phase::Empty;
         std::optional<Work> work;
@@ -368,6 +426,10 @@ private:
         ExecutionClock clock;
         GpuExecutionObservation gpu;
     };
+
+    [[nodiscard]] std::size_t local_index(distributed::RankId rank) const {
+        return rank_to_local_.at(rank);
+    }
 
     [[nodiscard]] Flight& slot(FrameId frame) {
         return (frame.kind == FrameKind::Compute ? compute_ : context_).at(frame.index);
@@ -389,17 +451,24 @@ private:
         for (auto* flights : {&compute_, &context_})
             for (auto& flight : *flights) {
                 if (flight.phase != Phase::Inputs || !inputs_.ready(flight.inputs)) continue;
-                protocol::Envelope envelope{
-                    flight.ticket, {next_command_ + 1}, group_->topology().plan, flight.scope};
+                protocol::Envelope envelope{flight.ticket,
+                                            {next_command_ + 1},
+                                            next_submit_seq_ + 1,
+                                            1,
+                                            flight.auto_retire,
+                                            group_->topology().plan,
+                                            flight.scope};
                 auto messages =
                     encode(envelope, distributed::wire::Kind::Submit, [&](auto& out, auto rank) {
                         codec_.encode_work(out, *flight.work, rank);
                     });
                 send(messages, false);
-                flight.command = envelope.command;
-                flight.phase   = Phase::Running;
+                flight.command         = envelope.command;
+                flight.last_ticket_seq = 1;
+                flight.phase           = flight.auto_retire ? Phase::Retiring : Phase::Running;
                 ++next_command_;
-                if (flight.cancel_requested) discard(flight.ticket);
+                ++next_submit_seq_;
+                if (flight.cancel_requested && !flight.auto_retire) discard(flight.ticket);
             }
     }
 
@@ -412,8 +481,7 @@ private:
                     distributed::wire::Message{distributed::wire::Kind::InputRelease, epoch().value,
                                                std::move(out).take()});
                 std::vector<distributed::OutgoingMessage> requests;
-                for (const auto& rank : group_->topology().ranks)
-                    requests.push_back({rank.rank, message});
+                for (auto rank : controlled_) requests.push_back({rank, message});
                 send(requests, true);
                 inputs_.release(release.id);
             }
@@ -432,20 +500,21 @@ private:
         auto message = std::make_shared<distributed::wire::Message>(distributed::wire::Message{
             distributed::wire::Kind::Measurement, epoch().value, std::move(out).take()});
         std::vector<distributed::OutgoingMessage> messages;
-        for (const auto& rank : group_->topology().ranks) messages.push_back({rank.rank, message});
+        for (auto rank : controlled_) messages.push_back({rank, message});
         send(messages, true);
         std::deque<Event> deferred;
         const auto until = std::chrono::steady_clock::now() + group_->shutdown_timeout();
         while (std::any_of(measurement_reports_.begin(), measurement_reports_.end(),
                            [](const auto& value) { return !value; })) {
-            if (std::chrono::steady_clock::now() >= until) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= until) {
                 std::string message = "rank measurement boundary timed out at command " +
                                       std::to_string(next_command_);
-                for (std::size_t rank = 0; rank < progress_.size(); ++rank)
-                    if (!measurement_reports_[rank])
-                        message += "; rank " + std::to_string(rank) +
-                                   " applied=" + std::to_string(progress_[rank].applied) +
-                                   " retired=" + std::to_string(progress_[rank].retired);
+                for (std::size_t i = 0; i < controlled_.size(); ++i)
+                    if (!measurement_reports_[i])
+                        message += "; rank " + std::to_string(controlled_[i]) +
+                                   " applied=" + std::to_string(progress_[i].applied) +
+                                   " retired=" + std::to_string(progress_[i].retired);
                 fail(message);
                 throw std::runtime_error(message);
             }
@@ -453,39 +522,43 @@ private:
                 if (const auto* error = std::get_if<ExecutionFailed>(&*event))
                     throw std::runtime_error(error->message);
                 deferred.push_back(std::move(*event));
-            } else
-                std::this_thread::yield();
+            } else {
+                const auto rem =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
+                group_->wait(
+                    std::min(rem + std::chrono::milliseconds(1), std::chrono::milliseconds(20)));
+            }
         }
         events_.insert(events_.begin(), std::make_move_iterator(deferred.begin()),
                        std::make_move_iterator(deferred.end()));
-        for (std::size_t rank = 0; rank < measurement_errors_.size(); ++rank)
-            if (!measurement_errors_[rank].empty())
-                throw std::runtime_error("rank " + std::to_string(rank) + ": " +
-                                         measurement_errors_[rank]);
+        for (std::size_t i = 0; i < measurement_errors_.size(); ++i)
+            if (!measurement_errors_[i].empty())
+                throw std::runtime_error("rank " + std::to_string(controlled_[i]) + ": " +
+                                         measurement_errors_[i]);
     }
 
     template <class Encode>
     std::vector<distributed::OutgoingMessage>
     encode(const protocol::Envelope& envelope, distributed::wire::Kind kind, Encode encode_body) {
         std::vector<distributed::OutgoingMessage> result;
-        result.reserve(group_->topology().ranks.size());
-        for (const auto& rank : group_->topology().ranks) {
+        result.reserve(controlled_.size());
+        for (auto rank : controlled_) {
             distributed::wire::Encoder out;
             protocol::encode(out, envelope);
-            if (envelope.scope.contains(rank.rank)) encode_body(out, rank.rank);
+            if (envelope.scope.contains(rank)) encode_body(out, rank);
             auto payload = std::move(out).take();
             const auto limit =
                 kind == distributed::wire::Kind::Submit
                     ? budget_.work(envelope.ticket.frame.kind)
                     : (kind == distributed::wire::Kind::Supply ? budget_.decision : budget_.commit);
             if (payload.size() > limit)
-                throw std::logic_error("rank " + std::to_string(rank.rank) + " message " +
+                throw std::logic_error("rank " + std::to_string(rank) + " message " +
                                        std::to_string(static_cast<unsigned>(kind)) + " encoded " +
                                        std::to_string(payload.size()) + " bytes; Codec bound is " +
                                        std::to_string(limit));
             auto message = std::make_shared<distributed::wire::Message>(
                 distributed::wire::Message{kind, epoch().value, std::move(payload)});
-            result.push_back({rank.rank, std::move(message)});
+            result.push_back({rank, std::move(message)});
         }
         return result;
     }
@@ -507,6 +580,7 @@ private:
     }
 
     void consume(distributed::RankId rank, Event event) {
+        const auto local = local_index(rank);
         std::visit(
             [&](auto& value) {
                 using T = std::decay_t<decltype(value)>;
@@ -524,14 +598,14 @@ private:
                         f.phase    = Phase::Decision;
                         events_.emplace_back(std::move(value));
                     } else if constexpr (std::is_same_v<T, DecisionConsumed>) {
-                        if (!f.decision || value.stage != f.decision->stage || f.consumed.at(rank))
+                        if (!f.decision || value.stage != f.decision->stage || f.consumed.at(local))
                             throw std::logic_error("decision consumption arrived out of order");
-                        f.consumed[rank] = std::move(value);
+                        f.consumed[local] = std::move(value);
                         if (std::all_of(f.scope.owners.begin(), f.scope.owners.end(),
-                                        [&](auto r) { return f.consumed[r].has_value(); })) {
+                                        [&](auto r) { return f.consumed[local_index(r)].has_value(); })) {
                             DecisionConsumed combined{f.ticket, f.decision->stage, {}};
                             for (auto r : f.scope.owners)
-                                for (const auto& row : f.consumed[r]->rows) {
+                                for (const auto& row : f.consumed[local_index(r)]->rows) {
                                     auto found = std::find_if(
                                         combined.rows.begin(), combined.rows.end(),
                                         [&](const auto& v) { return v.member == row.member; });
@@ -546,15 +620,21 @@ private:
                             publish_result(f);
                         }
                     } else if constexpr (std::is_same_v<T, ResultReady<Types>>) {
-                        if (f.phase == Phase::Discarding) return;
+                        if (f.phase == Phase::Discarding || f.auto_retire) return;
                         if (f.ticket.frame.kind == FrameKind::Context) {
-                            if (f.context_results.at(rank))
+                            if (f.context_results.at(local))
                                 throw std::logic_error("duplicate context result");
-                            f.context_results[rank] = std::move(value.result);
-                            if (std::all_of(
-                                    f.scope.owners.begin(), f.scope.owners.end(),
-                                    [&](auto r) { return f.context_results[r].has_value(); }))
-                                f.result = codec_.merge_context_results(f.scope, f.context_results);
+                            f.context_results[local] = std::move(value.result);
+                            if (std::all_of(f.scope.owners.begin(), f.scope.owners.end(),
+                                            [&](auto r) {
+                                                return f.context_results[local_index(r)].has_value();
+                                            })) {
+                                std::vector<std::optional<Result>> by_global(
+                                    group_->topology().ranks.size());
+                                for (auto r : f.scope.owners)
+                                    by_global[r] = f.context_results[local_index(r)];
+                                f.result = codec_.merge_context_results(f.scope, by_global);
+                            }
                         } else {
                             if (rank != f.scope.result_owner || f.result)
                                 throw std::logic_error("unexpected compute result owner");
@@ -562,18 +642,18 @@ private:
                         }
                         publish_result(f);
                     } else if constexpr (std::is_same_v<T, DeviceRetired>) {
-                        this->observe_retirement(rank, value.observed,
+                        this->observe_retirement(static_cast<std::uint32_t>(local), value.observed,
                                                  value.ticket.frame.kind == FrameKind::Compute);
                         merge_gpu_intervals(f.gpu, value.observed.gpu);
-                        if (f.ticket.frame.kind == FrameKind::Compute &&
+                        if (f.ticket.frame.kind == FrameKind::Compute && !f.auto_retire &&
                             f.phase != Phase::Retiring && f.phase != Phase::Discarding)
                             throw std::logic_error("compute frame retired before resolution");
-                        if (value.command != f.command || f.retired.at(rank))
+                        if (value.command != f.command || f.retired.at(local))
                             throw std::logic_error("stale or duplicate rank retirement");
-                        f.retired[rank] = true;
+                        f.retired[local] = true;
                         if (std::all_of(f.scope.owners.begin(), f.scope.owners.end(),
-                                        [&](auto r) { return f.retired[r]; })) {
-                            if (f.ticket.frame.kind == FrameKind::Context &&
+                                        [&](auto r) { return f.retired[local_index(r)]; })) {
+                            if (f.ticket.frame.kind == FrameKind::Context && !f.auto_retire &&
                                 f.phase != Phase::Discarding && !f.result_published)
                                 throw std::logic_error("context retired before publication");
                             auto observed         = f.clock.finish(observation_time_ns());
@@ -590,7 +670,9 @@ private:
             event);
     }
 
-    std::unique_ptr<distributed::ExecutionGroup> group_;
+    std::unique_ptr<Group> group_;
+    std::vector<distributed::RankId> controlled_;
+    std::map<distributed::RankId, std::size_t> rank_to_local_;
     ExecutionPool pool_;
     Codec codec_;
     protocol::ControlBudget budget_;
@@ -606,7 +688,7 @@ private:
     std::vector<std::string> measurement_errors_;
     std::deque<Event> events_;
     std::optional<ExecutionFailed> failure_;
-    std::uint64_t next_execution_ = 0, next_command_ = 0;
+    std::uint64_t next_execution_ = 0, next_command_ = 0, next_submit_seq_ = 0;
     std::uint64_t measurement_query_ = 0;
     bool failed_ = false, closed_ = false;
 };

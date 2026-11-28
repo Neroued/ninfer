@@ -154,6 +154,9 @@ ExecutionTicket ticket(wire::Decoder& in) {
 void encode(wire::Encoder& out, const Envelope& e) {
     encode(out, e.ticket);
     out.u64(e.command.value);
+    out.u64(e.submit_seq);
+    out.u32(e.ticket_seq);
+    out.boolean(e.auto_retire);
     out.u64(e.plan);
     out.u32(e.scope.result_owner);
     out.u64(e.scope.owners.size());
@@ -164,6 +167,9 @@ Envelope envelope(wire::Decoder& in) {
     Envelope out;
     out.ticket             = ticket(in);
     out.command.value      = in.u64();
+    out.submit_seq         = in.u64();
+    out.ticket_seq         = in.u32();
+    out.auto_retire        = in.boolean();
     out.plan               = in.u64();
     out.scope.result_owner = in.u32();
     out.scope.owners.resize(in.count(4));

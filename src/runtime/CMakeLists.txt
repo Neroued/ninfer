@@ -1,4 +1,5 @@
 add_library(ninfer_runtime_support STATIC
+  domain/reactor.cpp
   engine/context_cache/context_cost.cpp
   engine/context_cache/context_cost_defaults.cpp
   engine/context_cache/capture_policy.cpp

@@ -34,6 +34,7 @@ public:
     void wait(std::chrono::milliseconds timeout) const;
     [[nodiscard]] const ExecutionTopology& topology() const noexcept;
     [[nodiscard]] const ReplicaTopology& replica() const noexcept;
+    [[nodiscard]] std::span<const RankId> controlled_ranks() const noexcept;
     [[nodiscard]] std::uint32_t failure_domain_id() const noexcept;
     [[nodiscard]] std::uint64_t epoch() const noexcept;
     [[nodiscard]] std::chrono::milliseconds shutdown_timeout() const noexcept;
@@ -70,6 +71,7 @@ public:
     [[nodiscard]] int process_exit_fd() const noexcept;
     void wait(std::chrono::milliseconds timeout) const;
     [[nodiscard]] const ExecutionTopology& topology() const noexcept;
+    [[nodiscard]] std::span<const RankId> controlled_ranks() const noexcept;
     [[nodiscard]] std::uint64_t epoch() const noexcept;
     [[nodiscard]] std::chrono::milliseconds shutdown_timeout() const noexcept;
     // Atomically extracts a replica's Transport, inbox, epoch, and error state.

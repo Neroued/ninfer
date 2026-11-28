@@ -130,7 +130,7 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
       resources(p, std::move(plan), d, observer, binding.expert, binding.pp_prev, binding.pp_next),
       ple_inputs(d), ple_ready(d), draft_copied(d),
       draft_output(resources.plan.pinned_draft_bytes), shape(resources.plan.shape),
-      prefill_timer(d), gpu_timer(d, shape.gpu_timing), context_done(d),
+      gpu_timer(d, shape.gpu_timing), context_done(d),
       bindings(shape.max_concurrency), input_rows(shape.max_concurrency),
       mtp_rows(shape.max_concurrency), valid_rows(shape.max_concurrency),
       live_frames(std::max<std::size_t>(1U, resources.plan.compute_frame_slots), nullptr) {

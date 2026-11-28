@@ -49,7 +49,7 @@ void RankProgramImpl::finish_control_window() {
         result.processed += f.tokens;
         if (f.timer_started)
             f.gpu.add_prefill(
-                static_cast<std::uint64_t>(double(prefill_timer.elapsed_ms()) * 1.0e6 + 0.5));
+                static_cast<std::uint64_t>(double(f.prefill_timer.elapsed_ms()) * 1.0e6 + 0.5));
         f.timer_started = false;
         f.control_offset += f.tokens;
         if (f.control_offset == work.rows[f.control_row].ids.size()) {

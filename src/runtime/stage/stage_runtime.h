@@ -357,81 +357,82 @@ private:
     void advance_all() {
         advance_context();
 
-        // 1. Advance the active forward-workspace owner (and hand off immediately to the next
-        //    queued micro-batch whenever the owner completes forward + PpStageLink send enqueue!).
         for (;;) {
-            if (!forward_owner_) {
-                if (forward_queue_.empty()) break;
-                const auto next_idx = forward_queue_.front();
-                forward_queue_.pop_front();
-                forward_owner_              = next_idx;
-                compute_slots_[next_idx].phase = FlightPhase::RunningForward;
-                if (active_compute_count_ > 1 && role_.sends_to_next())
-                    ++stats_.overlapped_forward_handoffs;
-            }
-            const auto owner_idx = *forward_owner_;
-            auto& slot           = compute_slots_[owner_idx];
-            if (slot.phase != FlightPhase::RunningForward) break;
-
-            const auto outcome = kernel_.advance_forward(*slot.state, events_);
-            if (outcome == ForwardStepOutcome::InProgress) break;
-
-            if (outcome == ForwardStepOutcome::NeedDecision) {
-                slot.phase = FlightPhase::Decision;
-                // Release forward workspace ONLY if kernel allows overlapping while awaiting
-                // Host Decision; by default keep workspace pinned until Supply/Sampling finishes
-                // unless non-blocking multi-flight sampling buffers are allocated.
-                if constexpr (requires { kernel_.can_overlap_during_decision(*slot.state); }) {
-                    if (kernel_.can_overlap_during_decision(*slot.state)) forward_owner_.reset();
+            // 1. Advance the active forward-workspace owner (non-final PP stages hand off
+            //    immediately on SentToNext; final stages keep ownership across AwaitResult so
+            //    cooperative RDMA receive kernels for flight k+1 never steal GPU SMs while
+            //    flight k is still computing).
+            for (;;) {
+                if (!forward_owner_) {
+                    if (forward_queue_.empty()) break;
+                    const auto next_idx = forward_queue_.front();
+                    forward_queue_.pop_front();
+                    forward_owner_                 = next_idx;
+                    compute_slots_[next_idx].phase = FlightPhase::RunningForward;
+                    if (active_compute_count_ > 1 && role_.sends_to_next())
+                        ++stats_.overlapped_forward_handoffs;
                 }
-                break;
-            }
-            if (outcome == ForwardStepOutcome::AwaitResult) {
-                slot.phase = FlightPhase::AwaitResult;
-                // Final stage has enqueued its sampling + D2H copy on compute_stream! Release
-                // forward_owner_ immediately so the next micro-batch (if PP > 1) can overlap its
-                // GPU forward on the FIFO compute stream without waiting for Host D2H readback!
-                forward_owner_.reset();
-                continue;
-            }
-            if (outcome == ForwardStepOutcome::SentToNext) {
-                // Non-final stage: forward + PpStageLink::try_send ALREADY enqueued on GPU stream!
-                // Immediately release forward_owner_ and enter PendingCommit with ZERO Host
-                // AwaitForward bubble! Next queued micro-batch starts immediately on next iter!
-                slot.phase = FlightPhase::PendingCommit;
-                forward_owner_.reset();
-                continue;
-            }
-            if (outcome == ForwardStepOutcome::AutoRetire) {
-                // Lightweight ZeroSource / auto_retire service step: skip ResultReady & Commit RTT!
-                slot.phase = FlightPhase::Retiring;
-                ++stats_.auto_retired_flights;
-                forward_owner_.reset();
-                continue;
-            }
-        }
+                const auto owner_idx = *forward_owner_;
+                auto& slot           = compute_slots_[owner_idx];
+                if (slot.phase != FlightPhase::RunningForward) break;
 
-        // 2. Poll ALL flights independently for D2H ResultReady and DeviceRetired (HOL-free!).
-        for (std::size_t idx = 0; idx < compute_slots_.size(); ++idx) {
-            auto& slot = compute_slots_[idx];
-            if (slot.phase == FlightPhase::AwaitResult) {
-                if (kernel_.result_ready(*slot.state)) {
-                    auto result = kernel_.collect_result(*slot.state);
-                    slot.phase  = FlightPhase::PendingCommit;
-                    events_.emplace_back(ResultReady<Types>{slot.request.ticket, std::move(result)});
+                const auto outcome = kernel_.advance_forward(*slot.state, events_);
+                if (outcome == ForwardStepOutcome::InProgress) break;
+
+                if (outcome == ForwardStepOutcome::NeedDecision) {
+                    slot.phase = FlightPhase::Decision;
+                    if constexpr (requires { kernel_.can_overlap_during_decision(*slot.state); }) {
+                        if (kernel_.can_overlap_during_decision(*slot.state))
+                            forward_owner_.reset();
+                    }
+                    break;
+                }
+                if (outcome == ForwardStepOutcome::AwaitResult) {
+                    slot.phase = FlightPhase::AwaitResult;
+                    break;
+                }
+                if (outcome == ForwardStepOutcome::SentToNext) {
+                    slot.phase = FlightPhase::PendingCommit;
+                    forward_owner_.reset();
+                    continue;
+                }
+                if (outcome == ForwardStepOutcome::AutoRetire) {
+                    slot.phase = FlightPhase::Retiring;
+                    ++stats_.auto_retired_flights;
+                    forward_owner_.reset();
+                    continue;
                 }
             }
-            if (slot.phase == FlightPhase::Retiring || slot.phase == FlightPhase::Discarding) {
-                if (kernel_.retire_ready(*slot.state)) {
-                    const auto ticket  = slot.request.ticket;
-                    const auto command = slot.last_command;
-                    auto obs           = kernel_.finish_retire(*slot.state);
-                    slot               = {};
-                    if (active_compute_count_ > 0) --active_compute_count_;
-                    ++stats_.completed_flights;
-                    events_.emplace_back(DeviceRetired{ticket, command, std::move(obs)});
+
+            // 2. Poll ALL flights independently for D2H ResultReady and DeviceRetired (HOL-free!).
+            bool released_owner = false;
+            for (std::size_t idx = 0; idx < compute_slots_.size(); ++idx) {
+                auto& slot = compute_slots_[idx];
+                if (slot.phase == FlightPhase::AwaitResult) {
+                    if (kernel_.result_ready(*slot.state)) {
+                        auto result = kernel_.collect_result(*slot.state);
+                        slot.phase  = FlightPhase::PendingCommit;
+                        if (forward_owner_ == idx) {
+                            forward_owner_.reset();
+                            released_owner = true;
+                        }
+                        events_.emplace_back(
+                            ResultReady<Types>{slot.request.ticket, std::move(result)});
+                    }
+                }
+                if (slot.phase == FlightPhase::Retiring || slot.phase == FlightPhase::Discarding) {
+                    if (kernel_.retire_ready(*slot.state)) {
+                        const auto ticket  = slot.request.ticket;
+                        const auto command = slot.last_command;
+                        auto obs           = kernel_.finish_retire(*slot.state);
+                        slot               = {};
+                        if (active_compute_count_ > 0) --active_compute_count_;
+                        ++stats_.completed_flights;
+                        events_.emplace_back(DeviceRetired{ticket, command, std::move(obs)});
+                    }
                 }
             }
+            if (!released_owner || forward_queue_.empty()) break;
         }
     }
 

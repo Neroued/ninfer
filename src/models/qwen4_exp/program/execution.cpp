@@ -332,10 +332,8 @@ void RankProgramImpl::prepare_main() {
             if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation))
                 f.visual = prepare_vision(forward->visual, f.rows.front().main_frontier, f.tokens);
         }
-        if (local.pp_size == 1) {
-            prefill_timer.start();
-            f.timer_started = true;
-        }
+        f.prefill_timer.start();
+        f.timer_started = true;
     }
     ++f.attention.forwards;
     f.attention.rows += f.packed ? f.packed->segments.size() : f.rows.size();
@@ -452,7 +450,7 @@ void RankProgramImpl::after_main() {
                          f.batch.live_rows, cuda);
         }
     }
-    if (f.timer_started) prefill_timer.record_stop();
+    if (f.timer_started) f.prefill_timer.record_stop();
     if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation)) {
         if (forward->sample == SampleKind::None) {
             if (!pp) gpu_timer.record_result();

@@ -59,7 +59,7 @@ struct PackedPrefill {
 };
 
 struct ComputeFrame {
-    explicit ComputeFrame(DeviceContext& d) : compute_done(d) {}
+    explicit ComputeFrame(DeviceContext& d) : compute_done(d), prefill_timer(d) {}
 
     runtime::ExecutionRequest<ExecutionTypes> request;
     std::uint32_t frame_slot = 0;
@@ -69,6 +69,7 @@ struct ComputeFrame {
     std::optional<distributed::PpStageLink::Transfer> pp_recv_transfer;
     std::optional<distributed::PpStageLink::Transfer> pp_send_transfer;
     CudaCompletionEvent compute_done;
+    CudaEventTimer prefill_timer;
     ComputePhase phase = ComputePhase::Prepare;
     std::span<const WorkRow> rows;
     PhysicalBatchShape physical;
@@ -282,7 +283,6 @@ public:
     std::unique_ptr<GraphInputs> graph_inputs;
     std::optional<GraphMemorySummary> graph_memory;
     std::size_t workspace_lifetime_peak = 0;
-    CudaEventTimer prefill_timer;
     runtime::ExecutionGpuTimer gpu_timer;
     CudaCompletionEvent context_done;
     std::vector<std::optional<ResidentBinding>> bindings;

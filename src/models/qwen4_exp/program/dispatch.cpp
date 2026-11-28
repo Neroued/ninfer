@@ -80,6 +80,10 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
     for (;;) {
         switch (f.phase) {
         case ComputePhase::Prepare:
+#if NINFER_ENABLE_DISTRIBUTED
+            if (resources.pp_send && !resources.pp_send->available())
+                return ForwardStepOutcome::InProgress;
+#endif
             if (std::holds_alternative<MtpWork>(f.request.work.operation))
                 prepare_mtp();
             else
@@ -198,7 +202,7 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
 #endif
             }
             f.run.reset();
-            if (f.timer_started) prefill_timer.record_stop();
+            if (f.timer_started) f.prefill_timer.record_stop();
             // Multi-window control on non-final PP stage loops through all control windows cleanly.
             if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
                 forward && forward->kind == ForwardKind::Control && f.control_window) {
@@ -350,7 +354,7 @@ void RankProgramImpl::finish_result() {
     }
     if (f.timer_started)
         f.gpu.add_prefill(
-            static_cast<std::uint64_t>(double(prefill_timer.elapsed_ms()) * 1.0e6 + 0.5));
+            static_cast<std::uint64_t>(double(f.prefill_timer.elapsed_ms()) * 1.0e6 + 0.5));
 
     if (parameters.profile->local.pp_size == 1) {
         gpu_timer.observe_result(f.gpu);
@@ -379,11 +383,13 @@ void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commi
             auto* slots   = static_cast<std::int32_t*>(host_tensor(io.batch.count_slots).data);
             bool any      = false;
             for (int b = 0; b < batch; ++b) {
-                const auto member    = f.packed ? f.packed->sampled_members[b] : b;
-                const auto& sampling = f.rows[member].sampling;
+                const auto member     = f.packed ? f.packed->sampled_members[b] : b;
+                const auto& sampling  = f.rows[member].sampling;
+                const auto& row_commit = commit.rows[member];
                 lengths[b] =
-                    sampling.presence_penalty || sampling.frequency_penalty
-                        ? commit.rows[member].accepted
+                    !row_commit.terminal && !row_commit.cancelled && !row_commit.failed &&
+                            (sampling.presence_penalty || sampling.frequency_penalty)
+                        ? row_commit.accepted
                         : 0;
                 slots[b] = f.rows[member].member.residency.lane.value;
                 any |= lengths[b] != 0;
@@ -472,8 +478,11 @@ RankExecutionObservation RankProgramImpl::finish_retire_frame() {
             resources.vision->release(active->id);
     }
     auto observation = retirement_observation();
-    if (!pp && !f.zero_source) {
-        gpu_timer.observe_retirement(f.gpu);
+    if (!f.zero_source) {
+        if (!parameters.profile->local.owns_head && f.timer_started)
+            f.gpu.add_prefill(
+                static_cast<std::uint64_t>(double(f.prefill_timer.elapsed_ms()) * 1.0e6 + 0.5));
+        if (!pp) gpu_timer.observe_retirement(f.gpu);
         observation.gpu = f.gpu;
     }
     const auto work = ExecutionTypes::describe_work(f.request.work);

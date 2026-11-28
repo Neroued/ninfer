@@ -17,7 +17,7 @@ void RankProgramImpl::score_next() {
 
         if (f.timer_started)
             f.gpu.add_prefill(
-                static_cast<std::uint64_t>(double(prefill_timer.elapsed_ms()) * 1.0e6 + 0.5));
+                static_cast<std::uint64_t>(double(f.prefill_timer.elapsed_ms()) * 1.0e6 + 0.5));
         if (parameters.profile->local.pp_size == 1) gpu_timer.observe_result(f.gpu);
         f.collected_result.emplace(Result(std::move(result)));
         f.phase = ComputePhase::AwaitResult;

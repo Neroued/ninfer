@@ -110,15 +110,6 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
         }
     }();
     setup.resolve(prepared.layouts, options);
-    auto codec = setup.codec();
-    group->reserve_control_capacity(protocol::control_transport_limits(
-        codec.control_budget(), setup.capacity(), setup.topology().ranks.size(), true));
-    activate_execution_group(*group, prepared,
-                             std::chrono::milliseconds(options.deployment->connect_timeout_ms));
-    auto executor =
-        std::make_unique<Distributed>(std::move(group), setup.capacity(), std::move(codec),
-                                      options.max_concurrency, setup.observations());
-    executor->bind_to_current_thread();
     StartupMemorySummary memory;
     memory.rank_budgets       = setup.memory_budgets();
     memory.context_capacities = prepared.capacities;
@@ -156,6 +147,56 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
     load.weight_formats.assign(formats.begin(), formats.end());
     load.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+    if constexpr (requires {
+                      setup.replica_session(std::uint32_t{0});
+                      setup.replica_codec(std::uint32_t{0});
+                  }) {
+        if (setup.topology().replicas.size() > 1) {
+            using ReplicaDistributed =
+                DistributedExecutor<typename Types::ExecutionTypes, typename Setup::Codec,
+                                    distributed::ReplicaGroup>;
+            auto primary_codec = setup.replica_codec(0);
+            group->reserve_control_capacity(protocol::control_transport_limits(
+                primary_codec.control_budget(), setup.capacity(), setup.topology().ranks.size(),
+                true));
+            activate_execution_group(
+                *group, prepared,
+                std::chrono::milliseconds(options.deployment->connect_timeout_ms));
+            const auto all_obs = setup.observations();
+            std::vector<ReplicaInstanceSpec<Types>> specs;
+            specs.reserve(setup.topology().replicas.size());
+            for (const auto& rep : setup.topology().replicas) {
+                auto rep_group = group->extract_replica(rep.replica_id);
+                auto rep_codec = setup.replica_codec(rep.replica_id);
+                auto rep_exec  = std::make_unique<ReplicaDistributed>(
+                    std::move(rep_group), setup.capacity(), std::move(rep_codec),
+                    options.max_concurrency, all_obs);
+                const auto& domain = setup.topology().execution_domain(rep.domain_id);
+                specs.push_back(ReplicaInstanceSpec<Types>{
+                    .replica_id        = rep.replica_id,
+                    .domain_id         = rep.domain_id,
+                    .failure_domain_id = domain.failure_domain_id,
+                    .coupled_ep        = domain.coupled_ep,
+                    .pp_size           = rep.pp_size,
+                    .executor          = std::move(rep_exec),
+                    .prepared_session  = setup.replica_session(rep.replica_id)});
+            }
+            auto instance = std::make_unique<InferenceInstance<Types>>(
+                setup.definition(), std::move(frontend), std::move(specs), std::move(memory));
+            return {std::move(instance), std::move(load), std::move(cost.model)};
+        }
+    }
+
+    auto codec = setup.codec();
+    group->reserve_control_capacity(protocol::control_transport_limits(
+        codec.control_budget(), setup.capacity(), setup.topology().ranks.size(), true));
+    activate_execution_group(*group, prepared,
+                             std::chrono::milliseconds(options.deployment->connect_timeout_ms));
+    auto executor =
+        std::make_unique<Distributed>(std::move(group), setup.capacity(), std::move(codec),
+                                      options.max_concurrency, setup.observations());
+    executor->bind_to_current_thread();
     auto instance = std::make_unique<InferenceInstance<Types>>(
         setup.definition(), std::move(frontend), std::move(executor), std::move(*session),
         std::move(memory));

@@ -4,7 +4,9 @@ namespace ninfer::runtime {
 
 template <class Instance>
 void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight flight) {
-    if (retiring_) throw std::logic_error("another model commit is still retiring");
+    const auto slot = flight.ticket.frame.index;
+    if (slot >= retiring_flights_.size() || retiring_flights_[slot])
+        throw std::logic_error("another model commit is still retiring");
     EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
     const auto lane_indices     = std::span<const std::uint32_t>(flight.lanes);
     const bool decode_round     = flight.kind == UnitKind::Decode;
@@ -266,7 +268,7 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
     }
     phase.finish();
     record_service(flight);
-    retiring_.emplace(std::move(flight));
+    retiring_flights_.at(flight.ticket.frame.index).emplace(std::move(flight));
 }
 
 template <class Instance>
@@ -374,7 +376,7 @@ template <class Instance>
     scheduler_.prefill_executed(flight.lanes.front(), max_concurrency_);
     prefill_coalesce_waits_ = 0;
     last_coalesced_request_ = 0;
-    compute_.emplace(std::move(flight));
+    active_flights_.at(flight.ticket.frame.index).emplace(std::move(flight));
     return true;
 }
 
@@ -393,7 +395,7 @@ template <class Instance>
     flight.ticket = *ticket;
     for (const auto lane : flight.lanes) reserved_units_[lane].reset();
     for (const auto& member : flight.requests) member->execution_in_flight = true;
-    compute_.emplace(std::move(flight));
+    active_flights_.at(flight.ticket.frame.index).emplace(std::move(flight));
     return true;
 }
 
@@ -457,7 +459,7 @@ template <class Instance>
         control_executed_[lane] = true;
     }
     for (const auto& member : flight.requests) member->execution_in_flight = true;
-    compute_.emplace(std::move(flight));
+    active_flights_.at(flight.ticket.frame.index).emplace(std::move(flight));
     return true;
 }
 
@@ -487,21 +489,22 @@ void EngineCore<Instance>::resolve_control(ComputeFlight& flight) {
 template <class Instance>
 void EngineCore<Instance>::supply_decision(ExecutionTicket ticket,
                                            const DecisionRequest& decision) {
-    if (!compute_ || compute_->ticket != ticket || decision.vocabulary == 0) {
+    auto* active = find_active_flight(ticket);
+    if (!active || decision.vocabulary == 0) {
         throw std::logic_error("decision input does not belong to an active execution");
     }
     DecisionInput input;
     input.stage = decision.stage;
     input.rows.reserve(decision.rows.size());
-    auto seen = std::span(row_flags_).first(compute_->requests.size());
+    auto seen = std::span(row_flags_).first(active->requests.size());
     std::fill(seen.begin(), seen.end(), 0);
     const std::size_t words_per_position = (std::size_t(decision.vocabulary) + 31) / 32;
     for (const auto& row : decision.rows) {
-        if (row.member >= compute_->requests.size() || seen[row.member]) {
+        if (row.member >= active->requests.size() || seen[row.member]) {
             throw std::logic_error("decision request has invalid compact membership");
         }
         seen[row.member]    = true;
-        const auto& request = compute_->requests[row.member];
+        const auto& request = active->requests[row.member];
         if (!request->output.constrained()) {
             throw std::logic_error("decision requested a mask for an unconstrained row");
         }
@@ -518,14 +521,15 @@ void EngineCore<Instance>::supply_decision(ExecutionTicket ticket,
 
 template <class Instance>
 void EngineCore<Instance>::record_decision_upload(const DecisionConsumed& consumed) {
-    if (!compute_ || compute_->ticket != consumed.ticket) {
+    auto* active = find_active_flight(consumed.ticket);
+    if (!active) {
         throw std::logic_error("decision upload does not belong to an active execution");
     }
     for (const auto& row : consumed.rows) {
-        if (row.member >= compute_->requests.size()) {
+        if (row.member >= active->requests.size()) {
             throw std::logic_error("decision upload has invalid compact membership");
         }
-        compute_->requests[row.member]->output.constraint_uploaded(row.bytes);
+        active->requests[row.member]->output.constraint_uploaded(row.bytes);
     }
 }
 
@@ -564,11 +568,22 @@ template <class Instance>
             continue;
         }
         if (const auto* complete = std::get_if<ExecutionComplete>(&event->result)) {
-            const bool retiring = retiring_ && retiring_->ticket == event->ticket;
-            auto& flight        = retiring ? retiring_ : compute_;
-            if (!flight || flight->ticket != event->ticket || flight->sequences != event->members ||
+            const auto slot     = event->ticket.frame.index;
+            auto* retiring_slot = find_retiring_flight(event->ticket);
+            auto* flight        = retiring_slot ? retiring_slot : find_active_flight(event->ticket);
+            if (!flight) {
+                // Lightweight auto-retire ZeroSource service steps have no ComputeFlight rows.
+                if (complete->row_count == 0 && event->members.empty()) continue;
+                throw std::logic_error("execution completion has no matching flight");
+            }
+            if (flight->sequences != event->members ||
                 complete->row_count != flight->requests.size())
                 throw std::logic_error("execution completion changed its frozen membership");
+            if (flight->requests.empty()) {
+                if (retiring_slot) retiring_flights_.at(slot).reset();
+                else active_flights_.at(slot).reset();
+                continue;
+            }
             const auto kind = static_cast<std::size_t>(complete->sample.work.kind);
             for (const auto& request : flight->requests) {
                 request->executions[kind].observe(complete->sample.latency);
@@ -581,15 +596,17 @@ template <class Instance>
             }
             flight->retired_ns = complete->sample.latency.total_ns;
             record_service(*flight);
-            if (retiring) retiring_.reset();
+            if (retiring_slot) retiring_flights_.at(slot).reset();
             continue;
         }
-        if (!compute_ || compute_->ticket != event->ticket ||
-            compute_->sequences != event->members) {
+        const auto slot = event->ticket.frame.index;
+        if (slot >= active_flights_.size() || !active_flights_[slot] ||
+            active_flights_[slot]->ticket != event->ticket ||
+            active_flights_[slot]->sequences != event->members) {
             throw std::logic_error("execution result changed its frozen membership");
         }
-        auto flight = std::move(*compute_);
-        compute_.reset();
+        auto flight = std::move(*active_flights_[slot]);
+        active_flights_[slot].reset();
         set_host_work_class(flight.kind == UnitKind::Decode    ? HostWorkClass::Decode
                             : flight.kind == UnitKind::Control ? HostWorkClass::Control
                                                                : HostWorkClass::Prefill,
@@ -632,13 +649,13 @@ template <class Instance>
 
 template <class Instance>
 [[nodiscard]] bool EngineCore<Instance>::execution_outstanding() const noexcept {
-    return compute_ || retiring_ || instance_.session->has_context_operation() ||
-           instance_.executor->has_pending_work();
+    return active_flight_count() != 0 || retiring_flight_count() != 0 ||
+           instance_.session->has_context_operation() || instance_.executor->has_pending_work();
 }
 
 template <class Instance>
 bool EngineCore<Instance>::compute_pending() const noexcept {
-    if (compute_ || retiring_) return true;
+    if (active_flight_count() != 0 || retiring_flight_count() != 0) return true;
     return std::any_of(slots_.begin(), slots_.end(), [&](const auto& request) {
         return request && request->sequence &&
                instance_.session->execution_pending(*request->sequence);
@@ -670,11 +687,11 @@ void EngineCore<Instance>::log_worker_failure(std::exception_ptr error) const no
     const auto report = [&](const char* reason) {
         std::fprintf(stderr,
                      "NInfer worker failed: %s | cycle=%u progress_owner=%llu paused=%zu "
-                     "context=%d compute=%d retiring=%d\n",
+                     "context=%d compute=%u retiring=%u\n",
                      reason, static_cast<unsigned>(cycle_step_),
                      static_cast<unsigned long long>(scheduler_.progress_owner().value_or(0)),
                      paused_.size(), instance_.session->has_context_operation(),
-                     compute_.has_value(), retiring_.has_value());
+                     active_flight_count(), retiring_flight_count());
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& request = slots_[lane];
             if (request)
@@ -698,6 +715,13 @@ void EngineCore<Instance>::fail_all(std::exception_ptr error) noexcept {
     {
         std::lock_guard lock(queue_mutex_);
         failed_ = true;
+        try {
+            if (error) std::rethrow_exception(error);
+        } catch (const std::exception& cause) {
+            if (failure_reason_.empty()) failure_reason_ = cause.what();
+        } catch (...) {
+            if (failure_reason_.empty()) failure_reason_ = "non-standard exception";
+        }
         pending.swap(pending_);
         measurement = std::move(measurement_);
     }
@@ -707,12 +731,17 @@ void EngineCore<Instance>::fail_all(std::exception_ptr error) noexcept {
         materializing_ ? materializing_->request : nullptr;
     // Native retires all transfer readers before any external checkpoint owner is destroyed.
     instance_.session->fail_all_cleanup();
-    if (compute_ && compute_->kind == UnitKind::Control) discard_control_preview(*compute_);
-    for (const auto* flight : {&compute_, &retiring_})
-        if (*flight)
-            for (const auto& request : (*flight)->requests) request->execution_in_flight = false;
-    compute_.reset();
-    retiring_.reset();
+    for (auto& flight : active_flights_) {
+        if (!flight) continue;
+        if (flight->kind == UnitKind::Control) discard_control_preview(*flight);
+        for (const auto& request : flight->requests) request->execution_in_flight = false;
+        flight.reset();
+    }
+    for (auto& flight : retiring_flights_) {
+        if (!flight) continue;
+        for (const auto& request : flight->requests) request->execution_in_flight = false;
+        flight.reset();
+    }
     cycle_step_ = CycleStep::Boundary;
     materializing_.reset();
     admission_decision_.reset();
@@ -750,6 +779,245 @@ void EngineCore<Instance>::fail_all(std::exception_ptr error) noexcept {
     pending_completions_.clear();
     if (measurement) measurement->completion.set_exception(error);
     queue_cv_.notify_all();
+}
+
+template <class Instance>
+void EngineCore<Instance>::emit_host_telemetry() {
+    if (!host_hooks_.on_telemetry) return;
+    ReplicaLoadTelemetry load;
+    for (const auto& req : slots_) {
+        if (!req) continue;
+        ++load.active_requests;
+        if (req->is_prefilling() && req->admitted_begin) {
+            const auto suffix = req->admitted_begin->prompt_tokens -
+                                req->admitted_begin->reused_prompt_tokens;
+            if (suffix > req->computed_prompt_tokens)
+                load.queued_prefill_tokens += suffix - req->computed_prompt_tokens;
+        }
+    }
+    load.paused_waiting_restore = static_cast<std::uint32_t>(paused_.size());
+    const auto usage            = instance_.session->physical_usage();
+    std::uint64_t dev_cap = 0, dev_occ = 0, dev_pin = 0;
+    std::uint64_t host_cap = 0, host_occ = 0, host_pin = 0;
+    for (const auto& pool : usage.pools) {
+        if (pool.domain == ContextMemoryDomain::Device) {
+            dev_cap += pool.capacity_bytes;
+            dev_occ += pool.live_bytes;
+            dev_pin += pool.in_use_bytes;
+        } else {
+            host_cap += pool.capacity_bytes;
+            host_occ += pool.live_bytes;
+            host_pin += pool.in_use_bytes;
+        }
+    }
+    load.backing.device.capacity_bytes = dev_cap;
+    load.backing.device.used_bytes     = dev_occ;
+    load.backing.device.pinned_bytes   = dev_pin;
+    load.backing.host.capacity_bytes   = host_cap;
+    load.backing.host.used_bytes       = host_occ;
+    load.backing.host.pinned_bytes     = host_pin;
+    context_plane::ReplicaPrefixSummary summary;
+    summary.replica_id       = host_hooks_.replica_id;
+    summary.catalog_revision = published_revision_;
+    host_hooks_.on_telemetry(host_hooks_.replica_id, load, summary);
+}
+
+template <class Instance>
+bool EngineCore<Instance>::poll_and_prepare() {
+    if (failed()) return false;
+    bool progressed = false;
+    try {
+        if (const auto* active = first_active_flight()) {
+            set_host_work_class(active->kind == UnitKind::Decode    ? HostWorkClass::Decode
+                                : active->kind == UnitKind::Control ? HostWorkClass::Control
+                                                                    : HostWorkClass::Prefill,
+                                active->kind == UnitKind::Decode
+                                    ? std::span<const std::uint32_t>(active->lanes)
+                                    : std::span<const std::uint32_t>{});
+        }
+        auto boundary = begin_host_phase();
+        progressed    = poll_execution(boundary);
+        finish_engine_phase(boundary, EngineHostPhase::Boundary);
+        const auto revision = schedule_revision_.load(std::memory_order_acquire);
+        if (revision != published_revision_) {
+            publish_runtime_stats();
+            emit_host_telemetry();
+        }
+        const bool schedule = progressed || revision != hosted_scheduled_revision_ ||
+                              !execution_outstanding() || Clock::now() >= pending_deadline_ ||
+                              (prefill_coalesce_waits_ && !materializing_);
+        const bool can_begin =
+            max_compute_flights_ == 1 ? !compute_pending() : (free_compute_slots() > 0);
+        if (can_begin && schedule) {
+            hosted_scheduled_revision_ = revision;
+            set_host_work_class(HostWorkClass::Control);
+            boundary = begin_host_phase();
+            begin_cycle(boundary);
+            finish_engine_phase(boundary, EngineHostPhase::Boundary);
+            publish_runtime_stats();
+            emit_host_telemetry();
+        }
+        {
+            ExecutionCallScope call(*this, CoordinatorCall::Flush);
+            instance_.executor->flush();
+            call.finish();
+        }
+    } catch (...) {
+        log_worker_failure(std::current_exception());
+        fail_all(std::current_exception());
+        return false;
+    }
+    return progressed;
+}
+
+template <class Instance>
+domain::ReplicaStepOffer EngineCore<Instance>::collect_step_offer() const {
+    domain::ReplicaStepOffer offer;
+    offer.replica_id         = host_hooks_.replica_id;
+    offer.free_compute_slots = free_compute_slots();
+    offer.has_context_op_blocking_compute = instance_.session->has_context_operation();
+    offer.stream_order_ready              = offer.free_compute_slots > 0;
+    if (offer.free_compute_slots == 0) return offer;
+
+    // Pure read-only inspection of runnable Control / Decode / Prefill / Replay lanes.
+    domain::ControlOffer ctrl;
+    domain::DecodeOffer dec;
+    domain::PrefillOffer pref;
+    domain::ReplayOffer rep;
+    const auto prefill_policy = instance_.session->prefill_budget_policy();
+    pref.max_chunk_tokens     = prefill_policy.max_tokens_global;
+    pref.chunk_alignment      = prefill_policy.chunk_alignment;
+
+    for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+        if (!unit_runnable(lane)) continue;
+        const auto& req = slots_[lane];
+        if (!req || !req->sequence) continue;
+        if (req->is_control_ready()) {
+            ++ctrl.runnable_rows;
+            ctrl.sequence_ids.push_back(req->id);
+        } else if (req->is_decode_ready() && !control_executed_[lane]) {
+            ++dec.runnable_rows;
+            dec.sequence_ids.push_back(req->id);
+            dec.max_draft_tokens = std::max(dec.max_draft_tokens, speculative_positions_);
+        } else if (req->is_replaying()) {
+            ++rep.runnable_rows;
+            rep.sequence_ids.push_back(req->id);
+        } else if (req->is_prefilling()) {
+            const auto info = instance_.session->prefill_candidate(*req->sequence);
+            ++pref.runnable_sequences;
+            pref.total_remaining_tokens += info.remaining_tokens;
+            pref.exclusive_phase |= info.exclusive;
+            pref.sequence_ids.push_back(req->id);
+            pref.sequence_remaining_tokens.push_back(info.remaining_tokens);
+        }
+    }
+    if (ctrl.runnable_rows > 0) offer.control = std::move(ctrl);
+    if (dec.runnable_rows > 0) offer.decode = std::move(dec);
+    if (pref.runnable_sequences > 0) offer.prefill = std::move(pref);
+    if (rep.runnable_rows > 0) offer.replay = std::move(rep);
+    return offer;
+}
+
+template <class Instance>
+void EngineCore<Instance>::materialize_and_submit(const domain::ReplicaStepDecision& decision) {
+    if (failed() || decision.mode == domain::StepMode::Idle) return;
+    try {
+        bool submitted = false;
+        switch (decision.mode) {
+        case domain::StepMode::Control: {
+            auto& selected = control_membership_;
+            scheduler_.build_control_membership(
+                slots_, [&](std::uint32_t lane) { return unit_runnable(lane); }, selected);
+            if (!selected.empty()) {
+                set_host_work_class(HostWorkClass::Control);
+                submitted = start_control(selected);
+            }
+            break;
+        }
+        case domain::StepMode::Decode: {
+            const auto submit_slice = [&](const std::vector<std::uint64_t>* filter) {
+                auto& selected = round_membership_;
+                scheduler_.build_round_membership(
+                    slots_,
+                    [&](std::uint32_t lane) {
+                        if (!unit_runnable(lane) || control_executed_[lane]) return false;
+                        if (!filter) return true;
+                        const auto id = slots_[lane]->id;
+                        return std::find(filter->begin(), filter->end(), id) != filter->end();
+                    },
+                    selected);
+                if (!selected.empty()) {
+                    set_host_work_class(HostWorkClass::Decode, selected.lane_span());
+                    return start_decode(selected);
+                }
+                return false;
+            };
+            if (!decision.micro_batches.empty()) {
+                for (const auto& mb : decision.micro_batches) {
+                    if (free_compute_slots() == 0) break;
+                    submitted |= submit_slice(&mb.sequence_ids);
+                }
+            } else {
+                submitted = submit_slice(nullptr);
+            }
+            break;
+        }
+        case domain::StepMode::Prefill:
+        case domain::StepMode::Replay: {
+            if (instance_.session->has_context_operation()) {
+                auto boundary = begin_host_phase();
+                (void)poll_execution(boundary);
+                finish_engine_phase(boundary, EngineHostPhase::Boundary);
+            }
+            set_host_work_class(HostWorkClass::Prefill);
+            submitted = schedule_prefill();
+            break;
+        }
+        case domain::StepMode::ZeroSource: {
+            if constexpr (requires { instance_.session->start_zero_source(true); }) {
+                ExecutionCallScope call(*this);
+                const auto ticket = instance_.session->start_zero_source(decision.auto_retire);
+                call.finish();
+                if (ticket) {
+                    ComputeFlight zf;
+                    zf.ticket = *ticket;
+                    zf.kind   = UnitKind::Decode;
+                    if (decision.auto_retire) {
+                        retiring_flights_.at(ticket->frame.index) = std::move(zf);
+                    } else {
+                        active_flights_.at(ticket->frame.index) = std::move(zf);
+                    }
+                    submitted = true;
+                }
+            }
+            break;
+        }
+        case domain::StepMode::Idle:
+            break;
+        }
+        if (submitted) {
+            publish_runtime_stats();
+            emit_host_telemetry();
+        }
+        {
+            ExecutionCallScope call(*this, CoordinatorCall::Flush);
+            instance_.executor->flush();
+            call.finish();
+        }
+    } catch (...) {
+        log_worker_failure(std::current_exception());
+        fail_all(std::current_exception());
+    }
+}
+
+template <class Instance>
+void EngineCore<Instance>::on_domain_failed(std::string_view reason) noexcept {
+    {
+        std::lock_guard lock(queue_mutex_);
+        if (failure_reason_.empty()) failure_reason_ = std::string(reason);
+    }
+    fail_all(std::make_exception_ptr(
+        RequestError(RequestErrorKind::Unavailable, std::string(reason))));
 }
 
 } // namespace ninfer::runtime

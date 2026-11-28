@@ -3,8 +3,10 @@
 #include "runtime/engine/context_capacity.h"
 #include "runtime/executor/executor.h"
 
+#include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace ninfer::runtime {
 
@@ -17,12 +19,62 @@ struct StartupMemorySummary {
 };
 
 template <class Types>
+struct ReplicaInstanceSpec {
+    std::uint32_t replica_id        = 0;
+    std::uint32_t domain_id         = 0;
+    std::uint32_t failure_domain_id = 0;
+    bool coupled_ep                 = false;
+    std::uint32_t pp_size           = 1;
+    std::unique_ptr<Executor<typename Types::ExecutionTypes>> executor;
+    typename Types::PreparedSession prepared_session;
+};
+
+template <class Types>
+struct ReplicaInstance {
+    using ModelContract = Types;
+    std::uint32_t replica_id        = 0;
+    std::uint32_t domain_id         = 0;
+    std::uint32_t failure_domain_id = 0;
+    bool coupled_ep                 = false;
+    std::uint32_t pp_size           = 1;
+    typename Types::Frontend& frontend;
+    std::unique_ptr<Executor<typename Types::ExecutionTypes>> executor;
+    std::unique_ptr<typename Types::Session> session;
+
+    ReplicaInstance(std::uint32_t replica_id, std::uint32_t domain_id,
+                    std::uint32_t failure_domain_id, bool coupled_ep, std::uint32_t pp_size,
+                    typename Types::Frontend& frontend,
+                    std::unique_ptr<Executor<typename Types::ExecutionTypes>> executor,
+                    typename Types::PreparedSession prepared_session)
+        : replica_id(replica_id), domain_id(domain_id), failure_domain_id(failure_domain_id),
+          coupled_ep(coupled_ep), pp_size(pp_size), frontend(frontend),
+          executor(std::move(executor)),
+          session(std::make_unique<typename Types::Session>(std::move(prepared_session),
+                                                            *this->executor)) {}
+
+    ~ReplicaInstance() {
+        if (executor) {
+            try {
+                executor->bind_to_current_thread();
+                executor->drain();
+            } catch (...) {}
+        }
+        session.reset();
+        executor.reset();
+    }
+
+    ReplicaInstance(const ReplicaInstance&)            = delete;
+    ReplicaInstance& operator=(const ReplicaInstance&) = delete;
+};
+
+template <class Types>
 struct InferenceInstance : StartupMemorySummary {
     using ModelContract = Types;
     const std::shared_ptr<const typename Types::ModelDefinition> definition;
     typename Types::Frontend frontend;
     std::unique_ptr<Executor<typename Types::ExecutionTypes>> executor;
     std::unique_ptr<typename Types::Session> session;
+    std::vector<std::unique_ptr<ReplicaInstance<Types>>> replicas;
 
     InferenceInstance(std::shared_ptr<const typename Types::ModelDefinition> definition,
                       typename Types::Frontend frontend,
@@ -33,11 +85,31 @@ struct InferenceInstance : StartupMemorySummary {
           session(std::make_unique<typename Types::Session>(std::move(prepared_session),
                                                             *this->executor)) {}
 
+    InferenceInstance(std::shared_ptr<const typename Types::ModelDefinition> definition,
+                      typename Types::Frontend frontend,
+                      std::vector<ReplicaInstanceSpec<Types>> replica_specs,
+                      StartupMemorySummary memory)
+        : StartupMemorySummary(std::move(memory)), definition(std::move(definition)),
+          frontend(std::move(frontend)) {
+        replicas.reserve(replica_specs.size());
+        for (auto& spec : replica_specs) {
+            replicas.push_back(std::make_unique<ReplicaInstance<Types>>(
+                spec.replica_id, spec.domain_id, spec.failure_domain_id, spec.coupled_ep,
+                spec.pp_size, this->frontend, std::move(spec.executor),
+                std::move(spec.prepared_session)));
+        }
+    }
+
+    [[nodiscard]] bool is_cluster() const noexcept { return replicas.size() > 1; }
+
     ~InferenceInstance() {
-        try {
-            executor->bind_to_current_thread();
-            executor->drain();
-        } catch (...) {}
+        replicas.clear();
+        if (executor) {
+            try {
+                executor->bind_to_current_thread();
+                executor->drain();
+            } catch (...) {}
+        }
         session.reset();
         executor.reset();
     }

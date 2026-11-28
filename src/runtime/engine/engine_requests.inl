@@ -26,6 +26,7 @@ void EngineCore<Instance>::wait_for_admission(const std::shared_ptr<Request>& re
         pending_scan_requested_.store(true, std::memory_order_release);
         request_admission_check();
         queue_cv_.notify_one();
+        if (host_hooks_.on_wake_domain) host_hooks_.on_wake_domain();
         throw;
     }
 }
@@ -49,6 +50,7 @@ GenerationResult EngineCore<Instance>::wait_for_request(std::shared_ptr<Request>
         pending_scan_requested_.store(true, std::memory_order_release);
         request_admission_check();
         queue_cv_.notify_one();
+        if (host_hooks_.on_wake_domain) host_hooks_.on_wake_domain();
     };
     std::optional<GenerationStart> start;
     bool start_delivered = false;
@@ -116,6 +118,7 @@ GenerationResult EngineCore<Instance>::wait_for_request(std::shared_ptr<Request>
                     pending_scan_requested_.store(true, std::memory_order_release);
                     request_admission_check();
                     queue_cv_.notify_one();
+                    if (host_hooks_.on_wake_domain) host_hooks_.on_wake_domain();
                 }
             } catch (...) { fail_consumer(); }
         }
@@ -293,6 +296,7 @@ void EngineCore<Instance>::abandon_request(std::shared_ptr<Request> request) noe
     pending_scan_requested_.store(true, std::memory_order_release);
     request_admission_check();
     queue_cv_.notify_one();
+    if (host_hooks_.on_wake_domain) host_hooks_.on_wake_domain();
     release_consumer(request);
 }
 
@@ -404,6 +408,7 @@ void EngineCore<Instance>::publish_completion(const std::shared_ptr<Request>& re
     }
     if (release) { release_reserved_capacity(); }
     request->cv.notify_one();
+    if (host_hooks_.on_freed) host_hooks_.on_freed(host_hooks_.replica_id, request->id, true);
 }
 
 template <class Instance>
@@ -557,6 +562,7 @@ bool EngineCore<Instance>::settle_terminal_requests(HostPhaseMeasurement& bounda
     for (std::uint32_t lane = 0; lane < slots_.size(); ++lane) {
         const auto& request = slots_[lane];
         if (request && (request->terminal_reason || request->terminal_error) &&
+            !request->execution_in_flight &&
             (!request->sequence || !instance_.session->execution_pending(*request->sequence)))
             terminal.push_back(lane);
     }
@@ -624,7 +630,7 @@ void EngineCore<Instance>::cancel_active_requests(
     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
         const auto request = slots_[lane];
         if (request == nullptr || cancelled_at_boundary[lane] != request->id) { continue; }
-        if (request->capture_pending ||
+        if (request->capture_pending || request->execution_in_flight ||
             (request->sequence && instance_.session->execution_pending(*request->sequence))) {
             continue;
         }

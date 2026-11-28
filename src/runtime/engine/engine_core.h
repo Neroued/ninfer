@@ -4,6 +4,7 @@
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
+#include "runtime/domain/step_planner.h"
 #include "runtime/engine/request_record.h"
 #include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/engine/context_cache/placement_policy.h"
@@ -13,6 +14,7 @@
 #include "runtime/executor/contract.h"
 #include "runtime/executor/measurement.h"
 #include "runtime/observability/snapshot.h"
+#include "runtime/router/cluster_router.h"
 
 #include <algorithm>
 #include <array>
@@ -24,6 +26,7 @@
 #include <cstdio>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
@@ -62,10 +65,36 @@ public:
     using ResourceManagement = ResourceManager<ModelContract>;
     using Clock              = std::chrono::steady_clock;
 
+    struct HostedModeTag {};
+
+    struct ReplicaHostHooks {
+        std::uint32_t replica_id = 0;
+        std::function<void(std::uint32_t, std::uint64_t)> on_bound;
+        std::function<void(std::uint32_t, std::uint64_t, bool)> on_freed;
+        std::function<void(std::uint32_t, std::uint32_t)> on_restore_waiting;
+        std::function<void(std::uint32_t, const ReplicaLoadTelemetry&,
+                           const context_plane::ReplicaPrefixSummary&)>
+            on_telemetry;
+        std::function<void()> on_wake_domain;
+    };
+
     EngineCore(Instance& instance, const EngineOptions& options,
                ContextMachineCostModel context_cost)
+        : EngineCore(instance, options, std::move(context_cost), HostedModeTag{}, {}, true) {}
+
+    EngineCore(Instance& instance, const EngineOptions& options,
+               ContextMachineCostModel context_cost, HostedModeTag, ReplicaHostHooks hooks)
+        : EngineCore(instance, options, std::move(context_cost), HostedModeTag{}, std::move(hooks),
+                     false) {}
+
+private:
+    EngineCore(Instance& instance, const EngineOptions& options,
+               ContextMachineCostModel context_cost, HostedModeTag, ReplicaHostHooks hooks,
+               bool start_worker)
         : instance_(instance), max_context_(options.max_context),
           max_concurrency_(options.max_concurrency),
+          max_compute_flights_(
+              std::max<std::uint32_t>(1U, instance.executor->capacity().compute_frames)),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           speculative_positions_(options.speculative.backend == SpeculativeBackend::None
@@ -73,8 +102,10 @@ public:
                                      : options.speculative.draft_tokens),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           resources_(options.context_cache.enabled, std::move(context_cost)),
+          hosted_(!start_worker), host_hooks_(std::move(hooks)),
           slots_(max_concurrency_), capture_decisions_(max_concurrency_),
-          execution_decisions_(max_concurrency_), control_executed_(max_concurrency_),
+          execution_decisions_(max_concurrency_), active_flights_(max_compute_flights_),
+          retiring_flights_(max_compute_flights_), control_executed_(max_concurrency_),
           reserved_units_(max_concurrency_), current_decode_requests_(max_concurrency_),
           round_membership_(max_concurrency_), control_membership_(max_concurrency_),
           prefill_membership_(max_concurrency_), prefill_excluded_(max_concurrency_),
@@ -105,6 +136,11 @@ public:
         const auto frames = instance_.executor->capacity();
         execution_observations_.reserve(frames.compute_frames + frames.context_frames);
         published_snapshot_.in_flight.reserve(frames.compute_frames + frames.context_frames);
+        if (!start_worker) {
+            // Hosted inside an ExecutionDomain Reactor thread; caller invokes
+            // `bind_on_domain_thread()` on that Reactor thread.
+            return;
+        }
         std::promise<std::optional<SpeculativeStartupSummary>> startup;
         auto started = startup.get_future();
         worker_ =
@@ -131,6 +167,8 @@ public:
         }
     }
 
+public:
+
     [[nodiscard]] std::optional<SpeculativeStartupSummary> take_speculative_startup() noexcept {
         return std::exchange(speculative_startup_, std::nullopt);
     }
@@ -147,6 +185,7 @@ public:
             stopping_ = true;
         }
         queue_cv_.notify_all();
+        if (host_hooks_.on_wake_domain) host_hooks_.on_wake_domain();
     }
 
     EngineCore(const EngineCore&)            = delete;
@@ -334,6 +373,127 @@ public:
         }
         queue_cv_.notify_all();
         return result.get();
+    }
+
+    // --- Domain-hosted replica API (invoked by ClusterEngineCore / ExecutionDomain) ---
+    [[nodiscard]] std::shared_ptr<Request>
+    prepare_external_request(std::uint64_t request_id, std::uint64_t publication_order,
+                             PreparedPrompt prompt, PromptSummary prompt_summary,
+                             double prepare_seconds, ResolvedRequestOptions options,
+                             OutputConsumerMode consumer_mode,
+                             GenerationObservationOptions observation,
+                             Clock::time_point submitted, Clock::time_point pending_deadline) {
+        const auto constraint_started =
+            observation.constraint_timings ? Clock::now() : submitted;
+        auto output = instance_.frontend.make_output_session(
+            prompt, options.stop, options.output, options.execution.thinking, options.constraint,
+            options.tool_choice);
+        if (Clock::now() >= pending_deadline) {
+            throw RequestError(RequestErrorKind::QueueTimeout,
+                               "inference request expired during grammar preparation");
+        }
+        const std::uint32_t capacity_output =
+            max_context_ - prompt_summary.prompt_tokens + static_cast<std::uint32_t>(1);
+        try {
+            output.validate_generation_capacity(
+                std::min(options.execution.requested_output_tokens, capacity_output));
+        } catch (const std::invalid_argument& error) {
+            throw RequestError(RequestErrorKind::ThinkingBudgetCapacityInsufficient, error.what());
+        }
+        const auto ready = Clock::now();
+        output.observe_constraint(
+            observation.constraint_timings,
+            std::chrono::duration<double>(ready - constraint_started).count());
+        prepare_seconds += std::chrono::duration<double>(ready - submitted).count();
+        auto request = std::make_shared<Request>(
+            request_id, publication_order, std::move(prompt), std::move(output), prompt_summary,
+            prepare_seconds, std::move(options), consumer_mode, std::move(observation),
+            pending_deadline, ready);
+        request->speculative_stats.attempted_per_position.resize(speculative_positions_);
+        request->speculative_stats.accepted_per_position.resize(speculative_positions_);
+        request->context_transfers.resize(instance_.session->kv_pools().size() + 1);
+        return request;
+    }
+
+    [[nodiscard]] Submission make_external_submission(std::shared_ptr<Request> request) noexcept {
+        return Submission(*this, std::move(request));
+    }
+
+    void bind_on_domain_thread() {
+        instance_.executor->bind_to_current_thread();
+        publish_runtime_stats();
+    }
+
+    [[nodiscard]] std::uint32_t replica_id() const noexcept { return host_hooks_.replica_id; }
+
+    [[nodiscard]] int poll_fd() const noexcept { return instance_.executor->poll_fd(); }
+
+    [[nodiscard]] bool failed() const noexcept {
+        std::lock_guard lock(queue_mutex_);
+        return failed_ || instance_.executor->failed();
+    }
+
+    [[nodiscard]] std::string failure_reason() const {
+        std::lock_guard lock(queue_mutex_);
+        return failure_reason_.empty() ? "replica execution failed" : failure_reason_;
+    }
+
+    void accept_dispatched(std::shared_ptr<Request> request) {
+        {
+            std::unique_lock lock(queue_mutex_);
+            if (stopping_ || failed_) {
+                lock.unlock();
+                complete_error(request, std::make_exception_ptr(RequestError(
+                                            RequestErrorKind::Unavailable,
+                                            "inference replica is unavailable")));
+                return;
+            }
+            ++outstanding_;
+            ++submitted_requests_;
+            pending_.push_back(std::move(request));
+            pending_scan_requested_.store(true, std::memory_order_release);
+        }
+        request_admission_check();
+    }
+
+    void cancel_request(std::uint64_t request_id) {
+        {
+            std::lock_guard lock(queue_mutex_);
+            for (auto& req : pending_)
+                if (req && req->id == request_id) req->cancelled.store(true, std::memory_order_release);
+        }
+        for (auto& req : slots_)
+            if (req && req->id == request_id) req->cancelled.store(true, std::memory_order_release);
+        for (auto& req : paused_)
+            if (req && req->id == request_id) req->cancelled.store(true, std::memory_order_release);
+        if (materializing_ && materializing_->request && materializing_->request->id == request_id)
+            materializing_->request->cancelled.store(true, std::memory_order_release);
+        pending_scan_requested_.store(true, std::memory_order_release);
+        request_admission_check();
+    }
+
+    [[nodiscard]] bool poll_and_prepare();
+    [[nodiscard]] domain::ReplicaStepOffer collect_step_offer() const;
+    void materialize_and_submit(const domain::ReplicaStepDecision& decision);
+    void on_domain_failed(std::string_view reason) noexcept;
+
+    [[nodiscard]] std::optional<Clock::time_point> next_deadline() const noexcept {
+        std::lock_guard lock(queue_mutex_);
+        if (pending_deadline_ == Clock::time_point::max()) return std::nullopt;
+        return pending_deadline_;
+    }
+
+    [[nodiscard]] bool is_idle_for_measurement() const noexcept {
+        std::lock_guard lock(queue_mutex_);
+        return resident_empty() && paused_.empty() && !materializing_ && !context_owner_ &&
+               !admission_decision_ && !execution_outstanding() && pending_.empty() &&
+               preparing_requests_ == 0;
+    }
+
+    [[nodiscard]] EngineSnapshot measure_on_reactor(MeasurementCommand command) {
+        instance_.executor->measure(command);
+        publish_runtime_stats();
+        return snapshot();
     }
 
 private:
@@ -737,6 +897,51 @@ private:
 
     [[nodiscard]] bool compute_pending() const noexcept;
 
+    [[nodiscard]] std::uint32_t active_flight_count() const noexcept {
+        std::uint32_t count = 0;
+        for (const auto& f : active_flights_)
+            if (f) ++count;
+        return count;
+    }
+
+    [[nodiscard]] std::uint32_t retiring_flight_count() const noexcept {
+        std::uint32_t count = 0;
+        for (const auto& f : retiring_flights_)
+            if (f) ++count;
+        return count;
+    }
+
+    [[nodiscard]] std::uint32_t free_compute_slots() const noexcept {
+        std::uint32_t count = 0;
+        for (std::uint32_t i = 0; i < max_compute_flights_; ++i)
+            if (!active_flights_[i] && !retiring_flights_[i]) ++count;
+        return count;
+    }
+
+    [[nodiscard]] ComputeFlight* find_active_flight(ExecutionTicket ticket) noexcept {
+        const auto slot = ticket.frame.index;
+        if (slot < active_flights_.size() && active_flights_[slot] &&
+            active_flights_[slot]->ticket == ticket)
+            return &*active_flights_[slot];
+        return nullptr;
+    }
+
+    [[nodiscard]] ComputeFlight* find_retiring_flight(ExecutionTicket ticket) noexcept {
+        const auto slot = ticket.frame.index;
+        if (slot < retiring_flights_.size() && retiring_flights_[slot] &&
+            retiring_flights_[slot]->ticket == ticket)
+            return &*retiring_flights_[slot];
+        return nullptr;
+    }
+
+    [[nodiscard]] const ComputeFlight* first_active_flight() const noexcept {
+        for (const auto& f : active_flights_)
+            if (f) return &*f;
+        return nullptr;
+    }
+
+    void emit_host_telemetry();
+
     void record_service(ComputeFlight& flight) noexcept;
     void log_worker_failure(std::exception_ptr error) const noexcept;
     void fail_all(std::exception_ptr error) noexcept;
@@ -770,11 +975,14 @@ private:
     Instance& instance_;
     const std::uint32_t max_context_;
     const std::uint32_t max_concurrency_;
+    const std::uint32_t max_compute_flights_;
     const std::size_t max_outstanding_;
     const std::uint32_t speculative_positions_;
     std::optional<SpeculativeStartupSummary> speculative_startup_;
     const std::chrono::milliseconds pending_timeout_;
     ResourceManagement resources_;
+    bool hosted_ = false;
+    ReplicaHostHooks host_hooks_;
     PlacementId next_placement_tie_;
 
     mutable std::mutex queue_mutex_;
@@ -797,8 +1005,10 @@ private:
     std::shared_ptr<Request> context_owner_;
     std::vector<std::shared_ptr<Request>> paused_;
     Scheduling scheduler_;
-    std::optional<ComputeFlight> compute_;
-    std::optional<ComputeFlight> retiring_;
+    std::vector<std::optional<ComputeFlight>> active_flights_;
+    std::vector<std::optional<ComputeFlight>> retiring_flights_;
+    std::uint64_t hosted_scheduled_revision_ = 0;
+    std::string failure_reason_;
     CycleStep cycle_step_                 = CycleStep::Boundary;
     std::uint32_t prefill_coalesce_waits_ = 0;
     std::uint64_t last_coalesced_request_ = 0;

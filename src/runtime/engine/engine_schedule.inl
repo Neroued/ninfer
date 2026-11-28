@@ -291,6 +291,11 @@ void EngineCore<Instance>::resolve_context_progress(
             paused_.push_back(request);
             std::sort(paused_.begin(), paused_.end(),
                       [](const auto& a, const auto& b) { return a->id < b->id; });
+            if (host_hooks_.on_restore_waiting)
+                host_hooks_.on_restore_waiting(host_hooks_.replica_id,
+                                               static_cast<std::uint32_t>(paused_.size()));
+            if (host_hooks_.on_freed)
+                host_hooks_.on_freed(host_hooks_.replica_id, request->id, false);
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
             set_resident(lane, {});
             request->lane.reset();
@@ -827,12 +832,17 @@ bool EngineCore<Instance>::try_admit_one(bool restoring) {
                                                                  : PrefixReusePath::Root};
             if (restoring) {
                 std::erase(paused_, request);
+                if (host_hooks_.on_restore_waiting)
+                    host_hooks_.on_restore_waiting(host_hooks_.replica_id,
+                                                   static_cast<std::uint32_t>(paused_.size()));
                 observe_scheduling(request, GenerationSchedulingTransition::RestoreStarted,
                                    binding_started);
             } else {
                 std::lock_guard lock(queue_mutex_);
                 scheduler_.admitted(pending_, *request, max_concurrency_);
                 std::erase(pending_, request);
+                if (host_hooks_.on_bound)
+                    host_hooks_.on_bound(host_hooks_.replica_id, request->id);
             }
             request->model_state = EngineRequestState::Materializing;
             materializing_.emplace(
@@ -930,6 +940,7 @@ template <class Instance>
 [[nodiscard]] bool EngineCore<Instance>::resident_runnable(std::uint32_t lane) const {
     const auto& request = slots_[lane];
     return request && request->sequence && request->residency && !request->capture_pending &&
+           !request->execution_in_flight &&
            !request->cancelled.load(std::memory_order_acquire) &&
            !instance_.session->context_blocks(*request->sequence) &&
            !instance_.session->execution_pending(*request->sequence) &&
@@ -1018,7 +1029,7 @@ void EngineCore<Instance>::release_unused_prefill_units(std::optional<std::uint3
         if (!request || request->sequence != permit->unit.sequence ||
             request->residency != permit->residency) {
             permit.reset();
-        } else if (lane != primary &&
+        } else if (lane != primary && !request->execution_in_flight &&
                    !instance_.session->context_blocks(*request->sequence) &&
                    !instance_.session->execution_pending(*request->sequence)) {
             instance_.session->release_units({&*request->sequence, 1});
@@ -1039,7 +1050,7 @@ void EngineCore<Instance>::reserve_resident_units() {
             permit->unit.kind != UnitKind::Replay)
             permit.reset();
         const auto& request = slots_[lane];
-        if (!request || !request->sequence) continue;
+        if (!request || !request->sequence || request->execution_in_flight) continue;
         if (request->id == owner) priority = lane;
         if (request->is_control_ready() || request->is_decode_ready()) candidates.push_back(lane);
     }
@@ -1211,7 +1222,7 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
     const bool recovering = std::any_of(slots_.begin(), slots_.end(),
                                         [](const auto& r) { return r && r->recovery_pending; }) ||
                             (materializing_ && materializing_->resumed);
-    if (!instance_.session->has_context_operation() &&
+    if (!instance_.session->has_context_operation() && active_flight_count() == 0 &&
         scheduler_.advance_service(!paused_.empty(), recovering)) {
         // An unused permit belongs to the previous turn. Retained recovery capacity is
         // released only by Native after actual progress, never by this handoff.
@@ -1253,10 +1264,18 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
 
 template <class Instance>
 [[nodiscard]] bool EngineCore<Instance>::advance_cycle() {
-    if (compute_pending()) return false;
+    if (max_compute_flights_ == 1) {
+        if (compute_pending()) return false;
+    } else {
+        if (free_compute_slots() == 0) return false;
+    }
     set_host_work_class(HostWorkClass::Control);
     bool submitted = false;
-    while (!compute_ && cycle_step_ != CycleStep::Boundary) {
+    const auto can_launch = [&] {
+        return max_compute_flights_ == 1 ? (active_flight_count() == 0)
+                                         : (free_compute_slots() > 0);
+    };
+    while (can_launch() && cycle_step_ != CycleStep::Boundary) {
         switch (cycle_step_) {
         case CycleStep::Control: {
             auto& selected = control_membership_;
@@ -1277,9 +1296,22 @@ template <class Instance>
                 [&](std::uint32_t lane) { return unit_runnable(lane) && !control_executed_[lane]; },
                 selected);
             if (!selected.empty()) {
+                const auto slots_free = free_compute_slots();
+                bool more_decode      = false;
+                if (max_compute_flights_ > 1 && slots_free > 1 && selected.size() > 1) {
+                    const auto slice_size =
+                        (selected.size() + static_cast<std::size_t>(slots_free) - 1) / slots_free;
+                    if (slice_size < selected.size()) {
+                        selected.lanes.resize(slice_size);
+                        selected.sequences.resize(slice_size);
+                        selected.budgets.resize(slice_size);
+                        more_decode = true;
+                    }
+                }
                 set_host_work_class(HostWorkClass::Decode, selected.lane_span());
                 if (!start_decode(selected)) return submitted;
                 submitted = true;
+                if (more_decode && free_compute_slots() > 0) break;
             }
             cycle_step_ = CycleStep::Prefill;
             break;
@@ -1291,7 +1323,15 @@ template <class Instance>
                 finish_engine_phase(boundary, EngineHostPhase::Boundary);
             }
             set_host_work_class(HostWorkClass::Prefill);
-            if (schedule_prefill()) submitted = true;
+            if (schedule_prefill()) {
+                submitted = true;
+                if (max_compute_flights_ > 1 && free_compute_slots() > 0) {
+                    // Check if another disjoint prefill sequence is runnable for the next PP slot.
+                    reserve_resident_units();
+                    build_prefill_membership(instance_.session->prefill_budget_policy());
+                    if (!prefill_membership_.empty()) break;
+                }
+            }
             cycle_step_ = CycleStep::Complete;
             break;
         }
@@ -1368,12 +1408,12 @@ void EngineCore<Instance>::worker_loop() noexcept {
         bool progressed  = false;
         bool outstanding = false;
         try {
-            if (compute_) {
-                set_host_work_class(compute_->kind == UnitKind::Decode    ? HostWorkClass::Decode
-                                    : compute_->kind == UnitKind::Control ? HostWorkClass::Control
-                                                                          : HostWorkClass::Prefill,
-                                    compute_->kind == UnitKind::Decode
-                                        ? std::span<const std::uint32_t>(compute_->lanes)
+            if (const auto* active = first_active_flight()) {
+                set_host_work_class(active->kind == UnitKind::Decode    ? HostWorkClass::Decode
+                                    : active->kind == UnitKind::Control ? HostWorkClass::Control
+                                                                        : HostWorkClass::Prefill,
+                                    active->kind == UnitKind::Decode
+                                        ? std::span<const std::uint32_t>(active->lanes)
                                         : std::span<const std::uint32_t>{});
             }
             auto boundary = begin_host_phase();
@@ -1384,7 +1424,9 @@ void EngineCore<Instance>::worker_loop() noexcept {
             const bool schedule = progressed || revision != scheduled_revision ||
                                   !execution_outstanding() || Clock::now() >= pending_deadline_ ||
                                   (prefill_coalesce_waits_ && !materializing_);
-            if (cycle_step_ == CycleStep::Boundary && !compute_pending() && schedule) {
+            const bool can_begin =
+                max_compute_flights_ == 1 ? !compute_pending() : (free_compute_slots() > 0);
+            if (cycle_step_ == CycleStep::Boundary && can_begin && schedule) {
                 scheduled_revision = revision;
                 set_host_work_class(HostWorkClass::Control);
                 boundary = begin_host_phase();
@@ -1405,7 +1447,11 @@ void EngineCore<Instance>::worker_loop() noexcept {
             if (outstanding) {
                 const auto exposed = active_exposure_set();
                 const auto started = Clock::now();
-                std::this_thread::yield();
+                if (instance_.executor->poll_fd() >= 0) {
+                    instance_.executor->wait_for_activity(std::chrono::milliseconds(1));
+                } else {
+                    std::this_thread::yield();
+                }
                 record_coordinator_call(CoordinatorCall::Yield, elapsed_ns(started, Clock::now()),
                                         *exposed);
             }

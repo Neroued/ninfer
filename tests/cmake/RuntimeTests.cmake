@@ -30,6 +30,10 @@ ninfer_add_test(ninfer_stage_runtime_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_stage_runtime.cpp"
   LIBRARIES ninfer_runtime_support)
 
+ninfer_add_test(ninfer_cluster_engine_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_cluster_engine.cpp"
+  LIBRARIES ninfer_runtime_support ninfer_model_control)
+
 ninfer_add_test(ninfer_sampling_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sampling_defaults.cpp"
   LIBRARIES ninfer_engine ninfer_core)

@@ -51,6 +51,7 @@ public:
         std::uint32_t failure_domain_id = 0;
         DomainPlannerConfig planner;
         std::chrono::milliseconds fallback_poll_interval{50};
+        std::function<void(const FailureDomainIsolationResult&)> on_isolated;
     };
 
     ExecutionDomain(Config config, std::vector<std::unique_ptr<ReplicaOwner>> replicas,
@@ -158,8 +159,10 @@ private:
 
     void fail_domain(std::string reason) {
         if (failed_.exchange(true, std::memory_order_acq_rel)) return;
+        std::optional<FailureDomainIsolationResult> isolated;
+        if (router_) isolated = router_->isolate_failure_domain(config_.failure_domain_id, reason);
         for (auto& r : replicas_) r->on_domain_failed(reason);
-        if (router_) (void)router_->isolate_failure_domain(config_.failure_domain_id, reason);
+        if (isolated && config_.on_isolated) config_.on_isolated(*isolated);
     }
 
     bool drain_inbox() {

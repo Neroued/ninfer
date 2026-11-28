@@ -6,6 +6,7 @@
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
+#include "runtime/engine/cluster_engine.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/startup.h"
 
@@ -187,12 +188,20 @@ public:
     using Inkling        = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
     using Core =
         std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
+                     std::unique_ptr<runtime::ClusterEngineCore<Qwen35>>,
+                     std::unique_ptr<runtime::ClusterScoringCore<Qwen35>>,
                      std::unique_ptr<runtime::EngineCore<Qwen4>>,
                      std::unique_ptr<runtime::CausalScoreCore<Qwen4>>,
+                     std::unique_ptr<runtime::ClusterEngineCore<Qwen4>>,
+                     std::unique_ptr<runtime::ClusterScoringCore<Qwen4>>,
                      std::unique_ptr<runtime::EngineCore<Glm>>,
                      std::unique_ptr<runtime::CausalScoreCore<Glm>>,
+                     std::unique_ptr<runtime::ClusterEngineCore<Glm>>,
+                     std::unique_ptr<runtime::ClusterScoringCore<Glm>>,
                      std::unique_ptr<runtime::EngineCore<Inkling>>,
-                     std::unique_ptr<runtime::CausalScoreCore<Inkling>>>;
+                     std::unique_ptr<runtime::CausalScoreCore<Inkling>>,
+                     std::unique_ptr<runtime::ClusterEngineCore<Inkling>>,
+                     std::unique_ptr<runtime::ClusterScoringCore<Inkling>>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))) {
@@ -210,7 +219,22 @@ public:
         std::visit(
             [&](auto& instance) {
                 using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
-                if (options.purpose == EnginePurpose::CausalScoring) {
+                if (instance->is_cluster()) {
+                    if (options.purpose == EnginePurpose::CausalScoring) {
+                        StartupPhaseScope phase(options.startup_observer,
+                                                StartupPhase::EngineFinalize);
+                        core = std::make_unique<runtime::ClusterScoringCore<Instance>>(*instance);
+                        phase.complete();
+                    } else {
+                        StartupPhaseScope phase(options.startup_observer,
+                                                StartupPhase::EngineFinalize);
+                        auto generation = std::make_unique<runtime::ClusterEngineCore<Instance>>(
+                            *instance, options, std::move(constructed.context_cost));
+                        startup.speculative = generation->take_speculative_startup();
+                        core                = std::move(generation);
+                        phase.complete();
+                    }
+                } else if (options.purpose == EnginePurpose::CausalScoring) {
                     StartupPhaseScope phase(options.startup_observer, StartupPhase::EngineFinalize);
                     core = std::make_unique<runtime::CausalScoreCore<Instance>>(*instance);
                     phase.complete();
@@ -263,16 +287,40 @@ private:
             [&](const auto& instance) {
                 description.context_token_capacity_estimate =
                     runtime::estimate_context_token_capacity(instance->context_capacities);
-                const auto usage = instance->session->physical_usage();
-                for (const auto& pool : usage.pools)
-                    description.context_pools.push_back(
-                        {pool.rank, pool.domain, pool.capacity_bytes, pool.block_bytes});
                 startup.ranks = instance->rank_budgets;
-                for (const auto& pool : instance->session->kv_pools())
-                    description.kv_pools.push_back({pool.id.index, std::string(pool.label), 0});
-                const auto ranks = instance->executor->rank_descriptions();
-                description.ranks.assign(ranks.begin(), ranks.end());
-                description.placements = instance->session->placement_descriptions();
+                if (instance->is_cluster()) {
+                    for (std::size_t idx = 0; idx < instance->replicas.size(); ++idx) {
+                        const auto& rep = *instance->replicas[idx];
+                        const auto usage = rep.session->physical_usage();
+                        for (const auto& pool : usage.pools)
+                            description.context_pools.push_back(
+                                {pool.rank, pool.domain, pool.capacity_bytes, pool.block_bytes});
+                        if (idx == 0) {
+                            for (const auto& pool : rep.session->kv_pools())
+                                description.kv_pools.push_back(
+                                    {pool.id.index, std::string(pool.label), 0});
+                        }
+                        const auto ranks = rep.executor->rank_descriptions();
+                        description.ranks.insert(description.ranks.end(), ranks.begin(),
+                                                 ranks.end());
+                        const auto placements = rep.session->placement_descriptions();
+                        description.placements.insert(description.placements.end(),
+                                                      placements.begin(), placements.end());
+                    }
+                    std::sort(description.ranks.begin(), description.ranks.end(),
+                              [](const auto& a, const auto& b) { return a.rank < b.rank; });
+                } else {
+                    const auto usage = instance->session->physical_usage();
+                    for (const auto& pool : usage.pools)
+                        description.context_pools.push_back(
+                            {pool.rank, pool.domain, pool.capacity_bytes, pool.block_bytes});
+                    for (const auto& pool : instance->session->kv_pools())
+                        description.kv_pools.push_back(
+                            {pool.id.index, std::string(pool.label), 0});
+                    const auto ranks = instance->executor->rank_descriptions();
+                    description.ranks.assign(ranks.begin(), ranks.end());
+                    description.placements = instance->session->placement_descriptions();
+                }
             },
             active);
     }

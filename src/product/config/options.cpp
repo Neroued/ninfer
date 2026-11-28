@@ -370,6 +370,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::Vision:
             engine.enable_vision = boolean();
             break;
+        case Field::PlePlacement:
+            engine.ple_placement = ple_placement_from_option(string());
+            break;
         case Field::VisionMemoryBudget:
             engine.vision_memory_budget_bytes = u64();
             break;

@@ -14,6 +14,9 @@ constexpr FieldSpec kFields[] = {
     {Field::ChatTemplate, "model.chat_template", "--chat-template", "", "FILE",
      "Chat template override; empty uses the artifact."},
     {Field::Vision, "model.vision", "--vision", "--no-vision", "", "Load Vision resources."},
+    {Field::PlePlacement, "model.ple_placement", "--ple-placement", "",
+     "auto|disk|device-replicated|device-sharded",
+     "Per-layer embedding placement policy (auto).", Scope::Common},
     {Field::VisionMemoryBudget, "vision.memory_budget", "--vision-memory-budget", "", "SIZE",
      "Per-rank Vision activation and output-window budget (1GiB); excludes weights.",
      Scope::Generation, ConfigurationUnit::Bytes},
@@ -388,6 +391,8 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return enumeration(value, {"bf16", "fp8"});
     case Field::LinearStateDtype:
         return enumeration(value, {"fp32", "bf16"});
+    case Field::PlePlacement:
+        return enumeration(value, {"auto", "disk", "device-replicated", "device-sharded"});
     case Field::SpecBackend:
         return enumeration(value, {"none", "mtp", "dflash", "dflash2", "dspark"});
     case Field::ProposalHead:

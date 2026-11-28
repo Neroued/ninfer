@@ -26,6 +26,10 @@ ninfer_add_test(ninfer_domain_planner_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_domain_planner.cpp"
   LIBRARIES ninfer_runtime_support)
 
+ninfer_add_test(ninfer_stage_runtime_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_stage_runtime.cpp"
+  LIBRARIES ninfer_runtime_support)
+
 ninfer_add_test(ninfer_sampling_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sampling_defaults.cpp"
   LIBRARIES ninfer_engine ninfer_core)

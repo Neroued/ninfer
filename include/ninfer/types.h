@@ -153,6 +153,37 @@ struct MoeOptions {
     std::uint32_t cpu_workers = 0;
 };
 
+enum class PlePlacementPolicy : std::uint8_t {
+    Auto             = 0, // Model/topology default
+    Disk             = 1, // Host/disk streaming via PlePipeline
+    DeviceReplicated = 2, // Full PLE table on each owning rank (zero PLE AllReduce)
+    DeviceSharded    = 3, // Sharded across TP ranks (reduced VRAM, TP AllReduce)
+};
+
+[[nodiscard]] constexpr const char* ple_placement_name(PlePlacementPolicy policy) noexcept {
+    switch (policy) {
+    case PlePlacementPolicy::Auto:
+        return "auto";
+    case PlePlacementPolicy::Disk:
+        return "disk";
+    case PlePlacementPolicy::DeviceReplicated:
+        return "device-replicated";
+    case PlePlacementPolicy::DeviceSharded:
+        return "device-sharded";
+    }
+    return "auto";
+}
+
+[[nodiscard]] inline PlePlacementPolicy ple_placement_from_option(std::string_view text) {
+    if (text == "auto") return PlePlacementPolicy::Auto;
+    if (text == "disk") return PlePlacementPolicy::Disk;
+    if (text == "device-replicated" || text == "replicated")
+        return PlePlacementPolicy::DeviceReplicated;
+    if (text == "device-sharded" || text == "sharded") return PlePlacementPolicy::DeviceSharded;
+    throw std::invalid_argument(
+        "ple placement must be auto, disk, device-replicated, or device-sharded");
+}
+
 struct ObservabilityOptions {
     bool gpu_timing = false;
 };
@@ -178,6 +209,7 @@ struct EngineOptions {
     KvCacheStorage kv_cache             = KvCacheStorage::BFloat16;
     KvCacheStorage swa_kv_cache         = KvCacheStorage::BFloat16;
     LinearStateDType linear_state_dtype = LinearStateDType::Float32;
+    PlePlacementPolicy ple_placement    = PlePlacementPolicy::Auto;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;

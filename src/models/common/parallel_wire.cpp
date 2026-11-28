@@ -138,6 +138,7 @@ void encode_rank_options(Encoder& out, const EngineOptions& o) {
     out.u8(static_cast<std::uint8_t>(o.kv_cache));
     out.u8(static_cast<std::uint8_t>(o.swa_kv_cache));
     out.u8(static_cast<std::uint8_t>(o.linear_state_dtype));
+    out.u8(static_cast<std::uint8_t>(o.ple_placement));
     out.u8(static_cast<std::uint8_t>(o.speculative.backend));
     out.u32(o.speculative.draft_tokens);
     out.u8(static_cast<std::uint8_t>(o.speculative.proposal_head));
@@ -161,6 +162,7 @@ EngineOptions decode_rank_options(Decoder& in) {
     o.kv_cache                          = static_cast<KvCacheStorage>(in.u8());
     o.swa_kv_cache                      = static_cast<KvCacheStorage>(in.u8());
     o.linear_state_dtype                = static_cast<LinearStateDType>(in.u8());
+    o.ple_placement                     = static_cast<PlePlacementPolicy>(in.u8());
     o.speculative.backend               = static_cast<SpeculativeBackend>(in.u8());
     o.speculative.draft_tokens          = in.u32();
     o.speculative.proposal_head         = static_cast<ProposalHead>(in.u8());

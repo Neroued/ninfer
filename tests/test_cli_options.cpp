@@ -531,6 +531,36 @@ void test_swa_and_dspark_options(const Files& files) {
     });
 }
 
+void test_ple_placement_options(const Files& files) {
+    using ninfer::PlePlacementPolicy;
+    const auto def = parse({"ninfer", "m.ninfer", "--prompt", "hi"});
+    require(def.launch.engine.ple_placement == PlePlacementPolicy::Auto,
+            "default ple_placement must be auto");
+    const auto disk = parse({"ninfer", "m.ninfer", "--prompt", "hi", "--ple-placement", "disk"});
+    require(disk.launch.engine.ple_placement == PlePlacementPolicy::Disk,
+            "CLI --ple-placement disk failed");
+    const auto repl =
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--ple-placement", "device-replicated"});
+    require(repl.launch.engine.ple_placement == PlePlacementPolicy::DeviceReplicated,
+            "CLI --ple-placement device-replicated failed");
+    const auto shard =
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--ple-placement", "device-sharded"});
+    require(shard.launch.engine.ple_placement == PlePlacementPolicy::DeviceSharded,
+            "CLI --ple-placement device-sharded failed");
+    const auto toml = files.write(
+        "model.path = 'm.ninfer'\nmodel.ple_placement = 'device-replicated'\ncli.prompt = 'hi'\n");
+    const auto from_file = parse({"ninfer", "--config", toml.string()});
+    require(from_file.launch.engine.ple_placement == PlePlacementPolicy::DeviceReplicated,
+            "TOML model.ple_placement failed");
+    const auto overridden =
+        parse({"ninfer", "--config", toml.string(), "--ple-placement", "device-sharded"});
+    require(overridden.launch.engine.ple_placement == PlePlacementPolicy::DeviceSharded,
+            "CLI override of model.ple_placement failed");
+    (void)rejection([&] {
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--ple-placement", "invalid"});
+    });
+}
+
 } // namespace
 
 int main() {
@@ -544,6 +574,7 @@ int main() {
         test_deployment(files);
         test_context_display();
         test_swa_and_dspark_options(files);
+        test_ple_placement_options(files);
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

@@ -59,7 +59,10 @@ __launch_bounds__(Schedule<Columns, Gate, Stages, Atomic>::threads,
         if (threadIdx.x < Columns) {
             const int packed = begin + threadIdx.x;
             tile.sources[threadIdx.x] =
-                packed < end ? (Gate ? groups.assignments[packed] / kTopK : packed) : -1;
+                packed < end
+                    ? (Gate ? (groups.assignments ? groups.assignments[packed] / kTopK : packed)
+                            : packed)
+                    : -1;
             if constexpr (!Gate && Atomic) {
                 const int assignment           = packed < end ? groups.assignments[packed] : -1;
                 tile.token_ids[threadIdx.x]    = assignment >= 0 ? assignment / kTopK : 0;

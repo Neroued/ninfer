@@ -106,4 +106,10 @@ void launch_control_shared(const Tensor& x, const MoeWeights& weights, const Exp
 void launch_column_jobs(Groups groups, int tokens, int columns, bool preserve_balanced,
                         CudaExecutionView execution);
 
+// Tensor-Core compact grouped expert SwiGLU consuming pre-grouped x_packed [H, M] with
+// per-expert counts [E] and exclusive prefix offsets [E+1]. Writes FP32 or BF16 y_packed [H, M].
+void launch_compact_grouped(const Tensor& x_packed, const CudaSwiGLUExperts& experts,
+                            const Tensor& counts, const Tensor& offsets, Tensor& y_packed,
+                            const Plan& plan, const Storage& storage, CudaExecutionView execution);
+
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled

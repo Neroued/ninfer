@@ -10,6 +10,12 @@ ninfer_add_test(ninfer_parallel_weights_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_parallel_weights.cpp"
   LIBRARIES ninfer_model_execution ninfer_artifact ninfer::json)
 
+ninfer_add_test(ninfer_distributed_moe_policy_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_distributed_moe_policy.cpp"
+  LIBRARIES ninfer_model_loading)
+set_tests_properties(ninfer_distributed_moe_policy_test PROPERTIES
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
+
 ninfer_add_test(ninfer_qwen_frontend_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/qwen/test_frontend.cpp"
   NEEDS_SOURCE_DIR

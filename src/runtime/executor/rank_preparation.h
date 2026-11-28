@@ -17,7 +17,7 @@ receive_preparation_command(distributed::WorkerConnection& connection) {
     for (;;) {
         if (auto message = connection.poll()) return std::move(*message);
         connection.communication().check();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        connection.wait(std::chrono::milliseconds(20));
     }
 }
 
@@ -152,7 +152,8 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
         command.finish();
         if (action == PreparationAction::PrepareCommunication) {
             if (!distributed::prepare_communication(connection,
-                                                    preparing->communication_requirements()))
+                                                    preparing->communication_requirements(),
+                                                    connection.bootstrap().communication_policy))
                 return std::nullopt;
             report();
             continue;

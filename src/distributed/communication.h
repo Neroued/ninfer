@@ -1,16 +1,18 @@
 #pragma once
 
-#include "core/device.h"
 #include "core/buffer.h"
+#include "core/device.h"
 #include "core/dtype.h"
 #include "distributed/topology.h"
 #include "ninfer/observability/execution.h"
+
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace ninfer::distributed {
 
@@ -51,11 +53,59 @@ struct PeerRequirement {
     bool operator==(const PeerRequirement&) const = default;
 };
 
+// First-class variable-length All-to-All declaration (e.g. MoE dispatch/combine).
+// max_peer_* bounds a single peer transfer; zero-byte transfers send zero dummy bytes.
+struct VariableAllToAllRequirement {
+    std::size_t max_peer_send_bytes    = 0;
+    std::size_t max_peer_receive_bytes = 0;
+    bool device_driven                 = false;
+
+    bool operator==(const VariableAllToAllRequirement&) const = default;
+};
+
+struct VariableAllToAllCapabilities {
+    // Host-known per-peer byte counts [0, max] without dummy padding (NCCL / Native / Eager).
+    bool host_varlen = false;
+    // L2 backend hook: device-side count variable A2A safe inside CUDA Graph (DeepEP / symmetric).
+    bool device_driven_graph = false;
+
+    bool operator==(const VariableAllToAllCapabilities&) const noexcept = default;
+};
+
 struct GroupRequirements {
     GroupId group;
     std::vector<CollectiveRequirement> collectives;
     std::vector<PeerRequirement> peers;
+    std::optional<VariableAllToAllRequirement> variable_all_to_all;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return collectives.empty() && peers.empty() &&
+               (!variable_all_to_all || (!variable_all_to_all->max_peer_send_bytes &&
+                                         !variable_all_to_all->max_peer_receive_bytes));
+    }
 };
+
+struct CommunicationBudget {
+    std::uint32_t max_active_groups_per_rank   = 16;
+    std::size_t estimated_bytes_per_nccl_group = 64ULL << 20;
+    // Zero disables the hard persistent byte ceiling while still reporting estimates.
+    std::size_t max_persistent_bytes_per_rank = 0;
+};
+
+struct RankCommunicationBudgetReport {
+    RankId rank                   = 0;
+    std::uint32_t active_groups   = 0;
+    std::uint32_t compute_groups  = 0;
+    std::uint32_t transfer_groups = 0;
+    std::uint32_t pipeline_groups = 0;
+    std::size_t estimated_bytes   = 0;
+};
+
+// Upfront pre-connect budget check across all active (non-empty) groups of the topology.
+[[nodiscard]] std::vector<RankCommunicationBudgetReport>
+validate_communication_budget(const ExecutionTopology&,
+                              std::span<const GroupRequirements> all_group_requirements,
+                              const CommunicationBudget& = {});
 
 struct BackendConnection {
     CommunicationBackend backend;
@@ -74,6 +124,7 @@ struct CollectiveRoute {
 struct GroupRouting {
     std::vector<CollectiveRoute> collectives;
     std::optional<CommunicationBackend> peers;
+    std::optional<CommunicationBackend> variable_all_to_all;
 
     bool operator==(const GroupRouting&) const = default;
 };
@@ -112,15 +163,20 @@ public:
     [[nodiscard]] GroupId id() const noexcept;
     [[nodiscard]] std::uint32_t rank() const noexcept;
     [[nodiscard]] std::uint32_t size() const noexcept;
+    [[nodiscard]] StreamDomain stream_domain() const noexcept;
     [[nodiscard]] Device device() const noexcept;
     [[nodiscard]] CommunicationStatistics statistics() const;
     [[nodiscard]] bool supports_graph_gating() const noexcept;
+    [[nodiscard]] VariableAllToAllCapabilities variable_all_to_all_capabilities() const noexcept;
     [[nodiscard]] CommunicationGraphWork captured_work() const;
     void record_graph(CommunicationGraphWork&, const std::function<void()>&) const;
     void replayed(const CommunicationGraphWork&) const noexcept;
     // All mutually dependent sends/receives are enqueued together, with one entry per peer.
     // Receive buffers are disjoint from all send buffers and from other receives.
     void exchange(std::span<const PeerTransfer>, CudaExecutionView) const;
+    // Variable-length All-to-All across a subset or all group peers. Zero-byte sends/receives
+    // transmit zero dummy bytes on the wire.
+    void variable_all_to_all(std::span<const PeerTransfer>, CudaExecutionView) const;
     void enqueue(const CollectiveCall&, const void* source, void* destination,
                  CudaExecutionView) const;
 private:
@@ -138,7 +194,7 @@ public:
     CommunicationContext(const CommunicationContext&)            = delete;
     CommunicationContext& operator=(const CommunicationContext&) = delete;
     // Candidates are prepared locally, resolved against peers, then selected backends connect
-    // and warm up. Resources survive Program/Graph rebuilds.
+    // and warm up. Empty groups are lazily skipped (zero physical communicators created).
     [[nodiscard]] CommunicationPreparation prepare(std::span<const GroupRequirements>,
                                                    CommunicationPolicy = CommunicationPolicy::Auto);
     [[nodiscard]] CommunicationPreparation select(std::span<const CommunicationPreparation>,

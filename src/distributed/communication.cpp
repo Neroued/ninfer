@@ -55,6 +55,11 @@ void normalize(GroupRequirements& requirements, const GroupDescription& group, s
             throw std::invalid_argument("invalid or duplicate communication peer");
         previous = p.peer;
     }
+    if (requirements.variable_all_to_all &&
+        !requirements.variable_all_to_all->max_peer_send_bytes &&
+        !requirements.variable_all_to_all->max_peer_receive_bytes) {
+        requirements.variable_all_to_all.reset();
+    }
 }
 
 const GroupPreparation& prepared_group(const CommunicationPreparation& rank, GroupId id) {
@@ -66,6 +71,58 @@ const GroupPreparation& prepared_group(const CommunicationPreparation& rank, Gro
 }
 
 } // namespace
+
+std::vector<RankCommunicationBudgetReport>
+validate_communication_budget(const ExecutionTopology& topology,
+                              std::span<const GroupRequirements> all_group_requirements,
+                              const CommunicationBudget& budget) {
+    std::set<GroupId> active_groups;
+    for (const auto& req : all_group_requirements) {
+        const auto& desc = topology.group(req.group);
+        if (desc.members.size() > 1 && !req.empty()) active_groups.insert(req.group);
+    }
+
+    std::vector<RankCommunicationBudgetReport> reports;
+    reports.reserve(topology.ranks.size());
+    for (const auto& r : topology.ranks) {
+        RankCommunicationBudgetReport rep;
+        rep.rank = r.rank;
+        for (const auto gid : active_groups) {
+            const auto& g = topology.group(gid);
+            if (std::find(g.members.begin(), g.members.end(), r.rank) == g.members.end()) continue;
+            ++rep.active_groups;
+            switch (g.stream_domain) {
+            case StreamDomain::Compute:
+                ++rep.compute_groups;
+                break;
+            case StreamDomain::Transfer:
+                ++rep.transfer_groups;
+                break;
+            case StreamDomain::Pipeline:
+                ++rep.pipeline_groups;
+                break;
+            }
+        }
+        rep.estimated_bytes =
+            static_cast<std::size_t>(rep.active_groups) * budget.estimated_bytes_per_nccl_group;
+        if (budget.max_active_groups_per_rank &&
+            rep.active_groups > budget.max_active_groups_per_rank) {
+            throw std::invalid_argument(
+                "rank " + std::to_string(r.rank) + " requires " +
+                std::to_string(rep.active_groups) + " active communication groups; budget limit is " +
+                std::to_string(budget.max_active_groups_per_rank));
+        }
+        if (budget.max_persistent_bytes_per_rank &&
+            rep.estimated_bytes > budget.max_persistent_bytes_per_rank) {
+            throw std::invalid_argument(
+                "rank " + std::to_string(r.rank) + " estimated communication memory " +
+                std::to_string(rep.estimated_bytes) + " exceeds budget " +
+                std::to_string(budget.max_persistent_bytes_per_rank));
+        }
+        reports.push_back(rep);
+    }
+    return reports;
+}
 
 bool CollectiveRequirement::contains(const CollectiveCall& call) const noexcept {
     return operation == call.operation && dtype == call.dtype && reduction == call.reduction &&
@@ -99,13 +156,16 @@ void validate_communication_preparation(const ExecutionTopology& topology,
             if (current.requirements.collectives != first.requirements.collectives)
                 throw std::invalid_argument("group " + std::to_string(group.id) +
                                             ": collective requirements differ across ranks");
+            if (current.requirements.variable_all_to_all != first.requirements.variable_all_to_all)
+                throw std::invalid_argument(
+                    "group " + std::to_string(group.id) +
+                    ": variable_all_to_all requirements differ across ranks");
             if (current.routing != first.routing)
                 throw std::invalid_argument("group " + std::to_string(group.id) +
                                             ": communication routing differs across ranks");
             if (group.members.size() > 1 &&
                 preparations.front().policy == CommunicationPolicy::Native &&
-                (!current.requirements.collectives.empty() ||
-                 !current.requirements.peers.empty()) &&
+                !current.requirements.empty() &&
                 std::none_of(
                     current.connections.begin(), current.connections.end(),
                     [](const auto& c) { return c.backend == CommunicationBackend::Native; }))
@@ -186,6 +246,8 @@ std::uint32_t Group::rank() const noexcept { return impl_->rank; }
 
 std::uint32_t Group::size() const noexcept { return impl_->description.members.size(); }
 
+StreamDomain Group::stream_domain() const noexcept { return impl_->description.stream_domain; }
+
 Device Group::device() const noexcept { return impl_->device; }
 
 CommunicationStatistics Group::statistics() const {
@@ -246,6 +308,58 @@ void Group::exchange(std::span<const PeerTransfer> transfers, CudaExecutionView 
     if (!p.routing.peers) throw std::logic_error("peer transfer has no prepared backend");
     auto& route = p.backend(*p.routing.peers);
     route.implementation->exchange(transfers, execution);
+    for (const auto& item : transfers) {
+        if (item.send.bytes) p.observe(route, 4, item.send.bytes);
+        if (item.receive.bytes) p.observe(route, 5, item.receive.bytes);
+    }
+}
+
+VariableAllToAllCapabilities Group::variable_all_to_all_capabilities() const noexcept {
+    auto& p = *impl_;
+    if (size() <= 1) return {.host_varlen = true, .device_driven_graph = true};
+    if (!p.routing.variable_all_to_all) return {};
+    for (const auto& route : p.backends)
+        if (route.statistics.backend == *p.routing.variable_all_to_all)
+            return route.implementation->variable_all_to_all_capabilities();
+    return {};
+}
+
+void Group::variable_all_to_all(std::span<const PeerTransfer> transfers,
+                                CudaExecutionView execution) const {
+    auto& p = *impl_;
+    p.ready(execution);
+    if (transfers.empty() || size() <= 1) return;
+    if (!p.requirements.variable_all_to_all || !p.routing.variable_all_to_all)
+        throw std::logic_error("variable_all_to_all has no prepared communication backend");
+    const auto& limit = *p.requirements.variable_all_to_all;
+    for (const auto& item : transfers) {
+        if (item.peer >= size() || item.peer == p.rank)
+            throw std::invalid_argument("variable_all_to_all peer is out of range");
+        if (std::count_if(transfers.begin(), transfers.end(),
+                          [&](const auto& other) { return other.peer == item.peer; }) != 1)
+            throw std::invalid_argument("variable_all_to_all requires one entry per peer");
+        if (item.send.bytes > limit.max_peer_send_bytes ||
+            item.receive.bytes > limit.max_peer_receive_bytes)
+            throw std::invalid_argument("variable_all_to_all exceeds prepared peer capacity");
+        for (auto memory : {item.send, static_cast<ConstMemorySpan>(item.receive)})
+            if (memory.bytes && (!memory.data || memory.device != p.device))
+                throw std::invalid_argument(
+                    "variable_all_to_all buffer is not on the group device");
+    }
+    const auto overlaps = [](ConstMemorySpan a, ConstMemorySpan b) {
+        if (!a.bytes || !b.bytes) return false;
+        const auto x = reinterpret_cast<std::uintptr_t>(a.data);
+        const auto y = reinterpret_cast<std::uintptr_t>(b.data);
+        return x <= y ? y - x < a.bytes : x - y < b.bytes;
+    };
+    for (const auto& receiver : transfers)
+        for (const auto& other : transfers)
+            if (overlaps(receiver.receive, other.send) ||
+                (&receiver != &other && overlaps(receiver.receive, other.receive)))
+                throw std::invalid_argument(
+                    "variable_all_to_all receive buffers must be disjoint from sends and receives");
+    auto& route = p.backend(*p.routing.variable_all_to_all);
+    route.implementation->variable_all_to_all(transfers, execution);
     for (const auto& item : transfers) {
         if (item.send.bytes) p.observe(route, 4, item.send.bytes);
         if (item.receive.bytes) p.observe(route, 5, item.receive.bytes);
@@ -313,9 +427,8 @@ CommunicationPreparation CommunicationContext::prepare(std::span<const GroupRequ
         if (!seen.insert(requirement.group).second)
             throw std::invalid_argument("duplicate communication group requirements");
     }
-    const auto active_groups = std::count_if(needs.begin(), needs.end(), [](const auto& r) {
-        return !r.collectives.empty() || !r.peers.empty();
-    });
+    const auto active_groups =
+        std::count_if(needs.begin(), needs.end(), [](const auto& r) { return !r.empty(); });
     const auto lane_budget =
         device_.multiprocessor_count() / std::max<std::size_t>(1, active_groups);
     CommunicationPreparation result{rank_, {}, policy};
@@ -328,10 +441,10 @@ CommunicationPreparation CommunicationContext::prepare(std::span<const GroupRequ
         p.requirements   = found == needs.end() ? GroupRequirements{group->id(), {}, {}} : *found;
         normalize(p.requirements, p.description, p.rank);
         auto& prepared = result.groups.emplace_back(GroupPreparation{p.requirements, {}});
-        if (group->size() > 1) {
+        // Lazy group creation: groups with no declared communication work create zero backends.
+        if (group->size() > 1 && !p.requirements.empty()) {
 #if NINFER_TARGET_SPARK
-            if (policy != CommunicationPolicy::Nccl &&
-                (!p.requirements.collectives.empty() || !p.requirements.peers.empty())) {
+            if (policy != CommunicationPolicy::Nccl) {
                 auto backend = detail::make_native_backend(device_, p.description, p.rank,
                                                            lane_budget, stop_, native_progress_);
                 if (backend) {
@@ -382,6 +495,10 @@ CommunicationContext::select(std::span<const CommunicationPreparation> peers,
             if (!p.requirements.peers.empty() &&
                 route.implementation->supports_peers(p.requirements.peers))
                 return false;
+            if (p.requirements.variable_all_to_all &&
+                route.implementation->supports_variable_all_to_all(
+                    *p.requirements.variable_all_to_all))
+                return false;
             return std::none_of(p.requirements.collectives.begin(),
                                 p.requirements.collectives.end(), [&](const auto& r) {
                                     return route.implementation->supports(
@@ -408,7 +525,11 @@ CommunicationContext::select(std::span<const CommunicationPreparation> peers,
             for (const auto& assigned : p.routing.collectives)
                 if (assigned.backend == kind) work.collectives.push_back(assigned.counts);
             if (p.routing.peers == kind) work.peers = p.requirements.peers;
-            if (work.collectives.empty() && p.routing.peers != kind) continue;
+            if (p.routing.variable_all_to_all == kind)
+                work.variable_all_to_all = p.requirements.variable_all_to_all;
+            if (work.collectives.empty() && p.routing.peers != kind &&
+                p.routing.variable_all_to_all != kind)
+                continue;
             description.connections.push_back(route.implementation->configure(work));
             used.push_back(std::move(route));
         }

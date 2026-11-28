@@ -42,10 +42,15 @@ public:
     CommunicationBackend kind() const noexcept override { return CommunicationBackend::Native; }
 
     BackendConnection prepare(const GroupRequirements& requirements) override {
-        bool small = !requirements.peers.empty(), bulk = false;
+        bool small = !requirements.peers.empty() || requirements.variable_all_to_all.has_value(),
+             bulk  = false;
         unsigned bulk_capacity = native::kPeerTileBytes;
         for (const auto& p : requirements.peers)
             bulk |= std::max(p.send_bytes, p.receive_bytes) > native::kSmallBytes;
+        if (requirements.variable_all_to_all)
+            bulk |= std::max(requirements.variable_all_to_all->max_peer_send_bytes,
+                             requirements.variable_all_to_all->max_peer_receive_bytes) >
+                    native::kSmallBytes;
         for (const auto& r : requirements.collectives) {
             if (!supported(first(r))) continue;
             small |= r.min_count * dtype_size(r.dtype) <= native::kSmallBytes;
@@ -54,8 +59,9 @@ public:
                 bulk_capacity = native::kTileBytes;
             }
         }
-        const auto lanes =
-            std::min(native::kMaxLanes, block_budget_ / (requirements.peers.empty() ? 1U : 2U));
+        const bool peer_like =
+            !requirements.peers.empty() || requirements.variable_all_to_all.has_value();
+        const auto lanes = std::min(native::kMaxLanes, block_budget_ / (peer_like ? 2U : 1U));
         if (!lanes) bulk = false;
         if (!small && !bulk) return {kind(), {}};
         wire::Encoder out;
@@ -117,6 +123,17 @@ public:
         });
     }
 
+    bool supports_variable_all_to_all(
+        const VariableAllToAllRequirement& req) const noexcept override {
+        return !req.device_driven && group_.members.size() == 2 &&
+               (!req.max_peer_send_bytes || available(req.max_peer_send_bytes)) &&
+               (!req.max_peer_receive_bytes || available(req.max_peer_receive_bytes));
+    }
+
+    VariableAllToAllCapabilities variable_all_to_all_capabilities() const noexcept override {
+        return {.host_varlen = (group_.members.size() == 2), .device_driven_graph = false};
+    }
+
     BackendConnection configure(const GroupRequirements& requirements) override {
         calls_.clear();
         std::size_t input = 0, output = 0;
@@ -155,6 +172,20 @@ public:
                 peers_.push_back(p);
                 input  = std::max(input, p.send_bytes);
                 output = std::max(output, p.receive_bytes);
+            }
+        }
+        if (requirements.variable_all_to_all) {
+            const auto& v        = *requirements.variable_all_to_all;
+            std::size_t last_tx  = 0;
+            std::size_t last_rx  = 0;
+            const auto max_bytes = std::min(v.max_peer_send_bytes, v.max_peer_receive_bytes);
+            for (const auto probe : kWarmupProbes) {
+                const auto sz = std::min(max_bytes, probe);
+                if (!sz || (sz == last_tx && sz == last_rx) || !available(sz)) continue;
+                last_tx = last_rx = sz;
+                peers_.push_back({1U - rank_, sz, sz});
+                input  = std::max(input, sz);
+                output = std::max(output, sz);
             }
         }
         LayoutBuilder layout;
@@ -242,6 +273,16 @@ public:
         op.send_bytes    = p.send.bytes;
         op.receive_bytes = p.receive.bytes;
         submit(op, cuda);
+    }
+
+    void variable_all_to_all(std::span<const PeerTransfer> transfers,
+                             CudaExecutionView cuda) override {
+        for (const auto& item : transfers) {
+            if (item.peer == 1 - rank_) {
+                if (item.send.bytes || item.receive.bytes) exchange({&item, 1}, cuda);
+                return;
+            }
+        }
     }
 
     void wake() noexcept override { progress_.wake(); }

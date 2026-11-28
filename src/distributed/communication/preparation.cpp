@@ -52,9 +52,11 @@ std::optional<wire::Message> receive(WorkerConnection& connection, wire::Kind ex
             return message;
         }
         connection.communication().check();
-        if (std::chrono::steady_clock::now() >= until)
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= until)
             throw std::runtime_error("communication preparation command timed out");
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
+        connection.wait(std::min(rem + std::chrono::milliseconds(1), std::chrono::milliseconds(20)));
     }
 }
 
@@ -75,6 +77,12 @@ void encode_communication_preparation(wire::Encoder& out, const CommunicationPre
             out.u64(peer.send_bytes);
             out.u64(peer.receive_bytes);
         }
+        out.boolean(r.variable_all_to_all.has_value());
+        if (r.variable_all_to_all) {
+            out.u64(r.variable_all_to_all->max_peer_send_bytes);
+            out.u64(r.variable_all_to_all->max_peer_receive_bytes);
+            out.boolean(r.variable_all_to_all->device_driven);
+        }
         out.u64(group.connections.size());
         for (const auto& c : group.connections) {
             out.u8(static_cast<std::uint8_t>(c.backend));
@@ -87,13 +95,16 @@ void encode_communication_preparation(wire::Encoder& out, const CommunicationPre
         }
         out.boolean(group.routing.peers.has_value());
         if (group.routing.peers) out.u8(static_cast<std::uint8_t>(*group.routing.peers));
+        out.boolean(group.routing.variable_all_to_all.has_value());
+        if (group.routing.variable_all_to_all)
+            out.u8(static_cast<std::uint8_t>(*group.routing.variable_all_to_all));
     }
 }
 
 CommunicationPreparation decode_communication_preparation(wire::Decoder& in) {
     CommunicationPreparation result{in.u32(), {}};
     result.policy = static_cast<CommunicationPolicy>(in.u8());
-    result.groups.resize(in.count(37));
+    result.groups.resize(in.count(39));
     for (auto& group : result.groups) {
         auto& r = group.requirements;
         r.group = in.u32();
@@ -101,6 +112,13 @@ CommunicationPreparation decode_communication_preparation(wire::Decoder& in) {
         for (auto& c : r.collectives) c = decode_counts(in);
         r.peers.resize(in.count(20));
         for (auto& peer : r.peers) peer = {in.u32(), in.u64(), in.u64()};
+        if (in.boolean()) {
+            VariableAllToAllRequirement req;
+            req.max_peer_send_bytes    = in.u64();
+            req.max_peer_receive_bytes = in.u64();
+            req.device_driven          = in.boolean();
+            r.variable_all_to_all      = req;
+        }
         group.connections.resize(in.count(9));
         for (auto& c : group.connections) {
             c.backend        = static_cast<CommunicationBackend>(in.u8());
@@ -113,6 +131,8 @@ CommunicationPreparation decode_communication_preparation(wire::Decoder& in) {
             route.backend = static_cast<CommunicationBackend>(in.u8());
         }
         if (in.boolean()) group.routing.peers = static_cast<CommunicationBackend>(in.u8());
+        if (in.boolean())
+            group.routing.variable_all_to_all = static_cast<CommunicationBackend>(in.u8());
     }
     return result;
 }

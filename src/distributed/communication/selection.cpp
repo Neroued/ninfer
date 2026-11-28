@@ -80,6 +80,7 @@ bool supports_graph_gating(const GroupRouting& routing,
         return backend && backend->supports_graph_gating();
     };
     return (!routing.peers || supports(*routing.peers)) &&
+           (!routing.variable_all_to_all || supports(*routing.variable_all_to_all)) &&
            std::ranges::all_of(routing.collectives,
                                [&](const auto& r) { return supports(r.backend); });
 }
@@ -103,6 +104,19 @@ GroupRouting select_routing(const GroupRequirements& requirements, const GroupDe
         }
         if (!result.peers)
             throw std::invalid_argument("prepared backends do not cover peer transfers");
+    }
+    if (requirements.variable_all_to_all &&
+        (requirements.variable_all_to_all->max_peer_send_bytes ||
+         requirements.variable_all_to_all->max_peer_receive_bytes)) {
+        for (const auto kind : priority(preference(group, policy))) {
+            const auto* backend = candidate(candidates, kind);
+            if (backend && backend->supports_variable_all_to_all(*requirements.variable_all_to_all)) {
+                result.variable_all_to_all = kind;
+                break;
+            }
+        }
+        if (!result.variable_all_to_all)
+            throw std::invalid_argument("prepared backends do not cover variable_all_to_all");
     }
     return result;
 }

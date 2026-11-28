@@ -90,9 +90,19 @@ public:
 
     bool supports_peers(std::span<const PeerRequirement>) const noexcept override { return true; }
 
+    bool supports_variable_all_to_all(
+        const VariableAllToAllRequirement& req) const noexcept override {
+        return !req.device_driven;
+    }
+
+    VariableAllToAllCapabilities variable_all_to_all_capabilities() const noexcept override {
+        return {.host_varlen = true, .device_driven_graph = false};
+    }
+
     BackendConnection configure(const GroupRequirements& requirements) override {
         calls_                   = warmup_calls(requirements.collectives);
         peers_                   = requirements.peers;
+        varlen_                  = requirements.variable_all_to_all;
         std::size_t source_bytes = 0, destination_bytes = 0;
         for (const auto& call : calls_) {
             const auto bytes = call.count * dtype_size(call.dtype);
@@ -112,6 +122,14 @@ public:
                 throw std::overflow_error("NCCL peer warmup size overflow");
             send_bytes += peer.send_bytes;
             receive_bytes += peer.receive_bytes;
+        }
+        if (varlen_) {
+            const std::size_t peer_count = description_.members.size() - 1;
+            const std::size_t probe_send = std::min<std::size_t>(varlen_->max_peer_send_bytes, 4096);
+            const std::size_t probe_recv =
+                std::min<std::size_t>(varlen_->max_peer_receive_bytes, 4096);
+            send_bytes    = std::max(send_bytes, probe_send * peer_count);
+            receive_bytes = std::max(receive_bytes, probe_recv * peer_count);
         }
         LayoutBuilder layout;
         source_bytes      = std::max(source_bytes, send_bytes);
@@ -180,6 +198,22 @@ public:
                 receive_offset += p.receive_bytes;
             }
             exchange(transfers, execution);
+            if (varlen_) {
+                const std::size_t probe_bytes =
+                    std::min<std::size_t>({varlen_->max_peer_send_bytes,
+                                           varlen_->max_peer_receive_bytes, 4096});
+                if (probe_bytes) {
+                    std::vector<PeerTransfer> probe;
+                    std::size_t offset = 0;
+                    for (std::uint32_t peer = 0; peer < description_.members.size(); ++peer) {
+                        if (peer == rank_) continue;
+                        probe.push_back({peer, source.subspan(offset, probe_bytes),
+                                         destination.subspan(offset, probe_bytes)});
+                        offset += probe_bytes;
+                    }
+                    variable_all_to_all(probe, execution);
+                }
+            }
             for (;;) {
                 const auto status = cudaStreamQuery(execution.stream());
                 if (status == cudaSuccess) break;
@@ -245,6 +279,19 @@ public:
         ready(result, std::chrono::steady_clock::time_point::max());
     }
 
+    void variable_all_to_all(std::span<const PeerTransfer> transfers,
+                             CudaExecutionView execution) override {
+        // Grouped non-zero P2P: zero-byte peers issue zero ncclSend/ncclRecv calls.
+        bool any = false;
+        for (const auto& item : transfers)
+            if (item.send.bytes || item.receive.bytes) {
+                any = true;
+                break;
+            }
+        if (!any) return;
+        exchange(transfers, execution);
+    }
+
     void check() override {
         if (!comm_) return;
         ncclResult_t status;
@@ -308,6 +355,7 @@ private:
     std::size_t warmup_bytes_ = 0;
     std::vector<CollectiveCall> calls_;
     std::vector<PeerRequirement> peers_;
+    std::optional<VariableAllToAllRequirement> varlen_;
 };
 
 } // namespace

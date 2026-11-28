@@ -115,6 +115,61 @@ void communication_preparation() {
         dist::validate_communication_preparation(topology, ranks);
     } catch (const std::invalid_argument&) { rejected = true; }
     require(rejected, "different collective requirements were accepted");
+
+    // Verify VariableAllToAllRequirement wire roundtrip and budget validation on 8-GPU topology.
+    ranks[1].groups[0].requirements.collectives[0].max_count -= 4096;
+    for (auto& rank : ranks) {
+        rank.groups[0].requirements.variable_all_to_all =
+            dist::VariableAllToAllRequirement{65536, 65536, false};
+        rank.groups[0].routing.variable_all_to_all = CommunicationBackend::Nccl;
+    }
+    dist::validate_communication_preparation(topology, ranks);
+    {
+        wire::Encoder vout;
+        dist::encode_communication_preparation(vout, ranks[0]);
+        const auto vbytes = std::move(vout).take();
+        wire::Decoder vin(vbytes);
+        const auto vdec = dist::decode_communication_preparation(vin);
+        vin.finish();
+        require(vdec.groups[0].requirements.variable_all_to_all ==
+                        ranks[0].groups[0].requirements.variable_all_to_all &&
+                    vdec.groups[0].routing.variable_all_to_all == CommunicationBackend::Nccl,
+                "variable_all_to_all preparation lost requirement or routing");
+    }
+    // Verify upfront CommunicationBudget check on dp4+tp2+adp2+ep8 with lazy empty group skipping.
+    {
+        DeploymentOptions dep;
+        dep.control_host = "127.0.0.1";
+        dep.parallel     = {.tp = 2, .ep = 8, .dp = 4, .pp = 1, .adp = 2};
+        dep.nodes        = {{0, {}, "/worker", "/model.ninfer", {}}};
+        for (std::uint32_t r = 0; r < 8; ++r) dep.ranks.push_back({r, 0, static_cast<int>(r)});
+        auto cluster = dist::build_cluster_topology(dep);
+        dist::add_standard_roles(cluster, {.include_tensor  = true,
+                                           .include_expert  = true,
+                                           .include_context = true});
+        std::vector<dist::GroupRequirements> reqs;
+        for (const auto& g : cluster.groups) {
+            if (g.stream_domain == dist::StreamDomain::Transfer) {
+                // Leave context groups empty -> must be lazily skipped in budget count!
+                reqs.push_back({g.id, {}, {}});
+            } else {
+                reqs.push_back({g.id, {sum}, {}, dist::VariableAllToAllRequirement{4096, 4096}});
+            }
+        }
+        const auto reports = dist::validate_communication_budget(
+            cluster, reqs, {.max_active_groups_per_rank = 2});
+        require(reports.size() == 8, "budget report count mismatch");
+        for (const auto& rep : reports) {
+            require(rep.active_groups == 2 && rep.compute_groups == 2 && rep.transfer_groups == 0,
+                    "lazy empty groups must not consume communicator budget");
+        }
+        bool over_budget = false;
+        try {
+            (void)dist::validate_communication_budget(cluster, reqs,
+                                                      {.max_active_groups_per_rank = 1});
+        } catch (const std::invalid_argument&) { over_budget = true; }
+        require(over_budget, "exceeding communicator budget must be rejected upfront");
+    }
 }
 
 class SelectionBackend final : public dist::detail::Backend {

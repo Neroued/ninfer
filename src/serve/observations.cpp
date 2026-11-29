@@ -4,7 +4,13 @@
 
 #include <algorithm>
 #include <cmath>
+#ifdef _WIN32
+// MSVC has no unistd.h; the process id comes from the Win32 API.
+#include <process.h>
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace ninfer::serve {
 namespace {
@@ -90,7 +96,11 @@ ServiceObservations::ServiceObservations() {
     const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::system_clock::now().time_since_epoch())
                             .count();
+#ifdef _WIN32
+    instance_id_ = "serve-" + std::to_string(::GetCurrentProcessId()) + '-' + std::to_string(micros);
+#else
     instance_id_ = "serve-" + std::to_string(::getpid()) + '-' + std::to_string(micros);
+#endif
 }
 
 void ServiceObservations::attach(EngineSnapshot baseline) {

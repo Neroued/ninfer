@@ -22,6 +22,17 @@
 
 namespace ninfer::runtime::detail {
 
+#ifdef _WIN32
+// MSVC has no setenv; _putenv_s carries the same key/value semantics.
+inline int set_environment(const char* key, const char* value) {
+    return ::_putenv_s(key, value);
+}
+#else
+inline int set_environment(const char* key, const char* value) {
+    return ::setenv(key, value, 1);
+}
+#endif
+
 inline bool preserves_context_capacity(const ContextCapacityResolution& narrow,
                                        const ContextCapacityResolution& baseline) {
     return keeps_context_capacity(narrow.device_bytes, baseline.device_bytes);
@@ -308,7 +319,7 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     if (options.deployment && options.deployment->ranks.size() == 1) {
         const auto& node = options.deployment->nodes.front();
         for (const auto& [key, value] : node.environment)
-            if (::setenv(key.c_str(), value.c_str(), 1))
+            if (set_environment(key.c_str(), value.c_str()))
                 throw std::system_error(errno, std::generic_category(),
                                         "set local rank environment");
         rank_reader = std::make_unique<artifact::Reader>(node.artifact);

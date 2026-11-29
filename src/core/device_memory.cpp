@@ -5,9 +5,25 @@
 #include <fstream>
 #include <string>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace ninfer {
 namespace {
 void read_system_memory(DeviceMemorySnapshot& snapshot) {
+#ifdef _WIN32
+    // GlobalMemoryStatusEx reports physical availability and installed size directly,
+    // matching the Linux MemAvailable/MemTotal pair.
+    MEMORYSTATUSEX status{};
+    status.dwLength                 = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) == 0)
+        throw std::runtime_error("cannot read system memory availability");
+    snapshot.system_available_bytes = status.ullAvailPhys;
+    snapshot.system_total_bytes    = status.ullTotalPhys;
+    if (!snapshot.system_available_bytes || !snapshot.system_total_bytes)
+        throw std::runtime_error("cannot read system memory availability");
+#else
     std::ifstream input("/proc/meminfo");
     std::string key, rest;
     std::uint64_t kib;
@@ -18,6 +34,7 @@ void read_system_memory(DeviceMemorySnapshot& snapshot) {
         if (snapshot.system_available_bytes && snapshot.system_total_bytes) return;
     }
     throw std::runtime_error("cannot read system memory availability");
+#endif
 }
 } // namespace
 

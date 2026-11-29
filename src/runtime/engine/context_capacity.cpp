@@ -1,4 +1,9 @@
 #include "runtime/engine/context_capacity.h"
+#include "core/math_util.h"
+
+#if defined(_MSC_VER)
+#include <intrin.h> // _udiv128
+#endif
 
 #include <algorithm>
 #include <array>
@@ -227,10 +232,30 @@ estimate_context_token_capacity(std::span<const ContextCapacityResolution> capac
             local.request_count != reference.request_count)
             throw std::invalid_argument(
                 "Context capacity estimate requires matching model references");
-        const auto usable   = capacity.device_bytes / capacity.block_bytes * capacity.block_bytes;
+        const auto usable = capacity.device_bytes / capacity.block_bytes * capacity.block_bytes;
+#if defined(_MSC_VER)
+        // MSVC has no __int128: build the numerator as (high, low) limbs with
+        // core::u128_mul, then divide with _udiv128 (high < divisor keeps the
+        // quotient in 64 bits; anything wider is saturated like the min below).
+        std::uint64_t high = 0;
+        std::uint64_t low  = core::u128_mul(usable, local.request_count, &high);
+        high               = high * local.tokens_per_request +
+             [&] {
+                 std::uint64_t carry = 0;
+                 low                 = core::u128_mul(low, local.tokens_per_request, &carry);
+                 return carry;
+             }();
+        std::uint64_t estimate = UINT64_MAX;
+        if (high < local.device_bytes) {
+            std::uint64_t remainder = 0;
+            estimate                = _udiv128(high, low, local.device_bytes, &remainder);
+        }
+        if (estimate < tokens) tokens = estimate;
+#else
         const auto estimate = static_cast<unsigned __int128>(usable) * local.request_count *
                               local.tokens_per_request / local.device_bytes;
         if (estimate < tokens) tokens = static_cast<std::uint64_t>(estimate);
+#endif
     }
     return tokens;
 }

@@ -241,6 +241,81 @@ std::uint64_t quantity(const RawValue& value, bool bytes, bool positive) {
         invalid("expected a nonnegative decimal quantity");
     while (!fraction.empty() && fraction.back() == '0') fraction.remove_suffix(1);
     if (fraction.size() > 30) invalid("quantity must resolve to whole bytes or milliseconds");
+#if defined(_MSC_VER)
+    // MSVC has no __int128: mirror the exact fraction arithmetic -- numerator and
+    // divisor reach 10^30, with a 128-bit gcd and a 128/128 division -- over
+    // explicit limbs. The binary long division runs once per parsed quantity.
+    struct U128 {
+        std::uint64_t low = 0, high = 0;
+
+        bool zero() const { return low == 0 && high == 0; }
+
+        void mul_small_add(std::uint64_t factor, std::uint64_t addend) {
+            const std::uint64_t product_high = __umulh(low, factor);
+            const std::uint64_t product_low  = low * factor;
+            const std::uint64_t sum          = product_low + addend;
+            const std::uint64_t carry        = sum < product_low ? 1U : 0U;
+            low  = sum;
+            high = high * factor + product_high + carry;
+        }
+
+        int compare(const U128& other) const {
+            if (high != other.high) return high < other.high ? -1 : 1;
+            if (low != other.low) return low < other.low ? -1 : 1;
+            return 0;
+        }
+
+        void subtract(const U128& other) {
+            const std::uint64_t borrow = low < other.low ? 1U : 0U;
+            low -= other.low;
+            high -= other.high + borrow;
+        }
+    };
+    U128 numerator;
+    for (char digit : fraction) numerator.mul_small_add(10, static_cast<std::uint64_t>(digit - '0'));
+    // gcd(10^k, multiplier) in factored form: multiplier is 1, a power of two, or
+    // 1000, so the common factor is 2^min(k,v2) * 5^min(k,v5).
+    std::uint64_t common = 1;
+    {
+        const std::size_t k  = fraction.size();
+        std::uint64_t rest   = multiplier, twos = 0, fives = 0;
+        while (rest % 2 == 0) { rest /= 2; ++twos; }
+        while (rest % 5 == 0) { rest /= 5; ++fives; }
+        if (rest != 1) invalid("unit multiplier must factor over two and five");
+        for (std::size_t i = 0; i < twos && i < k; ++i) common *= 2;
+        for (std::size_t i = 0; i < fives && i < k; ++i) common *= 5;
+    }
+    // divisor/common is exact; rebuild it from the residual prime factors.
+    U128 reduced{1, 0};
+    {
+        const std::size_t k = fraction.size();
+        std::uint64_t rest  = common, twos = 0, fives = 0;
+        while (rest % 2 == 0) { rest /= 2; ++twos; }
+        while (rest % 5 == 0) { rest /= 5; ++fives; }
+        for (std::size_t i = 0; i < k - std::min<std::size_t>(k, twos); ++i)
+            reduced.mul_small_add(2, 0);
+        for (std::size_t i = 0; i < k - std::min<std::size_t>(k, fives); ++i)
+            reduced.mul_small_add(5, 0);
+    }
+    // numerator / reduced via binary long division; the remainder decides validity.
+    U128 remainder, quotient;
+    for (int bit = 127; bit >= 0; --bit) {
+        remainder.high = (remainder.high << 1) | (remainder.low >> 63);
+        remainder.low <<= 1;
+        const std::uint64_t source =
+            bit >= 64 ? numerator.high >> (bit - 64) : numerator.low >> bit;
+        if (source & 1U) remainder.low |= 1U;
+        if (remainder.compare(reduced) >= 0) {
+            remainder.subtract(reduced);
+            if (bit >= 64) quotient.high |= 1ULL << (bit - 64);
+            else quotient.low |= 1ULL << bit;
+        }
+    }
+    if (!remainder.zero()) invalid("quantity must resolve to whole bytes or milliseconds");
+    // The quotient fits far below 2^64 (it is at most multiplier); scaling it by
+    // multiplier/common in 64 bits matches the original 128-bit product's low half.
+    const std::uint64_t fractional = quotient.low * (multiplier / common);
+#else
     unsigned __int128 numerator = 0;
     unsigned __int128 divisor   = 1;
     for (char digit : fraction) {
@@ -260,6 +335,7 @@ std::uint64_t quantity(const RawValue& value, bool bytes, bool positive) {
     if (numerator % divisor != 0) invalid("quantity must resolve to whole bytes or milliseconds");
     const auto fractional =
         static_cast<std::uint64_t>((numerator / divisor) * (multiplier / common));
+#endif
     const std::uint64_t maximum = bytes ? kU64Max : kU32Max;
     if (whole > maximum / multiplier || fractional > maximum - whole * multiplier)
         invalid("quantity is out of range");

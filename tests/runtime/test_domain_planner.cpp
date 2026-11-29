@@ -1,5 +1,6 @@
 #include "runtime/domain/execution_domain.h"
 #include "runtime/domain/step_planner.h"
+#include "runtime/engine/lookahead.h"
 
 #include <sys/eventfd.h>
 #include <sys/resource.h>
@@ -544,6 +545,145 @@ void test_coupled_ep_multi_traversal_control_lockstep() {
     }
 }
 
+void test_graph_first_planner_and_lookahead_pipeline() {
+    // 1. Graph-first mode: graph_pad_skew_threshold = 0.0 disables skew-induced Eager fallback
+    //    even at 16:1 row skew across DP8+EP8, AND allow_cross_replica_hybrid_moe = false keeps
+    //    Decode 100% on CUDA Graph!
+    {
+        DomainPlannerConfig cfg;
+        cfg.replica_count                  = 8;
+        cfg.coupled_ep                     = true;
+        cfg.graph_pad_skew_threshold       = 0.0; // disabled -> Graph-first
+        cfg.allow_cross_replica_hybrid_moe = false;
+        cfg.enable_decode_lookahead        = true;
+        DomainStepPlanner planner(cfg);
+
+        std::vector<ReplicaStepOffer> offers(8);
+        for (std::uint32_t i = 0; i < 8; ++i) {
+            offers[i].replica_id         = i;
+            offers[i].free_compute_slots = 2;
+            offers[i].decode             = DecodeOffer{
+                            .runnable_rows                   = (i == 0) ? 16U : 1U, // 16:1 skew!
+                            .max_draft_tokens                = 0,
+                            .graph_buckets                   = {1, 4, 8, 16},
+                            .supports_eager                  = true,
+                            .variable_speculative_acceptance = false};
+        }
+        const auto plan = planner.plan_step(offers);
+        require(plan.has_value(), "Graph-first DP8 Decode plan expected");
+        for (const auto& d : plan->decisions) {
+            require(d.mode == StepMode::Decode && d.use_cuda_graph && d.graph_bucket_rows == 16U,
+                    "Graph-first must never kick skewed Decode to Eager");
+            require(d.lookahead_eligible,
+                    "standard Graph Decode with lookahead enabled must be lookahead_eligible");
+        }
+
+        // Variable-length speculative verification must clear lookahead_eligible cleanly.
+        offers[3].decode->variable_speculative_acceptance = true;
+        offers[3].decode->max_draft_tokens                = 3;
+        const auto spec_plan = planner.plan_step(offers);
+        require(spec_plan.has_value() && spec_plan->decisions[0].use_cuda_graph &&
+                    !spec_plan->decisions[0].lookahead_eligible,
+                "variable speculative acceptance must fall back from device lookahead cleanly");
+
+        // Mixed Decode + Prefill with allow_cross_replica_hybrid_moe = false must stay Graph Decode
+        // (never Eager Hybrid) and alternate cleanly with bounded Pure Prefill!
+        offers[3].decode->variable_speculative_acceptance = false;
+        offers[3].decode->max_draft_tokens                = 0;
+        offers[7].prefill = PrefillOffer{.runnable_sequences     = 1,
+                                         .total_remaining_tokens = 1024,
+                                         .max_chunk_tokens       = 1024};
+        for (int s = 0; s < 6; ++s) {
+            const auto mp = planner.plan_step(offers);
+            require(mp.has_value() && !mp->is_hybrid_step,
+                    "allow_cross_replica_hybrid_moe=false must never emit Eager Hybrid");
+            if (mp->decisions[0].mode == StepMode::Decode)
+                require(mp->decisions[0].use_cuda_graph, "Decode stays 100% Graph");
+        }
+        require(planner.stats().eager_decode_steps == 0,
+                "Graph-first mode must record 0 eager Decode steps");
+    }
+
+    // 2. LookaheadPipeline host state machine: Depth=1 steady-state, EOS rollback preserving
+    //    untouched recurrent slot, KV headroom guard, variable speculative depth=0, cancel/preempt
+    //    & dynamic-insert drain!
+    {
+        LookaheadPipeline pipe;
+        std::vector<LookaheadRowState> rows{
+            {.request_id = 100, .kv_frontier = 10, .kv_capacity = 20, .authoritative_state = RecurrentStateSlot::SlotA},
+            {.request_id = 200, .kv_frontier = 15, .kv_capacity = 20, .authoritative_state = RecurrentStateSlot::SlotA},
+        };
+        pipe.bind_batch(/*sig=*/1, rows);
+        require(pipe.state() == LookaheadPipeline::State::Idle, "initial Idle");
+
+        // Variable speculative decode only allows Depth=0 (max 1 flight in flight).
+        const auto vf = pipe.record_launch(1, 1, /*fixed_width=*/false);
+        require(!vf.optimistic && !pipe.can_launch_next(1, false),
+                "variable speculative acceptance must cap depth to 0 (1 flight)");
+        const std::array<bool, 2> no_eos{false, false};
+        const auto vc = pipe.complete_oldest(no_eos);
+        require(!vc.discarded && pipe.rows()[0].kv_frontier == 11 &&
+                    pipe.rows()[0].authoritative_state == RecurrentStateSlot::SlotB,
+                "slot 0 commit flips authoritative_state to SlotB");
+
+        // Re-bind for standard Depth=1 lookahead: launch step 10 (slot 0) + optimistic step 11 (slot 1)!
+        pipe.bind_batch(/*sig=*/2, pipe.rows());
+        const auto f0 = pipe.record_launch(10, 2, true);
+        require(pipe.state() == LookaheadPipeline::State::Primed && f0.slot == 0 && !f0.optimistic,
+                "step 10 primes slot 0");
+        require(pipe.can_launch_next(2, true), "Depth=1 allows launching optimistic step 11");
+        const auto f1 = pipe.record_launch(11, 2, true);
+        require(pipe.state() == LookaheadPipeline::State::Pipelined && f1.slot == 1 && f1.optimistic,
+                "step 11 pipelines slot 1");
+        require(!pipe.can_launch_next(2, true), "Depth=1 caps in-flight flights at 2");
+
+        // Step 10 completes with EOS on row 1 while step 11 is ALREADY in flight!
+        const std::array<bool, 2> row1_eos{false, true};
+        const auto c10 = pipe.complete_oldest(row1_eos);
+        require(!c10.discarded && c10.triggered_rollback &&
+                    c10.finished_requests.size() == 1 && c10.finished_requests[0] == 200,
+                "EOS on step 10 must trigger rollback of in-flight step 11");
+        require(pipe.state() == LookaheadPipeline::State::Draining && !pipe.can_launch_next(2, true),
+                "EOS rollback must drain before launching new steps");
+        const auto frontier0_after_10 = pipe.rows()[0].kv_frontier;
+        const auto frontier1_after_10 = pipe.rows()[1].kv_frontier;
+        const auto state1_after_10    = pipe.rows()[1].authoritative_state;
+        require(state1_after_10 == RecurrentStateSlot::SlotB,
+                "step 10 (slot 0) finalized state must be SlotB");
+
+        // Step 11 retires: must be DISCARDED without advancing kv_frontier or mutating SlotB!
+        const auto c11 = pipe.complete_oldest(no_eos);
+        require(c11.discarded && pipe.state() == LookaheadPipeline::State::Idle &&
+                    pipe.total_rollbacks() == 1,
+                "rolled-back step 11 must be discarded cleanly");
+        require(pipe.rows()[0].kv_frontier == frontier0_after_10 &&
+                    pipe.rows()[1].kv_frontier == frontier1_after_10 &&
+                    pipe.rows()[1].authoritative_state == RecurrentStateSlot::SlotB,
+                "rolled-back step 11 must leave step 10 KV frontier and recurrent SlotB intact");
+
+        // KV headroom guard: kv_capacity == kv_frontier + 1 allows depth=0 but blocks depth=1!
+        std::vector<LookaheadRowState> tight_rows{
+            {.request_id = 300, .kv_frontier = 19, .kv_capacity = 20}};
+        pipe.bind_batch(/*sig=*/3, tight_rows);
+        require(pipe.can_launch_next(3, true), "1-token headroom allows depth=0 launch");
+        (void)pipe.record_launch(20, 3, true);
+        require(!pipe.can_launch_next(3, true),
+                "depth=1 optimistic launch must require >= 2 preallocated KV slots ahead");
+        pipe.update_kv_capacity(0, 22);
+        require(pipe.can_launch_next(3, true), "after KV page growth, depth=1 becomes allowed");
+        (void)pipe.record_launch(21, 3, true);
+
+        // Cancel / dynamic batch mutation drains cleanly and discards optimistic flight.
+        pipe.request_drain(/*discard_optimistic=*/true);
+        require(pipe.state() == LookaheadPipeline::State::Draining, "request_drain enters Draining");
+        const std::array<bool, 1> single_no_eos{false};
+        const auto c20 = pipe.complete_oldest(single_no_eos);
+        const auto c21 = pipe.complete_oldest(single_no_eos);
+        require(!c20.discarded && c21.discarded && pipe.is_drained(),
+                "hard drain commits step 20 and discards optimistic step 21");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -552,7 +692,8 @@ int main() {
         test_pp_micro_batch_splitter();
         test_coupled_ep_multi_traversal_control_lockstep();
         test_execution_domain_reactor_end_to_end();
-        std::cout << "PASS DomainStepPlanner, PP micro-batches, and ExecutionDomain Reactor\n";
+        test_graph_first_planner_and_lookahead_pipeline();
+        std::cout << "PASS DomainStepPlanner (incl. Graph-first), LookaheadPipeline, PP micro-batches, and ExecutionDomain Reactor\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

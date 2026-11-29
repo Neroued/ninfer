@@ -16,6 +16,7 @@ struct DomainPlannerConfig {
 
     // Maximum allowed `max_active_rows / min_active_rows` skew before switching a coupled Decode
     // Graph step to Eager+MTP so all active replicas still progress together without ping-pong.
+    // <= 0.0 or +inf disables skew-induced Eager fallback (Graph-first mode).
     double graph_pad_skew_threshold = 4.0;
 
     // Bounded Prefill chunk budget when a Prefill replica meets Decode replicas at the
@@ -32,7 +33,11 @@ struct DomainPlannerConfig {
 
     // Enables cross-replica hybrid steps (each replica still runs strictly native Prefill OR
     // native Decode locally; never merges Prefill+Decode inside a single replica).
+    // Set false in Graph-first mode to guarantee 100% CUDA Graph Decode coverage.
     bool allow_cross_replica_hybrid_moe = true;
+
+    // Enables Single-Graph Double-Slot Depth=1 Decode async lookahead eligibility marking.
+    bool enable_decode_lookahead = false;
 };
 
 struct DomainPlannerStats {

@@ -1,6 +1,7 @@
 #include "runtime/domain/step_planner.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -194,6 +195,8 @@ DomainStepPlanner::plan_decoupled(const ReplicaStepOffer& offer) {
                 smallest_covering_bucket(offer.decode->graph_buckets, max_mb_rows)) {
             d.use_cuda_graph    = true;
             d.graph_bucket_rows = *bucket;
+            d.lookahead_eligible = config_.enable_decode_lookahead && config_.pp_size == 1 &&
+                                   !offer.decode->variable_speculative_acceptance;
         }
     } else if (offer.prefill) {
         d.mode                 = StepMode::Prefill;
@@ -279,20 +282,28 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
         const double skew =
             min_rows ? static_cast<double>(max_rows) / static_cast<double>(min_rows) : 1.0;
         const auto common_bucket = common_covering_bucket(offers, decode_idx, max_rows);
+        const bool skew_disabled = (config_.graph_pad_skew_threshold <= 0.0) ||
+                                   !std::isfinite(config_.graph_pad_skew_threshold);
         const bool use_graph =
             common_bucket.has_value() &&
-            (skew <= config_.graph_pad_skew_threshold || !all_decode_eager);
+            (skew_disabled || skew <= config_.graph_pad_skew_threshold || !all_decode_eager);
         const std::uint32_t dom_max =
             (use_graph ? *common_bucket : max_rows) * ((use_graph ? min_draft : max_draft) + 1U);
         const std::uint32_t eff_mtp_rounds =
             config_.coupled_mtp_ep ? (use_graph ? min_draft : max_draft) : 0U;
         const std::uint32_t eff_mtp_max =
             eff_mtp_rounds ? (use_graph ? *common_bucket : max_rows) : 0U;
+        bool any_var_spec = false;
+        for (const auto idx : decode_idx)
+            any_var_spec |= offers[idx].decode->variable_speculative_acceptance;
+        const bool step_lookahead_eligible = config_.enable_decode_lookahead && use_graph &&
+                                             config_.pp_size == 1 && !any_var_spec;
 
         for (auto& d : plan.decisions) {
-            d.domain_max_tokens = dom_max;
-            d.mtp_rounds        = eff_mtp_rounds;
-            d.mtp_max_tokens    = eff_mtp_max;
+            d.domain_max_tokens  = dom_max;
+            d.mtp_rounds         = eff_mtp_rounds;
+            d.mtp_max_tokens     = eff_mtp_max;
+            d.lookahead_eligible = step_lookahead_eligible;
         }
         for (const auto idx : decode_idx) {
             auto& d         = plan.decisions[idx];

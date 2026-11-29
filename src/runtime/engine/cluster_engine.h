@@ -146,8 +146,9 @@ public:
                 cfg.planner.graph_pad_skew_threshold      = sc.graph_pad_skew_threshold;
                 cfg.planner.cross_replica_prefill_budget  = sc.cross_replica_prefill_budget;
                 cfg.planner.max_consecutive_prefill_steps = sc.max_consecutive_prefill_steps;
-                cfg.planner.max_prefill_wait_steps        = sc.max_prefill_wait_steps;
+                cfg.planner.max_prefill_wait_steps         = sc.max_prefill_wait_steps;
                 cfg.planner.allow_cross_replica_hybrid_moe = sc.allow_cross_replica_hybrid_moe;
+                cfg.planner.enable_decode_lookahead        = sc.enable_decode_lookahead;
             } else {
                 cfg.planner.max_prefill_wait_steps = 4;
             }

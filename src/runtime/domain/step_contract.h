@@ -26,6 +26,9 @@ struct DecodeOffer {
     bool supports_eager = true;
     // Sequence IDs of runnable decode rows (used by PP > 1 micro-batch splitter).
     std::vector<std::uint64_t> sequence_ids;
+    // True when speculative verification accepts variable token counts per step (falls back from
+    // device-side single-graph lookahead to host-control overlap cleanly).
+    bool variable_speculative_acceptance = false;
 };
 
 struct PrefillOffer {
@@ -107,6 +110,8 @@ struct ReplicaStepDecision {
     // True when this decision belongs to a coupled EP domain (guarantees ZeroSource fallback if
     // local materialization defers so coupled peers never deadlock on EP collectives).
     bool coupled_ep = false;
+    // True when this Decode Graph step is eligible for Single-Graph Double-Slot Depth=1 lookahead.
+    bool lookahead_eligible = false;
     std::vector<MicroBatchSlice> micro_batches;
 };
 

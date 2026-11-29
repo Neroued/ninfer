@@ -71,7 +71,7 @@ std::optional<runtime::ExecutionTicket> Session::start_prefill(SequenceHandle ha
 std::optional<runtime::ExecutionTicket>
 Session::start_prefill(std::span<const SequenceHandle> members,
                        std::span<const runtime::PrefillGrant> grants,
-                       std::uint32_t domain_max_tokens) {
+                       runtime::PrefillStepHints hints) {
     auto& p = *impl_;
     if (members.empty() || members.size() > p.shape.max_concurrency ||
         grants.size() != members.size())
@@ -108,7 +108,7 @@ Session::start_prefill(std::span<const SequenceHandle> members,
         tx.rows.reserve(members.size());
         ForwardWork forward;
         forward.kind              = ForwardKind::Prefill;
-        forward.domain_max_tokens = domain_max_tokens;
+        forward.domain_max_tokens = hints.domain_max_tokens;
         for (std::size_t b = 0; b < members.size(); ++b) {
             auto& s            = p.sequence(members[b]);
             const auto begin   = s.continuation.metadata.main_frontier;
@@ -173,20 +173,14 @@ std::optional<runtime::ExecutionTicket> Session::start_replay(SequenceHandle han
 std::optional<runtime::ExecutionTicket>
 Session::start_decode(std::span<const SequenceHandle> members,
                       std::span<const runtime::RoundBudget> budgets,
-                      std::span<const std::uint8_t> constrained) {
-    return start_decode_round(members, {.budgets = budgets}, constrained);
-}
-
-std::optional<runtime::ExecutionTicket>
-Session::start_decode(std::span<const SequenceHandle> members,
-                      std::span<const runtime::RoundBudget> budgets,
-                      std::span<const std::uint8_t> constrained, bool force_eager,
-                      std::uint32_t bucket_rows, std::uint32_t domain_max_tokens) {
+                      std::span<const std::uint8_t> constrained,
+                      runtime::DecodeStepHints hints) {
     speculative::DecodeRoundRequest req;
     req.budgets           = budgets;
-    req.force_eager       = force_eager;
-    req.bucket_rows       = bucket_rows;
-    req.domain_max_tokens = domain_max_tokens;
+    req.force_eager       = hints.force_eager;
+    req.bucket_rows       = hints.bucket_rows;
+    req.domain_max_tokens = hints.domain_max_tokens;
+    req.max_draft_tokens  = hints.max_draft_tokens;
     return start_decode_round(members, req, constrained);
 }
 

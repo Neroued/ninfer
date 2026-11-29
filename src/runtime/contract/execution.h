@@ -4,6 +4,7 @@
 #include "runtime/contract/request.h"
 #include <array>
 #include <compare>
+#include <optional>
 
 namespace ninfer::runtime {
 
@@ -76,6 +77,17 @@ struct PrefillCandidateInfo {
 struct PrefillGrant {
     std::uint32_t max_tokens = 0; // Forward-token cap for this row.
     bool constrained         = false;
+};
+
+struct PrefillStepHints {
+    std::uint32_t domain_max_tokens = 0;
+};
+
+struct DecodeStepHints {
+    bool force_eager                              = false;
+    std::uint32_t bucket_rows                     = 0;
+    std::uint32_t domain_max_tokens               = 0;
+    std::optional<std::uint32_t> max_draft_tokens = std::nullopt;
 };
 
 } // namespace ninfer::runtime

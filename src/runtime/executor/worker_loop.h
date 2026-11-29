@@ -32,17 +32,13 @@ public:
           context_(program.capacity().context_frames) {
         connection_.reserve_control_capacity(protocol::control_transport_limits(
             budget_, program.capacity(), connection.topology().ranks.size(), false));
-        if constexpr (requires { codec_.bind_input_storage(program_.input_storage()); })
-            codec_.bind_input_storage(program_.input_storage());
-        if constexpr (requires { connection_.communication().reset_statistics(); })
-            connection_.communication().reset_statistics();
-        const auto& identity = connection_.bootstrap().identity;
-        observation_.rank    = identity.rank;
-        observation_.node    = identity.node;
-        if constexpr (requires { connection_.device().properties().name; })
-            observation_.hardware = connection_.device().properties().name;
-        if constexpr (requires { connection_.communication().set_active(false); })
-            connection_.communication().set_active(false);
+        codec_.bind_input_storage(program_.input_storage());
+        connection_.communication().reset_statistics();
+        const auto& identity  = connection_.bootstrap().identity;
+        observation_.rank     = identity.rank;
+        observation_.node     = identity.node;
+        observation_.hardware = connection_.device().properties().name;
+        connection_.communication().set_active(false);
     }
 
     // False means orderly shutdown with every frame retired.
@@ -80,12 +76,8 @@ public:
 
 private:
     protocol::ControlBudget initial_budget() const {
-        if constexpr (requires { connection_.communication().statistics(); }) {
-            return protocol::with_communication_capacity(codec_.control_budget(),
-                                                         connection_.communication().statistics());
-        } else {
-            return codec_.control_budget();
-        }
+        return protocol::with_communication_capacity(codec_.control_budget(),
+                                                     connection_.communication().statistics());
     }
 
     std::size_t pending_command_count() const noexcept {
@@ -96,8 +88,7 @@ private:
 
     bool advance_impl() {
         last_progressed_ = false;
-        if constexpr (requires { connection_.communication().check(); })
-            connection_.communication().check();
+        connection_.communication().check();
         while (auto event = observe_host_call(host_.progress_ns, [&] { return program_.poll(); })) {
             last_progressed_ = true;
             consume(std::move(*event));
@@ -113,15 +104,11 @@ private:
                 message->kind == distributed::wire::Kind::InputChunk ||
                 message->kind == distributed::wire::Kind::InputEnd ||
                 message->kind == distributed::wire::Kind::InputRelease) {
-                if constexpr (requires { codec_.receive_input(message->kind, message->payload); }) {
-                    if (auto ready = codec_.receive_input(message->kind, message->payload)) {
-                        distributed::wire::Encoder out;
-                        out.u64(*ready);
-                        connection_.send(distributed::wire::Kind::InputReady,
-                                         std::move(out).take());
-                    }
-                } else
-                    throw std::logic_error("execution codec has no input resources");
+                if (auto ready = codec_.receive_input(message->kind, message->payload)) {
+                    distributed::wire::Encoder out;
+                    out.u64(*ready);
+                    connection_.send(distributed::wire::Kind::InputReady, std::move(out).take());
+                }
                 continue;
             }
             if (message->kind == distributed::wire::Kind::Measurement) {
@@ -179,24 +166,19 @@ private:
         progress_measurement();
         sample_resources();
         if (communication_active_ && !active()) {
-            if constexpr (requires { connection_.communication().set_active(false); })
-                connection_.communication().set_active(false);
+            connection_.communication().set_active(false);
             communication_active_ = false;
         }
         return true;
     }
 
     void observe_resources(bool idle) {
-        observation_.memory = program_.observe_resources();
-        observation_.host   = host_;
-        if constexpr (requires { connection_.communication().statistics(); })
-            observation_.communication = connection_.communication().statistics();
-        if constexpr (requires { connection_.device().device(); }) {
-            if (idle)
-                observation_.physical_memory = sample_physical_memory(connection_.device().device());
-        } else {
-            (void)idle;
-        }
+        observation_.memory        = program_.observe_resources();
+        observation_.host          = host_;
+        observation_.communication = connection_.communication().statistics();
+        const auto device          = connection_.device().device();
+        if (idle && device.type() == DeviceType::CUDA)
+            observation_.physical_memory = sample_physical_memory(device);
         observation_.stamp = {observation_.stamp.sequence + 1, observation_time_ns()};
     }
 
@@ -211,8 +193,7 @@ private:
             measurement_.apply(boundary.command, program_);
             if (boundary.command.action == MeasurementAction::ResetStartup) {
                 host_ = {};
-                if constexpr (requires { connection_.communication().reset_statistics(); })
-                    connection_.communication().reset_statistics();
+                connection_.communication().reset_statistics();
             }
         } catch (const std::exception& e) { error = e.what(); }
         observe_resources(true);
@@ -232,16 +213,8 @@ private:
         observe_resources(!active());
         distributed::wire::Encoder out;
         protocol::encode(out, observation_);
-        if constexpr (requires {
-                          connection_.try_send_telemetry(distributed::wire::Kind::Observation,
-                                                         std::move(out).take());
-                      }) {
-            (void)connection_.try_send_telemetry(distributed::wire::Kind::Observation,
-                                                 std::move(out).take());
-        } else {
-            (void)connection_.try_send(distributed::wire::Kind::Observation, std::move(out).take(),
-                                       false);
-        }
+        (void)connection_.try_send_telemetry(distributed::wire::Kind::Observation,
+                                             std::move(out).take());
     }
 
     enum class Phase { Empty, Running, Decision, Result, Retiring, Discarding };
@@ -343,8 +316,7 @@ private:
                       envelope.auto_retire,
                       {envelope.command.value}};
             if (!communication_active_) {
-                if constexpr (requires { connection_.communication().set_active(true); })
-                    connection_.communication().set_active(true);
+                connection_.communication().set_active(true);
                 communication_active_ = true;
             }
             observe_host_call(host_.submit_ns, [&] {
@@ -423,12 +395,9 @@ private:
                     if (flight->phase != Phase::Result) {
                         const auto& id          = connection_.bootstrap().identity;
                         const bool non_final_pp = id.pp.size > 1 && id.pp.rank + 1 < id.pp.size;
-                        if (!non_final_pp || flight->phase != Phase::Running) break;
-                        if constexpr (requires { program_.can_commit(envelope.ticket); }) {
-                            if (!program_.can_commit(envelope.ticket)) break;
-                        } else {
+                        if (!non_final_pp || flight->phase != Phase::Running ||
+                            !program_.can_commit(envelope.ticket))
                             break;
-                        }
                     }
                     {
                         auto commit = codec_.decode_commit(in);
@@ -501,15 +470,9 @@ private:
                         publish = result_owner || value.ticket.frame.kind == FrameKind::Context;
                     } else if constexpr (std::is_same_v<T, DeviceRetired>) {
                         value.observed.host = host_;
-                        if constexpr (requires {
-                                          connection_.communication().observe_totals(
-                                              value.observed.communication_eager,
-                                              value.observed.communication_graph);
-                                      }) {
-                            connection_.communication().observe_totals(
-                                value.observed.communication_eager,
-                                value.observed.communication_graph);
-                        }
+                        connection_.communication().observe_totals(
+                            value.observed.communication_eager,
+                            value.observed.communication_graph);
                         const bool valid_auto_retire =
                             flight.auto_retire &&
                             (flight.phase == Phase::Running || flight.phase == Phase::Retiring ||

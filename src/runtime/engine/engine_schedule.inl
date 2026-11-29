@@ -1179,7 +1179,7 @@ template <class Instance>
             for (std::size_t row = 0; row < selected.size(); ++row)
                 selected.grants[row].constrained =
                     slots_[selected.lanes[row]]->output.constrained();
-            return start_prefill(selected, domain_max_tokens);
+            return start_prefill(selected, PrefillStepHints{.domain_max_tokens = domain_max_tokens});
         }
         if (instance_.session->has_context_operation()) return false;
         prefill_excluded_[lane] = true;

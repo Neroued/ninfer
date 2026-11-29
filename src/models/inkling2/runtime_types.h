@@ -7,6 +7,7 @@
 namespace ninfer::models::inkling2 {
 
 struct RuntimeTypes {
+    static constexpr bool supports_cluster = false;
     using ModelDefinition   = inkling2::ModelDefinition;
     using ModelShard        = inkling2::ModelShard;
     using Parameters        = execution::Parameters;

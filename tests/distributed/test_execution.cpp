@@ -190,6 +190,12 @@ struct Codec {
             require(results.at(rank)->state == expected.state, "rank states disagree");
         return expected;
     }
+
+    void bind_input_storage(MemorySpan) {}
+
+    std::optional<std::uint64_t> receive_input(wire::Kind, std::span<const std::byte>) {
+        throw std::logic_error("execution codec has no input resources");
+    }
 };
 
 class Program {
@@ -384,6 +390,9 @@ public:
         lifetime_peak_ = std::max(lifetime_peak_, peak_bytes_);
         peak_bytes_    = 0;
     }
+
+    MemorySpan input_storage() const noexcept { return {}; }
+    bool can_commit(rt::ExecutionTicket) const noexcept { return false; }
 
 private:
     enum class Phase { Empty, Running, Decision, AfterDecision, Result, Retiring };

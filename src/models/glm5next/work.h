@@ -43,7 +43,7 @@ struct BatchPlan {
 };
 
 [[nodiscard]] BatchPlan plan_batch(std::span<const WorkRow>, const BatchExecutionPlan&,
-                                   bool decode);
+                                   bool decode, std::uint32_t bucket_rows = 0);
 
 [[nodiscard]] std::shared_ptr<const speculative::DecodeGraphRoutes>
 make_decode_routes(const ExecutionShape&, const BatchExecutionPlan&);
@@ -58,6 +58,7 @@ struct ForwardWork {
     std::optional<vision::Work> visual;
     BatchPlan batch;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    bool allow_graph                = true;
     std::uint32_t domain_max_tokens = 0;
 };
 
@@ -66,6 +67,7 @@ struct SpeculativeWork {
     std::vector<std::uint32_t> draft_extents;
     BatchPlan batch;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    bool allow_graph                = true;
     std::uint32_t domain_max_tokens = 0;
 };
 

@@ -877,11 +877,9 @@ private:
                                                UnitKind kind) const;
 
     [[nodiscard]] bool start_prefill(const PrefillMembership& membership,
-                                     std::uint32_t domain_max_tokens = 0);
+                                     PrefillStepHints hints = {});
 
-    [[nodiscard]] bool start_decode(const RoundMembership& membership, bool force_eager = false,
-                                    std::uint32_t bucket_rows = 0,
-                                    std::uint32_t domain_max_tokens = 0);
+    [[nodiscard]] bool start_decode(const RoundMembership& membership, DecodeStepHints hints = {});
 
     void discard_control_preview(const ComputeFlight& flight) noexcept;
 

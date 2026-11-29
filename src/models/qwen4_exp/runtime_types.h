@@ -7,6 +7,7 @@
 namespace ninfer::models::qwen4_exp {
 
 struct RuntimeTypes {
+    static constexpr bool supports_cluster = true;
     using ModelDefinition   = qwen4_exp::ModelDefinition;
     using ModelShard        = qwen4_exp::ModelShard;
     using Parameters        = execution::Parameters;

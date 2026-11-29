@@ -7,6 +7,7 @@
 
 namespace ninfer::models::qwen3_5 {
 struct RuntimeTypes {
+    static constexpr bool supports_cluster = false;
     using ModelDefinition   = qwen3_5::ModelDefinition;
     using ModelShard        = qwen3_5::ModelShard;
     using Parameters        = execution::Parameters;

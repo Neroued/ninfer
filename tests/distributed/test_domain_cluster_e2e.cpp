@@ -147,10 +147,31 @@ public:
     }
     void fail(std::string_view) noexcept { transport_.close(); }
 
+    struct StubDevice {
+        struct Properties {
+            std::string name;
+        };
+        Properties properties() const { return {}; }
+        Device device() const noexcept { return {}; }
+    };
+
+    struct StubCommunication {
+        void reset_statistics() {}
+        void set_active(bool) noexcept {}
+        void check() {}
+        std::vector<CommunicationStatistics> statistics() const { return {}; }
+        void observe_totals(CommunicationWork&, CommunicationWork&) const noexcept {}
+    };
+
+    StubDevice& device() noexcept { return device_; }
+    StubCommunication& communication() noexcept { return communication_; }
+
 private:
     dist::WorkerBootstrap bootstrap_;
     dist::ExecutionTopology topology_;
     dist::Transport transport_;
+    StubDevice device_;
+    StubCommunication communication_;
 };
 
 struct StepWork {
@@ -214,6 +235,10 @@ struct StepCodec {
                                      const std::vector<std::optional<StepResult>>&) const {
         return {};
     }
+    void bind_input_storage(MemorySpan) {}
+    std::optional<std::uint64_t> receive_input(wire::Kind, std::span<const std::byte>) {
+        throw std::logic_error("execution codec has no input resources");
+    }
 };
 
 // Minimal worker-side program verifying collective step execution and auto_retire ZeroSource.
@@ -221,6 +246,8 @@ class StepWorkerProgram {
 public:
     rt::ExecutionCapacity capacity() const noexcept { return {2, 1}; }
     void validate_work(const StepWork&, rt::FrameKind) const {}
+    MemorySpan input_storage() const noexcept { return {}; }
+    bool can_commit(rt::ExecutionTicket) const noexcept { return false; }
 
     void start(rt::ExecutionRequest<StepTypes>&& req) {
         ++started_steps_;

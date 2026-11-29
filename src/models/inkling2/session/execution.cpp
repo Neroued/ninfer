@@ -60,7 +60,9 @@ std::optional<runtime::ExecutionTicket> Session::start_prefill(SequenceHandle ha
 
 std::optional<runtime::ExecutionTicket>
 Session::start_prefill(std::span<const SequenceHandle> members,
-                       std::span<const runtime::PrefillGrant> grants) {
+                       std::span<const runtime::PrefillGrant> grants,
+                       runtime::PrefillStepHints hints) {
+    (void)hints;
     auto& p = *impl_;
     if (p.compute) return {};
     if (members.empty() || members.size() > p.shape.max_concurrency ||
@@ -156,8 +158,22 @@ std::optional<runtime::ExecutionTicket> Session::start_replay(SequenceHandle han
 std::optional<runtime::ExecutionTicket>
 Session::start_decode(std::span<const SequenceHandle> members,
                       std::span<const runtime::RoundBudget> budgets,
-                      std::span<const std::uint8_t> constrained) {
-    return start_decode_round(members, {.budgets = budgets}, constrained);
+                      std::span<const std::uint8_t> constrained,
+                      runtime::DecodeStepHints hints) {
+    speculative::DecodeRoundRequest req;
+    req.budgets          = budgets;
+    req.max_draft_tokens = hints.max_draft_tokens;
+    return start_decode_round(members, req, constrained);
+}
+
+std::span<const std::uint32_t> Session::decode_graph_rows() const noexcept {
+    if (!impl_ || !impl_->plan.batches) return {};
+    return impl_->plan.batches->graph_rows();
+}
+
+std::optional<runtime::ExecutionTicket>
+Session::start_zero_source(bool, std::uint32_t) {
+    throw std::logic_error("Inkling2 does not support distributed ZeroSource steps");
 }
 
 std::optional<runtime::ExecutionTicket>

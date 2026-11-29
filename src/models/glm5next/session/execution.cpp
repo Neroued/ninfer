@@ -59,7 +59,8 @@ std::optional<runtime::ExecutionTicket> Session::start_prefill(SequenceHandle ha
 
 std::optional<runtime::ExecutionTicket>
 Session::start_prefill(std::span<const SequenceHandle> members,
-                       std::span<const runtime::PrefillGrant> grants) {
+                       std::span<const runtime::PrefillGrant> grants,
+                       runtime::PrefillStepHints hints) {
     auto& p = *impl_;
     if (p.compute) return {};
     if (members.empty() || members.size() > p.shape.max_concurrency ||
@@ -95,7 +96,8 @@ Session::start_prefill(std::span<const SequenceHandle> members,
         tx.members.assign(members.begin(), members.end());
         tx.rows.reserve(members.size());
         ForwardWork forward;
-        forward.kind = ForwardKind::Prefill;
+        forward.kind              = ForwardKind::Prefill;
+        forward.domain_max_tokens = hints.domain_max_tokens;
         for (std::size_t b = 0; b < members.size(); ++b) {
             auto& s            = p.sequence(members[b]);
             const auto begin   = s.continuation.metadata.main_frontier;
@@ -155,8 +157,20 @@ std::optional<runtime::ExecutionTicket> Session::start_replay(SequenceHandle han
 std::optional<runtime::ExecutionTicket>
 Session::start_decode(std::span<const SequenceHandle> members,
                       std::span<const runtime::RoundBudget> budgets,
-                      std::span<const std::uint8_t> constrained) {
-    return start_decode_round(members, {.budgets = budgets}, constrained);
+                      std::span<const std::uint8_t> constrained,
+                      runtime::DecodeStepHints hints) {
+    speculative::DecodeRoundRequest req;
+    req.budgets           = budgets;
+    req.force_eager       = hints.force_eager;
+    req.bucket_rows       = hints.bucket_rows;
+    req.domain_max_tokens = hints.domain_max_tokens;
+    req.max_draft_tokens  = hints.max_draft_tokens;
+    return start_decode_round(members, req, constrained);
+}
+
+std::span<const std::uint32_t> Session::decode_graph_rows() const noexcept {
+    if (!impl_ || !impl_->plan.batches) return {};
+    return impl_->plan.batches->graph_rows();
 }
 
 std::optional<runtime::ExecutionTicket>
@@ -223,11 +237,13 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             row.constrained = !constrained.empty() && constrained[b];
             tx.rows.push_back(std::move(row));
         }
-        auto batch      = plan_batch(tx.rows, *p.plan.batches, true);
-        const auto path = p.plan.decode_routes ? ExecutionPath::Graph : ExecutionPath::Eager;
-        tx.round =
-            selection.select(p.shape.length_policy, batch.shape, path, p.plan.decode_routes.get(),
-                             p.cost_model, limits, adaptive, p.shape.max_context);
+        const bool use_graph = p.plan.decode_routes && !selection.force_eager;
+        auto batch           = plan_batch(tx.rows, *p.plan.batches, use_graph,
+                                          use_graph ? selection.bucket_rows : 0U);
+        const auto path      = use_graph ? ExecutionPath::Graph : ExecutionPath::Eager;
+        const auto* routes   = use_graph ? p.plan.decode_routes.get() : nullptr;
+        tx.round = selection.select(p.shape.length_policy, batch.shape, path, routes, p.cost_model,
+                                    limits, adaptive, p.shape.max_context);
         if (!tx.round) return {};
         if (p.shape.draft_tokens) {
             tx.could_speculate.reserve(limits.size());
@@ -251,12 +267,18 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 : nullptr;
         Work work;
         if (tx.round->route().width > 1) {
-            tx.kind        = Kind::Speculative;
-            work.operation = SpeculativeWork{
-                tx.rows, {extents.begin(), extents.end()}, std::move(batch), std::move(geometry)};
+            tx.kind = Kind::Speculative;
+            SpeculativeWork spec{tx.rows, {extents.begin(), extents.end()}, std::move(batch),
+                                 std::move(geometry)};
+            spec.allow_graph       = use_graph;
+            spec.domain_max_tokens = selection.domain_max_tokens;
+            work.operation         = std::move(spec);
         } else {
-            work.operation = ForwardWork{ForwardKind::Ordinary, SampleKind::NextToken, tx.rows, {},
-                                         std::move(batch),      std::move(geometry)};
+            ForwardWork ordinary{ForwardKind::Ordinary, SampleKind::NextToken, tx.rows, {},
+                                 std::move(batch),      std::move(geometry)};
+            ordinary.allow_graph       = use_graph;
+            ordinary.domain_max_tokens = selection.domain_max_tokens;
+            work.operation             = std::move(ordinary);
         }
         p.compute = std::move(pending);
         submit(p, std::move(*reservation), std::move(work));

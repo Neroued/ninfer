@@ -229,6 +229,7 @@ void encode_work(Encoder& out, const Work& work, std::uint32_t rank) {
                     out.u64(v.visual->window.id);
                     out.boolean(v.visual->window.produce);
                 }
+                out.boolean(v.allow_graph);
                 out.u32(v.domain_max_tokens);
             } else if constexpr (std::is_same_v<T, SpeculativeWork>) {
                 out.u8(2);
@@ -236,6 +237,7 @@ void encode_work(Encoder& out, const Work& work, std::uint32_t rank) {
                 rows(out, v.rows);
                 integers(out, v.draft_extents);
                 route(out, *v.speculative);
+                out.boolean(v.allow_graph);
                 out.u32(v.domain_max_tokens);
             } else if constexpr (std::is_same_v<T, ContextWork>) {
                 out.u8(3);
@@ -277,6 +279,7 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
             const auto id = in.u64();
             v.visual      = inputs.get(id, in.boolean());
         }
+        v.allow_graph       = in.boolean();
         v.domain_max_tokens = in.u32();
         work.operation      = std::move(v);
         break;
@@ -287,6 +290,7 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         v.rows              = rows(in);
         v.draft_extents     = integers<std::uint32_t>(in);
         v.speculative       = route(in, v.batch, v.rows, v.draft_extents);
+        v.allow_graph       = in.boolean();
         v.domain_max_tokens = in.u32();
         work.operation      = std::move(v);
         break;

@@ -37,7 +37,8 @@ std::span<const WorkRow> work_rows(const Work& work) {
     return {};
 }
 
-BatchPlan plan_batch(std::span<const WorkRow> rows, const BatchExecutionPlan& plan, bool decode) {
+BatchPlan plan_batch(std::span<const WorkRow> rows, const BatchExecutionPlan& plan, bool decode,
+                     std::uint32_t bucket_rows) {
     require(!rows.empty() && rows.size() <= plan.resident_capacity(), "invalid batch membership");
     BatchPlan result;
     result.owners.resize(plan.attention_owners());
@@ -51,7 +52,11 @@ BatchPlan plan_batch(std::span<const WorkRow> rows, const BatchExecutionPlan& pl
         begin += owner.size;
         maximum = std::max(maximum, owner.size);
     }
-    result.shape = decode ? plan.decode(rows.size(), maximum) : plan.exact(rows.size(), maximum);
+    const auto effective_rows =
+        decode && bucket_rows ? std::max<std::uint32_t>(rows.size(), bucket_rows)
+                              : static_cast<std::uint32_t>(rows.size());
+    result.shape =
+        decode ? plan.decode(effective_rows, maximum) : plan.exact(rows.size(), maximum);
     result.members.resize(rows.size());
     std::vector<std::uint32_t> offsets(result.owners.size());
     for (std::uint32_t row = 0; row < rows.size(); ++row) {
@@ -90,8 +95,10 @@ void prepare_batch(Work& work, const BatchExecutionPlan& plan) {
             if constexpr (!std::is_same_v<T, ContextWork> && !std::is_same_v<T, ZeroSourceWork>) {
                 const bool decode = [&] {
                     if constexpr (std::is_same_v<T, ForwardWork>)
-                        return operation.kind == ForwardKind::Ordinary;
-                    return std::is_same_v<T, SpeculativeWork>;
+                        return operation.kind == ForwardKind::Ordinary && operation.allow_graph;
+                    else if constexpr (std::is_same_v<T, SpeculativeWork>)
+                        return operation.allow_graph;
+                    return false;
                 }();
                 operation.batch = plan_batch(work_rows(work), plan, decode);
             }
@@ -210,16 +217,28 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
             "batch plan differs from prepared execution");
     const bool decode = std::holds_alternative<SpeculativeWork>(work.operation) ||
                         (forward && forward->kind == ForwardKind::Ordinary);
-    require(work_batch(work) == plan_batch(rows, *batches, decode),
-            "physical row plan differs from membership");
     const auto* verification = std::get_if<SpeculativeWork>(&work.operation);
+    const bool allow_graph =
+        verification ? verification->allow_graph : (forward ? forward->allow_graph : true);
+    const bool graph            = allow_graph && !batches->graph_rows().empty();
+    const auto expected_batch   = plan_batch(rows, *batches, decode && allow_graph);
+    const auto& actual_batch    = work_batch(work);
+    const auto graph_shapes     = batches->graph_shapes();
+    const bool valid_padded_graph =
+        decode && graph && actual_batch.members == expected_batch.members &&
+        actual_batch.owners == expected_batch.owners &&
+        actual_batch.shape.rows >= expected_batch.shape.rows &&
+        actual_batch.shape.attention_rows >= expected_batch.shape.attention_rows &&
+        std::binary_search(graph_shapes.begin(), graph_shapes.end(), actual_batch.shape);
+    require(actual_batch == expected_batch || valid_padded_graph,
+            "physical row plan differs from membership");
     const auto geometry =
         verification ? verification->speculative : (forward ? forward->speculative : nullptr);
     require(bool(geometry) == (decode && shape.draft_tokens),
             "missing or unexpected decode geometry");
     if (geometry) {
         const auto& g     = *geometry;
-        const auto& batch = work_batch(work);
+        const auto& batch = actual_batch;
         const speculative::RoundRoute route{batch.shape, g.verify_width, g.mtp_steps,
                                             g.head_columns, g.graph_entry};
         route.validate(shape.speculative, shape.draft_tokens);
@@ -239,7 +258,6 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                     g.owner_rows == batch.shape.attention_rows && g.valid_target_tokens == total &&
                     g.owner_target_tokens == counts,
                 "decode route differs from its members");
-        const bool graph = !batches->graph_rows().empty();
         require(graph == g.graph_entry.has_value() &&
                     g.path == (graph ? ExecutionPath::Graph : ExecutionPath::Eager),
                 "decode route differs from execution mode");

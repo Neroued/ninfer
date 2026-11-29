@@ -604,7 +604,9 @@ bool DecodeRoundRequest::valid_membership(std::size_t rows) const noexcept {
 }
 
 std::uint32_t DecodeRoundRequest::draft_budget(std::size_t row) const noexcept {
-    return budgets.empty() ? extents[row] : budgets[row].generated_tokens_remaining - 1;
+    if (budgets.empty()) return extents[row];
+    const auto remaining = budgets[row].generated_tokens_remaining - 1;
+    return max_draft_tokens ? std::min(remaining, *max_draft_tokens) : remaining;
 }
 
 std::optional<DecodeRoundPlan>

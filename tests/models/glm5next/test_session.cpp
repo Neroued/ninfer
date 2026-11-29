@@ -1689,8 +1689,9 @@ public:
     using glm::Session::start_prefill;
 
     std::optional<rt::ExecutionTicket> start_prefill(std::span<const glm::SequenceHandle> members,
-                                                     std::span<const rt::PrefillGrant> grants) {
-        auto ticket = glm::Session::start_prefill(members, grants);
+                                                     std::span<const rt::PrefillGrant> grants,
+                                                     rt::PrefillStepHints hints = {}) {
+        auto ticket = glm::Session::start_prefill(members, grants, hints);
         if (ticket) prefill_members.assign(members.begin(), members.end());
         return ticket;
     }

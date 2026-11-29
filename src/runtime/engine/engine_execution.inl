@@ -362,24 +362,14 @@ EngineCore<Instance>::freeze_members(std::span<const std::uint32_t> lanes, UnitK
 
 template <class Instance>
 [[nodiscard]] bool EngineCore<Instance>::start_prefill(const PrefillMembership& membership,
-                                                       std::uint32_t domain_max_tokens) {
+                                                       PrefillStepHints hints) {
     auto flight = freeze_members(membership.lanes,
                                  membership.is_replay ? UnitKind::Replay : UnitKind::Prefill);
     ExecutionCallScope call(*this);
-    const auto ticket = [&]() {
-        if (membership.is_replay)
-            return instance_.session->start_replay(flight.sequences.front());
-        if constexpr (requires {
-                          instance_.session->start_prefill(flight.sequences, membership.grants,
-                                                           domain_max_tokens);
-                      }) {
-            return instance_.session->start_prefill(flight.sequences, membership.grants,
-                                                    domain_max_tokens);
-        } else {
-            (void)domain_max_tokens;
-            return instance_.session->start_prefill(flight.sequences, membership.grants);
-        }
-    }();
+    const auto ticket =
+        membership.is_replay
+            ? instance_.session->start_replay(flight.sequences.front())
+            : instance_.session->start_prefill(flight.sequences, membership.grants, hints);
     call.finish();
     if (!ticket) return false;
     flight.ticket = *ticket;
@@ -399,28 +389,16 @@ template <class Instance>
 
 template <class Instance>
 [[nodiscard]] bool EngineCore<Instance>::start_decode(const RoundMembership& membership,
-                                                      bool force_eager, std::uint32_t bucket_rows,
-                                                      std::uint32_t domain_max_tokens) {
+                                                      DecodeStepHints hints) {
     auto flight      = freeze_members(membership.lane_span(), UnitKind::Decode);
     auto constrained = std::span(row_flags_).first(flight.requests.size());
     for (std::size_t row = 0; row < flight.requests.size(); ++row) {
         constrained[row] = flight.requests[row]->output.constrained();
     }
     ExecutionCallScope call(*this);
-    const auto ticket = [&]() {
-        if constexpr (requires {
-                          instance_.session->start_decode(
-                              flight.sequences, membership.budget_span(), constrained, force_eager,
-                              bucket_rows, domain_max_tokens);
-                      }) {
-            return instance_.session->start_decode(flight.sequences, membership.budget_span(),
-                                                   constrained, force_eager, bucket_rows,
-                                                   domain_max_tokens);
-        } else {
-            return instance_.session->start_decode(flight.sequences, membership.budget_span(),
-                                                   constrained);
-        }
-    }();
+    const auto ticket =
+        instance_.session->start_decode(flight.sequences, membership.budget_span(), constrained,
+                                        hints);
     call.finish();
     if (!ticket) return false;
     flight.ticket = *ticket;
@@ -969,10 +947,8 @@ domain::ReplicaStepOffer EngineCore<Instance>::collect_step_offer() const {
     }
     if (ctrl.runnable_rows > 0) offer.control = std::move(ctrl);
     if (dec.runnable_rows > 0) {
-        if constexpr (requires { instance_.session->decode_graph_rows(); }) {
-            const auto rows = instance_.session->decode_graph_rows();
-            dec.graph_buckets.assign(rows.begin(), rows.end());
-        }
+        const auto rows = instance_.session->decode_graph_rows();
+        dec.graph_buckets.assign(rows.begin(), rows.end());
         offer.decode = std::move(dec);
     }
     if (pref.runnable_sequences > 0) offer.prefill = std::move(pref);
@@ -997,9 +973,12 @@ void EngineCore<Instance>::materialize_and_submit(const domain::ReplicaStepDecis
             break;
         }
         case domain::StepMode::Decode: {
-            const bool force_eager        = decision.coupled_ep && !decision.use_cuda_graph;
-            const std::uint32_t bucket    = decision.use_cuda_graph ? decision.graph_bucket_rows : 0;
-            const std::uint32_t dom_max   = decision.domain_max_tokens;
+            const DecodeStepHints hints{
+                .force_eager       = decision.coupled_ep && !decision.use_cuda_graph,
+                .bucket_rows       = decision.use_cuda_graph ? decision.graph_bucket_rows : 0,
+                .domain_max_tokens = decision.domain_max_tokens,
+                .max_draft_tokens  = decision.draft_tokens,
+            };
             const auto submit_slice = [&](const std::vector<std::uint64_t>* filter) {
                 auto& selected = round_membership_;
                 scheduler_.build_round_membership(
@@ -1013,7 +992,7 @@ void EngineCore<Instance>::materialize_and_submit(const domain::ReplicaStepDecis
                     selected);
                 if (!selected.empty()) {
                     set_host_work_class(HostWorkClass::Decode, selected.lane_span());
-                    return start_decode(selected, force_eager, bucket, dom_max);
+                    return start_decode(selected, hints);
                 }
                 return false;
             };
@@ -1040,31 +1019,20 @@ void EngineCore<Instance>::materialize_and_submit(const domain::ReplicaStepDecis
             break;
         }
         case domain::StepMode::ZeroSource: {
-            if constexpr (requires { instance_.session->start_zero_source(true); }) {
-                ExecutionCallScope call(*this);
-                const auto ticket = [&]() {
-                    if constexpr (requires {
-                                      instance_.session->start_zero_source(
-                                          decision.auto_retire, decision.domain_max_tokens);
-                                  }) {
-                        return instance_.session->start_zero_source(decision.auto_retire,
-                                                                    decision.domain_max_tokens);
-                    } else {
-                        return instance_.session->start_zero_source(decision.auto_retire);
-                    }
-                }();
-                call.finish();
-                if (ticket) {
-                    ComputeFlight zf;
-                    zf.ticket = *ticket;
-                    zf.kind   = UnitKind::Decode;
-                    if (decision.auto_retire) {
-                        retiring_flights_.at(ticket->frame.index) = std::move(zf);
-                    } else {
-                        active_flights_.at(ticket->frame.index) = std::move(zf);
-                    }
-                    submitted = true;
+            ExecutionCallScope call(*this);
+            const auto ticket = instance_.session->start_zero_source(decision.auto_retire,
+                                                                     decision.domain_max_tokens);
+            call.finish();
+            if (ticket) {
+                ComputeFlight zf;
+                zf.ticket = *ticket;
+                zf.kind   = UnitKind::Decode;
+                if (decision.auto_retire) {
+                    retiring_flights_.at(ticket->frame.index) = std::move(zf);
+                } else {
+                    active_flights_.at(ticket->frame.index) = std::move(zf);
                 }
+                submitted = true;
             }
             break;
         }
@@ -1076,27 +1044,16 @@ void EngineCore<Instance>::materialize_and_submit(const domain::ReplicaStepDecis
         // (e.g. a semantic capture started a context op), fall back to auto-retire ZeroSource so
         // peer replicas in the EP group NEVER deadlock waiting at the MoE collective!
         if (!submitted && decision.coupled_ep && decision.mode != domain::StepMode::Idle) {
-            if constexpr (requires { instance_.session->start_zero_source(true); }) {
-                ExecutionCallScope call(*this);
-                const auto ticket = [&]() {
-                    if constexpr (requires {
-                                      instance_.session->start_zero_source(
-                                          true, decision.domain_max_tokens);
-                                  }) {
-                        return instance_.session->start_zero_source(true,
-                                                                    decision.domain_max_tokens);
-                    } else {
-                        return instance_.session->start_zero_source(true);
-                    }
-                }();
-                call.finish();
-                if (ticket) {
-                    ComputeFlight zf;
-                    zf.ticket = *ticket;
-                    zf.kind   = UnitKind::Decode;
-                    retiring_flights_.at(ticket->frame.index) = std::move(zf);
-                    submitted                                 = true;
-                }
+            ExecutionCallScope call(*this);
+            const auto ticket =
+                instance_.session->start_zero_source(true, decision.domain_max_tokens);
+            call.finish();
+            if (ticket) {
+                ComputeFlight zf;
+                zf.ticket                                 = *ticket;
+                zf.kind                                   = UnitKind::Decode;
+                retiring_flights_.at(ticket->frame.index) = std::move(zf);
+                submitted                                 = true;
             }
         }
         if (submitted) {

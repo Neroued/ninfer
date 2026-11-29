@@ -147,7 +147,7 @@ void RankProgramImpl::forward() {
         f.result.rows[control ? f.control_row : i].processed += rows[i].ids.size();
     if (!f.sequence && f.tokens == 1) {
         const bool sample = forward && forward->sample != SampleKind::None;
-        if (graphs && forward && forward->kind == ForwardKind::Ordinary) {
+        if (graphs && forward && forward->kind == ForwardKind::Ordinary && forward->allow_graph) {
             f.graph_route =
                 resources.plan.decode_routes->select_route(f.physical.shape, shape.speculative, 0);
             const auto bucket =

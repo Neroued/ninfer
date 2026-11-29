@@ -188,8 +188,6 @@ public:
     using Inkling        = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
     using Core =
         std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
-                     std::unique_ptr<runtime::ClusterEngineCore<Qwen35>>,
-                     std::unique_ptr<runtime::ClusterScoringCore<Qwen35>>,
                      std::unique_ptr<runtime::EngineCore<Qwen4>>,
                      std::unique_ptr<runtime::CausalScoreCore<Qwen4>>,
                      std::unique_ptr<runtime::ClusterEngineCore<Qwen4>>,
@@ -199,9 +197,7 @@ public:
                      std::unique_ptr<runtime::ClusterEngineCore<Glm>>,
                      std::unique_ptr<runtime::ClusterScoringCore<Glm>>,
                      std::unique_ptr<runtime::EngineCore<Inkling>>,
-                     std::unique_ptr<runtime::CausalScoreCore<Inkling>>,
-                     std::unique_ptr<runtime::ClusterEngineCore<Inkling>>,
-                     std::unique_ptr<runtime::ClusterScoringCore<Inkling>>>;
+                     std::unique_ptr<runtime::CausalScoreCore<Inkling>>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))) {
@@ -220,19 +216,24 @@ public:
             [&](auto& instance) {
                 using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
                 if (instance->is_cluster()) {
-                    if (options.purpose == EnginePurpose::CausalScoring) {
-                        StartupPhaseScope phase(options.startup_observer,
-                                                StartupPhase::EngineFinalize);
-                        core = std::make_unique<runtime::ClusterScoringCore<Instance>>(*instance);
-                        phase.complete();
+                    if constexpr (Instance::ModelContract::supports_cluster) {
+                        if (options.purpose == EnginePurpose::CausalScoring) {
+                            StartupPhaseScope phase(options.startup_observer,
+                                                    StartupPhase::EngineFinalize);
+                            core =
+                                std::make_unique<runtime::ClusterScoringCore<Instance>>(*instance);
+                            phase.complete();
+                        } else {
+                            StartupPhaseScope phase(options.startup_observer,
+                                                    StartupPhase::EngineFinalize);
+                            auto generation = std::make_unique<runtime::ClusterEngineCore<Instance>>(
+                                *instance, options, std::move(constructed.context_cost));
+                            startup.speculative = generation->take_speculative_startup();
+                            core                = std::move(generation);
+                            phase.complete();
+                        }
                     } else {
-                        StartupPhaseScope phase(options.startup_observer,
-                                                StartupPhase::EngineFinalize);
-                        auto generation = std::make_unique<runtime::ClusterEngineCore<Instance>>(
-                            *instance, options, std::move(constructed.context_cost));
-                        startup.speculative = generation->take_speculative_startup();
-                        core                = std::move(generation);
-                        phase.complete();
+                        throw std::logic_error("architecture does not support cluster execution");
                     }
                 } else if (options.purpose == EnginePurpose::CausalScoring) {
                     StartupPhaseScope phase(options.startup_observer, StartupPhase::EngineFinalize);

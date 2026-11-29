@@ -236,8 +236,7 @@ private:
                         while (synced_submissions < cur) {
                             ++synced_submissions;
                             for (auto* peer : coupled_peers_) {
-                                if constexpr (requires { peer->session->start_zero_source(true); })
-                                    (void)peer->session->start_zero_source(true);
+                                (void)peer->session->start_zero_source(true);
                                 peer->executor->flush();
                             }
                         }

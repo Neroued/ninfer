@@ -164,10 +164,31 @@ public:
 
     void fail(std::string_view) noexcept { transport_.close(); }
 
+    struct StubDevice {
+        struct Properties {
+            std::string name;
+        };
+        Properties properties() const { return {}; }
+        Device device() const noexcept { return {}; }
+    };
+
+    struct StubCommunication {
+        void reset_statistics() {}
+        void set_active(bool) noexcept {}
+        void check() {}
+        std::vector<CommunicationStatistics> statistics() const { return {}; }
+        void observe_totals(CommunicationWork&, CommunicationWork&) const noexcept {}
+    };
+
+    StubDevice& device() noexcept { return device_; }
+    StubCommunication& communication() noexcept { return communication_; }
+
 private:
     dist::WorkerBootstrap bootstrap_;
     dist::ExecutionTopology topology_;
     dist::Transport transport_;
+    StubDevice device_;
+    StubCommunication communication_;
 };
 
 struct Work {
@@ -233,6 +254,10 @@ struct Codec {
                                  const std::vector<std::optional<Result>>&) const {
         return {};
     }
+    void bind_input_storage(MemorySpan) {}
+    std::optional<std::uint64_t> receive_input(wire::Kind, std::span<const std::byte>) {
+        throw std::logic_error("execution codec has no input resources");
+    }
 };
 
 class MultiFlightProgram {
@@ -241,6 +266,8 @@ public:
 
     rt::ExecutionCapacity capacity() const noexcept { return {3, 1}; }
     void validate_work(const Work&, rt::FrameKind) const {}
+    MemorySpan input_storage() const noexcept { return {}; }
+    bool can_commit(rt::ExecutionTicket) const noexcept { return false; }
 
     void start(rt::ExecutionRequest<Types>&& req) {
         auto& f = slot(req.ticket.frame);
@@ -569,6 +596,10 @@ void test_hol_free_out_of_order_and_auto_retire() {
                 programs[1]->started_tags() == expected_order,
             "ranks diverged on Submit collective enqueue order");
 
+    // Detach socket fds before testing isolated external wake() so late Progress/Observation
+    // frames from worker threads cannot spuriously satisfy reactor.wait().
+    reactor.remove_fd(exec.poll_fd());
+
     // === 5. EventReactor thread-safe external wake() ===
     {
         std::atomic<bool> woken{false};
@@ -584,7 +615,6 @@ void test_hol_free_out_of_order_and_auto_retire() {
     }
 
     guard.active = false;
-    reactor.remove_fd(exec.poll_fd());
     exec.drain();
     for (auto& t : threads) t.join();
     require(worker_errors[0].empty() && worker_errors[1].empty(),

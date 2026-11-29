@@ -59,7 +59,7 @@ void RankProgramImpl::prepare_speculative() {
             fill_local_metadata(step, 1, f.batch.attention.rows);
     f.hidden               = target_hidden(f.batch);
     const bool read_drafts = !f.decision;
-    if (graphs) {
+    if (graphs && work.allow_graph) {
         const auto& graph_route =
             f.graph_route.emplace(f.physical.shape, route.verify_width, route.mtp_steps,
                                   route.head_columns, route.graph_entry);

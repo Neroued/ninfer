@@ -7,6 +7,7 @@
 namespace ninfer::models::glm5next {
 
 struct RuntimeTypes {
+    static constexpr bool supports_cluster = true;
     using ModelDefinition   = glm5next::ModelDefinition;
     using ModelShard        = glm5next::ModelShard;
     using Parameters        = execution::Parameters;

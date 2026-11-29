@@ -358,7 +358,9 @@ std::optional<runtime::ExecutionTicket> Session::start_prefill(SequenceHandle h,
 
 std::optional<runtime::ExecutionTicket>
 Session::start_prefill(std::span<const SequenceHandle> members,
-                       std::span<const runtime::PrefillGrant> grants) {
+                       std::span<const runtime::PrefillGrant> grants,
+                       runtime::PrefillStepHints hints) {
+    (void)hints;
     return impl_->start_prefill(members, grants);
 }
 
@@ -368,8 +370,21 @@ std::optional<runtime::ExecutionTicket> Session::start_replay(SequenceHandle h) 
 
 std::optional<runtime::ExecutionTicket>
 Session::start_decode(std::span<const SequenceHandle> h, std::span<const runtime::RoundBudget> b,
-                      std::span<const std::uint8_t> c) {
-    return start_decode_round(h, {.budgets = b}, c);
+                      std::span<const std::uint8_t> c, runtime::DecodeStepHints hints) {
+    speculative::DecodeRoundRequest req;
+    req.budgets          = b;
+    req.max_draft_tokens = hints.max_draft_tokens;
+    return start_decode_round(h, req, c);
+}
+
+std::span<const std::uint32_t> Session::decode_graph_rows() const noexcept {
+    if (!impl_ || !impl_->plan.batch_execution) return {};
+    return impl_->plan.batch_execution->graph_rows();
+}
+
+std::optional<runtime::ExecutionTicket>
+Session::start_zero_source(bool, std::uint32_t) {
+    throw std::logic_error("Qwen3.5 does not support distributed ZeroSource steps");
 }
 
 std::optional<runtime::ExecutionTicket>

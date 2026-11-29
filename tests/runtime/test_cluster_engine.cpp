@@ -772,7 +772,8 @@ struct MockSession {
     }
 
     [[nodiscard]] std::optional<ExecutionTicket>
-    start_prefill(std::span<const SequenceId> members, std::span<const PrefillGrant>) {
+    start_prefill(std::span<const SequenceId> members, std::span<const PrefillGrant>,
+                  PrefillStepHints = {}) {
         auto res = exec_->try_reserve(FrameKind::Compute);
         if (!res) return std::nullopt;
         MockWork w;
@@ -796,7 +797,7 @@ struct MockSession {
 
     [[nodiscard]] std::optional<ExecutionTicket>
     start_decode(std::span<const SequenceId> members, std::span<const RoundBudget>,
-                 std::span<const std::uint8_t>) {
+                 std::span<const std::uint8_t> = {}, DecodeStepHints = {}) {
         auto res = exec_->try_reserve(FrameKind::Compute);
         if (!res) return std::nullopt;
         MockWork w;
@@ -811,12 +812,15 @@ struct MockSession {
         return ticket;
     }
 
+    [[nodiscard]] std::span<const std::uint32_t> decode_graph_rows() const noexcept { return {}; }
+
     [[nodiscard]] std::optional<ExecutionTicket>
     start_control(std::span<const SequenceId>, std::span<const TokenId>, std::uint32_t) {
         return std::nullopt;
     }
 
-    [[nodiscard]] std::optional<ExecutionTicket> start_zero_source(bool auto_retire) {
+    [[nodiscard]] std::optional<ExecutionTicket>
+    start_zero_source(bool auto_retire = true, std::uint32_t = 0) {
         auto res = exec_->try_reserve(FrameKind::Compute);
         if (!res) return std::nullopt;
         MockWork w;

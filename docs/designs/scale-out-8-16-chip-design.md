@@ -1,4 +1,6 @@
-# NInfer 面向 8/16 芯高性能推理的平台无关调度与扩展契约设计
+# NInfer 面向 8/16 芯高性能推理的平台无关调度与扩展契约设计（已由 V2 取代）
+
+> **状态提示**：本设计文档已被 [multi-gpu-engine-v2-plan.md](multi-gpu-engine-v2-plan.md) 正式取代。旧文档中的“原则 #1（封杀 AG+RS、锁死平铺 L2 A2A 唯一基线）”与默认强开 TBO 假设已废止，新实施与接口边界以 V2 文档及 [multi_gpu_engine_v2_requirements_and_split.md](multi_gpu_engine_v2_requirements_and_split.md) 为准。
 
 > **文档定位**：继 Phase 1 引擎从零重构（见 [multi-gpu-engine-architecture.md](multi-gpu-engine-architecture.md)，已在 `refactor/multi-gpu-engine` 分支完成并在 RTX 5090 / 双机 DGX Spark 通过性能验收）之后的 **Phase 2 架构设计、平台解耦边界、实施优先级与双环境验证规范**。  
 > **核心目标**：在当前开发环境（单机 RTX 5090 + 双机 DGX Spark + CPU 仿真）完成所有**平台无关的调度策略、控制面编排、通用并行规划与下层稳定 SPI 契约**；未来切入真实 **8 芯 / 2×8 16 芯目标硬件平台** 时，只需填装目标平台的算子内核与通信后端，**引擎调度、路由、控制面与模型编排零重写**。

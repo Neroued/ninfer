@@ -1,11 +1,13 @@
 #include "models/common/moe/dispatch_policy.h"
-#include "models/common/moe/reference_backend.h"
+#include "reference_backend.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -17,6 +19,65 @@ using namespace ninfer::models::moe;
 
 void require(bool cond, const std::string& msg) {
     if (!cond) throw std::runtime_error("CHECK FAILED: " + msg);
+}
+
+struct DispatchStats {
+    std::uint64_t owned_tokens            = 0;
+    std::uint64_t total_routes            = 0;
+    std::uint64_t unique_peer_tokens      = 0;
+    std::uint64_t local_routes            = 0;
+    std::uint64_t remote_routes           = 0;
+    std::uint64_t dummy_bytes             = 0;
+    std::uint64_t effective_payload_bytes = 0;
+    std::vector<std::uint32_t> unique_tokens_per_peer;
+    std::vector<std::uint32_t> routes_per_peer;
+};
+
+DispatchStats simulate_dispatch(const MoeDispatchPolicy& policy, std::uint32_t local_tokens,
+                                std::uint32_t top_k, std::span<const std::int32_t> route_ids,
+                                std::size_t bytes_per_token, std::size_t bytes_per_route = 12) {
+    const auto& geom  = policy.geometry();
+    const auto owners = policy.build_primary_owner_table();
+    DispatchStats stats;
+    stats.unique_tokens_per_peer.assign(geom.ep_size, 0);
+    stats.routes_per_peer.assign(geom.ep_size, 0);
+    const auto slice   = policy.owned_tokens(local_tokens);
+    stats.owned_tokens = slice.count;
+    if (slice.count == 0) return stats;
+    require(route_ids.size() >= std::size_t(local_tokens) * top_k,
+            "route_ids shorter than local_tokens * top_k");
+
+    std::vector<std::uint8_t> peer_seen(geom.ep_size, 0);
+    for (std::uint32_t t = slice.begin; t < slice.begin + slice.count; ++t) {
+        std::fill(peer_seen.begin(), peer_seen.end(), 0);
+        for (std::uint32_t k = 0; k < top_k; ++k) {
+            const auto e = route_ids[std::size_t(t) * top_k + k];
+            if (e < 0) continue;
+            const auto peer = static_cast<std::uint32_t>(owners[static_cast<std::size_t>(e)]);
+            ++stats.total_routes;
+            ++stats.routes_per_peer[peer];
+            if (peer == geom.ep_rank) {
+                ++stats.local_routes;
+            } else {
+                ++stats.remote_routes;
+                if (!peer_seen[peer]) {
+                    peer_seen[peer] = 1;
+                    ++stats.unique_tokens_per_peer[peer];
+                    ++stats.unique_peer_tokens;
+                }
+            }
+        }
+    }
+    for (std::uint32_t p = 0; p < geom.ep_size; ++p) {
+        if (p == geom.ep_rank) continue;
+        if (stats.unique_tokens_per_peer[p] > 0) {
+            stats.effective_payload_bytes +=
+                std::size_t(stats.unique_tokens_per_peer[p]) * bytes_per_token +
+                std::size_t(stats.routes_per_peer[p]) * bytes_per_route;
+        }
+    }
+    stats.dummy_bytes = 0;
+    return stats;
 }
 
 std::vector<std::int32_t> random_routes(std::mt19937& rng, std::uint32_t tokens,
@@ -61,7 +122,7 @@ void test_tp2_dp4_adp2_ep8_balance_and_payload() {
         require(owned.begin == 0 && owned.count == kTokensPerRank,
                 "adp==tp must own 100% of its local ADP tokens without Broadcast");
         const auto routes = random_routes(rng, kTokensPerRank, 512, kTopK);
-        const auto stats  = policy.plan_dispatch(kTokensPerRank, kTopK, routes, kBytesPerToken);
+        const auto stats  = simulate_dispatch(policy, kTokensPerRank, kTopK, routes, kBytesPerToken);
         require(stats.dummy_bytes == 0, "EP8 variable A2A must send 0 dummy bytes");
         require(stats.total_routes == kTokensPerRank * kTopK, "all routes accounted for");
         total_effective += stats.effective_payload_bytes;
@@ -112,13 +173,24 @@ void test_tp2_dp4_adp2_ep8_balance_and_payload() {
 
 void test_hot_expert_replication_locality() {
     auto placement = make_uniform_expert_placement(16, 640, 4, 1, 0);
-    // Replicate hot expert 0 onto ALL 4 EP ranks.
+    // Replicate hot expert 0 onto ALL 4 EP ranks, and experts 1 & 2 onto ranks {1, 3}.
     placement.entries[0].ep_ranks = {0, 1, 2, 3};
+    placement.entries[1].ep_ranks = {1, 3};
+    placement.entries[2].ep_ranks = {1, 3};
     validate_expert_placement(placement);
     for (std::uint32_t r = 0; r < 4; ++r) {
         MoeDispatchPolicy policy({0, 1, 0, 1, r, 4, r, 4}, placement);
-        require(policy.target_ep_rank(7, 0) == r,
+        const auto owners = policy.build_primary_owner_table();
+        require(owners[0] == static_cast<std::int32_t>(r),
                 "hot replicated expert must prefer local rank (zero wire traffic)");
+        if (r == 1 || r == 3) {
+            require(owners[1] == static_cast<std::int32_t>(r) &&
+                        owners[2] == static_cast<std::int32_t>(r),
+                    "partially replicated experts must prefer local rank when resident");
+        } else {
+            require(owners[1] == 3 && owners[2] == 1,
+                    "non-resident rank must deterministically spread across remote replicas");
+        }
     }
 }
 

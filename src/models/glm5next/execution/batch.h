@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/kda_replay_records.h"
+#include "core/linear_replay_records.h"
 #include "models/common/parallel.h"
 #include "ninfer/ops/ragged.h"
 

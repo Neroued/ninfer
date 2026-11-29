@@ -1,5 +1,4 @@
-#include "core/gdn_replay_records.h"
-#include "core/kda_replay_records.h"
+#include "core/linear_replay_records.h"
 #include "core/buffer.h"
 #include "core/linear_attention_state.h"
 
@@ -78,7 +77,7 @@ int compact_widths(const Layout& maximum,
     return failures;
 }
 
-using GdnAccess = ninfer::detail::GdnReplayRecordAccess;
+using GdnAccess = ninfer::detail::LinearReplayRecordAccess;
 
 int compact_gdn_widths(const ninfer::GdnReplayRecordLayout& maximum) {
     int failures = compact_widths(maximum, {{&ninfer::GdnReplayRecordLayout::conv, 1}});
@@ -104,7 +103,7 @@ int compact_gdn_widths(const ninfer::GdnReplayRecordLayout& maximum) {
     return failures;
 }
 
-using KdaAccess = ninfer::detail::KdaReplayRecordAccess;
+using KdaAccess = ninfer::detail::LinearReplayRecordAccess;
 
 int compact_kda_widths(const ninfer::KdaReplayRecordLayout& maximum) {
     int failures = compact_widths(maximum, {{&ninfer::KdaReplayRecordLayout::conv, 1}});

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "models/common/batch.h"
-#include "core/kda_replay_records.h"
+#include "core/linear_replay_records.h"
 #include "models/glm5next/execution_shape.h"
 #include "models/glm5next/state/context.h"
 

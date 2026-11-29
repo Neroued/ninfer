@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/gdn_replay_records.h"
+#include "core/linear_replay_records.h"
 #include "models/qwen4_exp/config.h"
 
 namespace ninfer::models::qwen4_exp {

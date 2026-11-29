@@ -1,7 +1,6 @@
 #include "ninfer/ops/moe_ep.h"
 
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <stdexcept>
 
@@ -89,55 +88,6 @@ __global__ void pack_unique_device_bf16_kernel(const __nv_bfloat16* x_bf16,
     auto* dst_v                 = reinterpret_cast<uint4*>(dst);
     for (std::uint32_t i = threadIdx.x; i < vec_cnt; i += blockDim.x) dst_v[i] = src_v[i];
     for (std::uint32_t h = vec_cnt * 8U + threadIdx.x; h < hidden; h += blockDim.x) dst[h] = src[h];
-}
-
-__global__ void pack_unique_device_fp8_kernel(const __nv_bfloat16* x_bf16,
-                                              const std::int32_t* unique_to_token,
-                                              const EpDeviceMeta* meta, std::byte* send_buf,
-                                              std::byte* recv_buf, std::size_t peer_stride,
-                                              std::uint32_t hidden, std::uint32_t owned_count,
-                                              std::uint32_t ep_rank, std::uint32_t ep_size) {
-    const std::uint32_t p = blockIdx.y;
-    const std::uint32_t u = blockIdx.x;
-    if (p >= ep_size || u >= meta->send_unique[p]) return;
-    const std::uint32_t t       = static_cast<std::uint32_t>(unique_to_token[p * owned_count + u]);
-    const __nv_bfloat16* src    = x_bf16 + std::size_t(t) * hidden;
-    const std::uint32_t groups  = (hidden + 127U) / 128U;
-    const std::size_t tok_bytes = std::size_t(hidden) + std::size_t(groups) * sizeof(float);
-    std::byte* base             = ((p == ep_rank) ? recv_buf : send_buf) + std::size_t(p) * peer_stride +
-                                  sizeof(EpWireHeader);
-    auto* dst_base              = reinterpret_cast<std::uint8_t*>(base) + std::size_t(u) * tok_bytes;
-    auto* dst_scales            = reinterpret_cast<float*>(dst_base + hidden);
-    const std::uint32_t warp    = threadIdx.x >> 5;
-    const std::uint32_t lane    = threadIdx.x & 31;
-    const std::uint32_t warps   = blockDim.x >> 5;
-    for (std::uint32_t g = warp; g < groups; g += warps) {
-        const std::uint32_t h0 = g * 128U;
-        float vals[4]          = {0.0f, 0.0f, 0.0f, 0.0f};
-        float amax             = 0.0f;
-#pragma unroll
-        for (std::uint32_t j = 0; j < 4; ++j) {
-            const std::uint32_t h = h0 + lane * 4U + j;
-            if (h < hidden) {
-                vals[j] = __bfloat162float(src[h]);
-                amax    = fmaxf(amax, fabsf(vals[j]));
-            }
-        }
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, off));
-        const float scale = fmaxf(amax / 448.0f, 1e-12f);
-        const float inv   = 1.0f / scale;
-        if (lane == 0) dst_scales[g] = scale;
-#pragma unroll
-        for (std::uint32_t j = 0; j < 4; ++j) {
-            const std::uint32_t h = h0 + lane * 4U + j;
-            if (h < hidden) {
-                dst_base[h] = static_cast<std::uint8_t>(
-                    __nv_cvt_float_to_fp8(vals[j] * inv, __NV_SATFINITE, __NV_E4M3));
-            }
-        }
-    }
 }
 
 __global__ void pack_routes_device_kernel(const std::int32_t* route_ids, const float* route_weights,
@@ -229,34 +179,6 @@ __global__ void unpack_routed_tokens_device_bf16_kernel(
     for (std::uint32_t h = vecs * 8U + threadIdx.x; h < hidden; h += blockDim.x) dst[h] = src[h];
 }
 
-__global__ void unpack_routed_tokens_device_fp8_kernel(
-    const std::byte* recv_buf, std::size_t peer_stride, const EpDeviceMeta* meta,
-    std::uint32_t ep_size, std::uint32_t hidden, std::uint32_t top_k, std::uint32_t recv_cap,
-    std::uint32_t* token_route_cursor, __nv_bfloat16* x_recv_bf16, std::int32_t* recv_route_ids,
-    float* recv_route_weights) {
-    const std::uint32_t g_u = blockIdx.x;
-    if (g_u >= recv_cap) return;
-    for (std::uint32_t k = threadIdx.x; k < top_k; k += blockDim.x) {
-        recv_route_ids[std::size_t(g_u) * top_k + k]     = -1;
-        recv_route_weights[std::size_t(g_u) * top_k + k] = 0.0f;
-    }
-    if (g_u >= meta->unique_offsets[ep_size]) return;
-    if (threadIdx.x == 0) token_route_cursor[g_u] = 0U;
-    const std::uint32_t p       = find_offset_peer(meta->unique_offsets, ep_size, g_u);
-    const std::uint32_t u       = g_u - meta->unique_offsets[p];
-    const std::uint32_t groups  = (hidden + 127U) / 128U;
-    const std::size_t tok_bytes = std::size_t(hidden) + std::size_t(groups) * sizeof(float);
-    const std::byte* base       = recv_buf + std::size_t(p) * peer_stride + sizeof(EpWireHeader);
-    const auto* src_base        = reinterpret_cast<const std::uint8_t*>(base) + std::size_t(u) * tok_bytes;
-    const auto* src_scales      = reinterpret_cast<const float*>(src_base + hidden);
-    auto* dst                   = x_recv_bf16 + std::size_t(g_u) * hidden;
-    for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
-        const float s = src_scales[h >> 7];
-        const float v = __half2float(__nv_cvt_fp8_to_halfraw(src_base[h], __NV_E4M3)) * s;
-        dst[h]        = __float2bfloat16_rn(v);
-    }
-}
-
 __global__ void scatter_recv_routes_device_kernel(
     const std::byte* recv_buf, std::size_t peer_stride, const EpDeviceMeta* meta,
     std::size_t tok_wire, std::uint32_t ep_size, std::uint32_t top_k,
@@ -278,20 +200,19 @@ __global__ void scatter_recv_routes_device_kernel(
 }
 
 __global__ void combine_outputs_bf16_device_kernel(
-    const __nv_bfloat16* shared_out, const float* shared_coeff,
-    const __nv_bfloat16* local_partial_bf16, const EpDeviceMeta* meta, const std::byte* recv_buf,
-    std::size_t peer_stride, const std::int32_t* peer_token_index, __nv_bfloat16* output,
-    std::uint32_t hidden, std::uint32_t local_tokens, std::uint32_t owned_begin,
-    std::uint32_t owned_count, std::uint32_t ep_rank, std::uint32_t ep_size, bool add_residual) {
+    const __nv_bfloat16* shared_out, const __nv_bfloat16* local_partial_bf16,
+    const EpDeviceMeta* meta, const std::byte* recv_buf, std::size_t peer_stride,
+    const std::int32_t* peer_token_index, __nv_bfloat16* output, std::uint32_t hidden,
+    std::uint32_t local_tokens, std::uint32_t owned_begin, std::uint32_t owned_count,
+    std::uint32_t ep_rank, std::uint32_t ep_size, bool add_residual) {
     const std::uint32_t t = blockIdx.x;
     if (t >= local_tokens) return;
-    const float sh_c              = shared_out ? (shared_coeff ? shared_coeff[t] : 1.0f) : 0.0f;
-    const bool is_owned           = (t >= owned_begin && t < owned_begin + owned_count);
-    const std::uint32_t idx       = is_owned ? (t - owned_begin) : 0U;
-    const std::uint32_t loc_base  = meta->unique_offsets[ep_rank];
-    const std::size_t base        = std::size_t(t) * hidden;
+    const bool is_owned          = (t >= owned_begin && t < owned_begin + owned_count);
+    const std::uint32_t idx      = is_owned ? (t - owned_begin) : 0U;
+    const std::uint32_t loc_base = meta->unique_offsets[ep_rank];
+    const std::size_t base       = std::size_t(t) * hidden;
     for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
-        float acc = shared_out ? sh_c * __bfloat162float(shared_out[base + h]) : 0.0f;
+        float acc = shared_out ? __bfloat162float(shared_out[base + h]) : 0.0f;
         if (is_owned) {
             for (std::uint32_t p = 0; p < ep_size; ++p) {
                 const std::int32_t u = peer_token_index[p * owned_count + idx];
@@ -320,13 +241,13 @@ void ep_prepare_dispatch_device(const void* x_bf16, const std::int32_t* route_id
                                 EpDeviceMeta* meta, std::uint32_t hidden,
                                 std::uint32_t owned_begin, std::uint32_t owned_count,
                                 std::uint32_t top_k, std::uint32_t ep_rank, std::uint32_t ep_size,
-                                EpWireCompression compression, CudaExecutionView execution) {
+                                CudaExecutionView execution) {
     if (!ep_size || ep_size > kEpMaxPeers)
         throw std::invalid_argument("ep_prepare_dispatch_device: ep_size out of range");
-    const auto stream        = execution.stream();
-    const std::size_t tok_w  = ep_wire_token_bytes(hidden, compression);
-    auto* send_b             = static_cast<std::byte*>(send_buf);
-    auto* recv_b             = static_cast<std::byte*>(recv_buf);
+    const auto stream       = execution.stream();
+    const std::size_t tok_w = ep_wire_token_bytes(hidden);
+    auto* send_b            = static_cast<std::byte*>(send_buf);
+    auto* recv_b            = static_cast<std::byte*>(recv_buf);
 
     init_dispatch_meta_kernel<<<1, 32, 0, stream>>>(meta, ep_size);
     CUDA_CHECK(cudaGetLastError());
@@ -341,15 +262,9 @@ void ep_prepare_dispatch_device(const void* x_bf16, const std::int32_t* route_id
     CUDA_CHECK(cudaGetLastError());
     if (owned_count > 0) {
         const dim3 tok_grid(owned_count, ep_size);
-        if (compression == EpWireCompression::Fp8Group128) {
-            pack_unique_device_fp8_kernel<<<tok_grid, 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(x_bf16), unique_to_token, meta, send_b, recv_b,
-                peer_stride, hidden, owned_count, ep_rank, ep_size);
-        } else {
-            pack_unique_device_bf16_kernel<<<tok_grid, 256, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(x_bf16), unique_to_token, meta, send_b, recv_b,
-                peer_stride, hidden, owned_count, ep_rank, ep_size);
-        }
+        pack_unique_device_bf16_kernel<<<tok_grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x_bf16), unique_to_token, meta, send_b, recv_b,
+            peer_stride, hidden, owned_count, ep_rank, ep_size);
         CUDA_CHECK(cudaGetLastError());
         const std::uint32_t total_slots = owned_count * top_k;
         pack_routes_device_kernel<<<(total_slots + 255U) / 256U, 256, 0, stream>>>(
@@ -361,29 +276,22 @@ void ep_prepare_dispatch_device(const void* x_bf16, const std::int32_t* route_id
 
 void ep_unpack_recv_device(const void* recv_buf, std::size_t peer_stride, EpDeviceMeta* meta,
                            std::uint32_t ep_size, std::uint32_t hidden, std::uint32_t top_k,
-                           std::uint32_t recv_cap, EpWireCompression compression,
-                           std::uint32_t* token_route_cursor, void* x_recv_bf16,
-                           std::int32_t* recv_route_ids, float* recv_route_weights,
-                           CudaExecutionView execution) {
+                           std::uint32_t recv_cap, std::uint32_t* token_route_cursor,
+                           void* x_recv_bf16, std::int32_t* recv_route_ids,
+                           float* recv_route_weights, CudaExecutionView execution) {
     if (!ep_size || ep_size > kEpMaxPeers)
         throw std::invalid_argument("ep_unpack_recv_device: ep_size out of range");
     const auto stream       = execution.stream();
-    const std::size_t tok_w = ep_wire_token_bytes(hidden, compression);
+    const std::size_t tok_w = ep_wire_token_bytes(hidden);
     const auto* recv_b      = static_cast<const std::byte*>(recv_buf);
 
     finalize_recv_meta_kernel<<<1, 1, 0, stream>>>(recv_b, peer_stride, meta, ep_size, hidden,
                                                    recv_cap);
     CUDA_CHECK(cudaGetLastError());
     if (recv_cap == 0) return;
-    if (compression == EpWireCompression::Fp8Group128) {
-        unpack_routed_tokens_device_fp8_kernel<<<recv_cap, 256, 0, stream>>>(
-            recv_b, peer_stride, meta, ep_size, hidden, top_k, recv_cap, token_route_cursor,
-            static_cast<__nv_bfloat16*>(x_recv_bf16), recv_route_ids, recv_route_weights);
-    } else {
-        unpack_routed_tokens_device_bf16_kernel<<<recv_cap, 256, 0, stream>>>(
-            recv_b, peer_stride, meta, ep_size, hidden, top_k, recv_cap, token_route_cursor,
-            static_cast<__nv_bfloat16*>(x_recv_bf16), recv_route_ids, recv_route_weights);
-    }
+    unpack_routed_tokens_device_bf16_kernel<<<recv_cap, 256, 0, stream>>>(
+        recv_b, peer_stride, meta, ep_size, hidden, top_k, recv_cap, token_route_cursor,
+        static_cast<__nv_bfloat16*>(x_recv_bf16), recv_route_ids, recv_route_weights);
     CUDA_CHECK(cudaGetLastError());
     const std::uint32_t max_routes = recv_cap * top_k;
     if (max_routes > 0) {
@@ -394,17 +302,17 @@ void ep_unpack_recv_device(const void* recv_buf, std::size_t peer_stride, EpDevi
     }
 }
 
-void ep_combine_outputs_bf16_device(const void* shared_out_bf16, const float* shared_coeff,
-                                    const void* local_partial_bf16, const EpDeviceMeta* meta,
-                                    const void* recv_buf, std::size_t peer_stride,
-                                    const std::int32_t* peer_token_index, void* output_bf16,
-                                    std::uint32_t hidden, std::uint32_t local_tokens,
-                                    std::uint32_t owned_begin, std::uint32_t owned_count,
-                                    std::uint32_t ep_rank, std::uint32_t ep_size,
-                                    MoeEpilogue epilogue, CudaExecutionView execution) {
+void ep_combine_outputs_bf16_device(const void* shared_out_bf16, const void* local_partial_bf16,
+                                    const EpDeviceMeta* meta, const void* recv_buf,
+                                    std::size_t peer_stride, const std::int32_t* peer_token_index,
+                                    void* output_bf16, std::uint32_t hidden,
+                                    std::uint32_t local_tokens, std::uint32_t owned_begin,
+                                    std::uint32_t owned_count, std::uint32_t ep_rank,
+                                    std::uint32_t ep_size, MoeEpilogue epilogue,
+                                    CudaExecutionView execution) {
     if (local_tokens == 0) return;
     combine_outputs_bf16_device_kernel<<<local_tokens, 256, 0, execution.stream()>>>(
-        static_cast<const __nv_bfloat16*>(shared_out_bf16), shared_coeff,
+        static_cast<const __nv_bfloat16*>(shared_out_bf16),
         static_cast<const __nv_bfloat16*>(local_partial_bf16), meta,
         static_cast<const std::byte*>(recv_buf), peer_stride, peer_token_index,
         static_cast<__nv_bfloat16*>(output_bf16), hidden, local_tokens, owned_begin, owned_count,

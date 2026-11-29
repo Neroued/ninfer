@@ -10,10 +10,10 @@ namespace ninfer::ops {
 namespace {
 using detail::gated_delta_net::kStateDim;
 using detail::gated_delta_net::kHostFoldRows;
-using ninfer::detail::GdnReplayRecordAccess;
+using ninfer::detail::LinearReplayRecordAccess;
 
 std::array<const Tensor*, 4> record_planes(const GdnReplayRecords& records) {
-    const auto [key, delta, alpha] = GdnReplayRecordAccess::planes(records);
+    const auto [key, delta, alpha] = LinearReplayRecordAccess::planes(records);
     return {&records.conv, &key, &delta, &alpha};
 }
 
@@ -31,7 +31,7 @@ void validate_fold_records(const GdnReplayRecords& records) {
     const std::int32_t outer = spec.layers * spec.record_capacity;
     common::operand::tensor(records.conv, DType::BF16, {spec.conv_channels, spec.width, outer}, 256,
                             kOp, "conv records", records.conv.device);
-    const auto [key, delta, alpha] = GdnReplayRecordAccess::planes(records);
+    const auto [key, delta, alpha] = LinearReplayRecordAccess::planes(records);
     common::operand::tensor(key, DType::BF16, {kStateDim, spec.qk_heads, spec.width, outer}, 256,
                             kOp, "key records", records.conv.device);
     common::operand::tensor(delta, DType::FP32, {kStateDim, spec.value_heads, spec.width, outer},

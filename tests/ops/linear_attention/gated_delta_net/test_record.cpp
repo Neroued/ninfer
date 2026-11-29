@@ -181,7 +181,7 @@ int run_case(std::int32_t value_heads, std::int32_t width, std::int32_t batch,
                                " T=" + std::to_string(width) + " B=" + std::to_string(batch);
     const auto record_output_bits = from_device<std::uint16_t>(record_out, value_elements);
     const auto [key_record, delta_record, alpha_record] =
-        ninfer::detail::GdnReplayRecordAccess::planes(layer.recurrence);
+        ninfer::detail::LinearReplayRecordAccess::planes(layer.recurrence);
     const auto key_after   = from_device<std::uint16_t>(key_record.data, qk_elements);
     const auto delta_after = from_device<std::uint32_t>(delta_record.data, value_elements);
     const auto alpha_after = from_device<std::uint32_t>(alpha_record.data, gate_elements);

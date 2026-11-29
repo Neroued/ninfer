@@ -110,8 +110,6 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
             }
         }
         scratch(ops::hc_mix_workspace_capacity_bytes(layer.moe_hc, lo, hi));
-        scratch(moe::workspace_bytes(layer.moe.math, ops::MoeEpilogue::Write, minimum, columns,
-                                     layer.moe.subset));
         if (!mtp && p.local.ep_size > p.local.size) {
             const ops::RouteProfile rprof{dimension(p.config.text.hidden),
                                           dimension(p.config.text.moe.experts),
@@ -119,6 +117,9 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
             scratch(ops::topk_softmax_route_workspace_capacity_bytes(rprof, minimum, columns));
             scratch(moe::distributed_moe_shared_workspace_bytes(
                 layer.moe.math.routed, layer.moe.math.shared, minimum, columns));
+        } else {
+            scratch(moe::workspace_bytes(layer.moe.math, ops::MoeEpilogue::Write, minimum, columns,
+                                         layer.moe.subset));
         }
         if (!mtp && offload) {
             scratch(offload->workspace_bytes(layer.moe.bank, minimum, columns, !prefill));

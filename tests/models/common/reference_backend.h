@@ -38,7 +38,7 @@ public:
         std::vector<std::uint32_t> local_expert_evals_per_rank;
     };
 
-    // Executes one coupled EP layer across all `ep_size` ranks using the exact L1 protocol.
+    // Executes one coupled EP layer across all `ep_size` ranks using the exact GPU dispatch table.
     [[nodiscard]] static ExecutionReport
     execute_cluster(std::uint32_t hidden, std::uint32_t top_k,
                     const ExpertPlacementTable& placement,
@@ -71,7 +71,8 @@ public:
             report.outputs[r].assign(std::size_t(in.tokens) * hidden, 0.0f);
             if (in.tokens == 0) continue; // Strictly never touch in.x!
             MoeDispatchPolicy policy(geometries[r], placement);
-            const auto slice = policy.owned_tokens(in.tokens);
+            const auto owners = policy.build_primary_owner_table();
+            const auto slice  = policy.owned_tokens(in.tokens);
             std::vector<std::int32_t> token_to_unique(ep_size, -1);
 
             for (std::uint32_t t = slice.begin; t < slice.begin + slice.count; ++t) {
@@ -81,7 +82,7 @@ public:
                     const auto e   = in.route_ids[idx];
                     if (e < 0) continue;
                     const float w   = in.route_weights[idx];
-                    const auto peer = policy.target_ep_rank(t, e);
+                    const auto peer = static_cast<std::uint32_t>(owners[static_cast<std::size_t>(e)]);
                     auto& pkt       = dispatch[r][peer];
                     if (token_to_unique[peer] < 0) {
                         token_to_unique[peer] = static_cast<std::int32_t>(pkt.orig_tokens.size());

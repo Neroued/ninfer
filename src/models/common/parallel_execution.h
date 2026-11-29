@@ -4,11 +4,9 @@
 #include "core/tensor.h"
 #include "ninfer/observability/execution.h"
 #include <functional>
-#include <span>
 
 namespace ninfer::distributed {
 class Group;
-struct PeerTransfer;
 } // namespace ninfer::distributed
 
 namespace ninfer::models {
@@ -38,7 +36,6 @@ struct SequenceParallelPolicy {
 
 struct ParallelBinding {
     const distributed::Group* group = nullptr;
-    std::uint32_t output_rank       = 0;
 };
 
 // Borrows the execution group's communicator. Program owns the stream and dependencies;
@@ -54,9 +51,7 @@ public:
     void gather(const Tensor&, Tensor&, CudaExecutionView);
     // Vocabulary Ops use I64 storage. Gather the same bits as unsigned records.
     void gather_unsigned_words(const Tensor&, Tensor&, CudaExecutionView);
-    void broadcast(Tensor&, CudaExecutionView);
     void broadcast(Tensor&, std::uint32_t owner, CudaExecutionView);
-    void exchange(std::span<const distributed::PeerTransfer>, CudaExecutionView);
     [[nodiscard]] bool supports_graph_gating() const noexcept;
     [[nodiscard]] CommunicationGraphWork captured_work() const;
     void record_graph(CommunicationGraphWork&, const std::function<void()>&);

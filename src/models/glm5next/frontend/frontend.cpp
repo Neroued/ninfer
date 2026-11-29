@@ -158,6 +158,10 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
     return data_ ? data_->prepare.public_stats() : PromptPreparationStats{};
 }
 
+std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
+    return data_ ? std::span<const TokenId>(data_->token_ids) : std::span<const TokenId>{};
+}
+
 const PreparedPromptData& PreparedPromptAccess::view(const PreparedPrompt& prompt) {
     if (!prompt.data_) throw std::invalid_argument("prepared prompt is empty");
     return *prompt.data_;

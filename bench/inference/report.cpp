@@ -169,6 +169,8 @@ Json summarize(std::span<const Repetition> repetitions, std::uint32_t target_bat
             total.rows += delta.rows;
             total.input_tokens += delta.input_tokens;
             total.scheduled_positions += delta.scheduled_positions;
+            total.active_wall_ns +=
+                after.executions[i].active_wall_ns - before.executions[i].active_wall_ns;
             add_exposure(total.exposure, before.executions[i].exposure,
                          after.executions[i].exposure);
         }
@@ -220,14 +222,16 @@ Json summarize(std::span<const Repetition> repetitions, std::uint32_t target_bat
             {"retirement", duration(e.exposure.retirement, has_request_maximum)},
             {"total", duration(e.exposure.total, has_request_maximum)}};
     }
+    const auto active_elapsed_ns = [](const ExecutionCounters& c) noexcept {
+        return c.active_wall_ns ? c.active_wall_ns : c.exposure.total.total_ns;
+    };
     out["prefill_tokens_per_second"] = throughput(
-        computed,
-        product::seconds(
-            execution[static_cast<std::size_t>(ExecutionKind::Prefill)].exposure.total.total_ns));
+        computed, product::seconds(
+                      active_elapsed_ns(execution[static_cast<std::size_t>(ExecutionKind::Prefill)])));
     out["decode_tokens_per_second"] = throughput(
         decode_tokens,
         product::seconds(
-            execution[static_cast<std::size_t>(ExecutionKind::Decode)].exposure.total.total_ns));
+            active_elapsed_ns(execution[static_cast<std::size_t>(ExecutionKind::Decode)])));
     out["decode_by_batch"] = decode_batches(std::move(decode), target_batch);
     for (const auto& field : kHostFields) out["host_ns"][field.name] = host.*field.member;
     out["speculative"] = {{"request_rounds", spec.rounds},

@@ -305,7 +305,7 @@ void kimi_delta_attention_replay_record(const Tensor& q, const Tensor& k, const 
     if (valid.data)
         common::operand::tensor(valid, DType::I32, {p.batch}, 4, op, "valid columns",
                                 execution.device());
-    const auto [key, delta, alpha] = ninfer::detail::KdaReplayRecordAccess::planes(records);
+    const auto [key, delta, alpha] = ninfer::detail::LinearReplayRecordAccess::planes(records);
     common::operand::tensor(key, DType::BF16, {128, p.qk_heads, p.tokens, p.batch}, 16, op,
                             "key record", execution.device());
     common::operand::tensor(delta, DType::FP32, {128, p.value_heads, p.tokens, p.batch}, 16, op,

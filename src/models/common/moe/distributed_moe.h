@@ -25,7 +25,6 @@ struct DistributedMoeConfig {
     MoeDispatchPolicy::RankGeometry geometry;
     // Per-local-layer expert placement tables (size == local_layers, or size 1 if identical).
     std::vector<ExpertPlacementTable> layer_placements;
-    ops::EpWireCompression compression = ops::EpWireCompression::Bf16;
 };
 
 struct DistributedMoeMemory {

@@ -5,7 +5,7 @@
 
 #include "core/cyclic_kv_cache.h"
 #include "core/dtype.h"
-#include "core/gdn_replay_records.h"
+#include "core/linear_replay_records.h"
 #include "core/layout.h"
 #include "core/tensor.h"
 #include "models/qwen3_5/state/decoder_state.h"

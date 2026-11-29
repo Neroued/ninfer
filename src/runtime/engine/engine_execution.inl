@@ -388,6 +388,11 @@ template <class Instance>
     scheduler_.prefill_executed(flight.lanes.front(), max_concurrency_);
     prefill_coalesce_waits_ = 0;
     last_coalesced_request_ = 0;
+    if (host_hooks_.wall_tracker) {
+        flight.wall_guard = ExecutionWallGuard(
+            host_hooks_.wall_tracker,
+            membership.is_replay ? ExecutionKind::Replay : ExecutionKind::Prefill);
+    }
     active_flights_.at(flight.ticket.frame.index).emplace(std::move(flight));
     return true;
 }
@@ -421,6 +426,9 @@ template <class Instance>
     flight.ticket = *ticket;
     for (const auto lane : flight.lanes) reserved_units_[lane].reset();
     for (const auto& member : flight.requests) member->execution_in_flight = true;
+    if (host_hooks_.wall_tracker) {
+        flight.wall_guard = ExecutionWallGuard(host_hooks_.wall_tracker, ExecutionKind::Decode);
+    }
     active_flights_.at(flight.ticket.frame.index).emplace(std::move(flight));
     return true;
 }
@@ -485,6 +493,9 @@ template <class Instance>
         control_executed_[lane] = true;
     }
     for (const auto& member : flight.requests) member->execution_in_flight = true;
+    if (host_hooks_.wall_tracker) {
+        flight.wall_guard = ExecutionWallGuard(host_hooks_.wall_tracker, ExecutionKind::Control);
+    }
     active_flights_.at(flight.ticket.frame.index).emplace(std::move(flight));
     return true;
 }

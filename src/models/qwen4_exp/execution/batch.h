@@ -3,7 +3,7 @@
 #include "models/common/vision/execution.h"
 
 #include "core/tensor.h"
-#include "core/gdn_replay_records.h"
+#include "core/linear_replay_records.h"
 #include "ninfer/ops/ragged.h"
 
 #include <variant>

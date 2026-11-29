@@ -282,22 +282,4 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
                              MoeTokenValidity validity, MemoryArena& workspace,
                              CudaExecutionView execution, const MoeExecutionHints& hints = {});
 
-struct CompactExpertGroups {
-    Tensor counts;  // Contiguous Device I32 [E]; tokens assigned to each global expert e.
-    Tensor offsets; // Contiguous Device I32 [E+1]; exclusive prefix sum of counts, offsets[E] == M.
-};
-
-// Tensor-Core compact grouped expert SwiGLU for distributed EP (zero dense unpack, zero scalar
-// fallback). For every e in [0, E) and p in [offsets[e], offsets[e+1]), computes
-// y_packed[:, p] = F_e(x_packed[:, p]). x_packed is contiguous BF16 [H, M]; y_packed is contiguous
-// FP32 or BF16 [H, M]. M == 0 is a legal zero-cost no-op (safe for ZeroSource with null x_packed).
-// Unselected experts (counts[e] == 0) never access bank weights or index entries.
-[[nodiscard]] std::size_t
-grouped_expert_swiglu_workspace_capacity_bytes(const RoutedSwiGLUProfile& profile,
-                                               DType output_type,
-                                               std::int32_t max_grouped_tokens);
-void grouped_expert_swiglu(const Tensor& x_packed, const RoutedSwiGLUProfile& profile,
-                           const CudaSwiGLUExperts& experts, const CompactExpertGroups& groups,
-                           Tensor& y_packed, MemoryArena& workspace, CudaExecutionView execution);
-
 } // namespace ninfer::ops

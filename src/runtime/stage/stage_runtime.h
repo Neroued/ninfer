@@ -192,14 +192,7 @@ public:
             throw std::logic_error(
                 "StageProgramRuntime supply arrived outside RunningForward/Decision phase");
         slot.last_command = command;
-        if (slot.phase == FlightPhase::Decision) {
-            if (forward_owner_ == ticket.frame.index) {
-                slot.phase = FlightPhase::RunningForward;
-            } else {
-                slot.phase = FlightPhase::QueuedForward;
-                forward_queue_.push_front(ticket.frame.index);
-            }
-        }
+        if (slot.phase == FlightPhase::Decision) { slot.phase = FlightPhase::RunningForward; }
         kernel_.supply_decision(*slot.state, command, std::move(input), events_);
         advance_all();
     }
@@ -381,10 +374,6 @@ private:
 
                 if (outcome == ForwardStepOutcome::NeedDecision) {
                     slot.phase = FlightPhase::Decision;
-                    if constexpr (requires { kernel_.can_overlap_during_decision(*slot.state); }) {
-                        if (kernel_.can_overlap_during_decision(*slot.state))
-                            forward_owner_.reset();
-                    }
                     break;
                 }
                 if (outcome == ForwardStepOutcome::AwaitResult) {

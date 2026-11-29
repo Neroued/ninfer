@@ -65,7 +65,7 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
         const auto gid = topology.role_group("tensor", identity.rank);
         if (!gid) throw std::invalid_argument("GLM5Next tensor group is absent");
         const auto& group = topology.group(*gid);
-        binding_          = {&communication.group(group.id), group.index(rep.output_rank)};
+        binding_          = {&communication.group(group.id)};
     }
 }
 

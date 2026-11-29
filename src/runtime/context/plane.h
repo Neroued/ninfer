@@ -16,7 +16,6 @@ namespace ninfer::runtime::context_plane {
 // Decoupled KV/Context Plane boundaries (R7.3):
 //   1. LogicalPrefixCatalog — replica-local prefix index & read-only routing summary
 //   2. PhysicalPoolBacking  — Device tier + optional Host tier storage accounting
-//   3. KvTransferPlane      — intra-replica peer migration & future PD-disaggregation hook
 
 enum class StorageTier : std::uint8_t { Device = 0, Host = 1 };
 
@@ -115,61 +114,6 @@ private:
     std::uint64_t revision_   = 1;
     std::unordered_map<PrefixKey, StorageTier, PrefixKeyHash> entries_;
     std::unordered_map<std::uint32_t, std::uint32_t> frontier_counts_;
-};
-
-// Forward-compatible KV transfer plane contract for intra-replica peer migration and future
-// Prefill -> Decode (PD) disaggregation across nodes.
-struct KvTransferEndpoint {
-    std::uint32_t node_id    = 0;
-    std::uint32_t replica_id = 0;
-    std::uint32_t rank_id    = 0;
-    StorageTier tier         = StorageTier::Device;
-    friend bool operator==(const KvTransferEndpoint&, const KvTransferEndpoint&) = default;
-};
-
-struct KvTransferCapabilities {
-    bool supports_intra_replica_peer = false;
-    bool supports_cross_replica_pd   = false;
-    bool supports_rdma_zero_copy     = false;
-    std::size_t max_in_flight_bytes  = 0;
-};
-
-struct KvBlockTransferRequest {
-    std::uint64_t transfer_id = 0;
-    KvTransferEndpoint source;
-    KvTransferEndpoint destination;
-    std::uint64_t logical_prefix_digest = 0;
-    std::uint32_t token_begin           = 0;
-    std::uint32_t token_count           = 0;
-    std::size_t payload_bytes           = 0;
-};
-
-enum class KvTransferState : std::uint8_t { Pending, InFlight, Completed, Failed, Cancelled };
-
-struct KvTransferStatus {
-    std::uint64_t transfer_id = 0;
-    KvTransferState state     = KvTransferState::Pending;
-    std::size_t transferred_bytes = 0;
-    std::string error;
-};
-
-class KvTransferPlane {
-public:
-    virtual ~KvTransferPlane() = default;
-
-    [[nodiscard]] virtual KvTransferCapabilities capabilities() const noexcept = 0;
-    [[nodiscard]] virtual std::uint64_t submit(const KvBlockTransferRequest& request) = 0;
-    [[nodiscard]] virtual KvTransferStatus query(std::uint64_t transfer_id) const = 0;
-    virtual void cancel(std::uint64_t transfer_id) = 0;
-};
-
-// Default local-only transfer plane when cross-node PD disaggregation is not configured.
-class NullKvTransferPlane final : public KvTransferPlane {
-public:
-    [[nodiscard]] KvTransferCapabilities capabilities() const noexcept override { return {}; }
-    [[nodiscard]] std::uint64_t submit(const KvBlockTransferRequest&) override;
-    [[nodiscard]] KvTransferStatus query(std::uint64_t transfer_id) const override;
-    void cancel(std::uint64_t) override {}
 };
 
 } // namespace ninfer::runtime::context_plane

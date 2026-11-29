@@ -103,22 +103,9 @@ void ParallelExecution::gather_unsigned_words(const Tensor& source, Tensor& dest
     gather(local, gathered, cuda);
 }
 
-void ParallelExecution::broadcast(Tensor& value, CudaExecutionView cuda) {
-    broadcast(value, binding_.output_rank, cuda);
-}
-
 void ParallelExecution::broadcast(Tensor& value, std::uint32_t owner, CudaExecutionView cuda) {
 #if NINFER_ENABLE_DISTRIBUTED
     ops::broadcast(value, owner, *binding_.group, cuda);
-#else
-    throw std::logic_error("distributed execution was not built");
-#endif
-}
-
-void ParallelExecution::exchange(std::span<const distributed::PeerTransfer> transfers,
-                                 CudaExecutionView execution) {
-#if NINFER_ENABLE_DISTRIBUTED
-    binding_.group->exchange(transfers, execution);
 #else
     throw std::logic_error("distributed execution was not built");
 #endif

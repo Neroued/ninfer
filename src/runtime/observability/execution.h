@@ -3,6 +3,9 @@
 #include "ninfer/observability/execution.h"
 #include "runtime/observability/snapshot.h"
 
+#include <array>
+#include <memory>
+#include <mutex>
 #include <utility>
 
 namespace ninfer::runtime {
@@ -48,5 +51,90 @@ decltype(auto) observe_host_call(std::uint64_t& counter, Call&& call) {
 
     return std::forward<Call>(call)();
 }
+
+// Tracks monotonic union-of-intervals active wall time per ExecutionKind across concurrent
+// replicas (DP) and overlapped pipeline flights (PP).
+class ExecutionWallTracker {
+public:
+    void begin(ExecutionKind kind, std::uint64_t now_ns) noexcept {
+        std::lock_guard lock(mutex_);
+        auto& state = kinds_[static_cast<std::size_t>(kind)];
+        if (state.active++ == 0) state.active_since_ns = now_ns;
+    }
+
+    void end(ExecutionKind kind, std::uint64_t now_ns) noexcept {
+        std::lock_guard lock(mutex_);
+        auto& state = kinds_[static_cast<std::size_t>(kind)];
+        if (state.active == 0) return;
+        if (--state.active == 0 && now_ns > state.active_since_ns) {
+            state.accumulated_ns += now_ns - state.active_since_ns;
+        }
+    }
+
+    [[nodiscard]] std::uint64_t elapsed_ns(ExecutionKind kind, std::uint64_t now_ns) const noexcept {
+        std::lock_guard lock(mutex_);
+        const auto& state = kinds_[static_cast<std::size_t>(kind)];
+        std::uint64_t ns  = state.accumulated_ns;
+        if (state.active > 0 && now_ns > state.active_since_ns) ns += now_ns - state.active_since_ns;
+        return ns;
+    }
+
+    void reset() noexcept {
+        std::lock_guard lock(mutex_);
+        const auto now = observation_time_ns();
+        for (auto& state : kinds_) {
+            state.accumulated_ns  = 0;
+            state.active_since_ns = state.active > 0 ? now : 0;
+        }
+    }
+
+private:
+    struct KindState {
+        std::uint32_t active          = 0;
+        std::uint64_t active_since_ns = 0;
+        std::uint64_t accumulated_ns  = 0;
+    };
+
+    mutable std::mutex mutex_;
+    std::array<KindState, static_cast<std::size_t>(ExecutionKind::Count)> kinds_{};
+};
+
+class ExecutionWallGuard {
+public:
+    ExecutionWallGuard() noexcept = default;
+
+    ExecutionWallGuard(std::shared_ptr<ExecutionWallTracker> tracker, ExecutionKind kind) noexcept
+        : tracker_(std::move(tracker)), kind_(kind) {
+        if (tracker_) tracker_->begin(kind_, observation_time_ns());
+    }
+
+    ~ExecutionWallGuard() noexcept { reset(); }
+
+    ExecutionWallGuard(ExecutionWallGuard&& other) noexcept
+        : tracker_(std::move(other.tracker_)), kind_(other.kind_) {}
+
+    ExecutionWallGuard& operator=(ExecutionWallGuard&& other) noexcept {
+        if (this != &other) {
+            reset();
+            tracker_ = std::move(other.tracker_);
+            kind_    = other.kind_;
+        }
+        return *this;
+    }
+
+    ExecutionWallGuard(const ExecutionWallGuard&)            = delete;
+    ExecutionWallGuard& operator=(const ExecutionWallGuard&) = delete;
+
+    void reset() noexcept {
+        if (tracker_) {
+            tracker_->end(kind_, observation_time_ns());
+            tracker_.reset();
+        }
+    }
+
+private:
+    std::shared_ptr<ExecutionWallTracker> tracker_;
+    ExecutionKind kind_ = ExecutionKind::Prefill;
+};
 
 } // namespace ninfer::runtime

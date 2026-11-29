@@ -41,8 +41,6 @@ void validate_config(const DistributedMoeConfig& cfg) {
         throw std::invalid_argument("DistributedMoeConfig ep_size must be in [2, kEpMaxPeers]");
     if (cfg.layer_placements.empty())
         throw std::invalid_argument("DistributedMoeConfig requires at least one placement table");
-    if (cfg.compression == ops::EpWireCompression::Fp8Group128 && (cfg.hidden % 128U != 0))
-        throw std::invalid_argument("Fp8Group128 wire compression requires hidden % 128 == 0");
 }
 
 BufferPlan plan_buffers(const DistributedMoeConfig& cfg, const ops::RoutedSwiGLUProfile& routed) {
@@ -190,8 +188,7 @@ private:
         ops::ep_prepare_dispatch_device(hidden ? hidden->data : nullptr, route_ids_p,
                                         route_weights_p, owner_table, peer_tok_idx_p,
                                         unique_to_tok_p, send_base, recv_base, plan_.peer_stride,
-                                        meta_p, h, owned.begin, owned.count, k, self, ep,
-                                        cfg_.compression, cuda);
+                                        meta_p, h, owned.begin, owned.count, k, self, ep, cuda);
 
         // Step 3: Device-driven L2 variable All-to-All Dispatch (zero AllGather, zero Host sync,
         //         zero dummy payload bytes, 100% CUDA Graph capturable!).
@@ -220,8 +217,8 @@ private:
         auto* recv_weights_p = ptr<float>(plan_.recv_route_weights);
 
         ops::ep_unpack_recv_device(recv_base, plan_.peer_stride, meta_p, ep, h, k, recv_cap,
-                                   cfg_.compression, ptr<std::uint32_t>(plan_.token_route_cursor),
-                                   x_recv_p, recv_ids_p, recv_weights_p, cuda);
+                                   ptr<std::uint32_t>(plan_.token_route_cursor), x_recv_p,
+                                   recv_ids_p, recv_weights_p, cuda);
 
         if (recv_cap > 0) {
             Tensor x_t(MemorySpan{x_recv_p, std::size_t(recv_cap) * h * 2U, dev}, DType::BF16,
@@ -269,21 +266,15 @@ private:
             Tensor sh_out_t(MemorySpan{shared_out_p, std::size_t(local_tokens) * h * 2U, dev},
                             DType::BF16,
                             {static_cast<std::int32_t>(h), static_cast<std::int32_t>(local_tokens)});
-            if (parameters.profile.shared.clamp_limit.has_value()) {
-                ops::swiglu(*hidden, parameters.profile.shared, parameters.shared, sh_out_t,
-                            workspace, cuda);
-            } else {
-                Tensor sh_c_t(MemorySpan{shared_coeff_p,
-                                         std::size_t(local_tokens) * sizeof(float), dev},
-                              DType::FP32, {static_cast<std::int32_t>(local_tokens)});
-                ops::routed_swiglu(*hidden, parameters.profile.routed, ops::CudaSwiGLUExperts{},
-                                   ops::ExpertRoutes{},
-                                   ops::ExpertSubset{ops::ExpertSubsetKind::None, {}},
-                                   ops::ScaledSwiGLUTerm{parameters.shared, sh_c_t},
-                                   ops::MoeEpilogue::Write, sh_out_t, workspace, cuda);
-            }
+            Tensor sh_c_t(MemorySpan{shared_coeff_p, std::size_t(local_tokens) * sizeof(float), dev},
+                          DType::FP32, {static_cast<std::int32_t>(local_tokens)});
+            ops::routed_swiglu(*hidden, parameters.profile.routed, ops::CudaSwiGLUExperts{},
+                               ops::ExpertRoutes{},
+                               ops::ExpertSubset{ops::ExpertSubsetKind::None, {}},
+                               ops::ScaledSwiGLUTerm{parameters.shared, sh_c_t},
+                               ops::MoeEpilogue::Write, sh_out_t, workspace, cuda);
         }
-        ops::ep_combine_outputs_bf16_device(shared_out_p, nullptr, y_recv_p, meta_p, recv_base,
+        ops::ep_combine_outputs_bf16_device(shared_out_p, y_recv_p, meta_p, recv_base,
                                             plan_.peer_stride, peer_tok_idx_p, output->data, h,
                                             local_tokens, owned.begin, owned.count, self, ep,
                                             epilogue, cuda);
@@ -301,7 +292,7 @@ private:
 
 std::size_t distributed_moe_max_peer_bytes(const DistributedMoeConfig& cfg) {
     validate_config(cfg);
-    const std::size_t tok_wire = ops::ep_wire_token_bytes(cfg.hidden, cfg.compression);
+    const std::size_t tok_wire = ops::ep_wire_token_bytes(cfg.hidden);
     const std::size_t disp     = sizeof(ops::EpWireHeader) +
                                  ops::ep_align16(std::size_t(cfg.max_local_tokens) * tok_wire) +
                                  ops::ep_align16(std::size_t(cfg.max_local_tokens) * cfg.top_k *
@@ -320,8 +311,6 @@ std::size_t distributed_moe_shared_workspace_bytes(const ops::RoutedSwiGLUProfil
                                                    const ops::SwiGLUProfile& shared,
                                                    std::int32_t min_tokens,
                                                    std::int32_t max_tokens) {
-    if (shared.clamp_limit.has_value())
-        return ops::swiglu_workspace_capacity_bytes(shared, min_tokens, max_tokens);
     return ops::routed_swiglu_workspace_capacity_bytes(routed, shared, ops::ExpertSubsetKind::None,
                                                        DType::BF16, ops::MoeEpilogue::Write,
                                                        min_tokens, max_tokens);

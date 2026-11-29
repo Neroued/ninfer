@@ -126,6 +126,10 @@ struct ExecutionExposure {
 
 struct ExecutionCounters {
     std::uint64_t units = 0, rows = 0, input_tokens = 0, scheduled_positions = 0;
+    // Monotonic wall-clock nanoseconds during which at least one replica had an execution of this
+    // kind in flight. Equals exposure.total.total_ns for serial single-replica execution; on
+    // multi-replica DP or overlapped PP flights, avoids double-counting concurrent wall time.
+    std::uint64_t active_wall_ns = 0;
     ExecutionExposure exposure;
     ExecutionLatencyDistribution latency;
 
@@ -134,6 +138,7 @@ struct ExecutionCounters {
         rows += sample.work.rows;
         input_tokens += sample.work.input_tokens;
         scheduled_positions += sample.work.scheduled_positions;
+        active_wall_ns += sample.latency.total_ns;
         exposure.observe(sample.latency);
         latency.observe(sample.latency.total_ns);
     }

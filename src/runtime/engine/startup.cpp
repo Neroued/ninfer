@@ -1,7 +1,6 @@
 #include "runtime/engine/startup.h"
 #include "runtime/engine/startup.inl"
 #include "models/qwen3_5/startup.h"
-#include "models/qwen3_5/measurement.h"
 #include "models/qwen4_exp/startup.h"
 #include "models/glm5next/startup.h"
 #include "models/inkling2/startup.h"

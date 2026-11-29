@@ -427,8 +427,8 @@ runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame() {
     using runtime::stage::ForwardStepOutcome;
     auto& f = *compute;
     if (f.zero_source) {
-        compute_done.record(cuda.stream());
-        return ForwardStepOutcome::AutoRetire;
+        throw std::logic_error(
+            "GLM5Next ZeroSourceWork requires a coupled-EP DistributedMoeBackend (not yet wired)");
     }
     if (!f.decision_primed) {
         f.decision_primed = true;

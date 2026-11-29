@@ -1,7 +1,6 @@
 #pragma once
 
 #include "runtime/domain/execution_domain.h"
-#include "runtime/domain/scoring_domain.h"
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/instance.h"
@@ -50,11 +49,7 @@ public:
 
     ClusterEngineCore(Instance& instance, const EngineOptions& options,
                       ContextMachineCostModel context_cost)
-        : instance_(instance), max_context_(options.max_context),
-          max_concurrency_(options.max_concurrency),
-          speculative_positions_(options.speculative.backend == SpeculativeBackend::None
-                                     ? 0
-                                     : options.speculative.draft_tokens),
+        : instance_(instance),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)) {
         if (instance_.replicas.size() < 2)
             throw std::invalid_argument("ClusterEngineCore requires at least two replicas");
@@ -101,6 +96,7 @@ public:
                     auto it = domains_.find(domain_id);
                     if (it != domains_.end()) it->second->cancel(UINT32_MAX, 0);
                 };
+                hooks.wall_tracker = wall_tracker_;
                 auto core = std::make_unique<ReplicaCore>(
                     *rep, options, context_cost, typename ReplicaCore::HostedModeTag{},
                     std::move(hooks));
@@ -231,22 +227,21 @@ public:
         PrecomputedPrefixKeys prefix_keys;
         if (options.execution.allow_prefix_reuse) {
             const auto frontier = router_->frontier_snapshot();
-            if constexpr (requires { prompt.token_ids(); }) {
-                const auto toks = prompt.token_ids();
-                prefix_keys     = compute_prefix_keys_off_lock(
-                    *frontier, prompt_summary.prompt_tokens, [&](std::uint32_t f) {
-                        std::uint64_t h0 = 14695981039346656037ULL;
-                        std::uint64_t h1 = 0x9e3779b97f4a7c15ULL;
-                        const auto n = std::min<std::size_t>(f, toks.size());
-                        for (std::size_t i = 0; i < n; ++i) {
-                            const auto v = static_cast<std::uint64_t>(static_cast<std::uint32_t>(toks[i]));
-                            h0 ^= v;
-                            h0 *= 1099511628211ULL;
-                            h1 ^= v + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
-                        }
-                        return PrefixKey{.digests = {h0, h1}, .frontier = f, .domain = 0};
-                    });
-            }
+            const auto toks     = prompt.token_ids();
+            prefix_keys         = compute_prefix_keys_off_lock(
+                *frontier, prompt_summary.prompt_tokens, [&](std::uint32_t f) {
+                    std::uint64_t h0 = 14695981039346656037ULL;
+                    std::uint64_t h1 = 0x9e3779b97f4a7c15ULL;
+                    const auto n     = std::min<std::size_t>(f, toks.size());
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const auto v =
+                            static_cast<std::uint64_t>(static_cast<std::uint32_t>(toks[i]));
+                        h0 ^= v;
+                        h0 *= 1099511628211ULL;
+                        h1 ^= v + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+                    }
+                    return PrefixKey{.digests = {h0, h1}, .frontier = f, .domain = 0};
+                });
         }
 
         const std::uint64_t request_id        = next_request_id_.fetch_add(1, std::memory_order_relaxed);
@@ -325,16 +320,48 @@ public:
                                                         : EngineStatus::Ready;
         }
         agg.runtime.waiting_requests = static_cast<std::uint32_t>(rstats.central_queued);
-        bool first                   = true;
+        const auto add_transfer      = [](ContextTransferSeries& dst,
+                                     const ContextTransferSeries& src) {
+            for (std::size_t d = 0; d < dst.size(); ++d) {
+                dst[d].bytes += src[d].bytes;
+                dst[d].seconds += src[d].seconds;
+                dst[d].images += src[d].images;
+                dst[d].page_groups += src[d].page_groups;
+                dst[d].copy_operations += src[d].copy_operations;
+            }
+        };
+        const auto add_prefix = [](PrefixCacheCounters& dst, const PrefixCacheCounters& src) {
+            dst.retained += src.retained;
+            dst.published += src.published;
+            dst.released += src.released;
+            dst.reclaimed += src.reclaimed;
+            dst.adopted += src.adopted;
+            dst.reused_tokens += src.reused_tokens;
+        };
+        const auto merge_dur = [](DurationCounter& dst, const DurationCounter& src) {
+            dst.count += src.count;
+            dst.total_ns += src.total_ns;
+            dst.maximum_ns = std::max(dst.maximum_ns, src.maximum_ns);
+        };
+        const auto merge_counters = [&](ExecutionCounters& dst, const ExecutionCounters& src) {
+            dst.units += src.units;
+            dst.rows += src.rows;
+            dst.input_tokens += src.input_tokens;
+            dst.scheduled_positions += src.scheduled_positions;
+            dst.active_wall_ns += src.active_wall_ns;
+            merge_dur(dst.exposure.result, src.exposure.result);
+            merge_dur(dst.exposure.resolution, src.exposure.resolution);
+            merge_dur(dst.exposure.retirement, src.exposure.retirement);
+            merge_dur(dst.exposure.total, src.exposure.total);
+            for (std::size_t b = 0; b < dst.latency.bins.size(); ++b)
+                dst.latency.bins[b] += src.latency.bins[b];
+        };
+        bool first = true;
         for (const auto& [rep_id, core] : replica_cores_) {
             auto s = core->snapshot(options);
             if (first) {
                 agg.runtime.kv_pools = s.runtime.kv_pools;
                 agg.runtime.context_transfers.kv.resize(s.runtime.context_transfers.kv.size());
-                agg.runtime.speculative_attempted_per_position.resize(
-                    s.runtime.speculative_attempted_per_position.size());
-                agg.runtime.speculative_accepted_per_position.resize(
-                    s.runtime.speculative_accepted_per_position.size());
                 agg.decode_by_batch.resize(s.decode_by_batch.size());
                 first = false;
             } else {
@@ -357,45 +384,124 @@ public:
             agg.runtime.requests.cancelled += s.runtime.requests.cancelled;
             agg.runtime.requests.failed += s.runtime.requests.failed;
             agg.runtime.generated_tokens += s.runtime.generated_tokens;
+            agg.runtime.injected_control_tokens += s.runtime.injected_control_tokens;
+            agg.runtime.speculative_rounds += s.runtime.speculative_rounds;
+            agg.runtime.speculative_proposed_tokens += s.runtime.speculative_proposed_tokens;
+            agg.runtime.speculative_draft_tokens += s.runtime.speculative_draft_tokens;
+            agg.runtime.speculative_accepted_tokens += s.runtime.speculative_accepted_tokens;
+            agg.runtime.speculative_bypass_steps += s.runtime.speculative_bypass_steps;
+            agg.runtime.speculative_fallback_steps += s.runtime.speculative_fallback_steps;
+            agg.runtime.speculative_committed_draft_tokens +=
+                s.runtime.speculative_committed_draft_tokens;
+            if (agg.runtime.speculative_attempted_per_position.size() <
+                s.runtime.speculative_attempted_per_position.size()) {
+                agg.runtime.speculative_attempted_per_position.resize(
+                    s.runtime.speculative_attempted_per_position.size());
+            }
+            for (std::size_t i = 0; i < s.runtime.speculative_attempted_per_position.size(); ++i)
+                agg.runtime.speculative_attempted_per_position[i] +=
+                    s.runtime.speculative_attempted_per_position[i];
+            if (agg.runtime.speculative_accepted_per_position.size() <
+                s.runtime.speculative_accepted_per_position.size()) {
+                agg.runtime.speculative_accepted_per_position.resize(
+                    s.runtime.speculative_accepted_per_position.size());
+            }
+            for (std::size_t i = 0; i < s.runtime.speculative_accepted_per_position.size(); ++i)
+                agg.runtime.speculative_accepted_per_position[i] +=
+                    s.runtime.speculative_accepted_per_position[i];
             agg.runtime.computed_prefill_tokens += s.runtime.computed_prefill_tokens;
             agg.runtime.committed_decode_tokens += s.runtime.committed_decode_tokens;
             agg.runtime.prompt_tokens += s.runtime.prompt_tokens;
             agg.runtime.reused_prompt_tokens += s.runtime.reused_prompt_tokens;
             agg.runtime.decode_rounds += s.runtime.decode_rounds;
             agg.runtime.decode_row_rounds += s.runtime.decode_row_rounds;
+            agg.runtime.active_captures_completed += s.runtime.active_captures_completed;
+            agg.runtime.active_captures_aborted += s.runtime.active_captures_aborted;
+            agg.runtime.preemptions += s.runtime.preemptions;
+            agg.runtime.snapshot_restores += s.runtime.snapshot_restores;
+            agg.runtime.direct_restores += s.runtime.direct_restores;
+            agg.runtime.replay_restores += s.runtime.replay_restores;
+            agg.runtime.replayed_tokens += s.runtime.replayed_tokens;
+            agg.runtime.root_selections += s.runtime.root_selections;
+            agg.runtime.checkpoint_selections += s.runtime.checkpoint_selections;
+            agg.runtime.last_selected_frontier_tokens = std::max(
+                agg.runtime.last_selected_frontier_tokens, s.runtime.last_selected_frontier_tokens);
+            agg.runtime.state_moves += s.runtime.state_moves;
+            agg.runtime.state_forks += s.runtime.state_forks;
+            agg.runtime.materialization_state_forks += s.runtime.materialization_state_forks;
+            agg.runtime.state_restores += s.runtime.state_restores;
+            agg.runtime.pressure_spill_pages += s.runtime.pressure_spill_pages;
+            agg.runtime.partial_tail_cow_pages += s.runtime.partial_tail_cow_pages;
+            agg.runtime.state_objects += s.runtime.state_objects;
+            agg.runtime.history_objects += s.runtime.history_objects;
+            agg.runtime.actual_context_transfer_seconds +=
+                s.runtime.actual_context_transfer_seconds;
+            add_transfer(agg.runtime.context_transfers.state, s.runtime.context_transfers.state);
+            if (agg.runtime.context_transfers.kv.size() < s.runtime.context_transfers.kv.size())
+                agg.runtime.context_transfers.kv.resize(s.runtime.context_transfers.kv.size());
+            for (std::size_t i = 0; i < s.runtime.context_transfers.kv.size(); ++i)
+                add_transfer(agg.runtime.context_transfers.kv[i],
+                             s.runtime.context_transfers.kv[i]);
+            add_prefix(agg.runtime.prefix_cache.input_replay, s.runtime.prefix_cache.input_replay);
+            add_prefix(agg.runtime.prefix_cache.long_anchor, s.runtime.prefix_cache.long_anchor);
+            add_prefix(agg.runtime.prefix_cache.shared_prefix,
+                       s.runtime.prefix_cache.shared_prefix);
+            add_prefix(agg.runtime.prefix_cache.continuation, s.runtime.prefix_cache.continuation);
+            agg.runtime.context_metadata.budget_bytes += s.runtime.context_metadata.budget_bytes;
+            agg.runtime.context_metadata.allocated_bytes +=
+                s.runtime.context_metadata.allocated_bytes;
+            agg.runtime.context_metadata.reserved_bytes +=
+                s.runtime.context_metadata.reserved_bytes;
+            agg.runtime.host_work.engine_boundary_ns += s.runtime.host_work.engine_boundary_ns;
+            agg.runtime.host_work.session_call_ns += s.runtime.host_work.session_call_ns;
+            agg.runtime.host_work.executor_poll_ns += s.runtime.host_work.executor_poll_ns;
+            agg.runtime.host_work.engine_commit_output_ns +=
+                s.runtime.host_work.engine_commit_output_ns;
+            agg.runtime.host_work.engine_maintenance_ns +=
+                s.runtime.host_work.engine_maintenance_ns;
+            agg.runtime.host_work.scheduler_yield_ns += s.runtime.host_work.scheduler_yield_ns;
+            agg.runtime.host_work.executor_flush_ns += s.runtime.host_work.executor_flush_ns;
+            agg.runtime.host_work.decode_host_ns += s.runtime.host_work.decode_host_ns;
+            agg.runtime.host_work.decode_scheduler_yield_ns +=
+                s.runtime.host_work.decode_scheduler_yield_ns;
+            agg.runtime.host_work.prefill_host_ns += s.runtime.host_work.prefill_host_ns;
+            agg.runtime.host_work.prefill_scheduler_yield_ns +=
+                s.runtime.host_work.prefill_scheduler_yield_ns;
+            agg.runtime.host_work.control_host_ns += s.runtime.host_work.control_host_ns;
+            agg.runtime.host_work.control_scheduler_yield_ns +=
+                s.runtime.host_work.control_scheduler_yield_ns;
             agg.runtime.host_work.prefill_units += s.runtime.host_work.prefill_units;
             agg.runtime.host_work.control_units += s.runtime.host_work.control_units;
-            const auto merge_dur = [](DurationCounter& dst, const DurationCounter& src) {
-                dst.count += src.count;
-                dst.total_ns += src.total_ns;
-                dst.maximum_ns = std::max(dst.maximum_ns, src.maximum_ns);
-            };
-            const auto merge_counters = [&](ExecutionCounters& dst, const ExecutionCounters& src) {
-                dst.units += src.units;
-                dst.rows += src.rows;
-                dst.input_tokens += src.input_tokens;
-                dst.scheduled_positions += src.scheduled_positions;
-                merge_dur(dst.exposure.result, src.exposure.result);
-                merge_dur(dst.exposure.resolution, src.exposure.resolution);
-                merge_dur(dst.exposure.retirement, src.exposure.retirement);
-                merge_dur(dst.exposure.total, src.exposure.total);
-                for (std::size_t b = 0; b < dst.latency.bins.size(); ++b)
-                    dst.latency.bins[b] += src.latency.bins[b];
-            };
+            agg.runtime.host_work.stats_publication_ns += s.runtime.host_work.stats_publication_ns;
+            agg.runtime.host_work.stats_publication_invocations +=
+                s.runtime.host_work.stats_publication_invocations;
             for (std::size_t k = 0; k < agg.executions.size(); ++k)
                 merge_counters(agg.executions[k], s.executions[k]);
-            for (std::size_t b = 0; b < std::min(agg.decode_by_batch.size(), s.decode_by_batch.size());
-                 ++b)
+            for (std::size_t b = 0;
+                 b < std::min(agg.decode_by_batch.size(), s.decode_by_batch.size()); ++b)
                 merge_counters(agg.decode_by_batch[b], s.decode_by_batch[b]);
             agg.runtime.context_pools.insert(agg.runtime.context_pools.end(),
                                              s.runtime.context_pools.begin(),
                                              s.runtime.context_pools.end());
+            agg.runtime.context_resources.insert(agg.runtime.context_resources.end(),
+                                                 s.runtime.context_resources.begin(),
+                                                 s.runtime.context_resources.end());
+            agg.runtime.placements.insert(agg.runtime.placements.end(), s.runtime.placements.begin(),
+                                          s.runtime.placements.end());
             agg.ranks.insert(agg.ranks.end(), s.ranks.begin(), s.ranks.end());
             agg.in_flight.insert(agg.in_flight.end(), s.in_flight.begin(), s.in_flight.end());
             if (options.include_requests && s.requests) {
                 if (!agg.requests) agg.requests.emplace();
                 agg.requests->insert(agg.requests->end(), s.requests->begin(), s.requests->end());
             }
+        }
+        // Replace replica-summed active_wall_ns with exact cluster union-of-intervals wall time for
+        // compute kinds tracked across parallel DP replicas.
+        const auto wall_now = observation_time_ns();
+        for (const auto kind : {ExecutionKind::Prefill, ExecutionKind::Decode,
+                                ExecutionKind::Replay, ExecutionKind::Control}) {
+            agg.executions[static_cast<std::size_t>(kind)].active_wall_ns =
+                wall_tracker_->elapsed_ns(kind, wall_now);
         }
         if (agg.requests) {
             std::sort(agg.requests->begin(), agg.requests->end(),
@@ -445,6 +551,7 @@ public:
             cut_cv_.wait_for(lock, std::chrono::milliseconds(2));
         }
 
+        if (command.action == MeasurementAction::ResetStartup) wall_tracker_->reset();
         for (auto& [dom_id, dom] : domains_) {
             if (dom->failed()) continue;
             dom->run_on_reactor([&](std::span<std::unique_ptr<HostedReplica>> rs,
@@ -744,12 +851,10 @@ private:
     }
 
     Instance& instance_;
-    const std::uint32_t max_context_;
-    const std::uint32_t max_concurrency_;
-    const std::uint32_t speculative_positions_;
     const std::chrono::milliseconds pending_timeout_;
 
     std::unique_ptr<ClusterRouter> router_;
+    std::shared_ptr<ExecutionWallTracker> wall_tracker_ = std::make_shared<ExecutionWallTracker>();
     std::map<std::uint32_t, ReplicaCore*> replica_cores_;
     std::map<std::uint32_t, std::unique_ptr<Domain>> domains_;
 
@@ -770,7 +875,7 @@ private:
 
 // Multi-replica cluster CausalScoring core:
 // Runs serial scoring on replica 0 while dispatching matching lightweight auto_retire ZeroSource
-// steps on coupled EP peers (indices 1..M-1 within replica 0's domain) via DomainScoringCoordinator.
+// steps on coupled EP peers (indices 1..M-1 within replica 0's domain).
 template <class Instance>
 class ClusterScoringCore {
 public:
@@ -781,8 +886,7 @@ public:
     using PreparedPrompt = typename ModelContract::PreparedPrompt;
 
     explicit ClusterScoringCore(Instance& instance)
-        : instance_(instance),
-          primary_(*instance.replicas.front(), collect_coupled_peers(instance)) {}
+        : primary_(*instance.replicas.front(), collect_coupled_peers(instance)) {}
 
     ~ClusterScoringCore() noexcept { request_stop(); }
 
@@ -818,7 +922,6 @@ private:
         return peers;
     }
 
-    Instance& instance_;
     CausalScoreCore<ReplicaInst> primary_;
 };
 

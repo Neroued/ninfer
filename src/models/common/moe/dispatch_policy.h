@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -30,18 +29,6 @@ public:
     struct OwnedTokenSlice {
         std::uint32_t begin = 0;
         std::uint32_t count = 0;
-    };
-
-    struct DispatchStats {
-        std::uint64_t owned_tokens            = 0;
-        std::uint64_t total_routes            = 0;
-        std::uint64_t unique_peer_tokens      = 0;
-        std::uint64_t local_routes            = 0;
-        std::uint64_t remote_routes           = 0;
-        std::uint64_t dummy_bytes             = 0;
-        std::uint64_t effective_payload_bytes = 0;
-        std::vector<std::uint32_t> unique_tokens_per_peer;
-        std::vector<std::uint32_t> routes_per_peer;
     };
 
     MoeDispatchPolicy(RankGeometry geom, ExpertPlacementTable placement)
@@ -76,21 +63,6 @@ public:
         return {begin, count};
     }
 
-    // Selects target EP rank for (token_index, global_expert).
-    // Locality-first: if the expert is resident on this rank, always route locally (zero wire).
-    // Otherwise deterministically balance across candidate replicas by (token_index + ep_rank).
-    [[nodiscard]] std::uint32_t target_ep_rank(std::uint32_t token_index,
-                                               std::int32_t global_expert) const {
-        if (global_expert < 0 ||
-            static_cast<std::uint32_t>(global_expert) >= placement_.expert_count)
-            throw std::out_of_range("expert ID out of range in MoeDispatchPolicy");
-        const auto& owners = placement_.entries[static_cast<std::size_t>(global_expert)].ep_ranks;
-        if (owners.size() == 1) return owners[0];
-        for (auto owner : owners)
-            if (owner == geom_.ep_rank) return geom_.ep_rank;
-        return owners[(std::uint64_t(token_index) + geom_.ep_rank) % owners.size()];
-    }
-
     // Builds the single-owner expert lookup table [E] for uniform/locality-first GPU dispatch.
     // For single-owner placements, table[e] is exact; for hot-replicated placements, picks local
     // if resident, else deterministic spread by (e + ep_rank).
@@ -107,54 +79,6 @@ public:
             table[e] = static_cast<std::int32_t>(chosen);
         }
         return table;
-    }
-
-    // Plans deduplicated per-peer dispatch statistics for [T, K] route IDs (row-major [T][K]).
-    // Zero-token (ZeroSource) calls return zero routes and zero bytes without touching route_ids.
-    [[nodiscard]] DispatchStats plan_dispatch(std::uint32_t local_tokens, std::uint32_t top_k,
-                                              std::span<const std::int32_t> route_ids,
-                                              std::size_t bytes_per_token,
-                                              std::size_t bytes_per_route = 12) const {
-        DispatchStats stats;
-        stats.unique_tokens_per_peer.assign(geom_.ep_size, 0);
-        stats.routes_per_peer.assign(geom_.ep_size, 0);
-        const auto slice   = owned_tokens(local_tokens);
-        stats.owned_tokens = slice.count;
-        if (slice.count == 0) return stats;
-        if (route_ids.size() < std::size_t(local_tokens) * top_k)
-            throw std::invalid_argument("route_ids shorter than local_tokens * top_k");
-
-        std::vector<std::uint8_t> peer_seen(geom_.ep_size, 0);
-        for (std::uint32_t t = slice.begin; t < slice.begin + slice.count; ++t) {
-            std::fill(peer_seen.begin(), peer_seen.end(), 0);
-            for (std::uint32_t k = 0; k < top_k; ++k) {
-                const auto e = route_ids[std::size_t(t) * top_k + k];
-                if (e < 0) continue;
-                const auto peer = target_ep_rank(t, e);
-                ++stats.total_routes;
-                ++stats.routes_per_peer[peer];
-                if (peer == geom_.ep_rank) {
-                    ++stats.local_routes;
-                } else {
-                    ++stats.remote_routes;
-                    if (!peer_seen[peer]) {
-                        peer_seen[peer] = 1;
-                        ++stats.unique_tokens_per_peer[peer];
-                        ++stats.unique_peer_tokens;
-                    }
-                }
-            }
-        }
-        for (std::uint32_t p = 0; p < geom_.ep_size; ++p) {
-            if (p == geom_.ep_rank) continue;
-            if (stats.unique_tokens_per_peer[p] > 0) {
-                stats.effective_payload_bytes +=
-                    std::size_t(stats.unique_tokens_per_peer[p]) * bytes_per_token +
-                    std::size_t(stats.routes_per_peer[p]) * bytes_per_route;
-            }
-        }
-        stats.dummy_bytes = 0; // Variable-length A2A never pads zero-count peers!
-        return stats;
     }
 
 private:

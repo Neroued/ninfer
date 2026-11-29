@@ -26,7 +26,7 @@ void validate_fold_records(const KdaReplayRecords& records) {
     const std::int32_t outer = spec.layers * spec.record_capacity;
     common::operand::tensor(records.conv, DType::BF16, {spec.conv_channels, spec.width, outer}, 256,
                             kOp, "conv records", records.conv.device);
-    const auto [key, delta, alpha] = ninfer::detail::KdaReplayRecordAccess::planes(records);
+    const auto [key, delta, alpha] = ninfer::detail::LinearReplayRecordAccess::planes(records);
     common::operand::tensor(key, DType::BF16, {kStateDim, spec.qk_heads, spec.width, outer},
                             256, kOp, "key records", records.conv.device);
     common::operand::tensor(delta, DType::FP32, {kStateDim, spec.value_heads, spec.width, outer},
@@ -80,7 +80,7 @@ void validate_fold_rows(const KdaReplayRecords& records, LinearAttentionStateAll
                         std::span<const KdaReplayFoldRow> rows) {
     if (rows.empty() || rows.size() > static_cast<std::size_t>(records.spec.record_capacity))
         throw std::invalid_argument("kda_replay_fold: active row count is out of range");
-    const auto [key, delta, alpha] = ninfer::detail::KdaReplayRecordAccess::planes(records);
+    const auto [key, delta, alpha] = ninfer::detail::LinearReplayRecordAccess::planes(records);
     using Fields = std::array<common::operand::Blocks, 2>;
     std::vector<Fields> sources(rows.size()), destinations(rows.size());
     for (std::size_t row = 0; row < rows.size(); ++row) {
@@ -166,7 +166,7 @@ void KdaReplayFoldPlan::execute(const Tensor& source_offsets, const Tensor& dest
                                 execution.device());
     common::operand::tensor(commit_columns, DType::I32, {batch}, 4, op, "commit columns",
                             execution.device());
-    const auto [key, delta, alpha] = ninfer::detail::KdaReplayRecordAccess::planes(records_);
+    const auto [key, delta, alpha] = ninfer::detail::LinearReplayRecordAccess::planes(records_);
     for (const auto* metadata : {&source_offsets, &destination_offsets, &commit_columns})
         for (const auto* record : {&records_.conv, &key, &delta, &alpha})
             common::operand::disjoint(common::operand::range(*metadata, op),

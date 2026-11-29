@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/kda_replay_records.h"
+#include "core/linear_replay_records.h"
 #include "core/linear_attention_state.h"
 
 #include <span>

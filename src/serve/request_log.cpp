@@ -1,4 +1,6 @@
 #include "serve/request_log.h"
+#include "serve/log_format.h"
+#include "core/device_info.h"
 #include "product/statistics.h"
 #include "product/constraint_observation.h"
 #include "product/logging/pretty_format.h"
@@ -6,7 +8,6 @@
 
 #include <spdlog/logger.h>
 
-#include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -26,11 +27,10 @@ namespace ninfer::serve {
 namespace {
 
 using Json = nlohmann::json;
-
-template <class T>
-T monotonic_delta(T previous, T current) noexcept {
-    return current >= previous ? current - previous : T{};
-}
+using detail::host_active_ns;
+using detail::kv_cache_name;
+using detail::monotonic_delta;
+using detail::prefix_reuse_path_name;
 
 std::uint64_t unix_time_ms() {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -45,21 +45,6 @@ std::filesystem::path normalized_absolute_path(const std::string& value) {
     error.clear();
     path = std::filesystem::absolute(value, error);
     return error ? std::filesystem::path(value).lexically_normal() : path.lexically_normal();
-}
-
-std::string cuda_version_string(int version) {
-    if (version <= 0) { return {}; }
-    return std::to_string(version / 1000) + '.' + std::to_string((version % 1000) / 10);
-}
-
-std::string cuda_uuid_string(const cudaUUID_t& uuid) {
-    std::ostringstream out;
-    out << "GPU-" << std::hex << std::setfill('0');
-    for (int i = 0; i < 16; ++i) {
-        if (i == 4 || i == 6 || i == 8 || i == 10) { out << '-'; }
-        out << std::setw(2) << static_cast<unsigned int>(static_cast<unsigned char>(uuid.bytes[i]));
-    }
-    return out.str();
 }
 
 const char* finish_reason_name(ninfer::FinishReason reason) {
@@ -103,26 +88,12 @@ Json requested_reasoning_effort_json(const std::optional<RequestedReasoningEffor
                      : Json(nullptr);
 }
 
-const char* kv_cache_name(ninfer::KvCacheStorage storage) {
-    return ninfer::kv_cache_profile_info(storage).name;
-}
-
 const char* context_capacity_mode_name(ninfer::ContextCapacityMode mode) {
     return mode == ninfer::ContextCapacityMode::Automatic ? "auto" : "explicit";
 }
 
 const char* proposal_head_name(ninfer::ProposalHead proposal) {
     return proposal == ninfer::ProposalHead::Optimized ? "optimized" : "full";
-}
-
-const char* prefix_reuse_path_name(ninfer::PrefixReusePath path) {
-    switch (path) {
-    case ninfer::PrefixReusePath::Root:
-        return "root";
-    case ninfer::PrefixReusePath::Checkpoint:
-        return "checkpoint";
-    }
-    return "unknown";
 }
 
 Json event_base(const std::string& server_instance_id, std::uint64_t timestamp, const char* event) {
@@ -431,11 +402,6 @@ ninfer::RuntimeHostWorkStats host_work_delta(const ninfer::RuntimeHostWorkStats&
         .stats_publication_invocations = monotonic_delta(previous.stats_publication_invocations,
                                                          current.stats_publication_invocations),
     };
-}
-
-std::uint64_t host_active_ns(const ninfer::RuntimeHostWorkStats& timing) noexcept {
-    return timing.engine_boundary_ns + timing.session_call_ns + timing.executor_poll_ns +
-           timing.engine_commit_output_ns + timing.engine_maintenance_ns + timing.executor_flush_ns;
 }
 
 Json microseconds_per(std::uint64_t nanoseconds, std::uint64_t count) {
@@ -836,27 +802,18 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
 }
 
 ServerLogEnvironment query_server_log_environment(int device) {
-    ServerLogEnvironment environment;
-    environment.device               = device;
-    environment.cuda_compile_version = cuda_version_string(CUDART_VERSION);
-
-    int runtime_version = 0;
-    if (cudaRuntimeGetVersion(&runtime_version) == cudaSuccess) {
-        environment.cuda_runtime_version = cuda_version_string(runtime_version);
-    }
-    int driver_version = 0;
-    if (cudaDriverGetVersion(&driver_version) == cudaSuccess) {
-        environment.cuda_driver_version = cuda_version_string(driver_version);
-    }
-    cudaDeviceProp properties{};
-    if (cudaGetDeviceProperties(&properties, device) == cudaSuccess) {
-        environment.gpu_name                  = properties.name;
-        environment.gpu_uuid                  = cuda_uuid_string(properties.uuid);
-        environment.total_device_memory_bytes = properties.totalGlobalMem;
-        environment.compute_capability_major  = properties.major;
-        environment.compute_capability_minor  = properties.minor;
-    }
-    return environment;
+    const auto info = ninfer::query_device_environment(device);
+    return ServerLogEnvironment{
+        .device                    = info.device,
+        .gpu_name                  = info.gpu_name,
+        .gpu_uuid                  = info.gpu_uuid,
+        .total_device_memory_bytes = info.total_device_memory_bytes,
+        .compute_capability_major  = info.compute_capability_major,
+        .compute_capability_minor  = info.compute_capability_minor,
+        .cuda_compile_version      = info.cuda_compile_version,
+        .cuda_runtime_version      = info.cuda_runtime_version,
+        .cuda_driver_version       = info.cuda_driver_version,
+    };
 }
 
 JsonlRequestLog::JsonlRequestLog(std::string server_instance_id, const std::string& path,

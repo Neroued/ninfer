@@ -254,15 +254,6 @@ void test_decoupled_kv_context_plane() {
     require(backing.has_host_tier() && backing.total_free_tokens() == 200000 &&
                 backing.total_reclaimable_tokens() == 270000,
             "PhysicalPoolBacking multi-tier token accounting mismatch");
-
-    cp::NullKvTransferPlane null_plane;
-    require(!null_plane.capabilities().supports_cross_replica_pd,
-            "NullKvTransferPlane should report PD transfer disabled");
-    bool threw = false;
-    try {
-        (void)null_plane.submit({});
-    } catch (const std::logic_error&) { threw = true; }
-    require(threw, "NullKvTransferPlane::submit should reject cross-replica transfer");
 }
 
 } // namespace

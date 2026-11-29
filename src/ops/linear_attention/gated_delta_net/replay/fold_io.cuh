@@ -143,7 +143,7 @@ template <class Launcher, class Geometry, class Rows, class StateT>
 void launch_replay_fold_fixed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states, const Rows& rows,
                               int active_rows, int record_begin, cudaStream_t stream) {
-    const auto [key, delta, alpha] = ninfer::detail::GdnReplayRecordAccess::planes(records);
+    const auto [key, delta, alpha] = ninfer::detail::LinearReplayRecordAccess::planes(records);
     const FoldAccess<Geometry, Rows, StateT> access{
         static_cast<const __nv_bfloat16*>(key.data),
         static_cast<const float*>(delta.data),

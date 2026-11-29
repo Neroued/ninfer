@@ -34,14 +34,13 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
         const auto gid = topology.role_group("tensor", identity.rank);
         if (!gid) throw std::invalid_argument("Qwen4Exp tensor group is absent");
         const auto& group = topology.group(*gid);
-        binding_.tensor   = {&communication.group(group.id),
-                             request.rank.owns_head ? group.index(rep.output_rank) : 0U};
+        binding_.tensor   = {&communication.group(group.id)};
     }
     if (request.rank.owns_ple && request.rank.ple_sharded) {
         const auto gid = topology.role_group("ple", identity.rank);
         if (!gid) throw std::invalid_argument("Qwen4Exp PLE transfer group is absent");
         const auto& group = topology.group(*gid);
-        binding_.ple      = {&communication.group(group.id), 0U};
+        binding_.ple      = {&communication.group(group.id)};
     }
     if (identity.ep.size > identity.tp.size) {
         const auto gid = topology.role_group("expert", identity.rank);

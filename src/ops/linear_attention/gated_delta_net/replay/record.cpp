@@ -86,7 +86,7 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
                                    ConstStateFieldView initial_state, const Tensor& valid_columns,
                                    GdnRecurrenceRecordView records, Tensor& out,
                                    CudaExecutionView execution) {
-    const auto [key, delta, alpha] = ninfer::detail::GdnReplayRecordAccess::planes(records);
+    const auto [key, delta, alpha] = ninfer::detail::LinearReplayRecordAccess::planes(records);
     validate_replay_record(q, k, v, g, beta, scale, initial_state, valid_columns, key, delta, alpha,
                            out, execution.device());
     detail::gated_delta_net::launch_recurrent_record(q, k, v, g, beta, scale, initial_state,

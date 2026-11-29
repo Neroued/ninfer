@@ -352,7 +352,7 @@ private:
             (void)ops::GdnReplayFoldPlan(malformed, states.all_layers_view());
         });
         malformed                 = records;
-        const auto private_planes = ninfer::detail::GdnReplayRecordAccess::planes(records);
+        const auto private_planes = ninfer::detail::LinearReplayRecordAccess::planes(records);
         malformed.conv.data       = private_planes.delta.data;
         failures += must_reject("overlapping record planes", [&] {
             (void)ops::GdnReplayFoldPlan(malformed, states.all_layers_view());

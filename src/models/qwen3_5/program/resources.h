@@ -4,7 +4,7 @@
 #include "core/buffer.h"
 #include "core/context_pool.h"
 #include "core/device.h"
-#include "core/gdn_replay_records.h"
+#include "core/linear_replay_records.h"
 #include "models/common/moe/schedule.h"
 #include "models/common/vision/resources.h"
 #include "models/qwen3_5/program/frames.h"

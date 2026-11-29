@@ -26,7 +26,7 @@ constexpr ReductionCriterion state_criterion_for(DType state_dtype = DType::FP32
     return state_dtype == DType::BF16 ? ReductionCriterion{7.5e-3, 2.0e-5, 1.6e-2}
                                       : ReductionCriterion{4.0e-3, 1.0e-5, 1.2e-2};
 }
-using RecordAccess = ninfer::detail::KdaReplayRecordAccess;
+using RecordAccess = ninfer::detail::LinearReplayRecordAccess;
 
 template <class T>
 void require_words(const void* device, const std::vector<T>& expected, const char* label) {

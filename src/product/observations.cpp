@@ -107,6 +107,7 @@ void subtract_execution(ExecutionCounters& value, const ExecutionCounters& befor
     value.rows -= before.rows;
     value.input_tokens -= before.input_tokens;
     value.scheduled_positions -= before.scheduled_positions;
+    value.active_wall_ns -= before.active_wall_ns;
     for (auto field : {&ExecutionExposure::result, &ExecutionExposure::resolution,
                        &ExecutionExposure::retirement, &ExecutionExposure::total})
         subtract_duration(value.exposure.*field, before.exposure.*field);

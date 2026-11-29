@@ -1,4 +1,5 @@
 #include "serve/operational_log.h"
+#include "serve/log_format.h"
 #include "product/statistics.h"
 
 #include "product/logging/pretty_format.h"
@@ -15,6 +16,9 @@
 
 namespace ninfer::serve {
 namespace {
+
+using detail::kv_cache_name;
+using detail::prefix_reuse_path_name;
 
 const char* phase_name(RequestFailurePhase phase) noexcept {
     switch (phase) {
@@ -88,16 +92,6 @@ const char* finish_reason_name(ninfer::FinishReason reason) noexcept {
     return "unknown";
 }
 
-const char* prefix_reuse_path_name(ninfer::PrefixReusePath path) noexcept {
-    switch (path) {
-    case ninfer::PrefixReusePath::Root:
-        return "root";
-    case ninfer::PrefixReusePath::Checkpoint:
-        return "checkpoint";
-    }
-    return "unknown";
-}
-
 std::string_view requested_effort_name(const RequestLogContext& context) noexcept {
     if (context.requested_reasoning_effort)
         return requested_reasoning_effort_name(*context.requested_reasoning_effort);
@@ -113,10 +107,6 @@ const char* protocol_name(std::string_view protocol) noexcept {
     return "http";
 }
 
-const char* kv_cache_name(ninfer::KvCacheStorage storage) {
-    return ninfer::kv_cache_profile_info(storage).name;
-}
-
 void append_clause(std::ostringstream& out, std::string_view clause) { out << " | " << clause; }
 
 void append_counted_clause(std::ostringstream& out, std::string_view label, std::uint64_t count) {
@@ -130,20 +120,8 @@ std::string pretty_code(std::string_view code) {
     return result;
 }
 
-template <class T>
-T monotonic_delta(T previous, T current) noexcept {
-    return current >= previous ? current - previous : T{};
-}
-
 std::uint64_t host_active_ns(const ThroughputReport& report) noexcept {
-    const ninfer::RuntimeHostWorkStats& previous = report.previous.host_work;
-    const ninfer::RuntimeHostWorkStats& current  = report.current.host_work;
-    return monotonic_delta(previous.engine_boundary_ns, current.engine_boundary_ns) +
-           monotonic_delta(previous.session_call_ns, current.session_call_ns) +
-           monotonic_delta(previous.executor_poll_ns, current.executor_poll_ns) +
-           monotonic_delta(previous.engine_commit_output_ns, current.engine_commit_output_ns) +
-           monotonic_delta(previous.engine_maintenance_ns, current.engine_maintenance_ns) +
-           monotonic_delta(previous.executor_flush_ns, current.executor_flush_ns);
+    return detail::host_active_delta_ns(report.previous.host_work, report.current.host_work);
 }
 
 void append_failure_fields(std::ostringstream& out, const RequestFailure& failure) {

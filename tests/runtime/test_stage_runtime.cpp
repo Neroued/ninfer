@@ -1,4 +1,4 @@
-#include "runtime/stage/ple_policy.h"
+#include "ninfer/types.h"
 #include "runtime/stage/stage_runtime.h"
 
 #include <chrono>
@@ -166,8 +166,6 @@ public:
         ++enqueued_forwards_;
         return ForwardStepOutcome::AwaitResult;
     }
-
-    bool can_overlap_during_decision(const SlotState&) const noexcept { return true; }
 
     void validate_decision(const SlotState&, const DecisionInput&) const {}
 
@@ -375,10 +373,11 @@ void test_cancel_fsm_and_auto_retire_and_ple_policy() {
             "overlapped early decision during RunningForward failed to complete cleanly");
 
     // 4. PLE placement policy parsing & names (platform-independent).
-    require(parse_ple_placement("auto") == PlePlacementPolicy::Auto &&
-                parse_ple_placement("disk") == PlePlacementPolicy::Disk &&
-                parse_ple_placement("device-replicated") == PlePlacementPolicy::DeviceReplicated &&
-                parse_ple_placement("device-sharded") == PlePlacementPolicy::DeviceSharded &&
+    require(ple_placement_from_option("auto") == PlePlacementPolicy::Auto &&
+                ple_placement_from_option("disk") == PlePlacementPolicy::Disk &&
+                ple_placement_from_option("device-replicated") ==
+                    PlePlacementPolicy::DeviceReplicated &&
+                ple_placement_from_option("device-sharded") == PlePlacementPolicy::DeviceSharded &&
                 ple_placement_name(PlePlacementPolicy::DeviceSharded) == "device-sharded",
             "PlePlacementPolicy parse/name roundtrip mismatch");
 }

@@ -1,7 +1,6 @@
 #include "runtime/context/plane.h"
 
 #include <algorithm>
-#include <stdexcept>
 
 namespace ninfer::runtime::context_plane {
 
@@ -47,14 +46,6 @@ ReplicaPrefixSummary LogicalPrefixCatalog::export_summary() const {
         if (count > 0) summary.active_frontiers.push_back(frontier);
     std::sort(summary.active_frontiers.begin(), summary.active_frontiers.end());
     return summary;
-}
-
-std::uint64_t NullKvTransferPlane::submit(const KvBlockTransferRequest&) {
-    throw std::logic_error("KV transfer plane is not enabled for cross-replica PD transfer");
-}
-
-KvTransferStatus NullKvTransferPlane::query(std::uint64_t transfer_id) const {
-    return {transfer_id, KvTransferState::Failed, 0, "KV transfer plane is not enabled"};
 }
 
 } // namespace ninfer::runtime::context_plane

@@ -36,7 +36,6 @@ public:
     GraphPreparationSample prepare_execution(GraphPreparationMode = GraphPreparationMode::Complete);
     void release_execution();
     [[nodiscard]] const ExecutionPlan& plan() const;
-    [[nodiscard]] MemorySpan input_storage();
     [[nodiscard]] RankMemoryUsage observe_resources() const;
     [[nodiscard]] RankMemoryBudget resource_budget() const;
     void reset_measurement_peaks() noexcept;

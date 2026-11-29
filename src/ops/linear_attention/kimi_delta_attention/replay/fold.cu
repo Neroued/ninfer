@@ -287,7 +287,7 @@ __global__ __launch_bounds__(32 * Warps, 2) void linear_fold_kernel(
 template <class Rows, class StateT>
 void launch_typed(const KdaReplayRecords& r, LinearAttentionStateAllLayersView s, const Rows& rows,
                   int row_begin, int batch, CudaExecutionView execution) {
-    const auto [key, delta, alpha] = ninfer::detail::KdaReplayRecordAccess::planes(r);
+    const auto [key, delta, alpha] = ninfer::detail::LinearReplayRecordAccess::planes(r);
     FoldArguments<StateT> a{
         static_cast<const __nv_bfloat16*>(key.data),
         static_cast<const __nv_bfloat16*>(r.conv.data),

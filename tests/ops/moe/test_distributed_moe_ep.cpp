@@ -36,8 +36,7 @@ void require(bool cond, const std::string& msg) {
 // across diverse dynamic routing patterns (balanced + padded -1 rows, ZeroSource-like all-padded,
 // all-local 0B cross-rank, all-remote 100% cross-rank) WITHOUT re-capturing, verifying numerical
 // accuracy against independent single-GPU routed_swiglu(side0) + routed_swiglu(side1)!
-void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, ops::EpWireCompression comp,
-                                 bool zero_source_rank0 = false) {
+void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, bool zero_source_rank0 = false) {
     constexpr std::uint32_t kEp      = 2;
     constexpr std::uint32_t kMaxTok  = 24;
     constexpr std::uint32_t kRecvCap = kEp * kMaxTok;
@@ -58,7 +57,7 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, ops::EpWireCom
     void* guarded = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     require(guarded != MAP_FAILED, "mmap PROT_NONE");
 
-    const std::size_t tok_wire = ops::ep_wire_token_bytes(ep::H, comp);
+    const std::size_t tok_wire = ops::ep_wire_token_bytes(ep::H);
     const std::size_t peer_cap = ops::ep_align16(std::max(
         sizeof(ops::EpWireHeader) + ops::ep_align16(std::size_t(kMaxTok) * tok_wire) +
             ops::ep_align16(std::size_t(kMaxTok) * ep::K * sizeof(ops::EpWireRoute)),
@@ -117,7 +116,7 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, ops::EpWireCom
             static_cast<const std::int32_t*>(owner_dev.data()),
             static_cast<std::int32_t*>(s.peer_tok_idx.data()),
             static_cast<std::int32_t*>(s.uniq_to_tok.data()), s.send_buf.data(), s.recv_buf.data(),
-            peer_cap, meta, ep::H, 0, owned_cnt[r], ep::K, r, kEp, comp, cuda);
+            peer_cap, meta, ep::H, 0, owned_cnt[r], ep::K, r, kEp, cuda);
     }
     // Simulated device-driven Dispatch A2A (rank 0 <-> rank 1).
     for (std::uint32_t src = 0; src < kEp; ++src) {
@@ -134,7 +133,7 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, ops::EpWireCom
         auto& s    = *rs[r];
         auto* meta = static_cast<ops::EpDeviceMeta*>(s.meta_dev.data());
         ops::ep_unpack_recv_device(
-            s.recv_buf.data(), peer_cap, meta, kEp, ep::H, ep::K, kRecvCap, comp,
+            s.recv_buf.data(), peer_cap, meta, kEp, ep::H, ep::K, kRecvCap,
             static_cast<std::uint32_t*>(s.tok_cur.data()), s.x_recv.data(),
             static_cast<std::int32_t*>(s.recv_rids.data()),
             static_cast<float*>(s.recv_rw.data()), cuda);
@@ -167,7 +166,7 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, ops::EpWireCom
         auto& s    = *rs[r];
         auto* meta = static_cast<const ops::EpDeviceMeta*>(s.meta_dev.data());
         ops::ep_combine_outputs_bf16_device(
-            nullptr, nullptr, s.y_recv.data(), meta, s.recv_buf.data(), peer_cap,
+            nullptr, s.y_recv.data(), meta, s.recv_buf.data(), peer_cap,
             static_cast<const std::int32_t*>(s.peer_tok_idx.data()), s.out_dev.data(), ep::H,
             owned_cnt[r], 0, owned_cnt[r], r, kEp, ops::MoeEpilogue::Write, cuda);
     }
@@ -180,7 +179,7 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, ops::EpWireCom
                           : std::vector<Pattern>{Pattern::BalancedPadded, Pattern::AllZeroRank0,
                                                  Pattern::AllLocal, Pattern::AllRemote};
 
-    std::mt19937 rng((fp8 ? 900 : 300) + int(comp) * 41 + int(zero_source_rank0) * 17);
+    std::mt19937 rng((fp8 ? 900 : 300) + int(zero_source_rank0) * 17);
     std::uniform_real_distribution<float> xdist(-0.7f, 0.7f);
     std::uniform_real_distribution<float> cdist(0.05f, 0.25f);
 
@@ -274,12 +273,10 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, ops::EpWireCom
                     ref2 += double(ref_sum[i]) * double(ref_sum[i]);
                 }
                 const double rel_l2 = std::sqrt(err2 / std::max(ref2, 1e-12));
-                std::cout << "L2_GRAPH " << (fp8 ? "FP8   " : "NVFP4 ")
-                          << (comp == ops::EpWireCompression::Bf16 ? "BF16_wire " : "FP8_wire  ")
+                std::cout << "L2_GRAPH " << (fp8 ? "FP8   " : "NVFP4 ") << "BF16_wire "
                           << "round=" << round << " zs0=" << zero_source_rank0 << " rank=" << r
                           << " active=" << active[r] << " rel_l2=" << rel_l2 << '\n';
-                const double tol =
-                    (comp == ops::EpWireCompression::Bf16) ? 0.015 : (fp8 ? 0.06 : 0.25);
+                constexpr double tol = 0.015;
                 require(rel_l2 < tol,
                         "L2 Graph replay rel_l2 exceeded tol: " + std::to_string(rel_l2));
             }
@@ -305,14 +302,12 @@ int main() {
     if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) return 77;
     try {
         DeviceContext device(0);
-        // L2 Device-Driven CUDA Graph single-capture multi-replay (NVFP4/FP8 x BF16/FP8 wire + ZeroSource PROT_NONE).
-        run_ep2_l2_graph_simulation(device, false, ops::EpWireCompression::Bf16, false);
-        run_ep2_l2_graph_simulation(device, true, ops::EpWireCompression::Bf16, false);
-        run_ep2_l2_graph_simulation(device, false, ops::EpWireCompression::Fp8Group128, false);
-        run_ep2_l2_graph_simulation(device, true, ops::EpWireCompression::Fp8Group128, false);
-        run_ep2_l2_graph_simulation(device, false, ops::EpWireCompression::Bf16, true);
-        run_ep2_l2_graph_simulation(device, true, ops::EpWireCompression::Fp8Group128, true);
-        std::cout << "PASS: DistributedMoe EP2 L2 Device-Driven CUDA Graph pipeline (BF16/FP8 wire, ZeroSource PROT_NONE)\n";
+        // L2 Device-Driven CUDA Graph single-capture multi-replay (NVFP4/FP8 + ZeroSource PROT_NONE).
+        run_ep2_l2_graph_simulation(device, false, false);
+        run_ep2_l2_graph_simulation(device, true, false);
+        run_ep2_l2_graph_simulation(device, false, true);
+        run_ep2_l2_graph_simulation(device, true, true);
+        std::cout << "PASS: DistributedMoe EP2 L2 Device-Driven CUDA Graph pipeline (BF16 wire, ZeroSource PROT_NONE)\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

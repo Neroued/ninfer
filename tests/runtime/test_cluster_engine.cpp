@@ -321,6 +321,7 @@ struct MockExecutor final : Executor<MockExecutionTypes> {
         ExecutionTicket ticket;
         MockWork work;
         Clock::time_point ready_at;
+        std::uint64_t started_ns = 0;
         bool active      = false;
         bool result_sent = false;
         bool committed   = false;
@@ -381,6 +382,7 @@ struct MockExecutor final : Executor<MockExecutionTypes> {
                 f.ticket      = ticket;
                 f.work        = std::move(work);
                 f.ready_at    = Clock::now() + step_delay_;
+                f.started_ns  = observation_time_ns();
                 f.active      = true;
                 f.result_sent = false;
                 f.committed   = false;
@@ -443,14 +445,16 @@ struct MockExecutor final : Executor<MockExecutionTypes> {
                 return ResultReady<MockExecutionTypes>{f.ticket, std::move(res), sample};
             }
             if (f.result_sent && f.committed) {
-                const auto ticket = f.ticket;
-                const auto kind   = f.work.kind;
-                const auto rows   = f.work.rows;
-                f                 = {};
+                const auto ticket     = f.ticket;
+                const auto kind       = f.work.kind;
+                const auto rows       = f.work.rows;
+                const auto started_ns = f.started_ns;
+                f                     = {};
                 pool_.retire(ticket.frame);
+                const auto now_ns = observation_time_ns();
                 ExecutionSample sample;
                 sample.work             = {kind, rows, rows};
-                sample.latency.total_ns = 1'000'000;
+                sample.latency.total_ns = now_ns > started_ns ? now_ns - started_ns : 1'000'000;
                 this->observe_execution(sample);
                 return DeviceRetired{ticket, {++next_cmd_}, {}, sample};
             }
@@ -1222,25 +1226,43 @@ void test_coupled_ep2_cluster_engine() {
     require(z_after_one == s0_after_one,
             "idle EP peer did not issue matching auto_retire ZeroSource steps!");
 
+    const auto before_burst = cluster.snapshot();
     std::vector<decltype(cluster)::Submission> subs;
     for (int i = 0; i < 4; ++i) {
         MockPrompt prompt{{7, 8, 9, 10}};
         PromptSummary sum{.prompt_tokens = 4};
-        subs.push_back(cluster.submit(std::move(prompt), sum, 0.0, make_req_options(2),
+        subs.push_back(cluster.submit(std::move(prompt), sum, 0.0, make_req_options(4),
                                       OutputConsumerMode::Aggregate, {}));
     }
     for (auto& s : subs) {
         const auto res = s.wait(nullptr, no_cancel);
         require(res.finish_reason == FinishReason::OutputLimit &&
-                    res.generated_token_ids.size() == 2,
+                    res.generated_token_ids.size() == 4,
                 "coupled EP2 concurrent request failed");
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     require(execs[0]->total_compute_submits() == execs[1]->total_compute_submits(),
             "coupled EP2 collective step counts diverged after concurrent load!");
+    const auto after_burst = cluster.snapshot();
+    const auto decode_idx  = static_cast<std::size_t>(ExecutionKind::Decode);
+    const auto wall_delta =
+        after_burst.executions[decode_idx].active_wall_ns -
+        before_burst.executions[decode_idx].active_wall_ns;
+    const auto exposure_delta =
+        after_burst.executions[decode_idx].exposure.total.total_ns -
+        before_burst.executions[decode_idx].exposure.total.total_ns;
+    require(after_burst.runtime.requests.completed == 5 &&
+                after_burst.runtime.generated_tokens == 19,
+            "ClusterEngineCore::snapshot request/token totals mismatch");
+    require(after_burst.runtime.host_work.engine_boundary_ns > 0,
+            "ClusterEngineCore::snapshot dropped host_work timings");
+    require(wall_delta > 0 && exposure_delta > 0 && wall_delta < exposure_delta,
+            "ClusterEngineCore::snapshot parallel DP active_wall_ns did not deduplicate overlap");
     std::cout << "[PASS] coupled_ep2: collective_steps=" << execs[0]->total_compute_submits()
               << " (exact parity on both replicas), auto_retire_zero_sources="
-              << (execs[0]->zero_source_submits() + execs[1]->zero_source_submits()) << "\n";
+              << (execs[0]->zero_source_submits() + execs[1]->zero_source_submits())
+              << " decode_wall_ms=" << (wall_delta * 1e-6)
+              << " decode_exposure_ms=" << (exposure_delta * 1e-6) << "\n";
 }
 
 } // namespace

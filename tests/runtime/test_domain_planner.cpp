@@ -1,5 +1,4 @@
 #include "runtime/domain/execution_domain.h"
-#include "runtime/domain/scoring_domain.h"
 #include "runtime/domain/step_planner.h"
 
 #include <sys/eventfd.h>
@@ -488,37 +487,6 @@ void test_execution_domain_reactor_end_to_end() {
             "ExecutionDomain failure did not isolate failure domain in ClusterRouter");
 }
 
-struct MockScoringPeer {
-    std::uint32_t id                = 0;
-    std::uint32_t zero_source_calls = 0;
-    std::uint32_t replica_id() const noexcept { return id; }
-    void submit_zero_source(const ReplicaStepDecision& d) {
-        require(d.mode == StepMode::ZeroSource && d.auto_retire && d.replica_id == id,
-                "scoring peer received invalid ZeroSource decision");
-        ++zero_source_calls;
-    }
-};
-
-struct MockPrimaryScorer {
-    template <class Hook>
-    std::vector<float> score_with_peer_hook(std::vector<int> prompt, std::uint32_t,
-                                            Hook&& on_chunk) {
-        // Simulate 3 prefill scoring chunks requiring 3 collective MoE peer steps.
-        for (int chunk = 0; chunk < 3; ++chunk) on_chunk(1);
-        return std::vector<float>(prompt.size(), -1.5f);
-    }
-};
-
-void test_coupled_ep_scoring_coordinator() {
-    MockPrimaryScorer primary;
-    MockScoringPeer p1{1}, p2{2}, p3{3};
-    DomainScoringCoordinator<MockPrimaryScorer, MockScoringPeer> coord(primary, {&p1, &p2, &p3});
-    const auto scores = coord.score_serial(std::vector<int>{10, 20, 30, 40}, 1);
-    require(scores.size() == 4 && p1.zero_source_calls == 3 && p2.zero_source_calls == 3 &&
-                p3.zero_source_calls == 3,
-            "DomainScoringCoordinator did not pair scoring chunks with auto_retire ZeroSource");
-}
-
 } // namespace
 
 int main() {
@@ -526,9 +494,7 @@ int main() {
         test_heterogeneous_4replica_decode_and_hybrid_gates();
         test_pp_micro_batch_splitter();
         test_execution_domain_reactor_end_to_end();
-        test_coupled_ep_scoring_coordinator();
-        std::cout << "PASS DomainStepPlanner, PP micro-batches, ExecutionDomain Reactor, and "
-                     "DomainScoringCoordinator\n";
+        std::cout << "PASS DomainStepPlanner, PP micro-batches, and ExecutionDomain Reactor\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

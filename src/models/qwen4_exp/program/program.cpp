@@ -140,7 +140,7 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
     if (binding.ple.group && parameters.profile->local.ple_sharded) ple_parallel.emplace(binding.ple);
     if (parameters.profile->local.ple_sharded && !ple_parallel)
         throw std::logic_error("Qwen4Exp DeviceSharded PLE requires its Transfer communicator");
-    if (binding.expert) expert_parallel.emplace(ParallelBinding{binding.expert, 0U});
+    if (binding.expert) expert_parallel.emplace(ParallelBinding{binding.expert});
     if (resources.ple_prepare) host_ple = std::make_unique<PlePipeline>(resources, d);
     const auto& local = parameters.profile->local;
     const runtime::stage::StageRole role{local.pp_rank, std::max<std::uint32_t>(1U, local.pp_size)};

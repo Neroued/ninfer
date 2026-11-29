@@ -441,10 +441,6 @@ void RankProgram::drain() { impl_->drain(); }
 
 const ExecutionPlan& RankProgram::plan() const { return impl_->resources.plan; }
 
-MemorySpan RankProgram::input_storage() {
-    return impl_->resources.vision ? impl_->resources.vision->staging() : MemorySpan{};
-}
-
 RankMemoryUsage RankProgram::observe_resources() const { return impl_->memory(); }
 
 RankMemoryBudget RankProgram::resource_budget() const { return impl_->budget(); }

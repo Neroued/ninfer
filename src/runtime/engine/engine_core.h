@@ -76,6 +76,7 @@ public:
                            const context_plane::ReplicaPrefixSummary&)>
             on_telemetry;
         std::function<void()> on_wake_domain;
+        std::shared_ptr<ExecutionWallTracker> wall_tracker;
     };
 
     EngineCore(Instance& instance, const EngineOptions& options,
@@ -102,7 +103,7 @@ private:
                                      : options.speculative.draft_tokens),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           resources_(options.context_cache.enabled, std::move(context_cost)),
-          hosted_(!start_worker), host_hooks_(std::move(hooks)),
+          host_hooks_(std::move(hooks)),
           slots_(max_concurrency_), capture_decisions_(max_concurrency_),
           execution_decisions_(max_concurrency_), active_flights_(max_compute_flights_),
           retiring_flights_(max_compute_flights_), control_executed_(max_concurrency_),
@@ -415,10 +416,6 @@ public:
         return request;
     }
 
-    [[nodiscard]] Submission make_external_submission(std::shared_ptr<Request> request) noexcept {
-        return Submission(*this, std::move(request));
-    }
-
     void bind_on_domain_thread() {
         instance_.executor->bind_to_current_thread();
         publish_runtime_stats();
@@ -531,6 +528,7 @@ private:
         std::vector<TokenId> control_tokens;
         std::uint32_t control_stride = 0;
         std::vector<std::size_t> generated_sizes;
+        ExecutionWallGuard wall_guard;
     };
 
     using EngineHostPhase = RequestEngineHostPhase;
@@ -985,7 +983,6 @@ private:
     std::optional<SpeculativeStartupSummary> speculative_startup_;
     const std::chrono::milliseconds pending_timeout_;
     ResourceManagement resources_;
-    bool hosted_ = false;
     ReplicaHostHooks host_hooks_;
     PlacementId next_placement_tie_;
 

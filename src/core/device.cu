@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "core/device_info.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -384,6 +385,49 @@ void CudaCompletionEvent::synchronize() const {
     if (status != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventSynchronize failed", status));
     }
+}
+
+namespace {
+
+std::string cuda_version_string(int version) {
+    if (version <= 0) { return {}; }
+    return std::to_string(version / 1000) + '.' + std::to_string((version % 1000) / 10);
+}
+
+std::string cuda_uuid_string(const cudaUUID_t& uuid) {
+    const auto* b = reinterpret_cast<const unsigned char*>(uuid.bytes);
+    char out[48];
+    std::snprintf(out, sizeof(out),
+                  "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", b[0],
+                  b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+                  b[14], b[15]);
+    return out;
+}
+
+} // namespace
+
+DeviceEnvironmentInfo query_device_environment(int device) {
+    DeviceEnvironmentInfo info;
+    info.device               = device;
+    info.cuda_compile_version = cuda_version_string(CUDART_VERSION);
+
+    int runtime_version = 0;
+    if (cudaRuntimeGetVersion(&runtime_version) == cudaSuccess) {
+        info.cuda_runtime_version = cuda_version_string(runtime_version);
+    }
+    int driver_version = 0;
+    if (cudaDriverGetVersion(&driver_version) == cudaSuccess) {
+        info.cuda_driver_version = cuda_version_string(driver_version);
+    }
+    cudaDeviceProp properties{};
+    if (cudaGetDeviceProperties(&properties, device) == cudaSuccess) {
+        info.gpu_name                  = properties.name;
+        info.gpu_uuid                  = cuda_uuid_string(properties.uuid);
+        info.total_device_memory_bytes = properties.totalGlobalMem;
+        info.compute_capability_major  = properties.major;
+        info.compute_capability_minor  = properties.minor;
+    }
+    return info;
 }
 
 } // namespace ninfer

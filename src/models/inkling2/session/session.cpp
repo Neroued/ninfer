@@ -1,186 +1,380 @@
-#include "models/inkling2/session/internal.h"
+#include "models/inkling2/session/session.h"
 
-#include "core/paged_kv_geometry.h"
+#include "models/common/session/facade_impl.inl"
+#include "models/inkling2/state/continuation.h"
 
 #include <algorithm>
 #include <stdexcept>
 
 namespace ninfer::models::inkling2::detail {
 
-SessionImpl::SessionImpl(SessionPlan prepared,
-                         std::unique_ptr<context::ContextDirectory> prepared_directory)
-    : plan(std::move(prepared)),
-      cost_model({plan.shape.speculative, plan.shape.draft_tokens, plan.batches->attention_owners(),
-                  plan.model.experts, plan.model.experts_per_token, 0}),
-      shape(plan.shape), directory_owner(std::move(prepared_directory)),
-      directory(*directory_owner),
-      recovery_metadata(directory.metadata_budget(),
-                        shape.purpose == EnginePurpose::Generation ? shape.max_concurrency : 0,
-                        plan.states.size(), plan.states.size()),
-      checkpoints(Checkpoints::capacity_for_metadata(directory.metadata_budget().limit()),
-                  directory.metadata_budget(), &recovery_index) {
-    sequences.resize(shape.max_concurrency);
-    resident_sequences.reserve(shape.max_concurrency);
-    epochs.resize(shape.max_concurrency);
-    if (shape.purpose == EnginePurpose::Generation) {
-        count_storage.acquire(TokenCountBuilder::capacity_bytes(plan.model.public_tokens));
-        count_builder.prepare(plan.model.public_tokens);
+struct EmptyModelContext {};
+
+struct Inkling2RequestPlan final : session::RequestPlanBase {
+    PreparedPromptData prompt;
+    std::shared_ptr<const vision::ExecutionInput> vision;
+
+    [[nodiscard]] const models::frontend::PreparedContextCache&
+    context_cache() const noexcept override {
+        return prompt.context_cache;
     }
-    releases.reserve(shape.max_concurrency);
-    for (std::uint32_t i = 0; i < plan.states.size(); ++i) placements.push_back({i});
-    for (std::uint16_t i = 0; i < pool_count(); ++i)
-        pools.push_back({{i}, i == 0 ? "main" : "dspark"});
-}
 
-SessionImpl::~SessionImpl() { cleanup(); }
-
-std::uint32_t SessionImpl::pool_count() const noexcept { return plan.context.pools.size(); }
-
-bool SessionImpl::valid(SequenceHandle handle) const noexcept {
-    const auto found = resident_sequences.find(handle.value);
-    return found != resident_sequences.end() && found->second->epoch == handle.generation;
-}
-
-Sequence& SessionImpl::sequence(SequenceHandle handle) const {
-    const auto found = resident_sequences.find(handle.value);
-    if (found != resident_sequences.end() && found->second->epoch == handle.generation)
-        return *found->second;
-    throw std::logic_error("stale Inkling2 sequence");
-}
-
-SequenceHandle SessionImpl::handle(const Sequence& s) const { return {s.id, s.epoch}; }
-
-runtime::ExecutionMember SessionImpl::member(const Sequence& s) const {
-    return {handle(s), {{s.lane}, s.binding_generation}};
-}
-
-StateBindings SessionImpl::selectors(const Sequence& s) const {
-    StateBindings bindings;
-    for (const auto rank : directory.states().ranks(s.continuation.metadata.placement.value)) {
-        bindings.emplace(rank, directory.states().selectors(s.continuation.image,
-                                                            s.write_destination.valid()
-                                                                ? s.write_destination
-                                                                : s.continuation.image,
-                                                            rank));
+    [[nodiscard]] std::span<const TokenId> prompt_token_ids() const noexcept override {
+        return prompt.token_ids;
     }
-    return bindings;
-}
 
-ContextActions SessionImpl::actions(const context::ContextTransaction& transaction) const {
-    ContextActions out;
-    for (const auto& rank : plan.context.ranks) {
-        if (!transaction.actions(rank.rank).empty())
-            out.emplace(rank.rank, transaction.actions(rank.rank));
+    [[nodiscard]] bool can_checkpoint(std::uint32_t frontier) const override {
+        if (!frontier) return false;
+        return complete_input_frontier(prompt.prefix_view(),
+                                       std::min<std::size_t>(frontier, prompt.token_ids.size()));
     }
-    return out;
-}
 
-void SessionImpl::complete_write(Sequence& s) {
-    const auto source      = s.continuation.image;
-    const auto destination = s.write_destination.valid() ? s.write_destination : source;
-    directory.states().complete_write(source, destination);
-    s.continuation.image = destination;
-    s.write_destination  = {};
-}
+    using session::RequestPlanBase::identity_view;
 
-CaptureReservation::~CaptureReservation() {
-    if (destination.valid() && !states->release(destination)) std::terminate();
-    for (const auto& [record, role] : records) {
-        if (checkpoints->valid(record)) {
-            if (!checkpoints->erase(record)) std::terminate();
+    [[nodiscard]] context::InputIdentityView
+    identity_view(context::TokenView tokens) const override {
+        return {.tokens = tokens, .media = media};
+    }
+
+    [[nodiscard]] runtime::PrefillWork
+    remaining_work(std::uint32_t begin, std::uint32_t end, std::uint32_t prefill_chunk,
+                   std::uint32_t vision_max_features) const override {
+        return models::vision::recovery_work(
+            prompt.identity.media, [](const auto& m) -> const auto& { return m.item; }, begin, end,
+            prefill_chunk, vision_max_features);
+    }
+};
+
+struct Inkling2SessionTraits {
+    using ExecutionTypes       = inkling2::ExecutionTypes;
+    using Work                 = inkling2::Work;
+    using WorkRow              = inkling2::WorkRow;
+    using ForwardWork          = inkling2::ForwardWork;
+    using ContextWork          = inkling2::ContextWork;
+    using ResidencyBinding     = inkling2::ResidencyBinding;
+    using ScoreWork            = inkling2::ScoreWork;
+    using VisionWork           = vision::Work;
+    using SessionPlan          = inkling2::SessionPlan;
+    using ExecutionShape       = inkling2::ExecutionShape;
+    using ContinuationMetadata = inkling2::ContinuationMetadata;
+    using RequestPlan          = Inkling2RequestPlan;
+    using PreparedPrompt       = inkling2::PreparedPrompt;
+    using ModelContext         = EmptyModelContext;
+
+    static constexpr const char* kModelName         = "Inkling2";
+    static constexpr const char* kPool1Name         = "dspark";
+    static constexpr bool kSupportsPlacementConversion = true;
+    static constexpr bool kSupportsHostDemotion        = false;
+    static constexpr bool kSupportsZeroSource          = false;
+
+    static speculative::CostModelConfig cost_model_config(const ModelContext&,
+                                                          const SessionPlan& plan) {
+        return {plan.shape.speculative, plan.shape.draft_tokens, plan.batches->attention_owners(),
+                plan.model.experts, plan.model.experts_per_token, 0};
+    }
+
+    static std::uint32_t placement_count(const SessionPlan& plan) noexcept {
+        return static_cast<std::uint32_t>(plan.states.size());
+    }
+
+    static std::uint32_t public_tokens(const ModelContext&, const SessionPlan& plan) noexcept {
+        return plan.model.public_tokens;
+    }
+
+    static std::uint32_t control_token_limit(const ModelContext&, const SessionPlan& plan) noexcept {
+        return plan.model.control_token_limit;
+    }
+
+    static std::vector<PlacementDescriptor>
+    placement_descriptions(const SessionPlan&,
+                           const std::vector<runtime::PlacementId>& placements) {
+        std::vector<PlacementDescriptor> result;
+        result.reserve(placements.size());
+        for (const auto id : placements) result.push_back({id.value, {id.value}});
+        return result;
+    }
+
+    static runtime::PlacementId placement_of(const ContinuationMetadata& m) noexcept {
+        return m.placement;
+    }
+
+    static void set_placement(ContinuationMetadata& m, runtime::PlacementId p) noexcept {
+        m.placement = p;
+    }
+
+    static std::uint32_t state_variant(const ContinuationMetadata& m) noexcept {
+        return m.placement.value;
+    }
+
+    static std::uint32_t pool_frontier(const ContinuationMetadata& m, std::uint32_t pool) noexcept {
+        return pool == 0 ? m.main_frontier : m.dspark_frontier.value_or(m.main_frontier);
+    }
+
+    static std::uint32_t pool_end(std::uint32_t main_end, std::uint32_t) noexcept {
+        return main_end;
+    }
+
+    static std::uint32_t prefix_domain(const ExecutionShape& shape) noexcept {
+        return static_cast<std::uint32_t>(shape.kv_storage) |
+               (static_cast<std::uint32_t>(shape.swa_kv_storage) << 8U);
+    }
+
+    static ExecutionPath decode_path(const SessionPlan& plan) noexcept {
+        return plan.decode_routes ? ExecutionPath::Graph : ExecutionPath::Eager;
+    }
+
+    static std::span<const std::uint32_t> decode_graph_rows(const SessionPlan& plan) noexcept {
+        return plan.batches ? plan.batches->graph_rows() : std::span<const std::uint32_t>{};
+    }
+
+    static bool use_decode_graph(const SessionPlan& plan,
+                                 const speculative::DecodeRoundRequest& selection) noexcept {
+        return plan.decode_routes && !selection.force_eager;
+    }
+
+    static auto state_conversion(const SessionPlan& plan, std::uint32_t from, std::uint32_t to) {
+        return inkling2::state_conversion(plan.states, from, to);
+    }
+
+    static auto history_conversion(const SessionPlan& plan, std::uint32_t pool, std::uint32_t from,
+                                   std::uint32_t to, std::uint32_t partial_tokens) {
+        return inkling2::history_conversion(plan.caches[pool], from, to, partial_tokens);
+    }
+
+    static void append_fork_state_transfers(const SessionPlan& plan,
+                                            std::vector<runtime::ContextTransferRequirement>& out) {
+        for (std::uint32_t rank = 0; rank < plan.states.size(); ++rank)
+            if (const auto& field = plan.states[rank].persistent_copy) {
+                runtime::ContextTransferRequirement transfer;
+                transfer.direction   = runtime::ContextTransferDirection::DeviceToDevice;
+                transfer.rank        = rank;
+                transfer.image_count = 1;
+                transfer.work        = {field->bytes, 1};
+                out.push_back(transfer);
+            }
+    }
+
+    static void add_fork_state_groups(const SessionPlan& plan,
+                                      context::ContextTransaction& migration,
+                                      context::StateId source_image) {
+        for (std::uint32_t rank = 0; rank < plan.states.size(); ++rank)
+            if (const auto& field = plan.states[rank].persistent_copy)
+                migration.add_state_group(source_image, field->offset, field->bytes, rank);
+    }
+
+    static void init_metadata(ContinuationMetadata& m, bool is_root, bool has_pool1,
+                              runtime::PlacementId placement, const RequestPlan&) noexcept {
+        if (is_root && has_pool1) m.dspark_frontier = 0;
+        m.placement = placement;
+    }
+
+    static ResidencyBinding make_residency_binding(runtime::ExecutionMember member,
+                                                   const ResolvedSamplingParameters&,
+                                                   TokenCounts counts) {
+        return {member, std::move(counts)};
+    }
+
+    template <class Core>
+    static RequestBasePlan plan_request(Core& p, PreparedPrompt&& prompt,
+                                        const runtime::ResolvedExecutionOptions& options) {
+        auto plan         = std::make_shared<Inkling2RequestPlan>();
+        plan->prompt      = PreparedPromptAccess::take(std::move(prompt));
+        const auto& input = plan->prompt;
+        const auto count  = input.token_ids.size();
+        if (!count || count > p.shape.max_context)
+            throw std::invalid_argument(
+                "Inkling2 requires a nonempty prepared prompt within capacity");
+        if (input.media_payloads.size() != input.identity.media.size())
+            throw std::invalid_argument("prepared prompt media payload is incomplete");
+        if (!input.identity.media.empty()) {
+            if (!p.plan.vision_max_features || !p.plan.model.vision)
+                throw std::invalid_argument("Inkling2 Vision was not prepared for this instance");
+            plan->vision = vision::prepare_input(input, *p.plan.model.vision,
+                                                 p.plan.vision_max_features);
+        }
+        for (const auto id : input.token_ids)
+            if (id < 0 || std::uint32_t(id) >= p.plan.model.public_tokens)
+                throw std::invalid_argument("prompt token is outside the public vocabulary");
+        if (const auto& r = input.identity.rewrite_checkpoint;
+            r && (!r->recovery_frontier || r->recovery_frontier > r->frontier ||
+                  r->frontier > count))
+            throw std::invalid_argument("invalid input recovery point");
+        plan->reuse    = options.allow_prefix_reuse && input.identity.reusable &&
+                         p.shape.context_cache;
+        plan->summary  = {static_cast<std::uint32_t>(count), options.requested_output_tokens,
+                          std::min(options.requested_output_tokens,
+                                   p.shape.max_context - static_cast<std::uint32_t>(count) + 1U),
+                          options.requested_output_tokens <= p.shape.max_context - count + 1
+                              ? FinishReason::OutputLimit
+                              : FinishReason::ContextCapacity,
+                          plan->reuse};
+        plan->sampling = options.sampling;
+        plan->domain   = prefix_domain(p.shape);
+        for (const auto& media : input.identity.media)
+            plan->media.push_back({&media.item, &media.preparation_digest});
+        plan->query = context::PrefixQuery(p.prefixes, plan->domain, plan->identity_view());
+        session::populate_request_captures(*plan, input.identity.rewrite_checkpoint,
+                                           input.context_cache, static_cast<std::uint32_t>(count));
+        return RequestBasePlan(std::move(plan));
+    }
+
+    template <class Sequence>
+    static void update_metadata_on_commit(ContinuationMetadata& metadata, const Sequence&,
+                                          const WorkRow& row, std::span<const TokenId> inputs,
+                                          bool) noexcept {
+        if (!inputs.empty()) {
+            metadata.main_frontier =
+                row.main_frontier + static_cast<std::uint32_t>(inputs.size());
+            if (metadata.dspark_frontier) metadata.dspark_frontier = metadata.main_frontier;
+        }
+    }
+
+    static void finalize_work_batch(Work& work, const BatchExecutionPlan& batches) {
+        if (work_batch(work).members.empty()) prepare_batch(work, batches);
+    }
+
+    template <class Core, class Sequence>
+    static WorkRow build_work_row(const Core& p, const Sequence& s, std::uint32_t tokens) {
+        WorkRow row;
+        row.member     = p.member(s);
+        row.states     = p.selectors(s);
+        row.main_table =
+            p.directory.pool(0).histories().execution_row(s.histories[0].handle()).handle();
+        const auto& m     = s.continuation.metadata;
+        row.main_frontier = m.main_frontier;
+        if (p.pool_count() > 1) {
+            row.dspark_table =
+                p.directory.pool(1).histories().execution_row(s.histories[1].handle()).handle();
+            row.dspark_frontier = m.dspark_frontier;
+        }
+        row.attention_rank    = m.placement.value;
+        row.sampling          = s.request->sampling;
+        row.sampling_position = m.main_frontier;
+        const auto start      = m.main_frontier;
+        if (start > s.ledger.size() || tokens > s.ledger.size() - start)
+            throw std::logic_error("execution input exceeds committed identity");
+        s.ledger.copy(start, start + tokens, row.ids);
+        return row;
+    }
+
+    template <class Core, class Sequence>
+    static std::optional<VisionWork> prepare_visual(Core& p, const Sequence& s, std::uint32_t begin,
+                                                    std::uint32_t end) {
+        if (!s.request->vision || begin == end) return {};
+        if (const auto* active = p.vision_window.current();
+            active && p.vision_window.available(p.member(s))) {
+            if (models::vision::embedding_slices(*active->plan, begin, end - begin).empty())
+                return {};
+            return vision::prepare_work(p.vision_window.reserve(p.member(s), active->plan),
+                                        s.request->vision);
+        }
+        auto window = models::vision::plan_window(s.request->vision->units, begin, end,
+                                                  p.plan.vision_max_features, 1);
+        if (!window) return {};
+        return vision::prepare_work(p.vision_window.reserve(p.member(s), std::move(window)),
+                                    s.request->vision);
+    }
+
+    template <class Core, class Sequence>
+    static Work make_prefill_work(const Core&, const std::vector<WorkRow>& rows, SampleKind sample,
+                                  std::optional<VisionWork> visual, const Sequence*, std::uint32_t,
+                                  const runtime::PrefillStepHints&) {
+        ForwardWork forward;
+        forward.kind   = ForwardKind::Prefill;
+        forward.sample = sample;
+        forward.rows   = rows;
+        forward.visual = std::move(visual);
+        return {{}, std::move(forward)};
+    }
+
+    template <class Core, class Sequence>
+    static Work make_replay_work(const Core&, const std::vector<WorkRow>& rows,
+                                 std::optional<VisionWork> visual, const Sequence&, std::uint32_t) {
+        ForwardWork forward;
+        forward.kind   = ForwardKind::Replay;
+        forward.rows   = rows;
+        forward.visual = std::move(visual);
+        return {{}, std::move(forward)};
+    }
+
+    template <class Core>
+    static bool can_propose_speculative(const Core& p, std::uint32_t, std::uint32_t room,
+                                        ExecutionPath path) noexcept {
+        return path == ExecutionPath::Eager || p.shape.draft_tokens <= room;
+    }
+
+    template <class Core>
+    static bool has_backend_growth(const Core& p) noexcept {
+        return p.pool_count() > 1;
+    }
+
+    template <class Core>
+    static BatchPlan plan_decode_batch(const Core& p, const std::vector<WorkRow>& rows, bool,
+                                       std::uint32_t) {
+        return plan_batch(rows, *p.plan.batches, true);
+    }
+
+    static const PhysicalBatchShape& batch_shape_of(const BatchPlan& batch) noexcept {
+        return batch.shape;
+    }
+
+    static Work make_decode_work(const std::vector<WorkRow>& rows, bool is_speculative,
+                                 std::span<const std::uint32_t> extents, BatchPlan&& batch,
+                                 std::shared_ptr<const SpeculativeExecutionGeometry> geometry, bool,
+                                 const speculative::DecodeRoundRequest&) {
+        Work work;
+        if (is_speculative) {
+            work.operation = SpeculativeWork{
+                rows, {extents.begin(), extents.end()}, std::move(batch), std::move(geometry)};
         } else {
-            checkpoints->cancel(record);
+            ForwardWork ordinary;
+            ordinary.kind        = ForwardKind::Ordinary;
+            ordinary.sample      = SampleKind::NextToken;
+            ordinary.rows        = rows;
+            ordinary.batch       = std::move(batch);
+            ordinary.speculative = std::move(geometry);
+            work.operation       = std::move(ordinary);
         }
+        return work;
     }
-}
 
-Suspended::~Suspended() {
-    if (snapshot && owner->checkpoints.valid(*snapshot) && !owner->checkpoints.erase(*snapshot))
-        std::terminate();
-}
+    static void clear_control_row_extras(WorkRow&) noexcept {}
 
-void SessionImpl::release_residency(runtime::ResidencyId id) {
-    if (executor->failed() || !id.generation) return;
-    if (std::find(releases.begin(), releases.end(), id) == releases.end()) releases.push_back(id);
-}
-
-void SessionImpl::submit_releases() {
-    if (operation || release_ticket || releases.empty() || executor->failed()) return;
-    auto reservation = executor->try_reserve(runtime::FrameKind::Context);
-    if (!reservation) return;
-    Work work;
-    ContextWork release;
-    release.releases = std::move(releases);
-    work.operation   = std::move(release);
-    release_ticket   = executor->submit(std::move(*reservation), std::move(work));
-}
-
-void SessionImpl::clear(Sequence& s) noexcept {
-    s.computing = false;
-    if (const auto found = resident_sequences.find(s.id);
-        found != resident_sequences.end() && found->second == &s)
-        resident_sequences.erase(found);
-    try {
-        vision_window.revoke(member(s));
-        release_residency(member(s).residency);
-        s.capture.reset();
-        s.prefix = {};
-        for (auto& history : s.histories) history.reset();
-        auto& states = directory.states();
-        if (s.write_destination.valid()) {
-            states.abort_write(s.continuation.image, s.write_destination);
-            if (!states.release(s.write_destination)) std::terminate();
-            s.write_destination = {};
-        }
-        if (states.valid(s.continuation.image) &&
-            states.checkpoint_references(s.continuation.image) == 0 &&
-            !states.release(s.continuation.image))
-            std::terminate();
-        s.continuation.image = {};
-    } catch (...) { std::terminate(); }
-}
-
-void SessionImpl::cleanup() noexcept {
-    if (!executor) return;
-    pause_reservation.reset();
-    pending_maintenance.reset();
-    try {
-        executor->drain();
-    } catch (...) {
+    static Work make_control_work(const std::vector<WorkRow>& rows) {
+        ForwardWork control;
+        control.kind   = ForwardKind::Control;
+        control.sample = SampleKind::None;
+        control.rows   = rows;
+        return {{}, std::move(control)};
     }
-    try {
-        if (compute) {
-            compute->context.fail_after_drain();
-            if (compute->completion) compute->completion->fail_after_drain();
-            compute.reset();
-        }
-        if (operation) operation->migration.fail_after_drain();
-        cancel_operation();
-        scoring.reset();
-        for (auto& s : sequences) {
-            if (s) clear(*s);
-            s.reset();
-        }
-        vision_window = {};
-        checkpoints.clear();
-        events.clear();
-        releases.clear();
-        release_ticket.reset();
-    } catch (...) { std::terminate(); }
-}
 
-PhysicalUsageSnapshot SessionImpl::usage() const noexcept { return directory.usage(); }
+    template <class Core>
+    static Work make_score_work(const Core& p, WorkRow&& row, std::vector<TokenId>&& targets,
+                                std::uint32_t first_target_column,
+                                const std::vector<WorkRow>& rows) {
+        ScoreWork work;
+        work.row                 = std::move(row);
+        work.first_target_column = first_target_column;
+        work.targets             = std::move(targets);
+        work.batch               = plan_batch(rows, *p.plan.batches, false);
+        return {{}, std::move(work)};
+    }
+};
+
+class SessionImpl final : public session::SessionCore<Inkling2SessionTraits> {
+public:
+    using session::SessionCore<Inkling2SessionTraits>::SessionCore;
+};
 
 } // namespace ninfer::models::inkling2::detail
 
+namespace ninfer::models::session {
+template class PreparedSessionFacade<inkling2::detail::SessionImpl>;
+template class SessionFacade<inkling2::ExecutionTypes, inkling2::PreparedPrompt,
+                             inkling2::detail::SessionImpl>;
+} // namespace ninfer::models::session
+
 namespace ninfer::models::inkling2 {
-
-PreparedSession::PreparedSession(std::unique_ptr<detail::SessionImpl> impl)
-    : impl_(std::move(impl)) {}
-
-PreparedSession::~PreparedSession()                                     = default;
-PreparedSession::PreparedSession(PreparedSession&&) noexcept            = default;
-PreparedSession& PreparedSession::operator=(PreparedSession&&) noexcept = default;
 
 PreparedSession prepare_session(SessionPlan plan,
                                 std::unique_ptr<context::ContextDirectory> directory) {
@@ -191,247 +385,8 @@ PreparedSession prepare_session(SessionPlan plan,
         plan.batches->attention_owners() != plan.states.size())
         throw std::invalid_argument("Inkling2 Session batch plan differs from prepared state");
     plan.decode_routes = make_decode_routes(plan.shape, *plan.batches);
-    return PreparedSession(
-        std::make_unique<detail::SessionImpl>(std::move(plan), std::move(directory)));
-}
-
-Session::Session(PreparedSession&& prepared, runtime::Executor<ExecutionTypes>& executor)
-    : impl_(std::move(prepared.impl_)) {
-    if (!impl_ || impl_->executor || !executor.epoch().value)
-        throw std::invalid_argument("invalid prepared Inkling2 Session");
-    impl_->executor            = &executor;
-    impl_->identity_generation = executor.epoch().value;
-}
-
-Session::~Session() = default;
-
-std::span<const runtime::KvPoolDescriptor> Session::kv_pools() const noexcept {
-    return impl_->pools;
-}
-
-PhysicalUsageSnapshot Session::physical_usage() const noexcept { return impl_->usage(); }
-
-std::optional<runtime::ExecutionTicket>
-Session::start_decode_probe(std::span<const SequenceHandle> members,
-                            const speculative::RoundRoute& route,
-                            std::span<const std::uint32_t> extents,
-                            std::span<const std::uint8_t> constrained, bool record_online_cost) {
-    return start_decode_round(
-        members, {.extents = extents, .route = &route, .record_online_cost = record_online_cost},
-        constrained);
-}
-
-std::optional<runtime::ExecutionTicket>
-Session::start_decode_extents(std::span<const SequenceHandle> members,
-                              std::span<const std::uint32_t> extents,
-                              std::span<const std::uint8_t> constrained) {
-    return start_decode_round(members, {.extents = extents}, constrained);
-}
-
-speculative::CostModelSummary Session::speculative_cost_summary() const noexcept {
-    return impl_->cost_model.summary();
-}
-
-std::vector<std::uint32_t> Session::decode_target_widths() const {
-    const auto& routes = impl_->plan.decode_routes;
-    return routes ? routes->target_widths() : std::vector<std::uint32_t>{};
-}
-
-speculative::CalibrationConstraints Session::calibration_constraints() const {
-    const auto& p = *impl_;
-    return {.model           = p.cost_model.config(),
-            .batches         = p.plan.batches.get(),
-            .path            = p.plan.decode_routes ? ExecutionPath::Graph : ExecutionPath::Eager,
-            .routes          = p.plan.decode_routes.get(),
-            .max_concurrency = p.shape.max_concurrency,
-            .max_context     = p.shape.max_context,
-            .kv_page_tokens  = kPagedKVPageSize,
-            .available_kv_pages =
-                speculative::available_calibration_pages(p.directory, placement_descriptions())};
-}
-
-std::optional<speculative::CostQuery>
-Session::decode_cost_query(runtime::ExecutionTicket ticket) const noexcept {
-    const auto& active = impl_->compute;
-    return active && active->ticket == ticket ? active->cost_query : std::nullopt;
-}
-
-void Session::fit_speculative_cost_model(std::span<const speculative::TimedCostAnchor> anchors,
-                                         double elapsed_ms) {
-    impl_->cost_model.fit(anchors, elapsed_ms);
-}
-
-std::uint32_t Session::decode_frontier(SequenceHandle handle) const {
-    return impl_->sequence(handle).continuation.metadata.main_frontier;
-}
-
-bool Session::has_context_operation() const noexcept {
-    return impl_->operation || impl_->pending_maintenance || impl_->release_ticket ||
-           !impl_->releases.empty();
-}
-
-bool Session::execution_pending(SequenceHandle handle) const noexcept {
-    const auto found = impl_->resident_sequences.find(handle.value);
-    return found != impl_->resident_sequences.end() && found->second->epoch == handle.generation &&
-           found->second->computing;
-}
-
-bool Session::context_blocks(SequenceHandle handle) const noexcept {
-    const auto& p = *impl_;
-    if (!p.valid(handle)) return false;
-    if (p.directory.maintenance_pending() || (p.operation && p.operation->preparing_resources))
-        return true;
-    if (!p.operation) return false;
-    const auto& s = p.sequence(handle);
-    if (const auto* bind = std::get_if<detail::BindOperation>(&p.operation->action)) {
-        (void)bind;
-        for (std::uint32_t i = 0; i < p.pool_count(); ++i) {
-            const auto* binding = p.operation->migration.binding(i);
-            if (binding && binding->blocks_writer(s.histories[i].handle())) return true;
-        }
-    } else if (const auto* capture = std::get_if<detail::CaptureOperation>(&p.operation->action)) {
-        return capture->lane == s.lane;
-    } else if (const auto* pause = std::get_if<detail::PauseOperation>(&p.operation->action)) {
-        return pause->lane == s.lane;
-    }
-    return false;
-}
-
-bool Session::recovery_pending(SequenceHandle handle) const noexcept {
-    return impl_->valid(handle) && impl_->sequence(handle).recovery_peak != 0;
-}
-
-void Session::cancel_context() {
-    if (impl_->operation) impl_->operation->migration.cancel();
-}
-
-void Session::supply(runtime::ExecutionTicket ticket, runtime::DecisionInput&& input) {
-    if (!impl_->compute || impl_->compute->ticket != ticket)
-        throw std::logic_error("decision input has no active Inkling2 execution");
-    impl_->executor->supply(ticket, std::move(input));
-}
-
-std::optional<SessionEvent> Session::poll() {
-    try {
-        auto& p = *impl_;
-        for (;;) {
-            if (!p.events.empty()) {
-                auto event = std::move(p.events.front());
-                p.events.pop_front();
-                return event;
-            }
-            if (p.pending_maintenance) (void)p.try_pending_maintenance();
-            p.submit_releases();
-            auto event = p.executor->poll();
-            if (!event) return {};
-            std::visit(
-                [&](auto&& value) {
-                    using T = std::decay_t<decltype(value)>;
-                    if constexpr (std::is_same_v<T, runtime::ExecutionFailed>) {
-                        throw std::runtime_error(value.message);
-                    } else if constexpr (std::is_same_v<T, runtime::DecisionNeeded>) {
-                        if (!p.compute || p.compute->ticket != value.ticket)
-                            throw std::logic_error("decision request belongs to another execution");
-                        p.events.push_back(
-                            {value.ticket, p.compute->members, std::move(value.request)});
-                    } else if constexpr (std::is_same_v<T, runtime::DecisionConsumed>) {
-                        if (!p.compute || p.compute->ticket != value.ticket)
-                            throw std::logic_error("decision upload belongs to another execution");
-                        p.events.push_back({value.ticket, p.compute->members, std::move(value)});
-                    } else if constexpr (std::is_same_v<T, runtime::ResultReady<ExecutionTypes>>) {
-                        if (p.release_ticket == value.ticket) {
-                            if (!std::holds_alternative<ContextResult>(value.result))
-                                throw std::logic_error(
-                                    "residency release returned a compute result");
-                        } else if (p.operation && p.operation->ticket == value.ticket) {
-                            p.operation->result.emplace(
-                                std::get<ContextResult>(std::move(value.result)));
-                        } else {
-                            if (!p.compute || p.compute->ticket != value.ticket)
-                                throw std::logic_error("result belongs to another execution");
-                            p.compute->observed_result = value.execution;
-                            if (auto* score = std::get_if<ScoreResult>(&value.result))
-                                p.finish_score(std::move(*score));
-                            else
-                                p.finish_result(std::get<ComputeResult>(std::move(value.result)));
-                        }
-                    } else if constexpr (std::is_same_v<T, runtime::DeviceRetired>) {
-                        if (p.release_ticket == value.ticket) {
-                            p.release_ticket.reset();
-                            if (p.scoring && p.scoring->finishing) {
-                                p.events.push_back({p.scoring->ticket,
-                                                    {},
-                                                    ScoreComplete{std::move(p.scoring->logprobs)}});
-                                p.scoring.reset();
-                            }
-                        } else if (p.operation && p.operation->ticket == value.ticket) {
-                            if (!p.operation->result)
-                                throw std::logic_error("context retired without its result");
-                            auto progress = p.complete_context();
-                            if (!progress.complete) return;
-                            if (p.scoring && !p.scoring->sequence) {
-                                if (!progress.published || !progress.sequence)
-                                    throw std::logic_error("scoring binding did not publish");
-                                p.scoring->sequence = progress.sequence;
-                                (void)p.submit_score();
-                            } else {
-                                p.events.push_back({value.ticket, {}, std::move(progress)});
-                            }
-                        } else if (p.compute && p.compute->ticket == value.ticket) {
-                            p.retire_compute(value);
-                        } else {
-                            throw std::logic_error("retirement belongs to another execution");
-                        }
-                    }
-                },
-                std::move(*event));
-        }
-    } catch (const std::exception& error) {
-        impl_->executor->fail(error.what());
-        throw;
-    }
-}
-
-void Session::fail_all_cleanup() noexcept { impl_->cleanup(); }
-
-ResumeState::ResumeState(std::unique_ptr<detail::Suspended> state) : state_(std::move(state)) {}
-ResumeState::~ResumeState()                                 = default;
-ResumeState::ResumeState(ResumeState&&) noexcept            = default;
-ResumeState& ResumeState::operator=(ResumeState&&) noexcept = default;
-
-bool ResumeState::has_snapshot() const noexcept { return state_ && state_->snapshot.has_value(); }
-std::optional<CheckpointHandle> ResumeState::snapshot_handle() const noexcept {
-    return state_ ? state_->snapshot : std::nullopt;
-}
-std::uint32_t ResumeState::frontier() const noexcept { return state_ ? state_->frontier : 0; }
-
-runtime::PrefixId Session::checkpoint_prefix(CheckpointHandle h) const {
-    return impl_->checkpoints.at(h).snapshot.input_prefix().id();
-}
-
-std::vector<runtime::PrefixId> Session::matching_prefixes(const RequestBasePlan& base) const {
-    return base.plan_->query.ancestors();
-}
-
-std::vector<runtime::PrefixRelation>
-Session::recovery_relations(std::span<const runtime::PrefixId> ids) const {
-    return impl_->prefixes.relations(ids);
-}
-
-bool Session::recovery_precedes(runtime::PrefixId a, std::uint32_t af, runtime::PrefixId b,
-                                std::uint32_t bf) const {
-    return af <= bf && impl_->prefixes.valid(a) && impl_->prefixes.valid(b) &&
-           impl_->prefixes.is_prefix(a, b);
-}
-
-std::optional<SequenceHandle> Session::prefill_continuation() const {
-    const auto owner = impl_->vision_window.owner();
-    if (owner && impl_->valid(owner->sequence)) return owner->sequence;
-    return {};
-}
-
-void Session::yield_prefill(SequenceHandle h) {
-    impl_->vision_window.revoke(impl_->member(impl_->sequence(h)));
+    return PreparedSession(std::make_unique<detail::SessionImpl>(
+        detail::EmptyModelContext{}, std::move(plan), std::move(directory)));
 }
 
 } // namespace ninfer::models::inkling2

@@ -1,53 +1,50 @@
-#include "models/inkling2/session/internal.h"
+#pragma once
 
-#include <algorithm>
-#include <stdexcept>
+namespace ninfer::models::session {
 
-namespace ninfer::models::inkling2::detail {
-
-ContextProgress SessionImpl::complete_context() {
-    auto& p = *this;
-    if (!p.operation || !p.operation->result)
+template <class Traits>
+ContextProgress SessionCore<Traits>::complete_context() {
+    if (!operation || !operation->result)
         throw std::logic_error("context operation has no completed result");
-    auto& operation = *p.operation;
-    auto& migration = operation.migration;
+    auto& op        = *operation;
+    auto& migration = op.migration;
     ContextProgress result;
-    result.kind      = operation.kind();
-    result.transfers = std::move(operation.previous_transfers);
-    result.transfers.insert(result.transfers.end(), operation.result->transfers.begin(),
-                            operation.result->transfers.end());
+    result.kind      = op.kind();
+    result.transfers = std::move(op.previous_transfers);
+    result.transfers.insert(result.transfers.end(), op.result->transfers.begin(),
+                            op.result->transfers.end());
     result.complete = true;
-    if (!operation.final_batch) {
-        operation.previous_transfers = std::move(result.transfers);
-        operation.result.reset();
-        auto execution = p.executor->try_reserve(runtime::FrameKind::Context);
+    if (!op.final_batch) {
+        op.previous_transfers = std::move(result.transfers);
+        op.result.reset();
+        auto execution = executor->try_reserve(runtime::FrameKind::Context);
         if (!execution)
             throw std::logic_error("retired Context batch cannot continue its transaction");
-        operation.reservation = std::move(*execution);
-        p.submit_context();
+        op.reservation = std::move(*execution);
+        submit_context();
         result.complete = false;
         return result;
     }
     migration.mark_completed();
-    if (auto* pause = std::get_if<PauseOperation>(&operation.action);
-        pause && pause->paused->sequence)
+    if (auto* pause = std::get_if<PauseOperation>(&op.action); pause && pause->paused->sequence)
         pause->paused->sequence->binding_generation = 0;
     if (migration.cancelled()) {
-        p.cancel_operation();
+        cancel_operation();
         return result;
     }
     const auto tail_copies = migration.tail_copy_page_groups();
+    const auto spill_pages = migration.spill_page_groups();
     try {
         migration.publish();
-        if (operation.preparing_resources) {
-            auto targets                 = migration.take_reservation();
-            operation.previous_transfers = std::move(result.transfers);
-            p.resume_context(std::move(targets));
+        if (op.preparing_resources) {
+            auto targets          = migration.take_reservation();
+            op.previous_transfers = std::move(result.transfers);
+            resume_context(std::move(targets));
             result.complete = false;
             return result;
         }
-        auto& states = p.directory.states();
-        if (auto* tx = std::get_if<BindOperation>(&operation.action)) {
+        auto& states = directory.states();
+        if (auto* tx = std::get_if<BindOperation>(&op.action)) {
             if (!tx->binding) throw std::logic_error("binding operation has no prepared sequence");
             auto& s = *tx->binding;
             if (tx->resume) {
@@ -60,13 +57,13 @@ ContextProgress SessionImpl::complete_context() {
                     .target_frontier = tx->target,
                 };
             }
-            for (std::uint16_t pool = 0; pool < p.directory.pool_count(); ++pool)
+            for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool)
                 s.histories[pool] = migration.binding(pool)->commit();
             if (tx->state_action == StateBindingAction::Move) {
                 const auto source    = *tx->source;
-                s.continuation.image = p.checkpoints.at(source).snapshot.take_mutable_image();
+                s.continuation.image = checkpoints.at(source).snapshot.take_mutable_image();
                 tx->source_lease.reset();
-                if (!p.checkpoints.erase(source))
+                if (!checkpoints.erase(source))
                     throw std::logic_error("consumed checkpoint still has readers");
                 tx->retired.push_back(source);
                 tx->source.reset();
@@ -79,37 +76,42 @@ ContextProgress SessionImpl::complete_context() {
                     s.write_destination  = destination.release();
                     ++result.operations.state_forks;
                 } else {
+                    if (tx->state_action == StateBindingAction::Split) {
+                        states.split_device_replica_identity(tx->source_image, destination.image());
+                        ++result.operations.state_moves;
+                    }
                     if (tx->state_action != StateBindingAction::Convert)
                         states.complete_initialization(destination.image());
                     s.continuation.image = destination.release();
+                    if (tx->state_action == StateBindingAction::Restore)
+                        ++result.operations.state_restores;
                 }
             }
             for (const auto& [from, to] : tx->clones) {
-                p.checkpoints.publish(to, p.checkpoints.at(from));
+                checkpoints.publish(to, checkpoints.at(from));
                 tx->carried.push_back(to);
             }
             tx->source_lease.reset();
             if (tx->consume_source && tx->source) {
-                if (!p.checkpoints.erase(*tx->source))
+                if (!checkpoints.erase(*tx->source))
                     throw std::logic_error("consumed checkpoint still has readers");
                 tx->retired.push_back(*tx->source);
             }
-            if (tx->resume) tx->resume->state_.reset();
+            if (tx->resume) tx->resume->reset_raw();
             result.operations.partial_tail_cow_pages = tail_copies;
-            result.sequence                          = p.handle(s);
-            result.residency                         = p.member(s).residency;
+            result.sequence                          = handle(s);
+            result.residency                         = member(s).residency;
             result.private_points                    = std::move(tx->carried);
             result.retired_checkpoints               = std::move(tx->retired);
-            p.sequences[tx->lane]                    = std::move(tx->binding);
-            p.resident_sequences.emplace(s.id, &s);
+            sequences[tx->lane]                      = std::move(tx->binding);
+            resident_sequences.emplace(s.id, &s);
             tx->clones.clear();
-        } else if (auto* tx = std::get_if<CaptureOperation>(&operation.action)) {
-            auto& s = *p.sequences[tx->lane];
+        } else if (auto* tx = std::get_if<CaptureOperation>(&op.action)) {
+            auto& s = *sequences[tx->lane];
             result.captured_checkpoints.reserve(tx->reservation->records.size());
             for (const auto& [record, role] : tx->reservation->records) {
-                p.checkpoints.publish(record,
-                                      {*tx->snapshot, role, s.captures[s.next_capture].origin,
-                                       s.captures[s.next_capture].evidence});
+                checkpoints.publish(record, {*tx->snapshot, role, s.captures[s.next_capture].origin,
+                                             s.captures[s.next_capture].evidence});
                 result.captured_checkpoints.push_back(record);
             }
             const auto writer    = context::adopt_capture_writer(states, s.continuation.image,
@@ -121,39 +123,46 @@ ContextProgress SessionImpl::complete_context() {
             s.capture_pending = false;
             s.last_saved      = s.captures[s.next_capture].frontier;
             ++s.next_capture;
-        } else if (auto* tx = std::get_if<PauseOperation>(&operation.action)) {
-            if (tx->action.kind == runtime::PauseKind::Relocate) {
-                auto& checkpoint                = p.checkpoints.at(*tx->paused->snapshot);
-                auto continuation               = checkpoint.snapshot.continuation();
-                continuation.metadata.placement = tx->action.placement;
-                auto& destination               = migration.state_destination();
-                continuation.image              = destination.image();
-                states.freeze(continuation.image);
-                std::vector<context::HistoryPrefix> prefixes;
-                for (std::uint16_t pool = 0; pool < p.pool_count(); ++pool) {
-                    auto history = migration.binding(pool)->commit();
-                    prefixes.push_back(p.directory.pool(pool).histories().retain_prefix(
-                        history.handle(), checkpoint.snapshot.prefix(pool).frontier()));
+        } else if (auto* tx = std::get_if<PauseOperation>(&op.action)) {
+            if constexpr (Traits::kSupportsPlacementConversion) {
+                if (tx->action.kind == runtime::PauseKind::Relocate) {
+                    auto& checkpoint  = checkpoints.at(*tx->paused->snapshot);
+                    auto continuation = checkpoint.snapshot.continuation();
+                    Traits::set_placement(continuation.metadata, tx->action.placement);
+                    auto& destination  = migration.state_destination();
+                    continuation.image = destination.image();
+                    states.freeze(continuation.image);
+                    std::vector<context::HistoryPrefix> h_prefixes;
+                    for (std::uint16_t pool = 0; pool < pool_count(); ++pool) {
+                        auto history = migration.binding(pool)->commit();
+                        h_prefixes.push_back(directory.pool(pool).histories().retain_prefix(
+                            history.handle(), checkpoint.snapshot.prefix(pool).frontier()));
+                    }
+                    checkpoint.snapshot = Snapshot(states, continuation, std::move(h_prefixes),
+                                                   checkpoint.snapshot.input_prefix());
+                    checkpoint.snapshot.set_use(context::ContextUse::Request);
+                    (void)destination.release();
+                    Traits::set_placement(tx->paused->sequence->continuation.metadata,
+                                          tx->action.placement);
                 }
-                checkpoint.snapshot = Snapshot(states, continuation, std::move(prefixes),
-                                               checkpoint.snapshot.input_prefix());
-                checkpoint.snapshot.set_use(context::ContextUse::Request);
-                (void)destination.release();
-                tx->paused->sequence->continuation.metadata.placement = tx->action.placement;
             }
             result.request_speculative = tx->paused->sequence->speculative;
             result.paused.emplace(ResumeState(std::move(tx->paused)));
+        } else if (auto* tx = std::get_if<DemoteOperation>(&op.action)) {
+            result.operations.pressure_spill_pages = spill_pages;
+            tx->sources.clear();
         }
         result.published = true;
-        p.operation.reset();
+        operation.reset();
         return result;
     } catch (...) {
-        p.cancel_operation();
+        cancel_operation();
         throw;
     }
 }
 
-void SessionImpl::resume_context(context::ContextReservation targets) {
+template <class Traits>
+void SessionCore<Traits>::resume_context(context::ContextReservation targets) {
     if (!operation || !operation->preparing_resources || !targets.ready())
         throw std::logic_error("Context maintenance did not prepare its continuation");
     auto execution = executor->try_reserve(runtime::FrameKind::Context);
@@ -166,13 +175,21 @@ void SessionImpl::resume_context(context::ContextReservation targets) {
         prepare_binding_resources(targets);
     } else if (std::holds_alternative<PauseOperation>(operation->action)) {
         prepare_pause_resources(targets);
+    } else if (auto* demote = std::get_if<DemoteOperation>(&operation->action)) {
+        if constexpr (Traits::kSupportsHostDemotion) {
+            if (!prepare_demotion(operation->migration, *demote->plan, targets, demote->targets))
+                throw std::logic_error("Context demotion lost its Host targets after maintenance");
+        } else {
+            throw std::logic_error("Context maintenance has no continuation");
+        }
     } else {
         throw std::logic_error("Context maintenance has no continuation");
     }
     submit_context();
 }
 
-void SessionImpl::submit_context() {
+template <class Traits>
+void SessionCore<Traits>::submit_context() {
     try {
         auto& transaction      = *operation;
         const bool first_batch = !transaction.actions_prepared;
@@ -197,9 +214,9 @@ void SessionImpl::submit_context() {
         std::vector<context::ContextActionBatchSource> sources;
         sources.reserve(plan.context.ranks.size());
         for (const auto& rank : plan.context.ranks) {
-            const auto& actions = transaction.migration.actions(rank.rank);
-            auto& cursor        = transaction.cursors[rank.rank];
-            sources.push_back({rank.rank, &actions, &cursor});
+            const auto& rank_actions = transaction.migration.actions(rank.rank);
+            auto& cursor             = transaction.cursors[rank.rank];
+            sources.push_back({rank.rank, &rank_actions, &cursor});
         }
         auto batches = context::take_action_batches(sources);
         for (std::size_t i = 0; i < sources.size(); ++i) {
@@ -215,7 +232,8 @@ void SessionImpl::submit_context() {
     }
 }
 
-void SessionImpl::cancel_operation() noexcept {
+template <class Traits>
+void SessionCore<Traits>::cancel_operation() noexcept {
     if (!operation) return;
     try {
         auto& tx = *operation;
@@ -232,22 +250,22 @@ void SessionImpl::cancel_operation() noexcept {
             }
         } else if (auto* capture = std::get_if<CaptureOperation>(&tx.action)) {
             capture->reservation.reset();
-            if (auto& sequence = sequences[capture->lane]) {
+            if (auto& s = sequences[capture->lane]) {
                 auto& states     = directory.states();
-                const auto image = sequence->continuation.image;
+                const auto image = s->continuation.image;
                 if (capture->snapshot && capture->snapshot->continuation().image == image) {
-                    if (sequence->write_destination.valid()) {
-                        states.abort_write(image, sequence->write_destination);
-                        if (!states.release(sequence->write_destination)) std::terminate();
-                        sequence->write_destination = {};
+                    if (s->write_destination.valid()) {
+                        states.abort_write(image, s->write_destination);
+                        if (!states.release(s->write_destination)) std::terminate();
+                        s->write_destination = {};
                     }
-                    sequence->continuation.image = capture->snapshot->take_mutable_image();
+                    s->continuation.image = capture->snapshot->take_mutable_image();
                 } else if (!capture->snapshot &&
                            states.role(image) == context::StateRole::CheckpointImmutable &&
                            !states.checkpoint_references(image)) {
                     states.make_mutable(image);
                 }
-                sequence->capture_pending = false;
+                s->capture_pending = false;
             }
         } else if (auto* pause = std::get_if<PauseOperation>(&tx.action)) {
             if (pause->paused && pause->paused->sequence) clear(*pause->paused->sequence);
@@ -255,9 +273,11 @@ void SessionImpl::cancel_operation() noexcept {
                 clear(*sequences[pause->lane]);
                 sequences[pause->lane].reset();
             }
+        } else if (auto* demote = std::get_if<DemoteOperation>(&tx.action)) {
+            demote->sources.clear();
         }
         operation.reset();
     } catch (...) { std::terminate(); }
 }
 
-} // namespace ninfer::models::inkling2::detail
+} // namespace ninfer::models::session

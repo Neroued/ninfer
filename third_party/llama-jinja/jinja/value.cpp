@@ -10,6 +10,11 @@
 #include <algorithm>
 #include <time.h>
 
+#if defined(_MSC_VER)
+// _mul128 backs the portable 128-bit range checks in the slice builtin.
+#include <intrin.h>
+#endif
+
 #if defined(_WIN32)
 // MSVC names the thread-safe localtime localtime_s, with swapped arguments.
 static bool jinja_localtime_r(const std::time_t* time, std::tm* out) {
@@ -779,14 +784,31 @@ const func_builtins& value_bool_t::get_builtins() const {
 value_range_t::value_range_t(int64_t start_, int64_t stop_, int64_t step_)
     : value_t(kind_id), start(start_), stop(stop_), step(step_), count(0) {
     if (!step) throw raised_exception("range() step argument must not be zero");
+#if defined(_MSC_VER)
+    // MSVC has no __int128. The signed difference fits in 128 bits; carry its sign
+    // separately and divide the magnitude as plain 64-bit unsigned math.
+    const bool ascending = step > 0 ? stop > start : start > stop;
+    if (ascending) {
+        const std::uint64_t magnitude =
+            step > 0 ? static_cast<std::uint64_t>(stop) - static_cast<std::uint64_t>(start)
+                     : static_cast<std::uint64_t>(start) - static_cast<std::uint64_t>(stop);
+        const std::uint64_t stride =
+            step > 0 ? static_cast<std::uint64_t>(step) : 0ULL - static_cast<std::uint64_t>(step);
+        count = (magnitude - 1) / stride + 1;
+    }
+#else
     const __int128 distance = step > 0 ? __int128(stop) - start : __int128(start) - stop;
     const __int128 stride   = step > 0 ? __int128(step) : -__int128(step);
     if (distance > 0) count = static_cast<uint64_t>((distance - 1) / stride + 1);
+#endif
 }
 
 value value_range_t::item(uint64_t index) const {
     if (index >= count) return mk_val<value_undefined>("range index");
-    return mk_val<value_int>(static_cast<int64_t>(__int128(start) + __int128(step) * index));
+    // Wrapping 64-bit arithmetic equals the low half of the original __int128 product.
+    return mk_val<value_int>(
+        static_cast<int64_t>(static_cast<std::uint64_t>(start) +
+                             static_cast<std::uint64_t>(step) * static_cast<std::uint64_t>(index)));
 }
 
 bool value_range_t::contains(const value& item) const {
@@ -795,9 +817,25 @@ bool value_range_t::contains(const value& item) const {
     if (is_val<value_float>(item) && (!std::isfinite(number) || std::trunc(number) != number ||
                                       number < double(INT64_MIN) || number >= -double(INT64_MIN)))
         return false;
+#if defined(_MSC_VER)
+    // |item-start| fits in 64 bits; the __int128 division reduces to unsigned math:
+    // divisibility by |step|, matching quotient sign, and a bounded quotient.
+    const std::int64_t candidate = item->as_int();
+    const bool ahead             = step > 0 ? candidate > start : candidate < start;
+    if (candidate == start) return true;
+    if (!ahead) return false;
+    const std::uint64_t magnitude =
+        step > 0 ? static_cast<std::uint64_t>(candidate) - static_cast<std::uint64_t>(start)
+                 : static_cast<std::uint64_t>(start) - static_cast<std::uint64_t>(candidate);
+    const std::uint64_t stride =
+        step > 0 ? static_cast<std::uint64_t>(step) : 0ULL - static_cast<std::uint64_t>(step);
+    const std::uint64_t quotient = magnitude / stride;
+    return magnitude % stride == 0 && quotient < count;
+#else
     const __int128 difference = __int128(item->as_int()) - start;
     return difference % step == 0 && difference / step >= 0 &&
            static_cast<unsigned __int128>(difference / step) < count;
+#endif
 }
 
 string value_range_t::as_string() const {
@@ -864,15 +902,39 @@ const func_builtins& value_range_t::get_builtins() const {
             const auto bounds =
                 unicode::slice_indices(range->count, slice_bound(args.get_pos(1)),
                                        slice_bound(args.get_pos(2)), args.get_pos(3)->as_int());
+#if defined(_MSC_VER)
+            // MSVC has no __int128; _mul128 carries the high half of the 128-bit
+            // product so the int64 range check reads (hi, lo) limbs directly.
+            const auto checked_mul_add = [](std::int64_t start, std::int64_t step,
+                                            std::int64_t k) -> std::int64_t {
+                std::int64_t high = 0;
+                const std::uint64_t low = static_cast<std::uint64_t>(_mul128(step, k, &high));
+                const std::uint64_t sum = low + static_cast<std::uint64_t>(start);
+                const std::int64_t carry = static_cast<std::int64_t>(sum < low);
+                const std::int64_t sign = start >> 63;
+                const std::int64_t high_sum = high + carry + sign;
+                if (high_sum != static_cast<std::int64_t>(sum) >> 63)
+                    throw raised_exception("range slice exceeds int64");
+                return static_cast<std::int64_t>(sum);
+            };
+#else
             const auto checked = [](__int128 n) {
                 if (n < INT64_MIN || n > INT64_MAX)
                     throw raised_exception("range slice exceeds int64");
                 return static_cast<int64_t>(n);
             };
+#endif
+#if defined(_MSC_VER)
+            return mk_val<value_range>(
+                checked_mul_add(range->start, range->step, bounds.start),
+                checked_mul_add(range->start, range->step, bounds.stop),
+                checked_mul_add(0, range->step, bounds.step));
+#else
             return mk_val<value_range>(
                 checked(__int128(range->start) + __int128(range->step) * bounds.start),
                 checked(__int128(range->start) + __int128(range->step) * bounds.stop),
                 checked(__int128(range->step) * bounds.step));
+#endif
         };
         return result;
     }();

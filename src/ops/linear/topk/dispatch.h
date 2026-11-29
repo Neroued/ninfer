@@ -35,6 +35,7 @@ void launch_linear_topk_merge_keys_accumulate(const LinearTopKWorkspace&, Tensor
                                               cudaStream_t);
 void launch_linear_topk_merge_final(const LinearTopKWorkspace&, Tensor& keys, Tensor& ids,
                                     Tensor& scores, cudaStream_t);
+void launch_linear_topk_zero_keys(Tensor& keys, cudaStream_t);
 
 LinearTopKProducer select_topk_q8_n248320_k5120_sliced(int columns);
 LinearTopKPlan select_topk_q8_n248320_k5120_mma(int columns);

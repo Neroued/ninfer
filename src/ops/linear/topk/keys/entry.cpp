@@ -72,7 +72,7 @@ void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain
     const auto live = live_ranges(hidden, head, keys);
     common::operand::disjoint(live, op);
     if (begin >= domain) {
-        CUDA_CHECK(cudaMemsetAsync(keys.data, 0, keys.bytes(), execution.stream()));
+        detail::launch_linear_topk_zero_keys(keys, execution.stream());
         return;
     }
     auto flat_keys = keys.view({16, hidden.ne[1]});
@@ -101,7 +101,7 @@ void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain
             const auto& candidates = work.candidates;
             for (const Tensor* tensor :
                  {&candidates.partial_keys, &candidates.group_keys, &candidates.secondary_keys,
-                  &candidates.group_done, &work.scores})
+                  &work.scores})
                 check(tensor->data, tensor->bytes());
             plan.producer(x, weight, begin + row, domain, work, execution.stream());
             if (row)

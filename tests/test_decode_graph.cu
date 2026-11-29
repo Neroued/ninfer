@@ -74,6 +74,10 @@ __global__ void append_digit(unsigned* value, unsigned digit) {
     atomicAdd(value + 1, 1U);
 }
 
+__global__ void write_u32(std::uint32_t* dst, std::uint32_t value) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) *dst = value;
+}
+
 int check_kernel_slice(ninfer::DeviceContext& device, unsigned count) {
     const auto stream    = device.stream();
     const auto secondary = device.transfer_stream();
@@ -207,7 +211,8 @@ int check_child_graph(ninfer::DeviceContext& device) {
         CUDA_CHECK(cudaMemsetAsync(source.data(), 0xff, source.size(), device.stream()));
         child = children[0].append_to(device.stream());
         optional.capture(device.stream(), [&] {
-            CUDA_CHECK(cudaMemsetAsync(source.data(), 3, source.size(), device.stream()));
+            write_u32<<<1, 1, 0, device.stream()>>>(static_cast<std::uint32_t*>(source.data()),
+                                                    0x03030303U);
         });
         CUDA_CHECK(cudaMemcpyAsync(destination.data(), source.data(), source.size(),
                                    cudaMemcpyDeviceToDevice, device.stream()));
@@ -225,6 +230,21 @@ int check_child_graph(ninfer::DeviceContext& device) {
                                  "child update, optional section and capture dependencies");
     }
     return failures;
+}
+
+int check_section_rejects_memset(ninfer::DeviceContext& device) {
+    ninfer::DeviceBuffer storage(device.device(), sizeof(std::uint32_t));
+    ninfer::DecodeGraphSection optional;
+    ninfer::DecodeGraphDefinition graph;
+    try {
+        graph.capture(device.stream(), [&] {
+            optional.capture(device.stream(), [&] {
+                CUDA_CHECK(cudaMemsetAsync(storage.data(), 0, storage.size(), device.stream()));
+            });
+        });
+    } catch (const std::logic_error&) { return 0; }
+    std::cerr << "switchable graph section accepted cudaMemsetAsync\n";
+    return 1;
 }
 
 } // namespace
@@ -301,6 +321,7 @@ int main() {
         failures += check_kernel_slice(device, 3);
         failures += check_invalid_kernel_patch(device);
         failures += check_cooperative_section(device);
+        failures += check_section_rejects_memset(device);
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "decode graph test failed: " << error.what() << '\n';

@@ -625,6 +625,21 @@ void check_layered(Fixture& f) {
             "layered graph did not re-enable the head");
     require(timing.elapsed_ms() >= 0.0F, "head prevented target timing");
 }
+
+void check_section_rejects_memset(Fixture& f) {
+    const auto stream = f.device.stream();
+    bool rejected     = false;
+    {
+        DecodeGraphCapture capture(stream);
+        DecodeGraphSection section;
+        try {
+            section.capture(stream, [&] {
+                CUDA_CHECK(cudaMemsetAsync(f.values, 0, sizeof(unsigned), stream));
+            });
+        } catch (const std::logic_error&) { rejected = true; }
+    }
+    require(rejected, "DecodeGraphSection accepted a captured memset node");
+}
 } // namespace
 
 int main() {
@@ -646,6 +661,7 @@ int main() {
         check_narrow_block_sharing(fixture);
         check_resident_decision(fixture);
         check_layered(fixture);
+        check_section_rejects_memset(fixture);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "decode graph suite test failed: " << error.what() << '\n';

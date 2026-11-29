@@ -91,7 +91,6 @@ void require_no_weight_overlap(const Weight& head, const Tensor& hidden,
                             &scratch.partial_keys,
                             &scratch.group_keys,
                             &scratch.secondary_keys,
-                            &scratch.group_done,
                             id_map,
                             &accumulated};
     for (const Tensor* tensor : tensors) {
@@ -109,7 +108,7 @@ void require_scratch_nonoverlap(const Tensor& hidden, const Tensor& candidate_id
                                 const Tensor& accumulated) {
     const Tensor* live[]{&hidden, &candidate_ids, &candidate_scores, id_map};
     const Tensor* work[]{&scratch.partial_keys, &scratch.group_keys, &scratch.secondary_keys,
-                         &scratch.group_done, &accumulated};
+                         &accumulated};
     for (const Tensor* lhs : live) {
         if (lhs == nullptr) { continue; }
         for (const Tensor* rhs : work) {

@@ -136,8 +136,10 @@ void DecodeGraphSection::end(cudaStream_t stream) {
     for (const auto node : added) {
         cudaGraphNodeType type;
         check_graph(cudaGraphNodeGetType(node, &type), "cudaGraphNodeGetType");
-        if (type != cudaGraphNodeTypeKernel && type != cudaGraphNodeTypeMemcpy &&
-            type != cudaGraphNodeTypeMemset)
+        // Switchable sections forbid cudaGraphNodeTypeMemset: disabling a captured memset node
+        // via cudaGraphNodeSetEnabled(..., 0) triggers Xid 31 faults on native Linux Blackwell
+        // drivers (615.71.09 / 615.78.08).
+        if (type != cudaGraphNodeTypeKernel && type != cudaGraphNodeTypeMemcpy)
             throw std::logic_error(
                 "a switchable graph section must contain only kernels or copies");
         if (type == cudaGraphNodeTypeKernel && cooperative_kernel(node)) {

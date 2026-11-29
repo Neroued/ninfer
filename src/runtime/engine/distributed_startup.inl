@@ -156,10 +156,6 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
             using ReplicaDistributed =
                 DistributedExecutor<typename Types::ExecutionTypes, typename Setup::Codec,
                                     distributed::ReplicaGroup>;
-            auto primary_codec = setup.replica_codec(0);
-            group->reserve_control_capacity(protocol::control_transport_limits(
-                primary_codec.control_budget(), setup.capacity(), setup.topology().ranks.size(),
-                true));
             activate_execution_group(
                 *group, prepared,
                 std::chrono::milliseconds(options.deployment->connect_timeout_ms));
@@ -189,8 +185,6 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
     }
 
     auto codec = setup.codec();
-    group->reserve_control_capacity(protocol::control_transport_limits(
-        codec.control_budget(), setup.capacity(), setup.topology().ranks.size(), true));
     activate_execution_group(*group, prepared,
                              std::chrono::milliseconds(options.deployment->connect_timeout_ms));
     auto executor =

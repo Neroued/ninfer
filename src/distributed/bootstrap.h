@@ -38,7 +38,6 @@ public:
     [[nodiscard]] std::uint32_t failure_domain_id() const noexcept;
     [[nodiscard]] std::uint64_t epoch() const noexcept;
     [[nodiscard]] std::chrono::milliseconds shutdown_timeout() const noexcept;
-    [[nodiscard]] Transport& transport() noexcept;
     void shutdown();
     void fail(std::string_view) noexcept;
 

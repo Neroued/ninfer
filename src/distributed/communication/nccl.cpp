@@ -338,8 +338,6 @@ public:
             if (sb > desc.max_peer_send_bytes || rb > desc.max_peer_receive_bytes)
                 throw std::runtime_error("NCCL variable_all_to_all exceeded prepared peer capacity");
             recv_cnt[peer] = rb;
-            CUDA_CHECK(cudaMemcpyAsync(desc.recv_bytes_dev + peer, &recv_cnt[peer],
-                                       sizeof(std::uint64_t), cudaMemcpyHostToDevice, stream));
             if (!sb && !rb) continue;
             PeerTransfer xfer;
             xfer.peer = peer;
@@ -356,6 +354,17 @@ public:
                                           static_cast<std::size_t>(rb), execution.device()};
             }
             transfers.push_back(xfer);
+        }
+        // Coalesce remote peer byte-count uploads while preserving self entry recv_bytes_dev[rank_].
+        if (rank_ > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(desc.recv_bytes_dev, recv_cnt,
+                                       std::size_t(rank_) * sizeof(std::uint64_t),
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        if (rank_ + 1U < world) {
+            CUDA_CHECK(cudaMemcpyAsync(desc.recv_bytes_dev + rank_ + 1U, recv_cnt + rank_ + 1U,
+                                       (world - rank_ - 1U) * sizeof(std::uint64_t),
+                                       cudaMemcpyHostToDevice, stream));
         }
         if (!transfers.empty()) exchange(transfers, execution);
     }

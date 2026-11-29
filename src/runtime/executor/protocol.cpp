@@ -94,8 +94,10 @@ distributed::TransportLimits control_transport_limits(const ControlBudget& b,
     limits.continuation_bytes    = std::max(limits.continuation_bytes, commands.bytes);
     limits.continuation_messages = std::max(limits.continuation_messages, commands.messages);
     incoming.append({limits.input_bytes, limits.input_messages});
-    limits.received_bytes    = std::max(limits.received_bytes, incoming.bytes);
-    limits.received_messages = std::max(limits.received_messages, incoming.messages);
+    limits.received_bytes        = std::max(limits.received_bytes, incoming.bytes);
+    limits.received_messages     = std::max(limits.received_messages, incoming.messages);
+    limits.heartbeat_interval_ms = 5'000;
+    limits.lease_timeout_ms      = 30'000;
     return limits;
 }
 

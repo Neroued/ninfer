@@ -1,7 +1,7 @@
 #include "runtime/domain/reactor.h"
+#include "core/posix_eventfd.h"
 
 #include <sys/epoll.h>
-#include <sys/eventfd.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -23,12 +23,12 @@ namespace {
 EventReactor::EventReactor() {
     epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd_ < 0) sys_error("epoll_create1");
-    wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (wake_fd_ < 0) {
-        const int err = errno;
+    try {
+        wake_fd_ = posix::create_eventfd("eventfd");
+    } catch (...) {
         ::close(epoll_fd_);
         epoll_fd_ = -1;
-        throw std::system_error(err, std::generic_category(), "eventfd");
+        throw;
     }
     epoll_event ev{};
     ev.events   = EPOLLIN;
@@ -67,23 +67,12 @@ void EventReactor::remove_fd(int fd) noexcept {
 
 void EventReactor::wake() noexcept {
     if (!wake_pending_.exchange(true, std::memory_order_acq_rel)) {
-        const std::uint64_t one = 1;
-        while (::write(wake_fd_, &one, sizeof(one)) < 0 && errno == EINTR) {}
+        posix::signal_eventfd(wake_fd_);
     }
 }
 
 bool EventReactor::consume_wake() noexcept {
-    std::uint64_t count = 0;
-    bool drained        = false;
-    for (;;) {
-        const auto n = ::read(wake_fd_, &count, sizeof(count));
-        if (n > 0) {
-            drained = true;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        break;
-    }
+    const bool drained     = posix::drain_eventfd(wake_fd_);
     const bool was_pending = wake_pending_.exchange(false, std::memory_order_acq_rel);
     return drained || was_pending;
 }

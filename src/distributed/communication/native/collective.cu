@@ -292,6 +292,43 @@ __device__ bool wait_varlen_epoch(DeviceState& state, std::uint64_t target_epoch
     return !stopped(control);
 }
 
+template <unsigned Threads, unsigned Vectors>
+__device__ __forceinline__ bool
+receive_varlen_tile(const VarlenOperation& op, unsigned lane, std::size_t rx_total,
+                    std::size_t rx_offset, unsigned rx_bytes, std::uint64_t rx_sequence,
+                    std::byte* output, bool& ready_shared) {
+    const unsigned rx_slot = rx_sequence % kSlots;
+    const auto* rx         = reinterpret_cast<const Packet*>(
+        op.view.receive + rx_slot * op.view.slot_stride + lane * op.view.packet_stride);
+    if (!threadIdx.x) {
+        bool ok = !stopped(*op.view.control);
+        if (ok) release(op.view.control->expected[lane], rx_sequence);
+        if (ok) ok = wait(op.view.control->received[rx_slot][lane], rx_sequence, *op.view.control);
+        if (ok && (rx->sequence != rx_sequence || rx->total_bytes != rx_total ||
+                   rx->offset != rx_offset || rx->bytes != rx_bytes ||
+                   rx->operation != kVarlenPeerOperation)) {
+            release(op.view.control->abort, 2);
+            ok = false;
+        }
+        ready_shared = ok;
+    }
+    __syncthreads();
+    if (!ready_shared) return false;
+#pragma unroll
+    for (unsigned v = 0; v < Vectors; ++v) {
+        const unsigned position = (v * Threads + threadIdx.x) * 16U;
+        if (position < rx_bytes) {
+            const uint4 value =
+                load(reinterpret_cast<const std::byte*>(rx) + kHeaderBytes + position,
+                     min(16U, rx_bytes - position));
+            store(output + rx_offset + position, value, min(16U, rx_bytes - position));
+        }
+    }
+    __syncthreads();
+    if (!threadIdx.x) release(op.view.control->consumed[rx_slot][lane], rx_sequence);
+    return true;
+}
+
 // Device-driven variable-length peer All-to-All kernel (L2 baseline, 100% CUDA Graph capturable).
 // First `max_lanes` CTAs drive TX independently from `send_bytes_dev`; second `max_lanes` CTAs
 // drive RX dynamically from lane 0's received Packet header (`total_bytes`), writing actual
@@ -448,40 +485,9 @@ __global__ __launch_bounds__(Threads) void transfer_varlen(const __grid_constant
                 const unsigned rx_bytes = static_cast<unsigned>(
                     min_size(plan.tile_bytes, rx_total - rx_offset));
                 ++rx_sequence;
-                const unsigned rx_slot = rx_sequence % kSlots;
-                if (!threadIdx.x) {
-                    ready = !stopped(*op.view.control);
-                    if (ready) release(op.view.control->expected[0], rx_sequence);
-                    if (ready)
-                        ready = wait(op.view.control->received[rx_slot][0], rx_sequence,
-                                     *op.view.control);
-                    if (ready) {
-                        const auto* rx = reinterpret_cast<const Packet*>(
-                            op.view.receive + rx_slot * op.view.slot_stride);
-                        if (rx->sequence != rx_sequence || rx->total_bytes != rx_total ||
-                            rx->offset != rx_offset || rx->bytes != rx_bytes ||
-                            rx->operation != kVarlenPeerOperation) {
-                            release(op.view.control->abort, 2);
-                            ready = false;
-                        }
-                    }
-                }
-                __syncthreads();
-                if (!ready) return;
-                const auto* rx = reinterpret_cast<const Packet*>(op.view.receive +
-                                                                 rx_slot * op.view.slot_stride);
-#pragma unroll
-                for (unsigned v = 0; v < Vectors; ++v) {
-                    const unsigned position = (v * Threads + threadIdx.x) * 16U;
-                    if (position < rx_bytes) {
-                        const uint4 value =
-                            load(reinterpret_cast<const std::byte*>(rx) + kHeaderBytes + position,
-                                 min(16U, rx_bytes - position));
-                        store(output + rx_offset + position, value, min(16U, rx_bytes - position));
-                    }
-                }
-                __syncthreads();
-                if (!threadIdx.x) release(op.view.control->consumed[rx_slot][0], rx_sequence);
+                if (!receive_varlen_tile<Threads, Vectors>(op, 0U, rx_total, rx_offset, rx_bytes,
+                                                           rx_sequence, output, ready))
+                    return;
             }
             if (!threadIdx.x) op.view.state->receive[0] = rx_sequence;
         } else {
@@ -506,41 +512,9 @@ __global__ __launch_bounds__(Threads) void transfer_varlen(const __grid_constant
                 const unsigned rx_bytes = static_cast<unsigned>(
                     min_size(plan.tile_bytes, rx_total - rx_offset));
                 ++rx_sequence;
-                const unsigned rx_slot = rx_sequence % kSlots;
-                if (!threadIdx.x) {
-                    ready = !stopped(*op.view.control);
-                    if (ready) release(op.view.control->expected[lane], rx_sequence);
-                    if (ready)
-                        ready = wait(op.view.control->received[rx_slot][lane], rx_sequence,
-                                     *op.view.control);
-                    if (ready) {
-                        const auto* rx = reinterpret_cast<const Packet*>(
-                            op.view.receive + rx_slot * op.view.slot_stride +
-                            lane * op.view.packet_stride);
-                        if (rx->sequence != rx_sequence || rx->total_bytes != rx_total ||
-                            rx->offset != rx_offset || rx->bytes != rx_bytes ||
-                            rx->operation != kVarlenPeerOperation) {
-                            release(op.view.control->abort, 2);
-                            ready = false;
-                        }
-                    }
-                }
-                __syncthreads();
-                if (!ready) return;
-                const auto* rx = reinterpret_cast<const Packet*>(
-                    op.view.receive + rx_slot * op.view.slot_stride + lane * op.view.packet_stride);
-#pragma unroll
-                for (unsigned v = 0; v < Vectors; ++v) {
-                    const unsigned position = (v * Threads + threadIdx.x) * 16U;
-                    if (position < rx_bytes) {
-                        const uint4 value =
-                            load(reinterpret_cast<const std::byte*>(rx) + kHeaderBytes + position,
-                                 min(16U, rx_bytes - position));
-                        store(output + rx_offset + position, value, min(16U, rx_bytes - position));
-                    }
-                }
-                __syncthreads();
-                if (!threadIdx.x) release(op.view.control->consumed[rx_slot][lane], rx_sequence);
+                if (!receive_varlen_tile<Threads, Vectors>(op, lane, rx_total, rx_offset, rx_bytes,
+                                                           rx_sequence, output, ready))
+                    return;
             }
             if (!threadIdx.x && rx_steps > 0) op.view.state->receive[lane] = rx_sequence;
         }

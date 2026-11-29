@@ -37,6 +37,40 @@ void send_control(Sender& transport, std::uint64_t epoch, std::span<const RankId
         throw std::runtime_error("control continuation capacity exhausted");
 }
 
+template <class PollFn, class WaitFn, class ContextFn>
+std::vector<IncomingMessage> await_all_ranks(std::set<RankId> pending, wire::Kind kind,
+                                             Deadline until, PollFn&& poll_fn, WaitFn&& wait_fn,
+                                             ContextFn&& context_fn, bool skip_closing_telemetry,
+                                             const char* timeout_prefix) {
+    std::vector<IncomingMessage> result;
+    result.reserve(pending.size());
+    while (!pending.empty()) {
+        auto event = poll_fn();
+        if (!event) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= until) {
+                std::string error = timeout_prefix;
+                for (auto rank : pending) error += " [" + context_fn(rank) + "]";
+                throw std::runtime_error(error);
+            }
+            const auto rem =
+                std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
+            wait_fn(std::min(rem + std::chrono::milliseconds(1), std::chrono::milliseconds(50)));
+            continue;
+        }
+        if (skip_closing_telemetry && (event->message.kind == wire::Kind::Progress ||
+                                       event->message.kind == wire::Kind::Observation))
+            continue;
+        if (event->message.kind != kind || !pending.erase(event->peer))
+            throw std::runtime_error(
+                "rank " + std::to_string(event->peer) + " returned message " +
+                std::to_string(static_cast<unsigned>(event->message.kind)) + " while awaiting " +
+                std::to_string(static_cast<unsigned>(kind)));
+        result.push_back(std::move(*event));
+    }
+    return result;
+}
+
 struct PeerState {
     std::array<std::optional<StartupEvent>, kStartupPhaseCount> phases;
     std::optional<Deadline> failed_at;
@@ -198,33 +232,11 @@ struct ReplicaChannel {
     }
 
     std::vector<IncomingMessage> await(wire::Kind kind, Deadline until) {
-        std::set<RankId> pending(ranks.begin(), ranks.end());
-        std::vector<IncomingMessage> result;
-        while (!pending.empty()) {
-            auto event = poll();
-            if (!event) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= until) {
-                    std::string error = "distributed control timed out waiting for";
-                    for (auto rank : pending) error += " [" + context(rank) + "]";
-                    throw std::runtime_error(error);
-                }
-                const auto rem =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
-                wait(std::min(rem + std::chrono::milliseconds(1), std::chrono::milliseconds(50)));
-                continue;
-            }
-            if (closing && (event->message.kind == wire::Kind::Progress ||
-                            event->message.kind == wire::Kind::Observation))
-                continue;
-            if (event->message.kind != kind || !pending.erase(event->peer))
-                throw std::runtime_error(
-                    "rank " + std::to_string(event->peer) + " returned message " +
-                    std::to_string(static_cast<unsigned>(event->message.kind)) +
-                    " while awaiting " + std::to_string(static_cast<unsigned>(kind)));
-            result.push_back(std::move(*event));
-        }
-        return result;
+        return await_all_ranks(
+            std::set<RankId>(ranks.begin(), ranks.end()), kind, until,
+            [this] { return poll(); }, [this](std::chrono::milliseconds t) { wait(t); },
+            [this](RankId r) { return context(r); }, closing,
+            "distributed control timed out waiting for");
     }
 
     void shutdown() {
@@ -234,10 +246,8 @@ struct ReplicaChannel {
             send_control(*this, epoch, ranks, wire::Kind::Shutdown);
             (void)await(wire::Kind::Stopped, deadline(shutdown_timeout_ms));
             transport->close();
-            const auto until = deadline(shutdown_timeout_ms);
+            supervisor->wait_ranks_exit(ranks, deadline(shutdown_timeout_ms));
             for (auto rank : ranks) {
-                while (!supervisor->exit_report(rank) && std::chrono::steady_clock::now() < until)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 const auto exit = supervisor->exit_report(rank);
                 if (!exit) throw std::runtime_error("worker did not exit after shutdown");
                 if (exit->exit_status != 0)
@@ -270,11 +280,7 @@ struct ReplicaChannel {
             }
         } catch (...) {}
         transport->close();
-        const auto until = deadline(1000);
-        for (auto rank : ranks) {
-            while (!supervisor->exit_report(rank) && std::chrono::steady_clock::now() < until)
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
+        supervisor->wait_ranks_exit(ranks, deadline(1000));
         supervisor->terminate_domain(failure_domain_id);
         closed = true;
     }
@@ -335,8 +341,6 @@ std::uint64_t ReplicaGroup::epoch() const noexcept { return impl_->channel->epoc
 std::chrono::milliseconds ReplicaGroup::shutdown_timeout() const noexcept {
     return std::chrono::milliseconds(impl_->channel->shutdown_timeout_ms);
 }
-
-Transport& ReplicaGroup::transport() noexcept { return *impl_->channel->transport; }
 
 void ReplicaGroup::shutdown() { impl_->channel->shutdown(); }
 
@@ -543,34 +547,15 @@ struct ExecutionGroup::Impl {
     }
 
     std::vector<IncomingMessage> receive_all(wire::Kind kind, std::chrono::milliseconds timeout) {
-        const auto until = std::chrono::steady_clock::now() + timeout;
         std::set<RankId> pending;
         for (const auto& ch : channels)
             if (ch && !ch->closed)
                 for (auto r : ch->ranks) pending.insert(r);
-        std::vector<IncomingMessage> result;
-        while (!pending.empty()) {
-            auto event = poll();
-            if (!event) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= until) {
-                    std::string error = "distributed startup timed out waiting for";
-                    for (auto rank : pending) error += " [" + channel_of(rank).context(rank) + "]";
-                    throw std::runtime_error(error);
-                }
-                const auto rem =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
-                wait(std::min(rem + std::chrono::milliseconds(1), std::chrono::milliseconds(50)));
-                continue;
-            }
-            if (event->message.kind != kind || !pending.erase(event->peer))
-                throw std::runtime_error(
-                    "rank " + std::to_string(event->peer) + " returned message " +
-                    std::to_string(static_cast<unsigned>(event->message.kind)) +
-                    " while awaiting " + std::to_string(static_cast<unsigned>(kind)));
-            result.push_back(std::move(*event));
-        }
-        return result;
+        return await_all_ranks(
+            std::move(pending), kind, std::chrono::steady_clock::now() + timeout,
+            [this] { return poll(); }, [this](std::chrono::milliseconds t) { wait(t); },
+            [this](RankId r) { return channel_of(r).context(r); }, false,
+            "distributed startup timed out waiting for");
     }
 
     void shutdown() {

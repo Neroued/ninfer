@@ -149,6 +149,13 @@ void prepare_communication(ExecutionGroup& group, std::chrono::milliseconds time
                 descriptions.push_back(std::move(value));
             }
             validate_communication_preparation(group.topology(), descriptions);
+            if (received == wire::Kind::CommunicationPrepared) {
+                std::vector<GroupRequirements> all_requirements;
+                for (const auto& rank_prep : descriptions)
+                    for (const auto& g : rank_prep.groups)
+                        all_requirements.push_back(g.requirements);
+                (void)validate_communication_budget(group.topology(), all_requirements);
+            }
             wire::Encoder out;
             out.u64(descriptions.size());
             for (const auto& value : descriptions) encode_communication_preparation(out, value);

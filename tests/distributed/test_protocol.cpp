@@ -853,6 +853,8 @@ void compact_payloads() {
         {p.compute_work, p.context_work, p.decision, p.commit, 4096, 4096}, {1, 1}, 2, true);
     require(limits.message_bytes >= p.decision && limits.continuation_bytes >= 2 * p.decision,
             "prepared control capacity cannot carry a full decision");
+    require(limits.heartbeat_interval_ms == 5'000 && limits.lease_timeout_ms == 30'000,
+            "control_transport_limits did not activate production heartbeat/lease defaults");
     contract.vocabulary += 8;
     auto& control_row  = std::get<q::ForwardWork>(work.operation).rows[0];
     control_row.ids[1] = contract.public_tokens;

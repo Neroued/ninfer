@@ -1,11 +1,11 @@
 #include "distributed/transport.h"
 #include "core/cpu/system.h"
+#include "core/posix_eventfd.h"
 
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -122,21 +122,7 @@ Socket make_socket(const Address& address) {
     return result;
 }
 
-Socket make_eventfd() {
-    Socket fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
-    if (fd.fd() < 0) socket_error("eventfd");
-    return fd;
-}
-
-void write_eventfd(int fd) noexcept {
-    const std::uint64_t one = 1;
-    while (::write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
-}
-
-void drain_eventfd(int fd) noexcept {
-    std::uint64_t value = 0;
-    while (::read(fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
-}
+Socket make_eventfd() { return Socket(posix::create_eventfd("eventfd")); }
 
 struct ReceiveCredits {
     Socket wake{make_eventfd()};
@@ -144,7 +130,7 @@ struct ReceiveCredits {
     std::atomic<std::size_t> diagnostic_bytes{0}, diagnostic_count{0};
     std::atomic<std::size_t> telemetry_bytes{0}, telemetry_count{0};
 
-    void notify() noexcept { write_eventfd(wake.fd()); }
+    void notify() noexcept { posix::signal_eventfd(wake.fd()); }
 };
 
 enum class ReceiveLane : std::uint8_t { Lossless, Diagnostic, Telemetry };
@@ -323,13 +309,13 @@ struct Transport::Impl {
     void signal_consumer_locked() noexcept {
         if (!consumer_signaled) {
             consumer_signaled = true;
-            write_eventfd(consumer_wake.fd());
+            posix::signal_eventfd(consumer_wake.fd());
         }
     }
 
     void clear_consumer_if_idle_locked() noexcept {
         if (consumer_signaled && incoming.empty() && error.empty() && !closed) {
-            drain_eventfd(consumer_wake.fd());
+            (void)posix::drain_eventfd(consumer_wake.fd());
             consumer_signaled = false;
         }
     }
@@ -369,32 +355,43 @@ struct Transport::Impl {
         }
         pending.clear();
         incoming.clear();
-        queued_bytes = queued_count = continuation_bytes = continuation_count = 0;
-        input_bytes = input_count = 0;
-        diagnostic_bytes = diagnostic_count = 0;
-        telemetry_bytes = telemetry_count = 0;
+        traffic_ = {};
         receiving.store(0, std::memory_order_release);
+    }
+
+    struct TrafficAccounting {
+        std::size_t bytes = 0;
+        std::size_t count = 0;
+    };
+
+    static constexpr std::size_t kTrafficCount = 5;
+
+    [[nodiscard]] static constexpr std::size_t traffic_index(Traffic t) noexcept {
+        return static_cast<std::size_t>(t);
+    }
+
+    [[nodiscard]] TrafficAccounting traffic_limit(Traffic t) const noexcept {
+        switch (t) {
+        case Traffic::Work:
+            return {limits.queued_bytes, limits.queued_messages};
+        case Traffic::Continuation:
+            return {limits.continuation_bytes, limits.continuation_messages};
+        case Traffic::Input:
+            return {limits.input_bytes, limits.input_messages};
+        case Traffic::Diagnostic:
+            return {limits.diagnostic_bytes, limits.diagnostic_messages};
+        case Traffic::Telemetry:
+            return {limits.telemetry_bytes, limits.telemetry_messages};
+        }
+        return {limits.queued_bytes, limits.queued_messages};
     }
 
     void complete_locked(const Write& write) {
         if (write.internal) return;
         const auto n = write.header.size() + write.message->payload.size();
-        if (write.traffic == Traffic::Diagnostic) {
-            diagnostic_bytes -= n;
-            --diagnostic_count;
-        } else if (write.traffic == Traffic::Telemetry) {
-            telemetry_bytes -= n;
-            --telemetry_count;
-        } else if (write.traffic == Traffic::Input) {
-            input_bytes -= n;
-            --input_count;
-        } else if (write.traffic == Traffic::Continuation) {
-            continuation_bytes -= n;
-            --continuation_count;
-        } else {
-            queued_bytes -= n;
-            --queued_count;
-        }
+        auto& acc    = traffic_[traffic_index(write.traffic)];
+        acc.bytes -= n;
+        --acc.count;
     }
 
     void complete(const Write& write) {
@@ -611,6 +608,7 @@ struct Transport::Impl {
                 peer.last_heartbeat_sent = start_time;
             }
             std::vector<pollfd> pollers(peers.size() + 1);
+            std::uint32_t armed_lease_ms = 0;
             for (;;) {
                 std::uint32_t hb_ms    = 0;
                 std::uint32_t lease_ms = 0;
@@ -656,6 +654,13 @@ struct Transport::Impl {
                     pending.clear();
                 }
                 const auto now = std::chrono::steady_clock::now();
+                if (lease_ms && !armed_lease_ms) {
+                    for (auto& peer : peers) {
+                        peer.last_recv           = now;
+                        peer.last_heartbeat_sent = now;
+                    }
+                }
+                armed_lease_ms = lease_ms;
                 maintain_heartbeats(now, hb_ms, lease_ms);
                 pollers[0] = {receive->wake.fd(), POLLIN, 0};
                 for (std::size_t i = 0; i < peers.size(); ++i) {
@@ -683,7 +688,7 @@ struct Transport::Impl {
                     if (errno == EINTR) continue;
                     socket_error("control poll");
                 }
-                if (pollers[0].revents) drain_eventfd(receive->wake.fd());
+                if (pollers[0].revents) (void)posix::drain_eventfd(receive->wake.fd());
                 for (std::size_t i = 0; i < peers.size(); ++i) {
                     const auto events = pollers[i + 1].revents;
                     auto& peer        = peers[i];
@@ -750,26 +755,8 @@ struct Transport::Impl {
             if (n > SIZE_MAX - bytes) throw std::overflow_error("control batch size overflow");
             bytes += n;
         }
-        const auto used_bytes = traffic == Traffic::Diagnostic     ? diagnostic_bytes
-                                : traffic == Traffic::Telemetry    ? telemetry_bytes
-                                : traffic == Traffic::Input        ? input_bytes
-                                : traffic == Traffic::Continuation ? continuation_bytes
-                                                                   : queued_bytes;
-        const auto used_count = traffic == Traffic::Diagnostic     ? diagnostic_count
-                                : traffic == Traffic::Telemetry    ? telemetry_count
-                                : traffic == Traffic::Input        ? input_count
-                                : traffic == Traffic::Continuation ? continuation_count
-                                                                   : queued_count;
-        const auto max_bytes  = traffic == Traffic::Diagnostic     ? limits.diagnostic_bytes
-                                : traffic == Traffic::Telemetry    ? limits.telemetry_bytes
-                                : traffic == Traffic::Input        ? limits.input_bytes
-                                : traffic == Traffic::Continuation ? limits.continuation_bytes
-                                                                   : limits.queued_bytes;
-        const auto max_count  = traffic == Traffic::Diagnostic     ? limits.diagnostic_messages
-                                : traffic == Traffic::Telemetry    ? limits.telemetry_messages
-                                : traffic == Traffic::Input        ? limits.input_messages
-                                : traffic == Traffic::Continuation ? limits.continuation_messages
-                                                                   : limits.queued_messages;
+        const auto& used = traffic_[traffic_index(traffic)];
+        const auto max   = traffic_limit(traffic);
         if (traffic == Traffic::Telemetry) {
             // Coalesce with pending unsent telemetry for the same peer.
             std::size_t reclaim_bytes = 0, reclaim_count = 0;
@@ -782,19 +769,20 @@ struct Transport::Impl {
                     }
                 }
             }
-            const auto net_used_bytes = used_bytes - reclaim_bytes;
-            const auto net_used_count = used_count - reclaim_count;
+            const auto net_used_bytes = used.bytes - reclaim_bytes;
+            const auto net_used_count = used.count - reclaim_count;
             const bool fits =
-                bytes <= max_bytes && net_used_bytes <= max_bytes - bytes &&
-                messages.size() <= max_count && net_used_count <= max_count - messages.size();
+                bytes <= max.bytes && net_used_bytes <= max.bytes - bytes &&
+                messages.size() <= max.count && net_used_count <= max.count - messages.size();
             return {fits, bytes, messages.size()};
         }
         const bool fits =
-            bytes <= max_bytes - used_bytes && messages.size() <= max_count - used_count;
+            bytes <= max.bytes - used.bytes && messages.size() <= max.count - used.count;
         return {fits, bytes, messages.size()};
     }
 
     void commit_send_locked(std::span<const OutgoingMessage> messages, Traffic traffic) {
+        auto& acc = traffic_[traffic_index(traffic)];
         if (traffic == Traffic::Telemetry) {
             for (const auto& item : messages) {
                 auto encoded = wire::encode_header(*item.message);
@@ -810,8 +798,8 @@ struct Transport::Impl {
                     pending.push_back(
                         {item.peer, {item.message, std::move(encoded), 0, traffic, false}});
                 }
-                telemetry_bytes += n;
-                ++telemetry_count;
+                acc.bytes += n;
+                ++acc.count;
             }
             return;
         }
@@ -828,16 +816,8 @@ struct Transport::Impl {
             while (pending.size() != original_size) pending.pop_back();
             throw;
         }
-        auto& used_bytes = traffic == Traffic::Diagnostic     ? diagnostic_bytes
-                           : traffic == Traffic::Input        ? input_bytes
-                           : traffic == Traffic::Continuation ? continuation_bytes
-                                                              : queued_bytes;
-        auto& used_count = traffic == Traffic::Diagnostic     ? diagnostic_count
-                           : traffic == Traffic::Input        ? input_count
-                           : traffic == Traffic::Continuation ? continuation_count
-                                                              : queued_count;
-        used_bytes += bytes;
-        used_count += messages.size();
+        acc.bytes += bytes;
+        acc.count += messages.size();
     }
 
     TransportLimits limits;
@@ -852,10 +832,7 @@ struct Transport::Impl {
     std::deque<TransportEvent> incoming;
     std::map<RankId, std::string> send_errors;
     std::atomic<std::size_t> receiving{0};
-    std::size_t queued_bytes = 0, queued_count = 0, continuation_bytes = 0, continuation_count = 0;
-    std::size_t input_bytes = 0, input_count = 0;
-    std::size_t diagnostic_bytes = 0, diagnostic_count = 0;
-    std::size_t telemetry_bytes = 0, telemetry_count = 0;
+    std::array<TrafficAccounting, kTrafficCount> traffic_{};
     bool started = false, closed = false;
     std::string error;
 };
@@ -942,7 +919,9 @@ std::string Transport::failure() const {
 
 bool Transport::sending() const {
     std::lock_guard lock(impl_->mutex);
-    return impl_->queued_count || impl_->continuation_count || impl_->input_count;
+    return impl_->traffic_[Impl::traffic_index(Traffic::Work)].count ||
+           impl_->traffic_[Impl::traffic_index(Traffic::Continuation)].count ||
+           impl_->traffic_[Impl::traffic_index(Traffic::Input)].count;
 }
 
 void Transport::close() noexcept { impl_->stop(); }

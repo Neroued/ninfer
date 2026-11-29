@@ -4,6 +4,8 @@
 
 namespace ninfer::distributed::detail {
 
+class NativeProgress;
+
 // Internal backend boundary. Setup owns storage; execution only submits work on the caller's
 // stream. Destruction follows device retirement or abort, never the return of an enqueue call.
 class Backend {

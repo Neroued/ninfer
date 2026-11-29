@@ -1,10 +1,10 @@
 #include "distributed/launch.h"
+#include "core/posix_eventfd.h"
 
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
-#include <sys/eventfd.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -102,21 +102,7 @@ struct SpawnAttributes {
     ~SpawnAttributes() { posix_spawnattr_destroy(&value); }
 };
 
-Socket make_eventfd() {
-    Socket fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
-    if (fd.fd() < 0) check(errno, "supervisor eventfd");
-    return fd;
-}
-
-void notify_eventfd(int fd) noexcept {
-    const std::uint64_t one = 1;
-    while (::write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
-}
-
-void drain_eventfd(int fd) noexcept {
-    std::uint64_t value = 0;
-    while (::read(fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
-}
+Socket make_eventfd() { return Socket(posix::create_eventfd("supervisor eventfd")); }
 
 } // namespace
 
@@ -378,7 +364,7 @@ struct NodeProcessSupervisor::Impl {
             std::lock_guard lock(mutex);
             stopping = true;
         }
-        notify_eventfd(wake.fd());
+        posix::signal_eventfd(wake.fd());
         if (thread.joinable()) thread.join();
     }
 
@@ -387,7 +373,7 @@ struct NodeProcessSupervisor::Impl {
             std::lock_guard lock(mutex);
             commands.push_back(std::move(command));
         }
-        notify_eventfd(wake.fd());
+        posix::signal_eventfd(wake.fd());
     }
 
     void terminate_all() noexcept {
@@ -412,7 +398,7 @@ struct NodeProcessSupervisor::Impl {
             exits[report.rank] = std::move(report);
             if (!exit_signaled) {
                 exit_signaled = true;
-                notify_eventfd(exit_wake.fd());
+                posix::signal_eventfd(exit_wake.fd());
             }
         }
         exit_cv.notify_all();
@@ -505,7 +491,7 @@ struct NodeProcessSupervisor::Impl {
             const int timeout_ms = any_alive ? 50 : -1;
             const int ready      = ::poll(pollers.data(), pollers.size(), timeout_ms);
             if (ready <= 0) continue;
-            if (pollers[0].revents & POLLIN) drain_eventfd(wake.fd());
+            if (pollers[0].revents & POLLIN) (void)posix::drain_eventfd(wake.fd());
             for (std::size_t j = 0; j < fd_indices.size(); ++j) {
                 if (pollers[j + 1].revents) {
                     auto& item = workers[fd_indices[j]];
@@ -557,15 +543,6 @@ std::optional<WorkerExitReport> NodeProcessSupervisor::exit_report(RankId rank) 
     return found->second;
 }
 
-std::vector<WorkerExitReport>
-NodeProcessSupervisor::domain_exits(std::uint32_t failure_domain_id) const {
-    std::lock_guard lock(impl_->mutex);
-    std::vector<WorkerExitReport> out;
-    for (const auto& [rank, report] : impl_->exits)
-        if (report.failure_domain_id == failure_domain_id) out.push_back(report);
-    return out;
-}
-
 void NodeProcessSupervisor::terminate_domain(std::uint32_t failure_domain_id) noexcept {
     try {
         std::promise<void> done;
@@ -576,6 +553,14 @@ void NodeProcessSupervisor::terminate_domain(std::uint32_t failure_domain_id) no
 }
 
 void NodeProcessSupervisor::terminate_all() noexcept { impl_->terminate_all(); }
+
+void NodeProcessSupervisor::wait_ranks_exit(std::span<const RankId> ranks, Deadline until) {
+    std::unique_lock lock(impl_->mutex);
+    impl_->exit_cv.wait_until(lock, until, [&] {
+        return std::all_of(ranks.begin(), ranks.end(),
+                           [&](RankId rank) { return impl_->exits.contains(rank); });
+    });
+}
 
 void NodeProcessSupervisor::wait_domain_exit(std::uint32_t failure_domain_id, Deadline until) {
     std::unique_lock lock(impl_->mutex);

@@ -55,9 +55,9 @@ public:
 
     void launch_all(std::vector<WorkerSpawnSpec>, std::span<const std::string> arguments = {});
     [[nodiscard]] std::optional<WorkerExitReport> exit_report(RankId) const;
-    [[nodiscard]] std::vector<WorkerExitReport> domain_exits(std::uint32_t failure_domain_id) const;
     void terminate_domain(std::uint32_t failure_domain_id) noexcept;
     void terminate_all() noexcept;
+    void wait_ranks_exit(std::span<const RankId> ranks, Deadline);
     void wait_domain_exit(std::uint32_t failure_domain_id, Deadline);
     void wait_all_exit(Deadline);
     // Level-triggered eventfd signaled whenever any supervised worker exits.

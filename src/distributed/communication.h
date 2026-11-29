@@ -16,10 +16,6 @@
 
 namespace ninfer::distributed {
 
-namespace detail {
-class NativeProgress;
-}
-
 using ninfer::CommunicationPolicy;
 
 enum class Reduction : std::uint8_t { Sum, Max };
@@ -225,14 +221,8 @@ public:
     void reset_statistics();
     void observe_totals(CommunicationWork& eager, CommunicationWork& graph) const noexcept;
 private:
-    const DeviceContext& device_;
-    const ExecutionTopology& topology_;
-    RankId rank_;
-    std::shared_ptr<std::atomic<bool>> stop_;
-    std::shared_ptr<detail::NativeProgress> native_progress_;
-    CommunicationPolicy policy_ = CommunicationPolicy::Auto;
-    std::vector<std::unique_ptr<Group>> groups_;
-    DeviceBuffer warmup_;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace ninfer::distributed

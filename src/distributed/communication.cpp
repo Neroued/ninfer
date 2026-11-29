@@ -13,6 +13,49 @@
 namespace ninfer::distributed {
 namespace {
 
+#if NINFER_TARGET_SPARK
+struct NativeProgressSlot {
+    std::shared_ptr<detail::NativeProgress> progress;
+
+    std::unique_ptr<detail::Backend> make_backend(const DeviceContext& device,
+                                                  const GroupDescription& description,
+                                                  std::uint32_t rank, unsigned lane_budget,
+                                                  std::shared_ptr<std::atomic<bool>> stop) {
+        return detail::make_native_backend(device, description, rank, lane_budget, std::move(stop),
+                                           progress);
+    }
+
+    void start() {
+        if (progress) progress->start();
+    }
+
+    void set_active(bool active) noexcept {
+        if (progress) progress->set_active(active);
+    }
+
+    void check() {
+        if (progress) progress->check();
+    }
+
+    void stop() noexcept {
+        if (progress) progress->stop();
+    }
+};
+#else
+struct NativeProgressSlot {
+    std::unique_ptr<detail::Backend> make_backend(const DeviceContext&, const GroupDescription&,
+                                                  std::uint32_t, unsigned,
+                                                  std::shared_ptr<std::atomic<bool>>) {
+        return {};
+    }
+
+    void start() noexcept {}
+    void set_active(bool) noexcept {}
+    void check() noexcept {}
+    void stop() noexcept {}
+};
+#endif
+
 void normalize(GroupRequirements& requirements, const GroupDescription& group, std::uint32_t rank) {
     for (const auto& c : requirements.collectives) {
         if (!c.min_count || !c.step || c.max_count < c.min_count ||
@@ -367,22 +410,37 @@ void Group::replayed(const CommunicationGraphWork& work) const noexcept {
     }
 }
 
+struct CommunicationContext::Impl {
+    const DeviceContext& device;
+    const ExecutionTopology& topology;
+    RankId rank;
+    std::shared_ptr<std::atomic<bool>> stop;
+    NativeProgressSlot native_progress;
+    CommunicationPolicy policy = CommunicationPolicy::Auto;
+    std::vector<std::unique_ptr<Group>> groups;
+    DeviceBuffer warmup;
+
+    Impl(const DeviceContext& device, const ExecutionTopology& topology, RankId rank,
+         std::shared_ptr<std::atomic<bool>> stop)
+        : device(device), topology(topology), rank(rank),
+          stop(stop ? std::move(stop) : std::make_shared<std::atomic<bool>>(false)) {}
+};
+
 CommunicationContext::CommunicationContext(const DeviceContext& device,
                                            const ExecutionTopology& topology, RankId rank,
                                            std::shared_ptr<std::atomic<bool>> stop)
-    : device_(device), topology_(topology), rank_(rank),
-      stop_(stop ? std::move(stop) : std::make_shared<std::atomic<bool>>(false)) {
+    : impl_(std::make_unique<Impl>(device, topology, rank, std::move(stop))) {
     for (const auto& description : topology.groups) {
         if (std::find(description.members.begin(), description.members.end(), rank) ==
             description.members.end())
             continue;
-        auto impl         = std::make_unique<Group::Impl>();
-        impl->description = description;
-        impl->owner       = this;
-        impl->rank        = description.index(rank);
-        impl->device      = device.device();
-        impl->stop        = stop_;
-        groups_.push_back(std::unique_ptr<Group>(new Group(std::move(impl))));
+        auto group_impl         = std::make_unique<Group::Impl>();
+        group_impl->description = description;
+        group_impl->owner       = this;
+        group_impl->rank        = description.index(rank);
+        group_impl->device      = device.device();
+        group_impl->stop        = impl_->stop;
+        impl_->groups.push_back(std::unique_ptr<Group>(new Group(std::move(group_impl))));
     }
 }
 
@@ -391,7 +449,8 @@ CommunicationContext::~CommunicationContext() { abort(); }
 CommunicationPreparation CommunicationContext::prepare(std::span<const GroupRequirements> needs,
                                                        CommunicationPolicy policy) {
     check();
-    policy_ = policy;
+    auto& ctx  = *impl_;
+    ctx.policy = policy;
     std::set<GroupId> seen;
     for (const auto& requirement : needs) {
         (void)group(requirement.group);
@@ -401,9 +460,9 @@ CommunicationPreparation CommunicationContext::prepare(std::span<const GroupRequ
     const auto active_groups =
         std::count_if(needs.begin(), needs.end(), [](const auto& r) { return !r.empty(); });
     const auto lane_budget =
-        device_.multiprocessor_count() / std::max<std::size_t>(1, active_groups);
-    CommunicationPreparation result{rank_, {}, policy};
-    for (auto& group : groups_) {
+        ctx.device.multiprocessor_count() / std::max<std::size_t>(1, active_groups);
+    CommunicationPreparation result{ctx.rank, {}, policy};
+    for (auto& group : ctx.groups) {
         auto& p = *group->impl_;
         if (p.state != Group::Impl::State::Created)
             throw std::logic_error("communication resources were already prepared");
@@ -414,10 +473,9 @@ CommunicationPreparation CommunicationContext::prepare(std::span<const GroupRequ
         auto& prepared = result.groups.emplace_back(GroupPreparation{p.requirements, {}});
         // Lazy group creation: groups with no declared communication work create zero backends.
         if (group->size() > 1 && !p.requirements.empty()) {
-#if NINFER_TARGET_SPARK
             if (policy != CommunicationPolicy::Nccl) {
-                auto backend = detail::make_native_backend(device_, p.description, p.rank,
-                                                           lane_budget, stop_, native_progress_);
+                auto backend = ctx.native_progress.make_backend(ctx.device, p.description, p.rank,
+                                                                lane_budget, ctx.stop);
                 if (backend) {
                     auto connection = backend->prepare(p.requirements);
                     if (!connection.data.empty()) {
@@ -427,9 +485,8 @@ CommunicationPreparation CommunicationContext::prepare(std::span<const GroupRequ
                     }
                 }
             }
-#endif
             if (policy != CommunicationPolicy::Native) {
-                auto backend = detail::make_nccl_backend(p.description, p.rank, stop_);
+                auto backend = detail::make_nccl_backend(p.description, p.rank, ctx.stop);
                 prepared.connections.push_back(backend->prepare(p.requirements));
                 p.backends.push_back({std::move(backend), {.backend = CommunicationBackend::Nccl}});
             }
@@ -443,9 +500,10 @@ CommunicationPreparation
 CommunicationContext::select(std::span<const CommunicationPreparation> peers,
                              std::chrono::steady_clock::time_point deadline) {
     check();
-    validate_communication_preparation(topology_, peers);
-    CommunicationPreparation selected{rank_, {}, policy_};
-    for (auto& group : groups_) {
+    auto& ctx = *impl_;
+    validate_communication_preparation(ctx.topology, peers);
+    CommunicationPreparation selected{ctx.rank, {}, ctx.policy};
+    for (auto& group : ctx.groups) {
         auto& p = *group->impl_;
         if (p.state != Group::Impl::State::Prepared)
             throw std::logic_error("communication connection precedes local preparation");
@@ -485,7 +543,7 @@ CommunicationContext::select(std::span<const CommunicationPreparation> peers,
         std::vector<detail::Backend*> candidates;
         for (const auto& route : p.backends) candidates.push_back(route.implementation.get());
         p.routing =
-            detail::select_routing(p.requirements, p.description, policy_, candidates, peer_work);
+            detail::select_routing(p.requirements, p.description, ctx.policy, candidates, peer_work);
         p.graph_gating = detail::supports_graph_gating(p.routing, candidates);
         auto& description =
             selected.groups.emplace_back(GroupPreparation{p.requirements, {}, p.routing});
@@ -513,9 +571,10 @@ CommunicationContext::select(std::span<const CommunicationPreparation> peers,
 void CommunicationContext::connect(std::span<const CommunicationPreparation> peers,
                                    std::chrono::steady_clock::time_point deadline) {
     check();
-    validate_communication_preparation(topology_, peers);
+    auto& ctx = *impl_;
+    validate_communication_preparation(ctx.topology, peers);
     std::size_t warmup_bytes = 0;
-    for (auto& group : groups_) {
+    for (auto& group : ctx.groups) {
         auto& p = *group->impl_;
         if (p.state != Group::Impl::State::Selected)
             throw std::logic_error("communication connection precedes selection");
@@ -541,89 +600,81 @@ void CommunicationContext::connect(std::span<const CommunicationPreparation> pee
         }
         p.state = Group::Impl::State::Connected;
     }
-    warmup_ = DeviceBuffer(device_.device(), warmup_bytes);
+    ctx.warmup = DeviceBuffer(ctx.device.device(), warmup_bytes);
 }
 
 void CommunicationContext::warmup() {
     check();
-#if NINFER_TARGET_SPARK
-    if (native_progress_) native_progress_->start();
-#endif
+    auto& ctx = *impl_;
+    ctx.native_progress.start();
     set_active(true);
-    for (auto& group : groups_) {
+    for (auto& group : ctx.groups) {
         auto& p = *group->impl_;
         if (p.state != Group::Impl::State::Connected)
             throw std::logic_error("communication warmup precedes connection");
         for (auto& route : p.backends)
-            route.implementation->warmup(warmup_.span(), device_.execution_view());
+            route.implementation->warmup(ctx.warmup.span(), ctx.device.execution_view());
         p.state = Group::Impl::State::Ready;
     }
-    warmup_ = {};
+    ctx.warmup = {};
     sample_startup_memory();
     set_active(false);
 }
 
 void CommunicationContext::set_active(bool active) noexcept {
-#if NINFER_TARGET_SPARK
-    if (native_progress_) native_progress_->set_active(active);
-#endif
+    impl_->native_progress.set_active(active);
 }
 
 const Group& CommunicationContext::group(GroupId id) const {
-    for (const auto& group : groups_)
+    for (const auto& group : impl_->groups)
         if (group->id() == id) return *group;
     throw std::invalid_argument("group is not present on this rank");
 }
 
 void CommunicationContext::request_stop() noexcept {
-    stop_->store(true, std::memory_order_release);
+    impl_->stop->store(true, std::memory_order_release);
 }
 
 void CommunicationContext::check() {
-#if NINFER_TARGET_SPARK
-    if (native_progress_) native_progress_->check();
-#endif
-    if (stop_->load(std::memory_order_acquire)) throw std::runtime_error("communication stopped");
-    for (const auto& group : groups_)
+    impl_->native_progress.check();
+    if (impl_->stop->load(std::memory_order_acquire))
+        throw std::runtime_error("communication stopped");
+    for (const auto& group : impl_->groups)
         for (const auto& route : group->impl_->backends) route.implementation->check();
 }
 
 void CommunicationContext::abort() noexcept {
     request_stop();
-#if NINFER_TARGET_SPARK
-    if (native_progress_) native_progress_->stop();
-#endif
-    for (auto& group : groups_) {
+    impl_->native_progress.stop();
+    for (auto& group : impl_->groups) {
         for (auto& route : group->impl_->backends) route.implementation->abort();
         group->impl_->state = Group::Impl::State::Closed;
     }
 }
 
 void CommunicationContext::close(std::chrono::steady_clock::time_point deadline) {
-    for (auto& group : groups_) {
+    for (auto& group : impl_->groups) {
         for (auto& route : group->impl_->backends) route.implementation->close(deadline);
         group->impl_->state = Group::Impl::State::Closed;
     }
-#if NINFER_TARGET_SPARK
-    if (native_progress_) native_progress_->stop();
-#endif
+    impl_->native_progress.stop();
     request_stop();
 }
 
 void CommunicationContext::sample_startup_memory() {
-    for (auto& group : groups_)
+    for (auto& group : impl_->groups)
         for (auto& route : group->impl_->backends)
             route.statistics.memory = route.implementation->memory();
 }
 
 std::vector<CommunicationStatistics> CommunicationContext::statistics() const {
     std::vector<CommunicationStatistics> result;
-    for (const auto& group : groups_) result.push_back(group->statistics());
+    for (const auto& group : impl_->groups) result.push_back(group->statistics());
     return result;
 }
 
 void CommunicationContext::reset_statistics() {
-    for (auto& group : groups_)
+    for (auto& group : impl_->groups)
         for (auto& route : group->impl_->backends) {
             route.statistics.eager = {};
             route.statistics.graph = {};
@@ -634,7 +685,7 @@ void CommunicationContext::observe_totals(CommunicationWork& eager,
                                           CommunicationWork& graph) const noexcept {
     eager = {};
     graph = {};
-    for (const auto& group : groups_)
+    for (const auto& group : impl_->groups)
         for (const auto& route : group->impl_->backends) {
             eager.add(route.statistics.eager);
             graph.add(route.statistics.graph);

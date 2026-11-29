@@ -196,6 +196,27 @@ void test_heartbeat_and_lease_timeout() {
         require(st.error.find("heartbeat lease expired") != std::string::npos,
                 "unexpected lease expiration error message");
     }
+    // 3. Arming lease_timeout_ms dynamically via reserve_capacity() after an idle startup window
+    //    must start a fresh grace window (no retroactive expiry) and expire cleanly afterward.
+    {
+        auto [s0, s1] = make_pair();
+        dist::Transport a, b;
+        a.add(1, std::move(s0));
+        b.add(0, std::move(s1));
+        a.start();
+        b.start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        dist::TransportLimits armed;
+        armed.lease_timeout_ms = 80;
+        a.reserve_capacity(armed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        require(!a.poll().has_value(),
+                "arming lease via reserve_capacity retroactively expired prior idle time");
+        a.wait(std::chrono::milliseconds(300));
+        auto ev = a.poll();
+        require(ev && std::holds_alternative<dist::PeerStatus>(*ev),
+                "dynamically armed lease did not expire when peer stayed silent");
+    }
 }
 
 int fake_worker_main() {

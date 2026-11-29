@@ -326,10 +326,10 @@ void topology_identity() {
     deployment.ranks        = {{0, 0, 0}, {1, 0, 1}};
     dist::ExecutionTopology topology;
     topology.plan   = 7;
-    topology.ranks  = {{0, 0, 0, 0, {0, 2}, {0, 2}, {}, {}, {0, 2}},
-                       {1, 0, 1, 1, {1, 2}, {1, 2}, {}, {}, {1, 2}}};
+    topology.ranks  = {{0, 0, 0, 0, {0, 2}, {0, 2}, {}, {}, {0, 2}, {0, 2}},
+                       {1, 0, 1, 1, {1, 2}, {1, 2}, {}, {}, {1, 2}, {1, 2}}};
     topology.groups = {{0, {0, 1}}};
-    topology.roles  = {{"tensor", 0}, {"expert", 0}};
+    topology.roles  = {{"tensor", 0}, {"expert", 0}, {"vocabulary", 0}};
     topology.validate(deployment);
 
     wire::Encoder out;

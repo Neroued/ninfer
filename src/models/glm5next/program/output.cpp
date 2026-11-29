@@ -54,8 +54,7 @@ void RankProgramImpl::sample(int b, SampleKind kind) {
     vocabulary().sample(logits, configs, valid, live, positions, purpose, ids, probabilities);
 }
 
-void RankProgramImpl::score() {
-    auto& f          = *compute;
+void RankProgramImpl::score(ComputeFrame& f) {
     const auto& work = std::get<ScoreWork>(f.request.work.operation);
     if (f.score_at == work.targets.size()) {
         f.score_ready = true;

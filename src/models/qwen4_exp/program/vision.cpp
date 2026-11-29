@@ -14,7 +14,7 @@ RankProgramImpl::visual_view(const vision::WindowPlan& plan, std::uint32_t begin
 
 std::optional<models::vision::EmbeddingView>
 RankProgramImpl::prepare_vision(const std::optional<qwen::VisionWork>& work, std::uint32_t begin,
-                                std::uint32_t tokens) {
+                                std::uint32_t tokens, std::uint32_t frame_slot) {
     if (!work) return {};
     if (!resources.vision || !parameters.vision)
         throw std::logic_error("Vision work has no prepared resources");
@@ -45,7 +45,7 @@ RankProgramImpl::prepare_vision(const std::optional<qwen::VisionWork>& work, std
         window.produced(bytes);
     }
     const auto& region = *resources.buffers().batch.visual_indices;
-    const auto host    = host_tensor(region);
+    const auto host    = host_tensor(region, frame_slot);
     return visual_view(*work->window.plan, begin, tokens, region,
                        {host.data, host.bytes(), host.device, true});
 }

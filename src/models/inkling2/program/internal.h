@@ -68,64 +68,13 @@ struct ContextFrame {
     bool submitted = false;
 };
 
-class RankProgramImpl;
-
-struct FrameGuard {
-    ComputeFrame*& slot_ref;
-    ComputeFrame* prev_slot;
-    std::deque<runtime::ExecutionEvent<ExecutionTypes>>*& events_ref;
-    std::deque<runtime::ExecutionEvent<ExecutionTypes>>* prev_events;
-
-    FrameGuard(ComputeFrame*& slot, ComputeFrame* next,
-               std::deque<runtime::ExecutionEvent<ExecutionTypes>>*& ev,
-               std::deque<runtime::ExecutionEvent<ExecutionTypes>>* next_ev) noexcept
-        : slot_ref(slot), prev_slot(slot), events_ref(ev), prev_events(ev) {
-        slot_ref   = next;
-        events_ref = next_ev;
-    }
-
-    ~FrameGuard() noexcept {
-        slot_ref   = prev_slot;
-        events_ref = prev_events;
-    }
-};
-
-class Inkling2StageKernel {
-public:
-    using SlotState    = std::unique_ptr<ComputeFrame>;
-    using ContextState = std::unique_ptr<ContextFrame>;
-
-    explicit Inkling2StageKernel(RankProgramImpl& owner) noexcept : owner_(owner) {}
-
-    void validate_work(const Work&, runtime::FrameKind) const;
-    [[nodiscard]] bool is_auto_retire(const Work&) const noexcept { return false; }
-    [[nodiscard]] SlotState begin_compute(const runtime::ExecutionRequest<ExecutionTypes>&);
-    [[nodiscard]] runtime::stage::ForwardStepOutcome
-    advance_forward(SlotState&, std::deque<runtime::ExecutionEvent<ExecutionTypes>>& out);
-    void validate_decision(const SlotState&, const runtime::DecisionInput&) const;
-    void supply_decision(SlotState&, runtime::CommandSequence, runtime::DecisionInput&&,
-                         std::deque<runtime::ExecutionEvent<ExecutionTypes>>& out);
-    [[nodiscard]] bool result_ready(const SlotState&) const;
-    [[nodiscard]] Result collect_result(SlotState&);
-    void prepare_commit(const SlotState&, const Commit&) const;
-    void begin_commit(SlotState&, runtime::CommandSequence, Commit&&);
-    [[nodiscard]] bool can_discard(const SlotState&, runtime::stage::FlightPhase) const;
-    void begin_discard(SlotState&, runtime::CommandSequence);
-    [[nodiscard]] bool retire_ready(const SlotState&) const;
-    [[nodiscard]] RankExecutionObservation finish_retire(SlotState&);
-    [[nodiscard]] ContextState begin_context(const runtime::ExecutionRequest<ExecutionTypes>&);
-    [[nodiscard]] bool context_ready(const ContextState&) const;
-    [[nodiscard]] std::pair<Result, RankExecutionObservation> finish_context(ContextState&);
-    void drain_device();
-    [[nodiscard]] RankMemoryUsage observe_resources() const;
-    void reset_measurement_peaks() noexcept;
-
-private:
-    RankProgramImpl& owner_;
-};
-
 class RankProgramImpl {
 public:
+    using ExecutionTypes = inkling2::ExecutionTypes;
+    using SlotState      = std::unique_ptr<ComputeFrame>;
+    using ContextState   = ContextFrame;
+    using EventQueue     = std::deque<runtime::ExecutionEvent<ExecutionTypes>>;
+
     RankProgramImpl(const execution::Parameters&, std::unique_ptr<Resources>, DeviceContext&);
     ~RankProgramImpl();
 
@@ -141,26 +90,36 @@ public:
     [[nodiscard]] std::optional<runtime::ExecutionEvent<ExecutionTypes>> poll();
     void drain();
 
-    // StageKernel hooks:
+    // StageKernelRef hooks:
     void validate_work_impl(const Work&, runtime::FrameKind) const;
     [[nodiscard]] std::unique_ptr<ComputeFrame>
     begin_compute_frame(const runtime::ExecutionRequest<ExecutionTypes>&);
-    [[nodiscard]] runtime::stage::ForwardStepOutcome advance_compute_frame();
+    [[nodiscard]] runtime::stage::ForwardStepOutcome advance_compute_frame(ComputeFrame&,
+                                                                           EventQueue&);
     void validate_decision_frame(const ComputeFrame&, const runtime::DecisionInput&) const;
-    [[nodiscard]] Result collect_frame_result();
+    void supply_frame_decision(ComputeFrame&, runtime::CommandSequence, runtime::DecisionInput&&,
+                               EventQueue&);
+    [[nodiscard]] bool frame_result_ready(const ComputeFrame&) const;
+    [[nodiscard]] Result collect_frame_result(ComputeFrame&);
     void prepare_commit_frame(const ComputeFrame&, const Commit&) const;
-    void begin_commit_frame(runtime::CommandSequence, Commit&&);
-    void begin_discard_frame(runtime::CommandSequence);
-    [[nodiscard]] RankExecutionObservation finish_retire_frame();
-    [[nodiscard]] std::unique_ptr<ContextFrame>
+    void begin_commit_frame(ComputeFrame&, runtime::CommandSequence, Commit&&);
+    [[nodiscard]] bool can_discard_frame(const ComputeFrame&, runtime::stage::FlightPhase) const;
+    void begin_discard_frame(ComputeFrame&, runtime::CommandSequence);
+    [[nodiscard]] bool frame_retire_ready(const ComputeFrame&) const;
+    [[nodiscard]] RankExecutionObservation finish_retire_frame(ComputeFrame&);
+    [[nodiscard]] ContextFrame
     begin_context_frame(const runtime::ExecutionRequest<ExecutionTypes>&);
+    [[nodiscard]] bool context_frame_ready(const ContextFrame&) const;
     [[nodiscard]] std::pair<Result, RankExecutionObservation> finish_context_frame(ContextFrame&);
     void drain_device_impl();
-    void forward();
-    void forward_packed_prefill(const ForwardWork&);
+    [[nodiscard]] RankMemoryUsage observe_resources() const { return memory(); }
+    void reset_measurement_peaks() noexcept { reset_peaks(); }
+
+    void forward(ComputeFrame&, EventQueue&);
+    void forward_packed_prefill(ComputeFrame&, const ForwardWork&, EventQueue&);
     [[nodiscard]] std::optional<models::vision::EmbeddingView>
     prepare_vision(const std::optional<vision::Work>&, std::uint32_t begin, std::uint32_t tokens);
-    void collect_vision_timing();
+    void collect_vision_timing(ComputeFrame&);
     void retire_vision(runtime::ResidencyId) noexcept;
     GraphPreparationSample prepare_graphs(GraphPreparationMode);
     void release_graphs();
@@ -182,33 +141,34 @@ public:
     [[nodiscard]] execution::DSparkProposal proposal(const execution::BatchView&, int steps);
     [[nodiscard]] execution::DSparkRaggedContext
     prepare_dspark_ragged(const ops::RaggedSequenceView&);
-    void prepare_speculative(const SpeculativeWork&);
+    void prepare_speculative(ComputeFrame&, const SpeculativeWork&, EventQueue&);
     void prepare_verify(const execution::BatchView&, int steps);
     void execute_proposal(const execution::BatchView&, int steps, ops::ContextBucket,
                           bool readback);
     void readback_proposal(int rows, int steps, bool ids);
     void accept_dspark(int rows, int width, int steps);
-    void commit_speculative(const Commit&);
+    void commit_speculative(ComputeFrame&, const Commit&);
     void execute_speculative_commit(const execution::BatchView&, bool count_tokens,
                                     const SectionRecorder& record_counts = {});
 
     void copy_result(std::int32_t rows, int width, SampleKind kind = SampleKind::NextToken);
     [[nodiscard]] MemorySpan host_output(const TensorRegion&);
-    void finish_forward();
-    void await_result();
-    void request_decision();
-    void decide();
+    void finish_forward(ComputeFrame&);
+    void await_result(ComputeFrame&);
+    void request_decision(ComputeFrame&, EventQueue&);
+    void decide(ComputeFrame&, EventQueue&);
     void sample(std::int32_t rows, SampleKind);
-    void score();
-    void result();
-    void control_counts();
+    void score(ComputeFrame&);
+    void result(ComputeFrame&);
+    void control_counts(ComputeFrame&);
 
-    void prepare_inputs(std::span<const WorkRow>, const BatchPlan&, std::uint32_t tokens,
-                        std::span<const std::uint32_t> drafts = {}, int steps = 0);
-    void prepare_packed_inputs(const ForwardWork&);
+    void prepare_inputs(ComputeFrame&, std::span<const WorkRow>, const BatchPlan&,
+                        std::uint32_t tokens, std::span<const std::uint32_t> drafts = {},
+                        int steps = 0);
+    void prepare_packed_inputs(ComputeFrame&, const ForwardWork&);
     [[nodiscard]] ops::RaggedSequenceView upload_ragged(const RaggedLayout&, std::int32_t segments);
     void set_sampling_config(const WorkRow&, std::int32_t slot);
-    void upload_sampling();
+    void upload_sampling(ComputeFrame&, EventQueue&);
     [[nodiscard]] execution::BatchView decode_batch(std::int32_t tokens, std::int32_t rows,
                                                     std::uint32_t visible);
     void select_frame(PhysicalBatchShape);
@@ -221,7 +181,7 @@ public:
     [[nodiscard]] RankExecutionObservation observation() const;
     [[nodiscard]] RankMemoryUsage memory() const;
     [[nodiscard]] RankMemoryBudget budget() const;
-    void reset_peaks();
+    void reset_peaks() noexcept;
 
     const execution::Parameters& parameters;
     DeviceContext& device;
@@ -233,16 +193,15 @@ public:
     std::unique_ptr<GraphInputs> graph_inputs;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
     GraphMemorySummary graph_memory;
-    ComputeFrame* compute                                           = nullptr;
-    std::deque<runtime::ExecutionEvent<ExecutionTypes>>* active_events = nullptr;
-    ComputeFrame* live_compute                                      = nullptr;
+    ComputeFrame* live_compute = nullptr;
     std::vector<std::optional<runtime::ExecutionMember>> bindings;
     runtime::ExecutionGpuTimer timer;
     std::optional<CudaEventTimer> prefill_timer;
     CudaCompletionEvent compute_done, context_done, drafts_done;
     std::size_t lifetime_peak = 0;
     bool drained              = false;
-    std::unique_ptr<runtime::stage::StageProgramRuntime<ExecutionTypes, Inkling2StageKernel>>
+    std::unique_ptr<runtime::stage::StageProgramRuntime<
+        ExecutionTypes, runtime::stage::StageKernelRef<RankProgramImpl>>>
         runtime_;
 };
 

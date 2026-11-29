@@ -58,9 +58,8 @@ RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTy
 }
 
 runtime::stage::ForwardStepOutcome
-RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<ExecutionTypes>>&) {
+RankProgramImpl::advance_compute_frame(ComputeFrame& f, EventQueue& out) {
     using runtime::stage::ForwardStepOutcome;
-    auto& f           = *compute;
     const auto& local = parameters.profile->local;
     const bool pp     = local.pp_size > 1;
 
@@ -92,9 +91,9 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
                 return ForwardStepOutcome::InProgress;
 #endif
             if (std::holds_alternative<MtpWork>(f.request.work.operation))
-                prepare_mtp();
+                prepare_mtp(f, out);
             else
-                prepare_forward();
+                prepare_forward(f, out);
             if (f.phase == ComputePhase::Prepare) return ForwardStepOutcome::InProgress;
             break;
 
@@ -124,14 +123,14 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
             const auto ple_local =
                 parameters.profile->config.text.ple.layer - local.layer_begin;
             if (f.graph ? f.graph->advance_until(*f.graph->hook_layer()) != TargetProgress::Complete
-                        : !advance_layers(ple_local))
+                        : !advance_layers(f, ple_local))
                 return ForwardStepOutcome::InProgress;
             f.phase = ComputePhase::AwaitPle;
             break;
         }
 
         case ComputePhase::AwaitPle: {
-            if (local.owns_head) request_decision();
+            if (local.owns_head) request_decision(f, out);
             if (!host_ple) {
                 ple_ready.wait(cuda.stream());
                 f.run->consume_ple(device_embedding(f.tokens, f.sequence ? 1 : f.physical.rows));
@@ -140,7 +139,7 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
             }
             const auto embedding = host_ple->try_consume(*f.ple);
             if (!embedding) return ForwardStepOutcome::InProgress;
-            if (local.owns_head) request_decision();
+            if (local.owns_head) request_decision(f, out);
             if (f.graph) {
                 std::optional<nvtx::ScopedRange> range;
                 if (f.verify) range.emplace(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp);
@@ -176,7 +175,7 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
                     return ForwardStepOutcome::InProgress;
                 f.phase = ComputePhase::AfterMain;
             } else {
-                if (!advance_layers(parameters.text.layers.size()))
+                if (!advance_layers(f, parameters.text.layers.size()))
                     return ForwardStepOutcome::InProgress;
                 if (!local.owns_head) {
                     f.phase = ComputePhase::PpSend;
@@ -236,11 +235,11 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
         }
 
         case ComputePhase::AfterMain:
-            after_main();
+            after_main(f);
             break;
 
         case ComputePhase::Decision:
-            prepare_decision();
+            prepare_decision(f, out);
             if (f.phase == ComputePhase::Decision) return ForwardStepOutcome::NeedDecision;
             break;
 
@@ -248,7 +247,7 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
             return ForwardStepOutcome::AwaitResult;
 
         case ComputePhase::Score:
-            score_next();
+            score_next(f);
             if (f.phase == ComputePhase::Score) return ForwardStepOutcome::InProgress;
             break;
 
@@ -265,11 +264,11 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
 
         case ComputePhase::ControlStepWait:
             if (!f.compute_done.ready()) return ForwardStepOutcome::InProgress;
-            finish_control_window();
+            finish_control_window(f);
             break;
 
         case ComputePhase::ControlCounts:
-            enqueue_control_counts();
+            enqueue_control_counts(f);
             break;
 
         case ComputePhase::AwaitControl:
@@ -290,8 +289,7 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
     }
 }
 
-Result RankProgramImpl::collect_frame_result() {
-    auto& f = *compute;
+Result RankProgramImpl::collect_frame_result(ComputeFrame& f) {
     auto& actions = resources.compute_actions_slot(f.frame_slot);
     if (actions.occupied()) actions.finish();
     if (f.collected_result) {
@@ -300,13 +298,12 @@ Result RankProgramImpl::collect_frame_result() {
         f.phase = ComputePhase::PendingCommit;
         return out;
     }
-    finish_result();
+    finish_result(f);
     f.phase = ComputePhase::PendingCommit;
     return Result(f.result);
 }
 
-void RankProgramImpl::finish_result() {
-    auto& f      = *compute;
+void RankProgramImpl::finish_result(ComputeFrame& f) {
     auto& result = f.result;
     result.rows.resize(f.rows.size());
     const auto& buffers      = resources.buffers();
@@ -370,8 +367,8 @@ void RankProgramImpl::finish_result() {
     }
 }
 
-void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commit&& commit) {
-    auto& f                = *compute;
+void RankProgramImpl::begin_commit_frame(ComputeFrame& f, runtime::CommandSequence command,
+                                         Commit&& commit) {
     const auto& local      = parameters.profile->local;
     const bool pp          = local.pp_size > 1;
     bool launched_gpu_work = false;
@@ -380,15 +377,17 @@ void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commi
     if (local.owns_head) {
         const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
         if (f.verify || (parameters.mtp && forward && forward->kind == ForwardKind::Ordinary))
-            launched_gpu_work |= commit_mtp(commit);
+            launched_gpu_work |= commit_mtp(f, commit);
         else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
                  work && work->sample != SampleKind::None) {
             const auto& io = resources.buffers();
             const int batch =
                 f.packed ? dimension(f.packed->sampled_members.size()) : dimension(commit.rows.size());
-            auto* lengths = static_cast<std::int32_t*>(host_tensor(io.batch.count_columns).data);
-            auto* slots   = static_cast<std::int32_t*>(host_tensor(io.batch.count_slots).data);
-            bool any      = false;
+            auto* lengths =
+                static_cast<std::int32_t*>(host_tensor(io.batch.count_columns, f.frame_slot).data);
+            auto* slots =
+                static_cast<std::int32_t*>(host_tensor(io.batch.count_slots, f.frame_slot).data);
+            bool any = false;
             for (int b = 0; b < batch; ++b) {
                 const auto member     = f.packed ? f.packed->sampled_members[b] : b;
                 const auto& sampling  = f.rows[member].sampling;
@@ -441,8 +440,7 @@ void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commi
     f.phase      = ComputePhase::Retiring;
 }
 
-void RankProgramImpl::begin_discard_frame(runtime::CommandSequence command) {
-    auto& f       = *compute;
+void RankProgramImpl::begin_discard_frame(ComputeFrame& f, runtime::CommandSequence command) {
     const bool pp = parameters.profile->local.pp_size > 1;
     if (!pp) gpu_timer.resolve();
     f.release_vision = true;
@@ -470,8 +468,7 @@ bool RankProgramImpl::frame_retire_ready(const ComputeFrame& f) const {
     return true;
 }
 
-RankExecutionObservation RankProgramImpl::finish_retire_frame() {
-    auto& f       = *compute;
+RankExecutionObservation RankProgramImpl::finish_retire_frame(ComputeFrame& f) {
     const bool pp = parameters.profile->local.pp_size > 1;
     auto& actions = resources.compute_actions_slot(f.frame_slot);
     if (actions.occupied()) actions.finish();

@@ -36,17 +36,16 @@ void RankProgramImpl::target_forward(const execution::BatchView& main, Tensor hi
                  resources.states.hidden(main.destination_offsets), main.live_rows, cuda);
 }
 
-void RankProgramImpl::forward() {
-    auto& f          = *compute;
+void RankProgramImpl::forward(ComputeFrame& f, EventQueue& out) {
     const auto& work = f.request.work;
     if (const auto* spec = std::get_if<SpeculativeWork>(&work.operation)) {
-        prepare_speculative(*spec);
+        prepare_speculative(f, *spec, out);
         return;
     }
     auto rows           = work_rows(work);
     const auto* forward = std::get_if<ForwardWork>(&work.operation);
     if (forward && forward->kind == ForwardKind::Prefill && !forward->visual) {
-        forward_packed_prefill(*forward);
+        forward_packed_prefill(f, *forward, out);
         return;
     }
     const bool control =
@@ -69,7 +68,7 @@ void RankProgramImpl::forward() {
         f.physical = work_batch(work);
     }
     f.tokens = static_cast<std::uint32_t>(rows.front().ids.size());
-    prepare_inputs(rows, f.physical, std::max(1U, f.tokens));
+    prepare_inputs(f, rows, f.physical, std::max(1U, f.tokens));
     const int h = dimension(parameters.profile->config.text.hidden);
     const int b = f.batch.rows;
     f.hidden    = f.sequence
@@ -87,11 +86,11 @@ void RankProgramImpl::forward() {
             const auto bucket =
                 ops::select_context_bucket(std::max(1U, f.batch.max_visible_tokens));
             const bool device_decision = do_sample && f.decision.has_value();
-            if (device_decision) upload_sampling();
+            if (device_decision) upload_sampling(f, out);
             (void)graphs->start_target(
                 *f.graph_route, {.bucket = bucket, .head = do_sample, .decision = device_decision});
             if (device_decision) {
-                await_result();
+                await_result(f);
                 return;
             }
         } else {
@@ -100,7 +99,7 @@ void RankProgramImpl::forward() {
         f.head_ready = do_sample;
         if (do_sample) {
             f.phase = ComputePhase::Decision;
-            decide();
+            decide(f, out);
         } else {
             timer.record_result();
             compute_done.record(cuda.stream());
@@ -125,7 +124,7 @@ void RankProgramImpl::forward() {
     if (f.timed_prefill) prefill_timer->record_stop();
     if (forward && forward->sample != SampleKind::None) {
         f.phase = ComputePhase::Decision;
-        decide();
+        decide(f, out);
     } else {
         timer.record_result();
         compute_done.record(cuda.stream());
@@ -133,10 +132,10 @@ void RankProgramImpl::forward() {
     }
 }
 
-void RankProgramImpl::forward_packed_prefill(const ForwardWork& work) {
-    auto& f    = *compute;
+void RankProgramImpl::forward_packed_prefill(ComputeFrame& f, const ForwardWork& work,
+                                             EventQueue& out) {
     f.physical = work.batch;
-    prepare_packed_inputs(work);
+    prepare_packed_inputs(f, work);
     const auto& packed = *f.packed;
     const int h        = dimension(parameters.profile->config.text.hidden);
     if (f.tokens) {
@@ -155,7 +154,7 @@ void RankProgramImpl::forward_packed_prefill(const ForwardWork& work) {
         ops::gather(resources.states.hidden(row(frame.packed.sampled_offsets, sampled)),
                     row(frame.rows.live_rows, sampled), f.sampled_hidden, cuda);
         f.phase = ComputePhase::Decision;
-        decide();
+        decide(f, out);
     } else {
         timer.record_result();
         compute_done.record(cuda.stream());
@@ -202,8 +201,7 @@ void RankProgramImpl::project_head(Tensor hidden) {
                        cuda);
 }
 
-void RankProgramImpl::finish_forward() {
-    auto& f = *compute;
+void RankProgramImpl::finish_forward(ComputeFrame& f) {
     if (f.timed_prefill) {
         f.gpu.add_prefill(
             static_cast<std::uint64_t>(double(prefill_timer->elapsed_ms()) * 1e6 + 0.5));
@@ -234,18 +232,17 @@ void RankProgramImpl::finish_forward() {
         f.control_row    = 0;
         f.control_offset = 0;
         f.counts_pending = true;
-        control_counts();
+        control_counts(f);
         return;
     }
-    await_result();
+    await_result(f);
 }
 
-void RankProgramImpl::decide() {
-    auto& f          = *compute;
+void RankProgramImpl::decide(ComputeFrame& f, EventQueue& out) {
     const auto* spec = std::get_if<SpeculativeWork>(&f.request.work.operation);
-    if (spec && !f.decision) request_decision();
+    if (spec && !f.decision) request_decision(f, out);
     if (!f.decision) return;
-    upload_sampling();
+    upload_sampling(f, out);
     const int b = f.packed ? extent(f.sampling_members().size()) : f.batch.rows;
     if (f.graph_route) {
         graphs->decide(*f.graph_route);
@@ -263,17 +260,16 @@ void RankProgramImpl::decide() {
         sample(b, kind);
         copy_result(b, 1, kind);
     }
-    await_result();
+    await_result(f);
 }
 
-void RankProgramImpl::await_result() {
+void RankProgramImpl::await_result(ComputeFrame& f) {
     timer.record_result();
     compute_done.record(cuda.stream());
-    compute->phase = ComputePhase::AwaitResult;
+    f.phase = ComputePhase::AwaitResult;
 }
 
-void RankProgramImpl::result() {
-    auto& f = *compute;
+void RankProgramImpl::result(ComputeFrame& f) {
     if (f.timed_prefill) {
         f.gpu.add_prefill(
             static_cast<std::uint64_t>(double(prefill_timer->elapsed_ms()) * 1e6 + 0.5));
@@ -312,7 +308,7 @@ void RankProgramImpl::result() {
             r.tokens.assign(begin, begin + counts[b]);
         }
     }
-    collect_vision_timing();
+    collect_vision_timing(f);
     timer.observe_result(f.gpu);
     if (ExecutionTypes::describe_work(f.request.work).kind == ExecutionKind::Decode)
         timer.observe_decode(f.gpu, spec != nullptr);
@@ -320,8 +316,7 @@ void RankProgramImpl::result() {
     f.phase = ComputePhase::PendingCommit;
 }
 
-Result RankProgramImpl::collect_frame_result() {
-    auto& f = *compute;
+Result RankProgramImpl::collect_frame_result(ComputeFrame& f) {
     if (const auto* score = std::get_if<ScoreWork>(&f.request.work.operation)) {
         timer.observe_result(f.gpu);
         if (resources.compute_actions->occupied()) resources.compute_actions->finish();
@@ -329,21 +324,21 @@ Result RankProgramImpl::collect_frame_result() {
         return Result(ScoreResult{static_cast<std::uint32_t>(score->row.ids.size()),
                                   std::move(f.logprobs)});
     }
-    result();
+    result(f);
     return Result(f.result);
 }
 
-runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame() {
+runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame(ComputeFrame& f,
+                                                                          EventQueue& out) {
     using runtime::stage::ForwardStepOutcome;
-    auto& f = *compute;
     if (!f.decision_primed) {
         f.decision_primed = true;
-        request_decision();
+        request_decision(f, out);
     }
     for (;;) {
         switch (f.phase) {
         case ComputePhase::Forward:
-            forward();
+            forward(f, out);
             if (f.phase == ComputePhase::AwaitForward) return ForwardStepOutcome::InProgress;
             if (f.phase == ComputePhase::Decision)
                 return f.requested ? ForwardStepOutcome::NeedDecision
@@ -353,12 +348,12 @@ runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame() {
             break;
         case ComputePhase::AwaitForward:
             if (!compute_done.ready()) return ForwardStepOutcome::InProgress;
-            finish_forward();
+            finish_forward(f);
             if (f.phase == ComputePhase::AwaitResult && !f.counts_pending)
                 return ForwardStepOutcome::AwaitResult;
             break;
         case ComputePhase::Decision:
-            decide();
+            decide(f, out);
             if (f.phase == ComputePhase::Decision)
                 return f.requested ? ForwardStepOutcome::NeedDecision
                                    : ForwardStepOutcome::InProgress;
@@ -368,11 +363,11 @@ runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame() {
         case ComputePhase::AwaitResult:
             if (!f.counts_pending) return ForwardStepOutcome::AwaitResult;
             if (!compute_done.ready()) return ForwardStepOutcome::InProgress;
-            control_counts();
+            control_counts(f);
             if (!f.counts_pending) return ForwardStepOutcome::AwaitResult;
             return ForwardStepOutcome::InProgress;
         case ComputePhase::Score:
-            score();
+            score(f);
             if (f.score_ready) return ForwardStepOutcome::AwaitResult;
             return ForwardStepOutcome::InProgress;
         case ComputePhase::AwaitScore: {

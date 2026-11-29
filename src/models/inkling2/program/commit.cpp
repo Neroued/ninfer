@@ -9,8 +9,8 @@
 
 namespace ninfer::models::inkling2::detail {
 
-void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commit&& commit) {
-    auto& f = *compute;
+void RankProgramImpl::begin_commit_frame(ComputeFrame& f, runtime::CommandSequence command,
+                                         Commit&& commit) {
     prepare_commit_frame(f, commit);
     timer.resolve();
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
@@ -18,7 +18,7 @@ void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commi
         std::ranges::any_of(commit.rows, [](const auto& row) { return row.terminal; });
     if (std::holds_alternative<SpeculativeWork>(f.request.work.operation) ||
         (forward && forward->speculative)) {
-        commit_speculative(commit);
+        commit_speculative(f, commit);
     } else if (forward && forward->sample != SampleKind::None) {
         const auto& io     = frame;
         const auto members = f.sampling_members();
@@ -50,8 +50,7 @@ void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commi
     f.phase      = ComputePhase::Retiring;
 }
 
-void RankProgramImpl::commit_speculative(const Commit& commit) {
-    auto& f        = *compute;
+void RankProgramImpl::commit_speculative(ComputeFrame& f, const Commit& commit) {
     const int b    = f.batch.rows;
     const auto& io = *frame.dspark;
     auto* accepted = static_cast<int*>(host(io.accepted_columns).data);
@@ -146,8 +145,7 @@ void RankProgramImpl::execute_speculative_commit(const execution::BatchView& cal
         update_counts();
 }
 
-void RankProgramImpl::control_counts() {
-    auto& f            = *compute;
+void RankProgramImpl::control_counts(ComputeFrame& f) {
     const auto& rows   = std::get<ForwardWork>(f.request.work.operation).rows;
     const auto& io     = frame;
     const auto cap     = static_cast<std::size_t>(resources.tensor(io.main.ids).numel());

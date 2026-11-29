@@ -438,4 +438,106 @@ private:
     bool drained_ = false;
 };
 
+// Lightweight value-stored adapter forwarding StageProgramRuntime calls to a model RankProgramImpl
+// by reference while unwrapping SlotState (`std::unique_ptr<ComputeFrame>`) to `ComputeFrame&`.
+template <class Owner>
+class StageKernelRef {
+public:
+    using ExecutionTypes = typename Owner::ExecutionTypes;
+    using Work           = typename ExecutionTypes::Work;
+    using Result         = typename ExecutionTypes::Result;
+    using Commit         = typename ExecutionTypes::Commit;
+    using EventQueue     = std::deque<ExecutionEvent<ExecutionTypes>>;
+    using SlotState      = typename Owner::SlotState;
+    using ContextState   = typename Owner::ContextState;
+
+    explicit StageKernelRef(Owner& owner) noexcept : owner_(owner) {}
+
+    void validate_work(const Work& work, FrameKind kind) const {
+        owner_.validate_work_impl(work, kind);
+    }
+
+    [[nodiscard]] bool is_auto_retire(const Work& work) const noexcept {
+        if constexpr (requires { owner_.is_auto_retire(work); })
+            return owner_.is_auto_retire(work);
+        else
+            return false;
+    }
+
+    [[nodiscard]] SlotState begin_compute(const ExecutionRequest<ExecutionTypes>& req) {
+        return owner_.begin_compute_frame(req);
+    }
+
+    [[nodiscard]] ForwardStepOutcome advance_forward(SlotState& slot, EventQueue& out) {
+        return owner_.advance_compute_frame(*slot, out);
+    }
+
+    void validate_decision(const SlotState& slot, const DecisionInput& input) const {
+        owner_.validate_decision_frame(*slot, input);
+    }
+
+    void supply_decision(SlotState& slot, CommandSequence command, DecisionInput&& input,
+                         EventQueue& out) {
+        owner_.supply_frame_decision(*slot, command, std::move(input), out);
+    }
+
+    [[nodiscard]] bool result_ready(const SlotState& slot) const {
+        return owner_.frame_result_ready(*slot);
+    }
+
+    [[nodiscard]] Result collect_result(SlotState& slot) {
+        return owner_.collect_frame_result(*slot);
+    }
+
+    void prepare_commit(const SlotState& slot, const Commit& commit) const {
+        owner_.prepare_commit_frame(*slot, commit);
+    }
+
+    void begin_commit(SlotState& slot, CommandSequence command, Commit&& commit) {
+        owner_.begin_commit_frame(*slot, command, std::move(commit));
+    }
+
+    [[nodiscard]] bool can_discard(const SlotState& slot, FlightPhase phase) const {
+        return owner_.can_discard_frame(*slot, phase);
+    }
+
+    void begin_discard(SlotState& slot, CommandSequence command) {
+        owner_.begin_discard_frame(*slot, command);
+    }
+
+    [[nodiscard]] bool retire_ready(const SlotState& slot) const {
+        return owner_.frame_retire_ready(*slot);
+    }
+
+    [[nodiscard]] RankExecutionObservation finish_retire(SlotState& slot) {
+        return owner_.finish_retire_frame(*slot);
+    }
+
+    [[nodiscard]] ContextState begin_context(const ExecutionRequest<ExecutionTypes>& req) {
+        return owner_.begin_context_frame(req);
+    }
+
+    [[nodiscard]] bool context_ready(const ContextState& state) const {
+        return owner_.context_frame_ready(state);
+    }
+
+    [[nodiscard]] std::pair<Result, RankExecutionObservation> finish_context(ContextState& state) {
+        return owner_.finish_context_frame(state);
+    }
+
+    void drain_device() { owner_.drain_device_impl(); }
+    [[nodiscard]] RankMemoryUsage observe_resources() const { return owner_.observe_resources(); }
+    void reset_measurement_peaks() noexcept { owner_.reset_measurement_peaks(); }
+
+    [[nodiscard]] MemorySpan input_storage() {
+        if constexpr (requires { owner_.input_storage(); })
+            return owner_.input_storage();
+        else
+            return {};
+    }
+
+private:
+    Owner& owner_;
+};
+
 } // namespace ninfer::runtime::stage

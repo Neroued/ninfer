@@ -96,10 +96,9 @@ execution::BatchView RankProgramImpl::decode_batch(std::int32_t t, std::int32_t 
     };
 }
 
-void RankProgramImpl::prepare_inputs(std::span<const WorkRow> rows, const BatchPlan& plan,
-                                     std::uint32_t width, std::span<const std::uint32_t> drafts,
-                                     int steps) {
-    auto& f = *compute;
+void RankProgramImpl::prepare_inputs(ComputeFrame& f, std::span<const WorkRow> rows,
+                                     const BatchPlan& plan, std::uint32_t width,
+                                     std::span<const std::uint32_t> drafts, int steps) {
     select_frame(plan.shape);
     const auto rank = parameters.profile->local.rank;
     const auto i32  = [&](const TensorRegion& r) {
@@ -243,8 +242,7 @@ void RankProgramImpl::prepare_inputs(std::span<const WorkRow> rows, const BatchP
     f.batch = decode_batch(t, b, visible);
 }
 
-void RankProgramImpl::prepare_packed_inputs(const ForwardWork& work) {
-    auto& f          = *compute;
+void RankProgramImpl::prepare_packed_inputs(ComputeFrame& f, const ForwardWork& work) {
     const auto& plan = work.batch;
     select_frame(plan.shape);
     auto& packed = f.packed.emplace();
@@ -333,8 +331,7 @@ void RankProgramImpl::prepare_packed_inputs(const ForwardWork& work) {
     };
 }
 
-void RankProgramImpl::request_decision() {
-    auto& f = *compute;
+void RankProgramImpl::request_decision(ComputeFrame& f, EventQueue& out) {
     if (f.requested || f.decision) return;
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
     const auto* spec    = std::get_if<SpeculativeWork>(&f.request.work.operation);
@@ -366,14 +363,11 @@ void RankProgramImpl::request_decision() {
         f.decision.emplace();
     } else {
         f.requested = request;
-        if (active_events)
-            active_events->emplace_back(
-                runtime::DecisionNeeded{f.request.ticket, std::move(request)});
+        out.emplace_back(runtime::DecisionNeeded{f.request.ticket, std::move(request)});
     }
 }
 
-void RankProgramImpl::upload_sampling() {
-    auto& f = *compute;
+void RankProgramImpl::upload_sampling(ComputeFrame& f, EventQueue& out) {
     if (f.decision->rows.empty()) return;
     const auto rows  = work_rows(f.request.work);
     auto mask_host   = host(*frame.grammar_masks);
@@ -399,7 +393,7 @@ void RankProgramImpl::upload_sampling() {
             consumed.rows.push_back({logical, bytes});
         }
     }
-    if (!consumed.rows.empty() && active_events) active_events->emplace_back(std::move(consumed));
+    if (!consumed.rows.empty()) out.emplace_back(std::move(consumed));
 }
 
 } // namespace ninfer::models::inkling2::detail

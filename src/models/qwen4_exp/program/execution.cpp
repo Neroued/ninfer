@@ -15,10 +15,10 @@ Tensor RankProgramImpl::packed_tensor(const TensorRegion& r,
     return resources.packed(r, shape);
 }
 
-Tensor RankProgramImpl::host_tensor(const TensorRegion& region) {
+Tensor RankProgramImpl::host_tensor(const TensorRegion& region, std::uint32_t frame_slot) {
     auto r = region;
     r.region.offset -= resources.buffers().host_region.offset;
-    return r.bind(resources.ingress_slot(compute ? compute->frame_slot : 0U));
+    return r.bind(resources.ingress_slot(frame_slot));
 }
 
 ops::SamplingConfig sampling_config(const ResolvedSamplingParameters& p) {
@@ -32,18 +32,19 @@ ops::SamplingConfig sampling_config(const ResolvedSamplingParameters& p) {
             .mask              = {}};
 }
 
-void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::uint32_t tokens) {
-    auto& frame         = *compute;
+void RankProgramImpl::prepare_main_inputs(ComputeFrame& frame, std::span<const WorkRow> rows,
+                                          std::uint32_t tokens) {
     const auto& buffers = resources.buffers();
     const auto& io      = frame.sequence ? buffers.batch : buffers.decode;
+    const auto slot     = frame.frame_slot;
     const auto host     = [&](const TensorRegion& r) {
-        return static_cast<std::int32_t*>(host_tensor(r).data);
+        return static_cast<std::int32_t*>(host_tensor(r, slot).data);
     };
     const auto offsets = [&](const TensorRegion& r) {
-        return static_cast<std::int64_t*>(host_tensor(r).data);
+        return static_cast<std::int64_t*>(host_tensor(r, slot).data);
     };
     const auto batch = frame.sequence ? 1U : frame.physical.rows;
-    std::memset(resources.ingress_slot(frame.frame_slot).data, 0, buffers.ingress.bytes);
+    std::memset(resources.ingress_slot(slot).data, 0, buffers.ingress.bytes);
     for (std::size_t b = 0; b < batch; ++b) {
         offsets(io.source_offsets)[b]      = -1;
         offsets(io.destination_offsets)[b] = -1;
@@ -102,7 +103,7 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
                                  io.sampling_positions.region.bytes - io.live_rows.region.offset);
     }
     if (buffers.sampling) {
-        auto* configs = static_cast<ops::SamplingConfig*>(host_tensor(*buffers.sampling).data);
+        auto* configs = static_cast<ops::SamplingConfig*>(host_tensor(*buffers.sampling, slot).data);
         for (std::size_t b = 0; b < batch; ++b) configs[b] = {};
         for (std::size_t b = 0; b < rows.size(); ++b) {
             configs[b] = sampling_config(rows[b].sampling);
@@ -121,13 +122,13 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
     frame.batch.active_tokens = active_tokens;
 }
 
-execution::BatchView RankProgramImpl::prepare_packed_inputs(const PackedInputLayout& io,
+execution::BatchView RankProgramImpl::prepare_packed_inputs(const ComputeFrame& f,
+                                                            const PackedInputLayout& io,
                                                             std::span<const std::uint32_t> members,
                                                             std::int32_t tokens, bool history,
                                                             ops::RaggedSequenceView& ragged) {
-    auto& f         = *compute;
     const auto host = [&]<typename T>(const TensorRegion& region) {
-        const auto tensor = host_tensor(region);
+        const auto tensor = host_tensor(region, f.frame_slot);
         return std::span(static_cast<T*>(tensor.data), tensor.numel());
     };
     const auto i32 = [&](const TensorRegion& region) {
@@ -195,8 +196,7 @@ execution::BatchView RankProgramImpl::prepare_packed_inputs(const PackedInputLay
             .active_tokens       = static_cast<std::uint32_t>(tokens)};
 }
 
-void RankProgramImpl::prepare_packed_prefill() {
-    auto& f           = *compute;
+void RankProgramImpl::prepare_packed_prefill(ComputeFrame& f, EventQueue& out) {
     auto& packed      = *f.packed;
     const auto& local = parameters.profile->local;
     if (!f.tokens) {
@@ -211,7 +211,7 @@ void RankProgramImpl::prepare_packed_prefill() {
             return;
         }
         f.phase = ComputePhase::Decision;
-        request_decision();
+        request_decision(f, out);
         return;
     }
     if (local.owns_ple && host_ple) {
@@ -227,27 +227,26 @@ void RankProgramImpl::prepare_packed_prefill() {
     }
     const auto layout = packed_input_view(*resources.buffers().packed_main, dimension(f.tokens),
                                           dimension(packed.segments.size()));
-    f.batch = prepare_packed_inputs(layout, packed.segments, f.tokens, false, packed.ragged);
-    if (local.owns_ple && !host_ple) prepare_packed_device_ple(layout);
-    prepare_main();
-    if (local.owns_head) request_decision();
+    f.batch = prepare_packed_inputs(f, layout, packed.segments, f.tokens, false, packed.ragged);
+    if (local.owns_ple && !host_ple) prepare_packed_device_ple(f, layout);
+    prepare_main(f, out);
+    if (local.owns_head) request_decision(f, out);
 }
 
-void RankProgramImpl::prepare_forward() {
-    auto& f             = *compute;
+void RankProgramImpl::prepare_forward(ComputeFrame& f, EventQueue& out) {
     const auto& local   = parameters.profile->local;
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
     const bool scoring  = std::holds_alternative<ScoreWork>(f.request.work.operation);
     if (f.packed) {
         f.sequence     = true;
         f.first_sample = forward->sample == SampleKind::FirstToken;
-        prepare_packed_prefill();
+        prepare_packed_prefill(f, out);
         return;
     }
     f.sequence = scoring || forward->kind == ForwardKind::Prefill ||
                  forward->kind == ForwardKind::Replay || f.rows.front().ids.size() > 1;
     if (forward && forward->kind == ForwardKind::Control && forward->rows.front().ids.size() > 1)
-        prepare_control_window();
+        prepare_control_window(f);
     f.tokens       = f.rows.front().ids.size();
     f.first_sample = forward && forward->sample == SampleKind::FirstToken;
     resources.select_batch(f.sequence ? 1 : f.physical.rows);
@@ -264,7 +263,7 @@ void RankProgramImpl::prepare_forward() {
         }
         f.sample = resources.states->sample_hidden(f.rows.front().states.at(local.rank).source);
         f.phase  = ComputePhase::Decision;
-        request_decision();
+        request_decision(f, out);
         return;
     }
     if (local.owns_ple && host_ple) {
@@ -279,15 +278,14 @@ void RankProgramImpl::prepare_forward() {
                                       {inputs.data(), f.rows.size()});
         if (!f.ple) return;
     }
-    prepare_main_inputs(f.rows, f.tokens);
-    if (!f.sequence && !f.graph_route) install_decode(f.physical.rows);
+    prepare_main_inputs(f, f.rows, f.tokens);
+    if (!f.sequence && !f.graph_route) install_decode(f.physical.rows, f.frame_slot);
     if (local.owns_ple && !host_ple && (!f.graph_route || f.sequence)) prepare_device_ple(f.batch);
-    prepare_main();
-    if (local.owns_head) request_decision();
+    prepare_main(f, out);
+    if (local.owns_head) request_decision(f, out);
 }
 
-void RankProgramImpl::prepare_main() {
-    auto& f            = *compute;
+void RankProgramImpl::prepare_main(ComputeFrame& f, EventQueue& out) {
     const auto& local  = parameters.profile->local;
     const auto& layout = resources.buffers();
     const auto batch   = static_cast<std::int32_t>(f.sequence ? 1 : f.physical.rows);
@@ -332,7 +330,8 @@ void RankProgramImpl::prepare_main() {
     if (f.sequence) {
         if (local.owns_vision) {
             if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation))
-                f.visual = prepare_vision(forward->visual, f.rows.front().main_frontier, f.tokens);
+                f.visual = prepare_vision(forward->visual, f.rows.front().main_frontier, f.tokens,
+                                          f.frame_slot);
         }
         f.prefill_timer.start();
         f.timer_started = true;
@@ -361,7 +360,7 @@ void RankProgramImpl::prepare_main() {
                     f.target_replay.proposal = proposal;
             }
             (void)graphs->start_target(route, f.target_replay);
-            request_decision();
+            request_decision(f, out);
             f.graph_main = true;
             f.phase      = ComputePhase::AfterMain;
         } else {
@@ -413,8 +412,7 @@ void RankProgramImpl::prepare_main() {
     }
 }
 
-bool RankProgramImpl::advance_layers(std::uint32_t end) {
-    auto& f = *compute;
+bool RankProgramImpl::advance_layers(ComputeFrame& f, std::uint32_t end) {
     std::optional<nvtx::ScopedRange> range;
     if (f.verify) range.emplace(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp);
     while (f.layer < end) {
@@ -424,8 +422,7 @@ bool RankProgramImpl::advance_layers(std::uint32_t end) {
     return true;
 }
 
-void RankProgramImpl::after_main() {
-    auto& f       = *compute;
+void RankProgramImpl::after_main(ComputeFrame& f) {
     const bool pp = parameters.profile->local.pp_size > 1;
     if (!f.sequence && !f.graph_main && !pp) gpu_timer.end_target();
     f.run.reset();
@@ -435,10 +432,10 @@ void RankProgramImpl::after_main() {
         ops::scatter_ragged_last_columns(
             f.sample.slice(1, 0, f.tokens), f.packed->ragged,
             resources.states->sample_hidden(f.batch.destination_offsets), cuda);
-        if (parameters.mtp) align_packed_mtp();
+        if (parameters.mtp) align_packed_mtp(f);
     } else if (!f.verify && !mtp_decode) {
         if (parameters.mtp)
-            align_mtp(f.rows, f.tokens, f.previous_conditioning, f.conditioning, f.visual);
+            align_mtp(f, f.rows, f.tokens, f.previous_conditioning, f.conditioning, f.visual);
         if (f.sequence) {
             const auto last  = f.sample.slice(1, f.tokens - 1, 1);
             auto destination = resources.states->sample_hidden(
@@ -488,8 +485,7 @@ void RankProgramImpl::sample_forward(std::int32_t batch, bool first_token) {
                         probabilities);
 }
 
-void RankProgramImpl::request_decision() {
-    auto& f = *compute;
+void RankProgramImpl::request_decision(ComputeFrame& f, EventQueue& out) {
     if (f.decision_requested || !parameters.profile->local.owns_head) return;
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
     if (forward && forward->sample == SampleKind::None) return;
@@ -524,20 +520,20 @@ void RankProgramImpl::request_decision() {
     f.decision_requested = true;
     if (request.rows.empty())
         f.decision.emplace();
-    else if (active_events)
-        active_events->emplace_back(runtime::DecisionNeeded{f.request.ticket, std::move(request)});
+    else
+        out.emplace_back(runtime::DecisionNeeded{f.request.ticket, std::move(request)});
 }
 
-void RankProgramImpl::install_sampling(bool speculative) {
-    auto& f             = *compute;
+void RankProgramImpl::install_sampling(ComputeFrame& f, bool speculative, EventQueue& out) {
     const auto& buffers = resources.buffers();
+    const auto slot     = f.frame_slot;
     const auto batch    = f.packed ? f.packed->sampled_members.size() : f.rows.size();
-    const auto member   = [&](std::size_t slot) {
-        return f.packed ? std::size_t(f.packed->sampled_members[slot]) : slot;
+    const auto member   = [&](std::size_t idx) {
+        return f.packed ? std::size_t(f.packed->sampled_members[idx]) : idx;
     };
     const auto words = (parameters.profile->public_tokens + 31) / 32;
     const auto width = speculative ? f.verify->width : 1;
-    auto* masks      = static_cast<std::uint32_t*>(resources.sampling_ingress_slot(f.frame_slot).data);
+    auto* masks      = static_cast<std::uint32_t*>(resources.sampling_ingress_slot(slot).data);
     f.dead_positions.assign(f.rows.size(), 0);
     runtime::DecisionConsumed consumed{f.request.ticket, f.decision->stage, {}};
     for (std::size_t b = 0; b < batch; ++b) {
@@ -556,18 +552,19 @@ void RankProgramImpl::install_sampling(bool speculative) {
             consumed.rows.push_back({static_cast<std::uint32_t>(m), found->words.size() * 4});
         }
     }
-    if (!consumed.rows.empty() && active_events) active_events->emplace_back(std::move(consumed));
+    if (!consumed.rows.empty()) out.emplace_back(std::move(consumed));
     if (f.sequence || f.first_sample) {
         const auto physical = f.packed ? batch : f.sequence ? 1U : f.physical.rows;
-        auto* live          = static_cast<std::int32_t*>(host_tensor(buffers.batch.live_rows).data);
+        auto* live          = static_cast<std::int32_t*>(host_tensor(buffers.batch.live_rows, slot).data);
         std::fill_n(live, physical, 0);
         std::fill_n(live, batch, 1);
-        auto* configs = static_cast<ops::SamplingConfig*>(host_tensor(*buffers.sampling).data);
+        auto* configs = static_cast<ops::SamplingConfig*>(host_tensor(*buffers.sampling, slot).data);
         auto* positions =
-            static_cast<std::int32_t*>(host_tensor(buffers.batch.sampling_positions).data);
+            static_cast<std::int32_t*>(host_tensor(buffers.batch.sampling_positions, slot).data);
         auto* sampled_offsets =
-            f.packed ? static_cast<std::int64_t*>(host_tensor(*buffers.prefill_sampled_offsets).data)
-                     : nullptr;
+            f.packed
+                ? static_cast<std::int64_t*>(host_tensor(*buffers.prefill_sampled_offsets, slot).data)
+                : nullptr;
         const auto rank = parameters.profile->local.rank;
         for (std::size_t b = 0; b < batch; ++b) {
             const auto& row = f.rows[member(b)];
@@ -582,7 +579,7 @@ void RankProgramImpl::install_sampling(bool speculative) {
                                        device_tensor(*buffers.grammar_masks).slice(2, b, 1).data),
                                    static_cast<int>(words)};
             positions[b] = row.sampling_position;
-            static_cast<int*>(host_tensor(buffers.batch.count_slots).data)[b] =
+            static_cast<int*>(host_tensor(buffers.batch.count_slots, slot).data)[b] =
                 row.member.residency.lane.value;
             if (sampled_offsets) {
                 const auto& offsets = row.states.at(rank);
@@ -591,7 +588,7 @@ void RankProgramImpl::install_sampling(bool speculative) {
         }
         const auto upload = [&](const TensorRegion& region, std::size_t bytes) {
             copy_bytes_async({device_tensor(region).data, bytes, cuda.device()},
-                             {host_tensor(region).data, bytes, Device::cpu(), true}, cuda);
+                             {host_tensor(region, slot).data, bytes, Device::cpu(), true}, cuda);
         };
         upload(*buffers.sampling, batch * sizeof(*configs));
         upload(buffers.batch.live_rows, physical * sizeof(*live));
@@ -607,11 +604,10 @@ void RankProgramImpl::install_sampling(bool speculative) {
     }
 }
 
-void RankProgramImpl::prepare_decision() {
-    auto& f = *compute;
-    request_decision();
+void RankProgramImpl::prepare_decision(ComputeFrame& f, EventQueue& out) {
+    request_decision(f, out);
     if (!f.decision) return;
-    install_sampling(f.verify.has_value());
+    install_sampling(f, f.verify.has_value(), out);
     const auto& buffers = resources.buffers();
     const auto batch    = f.packed     ? dimension(f.packed->sampled_members.size())
                           : f.sequence ? 1
@@ -640,14 +636,15 @@ void RankProgramImpl::prepare_decision() {
             }
             sample_forward(batch, f.first_sample);
         }
-        copy_sample_result(batch, f.verify.has_value(), f.first_sample);
+        copy_sample_result(batch, f.verify.has_value(), f.first_sample, f.frame_slot);
     }
     if (parameters.profile->local.pp_size == 1) gpu_timer.record_result();
     f.compute_done.record(cuda.stream());
     f.phase = ComputePhase::AwaitResult;
 }
 
-void RankProgramImpl::copy_sample_result(std::int32_t batch, bool verify, bool first_token) {
+void RankProgramImpl::copy_sample_result(std::int32_t batch, bool verify, bool first_token,
+                                         std::uint32_t frame_slot) {
     const auto& io   = resources.buffers();
     const auto begin = io.sampled_ids->region.offset;
     auto bytes       = std::size_t(batch) * sizeof(TokenId);
@@ -655,8 +652,7 @@ void RankProgramImpl::copy_sample_result(std::int32_t batch, bool verify, bool f
         const auto& last = (verify ? *io.draft_confidences : *io.top1_probabilities).region;
         bytes            = last.offset + last.bytes - begin;
     }
-    const auto slot = compute ? compute->frame_slot : 0U;
-    copy_bytes_async(resources.egress_slot(slot).subspan(0, bytes),
+    copy_bytes_async(resources.egress_slot(frame_slot).subspan(0, bytes),
                      resources.persistent().subspan(begin, bytes), cuda);
 }
 

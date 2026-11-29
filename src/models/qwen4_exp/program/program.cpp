@@ -22,105 +22,6 @@ void check_table(context::TableRow row, std::uint32_t pool, const QsaCache& cach
 }
 } // namespace
 
-// --- Qwen4StageKernel forwarding into RankProgramImpl under RAII FrameGuard ---
-
-void Qwen4StageKernel::validate_work(const Work& work, runtime::FrameKind kind) const {
-    owner_.validate_work_impl(work, kind);
-}
-
-bool Qwen4StageKernel::is_auto_retire(const Work& work) const noexcept {
-    if (const auto* z = std::get_if<ZeroSourceWork>(&work.operation)) return z->auto_retire;
-    return false;
-}
-
-Qwen4StageKernel::SlotState
-Qwen4StageKernel::begin_compute(const runtime::ExecutionRequest<ExecutionTypes>& req) {
-    return owner_.begin_compute_frame(req);
-}
-
-runtime::stage::ForwardStepOutcome
-Qwen4StageKernel::advance_forward(SlotState& slot,
-                                  std::deque<runtime::ExecutionEvent<ExecutionTypes>>& out) {
-    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, &out);
-    return owner_.advance_compute_frame(out);
-}
-
-void Qwen4StageKernel::validate_decision(const SlotState& slot,
-                                         const runtime::DecisionInput& input) const {
-    owner_.validate_decision_frame(*slot, input);
-}
-
-void Qwen4StageKernel::supply_decision(SlotState& slot, runtime::CommandSequence command,
-                                       runtime::DecisionInput&& input,
-                                       std::deque<runtime::ExecutionEvent<ExecutionTypes>>&) {
-    slot->decision   = std::move(input);
-    slot->retirement = command;
-}
-
-bool Qwen4StageKernel::result_ready(const SlotState& slot) const {
-    return slot->compute_done.ready();
-}
-
-Result Qwen4StageKernel::collect_result(SlotState& slot) {
-    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
-    return owner_.collect_frame_result();
-}
-
-void Qwen4StageKernel::prepare_commit(const SlotState& slot, const Commit& commit) const {
-    owner_.prepare_commit_frame(*slot, commit);
-}
-
-void Qwen4StageKernel::begin_commit(SlotState& slot, runtime::CommandSequence command,
-                                    Commit&& commit) {
-    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
-    owner_.begin_commit_frame(command, std::move(commit));
-}
-
-bool Qwen4StageKernel::can_discard(const SlotState& slot, runtime::stage::FlightPhase phase) const {
-    if (phase == runtime::stage::FlightPhase::PendingCommit ||
-        phase == runtime::stage::FlightPhase::AwaitResult)
-        return true;
-    return phase == runtime::stage::FlightPhase::Decision && !slot->decision;
-}
-
-void Qwen4StageKernel::begin_discard(SlotState& slot, runtime::CommandSequence command) {
-    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
-    owner_.begin_discard_frame(command);
-}
-
-bool Qwen4StageKernel::retire_ready(const SlotState& slot) const {
-    return owner_.frame_retire_ready(*slot);
-}
-
-RankExecutionObservation Qwen4StageKernel::finish_retire(SlotState& slot) {
-    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
-    return owner_.finish_retire_frame();
-}
-
-Qwen4StageKernel::ContextState
-Qwen4StageKernel::begin_context(const runtime::ExecutionRequest<ExecutionTypes>& req) {
-    return owner_.begin_context_frame(req);
-}
-
-bool Qwen4StageKernel::context_ready(const ContextState& state) const {
-    return owner_.context_frame_ready(state);
-}
-
-std::pair<Result, RankExecutionObservation>
-Qwen4StageKernel::finish_context(ContextState& state) {
-    return owner_.finish_context_frame(state);
-}
-
-void Qwen4StageKernel::drain_device() { owner_.drain_device_impl(); }
-
-RankMemoryUsage Qwen4StageKernel::observe_resources() const { return owner_.observe_resources(); }
-
-void Qwen4StageKernel::reset_measurement_peaks() noexcept { owner_.reset_measurement_peaks(); }
-
-MemorySpan Qwen4StageKernel::input_storage() {
-    return owner_.resources.vision ? owner_.resources.vision->staging() : MemorySpan{};
-}
-
 // --- RankProgramImpl ---
 
 RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan plan,
@@ -146,9 +47,9 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
     const runtime::stage::StageRole role{local.pp_rank, std::max<std::uint32_t>(1U, local.pp_size)};
     const runtime::ExecutionCapacity cap{
         std::max<std::uint32_t>(1U, resources.plan.compute_frame_slots), 1U};
-    runtime_ = std::make_unique<
-        runtime::stage::StageProgramRuntime<ExecutionTypes, Qwen4StageKernel>>(
-        role, cap, Qwen4StageKernel(*this));
+    runtime_ = std::make_unique<runtime::stage::StageProgramRuntime<
+        ExecutionTypes, runtime::stage::StageKernelRef<RankProgramImpl>>>(
+        role, cap, runtime::stage::StageKernelRef<RankProgramImpl>(*this));
 }
 
 RankProgramImpl::~RankProgramImpl() {
@@ -281,6 +182,11 @@ void RankProgramImpl::validate_work_impl(const Work& work, runtime::FrameKind ki
     actions->validate(local_actions(work.actions, parameters.profile->local.rank));
 }
 
+bool RankProgramImpl::is_auto_retire(const Work& work) const noexcept {
+    if (const auto* z = std::get_if<ZeroSourceWork>(&work.operation)) return z->auto_retire;
+    return false;
+}
+
 void RankProgramImpl::validate_decision_frame(const ComputeFrame& frame,
                                               const runtime::DecisionInput& input) const {
     if (!frame.decision_requested || frame.decision || input.stage != 0)
@@ -291,6 +197,24 @@ void RankProgramImpl::validate_decision_frame(const ComputeFrame& frame,
             positions[b] = frame.verify ? frame.verify->extents[b] + 1 : 1;
     validate_decision_rows(input, 0, parameters.profile->public_tokens,
                            {positions.data(), frame.rows.size()});
+}
+
+void RankProgramImpl::supply_frame_decision(ComputeFrame& f, runtime::CommandSequence command,
+                                            runtime::DecisionInput&& input, EventQueue&) {
+    f.decision   = std::move(input);
+    f.retirement = command;
+}
+
+bool RankProgramImpl::frame_result_ready(const ComputeFrame& f) const {
+    return f.compute_done.ready();
+}
+
+bool RankProgramImpl::can_discard_frame(const ComputeFrame& f,
+                                        runtime::stage::FlightPhase phase) const {
+    if (phase == runtime::stage::FlightPhase::PendingCommit ||
+        phase == runtime::stage::FlightPhase::AwaitResult)
+        return true;
+    return phase == runtime::stage::FlightPhase::Decision && !f.decision;
 }
 
 void RankProgramImpl::prepare_commit_frame(const ComputeFrame& frame, const Commit& commit) const {

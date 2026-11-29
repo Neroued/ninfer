@@ -53,9 +53,9 @@ void close_words(const Tensor& a, const Tensor& b, double relative_tolerance, co
 }
 } // namespace
 
-void HistoryReference::input(q::detail::RankProgramImpl& rank, const q::Commit& commit) {
+void HistoryReference::input(q::detail::RankProgramImpl& rank, const q::detail::ComputeFrame& f,
+                             const q::Commit& commit) {
     rank.device.synchronize();
-    const auto& f = *rank.compute;
     adopted_.assign(f.rows.size(), 0);
     if (!rank.parameters.mtp || !f.conditioning.data) return;
     const auto states      = read<std::uint16_t>(f.conditioning);
@@ -82,8 +82,8 @@ void HistoryReference::input(q::detail::RankProgramImpl& rank, const q::Commit& 
     }
 }
 
-void HistoryReference::compare_repair(q::detail::RankProgramImpl& rank) {
-    const auto& f    = *rank.compute;
+void HistoryReference::compare_repair(q::detail::RankProgramImpl& rank,
+                                      const q::detail::ComputeFrame& f) {
     const auto first = [&](std::size_t b) {
         const auto frontier = f.rows[b].main_frontier;
         const bool reused   = frontier && adopted_[b] && f.verify && f.verify->extents[b];
@@ -129,14 +129,13 @@ void HistoryReference::compare_repair(q::detail::RankProgramImpl& rank) {
 
 // Recompute every causal pair (H[p], x[p+1], RoPE[p]) from position zero into a private page.
 // These inputs use only the adopted Target trace, independently of proposal step 0 or repair.
-void HistoryReference::compare(q::detail::RankProgramImpl& rank) {
-    const auto& f       = *rank.compute;
+void HistoryReference::compare(q::detail::RankProgramImpl& rank, const q::detail::ComputeFrame& f) {
     const auto* forward = std::get_if<q::ForwardWork>(&f.request.work.operation);
     if (f.sequence || f.rows.empty() ||
         (!f.verify && (!forward || forward->kind != q::ForwardKind::Ordinary)))
         return;
     rank.device.synchronize();
-    compare_repair(rank);
+    compare_repair(rank, f);
     const auto& p     = rank.parameters;
     const auto device = rank.cuda.device();
     const auto actual = rank.resources.mtp->layer(0);

@@ -12,99 +12,6 @@ bool same(const runtime::ExecutionMember& a, const runtime::ExecutionMember& b) 
 }
 } // namespace
 
-// --- Glm5StageKernel forwarding into RankProgramImpl under RAII FrameGuard ---
-
-void Glm5StageKernel::validate_work(const Work& work, runtime::FrameKind kind) const {
-    owner_.validate_work_impl(work, kind);
-}
-
-bool Glm5StageKernel::is_auto_retire(const Work& work) const noexcept {
-    if (const auto* z = std::get_if<ZeroSourceWork>(&work.operation)) return z->auto_retire;
-    return false;
-}
-
-Glm5StageKernel::SlotState
-Glm5StageKernel::begin_compute(const runtime::ExecutionRequest<ExecutionTypes>& req) {
-    return owner_.begin_compute_frame(req);
-}
-
-runtime::stage::ForwardStepOutcome
-Glm5StageKernel::advance_forward(SlotState& slot,
-                                 std::deque<runtime::ExecutionEvent<ExecutionTypes>>& out) {
-    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, &out);
-    return owner_.advance_compute_frame();
-}
-
-void Glm5StageKernel::validate_decision(const SlotState& slot,
-                                        const runtime::DecisionInput& input) const {
-    owner_.validate_decision_frame(*slot, input);
-}
-
-void Glm5StageKernel::supply_decision(SlotState& slot, runtime::CommandSequence command,
-                                      runtime::DecisionInput&& input,
-                                      std::deque<runtime::ExecutionEvent<ExecutionTypes>>&) {
-    slot->decision   = std::move(input);
-    slot->retirement = command;
-}
-
-bool Glm5StageKernel::result_ready(const SlotState& slot) const {
-    return slot->score_ready || owner_.compute_done.ready();
-}
-
-Result Glm5StageKernel::collect_result(SlotState& slot) {
-    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
-    return owner_.collect_frame_result();
-}
-
-void Glm5StageKernel::prepare_commit(const SlotState& slot, const Commit& commit) const {
-    owner_.prepare_commit_frame(*slot, commit);
-}
-
-void Glm5StageKernel::begin_commit(SlotState& slot, runtime::CommandSequence command,
-                                   Commit&& commit) {
-    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
-    owner_.begin_commit_frame(command, std::move(commit));
-}
-
-bool Glm5StageKernel::can_discard(const SlotState& slot, runtime::stage::FlightPhase phase) const {
-    if (phase == runtime::stage::FlightPhase::PendingCommit ||
-        phase == runtime::stage::FlightPhase::AwaitResult)
-        return true;
-    return phase == runtime::stage::FlightPhase::Decision && !slot->decision;
-}
-
-void Glm5StageKernel::begin_discard(SlotState& slot, runtime::CommandSequence command) {
-    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
-    owner_.begin_discard_frame(command);
-}
-
-bool Glm5StageKernel::retire_ready(const SlotState&) const { return owner_.compute_done.ready(); }
-
-RankExecutionObservation Glm5StageKernel::finish_retire(SlotState& slot) {
-    FrameGuard guard(owner_.compute, slot.get(), owner_.active_events, nullptr);
-    return owner_.finish_retire_frame();
-}
-
-Glm5StageKernel::ContextState
-Glm5StageKernel::begin_context(const runtime::ExecutionRequest<ExecutionTypes>& req) {
-    return owner_.begin_context_frame(req);
-}
-
-bool Glm5StageKernel::context_ready(const ContextState&) const {
-    return owner_.context_done.ready();
-}
-
-std::pair<Result, RankExecutionObservation>
-Glm5StageKernel::finish_context(ContextState& state) {
-    return owner_.finish_context_frame(*state);
-}
-
-void Glm5StageKernel::drain_device() { owner_.drain_device_impl(); }
-
-RankMemoryUsage Glm5StageKernel::observe_resources() const { return owner_.memory(); }
-
-void Glm5StageKernel::reset_measurement_peaks() noexcept { owner_.reset_peaks(); }
-
 // --- RankProgramImpl ---
 
 RankProgramImpl::RankProgramImpl(const execution::Parameters& p, std::unique_ptr<Resources> r,
@@ -123,9 +30,9 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, std::unique_ptr
     if (shape.gpu_timing) prefill_timer.emplace(d);
     const auto& local = p.profile->local;
     const runtime::stage::StageRole role{local.pp_rank, std::max<std::uint32_t>(1U, local.pp_size)};
-    runtime_ = std::make_unique<
-        runtime::stage::StageProgramRuntime<ExecutionTypes, Glm5StageKernel>>(
-        role, RankProgram::capacity(), Glm5StageKernel(*this));
+    runtime_ = std::make_unique<runtime::stage::StageProgramRuntime<
+        ExecutionTypes, runtime::stage::StageKernelRef<RankProgramImpl>>>(
+        role, RankProgram::capacity(), runtime::stage::StageKernelRef<RankProgramImpl>(*this));
 }
 
 RankProgramImpl::~RankProgramImpl() {
@@ -246,6 +153,11 @@ void RankProgramImpl::validate_work_impl(const Work& work, runtime::FrameKind ki
     migration->validate(local_actions(work.actions, rank));
 }
 
+bool RankProgramImpl::is_auto_retire(const Work& work) const noexcept {
+    if (const auto* z = std::get_if<ZeroSourceWork>(&work.operation)) return z->auto_retire;
+    return false;
+}
+
 std::unique_ptr<ComputeFrame>
 RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTypes>& request) {
     auto f        = std::make_unique<ComputeFrame>();
@@ -277,6 +189,16 @@ void RankProgramImpl::validate_decision_frame(const ComputeFrame& f,
     contract().validate(f.request.work, *f.requested, in);
 }
 
+void RankProgramImpl::supply_frame_decision(ComputeFrame& f, runtime::CommandSequence command,
+                                            runtime::DecisionInput&& input, EventQueue&) {
+    f.decision   = std::move(input);
+    f.retirement = command;
+}
+
+bool RankProgramImpl::frame_result_ready(const ComputeFrame& f) const {
+    return f.score_ready || compute_done.ready();
+}
+
 void RankProgramImpl::prepare_commit_frame(const ComputeFrame& f, const Commit& commit) const {
     if (f.zero_source) return;
     contract().validate_commit(f.request.work, f.result.rows, commit);
@@ -284,8 +206,15 @@ void RankProgramImpl::prepare_commit_frame(const ComputeFrame& f, const Commit& 
         local_actions(commit.actions, parameters.profile->local.rank));
 }
 
-void RankProgramImpl::begin_discard_frame(runtime::CommandSequence command) {
-    auto& f = *compute;
+bool RankProgramImpl::can_discard_frame(const ComputeFrame& f,
+                                        runtime::stage::FlightPhase phase) const {
+    if (phase == runtime::stage::FlightPhase::PendingCommit ||
+        phase == runtime::stage::FlightPhase::AwaitResult)
+        return true;
+    return phase == runtime::stage::FlightPhase::Decision && !f.decision;
+}
+
+void RankProgramImpl::begin_discard_frame(ComputeFrame& f, runtime::CommandSequence command) {
     if (!f.zero_source) {
         timer.resolve();
         timer.record_retirement();
@@ -296,14 +225,17 @@ void RankProgramImpl::begin_discard_frame(runtime::CommandSequence command) {
     f.retirement     = command;
 }
 
-RankExecutionObservation RankProgramImpl::finish_retire_frame() {
-    auto& f = *compute;
+bool RankProgramImpl::frame_retire_ready(const ComputeFrame&) const {
+    return compute_done.ready();
+}
+
+RankExecutionObservation RankProgramImpl::finish_retire_frame(ComputeFrame& f) {
     if (f.zero_source) {
         live_compute = nullptr;
         return observation();
     }
     if (resources.compute_actions->occupied()) resources.compute_actions->finish();
-    collect_vision_timing();
+    collect_vision_timing(f);
     if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
         forward && forward->visual) {
         const auto& use = forward->visual->window;
@@ -320,13 +252,13 @@ RankExecutionObservation RankProgramImpl::finish_retire_frame() {
     return observed;
 }
 
-std::unique_ptr<ContextFrame>
+ContextFrame
 RankProgramImpl::begin_context_frame(const runtime::ExecutionRequest<ExecutionTypes>& request) {
-    auto f           = std::make_unique<ContextFrame>();
-    f->request       = request;
-    const auto rank  = parameters.profile->local.rank;
-    resources.context_actions->submit(local_actions(f->request.work.actions, rank));
-    const auto& work      = std::get<ContextWork>(f->request.work.operation);
+    ContextFrame f;
+    f.request       = request;
+    const auto rank = parameters.profile->local.rank;
+    resources.context_actions->submit(local_actions(f.request.work.actions, rank));
+    const auto& work      = std::get<ContextWork>(f.request.work.operation);
     const auto transfer   = device.transfer_view();
     const auto vocabulary = parameters.profile->public_tokens;
     for (auto r : work.releases) {
@@ -348,8 +280,12 @@ RankProgramImpl::begin_context_frame(const runtime::ExecutionRequest<ExecutionTy
         }
     }
     context_done.record(transfer.stream());
-    f->submitted = true;
+    f.submitted = true;
     return f;
+}
+
+bool RankProgramImpl::context_frame_ready(const ContextFrame&) const {
+    return context_done.ready();
 }
 
 std::pair<Result, RankExecutionObservation>
@@ -407,7 +343,7 @@ RankMemoryBudget RankProgramImpl::budget() const {
     return out;
 }
 
-void RankProgramImpl::reset_peaks() {
+void RankProgramImpl::reset_peaks() noexcept {
     lifetime_peak = observation().workspace_peak_bytes;
     resources.workspace.reset_peak();
     if (resources.vision) resources.vision->reset_peaks();

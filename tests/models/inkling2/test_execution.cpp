@@ -748,10 +748,9 @@ void verify_proposal(ink::detail::RankProgramImpl& program,
         speculative_work(program.contract(), std::move(rows), {Drafts, Drafts, Drafts});
     const auto& spec = std::get<ink::SpeculativeWork>(work.operation);
     ink::detail::ComputeFrame probe;
-    program.compute = &probe;
-    program.prepare_inputs(spec.rows, spec.batch, Width, spec.draft_extents, Drafts);
+    program.prepare_inputs(probe, spec.rows, spec.batch, Width, spec.draft_extents, Drafts);
     program.upload_region(program.frame.ingress, program.frame.ingress.bytes);
-    const auto call       = program.compute->batch;
+    const auto call       = probe.batch;
     const auto proposal   = program.proposal(call, Drafts);
     constexpr auto bucket = ops::ContextBucket::K2;
 
@@ -802,7 +801,6 @@ void verify_proposal(ink::detail::RankProgramImpl& program,
     const auto oldest = run();
     require(oldest[0] == flipped[0] && oldest[1] == flipped[1] && changed(oldest[2], baseline[2]),
             "wrapped oldest history slot did not affect the continued proposal");
-    program.compute = nullptr;
 }
 
 void verify_partial_commit(DeviceContext& device, KvCacheStorage storage) {
@@ -849,16 +847,14 @@ void verify_partial_commit(DeviceContext& device, KvCacheStorage storage) {
     }
     expected.upload();
 
-    ink::detail::ComputeFrame probe;
-    program.compute = &probe;
-    auto& f         = *program.compute;
+    ink::detail::ComputeFrame f;
     const rt::ExecutionTicket ticket{{1}, 1, {rt::FrameKind::Compute, 0, 1}};
     f.request = {ticket, {1}, speculative_work(program.contract(), rows, {Drafts, Drafts, Drafts})};
     const auto& work = std::get<ink::SpeculativeWork>(f.request.work.operation);
     f.physical       = work.batch;
     f.phase          = ink::detail::ComputePhase::PendingCommit;
     f.tokens         = Width;
-    program.prepare_inputs(work.rows, work.batch, Width, work.draft_extents, Drafts);
+    program.prepare_inputs(f, work.rows, work.batch, Width, work.draft_extents, Drafts);
     program.upload_region(program.frame.ingress, program.frame.ingress.bytes);
     device.synchronize();
 
@@ -866,14 +862,14 @@ void verify_partial_commit(DeviceContext& device, KvCacheStorage storage) {
         auto mixed =
             rows_at({p.shape.max_context - 101, p.shape.max_context - 4, Frontier}, record_stride);
         constexpr std::array<std::uint32_t, Rows> extents{7, 3, 0};
-        program.prepare_inputs(mixed, ink::plan_batch(mixed, *p.batches, true), Width, extents,
+        program.prepare_inputs(f, mixed, ink::plan_batch(mixed, *p.batches, true), Width, extents,
                                Drafts);
         const auto live    = program.host(program.frame.rows.proposal_columns);
         const auto* widths = static_cast<const int*>(live.data);
         require(std::equal(widths, widths + Rows, std::array{8, 4, 0}.begin()) &&
                     f.batch.max_visible_tokens == p.shape.max_context,
                 "mixed eager proposal columns cross max_context");
-        program.prepare_inputs(work.rows, work.batch, Width, work.draft_extents, Drafts);
+        program.prepare_inputs(f, work.rows, work.batch, Width, work.draft_extents, Drafts);
         program.upload_region(program.frame.ingress, program.frame.ingress.bytes);
         device.synchronize();
     };
@@ -984,10 +980,9 @@ void verify_partial_commit(DeviceContext& device, KvCacheStorage storage) {
         adoption       = {work.rows[b].member, work.rows[b].states, std::uint32_t(Accepted[b]),
                           Accepted[b] == 0, Accepted[b] == 0};
     }
-    program.begin_commit_frame({2}, std::move(commit));
+    program.begin_commit_frame(f, {2}, std::move(commit));
     device.synchronize();
-    (void)program.finish_retire_frame();
-    program.compute = nullptr;
+    (void)program.finish_retire_frame(f);
     expected.verify();
     verify_proposal(program, rows);
 }

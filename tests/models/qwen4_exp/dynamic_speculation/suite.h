@@ -15,8 +15,8 @@ void exercise(q::Session&, runtime::Executor<q::ExecutionTypes>&, models::qwen::
 
 class HistoryReference {
 public:
-    void input(q::detail::RankProgramImpl&, const q::Commit&);
-    void compare(q::detail::RankProgramImpl&);
+    void input(q::detail::RankProgramImpl&, const q::detail::ComputeFrame&, const q::Commit&);
+    void compare(q::detail::RankProgramImpl&, const q::detail::ComputeFrame&);
 private:
     struct Prefix {
         std::vector<TokenId> ids;
@@ -24,7 +24,7 @@ private:
         std::vector<std::uint16_t> hidden;
     };
 
-    void compare_repair(q::detail::RankProgramImpl&);
+    void compare_repair(q::detail::RankProgramImpl&, const q::detail::ComputeFrame&);
     std::map<std::uint64_t, Prefix> prefixes_;
     std::vector<unsigned> adopted_;
 };

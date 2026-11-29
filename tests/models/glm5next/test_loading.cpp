@@ -356,14 +356,13 @@ void packed_prefill_inputs(const glm::execution::Parameters& parameters, DeviceC
         glm::Work work{{}, prefill};
         glm::prepare_batch(work, *rank.contract().batches);
         rank.contract().validate(work, runtime::FrameKind::Compute);
-        probe_frame  = std::make_unique<glm::detail::ComputeFrame>();
-        rank.compute = probe_frame.get();
-        rank.compute->result.rows.resize(prefill.rows.size());
-        rank.prepare_packed_inputs(std::get<glm::ForwardWork>(work.operation));
+        probe_frame = std::make_unique<glm::detail::ComputeFrame>();
+        probe_frame->result.rows.resize(prefill.rows.size());
+        rank.prepare_packed_inputs(*probe_frame, std::get<glm::ForwardWork>(work.operation));
         device.synchronize();
     };
     prepare(forward);
-    const auto& frame  = *rank.compute;
+    const auto& frame  = *probe_frame;
     const auto& packed = *frame.packed;
     const auto own     = packed.update.owner_tokens[0];
     require(frame.tokens == 2 && own.begin == 0 && own.size == 2 &&
@@ -382,8 +381,8 @@ void packed_prefill_inputs(const glm::execution::Parameters& parameters, DeviceC
     forward.rows.pop_back();
     forward.sample = glm::SampleKind::None;
     prepare(forward);
-    require(rank.compute->tokens == 2 && rank.compute->sampling_members().empty() &&
-                rank.compute->result.rows[0].processed == 2,
+    require(probe_frame->tokens == 2 && probe_frame->sampling_members().empty() &&
+                probe_frame->result.rows[0].processed == 2,
             "packed rank ingress rejected an unsampled prefill");
 
     // A constrained cache hit gathers hidden state and waits for its decision before the head.
@@ -398,7 +397,6 @@ void packed_prefill_inputs(const glm::execution::Parameters& parameters, DeviceC
     glm::prepare_batch(hit, *rank.contract().batches);
     rank.bindings[cached.member.residency.lane.value] = cached.member;
     rank.validate_work(hit, runtime::FrameKind::Compute);
-    rank.compute = nullptr;
     probe_frame.reset();
     const runtime::ExecutionTicket ticket{{1}, 1, {runtime::FrameKind::Compute, 0, 1}};
     rank.start({ticket, {1}, std::move(hit)});
@@ -409,7 +407,7 @@ void packed_prefill_inputs(const glm::execution::Parameters& parameters, DeviceC
             "non-visual cache hit did not enter packed sampling");
     device.synchronize();
     std::vector<std::uint16_t> hidden(text.hidden);
-    CUDA_CHECK(cudaMemcpy(hidden.data(), rank.compute->sampled_hidden.data, source.bytes(),
+    CUDA_CHECK(cudaMemcpy(hidden.data(), rank.live_compute->sampled_hidden.data, source.bytes(),
                           cudaMemcpyDeviceToHost));
     require(std::ranges::all_of(hidden, [](auto word) { return word == 0x3f3f; }),
             "cache hit read hidden state from the wrong slot");

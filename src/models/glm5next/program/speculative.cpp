@@ -9,8 +9,7 @@ Tensor RankProgramImpl::draft_proposals(int batch, int columns) {
                           : resources.packed(region, {columns, batch});
 }
 
-void RankProgramImpl::prepare_speculative() {
-    auto& f           = *compute;
+void RankProgramImpl::prepare_speculative(ComputeFrame& f, EventQueue& out) {
     const auto& work  = std::get<SpeculativeWork>(f.request.work.operation);
     const auto& io    = frame;
     const auto rank   = parameters.profile->local.rank;
@@ -22,7 +21,7 @@ void RankProgramImpl::prepare_speculative() {
     f.sequence      = false;
     std::vector<std::uint32_t> valid(b);
     for (int i = 0; i < b; ++i) valid[i] = work.draft_extents[i] + 1;
-    prepare_inputs(work.rows, f.physical, width, {valid.data(), work.rows.size()});
+    prepare_inputs(f, work.rows, f.physical, width, {valid.data(), work.rows.size()});
     const auto i32 = [&](const TensorRegion& r) {
         return static_cast<std::int32_t*>(host(r).data);
     };
@@ -80,11 +79,11 @@ void RankProgramImpl::prepare_speculative() {
         }
     } else {
         execute_proposal(f.batch, f.draft_visible, route.head_columns, read_drafts);
-        execute_target(f.batch, true);
+        execute_target(f.batch, true, false, f.domain_max_tokens);
     }
     f.head_ready = true;
     f.phase      = ComputePhase::Decision;
-    decide();
+    decide(f, out);
 }
 
 void RankProgramImpl::accept_speculative(int rows, int width, int head_columns) {

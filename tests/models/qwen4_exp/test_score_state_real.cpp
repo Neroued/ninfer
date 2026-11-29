@@ -102,7 +102,7 @@ public:
         const auto* ready =
             event ? std::get_if<runtime::ResultReady<q4::ExecutionTypes>>(&*event) : nullptr;
         if (ready && std::holds_alternative<q4::ScoreResult>(ready->result)) {
-            const auto& frame    = *implementation.compute;
+            const auto& frame    = *implementation.live_frames.at(ready->ticket.frame.index);
             const auto& row      = std::get<q4::ScoreWork>(frame.request.work.operation).row;
             const auto bases     = read_tensor<std::int32_t>(frame.batch.base_positions);
             const auto valid     = read_tensor<std::int32_t>(frame.batch.valid_columns);

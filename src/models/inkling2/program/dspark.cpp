@@ -119,13 +119,13 @@ void RankProgramImpl::execute_proposal(const execution::BatchView& main, int ste
     prepare_verify(main, steps);
 }
 
-void RankProgramImpl::prepare_speculative(const SpeculativeWork& work) {
-    auto& f         = *compute;
+void RankProgramImpl::prepare_speculative(ComputeFrame& f, const SpeculativeWork& work,
+                                          EventQueue& out) {
     const auto& g   = *work.speculative;
     f.physical      = work.batch;
     f.tokens        = g.verify_width;
     const int steps = dimension(g.head_columns);
-    prepare_inputs(work.rows, f.physical, f.tokens, work.draft_extents, steps);
+    prepare_inputs(f, work.rows, f.physical, f.tokens, work.draft_extents, steps);
     std::uint32_t visible = 0;
     for (std::size_t i = 0; i < work.rows.size(); ++i) {
         if (!work.draft_extents[i]) continue;
@@ -139,7 +139,7 @@ void RankProgramImpl::prepare_speculative(const SpeculativeWork& work) {
         const auto& route        = f.graph_route.emplace(f.physical.shape, g.verify_width, 0,
                                                          g.head_columns, g.graph_entry);
         const auto target_bucket = ops::select_context_bucket(f.batch.max_visible_tokens);
-        if (!readback) upload_sampling();
+        if (!readback) upload_sampling(f, out);
         (void)graphs->start_target(
             route, {
                        .bucket   = target_bucket,
@@ -148,7 +148,7 @@ void RankProgramImpl::prepare_speculative(const SpeculativeWork& work) {
                        .decision = !readback,
                    });
         if (!readback) {
-            await_result();
+            await_result(f);
             return;
         }
     } else {
@@ -156,7 +156,7 @@ void RankProgramImpl::prepare_speculative(const SpeculativeWork& work) {
         execute_target(f.batch, true);
     }
     f.phase = ComputePhase::Decision;
-    decide();
+    decide(f, out);
 }
 
 void RankProgramImpl::accept_dspark(int b, int w, int steps) {

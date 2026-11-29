@@ -9,18 +9,20 @@
 
 namespace ninfer::models::qwen4_exp::detail {
 
-execution::BatchView RankProgramImpl::mtp_inputs(const MtpBatchLayout& layout,
+execution::BatchView RankProgramImpl::mtp_inputs(const ComputeFrame& f,
+                                                 const MtpBatchLayout& layout,
                                                  std::span<const WorkRow> rows,
                                                  std::uint32_t tokens,
                                                  std::span<const MtpInputRow> inputs,
                                                  bool history) {
-    const auto batch = static_cast<std::int32_t>(compute->sequence ? 1 : compute->physical.rows);
+    const auto batch = static_cast<std::int32_t>(f.sequence ? 1 : f.physical.rows);
     const auto t     = static_cast<std::int32_t>(tokens);
+    const auto slot  = f.frame_slot;
     const auto host  = [&](const TensorRegion& region) {
-        return static_cast<std::int32_t*>(host_tensor(region).data);
+        return static_cast<std::int32_t*>(host_tensor(region, slot).data);
     };
     const auto offsets = [&](const TensorRegion& region) {
-        return static_cast<std::int64_t*>(host_tensor(region).data);
+        return static_cast<std::int64_t*>(host_tensor(region, slot).data);
     };
     for (int b = 0; b < batch; ++b)
         for (int j = 0; j < t; ++j) {
@@ -75,7 +77,7 @@ execution::BatchView RankProgramImpl::mtp_inputs(const MtpBatchLayout& layout,
     if (history)
         copy_bytes_async(
             resources.persistent().subspan(offset, bytes),
-            resources.ingress_slot(compute ? compute->frame_slot : 0U)
+            resources.ingress_slot(slot)
                 .subspan(offset - resources.buffers().host_region.offset, bytes),
             cuda);
     return resources.mtp_batch(layout, t, batch, maximum);
@@ -140,12 +142,10 @@ Tensor RankProgramImpl::draft_output_ids(std::uint32_t step, std::int32_t batch)
         .view({batch});
 }
 
-void RankProgramImpl::install_decode(std::int32_t batch) {
+void RankProgramImpl::install_decode(std::int32_t batch, std::uint32_t frame_slot) {
     const auto& io = resources.buffers();
     copy_bytes_async(io.ingress.bind(resources.persistent()),
-                     resources.ingress_slot(compute ? compute->frame_slot : 0U)
-                         .subspan(0, io.ingress.bytes),
-                     cuda);
+                     resources.ingress_slot(frame_slot).subspan(0, io.ingress.bytes), cuda);
     if (!io.mtp) return;
     const auto& mtp      = *io.mtp;
     const int channels   = dimension(parameters.profile->config.text.residual_width());
@@ -163,18 +163,19 @@ void RankProgramImpl::install_decode(std::int32_t batch) {
     ops::gather_state_fields(fields, cuda);
 }
 
-void RankProgramImpl::align_mtp(std::span<const WorkRow> rows, std::uint32_t tokens,
-                                const Tensor& previous, const Tensor& conditioning,
+void RankProgramImpl::align_mtp(const ComputeFrame& f, std::span<const WorkRow> rows,
+                                std::uint32_t tokens, const Tensor& previous,
+                                const Tensor& conditioning,
                                 std::optional<models::vision::EmbeddingView> visual) {
     const auto& frame   = *resources.buffers().mtp;
-    const auto batch    = static_cast<std::int32_t>(compute->sequence ? 1 : compute->physical.rows);
+    const auto batch    = static_cast<std::int32_t>(f.sequence ? 1 : f.physical.rows);
     const auto channels = dimension(parameters.profile->config.text.residual_width());
     const auto first    = rows.front().main_frontier;
     const auto skip     = batch == 1 && first == 0 ? 1U : 0U;
     const auto width    = std::max(1U, tokens - skip);
     const auto rank     = parameters.profile->local.tp_rank;
     const auto main_columns =
-        compute->sequence && parameters.profile->local.pp_size == 1
+        f.sequence && parameters.profile->local.pp_size == 1
             ? execution::sequence_parallel_policy(parameters.profile->local.size)
                   .partition(dimension(tokens), rank)
             : TokenPartition(dimension(std::uint64_t(tokens) * batch));
@@ -214,13 +215,13 @@ void RankProgramImpl::align_mtp(std::span<const WorkRow> rows, std::uint32_t tok
                       .slice(1, skip < tokens ? skip : 0, width);
     }
     if (tokens == skip) visual.reset();
-    const auto metadata = mtp_inputs(history_control_view(frame.history, width, batch), rows, width,
-                                     {inputs.data(), rows.size()}, true);
+    const auto metadata = mtp_inputs(f, history_control_view(frame.history, width, batch), rows,
+                                     width, {inputs.data(), rows.size()}, true);
     if (visual && skip) {
-        const auto& forward = std::get<ForwardWork>(compute->request.work.operation);
+        const auto& forward = std::get<ForwardWork>(f.request.work.operation);
         if (!forward.visual) throw std::logic_error("MTP visual history has no window mapping");
         const auto& region = *frame.history.visual_indices;
-        auto host          = resources.ingress_slot(compute->frame_slot)
+        auto host          = resources.ingress_slot(f.frame_slot)
                                  .subspan(region.region.offset - resources.buffers().host_region.offset,
                                           region.region.bytes);
         visual =
@@ -246,12 +247,11 @@ void RankProgramImpl::align_mtp(std::span<const WorkRow> rows, std::uint32_t tok
                    .slice(1, tokens - 1, 1)
                    .view({channels, batch});
     }
-    ops::scatter(next, resources.states->conditioning(compute->batch.destination_offsets),
-                 compute->batch.live_rows, cuda);
+    ops::scatter(next, resources.states->conditioning(f.batch.destination_offsets),
+                 f.batch.live_rows, cuda);
 }
 
-void RankProgramImpl::align_packed_mtp() {
-    const auto& f       = *compute;
+void RankProgramImpl::align_packed_mtp(const ComputeFrame& f) {
     const auto& packed  = *f.packed;
     const auto& buffers = resources.buffers();
     const auto rank     = parameters.profile->local.rank;
@@ -372,7 +372,7 @@ void RankProgramImpl::align_packed_mtp() {
     ops::RaggedSequenceView ragged;
     const auto layout =
         packed_input_view(*buffers.packed_history, total, dimension(members.size()));
-    const auto batch = prepare_packed_inputs(layout, members, total, true, ragged);
+    const auto batch = prepare_packed_inputs(f, layout, members, total, true, ragged);
     execution::mtp_history(
         parameters.profile->config.text, parameters.profile->local.qsa, *parameters.mtp,
         {aligned, history, &ragged}, batch, resources.states->mtp_tail(batch.source_offsets),
@@ -397,8 +397,7 @@ void RankProgramImpl::accept_forward(std::int32_t batch, std::int32_t width) {
                         positions, licensed, counts);
 }
 
-void RankProgramImpl::prepare_mtp() {
-    auto& f             = *compute;
+void RankProgramImpl::prepare_mtp(ComputeFrame& f, EventQueue& out) {
     const auto& work    = std::get<MtpWork>(f.request.work.operation);
     const auto& buffers = resources.buffers();
     const auto& frame   = *buffers.mtp;
@@ -422,7 +421,7 @@ void RankProgramImpl::prepare_mtp() {
     round.extents = work.draft_extents;
     f.tokens      = width;
     f.sequence    = false;
-    prepare_main_inputs(f.rows, width);
+    prepare_main_inputs(f, f.rows, width);
     const auto row_tensor = [&](const TensorRegion& region) {
         return device_tensor(region).slice(0, 0, batch);
     };
@@ -439,7 +438,7 @@ void RankProgramImpl::prepare_mtp() {
             step_inputs[b] = {f.rows[b].mtp_frontier + std::min(step, round.extents[b]),
                               step < round.extents[b] ? std::span<const TokenId>(f.rows[b].ids)
                                                       : std::span<const TokenId>{}};
-        const auto call = mtp_inputs(frame.draft_steps[step], f.rows, 1,
+        const auto call = mtp_inputs(f, frame.draft_steps[step], f.rows, 1,
                                      {step_inputs.data(), f.rows.size()}, false);
         if (f.graph_route)
             f.draft_buckets.push_back(ops::select_context_bucket(call.max_visible_tokens));
@@ -447,12 +446,12 @@ void RankProgramImpl::prepare_mtp() {
             visible.push_back(call.max_visible_tokens);
     }
     for (std::uint32_t step = steps; step < frame.draft_steps.size(); ++step)
-        (void)mtp_inputs(frame.draft_steps[step], {}, 1, {}, false);
+        (void)mtp_inputs(f, frame.draft_steps[step], {}, 1, {}, false);
     if (f.graph_route && !host_ple) {
-        prepare_main();
+        prepare_main(f, out);
         return;
     }
-    if (!f.graph_route) install_decode(batch);
+    if (!f.graph_route) install_decode(batch, f.frame_slot);
     gpu_timer.begin_draft();
     {
         const nvtx::ScopedRange range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp);
@@ -482,7 +481,7 @@ void RankProgramImpl::prepare_mtp() {
     if (!host_ple) {
         prepare_device_ple(f.batch, std::ranges::any_of(f.rows, &WorkRow::constrained));
     }
-    prepare_main();
+    prepare_main(f, out);
 }
 
 } // namespace ninfer::models::qwen4_exp::detail

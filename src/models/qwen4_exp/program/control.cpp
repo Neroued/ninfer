@@ -6,8 +6,7 @@
 
 namespace ninfer::models::qwen4_exp::detail {
 
-void RankProgramImpl::prepare_control_window() {
-    auto& f              = *compute;
+void RankProgramImpl::prepare_control_window(ComputeFrame& f) {
     const auto& work     = std::get<ForwardWork>(f.request.work.operation);
     const auto& original = work.rows.at(f.control_row);
     const auto begin     = f.control_offset;
@@ -40,8 +39,7 @@ void RankProgramImpl::prepare_control_window() {
     f.sequence = true;
 }
 
-void RankProgramImpl::finish_control_window() {
-    auto& f          = *compute;
+void RankProgramImpl::finish_control_window(ComputeFrame& f) {
     const auto& work = std::get<ForwardWork>(f.request.work.operation);
     if (f.result.rows.empty()) f.result.rows.resize(work.rows.size());
     if (f.control_window) {
@@ -72,8 +70,7 @@ void RankProgramImpl::finish_control_window() {
     f.phase          = ComputePhase::ControlCounts;
 }
 
-void RankProgramImpl::enqueue_control_counts() {
-    auto& f             = *compute;
+void RankProgramImpl::enqueue_control_counts(ComputeFrame& f) {
     const auto& work    = std::get<ForwardWork>(f.request.work.operation);
     const auto& buffers = resources.buffers();
     auto* host          = static_cast<TokenId*>(resources.compute_aux_slot(f.frame_slot).data);

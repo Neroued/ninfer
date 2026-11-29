@@ -6,8 +6,7 @@
 
 namespace ninfer::models::qwen4_exp::detail {
 
-void RankProgramImpl::score_next() {
-    auto& f          = *compute;
+void RankProgramImpl::score_next(ComputeFrame& f) {
     const auto& work = std::get<ScoreWork>(f.request.work.operation);
     if (f.score_at == work.targets.size()) {
         if (!f.compute_done.ready()) return;

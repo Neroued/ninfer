@@ -38,13 +38,14 @@ Tensor RankProgramImpl::mtp_output_ids(int step, int batch) {
         .view({batch});
 }
 
-void RankProgramImpl::prepare_history_metadata(std::span<const WorkRow> rows) {
+void RankProgramImpl::prepare_history_metadata(const ComputeFrame& f,
+                                               std::span<const WorkRow> rows) {
     const auto& region = frame.mtp->skip_first;
     auto* values       = static_cast<std::int32_t*>(host(region).data);
-    std::fill_n(values, compute->batch.rows, 0);
+    std::fill_n(values, f.batch.rows, 0);
     for (std::size_t b = 0; b < rows.size(); ++b)
-        values[b] = rows[compute->physical.members[b]].main_frontier == 0;
-    upload_region(region.region, compute->batch.rows * sizeof(std::int32_t));
+        values[b] = rows[f.physical.members[b]].main_frontier == 0;
+    upload_region(region.region, f.batch.rows * sizeof(std::int32_t));
 }
 
 void RankProgramImpl::align_history(const execution::BatchView& main, Tensor hidden, int width) {

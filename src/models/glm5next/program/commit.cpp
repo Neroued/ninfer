@@ -8,8 +8,8 @@
 #include <algorithm>
 
 namespace ninfer::models::glm5next::detail {
-void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commit&& commit) {
-    auto& f = *compute;
+void RankProgramImpl::begin_commit_frame(ComputeFrame& f, runtime::CommandSequence command,
+                                         Commit&& commit) {
     if (f.zero_source) {
         compute_done.record(cuda.stream());
         f.retirement = command;
@@ -23,7 +23,7 @@ void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commi
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
     if (std::holds_alternative<SpeculativeWork>(f.request.work.operation) ||
         (forward && forward->speculative))
-        commit_speculative(commit);
+        commit_speculative(f, commit);
     else if (forward && forward->sample != SampleKind::None) {
         const auto& io     = frame;
         const auto members = f.sampling_members();
@@ -55,8 +55,7 @@ void RankProgramImpl::begin_commit_frame(runtime::CommandSequence command, Commi
     f.phase      = ComputePhase::Retiring;
 }
 
-void RankProgramImpl::commit_speculative(const Commit& commit) {
-    auto& f             = *compute;
+void RankProgramImpl::commit_speculative(ComputeFrame& f, const Commit& commit) {
     const auto& io      = frame;
     const int b         = f.batch.rows;
     auto* values        = static_cast<std::int32_t*>(host(io.rows.accepted_columns).data);
@@ -144,8 +143,7 @@ void RankProgramImpl::execute_speculative_commit(const execution::BatchView& cal
         update_counts();
 }
 
-void RankProgramImpl::control_counts() {
-    auto& f            = *compute;
+void RankProgramImpl::control_counts(ComputeFrame& f) {
     const auto& rows   = std::get<ForwardWork>(f.request.work.operation).rows;
     const auto& io     = frame;
     const auto cap     = resources.tensor(io.main.ids).numel();

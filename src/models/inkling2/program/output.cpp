@@ -44,8 +44,7 @@ void RankProgramImpl::sample(std::int32_t b, SampleKind kind) {
         .sample(logits, configs, live, live, positions, purpose, ids, probabilities);
 }
 
-void RankProgramImpl::score() {
-    auto& f          = *compute;
+void RankProgramImpl::score(ComputeFrame& f) {
     const auto& work = std::get<ScoreWork>(f.request.work.operation);
     if (f.score_at == work.targets.size()) {
         f.score_ready = true;

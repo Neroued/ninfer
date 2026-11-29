@@ -101,9 +101,10 @@ void RankProgramImpl::append_dflash_context(const execution::BatchView& call, co
 }
 
 void RankProgramImpl::append_packed_dflash_context(const execution::BatchView& call,
-                                                   const ops::RaggedSequenceView& ragged) {
+                                                   const PackedPrefill& packed) {
     const auto& p            = *parameters.profile;
-    const auto& local_ragged = compute->packed->dflash_ragged;
+    const auto& ragged       = packed.update.ragged;
+    const auto& local_ragged = packed.dflash_ragged;
     const int n              = ragged.total_tokens();
     const int n_local        = local_ragged.total_tokens();
     if (!n_local) return;

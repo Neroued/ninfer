@@ -59,8 +59,8 @@ void RankProgramImpl::prepare_device_ple(const execution::BatchView& batch, bool
     ple_ready.record(producer.stream());
 }
 
-void RankProgramImpl::prepare_packed_device_ple(const PackedInputLayout& io) {
-    const auto& f     = *compute;
+void RankProgramImpl::prepare_packed_device_ple(const ComputeFrame& f,
+                                                const PackedInputLayout& io) {
     const auto& table = std::get<DevicePleTable>(parameters.model.ple_table());
     const auto hash   = device_hash(parameters.model.definition().ple_parameters().hash);
     const auto tail = token_tails(device_tensor(*io.raw_tail), device_tensor(*io.raw_tail_offsets));

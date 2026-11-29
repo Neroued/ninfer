@@ -27,12 +27,11 @@ RankProgramImpl::prepare_vision(const std::optional<vision::Work>& work, std::ui
                                                   host_region(indices.region), cuda);
 }
 
-void RankProgramImpl::collect_vision_timing() {
+void RankProgramImpl::collect_vision_timing(ComputeFrame& f) {
     if (!resources.vision) return;
-    const auto* forward = std::get_if<ForwardWork>(&compute->request.work.operation);
+    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
     if (!forward || !forward->visual) return;
-    if (auto ns = resources.vision->take_timing(); ns && shape.gpu_timing)
-        compute->gpu.add_vision(*ns);
+    if (auto ns = resources.vision->take_timing(); ns && shape.gpu_timing) f.gpu.add_vision(*ns);
 }
 
 void RankProgramImpl::retire_vision(runtime::ResidencyId residency) noexcept {

@@ -30,7 +30,9 @@ public:
 
     void commit(runtime::ExecutionTicket ticket, runtime::CommandSequence sequence,
                 q::Commit&& adopted) {
-        const auto geometry = q::ExecutionTypes::describe_work(compute->request.work).speculative;
+        const auto* frame = live_frames.at(ticket.frame.index);
+        check(frame != nullptr, "commit expected an active compute frame");
+        const auto geometry = q::ExecutionTypes::describe_work(frame->request.work).speculative;
         if (geometry) {
             const auto plane = resources.tensor(resources.buffers().mtp->drafts);
             std::vector<TokenId> ids(plane.numel());
@@ -43,14 +45,14 @@ public:
                       "MTP executed a different proposal depth");
             }
             if (geometry->mtp_steps && graphs) {
-                auto [it, added] = targets.emplace(geometry->physical_rows, compute->graph);
-                check(compute->graph && it->second == compute->graph,
+                auto [it, added] = targets.emplace(geometry->physical_rows, frame->graph);
+                check(frame->graph && it->second == frame->graph,
                       "MTP depths used different Target graphs in the same row bucket");
             }
         }
-        history.input(*this, adopted);
+        history.input(*this, *frame, adopted);
         RankProgramImpl::commit(ticket, sequence, std::move(adopted));
-        history.compare(*this);
+        history.compare(*this, *frame);
     }
 private:
     std::map<unsigned, const models::TargetGraphBody*> targets;

@@ -7,19 +7,22 @@
 
 namespace ninfer::models::qwen4_exp::detail {
 
-bool RankProgramImpl::commit_mtp(const Commit& commit) {
-    const auto rows     = compute->rows;
+bool RankProgramImpl::commit_mtp(const ComputeFrame& frame, const Commit& commit) {
+    const auto rows     = frame.rows;
     const auto& buffers = resources.buffers();
-    const auto batch    = static_cast<std::int32_t>(compute->physical.rows);
-    auto* accepted = static_cast<std::int32_t*>(host_tensor(buffers.batch.accepted_columns).data);
-    auto* count_columns = static_cast<std::int32_t*>(host_tensor(buffers.batch.count_columns).data);
+    const auto batch    = static_cast<std::int32_t>(frame.physical.rows);
+    const auto slot     = frame.frame_slot;
+    auto* accepted = static_cast<std::int32_t*>(host_tensor(buffers.batch.accepted_columns, slot).data);
+    auto* count_columns =
+        static_cast<std::int32_t*>(host_tensor(buffers.batch.count_columns, slot).data);
     auto* destinations =
-        static_cast<std::int64_t*>(host_tensor(buffers.commit_destination_offsets).data);
-    auto* last       = static_cast<std::int32_t*>(host_tensor(buffers.mtp->last_columns).data);
-    auto* active     = static_cast<std::int32_t*>(host_tensor(buffers.mtp->active_columns).data);
-    const auto width = compute->tokens;
-    auto* skip       = static_cast<std::int32_t*>(host_tensor(buffers.mtp->skip_first).data);
-    auto* bases = static_cast<std::int32_t*>(host_tensor(buffers.mtp->history_base_positions).data);
+        static_cast<std::int64_t*>(host_tensor(buffers.commit_destination_offsets, slot).data);
+    auto* last       = static_cast<std::int32_t*>(host_tensor(buffers.mtp->last_columns, slot).data);
+    auto* active     = static_cast<std::int32_t*>(host_tensor(buffers.mtp->active_columns, slot).data);
+    const auto width = frame.tokens;
+    auto* skip       = static_cast<std::int32_t*>(host_tensor(buffers.mtp->skip_first, slot).data);
+    auto* bases =
+        static_cast<std::int32_t*>(host_tensor(buffers.mtp->history_base_positions, slot).data);
     bool any = false, rebuild_history = false, count_tokens = false;
     for (int b = 0; b < batch; ++b) {
         accepted[b] = count_columns[b] = 0;
@@ -41,7 +44,7 @@ bool RankProgramImpl::commit_mtp(const Commit& commit) {
         const auto f     = rows[b].main_frontier;
         const auto pairs = mtp_history_frontier(f + decision.accepted) - rows[b].mtp_frontier;
         const std::uint32_t reused =
-            f && decision.accepted && compute->verify && compute->verify->extents[b] > 0;
+            f && decision.accepted && frame.verify && frame.verify->extents[b] > 0;
         skip[b]  = !f ? 1 : reused;
         bases[b] = rows[b].mtp_frontier + reused;
         rebuild_history |= pairs > reused;
@@ -49,12 +52,12 @@ bool RankProgramImpl::commit_mtp(const Commit& commit) {
     if (!any) return false;
     copy_bytes_async(
         buffers.commit_ingress.bind(resources.persistent()),
-        resources.ingress_slot(compute->frame_slot)
+        resources.ingress_slot(slot)
             .subspan(buffers.commit_ingress.offset - buffers.host_region.offset,
                      buffers.commit_ingress.bytes),
         cuda);
-    if (compute->graph)
-        graphs->commit(*compute->graph_route, rebuild_history, count_tokens);
+    if (frame.graph)
+        graphs->commit(*frame.graph_route, rebuild_history, count_tokens);
     else
         execute_mtp_commit(batch, width, rebuild_history, count_tokens);
     return true;

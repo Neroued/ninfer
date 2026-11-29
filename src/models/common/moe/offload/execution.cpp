@@ -192,8 +192,8 @@ void enqueue_gpu(const Tensor& hidden, const PreparedExecution& call, Tensor& ou
     if (hidden.ne[1] != call.tokens)
         throw std::invalid_argument("MoE prepared token count differs from input");
     if (call.partition.gpu_kind == Subset::All) {
-        moe::execute(hidden, p, call.bank, call.epilogue, output, validity, workspace, execution,
-                     hints);
+        moe::execute_softmax(hidden, p, call.bank, call.epilogue, output, validity, workspace,
+                             execution, hints);
         return;
     }
     auto scope = workspace.scope();

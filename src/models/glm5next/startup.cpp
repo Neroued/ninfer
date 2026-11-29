@@ -87,9 +87,10 @@ void RankPreparation::create_probe(std::size_t context_bytes) {
     plan.capacity                           = {};
     plan.capacity.device_bytes              = context_bytes;
     plan.capacity.runtime_reservation_bytes = plan.reservation_bytes();
-    auto resources                          = std::make_unique<Resources>(std::move(plan), device_);
+    auto resources =
+        std::make_unique<Resources>(std::move(plan), device_, ContextCommunication{}, expert_group_);
     probe_ = std::make_unique<RankProgram>(instance_->parameters, std::move(resources), device_,
-                                           binding_);
+                                           binding_, expert_group_);
 }
 
 void RankPreparation::calibrate() {
@@ -136,9 +137,9 @@ void RankPreparation::prepare(runtime::ContextCapacity capacity, std::size_t ava
     plan.capacity = runtime::resolve_context_capacity(
         ContextCapacityPolicy::explicit_capacity(capacity.device_bytes), capacity_, available,
         available_host, NINFER_SHARED_PHYSICAL_MEMORY != 0, control_owner_);
-    auto resources     = std::make_unique<Resources>(std::move(plan), device_, peer_);
+    auto resources     = std::make_unique<Resources>(std::move(plan), device_, peer_, expert_group_);
     instance_->program = std::make_unique<RankProgram>(instance_->parameters, std::move(resources),
-                                                       device_, binding_);
+                                                       device_, binding_, expert_group_);
 }
 
 void RankPreparation::release_resources() {

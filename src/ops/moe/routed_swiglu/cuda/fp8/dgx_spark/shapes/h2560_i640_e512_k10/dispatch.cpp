@@ -4,7 +4,7 @@ namespace ninfer::ops::detail::moe_routed {
 namespace {
 using SharedAlgorithm = kernel::block_scaled::SharedAlgorithm;
 
-Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate) {
+Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate, bool fused_router) {
     Plan plan;
     plan.implementation = Implementation::BlockScaled;
     const int columns   = tokens <= 16 ? 8 : tokens <= 32 ? 16 : tokens <= 64 ? 32 : 64;
@@ -19,14 +19,16 @@ Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate) {
                            .shared_algorithm =
                              tokens < 3 ? SharedAlgorithm::Vector : SharedAlgorithm::Mma,
                            .shared_split_activation = shared_intermediate != 320 || tokens < 128,
-                           .shared_columns = shared_intermediate == 320 && tokens >= 512 ? 64 : 32,
+                           .network_topk            = fused_router,
+                           .shared_columns =
+                             (fused_router || shared_intermediate == 320) && tokens >= 512 ? 64 : 32,
                            .queued_ctas_per_sm = 6};
     return plan;
 }
 } // namespace
 
 const ShapePolicy& fp8_h2560_i640_e512_k10() {
-    static constexpr int boundaries[]{3, 17, 33, 65, 128, 257, 3072};
+    static constexpr int boundaries[]{3, 17, 33, 65, 128, 257, 512, 3072};
     static const ShapePolicy policy{.select = select_plan, .allocation_boundaries = boundaries};
     return policy;
 }

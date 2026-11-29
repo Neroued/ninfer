@@ -144,9 +144,9 @@ GraphPreparationSample RankProgramImpl::prepare_graphs(GraphPreparationMode mode
     // Retain inputs on failure until the executor aborts communication and drains the Program.
     graph_inputs = std::make_unique<GraphInputs>(*this);
     graph_inputs->prepare();
-    graphs =
-        std::make_unique<models::DecodeGraphSuite>(device, resources.workspace, shape.speculative,
-                                                   false, parallel ? &*parallel : nullptr, nullptr);
+    graphs = std::make_unique<models::DecodeGraphSuite>(
+        device, resources.workspace, shape.speculative, false, parallel ? &*parallel : nullptr,
+        nullptr, expert_parallel ? &*expert_parallel : nullptr);
 
     const auto buckets = ops::ContextBucketRange::through(shape.max_context);
     execution::BatchView main;

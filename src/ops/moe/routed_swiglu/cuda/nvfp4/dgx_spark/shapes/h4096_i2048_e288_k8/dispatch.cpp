@@ -4,7 +4,7 @@
 
 namespace ninfer::ops::detail::moe_routed {
 namespace {
-Plan select_plan(const SwiGLUProfile& ffn, int t, int) {
+Plan select_plan(const SwiGLUProfile& ffn, int t, int, bool) {
     Plan plan;
     plan.implementation = Implementation::ClampedBlockScaled;
     auto& p             = plan.clamped;

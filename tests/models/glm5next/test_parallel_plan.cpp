@@ -1,5 +1,6 @@
 #include "artifact/reader.h"
 #include "distributed/topology.h"
+#include "models/common/moe/distributed_moe.h"
 #include "models/common/parallel.h"
 #include "models/common/parallel_weights.h"
 #include "models/glm5next/load.h"
@@ -53,7 +54,7 @@ DeploymentOptions make_deployment(std::uint32_t dp, std::uint32_t pp, std::uint3
 
 void test_zero_source_and_wire_contracts() {
     glm::Work work;
-    work.operation  = glm::ZeroSourceWork{.auto_retire = true};
+    work.operation  = glm::ZeroSourceWork{.auto_retire = true, .domain_max_tokens = 256};
     const auto desc = glm::ExecutionTypes::describe_work(work);
     require(desc.kind == ExecutionKind::Decode && desc.rows == 0 && desc.input_tokens == 0,
             "GLM5Next ZeroSourceWork description");
@@ -77,7 +78,8 @@ void test_zero_source_and_wire_contracts() {
         auto decoded = glm::decode_work(dec, empty_vision);
         dec.finish();
         const auto* z = std::get_if<glm::ZeroSourceWork>(&decoded.operation);
-        require(z && z->auto_retire, "GLM5Next ZeroSourceWork wire roundtrip");
+        require(z && z->auto_retire && z->domain_max_tokens == 256,
+                "GLM5Next ZeroSourceWork wire roundtrip");
     }
     {
         glm::RankLoadRequest req;
@@ -225,6 +227,72 @@ void test_8_and_16_gpu_topology_and_vocab_invariants() {
                     std::string(c.name) + ": expert group size & Compute domain");
         }
     }
+
+    // 4. Verify generalized DistributedMoeConfig (SigmoidBiased + UnscaledShared) memory,
+    //    group requirements, and TP-lane token ownership split for DP2+TP2+ADP2+EP4 & DP4+TP2+ADP2+EP8.
+    {
+        glm::TextConfig flash_cfg;
+        flash_cfg.hidden           = 4096;
+        flash_cfg.moe.experts      = 288;
+        flash_cfg.moe.top_k        = 8;
+        flash_cfg.moe.intermediate = 2048;
+        for (const std::uint32_t ep : {4U, 8U}) {
+            const auto table = glm::expert_placement_for_layer(flash_cfg, ep, 2, 0);
+            models::moe::DistributedMoeConfig sig_cfg{
+                .hidden           = flash_cfg.hidden,
+                .experts          = flash_cfg.moe.experts,
+                .top_k            = flash_cfg.moe.top_k,
+                .max_local_tokens = 1024,
+                .router           = models::moe::DistributedMoeRouterKind::SigmoidBiased,
+                .shared           = models::moe::DistributedMoeSharedKind::UnscaledShared,
+                .geometry         = {.tp_rank  = 0,
+                                     .tp_size  = 2,
+                                     .adp_rank = 0,
+                                     .adp_size = 1,
+                                     .ep_rank  = 0,
+                                     .ep_size  = ep,
+                                     .dp_rank  = 0,
+                                     .dp_size  = ep / 2U},
+                .layer_placements = {table}};
+            const auto sig_mem = models::moe::distributed_moe_memory_bytes(sig_cfg);
+            require(sig_mem.device_bytes > 0 && sig_mem.host_bytes == 0,
+                    "GLM5Next DistributedMoeConfig memory budget");
+
+            // GatedShared with SigmoidBiased must be rejected.
+            auto bad_cfg   = sig_cfg;
+            bad_cfg.shared = models::moe::DistributedMoeSharedKind::GatedShared;
+            require_throws([&] { (void)models::moe::distributed_moe_memory_bytes(bad_cfg); },
+                           "SigmoidBiased must reject GatedShared");
+
+            // Without shared expert must use strictly less persistent device memory.
+            auto no_shared_cfg   = sig_cfg;
+            no_shared_cfg.shared = models::moe::DistributedMoeSharedKind::None;
+            const auto no_sh_mem = models::moe::distributed_moe_memory_bytes(no_shared_cfg);
+            require(no_sh_mem.device_bytes < sig_mem.device_bytes,
+                    "None shared skips shared_out backing");
+
+            // TP2 ranks split tokens evenly (zero duplicate EP dispatch before TP reduce_output).
+            models::moe::MoeDispatchPolicy p0(sig_cfg.geometry, table);
+            auto g1    = sig_cfg.geometry;
+            g1.tp_rank = 1;
+            g1.ep_rank = 1;
+            models::moe::MoeDispatchPolicy p1(g1, table);
+            const auto s0 = p0.owned_tokens(37);
+            const auto s1 = p1.owned_tokens(37);
+            require(s0.begin == 0 && s0.count == 19 && s1.begin == 19 && s1.count == 18,
+                    "TP2 token ownership partitions [0,37) cleanly without overlap");
+
+#if NINFER_ENABLE_DISTRIBUTED
+            const auto req = models::moe::distributed_moe_group_requirements({7}, sig_cfg);
+            require(req.variable_all_to_all.has_value() &&
+                        req.variable_all_to_all->max_peer_send_bytes ==
+                            models::moe::distributed_moe_max_peer_bytes(sig_cfg) &&
+                        req.variable_all_to_all->max_peer_receive_bytes ==
+                            req.variable_all_to_all->max_peer_send_bytes,
+                    "GLM5Next expert group variable_all_to_all requirements");
+#endif
+        }
+    }
 }
 
 void test_synthetic_artifact_planning_and_omitted_weights(const std::filesystem::path& dir) {
@@ -318,6 +386,31 @@ void test_synthetic_artifact_planning_and_omitted_weights(const std::filesystem:
                     "each replica has isolated Transfer context group");
             auto load = glm::resolve_rank_load(reader, def_mtp, r, Device::cuda(0));
             require(!load.materialization().tensors.empty(), "rank load resolves cleanly");
+        }
+    }
+
+    // 4. Coupled DP2+TP1+ADP1+EP2 (2 ranks, 1 coupled-EP domain): main MoE shards across EP=2
+    //    while MTP stays replica-local (EP_mtp = TP = 1) to prevent cross-replica draft deadlocks.
+    {
+        const auto plan = glm::plan_parallel(*def_mtp, make_deployment(2, 1, 1, 2, 1));
+        require(plan.ranks.size() == 2 && plan.topology.replicas.size() == 2 &&
+                    plan.topology.domains.size() == 1 && plan.topology.domains[0].coupled_ep,
+                "dp2+tp1+adp1+ep2 coupled domain");
+        const auto total_experts = def_mtp->config().text.moe.experts;
+        for (const auto& r : plan.ranks) {
+            const auto ep_gid = plan.topology.role_group("expert", r.rank);
+            require(ep_gid.has_value() && plan.topology.group(*ep_gid).members.size() == 2,
+                    "coupled EP2 expert group has 2 members");
+            for (const auto& layer : w.text.layers) {
+                if (const auto* m = std::get_if<glm::MoeWeights>(&layer.ffn)) {
+                    require(r.experts.at(m->bank.index).ids.size() == total_experts / 2,
+                            "main MoE layer sharded across EP2");
+                }
+            }
+            require(r.experts.at(w.mtp->moe.bank.index).ids.size() == total_experts,
+                    "MTP MoE layer stays replica-local (EP_mtp = TP = 1)");
+            auto load = glm::resolve_rank_load(reader, def_mtp, r, Device::cuda(0));
+            require(!load.materialization().tensors.empty(), "coupled EP2 rank load resolves");
         }
     }
 }

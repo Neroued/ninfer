@@ -45,6 +45,7 @@ struct ComputeFrame {
     std::vector<std::uint32_t> draft_visible;
     std::uint32_t control_row = 0, control_offset = 0, tokens = 0;
     std::uint32_t score_at = 0, score_count = 0;
+    std::uint32_t domain_max_tokens = 0;
     std::vector<float> logprobs;
     execution::BatchView batch;
     Tensor hidden;
@@ -127,7 +128,7 @@ private:
 class RankProgramImpl {
 public:
     RankProgramImpl(const execution::Parameters&, std::unique_ptr<Resources>, DeviceContext&,
-                    ParallelBinding);
+                    ParallelBinding, const distributed::Group* expert = nullptr);
     ~RankProgramImpl();
     void validate_work(const Work&, runtime::FrameKind) const;
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
@@ -162,6 +163,7 @@ public:
     void retire_vision(runtime::ResidencyId) noexcept;
     void forward();
     void forward_packed_prefill(const ForwardWork&);
+    void run_distributed_moe_zero_source(std::uint32_t max_peer_tokens);
     GraphPreparationSample prepare_graphs(GraphPreparationMode);
     void release_graphs();
     void execute_proposal(const execution::BatchView&, std::span<const std::uint32_t> draft_bounds,
@@ -248,6 +250,7 @@ public:
     const ExecutionShape shape;
     FrameLayout frame;
     std::optional<ParallelExecution> parallel;
+    std::optional<ParallelExecution> expert_parallel;
     std::unique_ptr<GraphInputs> graph_inputs;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
     GraphMemorySummary graph_memory;

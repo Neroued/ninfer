@@ -24,17 +24,17 @@ std::size_t linear(const ops::LinearProfile& p, int first, int last) {
     return ops::linear_workspace_capacity_bytes(p.qtype, p.n, p.k, p.policy, first, last);
 }
 
-std::size_t body(const ModelProfile& p, const EngineOptions& options, int first, int last,
-                 int batch, bool prefill, bool mtp, int sm_count, const moe::Plan* offload,
-                 bool ragged = false) {
+std::size_t body(const ModelProfile& p, const EngineOptions& options, std::uint32_t max_local_tokens,
+                 int first, int last, int batch, bool prefill, bool mtp, int sm_count,
+                 const moe::Plan* offload, bool ragged = false) {
     const auto policy = p.local.pp_size == 1 ? sequence_parallel_policy(p.local.size)
                                              : SequenceParallelPolicy{};
     if (prefill && !mtp && policy.minimum_columns && first < policy.minimum_columns &&
         last >= policy.minimum_columns)
-        return std::max(body(p, options, first, policy.minimum_columns - 1, batch, prefill, mtp,
-                             sm_count, offload, ragged),
-                        body(p, options, policy.minimum_columns, last, batch, prefill, mtp,
-                             sm_count, offload, ragged));
+        return std::max(body(p, options, max_local_tokens, first, policy.minimum_columns - 1, batch,
+                             prefill, mtp, sm_count, offload, ragged),
+                        body(p, options, max_local_tokens, policy.minimum_columns, last, batch,
+                             prefill, mtp, sm_count, offload, ragged));
     WorkspaceLayoutBuilder a;
     const auto columns = dimension(std::uint64_t(last) * batch),
                minimum = dimension(std::uint64_t(first) * batch);
@@ -111,15 +111,16 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
         }
         scratch(ops::hc_mix_workspace_capacity_bytes(layer.moe_hc, lo, hi));
         if (!mtp && p.local.ep_size > p.local.size) {
-            const ops::RouteProfile rprof{dimension(p.config.text.hidden),
-                                          dimension(p.config.text.moe.experts),
-                                          dimension(p.config.text.moe.top_k)};
-            scratch(ops::topk_softmax_route_workspace_capacity_bytes(rprof, minimum, columns));
-            scratch(moe::distributed_moe_shared_workspace_bytes(
-                layer.moe.math.routed, layer.moe.math.shared, minimum, columns));
+            const auto max_recv = dimension(std::uint64_t(p.local.ep_size) * max_local_tokens);
+            const moe::DistributedMoeWorkspaceSpec spec{
+                .router         = moe::DistributedMoeRouterKind::SoftmaxGated,
+                .shared         = moe::DistributedMoeSharedKind::GatedShared,
+                .routed         = layer.moe.math.routed,
+                .shared_profile = layer.moe.math.shared};
+            scratch(moe::distributed_moe_workspace_bytes(spec, minimum, columns, max_recv));
         } else {
-            scratch(moe::workspace_bytes(layer.moe.math, ops::MoeEpilogue::Write, minimum, columns,
-                                         layer.moe.subset));
+            scratch(moe::softmax_workspace_bytes(layer.moe.math, ops::MoeEpilogue::Write, minimum,
+                                                 columns, layer.moe.subset));
         }
         if (!mtp && offload) {
             scratch(offload->workspace_bytes(layer.moe.bank, minimum, columns, !prefill));
@@ -182,16 +183,21 @@ std::size_t history(const ModelProfile& p, int first, int last, int batch, bool 
 WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std::uint32_t chunk,
                              std::int32_t sm_count, const moe::Plan* offload) {
     WorkspacePlan out;
-    out.prefill = body(p, o, 1, chunk, 1, true, false, sm_count, offload);
+    const auto max_local_tokens = static_cast<std::uint32_t>(std::max<std::uint64_t>(
+        chunk, std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1ULL)));
+    out.prefill = body(p, o, max_local_tokens, 1, chunk, 1, true, false, sm_count, offload);
     if (o.purpose == EnginePurpose::Generation)
-        out.prefill =
-            std::max(out.prefill, body(p, o, 1, chunk, 1, true, false, sm_count, offload, true));
+        out.prefill = std::max(
+            out.prefill, body(p, o, max_local_tokens, 1, chunk, 1, true, false, sm_count, offload, true));
     for (std::uint32_t b = 1; b <= o.max_concurrency; ++b) {
-        out.ordinary = std::max(out.ordinary, body(p, o, 1, 1, b, false, false, sm_count, offload));
+        out.ordinary = std::max(
+            out.ordinary, body(p, o, max_local_tokens, 1, 1, b, false, false, sm_count, offload));
         if (p.mtp) {
-            out.verify  = std::max(out.verify, body(p, o, 2, o.speculative.draft_tokens + 1, b,
-                                                    false, false, sm_count, offload));
-            out.mtp     = std::max(out.mtp, body(p, o, 1, 1, b, false, true, sm_count, nullptr));
+            out.verify = std::max(
+                out.verify, body(p, o, max_local_tokens, 2, o.speculative.draft_tokens + 1, b,
+                                 false, false, sm_count, offload));
+            out.mtp = std::max(
+                out.mtp, body(p, o, max_local_tokens, 1, 1, b, false, true, sm_count, nullptr));
             out.history = std::max(out.history, history(p, 1, o.speculative.draft_tokens, b));
         }
     }

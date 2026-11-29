@@ -58,6 +58,7 @@ struct ForwardWork {
     std::optional<vision::Work> visual;
     BatchPlan batch;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    std::uint32_t domain_max_tokens = 0;
 };
 
 struct SpeculativeWork {
@@ -65,6 +66,7 @@ struct SpeculativeWork {
     std::vector<std::uint32_t> draft_extents;
     BatchPlan batch;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    std::uint32_t domain_max_tokens = 0;
 };
 
 struct ResidencyBinding {
@@ -85,8 +87,9 @@ struct ScoreWork {
 };
 
 struct ZeroSourceWork {
-    bool auto_retire = true;
+    bool auto_retire                = true;
     BatchPlan batch;
+    std::uint32_t domain_max_tokens = 0;
 };
 
 struct Work {

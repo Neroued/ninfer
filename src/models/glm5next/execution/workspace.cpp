@@ -1,4 +1,5 @@
 #include "models/glm5next/execution/workspace.h"
+#include "models/common/moe/distributed_moe.h"
 #include "models/common/vocabulary.h"
 #include "core/platform.h"
 #include "models/glm5next/execution/dflash.h"
@@ -138,10 +139,24 @@ std::size_t body(const ModelProfile& p, const ExecutionShape& s, int first, int 
         }
         if (const auto* d = std::get_if<DenseProfile>(&layer.ffn))
             scratch(a, ops::swiglu_workspace_capacity_bytes(d->math, minimum, columns));
-        else
-            scratch(a, ops::topk_sigmoid_swiglu_moe_workspace_capacity_bytes(
-                           std::get<MoeProfile>(layer.ffn).math,
-                           std::get<MoeProfile>(layer.ffn).subset, minimum, columns));
+        else {
+            const auto& m = std::get<MoeProfile>(layer.ffn);
+            if (p.local.ep_size > p.local.size) {
+                const auto max_local = dimension(std::max<std::uint64_t>(
+                    s.prefill_chunk, std::uint64_t(s.max_concurrency) * (s.draft_tokens + 1ULL)));
+                const auto max_recv = dimension(std::uint64_t(p.local.ep_size) * max_local);
+                const moe::DistributedMoeWorkspaceSpec spec{
+                    .router         = moe::DistributedMoeRouterKind::SigmoidBiased,
+                    .shared         = moe::DistributedMoeSharedKind::UnscaledShared,
+                    .routed         = m.math.routed,
+                    .shared_profile = m.math.shared,
+                    .sigmoid_route  = m.math.routing};
+                scratch(a, moe::distributed_moe_workspace_bytes(spec, minimum, columns, max_recv));
+            } else {
+                scratch(a, ops::topk_sigmoid_swiglu_moe_workspace_capacity_bytes(m.math, m.subset,
+                                                                                minimum, columns));
+            }
+        }
     }
     scratch(a, attention_bytes);
     return a.peak_bytes();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/moe/distributed_moe.h"
 #include "models/glm5next/execution/profile.h"
 #include "models/glm5next/model.h"
 
@@ -23,6 +24,17 @@ struct MoeParameters {
     ops::SigmoidMoeWeights weights;
     ops::ExpertSubset subset;
 };
+
+[[nodiscard]] inline moe::DistributedMoeLayerInputs
+distributed_moe_inputs(const MoeProfile& profile, const MoeParameters& params) noexcept {
+    return {.routed_profile  = profile.math.routed,
+            .experts         = params.weights.routed,
+            .control         = params.weights.control,
+            .sigmoid_route   = profile.math.routing,
+            .correction_bias = params.weights.correction_bias,
+            .shared_profile  = profile.math.shared,
+            .shared_weights  = params.weights.shared};
+}
 
 struct BlockParameters {
     ops::MhcPreWeights attention_hc, mlp_hc;

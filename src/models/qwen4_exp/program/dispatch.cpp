@@ -67,9 +67,9 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
     if (f.zero_source) {
         if (resources.distributed_moe) {
             for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
-                resources.distributed_moe->execute_zero_source(i, parameters.text.layers[i].moe,
-                                                               resources.workspace, cuda,
-                                                               f.domain_max_tokens);
+                resources.distributed_moe->execute_zero_source(
+                    i, execution::distributed_moe_inputs(parameters.text.layers[i].moe),
+                    resources.workspace, cuda, f.domain_max_tokens);
         }
         f.compute_done.record(cuda.stream());
         return ForwardStepOutcome::AutoRetire;

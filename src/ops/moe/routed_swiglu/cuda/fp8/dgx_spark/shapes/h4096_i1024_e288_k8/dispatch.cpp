@@ -2,7 +2,7 @@
 
 namespace ninfer::ops::detail::moe_routed {
 namespace {
-Plan select_plan(const SwiGLUProfile& ffn, int t, int) {
+Plan select_plan(const SwiGLUProfile& ffn, int t, int, bool) {
     moe_cuda::block_scaled::clamped::Plan p{.format                  = ffn.gate_up_type,
                                             .intermediate            = ffn.intermediate,
                                             .gate_columns            = t <= 8     ? 8

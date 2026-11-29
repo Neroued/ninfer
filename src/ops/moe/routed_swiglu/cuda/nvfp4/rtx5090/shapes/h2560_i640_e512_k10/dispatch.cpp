@@ -2,7 +2,7 @@
 
 namespace ninfer::ops::detail::moe_routed {
 namespace {
-Plan select_plan(const SwiGLUProfile&, int tokens, int) {
+Plan select_plan(const SwiGLUProfile&, int tokens, int, bool) {
     Plan plan;
     plan.implementation = Implementation::BlockScaled;
     const int columns   = tokens <= 16 ? 8 : tokens <= 128 ? 32 : 64;

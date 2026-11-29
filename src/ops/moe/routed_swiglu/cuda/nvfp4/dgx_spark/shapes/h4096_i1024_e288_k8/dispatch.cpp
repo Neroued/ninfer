@@ -2,7 +2,7 @@
 
 namespace ninfer::ops::detail::moe_routed {
 namespace {
-Plan select_plan(const SwiGLUProfile& ffn, int tokens, int) {
+Plan select_plan(const SwiGLUProfile& ffn, int tokens, int, bool) {
     using moe_cuda::block_scaled::Nvfp4CachePolicy;
     using moe_cuda::block_scaled::Nvfp4Pipeline;
     moe_cuda::block_scaled::clamped::Plan p{.format                 = ffn.gate_up_type,

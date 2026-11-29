@@ -374,9 +374,9 @@ void TextRun::post_mixer(std::uint32_t layer, const moe::GpuCall* call) {
                 next_projection_hints(layer));
     } else {
         const auto& parameters = std::get<moe::Parameters>(block.ffn);
-        moe::execute(h, parameters, parameters.resident, ops::MoeEpilogue::AddResidual, residual_,
-                     {inputs_.valid_columns, inputs_.ids.ne[0]}, view_.workspace, view_.execution,
-                     next_projection_hints(layer));
+        moe::execute_softmax(h, parameters, parameters.resident, ops::MoeEpilogue::AddResidual,
+                             residual_, {inputs_.valid_columns, inputs_.ids.ne[0]}, view_.workspace,
+                             view_.execution, next_projection_hints(layer));
     }
 }
 

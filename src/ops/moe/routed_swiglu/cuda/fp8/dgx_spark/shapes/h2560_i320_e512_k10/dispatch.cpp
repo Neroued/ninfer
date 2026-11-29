@@ -2,7 +2,7 @@
 
 namespace ninfer::ops::detail::moe_routed {
 namespace {
-Plan select_plan(const SwiGLUProfile&, int t, int shared_intermediate) {
+Plan select_plan(const SwiGLUProfile&, int t, int shared_intermediate, bool fused_router) {
     Plan plan;
     plan.implementation = Implementation::BlockScaled;
     auto& p             = plan.block_scaled;
@@ -18,7 +18,7 @@ Plan select_plan(const SwiGLUProfile&, int t, int shared_intermediate) {
                            .shared_algorithm        = t < 4 ? kernel::block_scaled::SharedAlgorithm::Vector
                                                             : kernel::block_scaled::SharedAlgorithm::Mma,
                            .shared_split_activation = shared_intermediate != 320 || t < 128,
-                           .network_topk            = false,
+                           .network_topk            = fused_router,
                            .shared_columns          = shared_intermediate == 320 && t >= 512 ? 64 : 32,
                            .queued_ctas_per_sm      = 12};
     if (t >= 17)

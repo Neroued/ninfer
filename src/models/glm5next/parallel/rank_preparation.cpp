@@ -24,9 +24,11 @@ RankLoadRequest request(std::span<const std::byte> payload,
         throw std::invalid_argument("GLM5Next rank plan differs from worker identity");
     if (identity.pp.size != 1 || (identity.tp.size != 1 && identity.tp.size != 2) ||
         identity.adp.size != identity.tp.size ||
-        (identity.ep.size != 1 && identity.ep.size != identity.tp.size))
+        (identity.ep.size != 1 && identity.ep.size != identity.tp.size &&
+         !(identity.ep.size > identity.tp.size && identity.ep.size <= ops::kEpMaxPeers &&
+           identity.ep.size % identity.tp.size == 0)))
         throw std::invalid_argument(
-            "GLM5Next worker execution supports PP=1 with TP1/ADP1 or TP2/ADP2 (EP1 or EP=TP)");
+            "GLM5Next worker execution supports PP=1 with TP1/ADP1 or TP2/ADP2 and EP=1, EP=TP, or coupled EP=k*TP");
     r.options.startup_observer = observer;
     return r;
 }
@@ -67,6 +69,11 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
         const auto& group = topology.group(*gid);
         binding_          = {&communication.group(group.id)};
     }
+    if (identity.ep.size > identity.tp.size) {
+        const auto gid = topology.role_group("expert", identity.rank);
+        if (!gid) throw std::invalid_argument("GLM5Next expert group is absent");
+        expert_group_ = &communication.group(*gid);
+    }
 }
 
 ExecutionCodec RankPreparation::codec(const distributed::ExecutionTopology& topology) const {
@@ -74,76 +81,84 @@ ExecutionCodec RankPreparation::codec(const distributed::ExecutionTopology& topo
 }
 
 std::vector<distributed::GroupRequirements> RankPreparation::communication_requirements() const {
-    if (!binding_.group) return {};
     using distributed::Collective;
     using distributed::Reduction;
-    const auto& shape = plan_.shape;
-    const auto hidden = std::size_t(plan_.profile->config.text.hidden);
-    const auto batch  = std::size_t(shape.max_concurrency);
-    const auto decode = batch * (shape.draft_tokens + 1);
-    distributed::GroupRequirements tensor{binding_.group->id(), {}, {}};
-    auto& work            = tensor.collectives;
-    const auto policy     = execution::sequence_parallel_policy(plan_.profile->local.size);
-    const auto sequence   = policy.partition(dimension(shape.prefill_chunk), 0);
-    const auto replicated = sequence.split() ? std::size_t(policy.minimum_columns - 1)
-                                             : std::size_t(shape.prefill_chunk);
-    const auto columns    = std::max({batch, decode, replicated});
-    work.push_back({Collective::AllReduce, DType::BF16, hidden, hidden * columns, hidden});
-    if (sequence.split()) {
-        const auto segment = hidden * std::size_t(sequence.segment);
-        work.push_back({Collective::ReduceScatter, DType::BF16, hidden, segment, hidden});
-        work.push_back({Collective::AllGather, DType::BF16, hidden, segment, hidden});
-    }
-    const auto broadcast_columns =
-        std::size_t(policy.local_capacity(dimension(shape.prefill_chunk)));
-    for (std::uint32_t root = 0; root < binding_.group->size(); ++root) {
-        work.push_back({Collective::Broadcast, DType::BF16, hidden, hidden * broadcast_columns,
-                        hidden, Reduction::Sum, root});
-        if (plan_.workspace.vision)
-            work.push_back({Collective::Broadcast, DType::BF16, hidden,
-                            plan_.workspace.vision->output_bytes / dtype_size(DType::BF16), hidden,
-                            Reduction::Sum, root});
-    }
-    if (shape.purpose == EnginePurpose::Generation) {
-        work.push_back({Collective::AllGather, DType::BF16, hidden, hidden * decode, hidden});
-        constexpr auto candidates = std::size_t(Vocabulary::candidates);
-        work.push_back(
-            {Collective::AllGather, DType::I64, candidates, candidates * decode, candidates});
-        if (shape.draft_tokens) {
-            constexpr auto records = std::size_t(Vocabulary::candidates_with_lse);
-            work.push_back({Collective::AllGather, DType::U64, records, records * batch, records});
-        }
-        if (plan_.profile->draft) {
-            const auto& p              = *plan_.profile->draft;
-            const auto context_columns = std::max(
-                std::min(std::size_t(shape.prefill_chunk), std::size_t(p.context.capacity)),
-                decode);
-            work.push_back({Collective::AllGather, DType::BF16, std::size_t(p.feature_projection.n),
-                            p.feature_projection.n * context_columns,
-                            std::size_t(p.feature_projection.n)});
-            if (sequence.split()) {
-                const auto feature = hidden * plan_.profile->config.draft->target_layer_ids.size();
-                const auto retained =
-                    std::min(std::size_t(shape.prefill_chunk), std::size_t(p.context.capacity));
-                for (std::uint32_t root = 0; root < binding_.group->size(); ++root)
-                    work.push_back({Collective::Broadcast, DType::BF16, feature, feature * retained,
-                                    feature, Reduction::Sum, root});
-            }
-            const auto k = std::size_t(plan_.profile->config.draft->dflash2->selector_top_k);
-            work.push_back(
-                {Collective::AllGather, DType::I64, k, k * batch * shape.draft_tokens, k});
-        }
-        if (plan_.profile->mtp)
-            work.push_back({Collective::AllGather, DType::U64, 2, 2 * batch, 2});
-    } else {
-        work.push_back({Collective::AllGather, DType::FP32, 3,
-                        3 * std::size_t(std::min(shape.prefill_chunk, 1024U)), 3});
-    }
     std::vector<distributed::GroupRequirements> result;
-    result.push_back(std::move(tensor));
+    if (binding_.group) {
+        const auto& shape = plan_.shape;
+        const auto hidden = std::size_t(plan_.profile->config.text.hidden);
+        const auto batch  = std::size_t(shape.max_concurrency);
+        const auto decode = batch * (shape.draft_tokens + 1);
+        distributed::GroupRequirements tensor{binding_.group->id(), {}, {}};
+        auto& work            = tensor.collectives;
+        const auto policy     = execution::sequence_parallel_policy(plan_.profile->local.size);
+        const auto sequence   = policy.partition(dimension(shape.prefill_chunk), 0);
+        const auto replicated = sequence.split() ? std::size_t(policy.minimum_columns - 1)
+                                                 : std::size_t(shape.prefill_chunk);
+        const auto columns    = std::max({batch, decode, replicated});
+        work.push_back({Collective::AllReduce, DType::BF16, hidden, hidden * columns, hidden});
+        if (sequence.split()) {
+            const auto segment = hidden * std::size_t(sequence.segment);
+            work.push_back({Collective::ReduceScatter, DType::BF16, hidden, segment, hidden});
+            work.push_back({Collective::AllGather, DType::BF16, hidden, segment, hidden});
+        }
+        const auto broadcast_columns =
+            std::size_t(policy.local_capacity(dimension(shape.prefill_chunk)));
+        for (std::uint32_t root = 0; root < binding_.group->size(); ++root) {
+            work.push_back({Collective::Broadcast, DType::BF16, hidden, hidden * broadcast_columns,
+                            hidden, Reduction::Sum, root});
+            if (plan_.workspace.vision)
+                work.push_back({Collective::Broadcast, DType::BF16, hidden,
+                                plan_.workspace.vision->output_bytes / dtype_size(DType::BF16),
+                                hidden, Reduction::Sum, root});
+        }
+        if (shape.purpose == EnginePurpose::Generation) {
+            work.push_back({Collective::AllGather, DType::BF16, hidden, hidden * decode, hidden});
+            constexpr auto candidates = std::size_t(Vocabulary::candidates);
+            work.push_back(
+                {Collective::AllGather, DType::I64, candidates, candidates * decode, candidates});
+            if (shape.draft_tokens) {
+                constexpr auto records = std::size_t(Vocabulary::candidates_with_lse);
+                work.push_back(
+                    {Collective::AllGather, DType::U64, records, records * batch, records});
+            }
+            if (plan_.profile->draft) {
+                const auto& p              = *plan_.profile->draft;
+                const auto context_columns = std::max(
+                    std::min(std::size_t(shape.prefill_chunk), std::size_t(p.context.capacity)),
+                    decode);
+                work.push_back({Collective::AllGather, DType::BF16,
+                                std::size_t(p.feature_projection.n),
+                                p.feature_projection.n * context_columns,
+                                std::size_t(p.feature_projection.n)});
+                if (sequence.split()) {
+                    const auto feature =
+                        hidden * plan_.profile->config.draft->target_layer_ids.size();
+                    const auto retained =
+                        std::min(std::size_t(shape.prefill_chunk), std::size_t(p.context.capacity));
+                    for (std::uint32_t root = 0; root < binding_.group->size(); ++root)
+                        work.push_back({Collective::Broadcast, DType::BF16, feature,
+                                        feature * retained, feature, Reduction::Sum, root});
+                }
+                const auto k = std::size_t(plan_.profile->config.draft->dflash2->selector_top_k);
+                work.push_back(
+                    {Collective::AllGather, DType::I64, k, k * batch * shape.draft_tokens, k});
+            }
+            if (plan_.profile->mtp)
+                work.push_back({Collective::AllGather, DType::U64, Vocabulary::greedy_with_lse,
+                                Vocabulary::greedy_with_lse * batch, Vocabulary::greedy_with_lse});
+        } else {
+            work.push_back({Collective::AllGather, DType::FP32, 3,
+                            3 * std::size_t(std::min(shape.prefill_chunk, 1024U)), 3});
+        }
+        result.push_back(std::move(tensor));
+    }
     if (peer_.group)
         result.push_back(context::peer_communication_requirements(
             *peer_.group, plan_.peer_staging.front().bytes));
+    if (expert_group_ && expert_group_->size() > 1 && plan_.distributed_moe)
+        result.push_back(moe::distributed_moe_group_requirements(expert_group_->id(),
+                                                                 *plan_.distributed_moe));
     return result;
 }
 

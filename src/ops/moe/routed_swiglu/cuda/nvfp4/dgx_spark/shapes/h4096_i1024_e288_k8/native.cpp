@@ -2,7 +2,7 @@
 
 namespace ninfer::ops::detail::moe_routed {
 namespace {
-Plan select_native(const SwiGLUProfile& ffn, int tokens, int) {
+Plan select_native(const SwiGLUProfile& ffn, int tokens, int, bool) {
     using namespace moe_cuda::block_scaled;
     clamped::Plan p;
     p.format                  = ffn.gate_up_type;

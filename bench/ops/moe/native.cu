@@ -185,7 +185,7 @@ void run(const Options& o) {
                     full ? 2.0 * tokens * native::Fixture::hidden * native::Fixture::experts_count
                          : 0;
                 const auto selected = ops::detail::moe_routed::shape_dispatch(routed).select(
-                    routed.ffn, tokens, full ? native::Fixture::shared_intermediate : 0);
+                    routed.ffn, tokens, full ? native::Fixture::shared_intermediate : 0, false);
                 const auto& plan = selected.clamped;
                 const int vector_limit =
                     fixture.main() ? plan.native_a4_vector_max_load : plan.a16.vector_max_load;

@@ -79,9 +79,9 @@ void MtpRun::mixer(const QsaSubmit& submit) {
 void MtpRun::feed_forward() {
     {
         auto scratch = arena_.scope();
-        moe::execute(roots_.input, parameters_.layer.moe, parameters_.layer.moe.resident,
-                     ops::MoeEpilogue::Write, roots_.output, {batch_.valid_columns, batch_.tokens},
-                     arena_, cuda_);
+        moe::execute_softmax(roots_.input, parameters_.layer.moe, parameters_.layer.moe.resident,
+                             ops::MoeEpilogue::Write, roots_.output,
+                             {batch_.valid_columns, batch_.tokens}, arena_, cuda_);
     }
     if (parallel_) parallel_->sum(roots_.output, cuda_);
     ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,

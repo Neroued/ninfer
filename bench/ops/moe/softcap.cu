@@ -287,7 +287,7 @@ void run(const Options& o, const Fixture& fixture) {
 
     for (const int tokens : o.tokens) {
         const auto first_slice =
-            shape.select(profile.ffn, std::min(tokens, shape.slice_tokens(subset.kind)), 0);
+            shape.select(profile.ffn, std::min(tokens, shape.slice_tokens(subset.kind)), 0, false);
         const char* plan_name = fixture.plan_name(first_slice);
         const int assignments = tokens * top_k;
         auto x                = bench::make_bf16(std::size_t(tokens) * hidden, 784, -1.F, 1.F);

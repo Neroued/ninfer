@@ -65,11 +65,17 @@ ninfer_add_op_test(ninfer_moe_ep_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ep.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/ep_fixture.cpp"
   LIBRARIES ninfer_ops)
+set(NINFER_DISTRIBUTED_MOE_EP_SOURCES
+  "${CMAKE_CURRENT_LIST_DIR}/test_distributed_moe_ep.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/ep_fixture.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/ep_l2_sim.cu")
+if(NINFER_TARGET STREQUAL "dgx_spark")
+  list(APPEND NINFER_DISTRIBUTED_MOE_EP_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/clamped_ep_fixture.cpp")
+endif()
 ninfer_add_op_test(ninfer_distributed_moe_ep_test
   PROCESSORS 2 COST 80
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_distributed_moe_ep.cpp"
-          "${CMAKE_CURRENT_LIST_DIR}/ep_fixture.cpp"
-          "${CMAKE_CURRENT_LIST_DIR}/ep_l2_sim.cu"
+  SOURCES ${NINFER_DISTRIBUTED_MOE_EP_SOURCES}
   LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_sigmoid_route_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sigmoid_route.cpp"

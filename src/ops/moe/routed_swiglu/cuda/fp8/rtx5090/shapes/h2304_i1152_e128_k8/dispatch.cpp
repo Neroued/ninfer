@@ -59,7 +59,7 @@ constexpr auto allocation_boundaries = [] {
     return out;
 }();
 
-Plan select_plan(const SwiGLUProfile& profile, int tokens, int) {
+Plan select_plan(const SwiGLUProfile& profile, int tokens, int, bool) {
     const bool gate_a8 = allows_a8(profile.gate_up_policy);
     const bool down_a8 = allows_a8(profile.down_policy);
     // Mixed policies use the BF16 tile widths with stage-specific arithmetic.

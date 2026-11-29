@@ -3,7 +3,7 @@
 #include "models/common/qwen/vision/parameters.h"
 
 #include "models/qwen3_5/execution/dense_mlp.h"
-#include "models/common/moe/execution.h"
+#include "models/common/moe/softmax_moe.h"
 #include "models/qwen3_5/model.h"
 #include "ninfer/ops/weight_input.h"
 

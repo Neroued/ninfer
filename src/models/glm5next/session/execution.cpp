@@ -314,13 +314,15 @@ Session::start_control(std::span<const SequenceHandle> members, std::span<const 
     }
 }
 
-std::optional<runtime::ExecutionTicket> Session::start_zero_source(bool auto_retire) {
+std::optional<runtime::ExecutionTicket>
+Session::start_zero_source(bool auto_retire, std::uint32_t domain_max_tokens) {
     auto& p = *impl_;
     if (p.compute) return {};
     auto reservation = p.executor->try_reserve(runtime::FrameKind::Compute);
     if (!reservation) return {};
     Work work;
-    work.operation    = ZeroSourceWork{.auto_retire = auto_retire};
+    work.operation =
+        ZeroSourceWork{.auto_retire = auto_retire, .domain_max_tokens = domain_max_tokens};
     const auto ticket = p.executor->submit(std::move(*reservation), std::move(work));
     p.zero_source_tickets.push_back(ticket);
     return ticket;

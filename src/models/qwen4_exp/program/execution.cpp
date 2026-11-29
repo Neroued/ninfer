@@ -202,8 +202,9 @@ void RankProgramImpl::prepare_packed_prefill() {
     if (!f.tokens) {
         if (resources.distributed_moe) {
             for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
-                resources.distributed_moe->execute_zero_source(i, parameters.text.layers[i].moe,
-                                                               resources.workspace, cuda);
+                resources.distributed_moe->execute_zero_source(
+                    i, execution::distributed_moe_inputs(parameters.text.layers[i].moe),
+                    resources.workspace, cuda);
         }
         if (!local.owns_head) {
             f.phase = ComputePhase::PpSend;
@@ -253,8 +254,9 @@ void RankProgramImpl::prepare_forward() {
     if (!f.tokens) {
         if (resources.distributed_moe) {
             for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
-                resources.distributed_moe->execute_zero_source(i, parameters.text.layers[i].moe,
-                                                               resources.workspace, cuda);
+                resources.distributed_moe->execute_zero_source(
+                    i, execution::distributed_moe_inputs(parameters.text.layers[i].moe),
+                    resources.workspace, cuda);
         }
         if (!local.owns_head) {
             f.phase = ComputePhase::PpSend;

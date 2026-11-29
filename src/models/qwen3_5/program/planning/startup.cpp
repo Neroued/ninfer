@@ -1,7 +1,7 @@
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/dense_mlp.h"
 #include "models/qwen3_5/execution/gdn.h"
-#include "models/common/moe/execution.h"
+#include "models/common/moe/softmax_moe.h"
 #include "models/common/context/storage.h"
 #include "models/common/vocabulary.h"
 #include "models/qwen3_5/execution/mtp.h"
@@ -232,8 +232,8 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
                                                                      execution::DenseMlpUse::Text));
             } else {
                 const auto& p = std::get<execution::MoeLayerProfile>(block.ffn);
-                auto bytes =
-                    moe::workspace_bytes(p.math, ops::MoeEpilogue::AddResidual, first, last);
+                auto bytes = moe::softmax_workspace_bytes(p.math, ops::MoeEpilogue::AddResidual,
+                                                          first, last);
                 if (plan.moe) {
                     bytes = std::max(bytes,
                                      plan.moe->workspace_bytes(p.bank, first, last,
@@ -262,7 +262,7 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
             scratch(layout, execution::dense_mlp_workspace_bytes(*dense, first, last,
                                                                  execution::DenseMlpUse::Mtp));
         } else {
-            scratch(layout, moe::workspace_bytes(
+            scratch(layout, moe::softmax_workspace_bytes(
                                 std::get<execution::MoeLayerProfile>(profile.mtp->ffn).math,
                                 ops::MoeEpilogue::AddResidual, first, last));
         }

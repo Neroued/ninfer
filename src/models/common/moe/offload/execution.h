@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/common/moe/execution.h"
+#include "models/common/moe/softmax_moe.h"
 
 namespace ninfer::models::moe::offload {
 

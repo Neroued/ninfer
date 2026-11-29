@@ -5,9 +5,9 @@
 namespace ninfer::ops::detail::moe_routed {
 namespace {
 constexpr int kGroupedFirst = 47;
-constexpr std::array kAllocationBoundaries{kGroupedFirst, 768};
+constexpr std::array kAllocationBoundaries{2, kGroupedFirst, 768};
 
-Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate) {
+Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate, bool fused_router) {
     const bool shared = shared_intermediate != 0;
     Plan plan;
     plan.integer.grouped = tokens >= kGroupedFirst;
@@ -16,7 +16,7 @@ Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate) {
                                                   : tokens <= 11 ? 2
                                                                  : 4,
                             .single_token       = tokens == 1,
-                            .programmatic_input = false};
+                            .programmatic_input = fused_router};
     plan.integer.group   = {.columns            = tokens >= 768 ? 64 : 32,
                             .adaptive           = false,
                             .spread_numerator   = 7,
@@ -25,7 +25,7 @@ Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate) {
                             .shared_columns     = 64,
                             .direct_numerator   = 7,
                             .direct_denominator = 16};
-    plan.integer.group.adaptive = plan.integer.grouped && tokens <= 128;
+    plan.integer.group.adaptive = plan.integer.grouped && tokens <= (fused_router ? 52 : 128);
     if (plan.integer.group.adaptive) {
         plan.integer.token = {.paths_per_block    = shared ? 3 : 4,
                               .output_rows        = 4,

@@ -2,7 +2,8 @@
 
 #include "models/qwen4_exp/execution/profile.h"
 #include "models/qwen4_exp/model.h"
-#include "models/common/moe/execution.h"
+#include "models/common/moe/distributed_moe.h"
+#include "models/common/moe/softmax_moe.h"
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/ple.h"
@@ -51,6 +52,14 @@ struct BlockParameters {
     std::variant<GdnParameters, QsaParameters> mixer;
     moe::Parameters moe;
 };
+
+[[nodiscard]] inline moe::DistributedMoeLayerInputs
+distributed_moe_inputs(const moe::Parameters& p) noexcept {
+    return {.routed_profile = p.profile.routed,
+            .experts        = {p.resident, p.activation_calibration},
+            .control        = p.control,
+            .shared_weights = p.shared};
+}
 
 struct PleParameters {
     LinearParameters projection;

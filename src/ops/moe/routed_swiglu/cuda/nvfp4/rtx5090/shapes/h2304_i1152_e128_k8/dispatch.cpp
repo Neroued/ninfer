@@ -55,7 +55,7 @@ Schedule measured_schedule(int tokens, bool allow_a4) {
     throw std::logic_error("routed SwiGLU: invalid slice extent");
 }
 
-Plan select_plan(const SwiGLUProfile& profile, int tokens, int) {
+Plan select_plan(const SwiGLUProfile& profile, int tokens, int, bool) {
     const bool allow_a4 = allows_a4(profile.gate_up_policy) && allows_a4(profile.down_policy);
     auto schedule       = measured_schedule(tokens, allow_a4);
     int columns         = 32;

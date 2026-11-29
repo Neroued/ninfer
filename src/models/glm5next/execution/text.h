@@ -1,4 +1,5 @@
 #pragma once
+#include "models/common/moe/distributed_moe.h"
 #include "models/common/parallel_execution.h"
 #include "models/common/vision/execution.h"
 #include "models/glm5next/execution/batch.h"
@@ -15,6 +16,8 @@ struct TextExecution {
     Tensor raw_keys, raw_gates;
     ParallelExecution* parallel = nullptr;
     Tensor features;
+    moe::DistributedMoeBackend* distributed_moe = nullptr;
+    std::uint32_t distributed_moe_max_peer_tokens = 0;
 };
 
 class TextRun {

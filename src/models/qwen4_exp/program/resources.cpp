@@ -61,8 +61,7 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     if (plan.distributed_moe) {
         if (!expert)
             throw std::logic_error("Qwen4Exp cross-replica EP requires its expert communicator");
-        distributed_moe = moe::create_distributed_moe_backend(
-            *plan.distributed_moe, p.profile->text.layers.front().moe.math.routed, *expert, device);
+        distributed_moe = moe::create_distributed_moe_backend(*plan.distributed_moe, *expert, device);
     }
     if (pp_prev && plan.persistent.buffers.pp_recv_staging) {
         pp_recv = std::make_unique<distributed::PpStageLink>(

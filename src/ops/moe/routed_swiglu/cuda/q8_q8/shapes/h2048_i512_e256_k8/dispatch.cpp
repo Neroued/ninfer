@@ -6,9 +6,9 @@ namespace ninfer::ops::detail::moe_routed {
 namespace {
 constexpr int kGroupedFirst = 20;
 constexpr int kWideFirst    = 384;
-constexpr std::array kAllocationBoundaries{kGroupedFirst, kWideFirst};
+constexpr std::array kAllocationBoundaries{2, kGroupedFirst, kWideFirst};
 
-Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate) {
+Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate, bool fused_router) {
     const bool shared = shared_intermediate != 0;
     Plan plan;
     plan.integer.grouped = tokens >= kGroupedFirst;
@@ -17,7 +17,7 @@ Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate) {
                                                                 : (shared ? 9 : 8),
                             .output_rows        = tokens <= 8 ? 1 : 4,
                             .single_token       = tokens == 1,
-                            .programmatic_input = false};
+                            .programmatic_input = fused_router};
     plan.integer.group   = {.columns            = tokens >= kWideFirst ? 64 : 32,
                             .adaptive           = false,
                             .spread_numerator   = 7,

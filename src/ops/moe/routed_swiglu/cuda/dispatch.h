@@ -36,7 +36,9 @@ struct Plan {
 
 struct ShapePolicy {
     // A zero shared width denotes an absent shared term.
-    Plan (*select)(const SwiGLUProfile&, int tokens, int shared_intermediate);
+    // fused_router is true when invoked from topk_softmax_swiglu_moe (enables router PDL overlap
+    // and fused-router tuned thresholds).
+    Plan (*select)(const SwiGLUProfile&, int tokens, int shared_intermediate, bool fused_router);
     std::span<const int> allocation_boundaries;
     int all_slice_tokens    = 4096;
     int masked_slice_tokens = 4096;

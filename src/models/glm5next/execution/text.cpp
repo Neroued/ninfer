@@ -210,12 +210,20 @@ void TextRun::ffn(std::uint32_t layer) {
         ops::swiglu(roots_.input, std::get<DenseProfile>(profile).math, *d, roots_.output,
                     execution_.workspace, cuda_);
     else {
-        const auto& m = std::get<MoeParameters>(p);
+        const auto& m     = std::get<MoeParameters>(p);
+        const auto& mprof = std::get<MoeProfile>(profile);
         const auto valid =
             std::holds_alternative<PackedPrefillUpdate>(update_) ? Tensor{} : batch_.valid_columns;
-        ops::topk_sigmoid_swiglu_moe(roots_.input, std::get<MoeProfile>(profile).math, m.weights,
-                                     m.subset, roots_.output, {valid, batch_.tokens},
-                                     execution_.workspace, cuda_);
+        if (execution_.distributed_moe) {
+            execution_.distributed_moe->execute(
+                layer, roots_.input, distributed_moe_inputs(mprof, m), ops::MoeEpilogue::Write,
+                roots_.output, {valid, batch_.tokens}, execution_.workspace, cuda_,
+                execution_.distributed_moe_max_peer_tokens);
+        } else {
+            ops::topk_sigmoid_swiglu_moe(roots_.input, mprof.math, m.weights, m.subset,
+                                         roots_.output, {valid, batch_.tokens},
+                                         execution_.workspace, cuda_);
+        }
     }
 }
 

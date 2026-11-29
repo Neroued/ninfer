@@ -81,7 +81,8 @@ context::ContextDirectorySpec schema(const ExecutionPlan& p, std::size_t capacit
 std::size_t ExecutionPlan::pinned_bytes() const {
     return (workspace.vision ? workspace.vision->encoder.host_staging_bytes : 0) +
            frame.host_ingress.bytes + frame.sampling_ingress.bytes + pinned_output_bytes +
-           2 * mapping_elements * sizeof(std::int64_t) + pinned_context_counts_bytes();
+           2 * mapping_elements * sizeof(std::int64_t) + pinned_context_counts_bytes() +
+           distributed_moe_memory.host_bytes;
 }
 
 std::size_t ExecutionPlan::pinned_context_counts_bytes() const {
@@ -90,6 +91,7 @@ std::size_t ExecutionPlan::pinned_context_counts_bytes() const {
 
 std::size_t ExecutionPlan::device_bytes() const {
     return capacity.device_bytes + fixed_bytes + workspace.bytes +
+           distributed_moe_memory.device_bytes +
            (workspace.vision ? workspace.vision->output_bytes : 0);
 }
 
@@ -115,6 +117,34 @@ ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> prof
     out.workspace =
         execution::plan_workspace(*out.profile, out.shape, sm_count, o.vision_memory_budget_bytes);
     const auto& c = out.profile->config.text;
+    if (out.profile->local.ep_size > out.profile->local.size) {
+        const auto& local = out.profile->local;
+        moe::DistributedMoeConfig dcfg;
+        dcfg.hidden           = c.hidden;
+        dcfg.experts          = c.moe.experts;
+        dcfg.top_k            = c.moe.top_k;
+        dcfg.max_local_tokens = static_cast<std::uint32_t>(std::max<std::uint64_t>(
+            out.shape.prefill_chunk,
+            std::uint64_t(out.shape.max_concurrency) * (out.shape.draft_tokens + 1ULL)));
+        dcfg.router = moe::DistributedMoeRouterKind::SigmoidBiased;
+        dcfg.shared = moe::DistributedMoeSharedKind::UnscaledShared;
+        // At FFN entry in GLM5Next::TextRun, finish_mixer() + next_pre() have already replicated
+        // roots_.input across the TP group and shared expert weights are TP-sharded. Setting
+        // adp_size = 1 splits EP token dispatch evenly across TP lanes so TextRun::finish_layer()'s
+        // TP reduce_output() combines routed + TP-sharded shared contributions with zero duplication.
+        dcfg.geometry = {.tp_rank  = local.tp_rank,
+                         .tp_size  = local.size,
+                         .adp_rank = 0,
+                         .adp_size = 1,
+                         .ep_rank  = local.ep_rank,
+                         .ep_size  = local.ep_size,
+                         .dp_rank  = local.dp_rank,
+                         .dp_size  = local.dp_size};
+        dcfg.layer_placements.push_back(
+            expert_placement_for_layer(c, local.ep_size, local.size, local.tp_rank));
+        out.distributed_moe_memory = moe::distributed_moe_memory_bytes(dcfg);
+        out.distributed_moe        = std::move(dcfg);
+    }
     LayoutBuilder b;
     const auto storage = latent_storage(o.kv_cache);
     out.main = plan_cache(b, c.mla, c.mla_layers, out.shape.max_context, out.shape.max_concurrency,
@@ -180,6 +210,7 @@ runtime::ContextCapacityPlan describe_execution_capacity(const ExecutionPlan& p)
                     count(std::uint64_t(concurrent) * (pages(short_tokens) + 1)),
                     count(std::uint64_t(concurrent) * (pages(short_tokens - 1) + suffix_pages))));
     out.fixed_device_bytes = p.fixed_bytes + p.workspace.bytes +
+                             p.distributed_moe_memory.device_bytes +
                              (p.workspace.vision ? p.workspace.vision->output_bytes : 0) +
                              (NINFER_SHARED_PHYSICAL_MEMORY ? p.pinned_bytes() : 0);
     out.fixed_host_bytes = p.pinned_bytes();

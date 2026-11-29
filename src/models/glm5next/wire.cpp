@@ -229,12 +229,14 @@ void encode_work(Encoder& out, const Work& work, std::uint32_t rank) {
                     out.u64(v.visual->window.id);
                     out.boolean(v.visual->window.produce);
                 }
+                out.u32(v.domain_max_tokens);
             } else if constexpr (std::is_same_v<T, SpeculativeWork>) {
                 out.u8(2);
                 batch(out, v.batch);
                 rows(out, v.rows);
                 integers(out, v.draft_extents);
                 route(out, *v.speculative);
+                out.u32(v.domain_max_tokens);
             } else if constexpr (std::is_same_v<T, ContextWork>) {
                 out.u8(3);
                 out.u64(v.bindings.size());
@@ -253,6 +255,7 @@ void encode_work(Encoder& out, const Work& work, std::uint32_t rank) {
             } else {
                 out.u8(5);
                 out.boolean(v.auto_retire);
+                out.u32(v.domain_max_tokens);
             }
         },
         work.operation);
@@ -274,16 +277,18 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
             const auto id = in.u64();
             v.visual      = inputs.get(id, in.boolean());
         }
-        work.operation = std::move(v);
+        v.domain_max_tokens = in.u32();
+        work.operation      = std::move(v);
         break;
     }
     case 2: {
         SpeculativeWork v;
-        v.batch         = batch(in);
-        v.rows          = rows(in);
-        v.draft_extents = integers<std::uint32_t>(in);
-        v.speculative   = route(in, v.batch, v.rows, v.draft_extents);
-        work.operation  = std::move(v);
+        v.batch             = batch(in);
+        v.rows              = rows(in);
+        v.draft_extents     = integers<std::uint32_t>(in);
+        v.speculative       = route(in, v.batch, v.rows, v.draft_extents);
+        v.domain_max_tokens = in.u32();
+        work.operation      = std::move(v);
         break;
     }
     case 3: {
@@ -309,8 +314,9 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
     }
     case 5: {
         ZeroSourceWork v;
-        v.auto_retire  = in.boolean();
-        work.operation = std::move(v);
+        v.auto_retire       = in.boolean();
+        v.domain_max_tokens = in.u32();
+        work.operation      = std::move(v);
         break;
     }
     default:

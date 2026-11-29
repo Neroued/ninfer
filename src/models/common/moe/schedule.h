@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/common/moe/execution.h"
+#include "models/common/moe/softmax_moe.h"
 #include "models/common/batch.h"
 #include "core/expert_cache.h"
 

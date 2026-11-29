@@ -6,7 +6,7 @@ constexpr int kOrderedExperts = 16, kWideAverage = 128;
 constexpr int kWideStart =
     (kOrderedExperts + 1) * kWideAverage / kernel::block_scaled::clamped::kTopK + 1;
 
-Plan select_plan(const SwiGLUProfile& ffn, int t, int) {
+Plan select_plan(const SwiGLUProfile& ffn, int t, int, bool) {
     Plan plan;
     plan.implementation = Implementation::ClampedBlockScaled;
     const int c         = t <= 8 ? 8 : t <= 16 ? 16 : t <= 32 ? 32 : 64;

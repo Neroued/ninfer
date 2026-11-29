@@ -130,9 +130,8 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
                 out.profile->config.text, global_l, out.profile->local.ep_size,
                 out.profile->local.size, out.profile->local.tp_rank));
         }
-        out.distributed_moe_memory = moe::distributed_moe_memory_bytes(
-            dcfg, out.profile->text.layers.front().moe.math.routed);
-        out.distributed_moe = std::move(dcfg);
+        out.distributed_moe_memory = moe::distributed_moe_memory_bytes(dcfg);
+        out.distributed_moe        = std::move(dcfg);
     }
     if (out.profile->local.owns_ple && out.profile->ple_placement == ple::Placement::Disk) {
         out.ple_upload        = ple::UploadSlots::memory(out.ple.max_positions, 2);

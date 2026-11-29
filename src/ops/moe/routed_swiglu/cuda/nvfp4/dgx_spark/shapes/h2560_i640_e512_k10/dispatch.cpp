@@ -6,7 +6,7 @@ namespace ninfer::ops::detail::moe_routed {
 namespace {
 using SharedAlgorithm = kernel::block_scaled::SharedAlgorithm;
 
-Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate) {
+Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate, bool fused_router) {
     Plan plan;
     plan.implementation = Implementation::BlockScaled;
     plan.block_scaled   = {.format                 = QType::NVFP4,
@@ -20,7 +20,9 @@ Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate) {
                            .shared_algorithm =
                              tokens < 3 ? SharedAlgorithm::Vector : SharedAlgorithm::Mma,
                            .shared_split_activation = shared_intermediate != 320 || tokens < 128,
-                           .shared_columns = shared_intermediate == 320 && tokens >= 512 ? 64 : 32,
+                           .network_topk            = fused_router,
+                           .shared_columns =
+                             (fused_router || shared_intermediate == 320) && tokens >= 512 ? 64 : 32,
                            .queued_ctas_per_sm = 6};
     auto& p             = plan.block_scaled;
     using kernel::block_scaled::Nvfp4CachePolicy;

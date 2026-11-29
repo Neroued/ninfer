@@ -228,6 +228,8 @@ void RankProgramImpl::forward_packed_prefill(const ForwardWork& work) {
                                          resources.states.hidden(f.batch.destination_offsets),
                                          cuda);
         if (f.timed_prefill) prefill_timer->record_stop();
+    } else if (resources.distributed_moe) {
+        run_distributed_moe_zero_source(f.domain_max_tokens);
     }
     const int sampled = extent(packed.sampled_members.size());
     if (sampled) {
@@ -243,6 +245,18 @@ void RankProgramImpl::forward_packed_prefill(const ForwardWork& work) {
     }
 }
 
+void RankProgramImpl::run_distributed_moe_zero_source(std::uint32_t max_peer_tokens) {
+    if (!resources.distributed_moe) return;
+    for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i) {
+        const auto* m = std::get_if<execution::MoeParameters>(&parameters.text.layers[i].ffn);
+        if (!m) continue; // Dense layers have no EP collective; skip them to stay lockstep.
+        const auto& mprof = std::get<execution::MoeProfile>(parameters.profile->text.layers[i].ffn);
+        resources.distributed_moe->execute_zero_source(
+            i, execution::distributed_moe_inputs(mprof, *m), resources.workspace, cuda,
+            max_peer_tokens);
+    }
+}
+
 execution::TextRun RankProgramImpl::text_run(const execution::BatchView& call,
                                              execution::StateUpdate update) {
     const auto& io     = frame;
@@ -251,13 +265,17 @@ execution::TextRun RankProgramImpl::text_run(const execution::BatchView& call,
                    ? resources.raw_record(region, call.tokens, call.attention.rows)
                    : Tensor{};
     };
+    const auto max_peer_tokens =
+        compute ? compute->domain_max_tokens
+                : static_cast<std::uint32_t>(call.rows) * (shape.draft_tokens + 1U);
     return execution::TextRun(
         parameters,
         {resources.workspace, resources.states, resources.main, records(io.main_records.raw_keys),
          records(io.main_records.raw_gates), parallel ? &*parallel : nullptr,
          parameters.draft
              ? draft_features(call, std::holds_alternative<execution::PackedPrefillUpdate>(update))
-             : Tensor{}},
+             : Tensor{},
+         resources.distributed_moe.get(), max_peer_tokens},
         call, update, cuda);
 }
 
@@ -427,8 +445,13 @@ runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame() {
     using runtime::stage::ForwardStepOutcome;
     auto& f = *compute;
     if (f.zero_source) {
-        throw std::logic_error(
-            "GLM5Next ZeroSourceWork requires a coupled-EP DistributedMoeBackend (not yet wired)");
+        if (!resources.distributed_moe) {
+            throw std::logic_error(
+                "GLM5Next ZeroSourceWork requires a coupled-EP DistributedMoeBackend");
+        }
+        run_distributed_moe_zero_source(f.domain_max_tokens);
+        compute_done.record(cuda.stream());
+        return ForwardStepOutcome::AutoRetire;
     }
     if (!f.decision_primed) {
         f.decision_primed = true;

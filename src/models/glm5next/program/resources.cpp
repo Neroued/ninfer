@@ -17,7 +17,8 @@ ExecutionPlan checked(ExecutionPlan p) {
 }
 } // namespace
 
-Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunication peer)
+Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunication peer,
+                     const distributed::Group* expert)
     : plan(checked(std::move(input))), device_(device),
       context_(device.device(), plan.capacity.device_bytes),
       fixed_(device.device(), plan.fixed_bytes), workspace_(device.device(), plan.workspace.bytes),
@@ -41,6 +42,15 @@ Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunic
         device, *context, device.execution_view(), plan.mapping_elements, 0, binding(0));
     context_actions = std::make_unique<context::ContextMigration>(
         device, *context, device.transfer_view(), plan.mapping_elements, 0, binding(1));
+#if NINFER_ENABLE_DISTRIBUTED
+    if (plan.distributed_moe) {
+        if (!expert)
+            throw std::logic_error("GLM5Next cross-replica EP requires its expert communicator");
+        distributed_moe = moe::create_distributed_moe_backend(*plan.distributed_moe, *expert, device);
+    }
+#else
+    (void)expert;
+#endif
     if (plan.frame.kda_records) {
         const auto& layout = *plan.frame.kda_records;
         replay_.reserve(layout.spec.width - 1);
@@ -136,7 +146,8 @@ ops::KpoolTailStateView Resources::mtp_tail(std::uint32_t slot, int rows) {
 
 RankMemoryUsage Resources::observe() const {
     RankMemoryUsage out;
-    out.allocations.persistent_device_bytes = fixed_.size();
+    out.allocations.persistent_device_bytes =
+        fixed_.size() + (distributed_moe ? distributed_moe->memory().device_bytes : 0);
     out.allocations.context_device_bytes    = context_.size();
     out.allocations.workspace_device_bytes  = workspace_.size();
     out.allocations.io_pinned_bytes         = ingress_.size() + sampling_.size() + egress_.size() +

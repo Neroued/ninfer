@@ -76,7 +76,7 @@ std::size_t capacity(const RoutedSwiGLUProfile& profile, const SwiGLUProfile* sh
     const int shared_intermediate = shared ? shared->intermediate : 0;
     const auto bytes              = [&](int tokens) {
         WorkspaceLayoutBuilder layout;
-        const auto plan = shape.select(profile.ffn, tokens, shared_intermediate);
+        const auto plan = shape.select(profile.ffn, tokens, shared_intermediate, false);
         (void)allocate(layout, plan, tokens, subset, shared_intermediate,
                                     profile.ffn.gate_up_type == QType::Q8_G32_FP16, partial_output);
         return layout.peak_bytes(1);
@@ -149,7 +149,7 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
             term = ScaledSwiGLUTerm{shared->weights, shared->coefficients.slice(0, offset, count)};
         }
         auto scope      = scratch.scope();
-        const auto plan = shape.select(profile.ffn, count, shared_intermediate);
+        const auto plan = shape.select(profile.ffn, count, shared_intermediate, false);
         auto buffers =
             allocate(scratch, plan, count, subset.kind, shared_intermediate,
                      profile.ffn.gate_up_type == QType::Q8_G32_FP16, valid_tokens != nullptr);
@@ -250,7 +250,7 @@ RoutedSwiGLUContribution execute_contribution(const Tensor& x, const RoutedSwiGL
     const auto& shape       = shape_dispatch(profile);
     const int tokens        = x.ne[1];
     const bool dense_vector = tokens > 0 && tokens <= shape.slice_tokens(subset.kind) &&
-                              shape.select(profile.ffn, tokens, 0).clamped.direct_assignments;
+                              shape.select(profile.ffn, tokens, 0, false).clamped.direct_assignments;
     execute(x, profile, experts, routes, subset, nullptr, MoeEpilogue::Write, values, workspace,
             execution, dense_vector ? nullptr : valid_tokens);
     return {static_cast<const float*>(values.data), dense_vector ? nullptr : valid_tokens};

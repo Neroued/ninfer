@@ -386,7 +386,8 @@ void RankProgramImpl::prepare_main() {
                                              records.coordinates,
                                              records.ple,
                                              parallel ? &*parallel : nullptr,
-                                             nullptr};
+                                             nullptr,
+                                             f.domain_max_tokens};
     execution::StateUpdate update = execution::StepUpdate{};
     if (f.verify)
         update.emplace<execution::VerifyRecords>(resources.replay(t).records);

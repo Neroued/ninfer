@@ -264,6 +264,7 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
         std::uint32_t max_rows  = 0;
         std::uint32_t min_rows  = std::numeric_limits<std::uint32_t>::max();
         std::uint32_t min_draft = std::numeric_limits<std::uint32_t>::max();
+        std::uint32_t max_draft = 0;
         for (const auto idx : decode_idx) {
             const auto& dec = *offers[idx].decode;
             const auto mb   = split_decode_micro_batches(dec, target_flights);
@@ -273,6 +274,7 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
             max_rows  = std::max(max_rows, eff_rows);
             min_rows  = std::min(min_rows, eff_rows);
             min_draft = std::min(min_draft, dec.max_draft_tokens);
+            max_draft = std::max(max_draft, dec.max_draft_tokens);
         }
         const double skew =
             min_rows ? static_cast<double>(max_rows) / static_cast<double>(min_rows) : 1.0;
@@ -280,7 +282,10 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
         const bool use_graph =
             common_bucket.has_value() &&
             (skew <= config_.graph_pad_skew_threshold || !all_decode_eager);
+        const std::uint32_t dom_max =
+            (use_graph ? *common_bucket : max_rows) * ((use_graph ? min_draft : max_draft) + 1U);
 
+        for (auto& d : plan.decisions) d.domain_max_tokens = dom_max;
         for (const auto idx : decode_idx) {
             auto& d         = plan.decisions[idx];
             const auto& dec = *offers[idx].decode;
@@ -296,6 +301,7 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
     };
 
     const auto emit_pure_prefill = [&](std::uint32_t budget_cap) {
+        std::uint32_t dom_max = 0;
         for (const auto idx : prefill_idx) {
             auto& d         = plan.decisions[idx];
             const auto& pf  = *offers[idx].prefill;
@@ -306,11 +312,15 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
             d.prefill_token_budget = align_budget(cap, std::max(1U, pf.total_remaining_tokens),
                                                   std::max(1U, pf.chunk_alignment));
             d.micro_batches        = split_prefill_micro_batches(pf, target_flights, cap);
+            dom_max                = std::max(dom_max, d.prefill_token_budget);
         }
+        for (auto& d : plan.decisions) d.domain_max_tokens = dom_max;
     };
 
     const auto emit_cross_replica_hybrid = [&]() {
-        plan.is_hybrid_step = true;
+        plan.is_hybrid_step   = true;
+        std::uint32_t dom_max = 0;
+        bool any_replay       = false;
         // Each replica STILL executes strictly one native mode locally (zero intra-replica
         // Prefill+Decode merging). Replicas offering ONLY Prefill (or preferring Prefill when
         // Decode isn't offered) run bounded native Prefill; replicas offering Decode run native
@@ -324,6 +334,7 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
                 d.use_cuda_graph = false; // Eager to meet variable-length MoE with Prefill peers
                 d.draft_tokens   = o.decode->max_draft_tokens;
                 d.micro_batches  = split_decode_micro_batches(*o.decode, target_flights);
+                dom_max          = std::max(dom_max, o.decode->runnable_rows * (d.draft_tokens + 1U));
             } else if (o.prefill) {
                 const auto cap = std::min(config_.cross_replica_prefill_budget,
                                           o.prefill->max_chunk_tokens);
@@ -333,12 +344,15 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
                                                       std::max(1U, o.prefill->total_remaining_tokens),
                                                       std::max(1U, o.prefill->chunk_alignment));
                 d.micro_batches = split_prefill_micro_batches(*o.prefill, target_flights, cap);
+                dom_max         = std::max(dom_max, d.prefill_token_budget);
             } else if (o.replay && o.replay->moe_compatible) {
                 d.mode          = StepMode::Replay;
                 d.auto_retire   = false;
                 d.micro_batches = {{0, o.replay->sequence_ids, o.replay->runnable_rows}};
+                any_replay      = true;
             }
         }
+        for (auto& d : plan.decisions) d.domain_max_tokens = any_replay ? 0U : dom_max;
     };
 
     // === Arbitration Order ===

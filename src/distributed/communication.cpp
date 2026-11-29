@@ -314,56 +314,27 @@ void Group::exchange(std::span<const PeerTransfer> transfers, CudaExecutionView 
     }
 }
 
-VariableAllToAllCapabilities Group::variable_all_to_all_capabilities() const noexcept {
-    auto& p = *impl_;
-    if (size() <= 1) return {.host_varlen = true, .device_driven_graph = true};
-    if (!p.routing.variable_all_to_all) return {};
-    for (const auto& route : p.backends)
-        if (route.statistics.backend == *p.routing.variable_all_to_all)
-            return route.implementation->variable_all_to_all_capabilities();
-    return {};
-}
-
-void Group::variable_all_to_all(std::span<const PeerTransfer> transfers,
+void Group::variable_all_to_all(const DeviceVarlenAllToAll& desc,
                                 CudaExecutionView execution) const {
     auto& p = *impl_;
     p.ready(execution);
-    if (transfers.empty() || size() <= 1) return;
+    if (size() <= 1) return;
     if (!p.requirements.variable_all_to_all || !p.routing.variable_all_to_all)
         throw std::logic_error("variable_all_to_all has no prepared communication backend");
     const auto& limit = *p.requirements.variable_all_to_all;
-    for (const auto& item : transfers) {
-        if (item.peer >= size() || item.peer == p.rank)
-            throw std::invalid_argument("variable_all_to_all peer is out of range");
-        if (std::count_if(transfers.begin(), transfers.end(),
-                          [&](const auto& other) { return other.peer == item.peer; }) != 1)
-            throw std::invalid_argument("variable_all_to_all requires one entry per peer");
-        if (item.send.bytes > limit.max_peer_send_bytes ||
-            item.receive.bytes > limit.max_peer_receive_bytes)
-            throw std::invalid_argument("variable_all_to_all exceeds prepared peer capacity");
-        for (auto memory : {item.send, static_cast<ConstMemorySpan>(item.receive)})
-            if (memory.bytes && (!memory.data || memory.device != p.device))
-                throw std::invalid_argument(
-                    "variable_all_to_all buffer is not on the group device");
-    }
-    const auto overlaps = [](ConstMemorySpan a, ConstMemorySpan b) {
-        if (!a.bytes || !b.bytes) return false;
-        const auto x = reinterpret_cast<std::uintptr_t>(a.data);
-        const auto y = reinterpret_cast<std::uintptr_t>(b.data);
-        return x <= y ? y - x < a.bytes : x - y < b.bytes;
-    };
-    for (const auto& receiver : transfers)
-        for (const auto& other : transfers)
-            if (overlaps(receiver.receive, other.send) ||
-                (&receiver != &other && overlaps(receiver.receive, other.receive)))
-                throw std::invalid_argument(
-                    "variable_all_to_all receive buffers must be disjoint from sends and receives");
+    if (!desc.send_bytes_dev || !desc.recv_bytes_dev)
+        throw std::invalid_argument("variable_all_to_all requires device send/recv byte pointers");
+    if (desc.max_peer_send_bytes > limit.max_peer_send_bytes ||
+        desc.max_peer_receive_bytes > limit.max_peer_receive_bytes)
+        throw std::invalid_argument("variable_all_to_all exceeds prepared peer capacity");
+    if (desc.max_peer_send_bytes && !desc.send_base)
+        throw std::invalid_argument("variable_all_to_all send_base is null for non-zero max_send");
+    if (desc.max_peer_receive_bytes && !desc.recv_base)
+        throw std::invalid_argument("variable_all_to_all recv_base is null for non-zero max_recv");
     auto& route = p.backend(*p.routing.variable_all_to_all);
-    route.implementation->variable_all_to_all(transfers, execution);
-    for (const auto& item : transfers) {
-        if (item.send.bytes) p.observe(route, 4, item.send.bytes);
-        if (item.receive.bytes) p.observe(route, 5, item.receive.bytes);
-    }
+    route.implementation->variable_all_to_all(desc, execution);
+    p.observe(route, 4, 0);
+    p.observe(route, 5, 0);
 }
 
 bool Group::supports_graph_gating() const noexcept { return size() <= 1 || impl_->graph_gating; }

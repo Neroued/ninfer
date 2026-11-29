@@ -38,9 +38,10 @@ ProposalCapture bind_proposal(const DecodeGraphBindings& bindings,
 
 DecodeGraphSuite::DecodeGraphSuite(DeviceContext& device, MemoryArena& workspace,
                                    SpeculativeBackend backend, bool proposal_handoff,
-                                   ParallelExecution* parallel, moe::Schedule* schedule)
-    : device_(device), workspace_(workspace), parallel_(parallel), schedule_(schedule),
-      backend_(backend),
+                                   ParallelExecution* parallel, moe::Schedule* schedule,
+                                   ParallelExecution* extra_parallel)
+    : device_(device), workspace_(workspace), parallel_(parallel), extra_parallel_(extra_parallel),
+      schedule_(schedule), backend_(backend),
       topology_(proposal_topology(backend, proposal_handoff, parallel, schedule)) {}
 
 void DecodeGraphSuite::prepare(const BatchExecutionPlan& batch,
@@ -162,7 +163,7 @@ void DecodeGraphSuite::prepare_target(const speculative::RoundRoute& route,
     const auto capture = bindings.target(route);
     entry.prepare(device_, parallel_, preparation, schedule_, capture,
                   proposal ? &*proposal : nullptr,
-                  fused && topology_ == ProposalTopology::FusedGatedMtp);
+                  fused && topology_ == ProposalTopology::FusedGatedMtp, extra_parallel_);
     entry.workspace_bytes = workspace_.peak_used();
     auto progress         = start_target(route, replay);
     while (progress != TargetProgress::Complete) {

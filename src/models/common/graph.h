@@ -8,12 +8,15 @@ namespace ninfer::models {
 
 struct GraphSegment {
     CommunicationGraphWork communication;
+    CommunicationGraphWork extra_communication;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
 
-    void prepare(CudaExecutionView, const std::function<void()>&, ParallelExecution* = nullptr);
+    void prepare(CudaExecutionView, const std::function<void()>&, ParallelExecution* = nullptr,
+                 ParallelExecution* extra_parallel = nullptr);
     void launch(CudaExecutionView, ParallelExecution* = nullptr,
-                const CommunicationGraphWork* replay_work = nullptr);
+                const CommunicationGraphWork* replay_work = nullptr,
+                ParallelExecution* extra_parallel = nullptr);
 };
 
 // One active prefix of serial MTP steps in a fused round.

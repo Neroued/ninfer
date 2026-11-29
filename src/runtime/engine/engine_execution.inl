@@ -361,13 +361,25 @@ EngineCore<Instance>::freeze_members(std::span<const std::uint32_t> lanes, UnitK
 }
 
 template <class Instance>
-[[nodiscard]] bool EngineCore<Instance>::start_prefill(const PrefillMembership& membership) {
+[[nodiscard]] bool EngineCore<Instance>::start_prefill(const PrefillMembership& membership,
+                                                       std::uint32_t domain_max_tokens) {
     auto flight = freeze_members(membership.lanes,
                                  membership.is_replay ? UnitKind::Replay : UnitKind::Prefill);
     ExecutionCallScope call(*this);
-    const auto ticket = membership.is_replay
-                            ? instance_.session->start_replay(flight.sequences.front())
-                            : instance_.session->start_prefill(flight.sequences, membership.grants);
+    const auto ticket = [&]() {
+        if (membership.is_replay)
+            return instance_.session->start_replay(flight.sequences.front());
+        if constexpr (requires {
+                          instance_.session->start_prefill(flight.sequences, membership.grants,
+                                                           domain_max_tokens);
+                      }) {
+            return instance_.session->start_prefill(flight.sequences, membership.grants,
+                                                    domain_max_tokens);
+        } else {
+            (void)domain_max_tokens;
+            return instance_.session->start_prefill(flight.sequences, membership.grants);
+        }
+    }();
     call.finish();
     if (!ticket) return false;
     flight.ticket = *ticket;
@@ -381,15 +393,29 @@ template <class Instance>
 }
 
 template <class Instance>
-[[nodiscard]] bool EngineCore<Instance>::start_decode(const RoundMembership& membership) {
+[[nodiscard]] bool EngineCore<Instance>::start_decode(const RoundMembership& membership,
+                                                      bool force_eager, std::uint32_t bucket_rows,
+                                                      std::uint32_t domain_max_tokens) {
     auto flight      = freeze_members(membership.lane_span(), UnitKind::Decode);
     auto constrained = std::span(row_flags_).first(flight.requests.size());
     for (std::size_t row = 0; row < flight.requests.size(); ++row) {
         constrained[row] = flight.requests[row]->output.constrained();
     }
     ExecutionCallScope call(*this);
-    const auto ticket =
-        instance_.session->start_decode(flight.sequences, membership.budget_span(), constrained);
+    const auto ticket = [&]() {
+        if constexpr (requires {
+                          instance_.session->start_decode(
+                              flight.sequences, membership.budget_span(), constrained, force_eager,
+                              bucket_rows, domain_max_tokens);
+                      }) {
+            return instance_.session->start_decode(flight.sequences, membership.budget_span(),
+                                                   constrained, force_eager, bucket_rows,
+                                                   domain_max_tokens);
+        } else {
+            return instance_.session->start_decode(flight.sequences, membership.budget_span(),
+                                                   constrained);
+        }
+    }();
     call.finish();
     if (!ticket) return false;
     flight.ticket = *ticket;
@@ -888,6 +914,7 @@ domain::ReplicaStepOffer EngineCore<Instance>::collect_step_offer() const {
     pref.max_chunk_tokens     = prefill_policy.max_tokens_global;
     pref.chunk_alignment      = prefill_policy.chunk_alignment;
 
+    bool has_ready_prefill = false;
     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
         if (!unit_runnable(lane)) continue;
         const auto& req = slots_[lane];
@@ -904,6 +931,7 @@ domain::ReplicaStepOffer EngineCore<Instance>::collect_step_offer() const {
             rep.sequence_ids.push_back(req->id);
         } else if (req->is_prefilling()) {
             const auto info = instance_.session->prefill_candidate(*req->sequence);
+            has_ready_prefill = true;
             ++pref.runnable_sequences;
             pref.total_remaining_tokens += info.remaining_tokens;
             pref.exclusive_phase |= info.exclusive;
@@ -911,8 +939,31 @@ domain::ReplicaStepOffer EngineCore<Instance>::collect_step_offer() const {
             pref.sequence_remaining_tokens.push_back(info.remaining_tokens);
         }
     }
+    // reserve_resident_units() reserves only the primary prefill lane upfront; additional
+    // non-exclusive resident-runnable prefill sequences are packed lazily inside schedule_prefill().
+    // Include them in the PrefillOffer so DomainStepPlanner allocates full packed token budgets
+    // instead of capping budget to a single sequence!
+    if (has_ready_prefill && !pref.exclusive_phase && prefill_policy.max_sequences_per_step > 1) {
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (unit_runnable(lane) || !resident_runnable(lane)) continue;
+            const auto& req = slots_[lane];
+            if (!req || !req->sequence || !req->is_prefilling()) continue;
+            const auto info = instance_.session->prefill_candidate(*req->sequence);
+            if (info.exclusive) continue;
+            ++pref.runnable_sequences;
+            pref.total_remaining_tokens += info.remaining_tokens;
+            pref.sequence_ids.push_back(req->id);
+            pref.sequence_remaining_tokens.push_back(info.remaining_tokens);
+        }
+    }
     if (ctrl.runnable_rows > 0) offer.control = std::move(ctrl);
-    if (dec.runnable_rows > 0) offer.decode = std::move(dec);
+    if (dec.runnable_rows > 0) {
+        if constexpr (requires { instance_.session->decode_graph_rows(); }) {
+            const auto rows = instance_.session->decode_graph_rows();
+            dec.graph_buckets.assign(rows.begin(), rows.end());
+        }
+        offer.decode = std::move(dec);
+    }
     if (pref.runnable_sequences > 0) offer.prefill = std::move(pref);
     if (rep.runnable_rows > 0) offer.replay = std::move(rep);
     return offer;
@@ -935,6 +986,9 @@ void EngineCore<Instance>::materialize_and_submit(const domain::ReplicaStepDecis
             break;
         }
         case domain::StepMode::Decode: {
+            const bool force_eager        = decision.coupled_ep && !decision.use_cuda_graph;
+            const std::uint32_t bucket    = decision.use_cuda_graph ? decision.graph_bucket_rows : 0;
+            const std::uint32_t dom_max   = decision.domain_max_tokens;
             const auto submit_slice = [&](const std::vector<std::uint64_t>* filter) {
                 auto& selected = round_membership_;
                 scheduler_.build_round_membership(
@@ -948,7 +1002,7 @@ void EngineCore<Instance>::materialize_and_submit(const domain::ReplicaStepDecis
                     selected);
                 if (!selected.empty()) {
                     set_host_work_class(HostWorkClass::Decode, selected.lane_span());
-                    return start_decode(selected);
+                    return start_decode(selected, force_eager, bucket, dom_max);
                 }
                 return false;
             };
@@ -970,13 +1024,24 @@ void EngineCore<Instance>::materialize_and_submit(const domain::ReplicaStepDecis
                 finish_engine_phase(boundary, EngineHostPhase::Boundary);
             }
             set_host_work_class(HostWorkClass::Prefill);
-            submitted = schedule_prefill();
+            submitted =
+                schedule_prefill(decision.prefill_token_budget, decision.domain_max_tokens);
             break;
         }
         case domain::StepMode::ZeroSource: {
             if constexpr (requires { instance_.session->start_zero_source(true); }) {
                 ExecutionCallScope call(*this);
-                const auto ticket = instance_.session->start_zero_source(decision.auto_retire);
+                const auto ticket = [&]() {
+                    if constexpr (requires {
+                                      instance_.session->start_zero_source(
+                                          decision.auto_retire, decision.domain_max_tokens);
+                                  }) {
+                        return instance_.session->start_zero_source(decision.auto_retire,
+                                                                    decision.domain_max_tokens);
+                    } else {
+                        return instance_.session->start_zero_source(decision.auto_retire);
+                    }
+                }();
                 call.finish();
                 if (ticket) {
                     ComputeFlight zf;
@@ -1002,7 +1067,17 @@ void EngineCore<Instance>::materialize_and_submit(const domain::ReplicaStepDecis
         if (!submitted && decision.coupled_ep && decision.mode != domain::StepMode::Idle) {
             if constexpr (requires { instance_.session->start_zero_source(true); }) {
                 ExecutionCallScope call(*this);
-                const auto ticket = instance_.session->start_zero_source(true);
+                const auto ticket = [&]() {
+                    if constexpr (requires {
+                                      instance_.session->start_zero_source(
+                                          true, decision.domain_max_tokens);
+                                  }) {
+                        return instance_.session->start_zero_source(true,
+                                                                    decision.domain_max_tokens);
+                    } else {
+                        return instance_.session->start_zero_source(true);
+                    }
+                }();
                 call.finish();
                 if (ticket) {
                     ComputeFlight zf;

@@ -19,10 +19,6 @@ public:
     supports_variable_all_to_all(const VariableAllToAllRequirement&) const noexcept {
         return false;
     }
-    [[nodiscard]] virtual VariableAllToAllCapabilities
-    variable_all_to_all_capabilities() const noexcept {
-        return {};
-    }
 
     virtual void resolve(std::span<const CommunicationPreparation>,
                          std::chrono::steady_clock::time_point) {}
@@ -34,7 +30,7 @@ public:
     virtual void warmup(MemorySpan workspace, CudaExecutionView)                       = 0;
     virtual void enqueue(const CollectiveCall&, const void*, void*, CudaExecutionView) = 0;
     virtual void exchange(std::span<const PeerTransfer>, CudaExecutionView)            = 0;
-    virtual void variable_all_to_all(std::span<const PeerTransfer>, CudaExecutionView) {
+    virtual void variable_all_to_all(const DeviceVarlenAllToAll&, CudaExecutionView) {
         throw std::logic_error("communication backend does not support variable_all_to_all");
     }
     virtual void check()                                                               = 0;

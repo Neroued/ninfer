@@ -426,13 +426,19 @@ public:
 
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_prefill(std::span<const SequenceHandle> members,
-                  std::span<const runtime::PrefillGrant> grants);
+                  std::span<const runtime::PrefillGrant> grants,
+                  std::uint32_t domain_max_tokens = 0);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_prefill(SequenceHandle,
                                                                         bool constrained = false);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_replay(SequenceHandle);
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_decode(std::span<const SequenceHandle>, std::span<const runtime::RoundBudget>,
                  std::span<const std::uint8_t> constrained = {});
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_decode(std::span<const SequenceHandle>, std::span<const runtime::RoundBudget>,
+                 std::span<const std::uint8_t> constrained, bool force_eager,
+                 std::uint32_t bucket_rows, std::uint32_t domain_max_tokens);
+    [[nodiscard]] std::span<const std::uint32_t> decode_graph_rows() const noexcept;
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_decode_probe(std::span<const SequenceHandle>, const speculative::RoundRoute&,
                        std::span<const std::uint32_t> verify_drafts,
@@ -452,7 +458,8 @@ public:
     [[nodiscard]] std::uint32_t decode_frontier(SequenceHandle) const;
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_control(std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t stride);
-    [[nodiscard]] std::optional<runtime::ExecutionTicket> start_zero_source(bool auto_retire);
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_zero_source(bool auto_retire, std::uint32_t domain_max_tokens = 0);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_score(qwen::PreparedPrompt&&,
                                                                       std::uint32_t first_target);
     [[nodiscard]] std::optional<SessionEvent> poll();

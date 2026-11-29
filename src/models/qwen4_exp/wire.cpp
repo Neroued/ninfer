@@ -196,6 +196,8 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
                 out.u32(v.shape.attention_rows);
                 out.u8(static_cast<std::uint8_t>(v.kind));
                 out.u8(static_cast<std::uint8_t>(v.sample));
+                out.boolean(v.allow_graph);
+                out.u32(v.domain_max_tokens);
                 rows(out, v.rows, rank);
                 out.boolean(static_cast<bool>(v.speculative));
                 if (v.speculative) decode_route(out, *v.speculative);
@@ -215,6 +217,8 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
                 out.u8(2);
                 out.u32(v.shape.rows);
                 out.u32(v.shape.attention_rows);
+                out.boolean(v.allow_graph);
+                out.u32(v.domain_max_tokens);
                 rows(out, v.rows, rank);
                 integers(out, v.draft_extents);
                 decode_route(out, *v.speculative);
@@ -238,6 +242,7 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
             } else {
                 out.u8(5);
                 out.boolean(v.auto_retire);
+                out.u32(v.domain_max_tokens);
             }
         },
         work.operation);
@@ -250,10 +255,12 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
     switch (in.u8()) {
     case 1: {
         ForwardWork v;
-        v.shape  = {in.u32(), in.u32()};
-        v.kind   = static_cast<ForwardKind>(in.u8());
-        v.sample = static_cast<SampleKind>(in.u8());
-        v.rows   = rows(in, rank);
+        v.shape             = {in.u32(), in.u32()};
+        v.kind              = static_cast<ForwardKind>(in.u8());
+        v.sample            = static_cast<SampleKind>(in.u8());
+        v.allow_graph       = in.boolean();
+        v.domain_max_tokens = in.u32();
+        v.rows              = rows(in, rank);
         if (in.boolean()) v.speculative = decode_route(in, v.shape, v.rows.size());
         if (in.boolean()) {
             const auto id = in.u64();
@@ -271,7 +278,11 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
     }
     case 2: {
         const PhysicalBatchShape shape{in.u32(), in.u32()};
+        const bool allow_graph              = in.boolean();
+        const std::uint32_t dom_max_tokens  = in.u32();
         MtpWork v{rows(in, rank), integers<std::uint32_t>(in), shape};
+        v.allow_graph       = allow_graph;
+        v.domain_max_tokens = dom_max_tokens;
         std::uint64_t positions = v.rows.size();
         for (auto n : v.draft_extents) positions += n;
         v.speculative  = decode_route(in, shape, positions);
@@ -302,8 +313,9 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
     }
     case 5: {
         ZeroSourceWork v;
-        v.auto_retire  = in.boolean();
-        work.operation = v;
+        v.auto_retire       = in.boolean();
+        v.domain_max_tokens = in.u32();
+        work.operation      = v;
         break;
     }
     default:

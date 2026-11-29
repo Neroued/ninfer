@@ -42,15 +42,11 @@ public:
     CommunicationBackend kind() const noexcept override { return CommunicationBackend::Native; }
 
     BackendConnection prepare(const GroupRequirements& requirements) override {
-        bool small = !requirements.peers.empty() || requirements.variable_all_to_all.has_value(),
-             bulk  = false;
+        bool small = !requirements.peers.empty(),
+             bulk  = requirements.variable_all_to_all.has_value();
         unsigned bulk_capacity = native::kPeerTileBytes;
         for (const auto& p : requirements.peers)
             bulk |= std::max(p.send_bytes, p.receive_bytes) > native::kSmallBytes;
-        if (requirements.variable_all_to_all)
-            bulk |= std::max(requirements.variable_all_to_all->max_peer_send_bytes,
-                             requirements.variable_all_to_all->max_peer_receive_bytes) >
-                    native::kSmallBytes;
         for (const auto& r : requirements.collectives) {
             if (!supported(first(r))) continue;
             small |= r.min_count * dtype_size(r.dtype) <= native::kSmallBytes;
@@ -125,13 +121,9 @@ public:
 
     bool supports_variable_all_to_all(
         const VariableAllToAllRequirement& req) const noexcept override {
-        return !req.device_driven && group_.members.size() == 2 &&
-               (!req.max_peer_send_bytes || available(req.max_peer_send_bytes)) &&
-               (!req.max_peer_receive_bytes || available(req.max_peer_receive_bytes));
-    }
-
-    VariableAllToAllCapabilities variable_all_to_all_capabilities() const noexcept override {
-        return {.host_varlen = (group_.members.size() == 2), .device_driven_graph = false};
+        return group_.members.size() == 2 && links_[1] && links_[1]->rails() &&
+               req.max_peer_send_bytes <= kMaximumBytes &&
+               req.max_peer_receive_bytes <= kMaximumBytes;
     }
 
     BackendConnection configure(const GroupRequirements& requirements) override {
@@ -174,23 +166,30 @@ public:
                 output = std::max(output, p.receive_bytes);
             }
         }
+        varlen_probes_.clear();
+        varlen_max_send_ = 0;
+        varlen_max_recv_ = 0;
         if (requirements.variable_all_to_all) {
             const auto& v        = *requirements.variable_all_to_all;
-            std::size_t last_tx  = 0;
-            std::size_t last_rx  = 0;
+            varlen_max_send_     = v.max_peer_send_bytes;
+            varlen_max_recv_     = v.max_peer_receive_bytes;
             const auto max_bytes = std::min(v.max_peer_send_bytes, v.max_peer_receive_bytes);
-            for (const auto probe : kWarmupProbes) {
+            varlen_probes_.push_back(0);
+            std::size_t last = 0;
+            for (const auto probe : {std::size_t(4096), std::size_t(65536)}) {
                 const auto sz = std::min(max_bytes, probe);
-                if (!sz || (sz == last_tx && sz == last_rx) || !available(sz)) continue;
-                last_tx = last_rx = sz;
-                peers_.push_back({1U - rank_, sz, sz});
-                input  = std::max(input, sz);
-                output = std::max(output, sz);
+                if (!sz || sz == last) continue;
+                last = sz;
+                varlen_probes_.push_back(sz);
+                input  = std::max(input, sz * 2U);
+                output = std::max(output, sz * 2U);
             }
         }
         LayoutBuilder layout;
         if (input) input_ = layout.add(input, 256, "native warmup input");
         if (output) output_ = layout.add(output, 256, "native warmup output");
+        if (!varlen_probes_.empty())
+            varlen_meta_ = layout.add(4U * sizeof(std::uint64_t), 256, "native varlen warmup meta");
         scratch_ = layout.finish();
         return {kind(), {}};
     }
@@ -208,6 +207,30 @@ public:
                                         output.subspan(0, p.receive_bytes)};
             exchange({&transfer, 1}, cuda);
         }
+        std::vector<std::array<std::uint64_t, 2>> probe_counts;
+        if (!varlen_probes_.empty()) {
+            auto meta_span       = varlen_meta_.bind(workspace);
+            auto* send_bytes_dev = static_cast<std::uint64_t*>(meta_span.data);
+            auto* recv_bytes_dev = send_bytes_dev + 2;
+            const auto stride    = input.bytes / 2U;
+            probe_counts.reserve(varlen_probes_.size());
+            for (const auto sz : varlen_probes_) {
+                auto& counts = probe_counts.emplace_back(std::array<std::uint64_t, 2>{sz, sz});
+                CUDA_CHECK(cudaMemcpyAsync(send_bytes_dev, counts.data(), sizeof(counts),
+                                           cudaMemcpyHostToDevice, cuda.stream()));
+                CUDA_CHECK(cudaMemsetAsync(recv_bytes_dev, 0, sizeof(counts), cuda.stream()));
+                DeviceVarlenAllToAll desc;
+                desc.send_base               = input.data;
+                desc.recv_base               = output.data;
+                desc.send_peer_stride        = stride;
+                desc.recv_peer_stride        = stride;
+                desc.send_bytes_dev          = send_bytes_dev;
+                desc.recv_bytes_dev          = recv_bytes_dev;
+                desc.max_peer_send_bytes     = varlen_max_send_;
+                desc.max_peer_receive_bytes  = varlen_max_recv_;
+                variable_all_to_all(desc, cuda);
+            }
+        }
         for (;;) {
             const auto status = cudaStreamQuery(cuda.stream());
             if (status == cudaSuccess) break;
@@ -219,6 +242,7 @@ public:
         }
         calls_.clear();
         peers_.clear();
+        varlen_probes_.clear();
     }
 
     void enqueue(const CollectiveCall& call, const void* source, void* destination,
@@ -275,14 +299,29 @@ public:
         submit(op, cuda);
     }
 
-    void variable_all_to_all(std::span<const PeerTransfer> transfers,
-                             CudaExecutionView cuda) override {
-        for (const auto& item : transfers) {
-            if (item.peer == 1 - rank_) {
-                if (item.send.bytes || item.receive.bytes) exchange({&item, 1}, cuda);
-                return;
-            }
-        }
+    void variable_all_to_all(const DeviceVarlenAllToAll& desc, CudaExecutionView cuda) override {
+        if (!links_[1] || !links_[1]->rails())
+            throw std::logic_error("native variable_all_to_all link is not prepared");
+        const unsigned remote = 1U - rank_;
+        native::VarlenOperation op;
+        op.view = links_[1]->device_view();
+        op.send_base =
+            desc.send_base ? (static_cast<const std::byte*>(desc.send_base) +
+                              (desc.send_offsets_dev ? 0U : std::size_t(remote) * desc.send_peer_stride))
+                           : nullptr;
+        op.recv_base =
+            desc.recv_base ? (static_cast<std::byte*>(desc.recv_base) +
+                              (desc.recv_offsets_dev ? 0U : std::size_t(remote) * desc.recv_peer_stride))
+                           : nullptr;
+        op.send_offset_dev   = desc.send_offsets_dev ? (desc.send_offsets_dev + remote) : nullptr;
+        op.recv_offset_dev   = desc.recv_offsets_dev ? (desc.recv_offsets_dev + remote) : nullptr;
+        op.send_bytes_dev    = desc.send_bytes_dev + remote;
+        op.recv_bytes_dev    = desc.recv_bytes_dev + remote;
+        op.max_send_bytes    = desc.max_peer_send_bytes;
+        op.max_receive_bytes = desc.max_peer_receive_bytes;
+        op.rank              = rank_;
+        progress_.wake();
+        native::launch_varlen(op, cuda);
     }
 
     void wake() noexcept override { progress_.wake(); }
@@ -373,10 +412,13 @@ private:
     std::shared_ptr<std::atomic<bool>> stop_;
     NativeProgress& progress_;
     std::array<std::unique_ptr<native::Link>, 2> links_;
-    LayoutRegion input_, output_;
-    std::size_t scratch_ = 0;
+    LayoutRegion input_, output_, varlen_meta_;
+    std::size_t scratch_         = 0;
+    std::size_t varlen_max_send_ = 0;
+    std::size_t varlen_max_recv_ = 0;
     std::vector<CollectiveCall> calls_;
     std::vector<PeerRequirement> peers_, remote_peers_;
+    std::vector<std::size_t> varlen_probes_;
 };
 } // namespace
 

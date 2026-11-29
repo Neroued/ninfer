@@ -110,7 +110,8 @@ enum class TargetProgress { Complete, WaitingLayer, AwaitingHook };
 class ResidentBody {
 public:
     void prepare(DeviceContext&, ParallelExecution*, GraphPreparation&,
-                 const ResidentTargetCapture&, const ProposalCapture*, bool gate_steps);
+                 const ResidentTargetCapture&, const ProposalCapture*, bool gate_steps,
+                 ParallelExecution* extra_parallel = nullptr);
     void start(CudaExecutionView, const TargetReplay&, std::uint32_t active_steps);
 
 private:
@@ -119,7 +120,8 @@ private:
     std::optional<SlotPatchSite> handoff_;
     DecodeGraphSection head_, readback_, decision_;
     GraphSegment graph_;
-    ParallelExecution* parallel_ = nullptr;
+    ParallelExecution* parallel_       = nullptr;
+    ParallelExecution* extra_parallel_ = nullptr;
 };
 
 // Keep borrowed operands alive through Device retirement. Cancel an active traversal
@@ -170,7 +172,8 @@ private:
 class TargetGraphBody {
 public:
     void prepare(DeviceContext&, ParallelExecution*, GraphPreparation&, moe::Schedule*,
-                 const TargetCapture&, const ProposalCapture* fused, bool gate_steps);
+                 const TargetCapture&, const ProposalCapture* fused, bool gate_steps,
+                 ParallelExecution* extra_parallel = nullptr);
     [[nodiscard]] TargetProgress start(CudaExecutionView, const TargetReplay&,
                                        std::uint32_t active_steps = 0);
     void begin_prefix(CudaExecutionView, const TargetReplay&);

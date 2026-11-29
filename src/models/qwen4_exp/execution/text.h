@@ -17,12 +17,13 @@ struct TextExecution {
     MemoryArena& workspace;
     const StateViews& states;
     const QsaCache& cache;
-    moe::Schedule* experts                 = nullptr;
+    moe::Schedule* experts                      = nullptr;
     moe::DistributedMoeBackend* distributed_moe = nullptr;
     Tensor qsa_raw_records, qsa_coordinate_records, ple_records;
     ParallelExecution* parallel = nullptr;
     // A preceding producer may use the same communicator on its own stream.
     const CudaCompletionEvent* first_collective_ready = nullptr;
+    std::uint32_t distributed_moe_max_peer_tokens     = 0;
 };
 
 // Activations stay live across the Host PLE handoff. All borrowed views follow the Program's

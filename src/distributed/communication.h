@@ -53,23 +53,33 @@ struct PeerRequirement {
     bool operator==(const PeerRequirement&) const = default;
 };
 
-// First-class variable-length All-to-All declaration (e.g. MoE dispatch/combine).
-// max_peer_* bounds a single peer transfer; zero-byte transfers send zero dummy bytes.
+// First-class device-driven variable-length All-to-All declaration (e.g. MoE dispatch/combine).
+// max_peer_* bounds a single peer transfer; zero-byte transfers send zero payload bytes.
 struct VariableAllToAllRequirement {
     std::size_t max_peer_send_bytes    = 0;
     std::size_t max_peer_receive_bytes = 0;
-    bool device_driven                 = false;
 
     bool operator==(const VariableAllToAllRequirement&) const = default;
 };
 
-struct VariableAllToAllCapabilities {
-    // Host-known per-peer byte counts [0, max] without dummy padding (NCCL / Native / Eager).
-    bool host_varlen = false;
-    // L2 backend hook: device-side count variable A2A safe inside CUDA Graph (DeepEP / symmetric).
-    bool device_driven_graph = false;
-
-    bool operator==(const VariableAllToAllCapabilities&) const noexcept = default;
+// Device-driven variable-length All-to-All descriptor (L2 baseline contract, Graph-capturable).
+// Per remote peer p != self:
+//  - send source: send_base + (send_offsets_dev ? send_offsets_dev[p] : p * send_peer_stride)
+//  - send length: send_bytes_dev[p] bytes (device uint64_t[group.size()])
+//  - recv dest:   recv_base + (recv_offsets_dev ? recv_offsets_dev[p] : p * recv_peer_stride)
+//  - recv length: written to recv_bytes_dev[p] bytes (device uint64_t[group.size()])
+// Zero-byte transfers transmit zero payload bytes on the wire and never dereference source/dest.
+struct DeviceVarlenAllToAll {
+    const void* send_base                 = nullptr;
+    void* recv_base                       = nullptr;
+    std::size_t send_peer_stride          = 0;
+    std::size_t recv_peer_stride          = 0;
+    const std::uint64_t* send_offsets_dev = nullptr;
+    const std::uint64_t* recv_offsets_dev = nullptr;
+    const std::uint64_t* send_bytes_dev   = nullptr;
+    std::uint64_t* recv_bytes_dev         = nullptr;
+    std::size_t max_peer_send_bytes       = 0;
+    std::size_t max_peer_receive_bytes    = 0;
 };
 
 struct GroupRequirements {
@@ -167,16 +177,15 @@ public:
     [[nodiscard]] Device device() const noexcept;
     [[nodiscard]] CommunicationStatistics statistics() const;
     [[nodiscard]] bool supports_graph_gating() const noexcept;
-    [[nodiscard]] VariableAllToAllCapabilities variable_all_to_all_capabilities() const noexcept;
     [[nodiscard]] CommunicationGraphWork captured_work() const;
     void record_graph(CommunicationGraphWork&, const std::function<void()>&) const;
     void replayed(const CommunicationGraphWork&) const noexcept;
     // All mutually dependent sends/receives are enqueued together, with one entry per peer.
     // Receive buffers are disjoint from all send buffers and from other receives.
     void exchange(std::span<const PeerTransfer>, CudaExecutionView) const;
-    // Variable-length All-to-All across a subset or all group peers. Zero-byte sends/receives
-    // transmit zero dummy bytes on the wire.
-    void variable_all_to_all(std::span<const PeerTransfer>, CudaExecutionView) const;
+    // Device-driven variable-length All-to-All across group peers (L2 baseline contract,
+    // CUDA-Graph-capturable; zero-byte sends transmit zero payload bytes on the wire).
+    void variable_all_to_all(const DeviceVarlenAllToAll&, CudaExecutionView) const;
     void enqueue(const CollectiveCall&, const void* source, void* destination,
                  CudaExecutionView) const;
 private:

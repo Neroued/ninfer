@@ -795,6 +795,164 @@ void check_peer_directions(dist::WorkerConnection& connection) {
     connection.communication().set_active(false);
 }
 
+void check_varlen_all_to_all(dist::WorkerConnection& connection,
+                             dist::CommunicationPolicy policy) {
+    constexpr std::size_t kMaxPeer = 2U << 20;
+    const auto& group              = connection.communication().group(0);
+    auto& device                   = connection.device();
+    const unsigned rank            = group.rank();
+    const unsigned peer            = 1U - rank;
+
+    DeviceBuffer send(device.device(), 2 * kMaxPeer);
+    DeviceBuffer recv(device.device(), 2 * kMaxPeer);
+    DeviceBuffer send_bytes_dev(device.device(), 2 * sizeof(std::uint64_t));
+    DeviceBuffer recv_bytes_dev(device.device(), 2 * sizeof(std::uint64_t));
+    DeviceBuffer send_offsets_dev(device.device(), 2 * sizeof(std::uint64_t));
+    DeviceBuffer recv_offsets_dev(device.device(), 2 * sizeof(std::uint64_t));
+    send.fill(0);
+    recv.fill(0);
+
+    struct Round {
+        std::size_t r0_bytes;
+        std::size_t r1_bytes;
+        std::size_t r0_send_off;
+        std::size_t r1_send_off;
+        std::size_t r0_recv_off;
+        std::size_t r1_recv_off;
+    };
+    const std::array<Round, 10> rounds{{
+        {0, 0, 0, 0, 0, 0},
+        {16, 0, 0, 0, 0, 0},
+        {0, 131072, 0, 0, 0, 0},
+        {17, 4097, 0, 0, 0, 0},
+        {8192, 8193, 0, 0, 0, 0},
+        {65536, 65537, 0, 0, 0, 0},
+        {262144, 524288, 0, 0, 0, 0},
+        {1048576, 131073, 0, 0, 0, 0},
+        {0, 0, 0, 0, 0, 0},
+        {4096, 8192, 65536, 131072, 131072, 65536},
+    }};
+
+    const auto payload_byte = [](std::size_t i, unsigned src_rank, std::size_t round) {
+        return std::byte(
+            (i * 29U ^ (i >> 6) ^ (i >> 15) * 19U ^ src_rank * 0x6dU ^ round * 37U ^ 0xa5U) & 255U);
+    };
+
+    dist::DeviceVarlenAllToAll desc;
+    desc.send_base              = send.data();
+    desc.recv_base              = recv.data();
+    desc.send_peer_stride       = kMaxPeer;
+    desc.recv_peer_stride       = kMaxPeer;
+    desc.send_offsets_dev       = static_cast<const std::uint64_t*>(send_offsets_dev.data());
+    desc.recv_offsets_dev       = static_cast<const std::uint64_t*>(recv_offsets_dev.data());
+    desc.send_bytes_dev         = static_cast<const std::uint64_t*>(send_bytes_dev.data());
+    desc.recv_bytes_dev         = static_cast<std::uint64_t*>(recv_bytes_dev.data());
+    desc.max_peer_send_bytes    = kMaxPeer;
+    desc.max_peer_receive_bytes = kMaxPeer;
+
+    connection.communication().set_active(true);
+
+    if (policy == dist::CommunicationPolicy::Nccl) {
+        // Verify NCCL backend rejects CUDA Graph capture at its own boundary!
+        bool rejected = false;
+        try {
+            DecodeGraphDefinition def;
+            def.capture(device.stream(),
+                        [&] { group.variable_all_to_all(desc, device.execution_view()); });
+        } catch (const std::runtime_error&) { rejected = true; }
+        require(rejected, "NCCL backend must reject CUDA Graph capture for variable_all_to_all");
+    }
+
+    DecodeGraphDefinition def;
+    DecodeGraphExecutable exec;
+    CommunicationGraphWork graph_work;
+    const bool use_graph = (policy != dist::CommunicationPolicy::Nccl);
+    if (use_graph) {
+        group.record_graph(graph_work, [&] {
+            def.capture(device.stream(),
+                        [&] { group.variable_all_to_all(desc, device.execution_view()); });
+        });
+        exec.instantiate(def);
+    }
+
+    for (std::size_t idx = 0; idx < rounds.size(); ++idx) {
+        const auto& rd           = rounds[idx];
+        const std::size_t tx     = rank == 0 ? rd.r0_bytes : rd.r1_bytes;
+        const std::size_t rx     = rank == 0 ? rd.r1_bytes : rd.r0_bytes;
+        const std::size_t tx_off = std::size_t(peer) * kMaxPeer + (rank == 0 ? rd.r0_send_off : rd.r1_send_off);
+        const std::size_t rx_off = std::size_t(peer) * kMaxPeer + (rank == 0 ? rd.r0_recv_off : rd.r1_recv_off);
+
+        std::array<std::uint64_t, 2> sb{0, 0}, rb{0xdeadbeefULL, 0xdeadbeefULL}, so{0, 0}, ro{0, 0};
+        sb[peer] = tx;
+        so[peer] = tx_off;
+        ro[peer] = rx_off;
+        send_bytes_dev.copy_from_host(sb.data(), sizeof(sb));
+        recv_bytes_dev.copy_from_host(rb.data(), sizeof(rb));
+        send_offsets_dev.copy_from_host(so.data(), sizeof(so));
+        recv_offsets_dev.copy_from_host(ro.data(), sizeof(ro));
+
+        if (tx > 0) {
+            std::vector<std::byte> host_tx(tx);
+            for (std::size_t i = 0; i < tx; ++i) host_tx[i] = payload_byte(i, rank, idx);
+            CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(send.data()) + tx_off, host_tx.data(), tx,
+                                  cudaMemcpyHostToDevice));
+        }
+        if (rx > 0)
+            CUDA_CHECK(cudaMemset(static_cast<std::byte*>(recv.data()) + rx_off, 0x3c, rx));
+
+        if (use_graph) {
+            exec.launch(device.stream());
+            group.replayed(graph_work);
+        } else {
+            group.variable_all_to_all(desc, device.execution_view());
+        }
+        device.synchronize();
+
+        std::array<std::uint64_t, 2> got_rb{};
+        recv_bytes_dev.copy_to_host(got_rb.data(), sizeof(got_rb));
+        require(got_rb[peer] == rx, "variable_all_to_all recv_bytes_dev mismatch");
+        if (rx > 0) {
+            std::vector<std::byte> got(rx);
+            CUDA_CHECK(cudaMemcpy(got.data(), static_cast<const std::byte*>(recv.data()) + rx_off,
+                                  rx, cudaMemcpyDeviceToHost));
+            for (std::size_t i = 0; i < rx; ++i)
+                require(got[i] == payload_byte(i, peer, idx),
+                        "variable_all_to_all payload corruption");
+        }
+    }
+
+    // Also test non-Graph direct call with stride-based addressing (offsets == nullptr) on Native.
+    if (use_graph) {
+        dist::DeviceVarlenAllToAll direct = desc;
+        direct.send_offsets_dev           = nullptr;
+        direct.recv_offsets_dev           = nullptr;
+        const std::size_t tx              = rank == 0 ? 12345U : 54321U;
+        const std::size_t rx              = rank == 0 ? 54321U : 12345U;
+        std::array<std::uint64_t, 2> sb{0, 0}, rb{0, 0};
+        sb[peer] = tx;
+        send_bytes_dev.copy_from_host(sb.data(), sizeof(sb));
+        recv_bytes_dev.copy_from_host(rb.data(), sizeof(rb));
+        std::vector<std::byte> host_tx(tx);
+        for (std::size_t i = 0; i < tx; ++i) host_tx[i] = payload_byte(i, rank, 99);
+        CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(send.data()) + std::size_t(peer) * kMaxPeer,
+                              host_tx.data(), tx, cudaMemcpyHostToDevice));
+        group.variable_all_to_all(direct, device.execution_view());
+        device.synchronize();
+        recv_bytes_dev.copy_to_host(rb.data(), sizeof(rb));
+        require(rb[peer] == rx, "direct stride variable_all_to_all recv_bytes_dev mismatch");
+        std::vector<std::byte> got(rx);
+        CUDA_CHECK(cudaMemcpy(got.data(),
+                              static_cast<const std::byte*>(recv.data()) +
+                                  std::size_t(peer) * kMaxPeer,
+                              rx, cudaMemcpyDeviceToHost));
+        for (std::size_t i = 0; i < rx; ++i)
+            require(got[i] == payload_byte(i, peer, 99),
+                    "direct stride variable_all_to_all payload corruption");
+    }
+
+    connection.communication().set_active(false);
+}
+
 int worker(dist::CommunicationPolicy policy) {
     auto bootstrap = dist::read_worker_bootstrap();
     std::cerr << dist::rank_description(bootstrap.identity) << '\n';
@@ -816,7 +974,8 @@ int worker(dist::CommunicationPolicy policy) {
                   group.size() - 1},
                  {dist::Collective::Broadcast, DType::BF16, 1, (1U << 20) + 3, 1,
                   dist::Reduction::Sum, 0}},
-                {{1 - group.rank(), (3U << 20) + 7, (3U << 20) + 7}}},
+                {{1 - group.rank(), (3U << 20) + 7, (3U << 20) + 7}},
+                dist::VariableAllToAllRequirement{2U << 20, 2U << 20}},
             ctx::peer_communication_requirements(connection.communication().group(1),
                                                  (3U << 20) + 7),
             dist::GroupRequirements{2,
@@ -843,6 +1002,7 @@ int worker(dist::CommunicationPolicy policy) {
         check_reductions<std::int64_t>(connection, DType::I64);
         check_reductions<std::uint64_t>(connection, DType::U64);
         check_peer_directions(connection);
+        check_varlen_all_to_all(connection, policy);
         {
             DeviceBuffer value(connection.device().device(), 257);
             value.fill(group.rank() == 0 ? 0x5a : 0);

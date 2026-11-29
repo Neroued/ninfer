@@ -88,16 +88,21 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                             moe::Schedule* experts = nullptr) {
     auto& r            = p.resources;
     const auto records = r.main_records(batch.tokens, batch.batch);
+    // Any peer aligned on this row bucket `batch.batch` contributes at most `batch * (draft + 1)`
+    // tokens (even if Adaptive MTP runs Ordinary W=1 on one replica and Verify W=draft+1 on peer).
+    const auto max_peer_tokens =
+        static_cast<std::uint32_t>(batch.batch) * (p.shape.draft_tokens + 1U);
     const execution::TextExecution execution{r.workspace,
                                              *r.states,
                                              *r.main,
                                              experts,
-                                             nullptr,
+                                             r.distributed_moe.get(),
                                              records.keys,
                                              records.coordinates,
                                              records.ple,
                                              p.parallel ? &*p.parallel : nullptr,
-                                             nullptr};
+                                             nullptr,
+                                             max_peer_tokens};
     execution::StateUpdate update = execution::StepUpdate{};
     if (batch.tokens > 1) update.emplace<execution::VerifyRecords>(r.replay(batch.tokens).records);
     return execution::TextRun(p.parameters, execution, batch, update, cuda);
@@ -319,7 +324,8 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         parameters.mtp && shape.draft_tokens ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
     graphs = std::make_unique<models::DecodeGraphSuite>(
         device, resources.workspace, speculative, host_ple != nullptr,
-        parallel ? &*parallel : nullptr, resources.experts.get());
+        parallel ? &*parallel : nullptr, resources.experts.get(),
+        expert_parallel ? &*expert_parallel : nullptr);
 
     const auto buckets = ops::ContextBucketRange::through(shape.max_context);
     execution::BatchView main;

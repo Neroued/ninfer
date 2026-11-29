@@ -5,20 +5,28 @@
 namespace ninfer::models {
 
 void GraphSegment::prepare(CudaExecutionView cuda, const std::function<void()>& body,
-                           ParallelExecution* parallel) {
-    const auto capture = [&] { definition.capture(cuda.stream(), body); };
+                           ParallelExecution* parallel, ParallelExecution* extra_parallel) {
+    const auto capture     = [&] { definition.capture(cuda.stream(), body); };
+    const auto with_extra  = [&] {
+        if (extra_parallel)
+            extra_parallel->record_graph(extra_communication, capture);
+        else
+            capture();
+    };
     if (parallel)
-        parallel->record_graph(communication, capture);
+        parallel->record_graph(communication, with_extra);
     else
-        capture();
+        with_extra();
     executable.instantiate(definition);
     executable.upload(cuda.stream());
 }
 
 void GraphSegment::launch(CudaExecutionView cuda, ParallelExecution* parallel,
-                          const CommunicationGraphWork* replay_work) {
+                          const CommunicationGraphWork* replay_work,
+                          ParallelExecution* extra_parallel) {
     executable.launch(cuda.stream());
     if (parallel) parallel->replayed(replay_work ? *replay_work : communication);
+    if (extra_parallel) extra_parallel->replayed(extra_communication);
 }
 
 void MtpGraphSteps::capture_step(cudaStream_t stream, ParallelExecution* parallel,

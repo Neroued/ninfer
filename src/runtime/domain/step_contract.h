@@ -90,6 +90,10 @@ struct ReplicaStepDecision {
     std::uint32_t graph_bucket_rows    = 0;
     std::uint32_t draft_tokens         = 0;
     std::uint32_t prefill_token_budget = 0;
+    // Upper bound on tokens any single replica in this coupled domain may submit in this step
+    // (0 = unspecified / full cfg.max_local_tokens). Allows ZeroSource & hybrid peers to size
+    // L2 device-driven MoE receive buffers tightly without Host sync.
+    std::uint32_t domain_max_tokens    = 0;
     // True for lightweight ZeroSource service steps (direct DeviceRetired with zero Commit RTT).
     bool auto_retire = false;
     // True when this decision belongs to a coupled EP domain (guarantees ZeroSource fallback if

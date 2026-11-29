@@ -81,7 +81,6 @@ void encode_communication_preparation(wire::Encoder& out, const CommunicationPre
         if (r.variable_all_to_all) {
             out.u64(r.variable_all_to_all->max_peer_send_bytes);
             out.u64(r.variable_all_to_all->max_peer_receive_bytes);
-            out.boolean(r.variable_all_to_all->device_driven);
         }
         out.u64(group.connections.size());
         for (const auto& c : group.connections) {
@@ -116,7 +115,6 @@ CommunicationPreparation decode_communication_preparation(wire::Decoder& in) {
             VariableAllToAllRequirement req;
             req.max_peer_send_bytes    = in.u64();
             req.max_peer_receive_bytes = in.u64();
-            req.device_driven          = in.boolean();
             r.variable_all_to_all      = req;
         }
         group.connections.resize(in.count(9));

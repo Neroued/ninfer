@@ -104,6 +104,9 @@ void plan_work_batch(Work& work, const BatchExecutionPlan& plan) {
                                            operation.speculative->owner_rows};
                         return;
                     }
+                    if (decode && operation.shape.rows >= count &&
+                        operation.shape.attention_rows >= count)
+                        return;
                 }
                 const auto rows = static_cast<std::uint32_t>(count);
                 operation.shape = decode ? plan.decode(rows, rows) : plan.exact(rows, rows);
@@ -126,7 +129,7 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
         return context::write_action_capacity(rows, pools, tokens);
     };
     const auto payload = [&](std::size_t rows, std::size_t span, std::size_t token_bytes) {
-        return header + actions(rows, span) + 136 + rows * (204 + token_bytes);
+        return header + actions(rows, span) + 144 + rows * (204 + token_bytes);
     };
     const std::size_t width = shape.draft_tokens + 1;
     // Presence, physical width, proposal depth, path and optional graph entry.
@@ -172,8 +175,21 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
         const auto count  = static_cast<std::uint32_t>(rows.size());
         const bool decode = std::holds_alternative<MtpWork>(work.operation) ||
                             (forward && forward->kind == ForwardKind::Ordinary);
-        const auto expected = decode ? batches->decode(count, count) : batches->exact(count, count);
-        if (work_shape(work) != expected)
+        const bool allow_graph = [&]() {
+            if (const auto* m = std::get_if<MtpWork>(&work.operation)) return m->allow_graph;
+            if (forward) return forward->allow_graph;
+            return true;
+        }();
+        const bool effective_graph = shape.cuda_graph && allow_graph;
+        const auto actual          = work_shape(work);
+        const auto exact_shape     = batches->exact(count, count);
+        const auto graph_shapes    = batches->graph_shapes();
+        const bool valid_padded_graph =
+            decode && effective_graph && actual.rows >= count && actual.attention_rows >= count &&
+            std::binary_search(graph_shapes.begin(), graph_shapes.end(), actual);
+        const auto expected =
+            decode && effective_graph ? batches->decode(count, count) : exact_shape;
+        if (actual != expected && !valid_padded_graph)
             throw std::invalid_argument("Qwen4Exp physical shape differs from prepared batch plan");
         const auto described = ExecutionTypes::describe_work(work);
         const auto& geometry = described.speculative;
@@ -194,17 +210,17 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
             route.validate(SpeculativeBackend::Mtp, shape.draft_tokens);
             const auto target = described.scheduled_positions;
             if ((proposal != nullptr) != (depth != 0) ||
-                !route.covers(SpeculativeBackend::Mtp, depth) || route.shape != expected ||
+                !route.covers(SpeculativeBackend::Mtp, depth) || route.shape != actual ||
                 g.valid_target_tokens != target || g.owner_target_tokens.size() != 1 ||
                 g.owner_target_tokens.front() != target ||
-                shape.cuda_graph != route.graph_entry.has_value() ||
-                (shape.cuda_graph
+                effective_graph != route.graph_entry.has_value() ||
+                (effective_graph
                      ? (g.path != ExecutionPath::Graph && g.path != ExecutionPath::Mixed)
                      : g.path != ExecutionPath::Eager))
                 throw std::invalid_argument("invalid Qwen4Exp speculative decode geometry");
-            if (shape.cuda_graph) {
+            if (effective_graph) {
                 if (!decode_routes) throw std::logic_error("Qwen4Exp Graph directory is missing");
-                const auto ready = decode_routes->at(expected);
+                const auto ready = decode_routes->at(actual);
                 if (std::ranges::find(ready, route) == ready.end())
                     throw std::invalid_argument("Qwen4Exp speculative Graph route is not prepared");
             }

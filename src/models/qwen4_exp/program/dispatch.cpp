@@ -12,8 +12,9 @@ RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTy
     f->request    = request;
     f->frame_slot = request.ticket.frame.index;
     f->retirement = request.command;
-    if (std::holds_alternative<ZeroSourceWork>(request.work.operation)) {
+    if (const auto* z = std::get_if<ZeroSourceWork>(&request.work.operation)) {
         f->zero_source                = true;
+        f->domain_max_tokens          = z->domain_max_tokens;
         live_frames.at(f->frame_slot) = f.get();
         return f;
     }
@@ -21,7 +22,12 @@ RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTy
     f->pp_sequence      = ++next_pp_sequence;
     const auto* forward = std::get_if<ForwardWork>(&f->request.work.operation);
     const auto* mtp     = std::get_if<MtpWork>(&f->request.work.operation);
-    if (graphs && (mtp || (forward && forward->kind == ForwardKind::Ordinary))) {
+    if (mtp)
+        f->domain_max_tokens = mtp->domain_max_tokens;
+    else if (forward)
+        f->domain_max_tokens = forward->domain_max_tokens;
+    const bool allow_graph = mtp ? mtp->allow_graph : (forward ? forward->allow_graph : true);
+    if (graphs && allow_graph && (mtp || (forward && forward->kind == ForwardKind::Ordinary))) {
         const auto& geometry = mtp ? mtp->speculative : forward->speculative;
         f->graph_route       = resources.plan.decode_routes->select_route(
             f->physical, geometry ? SpeculativeBackend::Mtp : SpeculativeBackend::None,
@@ -62,7 +68,8 @@ RankProgramImpl::advance_compute_frame(std::deque<runtime::ExecutionEvent<Execut
         if (resources.distributed_moe) {
             for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
                 resources.distributed_moe->execute_zero_source(i, parameters.text.layers[i].moe,
-                                                               resources.workspace, cuda);
+                                                               resources.workspace, cuda,
+                                                               f.domain_max_tokens);
         }
         f.compute_done.record(cuda.stream());
         return ForwardStepOutcome::AutoRetire;

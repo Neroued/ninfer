@@ -1110,8 +1110,11 @@ template <class Instance>
 }
 
 template <class Instance>
-[[nodiscard]] bool EngineCore<Instance>::schedule_prefill() {
-    const auto policy = instance_.session->prefill_budget_policy();
+[[nodiscard]] bool EngineCore<Instance>::schedule_prefill(std::uint32_t token_budget_cap,
+                                                          std::uint32_t domain_max_tokens) {
+    auto policy = instance_.session->prefill_budget_policy();
+    if (token_budget_cap && token_budget_cap < policy.max_tokens_global)
+        policy.max_tokens_global = token_budget_cap;
     auto& selected    = prefill_membership_;
     std::fill(prefill_excluded_.begin(), prefill_excluded_.end(), 0);
     build_prefill_membership(policy);
@@ -1176,7 +1179,7 @@ template <class Instance>
             for (std::size_t row = 0; row < selected.size(); ++row)
                 selected.grants[row].constrained =
                     slots_[selected.lanes[row]]->output.constrained();
-            return start_prefill(selected);
+            return start_prefill(selected, domain_max_tokens);
         }
         if (instance_.session->has_context_operation()) return false;
         prefill_excluded_[lane] = true;

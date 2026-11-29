@@ -52,8 +52,11 @@ select_adaptive_round(SpeculativeBackend backend, std::uint32_t max_drafts,
 struct DecodeRoundRequest {
     std::span<const runtime::RoundBudget> budgets;
     std::span<const std::uint32_t> extents;
-    const RoundRoute* route = nullptr;
-    bool record_online_cost = true;
+    const RoundRoute* route          = nullptr;
+    bool record_online_cost          = true;
+    bool force_eager                 = false;
+    std::uint32_t bucket_rows        = 0;
+    std::uint32_t domain_max_tokens  = 0;
 
     [[nodiscard]] bool uses_adaptive_length(SpeculativeLengthPolicy policy) const noexcept;
     [[nodiscard]] bool valid_membership(std::size_t rows) const noexcept;

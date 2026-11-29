@@ -70,7 +70,8 @@ std::optional<runtime::ExecutionTicket> Session::start_prefill(SequenceHandle ha
 
 std::optional<runtime::ExecutionTicket>
 Session::start_prefill(std::span<const SequenceHandle> members,
-                       std::span<const runtime::PrefillGrant> grants) {
+                       std::span<const runtime::PrefillGrant> grants,
+                       std::uint32_t domain_max_tokens) {
     auto& p = *impl_;
     if (members.empty() || members.size() > p.shape.max_concurrency ||
         grants.size() != members.size())
@@ -106,7 +107,8 @@ Session::start_prefill(std::span<const SequenceHandle> members,
         tx.members.assign(members.begin(), members.end());
         tx.rows.reserve(members.size());
         ForwardWork forward;
-        forward.kind = ForwardKind::Prefill;
+        forward.kind              = ForwardKind::Prefill;
+        forward.domain_max_tokens = domain_max_tokens;
         for (std::size_t b = 0; b < members.size(); ++b) {
             auto& s            = p.sequence(members[b]);
             const auto begin   = s.continuation.metadata.main_frontier;
@@ -176,6 +178,24 @@ Session::start_decode(std::span<const SequenceHandle> members,
 }
 
 std::optional<runtime::ExecutionTicket>
+Session::start_decode(std::span<const SequenceHandle> members,
+                      std::span<const runtime::RoundBudget> budgets,
+                      std::span<const std::uint8_t> constrained, bool force_eager,
+                      std::uint32_t bucket_rows, std::uint32_t domain_max_tokens) {
+    speculative::DecodeRoundRequest req;
+    req.budgets           = budgets;
+    req.force_eager       = force_eager;
+    req.bucket_rows       = bucket_rows;
+    req.domain_max_tokens = domain_max_tokens;
+    return start_decode_round(members, req, constrained);
+}
+
+std::span<const std::uint32_t> Session::decode_graph_rows() const noexcept {
+    if (!impl_ || !impl_->shape.cuda_graph || !impl_->plan.batches) return {};
+    return impl_->plan.batches->graph_rows();
+}
+
+std::optional<runtime::ExecutionTicket>
 Session::start_decode_round(std::span<const SequenceHandle> members,
                             speculative::DecodeRoundRequest selection,
                             std::span<const std::uint8_t> constrained) {
@@ -231,11 +251,18 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         }
         grant_windows(p.directory, growth, limits);
         for (std::size_t b = 0; b < adaptive.size(); ++b) adaptive[b].member = limits[b];
-        const auto n     = static_cast<std::uint32_t>(members.size());
-        const auto shape = p.plan.batches->decode(n, n);
-        const auto path  = p.plan.decode_path;
-        tx.round = selection.select(p.shape.length_policy, shape, path, p.plan.decode_routes.get(),
-                                    p.cost_model, limits, adaptive, p.shape.max_context);
+        const auto n         = static_cast<std::uint32_t>(members.size());
+        const bool use_graph = p.shape.cuda_graph && !selection.force_eager;
+        const auto shape     = use_graph
+                                   ? (selection.bucket_rows
+                                          ? p.plan.batches->decode(std::max(n, selection.bucket_rows),
+                                                                   std::max(n, selection.bucket_rows))
+                                          : p.plan.batches->decode(n, n))
+                                   : p.plan.batches->exact(n, n);
+        const auto path      = use_graph ? p.plan.decode_path : ExecutionPath::Eager;
+        const auto* routes   = use_graph ? p.plan.decode_routes.get() : nullptr;
+        tx.round = selection.select(p.shape.length_policy, shape, path, routes, p.cost_model,
+                                    limits, adaptive, p.shape.max_context);
         if (!tx.round) return {};
         if (p.definition->options().mtp()) {
             tx.could_speculate.reserve(limits.size());
@@ -263,13 +290,17 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 : nullptr;
         if (tx.round->route().mtp_steps) {
             tx.kind = Kind::Mtp;
-            work.operation =
-                MtpWork{tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
+            MtpWork mtp_work{tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
+            mtp_work.allow_graph       = use_graph;
+            mtp_work.domain_max_tokens = selection.domain_max_tokens;
+            work.operation             = std::move(mtp_work);
         } else {
             ForwardWork ordinary{ForwardKind::Ordinary, SampleKind::NextToken, tx.rows};
-            ordinary.shape       = shape;
-            ordinary.speculative = std::move(geometry);
-            work.operation       = std::move(ordinary);
+            ordinary.shape             = shape;
+            ordinary.speculative       = std::move(geometry);
+            ordinary.allow_graph       = use_graph;
+            ordinary.domain_max_tokens = selection.domain_max_tokens;
+            work.operation             = std::move(ordinary);
         }
         p.computes.at(slot) = std::move(pending);
         submit(p, *p.computes[slot], std::move(*reservation), std::move(work));
@@ -330,13 +361,14 @@ Session::start_control(std::span<const SequenceHandle> members, std::span<const 
     }
 }
 
-std::optional<runtime::ExecutionTicket> Session::start_zero_source(bool auto_retire) {
+std::optional<runtime::ExecutionTicket>
+Session::start_zero_source(bool auto_retire, std::uint32_t domain_max_tokens) {
     auto& p          = *impl_;
     auto reservation = p.executor->try_reserve(runtime::FrameKind::Compute);
     if (!reservation) return {};
     try {
         Work work;
-        work.operation    = ZeroSourceWork{auto_retire, {}};
+        work.operation    = ZeroSourceWork{auto_retire, {}, domain_max_tokens};
         const auto ticket = p.executor->submit(std::move(*reservation), std::move(work));
         p.zero_source_tickets.insert(ticket.id);
         return ticket;

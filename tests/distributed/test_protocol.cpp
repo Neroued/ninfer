@@ -120,7 +120,7 @@ void communication_preparation() {
     ranks[1].groups[0].requirements.collectives[0].max_count -= 4096;
     for (auto& rank : ranks) {
         rank.groups[0].requirements.variable_all_to_all =
-            dist::VariableAllToAllRequirement{65536, 65536, false};
+            dist::VariableAllToAllRequirement{65536, 65536};
         rank.groups[0].routing.variable_all_to_all = CommunicationBackend::Nccl;
     }
     dist::validate_communication_preparation(topology, ranks);

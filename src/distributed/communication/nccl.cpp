@@ -91,12 +91,8 @@ public:
     bool supports_peers(std::span<const PeerRequirement>) const noexcept override { return true; }
 
     bool supports_variable_all_to_all(
-        const VariableAllToAllRequirement& req) const noexcept override {
-        return !req.device_driven;
-    }
-
-    VariableAllToAllCapabilities variable_all_to_all_capabilities() const noexcept override {
-        return {.host_varlen = true, .device_driven_graph = false};
+        const VariableAllToAllRequirement&) const noexcept override {
+        return true;
     }
 
     BackendConnection configure(const GroupRequirements& requirements) override {
@@ -124,12 +120,12 @@ public:
             receive_bytes += peer.receive_bytes;
         }
         if (varlen_) {
-            const std::size_t peer_count = description_.members.size() - 1;
+            const std::size_t world      = description_.members.size();
             const std::size_t probe_send = std::min<std::size_t>(varlen_->max_peer_send_bytes, 4096);
             const std::size_t probe_recv =
                 std::min<std::size_t>(varlen_->max_peer_receive_bytes, 4096);
-            send_bytes    = std::max(send_bytes, probe_send * peer_count);
-            receive_bytes = std::max(receive_bytes, probe_recv * peer_count);
+            send_bytes    = std::max(send_bytes, probe_send * world);
+            receive_bytes = std::max(receive_bytes, probe_recv * world);
         }
         LayoutBuilder layout;
         source_bytes      = std::max(source_bytes, send_bytes);
@@ -137,6 +133,9 @@ public:
         if (source_bytes) source_ = layout.add(source_bytes, 256, "NCCL warmup source");
         if (destination_bytes)
             destination_ = layout.add(destination_bytes, 256, "NCCL warmup destination");
+        if (varlen_)
+            varlen_meta_ = layout.add(2U * description_.members.size() * sizeof(std::uint64_t), 256,
+                                      "NCCL varlen warmup meta");
         warmup_bytes_ = layout.finish();
         BackendConnection out{kind(), {}};
         if (rank_ == 0) {
@@ -198,20 +197,38 @@ public:
                 receive_offset += p.receive_bytes;
             }
             exchange(transfers, execution);
+            std::vector<std::uint64_t> varlen_probe_counts;
             if (varlen_) {
-                const std::size_t probe_bytes =
-                    std::min<std::size_t>({varlen_->max_peer_send_bytes,
-                                           varlen_->max_peer_receive_bytes, 4096});
+                const std::size_t world = description_.members.size();
+                if (world > 1) {
+                    varlen_all_counts_ =
+                        DeviceBuffer(execution.device(), world * world * sizeof(std::uint64_t));
+                    varlen_host_ =
+                        PinnedHostBuffer((world * world + 3U * world) * sizeof(std::uint64_t));
+                }
+                const std::size_t probe_bytes = std::min<std::size_t>(
+                    {varlen_->max_peer_send_bytes, varlen_->max_peer_receive_bytes, 4096});
                 if (probe_bytes) {
-                    std::vector<PeerTransfer> probe;
-                    std::size_t offset = 0;
-                    for (std::uint32_t peer = 0; peer < description_.members.size(); ++peer) {
-                        if (peer == rank_) continue;
-                        probe.push_back({peer, source.subspan(offset, probe_bytes),
-                                         destination.subspan(offset, probe_bytes)});
-                        offset += probe_bytes;
-                    }
-                    variable_all_to_all(probe, execution);
+                    auto meta_span       = varlen_meta_.bind(workspace);
+                    auto* send_bytes_dev = static_cast<std::uint64_t*>(meta_span.data);
+                    auto* recv_bytes_dev = send_bytes_dev + world;
+                    varlen_probe_counts.assign(world, probe_bytes);
+                    varlen_probe_counts[rank_] = 0;
+                    CUDA_CHECK(cudaMemcpyAsync(send_bytes_dev, varlen_probe_counts.data(),
+                                               world * sizeof(std::uint64_t),
+                                               cudaMemcpyHostToDevice, execution.stream()));
+                    CUDA_CHECK(cudaMemsetAsync(recv_bytes_dev, 0, world * sizeof(std::uint64_t),
+                                               execution.stream()));
+                    DeviceVarlenAllToAll desc;
+                    desc.send_base               = source.data;
+                    desc.recv_base               = destination.data;
+                    desc.send_peer_stride        = probe_bytes;
+                    desc.recv_peer_stride        = probe_bytes;
+                    desc.send_bytes_dev          = send_bytes_dev;
+                    desc.recv_bytes_dev          = recv_bytes_dev;
+                    desc.max_peer_send_bytes     = varlen_->max_peer_send_bytes;
+                    desc.max_peer_receive_bytes  = varlen_->max_peer_receive_bytes;
+                    variable_all_to_all(desc, execution);
                 }
             }
             for (;;) {
@@ -279,17 +296,68 @@ public:
         ready(result, std::chrono::steady_clock::time_point::max());
     }
 
-    void variable_all_to_all(std::span<const PeerTransfer> transfers,
+    void variable_all_to_all(const DeviceVarlenAllToAll& desc,
                              CudaExecutionView execution) override {
-        // Grouped non-zero P2P: zero-byte peers issue zero ncclSend/ncclRecv calls.
-        bool any = false;
-        for (const auto& item : transfers)
-            if (item.send.bytes || item.receive.bytes) {
-                any = true;
-                break;
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(execution.stream(), &capture));
+        if (capture != cudaStreamCaptureStatusNone)
+            throw std::runtime_error(
+                "NCCL backend does not support CUDA Graph capture for device-driven "
+                "variable_all_to_all");
+        const std::size_t world     = description_.members.size();
+        if (world <= 1) return;
+        const std::size_t all_bytes = world * world * sizeof(std::uint64_t);
+        if (varlen_all_counts_.size() < all_bytes || !varlen_host_.data())
+            throw std::logic_error("NCCL variable_all_to_all staging buffers were not prepared");
+        const auto stream = execution.stream();
+        ready(ncclAllGather(desc.send_bytes_dev, varlen_all_counts_.data(), world, ncclUint64,
+                            comm_, stream),
+              std::chrono::steady_clock::time_point::max());
+        auto* all_h     = static_cast<std::uint64_t*>(varlen_host_.data());
+        auto* send_off  = all_h + world * world;
+        auto* recv_off  = send_off + world;
+        auto* recv_cnt  = recv_off + world;
+        CUDA_CHECK(cudaMemcpyAsync(all_h, varlen_all_counts_.data(), all_bytes,
+                                   cudaMemcpyDeviceToHost, stream));
+        if (desc.send_offsets_dev)
+            CUDA_CHECK(cudaMemcpyAsync(send_off, desc.send_offsets_dev,
+                                       world * sizeof(std::uint64_t), cudaMemcpyDeviceToHost,
+                                       stream));
+        if (desc.recv_offsets_dev)
+            CUDA_CHECK(cudaMemcpyAsync(recv_off, desc.recv_offsets_dev,
+                                       world * sizeof(std::uint64_t), cudaMemcpyDeviceToHost,
+                                       stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<PeerTransfer> transfers;
+        transfers.reserve(world - 1U);
+        for (std::uint32_t peer = 0; peer < world; ++peer) {
+            if (peer == rank_) continue;
+            const std::uint64_t sb = all_h[std::size_t(rank_) * world + peer];
+            const std::uint64_t rb = all_h[std::size_t(peer) * world + rank_];
+            if (sb > desc.max_peer_send_bytes || rb > desc.max_peer_receive_bytes)
+                throw std::runtime_error("NCCL variable_all_to_all exceeded prepared peer capacity");
+            recv_cnt[peer] = rb;
+            CUDA_CHECK(cudaMemcpyAsync(desc.recv_bytes_dev + peer, &recv_cnt[peer],
+                                       sizeof(std::uint64_t), cudaMemcpyHostToDevice, stream));
+            if (!sb && !rb) continue;
+            PeerTransfer xfer;
+            xfer.peer = peer;
+            if (sb) {
+                const auto off = desc.send_offsets_dev ? send_off[peer]
+                                                       : std::size_t(peer) * desc.send_peer_stride;
+                xfer.send = ConstMemorySpan{static_cast<const std::byte*>(desc.send_base) + off,
+                                            static_cast<std::size_t>(sb), execution.device()};
             }
-        if (!any) return;
-        exchange(transfers, execution);
+            if (rb) {
+                const auto off = desc.recv_offsets_dev ? recv_off[peer]
+                                                       : std::size_t(peer) * desc.recv_peer_stride;
+                xfer.receive = MemorySpan{static_cast<std::byte*>(desc.recv_base) + off,
+                                          static_cast<std::size_t>(rb), execution.device()};
+            }
+            transfers.push_back(xfer);
+        }
+        if (!transfers.empty()) exchange(transfers, execution);
     }
 
     void check() override {
@@ -351,11 +419,13 @@ private:
     std::uint32_t rank_;
     std::shared_ptr<std::atomic<bool>> stop_;
     ncclComm_t comm_ = nullptr;
-    LayoutRegion source_, destination_;
+    LayoutRegion source_, destination_, varlen_meta_;
     std::size_t warmup_bytes_ = 0;
     std::vector<CollectiveCall> calls_;
     std::vector<PeerRequirement> peers_;
     std::optional<VariableAllToAllRequirement> varlen_;
+    DeviceBuffer varlen_all_counts_;
+    PinnedHostBuffer varlen_host_;
 };
 
 } // namespace

@@ -199,22 +199,17 @@ runtime::RankPreparationReport RankPreparation::report(std::size_t available) co
             .load_seconds         = s.upload_seconds,
             .device_objects       = s.device_object_count,
             .host_objects         = s.host_object_count,
-            .preparation_required = options_.use_cuda_graph && profile_->local.pp_size == 1 &&
-                                    profile_->local.ep_size <= profile_->local.size,
+            .preparation_required = options_.use_cuda_graph && profile_->local.pp_size == 1,
             .control_owner        = control_owner_};
 }
 
 void RankPreparation::prepare_probe() {
-    if (!options_.use_cuda_graph || profile_->local.pp_size > 1 ||
-        profile_->local.ep_size > profile_->local.size)
-        return;
+    if (!options_.use_cuda_graph || profile_->local.pp_size > 1) return;
     create_probe(GraphProbeBacking::Inputs);
 }
 
 void RankPreparation::prepare_rebuild_probe() {
-    if (!options_.use_cuda_graph || profile_->local.pp_size > 1 ||
-        profile_->local.ep_size > profile_->local.size)
-        return;
+    if (!options_.use_cuda_graph || profile_->local.pp_size > 1) return;
     create_probe(GraphProbeBacking::StartupWorkingSet);
 }
 
@@ -245,7 +240,7 @@ void RankPreparation::calibrate_rebuild() {
 }
 
 void RankPreparation::prepare_execution() {
-    if (profile_->local.pp_size > 1 || profile_->local.ep_size > profile_->local.size) return;
+    if (profile_->local.pp_size > 1) return;
     instance_->program->prepare_execution(GraphPreparationMode::Capture);
 }
 

@@ -69,6 +69,8 @@ struct ForwardWork {
     std::optional<qwen::VisionWork> visual;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    bool allow_graph                = true;
+    std::uint32_t domain_max_tokens = 0;
 };
 
 struct MtpWork {
@@ -76,6 +78,8 @@ struct MtpWork {
     std::vector<std::uint32_t> draft_extents;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    bool allow_graph                = true;
+    std::uint32_t domain_max_tokens = 0;
 };
 
 struct ResidencyBinding {
@@ -97,8 +101,9 @@ struct ScoreWork {
 };
 
 struct ZeroSourceWork {
-    bool auto_retire = true;
+    bool auto_retire                = true;
     PhysicalBatchShape shape{};
+    std::uint32_t domain_max_tokens = 0;
 };
 
 struct Work {

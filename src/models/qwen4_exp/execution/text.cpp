@@ -145,7 +145,8 @@ void TextRun::resident_moe(std::uint32_t i) {
     if (execution_.distributed_moe) {
         execution_.distributed_moe->execute(i, roots_.input, p, ops::MoeEpilogue::Write,
                                             roots_.output, {batch_.valid_columns, batch_.tokens},
-                                            execution_.workspace, cuda_);
+                                            execution_.workspace, cuda_,
+                                            execution_.distributed_moe_max_peer_tokens);
         return;
     }
     moe::execute(roots_.input, p, p.resident, ops::MoeEpilogue::Write, roots_.output,

@@ -868,7 +868,8 @@ private:
                                   std::optional<std::uint32_t> primary_cap = {});
     void release_unused_prefill_units(std::optional<std::uint32_t> primary = {});
     [[nodiscard]] bool resident_runnable(std::uint32_t lane) const;
-    [[nodiscard]] bool schedule_prefill();
+    [[nodiscard]] bool schedule_prefill(std::uint32_t token_budget_cap = 0,
+                                        std::uint32_t domain_max_tokens = 0);
 
     // Admission can pin an existing writer's tail after its reservation. Membership must
     // observe current context dependencies, including pauses selected during reclamation.
@@ -877,9 +878,12 @@ private:
     [[nodiscard]] ComputeFlight freeze_members(std::span<const std::uint32_t> lanes,
                                                UnitKind kind) const;
 
-    [[nodiscard]] bool start_prefill(const PrefillMembership& membership);
+    [[nodiscard]] bool start_prefill(const PrefillMembership& membership,
+                                     std::uint32_t domain_max_tokens = 0);
 
-    [[nodiscard]] bool start_decode(const RoundMembership& membership);
+    [[nodiscard]] bool start_decode(const RoundMembership& membership, bool force_eager = false,
+                                    std::uint32_t bucket_rows = 0,
+                                    std::uint32_t domain_max_tokens = 0);
 
     void discard_control_preview(const ComputeFlight& flight) noexcept;
 

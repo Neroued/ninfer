@@ -62,9 +62,10 @@ struct ComputeFrame {
     explicit ComputeFrame(DeviceContext& d) : compute_done(d), prefill_timer(d) {}
 
     runtime::ExecutionRequest<ExecutionTypes> request;
-    std::uint32_t frame_slot = 0;
-    bool zero_source         = false;
-    bool actions_submitted   = false;
+    std::uint32_t frame_slot        = 0;
+    bool zero_source                = false;
+    bool actions_submitted          = false;
+    std::uint32_t domain_max_tokens = 0;
     std::uint64_t pp_sequence = 0;
     std::optional<distributed::PpStageLink::Transfer> pp_recv_transfer;
     std::optional<distributed::PpStageLink::Transfer> pp_send_transfer;
@@ -274,6 +275,7 @@ public:
     CudaExecutionView cuda;
     std::optional<ParallelExecution> parallel;
     std::optional<ParallelExecution> ple_parallel;
+    std::optional<ParallelExecution> expert_parallel;
     Resources resources;
     std::unique_ptr<PlePipeline> host_ple;
     CudaCompletionEvent ple_inputs, ple_ready, draft_copied;

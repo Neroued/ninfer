@@ -197,8 +197,7 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.kv_cache,
             o.purpose,
             o.context_cache.enabled,
-            o.use_cuda_graph && profile.local.pp_size == 1 &&
-                profile.local.ep_size <= profile.local.size,
+            o.use_cuda_graph && profile.local.pp_size == 1,
             o.observability.gpu_timing,
             o.speculative.length_policy,
             o.linear_state_dtype};

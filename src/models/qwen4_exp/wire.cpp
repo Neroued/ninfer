@@ -147,6 +147,7 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings&, std
                 out.u8(5);
                 out.boolean(v.auto_retire);
                 out.u32(v.domain_max_tokens);
+                out.u32(v.rounds);
             }
         },
         work.operation);
@@ -219,6 +220,7 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         ZeroSourceWork v;
         v.auto_retire       = in.boolean();
         v.domain_max_tokens = in.u32();
+        v.rounds            = std::max<std::uint32_t>(1U, in.u32());
         work.operation      = v;
         break;
     }

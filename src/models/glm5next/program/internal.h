@@ -55,7 +55,8 @@ struct ComputeFrame {
     bool sequence = false, timed_prefill = false, counts_pending = false;
     bool head_ready     = false;
     bool release_vision = false;
-    bool zero_source    = false;
+    bool zero_source                 = false;
+    std::uint32_t zero_source_rounds = 1;
     bool score_ready    = false;
     bool decision_primed = false;
 

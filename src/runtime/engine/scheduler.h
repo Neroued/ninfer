@@ -133,7 +133,8 @@ public:
 
     template <class Slots, class Eligible>
     void build_control_membership(const Slots& slots, Eligible eligible,
-                                  ControlMembership& membership) const {
+                                  ControlMembership& membership,
+                                  bool single_row_multi_token = false) const {
         membership.clear();
         for (std::size_t lane = 0; lane < slots.size(); ++lane) {
             const auto& request = slots[lane];
@@ -150,6 +151,8 @@ public:
                 membership.tokens.reserve(std::size_t(membership.row_stride) * slots.size());
             } else if (control.size() != membership.row_stride) {
                 continue;
+            } else if (single_row_multi_token && membership.row_stride > 1) {
+                break;
             }
             membership.lanes.push_back(static_cast<std::uint32_t>(lane));
             membership.sequences.push_back(*request->sequence);

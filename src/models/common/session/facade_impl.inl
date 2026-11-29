@@ -570,8 +570,9 @@ SessionFacade<E, P, Impl>::start_control(std::span<const SequenceHandle> m,
 
 template <class E, class P, class Impl>
 std::optional<runtime::ExecutionTicket>
-SessionFacade<E, P, Impl>::start_zero_source(bool auto_retire, std::uint32_t domain_max_tokens) {
-    return impl_->start_zero_source(auto_retire, domain_max_tokens);
+SessionFacade<E, P, Impl>::start_zero_source(bool auto_retire, std::uint32_t domain_max_tokens,
+                                             std::uint32_t rounds) {
+    return impl_->start_zero_source(auto_retire, domain_max_tokens, rounds);
 }
 
 template <class E, class P, class Impl>

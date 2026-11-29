@@ -256,6 +256,97 @@ void test_decoupled_kv_context_plane() {
             "PhysicalPoolBacking multi-tier token accounting mismatch");
 }
 
+void test_unbound_isolation_rebalance_stale_free_and_queue_helpers() {
+    using Clock = std::chrono::steady_clock;
+    // 1. Unbound request on domain 0 rebalanced to domain 1 must ignore stale on_resident_freed
+    //    from failed replica 0.
+    {
+        const std::vector<ReplicaTopologyDescriptor> descs{
+            {0, 0, 0, 1, false},
+            {1, 1, 1, 1, false},
+        };
+        ClusterRouter router(descs, 4);
+        const auto d1 = router.admit_and_route({1, 64, 16, false, {}});
+        require(d1.kind == RouteOutcomeKind::Assigned, "req 1 should assign");
+        const auto failed_dom = d1.domain_id;
+        const auto failed_rep = d1.replica_id;
+        const auto healthy_rep = 1U - failed_rep;
+
+        const auto iso = router.isolate_failure_domain(failed_dom, "link down");
+        require(iso.newly_isolated && !iso.cluster_unavailable, "expected clean isolation");
+        require(iso.failed_bound_requests.empty() && iso.requeued_unbound_requests.empty() &&
+                    iso.rebalanced_dispatches.size() == 1 &&
+                    iso.rebalanced_dispatches[0].request_id == 1 &&
+                    iso.rebalanced_dispatches[0].replica_id == healthy_rep,
+                "unbound request did not rebalance cleanly onto surviving replica");
+
+        // Stale cleanup callback from failed replica MUST NOT corrupt healthy replica's slot.
+        const auto stale = router.on_resident_freed(failed_rep, 1, true);
+        require(stale.action == SlotReleaseAction::None, "stale free unexpectedly dispatched");
+        require(router.stats().active_outstanding == 1 && router.stats().active_resident == 1,
+                "stale on_resident_freed corrupted healthy replica accounting");
+
+        // Legitimate free from healthy replica drains cleanly.
+        const auto clean = router.on_resident_freed(healthy_rep, 1, true);
+        require(clean.action == SlotReleaseAction::None && router.stats().active_outstanding == 0 &&
+                    router.stats().active_resident == 0,
+                "healthy replica free failed to drain");
+    }
+
+    // 2. When surviving domain is full, unbound requests on isolated domain return in
+    //    requeued_unbound_requests; earliest_queued_deadline() and dispatch_ready_queued() work.
+    {
+        const std::vector<ReplicaTopologyDescriptor> descs{
+            {0, 0, 0, 1, false},
+            {1, 1, 1, 1, false},
+        };
+        ClusterRouter router(descs, 4);
+        const auto d1 = router.admit_and_route({10, 64, 16, false, {}});
+        const auto d2 = router.admit_and_route({11, 64, 16, false, {}});
+        require(d1.kind == RouteOutcomeKind::Assigned && d2.kind == RouteOutcomeKind::Assigned &&
+                    d1.replica_id != d2.replica_id,
+                "expected both replicas filled");
+        const auto survive_rep = d1.replica_id;
+        const auto fail_dom    = d2.domain_id;
+        router.mark_bound(10); // Bind replica d1, leave req 11 unbound on d2.
+
+        const auto dl = Clock::now() + std::chrono::milliseconds(50);
+        require(router.admit_and_route({12, 64, 16, false, {}, dl}).kind == RouteOutcomeKind::Queued,
+                "req 12 should queue");
+        const auto earliest = router.earliest_queued_deadline();
+        require(earliest.has_value() && *earliest == dl, "earliest_queued_deadline mismatch");
+
+        const auto iso = router.isolate_failure_domain(fail_dom, "power off");
+        require(iso.rebalanced_dispatches.empty() &&
+                    iso.requeued_unbound_requests == std::vector<std::uint64_t>{11},
+                "expected unbound req 11 moved to requeued_unbound_requests when survivor is full");
+
+        // Temporarily mark survivor KV backing saturated so freeing req 10 leaves req 11 queued;
+        // then publish refreshed KV telemetry and verify dispatch_ready_queued() dispatches req 11!
+        cp::PhysicalPoolBacking tight;
+        tight.device = {.capacity_bytes   = 1024,
+                        .used_bytes       = 1024,
+                        .capacity_tokens  = 1024,
+                        .used_tokens      = 1024,
+                        .evictable_tokens = 0};
+        router.update_load_telemetry(survive_rep, {1, 0, 0, tight});
+        const auto freed = router.on_resident_freed(survive_rep, 10, true);
+        require(freed.action == SlotReleaseAction::None,
+                "saturated KV backing should defer dispatch until telemetry recovers");
+        cp::PhysicalPoolBacking recovered;
+        recovered.device = {.capacity_bytes   = 1024,
+                            .used_bytes       = 0,
+                            .capacity_tokens  = 1024,
+                            .used_tokens      = 0,
+                            .evictable_tokens = 0};
+        router.update_load_telemetry(survive_rep, {0, 0, 0, recovered});
+        const auto dispatches = router.dispatch_ready_queued();
+        require(dispatches.size() == 1 && dispatches[0].action == SlotReleaseAction::DispatchQueued &&
+                    dispatches[0].request_id == 11 && dispatches[0].replica_id == survive_rep,
+                "dispatch_ready_queued did not dispatch requeued unbound req 11");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -264,6 +355,7 @@ int main() {
         test_off_lock_prefix_hashing_zero_contention();
         test_dual_gates_restore_handoff_bounce_cut_and_isolation();
         test_decoupled_kv_context_plane();
+        test_unbound_isolation_rebalance_stale_free_and_queue_helpers();
         std::cout << "PASS ClusterRouter lock-free cost routing, dual permits, bounce, cut fence, "
                      "isolation, and KV plane\n";
         return 0;

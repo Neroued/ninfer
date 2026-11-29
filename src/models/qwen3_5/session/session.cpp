@@ -390,7 +390,7 @@ std::span<const std::uint32_t> Session::decode_graph_rows() const noexcept {
 }
 
 std::optional<runtime::ExecutionTicket>
-Session::start_zero_source(bool, std::uint32_t) {
+Session::start_zero_source(bool, std::uint32_t, std::uint32_t) {
     throw std::logic_error("Qwen3.5 does not support distributed ZeroSource steps");
 }
 

@@ -5,6 +5,7 @@
 #include "runtime/executor/measurement.h"
 #include "runtime/observability/snapshot.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -149,6 +150,13 @@ private:
             pool.occupied_page_groups = usage.kv_page_groups.at(pool.id);
         const auto ranks = instance_.executor->observations();
         published_snapshot_.ranks.assign(ranks.begin(), ranks.end());
+        for (const auto* peer : coupled_peers_) {
+            const auto peer_ranks = peer->executor->observations();
+            published_snapshot_.ranks.insert(published_snapshot_.ranks.end(), peer_ranks.begin(),
+                                             peer_ranks.end());
+        }
+        std::sort(published_snapshot_.ranks.begin(), published_snapshot_.ranks.end(),
+                  [](const auto& a, const auto& b) { return a.rank < b.rank; });
     }
 
     struct Job {
@@ -163,6 +171,7 @@ private:
     };
 
     void process_measurement(MeasurementRequest& request) noexcept {
+        std::vector<Instance*> measured_peers;
         try {
             while (instance_.session->has_context_operation() ||
                    instance_.executor->has_pending_work()) {
@@ -173,7 +182,19 @@ private:
                 instance_.executor->flush();
                 instance_.executor->wait_for_activity(std::chrono::milliseconds(5));
             }
+            for (auto* peer : coupled_peers_) {
+                while (peer->session->has_context_operation() ||
+                       peer->executor->has_pending_work()) {
+                    while (peer->session->poll()) {}
+                    peer->executor->flush();
+                    peer->executor->wait_for_activity(std::chrono::milliseconds(5));
+                }
+            }
             instance_.executor->measure(request.command);
+            for (auto* peer : coupled_peers_) {
+                peer->executor->measure(request.command);
+                measured_peers.push_back(peer);
+            }
             publish();
             request.completion.set_value(snapshot());
         } catch (...) {
@@ -182,6 +203,15 @@ private:
                 try {
                     instance_.executor->measure({MeasurementAction::Cancel});
                 } catch (...) { instance_.executor->fail("failed to close scoring measurement"); }
+            }
+            for (auto* peer : measured_peers) {
+                if (!peer->executor->failed()) {
+                    try {
+                        peer->executor->measure({MeasurementAction::Cancel});
+                    } catch (...) {
+                        peer->executor->fail("failed to close peer scoring measurement");
+                    }
+                }
             }
             if (instance_.executor->failed()) {
                 instance_.session->fail_all_cleanup();
@@ -229,19 +259,20 @@ private:
                         instance_.executor->fail("scoring execution slot is occupied");
                         throw std::logic_error("scoring execution slot is occupied");
                     }
-                    execution_started      = true;
-                    auto synced_submissions = instance_.executor->compute_submissions();
+                    execution_started = true;
+                    std::vector<std::uint64_t> peer_synced(
+                        coupled_peers_.size(), instance_.executor->compute_submissions());
                     const auto sync_coupled_peers = [&] {
                         const auto cur = instance_.executor->compute_submissions();
-                        while (synced_submissions < cur) {
-                            ++synced_submissions;
-                            for (auto* peer : coupled_peers_) {
-                                (void)peer->session->start_zero_source(true);
-                                peer->executor->flush();
-                            }
-                        }
-                        for (auto* peer : coupled_peers_) {
+                        for (std::size_t i = 0; i < coupled_peers_.size(); ++i) {
+                            auto* peer = coupled_peers_[i];
                             while (peer->session->poll()) {}
+                            while (peer_synced[i] < cur) {
+                                if (!peer->session->start_zero_source(true)) break;
+                                ++peer_synced[i];
+                                peer->executor->flush();
+                                while (peer->session->poll()) {}
+                            }
                             peer->executor->flush();
                         }
                     };

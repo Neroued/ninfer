@@ -500,7 +500,8 @@ public:
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_control(std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t stride);
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
-    start_zero_source(bool auto_retire = true, std::uint32_t domain_max_tokens = 0);
+    start_zero_source(bool auto_retire = true, std::uint32_t domain_max_tokens = 0,
+                      std::uint32_t rounds = 1);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_score(qwen::PreparedPrompt&&,
                                                                       std::uint32_t first_target);
     [[nodiscard]] std::optional<SessionEvent> poll();

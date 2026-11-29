@@ -440,17 +440,20 @@ SessionCore<Traits>::start_control(std::span<const SequenceHandle> members,
 
 template <class Traits>
 std::optional<runtime::ExecutionTicket>
-SessionCore<Traits>::start_zero_source(bool auto_retire, std::uint32_t domain_max_tokens) {
+SessionCore<Traits>::start_zero_source(bool auto_retire, std::uint32_t domain_max_tokens,
+                                       std::uint32_t rounds) {
     if constexpr (!Traits::kSupportsZeroSource) {
         (void)auto_retire;
         (void)domain_max_tokens;
+        (void)rounds;
         throw std::logic_error(std::string(Traits::kModelName) +
                                " does not support distributed ZeroSource steps");
     } else {
         auto reservation = executor->try_reserve(runtime::FrameKind::Compute);
         if (!reservation) return {};
         try {
-            auto work         = Traits::make_zero_source_work(auto_retire, domain_max_tokens);
+            auto work = Traits::make_zero_source_work(auto_retire, domain_max_tokens,
+                                                      std::max<std::uint32_t>(1U, rounds));
             const auto ticket = executor->submit(std::move(*reservation), std::move(work));
             zero_source_tickets.push_back(ticket);
             return ticket;

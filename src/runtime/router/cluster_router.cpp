@@ -334,7 +334,8 @@ SlotReleaseResult ClusterRouter::on_resident_freed(std::uint32_t replica_id,
     auto& replica = replicas_[rep_it->second];
 
     const auto req_it = requests_.find(request_id);
-    if (req_it != requests_.end()) {
+    if (req_it != requests_.end() && req_it->second.replica_id == replica_id &&
+        req_it->second.phase != RequestPhase::Queued) {
         if (replica.assigned_slots > 0) --replica.assigned_slots;
         if (active_resident_ > 0) --active_resident_;
         if (release_outstanding) {
@@ -399,6 +400,32 @@ ClusterRouter::expire_queued(std::chrono::steady_clock::time_point now) {
         }
     }
     return expired;
+}
+
+std::optional<std::chrono::steady_clock::time_point>
+ClusterRouter::earliest_queued_deadline() const {
+    std::lock_guard lock(mutex_);
+    std::optional<std::chrono::steady_clock::time_point> earliest;
+    for (const auto id : central_queue_) {
+        const auto it = requests_.find(id);
+        if (it == requests_.end()) continue;
+        const auto dl = it->second.desc.deadline;
+        if (dl == std::chrono::steady_clock::time_point{}) continue;
+        if (!earliest || dl < *earliest) earliest = dl;
+    }
+    return earliest;
+}
+
+std::vector<SlotReleaseResult> ClusterRouter::dispatch_ready_queued() {
+    std::lock_guard lock(mutex_);
+    std::vector<SlotReleaseResult> dispatched;
+    const auto res_cap = healthy_residency_capacity_locked();
+    while (!stopping_ && active_resident_ < res_cap && !central_queue_.empty()) {
+        auto next = dispatch_next_queued_locked(0);
+        if (next.action != SlotReleaseAction::DispatchQueued) break;
+        dispatched.push_back(next);
+    }
+    return dispatched;
 }
 
 std::uint64_t ClusterRouter::begin_submission_cut() {
@@ -486,6 +513,11 @@ ClusterRouter::isolate_failure_domain(std::uint32_t failure_domain_id, std::stri
             if (dispatched.action != SlotReleaseAction::DispatchQueued) break;
             result.rebalanced_dispatches.push_back(dispatched);
         }
+    }
+    for (const auto id : unbound_to_rebalance) {
+        const auto it = requests_.find(id);
+        if (it != requests_.end() && it->second.phase == RequestPhase::Queued)
+            result.requeued_unbound_requests.push_back(id);
     }
     return result;
 }

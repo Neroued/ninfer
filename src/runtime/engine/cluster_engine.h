@@ -81,6 +81,7 @@ public:
             for (auto* rep : reps) {
                 typename ReplicaCore::ReplicaHostHooks hooks;
                 hooks.replica_id = rep->replica_id;
+                hooks.coupled_ep = coupled_ep;
                 if (!instance_.context_capacities.empty()) {
                     std::vector<std::uint32_t> replica_ranks;
                     for (const auto& rd : rep->executor->rank_descriptions())
@@ -94,6 +95,10 @@ public:
                     }
                 }
                 hooks.on_bound = [this](std::uint32_t, std::uint64_t req_id) {
+                    {
+                        std::lock_guard lock(state_mutex_);
+                        unbound_requests_.erase(req_id);
+                    }
                     router_->mark_bound(req_id);
                 };
                 hooks.on_freed = [this](std::uint32_t rep_id, std::uint64_t req_id,
@@ -102,14 +107,17 @@ public:
                 };
                 hooks.on_restore_waiting = [this](std::uint32_t rep_id, std::uint32_t count) {
                     router_->set_local_restore_waiting(rep_id, count);
+                    if (router_->stats().central_queued > 0) try_dispatch_central_queue();
                 };
                 hooks.on_telemetry =
                     [this](std::uint32_t rep_id, const ReplicaLoadTelemetry& load,
                            const std::optional<context_plane::ReplicaPrefixSummary>& summary) {
                         router_->update_load_telemetry(rep_id, load);
                         if (summary) router_->update_prefix_summary(*summary);
+                        if (router_->stats().central_queued > 0) try_dispatch_central_queue();
                     };
                 hooks.on_wake_domain = [this, domain_id]() {
+                    if (!domains_alive_.load(std::memory_order_acquire)) return;
                     auto it = domains_.find(domain_id);
                     if (it != domains_.end()) it->second->wake();
                 };
@@ -132,6 +140,26 @@ public:
             cfg.on_isolated = [this](const FailureDomainIsolationResult& res) {
                 on_failure_domain_isolated(res);
             };
+            cfg.on_drop_dispatch = [this](std::shared_ptr<Request>& req) {
+                if (!req) return;
+                {
+                    std::lock_guard lock(state_mutex_);
+                    unbound_requests_.erase(req->id);
+                    request_location_.erase(req->id);
+                }
+                fail_queued_request(
+                    req, std::make_exception_ptr(RequestError(
+                             RequestErrorKind::Unavailable, "inference engine is shutting down")));
+            };
+            cfg.on_stop = [](std::span<std::unique_ptr<ReplicaCore>> rs) {
+                for (auto& r : rs) r->on_domain_failed("inference engine is shutting down");
+            };
+            if (domains_.empty()) {
+                cfg.next_external_deadline = [this]() {
+                    return router_->earliest_queued_deadline();
+                };
+                cfg.on_external_tick = [this]() { expire_central_queue(); };
+            }
 
             auto dom = std::make_unique<Domain>(cfg, std::move(domain_replicas), router_.get());
             dom->run_on_reactor([](std::span<std::unique_ptr<ReplicaCore>> rs,
@@ -145,6 +173,8 @@ public:
 
     ~ClusterEngineCore() noexcept {
         request_stop();
+        for (auto& [id, dom] : domains_) dom->stop_and_join();
+        domains_alive_.store(false, std::memory_order_release);
         domains_.clear();
     }
 
@@ -157,21 +187,24 @@ public:
 
     void request_stop() noexcept {
         {
-            std::lock_guard lock(state_mutex_);
-            stopping_ = true;
+            std::lock_guard slock(state_mutex_);
+            std::lock_guard clock(cut_mutex_);
+            stopping_.store(true, std::memory_order_release);
         }
         router_->request_stop();
         cut_cv_.notify_all();
         for (auto& [id, dom] : domains_) dom->request_stop();
-        // Fail any still-centrally-queued requests immediately.
-        std::unordered_map<std::uint64_t, std::shared_ptr<Request>> queued;
+        // Fail any still-centrally-queued or unbound requests immediately.
+        std::unordered_map<std::uint64_t, std::shared_ptr<Request>> queued, unbound;
         {
             std::lock_guard lock(state_mutex_);
             queued.swap(queued_requests_);
+            unbound.swap(unbound_requests_);
         }
         const auto err = std::make_exception_ptr(
             RequestError(RequestErrorKind::Unavailable, "inference engine is shutting down"));
         for (auto& [req_id, req] : queued) fail_queued_request(req, err);
+        for (auto& [req_id, req] : unbound) fail_queued_request(req, err);
     }
 
     Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary, double prepare_seconds,
@@ -219,10 +252,11 @@ public:
                 throw RequestError(RequestErrorKind::QueueTimeout,
                                    "inference request expired while waiting at measurement cut");
             }
+            expire_central_queue();
             RouteDecision decision;
             {
                 std::lock_guard lock(state_mutex_);
-                if (stopping_) {
+                if (stopping_.load(std::memory_order_acquire)) {
                     throw RequestError(RequestErrorKind::Unavailable,
                                        "inference engine is unavailable");
                 }
@@ -231,17 +265,19 @@ public:
                     queued_requests_.emplace(request_id, request);
                 } else if (decision.kind == RouteOutcomeKind::Assigned) {
                     request_location_[request_id] = {decision.domain_id, decision.replica_id};
+                    unbound_requests_.emplace(request_id, request);
                 }
             }
             if (decision.kind == RouteOutcomeKind::CutBlocked) {
                 std::unique_lock lock(cut_mutex_);
                 if (!cut_cv_.wait_until(lock, pending_deadline, [&] {
-                        return stopping_ || !cut_active_.load(std::memory_order_acquire);
+                        return stopping_.load(std::memory_order_acquire) ||
+                               !cut_active_.load(std::memory_order_acquire);
                     })) {
                     throw RequestError(RequestErrorKind::QueueTimeout,
                                        "inference request expired at a measurement boundary");
                 }
-                if (stopping_) {
+                if (stopping_.load(std::memory_order_acquire)) {
                     throw RequestError(RequestErrorKind::Unavailable,
                                        "inference engine is unavailable");
                 }
@@ -256,6 +292,8 @@ public:
             }
             if (decision.kind == RouteOutcomeKind::Assigned) {
                 domains_.at(decision.domain_id)->dispatch(decision.replica_id, request);
+            } else if (decision.kind == RouteOutcomeKind::Queued && !domains_.empty()) {
+                domains_.begin()->second->wake();
             }
             return Submission(*this, std::move(request));
         }
@@ -474,8 +512,7 @@ public:
     }
 
     [[nodiscard]] bool is_available() const {
-        std::lock_guard lock(state_mutex_);
-        return !stopping_ && router_->stats().healthy_replicas > 0;
+        return !stopping_.load(std::memory_order_acquire) && router_->stats().healthy_replicas > 0;
     }
 
     [[nodiscard]] EngineSnapshot measure(MeasurementCommand command) {
@@ -483,13 +520,19 @@ public:
         if (!is_available()) throw std::runtime_error("inference engine is unavailable");
 
         // SubmissionCutFence: block new admissions cleanly while pre-cut work drains.
-        cut_active_.store(true, std::memory_order_release);
+        {
+            std::lock_guard lock(cut_mutex_);
+            cut_active_.store(true, std::memory_order_release);
+        }
         (void)router_->begin_submission_cut();
         struct CutGuard {
             ClusterEngineCore* self;
             ~CutGuard() {
                 self->router_->end_submission_cut();
-                self->cut_active_.store(false, std::memory_order_release);
+                {
+                    std::lock_guard lock(self->cut_mutex_);
+                    self->cut_active_.store(false, std::memory_order_release);
+                }
                 self->cut_cv_.notify_all();
             }
         } guard{this};
@@ -511,16 +554,36 @@ public:
                 if (all_idle) break;
             }
             std::unique_lock lock(cut_mutex_);
-            cut_cv_.wait_for(lock, std::chrono::milliseconds(2));
+            cut_cv_.wait_for(lock, std::chrono::milliseconds(2), [&] {
+                return stopping_.load(std::memory_order_acquire) || router_->is_pre_cut_drained();
+            });
         }
 
         if (command.action == MeasurementAction::ResetStartup) wall_tracker_->reset();
-        for (auto& [dom_id, dom] : domains_) {
-            if (dom->failed()) continue;
-            dom->run_on_reactor([&](std::span<std::unique_ptr<ReplicaCore>> rs,
-                                    const domain::DomainPlannerStats&) {
-                for (auto& r : rs) (void)r->measure_on_reactor(command);
-            });
+        std::vector<Domain*> opened;
+        try {
+            for (auto& [dom_id, dom] : domains_) {
+                if (dom->failed()) continue;
+                dom->run_on_reactor([&](std::span<std::unique_ptr<ReplicaCore>> rs,
+                                        const domain::DomainPlannerStats&) {
+                    for (auto& r : rs) (void)r->measure_on_reactor(command);
+                });
+                if (command.action == MeasurementAction::Begin) opened.push_back(dom.get());
+            }
+        } catch (...) {
+            if (command.action == MeasurementAction::Begin) {
+                for (auto* dom : opened) {
+                    if (dom->failed()) continue;
+                    try {
+                        dom->run_on_reactor([](std::span<std::unique_ptr<ReplicaCore>> rs,
+                                               const domain::DomainPlannerStats&) {
+                            for (auto& r : rs)
+                                (void)r->measure_on_reactor({MeasurementAction::Cancel});
+                        });
+                    } catch (...) {}
+                }
+            }
+            throw;
         }
         return snapshot();
     }
@@ -551,6 +614,13 @@ private:
         req->cv.notify_all();
     }
 
+    void notify_cut_if_drained() noexcept {
+        if (cut_active_.load(std::memory_order_acquire) && router_->is_pre_cut_drained()) {
+            std::lock_guard lock(cut_mutex_);
+            cut_cv_.notify_all();
+        }
+    }
+
     void expire_central_queue() {
         const auto expired_ids = router_->expire_queued(Clock::now());
         if (expired_ids.empty()) return;
@@ -568,21 +638,65 @@ private:
         const auto err = std::make_exception_ptr(RequestError(
             RequestErrorKind::QueueTimeout, "inference request expired while waiting in queue"));
         for (auto& req : expired) fail_queued_request(req, err);
+        notify_cut_if_drained();
+    }
+
+    void try_dispatch_central_queue() {
+        expire_central_queue();
+        std::vector<std::tuple<std::uint32_t, std::uint32_t, std::shared_ptr<Request>>> dispatches;
+        {
+            std::lock_guard lock(state_mutex_);
+            const auto ready = router_->dispatch_ready_queued();
+            for (const auto& res : ready) {
+                if (res.action != SlotReleaseAction::DispatchQueued) continue;
+                auto it = queued_requests_.find(res.request_id);
+                if (it != queued_requests_.end()) {
+                    auto req = std::move(it->second);
+                    queued_requests_.erase(it);
+                    request_location_[res.request_id] = {res.domain_id, res.replica_id};
+                    unbound_requests_[res.request_id] = req;
+                    dispatches.emplace_back(res.domain_id, res.replica_id, std::move(req));
+                }
+            }
+        }
+        for (auto& [dom_id, rep_id, req] : dispatches) {
+            auto dom = domains_.find(dom_id);
+            if (dom != domains_.end()) dom->second->dispatch(rep_id, std::move(req));
+        }
     }
 
     void on_failure_domain_isolated(const FailureDomainIsolationResult& isolated) {
         std::vector<std::tuple<std::uint32_t, std::uint32_t, std::shared_ptr<Request>>> dispatches;
         {
             std::lock_guard lock(state_mutex_);
-            for (auto id : isolated.failed_bound_requests) request_location_.erase(id);
+            for (auto id : isolated.failed_bound_requests) {
+                request_location_.erase(id);
+                unbound_requests_.erase(id);
+            }
+            for (auto id : isolated.requeued_unbound_requests) {
+                request_location_.erase(id);
+                auto uit = unbound_requests_.find(id);
+                if (uit != unbound_requests_.end()) {
+                    queued_requests_.emplace(id, std::move(uit->second));
+                    unbound_requests_.erase(uit);
+                }
+            }
             for (const auto& rebal : isolated.rebalanced_dispatches) {
                 if (rebal.action != SlotReleaseAction::DispatchQueued) continue;
-                auto it = queued_requests_.find(rebal.request_id);
-                if (it != queued_requests_.end()) {
+                std::shared_ptr<Request> req;
+                if (auto qit = queued_requests_.find(rebal.request_id);
+                    qit != queued_requests_.end()) {
+                    req = std::move(qit->second);
+                    queued_requests_.erase(qit);
+                } else if (auto uit = unbound_requests_.find(rebal.request_id);
+                           uit != unbound_requests_.end()) {
+                    req = std::move(uit->second);
+                    unbound_requests_.erase(uit);
+                }
+                if (req) {
                     request_location_[rebal.request_id] = {rebal.domain_id, rebal.replica_id};
-                    dispatches.emplace_back(rebal.domain_id, rebal.replica_id,
-                                            std::move(it->second));
-                    queued_requests_.erase(it);
+                    unbound_requests_[rebal.request_id] = req;
+                    dispatches.emplace_back(rebal.domain_id, rebal.replica_id, std::move(req));
                 }
             }
         }
@@ -600,9 +714,7 @@ private:
                 RequestErrorKind::Unavailable, "all inference replicas are unavailable"));
             for (auto& [id, req] : queued) fail_queued_request(req, err);
         }
-        if (cut_active_.load(std::memory_order_acquire) && router_->is_pre_cut_drained()) {
-            cut_cv_.notify_all();
-        }
+        notify_cut_if_drained();
     }
 
     void on_replica_slot_freed(std::uint32_t replica_id, std::uint64_t request_id,
@@ -612,7 +724,13 @@ private:
         std::uint32_t target_replica = 0;
         {
             std::lock_guard lock(state_mutex_);
-            if (release_outstanding) request_location_.erase(request_id);
+            if (release_outstanding) {
+                auto loc = request_location_.find(request_id);
+                if (loc != request_location_.end() && loc->second.second == replica_id) {
+                    request_location_.erase(loc);
+                    unbound_requests_.erase(request_id);
+                }
+            }
             const auto res =
                 router_->on_resident_freed(replica_id, request_id, release_outstanding);
             if (res.action == SlotReleaseAction::DispatchQueued) {
@@ -622,7 +740,8 @@ private:
                     queued_requests_.erase(it);
                     target_domain                      = res.domain_id;
                     target_replica                     = res.replica_id;
-                    request_location_[res.request_id] = {target_domain, target_replica};
+                    request_location_[res.request_id]  = {target_domain, target_replica};
+                    unbound_requests_[res.request_id]  = next_req;
                 }
             }
         }
@@ -630,9 +749,7 @@ private:
             auto dom = domains_.find(target_domain);
             if (dom != domains_.end()) dom->second->dispatch(target_replica, std::move(next_req));
         }
-        if (cut_active_.load(std::memory_order_acquire) && router_->is_pre_cut_drained()) {
-            cut_cv_.notify_all();
-        }
+        notify_cut_if_drained();
     }
 
     void cancel_or_abandon(const std::shared_ptr<Request>& request) noexcept {
@@ -654,8 +771,7 @@ private:
         }
         if (cancelled_queued) {
             complete_queued_cancelled(cancelled_queued);
-            if (cut_active_.load(std::memory_order_acquire) && router_->is_pre_cut_drained())
-                cut_cv_.notify_all();
+            notify_cut_if_drained();
             return;
         }
         if (loc) {
@@ -704,8 +820,10 @@ private:
 
     mutable std::mutex state_mutex_;
     std::unordered_map<std::uint64_t, std::shared_ptr<Request>> queued_requests_;
+    std::unordered_map<std::uint64_t, std::shared_ptr<Request>> unbound_requests_;
     std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> request_location_;
-    bool stopping_ = false;
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> domains_alive_{true};
 
     std::mutex measure_mutex_;
     std::mutex cut_mutex_;

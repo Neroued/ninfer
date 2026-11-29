@@ -452,7 +452,8 @@ runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame(Comput
             throw std::logic_error(
                 "GLM5Next ZeroSourceWork requires a coupled-EP DistributedMoeBackend");
         }
-        run_distributed_moe_zero_source(f.domain_max_tokens);
+        for (std::uint32_t r = 0; r < f.zero_source_rounds; ++r)
+            run_distributed_moe_zero_source(f.domain_max_tokens);
         compute_done.record(cuda.stream());
         if (std::get<ZeroSourceWork>(f.request.work.operation).auto_retire)
             return ForwardStepOutcome::AutoRetire;

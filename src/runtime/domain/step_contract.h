@@ -41,6 +41,7 @@ struct PrefillOffer {
 
 struct ControlOffer {
     std::uint32_t runnable_rows = 0;
+    std::uint32_t traversals    = 1;
     bool exclusive_phase        = true;
     std::vector<std::uint64_t> sequence_ids;
 };
@@ -93,7 +94,9 @@ struct ReplicaStepDecision {
     // Upper bound on tokens any single replica in this coupled domain may submit in this step
     // (0 = unspecified / full cfg.max_local_tokens). Allows ZeroSource & hybrid peers to size
     // L2 device-driven MoE receive buffers tightly without Host sync.
-    std::uint32_t domain_max_tokens    = 0;
+    std::uint32_t domain_max_tokens = 0;
+    // Number of model traversals for coupled-EP Control / matching ZeroSource rounds.
+    std::uint32_t control_rounds = 1;
     // True for lightweight ZeroSource service steps (direct DeviceRetired with zero Commit RTT).
     bool auto_retire = false;
     // True when this decision belongs to a coupled EP domain (guarantees ZeroSource fallback if

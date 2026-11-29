@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -103,6 +104,22 @@ struct InferenceInstance : StartupMemorySummary {
     [[nodiscard]] bool is_cluster() const noexcept { return replicas.size() > 1; }
 
     ~InferenceInstance() {
+        if (replicas.size() > 1) {
+            std::vector<std::thread> drainers;
+            drainers.reserve(replicas.size());
+            for (auto& rep : replicas) {
+                if (rep && rep->executor) {
+                    drainers.emplace_back([exec = rep->executor.get()] {
+                        try {
+                            exec->bind_to_current_thread();
+                            exec->drain();
+                        } catch (...) {}
+                    });
+                }
+            }
+            for (auto& t : drainers)
+                if (t.joinable()) t.join();
+        }
         replicas.clear();
         if (executor) {
             try {

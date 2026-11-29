@@ -485,6 +485,63 @@ void test_execution_domain_reactor_end_to_end() {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     require(domain.failed() && !router.is_replica_healthy(0) && !router.is_replica_healthy(3),
             "ExecutionDomain failure did not isolate failure domain in ClusterRouter");
+
+    // 4. Stopping the domain must reject subsequent barrier commands instead of deadlocking.
+    domain.stop_and_join();
+    bool threw_after_stop = false;
+    try {
+        domain.run_on_reactor(
+            [](std::span<std::unique_ptr<SimReplicaOwner>>, const DomainPlannerStats&) {});
+    } catch (const std::runtime_error&) { threw_after_stop = true; }
+    require(threw_after_stop, "run_on_reactor after stop_and_join did not reject cleanly");
+}
+
+void test_coupled_ep_multi_traversal_control_lockstep() {
+    DomainPlannerConfig cfg;
+    cfg.replica_count = 2;
+    cfg.pp_size       = 1;
+    cfg.coupled_ep    = true;
+    DomainStepPlanner planner(cfg);
+
+    // 1. Replica 0 needs 3 control traversals, Replica 1 is idle -> ZeroSource gets control_rounds=3.
+    {
+        std::vector<ReplicaStepOffer> offers(2);
+        offers[0].replica_id         = 0;
+        offers[0].free_compute_slots = 1;
+        offers[0].control            = ControlOffer{.runnable_rows = 1, .traversals = 3};
+        offers[1].replica_id         = 1;
+        offers[1].free_compute_slots = 1;
+
+        const auto plan = planner.plan_step(offers);
+        require(plan.has_value(), "expected coupled-EP control plan");
+        require(plan->decisions[0].mode == StepMode::Control &&
+                    plan->decisions[0].control_rounds == 3,
+                "active control replica did not keep control_rounds=3");
+        require(plan->decisions[1].mode == StepMode::ZeroSource &&
+                    plan->decisions[1].auto_retire && plan->decisions[1].control_rounds == 3,
+                "idle coupled-EP peer did not get matching ZeroSource control_rounds=3");
+    }
+
+    // 2. Mismatched control traversal counts (3 vs 2) -> Replica 0 executes Control(3) while
+    //    Replica 1 defers to ZeroSource(3) so collective round counts match identically.
+    {
+        std::vector<ReplicaStepOffer> offers(2);
+        offers[0].replica_id         = 0;
+        offers[0].free_compute_slots = 1;
+        offers[0].control            = ControlOffer{.runnable_rows = 1, .traversals = 3};
+        offers[1].replica_id         = 1;
+        offers[1].free_compute_slots = 1;
+        offers[1].control            = ControlOffer{.runnable_rows = 1, .traversals = 2};
+
+        const auto plan = planner.plan_step(offers);
+        require(plan.has_value(), "expected coupled-EP mismatched control plan");
+        require(plan->decisions[0].mode == StepMode::Control &&
+                    plan->decisions[0].control_rounds == 3,
+                "primary control replica should run 3 traversals");
+        require(plan->decisions[1].mode == StepMode::ZeroSource &&
+                    plan->decisions[1].auto_retire && plan->decisions[1].control_rounds == 3,
+                "mismatched control peer should defer to matching ZeroSource(3)");
+    }
 }
 
 } // namespace
@@ -493,6 +550,7 @@ int main() {
     try {
         test_heterogeneous_4replica_decode_and_hybrid_gates();
         test_pp_micro_batch_splitter();
+        test_coupled_ep_multi_traversal_control_lockstep();
         test_execution_domain_reactor_end_to_end();
         std::cout << "PASS DomainStepPlanner, PP micro-batches, and ExecutionDomain Reactor\n";
         return 0;

@@ -94,6 +94,7 @@ struct ZeroSourceWork {
     bool auto_retire                = true;
     PhysicalBatchShape shape{};
     std::uint32_t domain_max_tokens = 0;
+    std::uint32_t rounds            = 1;
 };
 
 struct Work {

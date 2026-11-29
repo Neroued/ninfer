@@ -107,6 +107,9 @@ struct FailureDomainIsolationResult {
     bool newly_isolated = false;
     // Requests already bound to the failed domain -> must be failed immediately by caller.
     std::vector<std::uint64_t> failed_bound_requests;
+    // Previously assigned-but-unbound requests moved back into central_queue_ (not immediately
+    // re-dispatched because surviving replicas are currently full).
+    std::vector<std::uint64_t> requeued_unbound_requests;
     // Previously assigned-but-unbound or re-queued requests that were re-dispatched onto
     // surviving healthy replicas during isolation!
     std::vector<SlotReleaseResult> rebalanced_dispatches;
@@ -176,6 +179,14 @@ public:
     // Expires centrally queued requests past `now`, returning their IDs and releasing permits.
     [[nodiscard]] std::vector<std::uint64_t>
     expire_queued(std::chrono::steady_clock::time_point now);
+
+    // Earliest pending deadline across all centrally queued requests (nullopt if queue empty).
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+    earliest_queued_deadline() const;
+
+    // Retries dispatching centrally queued requests after telemetry/restore-waiting updates free
+    // up placement eligibility on surviving replicas.
+    [[nodiscard]] std::vector<SlotReleaseResult> dispatch_ready_queued();
 
     // SubmissionCutFence (measurement boundary without blocking pre-cut drain):
     //  - `begin_submission_cut()` freezes new admissions (returning CutBlocked) while recording

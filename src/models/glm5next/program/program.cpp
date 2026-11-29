@@ -164,9 +164,10 @@ RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTy
     f->request    = request;
     f->retirement = request.command;
     if (const auto* z = std::get_if<ZeroSourceWork>(&request.work.operation)) {
-        f->zero_source       = true;
-        f->domain_max_tokens = z->domain_max_tokens;
-        live_compute         = f.get();
+        f->zero_source        = true;
+        f->domain_max_tokens  = z->domain_max_tokens;
+        f->zero_source_rounds = std::max<std::uint32_t>(1U, z->rounds);
+        live_compute          = f.get();
         return f;
     }
     if (const auto* fw = std::get_if<ForwardWork>(&request.work.operation))

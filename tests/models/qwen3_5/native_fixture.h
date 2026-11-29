@@ -61,6 +61,10 @@ public:
         if (committed) committed(ticket, *description);
     }
 
+    [[nodiscard]] bool can_discard(runtime::ExecutionTicket ticket) const {
+        return implementation.can_discard(ticket);
+    }
+
     void discard(runtime::ExecutionTicket ticket, runtime::CommandSequence command) {
         implementation.discard(ticket, command);
     }

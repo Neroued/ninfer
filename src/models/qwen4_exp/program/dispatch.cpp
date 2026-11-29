@@ -15,6 +15,7 @@ RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTy
     if (const auto* z = std::get_if<ZeroSourceWork>(&request.work.operation)) {
         f->zero_source                = true;
         f->domain_max_tokens          = z->domain_max_tokens;
+        f->zero_source_rounds         = std::max<std::uint32_t>(1U, z->rounds);
         live_frames.at(f->frame_slot) = f.get();
         return f;
     }
@@ -64,10 +65,12 @@ RankProgramImpl::advance_compute_frame(ComputeFrame& f, EventQueue& out) {
 
     if (f.zero_source) {
         if (resources.distributed_moe) {
-            for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
-                resources.distributed_moe->execute_zero_source(
-                    i, execution::distributed_moe_inputs(parameters.text.layers[i].moe),
-                    resources.workspace, cuda, f.domain_max_tokens);
+            for (std::uint32_t r = 0; r < f.zero_source_rounds; ++r) {
+                for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
+                    resources.distributed_moe->execute_zero_source(
+                        i, execution::distributed_moe_inputs(parameters.text.layers[i].moe),
+                        resources.workspace, cuda, f.domain_max_tokens);
+            }
         }
         f.compute_done.record(cuda.stream());
         if (std::get<ZeroSourceWork>(f.request.work.operation).auto_retire)

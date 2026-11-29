@@ -367,7 +367,13 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
         has_prefill && consecutive_decode_steps_ >= config_.max_prefill_wait_steps;
 
     if (!control_idx.empty() && !must_decode_for_fairness) {
+        const std::uint32_t target_rounds =
+            std::max<std::uint32_t>(1U, offers[control_idx.front()].control->traversals);
+        for (auto& d : plan.decisions) d.control_rounds = target_rounds;
         for (const auto idx : control_idx) {
+            const std::uint32_t my_rounds =
+                std::max<std::uint32_t>(1U, offers[idx].control->traversals);
+            if (my_rounds != target_rounds) continue;
             auto& d         = plan.decisions[idx];
             d.mode          = StepMode::Control;
             d.auto_retire   = false;

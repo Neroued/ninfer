@@ -83,6 +83,7 @@ public:
 
     struct ReplicaHostHooks {
         std::uint32_t replica_id             = 0;
+        bool coupled_ep                      = false;
         std::uint64_t device_token_capacity  = 0;
         std::function<void(std::uint32_t, std::uint64_t)> on_bound;
         std::function<void(std::uint32_t, std::uint64_t, bool)> on_freed;
@@ -313,11 +314,18 @@ public:
         if (failed()) return false;
         bool progressed = false;
         try {
+            {
+                ExecutionCallScope call(exposure_, CoordinatorCall::Flush);
+                instance_.executor->flush();
+                call.finish();
+            }
             progressed = prepare_step(/*require_boundary_step=*/false, /*hosted_publish=*/true,
                                       hosted_scheduled_revision_);
-            ExecutionCallScope call(exposure_, CoordinatorCall::Flush);
-            instance_.executor->flush();
-            call.finish();
+            if (progressed) {
+                ExecutionCallScope call(exposure_, CoordinatorCall::Flush);
+                instance_.executor->flush();
+                call.finish();
+            }
         } catch (...) {
             log_worker_failure(std::current_exception());
             fail_all(std::current_exception());
@@ -342,14 +350,31 @@ public:
         pref.max_chunk_tokens     = prefill_policy.max_tokens_global;
         pref.chunk_alignment      = prefill_policy.chunk_alignment;
 
-        bool has_ready_prefill = false;
+        bool has_ready_prefill        = false;
+        std::uint32_t ctrl_row_stride = 0;
+        const auto ctrl_chunk         = std::max<std::uint32_t>(1U, prefill_policy.max_tokens_global);
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (!unit_runnable(lane)) continue;
             const auto& req = slots_[lane];
             if (!req || !req->sequence) continue;
             if (req->is_control_ready()) {
-                ++ctrl.runnable_rows;
-                ctrl.sequence_ids.push_back(req->id);
+                if (!req->capture_pending && req->budget) {
+                    const auto span = req->output.pending_control_tokens();
+                    if (!span.empty()) {
+                        const auto stride = static_cast<std::uint32_t>(span.size());
+                        if (!ctrl_row_stride) {
+                            ctrl_row_stride = stride;
+                            ctrl.traversals =
+                                stride > 1U ? (stride + ctrl_chunk - 1U) / ctrl_chunk : 1U;
+                        }
+                        if (stride == ctrl_row_stride &&
+                            !(host_hooks_.coupled_ep && ctrl_row_stride > 1U &&
+                              ctrl.runnable_rows > 0U)) {
+                            ++ctrl.runnable_rows;
+                            ctrl.sequence_ids.push_back(req->id);
+                        }
+                    }
+                }
             } else if (req->is_decode_ready() && !admission_.control_executed()[lane]) {
                 ++dec.runnable_rows;
                 dec.sequence_ids.push_back(req->id);
@@ -398,7 +423,7 @@ public:
             bool submitted = false;
             switch (decision.mode) {
             case domain::StepMode::Control:
-                submitted = (submit_control_step() == StepSubmit::Submitted);
+                submitted = (submit_control_step(decision.coupled_ep) == StepSubmit::Submitted);
                 break;
             case domain::StepMode::Decode: {
                 const DecodeStepHints hints{
@@ -436,8 +461,8 @@ public:
                 break;
             }
             case domain::StepMode::ZeroSource:
-                submitted =
-                    submit_zero_source_step(decision.auto_retire, decision.domain_max_tokens);
+                submitted = submit_zero_source_step(decision.auto_retire, decision.domain_max_tokens,
+                                                    decision.control_rounds);
                 break;
             case domain::StepMode::Idle:
                 break;
@@ -446,7 +471,8 @@ public:
             // capture started a context op), fall back to auto-retire ZeroSource so coupled EP
             // peers never deadlock waiting at the MoE collective.
             if (!submitted && decision.coupled_ep && decision.mode != domain::StepMode::Idle) {
-                submitted = submit_zero_source_step(true, decision.domain_max_tokens);
+                submitted = submit_zero_source_step(true, decision.domain_max_tokens,
+                                                    decision.control_rounds);
             }
             if (submitted) {
                 publish_runtime_stats();
@@ -1943,10 +1969,11 @@ private:
     }
 
     // --- Shared step preparation & submission helpers ---
-    [[nodiscard]] StepSubmit submit_control_step() {
+    [[nodiscard]] StepSubmit submit_control_step(bool single_row_multi_token = false) {
         auto& selected = admission_.control_membership();
         scheduler_.build_control_membership(
-            slots_, [&](std::uint32_t lane) { return unit_runnable(lane); }, selected);
+            slots_, [&](std::uint32_t lane) { return unit_runnable(lane); }, selected,
+            single_row_multi_token);
         if (selected.empty()) return StepSubmit::Empty;
         exposure_.set_work_class(HostWorkClass::Control);
         return start_control(selected) ? StepSubmit::Submitted : StepSubmit::Deferred;
@@ -1996,9 +2023,11 @@ private:
         return admission_.schedule_prefill(*this, token_budget_cap, domain_max_tokens, filter);
     }
 
-    [[nodiscard]] bool submit_zero_source_step(bool auto_retire, std::uint32_t domain_max_tokens) {
+    [[nodiscard]] bool submit_zero_source_step(bool auto_retire, std::uint32_t domain_max_tokens,
+                                               std::uint32_t rounds = 1) {
         ExecutionCallScope call(exposure_);
-        const auto ticket = instance_.session->start_zero_source(auto_retire, domain_max_tokens);
+        const auto ticket =
+            instance_.session->start_zero_source(auto_retire, domain_max_tokens, rounds);
         call.finish();
         if (!ticket) return false;
         ComputeFlight zf;
@@ -2422,7 +2451,9 @@ private:
         for (const auto& request : paused) { release(request); }
         for (const auto& request : residents) { release(request); }
         release(materializing_request);
-        for (const auto& request : pending) { release(request); }
+        if (!host_hooks_.on_bound) {
+            for (const auto& request : pending) { release(request); }
+        }
         for (std::size_t i = 0; i < completions_.size(); ++i)
             release(completions_.at(i).request);
         admission_.resources().release_all(*instance_.session);

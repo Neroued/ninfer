@@ -366,10 +366,11 @@ struct Glm5SessionTraits {
         return {{}, ForwardWork{ForwardKind::Control, SampleKind::None, rows}};
     }
 
-    static Work make_zero_source_work(bool auto_retire, std::uint32_t domain_max_tokens) {
+    static Work make_zero_source_work(bool auto_retire, std::uint32_t domain_max_tokens,
+                                      std::uint32_t rounds = 1) {
         Work work;
-        work.operation =
-            ZeroSourceWork{.auto_retire = auto_retire, .domain_max_tokens = domain_max_tokens};
+        work.operation = ZeroSourceWork{
+            .auto_retire = auto_retire, .domain_max_tokens = domain_max_tokens, .rounds = rounds};
         return work;
     }
 

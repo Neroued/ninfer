@@ -52,12 +52,16 @@ public:
         DomainPlannerConfig planner;
         std::chrono::milliseconds fallback_poll_interval{50};
         std::function<void(const FailureDomainIsolationResult&)> on_isolated;
+        std::function<void(DispatchPayload&)> on_drop_dispatch;
+        std::function<void(std::span<std::unique_ptr<ReplicaOwner>>)> on_stop;
+        std::function<std::optional<Clock::time_point>()> next_external_deadline;
+        std::function<void()> on_external_tick;
     };
 
     ExecutionDomain(Config config, std::vector<std::unique_ptr<ReplicaOwner>> replicas,
                     ClusterRouter* router = nullptr)
-        : config_(config), planner_(config.planner), replicas_(std::move(replicas)),
-          router_(router) {
+        : config_(config), planner_(config.planner), router_(router),
+          replicas_(std::move(replicas)) {
         if (replicas_.size() != config_.planner.replica_count)
             throw std::invalid_argument("ExecutionDomain replica count differs from planner");
         for (std::size_t i = 0; i < replicas_.size(); ++i) {
@@ -72,10 +76,13 @@ public:
         worker_ = std::thread([this] { run_loop(); });
     }
 
-    ~ExecutionDomain() noexcept {
+    ~ExecutionDomain() noexcept { stop_and_join(); }
+
+    void stop_and_join() noexcept {
         request_stop();
         if (worker_.joinable()) worker_.join();
         for (int fd : watched_fds_) reactor_.remove_fd(fd);
+        watched_fds_.clear();
     }
 
     ExecutionDomain(const ExecutionDomain&)            = delete;
@@ -145,9 +152,33 @@ private:
 
     using Command = std::variant<DispatchCmd, CancelCmd, FailCmd, BarrierCmd>;
 
+    void reject_command(Command& cmd) noexcept {
+        std::visit(
+            [&](auto& c) {
+                using T = std::decay_t<decltype(c)>;
+                if constexpr (std::is_same_v<T, DispatchCmd>) {
+                    if (config_.on_drop_dispatch) {
+                        try {
+                            config_.on_drop_dispatch(c.payload);
+                        } catch (...) {}
+                    }
+                } else if constexpr (std::is_same_v<T, BarrierCmd>) {
+                    try {
+                        c.done->set_exception(std::make_exception_ptr(
+                            std::runtime_error("execution domain is shutting down")));
+                    } catch (...) {}
+                }
+            },
+            cmd);
+    }
+
     void enqueue(Command cmd) {
         {
             std::lock_guard lock(inbox_mutex_);
+            if (inbox_closed_) {
+                reject_command(cmd);
+                return;
+            }
             inbox_.push_back(std::move(cmd));
         }
         reactor_.wake();
@@ -161,6 +192,8 @@ private:
 
     void fail_domain(std::string reason) {
         if (failed_.exchange(true, std::memory_order_acq_rel)) return;
+        for (int fd : watched_fds_) reactor_.remove_fd(fd);
+        watched_fds_.clear();
         std::optional<FailureDomainIsolationResult> isolated;
         if (router_) isolated = router_->isolate_failure_domain(config_.failure_domain_id, reason);
         for (auto& r : replicas_) r->on_domain_failed(reason);
@@ -179,8 +212,10 @@ private:
                 [&](auto& c) {
                     using T = std::decay_t<decltype(c)>;
                     if constexpr (std::is_same_v<T, DispatchCmd>) {
-                        if (auto* rep = find_replica(c.replica_id))
-                            rep->on_dispatch(std::move(c.payload));
+                        if (!failed_.load(std::memory_order_acquire)) {
+                            if (auto* rep = find_replica(c.replica_id))
+                                rep->on_dispatch(std::move(c.payload));
+                        }
                     } else if constexpr (std::is_same_v<T, CancelCmd>) {
                         if (auto* rep = find_replica(c.replica_id)) rep->on_cancel(c.request_id);
                     } else if constexpr (std::is_same_v<T, FailCmd>) {
@@ -207,6 +242,7 @@ private:
         try {
             while (!stopping_.load(std::memory_order_acquire)) {
                 bool progressed = drain_inbox();
+                if (config_.on_external_tick) config_.on_external_tick();
 
                 if (!failed_.load(std::memory_order_acquire)) {
                     for (auto& r : replicas_) {
@@ -222,8 +258,13 @@ private:
                     for (std::size_t i = 0; i < replicas_.size(); ++i)
                         offers[i] = replicas_[i]->collect_step_offer();
                     if (const auto plan = planner_.plan_step(offers)) {
-                        for (std::size_t i = 0; i < replicas_.size(); ++i)
+                        for (std::size_t i = 0; i < replicas_.size(); ++i) {
                             replicas_[i]->materialize_and_submit(plan->decisions[i]);
+                            if (replicas_[i]->failed()) {
+                                fail_domain(replicas_[i]->failure_reason());
+                                break;
+                            }
+                        }
                         publish_stats();
                         progressed = true;
                     }
@@ -238,18 +279,34 @@ private:
                         if (!nearest || *dl < *nearest) nearest = *dl;
                     }
                 }
-                if (watched_fds_.empty() && !nearest) {
+                if (config_.next_external_deadline) {
+                    if (const auto dl = config_.next_external_deadline()) {
+                        if (!nearest || *dl < *nearest) nearest = *dl;
+                    }
+                }
+                if (!failed_.load(std::memory_order_acquire) && watched_fds_.empty() && !nearest) {
                     // Local in-process replicas without poll_fd use bounded wakeable wait.
                     nearest = Clock::now() + config_.fallback_poll_interval;
                 }
                 (void)reactor_.wait(nearest);
             }
-            // Drain any remaining barrier commands cleanly on shutdown.
-            (void)drain_inbox();
         } catch (const std::exception& e) {
             fail_domain(e.what());
         } catch (...) {
             fail_domain("unhandled exception in ExecutionDomain reactor");
+        }
+        // Atomically close inbox and fail any remaining pending barriers/dispatches on shutdown.
+        std::deque<Command> remaining;
+        {
+            std::lock_guard lock(inbox_mutex_);
+            inbox_closed_ = true;
+            remaining.swap(inbox_);
+        }
+        for (auto& cmd : remaining) reject_command(cmd);
+        if (!failed_.load(std::memory_order_acquire) && config_.on_stop) {
+            try {
+                config_.on_stop(replicas_);
+            } catch (...) {}
         }
         publish_stats();
         if (router_ && failed_.load(std::memory_order_acquire))
@@ -258,13 +315,14 @@ private:
 
     Config config_;
     DomainStepPlanner planner_;
-    std::vector<std::unique_ptr<ReplicaOwner>> replicas_;
     ClusterRouter* router_ = nullptr;
     EventReactor reactor_;
     std::vector<int> watched_fds_;
+    std::vector<std::unique_ptr<ReplicaOwner>> replicas_;
 
     mutable std::mutex inbox_mutex_;
     std::deque<Command> inbox_;
+    bool inbox_closed_ = false;
 
     mutable std::mutex stats_mutex_;
     DomainPlannerStats published_stats_;

@@ -902,7 +902,7 @@ struct MockSession {
     }
 
     [[nodiscard]] std::optional<ExecutionTicket>
-    start_zero_source(bool auto_retire = true, std::uint32_t = 0) {
+    start_zero_source(bool auto_retire = true, std::uint32_t = 0, std::uint32_t = 1) {
         auto res = exec_->try_reserve(FrameKind::Compute);
         if (!res) return std::nullopt;
         MockWork w;
@@ -1510,6 +1510,59 @@ void test_dp2_real_prefix_affinity_and_eviction() {
               << " verified 3/3 affinity hits (128 tok reused) + empty-summary eviction clear\n";
 }
 
+void test_dp2_central_queue_deadline_expiry() {
+    std::vector<ReplicaInstanceSpec<MockContract>> specs;
+    for (std::uint32_t r = 0; r < 2; ++r) {
+        specs.push_back(ReplicaInstanceSpec<MockContract>{
+            .replica_id        = r,
+            .domain_id         = r,
+            .failure_domain_id = r,
+            .coupled_ep        = false,
+            .pp_size           = 1,
+            .executor          = std::make_unique<MockExecutor>(1, 1, std::chrono::milliseconds(40)),
+            .prepared_session  = MockPreparedSession{1}});
+    }
+    InferenceInstance<MockContract> inst(std::make_shared<MockDefinition>(), MockFrontend{},
+                                         std::move(specs), StartupMemorySummary{});
+    auto opts = make_options(1, 4);
+    ClusterEngineCore<InferenceInstance<MockContract>> cluster(inst, opts,
+                                                               ContextMachineCostModel{});
+    CancellationView no_cancel;
+
+    // Occupy both DP replicas for ~240ms (1 prefill + 5 decode steps * 40ms each).
+    std::vector<decltype(cluster)::Submission> busy;
+    for (int i = 0; i < 2; ++i) {
+        busy.push_back(cluster.submit(MockPrompt{{1, 2, 3, 4}}, PromptSummary{.prompt_tokens = 4},
+                                      0.0, make_req_options(5), OutputConsumerMode::Aggregate, {}));
+    }
+
+    // Submit a 3rd request into the central pending queue with a 35ms deadline. It must expire
+    // promptly via ExecutionDomain's external deadline hook without needing measure().
+    const auto t0 = Clock::now();
+    auto queued = cluster.submit(MockPrompt{{9, 8, 7, 6}}, PromptSummary{.prompt_tokens = 4}, 0.0,
+                                 make_req_options(1), OutputConsumerMode::Aggregate, {},
+                                 t0 + std::chrono::milliseconds(35));
+    bool timed_out = false;
+    try {
+        (void)queued.wait(nullptr, no_cancel);
+    } catch (const RequestError& err) {
+        timed_out = (err.kind() == RequestErrorKind::QueueTimeout);
+    }
+    const auto elapsed_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    require(timed_out, "centrally queued request did not fail with QueueTimeout");
+    require(elapsed_ms < 180.0,
+            "centrally queued request waited for slot release instead of expiring at deadline");
+
+    for (auto& s : busy) {
+        const auto res = s.wait(nullptr, no_cancel);
+        require(res.finish_reason == FinishReason::OutputLimit &&
+                    res.generated_token_ids.size() == 5,
+                "active DP2 request failed after queued request timed out");
+    }
+    std::cout << "[PASS] dp2_central_queue_deadline_expiry: expired_ms=" << elapsed_ms << "\n";
+}
+
 } // namespace
 
 int main() {
@@ -1518,6 +1571,7 @@ int main() {
         test_decoupled_dp2_cluster_engine();
         test_coupled_ep2_cluster_engine();
         test_dp2_real_prefix_affinity_and_eviction();
+        test_dp2_central_queue_deadline_expiry();
         std::cout << "ALL CLUSTER ENGINE TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {

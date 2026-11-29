@@ -403,9 +403,10 @@ struct Qwen4SessionTraits {
         return {{}, std::move(control)};
     }
 
-    static Work make_zero_source_work(bool auto_retire, std::uint32_t domain_max_tokens) {
+    static Work make_zero_source_work(bool auto_retire, std::uint32_t domain_max_tokens,
+                                      std::uint32_t rounds = 1) {
         Work work;
-        work.operation = ZeroSourceWork{auto_retire, {}, domain_max_tokens};
+        work.operation = ZeroSourceWork{auto_retire, {}, domain_max_tokens, rounds};
         return work;
     }
 

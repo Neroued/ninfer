@@ -164,8 +164,22 @@ void launch(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch s, Plan 
                             D::kBlockRows, D::kBlockK)};
             constexpr auto kernel = down_small<Columns>;
             const int bytes       = common::prepare_shared<D::kSharedBytes, kernel, true>();
+#if defined(_MSC_VER)
+            // MSVC rejects the over-aligned descriptors as a by-value kernel parameter
+            // (C2719) and cannot launch through the constexpr pointer captured by this
+            // lambda (C2326), so stage them in device memory and call the template directly.
+            Fp8TmaDescriptors* device_maps = nullptr;
+            CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Fp8TmaDescriptors), stream));
+            CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Fp8TmaDescriptors),
+                                       cudaMemcpyHostToDevice, stream));
+            down_small<Columns>
+                <<<kRank / D::kBlockRows * kDownPartitions, D::kThreads, bytes, stream>>>(
+                    device_maps, s.encoded.partials);
+            CUDA_CHECK(cudaFreeAsync(device_maps, stream));
+#else
             kernel<<<kRank / D::kBlockRows * kDownPartitions, D::kThreads, bytes, stream>>>(
                 maps, s.encoded.partials);
+#endif
             CUDA_CHECK(cudaGetLastError());
             const auto finish = [&]<bool Encoded, bool Injection>() {
                 CUDA_CHECK(pdl::launch_dependent(

@@ -22,6 +22,17 @@
 
 namespace ninfer::runtime::detail {
 
+#ifdef _WIN32
+// MSVC has no setenv; _putenv_s carries the same key/value semantics.
+inline int set_environment(const char* key, const char* value) {
+    return ::_putenv_s(key, value);
+}
+#else
+inline int set_environment(const char* key, const char* value) {
+    return ::setenv(key, value, 1);
+}
+#endif
+
 inline bool preserves_context_capacity(const ContextCapacityResolution& narrow,
                                        const ContextCapacityResolution& baseline) {
     return keeps_context_capacity(narrow.device_bytes, baseline.device_bytes);
@@ -88,6 +99,9 @@ calibrate_plan(const Setup& setup, RankModelInstance<typename Setup::Types>& ins
                const StartupMemoryBudget& budget, typename Setup::ExecutionPlan candidate,
                std::vector<typename Setup::Calibration>& measured,
                std::size_t maximum_runtime = SIZE_MAX) {
+    // Explicit template arguments: MSVC fails to deduce aggregate CTAD here
+    // (CalibratedPlan{plan, graph}) inside this member-template context.
+    using ExecutionPlan = typename Setup::ExecutionPlan;
     for (;;) {
         auto probe_options          = options;
         probe_options.prefill_chunk = candidate.chunk;
@@ -109,7 +123,7 @@ calibrate_plan(const Setup& setup, RankModelInstance<typename Setup::Types>& ins
         auto next = replan(setup, device, options, candidate, offered, available_host);
         if (!next) return std::nullopt;
         const auto next_key = setup.graph_plan(probe_options, next->preparation);
-        if (next_key == key) return CalibratedPlan{std::move(*next), graph};
+        if (next_key == key) return CalibratedPlan<ExecutionPlan>{std::move(*next), graph};
         const bool revisited = std::any_of(measured.begin(), measured.end(),
                                            [&](const auto& item) { return item.plan == next_key; });
         if (revisited && candidate.sequence.device_reservation_bytes() <= offered) {
@@ -125,7 +139,7 @@ calibrate_plan(const Setup& setup, RankModelInstance<typename Setup::Types>& ins
                 } else
                     high = middle - 1;
             }
-            return CalibratedPlan{std::move(candidate), graph};
+            return CalibratedPlan<ExecutionPlan>{std::move(candidate), graph};
         }
         candidate = std::move(*next);
     }
@@ -305,7 +319,7 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     if (options.deployment && options.deployment->ranks.size() == 1) {
         const auto& node = options.deployment->nodes.front();
         for (const auto& [key, value] : node.environment)
-            if (::setenv(key.c_str(), value.c_str(), 1))
+            if (set_environment(key.c_str(), value.c_str()))
                 throw std::system_error(errno, std::generic_category(),
                                         "set local rank environment");
         rank_reader = std::make_unique<artifact::Reader>(node.artifact);

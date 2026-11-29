@@ -337,7 +337,14 @@ emit_tile(const Job job, const ExpertMatrixDeviceView& bank, const Destinations<
 
 template <class S>
 __global__ __launch_bounds__(S::threads, 1) void kernel(
-    const __grid_constant__ Maps maps, const __grid_constant__ ExpertMatrixDeviceView bank,
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) maps as a by-value kernel parameter
+    // (C2719), so they travel as a device pointer on Windows.
+    const Maps* maps,
+#else
+    const __grid_constant__ Maps maps,
+#endif
+    const __grid_constant__ ExpertMatrixDeviceView bank,
     const __grid_constant__ clamped::Groups groups,
     const __grid_constant__ ActivationScale input_scale,
     const __grid_constant__ ActivationScale product_scale,
@@ -346,6 +353,12 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
     constexpr int row_tiles = S::rows / S::features;
     const int tasks         = *groups.jobs * row_tiles;
     constexpr int chunk     = S::persistent ? 2 : 1;
+#if defined(_MSC_VER)
+    const Maps& descriptors = *maps;
+#define NINFER_SOFTCAP_MAPS descriptors
+#else
+#define NINFER_SOFTCAP_MAPS maps
+#endif
     const auto task_at      = [=](int item) {
         return (blockIdx.x + item / chunk * gridDim.x) * chunk + item % chunk;
     };
@@ -381,7 +394,8 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
         for (int i = 0, task; (task = task_at(i)) < tasks; ++i) {
             const auto job = get_job<S>(groups, bank, task);
             if (job.physical != UINT32_MAX)
-                produce<S>(tile, maps, shared_input ? job.relative : job.packed,
+                produce<S>(tile, NINFER_SOFTCAP_MAPS,
+                           shared_input ? job.relative : job.packed,
                            job.physical * (bank.code_stride / (S::k / 2)),
                            job.physical * (bank.scale_stride / 16), job.row_begin, epoch++);
             if constexpr (!S::persistent) break;
@@ -411,6 +425,7 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
         }
         if constexpr (!S::persistent) break;
     }
+#undef NINFER_SOFTCAP_MAPS
 }
 
 template <class S>
@@ -436,10 +451,24 @@ void launch(const ExpertMatrixDeviceView& bank, ActivationScale input_scale,
     const int blocks =
         S::persistent ? std::min(common::div_up(tasks, 2), 2 * execution.multiprocessor_count())
                       : tasks;
+#if defined(_MSC_VER)
+    // MSVC cannot pass the over-aligned maps by value (C2719); stage them in
+    // device memory and reference the kernel template directly.
+    Maps* device_maps = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Maps), execution.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Maps), cudaMemcpyHostToDevice,
+                               execution.stream()));
+    kernel<S><<<blocks, S::threads, shared, execution.stream()>>>(
+        device_maps, bank, storage.groups, input_scale, product_scale, activation, coefficients,
+        storage.product_codes, static_cast<std::uint8_t*>(storage.product_scales),
+        storage.routed_sum, tokens, broadcast);
+    CUDA_CHECK(cudaFreeAsync(device_maps, execution.stream()));
+#else
     kernel<S><<<blocks, S::threads, shared, execution.stream()>>>(
         maps, bank, storage.groups, input_scale, product_scale, activation, coefficients,
         storage.product_codes, static_cast<std::uint8_t*>(storage.product_scales),
         storage.routed_sum, tokens, broadcast);
+#endif
 }
 } // namespace
 

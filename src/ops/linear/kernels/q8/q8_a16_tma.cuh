@@ -177,8 +177,20 @@ __device__ __forceinline__ int q8_tma_activation_col(int row, int column) {
 
 template <class Cfg, bool Full, class Output, class Epilogue, class RowPolicy>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tma_mma_kernel(
-    Q8LinearOperands operands, const __grid_constant__ Q8A16TmaDescriptors maps, Output output,
-    Epilogue epilogue, int token_begin, int token_count) {
+    Q8LinearOperands operands,
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows.
+    const Q8A16TmaDescriptors* maps,
+#else
+    const __grid_constant__ Q8A16TmaDescriptors maps,
+#endif
+    Output output, Epilogue epilogue, int token_begin, int token_count) {
+#if defined(_MSC_VER)
+    const Q8A16TmaDescriptors& descriptors = *maps;
+#else
+    const Q8A16TmaDescriptors& descriptors = maps;
+#endif
     const auto* __restrict__ scales = operands.scales;
     const int m = operands.rows, k = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k,
               n                     = token_begin + token_count;
@@ -263,14 +275,16 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
                 auto* destination = Bs[stage] + component * BN * BK;
                 const int column  = n0 + component * operands.tokens;
                 if constexpr (BK == 64)
-                    common::tma_load_2d(destination, &maps.x, kt * BK, column, barrier);
+                    common::tma_load_2d(destination, &descriptors.x, kt * BK, column, barrier);
                 else
-                    common::tma_load_3d(destination, &maps.x, 0, kt * (BK / 64), column, barrier);
+                    common::tma_load_3d(destination, &descriptors.x, 0, kt * (BK / 64), column,
+                                        barrier);
             }
 #pragma unroll
             for (int panel = 0; panel < BM / RowPolicy::kTmaRowsPerPanel; ++panel) {
                 constexpr int panel_rows = RowPolicy::kTmaRowsPerPanel;
-                common::tma_load_2d(Cr[stage] + panel * panel_rows * BK, &maps.codes, kt * BK,
+                common::tma_load_2d(Cr[stage] + panel * panel_rows * BK, &descriptors.codes,
+                                    kt * BK,
                                     row_policy.weight_row(m0, panel * panel_rows, m), barrier);
             }
         }
@@ -483,6 +497,12 @@ void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epil
         q8_a16_tensor_map(const_cast<std::uint8_t*>(operands.codes), CU_TENSOR_MAP_DATA_TYPE_UINT8,
                           operands.k, operands.rows, operands.k, Schedule::kBlockK,
                           RowPolicy::kTmaRowsPerPanel, CU_TENSOR_MAP_SWIZZLE_NONE);
+#if defined(_MSC_VER)
+    Q8A16TmaDescriptors* device_maps = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Q8A16TmaDescriptors), stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Q8A16TmaDescriptors),
+                               cudaMemcpyHostToDevice, stream));
+#endif
     common::for_each_token_slice(tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const dim3 grid(common::div_up(operands.rows / ratio, RowPolicy::kOutputRowsPerCta),
                         common::div_up(count, Schedule::kBlockTokens));
@@ -492,8 +512,16 @@ void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epil
             constexpr int bytes = linear_mma_shared_bytes<Schedule, Epilogue>;
             static_assert(bytes >= sizeof(Q8A16TmaStorage<Schedule>) && bytes <= 99 * 1024);
             (void)common::prepare_shared<bytes, kernel>();
+#if defined(_MSC_VER)
+            // MSVC's cudafe cannot launch through the constexpr function-pointer variable
+            // captured by this lambda (C2326), so reference the kernel template directly.
+            q8_a16_tma_mma_kernel<Schedule, Full, Output, Epilogue, RowPolicy>
+                <<<grid, Schedule::kThreads, bytes, stream>>>(operands, device_maps, output,
+                                                              epilogue, offset, count);
+#else
             kernel<<<grid, Schedule::kThreads, bytes, stream>>>(operands, maps, output, epilogue,
                                                                 offset, count);
+#endif
             CUDA_CHECK(cudaGetLastError());
         };
         if (operands.rows % Schedule::kBlockRows == 0 && count % Schedule::kBlockTokens == 0)
@@ -501,5 +529,8 @@ void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epil
         else
             launch.template operator()<false>();
     });
+#if defined(_MSC_VER)
+    CUDA_CHECK(cudaFreeAsync(device_maps, stream));
+#endif
 }
 } // namespace ninfer::ops::detail

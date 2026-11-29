@@ -166,11 +166,23 @@ template <class Schedule, class Epilogue, class OutputPolicy, class Rows,
           class Descriptors = Nvfp4A4TmaDescriptors>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_tma_kernel(
-    const __grid_constant__ Descriptors descriptor_set, float alpha,
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptor sets as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows; other compilers
+    // keep the __grid_constant__ by-value parameter. The body dereferences identically.
+    const Descriptors* descriptor_set,
+#else
+    const __grid_constant__ Descriptors descriptor_set,
+#endif
+    float alpha,
     const __grid_constant__ Epilogue epilogue, const __grid_constant__ OutputPolicy output,
     int token_count, int output_rows, int input_rows, int token_offset) {
-    const int K               = Schedule::kStaticK ? Schedule::kStaticK : input_rows;
-    const auto& descriptors   = nvfp4_tma_descriptor(descriptor_set);
+    const int K = Schedule::kStaticK ? Schedule::kStaticK : input_rows;
+#if defined(_MSC_VER)
+    const auto& descriptors = nvfp4_tma_descriptor(*descriptor_set);
+#else
+    const auto& descriptors = nvfp4_tma_descriptor(descriptor_set);
+#endif
     constexpr int branches    = Rows::kPaired ? 2 : 1;
     constexpr int loaded_rows = Schedule::kBlockRows / branches;
     static_assert(Schedule::kStages >= 2, "the activation-scale buffer needs two slots");
@@ -423,12 +435,30 @@ void launch_nvfp4_a4_tma_mma(const Nvfp4A4Operands& p, Output output, Epilogue e
     constexpr int bytes    = sizeof(Nvfp4A4TmaSharedStorage<Schedule, Rows, Epilogue>);
     constexpr auto kernel  = nvfp4_a4_tma_kernel<Schedule, Epilogue, Output, Rows>;
     (void)common::prepare_shared<bytes, kernel, true>();
+#if defined(_MSC_VER)
+    Nvfp4A4TmaDescriptors* device_descriptors = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_descriptors, sizeof(Nvfp4A4TmaDescriptors), stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_descriptors, &descriptors, sizeof(Nvfp4A4TmaDescriptors),
+                               cudaMemcpyHostToDevice, stream));
+#endif
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const dim3 grid(p.rows / Schedule::kBlockRows,
                         common::div_up(count, Schedule::kBlockTokens));
+#if defined(_MSC_VER)
+        // MSVC's cudafe cannot launch through the constexpr function-pointer variable
+        // captured by this lambda (C2326), so reference the kernel template directly.
+        nvfp4_a4_tma_kernel<Schedule, Epilogue, Output, Rows>
+            <<<grid, Schedule::kThreads, bytes, stream>>>(device_descriptors, p.alpha, epilogue,
+                                                          output, offset + count, p.rows, p.k,
+                                                          offset);
+#else
         kernel<<<grid, Schedule::kThreads, bytes, stream>>>(descriptors, p.alpha, epilogue, output,
                                                             offset + count, p.rows, p.k, offset);
+#endif
         CUDA_CHECK(cudaGetLastError());
     });
+#if defined(_MSC_VER)
+    CUDA_CHECK(cudaFreeAsync(device_descriptors, stream));
+#endif
 }
 } // namespace ninfer::ops::detail

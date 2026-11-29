@@ -168,11 +168,23 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
 
 template <class S, bool Full, class O, class E, bool PairedRows = false>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a16_tma_kernel(
-    const __grid_constant__ Fp8TmaDescriptors maps, Fp8BlockA16Operands<> p, O output, E epilogue,
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows.
+    const Fp8TmaDescriptors* maps,
+#else
+    const __grid_constant__ Fp8TmaDescriptors maps,
+#endif
+    Fp8BlockA16Operands<> p, O output, E epilogue,
     int token_offset) {
     const int k = S::kStaticK ? S::kStaticK : p.k;
     fp8_block_a16_tma_body<S, Full, false, O, E, PairedRows>(
-        maps, p, output, epilogue, token_offset, int(blockIdx.x), 0, k / S::kBlockK, nullptr);
+#if defined(_MSC_VER)
+        *maps,
+#else
+        maps,
+#endif
+        p, output, epilogue, token_offset, int(blockIdx.x), 0, k / S::kBlockK, nullptr);
 }
 
 template <class S, bool PairedRows = false>
@@ -199,6 +211,12 @@ void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilog
     const auto maps     = fp8_block_a16_tma_descriptors<S, PairedRows>(p);
     constexpr int bytes = fp8_block_a16_tma_bytes<S, E>;
     static_assert(bytes <= 99 * 1024);
+#if defined(_MSC_VER)
+    Fp8TmaDescriptors* device_maps = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Fp8TmaDescriptors), stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Fp8TmaDescriptors),
+                               cudaMemcpyHostToDevice, stream));
+#endif
     common::for_each_token_slice(p.tokens, S::kBlockTokens, [&](int offset, int count) {
         auto slice        = p;
         slice.tokens      = count;
@@ -209,8 +227,16 @@ void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilog
         const auto run = [&]<bool Full>() {
             constexpr auto fn = fp8_block_a16_tma_kernel<S, Full, O, E, PairedRows>;
             common::prepare_shared<bytes, fn, true>();
+#if defined(_MSC_VER)
+            // MSVC's cudafe cannot launch through the constexpr function-pointer variable
+            // captured by this lambda (C2326), so reference the kernel template directly.
+            fp8_block_a16_tma_kernel<S, Full, O, E, PairedRows>
+                <<<unsigned(blocks), S::kThreads, bytes, stream>>>(device_maps, slice, output,
+                                                                  epilogue, offset);
+#else
             fn<<<unsigned(blocks), S::kThreads, bytes, stream>>>(maps, slice, output, epilogue,
                                                                  offset);
+#endif
             CUDA_CHECK(cudaGetLastError());
         };
         if (count % S::kBlockTokens == 0)
@@ -218,5 +244,8 @@ void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilog
         else
             run.template operator()<false>();
     });
+#if defined(_MSC_VER)
+    CUDA_CHECK(cudaFreeAsync(device_maps, stream));
+#endif
 }
 } // namespace ninfer::ops::detail

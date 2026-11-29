@@ -19,9 +19,21 @@ struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, 32, 128, Columns / 16, 2
 // Partition scaling and nonlinearities belong to finish_small_down.
 template <int Columns>
 __global__ __launch_bounds__(SmallDownSchedule<Columns>::kThreads,
-                             1) void down_small(const __grid_constant__ Fp8TmaDescriptors maps,
-                                                float* partials) {
+                             1) void down_small(
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows.
+    const Fp8TmaDescriptors* maps,
+#else
+    const __grid_constant__ Fp8TmaDescriptors maps,
+#endif
+    float* partials) {
     if (threadIdx.x == 0) pdl::trigger_dependents();
+#if defined(_MSC_VER)
+    const Fp8TmaDescriptors& descriptors = *maps;
+#else
+    const Fp8TmaDescriptors& descriptors = maps;
+#endif
     using S            = SmallDownSchedule<Columns>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
     constexpr int Steps = kSegmentK / K;
@@ -49,10 +61,10 @@ __global__ __launch_bounds__(SmallDownSchedule<Columns>::kThreads,
                 const int stage = kt % Stages;
                 common::cta_mbarrier_wait(empty + stage, 1U ^ ((kt / Stages) & 1U));
                 common::cta_mbarrier_arrive_expect_tx(full + stage, (Columns + Rows) * K);
-                common::tma_load_2d(x + stage * Columns * K, &maps.activation, (first_k + kt) * K,
-                                    0, full + stage);
-                common::tma_load_2d(w + stage * Rows * K, &maps.weight, (first_k + kt) * K, row,
-                                    full + stage);
+                common::tma_load_2d(x + stage * Columns * K, &descriptors.activation,
+                                    (first_k + kt) * K, 0, full + stage);
+                common::tma_load_2d(w + stage * Rows * K, &descriptors.weight, (first_k + kt) * K,
+                                    row, full + stage);
             }
         }
         return;

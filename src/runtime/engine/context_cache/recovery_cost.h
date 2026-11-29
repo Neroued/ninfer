@@ -23,16 +23,18 @@ inline std::uint64_t recovery_cost_increase(std::uint64_t before, std::uint64_t 
 }
 
 // Keep the finite sum and unpriced terms separate so component replacement never
-// subtracts a saturated sentinel or loses a finite remainder.
+// subtracts a saturated sentinel or loses a finite remainder. The finite part is a
+// saturating 64-bit accumulator: priced components stay below UINT64_MAX, and the
+// 128-bit sum upstream overflowed only beyond 2^64 accumulated nanoseconds.
 struct RecoveryCostSum {
-    unsigned __int128 finite = 0;
-    std::size_t unpriced     = 0;
+    std::uint64_t finite  = 0;
+    std::size_t unpriced = 0;
 
     void add(std::uint64_t value) {
         if (value == UINT64_MAX)
             ++unpriced;
         else
-            finite += value;
+            finite = add_recovery_cost(finite, value);
     }
 
     void replace(std::uint64_t before, std::uint64_t after) {
@@ -43,9 +45,7 @@ struct RecoveryCostSum {
         add(after);
     }
 
-    std::uint64_t value() const {
-        return unpriced || finite >= UINT64_MAX ? UINT64_MAX : static_cast<std::uint64_t>(finite);
-    }
+    std::uint64_t value() const { return unpriced || finite == UINT64_MAX ? UINT64_MAX : finite; }
 };
 
 inline std::uint64_t recovery_restore_cost(const ContextMachineCostModel& costs,

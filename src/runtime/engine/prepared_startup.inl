@@ -9,25 +9,12 @@ template <class Setup>
 BuiltModel<typename Setup::Types>
 build_prepared_local_model(const artifact::Reader& reader, EngineOptions& options,
                            std::chrono::steady_clock::time_point start) {
-    using Types = typename Setup::Types;
-    std::unique_ptr<artifact::Reader> rank_reader;
-    if (options.deployment && options.deployment->ranks.size() == 1) {
-        const auto& node = options.deployment->nodes.front();
-        for (const auto& [key, value] : node.environment)
-            if (::setenv(key.c_str(), value.c_str(), 1))
-                throw std::system_error(errno, std::generic_category(),
-                                        "set local rank environment");
-        rank_reader = std::make_unique<artifact::Reader>(node.artifact);
-    }
+    using Types              = typename Setup::Types;
+    auto rank_reader         = open_local_rank_reader(options);
     const auto& local_reader = rank_reader ? *rank_reader : reader;
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
     Setup setup(reader, local_reader, options, Device::cuda(options.device));
-    auto device = [&] {
-        StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
-        auto value = std::make_unique<DeviceContext>(options.device);
-        phase.complete();
-        return value;
-    }();
+    auto device            = initialize_local_device(options);
     auto preparation       = setup.preparation(local_reader, options, *device);
     const auto requirement = preparation->memory();
     const auto initial     = device_memory_snapshot(device->device());
@@ -41,12 +28,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
         throw DeviceAllocationError("model weights exceed local resource budget",
                                     requirement.weight_bytes);
     binding.complete();
-    auto frontend = [&] {
-        StartupPhaseScope phase(options.startup_observer, StartupPhase::FrontendInitialize);
-        auto value = setup.frontend(options);
-        phase.complete();
-        return value;
-    }();
+    auto frontend = initialize_local_frontend(setup, options);
     preparation->materialize();
     device->synchronize();
     const auto after_weights = device_memory_snapshot(device->device());
@@ -177,44 +159,21 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     options.prefill_chunk                     = description.shape.prefill_chunk;
     options.context_cache.host_capacity_bytes = 0;
     auto instance                             = std::move(*preparation).finish();
-    auto cost                                 = resolve_context_machine_cost(
-        {context_cost_hardware_class(device->properties().name, device->properties().major,
-                                                                     device->properties().minor),
-                                         setup.prefill_signature(options.prefill_chunk)},
-        options.context_cost.preset_path);
-    const auto& weights    = instance->model->storage_stats();
-    const auto& definition = setup.definition()->resource_stats();
+    const auto& weights                       = instance->model->storage_stats();
+    const auto& definition                    = setup.definition()->resource_stats();
     LoadSummary load;
-    load.architecture           = models::architecture_name(setup.architecture());
-    load.model_name             = setup.definition()->info().name;
-    load.prefill_signature      = setup.prefill_signature(options.prefill_chunk);
     load.artifact_bytes_read    = weights.read_bytes + definition.read_bytes;
     load.host_to_device_bytes   = weights.h2d_bytes;
     load.upload_seconds         = weights.upload_seconds;
     load.max_rank_staging_bytes = weights.peak_staging_bytes;
-    load.device_object_count    = weights.device_object_count;
-    load.host_object_count      = weights.host_object_count + definition.host_object_count;
-    load.cuda_sync_mode         = device->sync_mode();
-    load.context_cost           = std::move(cost.summary);
-    std::set<std::string> formats;
-    for (const auto& weight : setup.definition()->weight_data())
-        for (const auto& part : weight.view.parts)
-            formats.emplace(artifact::format_name(part.parent->geometry.format));
-    load.weight_formats.assign(formats.begin(), formats.end());
-    load.load_seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     StartupMemorySummary memory;
     memory.context_capacities     = {capacity};
     memory.device_budget_bytes    = budget.limit();
     memory.startup_retained_bytes = description.budget.retained_bytes;
     memory.rank_budgets           = {description.budget};
-    auto worker   = std::make_unique<RankWorker<Types>>(std::move(device), std::move(instance));
-    auto executor  = std::make_unique<LocalExecutor<Types>>(std::move(worker), next_session_epoch(),
-                                                            options.max_concurrency);
-    auto inference = std::make_unique<InferenceInstance<Types>>(
-        setup.definition(), std::move(frontend), std::move(executor), std::move(*session),
-        std::move(memory));
-    return {std::move(inference), std::move(load), std::move(cost.model)};
+    return finalize_local_model(setup, std::move(device), std::move(instance), std::move(frontend),
+                                std::move(*session), std::move(memory), std::move(load),
+                                setup.prefill_signature(options.prefill_chunk), options, start);
 }
 
 } // namespace ninfer::runtime::detail

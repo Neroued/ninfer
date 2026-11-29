@@ -1,6 +1,6 @@
 #include "models/glm5next/startup.h"
 
-#include "core/platform.h"
+#include "models/common/rank_preparation.h"
 #include "models/glm5next/program/graph_inputs.h"
 
 #include <algorithm>
@@ -55,21 +55,8 @@ void RankPreparation::materialize() {
 }
 
 runtime::RankPreparationReport RankPreparation::report(std::size_t available) const {
-    if (!instance_) throw std::logic_error("GLM5Next parameters have not been materialized");
-    const auto& model  = *instance_->model;
-    const auto& s      = model.storage_stats();
-    const auto reserve = graph_memory_.rebuild_estimate_bytes;
-    return {.capacity             = {capacity_, available > reserve ? available - reserve : 0},
-            .weight_bytes         = s.device_capacity_bytes + model.metadata_bytes(),
-            .host_weight_bytes    = s.host_capacity_bytes,
-            .staging_bytes        = s.peak_staging_bytes,
-            .read_bytes           = s.read_bytes,
-            .upload_bytes         = s.h2d_bytes,
-            .load_seconds         = s.upload_seconds,
-            .device_objects       = s.device_object_count,
-            .host_objects         = s.host_object_count,
-            .preparation_required = plan_.use_cuda_graph,
-            .control_owner        = control_owner_};
+    return rank_preparation::make_report("GLM5Next", instance_, capacity_, graph_memory_,
+                                         plan_.use_cuda_graph, control_owner_, available);
 }
 
 void RankPreparation::prepare_probe() {
@@ -94,22 +81,11 @@ void RankPreparation::create_probe(std::size_t context_bytes) {
 }
 
 void RankPreparation::calibrate() {
-    if (!probe_) return;
-    graph_memory_ = begin_graph_calibration(
-        device_, [&](GraphPreparationMode mode) { return probe_->prepare_execution(mode); },
-        [&] { probe_->release_execution(); });
-    probe_.reset();
-    device_.synchronize();
+    rank_preparation::calibrate_probe(device_, probe_, graph_memory_);
 }
 
 void RankPreparation::calibrate_rebuild() {
-    if (!probe_) return;
-    complete_graph_calibration(
-        graph_memory_, device_,
-        [&](GraphPreparationMode mode) { return probe_->prepare_execution(mode); },
-        [&] { probe_->release_execution(); });
-    probe_.reset();
-    device_.synchronize();
+    rank_preparation::calibrate_rebuild_probe(device_, probe_, graph_memory_);
 }
 
 void RankPreparation::prepare_execution() {
@@ -118,38 +94,17 @@ void RankPreparation::prepare_execution() {
 
 void RankPreparation::prepare(runtime::ContextCapacity capacity, std::size_t available,
                               std::size_t available_host) {
-    if (!instance_ || instance_->program)
-        throw std::logic_error(
-            "GLM5Next resource allocation requires weights and an empty resource slot");
-    const auto reserve  = graph_memory_.rebuild_estimate_bytes;
-    available           = available > reserve ? available - reserve : 0;
-    const auto reserved = capacity_.reservation_bytes(capacity);
-    const auto control =
-        control_owner_ && NINFER_SHARED_PHYSICAL_MEMORY ? capacity_.control_bytes(capacity) : 0;
-    if (reserved > available || control > available - reserved) {
-        const auto required = reserved + control;
-        throw std::runtime_error("GLM5Next rank allocation budget exceeded: required " +
-                                 std::to_string(required) + " bytes, available " +
-                                 std::to_string(available) + " bytes, shortfall " +
-                                 std::to_string(required - available) + " bytes");
-    }
     auto plan     = plan_;
-    plan.capacity = runtime::resolve_context_capacity(
-        ContextCapacityPolicy::explicit_capacity(capacity.device_bytes), capacity_, available,
-        available_host, NINFER_SHARED_PHYSICAL_MEMORY != 0, control_owner_);
+    plan.capacity = rank_preparation::resolve_prepare_capacity(
+        "GLM5Next", instance_, capacity_, graph_memory_, control_owner_, capacity, available,
+        available_host);
     auto resources     = std::make_unique<Resources>(std::move(plan), device_, peer_, expert_group_);
     instance_->program = std::make_unique<RankProgram>(instance_->parameters, std::move(resources),
                                                        device_, binding_, expert_group_);
 }
 
 void RankPreparation::release_resources() {
-    if (instance_ && instance_->program) {
-        instance_->program->drain();
-        if (const auto graph = instance_->program->resource_budget().graphs)
-            graph_memory_.rebuild_estimate_bytes =
-                std::max(graph_memory_.rebuild_estimate_bytes, graph->preparation_peak_bytes);
-        instance_->program.reset();
-    }
+    rank_preparation::release_program(instance_, graph_memory_);
 }
 
 void RankPreparation::reconfigure(std::span<const std::byte> payload) {
@@ -171,31 +126,14 @@ RankResourceDescription RankPreparation::describe() const {
     if (!instance_ || !instance_->program)
         throw std::logic_error("GLM5Next resources have not been prepared");
     const auto& p = instance_->program->plan();
-    const auto& c = p.capacity;
     RankResourceDescription out{.rank    = p.profile->local.global_rank,
                                 .shape   = p.shape,
                                 .batches = p.batches->spec(),
                                 .state   = describe_state(p.state),
                                 .context = describe_context(p)};
-    out.observation.rank     = p.profile->local.global_rank;
-    out.observation.hardware = device_.properties().name;
-    out.observation.memory   = instance_->program->observe_resources();
-
-    out.budget = {.runtime_reservation_bytes         = c.runtime_reservation_bytes,
-                  .minimum_runtime_reservation_bytes = c.minimum_runtime_reservation_bytes,
-                  .context_capacity_bytes            = c.device_bytes,
-                  .minimum_context_capacity_bytes    = c.minimum_device_bytes,
-                  .context_control_budget_bytes      = c.control_reservation_bytes,
-                  .available_after_weights_bytes     = c.available_after_weights_bytes,
-                  .planned_slack_bytes               = c.planned_slack_bytes};
-    if (plan_.use_cuda_graph) {
-        auto observed     = instance_->program->resource_budget().graphs;
-        out.budget.graphs = graph_memory_;
-        if (observed) {
-            out.budget.graphs->preparation_increment_bytes = observed->preparation_increment_bytes;
-            out.budget.graphs->preparation_peak_bytes      = observed->preparation_peak_bytes;
-        }
-    }
+    rank_preparation::populate_budget_and_observation(
+        out, *instance_->program, device_, p.profile->local.global_rank, graph_memory_,
+        plan_.use_cuda_graph);
     out.caches.push_back(p.main.cache.page.geometry);
     if (p.mtp) out.caches.push_back(p.mtp->cache.page.geometry);
     if (p.workspace.vision) out.vision_max_features = p.workspace.vision->max_features;

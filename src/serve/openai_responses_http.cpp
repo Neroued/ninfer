@@ -1,5 +1,6 @@
 #include "serve/http_server.h"
 
+#include "serve/http_sse.h"
 #include "serve/http_transport.h"
 #include "serve/openai_common.h"
 #include "serve/openai_responses.h"
@@ -370,8 +371,9 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         return;
     }
 
+    std::shared_ptr<StreamingResponse> stream;
     try {
-        auto stream                      = std::make_shared<StreamingResponse>();
+        stream                           = std::make_shared<StreamingResponse>();
         stream->prepared                 = std::move(prepared);
         stream->storage.input_turns      = std::move(request.prompt.input_turns);
         stream->storage.input_items      = std::move(request.prompt.input_items);
@@ -382,161 +384,106 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         stream->storage.enabled = request.store;
         stream->encoder         = std::make_unique<OpenAIResponsesEventStream>(
             id, created, std::move(request), runtime_values(stream->prepared));
-
-        prepare_sse_response(res);
-        res.set_chunked_content_provider(
-            "text/event-stream",
-            [this, stream, id, lifecycle](std::size_t, httplib::DataSink& sink) -> bool {
-                if (stream->started.exchange(true, std::memory_order_acq_rel)) {
-                    sink.done();
-                    return true;
-                }
-                SseTransport transport(sink, stream->cancelled);
-                const auto send_failed = [&](const ApiError& error) {
-                    try {
-                        render_and_write(transport, [&] { return stream->encoder->failed(error); });
-                        sink.done();
-                        return true;
-                    } catch (const ClientDisconnected&) {
-                        lifecycle->response_failure(
-                            make_client_disconnected_failure(RequestFailurePhase::Transport));
-                        return false;
-                    } catch (const ResponseRenderFailure& exception) {
-                        lifecycle->response_failure(make_internal_request_failure(
-                            RequestFailurePhase::ResponseRender, exception.what()));
-                        return false;
-                    }
-                };
-                try {
-                    render_and_write(transport, [&] { return stream->encoder->start(); });
-                } catch (const ClientDisconnected&) {
-                    lifecycle->failure(
-                        make_client_disconnected_failure(RequestFailurePhase::Transport));
-                    return false;
-                } catch (const ResponseRenderFailure& exception) {
-                    const ApiError error = internal_error(exception);
-                    lifecycle->failure(make_internal_request_failure(
-                        RequestFailurePhase::ResponseRender, exception.what()));
-                    return send_failed(error);
-                }
-
-                GenerationOutcome outcome;
-                try {
-                    StreamSink output;
-                    output.on_reasoning = [&](const std::string& text) {
-                        render_and_write(transport,
-                                         [&] { return stream->encoder->reasoning_delta(text); });
-                    };
-                    output.on_content = [&](const std::string& text) {
-                        render_and_write(transport,
-                                         [&] { return stream->encoder->content_delta(text); });
-                    };
-                    output.on_tool_start = [&](const ninfer::ToolCallStart& event) {
-                        render_and_write(transport,
-                                         [&] { return stream->encoder->tool_start(event); });
-                    };
-                    output.on_tool_arguments = [&](const ninfer::ToolArgumentsDelta& event) {
-                        render_and_write(transport,
-                                         [&] { return stream->encoder->tool_arguments(event); });
-                    };
-                    output.on_tool_end = [&](const ninfer::ToolCallEnd& event) {
-                        render_and_write(transport,
-                                         [&] { return stream->encoder->tool_end(event); });
-                    };
-                    output.is_cancelled = [&] { return transport.poll(); };
-
-                    outcome = service_->run(stream->prepared, &output);
-                } catch (const ClientDisconnected&) {
-                    lifecycle->failure(
-                        make_client_disconnected_failure(RequestFailurePhase::Transport));
-                    return false;
-                } catch (const ResponseRenderFailure& exception) {
-                    const ApiError error = internal_error(exception);
-                    lifecycle->failure(make_internal_request_failure(
-                        RequestFailurePhase::ResponseRender, exception.what()));
-                    return send_failed(error);
-                } catch (const ApiException& exception) {
-                    const ApiError error = responses_error(exception.error());
-                    lifecycle->failure(make_generation_request_failure(error));
-                    return send_failed(error);
-                } catch (const std::exception& exception) {
-                    const ApiError error = internal_error(exception);
-                    lifecycle->failure(make_internal_request_failure(
-                        RequestFailurePhase::Generation, exception.what()));
-                    return send_failed(error);
-                }
-
-                lifecycle->done(outcome);
-                if (outcome.finish_reason == ninfer::FinishReason::Cancelled ||
-                    stream->cancelled.load(std::memory_order_acquire)) {
-                    lifecycle->response_failure(
-                        make_client_disconnected_failure(RequestFailurePhase::Transport));
-                    return false;
-                }
-                std::optional<OpenAIResponsesStreamFinish> finished;
-                try {
-                    finished.emplace(stream->encoder->finish(outcome));
-                } catch (const ApiException& exception) {
-                    const ApiError error = responses_error(exception.error());
-                    lifecycle->response_failure(
-                        make_request_failure(RequestFailurePhase::ResponseRender, error));
-                    return send_failed(error);
-                } catch (const std::exception& exception) {
-                    const ApiError error = internal_error(exception);
-                    lifecycle->response_failure(make_internal_request_failure(
-                        RequestFailurePhase::ResponseRender, exception.what()));
-                    return send_failed(error);
-                }
-
-                try {
-                    commit_stored_response(openai_responses_store_, std::move(stream->storage), id,
-                                           finished->response.body,
-                                           std::move(finished->response.output_history),
-                                           stream->prepared.preserve_thinking);
-                } catch (const ApiException& exception) {
-                    const ApiError error = responses_error(exception.error());
-                    lifecycle->response_failure(
-                        make_request_failure(RequestFailurePhase::ResponseStore, error));
-                    return send_failed(error);
-                } catch (const std::exception& exception) {
-                    const ApiError error = internal_error(exception);
-                    lifecycle->response_failure(make_internal_request_failure(
-                        RequestFailurePhase::ResponseStore, exception.what()));
-                    return send_failed(error);
-                }
-
-                std::string terminal;
-                try {
-                    terminal = stream->encoder->terminal(finished->response);
-                } catch (const std::exception& exception) {
-                    const ApiError error = internal_error(exception);
-                    lifecycle->response_failure(make_internal_request_failure(
-                        RequestFailurePhase::ResponseRender, exception.what()));
-                    return send_failed(error);
-                }
-                try {
-                    transport.write(finished->events_before_terminal);
-                    transport.write(terminal);
-                    sink.done();
-                    return true;
-                } catch (const ClientDisconnected&) {
-                    lifecycle->response_failure(
-                        make_client_disconnected_failure(RequestFailurePhase::Transport));
-                    return false;
-                }
-            },
-            [stream, lifecycle](bool successful) {
-                stream->cancelled.store(true, std::memory_order_release);
-                if (!successful || !stream->started.load(std::memory_order_acquire)) {
-                    lifecycle->failure(
-                        make_client_disconnected_failure(RequestFailurePhase::Transport));
-                }
-            });
     } catch (const std::exception& exception) {
         lifecycle->failure(
             make_internal_request_failure(RequestFailurePhase::ResponseRender, exception.what()));
         write_openai_error(res, internal_error(exception));
+        return;
     }
+
+    struct ResponsesSseHooks {
+        OpenAIResponsesStore* store;
+        std::shared_ptr<StreamingResponse> stream;
+        std::string id;
+        std::shared_ptr<RequestLifecycle> lifecycle;
+
+        static ApiError make_internal(const std::exception& exception) {
+            return internal_error(exception);
+        }
+        static ApiError normalize_error(const ApiError& error) { return responses_error(error); }
+        void write_sse_error(SseTransport& transport, const ApiError& error) const {
+            render_and_write(transport, [&] { return stream->encoder->failed(error); });
+        }
+        static void write_http_error(httplib::Response& response, const ApiError& error) {
+            write_openai_error(response, error);
+        }
+        void on_open(SseTransport& transport) const {
+            render_and_write(transport, [&] { return stream->encoder->start(); });
+        }
+        void configure_sink(StreamSink& output, SseTransport& transport) const {
+            output.on_reasoning = [&, this](const std::string& text) {
+                render_and_write(transport,
+                                 [&] { return stream->encoder->reasoning_delta(text); });
+            };
+            output.on_content = [&, this](const std::string& text) {
+                render_and_write(transport, [&] { return stream->encoder->content_delta(text); });
+            };
+            output.on_tool_start = [&, this](const ninfer::ToolCallStart& event) {
+                render_and_write(transport, [&] { return stream->encoder->tool_start(event); });
+            };
+            output.on_tool_arguments = [&, this](const ninfer::ToolArgumentsDelta& event) {
+                render_and_write(transport,
+                                 [&] { return stream->encoder->tool_arguments(event); });
+            };
+            output.on_tool_end = [&, this](const ninfer::ToolCallEnd& event) {
+                render_and_write(transport, [&] { return stream->encoder->tool_end(event); });
+            };
+        }
+        bool on_finish(const GenerationOutcome& outcome, SseTransport& transport,
+                       httplib::DataSink& sink, const SseSendError& send_error) const {
+            std::optional<OpenAIResponsesStreamFinish> finished;
+            try {
+                finished.emplace(stream->encoder->finish(outcome));
+            } catch (const ApiException& exception) {
+                const ApiError error = responses_error(exception.error());
+                lifecycle->response_failure(
+                    make_request_failure(RequestFailurePhase::ResponseRender, error));
+                return send_error(error);
+            } catch (const std::exception& exception) {
+                lifecycle->response_failure(make_internal_request_failure(
+                    RequestFailurePhase::ResponseRender, exception.what()));
+                return send_error(internal_error(exception));
+            }
+
+            try {
+                commit_stored_response(*store, std::move(stream->storage), id,
+                                       finished->response.body,
+                                       std::move(finished->response.output_history),
+                                       stream->prepared.preserve_thinking);
+            } catch (const ApiException& exception) {
+                const ApiError error = responses_error(exception.error());
+                lifecycle->response_failure(
+                    make_request_failure(RequestFailurePhase::ResponseStore, error));
+                return send_error(error);
+            } catch (const std::exception& exception) {
+                lifecycle->response_failure(make_internal_request_failure(
+                    RequestFailurePhase::ResponseStore, exception.what()));
+                return send_error(internal_error(exception));
+            }
+
+            std::string terminal;
+            try {
+                terminal = stream->encoder->terminal(finished->response);
+            } catch (const std::exception& exception) {
+                lifecycle->response_failure(make_internal_request_failure(
+                    RequestFailurePhase::ResponseRender, exception.what()));
+                return send_error(internal_error(exception));
+            }
+            try {
+                transport.write(finished->events_before_terminal);
+                transport.write(terminal);
+                sink.done();
+                return true;
+            } catch (const ClientDisconnected&) {
+                lifecycle->response_failure(
+                    make_client_disconnected_failure(RequestFailurePhase::Transport));
+                return false;
+            }
+        }
+    };
+
+    serve_sse_stream(res, *service_, stream, lifecycle,
+                     ResponsesSseHooks{&openai_responses_store_, stream, id, lifecycle});
 }
 
 void HttpServer::handle_response_input_tokens(const httplib::Request& req, httplib::Response& res) {

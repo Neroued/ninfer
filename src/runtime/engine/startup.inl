@@ -218,6 +218,70 @@ struct BuiltModel {
     ContextMachineCostModel context_cost;
 };
 
+inline std::unique_ptr<artifact::Reader> open_local_rank_reader(const EngineOptions& options) {
+    if (!options.deployment || options.deployment->ranks.size() != 1) return nullptr;
+    const auto& node = options.deployment->nodes.front();
+    for (const auto& [key, value] : node.environment) {
+        if (::setenv(key.c_str(), value.c_str(), 1))
+            throw std::system_error(errno, std::generic_category(), "set local rank environment");
+    }
+    return std::make_unique<artifact::Reader>(node.artifact);
+}
+
+inline std::unique_ptr<DeviceContext> initialize_local_device(const EngineOptions& options) {
+    StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
+    auto device = std::make_unique<DeviceContext>(options.device);
+    phase.complete();
+    return device;
+}
+
+template <class Setup>
+auto initialize_local_frontend(const Setup& setup, const EngineOptions& options) {
+    StartupPhaseScope phase(options.startup_observer, StartupPhase::FrontendInitialize);
+    auto frontend = setup.frontend(options);
+    phase.complete();
+    return frontend;
+}
+
+template <class Setup>
+BuiltModel<typename Setup::Types>
+finalize_local_model(const Setup& setup, std::unique_ptr<DeviceContext> device,
+                     std::unique_ptr<RankModelInstance<typename Setup::Types>> instance,
+                     typename Setup::Types::Frontend frontend,
+                     typename Setup::Types::PreparedSession session, StartupMemorySummary memory,
+                     LoadSummary summary, std::string signature, const EngineOptions& options,
+                     std::chrono::steady_clock::time_point start) {
+    using Types            = typename Setup::Types;
+    auto context_cost      = resolve_context_machine_cost(
+        {.hardware_class = context_cost_hardware_class(
+             device->properties().name, device->properties().major, device->properties().minor),
+         .prefill_signature = signature},
+        options.context_cost.preset_path);
+    const auto& weights    = instance->model->storage_stats();
+    const auto& definition = setup.definition()->resource_stats();
+    summary.architecture      = models::architecture_name(setup.architecture());
+    summary.model_name        = setup.definition()->info().name;
+    summary.prefill_signature = std::move(signature);
+    std::set<std::string> formats;
+    for (const auto& weight : setup.definition()->weight_data())
+        for (const auto& part : weight.view.parts)
+            formats.emplace(artifact::format_name(part.parent->geometry.format));
+    summary.weight_formats.assign(formats.begin(), formats.end());
+    summary.device_object_count = weights.device_object_count;
+    summary.host_object_count   = weights.host_object_count + definition.host_object_count;
+    summary.cuda_sync_mode      = device->sync_mode();
+    summary.context_cost        = std::move(context_cost.summary);
+    summary.load_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    auto worker    = std::make_unique<RankWorker<Types>>(std::move(device), std::move(instance));
+    auto executor  = std::make_unique<LocalExecutor<Types>>(std::move(worker), next_session_epoch(),
+                                                            options.max_concurrency);
+    auto inference = std::make_unique<InferenceInstance<Types>>(
+        setup.definition(), std::move(frontend), std::move(executor), std::move(session),
+        std::move(memory));
+    return {std::move(inference), std::move(summary), std::move(context_cost.model)};
+}
+
 template <class Setup>
 std::optional<CalibratedPlan<typename Setup::ExecutionPlan>>
 initialize_program(const Setup& setup, RankModelInstance<typename Setup::Types>& instance,
@@ -301,22 +365,9 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
                                                     EngineOptions& options,
                                                     std::chrono::steady_clock::time_point start) {
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
-    std::unique_ptr<artifact::Reader> rank_reader;
-    if (options.deployment && options.deployment->ranks.size() == 1) {
-        const auto& node = options.deployment->nodes.front();
-        for (const auto& [key, value] : node.environment)
-            if (::setenv(key.c_str(), value.c_str(), 1))
-                throw std::system_error(errno, std::generic_category(),
-                                        "set local rank environment");
-        rank_reader = std::make_unique<artifact::Reader>(node.artifact);
-    }
+    auto rank_reader = open_local_rank_reader(options);
     Setup setup(reader, rank_reader ? *rank_reader : reader, options, Device::cuda(options.device));
-    std::unique_ptr<DeviceContext> device_owner;
-    {
-        StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
-        device_owner = std::make_unique<DeviceContext>(options.device);
-        phase.complete();
-    }
+    auto device_owner  = initialize_local_device(options);
     auto& device       = *device_owner;
     const auto initial = device_memory_snapshot(device.device());
     const auto limit            = device_budget(initial.available_bytes());
@@ -352,12 +403,7 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     StartupMemorySummary memory;
     std::optional<CalibratedPlan<typename Setup::ExecutionPlan>> calibrated;
     std::size_t available_after_weights = 0;
-    auto frontend                       = [&] {
-        StartupPhaseScope phase(options.startup_observer, StartupPhase::FrontendInitialize);
-        auto result = setup.frontend(options);
-        phase.complete();
-        return result;
-    }();
+    auto frontend                       = initialize_local_frontend(setup, options);
     const auto& definition_stats = setup.definition()->resource_stats();
     LoadSummary summary;
     summary.artifact_bytes_read = definition_stats.read_bytes;
@@ -393,31 +439,7 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     memory.context_capacities.front().available_after_weights_bytes = available_after_weights;
     memory.context_capacities.front().available_after_startup_bytes =
         device_memory_snapshot(device.device()).available_bytes();
-    const auto signature =
-        setup.prefill_signature(calibrated->startup.preparation, options.prefill_chunk);
-    auto context_cost = resolve_context_machine_cost(
-        {.hardware_class = context_cost_hardware_class(
-             device.properties().name, device.properties().major, device.properties().minor),
-         .prefill_signature = signature},
-        options.context_cost.preset_path);
-    const auto& stats         = instance->model->storage_stats();
-    summary.architecture      = models::architecture_name(setup.architecture());
-    summary.model_name        = setup.definition()->info().name;
-    summary.prefill_signature = signature;
-    std::set<std::string> formats;
-    for (const auto& weight : setup.definition()->weight_data()) {
-        for (const auto& part : weight.view.parts) {
-            formats.emplace(artifact::format_name(part.parent->geometry.format));
-        }
-    }
-    summary.weight_formats.assign(formats.begin(), formats.end());
-    summary.load_seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    summary.device_object_count = stats.device_object_count;
-    summary.host_object_count   = stats.host_object_count + definition_stats.host_object_count;
-    summary.context_cost        = std::move(context_cost.summary);
-    summary.cuda_sync_mode      = device.sync_mode();
-    const auto& capacity        = memory.context_capacities.front();
+    const auto& capacity = memory.context_capacities.front();
     memory.rank_budgets.push_back(
         {.limit_bytes                       = memory.device_budget_bytes,
          .runtime_reservation_bytes         = capacity.runtime_reservation_bytes,
@@ -432,13 +454,12 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
          .planned_slack_bytes               = capacity.planned_slack_bytes,
          .retained_bytes                    = memory.startup_retained_bytes,
          .graphs                            = memory.cuda_graph});
-    auto worker = std::make_unique<RankWorker<Types>>(std::move(device_owner), std::move(instance));
-    auto executor = std::make_unique<LocalExecutor<Types>>(std::move(worker), next_session_epoch(),
-                                                           options.max_concurrency);
-    auto inference = std::make_unique<InferenceInstance<Types>>(
-        setup.definition(), std::move(frontend), std::move(executor), std::move(*prepared_session),
-        std::move(memory));
-    return {std::move(inference), std::move(summary), std::move(context_cost.model)};
+    auto signature =
+        setup.prefill_signature(calibrated->startup.preparation, options.prefill_chunk);
+    return finalize_local_model(setup, std::move(device_owner), std::move(instance),
+                                std::move(frontend), std::move(*prepared_session),
+                                std::move(memory), std::move(summary), std::move(signature),
+                                options, start);
 }
 
 } // namespace ninfer::runtime::detail

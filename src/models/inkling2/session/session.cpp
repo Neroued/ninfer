@@ -329,9 +329,9 @@ struct Inkling2SessionTraits {
     }
 
     template <class Core>
-    static BatchPlan plan_decode_batch(const Core& p, const std::vector<WorkRow>& rows, bool,
-                                       std::uint32_t) {
-        return plan_batch(rows, *p.plan.batches, true);
+    static BatchPlan plan_decode_batch(const Core& p, const std::vector<WorkRow>& rows,
+                                       bool use_graph, std::uint32_t) {
+        return plan_batch(rows, *p.plan.batches, use_graph);
     }
 
     static const PhysicalBatchShape& batch_shape_of(const BatchPlan& batch) noexcept {
@@ -340,16 +340,20 @@ struct Inkling2SessionTraits {
 
     static Work make_decode_work(const std::vector<WorkRow>& rows, bool is_speculative,
                                  std::span<const std::uint32_t> extents, BatchPlan&& batch,
-                                 std::shared_ptr<const SpeculativeExecutionGeometry> geometry, bool,
-                                 const speculative::DecodeRoundRequest&) {
+                                 std::shared_ptr<const SpeculativeExecutionGeometry> geometry,
+                                 bool use_graph, const speculative::DecodeRoundRequest&) {
         Work work;
         if (is_speculative) {
-            work.operation = SpeculativeWork{
-                rows, {extents.begin(), extents.end()}, std::move(batch), std::move(geometry)};
+            work.operation = SpeculativeWork{rows,
+                                             {extents.begin(), extents.end()},
+                                             std::move(batch),
+                                             std::move(geometry),
+                                             use_graph};
         } else {
             ForwardWork ordinary;
             ordinary.kind        = ForwardKind::Ordinary;
             ordinary.sample      = SampleKind::NextToken;
+            ordinary.allow_graph = use_graph;
             ordinary.rows        = rows;
             ordinary.batch       = std::move(batch);
             ordinary.speculative = std::move(geometry);

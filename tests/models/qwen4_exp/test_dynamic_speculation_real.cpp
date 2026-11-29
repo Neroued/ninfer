@@ -52,7 +52,7 @@ public:
         }
         history.input(*this, *frame, adopted);
         RankProgramImpl::commit(ticket, sequence, std::move(adopted));
-        history.compare(*this, *frame);
+        history.compare(*this);
     }
 private:
     std::map<unsigned, const models::TargetGraphBody*> targets;

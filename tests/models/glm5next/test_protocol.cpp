@@ -22,7 +22,10 @@ using namespace glm_fixture;
 void decode_result_probabilities() {
     namespace wire = distributed::wire;
     const glm::ComputeResult published{{
-        {.tokens = {7, 8}, .drafts = 2, .accepted_drafts = 1, .draft_confidences = {0.625f, 1.0f}},
+        {.drafts            = 2,
+         .accepted_drafts   = 1,
+         .tokens            = {7, 8},
+         .draft_confidences = {0.625f, 1.0f}},
         {.tokens = {9}, .target_top1_probability = 0.25f},
         {.processed = 4},
     }};

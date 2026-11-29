@@ -276,23 +276,25 @@ public:
     }
 
     [[nodiscard]] ComputeTransaction* find_compute(runtime::ExecutionTicket ticket) const noexcept {
-        const auto slot = ticket.frame.index;
-        if (slot < computes.size() && computes[slot] && computes[slot]->ticket == ticket)
-            return computes[slot].get();
+        for (const auto& c : computes)
+            if (c && c->ticket == ticket) return c.get();
         return nullptr;
     }
 
     ComputeTransaction& store_compute(std::unique_ptr<ComputeTransaction> tx) {
-        const auto slot = tx->ticket.frame.index;
-        if (slot >= computes.size()) computes.resize(slot + 1);
-        computes[slot] = std::move(tx);
-        return *computes[slot];
+        if (find_compute(tx->ticket))
+            throw std::logic_error("duplicate active compute transaction ticket");
+        computes.push_back(std::move(tx));
+        return *computes.back();
     }
 
     void clear_compute(runtime::ExecutionTicket ticket) noexcept {
-        const auto slot = ticket.frame.index;
-        if (slot < computes.size() && computes[slot] && computes[slot]->ticket == ticket)
-            computes[slot].reset();
+        for (auto it = computes.begin(); it != computes.end(); ++it) {
+            if (*it && (*it)->ticket == ticket) {
+                computes.erase(it);
+                return;
+            }
+        }
     }
 
     std::uint64_t next_membership_mark() {
@@ -551,19 +553,37 @@ public:
                                   bool abort_writer, std::vector<PauseOption>& result) const;
 
     static const RequestPlan& req_plan(const RequestBasePlan& base) {
-        return *static_cast<const RequestPlan*>(base.raw().get());
+        const auto* ptr = dynamic_cast<const RequestPlan*>(base.raw().get());
+        if (!ptr)
+            throw std::invalid_argument(std::string(Traits::kModelName) +
+                                        " request plan belongs to another model");
+        return *ptr;
     }
 
     static std::shared_ptr<const RequestPlan> req_plan_ptr(const RequestBasePlan& base) {
-        return std::static_pointer_cast<const RequestPlan>(base.raw());
+        auto ptr = std::dynamic_pointer_cast<const RequestPlan>(base.raw());
+        if (!ptr)
+            throw std::invalid_argument(std::string(Traits::kModelName) +
+                                        " request plan belongs to another model");
+        return ptr;
     }
 
-    static Suspended* suspended_of(ResumeState* r) noexcept {
-        return r ? static_cast<Suspended*>(r->raw()) : nullptr;
+    static Suspended* suspended_of(ResumeState* r) {
+        if (!r) return nullptr;
+        auto* ptr = dynamic_cast<Suspended*>(r->raw());
+        if (r->raw() && !ptr)
+            throw std::invalid_argument(std::string(Traits::kModelName) +
+                                        " resume state belongs to another model");
+        return ptr;
     }
 
-    static const Suspended* suspended_of(const ResumeState* r) noexcept {
-        return r ? static_cast<const Suspended*>(r->raw()) : nullptr;
+    static const Suspended* suspended_of(const ResumeState* r) {
+        if (!r) return nullptr;
+        const auto* ptr = dynamic_cast<const Suspended*>(r->raw());
+        if (r->raw() && !ptr)
+            throw std::invalid_argument(std::string(Traits::kModelName) +
+                                        " resume state belongs to another model");
+        return ptr;
     }
 
     ModelContext model;

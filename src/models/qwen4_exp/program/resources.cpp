@@ -157,6 +157,7 @@ void Resources::synchronize() const {
                                      cudaGetErrorString(status));
     };
     attempt([&] { wait_stream(ple_transfer_.stream()); });
+    attempt([&] { wait_stream(device_.transfer_stream()); });
     attempt([&] { wait_stream(device_.stream()); });
     if (failure) std::rethrow_exception(failure);
 }

@@ -103,6 +103,7 @@ public:
         const auto id = in.u64();
         if (kind == distributed::wire::Kind::InputRelease) {
             in.finish();
+            if (!max_features_) return {};
             bindings_.release_payload(id);
             receiver_.release(id);
             return {};

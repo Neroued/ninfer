@@ -101,6 +101,7 @@ void RankProgramImpl::prepare_main_inputs(ComputeFrame& frame, std::span<const W
         upload(io.rope_positions, tokens * batch * 3 * sizeof(std::int32_t));
         upload(io.live_rows, io.sampling_positions.region.offset +
                                  io.sampling_positions.region.bytes - io.live_rows.region.offset);
+        if (parameters.profile->local.pp_size > 1) frame.ingress_done.record(cuda.stream());
     }
     if (buffers.sampling) {
         auto* configs = static_cast<ops::SamplingConfig*>(host_tensor(*buffers.sampling, slot).data);
@@ -204,7 +205,7 @@ void RankProgramImpl::prepare_packed_prefill(ComputeFrame& f, EventQueue& out) {
             for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
                 resources.distributed_moe->execute_zero_source(
                     i, execution::distributed_moe_inputs(parameters.text.layers[i].moe),
-                    resources.workspace, cuda);
+                    resources.workspace, cuda, f.domain_max_tokens);
         }
         if (!local.owns_head) {
             f.phase = ComputePhase::PpSend;
@@ -255,7 +256,7 @@ void RankProgramImpl::prepare_forward(ComputeFrame& f, EventQueue& out) {
             for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
                 resources.distributed_moe->execute_zero_source(
                     i, execution::distributed_moe_inputs(parameters.text.layers[i].moe),
-                    resources.workspace, cuda);
+                    resources.workspace, cuda, f.domain_max_tokens);
         }
         if (!local.owns_head) {
             f.phase = ComputePhase::PpSend;

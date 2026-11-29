@@ -86,7 +86,8 @@ decode_route(Decoder& in, PhysicalBatchShape shape, std::uint64_t positions) {
 }
 } // namespace
 
-void encode_work(Encoder& out, const Work& work, const VisionInputBindings&, std::uint32_t rank) {
+void encode_work(Encoder& out, const Work& work, const VisionInputBindings&, std::uint32_t rank,
+                 bool include_vision) {
     out.u32(rank);
     context::encode_actions(out, local_actions(work.actions, rank));
     std::visit(
@@ -103,8 +104,9 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings&, std
                 encode_rows(out, v.rows, rank);
                 out.boolean(static_cast<bool>(v.speculative));
                 if (v.speculative) encode_route(out, *v.speculative);
-                out.boolean(v.visual.has_value());
-                if (v.visual) {
+                const bool send_visual = include_vision && v.visual.has_value();
+                out.boolean(send_visual);
+                if (send_visual) {
                     out.u64(v.visual->window.id);
                     out.boolean(v.visual->window.produce);
                 }

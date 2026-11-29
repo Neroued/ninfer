@@ -57,6 +57,19 @@ void HistoryReference::input(q::detail::RankProgramImpl& rank, const q::detail::
                              const q::Commit& commit) {
     rank.device.synchronize();
     adopted_.assign(f.rows.size(), 0);
+    snapshot_ = {};
+    const auto* forward = std::get_if<q::ForwardWork>(&f.request.work.operation);
+    snapshot_.compare_enabled =
+        !f.sequence && !f.rows.empty() &&
+        (f.verify.has_value() || (forward && forward->kind == q::ForwardKind::Ordinary));
+    if (snapshot_.compare_enabled) {
+        snapshot_.rows.assign(f.rows.begin(), f.rows.end());
+        snapshot_.physical   = f.physical;
+        snapshot_.tokens     = f.tokens;
+        snapshot_.has_verify = f.verify.has_value();
+        if (f.verify)
+            snapshot_.verify_extents.assign(f.verify->extents.begin(), f.verify->extents.end());
+    }
     if (!rank.parameters.mtp || !f.conditioning.data) return;
     const auto states      = read<std::uint16_t>(f.conditioning);
     const auto ids         = read<TokenId>(f.batch.ids);
@@ -82,23 +95,23 @@ void HistoryReference::input(q::detail::RankProgramImpl& rank, const q::detail::
     }
 }
 
-void HistoryReference::compare_repair(q::detail::RankProgramImpl& rank,
-                                      const q::detail::ComputeFrame& f) {
+void HistoryReference::compare_repair(q::detail::RankProgramImpl& rank) {
     const auto first = [&](std::size_t b) {
-        const auto frontier = f.rows[b].main_frontier;
-        const bool reused   = frontier && adopted_[b] && f.verify && f.verify->extents[b];
+        const auto frontier = snapshot_.rows[b].main_frontier;
+        const bool reused   = frontier && adopted_[b] && snapshot_.has_verify &&
+                              snapshot_.verify_extents[b];
         return frontier - (frontier != 0) + reused;
     };
     const auto count = [&](std::size_t b) {
-        const auto end = f.rows[b].main_frontier + adopted_[b];
+        const auto end = snapshot_.rows[b].main_frontier + adopted_[b];
         return end - (end != 0) - first(b);
     };
     bool repaired = false;
-    for (std::size_t b = 0; b < f.rows.size(); ++b) repaired |= count(b) != 0;
+    for (std::size_t b = 0; b < snapshot_.rows.size(); ++b) repaired |= count(b) != 0;
     if (!repaired) return;
 
-    const int batch        = f.physical.rows;
-    const int width        = std::max(1, int(f.tokens) - 1);
+    const int batch        = snapshot_.physical.rows;
+    const int width        = std::max(1, int(snapshot_.tokens) - 1);
     const auto& frame      = *rank.resources.buffers().mtp;
     const auto layout      = q::history_control_view(frame.history, width, batch);
     const auto ids         = read<TokenId>(rank.resources.tensor(layout.ids));
@@ -108,10 +121,10 @@ void HistoryReference::compare_repair(q::detail::RankProgramImpl& rank,
     const int h            = q::dimension(rank.parameters.profile->config.text.residual_width());
     const auto hidden =
         read<std::uint16_t>(rank.resources.packed(frame.alignment_conditioning, {h, width, batch}));
-    for (std::size_t b = 0; b < f.rows.size(); ++b) {
+    for (std::size_t b = 0; b < snapshot_.rows.size(); ++b) {
         check(counts[b] == int(count(b)), "repair wrote a different number of causal pairs");
         if (!count(b)) continue;
-        const auto& prefix = prefixes_.at(f.rows[b].member.sequence.value);
+        const auto& prefix = prefixes_.at(snapshot_.rows[b].member.sequence.value);
         for (unsigned j = 0; j < count(b); ++j) {
             const auto p   = first(b) + j;
             const auto col = b * width + j;
@@ -129,18 +142,15 @@ void HistoryReference::compare_repair(q::detail::RankProgramImpl& rank,
 
 // Recompute every causal pair (H[p], x[p+1], RoPE[p]) from position zero into a private page.
 // These inputs use only the adopted Target trace, independently of proposal step 0 or repair.
-void HistoryReference::compare(q::detail::RankProgramImpl& rank, const q::detail::ComputeFrame& f) {
-    const auto* forward = std::get_if<q::ForwardWork>(&f.request.work.operation);
-    if (f.sequence || f.rows.empty() ||
-        (!f.verify && (!forward || forward->kind != q::ForwardKind::Ordinary)))
-        return;
+void HistoryReference::compare(q::detail::RankProgramImpl& rank) {
+    if (!snapshot_.compare_enabled) return;
     rank.device.synchronize();
-    compare_repair(rank, f);
+    compare_repair(rank);
     const auto& p     = rank.parameters;
     const auto device = rank.cuda.device();
     const auto actual = rank.resources.mtp->layer(0);
     const auto h      = q::dimension(p.profile->config.text.residual_width());
-    for (const auto& row : f.rows) {
+    for (const auto& row : snapshot_.rows) {
         const auto found = prefixes_.find(row.member.sequence.value);
         if (found == prefixes_.end() || found->second.ids.size() < 2) continue;
         const auto& prefix = found->second;

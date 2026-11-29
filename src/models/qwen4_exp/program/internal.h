@@ -35,6 +35,7 @@ struct VerifyRound {
 
 enum class ComputePhase : std::uint8_t {
     Prepare,
+    ControlIngressWait,
     PpRecv,
     Prefix,
     AwaitPle,
@@ -59,7 +60,7 @@ struct PackedPrefill {
 };
 
 struct ComputeFrame {
-    explicit ComputeFrame(DeviceContext& d) : compute_done(d), prefill_timer(d) {}
+    explicit ComputeFrame(DeviceContext& d) : compute_done(d), ingress_done(d), prefill_timer(d) {}
 
     runtime::ExecutionRequest<ExecutionTypes> request;
     std::uint32_t frame_slot        = 0;
@@ -70,6 +71,7 @@ struct ComputeFrame {
     std::optional<distributed::PpStageLink::Transfer> pp_recv_transfer;
     std::optional<distributed::PpStageLink::Transfer> pp_send_transfer;
     CudaCompletionEvent compute_done;
+    CudaCompletionEvent ingress_done;
     CudaEventTimer prefill_timer;
     ComputePhase phase = ComputePhase::Prepare;
     std::span<const WorkRow> rows;

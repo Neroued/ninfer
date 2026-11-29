@@ -111,12 +111,16 @@ public:
         require_available();
         auto& flight = find(ticket);
         if (flight.phase == Phase::Retiring || flight.phase == Phase::Discarding) return;
-        flight.command = next_command();
-        flight.phase   = Phase::Discarding;
+        flight.command         = next_command();
+        flight.phase           = Phase::Discarding;
+        flight.discard_pending = true;
         try {
-            observe_host_call(host_.discard_ns,
-                              [&] { worker_->program().discard(ticket, flight.command); });
-            flight.clock.resolve(observation_time_ns());
+            if (worker_->program().can_discard(ticket)) {
+                flight.discard_pending = false;
+                observe_host_call(host_.discard_ns,
+                                  [&] { worker_->program().discard(ticket, flight.command); });
+                flight.clock.resolve(observation_time_ns());
+            }
         } catch (...) { record_failure(ticket); }
     }
 
@@ -126,6 +130,16 @@ public:
         sample_resources(false);
         std::optional<Event> event;
         try {
+            for (auto& flight : compute_) {
+                if (flight.phase == Phase::Discarding && flight.discard_pending &&
+                    worker_->program().can_discard(flight.ticket)) {
+                    flight.discard_pending = false;
+                    observe_host_call(host_.discard_ns, [&] {
+                        worker_->program().discard(flight.ticket, flight.command);
+                    });
+                    flight.clock.resolve(observation_time_ns());
+                }
+            }
             for (;;) {
                 event =
                     observe_host_call(host_.progress_ns, [&] { return worker_->program().poll(); });
@@ -136,7 +150,15 @@ public:
                 }
                 const auto ticket =
                     std::visit([](const auto& value) { return value.ticket; }, *event);
-                const auto& flight = find(ticket);
+                auto& flight = find(ticket);
+                if (flight.phase == Phase::Discarding && flight.discard_pending &&
+                    worker_->program().can_discard(flight.ticket)) {
+                    flight.discard_pending = false;
+                    observe_host_call(host_.discard_ns, [&] {
+                        worker_->program().discard(flight.ticket, flight.command);
+                    });
+                    flight.clock.resolve(observation_time_ns());
+                }
                 if (flight.phase != Phase::Discarding ||
                     (!std::holds_alternative<DecisionNeeded>(*event) &&
                      !std::holds_alternative<ResultReady<Protocol>>(*event)))
@@ -266,6 +288,7 @@ private:
         CommandSequence command;
         Phase phase                  = Phase::Empty;
         std::uint32_t decision_stage = 0;
+        bool discard_pending         = false;
         ExecutionClock clock;
     };
 

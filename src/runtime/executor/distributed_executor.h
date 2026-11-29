@@ -318,6 +318,9 @@ public:
         if (events_.empty()) return {};
         auto event = std::move(events_.front());
         events_.pop_front();
+        if (const auto* retired = std::get_if<DeviceRetired>(&event)) {
+            pool_.retire(retired->ticket.frame);
+        }
         return event;
     }
 
@@ -473,17 +476,19 @@ private:
             }
     }
 
-    void retire_inputs(const Work& work) {
-        if constexpr (requires { codec_.retire_inputs(work); }) {
-            for (const auto& release : codec_.retire_inputs(work)) {
+    void retire_inputs(const Flight& flight) {
+        if constexpr (requires { codec_.retire_inputs(*flight.work); }) {
+            for (const auto& release : codec_.retire_inputs(*flight.work)) {
                 distributed::wire::Encoder out;
                 out.u64(release.id);
                 auto message = std::make_shared<const distributed::wire::Message>(
                     distributed::wire::Message{distributed::wire::Kind::InputRelease, epoch().value,
                                                std::move(out).take()});
                 std::vector<distributed::OutgoingMessage> requests;
-                for (auto rank : controlled_) requests.push_back({rank, message});
-                send(requests, true);
+                for (const auto& [rank, id] : flight.inputs) {
+                    if (id == release.id) requests.push_back({rank, message});
+                }
+                if (!requests.empty()) send(requests, true);
                 inputs_.release(release.id);
             }
         }
@@ -661,8 +666,7 @@ private:
                             observed.max_rank_gpu = f.gpu;
                             this->observe_execution(observed);
                             events_.emplace_back(DeviceRetired{f.ticket, f.command, {}, observed});
-                            retire_inputs(*f.work);
-                            pool_.retire(f.ticket.frame);
+                            retire_inputs(f);
                             f = {};
                         }
                     }

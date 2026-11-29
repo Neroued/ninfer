@@ -36,6 +36,7 @@ SessionCore<Traits>::checkpoint_pages(std::span<const CheckpointHandle> records,
 template <class Traits>
 ContextReleaseSet SessionCore<Traits>::footprint(std::span<const CheckpointHandle> input,
                                                  bool released) const {
+    if (input.empty()) return {};
     auto physical_facts = [&](std::span<const CheckpointHandle> allowed,
                               std::span<const CheckpointHandle> excluded = {}) {
         std::vector<context::ReclaimPool> reclaim_pools;
@@ -427,11 +428,8 @@ SessionCore<Traits>::recovery_points(const ContextReleaseSet& removed_device,
             throw std::invalid_argument(std::string(Traits::kModelName) + " has no Host demotion");
     }
     std::vector<RecoveryPoint> result;
-    for (std::uint32_t i = 0; i < checkpoints.size(); ++i) {
-        const auto h = checkpoints.handle(i);
-        if (!checkpoints.valid(h)) continue;
-        if (!selected.empty() && std::find(selected.begin(), selected.end(), h) == selected.end())
-            continue;
+    const auto append_point = [&](CheckpointHandle h) {
+        if (!checkpoints.valid(h)) return;
         const auto& record = checkpoints.at(h);
         runtime::RecoveryDescription value;
         value.restores.reserve(placements_.size());
@@ -462,7 +460,13 @@ SessionCore<Traits>::recovery_points(const ContextReleaseSet& removed_device,
             }
         }
         result.push_back({h, context::recovery_description(recovery_budget(), std::move(value))});
+    };
+    if (!selected.empty()) {
+        result.reserve(selected.size());
+        for (const auto h : selected) append_point(h);
+        return result;
     }
+    for (std::uint32_t i = 0; i < checkpoints.size(); ++i) append_point(checkpoints.handle(i));
     return result;
 }
 

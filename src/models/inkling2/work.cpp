@@ -104,7 +104,9 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                 batches->attention_owners() == ranks,
             "batch plan differs from prepared execution");
     const bool decode = verification || (forward && forward->kind == ForwardKind::Ordinary);
-    require(work_batch(work) == plan_batch(rows, *batches, decode),
+    const bool allow_graph =
+        verification ? verification->allow_graph : (forward ? forward->allow_graph : true);
+    require(work_batch(work) == plan_batch(rows, *batches, decode && allow_graph),
             "physical row plan differs from membership");
     const auto geometry =
         verification ? verification->speculative : (forward ? forward->speculative : nullptr);
@@ -132,7 +134,7 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                     g.owner_rows == batch.shape.attention_rows && g.valid_target_tokens == total &&
                     g.owner_target_tokens == counts,
                 "decode route differs from its members");
-        const bool graph = !batches->graph_rows().empty();
+        const bool graph = allow_graph && !batches->graph_rows().empty();
         require(graph == g.graph_entry.has_value() &&
                     g.path == (graph ? ExecutionPath::Graph : ExecutionPath::Eager),
                 "decode route differs from execution mode");

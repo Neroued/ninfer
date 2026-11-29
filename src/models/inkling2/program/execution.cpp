@@ -80,7 +80,7 @@ void RankProgramImpl::forward(ComputeFrame& f, EventQueue& out) {
 
     if (!f.sequence && f.tokens == 1) {
         const bool do_sample = forward && forward->sample != SampleKind::None;
-        if (graphs && forward && forward->kind == ForwardKind::Ordinary) {
+        if (graphs && forward && forward->allow_graph && forward->kind == ForwardKind::Ordinary) {
             f.graph_route =
                 resources.plan.decode_routes->select_route(f.physical.shape, shape.speculative, 0);
             const auto bucket =

@@ -16,7 +16,7 @@ void exercise(q::Session&, runtime::Executor<q::ExecutionTypes>&, models::qwen::
 class HistoryReference {
 public:
     void input(q::detail::RankProgramImpl&, const q::detail::ComputeFrame&, const q::Commit&);
-    void compare(q::detail::RankProgramImpl&, const q::detail::ComputeFrame&);
+    void compare(q::detail::RankProgramImpl&);
 private:
     struct Prefix {
         std::vector<TokenId> ids;
@@ -24,8 +24,18 @@ private:
         std::vector<std::uint16_t> hidden;
     };
 
-    void compare_repair(q::detail::RankProgramImpl&, const q::detail::ComputeFrame&);
+    struct FrameSnapshot {
+        bool compare_enabled = false;
+        std::vector<q::WorkRow> rows;
+        models::PhysicalBatchShape physical;
+        std::uint32_t tokens = 0;
+        bool has_verify      = false;
+        std::vector<std::uint32_t> verify_extents;
+    };
+
+    void compare_repair(q::detail::RankProgramImpl&);
     std::map<std::uint64_t, Prefix> prefixes_;
     std::vector<unsigned> adopted_;
+    FrameSnapshot snapshot_;
 };
 } // namespace ninfer::test::flash_next

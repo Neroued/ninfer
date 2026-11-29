@@ -55,7 +55,8 @@ void RankProgramImpl::finish_control_window(ComputeFrame& f) {
             f.control_offset = 0;
         }
         if (f.control_row != work.rows.size()) {
-            f.phase = ComputePhase::Prepare;
+            f.pp_sequence = 0;
+            f.phase       = ComputePhase::Prepare;
             f.ple.reset();
             f.graph = nullptr;
             f.visual.reset();

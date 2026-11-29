@@ -118,6 +118,9 @@ public:
           compute_slots_(capacity.compute_frames) {
         if (!capacity_.compute_frames || !capacity_.context_frames)
             throw std::invalid_argument("StageProgramRuntime requires positive frame capacities");
+        if (capacity_.context_frames > 1)
+            throw std::invalid_argument(
+                "StageProgramRuntime supports at most one concurrent context frame");
         if (role_.pp_size == 0 || role_.pp_stage >= role_.pp_size)
             throw std::invalid_argument("StageProgramRuntime received invalid StageRole");
     }
@@ -142,12 +145,14 @@ public:
     }
 
     void start(ExecutionRequest<Types>&& request) {
+        if (drained_) throw std::logic_error("StageProgramRuntime cannot start work after drain");
         if (request.ticket.frame.kind == FrameKind::Context) {
             if (context_slot_)
                 throw std::logic_error("StageProgramRuntime context slot is already occupied");
-            context_slot_.emplace();
-            context_slot_->request = std::move(request);
-            context_slot_->state.emplace(kernel_.begin_context(context_slot_->request));
+            ContextSlot pending;
+            pending.request = std::move(request);
+            pending.state.emplace(kernel_.begin_context(pending.request));
+            context_slot_.emplace(std::move(pending));
             ++stats_.started_context_flights;
             advance_context();
             return;
@@ -160,11 +165,13 @@ public:
         if (slot.phase != FlightPhase::Empty)
             throw std::logic_error("StageProgramRuntime compute slot is already occupied");
 
-        slot.request      = std::move(request);
-        slot.last_command = slot.request.command;
-        slot.auto_retire  = kernel_.is_auto_retire(slot.request.work);
-        slot.phase        = FlightPhase::QueuedForward;
-        slot.state.emplace(kernel_.begin_compute(slot.request));
+        FlightSlot pending;
+        pending.request      = std::move(request);
+        pending.last_command = pending.request.command;
+        pending.auto_retire  = kernel_.is_auto_retire(pending.request.work);
+        pending.phase        = FlightPhase::QueuedForward;
+        pending.state.emplace(kernel_.begin_compute(pending.request));
+        slot = std::move(pending);
         forward_queue_.push_back(idx);
 
         ++stats_.started_compute_flights;
@@ -222,9 +229,10 @@ public:
     [[nodiscard]] bool can_discard(ExecutionTicket ticket) const {
         const auto* slot = try_find_slot(ticket);
         if (!slot) return false;
-        // Collective-safe: queued flights not yet started or flights in Decision/AwaitResult/
-        // PendingCommit can discard safely; mid-collective RunningForward waits until boundary.
-        if (slot->phase == FlightPhase::QueuedForward) return true;
+        // Collective-safe: on single-stage ranks queued flights have not entered collectives yet;
+        // on multi-stage PP ranks, upstream/downstream stages must stay in lockstep on every
+        // queued flight so neither side strands an in-flight PP send/recv.
+        if (slot->phase == FlightPhase::QueuedForward) return role_.pp_size == 1;
         return kernel_.can_discard(*slot->state, slot->phase);
     }
 

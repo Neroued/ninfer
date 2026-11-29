@@ -63,6 +63,7 @@ struct BufferLayout {
     std::optional<TensorRegion> sampled_ids, output_counts;
     std::optional<TensorRegion> top1_probabilities, draft_confidences;
     std::optional<TensorRegion> token_counts, sampling, grammar_masks;
+    std::optional<TensorRegion> pp_commit_columns, pp_commit_slots, pp_commit_sampled_ids;
     std::optional<LayoutRegion> pp_send_staging, pp_recv_staging;
 };
 

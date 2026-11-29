@@ -262,6 +262,11 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         out.grammar_masks =
             tensor(DType::I32, {static_cast<std::int32_t>((public_tokens + 31) / 32), width, batch},
                    "grammar masks");
+        if (stage.pp_size > 1) {
+            out.pp_commit_columns     = rows();
+            out.pp_commit_slots       = rows();
+            out.pp_commit_sampled_ids = rows();
+        }
     }
     if (stage.pp_size > 1) {
         // Double-buffered staging for stream-isolated PpStageLink boundary residual [H, S, cols].

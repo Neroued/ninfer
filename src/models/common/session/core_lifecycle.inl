@@ -75,7 +75,7 @@ void SessionCore<Traits>::attach_executor(runtime::Executor<ExecutionTypes>& exe
                                     " Session");
     executor            = &exec;
     identity_generation = exec.epoch().value;
-    computes.resize(std::max<std::size_t>(1U, exec.capacity().compute_frames));
+    computes.reserve(std::max<std::size_t>(1U, exec.capacity().compute_frames));
 }
 
 template <class Traits>

@@ -95,6 +95,7 @@ void Resources::synchronize() const {
     };
     if (compute_actions) attempt([&] { compute_actions->drain(); });
     if (context_actions) attempt([&] { context_actions->drain(); });
+    attempt([&] { CUDA_CHECK(cudaStreamSynchronize(device_.transfer_stream())); });
     attempt([&] { device_.synchronize(); });
     if (error) std::rethrow_exception(error);
 }

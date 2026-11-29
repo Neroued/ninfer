@@ -380,6 +380,32 @@ void test_cancel_fsm_and_auto_retire_and_ple_policy() {
                 ple_placement_from_option("device-sharded") == PlePlacementPolicy::DeviceSharded &&
                 ple_placement_name(PlePlacementPolicy::DeviceSharded) == "device-sharded",
             "PlePlacementPolicy parse/name roundtrip mismatch");
+
+    // 5. PP queued flight discard safety, context_frames > 1 rejection, and post-drain rejection.
+    {
+        bool rejected_ctx = false;
+        try {
+            TestRuntime bad(StageRole{0, 1}, ExecutionCapacity{1, 2},
+                            SimulatedStageKernel(StageRole{0, 1}, nullptr, nullptr));
+        } catch (const std::invalid_argument&) { rejected_ctx = true; }
+        require(rejected_ctx, "StageProgramRuntime must reject context_frames > 1");
+
+        SimulatedGpuPipelineLink pp_link(2, 0);
+        TestRuntime pp_stage1(StageRole{1, 2}, ExecutionCapacity{2, 1},
+                              SimulatedStageKernel(StageRole{1, 2}, &pp_link, nullptr));
+        ExecutionTicket q1{{1}, 10, {FrameKind::Compute, 0}};
+        ExecutionTicket q2{{1}, 11, {FrameKind::Compute, 1}};
+        pp_stage1.start({q1, {10}, StageWork{.tag = 100, .stage_ms = 5}});
+        pp_stage1.start({q2, {11}, StageWork{.tag = 101, .stage_ms = 5}});
+        require(!pp_stage1.can_discard(q2),
+                "PP stage must not discard QueuedForward flight before upstream/downstream lockstep");
+        pp_stage1.drain();
+        bool rejected_after_drain = false;
+        try {
+            pp_stage1.start({q1, {12}, StageWork{.tag = 102, .stage_ms = 1}});
+        } catch (const std::logic_error&) { rejected_after_drain = true; }
+        require(rejected_after_drain, "StageProgramRuntime must reject start() after drain()");
+    }
 }
 
 } // namespace

@@ -19,7 +19,6 @@ RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTy
         return f;
     }
     f->physical         = work_shape(f->request.work);
-    f->pp_sequence      = ++next_pp_sequence;
     const auto* forward = std::get_if<ForwardWork>(&f->request.work.operation);
     const auto* mtp     = std::get_if<MtpWork>(&f->request.work.operation);
     if (mtp)
@@ -71,7 +70,10 @@ RankProgramImpl::advance_compute_frame(ComputeFrame& f, EventQueue& out) {
                     resources.workspace, cuda, f.domain_max_tokens);
         }
         f.compute_done.record(cuda.stream());
-        return ForwardStepOutcome::AutoRetire;
+        if (std::get<ZeroSourceWork>(f.request.work.operation).auto_retire)
+            return ForwardStepOutcome::AutoRetire;
+        f.phase = ComputePhase::AwaitResult;
+        return ForwardStepOutcome::AwaitResult;
     }
 
     if (!f.actions_submitted) {
@@ -85,11 +87,17 @@ RankProgramImpl::advance_compute_frame(ComputeFrame& f, EventQueue& out) {
 
     for (;;) {
         switch (f.phase) {
+        case ComputePhase::ControlIngressWait:
+            if (!f.ingress_done.ready()) return ForwardStepOutcome::InProgress;
+            f.phase = ComputePhase::Prepare;
+            break;
+
         case ComputePhase::Prepare:
 #if NINFER_ENABLE_DISTRIBUTED
             if (resources.pp_send && !resources.pp_send->available())
                 return ForwardStepOutcome::InProgress;
 #endif
+            if (pp && !f.pp_sequence) f.pp_sequence = ++next_pp_sequence;
             if (std::holds_alternative<MtpWork>(f.request.work.operation))
                 prepare_mtp(f, out);
             else
@@ -218,8 +226,8 @@ RankProgramImpl::advance_compute_frame(ComputeFrame& f, EventQueue& out) {
                     f.control_offset = 0;
                 }
                 if (f.control_row != forward->rows.size()) {
-                    f.pp_sequence = ++next_pp_sequence;
-                    f.phase       = ComputePhase::Prepare;
+                    f.pp_sequence = 0;
+                    f.phase       = ComputePhase::ControlIngressWait;
                     f.ple.reset();
                     f.visual.reset();
                     break;
@@ -240,7 +248,9 @@ RankProgramImpl::advance_compute_frame(ComputeFrame& f, EventQueue& out) {
 
         case ComputePhase::Decision:
             prepare_decision(f, out);
-            if (f.phase == ComputePhase::Decision) return ForwardStepOutcome::NeedDecision;
+            if (f.phase == ComputePhase::Decision)
+                return f.decision_requested ? ForwardStepOutcome::NeedDecision
+                                            : ForwardStepOutcome::InProgress;
             break;
 
         case ComputePhase::AwaitResult:
@@ -290,6 +300,10 @@ RankProgramImpl::advance_compute_frame(ComputeFrame& f, EventQueue& out) {
 }
 
 Result RankProgramImpl::collect_frame_result(ComputeFrame& f) {
+    if (f.zero_source) {
+        f.phase = ComputePhase::PendingCommit;
+        return Result(ComputeResult{});
+    }
     auto& actions = resources.compute_actions_slot(f.frame_slot);
     if (actions.occupied()) actions.finish();
     if (f.collected_result) {
@@ -369,6 +383,12 @@ void RankProgramImpl::finish_result(ComputeFrame& f) {
 
 void RankProgramImpl::begin_commit_frame(ComputeFrame& f, runtime::CommandSequence command,
                                          Commit&& commit) {
+    if (f.zero_source) {
+        f.compute_done.record(cuda.stream());
+        f.retirement = command;
+        f.phase      = ComputePhase::Retiring;
+        return;
+    }
     const auto& local      = parameters.profile->local;
     const bool pp          = local.pp_size > 1;
     bool launched_gpu_work = false;
@@ -380,7 +400,7 @@ void RankProgramImpl::begin_commit_frame(ComputeFrame& f, runtime::CommandSequen
             launched_gpu_work |= commit_mtp(f, commit);
         else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
                  work && work->sample != SampleKind::None) {
-            const auto& io = resources.buffers();
+            const auto& io = pp ? resources.plan.persistent.buffers : resources.buffers();
             const int batch =
                 f.packed ? dimension(f.packed->sampled_members.size()) : dimension(commit.rows.size());
             auto* lengths =
@@ -389,8 +409,8 @@ void RankProgramImpl::begin_commit_frame(ComputeFrame& f, runtime::CommandSequen
                 static_cast<std::int32_t*>(host_tensor(io.batch.count_slots, f.frame_slot).data);
             bool any = false;
             for (int b = 0; b < batch; ++b) {
-                const auto member     = f.packed ? f.packed->sampled_members[b] : b;
-                const auto& sampling  = f.rows[member].sampling;
+                const auto member      = f.packed ? f.packed->sampled_members[b] : b;
+                const auto& sampling   = f.rows[member].sampling;
                 const auto& row_commit = commit.rows[member];
                 lengths[b] =
                     !row_commit.terminal && !row_commit.cancelled && !row_commit.failed &&
@@ -401,23 +421,29 @@ void RankProgramImpl::begin_commit_frame(ComputeFrame& f, runtime::CommandSequen
                 any |= lengths[b] != 0;
             }
             if (any) {
-                auto columns = device_tensor(io.batch.count_columns).slice(0, 0, batch);
-                copy_bytes_async({columns.data, columns.bytes(), cuda.device()},
-                                 {lengths, columns.bytes(), Device::cpu(), true}, cuda);
+                auto counts = device_tensor(*io.token_counts);
                 if (pp) {
-                    auto count_slots = device_tensor(io.batch.count_slots).slice(0, 0, batch);
+                    auto columns     = device_tensor(*io.pp_commit_columns).slice(0, 0, batch);
+                    auto count_slots = device_tensor(*io.pp_commit_slots).slice(0, 0, batch);
+                    auto sampled_dev = packed_tensor(*io.pp_commit_sampled_ids, {1, batch});
+                    copy_bytes_async({columns.data, columns.bytes(), cuda.device()},
+                                     {lengths, columns.bytes(), Device::cpu(), true}, cuda);
                     copy_bytes_async({count_slots.data, count_slots.bytes(), cuda.device()},
                                      {slots, count_slots.bytes(), Device::cpu(), true}, cuda);
                     auto* aux = static_cast<TokenId*>(resources.compute_aux_slot(f.frame_slot).data);
                     std::copy_n(f.commit_sampled_tokens.begin(), batch, aux);
-                    auto sampled_dev = packed_tensor(*io.sampled_ids, {1, batch});
                     copy_bytes_async({sampled_dev.data, sampled_dev.bytes(), cuda.device()},
                                      {aux, sampled_dev.bytes(), Device::cpu(), true}, cuda);
+                    ops::increment_token_counts_batch(sampled_dev, columns, count_slots, counts,
+                                                      cuda);
+                } else {
+                    auto columns = device_tensor(io.batch.count_columns).slice(0, 0, batch);
+                    copy_bytes_async({columns.data, columns.bytes(), cuda.device()},
+                                     {lengths, columns.bytes(), Device::cpu(), true}, cuda);
+                    ops::increment_token_counts_batch(
+                        packed_tensor(*io.sampled_ids, {1, batch}), columns,
+                        device_tensor(io.batch.count_slots).slice(0, 0, batch), counts, cuda);
                 }
-                auto counts = device_tensor(*io.token_counts);
-                ops::increment_token_counts_batch(
-                    packed_tensor(*io.sampled_ids, {1, batch}), columns,
-                    device_tensor(io.batch.count_slots).slice(0, 0, batch), counts, cuda);
                 launched_gpu_work = true;
             }
         }
@@ -442,14 +468,14 @@ void RankProgramImpl::begin_commit_frame(ComputeFrame& f, runtime::CommandSequen
 
 void RankProgramImpl::begin_discard_frame(ComputeFrame& f, runtime::CommandSequence command) {
     const bool pp = parameters.profile->local.pp_size > 1;
-    if (!pp) gpu_timer.resolve();
+    if (!pp && !f.zero_source) gpu_timer.resolve();
     f.release_vision = true;
     f.retirement     = command;
     if (host_ple && parameters.profile->local.owns_ple) host_ple->cancel(f.request.ticket);
     if (f.graph) f.graph->cancel();
     if (resources.experts) resources.experts->cancel();
     f.run.reset();
-    if (!pp) gpu_timer.record_retirement();
+    if (!pp && !f.zero_source) gpu_timer.record_retirement();
     f.compute_done.record(cuda.stream());
     f.phase = ComputePhase::Retiring;
 }

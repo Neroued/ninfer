@@ -21,6 +21,7 @@ RankProgramImpl::begin_context_frame(const runtime::ExecutionRequest<ExecutionTy
         retire_vision(resident);
         bindings[id.lane.value].reset();
     }
+    bool restored_counts = false;
     for (const auto& input : work.bindings) {
         const auto lane = input.member.residency.lane.value;
         if (bindings[lane]) retire_vision(*bindings[lane]);
@@ -30,9 +31,11 @@ RankProgramImpl::begin_context_frame(const runtime::ExecutionRequest<ExecutionTy
             if (input.counts.empty()) {
                 CUDA_CHECK(cudaMemsetAsync(output.data, 0, output.bytes(), transfer.stream()));
             } else {
+                if (restored_counts) CUDA_CHECK(cudaStreamSynchronize(transfer.stream()));
                 input.counts.restore({counts, vocabulary});
                 copy_bytes_async({output.data, output.bytes(), transfer.device()},
                                  {counts, output.bytes(), Device::cpu(), true}, transfer);
+                restored_counts = true;
             }
         }
     }

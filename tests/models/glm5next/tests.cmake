@@ -36,6 +36,9 @@ ninfer_add_test(ninfer_glm5next_protocol_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_protocol.cpp"
   LIBRARIES ninfer_model_control ninfer_serve ninfer::json
   NEEDS_SOURCE_DIR)
+if(NINFER_ENABLE_DISTRIBUTED)
+  target_compile_definitions(ninfer_glm5next_protocol_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
+endif()
 
 add_executable(ninfer_glm5next_loading_test "${CMAKE_CURRENT_LIST_DIR}/test_loading.cpp")
 ninfer_test_includes(ninfer_glm5next_loading_test)

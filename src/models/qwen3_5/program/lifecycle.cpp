@@ -238,9 +238,9 @@ std::unique_ptr<ComputeOperation>
 RankProgramImpl::begin_compute_op(const runtime::ExecutionRequest<ExecutionTypes>& request) {
     gpu_timer.begin();
     auto op = std::make_unique<ComputeOperation>(runtime::ExecutionRequest<ExecutionTypes>(request));
-    compute = op.get();
     compute_actions->submit(op->request.work.context);
     initialize_inputs(*op);
+    compute = op.get();
     return op;
 }
 

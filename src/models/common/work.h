@@ -132,8 +132,10 @@ template <class Row>
     const auto effective_rows =
         decode && bucket_rows ? std::max<std::uint32_t>(rows.size(), bucket_rows)
                               : static_cast<std::uint32_t>(rows.size());
+    const auto effective_owner =
+        std::max(maximum, (effective_rows + plan.attention_owners() - 1U) / plan.attention_owners());
     result.shape =
-        decode ? plan.decode(effective_rows, maximum) : plan.exact(rows.size(), maximum);
+        decode ? plan.decode(effective_rows, effective_owner) : plan.exact(rows.size(), maximum);
     result.members.resize(rows.size());
     std::vector<std::uint32_t> offsets(result.owners.size());
     for (std::uint32_t row = 0; row < rows.size(); ++row) {
@@ -279,13 +281,13 @@ void validate_commit_contract(std::span<const Row> rows,
         if (opt.is_prefill && !row_sampled)
             require(results[i].tokens.empty() && !c.failed, prefix,
                     "unexpected unsampled prefill result");
+        const auto produced = results[i].tokens.size();
+        const auto reached  = produced >= 32 ? UINT32_MAX : (std::uint32_t{1} << produced) - 1;
         if (c.cancelled || c.failed) {
             require(c.terminal && c.accepted == 0 &&
-                        (!c.failed || (row_sampled && results[i].dead_positions)),
+                        (!c.failed || (row_sampled && (results[i].dead_positions & reached))),
                     prefix, "invalid rejected result");
         } else if (row_sampled) {
-            const auto produced = results[i].tokens.size();
-            const auto reached = produced >= 32 ? UINT32_MAX : (std::uint32_t{1} << produced) - 1;
             require(produced && produced <= (speculative ? draft_extents[i] + 1 : 1) &&
                         c.accepted && c.accepted <= produced &&
                         (c.terminal || c.accepted == produced) &&

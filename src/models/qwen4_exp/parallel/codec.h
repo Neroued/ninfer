@@ -63,6 +63,7 @@ private:
     WorkContract contract_;
     runtime::protocol::ControlBudget budget_;
     runtime::protocol::Scope scope_;
+    std::vector<distributed::RankId> stage0_ranks_;
     vision::InputTransport<qwen::VisionWork, qwen::VisionWindowInput, VisionBatchCodec>
         vision_transport_{0, 1, 0, 0};
 };

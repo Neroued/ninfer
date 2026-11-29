@@ -429,6 +429,10 @@ void RankProgramImpl::result(ComputeFrame& f) {
 }
 
 Result RankProgramImpl::collect_frame_result(ComputeFrame& f) {
+    if (f.zero_source) {
+        f.phase = ComputePhase::PendingCommit;
+        return Result(ComputeResult{});
+    }
     if (const auto* score = std::get_if<ScoreWork>(&f.request.work.operation)) {
         timer.observe_result(f.gpu);
         if (resources.compute_actions->occupied()) resources.compute_actions->finish();
@@ -450,7 +454,10 @@ runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame(Comput
         }
         run_distributed_moe_zero_source(f.domain_max_tokens);
         compute_done.record(cuda.stream());
-        return ForwardStepOutcome::AutoRetire;
+        if (std::get<ZeroSourceWork>(f.request.work.operation).auto_retire)
+            return ForwardStepOutcome::AutoRetire;
+        f.phase = ComputePhase::AwaitResult;
+        return ForwardStepOutcome::AwaitResult;
     }
     if (!f.decision_primed) {
         f.decision_primed = true;

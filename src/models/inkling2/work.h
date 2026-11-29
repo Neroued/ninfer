@@ -45,6 +45,7 @@ make_decode_routes(const ExecutionShape&, const BatchExecutionPlan&);
 struct ForwardWork {
     ForwardKind kind  = ForwardKind::Prefill;
     SampleKind sample = SampleKind::None;
+    bool allow_graph  = true;
     std::vector<WorkRow> rows;
     BatchPlan batch;
     std::optional<vision::Work> visual;
@@ -56,6 +57,7 @@ struct SpeculativeWork {
     std::vector<std::uint32_t> draft_extents;
     BatchPlan batch;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    bool allow_graph = true;
 };
 
 struct ResidencyBinding {

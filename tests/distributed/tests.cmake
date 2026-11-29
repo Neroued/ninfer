@@ -16,6 +16,10 @@ if(NINFER_ENABLE_DISTRIBUTED AND NINFER_BUILD_ENGINE)
   ninfer_add_test(ninfer_transport_supervisor_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_transport_supervisor.cpp"
     LIBRARIES ninfer_distributed_control)
+  ninfer_add_test(ninfer_shm_control_channel_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_shm_control_channel.cpp"
+    LIBRARIES ninfer_distributed_control ninfer_product_config)
+  set_tests_properties(ninfer_shm_control_channel_test PROPERTIES TIMEOUT 30)
   ninfer_add_test(ninfer_hol_free_protocol_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hol_free_protocol.cpp"
     LIBRARIES ninfer_runtime_distributed)

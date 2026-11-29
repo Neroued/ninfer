@@ -8,9 +8,34 @@
 #include <chrono>
 #include <deque>
 #include <map>
+#include <poll.h>
+#include <sched.h>
 #include <thread>
+#if defined(__x86_64__) || defined(_M_X64)
+#    include <immintrin.h>
+#endif
 
 namespace ninfer::runtime {
+
+struct WorkerWaitPolicy {
+    // Number of short spin-relax iterations while a device flight is actively running before
+    // falling back to a bounded fd-interruptible ppoll (eliminates fixed 25us sleep latency on
+    // fast Decode steps while avoiding CPU spin burn during long Prefills).
+    std::uint32_t active_spin_polls = 64;
+    std::uint32_t active_poll_us    = 50;
+};
+
+namespace detail {
+inline void worker_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    ::sched_yield();
+#endif
+}
+} // namespace detail
 
 // HOL-free distributed rank worker loop.
 // Ordering contract:
@@ -21,14 +46,18 @@ namespace ninfer::runtime {
 //    unrelated slow tickets!
 //  - `auto_retire` service frames (e.g. ZeroSource) retire directly on completion without a
 //    ResultReady -> Commit socket RTT.
-//  - Waiting for Host socket commands (idle, Phase::Decision, Phase::Result) blocks directly on
+//  - Waiting for Host commands (idle, Phase::Decision, Phase::Result) blocks directly on
 //    `connection_.wait(...)` with ~0% CPU burn.
+//  - While device kernels are active, uses short adaptive spin-relax followed by control-fd
+//    interruptible `ppoll` so incoming Coordinator continuations wake with 0us delay!
 template <class Types, class Program, class Codec, class Connection = distributed::WorkerConnection>
 class WorkerLoop {
 public:
-    WorkerLoop(Connection& connection, Program& program, Codec codec)
+    WorkerLoop(Connection& connection, Program& program, Codec codec,
+               WorkerWaitPolicy wait_policy = {})
         : connection_(connection), program_(program), codec_(std::move(codec)),
-          budget_(initial_budget()), compute_(program.capacity().compute_frames),
+          wait_policy_(wait_policy), budget_(initial_budget()),
+          compute_(program.capacity().compute_frames),
           context_(program.capacity().context_frames) {
         connection_.reserve_control_capacity(protocol::control_transport_limits(
             budget_, program.capacity(), connection.topology().ranks.size(), false));
@@ -63,14 +92,41 @@ public:
         return false;
     }
 
-    // Sleeps cleanly when idle or awaiting Host socket continuations; uses minimal yield/wait
-    // only while device kernels/events are genuinely active.
+    // Event-driven adaptive wait:
+    //  - Progressed this tick -> return immediately (0us overhead).
+    //  - Active device work   -> brief spin-relax (sub-us Decode completion), then fd-interruptible
+    //                            `ppoll` on `connection_.poll_fd()` so incoming commands wake
+    //                            immediately without waiting out a sleep timer.
+    //  - Idle / waiting Host  -> block cleanly in `connection_.wait(idle_slice)` (~0% idle CPU).
     void wait_next(std::chrono::milliseconds idle_slice = std::chrono::milliseconds(50)) const {
-        if (last_progressed_) return;
-        if (needs_device_poll()) {
-            std::this_thread::sleep_for(std::chrono::microseconds(25));
+        if (last_progressed_) {
+            active_idle_polls_ = 0;
             return;
         }
+        if (needs_device_poll()) {
+            if (active_idle_polls_ < wait_policy_.active_spin_polls) {
+                ++active_idle_polls_;
+                detail::worker_cpu_relax();
+                return;
+            }
+            const auto poll_us = std::max<std::uint32_t>(1U, wait_policy_.active_poll_us);
+            if constexpr (requires { connection_.poll_fd(); }) {
+                const int fd = connection_.poll_fd();
+                if (fd >= 0) {
+                    pollfd pfd{};
+                    pfd.fd     = fd;
+                    pfd.events = POLLIN;
+                    timespec ts{};
+                    ts.tv_sec  = static_cast<time_t>(poll_us / 1'000'000U);
+                    ts.tv_nsec = static_cast<long>((poll_us % 1'000'000U) * 1'000U);
+                    (void)::ppoll(&pfd, 1, &ts, nullptr);
+                    return;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(poll_us));
+            return;
+        }
+        active_idle_polls_ = 0;
         connection_.wait(idle_slice);
     }
 
@@ -499,9 +555,11 @@ private:
     Connection& connection_;
     Program& program_;
     Codec codec_;
+    WorkerWaitPolicy wait_policy_;
     protocol::ControlBudget budget_;
-    bool communication_active_ = false;
-    bool last_progressed_      = false;
+    bool communication_active_               = false;
+    bool last_progressed_                    = false;
+    mutable std::uint32_t active_idle_polls_ = 0;
     RankSnapshot observation_;
     RankHostStatistics host_;
     std::vector<Flight> compute_, context_;

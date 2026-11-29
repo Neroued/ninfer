@@ -69,7 +69,11 @@ public:
                                    .coupled_ep        = rep->coupled_ep});
             by_domain[rep->domain_id].push_back(rep.get());
         }
-        router_ = std::make_unique<ClusterRouter>(descriptors, options.max_pending_requests);
+        const RoutingCostPolicy routing_policy =
+            options.deployment ? RoutingCostPolicy::from_options(options.deployment->routing)
+                               : RoutingCostPolicy{};
+        router_ = std::make_unique<ClusterRouter>(descriptors, options.max_pending_requests,
+                                                  routing_policy);
 
         for (auto& [domain_id, reps] : by_domain) {
             const auto failure_domain_id = reps.front()->failure_domain_id;
@@ -131,14 +135,23 @@ public:
             }
 
             typename Domain::Config cfg;
-            cfg.domain_id                      = domain_id;
-            cfg.failure_domain_id              = failure_domain_id;
-            cfg.planner.replica_count          = static_cast<std::uint32_t>(reps.size());
-            cfg.planner.pp_size                = pp_size;
-            cfg.planner.coupled_ep             = coupled_ep;
-            cfg.planner.coupled_mtp_ep         = coupled_mtp_ep;
-            cfg.planner.max_prefill_wait_steps = 4;
-            cfg.fallback_poll_interval         = std::chrono::milliseconds(1);
+            cfg.domain_id              = domain_id;
+            cfg.failure_domain_id      = failure_domain_id;
+            cfg.planner.replica_count  = static_cast<std::uint32_t>(reps.size());
+            cfg.planner.pp_size        = pp_size;
+            cfg.planner.coupled_ep     = coupled_ep;
+            cfg.planner.coupled_mtp_ep = coupled_mtp_ep;
+            if (options.deployment) {
+                const auto& sc = options.deployment->scheduler;
+                cfg.planner.graph_pad_skew_threshold      = sc.graph_pad_skew_threshold;
+                cfg.planner.cross_replica_prefill_budget  = sc.cross_replica_prefill_budget;
+                cfg.planner.max_consecutive_prefill_steps = sc.max_consecutive_prefill_steps;
+                cfg.planner.max_prefill_wait_steps        = sc.max_prefill_wait_steps;
+                cfg.planner.allow_cross_replica_hybrid_moe = sc.allow_cross_replica_hybrid_moe;
+            } else {
+                cfg.planner.max_prefill_wait_steps = 4;
+            }
+            cfg.fallback_poll_interval = std::chrono::milliseconds(1);
             cfg.on_isolated = [this](const FailureDomainIsolationResult& res) {
                 on_failure_domain_isolated(res);
             };

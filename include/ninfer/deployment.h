@@ -12,8 +12,48 @@ namespace ninfer {
 
 enum class CommunicationPolicy : std::uint8_t { Nccl, Native, Auto };
 
+// Controls Coordinator <-> Worker control-plane transport selection.
+// Auto uses lock-free SHM rings + eventfd for same-node workers and TCP for cross-node workers.
+enum class ControlTransportPolicy : std::uint8_t { Auto = 0, Tcp = 1, Shm = 2 };
+
 // Controls expert parallelism for MTP draft layers when ep > tp (coupled domain).
 enum class MtpExpertPolicy : std::uint8_t { Auto, ReplicaLocal, CoupledDomain };
+
+// Configurable ClusterRouter joint cost-model weights & physical cost scales (ms).
+struct ClusterRoutingOptions {
+    double alpha_saved_prefill       = 1.0;
+    double beta_queue_wait           = 1.0;
+    double gamma_kv_pressure         = 1.0;
+    double delta_ep_skew             = 1.0;
+    double prefill_ms_per_token      = 0.01;
+    double host_prefix_discount      = 0.70;
+    double active_request_wait_ms    = 25.0;
+    double load_convex_penalty_ms    = 120.0;
+    double kv_pressure_scale_ms      = 80.0;
+    double eviction_surcharge_ms     = 35.0;
+    double ep_skew_ms_per_excess_req = 45.0;
+    double hard_eviction_kv_threshold = 0.90;
+    friend bool operator==(const ClusterRoutingOptions&,
+                           const ClusterRoutingOptions&) noexcept = default;
+};
+
+// Configurable ExecutionDomain / DomainStepPlanner & WorkerLoop execution policies.
+struct ClusterSchedulerOptions {
+    // Maximum max_rows/min_rows skew before falling back from CUDA Graph to Eager in coupled EP.
+    // <= 0.0 disables skew-induced Eager fallback (Graph-first mode: never kick Decode to Eager).
+    double graph_pad_skew_threshold             = 4.0;
+    std::uint32_t cross_replica_prefill_budget  = 512;
+    std::uint32_t max_consecutive_prefill_steps = 1;
+    std::uint32_t max_prefill_wait_steps        = 4;
+    bool allow_cross_replica_hybrid_moe         = true;
+    // Enables single-graph double-slot Decode async lookahead (depth = 1) when supported.
+    bool enable_decode_lookahead                = false;
+    // Event-driven WorkerLoop active-device spin polls before bounded fd ppoll.
+    std::uint32_t worker_active_spin_polls      = 64;
+    std::uint32_t worker_active_poll_us         = 50;
+    friend bool operator==(const ClusterSchedulerOptions&,
+                           const ClusterSchedulerOptions&) noexcept = default;
+};
 
 struct ParallelCoordinate {
     std::uint32_t rank = 0, size = 1;
@@ -63,13 +103,16 @@ struct DeploymentRank {
 struct DeploymentOptions {
     std::uint32_t coordinator_node = 0;
     std::string control_host;
-    std::uint16_t control_port               = 0;
-    std::uint32_t connect_timeout_ms         = 60'000;
-    std::uint32_t shutdown_timeout_ms        = 30'000;
+    std::uint16_t control_port                       = 0;
+    std::uint32_t connect_timeout_ms                 = 60'000;
+    std::uint32_t shutdown_timeout_ms                = 30'000;
     ParallelOptions parallel;
     std::vector<DeploymentNode> nodes;
     std::vector<DeploymentRank> ranks;
-    CommunicationPolicy communication_policy = CommunicationPolicy::Auto;
+    CommunicationPolicy communication_policy         = CommunicationPolicy::Auto;
+    ControlTransportPolicy control_transport_policy  = ControlTransportPolicy::Auto;
+    ClusterRoutingOptions routing;
+    ClusterSchedulerOptions scheduler;
 };
 
 // Validates orthogonal parallel geometry arithmetic without assuming model-specific limits.

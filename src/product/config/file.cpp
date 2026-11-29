@@ -82,7 +82,8 @@ public:
         const auto& t = table(node, "distributed",
                               {"coordinator_node", "control_host", "control_port",
                                "connect_timeout", "shutdown_timeout", "communication_policy",
-                               "parallel", "nodes", "ranks"});
+                               "control_transport", "parallel", "routing", "scheduler", "nodes",
+                               "ranks"});
         DeploymentOptions out;
         out.coordinator_node    = number(t, "coordinator_node", "distributed", 0);
         out.control_host        = string(t, "control_host", "distributed", true);
@@ -100,6 +101,89 @@ public:
             else
                 error(*t.get("communication_policy"), "distributed.communication_policy",
                       "expected auto, nccl, or native");
+        }
+        if (const auto ct = string(t, "control_transport", "distributed", false); !ct.empty()) {
+            if (ct == "auto")
+                out.control_transport_policy = ControlTransportPolicy::Auto;
+            else if (ct == "tcp")
+                out.control_transport_policy = ControlTransportPolicy::Tcp;
+            else if (ct == "shm")
+                out.control_transport_policy = ControlTransportPolicy::Shm;
+            else
+                error(*t.get("control_transport"), "distributed.control_transport",
+                      "expected auto, tcp, or shm");
+        }
+        if (const auto* rt = t.get("routing")) {
+            const auto& v = table(*rt, "distributed.routing",
+                                  {"alpha_saved_prefill", "beta_queue_wait", "gamma_kv_pressure",
+                                   "delta_ep_skew", "prefill_ms_per_token", "host_prefix_discount",
+                                   "active_request_wait_ms", "load_convex_penalty_ms",
+                                   "kv_pressure_scale_ms", "eviction_surcharge_ms",
+                                   "ep_skew_ms_per_excess_req", "hard_eviction_kv_threshold"});
+            out.routing.alpha_saved_prefill =
+                floating(v, "alpha_saved_prefill", "distributed.routing",
+                         out.routing.alpha_saved_prefill);
+            out.routing.beta_queue_wait =
+                floating(v, "beta_queue_wait", "distributed.routing", out.routing.beta_queue_wait);
+            out.routing.gamma_kv_pressure = floating(v, "gamma_kv_pressure", "distributed.routing",
+                                                     out.routing.gamma_kv_pressure);
+            out.routing.delta_ep_skew =
+                floating(v, "delta_ep_skew", "distributed.routing", out.routing.delta_ep_skew);
+            out.routing.prefill_ms_per_token =
+                floating(v, "prefill_ms_per_token", "distributed.routing",
+                         out.routing.prefill_ms_per_token);
+            out.routing.host_prefix_discount =
+                floating(v, "host_prefix_discount", "distributed.routing",
+                         out.routing.host_prefix_discount);
+            out.routing.active_request_wait_ms =
+                floating(v, "active_request_wait_ms", "distributed.routing",
+                         out.routing.active_request_wait_ms);
+            out.routing.load_convex_penalty_ms =
+                floating(v, "load_convex_penalty_ms", "distributed.routing",
+                         out.routing.load_convex_penalty_ms);
+            out.routing.kv_pressure_scale_ms =
+                floating(v, "kv_pressure_scale_ms", "distributed.routing",
+                         out.routing.kv_pressure_scale_ms);
+            out.routing.eviction_surcharge_ms =
+                floating(v, "eviction_surcharge_ms", "distributed.routing",
+                         out.routing.eviction_surcharge_ms);
+            out.routing.ep_skew_ms_per_excess_req =
+                floating(v, "ep_skew_ms_per_excess_req", "distributed.routing",
+                         out.routing.ep_skew_ms_per_excess_req);
+            out.routing.hard_eviction_kv_threshold =
+                floating(v, "hard_eviction_kv_threshold", "distributed.routing",
+                         out.routing.hard_eviction_kv_threshold);
+        }
+        if (const auto* sc = t.get("scheduler")) {
+            const auto& v = table(*sc, "distributed.scheduler",
+                                  {"graph_pad_skew_threshold", "cross_replica_prefill_budget",
+                                   "max_consecutive_prefill_steps", "max_prefill_wait_steps",
+                                   "allow_cross_replica_hybrid_moe", "enable_decode_lookahead",
+                                   "worker_active_spin_polls", "worker_active_poll_us"});
+            out.scheduler.graph_pad_skew_threshold =
+                floating(v, "graph_pad_skew_threshold", "distributed.scheduler",
+                         out.scheduler.graph_pad_skew_threshold);
+            out.scheduler.cross_replica_prefill_budget =
+                number(v, "cross_replica_prefill_budget", "distributed.scheduler",
+                       out.scheduler.cross_replica_prefill_budget);
+            out.scheduler.max_consecutive_prefill_steps =
+                number(v, "max_consecutive_prefill_steps", "distributed.scheduler",
+                       out.scheduler.max_consecutive_prefill_steps);
+            out.scheduler.max_prefill_wait_steps =
+                number(v, "max_prefill_wait_steps", "distributed.scheduler",
+                       out.scheduler.max_prefill_wait_steps);
+            out.scheduler.allow_cross_replica_hybrid_moe =
+                boolean(v, "allow_cross_replica_hybrid_moe", "distributed.scheduler",
+                        out.scheduler.allow_cross_replica_hybrid_moe);
+            out.scheduler.enable_decode_lookahead =
+                boolean(v, "enable_decode_lookahead", "distributed.scheduler",
+                        out.scheduler.enable_decode_lookahead);
+            out.scheduler.worker_active_spin_polls =
+                number(v, "worker_active_spin_polls", "distributed.scheduler",
+                       out.scheduler.worker_active_spin_polls);
+            out.scheduler.worker_active_poll_us =
+                number(v, "worker_active_poll_us", "distributed.scheduler",
+                       out.scheduler.worker_active_poll_us);
         }
         if (const auto* p = t.get("parallel")) {
             const auto& values =
@@ -243,6 +327,27 @@ private:
                                   const std::string& prefix) {
         if (!t.contains(key)) error(t, prefix + "." + std::string(key), "required field is absent");
         return number(t, key, prefix, 0);
+    }
+
+    double floating(const toml::table& t, std::string_view key, const std::string& prefix,
+                    double fallback) {
+        const auto* node = t.get(key);
+        if (!node) return fallback;
+        const auto name = prefix + "." + std::string(key);
+        remember(*node, name);
+        if (node->is_floating_point()) return node->as_floating_point()->get();
+        if (node->is_integer()) return static_cast<double>(node->as_integer()->get());
+        error(*node, name, "expected a number");
+    }
+
+    bool boolean(const toml::table& t, std::string_view key, const std::string& prefix,
+                 bool fallback) {
+        const auto* node = t.get(key);
+        if (!node) return fallback;
+        const auto name = prefix + "." + std::string(key);
+        remember(*node, name);
+        if (!node->is_boolean()) error(*node, name, "expected a boolean");
+        return node->as_boolean()->get();
     }
 
     std::uint32_t duration(const toml::table& t, std::string_view key, std::uint32_t fallback) {

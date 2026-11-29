@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/deployment.h"
 #include "runtime/context/plane.h"
 #include "runtime/router/prefix_frontier.h"
 
@@ -43,6 +44,21 @@ struct RoutingCostPolicy {
     double eviction_surcharge_ms       = 35.0;  // Extra cost when placement requires KV eviction
     double ep_skew_ms_per_excess_req   = 45.0;  // Penalty per request above coupled domain mean
     double hard_eviction_kv_threshold  = 0.90;  // Above this utilization, avoid unless no alternative
+
+    [[nodiscard]] static RoutingCostPolicy from_options(const ClusterRoutingOptions& o) noexcept {
+        return {.alpha_saved_prefill        = o.alpha_saved_prefill,
+                .beta_queue_wait            = o.beta_queue_wait,
+                .gamma_kv_pressure          = o.gamma_kv_pressure,
+                .delta_ep_skew              = o.delta_ep_skew,
+                .prefill_ms_per_token       = o.prefill_ms_per_token,
+                .host_prefix_discount       = o.host_prefix_discount,
+                .active_request_wait_ms     = o.active_request_wait_ms,
+                .load_convex_penalty_ms     = o.load_convex_penalty_ms,
+                .kv_pressure_scale_ms       = o.kv_pressure_scale_ms,
+                .eviction_surcharge_ms      = o.eviction_surcharge_ms,
+                .ep_skew_ms_per_excess_req  = o.ep_skew_ms_per_excess_req,
+                .hard_eviction_kv_threshold = o.hard_eviction_kv_threshold};
+    }
 };
 
 struct ReplicaTopologyDescriptor {

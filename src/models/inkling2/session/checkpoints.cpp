@@ -319,6 +319,11 @@ PrefixKey Session::checkpoint_key(CheckpointHandle h) const {
     return impl_->checkpoints.at(h).snapshot.input_prefix().key();
 }
 
+std::uint32_t Session::prefix_domain() const noexcept {
+    return static_cast<std::uint32_t>(impl_->shape.kv_storage) |
+           (static_cast<std::uint32_t>(impl_->shape.swa_kv_storage) << 8U);
+}
+
 bool Session::checkpoint_matches(CheckpointHandle h, const RequestBasePlan& base) const {
     if (!valid_checkpoint(h) || !base.plan_->reuse) return false;
     const auto& c        = impl_->checkpoints.at(h);

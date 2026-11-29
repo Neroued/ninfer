@@ -37,6 +37,9 @@ namespace ninfer::runtime {
 //    pre-cut in-flight drain.
 template <class Instance>
 class ClusterEngineCore {
+    friend class RequestSubmission<ClusterEngineCore,
+                                   typename EngineCore<ReplicaInstance<typename Instance::ModelContract>>::Request>;
+
 public:
     static constexpr EnginePurpose purpose = EnginePurpose::Generation;
 
@@ -44,6 +47,7 @@ public:
     using ReplicaInst    = ReplicaInstance<ModelContract>;
     using ReplicaCore    = EngineCore<ReplicaInst>;
     using Request        = typename ReplicaCore::Request;
+    using Submission     = RequestSubmission<ClusterEngineCore, Request>;
     using PreparedPrompt = typename ModelContract::PreparedPrompt;
     using Clock          = std::chrono::steady_clock;
 
@@ -72,12 +76,24 @@ public:
             const bool coupled_ep        = reps.size() > 1 && reps.front()->coupled_ep;
             const auto pp_size           = reps.front()->pp_size;
 
-            std::vector<std::unique_ptr<HostedReplica>> hosted;
-            hosted.reserve(reps.size());
+            std::vector<std::unique_ptr<ReplicaCore>> domain_replicas;
+            domain_replicas.reserve(reps.size());
             for (auto* rep : reps) {
                 typename ReplicaCore::ReplicaHostHooks hooks;
                 hooks.replica_id = rep->replica_id;
-                hooks.on_bound   = [this](std::uint32_t, std::uint64_t req_id) {
+                if (!instance_.context_capacities.empty()) {
+                    std::vector<std::uint32_t> replica_ranks;
+                    for (const auto& rd : rep->executor->rank_descriptions())
+                        replica_ranks.push_back(rd.rank);
+                    if (!replica_ranks.empty() &&
+                        std::all_of(replica_ranks.begin(), replica_ranks.end(), [&](auto r) {
+                            return r < instance_.context_capacities.size();
+                        })) {
+                        hooks.device_token_capacity = estimate_replica_context_token_capacity(
+                            instance_.context_capacities, replica_ranks);
+                    }
+                }
+                hooks.on_bound = [this](std::uint32_t, std::uint64_t req_id) {
                     router_->mark_bound(req_id);
                 };
                 hooks.on_freed = [this](std::uint32_t rep_id, std::uint64_t req_id,
@@ -87,21 +103,22 @@ public:
                 hooks.on_restore_waiting = [this](std::uint32_t rep_id, std::uint32_t count) {
                     router_->set_local_restore_waiting(rep_id, count);
                 };
-                hooks.on_telemetry = [this](std::uint32_t rep_id, const ReplicaLoadTelemetry& load,
-                                            const context_plane::ReplicaPrefixSummary& summary) {
-                    router_->update_load_telemetry(rep_id, load);
-                    if (!summary.entries.empty()) router_->update_prefix_summary(summary);
-                };
+                hooks.on_telemetry =
+                    [this](std::uint32_t rep_id, const ReplicaLoadTelemetry& load,
+                           const std::optional<context_plane::ReplicaPrefixSummary>& summary) {
+                        router_->update_load_telemetry(rep_id, load);
+                        if (summary) router_->update_prefix_summary(*summary);
+                    };
                 hooks.on_wake_domain = [this, domain_id]() {
                     auto it = domains_.find(domain_id);
-                    if (it != domains_.end()) it->second->cancel(UINT32_MAX, 0);
+                    if (it != domains_.end()) it->second->wake();
                 };
                 hooks.wall_tracker = wall_tracker_;
                 auto core = std::make_unique<ReplicaCore>(
                     *rep, options, context_cost, typename ReplicaCore::HostedModeTag{},
                     std::move(hooks));
                 replica_cores_[rep->replica_id] = core.get();
-                hosted.push_back(std::make_unique<HostedReplica>(std::move(core)));
+                domain_replicas.push_back(std::move(core));
             }
 
             typename Domain::Config cfg;
@@ -116,13 +133,14 @@ public:
                 on_failure_domain_isolated(res);
             };
 
-            auto dom = std::make_unique<Domain>(cfg, std::move(hosted), router_.get());
-            dom->run_on_reactor([](std::span<std::unique_ptr<HostedReplica>> rs,
+            auto dom = std::make_unique<Domain>(cfg, std::move(domain_replicas), router_.get());
+            dom->run_on_reactor([](std::span<std::unique_ptr<ReplicaCore>> rs,
                                    const domain::DomainPlannerStats&) {
-                for (auto& r : rs) r->bind_if_needed();
+                for (auto& r : rs) r->bind_on_domain_thread();
             });
             domains_.emplace(domain_id, std::move(dom));
         }
+        primary_prefix_domain_ = replica_cores_.begin()->second->prefix_domain();
     }
 
     ~ClusterEngineCore() noexcept {
@@ -156,60 +174,6 @@ public:
         for (auto& [req_id, req] : queued) fail_queued_request(req, err);
     }
 
-    class Submission {
-    public:
-        Submission() noexcept = default;
-        ~Submission() { reset(); }
-
-        Submission(Submission&& other) noexcept
-            : owner_(std::exchange(other.owner_, nullptr)), request_(std::move(other.request_)) {}
-
-        Submission& operator=(Submission&& other) noexcept {
-            if (this != &other) {
-                reset();
-                owner_   = std::exchange(other.owner_, nullptr);
-                request_ = std::move(other.request_);
-            }
-            return *this;
-        }
-
-        Submission(const Submission&)            = delete;
-        Submission& operator=(const Submission&) = delete;
-
-        [[nodiscard]] std::uint64_t request_id() const noexcept {
-            return request_ ? request_->id : 0;
-        }
-
-        void wait_for_admission(const CancellationView& cancellation) {
-            if (!owner_ || !request_) throw std::logic_error("concurrent submission is empty");
-            owner_->wait_for_admission(request_, cancellation);
-        }
-
-        GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) {
-            if (!owner_ || !request_) throw std::logic_error("concurrent submission is empty");
-            const bool streaming = request_->consumer_mode == OutputConsumerMode::Streaming;
-            if (streaming != (sink != nullptr)) {
-                throw std::invalid_argument(
-                    "GenerationHandle wait sink does not match its submitted consumer mode");
-            }
-            ClusterEngineCore* owner = std::exchange(owner_, nullptr);
-            return owner->wait_for_request(std::exchange(request_, nullptr), sink, cancellation);
-        }
-
-    private:
-        Submission(ClusterEngineCore& owner, std::shared_ptr<Request> request) noexcept
-            : owner_(&owner), request_(std::move(request)) {}
-
-        void reset() noexcept {
-            if (owner_ && request_) owner_->abandon_request(std::move(request_));
-            owner_ = nullptr;
-        }
-
-        ClusterEngineCore* owner_ = nullptr;
-        std::shared_ptr<Request> request_;
-        friend class ClusterEngineCore;
-    };
-
     Submission submit(PreparedPrompt prompt, PromptSummary prompt_summary, double prepare_seconds,
                       ResolvedRequestOptions options, OutputConsumerMode consumer_mode,
                       GenerationObservationOptions observation,
@@ -223,24 +187,13 @@ public:
                                "inference request expired before submission");
         }
 
-        // Compute prefix keys OFF-LOCK using lock-free versioned frontier snapshot.
+        // Compute authoritative model prefix keys OFF-LOCK using lock-free frontier snapshot.
         PrecomputedPrefixKeys prefix_keys;
         if (options.execution.allow_prefix_reuse) {
             const auto frontier = router_->frontier_snapshot();
-            const auto toks     = prompt.token_ids();
             prefix_keys         = compute_prefix_keys_off_lock(
                 *frontier, prompt_summary.prompt_tokens, [&](std::uint32_t f) {
-                    std::uint64_t h0 = 14695981039346656037ULL;
-                    std::uint64_t h1 = 0x9e3779b97f4a7c15ULL;
-                    const auto n     = std::min<std::size_t>(f, toks.size());
-                    for (std::size_t i = 0; i < n; ++i) {
-                        const auto v =
-                            static_cast<std::uint64_t>(static_cast<std::uint32_t>(toks[i]));
-                        h0 ^= v;
-                        h0 *= 1099511628211ULL;
-                        h1 ^= v + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
-                    }
-                    return PrefixKey{.digests = {h0, h1}, .frontier = f, .domain = 0};
+                    return prompt.prefix_key(f, primary_prefix_domain_);
                 });
         }
 
@@ -539,10 +492,10 @@ public:
                 bool all_idle = true;
                 for (auto& [dom_id, dom] : domains_) {
                     if (dom->failed()) continue;
-                    dom->run_on_reactor([&](std::span<std::unique_ptr<HostedReplica>> rs,
+                    dom->run_on_reactor([&](std::span<std::unique_ptr<ReplicaCore>> rs,
                                             const domain::DomainPlannerStats&) {
                         for (auto& r : rs)
-                            if (!r->core().is_idle_for_measurement()) all_idle = false;
+                            if (!r->is_idle_for_measurement()) all_idle = false;
                     });
                 }
                 if (all_idle) break;
@@ -554,59 +507,16 @@ public:
         if (command.action == MeasurementAction::ResetStartup) wall_tracker_->reset();
         for (auto& [dom_id, dom] : domains_) {
             if (dom->failed()) continue;
-            dom->run_on_reactor([&](std::span<std::unique_ptr<HostedReplica>> rs,
+            dom->run_on_reactor([&](std::span<std::unique_ptr<ReplicaCore>> rs,
                                     const domain::DomainPlannerStats&) {
-                for (auto& r : rs) (void)r->core().measure_on_reactor(command);
+                for (auto& r : rs) (void)r->measure_on_reactor(command);
             });
         }
         return snapshot();
     }
 
 private:
-    class HostedReplica {
-    public:
-        explicit HostedReplica(std::unique_ptr<ReplicaCore> core) : core_(std::move(core)) {}
-
-        void bind_if_needed() {
-            if (!bound_) {
-                core_->bind_on_domain_thread();
-                bound_ = true;
-            }
-        }
-
-        [[nodiscard]] std::uint32_t replica_id() const noexcept { return core_->replica_id(); }
-        [[nodiscard]] int poll_fd() const noexcept { return core_->poll_fd(); }
-        [[nodiscard]] bool poll_and_process() {
-            bind_if_needed();
-            return core_->poll_and_prepare();
-        }
-        [[nodiscard]] bool failed() const noexcept { return core_->failed(); }
-        [[nodiscard]] std::string failure_reason() const { return core_->failure_reason(); }
-        [[nodiscard]] domain::ReplicaStepOffer collect_step_offer() const {
-            return core_->collect_step_offer();
-        }
-        void materialize_and_submit(const domain::ReplicaStepDecision& decision) {
-            core_->materialize_and_submit(decision);
-        }
-        void on_dispatch(std::shared_ptr<Request> req) {
-            core_->accept_dispatched(std::move(req));
-        }
-        void on_cancel(std::uint64_t req_id) {
-            if (req_id != 0) core_->cancel_request(req_id);
-        }
-        void on_domain_failed(std::string_view reason) { core_->on_domain_failed(reason); }
-        [[nodiscard]] std::optional<Clock::time_point> next_deadline() const {
-            return core_->next_deadline();
-        }
-
-        [[nodiscard]] ReplicaCore& core() noexcept { return *core_; }
-
-    private:
-        std::unique_ptr<ReplicaCore> core_;
-        bool bound_ = false;
-    };
-
-    using Domain = domain::ExecutionDomain<HostedReplica, std::shared_ptr<Request>>;
+    using Domain = domain::ExecutionDomain<ReplicaCore, std::shared_ptr<Request>>;
 
     void fail_queued_request(const std::shared_ptr<Request>& req, std::exception_ptr err) noexcept {
         {
@@ -744,114 +654,34 @@ private:
         }
     }
 
+    void release_consumer(const std::shared_ptr<Request>& request) noexcept {
+        std::lock_guard lock(request->mutex);
+        request->consumer_released = true;
+    }
+
     void abandon_request(std::shared_ptr<Request> request) noexcept {
         cancel_or_abandon(request);
+        release_consumer(request);
     }
 
     void wait_for_admission(const std::shared_ptr<Request>& request,
                             const CancellationView& cancellation) {
-        try {
-            for (;;) {
-                const bool cancelled = cancellation.requested();
-                std::unique_lock lock(request->mutex);
-                if (request->error) std::rethrow_exception(request->error);
-                if (cancelled || request->cancelled.load(std::memory_order_acquire) ||
-                    (request->response_done &&
-                     request->result.finish_reason == FinishReason::Cancelled)) {
-                    throw RequestError(RequestErrorKind::Cancelled,
-                                       "inference request cancelled while waiting for admission");
-                }
-                if (request->generation_start || request->response_done) return;
-                request->cv.wait_for(lock, std::chrono::milliseconds(10), [&] {
-                    return request->generation_start.has_value() || request->response_done;
-                });
-            }
-        } catch (...) {
-            cancel_or_abandon(request);
-            throw;
-        }
+        RequestWaiter::wait_for_admission(
+            request, cancellation,
+            [this](const std::shared_ptr<Request>& req) { cancel_or_abandon(req); });
     }
 
     GenerationResult wait_for_request(std::shared_ptr<Request> request, OutputSink* sink,
                                       const CancellationView& cancellation) {
-        std::exception_ptr caller_error;
-        bool scheduling_failed   = false;
-        const auto fail_consumer = [&] {
-            if (!caller_error) caller_error = std::current_exception();
-            cancel_or_abandon(request);
-        };
-        std::optional<GenerationStart> start;
-        bool start_delivered = false;
-        std::optional<PromptProgress> progress;
-        std::vector<typename Request::StreamEvent> events;
-        for (;;) {
-            start.reset();
-            progress.reset();
-            events.clear();
-            bool done = false;
-            {
-                std::unique_lock lock(request->mutex);
-                request->cv.wait_for(lock, std::chrono::milliseconds(10), [&] {
-                    return request->response_done ||
-                           (!start_delivered && request->generation_start) ||
-                           request->stream_progress.has_value() || !request->events.empty();
-                });
-                if (!start_delivered && request->generation_start) {
-                    start           = request->generation_start;
-                    start_delivered = true;
-                }
-                progress = std::move(request->stream_progress);
-                request->stream_progress.reset();
-                events.swap(request->events);
-                done = request->response_done;
-            }
-            if (!caller_error && sink != nullptr) {
-                try {
-                    if (start) sink->start(std::move(*start));
-                    if (progress) sink->progress(std::move(*progress));
-                } catch (...) { fail_consumer(); }
-            }
-            for (auto& event : events) {
-                if (const auto* scheduling =
-                        std::get_if<std::unique_ptr<GenerationSchedulingObservation>>(&event)) {
-                    if (scheduling_failed) continue;
-                    try {
-                        request->observation.scheduling(**scheduling);
-                    } catch (...) {
-                        scheduling_failed = true;
-                        fail_consumer();
-                    }
-                } else if (const auto* first_token =
-                               std::get_if<GenerationFirstTokenObservation>(&event)) {
-                    if (!caller_error) {
-                        try {
-                            request->observation.first_token(*first_token);
-                        } catch (...) { fail_consumer(); }
-                    }
-                } else if (!caller_error && sink != nullptr) {
-                    try {
-                        if (auto* timing = std::get_if<GenerationTimingObservation>(&event))
-                            sink->timing(std::move(*timing));
-                        else
-                            sink->publish(std::move(std::get<OutputEvent>(event)));
-                    } catch (...) { fail_consumer(); }
-                }
-            }
-            if (!caller_error) {
-                try {
-                    if (cancellation.requested()) cancel_or_abandon(request);
-                } catch (...) { fail_consumer(); }
-            }
-            if (!done) continue;
-            if (caller_error) std::rethrow_exception(caller_error);
-            std::lock_guard lock(request->mutex);
-            if (request->error) std::rethrow_exception(request->error);
-            return std::move(request->result);
-        }
+        return RequestWaiter::wait_for_request(
+            std::move(request), sink, cancellation,
+            [this](const std::shared_ptr<Request>& req) { cancel_or_abandon(req); },
+            [this](const std::shared_ptr<Request>& req) { release_consumer(req); });
     }
 
     Instance& instance_;
     const std::chrono::milliseconds pending_timeout_;
+    std::uint32_t primary_prefix_domain_ = 0;
 
     std::unique_ptr<ClusterRouter> router_;
     std::shared_ptr<ExecutionWallTracker> wall_tracker_ = std::make_shared<ExecutionWallTracker>();

@@ -112,6 +112,13 @@ PrefixKey Session::checkpoint_key(CheckpointHandle h) const {
     return impl_->checkpoint(h).snapshot.input_prefix().key();
 }
 
+std::uint32_t Session::prefix_domain() const noexcept {
+    return static_cast<std::uint32_t>(impl_->speculative_backend) |
+           (static_cast<std::uint32_t>(impl_->plan.proposal_head) << 8U) |
+           (static_cast<std::uint32_t>(impl_->plan.kv_storage) << 16U) |
+           (static_cast<std::uint32_t>(impl_->plan.linear_state_dtype) << 24U);
+}
+
 std::span<const runtime::KvPoolDescriptor> Session::kv_pools() const noexcept {
     return impl_->plan.kv_pools;
 }

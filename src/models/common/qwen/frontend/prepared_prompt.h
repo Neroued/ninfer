@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/context/prefix.h"
 #include "models/common/qwen/frontend/frontend.h"
 #include "models/common/frontend/media.h"
 #include "models/common/frontend/prompt.h"
@@ -32,6 +33,7 @@ struct PreparedPromptData : models::frontend::PromptData {
     PromptIdentity identity;
     frontend::PreparedOutput output;
     SamplingPreset sampling;
+    mutable context::PrefixFingerprints prefix_fingerprints;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;
 

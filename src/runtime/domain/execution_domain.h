@@ -94,6 +94,8 @@ public:
         enqueue(CancelCmd{target_replica_id, request_id});
     }
 
+    void wake() noexcept { reactor_.wake(); }
+
     void inject_failure(std::string reason) { enqueue(FailCmd{std::move(reason)}); }
 
     // Synchronously executes a barrier callback on the domain reactor thread (e.g., for

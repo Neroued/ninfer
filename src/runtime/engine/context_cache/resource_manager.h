@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/context/plane.h"
 #include "runtime/contract/resources.h"
 #include "runtime/contract/placement.h"
 #include "runtime/engine/context_cache/context_cost.h"
@@ -121,6 +122,43 @@ public:
 
     [[nodiscard]] const PrefixCacheStatistics& statistics() const noexcept {
         return index_.statistics();
+    }
+
+    // Exports an immutable LogicalPrefixCatalog snapshot whenever indexed checkpoints or the
+    // Session's checkpoint catalog revision changes. Returns nullopt if nothing changed since the
+    // previous export, avoiding redundant router updates on steady-state decode steps.
+    [[nodiscard]] std::optional<context_plane::ReplicaPrefixSummary>
+    export_prefix_summary(Session& session, std::uint32_t replica_id,
+                          std::uint64_t& last_index_version, std::uint64_t& last_session_revision,
+                          std::uint64_t& exported_revision) {
+        const auto cur_session_rev = session.checkpoint_catalog_revision();
+        if (cur_session_rev != last_session_revision) prune(session);
+        const auto cur_index_ver = index_.version();
+        if (exported_revision != 0 && cur_index_ver == last_index_version &&
+            cur_session_rev == last_session_revision) {
+            return std::nullopt;
+        }
+        last_index_version    = cur_index_ver;
+        last_session_revision = cur_session_rev;
+        ++exported_revision;
+
+        context_plane::LogicalPrefixCatalog catalog(replica_id);
+        index_.for_each_handle([&](Handle handle) {
+            if (!session.valid_checkpoint(handle)) return;
+            const PrefixKey key = session.checkpoint_key(handle);
+            if (!key.frontier) return;
+            auto tier = context_plane::StorageTier::Device;
+            for (const auto& req : session.checkpoint_restore_requirements(handle)) {
+                if (req.direction == ContextTransferDirection::HostToDevice) {
+                    tier = context_plane::StorageTier::Host;
+                    break;
+                }
+            }
+            catalog.insert(key, tier);
+        });
+        auto summary             = catalog.export_summary();
+        summary.catalog_revision = exported_revision;
+        return summary;
     }
 
     [[nodiscard]] std::vector<SourceChoice>

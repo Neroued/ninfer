@@ -31,6 +31,7 @@ public:
         entries_.emplace(handle, Location{prefix, std::prev(group.end())});
         ++counters(role).retained;
         ++counters(role).published;
+        ++version_;
     }
 
     void erase(Handle handle, bool reclaimed = false) {
@@ -44,9 +45,16 @@ public:
         group->second.erase(found->second.entry);
         if (group->second.empty()) prefixes_.erase(group);
         entries_.erase(found);
+        ++version_;
     }
 
     [[nodiscard]] const PrefixCacheStatistics& statistics() const noexcept { return statistics_; }
+    [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
+
+    template <class Fn>
+    void for_each_handle(Fn&& fn) const {
+        for (const auto& [handle, loc] : entries_) fn(handle);
+    }
 
     void record_adoption(CheckpointRole role, std::uint64_t tokens) noexcept {
         auto& value = counters(role);
@@ -73,6 +81,7 @@ public:
         }
         entries_.clear();
         prefixes_.clear();
+        ++version_;
     }
 private:
     struct Entry {
@@ -112,5 +121,6 @@ private:
     std::unordered_map<Handle, Location, HandleHash> entries_;
     std::unordered_map<PrefixId, std::list<Entry>, PrefixHash> prefixes_;
     PrefixCacheStatistics statistics_;
+    std::uint64_t version_ = 1;
 };
 } // namespace ninfer::runtime

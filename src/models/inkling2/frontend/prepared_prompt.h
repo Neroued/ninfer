@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/context/prefix.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/frontend/output.h"
 #include "models/inkling2/prefix_identity.h"
@@ -21,6 +22,7 @@ struct PreparedPromptData : models::frontend::PromptData {
     PreparedOutput output;
     SamplingPreset sampling;
     std::vector<std::shared_ptr<const models::frontend::PreparedMediaPayload>> media_payloads;
+    mutable context::PrefixFingerprints prefix_fingerprints;
 
     [[nodiscard]] InputPrefixView prefix_view() const noexcept {
         return {token_ids, identity.media};

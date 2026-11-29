@@ -308,6 +308,26 @@ std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
     return data_->token_ids;
 }
 
+runtime::PrefixKey PreparedPrompt::prefix_key(std::uint32_t frontier, std::uint32_t domain) const {
+    if (data_ == nullptr || !data_->identity.reusable || !frontier ||
+        frontier > data_->token_ids.size()) {
+        return {};
+    }
+    std::vector<context::MediaIdentityView> media;
+    media.reserve(data_->vision_items.size());
+    for (const auto& item : data_->vision_items) media.push_back({&item});
+    context::InputIdentityView view{.tokens = context::TokenView(data_->token_ids), .media = media};
+    view.types           = data_->token_types;
+    view.generated_delta = data_->rope_delta;
+    const auto count     = data_->token_ids.size();
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        if (data_->positions.size() >= (axis + 1) * count)
+            view.positions[axis] =
+                std::span<const std::int32_t>(data_->positions).subspan(axis * count, count);
+    }
+    return data_->prefix_fingerprints.key(domain, view, frontier);
+}
+
 PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
 
 Frontend::Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}

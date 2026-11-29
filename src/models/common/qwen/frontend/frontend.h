@@ -3,6 +3,7 @@
 #include "ninfer/types.h"
 #include "models/common/frontend/prompt.h"
 #include "models/common/frontend/output_session.h"
+#include "runtime/contract/recovery.h"
 
 #include <cstdint>
 #include <memory>
@@ -32,6 +33,8 @@ public:
     [[nodiscard]] PromptSummary summary() const;
     [[nodiscard]] PromptPreparationStats preparation_stats() const noexcept;
     [[nodiscard]] std::span<const TokenId> token_ids() const noexcept;
+    [[nodiscard]] runtime::PrefixKey prefix_key(std::uint32_t frontier,
+                                                std::uint32_t domain = 0) const;
     [[nodiscard]] explicit operator bool() const noexcept;
 
 private:

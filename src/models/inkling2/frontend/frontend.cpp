@@ -168,6 +168,19 @@ std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
     return data_ ? std::span<const TokenId>(data_->token_ids) : std::span<const TokenId>{};
 }
 
+runtime::PrefixKey PreparedPrompt::prefix_key(std::uint32_t frontier, std::uint32_t domain) const {
+    if (!data_ || !data_->identity.reusable || !frontier || frontier > data_->token_ids.size()) {
+        return {};
+    }
+    std::vector<context::MediaIdentityView> media;
+    media.reserve(data_->identity.media.size());
+    for (const auto& entry : data_->identity.media)
+        media.push_back({&entry.item, &entry.preparation_digest});
+    const context::InputIdentityView view{.tokens = context::TokenView(data_->token_ids),
+                                          .media  = media};
+    return data_->prefix_fingerprints.key(domain, view, frontier);
+}
+
 const PreparedPromptData& PreparedPromptAccess::view(const PreparedPrompt& prompt) {
     if (!prompt.data_) throw std::invalid_argument("prepared prompt is empty");
     return *prompt.data_;

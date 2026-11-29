@@ -390,6 +390,7 @@ public:
     [[nodiscard]] bool recovery_precedes(runtime::PrefixId, std::uint32_t, runtime::PrefixId,
                                          std::uint32_t) const;
     [[nodiscard]] PrefixKey checkpoint_key(CheckpointHandle) const;
+    [[nodiscard]] std::uint32_t prefix_domain() const noexcept;
     [[nodiscard]] CheckpointSummary checkpoint_summary(CheckpointHandle checkpoint) const;
     [[nodiscard]] CheckpointMetadata checkpoint_metadata(CheckpointHandle checkpoint) const;
     [[nodiscard]] bool checkpoint_matches(CheckpointHandle checkpoint,

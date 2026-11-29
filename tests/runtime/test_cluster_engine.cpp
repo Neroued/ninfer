@@ -66,10 +66,28 @@ struct MockExecutionTypes {
 
 struct MockDefinition {};
 
+PrefixKey make_mock_prefix_key(std::span<const TokenId> tokens, std::uint32_t frontier,
+                               std::uint32_t domain = 0) noexcept {
+    if (frontier == 0 || frontier > tokens.size()) return {};
+    std::uint64_t h0 = 14695981039346656037ULL;
+    std::uint64_t h1 = 0x9e3779b97f4a7c15ULL;
+    for (std::uint32_t i = 0; i < frontier; ++i) {
+        const auto v = static_cast<std::uint64_t>(static_cast<std::uint32_t>(tokens[i]));
+        h0 ^= v;
+        h0 *= 1099511628211ULL;
+        h1 ^= v + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+    }
+    return PrefixKey{.digests = {h0, h1}, .frontier = frontier, .domain = domain};
+}
+
 struct MockPrompt {
     std::vector<TokenId> tokens;
 
     [[nodiscard]] std::span<const TokenId> token_ids() const noexcept { return tokens; }
+    [[nodiscard]] PrefixKey prefix_key(std::uint32_t frontier,
+                                       std::uint32_t domain = 0) const noexcept {
+        return make_mock_prefix_key(tokens, frontier, domain);
+    }
 };
 
 struct MockOutputSession {
@@ -140,14 +158,15 @@ struct MockCacheAdvice {
 
 struct MockBasePlan {
     std::vector<TokenId> tokens;
+    std::uint32_t domain = 0;
     RequestPlanSummary sum;
     MockCacheAdvice advice;
 
     [[nodiscard]] const RequestPlanSummary& summary() const noexcept { return sum; }
     [[nodiscard]] const MockCacheAdvice& context_cache() const noexcept { return advice; }
-    [[nodiscard]] std::optional<std::vector<TokenId>> prefix_key(std::uint32_t frontier) const {
-        if (frontier > tokens.size()) return std::nullopt;
-        return std::vector<TokenId>(tokens.begin(), tokens.begin() + frontier);
+    [[nodiscard]] std::optional<PrefixKey> prefix_key(std::uint32_t frontier) const {
+        if (frontier == 0 || frontier > tokens.size()) return std::nullopt;
+        return make_mock_prefix_key(tokens, frontier, domain);
     }
 };
 
@@ -565,6 +584,9 @@ private:
 
 struct MockPreparedSession {
     std::uint32_t max_concurrency = 4;
+    bool enable_prefix_cache      = false;
+    std::uint32_t prefix_domain   = 0;
+    std::shared_ptr<std::atomic<bool>> force_evict_flag;
 };
 
 struct MockDemotion {
@@ -589,10 +611,14 @@ struct MockSession {
     using ReleaseInventory  = models::context::ReleaseInventory<MockUsage, MockCheckpoint>;
 
     MockSession(MockPreparedSession spec, Executor<MockExecutionTypes>& exec)
-        : max_concurrency_(spec.max_concurrency), exec_(&exec) {
+        : max_concurrency_(spec.max_concurrency), enable_prefix_cache_(spec.enable_prefix_cache),
+          prefix_domain_(spec.prefix_domain),
+          force_evict_flag_(std::move(spec.force_evict_flag)), exec_(&exec) {
         kv_pools_.push_back({{0}, "main"});
         placements_.push_back({0, {0}});
     }
+
+    [[nodiscard]] std::uint32_t prefix_domain() const noexcept { return prefix_domain_; }
 
     [[nodiscard]] models::context::MetadataBudget& recovery_budget() const { return metadata_; }
     [[nodiscard]] std::vector<RecoveryPoint>
@@ -648,10 +674,11 @@ struct MockSession {
                                             const ResolvedExecutionOptions& opt) const {
         MockBasePlan plan;
         plan.tokens                      = std::move(prompt.tokens);
+        plan.domain                      = prefix_domain_;
         plan.sum.prompt_tokens           = static_cast<std::uint32_t>(plan.tokens.size());
         plan.sum.effective_output_tokens = opt.requested_output_tokens;
         plan.sum.effective_limit_reason  = FinishReason::OutputLimit;
-        plan.sum.publish_continuation    = false;
+        plan.sum.publish_continuation    = enable_prefix_cache_;
         return plan;
     }
 
@@ -669,7 +696,19 @@ struct MockSession {
     inspect_source(const MockBasePlan& plan, std::optional<MockCheckpoint> ckpt, bool = false,
                    std::span<const MockCheckpoint> = {}, std::span<const MockCheckpoint> = {},
                    PlacementId placement = {}, const MockResumeState* = nullptr) const {
-        if (ckpt) return std::nullopt;
+        if (ckpt) {
+            if (!valid_checkpoint(*ckpt)) return std::nullopt;
+            const auto& entry = ckpts_[ckpt->index];
+            if (entry.frontier == 0 || entry.frontier >= plan.sum.prompt_tokens) return std::nullopt;
+            if (plan.prefix_key(entry.frontier) != entry.key) return std::nullopt;
+            MockSourceCandidate c;
+            c.checkpoint     = ckpt;
+            c.placement      = placement;
+            c.reused_tokens  = entry.frontier;
+            c.local_device   = true;
+            c.remaining_work = {1, plan.sum.prompt_tokens - entry.frontier, 0, 0, 0};
+            return c;
+        }
         MockSourceCandidate c;
         c.placement      = placement;
         c.reused_tokens  = 0;
@@ -685,25 +724,67 @@ struct MockSession {
         SharedCandidateEvidence evidence = SharedCandidateEvidence::None;
         PlacementId placement{0};
     };
-    [[nodiscard]] CheckpointMetadata checkpoint_metadata(MockCheckpoint) const { return {}; }
-    [[nodiscard]] CheckpointMetadata checkpoint_summary(MockCheckpoint) const { return {}; }
-    [[nodiscard]] std::uint32_t checkpoint_recovery_frontier(MockCheckpoint, const MockBasePlan&,
-                                                             std::uint32_t f) const {
-        return f;
+    [[nodiscard]] CheckpointMetadata checkpoint_metadata(MockCheckpoint h) const {
+        if (!valid_checkpoint(h)) return {};
+        return CheckpointMetadata{.frontier  = ckpts_[h.index].frontier,
+                                  .role      = CheckpointRole::SharedPrefix,
+                                  .placement = {0}};
     }
-    [[nodiscard]] std::vector<TokenId> checkpoint_key(MockCheckpoint) const { return {}; }
-    [[nodiscard]] std::size_t checkpoint_extent() const noexcept { return 0; }
-    [[nodiscard]] std::vector<PrefixId> matching_prefixes(const MockBasePlan&) const { return {}; }
+    [[nodiscard]] CheckpointMetadata checkpoint_summary(MockCheckpoint h) const {
+        return checkpoint_metadata(h);
+    }
+    [[nodiscard]] std::uint32_t checkpoint_recovery_frontier(MockCheckpoint h, const MockBasePlan&,
+                                                             std::uint32_t f) const {
+        if (!valid_checkpoint(h)) return 0;
+        return std::min(f, ckpts_[h.index].frontier);
+    }
+    [[nodiscard]] PrefixKey checkpoint_key(MockCheckpoint h) const {
+        if (!valid_checkpoint(h)) return {};
+        return ckpts_[h.index].key;
+    }
+    [[nodiscard]] std::vector<ContextTransferRequirement>
+    checkpoint_restore_requirements(MockCheckpoint) const {
+        return {};
+    }
+    [[nodiscard]] std::size_t checkpoint_extent() const noexcept { return ckpts_.size(); }
+    [[nodiscard]] std::vector<PrefixId> matching_prefixes(const MockBasePlan& plan) const {
+        std::vector<PrefixId> out;
+        for (const auto& entry : ckpts_) {
+            if (!entry.valid || is_evicted()) continue;
+            if (entry.frontier > 0 && entry.frontier < plan.sum.prompt_tokens &&
+                plan.prefix_key(entry.frontier) == entry.key) {
+                out.push_back(entry.prefix_id);
+            }
+        }
+        return out;
+    }
     [[nodiscard]] std::vector<PrefixRelation> recovery_relations(std::span<const PrefixId>) const {
         return {};
     }
     [[nodiscard]] bool recovery_precedes(PrefixId, std::uint32_t, PrefixId, std::uint32_t) const {
         return false;
     }
-    [[nodiscard]] PrefixId checkpoint_prefix(MockCheckpoint) const { return {}; }
-    [[nodiscard]] bool valid_checkpoint(MockCheckpoint) const noexcept { return false; }
-    [[nodiscard]] bool release_checkpoint(MockCheckpoint) noexcept { return false; }
-    [[nodiscard]] std::uint64_t checkpoint_catalog_revision() const noexcept { return 1; }
+    [[nodiscard]] PrefixId checkpoint_prefix(MockCheckpoint h) const {
+        if (h.index >= ckpts_.size()) return {};
+        return ckpts_[h.index].prefix_id;
+    }
+    [[nodiscard]] bool valid_checkpoint(MockCheckpoint h) const noexcept {
+        if (is_evicted()) return false;
+        return h.index < ckpts_.size() && ckpts_[h.index].valid &&
+               ckpts_[h.index].generation == h.generation;
+    }
+    [[nodiscard]] bool release_checkpoint(MockCheckpoint h) noexcept {
+        if (h.index >= ckpts_.size() || !ckpts_[h.index].valid ||
+            ckpts_[h.index].generation != h.generation) {
+            return false;
+        }
+        ckpts_[h.index].valid = false;
+        ++catalog_rev_;
+        return true;
+    }
+    [[nodiscard]] std::uint64_t checkpoint_catalog_revision() const noexcept {
+        return catalog_rev_ + (is_evicted() ? 1000000ULL : 0ULL);
+    }
     [[nodiscard]] std::size_t host_bytes_released(std::span<const MockCheckpoint>) const {
         return 0;
     }
@@ -738,14 +819,15 @@ struct MockSession {
     }
 
     [[nodiscard]] MockBindReservation start_binding(const MockBasePlan& plan, LaneId lane,
-                                                    const MockSourceCandidate&,
+                                                    const MockSourceCandidate& source,
                                                     const MockResumeState* = nullptr,
                                                     MockUnitKind           = MockUnitKind::Decode,
                                                     std::uint32_t          = 1) {
         if (pending_bind_) return {.ok = false};
         const SequenceId seq{++next_seq_, 1};
         const ResidencyId res{lane, ++next_gen_};
-        seqs_[seq.value] = SeqState{seq, res, plan.sum.prompt_tokens, 0, false};
+        seqs_[seq.value] = SeqState{seq, res, plan.tokens, plan.sum.prompt_tokens,
+                                    source.reused_tokens, source.reused_tokens, false};
         MockContextProgress prog;
         prog.kind      = MockContextProgress::Kind::Bind;
         prog.complete  = true;
@@ -860,7 +942,9 @@ struct MockSession {
                     const auto delta = st.prompt_tokens - st.prefilled;
                     st.prefilled     = st.prompt_tokens;
                     p.rows.push_back(
-                        {{st.prompt_tokens, 0, PrefixReusePath::Root}, delta, true, false});
+                        {{st.prompt_tokens, st.reused_tokens,
+                          st.reused_tokens ? PrefixReusePath::Checkpoint : PrefixReusePath::Root},
+                         delta, true, false});
                 }
                 p.pending = std::move(batch);
                 return MockSessionEvent{rr->ticket, tx.members, std::move(p)};
@@ -909,8 +993,32 @@ struct MockSession {
     }
 
     [[nodiscard]] MockFinishResult finish(SequenceId s) {
-        seqs_.erase(s.value);
-        return {ConsumeStatus::Consumed};
+        MockFinishResult res{ConsumeStatus::Consumed};
+        if (auto it = seqs_.find(s.value); it != seqs_.end()) {
+            if (enable_prefix_cache_ && !is_evicted() && it->second.tokens.size() >= 2) {
+                const auto frontier =
+                    static_cast<std::uint32_t>(it->second.tokens.size() - 1);
+                const auto key =
+                    make_mock_prefix_key(it->second.tokens, frontier, prefix_domain_);
+                bool exists = false;
+                for (const auto& entry : ckpts_) {
+                    if (entry.valid && entry.key == key) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    const auto idx = static_cast<std::uint32_t>(ckpts_.size());
+                    const auto gen = ++next_ckpt_gen_;
+                    ckpts_.push_back(
+                        MockCkptEntry{true, gen, frontier, PrefixId{this, idx + 1, 1}, key});
+                    ++catalog_rev_;
+                    res.checkpoint = MockCheckpoint{this, idx, gen};
+                }
+            }
+            seqs_.erase(it);
+        }
+        return res;
     }
     [[nodiscard]] MockAbortResult abort(SequenceId s) {
         seqs_.erase(s.value);
@@ -1025,10 +1133,19 @@ struct MockSession {
     }
 
 private:
+    struct MockCkptEntry {
+        bool valid               = false;
+        std::uint64_t generation = 0;
+        std::uint32_t frontier   = 0;
+        PrefixId prefix_id{};
+        PrefixKey key{};
+    };
     struct SeqState {
         SequenceId id;
         ResidencyId res;
+        std::vector<TokenId> tokens;
         std::uint32_t prompt_tokens = 0;
+        std::uint32_t reused_tokens = 0;
         std::uint32_t prefilled     = 0;
         bool in_flight              = false;
     };
@@ -1039,12 +1156,22 @@ private:
         bool committed = false;
     };
 
+    [[nodiscard]] bool is_evicted() const noexcept {
+        return force_evict_flag_ && force_evict_flag_->load(std::memory_order_acquire);
+    }
+
     mutable models::context::MetadataBudget metadata_{4ULL << 20};
     std::uint32_t max_concurrency_ = 4;
+    bool enable_prefix_cache_      = false;
+    std::uint32_t prefix_domain_   = 0;
+    std::shared_ptr<std::atomic<bool>> force_evict_flag_;
     Executor<MockExecutionTypes>* exec_;
     std::vector<KvPoolDescriptor> kv_pools_;
     std::vector<PlacementDescriptor> placements_;
     std::optional<MockContextProgress> pending_bind_;
+    std::vector<MockCkptEntry> ckpts_;
+    std::uint64_t catalog_rev_   = 1;
+    std::uint64_t next_ckpt_gen_ = 0;
     std::unordered_map<std::uint64_t, SeqState> seqs_;
     std::unordered_map<std::uint64_t, Tx> txs_;
     std::uint64_t next_seq_ = 0;
@@ -1269,6 +1396,120 @@ void test_coupled_ep2_cluster_engine() {
               << " decode_exposure_ms=" << (exposure_delta * 1e-6) << "\n";
 }
 
+void test_dp2_real_prefix_affinity_and_eviction() {
+    constexpr std::uint32_t kPrefixDomain = 7;
+    std::vector<ReplicaInstanceSpec<MockContract>> specs;
+    std::vector<MockExecutor*> execs;
+    std::vector<std::shared_ptr<std::atomic<bool>>> evict_flags;
+    StartupMemorySummary memory;
+    for (std::uint32_t r = 0; r < 2; ++r) {
+        auto ex = std::make_unique<MockExecutor>(1, 4, std::chrono::milliseconds(3));
+        execs.push_back(ex.get());
+        auto evict = std::make_shared<std::atomic<bool>>(false);
+        evict_flags.push_back(evict);
+        specs.push_back(ReplicaInstanceSpec<MockContract>{
+            .replica_id        = r,
+            .domain_id         = r,
+            .failure_domain_id = r,
+            .coupled_ep        = false,
+            .pp_size           = 1,
+            .executor          = std::move(ex),
+            .prepared_session =
+                MockPreparedSession{4, /*enable_prefix_cache=*/true, kPrefixDomain, evict}});
+        ContextCapacityResolution cap;
+        cap.device_bytes                 = 1ULL << 30;
+        cap.block_bytes                  = 4096;
+        cap.reference.device_bytes       = 1ULL << 20;
+        cap.reference.request_count      = 1;
+        cap.reference.tokens_per_request = 1024;
+        memory.context_capacities.push_back(cap);
+    }
+
+    InferenceInstance<MockContract> inst(std::make_shared<MockDefinition>(), MockFrontend{},
+                                         std::move(specs), std::move(memory));
+    auto opts                  = make_options(4, 16);
+    opts.context_cache.enabled = true;
+    ClusterEngineCore<InferenceInstance<MockContract>> cluster(inst, opts,
+                                                               ContextMachineCostModel{});
+    CancellationView no_cancel;
+
+    std::vector<TokenId> shared_prompt;
+    shared_prompt.reserve(129);
+    for (std::uint32_t i = 0; i < 129; ++i) shared_prompt.push_back(static_cast<TokenId>(100 + i));
+
+    auto req_opts                        = make_req_options(1);
+    req_opts.execution.allow_prefix_reuse = true;
+
+    // 1. Seed prefix cache with Request 1 (lands on one replica, publishes frontier=128 checkpoint).
+    {
+        auto sub = cluster.submit(MockPrompt{shared_prompt}, PromptSummary{.prompt_tokens = 129},
+                                  0.0, req_opts, OutputConsumerMode::Aggregate, {});
+        const auto res = sub.wait(nullptr, no_cancel);
+        require(res.finish_reason == FinishReason::OutputLimit, "seed request failed");
+        require(res.stats.reused_prompt_tokens == 0, "seed request should start cold");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const std::size_t warm_replica =
+        execs[0]->total_compute_submits() > execs[1]->total_compute_submits() ? 0 : 1;
+    const std::size_t cold_replica = 1 - warm_replica;
+    const auto warm_before         = execs[warm_replica]->total_compute_submits();
+    const auto cold_before         = execs[cold_replica]->total_compute_submits();
+
+    // 2. Subsequent requests with matching prefix must route deterministically to warm_replica
+    //    (even while cold_replica is completely idle) and hit the cached prefix!
+    for (int i = 0; i < 3; ++i) {
+        auto prompt_variant   = shared_prompt;
+        prompt_variant.back() = static_cast<TokenId>(500 + i);
+        auto sub = cluster.submit(MockPrompt{std::move(prompt_variant)},
+                                  PromptSummary{.prompt_tokens = 129}, 0.0, req_opts,
+                                  OutputConsumerMode::Aggregate, {});
+        const auto res = sub.wait(nullptr, no_cancel);
+        require(res.finish_reason == FinishReason::OutputLimit, "warm prefix request failed");
+        require(res.stats.reused_prompt_tokens == 128 &&
+                    res.stats.prefix_reuse_path == PrefixReusePath::Checkpoint,
+                "warm prefix request did not route to and reuse the cached prefix!");
+    }
+    require(execs[warm_replica]->total_compute_submits() > warm_before &&
+                execs[cold_replica]->total_compute_submits() == cold_before,
+            "prefix-affinity requests leaked onto the cold replica!");
+
+    // 3. Evict warm_replica's checkpoints and trigger telemetry export via a 1-token probe.
+    //    The empty ReplicaPrefixSummary must clear ClusterRouter's stale entry!
+    evict_flags[warm_replica]->store(true, std::memory_order_release);
+    {
+        auto no_reuse_opts                        = make_req_options(1);
+        no_reuse_opts.execution.allow_prefix_reuse = false;
+        std::vector<decltype(cluster)::Submission> probes;
+        for (int i = 0; i < 2; ++i) {
+            probes.push_back(cluster.submit(MockPrompt{{999}}, PromptSummary{.prompt_tokens = 1},
+                                            0.0, no_reuse_opts, OutputConsumerMode::Aggregate, {}));
+        }
+        for (auto& p : probes) (void)p.wait(nullptr, no_cancel);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    // After eviction, submitting shared_prompt with allow_prefix_reuse=true must NOT reuse
+    // stale entries and bursting 2 concurrent requests must balance across both replicas.
+    const auto cold_before_burst = execs[cold_replica]->total_compute_submits();
+    {
+        std::vector<decltype(cluster)::Submission> burst;
+        for (int i = 0; i < 2; ++i) {
+            burst.push_back(cluster.submit(MockPrompt{shared_prompt},
+                                           PromptSummary{.prompt_tokens = 129}, 0.0, req_opts,
+                                           OutputConsumerMode::Aggregate, {}));
+        }
+        for (auto& b : burst) {
+            const auto res = b.wait(nullptr, no_cancel);
+            require(res.stats.reused_prompt_tokens == 0,
+                    "evicted prefix should not report reuse after catalog clear");
+        }
+    }
+    require(execs[cold_replica]->total_compute_submits() > cold_before_burst,
+            "router failed to balance onto cold_replica after warm_replica prefix eviction");
+    std::cout << "[PASS] dp2_real_prefix_affinity_and_eviction: warm_replica=" << warm_replica
+              << " verified 3/3 affinity hits (128 tok reused) + empty-summary eviction clear\n";
+}
+
 } // namespace
 
 int main() {
@@ -1276,6 +1517,7 @@ int main() {
         test_multiflight_pp4_engine_core();
         test_decoupled_dp2_cluster_engine();
         test_coupled_ep2_cluster_engine();
+        test_dp2_real_prefix_affinity_and_eviction();
         std::cout << "ALL CLUSTER ENGINE TESTS PASSED\n";
         return 0;
     } catch (const std::exception& e) {

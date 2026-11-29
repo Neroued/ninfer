@@ -1,393 +1,455 @@
 #pragma once
 
-#include "models/qwen4_exp/session/session.h"
-#include "models/common/speculative/round_plan.h"
-#include "models/qwen4_exp/state/continuation.h"
+#include "models/common/session/core.h"
 #include "models/qwen4_exp/definition.h"
-#include "models/common/context/snapshot.h"
-#include "models/common/context/prefix.h"
-#include "models/common/qwen/vision/control.h"
+#include "models/qwen4_exp/session/session.h"
+#include "models/qwen4_exp/state/continuation.h"
 
-#include <deque>
-#include <unordered_map>
-#include <unordered_set>
+#include <algorithm>
+#include <stdexcept>
 
 namespace ninfer::models::qwen4_exp::detail {
-using Image        = context::StateId;
-using Continuation = context::Continuation<ContinuationMetadata>;
 
-struct CapturePoint {
-    std::uint32_t frontier;
-    std::vector<runtime::CheckpointRole> roles;
-    runtime::CheckpointOrigin origin = runtime::CheckpointOrigin::Semantic;
-    SharedCandidateEvidence evidence = SharedCandidateEvidence::None;
-};
-
-struct RequestPlan {
+struct Qwen4RequestPlan final : session::RequestPlanBase {
     qwen::PreparedPromptData prompt;
-    runtime::RequestPlanSummary summary;
-    context::PrefixQuery query;
-    std::uint32_t domain = 0;
-    std::vector<context::MediaIdentityView> media;
-    [[nodiscard]] context::InputIdentityView identity_view(context::TokenView tokens) const;
-
-    [[nodiscard]] context::InputIdentityView identity_view() const {
-        return identity_view(context::TokenView(prompt.token_ids));
-    }
-
-    std::vector<CapturePoint> captures;
     std::shared_ptr<const qwen::VisionExecutionInput> vision;
-    ResolvedSamplingParameters sampling;
-    bool reuse = true;
 
-    [[nodiscard]] bool can_checkpoint(std::uint32_t frontier) const;
-};
+    [[nodiscard]] const models::frontend::PreparedContextCache&
+    context_cache() const noexcept override {
+        return prompt.context_cache;
+    }
 
-using Snapshot = context::ContextSnapshot<ContinuationMetadata>;
+    [[nodiscard]] std::span<const TokenId> prompt_token_ids() const noexcept override {
+        return prompt.token_ids;
+    }
 
-struct Checkpoint {
-    Snapshot snapshot;
-    runtime::CheckpointRole role;
-    runtime::CheckpointOrigin origin = runtime::CheckpointOrigin::Semantic;
-    SharedCandidateEvidence evidence = SharedCandidateEvidence::None;
+    [[nodiscard]] bool can_checkpoint(std::uint32_t frontier) const override {
+        if (!frontier) return false;
+        if (vision && !vision->can_checkpoint(frontier)) return false;
+        return true;
+    }
 
-    mutable std::weak_ptr<const runtime::RecoveryWork> recovery_work_cache;
+    using session::RequestPlanBase::identity_view;
 
-    [[nodiscard]] std::uint32_t frontier() const {
-        return snapshot.continuation().metadata.main_frontier;
+    [[nodiscard]] context::InputIdentityView
+    identity_view(context::TokenView tokens) const override {
+        context::InputIdentityView out{.tokens = tokens, .media = media};
+        out.types           = prompt.token_types;
+        out.generated_delta = prompt.rope_delta;
+        const auto count    = prompt.token_ids.size();
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            out.positions[axis] =
+                std::span<const std::int32_t>(prompt.positions).subspan(axis * count, count);
+        return out;
+    }
+
+    [[nodiscard]] runtime::PrefillWork
+    remaining_work(std::uint32_t begin, std::uint32_t end, std::uint32_t prefill_chunk,
+                   std::uint32_t vision_max_features) const override {
+        return models::vision::recovery_work(
+            prompt.vision_items, [](const auto& item) -> const auto& { return item; }, begin, end,
+            prefill_chunk, vision_max_features);
     }
 };
 
-using Checkpoints = context::CheckpointStore<Checkpoint>;
+struct Qwen4SessionTraits {
+    using ExecutionTypes       = qwen4_exp::ExecutionTypes;
+    using Work                 = qwen4_exp::Work;
+    using WorkRow              = qwen4_exp::WorkRow;
+    using ForwardWork          = qwen4_exp::ForwardWork;
+    using ContextWork          = qwen4_exp::ContextWork;
+    using ResidencyBinding     = qwen4_exp::ResidencyBinding;
+    using ScoreWork            = qwen4_exp::ScoreWork;
+    using VisionWork           = qwen::VisionWork;
+    using SessionPlan          = qwen4_exp::SessionPlan;
+    using ExecutionShape       = qwen4_exp::ExecutionShape;
+    using ContinuationMetadata = qwen4_exp::ContinuationMetadata;
+    using RequestPlan          = Qwen4RequestPlan;
+    using PreparedPrompt       = qwen::PreparedPrompt;
+    using ModelContext         = std::shared_ptr<const ModelDefinition>;
 
-struct PreparedCheckpoint {
-    Checkpoints::Reservation record;
-    context::PrefixRef identity;
-};
+    static constexpr const char* kModelName            = "Qwen4Exp";
+    static constexpr const char* kPool1Name            = "mtp";
+    static constexpr bool kSupportsPlacementConversion = false;
+    static constexpr bool kSupportsHostDemotion        = true;
+    static constexpr bool kSupportsZeroSource          = true;
 
-enum class Phase { Prefill, Replay, Active, Pending, Finished };
-
-struct CaptureReservation {
-    context::StateDirectory* states;
-    Checkpoints* checkpoints;
-    Image destination;
-    std::optional<context::RecordReservation> host;
-    context::PrefixRef identity;
-    std::vector<std::pair<CheckpointHandle, runtime::CheckpointRole>> records;
-    ~CaptureReservation();
-};
-
-struct Sequence {
-    std::uint64_t id = 0, epoch = 1;
-    std::uint32_t lane               = 0;
-    std::uint64_t binding_generation = 0;
-    std::shared_ptr<const RequestPlan> request;
-    context::RequestLedger ledger;
-    context::PrefixBuilder prefix;
-    Continuation continuation;
-    Image write_destination;
-    std::array<context::HistoryOwner, 2> histories;
-    Phase phase = Phase::Prefill, resume_phase = Phase::Active;
-    std::uint32_t reused = 0, replay_target = 0, recovery_peak = 0;
-    std::optional<ExecutionUnit> permit;
-    std::uint32_t permitted_frontier = 0;
-    std::size_t next_capture         = 0;
-    std::vector<CapturePoint> captures;
-    std::uint32_t last_saved = 0, last_intermediate_attempt = 0;
-    std::optional<std::uint32_t> retry_frontier;
-    std::unique_ptr<CaptureReservation> capture;
-    bool capture_pending          = false;
-    std::uint64_t membership_mark = 0;
-    bool computing                = false;
-    SpeculativeStats speculative;
-    speculative::SequenceSpeculativeState speculative_state;
-};
-
-struct Suspended {
-    SessionImpl* owner;
-    std::unique_ptr<Sequence> sequence;
-    std::optional<CheckpointHandle> snapshot;
-    std::uint32_t frontier;
-    context::PrefixQuery query;
-    ~Suspended();
-};
-
-struct Demotion {
-    struct PageVersion {
-        std::uint64_t epoch;
-        std::uint32_t columns;
-    };
-
-    const SessionImpl* owner = nullptr;
-    std::vector<Image> images;
-    std::vector<std::uint64_t> image_epochs;
-    std::array<std::vector<context::PageId>, 2> pages;
-    std::array<std::vector<PageVersion>, 2> page_versions;
-    std::vector<CheckpointHandle> records;
-
-    [[nodiscard]] bool empty() const {
-        return images.empty() && pages[0].empty() && pages[1].empty();
+    static speculative::CostModelConfig cost_model_config(const ModelContext& def,
+                                                          const SessionPlan& plan) {
+        return {def ? def->options().speculative : SpeculativeBackend::None,
+                plan.shape.draft_tokens,
+                1,
+                def ? def->config().text.moe.experts : 0U,
+                def ? def->config().text.moe.top_k : 0U,
+                0};
     }
-};
 
-enum class StateBindingAction { Root, Move, Fork, Restore, Split };
-
-struct BindOperation {
-    static constexpr auto kind = ContextOperationKind::Bind;
-    std::uint32_t lane = 0, frontier = 0, target = 0, peak = 0;
-    std::shared_ptr<const RequestPlan> request;
-    ResumeState* resume = nullptr;
-    std::unique_ptr<Sequence> binding;
-    std::optional<CheckpointHandle> source;
-    std::optional<Checkpoints::Lease> source_lease;
-    std::vector<Checkpoints::Lease> carried_leases;
-    std::vector<CheckpointHandle> carried, retired;
-    std::vector<std::pair<CheckpointHandle, CheckpointHandle>> clones;
-    Image source_image;
-    StateBindingAction state_action = StateBindingAction::Root;
-    bool consume_source             = false;
-    context::ContextDemandId state_target;
-    std::array<context::ContextDemandId, 2> history_targets;
-};
-
-struct BindingPlan {
-    BindingEvaluation evaluation;
-    BindOperation action;
-    ContextDemand demand;
-    std::vector<CheckpointHandle> retired;
-};
-
-struct CaptureOperation {
-    static constexpr auto kind = ContextOperationKind::Capture;
-    std::uint32_t lane;
-    std::unique_ptr<CaptureReservation> reservation;
-    std::optional<Snapshot> snapshot;
-};
-
-struct PauseOperation {
-    static constexpr auto kind = ContextOperationKind::Pause;
-    std::uint32_t lane;
-    std::unique_ptr<Suspended> paused;
-    runtime::PauseAction action;
-    PreparedCheckpoint checkpoint;
-    context::HostDemandIds targets;
-};
-
-struct DemoteOperation {
-    static constexpr auto kind = ContextOperationKind::Demote;
-    std::shared_ptr<const Demotion> plan;
-    std::vector<Checkpoints::Lease> sources;
-    context::HostDemandIds targets;
-};
-
-struct MaintenanceOperation {
-    static constexpr auto kind = ContextOperationKind::Maintenance;
-};
-
-struct ContextOperation {
-    using Action = std::variant<BindOperation, CaptureOperation, PauseOperation, DemoteOperation,
-                                MaintenanceOperation>;
-    context::ContextTransaction migration;
-    Action action;
-    runtime::ExecutionReservation reservation;
-    std::optional<runtime::ExecutionTicket> ticket;
-    std::optional<ContextResult> result;
-    bool preparing_resources = false;
-    bool actions_prepared    = false;
-    bool final_batch         = false;
-    std::map<std::uint32_t, context::ContextActionCursor> cursors;
-    ContextWork residency;
-    std::vector<runtime::ContextTransferObservation> previous_transfers;
-
-    ContextOperation(context::ContextDirectory& directory, Action value,
-                     runtime::ExecutionReservation reserved)
-        : migration(directory), action(std::move(value)), reservation(std::move(reserved)) {}
-
-    ContextOperation(context::ContextTransaction&& transaction, Action value,
-                     runtime::ExecutionReservation reserved)
-        : migration(std::move(transaction)), action(std::move(value)),
-          reservation(std::move(reserved)) {}
-
-    [[nodiscard]] ContextOperationKind kind() const {
-        return std::visit([](const auto& value) { return value.kind; }, action);
+    static std::uint32_t rank_count(const SessionPlan& plan) noexcept {
+        return static_cast<std::uint32_t>(plan.context.ranks.size());
     }
-};
 
-struct ComputeTransaction {
-    enum class Kind { Prefill, Replay, Ordinary, Mtp, Control, Score };
+    static std::uint32_t placement_count(const SessionPlan&) noexcept { return 1; }
 
-    Kind kind;
-    context::ContextTransaction context;
-    runtime::ExecutionTicket ticket;
-    std::uint64_t vision_id = 0;
-    std::vector<SequenceHandle> members;
-    std::vector<WorkRow> rows;
-    std::optional<speculative::DecodeRoundPlan> round;
-    std::vector<std::uint8_t> could_speculate;
-    std::optional<speculative::CostQuery> cost_query;
-    bool record_online_cost = true;
-    std::optional<ComputeResult> result;
-    ExecutionSample observed_result;
-    std::vector<runtime::CommitDecision> decisions;
-    std::unique_ptr<context::ContextTransaction> completion;
-    bool committed = false;
-    bool discarded = false;
-    std::optional<SessionEvent> event;
+    static std::uint32_t public_tokens(const ModelContext& def, const SessionPlan&) noexcept {
+        return def->resources().text.public_token_count;
+    }
 
-    ComputeTransaction(Kind kind, context::ContextDirectory& directory)
-        : kind(kind), context(directory) {}
-};
+    static std::uint32_t control_token_limit(const ModelContext& def, const SessionPlan&) noexcept {
+        return static_cast<std::uint32_t>(def->resources().text.control_tokens->size());
+    }
 
-struct Scoring {
-    std::uint32_t first_target = 1;
-    std::optional<SequenceHandle> sequence;
-    runtime::ExecutionTicket ticket;
-    std::vector<float> logprobs;
-    bool finishing = false;
-};
+    static std::vector<PlacementDescriptor>
+    placement_descriptions(const SessionPlan& plan,
+                           const std::vector<runtime::PlacementId>&) {
+        PlacementDescriptor placement;
+        for (const auto& rank : plan.context.ranks) placement.attention_ranks.push_back(rank.rank);
+        return {std::move(placement)};
+    }
 
-class SessionImpl {
-public:
-    struct PauseReservation {
-        SequenceHandle sequence;
-        runtime::PauseAction action;
-        ContextDemand demand;
-        context::HostDemandIds targets;
-        runtime::ExecutionReservation execution;
-        PreparedCheckpoint checkpoint;
-    };
+    static runtime::PlacementId placement_of(const ContinuationMetadata&) noexcept { return {}; }
 
-    SessionImpl(std::shared_ptr<const ModelDefinition>, SessionPlan);
-    ~SessionImpl();
+    static void set_placement(ContinuationMetadata&, runtime::PlacementId) noexcept {}
 
-    [[nodiscard]] bool valid(SequenceHandle) const noexcept;
-    [[nodiscard]] Sequence& sequence(SequenceHandle) const;
-    [[nodiscard]] SequenceHandle handle(const Sequence&) const;
-    [[nodiscard]] runtime::ExecutionMember member(const Sequence&) const;
-    [[nodiscard]] StateBindings selectors(const Sequence&) const;
-    [[nodiscard]] std::uint32_t pool_count() const noexcept;
-    [[nodiscard]] std::uint32_t window_end(const Sequence&, std::uint32_t begin,
-                                           std::uint32_t end) const;
-    [[nodiscard]] std::uint32_t unit_end(const Sequence&, ExecutionUnitKind, std::uint32_t) const;
-    [[nodiscard]] BindingPlan plan_binding(const RequestBasePlan&, runtime::LaneId,
-                                           const SourceCandidate&, const ResumeState*,
-                                           ExecutionUnitKind, std::uint32_t) const;
-    [[nodiscard]] bool source_matches(const RequestBasePlan&, CheckpointHandle,
-                                      const ResumeState*) const;
-    void complete_write(Sequence&);
-    void clear(Sequence&) noexcept;
-    void settle(Sequence&);
-    void settle(Sequence&, context::ContextTransaction&);
-    void release_residency(runtime::ResidencyId);
-    void submit_releases();
-    void cleanup() noexcept;
+    static std::uint32_t state_variant(const ContinuationMetadata&) noexcept { return 0; }
 
-    [[nodiscard]] WorkRow work_row(const Sequence&, std::uint32_t tokens) const;
-    void prepare_write(Sequence&, std::uint32_t end, context::ContextTransaction&);
-    [[nodiscard]] ContinuationMetadata prepare_commit(Sequence&, const WorkRow&,
-                                                      std::span<const TokenId> inputs,
-                                                      bool retain_recovery,
-                                                      context::ContextTransaction&);
-    void adopt_commit(Sequence&, const ContinuationMetadata&, bool state_written,
-                      bool retain_recovery) noexcept;
-    void retire_compute(const runtime::DeviceRetired&);
-    void finish_result(runtime::ExecutionTicket, ComputeResult);
-    void finish_score(runtime::ExecutionTicket, ScoreResult);
-    [[nodiscard]] ResourceReservation reserve_units(std::span<const ExecutionUnit>);
-    [[nodiscard]] bool submit_score();
+    static std::uint32_t pool_frontier(const ContinuationMetadata& m, std::uint32_t pool) {
+        return pool == 0 ? m.main_frontier : m.mtp_frontier.value();
+    }
 
-    [[nodiscard]] ContextActions actions(const context::ContextTransaction&) const;
-    void prepare_binding_resources(context::ContextReservation&);
-    void prepare_pause_resources(context::ContextReservation&);
-    void resume_context(context::ContextReservation);
-    [[nodiscard]] runtime::ContextStart try_pending_maintenance();
-    void submit_context();
-    [[nodiscard]] ContextProgress complete_context();
-    void cancel_operation() noexcept;
-    [[nodiscard]] ResidencyBinding context_binding(BindOperation&);
+    static std::uint32_t pool_end(std::uint32_t main_end, std::uint32_t pool) noexcept {
+        return pool == 0 ? main_end : mtp_history_frontier(main_end);
+    }
 
-    [[nodiscard]] std::shared_ptr<const qwen::VisionExecutionInput>
-    plan_vision(const qwen::PreparedPromptData&) const;
-    [[nodiscard]] PreparedCheckpoint prepare_checkpoint(Sequence&);
-    [[nodiscard]] std::optional<CheckpointHandle> detach(Sequence&, runtime::CheckpointRole,
-                                                         PreparedCheckpoint = {});
-    [[nodiscard]] std::vector<context::PageId> checkpoint_pages(std::span<const CheckpointHandle>,
-                                                                std::uint32_t pool) const;
-    [[nodiscard]] std::vector<Image> checkpoint_images(std::span<const CheckpointHandle>) const;
-    [[nodiscard]] ContextReleaseSet footprint(std::span<const CheckpointHandle>,
-                                              bool released) const;
-    [[nodiscard]] std::size_t host_released(std::span<const CheckpointHandle>) const;
-    [[nodiscard]] std::shared_ptr<Demotion> demotion(std::span<const CheckpointHandle>) const;
-    [[nodiscard]] ContextDemotion describe_demotion(std::shared_ptr<const Demotion>) const;
-    [[nodiscard]] ContextDemotion combine_demotions(std::span<const ContextDemotion>) const;
-    [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
-                                                  std::span<const CheckpointHandle>,
-                                                  const ContextDemand&) const;
-    [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
-    plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
-                  const ContextDemand&) const;
-    [[nodiscard]] runtime::ContextStart
-    start_demote(const ContextDemotion&, std::span<const CheckpointHandle> host_victims);
-    [[nodiscard]] PhysicalUsageSnapshot usage() const noexcept;
-    [[nodiscard]] context::HostWriteRequirements host_requirements(const Demotion&) const;
-    bool prepare_demotion(context::ContextTransaction&, const Demotion&,
-                          context::ContextReservation&, const context::HostDemandIds&);
+    static std::uint32_t prefix_domain(const ExecutionShape& shape) noexcept {
+        return (static_cast<std::uint32_t>(shape.kv_storage) << 16U) |
+               (static_cast<std::uint32_t>(shape.linear_state_dtype) << 24U);
+    }
 
-    std::shared_ptr<const ModelDefinition> definition;
-    const SessionPlan plan;
-    speculative::SpeculativeCostModel cost_model;
-    vision::Window vision_window;
-    [[nodiscard]] std::optional<qwen::VisionWork>
-    prepare_visual(const Sequence&, std::uint32_t begin, std::uint32_t end);
-    const ExecutionShape& shape;
-    runtime::Executor<ExecutionTypes>* executor = nullptr;
-    context::ContextDirectory directory;
-    context::PrefixStore prefixes{directory.metadata_budget()};
-    context::RecoveryMetadata recovery_metadata;
-    mutable context::RecoveryIndex<> recovery_index{directory.metadata_budget(),
-                                                    &recovery_metadata};
-    Checkpoints checkpoints;
-    context::MetadataAccount count_storage{directory.metadata_budget()};
-    TokenCountBuilder count_builder;
-    std::vector<std::unique_ptr<Sequence>> sequences;
-    std::unordered_map<std::uint64_t, Sequence*> resident_sequences;
-    std::uint64_t membership_clock = 0;
+    static ExecutionPath decode_path(const SessionPlan& plan) noexcept { return plan.decode_path; }
 
-    std::uint64_t next_membership_mark() {
-        if (!++membership_clock) {
-            for (auto& s : sequences)
-                if (s) s->membership_mark = 0;
-            ++membership_clock;
+    static std::span<const std::uint32_t> decode_graph_rows(const SessionPlan& plan) noexcept {
+        if (!plan.shape.cuda_graph || !plan.batches) return {};
+        return plan.batches->graph_rows();
+    }
+
+    static bool use_decode_graph(const SessionPlan& plan,
+                                 const speculative::DecodeRoundRequest& selection) noexcept {
+        return plan.shape.cuda_graph && !selection.force_eager;
+    }
+
+    static void init_metadata(const ModelContext& def, ContinuationMetadata& m, bool is_root,
+                              bool has_pool1, runtime::PlacementId,
+                              const RequestPlan& req) noexcept {
+        if (!is_root) {
+            m.rope_delta = req.prompt.rope_delta;
+        } else {
+            const auto eos = def->config().text.ple.eos;
+            m              = {0, req.prompt.rope_delta, {eos, eos},
+                              has_pool1 ? std::optional<std::uint32_t>{0} : std::nullopt};
         }
-        return membership_clock;
     }
 
-    std::vector<std::uint64_t> epochs;
-    std::vector<runtime::KvPoolDescriptor> pools;
-    std::unique_ptr<ContextOperation> operation;
-    std::optional<ContextAssessment> pending_maintenance;
-    std::optional<PauseReservation> pause_reservation;
-    std::vector<std::unique_ptr<ComputeTransaction>> computes;
-    std::unordered_set<std::uint64_t> zero_source_tickets;
-    std::unique_ptr<Scoring> scoring;
-
-    [[nodiscard]] bool any_compute_active() const noexcept {
-        for (const auto& c : computes)
-            if (c) return true;
-        return !zero_source_tickets.empty();
+    template <class Core>
+    static void limit_binding_peak(const Core& p, const RequestBasePlan& base, bool is_resume,
+                                   ExecutionUnitKind resume_kind, std::uint32_t target,
+                                   std::uint32_t& peak) {
+        const auto& req = Core::req_plan(base);
+        if ((!is_resume || resume_kind == ExecutionUnitKind::Prefill) && req.vision)
+            peak = vision::Window{}.limit({}, req.vision->units, target, peak,
+                                          p.plan.vision_max_features);
     }
 
-    [[nodiscard]] ComputeTransaction* find_compute(runtime::ExecutionTicket ticket) const noexcept {
-        const auto slot = ticket.frame.index;
-        if (slot < computes.size() && computes[slot] && computes[slot]->ticket == ticket)
-            return computes[slot].get();
-        return nullptr;
+    static bool vision_window_complete(const ContinuationMetadata& m,
+                                       std::uint32_t consume_end) noexcept {
+        return m.main_frontier >= consume_end &&
+               (!m.mtp_frontier || m.mtp_frontier.value_or(0) >= consume_end - 1);
     }
-    std::deque<SessionEvent> events;
-    std::vector<runtime::ResidencyId> releases;
-    std::optional<runtime::ExecutionTicket> release_ticket;
-    std::uint64_t next_sequence       = 1;
-    std::uint64_t identity_generation = 0;
+
+    static bool validate_speculative_result_row(const RowResult& row,
+                                                std::uint32_t verify_drafts) noexcept {
+        return row.drafts == verify_drafts && row.accepted_drafts <= row.drafts &&
+               row.tokens.size() == row.accepted_drafts + 1;
+    }
+
+    static ResidencyBinding make_residency_binding(runtime::ExecutionMember member,
+                                                   const ResolvedSamplingParameters& sampling,
+                                                   TokenCounts counts) {
+        return {member, sampling, std::move(counts)};
+    }
+
+    template <class Core>
+    static RequestBasePlan plan_request(Core& p, PreparedPrompt&& prompt,
+                                        const runtime::ResolvedExecutionOptions& options) {
+        auto plan         = std::make_shared<Qwen4RequestPlan>();
+        plan->prompt      = qwen::PreparedPromptAccess::take(std::move(prompt));
+        const auto& input = plan->prompt;
+        const auto count  = input.token_ids.size();
+        if (!count || count > p.shape.max_context || input.token_types.size() != count ||
+            input.positions.size() != 3 * count)
+            throw std::invalid_argument(
+                "Qwen4Exp requires a nonempty prepared prompt within capacity");
+        if (input.media_payloads.size() != input.vision_items.size())
+            throw std::invalid_argument("prepared prompt media payload is incomplete");
+        if (input.has_media()) {
+            if (!p.model->options().vision || !p.model->config().vision)
+                throw std::invalid_argument("Vision is disabled for this Engine");
+            plan->vision = qwen::prepare_vision_input(input, *p.model->config().vision,
+                                                      p.plan.vision_max_features);
+        }
+        for (const auto id : input.token_ids)
+            if (id < 0 || std::uint32_t(id) >= p.model->resources().text.public_token_count)
+                throw std::invalid_argument("prompt token is outside the public vocabulary");
+        if (const auto& r = input.identity.rewrite_checkpoint;
+            r && (!r->recovery_frontier || r->recovery_frontier > r->frontier ||
+                  r->frontier > count))
+            throw std::invalid_argument("invalid input recovery point");
+        plan->reuse    = options.allow_prefix_reuse && input.identity.reusable &&
+                         p.shape.context_cache;
+        plan->summary  = {static_cast<std::uint32_t>(count), options.requested_output_tokens,
+                          std::min(options.requested_output_tokens,
+                                   p.shape.max_context - static_cast<std::uint32_t>(count) + 1),
+                          options.requested_output_tokens <= p.shape.max_context - count + 1
+                              ? FinishReason::OutputLimit
+                              : FinishReason::ContextCapacity,
+                          plan->reuse};
+        plan->sampling = options.sampling;
+        plan->domain   = prefix_domain(p.shape);
+        for (const auto& item : input.vision_items) plan->media.push_back({&item});
+        plan->query = context::PrefixQuery(p.prefixes, plan->domain, plan->identity_view());
+        session::populate_request_captures(*plan, input.identity.rewrite_checkpoint,
+                                           input.context_cache, static_cast<std::uint32_t>(count));
+        return RequestBasePlan(std::move(plan));
+    }
+
+    template <class Sequence>
+    static void update_metadata_on_commit(ContinuationMetadata& metadata, const Sequence&,
+                                          const WorkRow& row, std::span<const TokenId> inputs,
+                                          bool has_pool1) noexcept {
+        const auto tokens = inputs.size();
+        if (tokens) {
+            metadata.ple_raw_tail = {tokens > 1 ? inputs[tokens - 2] : metadata.ple_raw_tail[1],
+                                     inputs[tokens - 1]};
+            metadata.main_frontier = row.main_frontier + static_cast<std::uint32_t>(tokens);
+            if (has_pool1) metadata.mtp_frontier = mtp_history_frontier(metadata.main_frontier);
+        }
+    }
+
+    static void finalize_work_batch(Work& work, const BatchExecutionPlan& batches) {
+        plan_work_batch(work, batches);
+    }
+
+    template <class Core, class Sequence>
+    static WorkRow build_work_row(const Core& p, const Sequence& s, std::uint32_t tokens) {
+        WorkRow row;
+        row.member     = p.member(s);
+        row.states     = p.selectors(s);
+        row.main_table =
+            p.directory.pool(0).histories().execution_row(s.histories[0].handle()).handle();
+        if (p.pool_count() > 1)
+            row.mtp_table =
+                p.directory.pool(1).histories().execution_row(s.histories[1].handle()).handle();
+        const auto& m         = s.continuation.metadata;
+        row.main_frontier     = m.main_frontier;
+        row.mtp_frontier      = m.mtp_frontier.value_or(0);
+        row.rope_delta        = m.rope_delta;
+        row.ple_raw_tail      = m.ple_raw_tail;
+        row.sampling          = s.request->sampling;
+        row.sampling_position = m.main_frontier;
+        const auto start      = m.main_frontier;
+        if (start > s.ledger.size() || tokens > s.ledger.size() - start)
+            throw std::logic_error("execution input exceeds committed identity");
+        s.ledger.copy(start, start + tokens, row.ids);
+        row.rope_positions.resize(3ULL * tokens);
+        const auto position = [&](std::uint32_t pos, std::uint32_t axis) {
+            return pos < s.request->prompt.token_ids.size()
+                       ? s.request->prompt.position_axis(axis)[pos]
+                       : static_cast<std::int32_t>(pos) + m.rope_delta;
+        };
+        for (std::uint32_t axis = 0; axis < 3; ++axis) {
+            row.previous_rope[axis] = start ? position(start - 1, axis) : 0;
+            for (std::uint32_t j = 0; j < tokens; ++j)
+                row.rope_positions[axis * tokens + j] = position(start + j, axis);
+        }
+        bool linear = true;
+        for (std::uint32_t axis = 0; axis < 3; ++axis)
+            for (std::uint32_t j = 0; j < tokens; ++j)
+                linear &= row.rope_positions[axis * tokens + j] ==
+                          static_cast<std::int32_t>(start + j) + m.rope_delta;
+        if (linear) row.rope_positions.clear();
+        return row;
+    }
+
+    template <class Core, class Sequence>
+    static std::optional<VisionWork> prepare_visual(Core& p, const Sequence& s, std::uint32_t begin,
+                                                    std::uint32_t end) {
+        if (!s.request->vision || begin >= end) return {};
+        const auto ranks = p.plan.vision_ranks
+                               ? p.plan.vision_ranks
+                               : static_cast<std::uint32_t>(p.plan.context.ranks.size());
+        const auto* active = p.vision_window.current();
+        if (active && active->owner.sequence == p.member(s).sequence &&
+            active->owner.residency == p.member(s).residency)
+            return qwen::prepare_vision_work(p.vision_window.reserve(active->owner, {}),
+                                             s.request->vision, ranks);
+        auto planned = vision::plan_window(s.request->vision->units, begin, end,
+                                           p.plan.vision_max_features, ranks);
+        if (!planned) return {};
+        return qwen::prepare_vision_work(p.vision_window.reserve(p.member(s), std::move(planned)),
+                                         s.request->vision, ranks);
+    }
+
+    template <class Core, class Sequence>
+    static std::optional<PlePrefetch> ple_prefetch(const Core& p, const Sequence& s,
+                                                   std::uint32_t begin, std::uint32_t limit) {
+        const auto end = p.window_end(s, begin, limit);
+        if (end == begin) return {};
+        const auto eos = p.model->config().text.ple.eos;
+        std::vector<TokenId> tokens;
+        s.ledger.copy(begin, end, tokens);
+        return PlePrefetch{p.member(s),
+                           begin,
+                           {begin >= 2 ? s.ledger[begin - 2] : eos,
+                            begin ? s.ledger[begin - 1] : eos},
+                           std::move(tokens)};
+    }
+
+    template <class Core, class Sequence>
+    static Work make_prefill_work(const Core& p, const std::vector<WorkRow>& rows,
+                                  SampleKind sample, std::optional<VisionWork> visual,
+                                  const Sequence* single_seq, std::uint32_t end,
+                                  const runtime::PrefillStepHints& hints) {
+        ForwardWork forward;
+        forward.kind              = ForwardKind::Prefill;
+        forward.sample            = sample;
+        forward.rows              = rows;
+        forward.visual            = std::move(visual);
+        forward.domain_max_tokens = hints.domain_max_tokens;
+        if (single_seq)
+            forward.prefetch =
+                ple_prefetch(p, *single_seq, end, single_seq->request->summary.prompt_tokens);
+        return {{}, std::move(forward)};
+    }
+
+    template <class Core, class Sequence>
+    static Work make_replay_work(const Core& p, const std::vector<WorkRow>& rows,
+                                 std::optional<VisionWork> visual, const Sequence& s,
+                                 std::uint32_t end) {
+        ForwardWork forward;
+        forward.kind     = ForwardKind::Replay;
+        forward.rows     = rows;
+        forward.visual   = std::move(visual);
+        forward.prefetch = ple_prefetch(p, s, end, s.replay_target);
+        return {{}, std::move(forward)};
+    }
+
+    template <class Core>
+    static bool can_propose_speculative(const Core& p, std::uint32_t f, std::uint32_t,
+                                        ExecutionPath) noexcept {
+        return p.model->options().mtp() && f != 0;
+    }
+
+    template <class Core>
+    static bool has_backend_growth(const Core& p) noexcept {
+        return p.model->options().mtp();
+    }
+
+    template <class Core>
+    static PhysicalBatchShape plan_decode_batch(const Core& p, const std::vector<WorkRow>& rows,
+                                                bool use_graph, std::uint32_t bucket_rows) {
+        const auto n = static_cast<std::uint32_t>(rows.size());
+        return use_graph
+                   ? (bucket_rows ? p.plan.batches->decode(std::max(n, bucket_rows),
+                                                           std::max(n, bucket_rows))
+                                  : p.plan.batches->decode(n, n))
+                   : p.plan.batches->exact(n, n);
+    }
+
+    static const PhysicalBatchShape& batch_shape_of(const PhysicalBatchShape& s) noexcept {
+        return s;
+    }
+
+    static Work make_decode_work(const std::vector<WorkRow>& rows, bool is_speculative,
+                                 std::span<const std::uint32_t> extents, PhysicalBatchShape&& shape,
+                                 std::shared_ptr<const SpeculativeExecutionGeometry> geometry,
+                                 bool use_graph,
+                                 const speculative::DecodeRoundRequest& selection) {
+        Work work;
+        if (is_speculative) {
+            MtpWork mtp{rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
+            mtp.allow_graph       = use_graph;
+            mtp.domain_max_tokens = selection.domain_max_tokens;
+            work.operation        = std::move(mtp);
+        } else {
+            ForwardWork ordinary;
+            ordinary.kind              = ForwardKind::Ordinary;
+            ordinary.sample            = SampleKind::NextToken;
+            ordinary.rows              = rows;
+            ordinary.shape             = shape;
+            ordinary.speculative       = std::move(geometry);
+            ordinary.allow_graph       = use_graph;
+            ordinary.domain_max_tokens = selection.domain_max_tokens;
+            work.operation             = std::move(ordinary);
+        }
+        return work;
+    }
+
+    static void clear_control_row_extras(WorkRow& row) noexcept { row.rope_positions.clear(); }
+
+    static Work make_control_work(const std::vector<WorkRow>& rows) {
+        ForwardWork control;
+        control.kind   = ForwardKind::Control;
+        control.sample = SampleKind::None;
+        control.rows   = rows;
+        return {{}, std::move(control)};
+    }
+
+    static Work make_zero_source_work(bool auto_retire, std::uint32_t domain_max_tokens) {
+        Work work;
+        work.operation = ZeroSourceWork{auto_retire, {}, domain_max_tokens};
+        return work;
+    }
+
+    template <class Core>
+    static Work make_score_work(const Core& p, WorkRow&& row, std::vector<TokenId>&& targets,
+                                std::uint32_t first_target_column,
+                                const std::vector<WorkRow>&) {
+        ScoreWork work;
+        work.row                 = std::move(row);
+        work.first_target_column = first_target_column;
+        work.targets             = std::move(targets);
+        work.shape               = p.plan.batches->exact(1, 1);
+        return {{}, std::move(work)};
+    }
 };
+
+class SessionImpl final : public session::SessionCore<Qwen4SessionTraits> {
+    struct Validated {
+        std::shared_ptr<const ModelDefinition> model;
+        SessionPlan plan;
+        std::unique_ptr<context::ContextDirectory> directory;
+    };
+
+    static Validated validate(std::shared_ptr<const ModelDefinition> model, SessionPlan prepared) {
+        if (!model) throw std::invalid_argument("invalid Qwen4Exp session definition");
+        if (!prepared.batches ||
+            prepared.batches->resident_capacity() != prepared.shape.max_concurrency ||
+            prepared.batches->attention_owners() != 1)
+            throw std::invalid_argument("Qwen4Exp session has no matching batch plan");
+        auto dir = std::make_unique<context::ContextDirectory>(prepared.context);
+        return {std::move(model), std::move(prepared), std::move(dir)};
+    }
+
+    explicit SessionImpl(Validated&& v)
+        : session::SessionCore<Qwen4SessionTraits>(std::move(v.model), std::move(v.plan),
+                                                   std::move(v.directory)) {}
+
+public:
+    SessionImpl(std::shared_ptr<const ModelDefinition> model, SessionPlan prepared)
+        : SessionImpl(validate(std::move(model), std::move(prepared))) {}
+};
+
+using Checkpoints     = SessionImpl::Checkpoints;
+using Snapshot        = SessionImpl::Snapshot;
+using DemoteOperation = SessionImpl::DemoteOperation;
 
 } // namespace ninfer::models::qwen4_exp::detail

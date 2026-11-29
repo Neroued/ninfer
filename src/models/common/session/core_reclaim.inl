@@ -94,7 +94,27 @@ ContextReclaimPlan SessionCore<Traits>::plan_reclaim(std::span<const CheckpointH
                                                      std::span<const CheckpointHandle> excluded,
                                                      const ContextDemand& demand) const {
     if constexpr (Traits::kSupportsHostDemotion) {
-        return Traits::plan_reclaim_with_demotion(*this, allowed, excluded, demand);
+        std::vector<context::ReclaimPool> reclaim_pools;
+        for (std::uint16_t i = 0; i < directory.pool_count(); ++i) {
+            const auto& pool = directory.pool(i);
+            reclaim_pools.push_back({&pool.histories(), &pool.pages()});
+        }
+        auto facts =
+            context::PhysicalReclaim(checkpoints, directory, reclaim_pools, allowed, excluded);
+        ContextReclaimPlan result;
+        result.inventory = facts.inventory;
+        if (operation) return result;
+        const bool needs_device = demand.empty() || demand.uses_memory(context::ContextMemory::Device);
+        auto selected           = facts.inventory->select();
+        for (const auto& group : facts.groups) {
+            auto probe = selected.probe(group.sources);
+            if (!selected.released().empty())
+                result.releases.push_back({group.sources, selected.released()});
+            if (!needs_device || !has_host()) continue;
+            if (auto d = demotion_for_group(group, demand))
+                result.demotions.push_back(describe_demotion(std::move(d)));
+        }
+        return result;
     } else {
         auto rel = plan_releases(allowed, excluded, demand);
         return {{}, std::move(rel.releases), std::move(rel.inventory)};
@@ -185,7 +205,8 @@ template <class Traits>
 std::size_t
 SessionCore<Traits>::host_bytes_released(std::span<const CheckpointHandle> records) const {
     if constexpr (Traits::kSupportsHostDemotion)
-        return Traits::host_bytes_released(*this, records);
+        return directory.released_bytes(
+            footprint(records, true).replicas(context::ContextMemory::Host));
     else
         return 0;
 }
@@ -209,21 +230,79 @@ template <class Traits>
 runtime::ContextStart
 SessionCore<Traits>::start_demote(const ContextDemotion& quote,
                                   std::span<const CheckpointHandle> victims) {
-    if constexpr (Traits::kSupportsHostDemotion)
-        return Traits::start_demote(*this, quote, victims);
-    else
+    if constexpr (Traits::kSupportsHostDemotion) {
+        if (operation || !quote.impl || quote.impl->owner != this || !has_host() ||
+            quote.sources != quote.impl->records || !valid_demotion(*quote.impl)) {
+            return runtime::ContextStart::Stale;
+        }
+        const auto current = describe_demotion(quote.impl);
+        if (current.host_bytes != quote.host_bytes || current.released != quote.released)
+            return runtime::ContextStart::Stale;
+        for (const auto victim : victims) {
+            if (!checkpoints.erasable(victim) ||
+                std::find(quote.sources.begin(), quote.sources.end(), victim) !=
+                    quote.sources.end())
+                return runtime::ContextStart::Stale;
+        }
+        ContextDemand demand;
+        const auto target_ids = demand.add_host(host_requirements(*quote.impl));
+        const auto placement  = directory.assess(demand, footprint(victims, true));
+        if (!placement.feasible()) return runtime::ContextStart::Stale;
+        if (placement.requires_maintenance() && executor->has_pending_work())
+            return runtime::ContextStart::Deferred;
+        auto execution = executor->try_reserve(runtime::FrameKind::Context);
+        if (!execution) return runtime::ContextStart::Deferred;
+        DemoteOperation action{quote.impl, {}, target_ids};
+        action.sources.reserve(quote.sources.size());
+        for (const auto source : quote.sources) action.sources.push_back(checkpoints.lease(source));
+        for (const auto victim : victims) {
+            if (!checkpoints.erase(victim))
+                throw std::logic_error("Prepared Host victim changed before demotion");
+        }
+        auto reserved = directory.reserve(demand);
+        if (!reserved.reservation)
+            throw std::logic_error("Prepared Host placement changed before demotion");
+        try {
+            if (!reserved.reservation->ready()) {
+                auto maintenance = directory.prepare_maintenance(std::move(*reserved.reservation),
+                                                                 reserved.assessment);
+                operation        = std::make_unique<ContextOperation>(
+                    std::move(maintenance), std::move(action), std::move(*execution));
+                operation->preparing_resources = true;
+            } else {
+                operation = std::make_unique<ContextOperation>(directory, std::move(action),
+                                                               std::move(*execution));
+                if (!prepare_demotion(operation->migration, *quote.impl, *reserved.reservation,
+                                      target_ids)) {
+                    throw std::logic_error("Prepared demotion lost its destination");
+                }
+            }
+            submit_context();
+            return runtime::ContextStart::Started;
+        } catch (...) {
+            cancel_operation();
+            throw;
+        }
+    } else {
+        (void)quote;
+        (void)victims;
         throw std::invalid_argument(std::string(Traits::kModelName) +
                                     " Context has no Host demotion");
+    }
 }
 
 template <class Traits>
 HostRequirement
 SessionCore<Traits>::demotion_host_requirements(const ContextDemotion& quote) const {
-    if constexpr (Traits::kSupportsHostDemotion)
-        return Traits::demotion_host_requirements(*this, quote);
-    else
+    if constexpr (Traits::kSupportsHostDemotion) {
+        if (!quote.impl || quote.impl->owner != this)
+            throw std::invalid_argument("Demotion quote belongs to another Session");
+        return host_requirements(*quote.impl);
+    } else {
+        (void)quote;
         throw std::invalid_argument(std::string(Traits::kModelName) +
                                     " Context has no Host demotion");
+    }
 }
 
 template <class Traits>
@@ -235,7 +314,39 @@ template <class Traits>
 ContextDemotion
 SessionCore<Traits>::combine_demotions(std::span<const ContextDemotion> quotes) const {
     if constexpr (Traits::kSupportsHostDemotion) {
-        return Traits::combine_demotions(*this, quotes);
+        auto d   = std::make_shared<DemotionPlan>();
+        d->owner = this;
+        ContextDemotion result;
+        std::unordered_set<std::uint32_t> images;
+        std::array<std::unordered_set<std::uint32_t>, 2> pages;
+        for (const auto& quote : quotes) {
+            if (!quote.impl || quote.impl->owner != this)
+                throw std::invalid_argument("demotion quote belongs to another session");
+            const auto& part = *quote.impl;
+            for (const auto source : part.records)
+                if (std::find(d->records.begin(), d->records.end(), source) == d->records.end())
+                    d->records.push_back(source);
+            for (std::size_t i = 0; i < part.images.size(); ++i) {
+                if (!images.insert(part.images[i].index).second)
+                    throw std::invalid_argument("demotion batch contains overlapping State records");
+                d->images.push_back(part.images[i]);
+                d->image_epochs.push_back(part.image_epochs[i]);
+            }
+            for (std::uint32_t pool = 0; pool < directory.pool_count(); ++pool)
+                for (std::size_t i = 0; i < part.pages[pool].size(); ++i) {
+                    const auto page = part.pages[pool][i];
+                    if (!pages[pool].insert(page.index).second)
+                        throw std::invalid_argument(
+                            "demotion batch contains overlapping KV records");
+                    d->pages[pool].push_back(page);
+                    d->page_versions[pool].push_back(part.page_versions[pool][i]);
+                }
+            result.host_bytes += quote.host_bytes;
+            result.released.merge(quote.released);
+        }
+        result.sources = d->records;
+        result.impl    = std::move(d);
+        return result;
     } else {
         if (!quotes.empty())
             throw std::invalid_argument(std::string(Traits::kModelName) +
@@ -258,10 +369,48 @@ bool SessionCore<Traits>::can_place_host(const HostRequirement& write,
 template <class Traits>
 std::size_t SessionCore<Traits>::release_redundant_host(std::span<const CheckpointHandle> excluded,
                                                         std::optional<SequenceHandle> keep) {
-    if constexpr (Traits::kSupportsHostDemotion)
-        return Traits::release_redundant_host(*this, excluded, keep);
-    else
+    if constexpr (Traits::kSupportsHostDemotion) {
+        if (!has_host()) return 0;
+        const auto protected_images = checkpoint_images(excluded);
+        std::vector<CheckpointHandle> all;
+        for (std::uint32_t i = 0; i < checkpoints.size(); ++i) {
+            const auto h = checkpoints.handle(i);
+            if (checkpoints.valid(h)) all.push_back(h);
+        }
+        std::size_t released = 0;
+        for (const auto image : checkpoint_images(all)) {
+            if (std::find(protected_images.begin(), protected_images.end(), image) !=
+                    protected_images.end() ||
+                (keep && valid(*keep) && sequence(*keep).continuation.image == image))
+                continue;
+            const auto recs =
+                directory.state_release(image).replicas(context::ContextMemory::Host);
+            const auto bytes = directory.released_bytes(recs);
+            if (directory.states().drop_host_replica(image)) released += bytes;
+        }
+        for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
+            const auto protected_pages = checkpoint_pages(excluded, pool);
+            auto& pages                = directory.pool(pool).pages();
+            for (const auto page : checkpoint_pages(all, pool)) {
+                if (std::find(protected_pages.begin(), protected_pages.end(), page) !=
+                    protected_pages.end())
+                    continue;
+                const auto recs = pages.records(page, context::ContextMemory::Host);
+                for (const auto& record : recs) {
+                    const auto size = directory.records()
+                                          .pool(record.domain)
+                                          .resolve(record.allocation)
+                                          .bytes;
+                    if (pages.drop_host_replica(page, record.domain.rank)) released += size;
+                }
+            }
+        }
+        return released;
+    } else {
+        (void)excluded;
+        (void)keep;
         return 0;
+    }
 }
 
 template <class Traits>
@@ -335,7 +484,16 @@ SessionCore<Traits>::recovery_target(const RequestBasePlan& base, std::uint32_t 
                                              shape.prefill_chunk, plan.vision_max_features);
     value.restores.push_back({target, {}});
     if constexpr (Traits::kSupportsHostDemotion) {
-        Traits::append_recovery_target_transfers(*this, f, storage, value.restores.back().transfers);
+        if (storage == runtime::CaptureStorage::Host) {
+            for (const auto& part : plan.context.state.layouts.front().parts) {
+                runtime::ContextTransferRequirement transfer;
+                transfer.direction   = runtime::ContextTransferDirection::HostToDevice;
+                transfer.rank        = part.rank;
+                transfer.image_count = 1;
+                transfer.work        = {part.image_bytes, 1};
+                value.restores.back().transfers.push_back(transfer);
+            }
+        }
     } else {
         Traits::append_fork_state_transfers(plan, value.restores.back().transfers);
     }
@@ -450,21 +608,19 @@ template <class Traits>
 std::vector<runtime::ContextTransferRequirement>
 SessionCore<Traits>::demotion_work(const ContextDemotion& quote,
                                    std::span<const CheckpointHandle> victims) const {
-    if constexpr (Traits::kSupportsHostDemotion)
-        return Traits::demotion_work(*this, quote, victims);
-    else
+    if constexpr (Traits::kSupportsHostDemotion) {
+        if (!quote.impl || quote.impl->owner != this)
+            throw std::invalid_argument("demotion quote belongs to another session");
+        auto work  = context::demotion_work(directory, quote.released);
+        auto moves = context::maintenance_work(directory.assess(
+            host_demand(demotion_host_requirements(quote)), footprint(victims, true)));
+        work.insert(work.end(), moves.begin(), moves.end());
+        return work;
+    } else {
+        (void)quote;
+        (void)victims;
         throw std::invalid_argument(std::string(Traits::kModelName) + " has no Host demotion");
-}
-
-template <class Traits>
-bool SessionCore<Traits>::prepare_demotion(context::ContextTransaction& migration,
-                                           const DemotionPlan& demotion,
-                                           context::ContextReservation& reserved,
-                                           const context::HostDemandIds& ids) {
-    if constexpr (Traits::kSupportsHostDemotion)
-        return Traits::prepare_demotion(*this, migration, demotion, reserved, ids);
-    else
-        return false;
+    }
 }
 
 } // namespace ninfer::models::session

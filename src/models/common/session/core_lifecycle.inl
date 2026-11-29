@@ -40,7 +40,7 @@ SessionCore<Traits>::SessionCore(ModelContext model_context, SessionPlan prepare
       directory_owner(std::move(prepared_directory)), directory(*directory_owner),
       recovery_metadata(directory.metadata_budget(),
                         shape.purpose == EnginePurpose::Generation ? shape.max_concurrency : 0,
-                        Traits::placement_count(plan), Traits::placement_count(plan)),
+                        Traits::rank_count(plan), Traits::placement_count(plan)),
       checkpoints(Checkpoints::capacity_for_metadata(directory.metadata_budget().limit()),
                   directory.metadata_budget(), &recovery_index) {
     sequences.resize(shape.max_concurrency);
@@ -59,6 +59,11 @@ SessionCore<Traits>::SessionCore(ModelContext model_context, SessionPlan prepare
 }
 
 template <class Traits>
+SessionCore<Traits>::SessionCore(ModelContext model_context, SessionPlan prepared)
+    : SessionCore(std::move(model_context), prepared,
+                  std::make_unique<context::ContextDirectory>(prepared.context)) {}
+
+template <class Traits>
 SessionCore<Traits>::~SessionCore() {
     cleanup();
 }
@@ -70,6 +75,7 @@ void SessionCore<Traits>::attach_executor(runtime::Executor<ExecutionTypes>& exe
                                     " Session");
     executor            = &exec;
     identity_generation = exec.epoch().value;
+    computes.resize(std::max<std::size_t>(1U, exec.capacity().compute_frames));
 }
 
 template <class Traits>
@@ -131,6 +137,8 @@ void SessionCore<Traits>::complete_write(Sequence& s) {
 
 template <class Traits>
 void SessionCore<Traits>::release_residency(runtime::ResidencyId id) {
+    if (const auto owner = vision_window.owner(); owner && owner->residency == id)
+        vision_window.revoke(*owner);
     if (!executor || executor->failed() || !id.generation) return;
     if (std::find(releases.begin(), releases.end(), id) == releases.end()) releases.push_back(id);
 }
@@ -283,23 +291,6 @@ bool SessionCore<Traits>::context_blocks(SequenceHandle h) const noexcept {
         return capture->lane == s.lane;
     } else if (const auto* pause = std::get_if<PauseOperation>(&operation->action)) {
         return pause->lane == s.lane;
-    } else if (const auto* demote = std::get_if<DemoteOperation>(&operation->action)) {
-        if constexpr (Traits::kSupportsHostDemotion) {
-            if (std::find(demote->plan->images.begin(), demote->plan->images.end(),
-                          s.continuation.image) != demote->plan->images.end())
-                return true;
-            for (std::uint32_t i = 0; i < pool_count(); ++i) {
-                const auto& pages     = demote->plan->pages[i];
-                const auto& histories = directory.pool(i).histories();
-                const auto count =
-                    context::kv_pages_for_frontier(Traits::pool_frontier(s.continuation.metadata, i));
-                for (std::uint32_t p_idx = 0; p_idx < count; ++p_idx)
-                    if (std::find(pages.begin(), pages.end(),
-                                  histories.logical_page(s.histories[i].handle(), p_idx)) !=
-                        pages.end())
-                        return true;
-            }
-        }
     }
     return false;
 }
@@ -422,7 +413,8 @@ std::optional<SequenceHandle> SessionCore<Traits>::prefill_continuation() const 
 
 template <class Traits>
 void SessionCore<Traits>::yield_prefill(SequenceHandle h) {
-    vision_window.revoke(member(sequence(h)));
+    if (const auto owner = vision_window.owner(); owner && owner->sequence == h)
+        vision_window.revoke(*owner);
 }
 
 template <class Traits>

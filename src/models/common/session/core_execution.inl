@@ -8,8 +8,9 @@ std::uint32_t SessionCore<Traits>::window_end(const Sequence& s, std::uint32_t b
     end = std::min(end, begin + shape.prefill_chunk);
     if (s.capture && s.next_capture < s.captures.size())
         end = std::min(end, s.captures[s.next_capture].frontier);
-    if (s.request->vision)
-        end = vision_window.limit(member(s), s.request->vision->units, begin, end,
+    if (s.request->vision && begin < s.request->summary.prompt_tokens && begin < end)
+        end = vision_window.limit(member(s), s.request->vision->units, begin,
+                                  std::min(end, s.request->summary.prompt_tokens),
                                   plan.vision_max_features);
     return end;
 }
@@ -359,8 +360,9 @@ SessionCore<Traits>::start_decode_round(std::span<const SequenceHandle> members,
             for (const auto& row : limits) tx.could_speculate.push_back(row.granted_limit > 0);
         }
         if (measure_cost)
-            tx.cost_query = speculative::CostQuery::from_plan(shape.speculative, *tx.round,
-                                                              frontiers, shape.max_context);
+            tx.cost_query = speculative::CostQuery::from_plan(cost_model.config().backend,
+                                                              *tx.round, frontiers,
+                                                              shape.max_context);
         tx.record_online_cost = selection.record_online_cost;
         prepared              = true;
         const auto extents    = tx.round->verify_drafts();

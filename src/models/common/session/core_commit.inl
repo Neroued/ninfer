@@ -38,9 +38,7 @@ void SessionCore<Traits>::finish_result(runtime::ExecutionTicket ticket, Compute
             });
         }
         if (tx.kind == ComputeTransaction::Kind::Speculative
-                ? (row.drafts != tx.round->verify_drafts()[b] ||
-                   row.processed != tx.round->verify_drafts()[b] + 1 ||
-                   row.accepted_drafts > row.drafts || row.tokens.size() != row.accepted_drafts + 1)
+                ? !Traits::validate_speculative_result_row(row, tx.round->verify_drafts()[b])
                 : (row.processed != tx.rows[b].ids.size()))
             throw std::logic_error(std::string(Traits::kModelName) +
                                    " result changed its input extent");
@@ -145,8 +143,8 @@ void SessionCore<Traits>::retire_compute(const runtime::DeviceRetired& event) {
         const auto* window = vision_window.current();
         bool complete      = tx.discarded;
         if (window && valid(window->owner.sequence))
-            complete |= sequence(window->owner.sequence).continuation.metadata.main_frontier >=
-                        window->plan->consume_end;
+            complete |= Traits::vision_window_complete(
+                sequence(window->owner.sequence).continuation.metadata, window->plan->consume_end);
         else
             complete = true;
         vision_window.consumed(tx.vision_id, complete);
@@ -286,7 +284,10 @@ CommitResult SessionCore<Traits>::commit(PendingBatch&& batch,
             row.disposition = decision.cancelled ? runtime::CommitDisposition::CancelledReleased
                                                  : runtime::CommitDisposition::FailedReleased;
         } else {
-            adopt_commit(s, completed[b], tx.result->rows[b].processed != 0, false);
+            adopt_commit(s, completed[b],
+                         tx.kind == ComputeTransaction::Kind::Speculative ||
+                             tx.result->rows[b].processed != 0,
+                         false);
             if (tx.kind == ComputeTransaction::Kind::Prefill)
                 s.capture_pending =
                     s.capture && s.captures[s.next_capture].frontier == completed[b].main_frontier;

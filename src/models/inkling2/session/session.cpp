@@ -73,6 +73,10 @@ struct Inkling2SessionTraits {
                 plan.model.experts, plan.model.experts_per_token, 0};
     }
 
+    static std::uint32_t rank_count(const SessionPlan& plan) noexcept {
+        return static_cast<std::uint32_t>(plan.states.size());
+    }
+
     static std::uint32_t placement_count(const SessionPlan& plan) noexcept {
         return static_cast<std::uint32_t>(plan.states.size());
     }
@@ -162,10 +166,26 @@ struct Inkling2SessionTraits {
                 migration.add_state_group(source_image, field->offset, field->bytes, rank);
     }
 
-    static void init_metadata(ContinuationMetadata& m, bool is_root, bool has_pool1,
-                              runtime::PlacementId placement, const RequestPlan&) noexcept {
+    static void init_metadata(const ModelContext&, ContinuationMetadata& m, bool is_root,
+                              bool has_pool1, runtime::PlacementId placement,
+                              const RequestPlan&) noexcept {
         if (is_root && has_pool1) m.dspark_frontier = 0;
         m.placement = placement;
+    }
+
+    template <class Core>
+    static void limit_binding_peak(const Core&, const RequestBasePlan&, bool, ExecutionUnitKind,
+                                   std::uint32_t, std::uint32_t&) noexcept {}
+
+    static bool vision_window_complete(const ContinuationMetadata& m,
+                                       std::uint32_t consume_end) noexcept {
+        return m.main_frontier >= consume_end;
+    }
+
+    static bool validate_speculative_result_row(const RowResult& row,
+                                                std::uint32_t verify_drafts) noexcept {
+        return row.drafts == verify_drafts && row.processed == verify_drafts + 1 &&
+               row.accepted_drafts <= row.drafts && row.tokens.size() == row.accepted_drafts + 1;
     }
 
     static ResidencyBinding make_residency_binding(runtime::ExecutionMember member,

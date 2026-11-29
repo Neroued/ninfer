@@ -46,6 +46,9 @@ std::vector<PauseOption> SessionCore<Traits>::pause_options(SequenceHandle h) co
             {.action   = {runtime::PauseKind::KeepDevice, {}},
              .demand   = build_resources({runtime::PauseKind::KeepDevice, {}}).first,
              .released = preparation_release});
+        if constexpr (Traits::kSupportsHostDemotion) {
+            append_host_pause_option(s, preparation_release, abort_writer, result);
+        }
     }
 
     ContextReleaseSet released = std::move(preparation_release);
@@ -62,9 +65,6 @@ std::vector<PauseOption> SessionCore<Traits>::pause_options(SequenceHandle h) co
     }
     released.normalize();
 
-    if constexpr (Traits::kSupportsHostDemotion) {
-        Traits::append_host_pause_option(*this, s, released, result);
-    }
     if constexpr (Traits::kSupportsPlacementConversion) {
         if (s.request->can_checkpoint(s.continuation.metadata.main_frontier)) {
             for (const auto target : placements_) {
@@ -88,6 +88,11 @@ bool SessionCore<Traits>::pause_contributes(SequenceHandle h, const PauseOption&
     if (assessment.metadata_contribution(option.released) ||
         directory.useful_release_bytes(option.released, assessment))
         return true;
+    if constexpr (Traits::kSupportsHostDemotion) {
+        if (s.capture && s.capture->host &&
+            s.capture->host->contributes_to(assessment.placement, assessment.metadata_shortage))
+            return true;
+    }
     for (std::uint32_t pool = 0; pool < pool_count(); ++pool)
         if (directory.pool(pool).histories().growth_contributes(
                 s.histories[pool].handle(), assessment.placement, assessment.metadata_shortage))
@@ -147,13 +152,6 @@ bool SessionCore<Traits>::prepare_pause(SequenceHandle h, runtime::PauseAction a
     if (action.kind != runtime::PauseKind::ReleaseAndReplay) {
         checkpoint = prepare_checkpoint(sequence(h));
         if (!checkpoint.record.valid()) return false;
-    }
-    if constexpr (Traits::kSupportsHostDemotion) {
-        if (!victims.empty() && action.kind == runtime::PauseKind::HostSnapshot) {
-            for (auto victim : victims)
-                if (!checkpoints.erase(victim))
-                    throw std::logic_error("pause host victim changed after its assessment");
-        }
     }
     pause_reservation.emplace(PauseReservation{.sequence     = h,
                                                .action       = action,
@@ -271,7 +269,9 @@ void SessionCore<Traits>::prepare_pause_resources(context::ContextReservation& t
     }
     if constexpr (Traits::kSupportsHostDemotion) {
         if (pause.paused->snapshot && pause.action.kind == runtime::PauseKind::HostSnapshot) {
-            Traits::prepare_pause_host(*this, pause, targets);
+            const auto d = demotion({&*pause.paused->snapshot, 1});
+            if (d && !prepare_demotion(operation->migration, *d, targets, pause.host_targets))
+                throw std::logic_error("prepared pause lost its reserved Host targets");
         }
     }
 }

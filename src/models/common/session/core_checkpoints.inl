@@ -259,6 +259,11 @@ std::vector<CheckpointHandle> SessionCore<Traits>::share_capture(SequenceHandle 
         prefixes.domain(prior.snapshot.input_prefix().id()) != s.request->domain ||
         !s.request->query.matches(prior.snapshot.input_prefix().id()))
         return {};
+    if constexpr (Traits::kSupportsHostDemotion) {
+        if (s.capture && directory.states().device_resident(s.capture->destination) &&
+            !prior.snapshot.restore_requirements(directory).empty())
+            return {};
+    }
     std::unique_ptr<CaptureReservation> prepared;
     auto* ticket = s.capture.get();
     if (!ticket) {

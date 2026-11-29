@@ -151,6 +151,7 @@ SessionCore<Traits>::plan_binding(const RequestBasePlan& base, runtime::LaneId l
     if (resume && resume_kind == ExecutionUnitKind::Prefill)
         peak = static_cast<std::uint32_t>(std::min<std::uint64_t>(
             base.summary().prompt_tokens, std::uint64_t(target) + shape.prefill_chunk));
+    Traits::limit_binding_peak(*this, base, resume != nullptr, resume_kind, target, peak);
     std::array<std::vector<const context::HistoryPrefix*>, 2> retired_prefixes;
     for (const auto point : candidate.retired_points) {
         if ((source && point == *source) ||
@@ -337,7 +338,7 @@ SessionCore<Traits>::context_binding(BindOperation& op) {
         s.last_saved   = op.frontier;
         s.resume_phase = Phase::Prefill;
         if (shape.draft_tokens) {
-            s.speculative.backend      = shape.speculative;
+            s.speculative.backend      = cost_model.config().backend;
             s.speculative.enabled      = true;
             s.speculative.draft_window = shape.draft_tokens;
             s.speculative.attempted_per_position.resize(shape.draft_tokens);
@@ -357,8 +358,8 @@ SessionCore<Traits>::context_binding(BindOperation& op) {
     if (op.source) {
         s.continuation.metadata = checkpoints.at(*op.source).snapshot.continuation().metadata;
     }
-    Traits::init_metadata(s.continuation.metadata, !op.source, pool_count() > 1, op.placement,
-                          *s.request);
+    Traits::init_metadata(model, s.continuation.metadata, !op.source, pool_count() > 1,
+                          op.placement, *s.request);
     while (s.next_capture < s.captures.size() && s.captures[s.next_capture].frontier <= op.frontier)
         ++s.next_capture;
 

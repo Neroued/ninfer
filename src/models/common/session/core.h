@@ -259,6 +259,7 @@ public:
 
     SessionCore(ModelContext model_context, SessionPlan prepared,
                 std::unique_ptr<context::ContextDirectory> prepared_directory);
+    SessionCore(ModelContext model_context, SessionPlan prepared);
     ~SessionCore();
 
     void attach_executor(runtime::Executor<ExecutionTypes>& exec);
@@ -535,12 +536,19 @@ public:
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
     conversion_requirements(std::uint32_t from, std::uint32_t to,
                             std::span<const std::uint32_t> frontiers) const;
+    [[nodiscard]] bool has_host() const noexcept;
+    void seal_demotion(DemotionPlan&) const;
+    [[nodiscard]] bool valid_demotion(const DemotionPlan&) const;
     [[nodiscard]] std::shared_ptr<DemotionPlan>
-    build_demotion(std::span<const CheckpointHandle>) const;
+    demotion_for_group(const context::PhysicalReclaim::Group&, const ContextDemand&) const;
+    [[nodiscard]] std::shared_ptr<DemotionPlan>
+    demotion(std::span<const CheckpointHandle>) const;
     [[nodiscard]] ContextDemotion describe_demotion(std::shared_ptr<const DemotionPlan>) const;
     [[nodiscard]] context::HostWriteRequirements host_requirements(const DemotionPlan&) const;
     bool prepare_demotion(context::ContextTransaction&, const DemotionPlan&,
                           context::ContextReservation&, const context::HostDemandIds&);
+    void append_host_pause_option(const Sequence&, const ContextReleaseSet& preparation_release,
+                                  bool abort_writer, std::vector<PauseOption>& result) const;
 
     static const RequestPlan& req_plan(const RequestBasePlan& base) {
         return *static_cast<const RequestPlan*>(base.raw().get());
@@ -599,6 +607,7 @@ public:
 #include "models/common/session/core_commit.inl"
 #include "models/common/session/core_context.inl"
 #include "models/common/session/core_execution.inl"
+#include "models/common/session/core_host_demotion.inl"
 #include "models/common/session/core_lifecycle.inl"
 #include "models/common/session/core_pause.inl"
 #include "models/common/session/core_reclaim.inl"

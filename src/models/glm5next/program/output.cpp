@@ -2,7 +2,6 @@
 
 #include "core/transfer.h"
 #include "ninfer/ops/target_logprobs.h"
-#include "ninfer/ops/vocabulary.h"
 
 #include <algorithm>
 
@@ -25,15 +24,15 @@ void RankProgramImpl::copy_result(int rows, bool verify, SampleKind kind) {
     }
 }
 
-DistributedVocabulary RankProgramImpl::vocabulary() {
+Vocabulary RankProgramImpl::vocabulary() {
     const auto& io = frame;
     return {parameters.profile->local.vocabulary.begin,
             parameters.profile->public_tokens,
-            io.candidates->region.bind(resources.fixed()),
-            io.gathered_candidates->region.bind(resources.fixed()),
-            *parallel,
             resources.workspace,
-            cuda};
+            cuda,
+            parallel ? &*parallel : nullptr,
+            parallel ? io.candidates->region.bind(resources.fixed()) : MemorySpan{},
+            parallel ? io.gathered_candidates->region.bind(resources.fixed()) : MemorySpan{}};
 }
 
 void RankProgramImpl::sample(int b, SampleKind kind) {
@@ -48,21 +47,11 @@ void RankProgramImpl::sample(int b, SampleKind kind) {
         kind == SampleKind::FirstToken ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode;
     const auto live  = row(io.rows.live_rows, b);
     const auto valid = row(io.rows.sampling_columns, b);
-    if (kind == SampleKind::NextToken && io.top1_probabilities) {
-        auto probabilities = resources.packed(*io.top1_probabilities, {b});
-        if (parallel)
-            vocabulary().sample(logits, configs, valid, live, positions, purpose, ids,
-                                probabilities);
-        else
-            ops::sample(logits.view({logits.ne[0], b}), ids, probabilities,
-                        parameters.profile->public_tokens, configs, positions, purpose, live,
-                        resources.workspace, cuda);
-    } else if (parallel) {
-        vocabulary().sample(logits, configs, valid, live, positions, purpose, ids);
-    } else {
-        ops::sample(logits.view({logits.ne[0], b}), ids, parameters.profile->public_tokens, configs,
-                    positions, purpose, live, resources.workspace, cuda);
-    }
+    Tensor probabilities =
+        kind == SampleKind::NextToken && io.top1_probabilities
+            ? resources.packed(*io.top1_probabilities, {b})
+            : Tensor{};
+    vocabulary().sample(logits, configs, valid, live, positions, purpose, ids, probabilities);
 }
 
 void RankProgramImpl::score() {

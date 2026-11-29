@@ -1,5 +1,5 @@
 #include "ninfer/ops/markov_head.h"
-#include "ninfer/ops/argmax.h"
+#include "ninfer/ops/sampling.h"
 
 #include "direct_bf16_weight.cuh"
 #include "op_measurement.cuh"
@@ -257,8 +257,10 @@ void sampling_cases(Bench& bench) {
         Tensor logits(output.span(), DType::BF16, {v, b});
         Tensor tokens(ids.span(), DType::I32, {b});
         Tensor probabilities(probs.span(), DType::FP32, {b});
-        const auto separate_capacity =
-            ops::argmax_with_probability_workspace_capacity_bytes(o.domain, b);
+        const std::size_t separate_capacity =
+            ops::vocabulary_candidates_workspace_capacity_bytes(
+                v, b, 1, ops::CandidateFormat::KeysWithLse) +
+            ((std::size_t(2) * b * sizeof(std::int64_t) + 255) & ~std::size_t(255));
         const auto fused_capacity =
             ops::markov_logits_add_softcap_argmax_workspace_capacity_bytes(o.domain, b);
         auto scratch = make_buffer(std::max(separate_capacity, fused_capacity));
@@ -278,7 +280,12 @@ void sampling_cases(Bench& bench) {
             [&](auto cuda) {
                 ops::markov_logits_add_softcap(z, weights.weight, bias_view, logits, o.domain,
                                                o.softcap, {}, logits, cuda);
-                ops::argmax_with_probability(logits, tokens, probabilities, o.domain, arena, cuda);
+                auto scope   = arena.scope();
+                auto records = arena.alloc(DType::I64, {2, 1, b});
+                ops::vocabulary_candidates(logits.view({v, 1, b}), 0, o.domain, nullptr, {}, {},
+                                           ops::CandidateFormat::KeysWithLse, records, arena, cuda);
+                ops::sample_vocabulary_candidates(records.view({2, 1, b, 1}), nullptr, {}, 0,
+                                                  tokens, probabilities, {}, cuda);
             },
             [&](auto cuda) {
                 CUDA_CHECK(cudaMemcpyAsync(output.data(), initial.data(), initial.size(),

@@ -145,7 +145,6 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
                     tensor(DType::I32, {steps * bsize}, "DSpark tail row indices"));
             }
         }
-        d.target_ids        = tensor(DType::I32, {width, batch}, "verify target argmax");
         const int hist      = dimension(c.sconv_kernel_size - 1U);
         const auto snapshot = [&](int channels) {
             return tensor(DType::BF16, {channels, hist, width * batch}, "verify ShortConv");

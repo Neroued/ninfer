@@ -1,9 +1,8 @@
 #include "models/inkling2/program/internal.h"
 
 #include "core/transfer.h"
-#include "ninfer/ops/argmax.h"
+#include "models/common/vocabulary.h"
 #include "ninfer/ops/sequence.h"
-#include "ninfer/ops/speculative_accept.h"
 
 #include <algorithm>
 #include <numeric>
@@ -164,21 +163,19 @@ void RankProgramImpl::accept_dspark(int b, int w, int steps) {
     const auto& io   = frame;
     const auto& d    = *io.dspark;
     const int vocab  = dimension(parameters.profile->local.vocabulary.size);
-    const int domain = dimension(parameters.profile->public_tokens);
     auto logits      = resources.packed(*io.logits, {vocab, w, b});
-    auto targets     = resources.packed(d.target_ids, {w * b});
-    ops::argmax(logits.view({vocab, w * b}), targets, domain, cuda);
-    auto ids    = resources.packed(*io.sampled_ids, {w, b});
-    auto counts = row(*io.output_counts, b);
-    auto drafts = resources.packed(d.draft_ids, {draft_batch_stride(b), steps})
+    auto ids         = resources.packed(*io.sampled_ids, {w, b});
+    auto counts      = row(*io.output_counts, b);
+    auto drafts      = resources.packed(d.draft_ids, {draft_batch_stride(b), steps})
                       .slice(0, 0, b)
                       .permute({1, 0, 2, 3});
     const auto* configs =
         static_cast<const ops::SamplingConfig*>(resources.tensor(*io.sampling).data);
-    ops::speculative_accept_greedy_drafts(
-        targets.view({w, b}), logits, drafts.slice(0, 0, std::min(steps, w - 1)),
-        row(io.rows.draft_extents, b), row(io.rows.base_positions, b), ids, counts, domain, configs,
-        row(io.rows.live_rows, b), resources.workspace, cuda);
+    Vocabulary{parameters.profile->local.vocabulary.begin, parameters.profile->public_tokens,
+               resources.workspace, cuda}
+        .accept(logits, configs, row(io.rows.valid_columns, b), row(io.rows.live_rows, b),
+                drafts.slice(0, 0, std::min(steps, w - 1)), row(io.rows.draft_extents, b),
+                row(io.rows.base_positions, b), ids, counts);
     readback_proposal(b, steps, false);
 }
 

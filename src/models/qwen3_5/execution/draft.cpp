@@ -4,7 +4,7 @@
 #include "models/qwen3_5/execution/workspace.h"
 
 #include "core/nvtx.h"
-#include "ninfer/ops/argmax.h"
+#include "models/common/vocabulary.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/rmsnorm_rope.h"
@@ -494,9 +494,10 @@ void propose_batch_impl(DraftExecutionView& execution, const DraftInputs& inputs
                 execution.work.alloc(DType::BF16, {dimension(target.vocab_size), g * batch_size});
             project(proposal_hidden, execution.parameters.draft->output_head, logits,
                     execution.work, execution.cuda);
-            ops::argmax_with_probability(logits, flat_drafts, confidences,
-                                         dimension(execution.parameters.profile->public_tokens),
-                                         execution.work, execution.cuda);
+            Vocabulary{0, execution.parameters.profile->public_tokens, execution.work,
+                       execution.cuda}
+                .propose_greedy(logits.view({logits.ne[0], 1, g * batch_size}), {}, flat_drafts,
+                                confidences);
         } else {
             if (!execution.parameters.proposal.has_value()) {
                 throw std::logic_error("optimized DFlash proposal head is unavailable");
@@ -505,11 +506,12 @@ void propose_batch_impl(DraftExecutionView& execution, const DraftInputs& inputs
             Tensor logits =
                 execution.work.alloc(DType::BF16, {dimension(proposal.rows), g * batch_size});
             project(proposal_hidden, proposal.head, logits, execution.work, execution.cuda);
-            ops::argmax_with_probability(
-                logits, flat_drafts, confidences,
-                proposal.token_ids ? dimension(proposal.rows)
-                                   : dimension(execution.parameters.profile->public_tokens),
-                execution.work, execution.cuda);
+            Vocabulary{0,
+                       proposal.token_ids ? proposal.rows
+                                          : execution.parameters.profile->public_tokens,
+                       execution.work, execution.cuda}
+                .propose_greedy(logits.view({logits.ne[0], 1, g * batch_size}), {}, flat_drafts,
+                                confidences);
             if (proposal.token_ids)
                 ops::remap_ids_inplace(flat_drafts,
                                        static_cast<const std::int32_t*>(proposal.token_ids->data),

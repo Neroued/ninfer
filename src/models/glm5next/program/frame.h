@@ -47,8 +47,6 @@ struct MtpFrameLayout {
     BatchLayout history;
     std::vector<BatchLayout> draft_steps;
     TensorRegion conditioning, previous_hidden, recursive_hidden;
-    TensorRegion proposal_sampling;
-    std::optional<TensorRegion> target_tokens;
     TensorRegion skip_first;
     ops::KpoolBlockSelectionLayout selection;
     TensorRegion tail_keys, tail_gates;

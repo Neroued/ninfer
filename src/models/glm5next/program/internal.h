@@ -124,7 +124,7 @@ public:
     void execute_speculative_commit(const execution::BatchView&, bool repair_history,
                                     bool count_tokens, const SectionRecorder& repair = {},
                                     const SectionRecorder& counts = {});
-    [[nodiscard]] DistributedVocabulary vocabulary();
+    [[nodiscard]] Vocabulary vocabulary();
     void commit_speculative(const Commit&);
     void repair_mtp_history(const execution::BatchView&, bool repair,
                             const SectionRecorder& record_repair = {});

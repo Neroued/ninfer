@@ -76,15 +76,6 @@ Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunic
         copy_bytes(r.region.bind(fixed_.span()), {indices.data(), r.region.bytes, Device::cpu()},
                    device.execution_view());
     }
-    if (const auto& m = plan.frame.mtp) {
-        std::vector<ops::SamplingConfig> proposal(plan.shape.max_concurrency);
-        for (std::uint32_t i = 0; i < plan.shape.max_concurrency; ++i) {
-            proposal[i] = {.temperature = 0, .top_k = 1, .top_p = 1};
-        }
-        copy_bytes(m->proposal_sampling.region.bind(fixed_.span()),
-                   {proposal.data(), m->proposal_sampling.region.bytes, Device::cpu()},
-                   device.execution_view());
-    }
     const auto clear = [&](const TensorRegion& r, int value) {
         const auto region = r.region.bind(fixed_.span());
         CUDA_CHECK(cudaMemsetAsync(region.data, value, region.bytes, device.stream()));

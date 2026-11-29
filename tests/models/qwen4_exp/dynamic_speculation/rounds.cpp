@@ -128,8 +128,8 @@ struct Driver {
         }
         if (truncate) decisions[0] = {.accepted_tokens = 1, .terminal = true};
         if (cancel) decisions.back() = {.terminal = true, .cancelled = true};
-        const auto words = depth ? models::DistributedVocabulary::candidates
-                                 : models::DistributedVocabulary::candidates_with_lse;
+        const auto words = depth ? models::Vocabulary::candidates
+                                 : models::Vocabulary::candidates_with_lse;
         const auto candidate_bytes =
             (std::uint64_t(words) * g->verify_width + 2ULL * g->mtp_steps) * g->physical_rows *
             sizeof(std::uint64_t);

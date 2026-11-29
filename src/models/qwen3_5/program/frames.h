@@ -199,7 +199,6 @@ struct FrameLayout {
     std::optional<TensorRegion> input_embeddings;
     std::optional<TensorRegion> visual_indices;
     std::optional<TensorRegion> logits;
-    std::optional<TensorRegion> target_argmax;
     std::optional<TensorRegion> masks;
     std::optional<TensorRegion> score_targets;
     std::optional<TensorRegion> score_logprobs;
@@ -300,7 +299,7 @@ public:
     Tensor input_ids, cache_positions, rope_positions, hidden;
     Tensor input_embeddings;
     Tensor visual_indices;
-    Tensor logits, target_argmax, masks, score_targets, score_logprobs;
+    Tensor logits, masks, score_targets, score_logprobs;
     std::optional<MtpFrame> mtp;
     std::optional<DFlashFrame> dflash;
     std::optional<PackedPrefillFrame> packed_prefill;

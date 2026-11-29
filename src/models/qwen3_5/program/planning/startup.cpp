@@ -3,6 +3,7 @@
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/common/moe/execution.h"
 #include "models/common/context/storage.h"
+#include "models/common/vocabulary.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/planning.h"
 #include "models/qwen3_5/program/planning/startup.h"
@@ -12,7 +13,6 @@
 #include "core/device.h"
 #include "core/platform.h"
 #include "ninfer/ops/gated_delta_net.h"
-#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
@@ -24,7 +24,6 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sliding_window_attention.h"
 #include "ninfer/ops/softmax_attention.h"
-#include "ninfer/ops/speculative_accept.h"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -269,16 +268,17 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
         }
     };
     const auto proposal_scratch = [&](WorkspaceLayoutBuilder& layout, std::int32_t columns) {
-        auto valid = profile.public_tokens;
+        auto physical = config.vocab_size;
         if (plan.proposal_head == ProposalHead::Optimized) {
             matrix(layout, DType::BF16, dimension(profile.proposal->rows), columns);
             linear_scratch(layout, profile.proposal->head, columns, columns);
-            valid = std::min(valid, profile.proposal->rows);
+            physical = profile.proposal->rows;
         } else {
             linear_scratch(layout, profile.mtp->output_head, columns, columns);
         }
-        scratch(layout,
-                ops::argmax_with_probability_workspace_capacity_bytes(dimension(valid), columns));
+        scratch(layout, Vocabulary::workspace_bytes(dimension(physical), columns,
+                                                    Vocabulary::greedy_candidates,
+                                                    ops::CandidateFormat::KeysWithLse, false));
     };
 
     WorkspaceSpec out;
@@ -287,8 +287,9 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
     target_body(text_prefill, 1, chunk, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
                 1, chunk, text_buckets);
     if (!plan.causal_scoring) {
-        scratch(text_prefill, ops::sampling_workspace_capacity_bytes(
-                                  dimension(profile.public_tokens), 1, batch_max));
+        scratch(text_prefill, Vocabulary::workspace_bytes(
+                                  dimension(config.vocab_size), batch_max, Vocabulary::candidates,
+                                  ops::CandidateFormat::Keys, false));
         linear_scratch(text_prefill, profile.text.output_head, 1, batch_max);
     }
     out.text_prefill = finish(text_prefill);
@@ -309,11 +310,12 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
             matrix(ordinary, DType::BF16, dimension(config.hidden_size), batch);
             target_body(ordinary, batch, batch, qwen3_5::TextPhase::Verify,
                         GdnWorkspacePath::Snapshot, batch, 1, 1, text_buckets);
-            const auto vocabulary = dimension(profile.public_tokens);
             scratch(ordinary,
-                    drafts ? ops::sampling_with_probability_workspace_capacity_bytes(vocabulary,
-                                                                                     batch, batch)
-                           : ops::sampling_workspace_capacity_bytes(vocabulary, batch, batch));
+                    Vocabulary::workspace_bytes(dimension(config.vocab_size), batch,
+                                                Vocabulary::candidates,
+                                                drafts ? ops::CandidateFormat::KeysWithLse
+                                                       : ops::CandidateFormat::Keys,
+                                                false));
             out.ordinary_round = std::max(out.ordinary_round, finish(ordinary));
         }
     }
@@ -364,8 +366,9 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
             }
             WorkspaceLayoutBuilder proposal;
             proposal_scratch(proposal, batch);
-            const auto accept = ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                dimension(profile.public_tokens), 1, drafts, batch, batch);
+            const auto accept = Vocabulary::workspace_bytes(
+                dimension(config.vocab_size), std::int64_t(drafts + 1) * batch,
+                Vocabulary::candidates, ops::CandidateFormat::Keys, false);
             out.mtp_round = std::max({out.mtp_round, verify_workspace(batch), mtp_draft(batch),
                                       finish(proposal), accept});
         }
@@ -512,11 +515,13 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
                                        ? profile.proposal->head
                                        : profile.draft->output_head;
                 linear_scratch(layout, head, drafts * batch, drafts * batch);
-                const auto valid = plan.proposal_head == ProposalHead::Optimized
-                                       ? std::min(profile.public_tokens, profile.proposal->rows)
-                                       : profile.public_tokens;
-                scratch(layout, ops::argmax_with_probability_workspace_capacity_bytes(
-                                    dimension(valid), drafts * batch));
+                const auto physical = plan.proposal_head == ProposalHead::Optimized
+                                          ? profile.proposal->rows
+                                          : config.vocab_size;
+                scratch(layout, Vocabulary::workspace_bytes(
+                                    dimension(physical), std::int64_t(drafts) * batch,
+                                    Vocabulary::greedy_candidates,
+                                    ops::CandidateFormat::KeysWithLse, false));
                 return finish(layout);
             };
 
@@ -556,12 +561,9 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
             out.dflash_context =
                 std::max(dflash_context_capacity(chunk, 1, false), dflash_packed_context_capacity());
             for (std::int32_t batch = 1; batch <= dimension(plan.max_concurrency); ++batch) {
-                const std::size_t accept =
-                    draft->dflash2.has_value()
-                        ? ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-                              dimension(profile.public_tokens), {false}, 1, drafts, batch, batch)
-                        : ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                              dimension(profile.public_tokens), 1, drafts, batch, batch);
+                const std::size_t accept = Vocabulary::workspace_bytes(
+                    dimension(config.vocab_size), std::int64_t(drafts + 1) * batch,
+                    Vocabulary::candidates, ops::CandidateFormat::Keys, false);
                 const std::size_t proposal = dflash_proposal_capacity(verify, batch);
                 WorkspaceLayoutBuilder accepted_hidden;
                 matrix(accepted_hidden, DType::BF16, dimension(config.hidden_size), batch);

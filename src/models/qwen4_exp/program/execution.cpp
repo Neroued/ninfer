@@ -431,29 +431,20 @@ void RankProgramImpl::after_main() {
 }
 
 void RankProgramImpl::sample_forward(std::int32_t batch, bool first_token) {
-    if (parallel) {
-        vocabulary_sample(batch, first_token);
-        return;
-    }
     const auto& io = resources.buffers();
-    auto logits    = device_tensor(*io.logits).slice(1, 0, batch);
-    auto configs   = device_tensor(*io.sampling);
-    auto positions = device_tensor(io.batch.sampling_positions).slice(0, 0, batch);
-    auto sampled   = device_tensor(*io.sampled_ids)
-                       .view({static_cast<std::int32_t>(device_tensor(*io.sampled_ids).numel())})
-                       .slice(0, 0, batch);
-    auto scope           = resources.workspace.scope();
+    auto logits =
+        packed_tensor(*io.logits, {dimension(parameters.profile->local.vocabulary), 1, batch});
+    auto configs         = device_tensor(*io.sampling);
     const auto* sampling = static_cast<const ops::SamplingConfig*>(configs.data);
-    const auto live      = device_tensor(io.batch.live_rows).slice(0, 0, batch);
-    if (!first_token && io.top1_probabilities) {
-        auto probabilities = packed_tensor(*io.top1_probabilities, {batch});
-        ops::sample(logits, sampled, probabilities, parameters.profile->public_tokens, sampling,
-                    positions, ops::kSamplePurposeDecode, live, resources.workspace, cuda);
-    } else {
-        ops::sample(logits, sampled, parameters.profile->public_tokens, sampling, positions,
-                    first_token ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode, live,
-                    resources.workspace, cuda);
-    }
+    auto live            = device_tensor(io.batch.live_rows).slice(0, 0, batch);
+    auto positions       = device_tensor(io.batch.sampling_positions).slice(0, 0, batch);
+    auto ids             = packed_tensor(*io.sampled_ids, {batch});
+    Tensor probabilities =
+        !first_token && io.top1_probabilities ? packed_tensor(*io.top1_probabilities, {batch})
+                                              : Tensor{};
+    vocabulary().sample(logits, sampling, live, live, positions,
+                        first_token ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode, ids,
+                        probabilities);
 }
 
 void RankProgramImpl::request_decision() {

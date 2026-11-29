@@ -1,9 +1,8 @@
 #include "models/qwen3_5/program/internal.h"
+#include "models/common/vocabulary.h"
 #include "models/qwen3_5/execution/draft.h"
 #include "models/qwen3_5/execution/linear.h"
-#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/indexing.h"
-#include "ninfer/ops/speculative_accept.h"
 
 #include <algorithm>
 #include <cstring>
@@ -57,59 +56,48 @@ void RankProgramImpl::project_decode(std::uint32_t batch_value, std::uint32_t wi
     auto& frame     = resources.frame;
     const int batch = static_cast<int>(batch_value), width = static_cast<int>(width_value);
     const int rows       = frame.spec.output_rows;
-    const int vocabulary = execution::dimension(parameters.profile->public_tokens);
     Tensor hidden        = frame.decode_view(width, batch).hidden;
     Tensor logits        = prefix(frame.logits, {rows, width, batch});
     Tensor flat_logits   = logits.view({rows, width * batch});
     execution::project(hidden.view({hidden.ne[0], width * batch}), parameters.text.output_head,
                        flat_logits, resources.work, device.execution_view());
-    if (width == 1) return;
-    Tensor argmax      = prefix(frame.target_argmax, {width, batch});
-    Tensor flat_argmax = argmax.view({width * batch});
-    ops::argmax(flat_logits, flat_argmax, vocabulary, device.execution_view());
 }
 
 void RankProgramImpl::decide_decode(const speculative::RoundRoute& route,
                                     const speculative::RoundRoute& proposal) {
     auto& frame     = resources.frame;
     const int batch = static_cast<int>(route.shape.rows), width = static_cast<int>(route.width);
-    const int rows       = frame.spec.output_rows;
-    const int vocabulary = execution::dimension(parameters.profile->public_tokens);
+    const int rows  = frame.spec.output_rows;
+    const Vocabulary vocab{0, parameters.profile->public_tokens, resources.work,
+                           device.execution_view()};
+    const auto live = frame.live_rows.slice(0, 0, batch);
     if (width > 1) {
         Tensor logits     = prefix(frame.logits, {rows, width, batch});
-        Tensor argmax     = prefix(frame.target_argmax, {width, batch});
         Tensor counts     = frame.output_counts.slice(0, 0, batch);
         Tensor tokens     = prefix(frame.output_tokens, {width, batch});
         Tensor frontiers  = frame.sampling_positions.slice(0, 0, batch);
+        const auto valid  = frame.valid_columns.slice(0, 0, batch);
         const auto steps  = std::min(route.width - 1, proposal.mtp_steps + proposal.head_columns);
         const auto drafts = draft_tokens(proposal).slice(0, 0, steps);
         if (backend == SpeculativeBackend::DFlash2) {
             const auto draft =
                 frame.dflash->proposal(batch, static_cast<int>(proposal.head_columns));
-            ops::speculative_accept_sparse_drafts(
-                argmax, logits, drafts, draft.candidate_ids.slice(1, 0, steps),
-                draft.proposal_q.slice(1, 0, steps), frame.extents.slice(0, 0, batch), frontiers,
-                tokens, counts, vocabulary, frame.sampling, {false},
-                frame.live_rows.slice(0, 0, batch), resources.work, device.execution_view());
+            vocab.accept_sparse(logits, frame.sampling, valid, live, drafts,
+                                draft.candidate_ids.slice(1, 0, steps),
+                                draft.proposal_q.slice(1, 0, steps),
+                                frame.extents.slice(0, 0, batch), frontiers, tokens, counts);
         } else {
-            ops::speculative_accept_greedy_drafts(
-                argmax, logits, drafts, frame.extents.slice(0, 0, batch), frontiers, tokens, counts,
-                vocabulary, frame.sampling, frame.live_rows.slice(0, 0, batch), resources.work,
-                device.execution_view());
+            vocab.accept(logits, frame.sampling, valid, live, drafts,
+                         frame.extents.slice(0, 0, batch), frontiers, tokens, counts);
         }
     } else {
-        Tensor logits        = prefix(frame.logits, {rows, batch});
+        Tensor logits        = prefix(frame.logits, {rows, 1, batch});
         Tensor tokens        = prefix(frame.output_tokens, {batch});
         const auto positions = frame.sampling_positions.slice(0, 0, batch);
-        const auto live      = frame.live_rows.slice(0, 0, batch);
-        if (frame.spec.draft_window) {
-            auto probabilities = frame.top1_probabilities.slice(0, 0, batch);
-            ops::sample(logits, tokens, probabilities, vocabulary, frame.sampling, positions,
-                        ops::kSamplePurposeDecode, live, resources.work, device.execution_view());
-        } else {
-            ops::sample(logits, tokens, vocabulary, frame.sampling, positions,
-                        ops::kSamplePurposeDecode, live, resources.work, device.execution_view());
-        }
+        Tensor probabilities =
+            frame.spec.draft_window ? frame.top1_probabilities.slice(0, 0, batch) : Tensor{};
+        vocab.sample(logits, frame.sampling, live, live, positions, ops::kSamplePurposeDecode,
+                     tokens, probabilities);
     }
 }
 
@@ -130,11 +118,10 @@ void RankProgramImpl::readback_result(std::uint32_t batch, const speculative::Ro
 }
 
 void RankProgramImpl::launch_decision(ComputeOperation& operation) {
-    auto& frame          = resources.frame;
-    const int batch      = static_cast<int>(operation.batch);
-    const int vocabulary = execution::dimension(parameters.profile->public_tokens);
-    const int rows       = frame.spec.output_rows;
-    const auto* packed   = operation.packed_prefill ? &*frame.packed_prefill : nullptr;
+    auto& frame       = resources.frame;
+    const int batch   = static_cast<int>(operation.batch);
+    const int rows    = frame.spec.output_rows;
+    const auto* packed = operation.packed_prefill ? &*frame.packed_prefill : nullptr;
     if (operation.decision) {
         runtime::DecisionConsumed consumed{operation.request.ticket, operation.decision_stage, {}};
         for (const auto& input : operation.decision->rows) {
@@ -181,10 +168,11 @@ void RankProgramImpl::launch_decision(ComputeOperation& operation) {
         execution::project(sampled_hidden, parameters.text.output_head, logits, resources.work,
                            cuda);
         auto tokens = prefix(frame.output_tokens, {samples});
-        ops::sample(logits, tokens, vocabulary, packed->sampling,
-                    packed->device.sampling_positions.slice(0, 0, samples),
-                    ops::kSamplePurposePrefill, packed->device.live_rows.slice(0, 0, samples),
-                    resources.work, cuda);
+        const auto live = packed->device.live_rows.slice(0, 0, samples);
+        Vocabulary{0, parameters.profile->public_tokens, resources.work, cuda}.sample(
+            logits.view({rows, 1, samples}), packed->sampling, live, live,
+            packed->device.sampling_positions.slice(0, 0, samples), ops::kSamplePurposePrefill,
+            tokens);
         readback_result(samples);
         gpu_timer.record_result();
         result_ready.record(device.stream());
@@ -214,10 +202,11 @@ void RankProgramImpl::launch_decision(ComputeOperation& operation) {
         Tensor logits = prefix(frame.logits, {rows, batch});
         execution::project(hidden, parameters.text.output_head, logits, resources.work,
                            device.execution_view());
-        Tensor tokens = prefix(frame.output_tokens, {batch});
-        ops::sample(logits, tokens, vocabulary, frame.sampling,
-                    frame.sampling_positions.slice(0, 0, batch), purpose,
-                    frame.live_rows.slice(0, 0, batch), resources.work, device.execution_view());
+        Tensor tokens   = prefix(frame.output_tokens, {batch});
+        const auto live = frame.live_rows.slice(0, 0, batch);
+        Vocabulary{0, parameters.profile->public_tokens, resources.work, device.execution_view()}
+            .sample(logits.view({rows, 1, batch}), frame.sampling, live, live,
+                    frame.sampling_positions.slice(0, 0, batch), purpose, tokens);
     }
     readback_result(operation.shape.rows);
     gpu_timer.record_result();

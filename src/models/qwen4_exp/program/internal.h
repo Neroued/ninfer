@@ -152,11 +152,7 @@ public:
     [[nodiscard]] Tensor draft_output_ids(std::uint32_t step, std::int32_t batch);
     void sample_forward(std::int32_t batch, bool first_token);
     void accept_forward(std::int32_t batch, std::int32_t width);
-    [[nodiscard]] DistributedVocabulary vocabulary();
-    void vocabulary_sample(std::int32_t batch, bool first_token);
-    void vocabulary_draft(const Tensor& logits, const Tensor& valid_columns, Tensor& ids,
-                          Tensor& confidences);
-    void vocabulary_accept(std::int32_t batch, std::int32_t width);
+    [[nodiscard]] Vocabulary vocabulary();
     void copy_sample_result(std::int32_t batch, bool verify, bool first_token = false);
     [[nodiscard]] execution::BatchView mtp_inputs(const MtpBatchLayout&, std::span<const WorkRow>,
                                                   std::uint32_t tokens,

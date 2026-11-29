@@ -94,13 +94,14 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
         work.push_back({Collective::AllReduce, DType::U32, words, words * columns, words});
     }
     if (shape.purpose == EnginePurpose::Generation) {
-        constexpr auto candidates = std::size_t(DistributedVocabulary::candidates);
+        constexpr auto candidates = std::size_t(Vocabulary::candidates);
         work.push_back(
             {Collective::AllGather, DType::I64, candidates, candidates * decode, candidates});
         if (profile_->mtp) {
-            constexpr auto records = std::size_t(DistributedVocabulary::candidates_with_lse);
+            constexpr auto records = std::size_t(Vocabulary::candidates_with_lse);
             work.push_back({Collective::AllGather, DType::U64, records, records * batch, records});
-            work.push_back({Collective::AllGather, DType::U64, 2, 2 * batch, 2});
+            work.push_back({Collective::AllGather, DType::U64, Vocabulary::greedy_with_lse,
+                            Vocabulary::greedy_with_lse * batch, Vocabulary::greedy_with_lse});
         }
     } else {
         work.push_back({Collective::AllGather, DType::FP32, 3,

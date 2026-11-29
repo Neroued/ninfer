@@ -31,7 +31,7 @@ struct MtpBufferLayout {
     std::vector<MtpBatchLayout> draft_steps;
     TensorRegion base_conditioning, alignment_conditioning, hidden, sample;
     TensorRegion tail_keys, tail_coordinates, tail_key_offsets, tail_coordinate_offsets;
-    TensorRegion drafts, extents, verify_ids, target_tokens;
+    TensorRegion drafts, extents, verify_ids;
     TensorRegion last_columns, active_columns, skip_first, previous_rope, history_base_positions;
 };
 
@@ -60,7 +60,6 @@ struct BufferLayout {
     std::optional<MtpBufferLayout> mtp;
     std::optional<TensorRegion> logits;
     std::optional<TensorRegion> ple_embedding, vocabulary_local, vocabulary_gathered;
-    std::optional<TensorRegion> proposal_sampling;
     std::optional<TensorRegion> sampled_ids, output_counts;
     std::optional<TensorRegion> top1_probabilities, draft_confidences;
     std::optional<TensorRegion> token_counts, sampling, grammar_masks;

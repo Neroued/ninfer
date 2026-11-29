@@ -2,8 +2,6 @@
 #include "core/nvtx.h"
 #include "models/qwen4_exp/execution/mtp.h"
 #include "core/transfer.h"
-#include "ninfer/ops/argmax.h"
-#include "ninfer/ops/speculative_accept.h"
 #include "ninfer/ops/sequence.h"
 #include "ninfer/ops/indexing.h"
 
@@ -125,12 +123,9 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
     execution::project_head(sample, parameters.mtp->head, logits, resources.workspace, cuda);
     auto ids         = draft_output_ids(step, batch);
     auto confidences = device_tensor(*buffers.draft_confidences).slice(1, step, 1).view({batch});
-    if (parallel)
-        vocabulary_draft(logits, device_tensor(frame.draft_steps[step].valid_columns), ids,
-                         confidences);
-    else
-        ops::argmax_with_probability(logits, ids, confidences, parameters.profile->public_tokens,
-                                     resources.workspace, cuda);
+    vocabulary().propose_greedy(logits.view({logits.ne[0], 1, batch}),
+                                device_tensor(frame.draft_steps[step].valid_columns), ids,
+                                confidences);
 }
 
 Tensor RankProgramImpl::draft_proposals(std::int32_t batch) {
@@ -378,34 +373,20 @@ void RankProgramImpl::align_packed_mtp() {
 }
 
 void RankProgramImpl::accept_forward(std::int32_t batch, std::int32_t width) {
-    if (parallel) {
-        vocabulary_accept(batch, width);
-        return;
-    }
-    const auto& buffers   = resources.buffers();
-    const auto& frame     = *buffers.mtp;
-    const auto vocabulary = parameters.profile->public_tokens;
-    const auto row = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
-    auto drafts    = draft_proposals(batch);
-    auto extents   = row(frame.extents);
-    auto device_configs = device_tensor(*buffers.sampling);
+    const auto& io  = resources.buffers();
+    const auto& mtp = *io.mtp;
     auto logits =
-        packed_tensor(*buffers.logits, {dimension(parameters.profile->config.text.vocabulary),
-                                        static_cast<int>(width), batch});
-    auto target      = packed_tensor(frame.target_tokens, {static_cast<int>(width), batch});
-    auto target_flat = target.view({static_cast<int>(width) * batch});
-    ops::argmax(logits.view({logits.ne[0], static_cast<int>(width) * batch}), target_flat,
-                vocabulary, cuda);
-    auto licensed = packed_tensor(*buffers.sampled_ids, {static_cast<int>(width), batch});
-    auto counts   = row(*buffers.output_counts);
-    auto lengths  = row(buffers.batch.sampling_positions);
-    {
-        auto scope = resources.workspace.scope();
-        ops::speculative_accept_greedy_drafts(
-            target, logits, drafts, extents, lengths, licensed, counts, vocabulary,
-            static_cast<const ops::SamplingConfig*>(device_configs.data),
-            row(buffers.batch.live_rows), resources.workspace, cuda);
-    }
+        packed_tensor(*io.logits, {dimension(parameters.profile->local.vocabulary), width, batch});
+    auto drafts        = draft_proposals(batch);
+    const auto configs = device_tensor(*io.sampling);
+    const auto row     = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
+    auto extents       = row(mtp.extents);
+    auto positions     = row(io.batch.sampling_positions);
+    auto licensed      = packed_tensor(*io.sampled_ids, {width, batch});
+    auto counts        = row(*io.output_counts);
+    vocabulary().accept(logits, static_cast<const ops::SamplingConfig*>(configs.data),
+                        row(io.batch.valid_columns), row(io.batch.live_rows), drafts, extents,
+                        positions, licensed, counts);
 }
 
 void RankProgramImpl::prepare_mtp() {

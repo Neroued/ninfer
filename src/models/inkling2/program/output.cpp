@@ -1,6 +1,7 @@
 #include "models/inkling2/program/internal.h"
 
 #include "core/transfer.h"
+#include "models/common/vocabulary.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/logit_softcap.h"
 #include "ninfer/ops/target_logprobs.h"
@@ -29,7 +30,7 @@ void RankProgramImpl::copy_result(std::int32_t rows, int width, SampleKind kind)
 void RankProgramImpl::sample(std::int32_t b, SampleKind kind) {
     const auto& io    = frame;
     const auto& local = parameters.profile->local;
-    auto logits       = resources.packed(*io.logits, {dimension(local.vocabulary.size), b});
+    auto logits       = resources.packed(*io.logits, {dimension(local.vocabulary.size), 1, b});
     auto ids          = resources.packed(*io.sampled_ids, {b});
     auto positions    = resources.tensor(io.rows.sampling_positions).slice(0, 0, b);
     const auto* configs =
@@ -37,14 +38,10 @@ void RankProgramImpl::sample(std::int32_t b, SampleKind kind) {
     const int purpose =
         kind == SampleKind::FirstToken ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode;
     const auto live = row(io.rows.live_rows, b);
-    if (parameters.dspark && kind == SampleKind::NextToken) {
-        auto probabilities = row(io.top1_probabilities, b);
-        ops::sample(logits, ids, probabilities, parameters.profile->public_tokens, configs,
-                    positions, purpose, live, resources.workspace, cuda);
-    } else {
-        ops::sample(logits, ids, parameters.profile->public_tokens, configs, positions, purpose,
-                    live, resources.workspace, cuda);
-    }
+    Tensor probabilities =
+        parameters.dspark && kind == SampleKind::NextToken ? row(io.top1_probabilities, b) : Tensor{};
+    Vocabulary{local.vocabulary.begin, parameters.profile->public_tokens, resources.workspace, cuda}
+        .sample(logits, configs, live, live, positions, purpose, ids, probabilities);
 }
 
 void RankProgramImpl::score() {

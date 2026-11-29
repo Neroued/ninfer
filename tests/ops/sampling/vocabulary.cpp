@@ -2,8 +2,7 @@
 #include "ops/op_tester.h"
 #include "cuda_fixture.h"
 #include "core/decode_graph.h"
-#include "ninfer/ops/argmax.h"
-#include "ninfer/ops/vocabulary.h"
+#include "ninfer/ops/sampling.h"
 
 #include <algorithm>
 #include <bit>
@@ -120,11 +119,12 @@ struct Fixture {
             auto out        = (records ? *records : keys).slice(3, rank, 1);
             const auto* cfg = static_cast<const ops::SamplingConfig*>(d_configs.data());
             if (records)
-                ops::vocabulary_candidates_with_lse(input, rank * v, domain, cfg, valid_view,
-                                                    draft_view, out, *confidence_workspace, cuda);
+                ops::vocabulary_candidates(input, rank * v, domain, cfg, valid_view, draft_view,
+                                           ops::CandidateFormat::KeysWithLse, out,
+                                           *confidence_workspace, cuda);
             else
                 ops::vocabulary_candidates(input, rank * v, domain, cfg, valid_view, draft_view,
-                                           out, workspace, cuda);
+                                           ops::CandidateFormat::Keys, out, workspace, cuda);
         }
     }
 
@@ -202,8 +202,8 @@ int relative_lse_overlay() {
     const auto e = cuda_environment().context.execution_view();
     GuardedDeviceBuffer records(std::size_t(21) * f.t * f.b * f.r * 8);
     Tensor output(records.span(), DType::I64, {21, f.t, f.b, f.r});
-    GuardedDeviceBuffer scratch(
-        ops::vocabulary_candidates_with_lse_workspace_capacity_bytes(f.v, f.t * f.b, f.k));
+    GuardedDeviceBuffer scratch(ops::vocabulary_candidates_workspace_capacity_bytes(
+        f.v, f.t * f.b, f.k, ops::CandidateFormat::KeysWithLse));
     MemoryArena arena(scratch.span());
     f.launch(e);
     f.launch(e, &output, &arena);
@@ -218,8 +218,8 @@ int probability_readout(int rows, int ranks, int cap, int batch) {
     const int physical = rows * ranks;
     GuardedDeviceBuffer records(std::size_t(cap + 1) * batch * ranks * 8);
     Tensor gathered(records.span(), DType::I64, {cap + 1, 1, batch, ranks});
-    const auto bytes =
-        ops::vocabulary_candidates_with_lse_workspace_capacity_bytes(rows, batch, cap);
+    const auto bytes = ops::vocabulary_candidates_workspace_capacity_bytes(
+        rows, batch, cap, ops::CandidateFormat::KeysWithLse);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(1, bytes));
     MemoryArena arena(scratch.span());
     std::vector<int> live(batch, 1), positions(batch);
@@ -228,17 +228,9 @@ int probability_readout(int rows, int ranks, int cap, int batch) {
     const Tensor live_rows(enabled.span(), DType::I32, {batch});
     const Tensor pos(position_buffer.span(), DType::I32, {batch});
     const auto* cfg = static_cast<const ops::SamplingConfig*>(f.d_configs.data());
-    GuardedDeviceBuffer sampled(batch * 4), legacy(batch * 4), confidence(batch * 4),
-        single_ids(batch * 4), single_p(batch * 4), unsharded(std::size_t(physical) * batch * 2);
+    GuardedDeviceBuffer sampled(batch * 4), legacy(batch * 4), confidence(batch * 4);
     Tensor y(sampled.span(), DType::I32, {batch}), old(legacy.span(), DType::I32, {batch}),
-        p(confidence.span(), DType::FP32, {batch}), local_y(single_ids.span(), DType::I32, {batch}),
-        local_p(single_p.span(), DType::FP32, {batch}),
-        local_x(unsharded.span(), DType::BF16, {physical, batch});
-    GuardedDeviceBuffer single_work(
-        std::max({std::size_t(1),
-                  ops::sampling_with_probability_workspace_capacity_bytes(f.domain, 1, batch),
-                  ops::argmax_with_probability_workspace_capacity_bytes(f.domain, 1)}));
-    MemoryArena local_arena(single_work.span());
+        p(confidence.span(), DType::FP32, {batch});
     DecodeGraphDefinition definition;
     definition.capture(e.stream(), [&] {
         f.launch(e, &gathered, &arena);
@@ -273,12 +265,10 @@ int probability_readout(int rows, int ranks, int cap, int batch) {
             for (int b = 0; b < batch; ++b)
                 std::copy_n(f.logits.begin() + (rank * batch + b) * rows, rows,
                             logits.begin() + b * physical + rank * rows);
-        CUDA_CHECK(
-            cudaMemcpy(unsharded.data(), logits.data(), logits.size() * 2, cudaMemcpyHostToDevice));
 
         graph.launch(e.stream());
         f.launch(e);
-        ops::sample_vocabulary_candidates(f.keys, cfg, pos, ops::kSamplePurposeDecode, old,
+        ops::sample_vocabulary_candidates(f.keys, cfg, pos, ops::kSamplePurposeDecode, old, {},
                                           live_rows, e);
         device.synchronize();
         failures += check_records(f, records);
@@ -289,44 +279,32 @@ int probability_readout(int rows, int ranks, int cap, int batch) {
         failures += ids[inactive] != 0 || got[inactive] != 0.0f;
         failures += ids[empty] != -1 || got[empty] != 0.0f;
 
-        live[empty] = 0;
-        enabled.copy_from_host(live.data(), batch * 4);
-        ops::sample(local_x, local_y, local_p, f.domain, cfg, pos, ops::kSamplePurposeDecode,
-                    live_rows, local_arena, e);
-        device.synchronize();
-        const auto local_ids        = from_device<int>(single_ids.data(), batch);
-        const auto local_confidence = from_device<float>(single_p.data(), batch);
         for (int b = 0; b < empty; ++b) {
             const auto& c = f.configs[b];
-            std::vector<double> scores;
+            std::vector<std::pair<double, int>> scored;
             for (int v = 0; v < f.domain; ++v) {
                 if (c.mask.words && !(f.masks[b * f.mask_stride + v / 32] & (1U << (v % 32))))
                     continue;
                 const int count = f.counts[b * f.domain + v];
-                scores.push_back(double(bf16_to_f32(logits[b * physical + v])) -
-                                 double(c.presence_penalty) * (count > 0) -
-                                 double(c.frequency_penalty) * count);
+                scored.emplace_back(double(bf16_to_f32(logits[b * physical + v])) -
+                                        double(c.presence_penalty) * (count > 0) -
+                                        double(c.frequency_penalty) * count,
+                                    v);
             }
-            const double max = *std::max_element(scores.begin(), scores.end());
+            const auto best_it = std::max_element(
+                scored.begin(), scored.end(), [](auto a, auto b) {
+                    return a.first < b.first || (a.first == b.first && a.second > b.second);
+                });
+            const double max = best_it->first;
             const double tau = c.temperature > 0.0f ? c.temperature : 1.0;
             double mass      = 0.0;
-            for (const double score : scores) mass += std::exp((score - max) / tau);
-            if (ids[b] != local_ids[b] ||
-                !(got[b] > 0.0f && got[b] <= 1.0f && std::abs(got[b] * mass - 1.0) <= 5e-6 &&
-                  std::abs(got[b] - local_confidence[b]) <= 5e-6 / mass)) {
+            for (const auto& [score, id] : scored) mass += std::exp((score - max) / tau);
+            if (!(c.temperature > 0.0f) && ids[b] != best_it->second) ++failures;
+            if (!(got[b] > 0.0f && got[b] <= 1.0f && std::abs(got[b] * mass - 1.0) <= 5e-6)) {
                 std::cerr << "vocabulary confidence b=" << b << " got " << got[b] << " expected "
                           << 1.0 / mass << '\n';
                 ++failures;
             }
-        }
-        live[empty] = 1;
-        if (cap == 1) {
-            auto x  = local_x.slice(1, 0, 1);
-            auto y0 = local_y.slice(0, 0, 1), p0 = local_p.slice(0, 0, 1);
-            ops::argmax_with_probability(x, y0, p0, f.domain, local_arena, e);
-            device.synchronize();
-            failures += from_device<int>(y0.data, 1)[0] != ids[0];
-            failures += !(std::abs(from_device<float>(p0.data, 1)[0] - got[0]) <= 2e-6);
         }
     }
     return failures + scratch.verify_guards("vocabulary confidence workspace") +
@@ -375,7 +353,8 @@ int long_columns(int cap) {
     Tensor n(valid.span(), DType::I32, {batch}), y(output.span(), DType::I64, {cap, tokens, batch});
     auto& device = cuda_environment().context;
     ops::vocabulary_candidates(x, 0, rows, static_cast<const ops::SamplingConfig*>(configs.data()),
-                               n, {}, y, arena, device.execution_view());
+                               n, {}, ops::CandidateFormat::Keys, y, arena,
+                               device.execution_view());
     device.synchronize();
     std::vector<std::uint64_t> expected(std::size_t(cap) * tokens * batch);
     for (int col = 0; col < tokens * batch - 1; ++col)
@@ -411,7 +390,7 @@ int sample_decisions(bool stochastic) {
     DecodeGraphDefinition definition;
     definition.capture(device.stream(), [&] {
         ops::sample_vocabulary_candidates(in, static_cast<const ops::SamplingConfig*>(d_cfg.data()),
-                                          pos, ops::kSamplePurposeDecode, out, {},
+                                          pos, ops::kSamplePurposeDecode, out, {}, {},
                                           device.execution_view());
     });
     DecodeGraphExecutable graph;
@@ -508,7 +487,7 @@ int merged_support() {
     DecodeGraphDefinition definition;
     definition.capture(device.stream(), [&] {
         ops::sample_vocabulary_candidates(kt, static_cast<const ops::SamplingConfig*>(dc.data()),
-                                          pt, ops::kSamplePurposeDecode, ot, {},
+                                          pt, ops::kSamplePurposeDecode, ot, {}, {},
                                           device.execution_view());
     });
     DecodeGraphExecutable graph;
@@ -704,7 +683,7 @@ int padded_decisions() {
     DecodeGraphDefinition definition;
     definition.capture(device.stream(), [&] {
         ops::sample_vocabulary_candidates(sk, device_configs, pv, ops::kSamplePurposeDecode, out,
-                                          lv, device.execution_view());
+                                          {}, lv, device.execution_view());
         ops::accept_vocabulary_candidates(tk, device_configs, dv, ev, pv, go, gc, lv,
                                           device.execution_view());
         ops::accept_vocabulary_candidates_sparse(tk, device_configs, dv, iv, qv, ev, pv, so, sc, lv,
@@ -775,9 +754,353 @@ int padded_decisions() {
     return errors;
 }
 
+int raw_greedy_contract(int rows, int ranks, int batch, bool dense_valid) {
+    auto& device       = cuda_environment().context;
+    const auto cuda    = device.execution_view();
+    const int physical = rows * ranks;
+    const int domain   = physical - 3;
+    std::vector<std::uint16_t> sharded(std::size_t(rows) * batch * ranks);
+    for (int rank = 0; rank < ranks; ++rank)
+        for (int b = 0; b < batch; ++b)
+            for (int local = 0; local < rows; ++local) {
+                const int id = rank * rows + local;
+                const float value =
+                    id >= domain ? 10000.0f
+                                 : float((id * 19 + b * 11) % 251 - 125) * 0.0625f;
+                sharded[(std::size_t(rank) * batch + b) * rows + local] = f32_to_bf16(value);
+            }
+    // Tied signed zero and large shift (0x1p120f) on row 0 across ranks.
+    sharded[0] = 0x8000;
+    sharded[1] = 0x0000;
+    if (batch > 1) {
+        sharded[rows + 5] = f32_to_bf16(0x1p120f);
+        sharded[rows + 7] = f32_to_bf16(0x1p120f);
+        if (ranks > 1) sharded[std::size_t(ranks - 1) * batch * rows + rows + 3] = f32_to_bf16(0x1p120f);
+    }
+
+    auto d_logits = to_device(sharded);
+    std::vector<int> valid_vec(batch, 1);
+    if (!dense_valid && batch > 1) valid_vec[batch - 1] = 0;
+    auto d_valid = to_device(valid_vec);
+    const Tensor valid_tensor =
+        dense_valid ? Tensor{} : Tensor(d_valid.span(), DType::I32, {batch});
+
+    const auto key_bytes = ops::vocabulary_candidates_workspace_capacity_bytes(
+        rows, batch, 1, ops::CandidateFormat::Keys);
+    const auto lse_bytes = ops::vocabulary_candidates_workspace_capacity_bytes(
+        rows, batch, 1, ops::CandidateFormat::KeysWithLse);
+    int failures = (rows <= 2048 && (key_bytes != 0 || lse_bytes != 0)) ? 1 : 0;
+
+    GuardedDeviceBuffer d_keys(std::size_t(1) * batch * ranks * 8),
+        d_records(std::size_t(2) * batch * ranks * 8),
+        d_scratch(std::max<std::size_t>(1, std::max(key_bytes, lse_bytes))),
+        d_ids_keys(batch * 4), d_ids_lse(batch * 4), d_probs(batch * 4);
+    MemoryArena arena(d_scratch.span());
+    Tensor keys(d_keys.span(), DType::I64, {1, 1, batch, ranks}),
+        records(d_records.span(), DType::I64, {2, 1, batch, ranks});
+    Tensor ids_keys(d_ids_keys.span(), DType::I32, {batch}),
+        ids_lse(d_ids_lse.span(), DType::I32, {batch}),
+        probs(d_probs.span(), DType::FP32, {batch});
+
+    DecodeGraphDefinition def;
+    def.capture(cuda.stream(), [&] {
+        for (int rank = 0; rank < ranks; ++rank) {
+            Tensor x(d_logits.span().subspan(std::size_t(rank) * rows * batch * 2,
+                                             std::size_t(rows) * batch * 2),
+                     DType::BF16, {rows, 1, batch});
+            auto out_k = keys.slice(3, rank, 1);
+            auto out_r = records.slice(3, rank, 1);
+            ops::vocabulary_candidates(x, rank * rows, domain, nullptr, valid_tensor, {},
+                                       ops::CandidateFormat::Keys, out_k, arena, cuda);
+            ops::vocabulary_candidates(x, rank * rows, domain, nullptr, valid_tensor, {},
+                                       ops::CandidateFormat::KeysWithLse, out_r, arena, cuda);
+        }
+        ops::sample_vocabulary_candidates(keys, nullptr, {}, 0, ids_keys, {}, valid_tensor, cuda);
+        ops::sample_vocabulary_candidates(records, nullptr, {}, 0, ids_lse, probs, valid_tensor,
+                                          cuda);
+    });
+    DecodeGraphExecutable graph;
+    graph.instantiate(def);
+    d_ids_keys.fill(0xaa);
+    d_ids_lse.fill(0xbb);
+    d_probs.fill(0xcc);
+    graph.launch(cuda.stream());
+    device.synchronize();
+
+    const auto got_k = from_device<int>(d_ids_keys.data(), batch);
+    const auto got_r = from_device<int>(d_ids_lse.data(), batch);
+    const auto got_p = from_device<float>(d_probs.data(), batch);
+    failures += verify_exact("raw greedy keys vs lse", got_k, got_r);
+
+    for (int b = 0; b < batch; ++b) {
+        if (!dense_valid && !valid_vec[b]) {
+            failures += got_k[b] != 0 || got_p[b] != 0.0f;
+            continue;
+        }
+        double best_score = -std::numeric_limits<double>::infinity();
+        int best_id       = INT_MAX;
+        std::vector<double> scores;
+        scores.reserve(domain);
+        for (int rank = 0; rank < ranks; ++rank)
+            for (int local = 0; local < rows && rank * rows + local < domain; ++local) {
+                const int id = rank * rows + local;
+                const double s =
+                    bf16_to_f32(sharded[(std::size_t(rank) * batch + b) * rows + local]);
+                scores.push_back(s);
+                if (s > best_score || (s == best_score && id < best_id)) {
+                    best_score = s;
+                    best_id    = id;
+                }
+            }
+        double mass = 0.0;
+        for (double s : scores) mass += std::exp(s - best_score);
+        if (got_k[b] != best_id) {
+            std::cerr << "raw greedy id b=" << b << " got " << got_k[b] << " expected " << best_id
+                      << '\n';
+            ++failures;
+        }
+        if (!(got_p[b] > 0.0f && got_p[b] <= 1.0f && std::abs(got_p[b] * mass - 1.0) <= 5e-6)) {
+            std::cerr << "raw greedy prob b=" << b << " got " << got_p[b] << " expected "
+                      << 1.0 / mass << '\n';
+            ++failures;
+        }
+    }
+
+    // Invalid raw-greedy contracts must reject cleanly.
+    Tensor x0(d_logits.span().subspan(0, std::size_t(rows) * batch * 2), DType::BF16,
+              {rows, 1, batch});
+    GuardedDeviceBuffer bad_keys(std::size_t(20) * batch * 8);
+    Tensor bad_out(bad_keys.span(), DType::I64, {20, 1, batch});
+    bool rejected_k20 = false;
+    try {
+        ops::vocabulary_candidates(x0, 0, domain, nullptr, {}, {}, ops::CandidateFormat::Keys,
+                                   bad_out, arena, cuda);
+    } catch (const std::invalid_argument&) { rejected_k20 = true; }
+    bool rejected_drafts = false;
+    try {
+        Tensor d_dummy(d_valid.span(), DType::I32, {1, batch});
+        auto out_k = keys.slice(3, 0, 1);
+        ops::vocabulary_candidates(x0, 0, domain, nullptr, {}, d_dummy, ops::CandidateFormat::Keys,
+                                   out_k, arena, cuda);
+    } catch (const std::invalid_argument&) { rejected_drafts = true; }
+    failures += !rejected_k20 + !rejected_drafts;
+
+    return failures + d_keys.verify_guards("raw greedy keys") +
+           d_records.verify_guards("raw greedy records") +
+           d_scratch.verify_guards("raw greedy scratch") +
+           d_ids_keys.verify_guards("raw greedy ids") + d_probs.verify_guards("raw greedy probs");
+}
+
+int multi_round_merge_contract() {
+    // 500000 rows at tile=2048 -> 245 partials > kMergeFanInLarge (204), forcing multi-round merge.
+    constexpr int rows = 500000, domain = 499993, batch = 2;
+    auto& device    = cuda_environment().context;
+    const auto cuda = device.execution_view();
+    std::vector<std::uint16_t> logits(std::size_t(rows) * batch, f32_to_bf16(-8.0f));
+    std::vector<std::pair<float, int>> planted[batch];
+    for (int b = 0; b < batch; ++b) {
+        for (int j = 0; j < 24; ++j) {
+            const int id    = (j * 20717 + b * 313 + 7) % domain;
+            const float val = 2.0f + float(j) * 0.25f;
+            logits[std::size_t(b) * rows + id] = f32_to_bf16(val);
+            planted[b].emplace_back(bf16_to_f32(f32_to_bf16(val)), id);
+        }
+        std::sort(planted[b].begin(), planted[b].end(), [](auto a, auto b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        for (int p = domain; p < rows; ++p) logits[std::size_t(b) * rows + p] = f32_to_bf16(100.0f);
+    }
+    std::vector<ops::SamplingConfig> cfg(batch);
+    cfg[0].temperature = 0.0f;
+    cfg[1].temperature = 0.8f;
+    cfg[1].top_k       = 20;
+    auto d_logits = to_device(logits), d_cfg = to_device(cfg);
+    const auto bytes = ops::vocabulary_candidates_workspace_capacity_bytes(
+        rows, batch, 20, ops::CandidateFormat::KeysWithLse);
+    GuardedDeviceBuffer d_records(std::size_t(21) * batch * 8), d_work(bytes);
+    MemoryArena arena(d_work.span());
+    Tensor x(d_logits.span(), DType::BF16, {rows, 1, batch}),
+        out(d_records.span(), DType::I64, {21, 1, batch});
+    ops::vocabulary_candidates(x, 0, domain, static_cast<const ops::SamplingConfig*>(d_cfg.data()),
+                               {}, {}, ops::CandidateFormat::KeysWithLse, out, arena, cuda);
+    device.synchronize();
+    const auto actual = from_device<std::uint64_t>(d_records.data(), 21 * batch);
+    int failures      = 0;
+    // Row 0: greedy -> key 0 is top-1, keys 1..19 are 0.
+    failures += actual[0] != key(planted[0][0].first, planted[0][0].second);
+    for (int j = 1; j < 20; ++j) failures += actual[j] != 0;
+    // Row 1: stochastic -> top 20 planted keys.
+    for (int j = 0; j < 20; ++j)
+        failures += actual[21 + j] != key(planted[1][j].first, planted[1][j].second);
+    // Relative LSE check for both rows.
+    for (int b = 0; b < batch; ++b) {
+        const double tau = cfg[b].temperature > 0.0f ? cfg[b].temperature : 1.0;
+        const double max = planted[b][0].first;
+        double mass      = double(domain - int(planted[b].size())) * std::exp((-8.0 - max) / tau);
+        for (const auto& [score, id] : planted[b]) mass += std::exp((score - max) / tau);
+        const float got =
+            std::bit_cast<float>(static_cast<std::uint32_t>(actual[b * 21 + 20]));
+        if (!(actual[b * 21 + 20] <= UINT32_MAX && std::abs(got - std::log(mass)) <= 1e-4)) {
+            std::cerr << "multi-round merge LSE b=" << b << " got " << got << " expected "
+                      << std::log(mass) << '\n';
+            ++failures;
+        }
+    }
+    return failures + d_records.verify_guards("multi-round records") +
+           d_work.verify_guards("multi-round work");
+}
+
+int large_alignment_contract() {
+    constexpr int rows = 16387, domain = 16381, batch = 17, width = 2;
+    constexpr int words = (domain + 31) / 32;
+    auto& device        = cuda_environment().context;
+    const auto cuda     = device.execution_view();
+    std::vector<int> history(domain + 1, 0);
+    history.front() = 777;
+    history.back()  = 2;
+    std::vector<std::uint32_t> masks(1 + width * words, 0);
+    masks.front() = 0x12345678;
+    for (int col = 0; col < width; ++col)
+        masks[1 + col * words + (domain - 1) / 32] = 1U << ((domain - 1) % 32);
+    auto dc = to_device(history), dm = to_device(masks);
+    ops::SamplingConfig config{
+        .temperature = 1.F, .top_k = 1, .presence_penalty = .25F, .frequency_penalty = .125F};
+    config.token_counts = static_cast<const int*>(dc.data()) + 1;
+    config.mask         = {static_cast<const std::uint32_t*>(dm.data()) + 1, words};
+    std::vector<std::uint16_t> logits(std::size_t(rows) * width * batch, f32_to_bf16(-9.F));
+    for (int b = 0; b < batch; ++b)
+        for (int col = 0; col < width; ++col) {
+            const auto base             = (std::size_t(b) * width + col) * rows;
+            logits[base + domain - 1]   = f32_to_bf16(12.F);
+            for (int token = domain; token < rows; ++token) logits[base + token] = f32_to_bf16(100.F);
+        }
+    std::vector<int> extents(batch), valid(batch), expected(width * batch, 0);
+    for (int b = 0; b < batch; ++b) {
+        extents[b]          = b % width;
+        valid[b]            = extents[b] + 1;
+        expected[b * width] = domain - 1;
+    }
+    auto x       = to_device(logits);
+    auto drafts  = to_device(std::vector<int>(batch, 0));
+    auto n       = to_device(extents);
+    auto vcol    = to_device(valid);
+    auto pos     = to_device(std::vector<int>(batch, 100));
+    auto configs = to_device(std::vector<ops::SamplingConfig>(batch, config));
+    GuardedDeviceBuffer keys_buf(std::size_t(20) * width * batch * 8),
+        output(width * batch * sizeof(int)), counts(batch * sizeof(int));
+    DeviceBuffer backing(cuda.device(), ops::vocabulary_candidates_workspace_capacity_bytes(
+                                            rows, width * batch, 20));
+    MemoryArena workspace(backing.span());
+    Tensor xt(x.span(), DType::BF16, {rows, width, batch}), dt(drafts.span(), DType::I32, {1, batch}),
+        nt(n.span(), DType::I32, {batch}), vt(vcol.span(), DType::I32, {batch}),
+        pt(pos.span(), DType::I32, {batch}), kt(keys_buf.span(), DType::I64, {20, width, batch}),
+        kt4(keys_buf.span(), DType::I64, {20, width, batch, 1}),
+        ot(output.span(), DType::I32, {width, batch}), ct(counts.span(), DType::I32, {batch});
+    DecodeGraphDefinition definition;
+    definition.capture(cuda.stream(), [&] {
+        ops::vocabulary_candidates(xt, 0, domain,
+                                   static_cast<const ops::SamplingConfig*>(configs.data()), vt, dt,
+                                   ops::CandidateFormat::Keys, kt, workspace, cuda);
+        ops::accept_vocabulary_candidates(kt4,
+                                          static_cast<const ops::SamplingConfig*>(configs.data()),
+                                          dt, nt, pt, ot, ct, {}, cuda);
+    });
+    DecodeGraphExecutable graph;
+    graph.instantiate(definition);
+    graph.launch(cuda.stream());
+    cuda_synchronize(cuda.stream());
+    int failures = 0;
+    failures += verify_exact("large odd-row acceptance",
+                             from_device<int>(output.data(), expected.size()), expected);
+    failures += verify_exact("large odd-row counts", from_device<int>(counts.data(), batch),
+                             std::vector<int>(batch, 1));
+    failures += verify_exact("unaligned count input", from_device<int>(dc, history.size()), history);
+    failures +=
+        verify_exact("unaligned mask input", from_device<std::uint32_t>(dm, masks.size()), masks);
+    return failures + output.verify_guards("large alignment output") +
+           counts.verify_guards("large alignment counts") +
+           keys_buf.verify_guards("large alignment keys");
+}
+
+int increment_counts_contract() {
+    const std::vector<std::int32_t> ids{1, 3, 1, 7};
+    const std::vector<std::int32_t> initial{0, 2, 0, 4, 0, 0, 0, 1};
+    const std::vector<std::int32_t> expected{0, 4, 0, 5, 0, 0, 0, 2};
+    DeviceBuffer device_ids = to_device(ids);
+    GuardedDeviceBuffer device_counts(initial.size() * sizeof(std::int32_t));
+    device_counts.copy_from_host(initial.data(), initial.size() * sizeof(std::int32_t));
+    Tensor token_ids(device_ids.span(), DType::I32, {static_cast<std::int32_t>(ids.size())});
+    Tensor counts(device_counts.span(), DType::I32, {static_cast<std::int32_t>(initial.size())});
+    ops::increment_token_counts(token_ids, counts, cuda_environment().default_execution);
+    cuda_synchronize();
+    return verify_exact("increment token counts",
+                        from_device<std::int32_t>(device_counts.data(), initial.size()), expected) +
+           verify_exact("increment token counts read-only ids",
+                        from_device<std::int32_t>(device_ids, ids.size()), ids) +
+           device_counts.verify_guards("increment token counts guards");
+}
+
+int rng_key_contract() {
+    auto& device    = cuda_environment().context;
+    const auto cuda = device.execution_view();
+    constexpr int samples = 128;
+    const auto draw = [&](int batch, int base_pos, int purpose, unsigned long long seed) {
+        std::vector<std::uint64_t> keys(20 * batch, 0);
+        for (int b = 0; b < batch; ++b) {
+            keys[b * 20 + 0] = key(0.0f, 0);
+            keys[b * 20 + 1] = key(0.0f, 1);
+        }
+        ops::SamplingConfig cfg{.temperature = 1.0f, .top_k = 2, .seed = seed};
+        auto dk = to_device(keys), dc = to_device(std::vector<ops::SamplingConfig>(batch, cfg));
+        auto dp = to_device(std::vector<int>(batch)), dout = to_device(std::vector<int>(batch));
+        Tensor kt(dk.span(), DType::I64, {20, 1, batch, 1}), pt(dp.span(), DType::I32, {batch}),
+            ot(dout.span(), DType::I32, {batch});
+        std::vector<int> out;
+        out.reserve(samples);
+        for (int offset = 0; offset < samples; offset += batch) {
+            std::vector<int> pos(batch);
+            std::iota(pos.begin(), pos.end(), base_pos + offset);
+            dp.copy_from_host(pos.data(), batch * 4);
+            ops::sample_vocabulary_candidates(kt, static_cast<const ops::SamplingConfig*>(dc.data()),
+                                              pt, purpose, ot, {}, {}, cuda);
+            device.synchronize();
+            const auto got = from_device<int>(dout.data(), batch);
+            out.insert(out.end(), got.begin(), got.end());
+        }
+        return out;
+    };
+    const auto baseline      = draw(8, 100, ops::kSamplePurposeDecode, 424242);
+    const auto repeat        = draw(8, 100, ops::kSamplePurposeDecode, 424242);
+    const auto rechunked     = draw(1, 100, ops::kSamplePurposeDecode, 424242);
+    const auto shifted       = draw(8, 101, ops::kSamplePurposeDecode, 424242);
+    const auto other_purpose = draw(8, 100, ops::kSamplePurposePrefill, 424242);
+    const auto other_seed    = draw(8, 100, ops::kSamplePurposeDecode, 424243);
+    int failures             = 0;
+    failures += verify_exact("rng reproducible", repeat, baseline);
+    failures += verify_exact("rng row independent", rechunked, baseline);
+    failures += verify_exact("rng position counter",
+                             std::vector<int>(shifted.begin(), shifted.end() - 1),
+                             std::vector<int>(baseline.begin() + 1, baseline.end()));
+    failures += other_purpose == baseline;
+    failures += other_seed == baseline;
+    return failures;
+}
+
 } // namespace
 
 void add_vocabulary_cases(ninfer::test::OpSuite& suite) {
+    for (auto [v, r, b] : {std::array{257, 1, 6}, std::array{2048, 1, 5}, std::array{4097, 2, 7},
+                           std::array{124160, 2, 4}, std::array{248320, 1, 4}})
+        for (bool dense : {true, false})
+            suite.add("vocabulary_raw_greedy/v" + std::to_string(v) + "/r" + std::to_string(r) +
+                          "/dense" + std::to_string(dense),
+                      [=] { return raw_greedy_contract(v, r, b, dense); },
+                      {{"execution", "graph"}});
+    suite.add("vocabulary_candidates/multi_round_merge", multi_round_merge_contract);
+    suite.add("vocabulary_candidates/large_alignment", large_alignment_contract,
+              {{"suite", "concurrency"}, {"execution", "graph"}});
+    suite.add("vocabulary_commit/increment_counts", increment_counts_contract);
+    suite.add("vocabulary_decision/rng_key", rng_key_contract);
     suite.add("vocabulary_candidates/relative_lse_overlay", relative_lse_overlay);
     for (auto [v, r, b] : {std::array{257, 1, 6}, std::array{13313, 2, 6}, std::array{4097, 4, 9}})
         for (int cap : {1, 20})

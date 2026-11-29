@@ -1,6 +1,6 @@
-#include "ninfer/ops/vocabulary.h"
-#include "ops/sampling/acceptance/operands.h"
-#include "ops/sampling/acceptance/kernel.cuh"
+#include "ninfer/ops/sampling.h"
+#include "ops/sampling/kernels/distribution.cuh"
+#include "ops/sampling/kernels/operands.h"
 
 namespace ninfer::ops {
 namespace {
@@ -8,9 +8,18 @@ using namespace sampling_detail;
 using namespace common;
 
 struct Support {
-    float scores[20], probabilities[20];
-    int ids[20], size;
+    float scores[kSamplerCandidateCap], probabilities[kSamplerCandidateCap];
+    int ids[kSamplerCandidateCap], size;
 };
+
+__device__ __forceinline__ unsigned long long warp_max_key_16(unsigned long long key) {
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        const unsigned long long other = __shfl_xor_sync(0xffffffffU, key, offset);
+        if (other > key) key = other;
+    }
+    return key;
+}
 
 template <bool RelativeLse = false>
 __device__ void distribution(const unsigned long long* input, int cap, int tokens, int batch,
@@ -18,7 +27,32 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
     const int rank    = threadIdx.x & 31;
     const int width   = cap + RelativeLse;
     const auto* first = input + (std::int64_t(row) * tokens + col) * width;
-    const int limit   = cfg.temperature > 0 ? sampling_candidate_cap(cfg, 20) : 1;
+    if (!(cfg.temperature > 0.0f)) {
+        unsigned long long best = 0ULL;
+        if (ranks == 1) {
+            best = first[0];
+        } else {
+            const auto key =
+                rank < ranks ? first[std::int64_t(rank) * batch * tokens * width] : 0ULL;
+            best = warp_max_key_16(key);
+        }
+        if (rank == 0) {
+            if (best) {
+                s.size             = 1;
+                s.scores[0]        = score_from_order_key(best);
+                s.ids[0]           = id_from_order_key(best);
+                s.probabilities[0] = 1.0f;
+            } else {
+                s.size = 0;
+            }
+        }
+        __syncwarp();
+        return;
+    }
+
+    const int limit = sampling_candidate_cap(cfg, kSamplerCandidateCap);
+    unsigned long long lane_key = 0ULL;
+    int count                   = 0;
     if (ranks <= 2) {
         auto key = rank < cap ? first[rank] : 0ULL;
         if (ranks == 2) {
@@ -35,20 +69,18 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
                                                           : (key < value ? key : value);
             }
         }
-        const int count = __popc(__ballot_sync(0xffffffffU, rank < limit && key != 0));
+        count    = __popc(__ballot_sync(0xffffffffU, rank < limit && key != 0));
+        lane_key = key;
         if (rank < count) {
             s.scores[rank] = score_from_order_key(key);
             s.ids[rank]    = id_from_order_key(key);
         }
-        if (rank == 0) {
-            s.size             = count;
-            s.probabilities[0] = 1;
-        }
+        if (rank == 0) s.size = count;
     } else {
         const auto* list = rank < ranks
                                ? input + ((std::int64_t(rank) * batch + row) * tokens + col) * width
                                : nullptr;
-        int cursor = 0, count = 0;
+        int cursor = 0;
         for (; count < limit; ++count) {
             const auto key       = list && cursor < cap ? list[cursor] : 0ULL;
             const auto high      = static_cast<unsigned int>(key >> 32);
@@ -64,14 +96,25 @@ __device__ void distribution(const unsigned long long* input, int cap, int token
                 s.ids[count]    = id_from_order_key(best);
             }
         }
-        if (rank == 0) {
-            s.size             = count;
-            s.probabilities[0] = 1;
-        }
+        if (rank == 0) s.size = count;
+        __syncwarp();
+        count = s.size;
     }
     __syncwarp();
-    if (rank == 0 && s.size && cfg.temperature > 0)
-        sampling_normalize_support_values(cfg, s.scores, s.probabilities, &s.size, s.size);
+    if (!count) return;
+
+    const float inv_temp = 1.0f / cfg.temperature;
+    const float max_s    = ranks <= 2 ? __shfl_sync(0xffffffffU,
+                                                    rank == 0 ? score_from_order_key(lane_key) : 0.0f,
+                                                    0)
+                                      : s.scores[0];
+    const float m        = max_s * inv_temp;
+    if (rank < count) {
+        const float score = ranks <= 2 ? score_from_order_key(lane_key) : s.scores[rank];
+        s.probabilities[rank] = __expf(score * inv_temp - m);
+    }
+    __syncwarp();
+    if (rank == 0) sampling_finalize_support_weights(cfg, s.probabilities, &s.size, count);
     __syncwarp();
 }
 
@@ -79,41 +122,71 @@ template <bool RelativeLse>
 __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch, int ranks,
                               const SamplingConfig* configs, const int* positions, int purpose,
                               int* output, const int* live, float* probabilities) {
-    __shared__ Support s;
-    const int row = blockIdx.x;
+    const int row  = blockIdx.x;
+    const int lane = threadIdx.x;
     if (live && !live[row]) {
-        if (!threadIdx.x) {
+        if (lane == 0) {
             output[row] = 0;
             if constexpr (RelativeLse) probabilities[row] = 0.0f;
         }
         return;
     }
+
+    const int width = cap + RelativeLse;
+    const bool greedy = !configs || !(configs[row].temperature > 0.0f);
+    if (greedy) {
+        if (ranks == 1) {
+            if (lane == 0) {
+                const auto* record = keys + std::int64_t(row) * width;
+                const auto best    = record[0];
+                output[row]        = best ? id_from_order_key(best) : -1;
+                if constexpr (RelativeLse) {
+                    probabilities[row] =
+                        best ? 1.0f / __expf(__uint_as_float(static_cast<unsigned int>(record[cap])))
+                             : 0.0f;
+                }
+            }
+            return;
+        }
+        const auto* record =
+            lane < ranks ? keys + (std::int64_t(lane) * batch + row) * width : nullptr;
+        const auto rank_key = record ? record[0] : 0ULL;
+        const auto best     = warp_max_key_16(rank_key);
+        if constexpr (RelativeLse) {
+            float mass = 0.0f;
+            if (best && rank_key) {
+                const float offset = scaled_score_difference(score_from_order_key(rank_key),
+                                                             score_from_order_key(best), 1.0f);
+                mass = __expf(offset + __uint_as_float(static_cast<unsigned int>(record[cap])));
+            }
+            mass = warp_reduce_sum(mass);
+            if (lane == 0) probabilities[row] = best ? 1.0f / mass : 0.0f;
+        }
+        if (lane == 0) output[row] = best ? id_from_order_key(best) : -1;
+        return;
+    }
+
+    __shared__ Support s;
     const auto cfg = configs[row];
     distribution<RelativeLse>(keys, cap, 1, batch, ranks, row, 0, cfg, s);
     if constexpr (RelativeLse) {
-        const int rank = threadIdx.x;
-        float mass     = 0.0f;
-        if (s.size && rank < ranks) {
-            const auto* record = keys + (std::int64_t(rank) * batch + row) * (cap + 1);
+        float mass = 0.0f;
+        if (s.size && lane < ranks) {
+            const auto* record = keys + (std::int64_t(lane) * batch + row) * width;
             if (record[0]) {
-                const float temperature = cfg.temperature > 0.0f ? cfg.temperature : 1.0f;
-                const float offset      = scaled_score_difference(score_from_order_key(record[0]),
-                                                                  s.scores[0], temperature);
+                const float offset = scaled_score_difference(score_from_order_key(record[0]),
+                                                             s.scores[0], cfg.temperature);
                 mass = __expf(offset + __uint_as_float(static_cast<unsigned int>(record[cap])));
             }
         }
         mass = warp_reduce_sum(mass);
-        if (rank == 0) probabilities[row] = s.size ? 1.0f / mass : 0.0f;
+        if (lane == 0) probabilities[row] = s.size ? 1.0f / mass : 0.0f;
     }
-    if (threadIdx.x == 0) {
-        int token = -1;
-        if (s.size)
-            token = cfg.temperature > 0
-                        ? sampling_pick_from_support(
-                              s.ids, s.probabilities, s.size, -1,
-                              sampling_uniform(cfg.seed, positions[row], purpose, 0))
-                        : s.ids[0];
-        output[row] = token;
+    if (lane == 0) {
+        output[row] = s.size ? sampling_pick_from_support(
+                                   s.ids, s.probabilities, s.size, -1,
+                                   sampling_uniform(cfg.seed, positions[row], purpose, 0))
+                             : -1;
     }
 }
 
@@ -123,8 +196,8 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
                               const int* live) {
     const int row = blockIdx.x, col = threadIdx.x / 32, lane = threadIdx.x & 31;
     if (live && !live[row]) {
-        for (int col = threadIdx.x; col <= drafts_count; col += blockDim.x)
-            licensed[std::int64_t(row) * (drafts_count + 1) + col] = 0;
+        for (int c = threadIdx.x; c <= drafts_count; c += blockDim.x)
+            licensed[std::int64_t(row) * (drafts_count + 1) + c] = 0;
         if (!threadIdx.x) counts[row] = 0;
         return;
     }
@@ -139,7 +212,7 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
             if (!s.size) asm volatile("trap;");
             int terminal    = -1;
             const int draft = col < extent ? drafts[row][col] : -1;
-            if (!(cfg.temperature > 0)) {
+            if (!(cfg.temperature > 0.0f)) {
                 if (col == extent || draft != s.ids[0]) terminal = s.ids[0];
             } else if (col < extent) {
                 float probability = 0;
@@ -207,7 +280,7 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
         const int draft = col < extent ? drafts[row][col] : -1;
         bool reject     = false;
         int selected    = s.ids[0];
-        if (!(cfg.temperature > 0)) {
+        if (!(cfg.temperature > 0.0f)) {
             reject = col < extent && draft != selected;
         } else {
             const int token = lane < s.size ? s.ids[lane] : INT_MAX;
@@ -266,11 +339,17 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
 }
 
 void check_keys(const Tensor& keys, const SamplingConfig* configs, const char* op, Device device,
-                bool relative_lse = false) {
-    if ((keys.ne[0] != 1 + relative_lse && keys.ne[0] != 20 + relative_lse) || keys.ne[1] < 1 ||
-        keys.ne[1] > 16 || keys.ne[2] < 1 || keys.ne[3] < 1 || keys.ne[3] > 16 || !configs ||
-        !operand::aligned(configs, alignof(SamplingConfig)))
-        throw std::invalid_argument(std::string(op) + ": invalid candidates/configs");
+                bool relative_lse = false, bool allow_null_configs = false) {
+    const int cap = keys.ne[0] - relative_lse;
+    if ((cap != 1 && cap != kSamplerCandidateCap) || keys.ne[1] < 1 || keys.ne[1] > 16 ||
+        keys.ne[2] < 1 || keys.ne[3] < 1 || keys.ne[3] > 16)
+        throw std::invalid_argument(std::string(op) + ": invalid candidates shape");
+    if (!configs) {
+        if (!allow_null_configs || cap != 1)
+            throw std::invalid_argument(std::string(op) + ": invalid null configs");
+    } else if (!operand::aligned(configs, alignof(SamplingConfig))) {
+        throw std::invalid_argument(std::string(op) + ": unaligned configs");
+    }
     operand::tensor(keys, DType::I64, {keys.ne[0], keys.ne[1], keys.ne[2], keys.ne[3]}, 8, op,
                     "keys", device);
 }
@@ -280,47 +359,53 @@ void check_live(const Tensor& live, int batch, const char* op, Device device) {
 }
 
 template <bool RelativeLse>
-void sample_candidates(const Tensor& keys, const SamplingConfig* configs,
+void sample_candidates(const Tensor& candidates, const SamplingConfig* configs,
                        const Tensor& logical_positions, int purpose, Tensor& output,
                        Tensor* probabilities, const Tensor& live_rows,
                        CudaExecutionView execution) {
     constexpr const char* op = "sample_vocabulary_candidates";
-    check_keys(keys, configs, op, execution.device(), RelativeLse);
-    if (keys.ne[1] != 1) throw std::invalid_argument("sample_vocabulary_candidates: expected T=1");
-    const int batch = keys.ne[2];
+    check_keys(candidates, configs, op, execution.device(), RelativeLse,
+               /*allow_null_configs=*/true);
+    if (candidates.ne[1] != 1)
+        throw std::invalid_argument("sample_vocabulary_candidates: expected T=1");
+    const int batch = candidates.ne[2];
     check_live(live_rows, batch, op, execution.device());
-    operand::tensor(logical_positions, DType::I32, {batch}, 4, op, "positions", execution.device());
+    if (configs) {
+        operand::tensor(logical_positions, DType::I32, {batch}, 4, op, "positions",
+                        execution.device());
+    } else if (logical_positions.data) {
+        operand::tensor(logical_positions, DType::I32, {batch}, 4, op, "positions",
+                        execution.device());
+    }
     operand::tensor(output, DType::I32, {batch}, 4, op, "output", execution.device());
     if constexpr (RelativeLse) {
         operand::tensor(*probabilities, DType::FP32, {batch}, 4, op, "top1 probabilities",
                         execution.device());
-        check_outputs({&output, probabilities}, {&keys, &logical_positions, &live_rows}, configs,
-                      batch, op);
+        check_outputs({&output, probabilities}, {&candidates, &logical_positions, &live_rows},
+                      configs, batch, op);
     } else {
-        check_outputs({&output}, {&keys, &logical_positions, &live_rows}, configs, batch, op);
+        check_outputs({&output}, {&candidates, &logical_positions, &live_rows}, configs, batch, op);
     }
     sample_kernel<RelativeLse><<<batch, 32, 0, execution.stream()>>>(
-        static_cast<const unsigned long long*>(keys.data), keys.ne[0] - RelativeLse, batch,
-        keys.ne[3], configs, static_cast<const int*>(logical_positions.data), purpose,
+        static_cast<const unsigned long long*>(candidates.data), candidates.ne[0] - RelativeLse,
+        batch, candidates.ne[3], configs, static_cast<const int*>(logical_positions.data), purpose,
         static_cast<int*>(output.data), static_cast<const int*>(live_rows.data),
         RelativeLse ? static_cast<float*>(probabilities->data) : nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
+
 } // namespace
 
-void sample_vocabulary_candidates(const Tensor& keys, const SamplingConfig* configs,
-                                  const Tensor& logical_positions, int purpose, Tensor& output,
+void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig* configs,
+                                  const Tensor& logical_positions, std::int32_t purpose,
+                                  Tensor& output, Tensor top1_probabilities,
                                   const Tensor& live_rows, CudaExecutionView execution) {
-    sample_candidates<false>(keys, configs, logical_positions, purpose, output, nullptr, live_rows,
-                             execution);
-}
-
-void sample_vocabulary_candidates(const Tensor& records, const SamplingConfig* configs,
-                                  const Tensor& logical_positions, int purpose, Tensor& output,
-                                  Tensor& top1_probabilities, const Tensor& live_rows,
-                                  CudaExecutionView execution) {
-    sample_candidates<true>(records, configs, logical_positions, purpose, output,
-                            &top1_probabilities, live_rows, execution);
+    if (top1_probabilities.data)
+        sample_candidates<true>(candidates, configs, logical_positions, purpose, output,
+                                &top1_probabilities, live_rows, execution);
+    else
+        sample_candidates<false>(candidates, configs, logical_positions, purpose, output, nullptr,
+                                 live_rows, execution);
 }
 
 void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* configs,
@@ -388,4 +473,5 @@ void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfi
         static_cast<const int*>(live_rows.data));
     CUDA_CHECK(cudaGetLastError());
 }
+
 } // namespace ninfer::ops

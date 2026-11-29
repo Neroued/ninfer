@@ -1,59 +1,13 @@
 #pragma once
 
 #include "ops/sampling/kernels/distribution.cuh"
+
+#include <cub/block/block_merge_sort.cuh>
+#include <cub/warp/warp_merge_sort.cuh>
+
 #include <bit>
-#include "ops/common/cuda/pipeline.cuh"
 
 namespace ninfer::ops::sampling_detail {
-
-template <int Threads, int Tile>
-struct alignas(16) SamplingInputTile {
-    static constexpr int kItems = Tile / Threads;
-    static_assert(kItems % 8 == 0);
-    __nv_bfloat16 logits[Tile];
-    int counts[Tile];
-
-    __device__ void prefetch(const __nv_bfloat16* input, const int* history, int available,
-                             bool penalties) {
-        const int tid = threadIdx.x;
-        if ((reinterpret_cast<std::uintptr_t>(input) & 15U) == 0) {
-#pragma unroll
-            for (int i = 0; i < kItems / 8; ++i) {
-                const int first = (i * Threads + tid) * 8;
-                cp_async_zfill<16, Cache::cg>(logits + first, input + first,
-                                              min(16, max(0, (available - first) * 2)));
-            }
-            cp_commit();
-        } else {
-#pragma unroll
-            for (int i = 0; i < kItems; ++i) {
-                const int at = i * Threads + tid;
-                logits[at]   = at < available ? input[at] : __float2bfloat16(0.F);
-            }
-        }
-        if (penalties && history) {
-            if ((reinterpret_cast<std::uintptr_t>(history) & 15U) == 0) {
-#pragma unroll
-                for (int i = 0; i < kItems / 4; ++i) {
-                    const int first = (i * Threads + tid) * 4;
-                    cp_async_zfill<16, Cache::cg>(counts + first, history + first,
-                                                  min(16, max(0, (available - first) * 4)));
-                }
-                cp_commit();
-            } else {
-#pragma unroll
-                for (int i = 0; i < kItems; ++i) {
-                    const int at = i * Threads + tid;
-                    cp_async_zfill<4, Cache::ca>(counts + at, history + at, at < available ? 4 : 0);
-                    if (i % 4 == 3) cp_commit();
-                }
-            }
-        } else if (penalties) {
-#pragma unroll
-            for (int i = 0; i < kItems; ++i) counts[i * Threads + tid] = 0;
-        }
-    }
-};
 
 template <int Tile>
 struct DraftCountTile {

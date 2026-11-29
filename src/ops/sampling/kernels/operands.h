@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ops/common/host/operands.h"
 #include "ninfer/ops/sampling.h"
+#include "ops/common/host/operands.h"
 
 namespace ninfer::ops::sampling_detail {
 
@@ -24,7 +24,7 @@ inline void check_outputs(std::initializer_list<Tensor*> outputs,
                     input->is_contiguous() ? range(*input, op) : strided_range(*input, op);
                 disjoint(write, read, op);
             }
-        disjoint(write, range(configs, sizeof(SamplingConfig) * batch, op), op);
+        if (configs) disjoint(write, range(configs, sizeof(SamplingConfig) * batch, op), op);
     };
     if (scratch.data) check_write(range(scratch.data, scratch.bytes, op));
     for (auto current = outputs.begin(); current != outputs.end(); ++current) {

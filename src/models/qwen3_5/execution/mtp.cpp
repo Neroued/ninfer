@@ -4,7 +4,7 @@
 #include "core/nvtx.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/workspace.h"
-#include "ninfer/ops/argmax.h"
+#include "models/common/vocabulary.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/linear_split.h"
 #include "ninfer/ops/linear_pair.h"
@@ -339,9 +339,9 @@ void mtp_propose(MtpExecutionView state, const Tensor& hidden, Tensor& full_logi
                        state.execution.device(), "proposal logits");
         ops::linear(hidden, parameters.output_head.weight, full_logits,
                     parameters.output_head.policy, state.workspace, state.execution);
-        ops::argmax_with_probability(full_logits, ids, confidences,
-                                     dimension(state.parameters.profile->public_tokens),
-                                     state.workspace, state.execution);
+        Vocabulary{0, state.parameters.profile->public_tokens, state.workspace, state.execution}
+            .propose_greedy(full_logits.view({full_logits.ne[0], 1, columns}), {}, ids,
+                            confidences);
         return;
     case ProposalHead::Optimized: {
         if (!state.parameters.proposal) {
@@ -352,10 +352,9 @@ void mtp_propose(MtpExecutionView state, const Tensor& hidden, Tensor& full_logi
         Tensor logits        = state.workspace.alloc(DType::BF16, {rows, columns});
         ops::linear(hidden, proposal.head.weight, logits, proposal.head.policy, state.workspace,
                     state.execution);
-        ops::argmax_with_probability(
-            logits, ids, confidences,
-            proposal.token_ids ? rows : dimension(state.parameters.profile->public_tokens),
-            state.workspace, state.execution);
+        Vocabulary{0, proposal.token_ids ? proposal.rows : state.parameters.profile->public_tokens,
+                   state.workspace, state.execution}
+            .propose_greedy(logits.view({rows, 1, columns}), {}, ids, confidences);
         if (proposal.token_ids) {
             ops::remap_ids_inplace(ids, static_cast<const std::int32_t*>(proposal.token_ids->data),
                                    rows, state.execution);

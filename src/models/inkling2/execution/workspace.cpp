@@ -1,8 +1,8 @@
 #include "models/inkling2/execution/workspace.h"
 
+#include "models/common/vocabulary.h"
 #include "models/inkling2/vision/execution.h"
 #include "models/inkling2/execution/dspark.h"
-#include "ninfer/ops/speculative_accept.h"
 
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_pair.h"
@@ -134,9 +134,10 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s,
             : dimension(std::uint64_t(s.max_concurrency) * (s.draft_tokens + 1ULL));
     out.finish = linear_bytes(p.text.head, 1, head_cols);
     if (s.purpose == EnginePurpose::Generation) {
-        out.finish =
-            std::max(out.finish,
-                     ops::sampling_workspace_capacity_bytes(p.public_tokens, 1, s.max_concurrency));
+        out.finish = std::max(
+            out.finish,
+            Vocabulary::workspace_bytes(dimension(p.local.vocabulary.size), s.max_concurrency,
+                                        Vocabulary::candidates, ops::CandidateFormat::Keys, false));
     } else {
         WorkspaceLayoutBuilder a;
         (void)a.alloc(DType::BF16, {dimension(p.local.vocabulary.size), head_cols});
@@ -149,14 +150,16 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s,
     out.general_bytes = std::max({out.prefill, out.ordinary, out.finish});
     if (p.dspark) {
         const int k = dimension(s.draft_tokens), batch = dimension(s.max_concurrency);
+        const int vocab    = dimension(p.local.vocabulary.size);
         const auto buckets = ops::ContextBucketRange::through(s.max_context);
         out.general_bytes  = std::max({
             out.general_bytes,
             dspark_context_bytes(p, chunk, std::min(chunk, batch)),
-            ops::sampling_with_probability_workspace_capacity_bytes(p.public_tokens, 1, batch),
+            Vocabulary::workspace_bytes(vocab, batch, Vocabulary::candidates,
+                                        ops::CandidateFormat::KeysWithLse, false),
             dspark_context_bytes(p, (k + 1) * batch, 0),
-            ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(p.public_tokens, 1, k, 1,
-                                                                            batch),
+            Vocabulary::workspace_bytes(vocab, std::int64_t(k + 1) * batch, Vocabulary::candidates,
+                                        ops::CandidateFormat::Keys, false),
         });
         for (int b = 1; b <= batch; ++b) {
             out.general_bytes =

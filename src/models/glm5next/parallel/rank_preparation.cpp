@@ -100,11 +100,11 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
     }
     if (shape.purpose == EnginePurpose::Generation) {
         work.push_back({Collective::AllGather, DType::BF16, hidden, hidden * decode, hidden});
-        constexpr auto candidates = std::size_t(DistributedVocabulary::candidates);
+        constexpr auto candidates = std::size_t(Vocabulary::candidates);
         work.push_back(
             {Collective::AllGather, DType::I64, candidates, candidates * decode, candidates});
         if (shape.draft_tokens) {
-            constexpr auto records = std::size_t(DistributedVocabulary::candidates_with_lse);
+            constexpr auto records = std::size_t(Vocabulary::candidates_with_lse);
             work.push_back({Collective::AllGather, DType::U64, records, records * batch, records});
         }
         if (plan_.profile->draft) {

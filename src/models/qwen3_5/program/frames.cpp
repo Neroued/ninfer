@@ -227,8 +227,7 @@ FrameLayout plan_frames(LayoutBuilder& builder, const FrameSpec& spec) {
     } else {
         out.logits =
             add(builder, DType::BF16, {spec.output_rows, width, batch}, "execution target logits");
-        out.target_argmax = add(builder, DType::I32, {width, batch}, "execution target argmax");
-        out.masks         = add(builder, DType::I32,
+        out.masks = add(builder, DType::I32,
                                 {dimension((std::uint64_t(spec.public_tokens) + 31) / 32), width, batch},
                                 "execution grammar masks");
     }
@@ -371,7 +370,6 @@ ExecutionFrame::ExecutionFrame(MemorySpan backing, const FrameLayout& layout)
     if (layout.logits) logits = layout.logits->bind(backing);
     if (layout.input_embeddings) input_embeddings = layout.input_embeddings->bind(backing);
     if (layout.visual_indices) visual_indices = layout.visual_indices->bind(backing);
-    if (layout.target_argmax) target_argmax = layout.target_argmax->bind(backing);
     if (layout.masks) masks = layout.masks->bind(backing);
     if (layout.score_targets) score_targets = layout.score_targets->bind(backing);
     if (layout.score_logprobs) score_logprobs = layout.score_logprobs->bind(backing);

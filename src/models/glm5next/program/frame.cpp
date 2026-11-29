@@ -234,17 +234,11 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
                                         dimension(3ULL * heads * d), heads, heads, d, d});
     }
     if (out.mtp) {
-        auto& m = *out.mtp;
-        m.proposal_sampling =
-            tensor(DType::I32, {sizeof(ops::SamplingConfig) / sizeof(std::int32_t), batch},
-                   "proposal sampling");
+        auto& m            = *out.mtp;
         m.previous_hidden  = tensor(DType::BF16, {hidden, batch}, "previous Main hidden");
         m.conditioning     = tensor(DType::BF16, {hidden, columns}, "MTP true conditioning");
         m.recursive_hidden = tensor(DType::BF16, {hidden, batch, 2}, "MTP recursive hidden");
-        if (p.local.size == 1) {
-            m.target_tokens = tensor(DType::I32, {width, batch}, "target tokens");
-        }
-        m.selection = ops::plan_kpool_block_selection(b, batch);
+        m.selection        = ops::plan_kpool_block_selection(b, batch);
         for (auto& offsets : m.tail_offsets)
             offsets = tensor(DType::I64, {batch}, "frame tail offsets");
         const int tail = ops::kKpoolPoolSize - 1, slots = dimension(m.tail_offsets.size());
@@ -262,8 +256,8 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
         const auto& end      = out.grammar_masks->region;
         out.sampling_ingress = {begin, end.offset + end.bytes - begin, 256};
         if (p.local.size > 1) {
-            const int n    = out.speculative ? DistributedVocabulary::candidates_with_lse
-                                             : DistributedVocabulary::candidates;
+            const int n =
+                out.speculative ? Vocabulary::candidates_with_lse : Vocabulary::candidates;
             out.candidates = tensor(DType::I64, {n, width, batch}, "local vocabulary candidates");
             out.gathered_candidates = tensor(DType::I64, {n, width, batch, dimension(p.local.size)},
                                              "gathered vocabulary candidates");

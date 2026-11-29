@@ -211,21 +211,17 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
             ids.region.bytes     = batch * sizeof(TokenId);
             ids.region.alignment = alignof(TokenId);
         }
-        mtp.target_tokens = tensor(DType::I32, {width, batch}, "MTP target argmax");
     }
     if (device_ple)
         out.ple_embedding = tensor(DType::BF16, {dimension(c.text.ple.embedding), positions},
                                    "PLE lookup and merge");
     if (ranks > 1) {
-        const int candidates = width > 1 ? DistributedVocabulary::candidates_with_lse
-                                         : DistributedVocabulary::candidates;
+        const int candidates =
+            width > 1 ? Vocabulary::candidates_with_lse : Vocabulary::candidates;
         out.vocabulary_local =
             tensor(DType::I64, {candidates, width, batch}, "local vocabulary candidates");
         out.vocabulary_gathered = tensor(DType::I64, {candidates, width, batch, dimension(ranks)},
                                          "gathered vocabulary candidates");
-        out.proposal_sampling =
-            tensor(DType::I32, {static_cast<std::int32_t>(sizeof(ops::SamplingConfig) / 4), batch},
-                   "draft greedy config");
     }
     if (!scoring) {
         out.logits =

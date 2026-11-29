@@ -1,11 +1,8 @@
 #include "models/glm5next/program/internal.h"
 
 #include "models/glm5next/execution/mtp.h"
-#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/sequence.h"
-#include "ninfer/ops/speculative_accept.h"
-#include "ninfer/ops/vocabulary.h"
 
 namespace ninfer::models::glm5next::detail {
 void RankProgramImpl::stage_conditioning(int rows) {
@@ -172,29 +169,12 @@ void RankProgramImpl::mtp_forward(std::uint32_t step, const execution::BatchView
     ops::linear(next, head.weight, logits, head.policy, resources.workspace, cuda);
     auto ids         = mtp_output_ids(step, b);
     auto confidences = resources.tensor(*io.draft_confidences).slice(0, step * b, b);
-    if (parallel) {
-        auto local = resources.packed(*io.candidates, {2, 1, b});
-        auto gathered =
-            resources.packed(*io.gathered_candidates, {2, 1, b, dimension(parallel->size())});
-        const auto* configs =
-            static_cast<const ops::SamplingConfig*>(resources.tensor(m.proposal_sampling).data);
-        ops::vocabulary_candidates_with_lse(
-            logits.view({logits.ne[0], 1, b}), parameters.profile->local.vocabulary.begin,
-            parameters.profile->public_tokens, configs, call.valid_columns, {}, local,
-            resources.workspace, cuda);
-        parallel->gather_unsigned_words(local, gathered, cuda);
-        ops::sample_vocabulary_candidates(gathered, configs, row(io.rows.sampling_positions, b),
-                                          ops::kSamplePurposeDecode, ids, confidences,
-                                          call.valid_columns, cuda);
-    } else {
-        ops::argmax_with_probability(logits, ids, confidences, parameters.profile->public_tokens,
-                                     resources.workspace, cuda);
-    }
+    vocabulary().propose_greedy(logits.view({logits.ne[0], 1, b}), call.valid_columns, ids,
+                                confidences);
 }
 
 void RankProgramImpl::accept_mtp(int b, int w) {
     const auto& io    = frame;
-    const auto& m     = *io.mtp;
     const auto& local = parameters.profile->local;
     auto logits       = resources.packed(*io.logits, {dimension(local.vocabulary.size), w, b});
     auto drafts       = draft_proposals(b, dimension(shape.draft_tokens));
@@ -203,16 +183,6 @@ void RankProgramImpl::accept_mtp(int b, int w) {
     auto counts   = row(*io.output_counts, b);
     const auto* configs =
         static_cast<const ops::SamplingConfig*>(resources.tensor(*io.sampling).data);
-    if (!parallel) {
-        auto target = resources.packed(*m.target_tokens, {w, b});
-        auto flat   = target.view({w * b});
-        ops::argmax(logits.view({logits.ne[0], w * b}), flat, parameters.profile->public_tokens,
-                    cuda);
-        ops::speculative_accept_greedy_drafts(target, logits, drafts, extents, positions, licensed,
-                                              counts, parameters.profile->public_tokens, configs,
-                                              row(io.rows.live_rows, b), resources.workspace, cuda);
-        return;
-    }
     vocabulary().accept(logits, configs, row(io.decode.valid_columns, b), row(io.rows.live_rows, b),
                         drafts, extents, positions, licensed, counts);
 }

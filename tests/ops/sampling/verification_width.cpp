@@ -1,10 +1,8 @@
 #include "ops/suite.h"
 #include "ops/op_tester.h"
 #include "ops/sampling/random_reference.h"
-#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/candidate_selector.h"
-#include "ninfer/ops/speculative_accept.h"
-#include "ninfer/ops/vocabulary.h"
+#include "ninfer/ops/sampling.h"
 
 #include <algorithm>
 #include <array>
@@ -124,31 +122,25 @@ int rectangular_accept(int steps, int width) {
         active(live_buf.span(), DType::I32, {rows}), lengths(vbuf.span(), DType::I32, {rows});
     GuardedDeviceBuffer output(rows * width * 4), count(rows * 4), keys_buf(20 * width * rows * 8);
     Tensor y(output.span(), DType::I32, {width, rows}), counts(count.span(), DType::I32, {rows});
-    Tensor keys(keys_buf.span(), DType::I64, {20, width, rows, 1});
-    const auto bytes = std::max(
-        {ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(domain, 1, 15, 1, rows),
-         ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(domain, {false}, 1, 15, 1,
-                                                                        rows),
-         ops::vocabulary_candidates_workspace_capacity_bytes(physical, width * rows, 20)});
-    const auto greedy_bytes = ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-        domain, width - 1, width - 1, rows, rows);
-    const auto sparse_bytes = ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-        domain, {false}, width - 1, width - 1, rows, rows);
-    GuardedDeviceBuffer scratch(bytes);
+    Tensor keys(keys_buf.span(), DType::I64, {20, width, rows});
+    Tensor keys4(keys_buf.span(), DType::I64, {20, width, rows, 1});
+    const auto bytes = ops::vocabulary_candidates_workspace_capacity_bytes(physical, width * rows,
+                                                                           20);
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(1, bytes));
     MemoryArena arena(scratch.span());
     std::vector<ops::SamplingConfig> cfg(rows);
     DeviceBuffer config_buf(cuda.device(), cfg.size() * sizeof(cfg[0]));
     const auto* params = static_cast<const ops::SamplingConfig*>(config_buf.data());
     int errors         = 0;
-    auto check = [&](const char* label, bool sparse, std::size_t expected_peak, auto launch) {
+    auto check         = [&](const char* label, bool sparse, auto launch) {
         output.fill(0xa5);
         count.fill(0xa5);
         arena.reset_peak();
         launch();
         device.synchronize();
-        if (arena.peak_used() != expected_peak) {
-            std::cerr << label << " workspace peak " << arena.peak_used() << ", expected "
-                      << expected_peak << '\n';
+        if (arena.peak_used() > bytes) {
+            std::cerr << label << " workspace peak " << arena.peak_used() << " exceeds " << bytes
+                      << '\n';
             ++errors;
         }
         std::vector<int> expected(width * rows), n(rows);
@@ -170,31 +162,19 @@ int rectangular_accept(int steps, int width) {
         }
         cfg[3].mask = {reinterpret_cast<const std::uint32_t*>(std::uintptr_t{4}), 1};
         config_buf.copy_from_host(cfg.data(), config_buf.size());
-        check("local one-hot", false, greedy_bytes, [&] {
-            ops::speculative_accept_greedy_drafts(t, x, d, e, p, y, counts, domain, params, active,
-                                                  arena, cuda);
+        ops::vocabulary_candidates(x, 0, domain, params, lengths, d, ops::CandidateFormat::Keys,
+                                   keys, arena, cuda);
+        check("vocabulary one-hot", false, [&] {
+            ops::accept_vocabulary_candidates(keys4, params, d, e, p, y, counts, active, cuda);
         });
-        check("local sparse", true, raw ? 0 : sparse_bytes, [&] {
-            ops::speculative_accept_sparse_drafts(t, x, d, choices, probs, e, p, y, counts, domain,
-                                                  params, {raw}, active, arena, cuda);
-        });
-        ops::vocabulary_candidates(x, 0, domain, params, lengths, d, keys, arena, cuda);
-        check("vocabulary one-hot", false, 0, [&] {
-            ops::accept_vocabulary_candidates(keys, params, d, e, p, y, counts, active, cuda);
-        });
-        check("vocabulary sparse", true, 0, [&] {
-            ops::accept_vocabulary_candidates_sparse(keys, params, d, choices, probs, e, p, y,
+        check("vocabulary sparse", true, [&] {
+            ops::accept_vocabulary_candidates_sparse(keys4, params, d, choices, probs, e, p, y,
                                                      counts, active, cuda);
         });
     }
     auto reject = [&](const Tensor& ids, const Tensor& q, Tensor out) {
         try {
-            ops::speculative_accept_sparse_drafts(t, x, d, ids, q, e, p, out, counts, domain,
-                                                  params, {false}, active, arena, cuda);
-            ++errors;
-        } catch (const std::invalid_argument&) {}
-        try {
-            ops::accept_vocabulary_candidates_sparse(keys, params, d, ids, q, e, p, out, counts,
+            ops::accept_vocabulary_candidates_sparse(keys4, params, d, ids, q, e, p, out, counts,
                                                      active, cuda);
             ++errors;
         } catch (const std::invalid_argument&) {}
@@ -282,18 +262,12 @@ int causal_stopping(bool sparse, bool sharded) {
 
     const int proposal_cap = sparse ? 20 : 1;
     const auto bytes       = std::max(
-        {ops::argmax_with_probability_workspace_capacity_bytes(vocab, lanes),
-               ops::candidate_selector_path_workspace_capacity_bytes(
+        {ops::candidate_selector_path_workspace_capacity_bytes(
              ops::CandidateSelectorInput::Candidates, proposal_steps, proposal_steps, batch, batch),
-               ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-             vocab, proposal_steps, proposal_steps, batch, batch),
-         full_sparse ? ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-                           token_domain, {false}, proposal_steps, proposal_steps, batch, batch)
-                           : 0,
-               ops::vocabulary_candidates_workspace_capacity_bytes(vocab / 2, width * batch, 20),
-               ops::vocabulary_candidates_with_lse_workspace_capacity_bytes(vocab / 2, lanes,
-                                                                            proposal_cap),
-               std::size_t(1)});
+         ops::vocabulary_candidates_workspace_capacity_bytes(physical_rows, width * batch, 20),
+         ops::vocabulary_candidates_workspace_capacity_bytes(vocab, lanes, proposal_cap,
+                                                             ops::CandidateFormat::KeysWithLse),
+         std::size_t(1)});
     auto scratch = buffer(bytes);
     MemoryArena arena(scratch.span());
     auto draft_buf = buffer(lanes * 4), q_buf = buffer(vocab * lanes * 4),
@@ -313,21 +287,17 @@ int causal_stopping(bool sparse, bool sharded) {
     Tensor draft_pos(draft_pos_buf.span(), DType::I32, {lanes});
     const auto* draft_cfg = static_cast<const ops::SamplingConfig*>(draft_cfg_buf.data());
     auto input_buf        = buffer(std::size_t(physical_rows) * width * batch * 2);
-    auto records_buf      = buffer(std::size_t(proposal_cap + 1) * lanes * 2 * 8);
-    auto key_buf          = buffer(std::size_t(20) * width * batch * 2 * 8);
-    auto tokens_buf = buffer(width * batch * 4), counts_buf = buffer(batch * 4),
-         target_ids_buf = buffer(width * batch * 4);
-    Tensor records(records_buf.span(), DType::I64, {proposal_cap + 1, 1, lanes, 2});
-    Tensor keys(key_buf.span(), DType::I64, {20, width, batch, 2});
+    const int ranks       = sharded ? 2 : 1;
+    auto records_buf      = buffer(std::size_t(proposal_cap + 1) * lanes * ranks * 8);
+    auto key_buf          = buffer(std::size_t(20) * width * batch * ranks * 8);
+    auto tokens_buf       = buffer(width * batch * 4), counts_buf = buffer(batch * 4);
+    Tensor records(records_buf.span(), DType::I64, {proposal_cap + 1, 1, lanes, ranks});
+    Tensor keys(key_buf.span(), DType::I64, {20, width, batch, ranks});
     Tensor target(input_buf.span(), DType::BF16, {physical_rows, width, batch});
-    Tensor target_flat(input_buf.span(), DType::BF16, {vocab, width * batch});
-    Tensor target_ids(target_ids_buf.span(), DType::I32, {width, batch});
-    Tensor target_flat_ids(target_ids_buf.span(), DType::I32, {width * batch});
     Tensor licensed(tokens_buf.span(), DType::I32, {width, batch});
     Tensor counts(counts_buf.span(), DType::I32, {batch});
     if (full_sparse) {
         input_buf.fill();
-        target_ids_buf.fill();
         device.synchronize();
     }
 
@@ -396,19 +366,25 @@ int causal_stopping(bool sparse, bool sharded) {
                                                  flat_cfg.size() * sizeof(flat_cfg[0]));
                     draft_pos_buf.copy_from_host(flat_pos.data(), flat_pos.size() * 4);
                     for (int rank = 0; rank < 2; ++rank) {
-                        auto record = records.slice(3, rank, 1);
-                        ops::vocabulary_candidates_with_lse(shard_logits(rank, 1, lanes),
-                                                            rank * (vocab / 2), vocab, draft_cfg,
-                                                            draft_valid, {}, record, arena, cuda);
+                        auto record = records.slice(3, rank, 1).view({proposal_cap + 1, 1, lanes});
+                        ops::vocabulary_candidates(shard_logits(rank, 1, lanes),
+                                                   rank * (vocab / 2), vocab,
+                                                   sparse ? draft_cfg : nullptr, draft_valid, {},
+                                                   ops::CandidateFormat::KeysWithLse, record, arena,
+                                                   cuda);
                     }
                     auto& ids = sparse ? sharded_ids : draft_flat;
-                    ops::sample_vocabulary_candidates(records, draft_cfg, draft_pos,
-                                                      ops::kSamplePurposeDFlash2Proposal, ids,
-                                                      sharded_p, {}, cuda);
+                    ops::sample_vocabulary_candidates(records, sparse ? draft_cfg : nullptr,
+                                                      draft_pos, ops::kSamplePurposeDFlash2Proposal,
+                                                      ids, sharded_p, {}, cuda);
                 } else {
-                    const Tensor input(input_buf.span(), DType::BF16, {vocab, lanes});
-                    ops::argmax_with_probability(input, draft_flat, confidence_flat, vocab, arena,
-                                                 cuda);
+                    const Tensor input(input_buf.span(), DType::BF16, {vocab, 1, lanes});
+                    auto record = records.view({2, 1, lanes});
+                    ops::vocabulary_candidates(input, 0, vocab, nullptr, {}, {},
+                                               ops::CandidateFormat::KeysWithLse, record, arena,
+                                               cuda);
+                    ops::sample_vocabulary_candidates(records, nullptr, {}, 0, draft_flat,
+                                                      confidence_flat, {}, cuda);
                 }
                 device.synchronize();
                 if (!sparse) proposal_tokens = from_device<int>(draft_buf, lanes);
@@ -451,28 +427,23 @@ int causal_stopping(bool sparse, bool sharded) {
             }
             if (sharded) {
                 for (int rank = 0; rank < 2; ++rank) {
-                    auto out = keys.slice(3, rank, 1);
+                    auto out = keys.slice(3, rank, 1).view({20, width, batch});
                     ops::vocabulary_candidates(shard_logits(rank, width, batch), rank * (vocab / 2),
-                                               vocab, target_cfg, valid_columns, drafts, out, arena,
-                                               cuda);
+                                               vocab, target_cfg, valid_columns, drafts,
+                                               ops::CandidateFormat::Keys, out, arena, cuda);
                 }
-                if (sparse)
-                    ops::accept_vocabulary_candidates_sparse(keys, target_cfg, drafts, choices, q,
-                                                             extent, position, licensed, counts,
-                                                             live_rows, cuda);
-                else
-                    ops::accept_vocabulary_candidates(keys, target_cfg, drafts, extent, position,
-                                                      licensed, counts, live_rows, cuda);
-            } else if (sparse) {
-                ops::speculative_accept_sparse_drafts(
-                    target_ids, target, drafts, choices, q, extent, position, licensed, counts,
-                    token_domain, target_cfg, {false}, live_rows, arena, cuda);
             } else {
-                ops::argmax(target_flat, target_flat_ids, vocab, cuda);
-                ops::speculative_accept_greedy_drafts(target_ids, target, drafts, extent, position,
-                                                      licensed, counts, vocab, target_cfg,
-                                                      live_rows, arena, cuda);
+                auto out = keys.view({20, width, batch});
+                ops::vocabulary_candidates(target, 0, token_domain, target_cfg, valid_columns,
+                                           drafts, ops::CandidateFormat::Keys, out, arena, cuda);
             }
+            if (sparse)
+                ops::accept_vocabulary_candidates_sparse(keys, target_cfg, drafts, choices, q,
+                                                         extent, position, licensed, counts,
+                                                         live_rows, cuda);
+            else
+                ops::accept_vocabulary_candidates(keys, target_cfg, drafts, extent, position,
+                                                  licensed, counts, live_rows, cuda);
             device.synchronize();
             const auto emitted = from_device<int>(tokens_buf, width * batch);
             const auto lengths = from_device<int>(counts_buf, batch);

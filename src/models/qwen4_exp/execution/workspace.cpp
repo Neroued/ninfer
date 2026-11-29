@@ -1,6 +1,6 @@
 #include "models/qwen4_exp/execution/workspace.h"
+#include "models/common/vocabulary.h"
 #include "core/platform.h"
-#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/gdn_control.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/gated_delta_net.h"
@@ -8,8 +8,6 @@
 #include "ninfer/ops/linear_split.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/sampling.h"
-#include "ninfer/ops/speculative_accept.h"
-#include "ninfer/ops/vocabulary.h"
 #include "ninfer/ops/target_logprobs.h"
 
 #include <algorithm>
@@ -202,36 +200,24 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
     out.finish = linear(p.text.head, 1, head_columns);
     if (p.mtp) out.finish = std::max(out.finish, linear(p.mtp->head, 1, o.max_concurrency));
     if (o.purpose == EnginePurpose::Generation) {
+        const bool distributed = p.local.size > 1;
+        const int vocab        = dimension(p.local.vocabulary);
         if (o.speculative.draft_tokens) {
-            if (p.local.size > 1) {
-                out.finish = std::max(out.finish,
-                                      ops::vocabulary_candidates_with_lse_workspace_capacity_bytes(
-                                          p.local.vocabulary, o.max_concurrency, 20));
-                if (p.mtp)
-                    out.finish = std::max(
-                        out.finish, ops::vocabulary_candidates_with_lse_workspace_capacity_bytes(
-                                        p.local.vocabulary, o.max_concurrency, 1));
-            } else {
-                out.finish =
-                    std::max(out.finish, ops::sampling_with_probability_workspace_capacity_bytes(
-                                             p.public_tokens, 1, o.max_concurrency));
-                if (p.mtp)
-                    out.finish =
-                        std::max(out.finish, ops::argmax_with_probability_workspace_capacity_bytes(
-                                                 p.public_tokens, o.max_concurrency));
-            }
+            out.finish = std::max(
+                out.finish,
+                Vocabulary::workspace_bytes(vocab, o.max_concurrency, Vocabulary::candidates,
+                                            ops::CandidateFormat::KeysWithLse, distributed));
+            if (p.mtp)
+                out.finish = std::max(
+                    out.finish,
+                    Vocabulary::workspace_bytes(vocab, o.max_concurrency,
+                                                Vocabulary::greedy_candidates,
+                                                ops::CandidateFormat::KeysWithLse, distributed));
         }
-        if (p.local.size > 1)
-            out.finish = std::max(out.finish, ops::vocabulary_candidates_workspace_capacity_bytes(
-                                                  p.local.vocabulary, head_columns, 20));
         out.finish =
             std::max(out.finish,
-                     ops::sampling_workspace_capacity_bytes(p.public_tokens, 1, o.max_concurrency));
-        if (p.mtp)
-            out.finish =
-                std::max(out.finish,
-                         ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                             p.public_tokens, 1, o.speculative.draft_tokens, 1, o.max_concurrency));
+                     Vocabulary::workspace_bytes(vocab, head_columns, Vocabulary::candidates,
+                                                 ops::CandidateFormat::Keys, distributed));
     }
     if (o.purpose == EnginePurpose::CausalScoring) {
         WorkspaceLayoutBuilder a;

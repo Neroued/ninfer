@@ -199,9 +199,19 @@ struct alignas(128) Descriptors {
 
 template <class S>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void tma_projection_kernel(
-    const __grid_constant__ Descriptors descriptors, const __grid_constant__ DeviceLayers layers,
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows.
+    const Descriptors* descriptor_set,
+#else
+    const __grid_constant__ Descriptors descriptors,
+#endif
+    const __grid_constant__ DeviceLayers layers,
     const int* positions, const int* counts, const int* token_to_seq, float* scratch, int width,
     int batch, int min_count, int prefix) {
+#if defined(_MSC_VER)
+    const Descriptors& descriptors = *descriptor_set;
+#endif
     int r, t;
     bf16_mma_tile_coordinates<S>(blockIdx.x, 1024 / S::kBlockRows,
                                  (prefix * batch + S::kBlockTokens - 1) / S::kBlockTokens, r, t);
@@ -303,10 +313,24 @@ void launch(const Tensor& x, const Tensor& positions, const Tensor& counts,
                      columns});
             constexpr int bytes = bf16_tma_scratch_bytes<S, Epilogue> + S::kBarrierBytes;
             common::prepare_shared<bytes, tma_projection_kernel<S>, true>();
+#if defined(_MSC_VER)
+            // MSVC cannot pass the over-aligned descriptors by value (C2719); stage
+            // them in device memory and reference the kernel template directly.
+            Descriptors* device_descriptors = nullptr;
+            CUDA_CHECK(cudaMallocAsync(&device_descriptors, sizeof(Descriptors), stream));
+            CUDA_CHECK(cudaMemcpyAsync(device_descriptors, &descriptors, sizeof(Descriptors),
+                                       cudaMemcpyHostToDevice, stream));
+            tma_projection_kernel<S><<<grid, S::kThreads, bytes, stream>>>(
+                device_descriptors, device, static_cast<const int*>(positions.data),
+                static_cast<const int*>(counts.data), seq_ptr, static_cast<float*>(scratch.data),
+                x.ne[1], x.ne[2], envelope.min_count, envelope.max_count);
+            CUDA_CHECK(cudaFreeAsync(device_descriptors, stream));
+#else
             tma_projection_kernel<S><<<grid, S::kThreads, bytes, stream>>>(
                 descriptors, device, static_cast<const int*>(positions.data),
                 static_cast<const int*>(counts.data), seq_ptr, static_cast<float*>(scratch.data),
                 x.ne[1], x.ne[2], envelope.min_count, envelope.max_count);
+#endif
         } else {
             using C = Bf16ScheduleInstance<
                 Bf16A16MmaSchedule<S::kBlockRows, S::kBlockTokens, S::kBlockK, S::kWarpRows,

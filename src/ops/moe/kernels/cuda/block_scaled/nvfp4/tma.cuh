@@ -557,13 +557,27 @@ emit_coalesced(const Job job, const ExpertMatrixDeviceView& bank,
 
 template <class S>
 __global__ __launch_bounds__(S::threads, S::redistribute_registers ? 1 : S::min_blocks) void kernel(
-    const __grid_constant__ Maps maps, const __grid_constant__ ExpertMatrixDeviceView bank,
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) maps as a by-value kernel parameter
+    // (C2719), so they travel as a device pointer on Windows; other compilers keep
+    // the __grid_constant__ by-value parameter. The body reads either spelling.
+    const Maps* maps,
+#else
+    const __grid_constant__ Maps maps,
+#endif
+    const __grid_constant__ ExpertMatrixDeviceView bank,
     const __grid_constant__ clamped::Groups groups,
     const __grid_constant__ ActivationScale input_scale,
     const __grid_constant__ ActivationScale product_scale,
     const __grid_constant__ typename S::Activation activation, const float* coefficients,
     const std::uint8_t* token_scales, std::uint8_t* product, std::uint8_t* scales, float* output,
     int tokens, bool broadcast, const int* selected, int a4_route) {
+#if defined(_MSC_VER)
+    const Maps& maps_view = *maps;
+#define NINFER_TMA_MAPS maps_view
+#else
+#define NINFER_TMA_MAPS maps
+#endif
     if (selected && *selected != a4_route) return;
     constexpr int row_tiles = S::rows / S::features;
     const int tasks         = *groups.jobs * row_tiles;
@@ -608,7 +622,8 @@ __global__ __launch_bounds__(S::threads, S::redistribute_registers ? 1 : S::min_
         for (int i = 0, task; (task = task_at(i)) < tasks; ++i) {
             const auto job = get_job<S>(groups, bank, task);
             if (job.physical != UINT32_MAX)
-                produce<S>(tile, maps, groups, job, shared_input ? job.relative : job.packed,
+                produce<S>(tile, NINFER_TMA_MAPS, groups, job,
+                           shared_input ? job.relative : job.packed,
                            job.physical * (bank.code_stride / (S::k / 2)),
                            job.physical * (bank.scale_stride / 16), epoch++);
             if constexpr (!S::persistent) break;
@@ -659,6 +674,7 @@ __global__ __launch_bounds__(S::threads, S::redistribute_registers ? 1 : S::min_
         }
         if constexpr (!S::persistent) break;
     }
+#undef NINFER_TMA_MAPS
 }
 
 template <class S, CUtensorMapL2promotion WeightPromotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
@@ -694,11 +710,26 @@ void launch(const ExpertMatrixDeviceView& bank, ActivationScale input_scale,
     const int blocks = S::persistent ? std::min(common::div_up(tasks, 2),
                                                 BlocksPerSm * execution.multiprocessor_count())
                                      : tasks;
+#if defined(_MSC_VER)
+    // MSVC cannot pass the over-aligned maps by value (C2719); stage them in device
+    // memory and reference the kernel template directly.
+    Maps* device_maps = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Maps), execution.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Maps), cudaMemcpyHostToDevice,
+                               execution.stream()));
+    kernel<S><<<blocks, S::threads, shared, execution.stream()>>>(
+        device_maps, bank, storage.groups, input_scale, product_scale, activation, coefficients,
+        static_cast<const std::uint8_t*>(storage.input_scales), storage.product_codes,
+        static_cast<std::uint8_t*>(storage.product_scales), storage.routed_sum, tokens, broadcast,
+        selected, a4_route);
+    CUDA_CHECK(cudaFreeAsync(device_maps, execution.stream()));
+#else
     kernel<S><<<blocks, S::threads, shared, execution.stream()>>>(
         maps, bank, storage.groups, input_scale, product_scale, activation, coefficients,
         static_cast<const std::uint8_t*>(storage.input_scales), storage.product_codes,
         static_cast<std::uint8_t*>(storage.product_scales), storage.routed_sum, tokens, broadcast,
         selected, a4_route);
+#endif
 }
 
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled::nvfp4::tma

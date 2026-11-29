@@ -21,9 +21,21 @@ struct SmallDownSchedule
 // Partition scaling and nonlinearities belong to finish_small_down.
 template <class G, int Columns>
 __global__ __launch_bounds__(SmallDownSchedule<G, Columns>::kThreads,
-                             1) void down_small(const __grid_constant__ Fp8TmaDescriptors maps,
-                                                float* partials) {
+                             1) void down_small(
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows.
+    const Fp8TmaDescriptors* maps,
+#else
+    const __grid_constant__ Fp8TmaDescriptors maps,
+#endif
+    float* partials) {
     if (threadIdx.x == 0) pdl::trigger_dependents();
+#if defined(_MSC_VER)
+    const Fp8TmaDescriptors& descriptors = *maps;
+#else
+    const Fp8TmaDescriptors& descriptors = maps;
+#endif
     using S            = SmallDownSchedule<G, Columns>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
     constexpr int Steps = G::kSegmentK / K;
@@ -52,10 +64,10 @@ __global__ __launch_bounds__(SmallDownSchedule<G, Columns>::kThreads,
                 const int stage = kt % Stages;
                 common::cta_mbarrier_wait(empty + stage, 1U ^ ((kt / Stages) & 1U));
                 common::cta_mbarrier_arrive_expect_tx(full + stage, (Columns + Rows) * K);
-                common::tma_load_2d(x + stage * Columns * K, &maps.activation, (first_k + kt) * K,
-                                    token0, full + stage);
-                common::tma_load_2d(w + stage * Rows * K, &maps.weight, (first_k + kt) * K, row,
-                                    full + stage);
+                common::tma_load_2d(x + stage * Columns * K, &descriptors.activation,
+                                    (first_k + kt) * K, token0, full + stage);
+                common::tma_load_2d(w + stage * Rows * K, &descriptors.weight, (first_k + kt) * K,
+                                    row, full + stage);
             }
         }
         return;
@@ -377,7 +389,20 @@ void launch_encoded_segments(const Weight& weight, int m, float* j, Fp8A8Workspa
     const int bytes       = common::prepare_shared<D::kSharedBytes, kernel, true>();
     const dim3 grid(G::kRank / D::kBlockRows * G::kSegmentPartitions,
                     G::kTokenMajorPartials ? common::div_up(m, Columns) : 1);
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned descriptor struct by value (C2719) and cudafe
+    // cannot launch through the constexpr pointer captured by this function; stage
+    // the maps in device memory and reference the kernel template directly.
+    Fp8TmaDescriptors* device_maps = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Fp8TmaDescriptors), stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Fp8TmaDescriptors),
+                               cudaMemcpyHostToDevice, stream));
+    down_small<G, Columns>
+        <<<grid, D::kThreads, bytes, stream>>>(device_maps, down.partials);
+    CUDA_CHECK(cudaFreeAsync(device_maps, stream));
+#else
     kernel<<<grid, D::kThreads, bytes, stream>>>(maps, down.partials);
+#endif
     CUDA_CHECK(cudaGetLastError());
 
     CUDA_CHECK(

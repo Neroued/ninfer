@@ -102,12 +102,26 @@ public:
                       "expected auto, nccl, or native");
         }
         if (const auto* p = t.get("parallel")) {
-            const auto& values = table(*p, "distributed.parallel", {"tp", "ep", "dp", "pp", "adp"});
+            const auto& values = table(*p, "distributed.parallel",
+                                       {"tp", "ep", "dp", "pp", "adp", "stage_layers"});
             out.parallel.tp    = number(values, "tp", "distributed.parallel", 1);
             out.parallel.ep    = number(values, "ep", "distributed.parallel", 1);
             out.parallel.dp    = number(values, "dp", "distributed.parallel", 1);
             out.parallel.pp    = number(values, "pp", "distributed.parallel", 1);
             out.parallel.adp   = number(values, "adp", "distributed.parallel", 1);
+            if (const auto* sl = values.get("stage_layers")) {
+                const auto* arr = sl->as_array();
+                if (!arr) error(*sl, "distributed.parallel.stage_layers", "expected an array");
+                out.parallel.stage_layers.reserve(arr->size());
+                for (std::size_t i = 0; i < arr->size(); ++i) {
+                    const auto v = (*arr)[i].value<std::int64_t>();
+                    if (!v || *v < 1 || *v > UINT32_MAX)
+                        error((*arr)[i],
+                              "distributed.parallel.stage_layers[" + std::to_string(i) + "]",
+                              "expected a positive integer");
+                    out.parallel.stage_layers.push_back(static_cast<std::uint32_t>(*v));
+                }
+            }
         }
         const auto& nodes = array(t, "nodes");
         for (std::size_t i = 0; i < nodes.size(); ++i) {
@@ -139,10 +153,15 @@ public:
         const auto& ranks = array(t, "ranks");
         for (std::size_t i = 0; i < ranks.size(); ++i) {
             const auto prefix = "distributed.ranks[" + std::to_string(i) + "]";
-            const auto& r     = table(ranks[i], prefix, {"rank", "node", "device"});
-            out.ranks.push_back({required_number(r, "rank", prefix),
-                                 required_number(r, "node", prefix),
-                                 static_cast<int>(number(r, "device", prefix, 0, INT_MAX))});
+            const auto& r     = table(ranks[i], prefix,
+                                      {"rank", "node", "device", "fabric_domain_id",
+                                       "local_clique_id"});
+            out.ranks.push_back(DeploymentRank{
+                .rank             = required_number(r, "rank", prefix),
+                .node             = required_number(r, "node", prefix),
+                .device           = static_cast<int>(number(r, "device", prefix, 0, INT_MAX)),
+                .fabric_domain_id = number(r, "fabric_domain_id", prefix, 0),
+                .local_clique_id  = number(r, "local_clique_id", prefix, 0)});
         }
         try {
             validate_deployment(out);

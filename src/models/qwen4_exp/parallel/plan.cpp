@@ -279,7 +279,7 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
     stage_layers.reserve(o.pp);
     std::uint32_t ple_stage = 0;
     for (std::uint32_t s = 0; s < o.pp; ++s) {
-        const auto range = partition_pipeline_layers(total_layers, o.pp, s);
+        const auto range = partition_pipeline_layers(total_layers, o.pp, s, o.stage_layers);
         stage_layers.push_back({range.begin, range.begin + range.size});
         if (range.begin <= c.ple.layer && c.ple.layer < range.begin + range.size) ple_stage = s;
     }

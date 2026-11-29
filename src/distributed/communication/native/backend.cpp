@@ -245,7 +245,7 @@ public:
     }
 
     void enqueue(const CollectiveCall& call, const void* source, void* destination,
-                 CudaExecutionView cuda) override {
+                 CudaExecutionView cuda, CommExecutionHint = {}) override {
         const auto bytes = call.count * dtype_size(call.dtype);
         native::Operation op;
         op.kind      = static_cast<unsigned>(call.operation);
@@ -281,7 +281,8 @@ public:
         submit(op, cuda);
     }
 
-    void exchange(std::span<const PeerTransfer> transfers, CudaExecutionView cuda) override {
+    void exchange(std::span<const PeerTransfer> transfers, CudaExecutionView cuda,
+                  CommExecutionHint = {}) override {
         if (transfers.empty()) return;
         if (transfers.size() != 1 || transfers[0].peer != 1 - rank_)
             throw std::invalid_argument("native peer exchange requires one entry for its peer");
@@ -298,7 +299,8 @@ public:
         submit(op, cuda);
     }
 
-    void variable_all_to_all(const DeviceVarlenAllToAll& desc, CudaExecutionView cuda) override {
+    void variable_all_to_all(const DeviceVarlenAllToAll& desc, CudaExecutionView cuda,
+                             CommExecutionHint = {}) override {
         if (!links_[1] || !links_[1]->rails())
             throw std::logic_error("native variable_all_to_all link is not prepared");
         const unsigned remote = 1U - rank_;

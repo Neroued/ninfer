@@ -18,9 +18,11 @@ struct ParallelCoordinate {
 };
 
 struct ParallelOptions {
-    // dp counts full-model replicas; adp counts attention DP owners within a replica.
+    // dp counts full-model replicas; adp counts attention DP owners within a replica (adp | tp).
     std::uint32_t tp = 1, ep = 1, dp = 1, pp = 1, adp = 1;
-    friend bool operator==(ParallelOptions, ParallelOptions) noexcept = default;
+    // Optional explicit per-stage layer counts for weighted pipeline partitioning (empty = balanced).
+    std::vector<std::uint32_t> stage_layers;
+    friend bool operator==(const ParallelOptions&, const ParallelOptions&) noexcept = default;
 };
 
 struct DeploymentNode {
@@ -38,6 +40,9 @@ struct DeploymentNode {
 struct DeploymentRank {
     std::uint32_t rank = 0, node = 0;
     int device = 0;
+    // Optional intra-node hierarchical locality hints (baseboard / switch domain & direct-link clique).
+    std::uint32_t fabric_domain_id = 0;
+    std::uint32_t local_clique_id  = 0;
 };
 
 struct DeploymentOptions {

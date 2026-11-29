@@ -181,6 +181,26 @@ InterconnectTier ExecutionTopology::group_interconnect_tier(GroupId id) const {
     return worst;
 }
 
+GroupFabricProfile ExecutionTopology::group_fabric_profile(GroupId id,
+                                                           std::uint32_t compute_units) const {
+    const auto& g = group(id);
+    GroupFabricProfile out;
+    out.compute_units = compute_units;
+    out.worst_tier    = group_interconnect_tier(id);
+    std::set<std::pair<std::uint32_t, std::uint32_t>> domains_seen;
+    std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> cliques_seen;
+    for (auto member : g.members) {
+        const auto& r = rank(member);
+        domains_seen.emplace(r.node, r.fabric_domain_id);
+        cliques_seen.emplace(r.node, r.fabric_domain_id, r.local_clique_id);
+    }
+    out.fabric_domain_count =
+        static_cast<std::uint32_t>(std::max<std::size_t>(1, domains_seen.size()));
+    out.local_clique_count =
+        static_cast<std::uint32_t>(std::max<std::size_t>(1, cliques_seen.size()));
+    return out;
+}
+
 std::uint64_t ExecutionTopology::compute_digest() const noexcept {
     std::uint64_t hash = 14695981039346656037ULL;
     fnv_mix(hash, output_rank);
@@ -196,6 +216,8 @@ std::uint64_t ExecutionTopology::compute_digest() const noexcept {
         }
         fnv_mix(hash, r.interconnect_domain);
         fnv_mix(hash, r.has_explicit_fabric ? 1ULL : 0ULL);
+        fnv_mix(hash, r.fabric_domain_id);
+        fnv_mix(hash, r.local_clique_id);
     }
     fnv_mix(hash, groups.size());
     for (const auto& g : groups) {
@@ -248,7 +270,9 @@ void ExecutionTopology::validate(const DeploymentOptions& deployment) const {
 
     for (const auto& expected : deployment.ranks) {
         const auto& actual = rank(expected.rank);
-        if (actual.node != expected.node || actual.device != expected.device)
+        if (actual.node != expected.node || actual.device != expected.device ||
+            actual.fabric_domain_id != expected.fabric_domain_id ||
+            actual.local_clique_id != expected.local_clique_id)
             throw std::invalid_argument("topology differs from deployed rank placement");
         const auto local =
             std::count_if(deployment.ranks.begin(), deployment.ranks.end(), [&](const auto& r) {
@@ -432,6 +456,8 @@ ExecutionTopology build_cluster_topology(const DeploymentOptions& deployment,
         id.adp                 = {adp_rank, p.adp};
         id.has_explicit_fabric = node->interconnect_domain.has_value();
         id.interconnect_domain = node->interconnect_domain.value_or(node->id);
+        id.fabric_domain_id    = dr.fabric_domain_id;
+        id.local_clique_id     = dr.local_clique_id;
         topology.ranks[r]      = id;
     }
 

@@ -38,6 +38,12 @@ void validate_parallel_geometry(const ParallelOptions& p, std::size_t world_size
         if (p.ep % p.tp != 0 || p.dp % (p.ep / p.tp) != 0)
             fail("cross-replica parallel.ep must be a multiple of parallel.tp and divide dp * tp");
     }
+    if (!p.stage_layers.empty()) {
+        if (p.stage_layers.size() != p.pp)
+            fail("parallel.stage_layers length must equal parallel.pp");
+        for (auto count : p.stage_layers)
+            if (!count) fail("parallel.stage_layers entries must be positive");
+    }
 }
 
 void validate_deployment(const DeploymentOptions& options) {

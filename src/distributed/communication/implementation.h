@@ -28,14 +28,23 @@ public:
     virtual void connect(std::span<const CommunicationPreparation>,
                          std::chrono::steady_clock::time_point) {}
 
-    [[nodiscard]] virtual std::size_t warmup_bytes() const noexcept                    = 0;
-    virtual void warmup(MemorySpan workspace, CudaExecutionView)                       = 0;
-    virtual void enqueue(const CollectiveCall&, const void*, void*, CudaExecutionView) = 0;
-    virtual void exchange(std::span<const PeerTransfer>, CudaExecutionView)            = 0;
-    virtual void variable_all_to_all(const DeviceVarlenAllToAll&, CudaExecutionView) {
+    [[nodiscard]] virtual std::size_t warmup_bytes() const noexcept = 0;
+    virtual void warmup(MemorySpan workspace, CudaExecutionView)    = 0;
+    virtual void enqueue(const CollectiveCall&, const void*, void*, CudaExecutionView,
+                         CommExecutionHint = {})                    = 0;
+    virtual void exchange(std::span<const PeerTransfer>, CudaExecutionView,
+                          CommExecutionHint = {})                   = 0;
+    virtual void variable_all_to_all(const DeviceVarlenAllToAll&, CudaExecutionView,
+                                     CommExecutionHint = {}) {
         throw std::logic_error("communication backend does not support variable_all_to_all");
     }
-    virtual void check()                                                               = 0;
+    [[nodiscard]] virtual GroupFabricProfile
+    fabric_profile_override(GroupFabricProfile base) const noexcept {
+        return base;
+    }
+    virtual void register_window(SymmetricWindowHandle) {}
+    virtual void unregister_window(SymmetricWindowHandle) noexcept {}
+    virtual void check() = 0;
 
     // Skipping an entire captured call on all participants preserves transport ordering.
     [[nodiscard]] virtual bool supports_graph_gating() const noexcept { return false; }

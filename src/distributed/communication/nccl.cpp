@@ -249,7 +249,7 @@ public:
     }
 
     void enqueue(const CollectiveCall& call, const void* source, void* destination,
-                 CudaExecutionView execution) override {
+                 CudaExecutionView execution, CommExecutionHint = {}) override {
         const auto dtype = data_type(call.dtype);
         if (!dtype) throw std::invalid_argument("NCCL does not support the collective dtype");
         const auto reduction = call.reduction == Reduction::Sum ? ncclSum : ncclMax;
@@ -277,7 +277,8 @@ public:
         ready(result, std::chrono::steady_clock::time_point::max());
     }
 
-    void exchange(std::span<const PeerTransfer> transfers, CudaExecutionView execution) override {
+    void exchange(std::span<const PeerTransfer> transfers, CudaExecutionView execution,
+                  CommExecutionHint = {}) override {
         if (transfers.empty()) return;
         check_nccl(ncclGroupStart(), "NCCL group start");
         ncclResult_t failure = ncclSuccess;
@@ -296,8 +297,8 @@ public:
         ready(result, std::chrono::steady_clock::time_point::max());
     }
 
-    void variable_all_to_all(const DeviceVarlenAllToAll& desc,
-                             CudaExecutionView execution) override {
+    void variable_all_to_all(const DeviceVarlenAllToAll& desc, CudaExecutionView execution,
+                             CommExecutionHint = {}) override {
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(execution.stream(), &capture));
         if (capture != cudaStreamCaptureStatusNone)

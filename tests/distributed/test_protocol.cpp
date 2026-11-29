@@ -201,9 +201,11 @@ public:
 
     void warmup(MemorySpan, CudaExecutionView) override {}
 
-    void enqueue(const dist::CollectiveCall&, const void*, void*, CudaExecutionView) override {}
+    void enqueue(const dist::CollectiveCall&, const void*, void*, CudaExecutionView,
+                 dist::CommExecutionHint) override {}
 
-    void exchange(std::span<const dist::PeerTransfer>, CudaExecutionView) override {}
+    void exchange(std::span<const dist::PeerTransfer>, CudaExecutionView,
+                  dist::CommExecutionHint) override {}
 
     void check() override {}
 

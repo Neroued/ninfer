@@ -270,6 +270,7 @@ struct Group::Impl {
     CommunicationContext* owner;
     std::uint32_t rank;
     Device device;
+    GroupFabricProfile fabric_profile;
     std::shared_ptr<std::atomic<bool>> stop;
     State state = State::Created;
     GroupRequirements requirements;
@@ -277,11 +278,22 @@ struct Group::Impl {
     bool graph_gating = false;
     std::vector<BackendState> backends;
     CommunicationGraphWork* capture = nullptr;
+    std::uint64_t next_window_id    = 1;
+    std::vector<SymmetricWindowHandle> windows;
+
+    void clear_windows() noexcept {
+        for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+            for (auto& route : backends) route.implementation->unregister_window(*it);
+        }
+        windows.clear();
+    }
 };
 
 Group::Group(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
-Group::~Group() = default;
+Group::~Group() {
+    if (impl_) impl_->clear_windows();
+}
 
 GroupId Group::id() const noexcept { return impl_->description.id; }
 
@@ -293,6 +305,38 @@ StreamDomain Group::stream_domain() const noexcept { return impl_->description.s
 
 Device Group::device() const noexcept { return impl_->device; }
 
+GroupFabricProfile Group::fabric_profile() const noexcept { return impl_->fabric_profile; }
+
+SymmetricWindowHandle Group::register_window(MemorySpan local_span) const {
+    auto& p = *impl_;
+    if (p.state != Impl::State::Ready && p.state != Impl::State::Connected)
+        throw std::logic_error("communication group must be connected before registering window");
+    if (!local_span.data || !local_span.bytes || local_span.device != p.device)
+        throw std::invalid_argument("symmetric window requires non-empty buffer on group device");
+    const SymmetricWindowHandle handle{p.next_window_id++, local_span};
+    std::size_t registered = 0;
+    try {
+        for (auto& route : p.backends) {
+            route.implementation->register_window(handle);
+            ++registered;
+        }
+    } catch (...) {
+        while (registered > 0) p.backends[--registered].implementation->unregister_window(handle);
+        throw;
+    }
+    p.windows.push_back(handle);
+    return handle;
+}
+
+void Group::unregister_window(SymmetricWindowHandle handle) const noexcept {
+    if (!handle || !impl_) return;
+    auto& p  = *impl_;
+    auto it  = std::find(p.windows.begin(), p.windows.end(), handle);
+    if (it == p.windows.end()) return;
+    for (auto& route : p.backends) route.implementation->unregister_window(handle);
+    p.windows.erase(it);
+}
+
 CommunicationStatistics Group::statistics() const {
     CommunicationStatistics out{id(), size(), {}};
     for (const auto& route : impl_->backends) out.backends.push_back(route.statistics);
@@ -300,7 +344,7 @@ CommunicationStatistics Group::statistics() const {
 }
 
 void Group::enqueue(const CollectiveCall& call, const void* source, void* destination,
-                    CudaExecutionView execution) const {
+                    CudaExecutionView execution, CommExecutionHint hint) const {
     auto& p = *impl_;
     p.ready(execution);
     if (!source || !destination ||
@@ -315,11 +359,12 @@ void Group::enqueue(const CollectiveCall& call, const void* source, void* destin
         return;
     }
     auto& route = p.select(call);
-    route.implementation->enqueue(call, source, destination, execution);
+    route.implementation->enqueue(call, source, destination, execution, hint);
     p.observe(route, static_cast<std::size_t>(call.operation), call.count * dtype_size(call.dtype));
 }
 
-void Group::exchange(std::span<const PeerTransfer> transfers, CudaExecutionView execution) const {
+void Group::exchange(std::span<const PeerTransfer> transfers, CudaExecutionView execution,
+                     CommExecutionHint hint) const {
     auto& p = *impl_;
     p.ready(execution);
     if (transfers.empty()) return;
@@ -350,15 +395,15 @@ void Group::exchange(std::span<const PeerTransfer> transfers, CudaExecutionView 
                     "peer receive buffers must be disjoint from sends and other receives");
     if (!p.routing.peers) throw std::logic_error("peer transfer has no prepared backend");
     auto& route = p.backend(*p.routing.peers);
-    route.implementation->exchange(transfers, execution);
+    route.implementation->exchange(transfers, execution, hint);
     for (const auto& item : transfers) {
         if (item.send.bytes) p.observe(route, 4, item.send.bytes);
         if (item.receive.bytes) p.observe(route, 5, item.receive.bytes);
     }
 }
 
-void Group::variable_all_to_all(const DeviceVarlenAllToAll& desc,
-                                CudaExecutionView execution) const {
+void Group::variable_all_to_all(const DeviceVarlenAllToAll& desc, CudaExecutionView execution,
+                                CommExecutionHint hint) const {
     auto& p = *impl_;
     p.ready(execution);
     if (size() <= 1) return;
@@ -375,7 +420,7 @@ void Group::variable_all_to_all(const DeviceVarlenAllToAll& desc,
     if (desc.max_peer_receive_bytes && !desc.recv_base)
         throw std::invalid_argument("variable_all_to_all recv_base is null for non-zero max_recv");
     auto& route = p.backend(*p.routing.variable_all_to_all);
-    route.implementation->variable_all_to_all(desc, execution);
+    route.implementation->variable_all_to_all(desc, execution, hint);
     p.observe(route, 4, 0);
     p.observe(route, 5, 0);
 }
@@ -434,12 +479,14 @@ CommunicationContext::CommunicationContext(const DeviceContext& device,
         if (std::find(description.members.begin(), description.members.end(), rank) ==
             description.members.end())
             continue;
-        auto group_impl         = std::make_unique<Group::Impl>();
-        group_impl->description = description;
-        group_impl->owner       = this;
-        group_impl->rank        = description.index(rank);
-        group_impl->device      = device.device();
-        group_impl->stop        = impl_->stop;
+        auto group_impl            = std::make_unique<Group::Impl>();
+        group_impl->description    = description;
+        group_impl->owner          = this;
+        group_impl->rank           = description.index(rank);
+        group_impl->device         = device.device();
+        group_impl->fabric_profile = topology.group_fabric_profile(
+            description.id, static_cast<std::uint32_t>(device.multiprocessor_count()));
+        group_impl->stop           = impl_->stop;
         impl_->groups.push_back(std::unique_ptr<Group>(new Group(std::move(group_impl))));
     }
 }
@@ -598,6 +645,10 @@ void CommunicationContext::connect(std::span<const CommunicationPreparation> pee
             route.implementation->connect(peers, deadline);
             warmup_bytes = std::max(warmup_bytes, route.implementation->warmup_bytes());
         }
+        p.fabric_profile.supports_symmetric_window  = true;
+        p.fabric_profile.supports_device_varlen_a2a = p.routing.variable_all_to_all.has_value();
+        for (const auto& route : p.backends)
+            p.fabric_profile = route.implementation->fabric_profile_override(p.fabric_profile);
         p.state = Group::Impl::State::Connected;
     }
     ctx.warmup = DeviceBuffer(ctx.device.device(), warmup_bytes);
@@ -647,6 +698,7 @@ void CommunicationContext::abort() noexcept {
     request_stop();
     impl_->native_progress.stop();
     for (auto& group : impl_->groups) {
+        group->impl_->clear_windows();
         for (auto& route : group->impl_->backends) route.implementation->abort();
         group->impl_->state = Group::Impl::State::Closed;
     }
@@ -654,6 +706,7 @@ void CommunicationContext::abort() noexcept {
 
 void CommunicationContext::close(std::chrono::steady_clock::time_point deadline) {
     for (auto& group : impl_->groups) {
+        group->impl_->clear_windows();
         for (auto& route : group->impl_->backends) route.implementation->close(deadline);
         group->impl_->state = Group::Impl::State::Closed;
     }

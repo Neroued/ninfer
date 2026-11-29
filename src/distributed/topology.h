@@ -47,6 +47,24 @@ struct GroupDescription {
     friend bool operator==(const GroupDescription&, const GroupDescription&) = default;
 };
 
+struct GroupFabricProfile {
+    std::uint32_t fabric_domain_count = 1; // Distinct (node, fabric_domain_id) domains spanned
+    std::uint32_t local_clique_count  = 1; // Distinct (node, fabric_domain_id, local_clique_id) cliques
+    std::uint32_t compute_units       = 0; // Local device SM / CU count
+    InterconnectTier worst_tier       = InterconnectTier::IntraDevice;
+    double ag_rs_busbw_gbps           = 0.0; // Steady-state structured collective bus bandwidth
+    double flat_a2a_busbw_gbps        = 0.0; // Steady-state flat A2A bus bandwidth
+    bool supports_symmetric_window    = false;
+    bool supports_device_varlen_a2a   = false;
+    bool supports_zero_cu_ce          = false;
+
+    [[nodiscard]] double a2a_to_ag_bw_ratio() const noexcept {
+        return ag_rs_busbw_gbps > 0.0 ? flat_a2a_busbw_gbps / ag_rs_busbw_gbps : 1.0;
+    }
+
+    friend bool operator==(const GroupFabricProfile&, const GroupFabricProfile&) noexcept = default;
+};
+
 struct RankIdentity {
     RankId rank        = 0;
     std::uint32_t node = 0, local_rank = 0;
@@ -54,6 +72,9 @@ struct RankIdentity {
     ParallelCoordinate tp, ep, dp, pp, adp;
     std::uint32_t interconnect_domain = 0;
     bool has_explicit_fabric          = false;
+    // Intra-node hierarchical fabric locality (e.g. baseboard / switch domain and direct-link clique).
+    std::uint32_t fabric_domain_id = 0;
+    std::uint32_t local_clique_id  = 0;
 
     friend bool operator==(const RankIdentity&, const RankIdentity&) noexcept = default;
 };
@@ -123,6 +144,8 @@ struct ExecutionTopology {
 
     [[nodiscard]] InterconnectTier interconnect_tier(RankId a, RankId b) const;
     [[nodiscard]] InterconnectTier group_interconnect_tier(GroupId) const;
+    [[nodiscard]] GroupFabricProfile
+    group_fabric_profile(GroupId, std::uint32_t compute_units = 0) const;
 
     // Deterministic digest over ranks, replicas, stage layers, domains, groups, and roles.
     [[nodiscard]] std::uint64_t compute_digest() const noexcept;

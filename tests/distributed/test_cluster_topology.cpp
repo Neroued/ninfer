@@ -263,6 +263,58 @@ void test_dual_spark_and_negative_validation() {
                    "non-divisor cross-replica EP must be rejected");
     require_throws([] { validate_parallel_geometry({.tp = 4, .ep = 3, .dp = 1, .pp = 1, .adp = 1}, 4); },
                    "non-divisor intra-replica EP must be rejected");
+    require_throws(
+        [] {
+            validate_parallel_geometry(
+                {.tp = 1, .ep = 1, .dp = 1, .pp = 2, .adp = 1, .stage_layers = {10, 10, 10}}, 2);
+        },
+        "stage_layers length != pp must be rejected");
+    require_throws(
+        [] {
+            validate_parallel_geometry(
+                {.tp = 1, .ep = 1, .dp = 1, .pp = 2, .adp = 1, .stage_layers = {10, 0}}, 2);
+        },
+        "zero stage_layers entry must be rejected");
+}
+
+void test_hierarchical_fabric_profile_and_weighted_stages() {
+    // Single-node 16-GPU dual-baseboard (2 fabric domains x 2 4-GPU cliques = 4 cliques)
+    // running 2x8 decoupled DP16+EP8: each EP8 group stays on 1 baseboard (fabric_domain_count=1,
+    // local_clique_count=2), while a 16-rank EP16 group spans 2 baseboards and 4 cliques.
+    auto dep16 = make_deployment({.tp = 1, .ep = 8, .dp = 16, .pp = 1, .adp = 1}, 1, 16);
+    for (auto& r : dep16.ranks) {
+        r.fabric_domain_id = r.rank / 8;
+        r.local_clique_id  = (r.rank % 8) / 4;
+    }
+    auto topo = dist::build_cluster_topology(dep16);
+    dist::add_standard_roles(topo, {.include_expert = true});
+    topo.validate(dep16);
+    require(topo.domains.size() == 2 && topo.domains[0].coupled_ep && topo.domains[1].coupled_ep,
+            "16-GPU dp16+ep8 must form 2 decoupled 8-GPU domains");
+    const auto ep0 = topo.role_group("expert", 0);
+    const auto ep1 = topo.role_group("expert", 8);
+    require(ep0 && ep1 && *ep0 != *ep1, "each 8-GPU domain must have its own EP8 group");
+    const auto prof0 = topo.group_fabric_profile(*ep0, 20);
+    require(prof0.fabric_domain_count == 1 && prof0.local_clique_count == 2 &&
+                prof0.compute_units == 20 && prof0.worst_tier == dist::InterconnectTier::IntraNode,
+            "single-baseboard EP8 fabric profile mismatch");
+    verify_wire_roundtrip(dep16, topo);
+
+    // 16-rank single EP16 group across both baseboards -> 2 fabric domains, 4 cliques.
+    auto dep_ep16 = dep16;
+    dep_ep16.parallel.ep = 16;
+    auto topo16          = dist::build_cluster_topology(dep_ep16);
+    dist::add_standard_roles(topo16, {.include_expert = true});
+    const auto ep_all = topo16.role_group("expert", 0);
+    require(ep_all.has_value(), "EP16 group missing");
+    const auto prof_all = topo16.group_fabric_profile(*ep_all, 20);
+    require(prof_all.fabric_domain_count == 2 && prof_all.local_clique_count == 4,
+            "dual-baseboard EP16 fabric profile mismatch");
+    verify_wire_roundtrip(dep_ep16, topo16);
+
+    // Weighted stage_layers arithmetic validation.
+    validate_parallel_geometry(
+        {.tp = 1, .ep = 1, .dp = 1, .pp = 4, .adp = 1, .stage_layers = {10, 11, 11, 10}}, 4);
 }
 
 } // namespace
@@ -272,6 +324,7 @@ int main() {
         test_8gpu_coupled_ep_and_stream_isolation();
         test_16gpu_cross_node_locality_and_pp_dp();
         test_dual_spark_and_negative_validation();
+        test_hierarchical_fabric_profile_and_weighted_stages();
         std::cout << "PASS cluster topology & stream-domain isolation\n";
         return 0;
     } catch (const std::exception& error) {

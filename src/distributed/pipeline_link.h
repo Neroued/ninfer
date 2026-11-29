@@ -53,6 +53,16 @@ public:
                                                       std::span<const MemorySpan> fields,
                                                       CudaExecutionView consumer);
 
+    // Zero-copy direct send/receive hooks for contiguous payloads (skips link staging copies;
+    // hints Copy Engine / Direct-IPC when supported by the underlying Group backend).
+    // Caller must keep `payload` immutable/live until `retired(transfer)` returns true.
+    [[nodiscard]] std::optional<Transfer> try_send_direct(std::uint64_t sequence,
+                                                          ConstMemorySpan payload,
+                                                          CudaExecutionView producer);
+    [[nodiscard]] std::optional<Transfer> try_receive_direct(std::uint64_t sequence,
+                                                             MemorySpan payload,
+                                                             CudaExecutionView consumer);
+
     [[nodiscard]] bool available() const;
     [[nodiscard]] bool retired(Transfer) const;
     void drain() const;

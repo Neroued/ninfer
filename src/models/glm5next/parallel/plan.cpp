@@ -204,7 +204,7 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
 
     std::vector<distributed::StageLayerRange> stage_layers(o.pp);
     for (std::uint32_t stage = 0; stage < o.pp; ++stage) {
-        const auto r        = partition_pipeline_layers(total_layers, o.pp, stage);
+        const auto r        = partition_pipeline_layers(total_layers, o.pp, stage, o.stage_layers);
         stage_layers[stage] = {r.begin, r.begin + r.size};
     }
 

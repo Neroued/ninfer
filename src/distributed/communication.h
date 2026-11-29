@@ -153,6 +153,28 @@ struct PeerTransfer {
     MemorySpan receive;
 };
 
+// Optional execution budget hint for communication backends (zero-overhead default).
+// Backends on low-CU or CE-capable devices may honor max_ctas / prefer_copy_engine directly.
+struct CommExecutionHint {
+    std::uint32_t max_ctas  = 0;     // 0 = backend automatic; >0 = cap SM/CU usage under overlap
+    bool prefer_copy_engine = false; // Prefer 0-CU Copy Engine when backend supports it
+    friend bool operator==(CommExecutionHint, CommExecutionHint) noexcept = default;
+};
+
+// Pre-registered symmetric device window handle (abstracts Direct-IPC / CUDA IPC / RDMA MR)
+// so Graph capture/replay performs zero runtime address lookup.
+struct SymmetricWindowHandle {
+    std::uint64_t id = 0;
+    MemorySpan local{};
+
+    [[nodiscard]] explicit operator bool() const noexcept { return id != 0; }
+    friend bool operator==(const SymmetricWindowHandle& a,
+                           const SymmetricWindowHandle& b) noexcept {
+        return a.id == b.id && a.local.data == b.local.data && a.local.bytes == b.local.bytes &&
+               a.local.device == b.local.device;
+    }
+};
+
 // Checks agreement before entering any backend connection or device work.
 void validate_communication_preparation(const ExecutionTopology&,
                                         std::span<const CommunicationPreparation>);
@@ -171,24 +193,65 @@ public:
     [[nodiscard]] std::uint32_t size() const noexcept;
     [[nodiscard]] StreamDomain stream_domain() const noexcept;
     [[nodiscard]] Device device() const noexcept;
+    [[nodiscard]] GroupFabricProfile fabric_profile() const noexcept;
     [[nodiscard]] CommunicationStatistics statistics() const;
     [[nodiscard]] bool supports_graph_gating() const noexcept;
     [[nodiscard]] CommunicationGraphWork captured_work() const;
     void record_graph(CommunicationGraphWork&, const std::function<void()>&) const;
     void replayed(const CommunicationGraphWork&) const noexcept;
+    // Pre-registers a symmetric device buffer window for Graph-safe zero-lookup communication.
+    [[nodiscard]] SymmetricWindowHandle register_window(MemorySpan local_span) const;
+    void unregister_window(SymmetricWindowHandle) const noexcept;
     // All mutually dependent sends/receives are enqueued together, with one entry per peer.
     // Receive buffers are disjoint from all send buffers and from other receives.
-    void exchange(std::span<const PeerTransfer>, CudaExecutionView) const;
-    // Device-driven variable-length All-to-All across group peers (L2 baseline contract,
-    // CUDA-Graph-capturable; zero-byte sends transmit zero payload bytes on the wire).
-    void variable_all_to_all(const DeviceVarlenAllToAll&, CudaExecutionView) const;
-    void enqueue(const CollectiveCall&, const void* source, void* destination,
-                 CudaExecutionView) const;
+    void exchange(std::span<const PeerTransfer>, CudaExecutionView,
+                  CommExecutionHint = {}) const;
+    // Device-driven variable-length All-to-All across group peers (Graph-capturable;
+    // zero-byte sends transmit zero payload bytes on the wire; zero 64-bit/P2P atomic contract).
+    void variable_all_to_all(const DeviceVarlenAllToAll&, CudaExecutionView,
+                             CommExecutionHint = {}) const;
+    void enqueue(const CollectiveCall&, const void* source, void* destination, CudaExecutionView,
+                 CommExecutionHint = {}) const;
 private:
     friend class CommunicationContext;
     struct Impl;
     explicit Group(std::unique_ptr<Impl>);
     std::unique_ptr<Impl> impl_;
+};
+
+// RAII owner for a Group::register_window handle.
+class ScopedSymmetricWindow {
+public:
+    ScopedSymmetricWindow() noexcept = default;
+    ScopedSymmetricWindow(const Group& group, MemorySpan local_span)
+        : group_(&group), handle_(group.register_window(local_span)) {}
+    ~ScopedSymmetricWindow() noexcept { reset(); }
+    ScopedSymmetricWindow(const ScopedSymmetricWindow&)            = delete;
+    ScopedSymmetricWindow& operator=(const ScopedSymmetricWindow&) = delete;
+    ScopedSymmetricWindow(ScopedSymmetricWindow&& other) noexcept
+        : group_(std::exchange(other.group_, nullptr)),
+          handle_(std::exchange(other.handle_, SymmetricWindowHandle{})) {}
+    ScopedSymmetricWindow& operator=(ScopedSymmetricWindow&& other) noexcept {
+        if (this != &other) {
+            reset();
+            group_  = std::exchange(other.group_, nullptr);
+            handle_ = std::exchange(other.handle_, SymmetricWindowHandle{});
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (group_ && handle_) group_->unregister_window(handle_);
+        group_  = nullptr;
+        handle_ = {};
+    }
+
+    [[nodiscard]] SymmetricWindowHandle handle() const noexcept { return handle_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return bool(handle_); }
+
+private:
+    const Group* group_           = nullptr;
+    SymmetricWindowHandle handle_ = {};
 };
 
 class CommunicationContext {

@@ -119,6 +119,40 @@ PpStageLink::try_receive(std::uint64_t sequence, std::span<const MemorySpan> fie
     return submitted(sequence);
 }
 
+std::optional<PpStageLink::Transfer>
+PpStageLink::try_send_direct(std::uint64_t sequence, ConstMemorySpan payload,
+                             CudaExecutionView producer) {
+    if (group_.rank() != 0 || producer.device() != group_.device())
+        throw std::invalid_argument("invalid direct pipeline send endpoint");
+    if (!payload.data || !payload.bytes || payload.device != group_.device())
+        throw std::invalid_argument("invalid direct pipeline send payload");
+    auto* slot = reserve(sequence, payload.bytes);
+    if (!slot) return std::nullopt;
+    slot->copied.record(producer.stream());
+    slot->copied.wait(transfer_.stream());
+    const PeerTransfer tx{1U, payload, {}};
+    group_.exchange({&tx, 1}, transfer_, CommExecutionHint{.prefer_copy_engine = true});
+    slot->transferred.record(transfer_.stream());
+    return submitted(sequence);
+}
+
+std::optional<PpStageLink::Transfer>
+PpStageLink::try_receive_direct(std::uint64_t sequence, MemorySpan payload,
+                                CudaExecutionView consumer) {
+    if (group_.rank() != 1 || consumer.device() != group_.device())
+        throw std::invalid_argument("invalid direct pipeline receive endpoint");
+    if (!payload.data || !payload.bytes || payload.device != group_.device())
+        throw std::invalid_argument("invalid direct pipeline receive payload");
+    auto* slot = reserve(sequence, payload.bytes);
+    if (!slot) return std::nullopt;
+    const PeerTransfer rx{0U, {}, payload};
+    group_.exchange({&rx, 1}, transfer_, CommExecutionHint{.prefer_copy_engine = true});
+    slot->transferred.record(transfer_.stream());
+    slot->transferred.wait(consumer.stream());
+    slot->copied.record(consumer.stream());
+    return submitted(sequence);
+}
+
 bool PpStageLink::retired(Transfer transfer) const {
     if (transfer.link_ != this || transfer.slot_ >= slots_.size())
         throw std::invalid_argument("pipeline transfer receipt belongs to another link");

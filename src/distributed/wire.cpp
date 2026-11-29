@@ -129,6 +129,8 @@ void encode(Encoder& out, const RankIdentity& r) {
     }
     out.u32(r.interconnect_domain);
     out.boolean(r.has_explicit_fabric);
+    out.u32(r.fabric_domain_id);
+    out.u32(r.local_clique_id);
 }
 
 RankIdentity decode_rank_identity(Decoder& in) {
@@ -143,6 +145,8 @@ RankIdentity decode_rank_identity(Decoder& in) {
     }
     r.interconnect_domain = in.u32();
     r.has_explicit_fabric = in.boolean();
+    r.fabric_domain_id    = in.u32();
+    r.local_clique_id     = in.u32();
     return r;
 }
 
@@ -196,7 +200,7 @@ ExecutionTopology decode_topology(Decoder& in) {
     ExecutionTopology out;
     out.plan        = in.u64();
     out.output_rank = in.u32();
-    out.ranks.resize(in.count(61));
+    out.ranks.resize(in.count(69));
     for (auto& r : out.ranks) r = decode_rank_identity(in);
     out.groups.resize(in.count(14));
     for (auto& g : out.groups) {

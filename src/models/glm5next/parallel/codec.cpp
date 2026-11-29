@@ -18,10 +18,9 @@ ExecutionCodec::ExecutionCodec(const ModelDefinition& definition,
                 {}} {
     const auto& identity = topology.rank(rank.rank);
     const auto& rep      = topology.replica_of(identity.rank);
-    rank_                = identity.tp.rank;
-    ranks_               = rep.tp_size;
-    replica_id_          = rep.replica_id;
-    contract_.ranks      = ranks_;
+    vision_transport_    = {identity.tp.rank, rep.tp_size, rep.replica_id,
+                            rank.vision_max_features};
+    contract_.ranks      = rep.tp_size;
     contract_.decode_routes = make_decode_routes(rank.shape, *contract_.batches);
     scope_.result_owner     = rep.output_rank;
     scope_.owners           = rep.ranks;
@@ -82,7 +81,7 @@ void ExecutionCodec::encode_work(wire::Encoder& out, const Work& w, distributed:
 }
 
 Work ExecutionCodec::decode_work(wire::Decoder& in) const {
-    return glm5next::decode_work(in, inputs_);
+    return glm5next::decode_work(in, vision_transport_.bindings());
 }
 
 void ExecutionCodec::encode_commit(wire::Encoder& out, const Commit& c,

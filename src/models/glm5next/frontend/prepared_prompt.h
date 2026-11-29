@@ -1,11 +1,15 @@
 #pragma once
 
 #include "models/common/context/prefix.h"
+#include "models/common/frontend/prefix_identity.h"
 #include "models/glm5next/frontend/frontend.h"
 #include "models/glm5next/frontend/output.h"
-#include "models/glm5next/prefix_identity.h"
 
 namespace ninfer::models::glm5next {
+
+using models::frontend::InputPrefixView;
+using models::frontend::MediaInputIdentity;
+using models::frontend::complete_input_frontier;
 
 struct PromptIdentity {
     bool reusable = true;

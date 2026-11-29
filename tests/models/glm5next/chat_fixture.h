@@ -2,7 +2,7 @@
 
 #include "ninfer/types.h"
 #include "models/common/context/prefix.h"
-#include "models/glm5next/prefix_identity.h"
+#include "models/glm5next/frontend/prepared_prompt.h"
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>

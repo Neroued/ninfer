@@ -1,9 +1,9 @@
-#include "models/glm5next/prefix_identity.h"
+#include "models/common/frontend/prefix_identity.h"
 
 #include <cmath>
 #include <stdexcept>
 
-namespace ninfer::models::glm5next {
+namespace ninfer::models::frontend {
 namespace {
 
 void validate(InputPrefixView input) {
@@ -36,4 +36,4 @@ bool complete_input_frontier(InputPrefixView input, std::size_t frontier) {
     return true;
 }
 
-} // namespace ninfer::models::glm5next
+} // namespace ninfer::models::frontend

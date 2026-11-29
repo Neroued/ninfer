@@ -130,10 +130,8 @@ ExecutionCodec::ExecutionCodec(const ModelDefinition& definition,
                 rank.session.decode_routes} {
     const auto& identity = topology.rank(rank.observation.rank);
     const auto& rep      = topology.replica_of(identity.rank);
-    rank_                = identity.tp.rank;
-    ranks_               = rep.tp_size;
-    replica_id_          = rep.replica_id;
-    max_features_        = rank.session.vision_max_features;
+    vision_transport_    = {identity.tp.rank, rep.tp_size, rep.replica_id,
+                            contract_.vision ? rank.session.vision_max_features : 0U};
     scope_.result_owner  = rep.output_rank;
     scope_.owners        = rep.ranks;
     scope_.validate(topology);
@@ -175,11 +173,11 @@ runtime::protocol::Scope ExecutionCodec::scope(const Work& work,
 
 void ExecutionCodec::encode_work(wire::Encoder& out, const Work& work,
                                  distributed::RankId rank) const {
-    qwen4_exp::encode_work(out, work, inputs_, rank);
+    qwen4_exp::encode_work(out, work, vision_transport_.bindings(), rank);
 }
 
 Work ExecutionCodec::decode_work(wire::Decoder& in) const {
-    return qwen4_exp::decode_work(in, inputs_);
+    return qwen4_exp::decode_work(in, vision_transport_.bindings());
 }
 
 void ExecutionCodec::encode_commit(wire::Encoder& out, const Commit& commit,

@@ -1,24 +1,24 @@
 #pragma once
 
-#include "models/common/token_input.h"
-#include "models/common/batch.h"
-#include "models/common/speculative/round_plan.h"
-
-#include "models/common/context/contract.h"
-#include "models/common/context/directory/history.h"
-#include "models/common/context/directory/state.h"
-#include "models/common/parallel.h"
+#include "models/common/work.h"
 #include "models/glm5next/execution_shape.h"
 #include "models/glm5next/vision/control.h"
-#include "runtime/executor/contract.h"
-
-#include <map>
-#include <variant>
 
 namespace ninfer::models::glm5next {
 
-using StateBindings  = std::map<std::uint32_t, context::StateSelectors>;
-using ContextActions = std::map<std::uint32_t, context::ContextActions>;
+using models::BatchPlan;
+using models::Commit;
+using models::CommitRow;
+using models::ComputeResult;
+using models::ContextActions;
+using models::ContextResult;
+using models::ForwardKind;
+using models::local_actions;
+using models::Result;
+using models::RowResult;
+using models::SampleKind;
+using models::ScoreResult;
+using models::StateBindings;
 
 struct WorkRow {
     runtime::ExecutionMember member;
@@ -34,22 +34,11 @@ struct WorkRow {
     bool sample                     = false;
 };
 
-// Physical rows are owner-contiguous; all public results and decisions retain logical order.
-struct BatchPlan {
-    PhysicalBatchShape shape;
-    std::vector<std::uint32_t> members;
-    std::vector<IndexRange> owners;
-    bool operator==(const BatchPlan&) const = default;
-};
-
 [[nodiscard]] BatchPlan plan_batch(std::span<const WorkRow>, const BatchExecutionPlan&,
                                    bool decode, std::uint32_t bucket_rows = 0);
 
 [[nodiscard]] std::shared_ptr<const speculative::DecodeGraphRoutes>
 make_decode_routes(const ExecutionShape&, const BatchExecutionPlan&);
-
-enum class ForwardKind : std::uint8_t { Prefill, Replay, Ordinary, Control };
-enum class SampleKind : std::uint8_t { None, FirstToken, NextToken };
 
 struct ForwardWork {
     ForwardKind kind  = ForwardKind::Prefill;
@@ -99,41 +88,6 @@ struct Work {
     std::variant<ForwardWork, SpeculativeWork, ContextWork, ScoreWork, ZeroSourceWork> operation;
 };
 
-struct RowResult {
-    std::uint32_t processed = 0;
-    std::vector<TokenId> tokens;
-    std::uint32_t dead_positions = 0, drafts = 0, accepted_drafts = 0;
-    std::vector<float> draft_confidences;
-    std::optional<float> target_top1_probability;
-};
-
-struct ComputeResult {
-    std::vector<RowResult> rows;
-};
-
-struct ContextResult {
-    std::vector<runtime::ContextTransferObservation> transfers;
-};
-
-struct ScoreResult {
-    std::uint32_t processed = 0;
-    std::vector<float> logprobs;
-};
-
-using Result = std::variant<ComputeResult, ContextResult, ScoreResult>;
-
-struct CommitRow {
-    runtime::ExecutionMember member;
-    StateBindings states;
-    std::uint32_t accepted = 0;
-    bool terminal = false, cancelled = false, failed = false;
-};
-
-struct Commit {
-    std::vector<CommitRow> rows;
-    ContextActions actions;
-};
-
 struct ExecutionTypes {
     using Work   = glm5next::Work;
     using Result = glm5next::Result;
@@ -159,7 +113,5 @@ struct WorkContract {
 [[nodiscard]] std::span<const WorkRow> work_rows(const Work&);
 [[nodiscard]] const BatchPlan& work_batch(const Work&);
 void prepare_batch(Work&, const BatchExecutionPlan&);
-[[nodiscard]] const context::ContextActions& local_actions(const ContextActions&,
-                                                           std::uint32_t rank);
 
 } // namespace ninfer::models::glm5next

@@ -1,24 +1,10 @@
 #pragma once
 
-#include "models/common/token_input.h"
-#include "models/common/batch.h"
-#include "models/common/speculative/round_plan.h"
-
-#include "models/common/context/contract.h"
-#include "models/common/context/directory/state.h"
-#include "models/common/context/directory/history.h"
-#include "models/qwen4_exp/execution_shape.h"
 #include "models/common/qwen/vision/control.h"
-#include "ninfer/types.h"
-#include "runtime/contract/resources.h"
-#include "runtime/executor/contract.h"
+#include "models/common/work.h"
+#include "models/qwen4_exp/execution_shape.h"
 
 #include <array>
-#include <memory>
-#include <map>
-#include <optional>
-#include <variant>
-#include <vector>
 
 namespace ninfer::models::qwen {
 struct VisionExecutionInput;
@@ -26,11 +12,18 @@ struct VisionExecutionInput;
 
 namespace ninfer::models::qwen4_exp {
 
-using StateBindings  = std::map<std::uint32_t, context::StateSelectors>;
-using ContextActions = std::map<std::uint32_t, context::ContextActions>;
-
-[[nodiscard]] const context::ContextActions& local_actions(const ContextActions&,
-                                                           std::uint32_t rank);
+using models::Commit;
+using models::CommitRow;
+using models::ComputeResult;
+using models::ContextActions;
+using models::ContextResult;
+using models::ForwardKind;
+using models::local_actions;
+using models::Result;
+using models::RowResult;
+using models::SampleKind;
+using models::ScoreResult;
+using models::StateBindings;
 
 struct WorkRow {
     runtime::ExecutionMember member;
@@ -57,9 +50,6 @@ struct PlePrefetch {
     std::array<TokenId, 2> raw_tail{};
     std::vector<TokenId> ids;
 };
-
-enum class ForwardKind : std::uint8_t { Prefill, Replay, Ordinary, Control };
-enum class SampleKind : std::uint8_t { None, FirstToken, NextToken };
 
 struct ForwardWork {
     ForwardKind kind  = ForwardKind::Prefill;
@@ -109,45 +99,6 @@ struct ZeroSourceWork {
 struct Work {
     ContextActions actions;
     std::variant<ForwardWork, MtpWork, ContextWork, ScoreWork, ZeroSourceWork> operation;
-};
-
-struct RowResult {
-    std::uint32_t processed       = 0;
-    std::uint32_t drafts          = 0;
-    std::uint32_t accepted_drafts = 0;
-    std::vector<TokenId> tokens;
-    std::uint32_t dead_positions = 0;
-    std::vector<float> draft_confidences;
-    std::optional<float> target_top1_probability;
-};
-
-struct ComputeResult {
-    std::vector<RowResult> rows;
-};
-
-struct ContextResult {
-    std::vector<runtime::ContextTransferObservation> transfers;
-};
-
-struct ScoreResult {
-    std::uint32_t processed = 0;
-    std::vector<float> logprobs;
-};
-
-using Result = std::variant<ComputeResult, ContextResult, ScoreResult>;
-
-struct CommitRow {
-    runtime::ExecutionMember member;
-    StateBindings states;
-    std::uint32_t accepted = 0;
-    bool terminal          = false;
-    bool cancelled         = false;
-    bool failed            = false;
-};
-
-struct Commit {
-    std::vector<CommitRow> rows;
-    ContextActions actions;
 };
 
 struct ExecutionTypes {

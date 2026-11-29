@@ -1,15 +1,19 @@
 #pragma once
 
 #include "models/common/context/prefix.h"
+#include "models/common/frontend/prefix_identity.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/frontend/output.h"
-#include "models/inkling2/prefix_identity.h"
 
 #include <memory>
 #include <optional>
 #include <vector>
 
 namespace ninfer::models::inkling2 {
+
+using models::frontend::InputPrefixView;
+using models::frontend::MediaInputIdentity;
+using models::frontend::complete_input_frontier;
 
 struct PromptIdentity {
     bool reusable = true;

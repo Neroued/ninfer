@@ -29,7 +29,7 @@ public:
         return budget_;
     }
 
-    void bind_input_storage(MemorySpan storage) { receiver_.bind(storage); }
+    void bind_input_storage(MemorySpan storage) { vision_transport_.bind_storage(storage); }
 
     void validate_work(const Work&, runtime::FrameKind) const;
     void validate_decision(const Work&, const runtime::DecisionRequest&,
@@ -55,19 +55,16 @@ public:
                                                const std::vector<std::optional<Result>>&) const;
 
 private:
-    struct ReceivingInput {
-        vision::WindowUse window;
-        std::shared_ptr<qwen::VisionWindowInput> input;
+    struct VisionBatchCodec {
+        static void encode_batch(distributed::wire::Encoder&, const qwen::VisionEncoderBatch&);
+        static void decode_batch(distributed::wire::Decoder&, qwen::VisionEncoderBatch&);
     };
 
     WorkContract contract_;
     runtime::protocol::ControlBudget budget_;
     runtime::protocol::Scope scope_;
-    VisionInputBindings inputs_;
-
-    vision::InputReceiver receiver_;
-    std::optional<ReceivingInput> receiving_;
-    std::uint32_t rank_ = 0, ranks_ = 1, replica_id_ = 0, max_features_ = 0;
+    vision::InputTransport<qwen::VisionWork, qwen::VisionWindowInput, VisionBatchCodec>
+        vision_transport_{0, 1, 0, 0};
 };
 
 } // namespace ninfer::models::qwen4_exp

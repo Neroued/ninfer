@@ -8,11 +8,6 @@
 namespace ninfer::distributed::detail::native {
 namespace {
 
-__device__ std::uint64_t acquire(Signal& value) {
-    return cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>(value.value)
-        .load(cuda::memory_order_acquire);
-}
-
 __device__ void release(Signal& value, std::uint64_t next) {
     cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>(value.value)
         .store(next, cuda::memory_order_release);

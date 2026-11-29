@@ -14,7 +14,7 @@ public:
 
     runtime::protocol::ControlBudget control_budget() const noexcept { return budget_; }
 
-    void bind_input_storage(MemorySpan storage) { receiver_.bind(storage); }
+    void bind_input_storage(MemorySpan storage) { vision_transport_.bind_storage(storage); }
 
     [[nodiscard]] std::vector<runtime::InputResource>
     prepare_inputs(const Work&, const distributed::ExecutionTopology&);
@@ -37,15 +37,13 @@ public:
     Result merge_context_results(const runtime::protocol::Scope&,
                                  const std::vector<std::optional<Result>>&) const;
 private:
-    struct ReceivingInput {
-        models::vision::WindowUse window;
-        std::shared_ptr<vision::WindowInput> input;
+    struct VisionBatchCodec {
+        static void encode_batch(distributed::wire::Encoder&, const vision::EncoderBatch&);
+        static void decode_batch(distributed::wire::Decoder&, vision::EncoderBatch&);
     };
 
-    VisionInputBindings inputs_;
-    models::vision::InputReceiver receiver_;
-    std::optional<ReceivingInput> receiving_;
-    std::uint32_t rank_ = 0, ranks_ = 1, replica_id_ = 0;
+    models::vision::InputTransport<vision::Work, vision::WindowInput, VisionBatchCodec>
+        vision_transport_{0, 1, 0, 0};
     std::vector<std::uint32_t> rank_to_local_;
     WorkContract contract_;
     runtime::protocol::ControlBudget budget_;

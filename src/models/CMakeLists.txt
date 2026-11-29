@@ -32,7 +32,7 @@ add_library(ninfer_model_control STATIC
   glm5next/frontend/tool_contract.cpp
   glm5next/frontend/tool_decoder.cpp
   glm5next/frontend/tool_grammar.cpp
-  glm5next/prefix_identity.cpp
+  common/frontend/prefix_identity.cpp
   inkling2/frontend/chat_template.cpp
   inkling2/frontend/prompt_layout.cpp
   inkling2/frontend/frontend.cpp
@@ -41,7 +41,6 @@ add_library(ninfer_model_control STATIC
   inkling2/frontend/block_decoder.cpp
   inkling2/frontend/tool_grammar.cpp
   inkling2/frontend/processor.cpp
-  inkling2/prefix_identity.cpp
   common/frontend/output_resources.cpp
   common/frontend/output_session.cpp
   common/frontend/tools.cpp

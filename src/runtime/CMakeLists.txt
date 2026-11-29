@@ -1,5 +1,6 @@
 add_library(ninfer_runtime_support STATIC
   context/plane.cpp
+  context/transfer_plane.cpp
   domain/reactor.cpp
   domain/step_planner.cpp
   router/cluster_router.cpp

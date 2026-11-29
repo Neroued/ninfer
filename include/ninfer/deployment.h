@@ -16,6 +16,13 @@ enum class CommunicationPolicy : std::uint8_t { Nccl, Native, Auto };
 // Auto uses lock-free SHM rings + eventfd for same-node workers and TCP for cross-node workers.
 enum class ControlTransportPolicy : std::uint8_t { Auto = 0, Tcp = 1, Shm = 2 };
 
+// Execution role of a DP replica in unified or Prefill/Decode disaggregated deployments.
+enum class ReplicaRole : std::uint8_t {
+    Unified = 0,
+    Prefill = 1,
+    Decode  = 2,
+};
+
 // Controls expert parallelism for MTP draft layers when ep > tp (coupled domain).
 enum class MtpExpertPolicy : std::uint8_t { Auto, ReplicaLocal, CoupledDomain };
 

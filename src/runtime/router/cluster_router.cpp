@@ -109,13 +109,21 @@ double ClusterRouter::domain_mean_load_locked(std::uint32_t domain_id) const noe
 
 std::optional<ClusterRouter::CandidateScore>
 ClusterRouter::select_best_replica_locked(const TrackedRequest& req,
-                                          std::optional<std::uint32_t> required_replica) const {
+                                          std::optional<std::uint32_t> required_replica,
+                                          bool for_decode_handoff,
+                                          std::optional<std::uint32_t> exclude_replica) const {
     std::optional<CandidateScore> best;
     std::optional<CandidateScore> bounced_fallback;
 
     for (const auto& r : replicas_) {
         if (!r.healthy) continue;
         if (required_replica && r.desc.replica_id != *required_replica) continue;
+        if (exclude_replica && r.desc.replica_id == *exclude_replica) continue;
+        if (for_decode_handoff) {
+            if (r.desc.role == ReplicaRole::Prefill) continue;
+        } else {
+            if (r.desc.role == ReplicaRole::Decode) continue;
+        }
         // Reserve room for locally paused requests waiting to restore on this replica.
         const std::uint32_t reserved_slots = r.assigned_slots + r.paused_waiting_restore;
         if (reserved_slots >= r.desc.max_concurrency) continue;
@@ -237,6 +245,23 @@ RouteDecision ClusterRouter::admit_and_route(RouteRequestDescriptor request) {
     requests_.emplace(req_id, std::move(tracked));
     central_queue_.push_back(req_id);
     return {RouteOutcomeKind::Queued, 0, 0, 0, 0.0, cut_epoch_};
+}
+
+RouteDecision ClusterRouter::select_decode_handoff_target(
+    std::uint64_t request_id, std::uint32_t prompt_tokens,
+    std::optional<std::uint32_t> exclude_replica) {
+    std::lock_guard lock(mutex_);
+    if (stopping_) return {RouteOutcomeKind::Unavailable};
+    TrackedRequest probe;
+    probe.desc.request_id         = request_id;
+    probe.desc.prompt_tokens      = prompt_tokens;
+    probe.desc.allow_prefix_reuse = false;
+    const auto chosen =
+        select_best_replica_locked(probe, std::nullopt, /*for_decode_handoff=*/true,
+                                   exclude_replica);
+    if (!chosen) return {RouteOutcomeKind::Overloaded};
+    return {RouteOutcomeKind::Assigned, chosen->replica_id, chosen->domain_id,
+            chosen->matched_tokens, chosen->score, cut_epoch_};
 }
 
 void ClusterRouter::mark_bound(std::uint64_t request_id) {

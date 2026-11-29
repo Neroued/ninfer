@@ -67,6 +67,7 @@ struct ReplicaTopologyDescriptor {
     std::uint32_t failure_domain_id = 0;
     std::uint32_t max_concurrency   = 1;
     bool coupled_ep                 = false;
+    ReplicaRole role                = ReplicaRole::Unified;
 };
 
 struct ReplicaLoadTelemetry {
@@ -163,8 +164,15 @@ public:
 
     // Admits a request through GlobalOutstandingGate and (if residency available) assigns it to
     // the highest-scoring healthy replica via the joint cost model.
+    // In PD-disaggregated deployments, initial admission targets Prefill/Unified replicas only.
     // Callers MUST compute `request.prefix_keys` OFF-LOCK before invoking this method.
     [[nodiscard]] RouteDecision admit_and_route(RouteRequestDescriptor request);
+
+    // Selects the optimal healthy Decode (or Unified fallback) replica for an in-flight PD handoff
+    // after Prefill completes, using the same joint cost model without re-charging GlobalOutstandingGate.
+    [[nodiscard]] RouteDecision
+    select_decode_handoff_target(std::uint64_t request_id, std::uint32_t prompt_tokens,
+                                 std::optional<std::uint32_t> exclude_replica = std::nullopt);
 
     // Marks an assigned request as physically bound on its replica (non-bounceable past this point).
     void mark_bound(std::uint64_t request_id);
@@ -264,7 +272,9 @@ private:
     [[nodiscard]] std::size_t healthy_outstanding_capacity_locked() const noexcept;
     [[nodiscard]] std::optional<CandidateScore>
     select_best_replica_locked(const TrackedRequest& req,
-                               std::optional<std::uint32_t> required_replica = {}) const;
+                               std::optional<std::uint32_t> required_replica = {},
+                               bool for_decode_handoff                       = false,
+                               std::optional<std::uint32_t> exclude_replica  = {}) const;
     [[nodiscard]] std::pair<std::uint32_t, context_plane::StorageTier>
     match_prefix_locked(const ReplicaState& replica, const RouteRequestDescriptor& req) const;
     [[nodiscard]] double domain_mean_load_locked(std::uint32_t domain_id) const noexcept;

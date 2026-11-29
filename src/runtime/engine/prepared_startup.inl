@@ -14,7 +14,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     if (options.deployment && options.deployment->ranks.size() == 1) {
         const auto& node = options.deployment->nodes.front();
         for (const auto& [key, value] : node.environment)
-            if (::setenv(key.c_str(), value.c_str(), 1))
+            if (set_environment(key.c_str(), value.c_str()))
                 throw std::system_error(errno, std::generic_category(),
                                         "set local rank environment");
         rank_reader = std::make_unique<artifact::Reader>(node.artifact);

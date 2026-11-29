@@ -83,11 +83,19 @@ __global__ void pack_unique_device_bf16_kernel(const __nv_bfloat16* x_bf16,
     std::byte* base             = ((p == ep_rank) ? recv_buf : send_buf) + std::size_t(p) * peer_stride +
                                   sizeof(EpWireHeader);
     auto* dst                   = reinterpret_cast<__nv_bfloat16*>(base) + std::size_t(u) * hidden;
-    const std::uint32_t vec_cnt = hidden / 8U;
-    const auto* src_v           = reinterpret_cast<const uint4*>(src);
-    auto* dst_v                 = reinterpret_cast<uint4*>(dst);
-    for (std::uint32_t i = threadIdx.x; i < vec_cnt; i += blockDim.x) dst_v[i] = src_v[i];
-    for (std::uint32_t h = vec_cnt * 8U + threadIdx.x; h < hidden; h += blockDim.x) dst[h] = src[h];
+    const bool aligned16 =
+        ((reinterpret_cast<std::uintptr_t>(src) | reinterpret_cast<std::uintptr_t>(dst)) & 15U) ==
+        0U;
+    if (aligned16) {
+        const std::uint32_t vec_cnt = hidden / 8U;
+        const auto* src_v           = reinterpret_cast<const uint4*>(src);
+        auto* dst_v                 = reinterpret_cast<uint4*>(dst);
+        for (std::uint32_t i = threadIdx.x; i < vec_cnt; i += blockDim.x) dst_v[i] = src_v[i];
+        for (std::uint32_t h = vec_cnt * 8U + threadIdx.x; h < hidden; h += blockDim.x)
+            dst[h] = src[h];
+    } else {
+        for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) dst[h] = src[h];
+    }
 }
 
 __global__ void pack_routes_device_kernel(const std::int32_t* route_ids, const float* route_weights,
@@ -172,11 +180,19 @@ __global__ void unpack_routed_tokens_device_bf16_kernel(
     const std::byte* base    = recv_buf + std::size_t(p) * peer_stride + sizeof(EpWireHeader);
     const auto* src          = reinterpret_cast<const __nv_bfloat16*>(base) + std::size_t(u) * hidden;
     auto* dst                = x_recv_bf16 + std::size_t(g_u) * hidden;
-    const std::uint32_t vecs = hidden / 8U;
-    const auto* src_v        = reinterpret_cast<const uint4*>(src);
-    auto* dst_v              = reinterpret_cast<uint4*>(dst);
-    for (std::uint32_t i = threadIdx.x; i < vecs; i += blockDim.x) dst_v[i] = src_v[i];
-    for (std::uint32_t h = vecs * 8U + threadIdx.x; h < hidden; h += blockDim.x) dst[h] = src[h];
+    const bool aligned16 =
+        ((reinterpret_cast<std::uintptr_t>(src) | reinterpret_cast<std::uintptr_t>(dst)) & 15U) ==
+        0U;
+    if (aligned16) {
+        const std::uint32_t vecs = hidden / 8U;
+        const auto* src_v        = reinterpret_cast<const uint4*>(src);
+        auto* dst_v              = reinterpret_cast<uint4*>(dst);
+        for (std::uint32_t i = threadIdx.x; i < vecs; i += blockDim.x) dst_v[i] = src_v[i];
+        for (std::uint32_t h = vecs * 8U + threadIdx.x; h < hidden; h += blockDim.x)
+            dst[h] = src[h];
+    } else {
+        for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) dst[h] = src[h];
+    }
 }
 
 __global__ void scatter_recv_routes_device_kernel(
@@ -204,13 +220,26 @@ __global__ void combine_outputs_bf16_device_kernel(
     const EpDeviceMeta* meta, const std::byte* recv_buf, std::size_t peer_stride,
     const std::int32_t* peer_token_index, __nv_bfloat16* output, std::uint32_t hidden,
     std::uint32_t local_tokens, std::uint32_t owned_begin, std::uint32_t owned_count,
-    std::uint32_t ep_rank, std::uint32_t ep_size, bool add_residual) {
+    std::uint32_t ep_rank, std::uint32_t ep_size, bool add_residual,
+    const std::int32_t* valid_columns, std::uint32_t tokens_per_row) {
     const std::uint32_t t = blockIdx.x;
     if (t >= local_tokens) return;
+    const std::size_t base = std::size_t(t) * hidden;
+    if (valid_columns && tokens_per_row > 0U) {
+        const std::uint32_t row = t / tokens_per_row;
+        const std::uint32_t col = t % tokens_per_row;
+        if (static_cast<std::int32_t>(col) >= valid_columns[row]) {
+            if (!add_residual) {
+                const __nv_bfloat16 zero = __float2bfloat16_rn(0.0f);
+                for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x)
+                    output[base + h] = zero;
+            }
+            return;
+        }
+    }
     const bool is_owned          = (t >= owned_begin && t < owned_begin + owned_count);
     const std::uint32_t idx      = is_owned ? (t - owned_begin) : 0U;
     const std::uint32_t loc_base = meta->unique_offsets[ep_rank];
-    const std::size_t base       = std::size_t(t) * hidden;
     for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
         float acc = shared_out ? __bfloat162float(shared_out[base + h]) : 0.0f;
         if (is_owned) {
@@ -309,14 +338,23 @@ void ep_combine_outputs_bf16_device(const void* shared_out_bf16, const void* loc
                                     std::uint32_t local_tokens, std::uint32_t owned_begin,
                                     std::uint32_t owned_count, std::uint32_t ep_rank,
                                     std::uint32_t ep_size, MoeEpilogue epilogue,
-                                    CudaExecutionView execution) {
+                                    CudaExecutionView execution, MoeTokenValidity validity) {
     if (local_tokens == 0) return;
+    const std::int32_t* valid_columns = nullptr;
+    std::uint32_t tokens_per_row      = 0U;
+    if (validity.valid_columns.data) {
+        if (validity.tokens_per_row <= 0 || local_tokens % validity.tokens_per_row != 0U)
+            throw std::invalid_argument(
+                "ep_combine_outputs_bf16_device: token validity differs from flattened input");
+        valid_columns  = static_cast<const std::int32_t*>(validity.valid_columns.data);
+        tokens_per_row = static_cast<std::uint32_t>(validity.tokens_per_row);
+    }
     combine_outputs_bf16_device_kernel<<<local_tokens, 256, 0, execution.stream()>>>(
         static_cast<const __nv_bfloat16*>(shared_out_bf16),
         static_cast<const __nv_bfloat16*>(local_partial_bf16), meta,
         static_cast<const std::byte*>(recv_buf), peer_stride, peer_token_index,
         static_cast<__nv_bfloat16*>(output_bf16), hidden, local_tokens, owned_begin, owned_count,
-        ep_rank, ep_size, epilogue == MoeEpilogue::AddResidual);
+        ep_rank, ep_size, epilogue == MoeEpilogue::AddResidual, valid_columns, tokens_per_row);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -39,6 +39,11 @@ void validate_config(const DistributedMoeConfig& cfg) {
         throw std::invalid_argument("DistributedMoeConfig ep_size must be in [2, kEpMaxPeers]");
     if (cfg.layer_placements.empty())
         throw std::invalid_argument("DistributedMoeConfig requires at least one placement table");
+    for (const auto& lp : cfg.layer_placements) {
+        if (lp.expert_count != cfg.experts)
+            throw std::invalid_argument(
+                "DistributedMoeConfig layer placement expert_count differs from cfg.experts");
+    }
     if (cfg.shared == DistributedMoeSharedKind::GatedShared &&
         cfg.router != DistributedMoeRouterKind::SoftmaxGated)
         throw std::invalid_argument("DistributedMoeConfig GatedShared requires SoftmaxGated router");
@@ -306,7 +311,7 @@ private:
         ops::ep_combine_outputs_bf16_device(shared_out_p, y_recv_p, meta_p, recv_base,
                                             plan_.peer_stride, peer_tok_idx_p, output->data, h,
                                             local_tokens, owned.begin, owned.count, self, ep,
-                                            epilogue, cuda);
+                                            epilogue, cuda, validity);
     }
 
     DistributedMoeConfig cfg_;

@@ -267,9 +267,39 @@ void add_complete_cases(std::vector<FixtureCase>& cases, QType gate_up, QType do
                                              ops::topk_softmax_swiglu_moe_workspace_capacity_bytes(
                                                  f.profile(), ops::ExpertSubsetKind::All,
                                                  ops::MoeEpilogue::AddResidual, t, t));
-                         return ops::topk_softmax_swiglu_moe_workspace_capacity_bytes(
-                                    f.profile(), ops::ExpertSubsetKind::All,
-                                    ops::MoeEpilogue::AddResidual, 1, widths.back()) != peak;
+                         if (ops::topk_softmax_swiglu_moe_workspace_capacity_bytes(
+                                 f.profile(), ops::ExpertSubsetKind::All,
+                                 ops::MoeEpilogue::AddResidual, 1, widths.back()) != peak)
+                             return true;
+                         // Unsupported softcap geometry (H2304/I1152/E128/K8) must be rejected by
+                         // complete softmax MoE before capacity calculation or kernel launch.
+                         ops::MoeProfile bad;
+                         bad.routed.ffn.hidden         = 2304;
+                         bad.routed.ffn.intermediate   = 1152;
+                         bad.routed.ffn.gate_up_type   = QType::MXFP8;
+                         bad.routed.ffn.down_type      = QType::MXFP8;
+                         bad.routed.ffn.gate_up_layout = QuantLayout::RowGroupScale;
+                         bad.routed.ffn.down_layout    = QuantLayout::RowGroupScale;
+                         bad.routed.ffn.gate_up_policy = ops::LinearPolicy::AllowA8;
+                         bad.routed.ffn.down_policy    = ops::LinearPolicy::AllowA8;
+                         bad.routed.ffn.softcap.emplace(7.0f, 7.0f);
+                         bad.routed.experts = 128;
+                         bad.routed.top_k   = 8;
+                         bad.shared         = {.hidden         = 2304,
+                                               .intermediate   = 512,
+                                               .gate_up_type   = QType::Q8_G32_FP16,
+                                               .down_type      = QType::Q8_G32_FP16,
+                                               .gate_up_layout = QuantLayout::RowSplit,
+                                               .down_layout    = QuantLayout::RowSplit,
+                                               .gate_up_policy = ops::LinearPolicy::A16Only,
+                                               .down_policy    = ops::LinearPolicy::A16Only};
+                         try {
+                             (void)ops::topk_softmax_swiglu_moe_workspace_capacity_bytes(
+                                 bad, ops::ExpertSubsetKind::All, ops::MoeEpilogue::AddResidual, 1,
+                                 1);
+                             return true;
+                         } catch (const std::invalid_argument&) {}
+                         return false;
                      }});
 }
 } // namespace ninfer::test::moe

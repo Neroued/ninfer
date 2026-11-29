@@ -130,6 +130,7 @@ void validate_shared_profile(const SwiGLUProfile& p, int hidden) {
 }
 
 void validate_moe_profile(const MoeProfile& p) {
+    validate_route_profile({p.routed.ffn.hidden, p.routed.experts, p.routed.top_k});
     validate_expert_profile(p.routed);
     validate_shared_profile(p.shared, p.routed.ffn.hidden);
 }

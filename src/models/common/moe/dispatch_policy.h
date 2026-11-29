@@ -68,8 +68,9 @@ public:
     // if resident, else deterministic spread by (e + ep_rank).
     [[nodiscard]] std::vector<std::int32_t> build_primary_owner_table() const {
         std::vector<std::int32_t> table(placement_.expert_count, -1);
-        for (std::uint32_t e = 0; e < placement_.expert_count; ++e) {
-            const auto& owners = placement_.entries[e].ep_ranks;
+        for (const auto& entry : placement_.entries) {
+            const auto e         = entry.logical_expert;
+            const auto& owners   = entry.ep_ranks;
             std::uint32_t chosen = owners[(std::uint64_t(e) + geom_.ep_rank) % owners.size()];
             for (auto owner : owners)
                 if (owner == geom_.ep_rank) {

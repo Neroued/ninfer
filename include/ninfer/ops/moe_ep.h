@@ -84,6 +84,6 @@ void ep_combine_outputs_bf16_device(const void* shared_out_bf16, const void* loc
                                     std::uint32_t local_tokens, std::uint32_t owned_begin,
                                     std::uint32_t owned_count, std::uint32_t ep_rank,
                                     std::uint32_t ep_size, MoeEpilogue epilogue,
-                                    CudaExecutionView execution);
+                                    CudaExecutionView execution, MoeTokenValidity validity = {});
 
 } // namespace ninfer::ops

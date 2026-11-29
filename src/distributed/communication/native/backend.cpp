@@ -212,7 +212,6 @@ public:
             auto meta_span       = varlen_meta_.bind(workspace);
             auto* send_bytes_dev = static_cast<std::uint64_t*>(meta_span.data);
             auto* recv_bytes_dev = send_bytes_dev + 2;
-            const auto stride    = input.bytes / 2U;
             probe_counts.reserve(varlen_probes_.size());
             for (const auto sz : varlen_probes_) {
                 auto& counts = probe_counts.emplace_back(std::array<std::uint64_t, 2>{sz, sz});
@@ -222,8 +221,8 @@ public:
                 DeviceVarlenAllToAll desc;
                 desc.send_base               = input.data;
                 desc.recv_base               = output.data;
-                desc.send_peer_stride        = stride;
-                desc.recv_peer_stride        = stride;
+                desc.send_peer_stride        = sz;
+                desc.recv_peer_stride        = sz;
                 desc.send_bytes_dev          = send_bytes_dev;
                 desc.recv_bytes_dev          = recv_bytes_dev;
                 desc.max_peer_send_bytes     = varlen_max_send_;

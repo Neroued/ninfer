@@ -273,6 +273,18 @@ void test_reference_oracle_and_prot_none_zero_source() {
     munmap(guarded, 4096);
 }
 
+void test_unordered_placement_entries_by_logical_expert() {
+    auto placement = make_uniform_expert_placement(2, 512, 2, 1, 0);
+    std::reverse(placement.entries.begin(), placement.entries.end());
+    validate_expert_placement(placement);
+    for (std::uint32_t r = 0; r < 2; ++r) {
+        MoeDispatchPolicy policy({0, 1, 0, 1, r, 2, r, 2}, placement);
+        const auto owners = policy.build_primary_owner_table();
+        require(owners.size() == 2 && owners[0] == 0 && owners[1] == 1,
+                "build_primary_owner_table must index by entry.logical_expert, not vector slot");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -280,6 +292,7 @@ int main() {
         test_tp2_dp4_adp2_ep8_balance_and_payload();
         test_hot_expert_replication_locality();
         test_reference_oracle_and_prot_none_zero_source();
+        test_unordered_placement_entries_by_logical_expert();
         std::cout << "PASS: DistributedMoe policy, EP8 balance, PROT_NONE ZeroSource, and L0 oracle\n";
         return 0;
     } catch (const std::exception& e) {

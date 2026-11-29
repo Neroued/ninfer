@@ -128,14 +128,14 @@ ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> prof
             std::uint64_t(out.shape.max_concurrency) * (out.shape.draft_tokens + 1ULL)));
         dcfg.router = moe::DistributedMoeRouterKind::SigmoidBiased;
         dcfg.shared = moe::DistributedMoeSharedKind::UnscaledShared;
-        // At FFN entry in GLM5Next::TextRun, finish_mixer() + next_pre() have already replicated
-        // roots_.input across the TP group and shared expert weights are TP-sharded. Setting
-        // adp_size = 1 splits EP token dispatch evenly across TP lanes so TextRun::finish_layer()'s
-        // TP reduce_output() combines routed + TP-sharded shared contributions with zero duplication.
+        // DistributedMoeBackend returns semantically complete FFN output (Routed + Shared) and
+        // TextRun::finish_layer() skips TP reduce_output() for distributed_moe layers, so each
+        // rank owns all local tokens it passes in (full local tokens for non-SP, local SP slice
+        // when columns_.split() is active).
         dcfg.geometry = {.tp_rank  = local.tp_rank,
                          .tp_size  = local.size,
-                         .adp_rank = 0,
-                         .adp_size = 1,
+                         .adp_rank = local.tp_rank,
+                         .adp_size = local.size,
                          .ep_rank  = local.ep_rank,
                          .ep_size  = local.ep_size,
                          .dp_rank  = local.dp_rank,

@@ -30,6 +30,7 @@ PersistentLayout persistent(const execution::ModelProfile& p, const EngineOption
                                 .qsa_layers  = p.local.qsa_layers,
                                 .pp_rank     = p.local.pp_rank,
                                 .pp_size     = p.local.pp_size,
+                                .vocab_ranks = p.local.vocab_tp_size,
                                 .owns_ple    = p.local.owns_ple,
                                 .owns_head   = p.local.owns_head,
                                 .owns_mtp    = p.local.owns_mtp,
@@ -115,20 +116,32 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
         dcfg.experts          = out.profile->config.text.moe.experts;
         dcfg.top_k            = out.profile->config.text.moe.top_k;
         dcfg.max_local_tokens = out.ple.max_positions;
-        dcfg.geometry         = {.tp_rank  = out.profile->local.tp_rank,
-                                 .tp_size  = out.profile->local.size,
-                                 .adp_rank = 0,
-                                 .adp_size = 1,
-                                 .ep_rank  = out.profile->local.ep_rank,
-                                 .ep_size  = out.profile->local.ep_size,
-                                 .dp_rank  = out.profile->local.dp_rank,
-                                 .dp_size  = out.profile->local.dp_size};
-        dcfg.layer_placements.reserve(out.profile->text.layers.size());
+        // DistributedMoeBackend returns semantically complete FFN output (Routed + Shared) and
+        // TextRun::combine() skips TP reduce_output() for distributed_moe layers, so each rank
+        // owns the local tokens it submits (full local batch or SP local slice).
+        dcfg.geometry = {.tp_rank  = out.profile->local.tp_rank,
+                         .tp_size  = out.profile->local.size,
+                         .adp_rank = out.profile->local.tp_rank,
+                         .adp_size = out.profile->local.size,
+                         .ep_rank  = out.profile->local.ep_rank,
+                         .ep_size  = out.profile->local.ep_size,
+                         .dp_rank  = out.profile->local.dp_rank,
+                         .dp_size  = out.profile->local.dp_size};
+        const bool coupled_mtp =
+            out.profile->mtp.has_value() && out.profile->local.mtp_ep_size > out.profile->local.size;
+        dcfg.layer_placements.reserve(out.profile->text.layers.size() + (coupled_mtp ? 1U : 0U));
         for (std::size_t i = 0; i < out.profile->text.layers.size(); ++i) {
             const auto global_l = out.profile->local.layer_begin + static_cast<std::uint32_t>(i);
             dcfg.layer_placements.push_back(expert_placement_for_layer(
                 out.profile->config.text, global_l, out.profile->local.ep_size,
                 out.profile->local.size, out.profile->local.tp_rank));
+        }
+        if (coupled_mtp) {
+            dcfg.layer_placements.push_back(expert_placement_for_layer(
+                out.profile->config.text,
+                static_cast<std::uint32_t>(out.profile->config.text.layers.size()),
+                out.profile->local.mtp_ep_size, out.profile->local.size,
+                out.profile->local.tp_rank));
         }
         out.distributed_moe_memory = moe::distributed_moe_memory_bytes(dcfg);
         out.distributed_moe        = std::move(dcfg);

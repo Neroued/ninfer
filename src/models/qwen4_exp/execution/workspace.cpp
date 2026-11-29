@@ -223,7 +223,7 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
     if (p.text.head) out.finish = linear(*p.text.head, 1, head_columns);
     if (p.mtp) out.finish = std::max(out.finish, linear(p.mtp->head, 1, o.max_concurrency));
     if (o.purpose == EnginePurpose::Generation && p.text.head) {
-        const bool distributed = p.local.size > 1;
+        const bool distributed = p.local.vocab_tp_size > 1;
         const int vocab        = dimension(p.local.vocabulary);
         if (o.speculative.draft_tokens) {
             out.finish = std::max(
@@ -245,10 +245,10 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
     if (o.purpose == EnginePurpose::CausalScoring && p.text.head) {
         WorkspaceLayoutBuilder a;
         (void)workspace::score(a, p.local.vocabulary, head_columns);
-        if (p.local.size > 1) {
+        if (p.local.vocab_tp_size > 1) {
             (void)a.alloc(DType::FP32, {3, static_cast<int>(head_columns)});
             (void)a.alloc(DType::FP32,
-                          {3, static_cast<int>(head_columns), dimension(p.local.size)});
+                          {3, static_cast<int>(head_columns), dimension(p.local.vocab_tp_size)});
             out.finish =
                 std::max(out.finish, ops::vocabulary_logprob_stats_workspace_capacity_bytes(
                                          p.local.vocabulary, head_columns));

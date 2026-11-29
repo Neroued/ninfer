@@ -38,6 +38,14 @@ void validate_parallel_geometry(const ParallelOptions& p, std::size_t world_size
         if (p.ep % p.tp != 0 || p.dp % (p.ep / p.tp) != 0)
             fail("cross-replica parallel.ep must be a multiple of parallel.tp and divide dp * tp");
     }
+    const auto domain_stage_width = std::max(p.tp, p.ep);
+    const auto vtp                = resolved_vocab_tp(p);
+    if (!vtp || domain_stage_width % vtp != 0)
+        fail("parallel.vocab_tp must divide max(tp, ep)");
+    if (vtp <= p.tp ? (p.tp % vtp != 0) : (vtp % p.tp != 0))
+        fail("parallel.vocab_tp must align with parallel.tp boundaries");
+    if (p.mtp_expert_policy > MtpExpertPolicy::CoupledDomain)
+        fail("invalid parallel.mtp_expert_policy");
     if (!p.stage_layers.empty()) {
         if (p.stage_layers.size() != p.pp)
             fail("parallel.stage_layers length must equal parallel.pp");

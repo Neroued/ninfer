@@ -82,13 +82,21 @@ void MtpRun::finish_attention() {
 
 void MtpRun::ffn() {
     const auto& m = parameters_.mtp->moe;
-    ops::topk_sigmoid_swiglu_moe(roots_.input, parameters_.profile->mtp->moe.math, m.weights,
-                                 m.subset, roots_.output, {batch_.valid_columns, batch_.tokens},
-                                 execution_.workspace, cuda_);
+    if (execution_.distributed_moe) {
+        execution_.distributed_moe->execute(
+            0U, roots_.input, distributed_moe_inputs(parameters_.profile->mtp->moe, m),
+            ops::MoeEpilogue::Write, roots_.output, {batch_.valid_columns, batch_.tokens},
+            execution_.workspace, cuda_, execution_.distributed_moe_max_peer_tokens);
+    } else {
+        ops::topk_sigmoid_swiglu_moe(roots_.input, parameters_.profile->mtp->moe.math, m.weights,
+                                     m.subset, roots_.output, {batch_.valid_columns, batch_.tokens},
+                                     execution_.workspace, cuda_);
+    }
 }
 
 void MtpRun::finish(Tensor& hidden) {
-    if (execution_.parallel) execution_.parallel->sum(roots_.output, cuda_);
+    if (execution_.parallel && !execution_.distributed_moe)
+        execution_.parallel->sum(roots_.output, cuda_);
     ops::residual_add_rmsnorm(roots_.residual, roots_.output, parameters_.mtp->final_norm,
                               parameters_.profile->config.text.norm_epsilon, roots_.residual,
                               hidden, cuda_);

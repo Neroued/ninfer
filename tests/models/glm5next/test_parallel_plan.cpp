@@ -389,10 +389,12 @@ void test_synthetic_artifact_planning_and_omitted_weights(const std::filesystem:
         }
     }
 
-    // 4. Coupled DP2+TP1+ADP1+EP2 (2 ranks, 1 coupled-EP domain): main MoE shards across EP=2
-    //    while MTP stays replica-local (EP_mtp = TP = 1) to prevent cross-replica draft deadlocks.
+    // 4. Coupled DP2+TP1+ADP1+EP2 (2 ranks, 1 coupled-EP domain):
+    //    - Auto/CoupledDomain: BOTH main MoE AND MTP MoE shard across EP=2 (halving MTP memory).
+    //    - ReplicaLocal: main MoE shards across EP=2 while MTP stays replica-local (EP_mtp = TP = 1).
     {
-        const auto plan = glm::plan_parallel(*def_mtp, make_deployment(2, 1, 1, 2, 1));
+        const auto dep_auto = make_deployment(2, 1, 1, 2, 1);
+        const auto plan     = glm::plan_parallel(*def_mtp, dep_auto);
         require(plan.ranks.size() == 2 && plan.topology.replicas.size() == 2 &&
                     plan.topology.domains.size() == 1 && plan.topology.domains[0].coupled_ep,
                 "dp2+tp1+adp1+ep2 coupled domain");
@@ -407,10 +409,41 @@ void test_synthetic_artifact_planning_and_omitted_weights(const std::filesystem:
                             "main MoE layer sharded across EP2");
                 }
             }
-            require(r.experts.at(w.mtp->moe.bank.index).ids.size() == total_experts,
-                    "MTP MoE layer stays replica-local (EP_mtp = TP = 1)");
+            require(r.mtp_ep_size == 2 &&
+                        r.experts.at(w.mtp->moe.bank.index).ids.size() == total_experts / 2,
+                    "MTP MoE layer shards across coupled EP=2 under Auto policy");
             auto load = glm::resolve_rank_load(reader, def_mtp, r, Device::cuda(0));
             require(!load.materialization().tensors.empty(), "coupled EP2 rank load resolves");
+        }
+
+        auto dep_local                       = dep_auto;
+        dep_local.parallel.mtp_expert_policy = MtpExpertPolicy::ReplicaLocal;
+        const auto plan_local                = glm::plan_parallel(*def_mtp, dep_local);
+        for (const auto& r : plan_local.ranks) {
+            require(r.mtp_ep_size == 1 &&
+                        r.experts.at(w.mtp->moe.bank.index).ids.size() == total_experts,
+                    "MTP MoE layer stays replica-local under ReplicaLocal policy");
+        }
+    }
+
+    // 5. Target DP_N + TP1 + ADP1 + EP_N + Vocab_TP_N orthogonal geometry on synthetic artifact
+    //    (synthetic artifact has 4 experts -> DP4+TP1+EP4+Vocab_TP4 exercises full orthogonal path).
+    {
+        const auto ep_n       = def_mtp->config().text.moe.experts;
+        auto dep              = make_deployment(ep_n, 1, 1, ep_n, 1);
+        dep.parallel.vocab_tp = ep_n;
+        const auto plan       = glm::plan_parallel(*def_mtp, dep);
+        require(plan.ranks.size() == ep_n && plan.topology.replicas.size() == ep_n &&
+                    plan.topology.domains.size() == 1 && plan.topology.domains[0].coupled_ep,
+                "dpN+tp1+epN+vocab_tpN structure");
+        for (const auto& r : plan.ranks) {
+            require(r.size == 1 && r.adp_size == 1 && r.ep_size == ep_n &&
+                        r.vocab_tp_size == ep_n && r.mtp_ep_size == ep_n,
+                    "dpN+tp1+epN+vocab_tpN orthogonal coordinates");
+            require(!r.assemblies.empty(),
+                    "vocab_tp > 1 with tp=1 must still emit sharded head assemblies");
+            require(r.shared_intermediate.size == def_mtp->config().text.moe.shared_intermediate(),
+                    "coupled EP keeps shared expert unsharded (zero redundant TP AllReduce)");
         }
     }
 }

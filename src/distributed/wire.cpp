@@ -123,7 +123,7 @@ void encode(Encoder& out, const RankIdentity& r) {
     out.u32(r.node);
     out.u32(r.local_rank);
     out.i32(r.device);
-    for (const auto c : {r.tp, r.ep, r.dp, r.pp, r.adp}) {
+    for (const auto c : {r.tp, r.ep, r.dp, r.pp, r.adp, r.vocab_tp}) {
         out.u32(c.rank);
         out.u32(c.size);
     }
@@ -139,7 +139,7 @@ RankIdentity decode_rank_identity(Decoder& in) {
     r.node       = in.u32();
     r.local_rank = in.u32();
     r.device     = in.i32();
-    for (auto* c : {&r.tp, &r.ep, &r.dp, &r.pp, &r.adp}) {
+    for (auto* c : {&r.tp, &r.ep, &r.dp, &r.pp, &r.adp, &r.vocab_tp}) {
         c->rank = in.u32();
         c->size = in.u32();
     }
@@ -176,6 +176,7 @@ void encode(Encoder& out, const ExecutionTopology& t) {
         out.u32(rep.tp_size);
         out.u32(rep.adp_size);
         out.u32(rep.ep_size);
+        out.u32(rep.vocab_tp_size);
         out.u32(rep.output_rank);
         out.u64(rep.ranks.size());
         for (auto r : rep.ranks) out.u32(r);
@@ -200,7 +201,7 @@ ExecutionTopology decode_topology(Decoder& in) {
     ExecutionTopology out;
     out.plan        = in.u64();
     out.output_rank = in.u32();
-    out.ranks.resize(in.count(69));
+    out.ranks.resize(in.count(77));
     for (auto& r : out.ranks) r = decode_rank_identity(in);
     out.groups.resize(in.count(14));
     for (auto& g : out.groups) {
@@ -215,7 +216,7 @@ ExecutionTopology decode_topology(Decoder& in) {
         r.role  = in.string();
         r.group = in.u32();
     }
-    out.replicas.resize(in.count(44));
+    out.replicas.resize(in.count(48));
     for (auto& rep : out.replicas) {
         rep.replica_id        = in.u32();
         rep.failure_domain_id = in.u32();
@@ -223,6 +224,7 @@ ExecutionTopology decode_topology(Decoder& in) {
         rep.tp_size           = in.u32();
         rep.adp_size          = in.u32();
         rep.ep_size           = in.u32();
+        rep.vocab_tp_size     = in.u32();
         rep.output_rank       = in.u32();
         rep.ranks.resize(in.count(4));
         for (auto& r : rep.ranks) r = in.u32();

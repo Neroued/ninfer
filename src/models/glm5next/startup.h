@@ -58,6 +58,7 @@ private:
     EngineOptions options_;
     ContextCommunication peer_;
     ParallelBinding binding_;
+    ParallelBinding vocab_binding_;
     const distributed::Group* expert_group_ = nullptr;
     runtime::PreparationMemory memory_;
     bool control_owner_;

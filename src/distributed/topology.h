@@ -69,7 +69,7 @@ struct RankIdentity {
     RankId rank        = 0;
     std::uint32_t node = 0, local_rank = 0;
     int device = 0;
-    ParallelCoordinate tp, ep, dp, pp, adp;
+    ParallelCoordinate tp, ep, dp, pp, adp, vocab_tp;
     std::uint32_t interconnect_domain = 0;
     bool has_explicit_fabric          = false;
     // Intra-node hierarchical fabric locality (e.g. baseboard / switch domain and direct-link clique).
@@ -89,7 +89,7 @@ struct RoleGroup {
 struct ReplicaTopology {
     std::uint32_t replica_id        = 0;
     std::uint32_t failure_domain_id = 0;
-    std::uint32_t pp_size = 1, tp_size = 1, adp_size = 1, ep_size = 1;
+    std::uint32_t pp_size = 1, tp_size = 1, adp_size = 1, ep_size = 1, vocab_tp_size = 1;
     // Ordered in canonical replica-local order: local_index = pp_rank * tp_size + tp_rank.
     std::vector<RankId> ranks;
     RankId output_rank = 0;

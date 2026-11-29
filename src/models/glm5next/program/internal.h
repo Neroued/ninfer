@@ -45,7 +45,9 @@ struct ComputeFrame {
     std::vector<std::uint32_t> draft_visible;
     std::uint32_t control_row = 0, control_offset = 0, tokens = 0;
     std::uint32_t score_at = 0, score_count = 0;
-    std::uint32_t domain_max_tokens = 0;
+    std::uint32_t domain_max_tokens  = 0;
+    std::uint32_t mtp_rounds         = 0;
+    std::uint32_t mtp_max_tokens     = 0;
     std::vector<float> logprobs;
     execution::BatchView batch;
     Tensor hidden;
@@ -78,7 +80,8 @@ public:
     using EventQueue     = std::deque<runtime::ExecutionEvent<ExecutionTypes>>;
 
     RankProgramImpl(const execution::Parameters&, std::unique_ptr<Resources>, DeviceContext&,
-                    ParallelBinding, const distributed::Group* expert = nullptr);
+                    ParallelBinding, const distributed::Group* expert = nullptr,
+                    ParallelBinding vocab = {});
     ~RankProgramImpl();
     void validate_work(const Work&, runtime::FrameKind) const;
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
@@ -125,10 +128,12 @@ public:
     void forward(ComputeFrame&, EventQueue&);
     void forward_packed_prefill(ComputeFrame&, const ForwardWork&, EventQueue&);
     void run_distributed_moe_zero_source(std::uint32_t max_peer_tokens);
+    void run_mtp_zero_source(std::uint32_t rounds, std::uint32_t max_peer_tokens);
     GraphPreparationSample prepare_graphs(GraphPreparationMode);
     void release_graphs();
     void execute_proposal(const execution::BatchView&, std::span<const std::uint32_t> draft_bounds,
-                          int head_columns, bool read_drafts);
+                          int head_columns, bool read_drafts, std::uint32_t mtp_rounds = 0,
+                          std::uint32_t mtp_max_tokens = 0);
     void begin_proposal(const execution::BatchView&, bool capture);
     void readback_drafts(const Tensor& drafts);
     void prepare_verify_inputs(const execution::BatchView&, const Tensor& drafts);
@@ -142,12 +147,13 @@ public:
                         std::optional<std::uint32_t> domain_max_tokens = {});
     [[nodiscard]] execution::TextRun text_run(const execution::BatchView&, execution::StateUpdate,
                                               std::optional<std::uint32_t> domain_max_tokens = {});
-    [[nodiscard]] execution::MtpRun mtp_run(std::uint32_t step, const execution::BatchView&);
+    [[nodiscard]] execution::MtpRun mtp_run(std::uint32_t step, const execution::BatchView&,
+                                            std::uint32_t max_peer_tokens = 0);
     [[nodiscard]] execution::MlaSelection mtp_selection(std::uint32_t step, int local);
     void copy_result(int rows, bool verify, SampleKind kind = SampleKind::NextToken);
     void prepare_speculative(ComputeFrame&, EventQueue&);
     void mtp_forward(std::uint32_t step, const execution::BatchView&,
-                     const execution::MlaSubmit& = {});
+                     const execution::MlaSubmit& = {}, std::uint32_t max_peer_tokens = 0);
     void main_forward(const execution::BatchView&, execution::StateUpdate, Tensor hidden,
                       std::optional<models::vision::EmbeddingView> = {},
                       const execution::MlaSubmit&                  = {},
@@ -215,6 +221,7 @@ public:
     const ExecutionShape shape;
     FrameLayout frame;
     std::optional<ParallelExecution> parallel;
+    std::optional<ParallelExecution> vocab_parallel;
     std::optional<ParallelExecution> expert_parallel;
     std::unique_ptr<GraphInputs> graph_inputs;
     std::unique_ptr<models::DecodeGraphSuite> graphs;

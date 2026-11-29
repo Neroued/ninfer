@@ -149,6 +149,10 @@ describe(const ModelDefinition& source, std::span<const BoundWeight> weights,
     out->local.dp_size         = rank.dp_size;
     out->local.pp_rank         = rank.pp_rank;
     out->local.pp_size         = rank.pp_size;
+    out->local.vocab_tp_rank   = rank.vocab_tp_rank;
+    out->local.vocab_tp_size   = rank.vocab_tp_size;
+    out->local.mtp_ep_rank     = rank.mtp_ep_rank;
+    out->local.mtp_ep_size     = rank.mtp_ep_size;
     out->local.layer_begin     = layer_begin;
     out->local.layer_end       = layer_end;
     out->local.gdn_layer_begin = gdn_begin;

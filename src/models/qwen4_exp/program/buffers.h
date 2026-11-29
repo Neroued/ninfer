@@ -68,14 +68,15 @@ struct BufferLayout {
 };
 
 struct StageBufferSpec {
-    std::uint32_t gdn_layers = 0;
-    std::uint32_t qsa_layers = 0;
-    std::uint32_t pp_rank    = 0;
-    std::uint32_t pp_size    = 1;
-    bool owns_ple            = true;
-    bool owns_head           = true;
-    bool owns_mtp            = false;
-    bool owns_vision         = false;
+    std::uint32_t gdn_layers  = 0;
+    std::uint32_t qsa_layers  = 0;
+    std::uint32_t pp_rank     = 0;
+    std::uint32_t pp_size     = 1;
+    std::uint32_t vocab_ranks = 0; // 0 = inherit `ranks` (tp_size)
+    bool owns_ple             = true;
+    bool owns_head            = true;
+    bool owns_mtp             = false;
+    bool owns_vision          = false;
 };
 
 [[nodiscard]] MtpBatchLayout history_control_view(const MtpBatchLayout&, std::uint32_t tokens,

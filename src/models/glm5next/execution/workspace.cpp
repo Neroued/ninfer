@@ -285,7 +285,7 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int
     if (p.mtp)
         out.finish = std::max(out.finish, linear(p.mtp->head, 1, dimension(s.max_concurrency)));
     if (s.purpose == EnginePurpose::Generation) {
-        const bool distributed = p.local.size > 1;
+        const bool distributed = p.local.vocab_tp_size > 1;
         const int vocab        = dimension(p.local.vocabulary.size);
         if (s.draft_tokens) {
             out.finish = std::max(
@@ -308,9 +308,9 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int
         (void)a.alloc(DType::BF16, {dimension(p.local.vocabulary.size), columns});
         (void)a.alloc(DType::I32, {columns});
         (void)a.alloc(DType::FP32, {columns});
-        if (p.local.size > 1) {
+        if (p.local.vocab_tp_size > 1) {
             (void)a.alloc(DType::FP32, {3, columns});
-            (void)a.alloc(DType::FP32, {3, columns, dimension(p.local.size)});
+            (void)a.alloc(DType::FP32, {3, columns, dimension(p.local.vocab_tp_size)});
             out.finish =
                 std::max(out.finish, ops::vocabulary_logprob_stats_workspace_capacity_bytes(
                                          p.local.vocabulary.size, columns));

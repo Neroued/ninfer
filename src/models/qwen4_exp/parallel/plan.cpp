@@ -33,15 +33,22 @@ ResolvedPleChoice resolve_ple_choice(PlePlacementPolicy policy, std::uint32_t wo
 RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::RankIdentity& id,
                          std::uint32_t world_size, std::uint32_t replica_id,
                          std::uint32_t domain_id, distributed::StageLayerRange stage_layers,
-                         PlePlacementPolicy ple_policy) {
-    const auto& c       = definition.config().text;
-    const auto& w       = definition.weights();
-    const auto tp_size  = id.tp.size;
-    const auto tp_rank  = id.tp.rank;
-    const auto ep_size  = id.ep.size;
-    const auto ep_rank  = id.ep.rank;
-    const auto pp_size  = id.pp.size;
-    const auto pp_rank  = id.pp.rank;
+                         PlePlacementPolicy ple_policy, MtpExpertPolicy mtp_policy) {
+    const auto& c         = definition.config().text;
+    const auto& w         = definition.weights();
+    const auto tp_size    = id.tp.size;
+    const auto tp_rank    = id.tp.rank;
+    const auto ep_size    = id.ep.size;
+    const auto ep_rank    = id.ep.rank;
+    const auto pp_size    = id.pp.size;
+    const auto pp_rank    = id.pp.rank;
+    const auto vtp_size   = id.vocab_tp.size;
+    const auto vtp_rank   = id.vocab_tp.rank;
+    const bool coupled_ep = ep_size > tp_size;
+    const auto mtp_ep_size =
+        (coupled_ep && mtp_policy == MtpExpertPolicy::ReplicaLocal) ? tp_size : ep_size;
+    const auto mtp_ep_rank =
+        (coupled_ep && mtp_policy == MtpExpertPolicy::ReplicaLocal) ? tp_rank : ep_rank;
 
     RankPlan p;
     p.rank           = id.rank;
@@ -54,6 +61,10 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
     p.dp_size        = id.dp.size;
     p.pp_rank        = pp_rank;
     p.pp_size        = pp_size;
+    p.vocab_tp_rank  = vtp_rank;
+    p.vocab_tp_size  = vtp_size;
+    p.mtp_ep_rank    = mtp_ep_rank;
+    p.mtp_ep_size    = mtp_ep_size;
     p.replica_id     = replica_id;
     p.domain_id      = domain_id;
     p.layer_begin    = stage_layers.begin;
@@ -72,7 +83,7 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
     p.gdn_values  = partition_range(c.gdn.value_heads, tp_size, tp_rank);
     p.qsa_queries = partition_range(c.qsa.query_heads, tp_size, tp_rank);
     p.qsa_kv      = partition_range(c.qsa.kv_heads, tp_size, tp_rank);
-    p.vocabulary  = p.owns_head ? partition_vocabulary_range(c.vocabulary, tp_size, tp_rank, 128)
+    p.vocabulary  = p.owns_head ? partition_vocabulary_range(c.vocabulary, vtp_size, vtp_rank, 128)
                                 : IndexRange{0, 0};
     if (p.owns_ple && p.ple_placement == ple::Placement::Device) {
         p.ple_shards = p.ple_sharded ? partition_range(c.ple.shards, tp_size, tp_rank)
@@ -80,7 +91,9 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
     } else {
         p.ple_shards = {0, 0};
     }
-    p.shared_intermediate = partition_range(c.moe.shared_intermediate, tp_size, tp_rank).size;
+    p.shared_intermediate =
+        coupled_ep ? c.moe.shared_intermediate
+                   : partition_range(c.moe.shared_intermediate, tp_size, tp_rank).size;
 
     // Validate EP divisibility and build stage-local expert partitions.
     (void)partition_range(c.moe.experts, ep_size, ep_rank);
@@ -117,15 +130,28 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
     };
     for (std::uint32_t layer = p.layer_begin; layer < p.layer_end; ++layer)
         fill_bank(w.text.layers[layer].moe.bank.index, layer, ep_size, ep_rank);
-    // Under cross-replica coupled EP (ep > tp), keep the single MTP draft layer replica-local
-    // (ep_mtp = tp) so per-replica speculative drafting never deadlocks across DP replicas.
     if (p.owns_mtp) {
-        const auto mtp_ep_size = (ep_size > tp_size) ? tp_size : ep_size;
-        const auto mtp_ep_rank = (ep_size > tp_size) ? tp_rank : ep_rank;
         fill_bank(w.mtp->layer.moe.bank.index, w.text.layers.size(), mtp_ep_size, mtp_ep_rank);
     }
 
-    if (tp_size == 1) return p;
+    const auto vocab_rows = [&](WeightId param_id) {
+        const auto& shape = definition.parameter(param_id).shape;
+        const auto k      = shape.at(1);
+        const auto r      = p.vocabulary;
+        ParameterAssembly a;
+        a.shape = {r.size, k};
+        a.slices.push_back({param_id, r.begin, 0, r.size, k, 0, 0});
+        a.bindings.push_back({param_id, {r.size, k}, 0, std::uint64_t(r.size) * k});
+        p.assemblies.push_back(std::move(a));
+    };
+
+    if (tp_size == 1) {
+        if (vtp_size > 1) {
+            if (p.owns_head) vocab_rows(w.text.head);
+            if (p.owns_mtp) vocab_rows(w.mtp->head);
+        }
+        return p;
+    }
 
     const auto rows = [&](std::initializer_list<std::pair<WeightId, bool>> parameters) {
         ParameterAssembly a;
@@ -140,16 +166,6 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
             n += r.size;
         }
         a.shape = {n, k};
-        p.assemblies.push_back(std::move(a));
-    };
-    const auto vocab_rows = [&](WeightId param_id) {
-        const auto& shape = definition.parameter(param_id).shape;
-        const auto k      = shape.at(1);
-        const auto r      = p.vocabulary;
-        ParameterAssembly a;
-        a.shape = {r.size, k};
-        a.slices.push_back({param_id, r.begin, 0, r.size, k, 0, 0});
-        a.bindings.push_back({param_id, {r.size, k}, 0, std::uint64_t(r.size) * k});
         p.assemblies.push_back(std::move(a));
     };
     const auto columns = [&](WeightId param_id) {
@@ -197,17 +213,22 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
             }
             columns(q.output);
         }
-        const auto& m = b.moe;
+        const auto& m           = b.moe;
+        const bool shard_shared = mtp ? (mtp_ep_size <= tp_size) : !coupled_ep;
         rows({{m.router, false}, {m.shared_score, false}});
-        rows({{m.shared_gate, true}, {m.shared_up, true}});
-        columns(m.shared_down);
+        if (shard_shared) {
+            rows({{m.shared_gate, true}, {m.shared_up, true}});
+            columns(m.shared_down);
+        } else {
+            rows({{m.shared_gate, false}, {m.shared_up, false}});
+        }
     };
     for (std::uint32_t layer = p.layer_begin; layer < p.layer_end; ++layer)
         block(w.text.layers[layer], false);
-    if (p.owns_head) vocab_rows(w.text.head);
+    if (p.owns_head && vtp_size > 1) vocab_rows(w.text.head);
     if (p.owns_mtp) {
         block(w.mtp->layer, true);
-        vocab_rows(w.mtp->head);
+        if (vtp_size > 1) vocab_rows(w.mtp->head);
     }
     return p;
 }
@@ -248,9 +269,11 @@ RankPlan plan_single_rank(const ModelDefinition& definition, PlePlacementPolicy 
     id.tp   = {0, 1};
     id.ep   = {0, 1};
     id.dp   = {0, 1};
-    id.pp   = {0, 1};
-    id.adp  = {0, 1};
-    return build_rank_plan(definition, id, 1, 0, 0, {0, total_layers}, ple_policy);
+    id.pp       = {0, 1};
+    id.adp      = {0, 1};
+    id.vocab_tp = {0, 1};
+    return build_rank_plan(definition, id, 1, 0, 0, {0, total_layers}, ple_policy,
+                           MtpExpertPolicy::Auto);
 }
 
 ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOptions& deployment,
@@ -260,18 +283,14 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
     const auto world        = static_cast<std::uint32_t>(deployment.ranks.size());
     const auto total_layers = static_cast<std::uint32_t>(c.layers.size());
 
-    if (!world || o.adp != 1 || (o.tp != 1 && o.tp != 2) || !o.dp || !o.pp ||
-        static_cast<std::uint64_t>(o.dp) * o.pp * o.tp != world)
-        throw std::invalid_argument(
-            "Qwen4Exp requires ADP=1, TP in {1, 2}, and DP*PP*TP == rank count");
-    if (o.ep != 1 && o.ep != o.tp && o.ep != o.dp * o.tp)
-        throw std::invalid_argument(
-            "Qwen4Exp requires EP in {1, TP, DP*TP}");
+    validate_parallel_geometry(o, world);
+    if (o.adp != 1)
+        throw std::invalid_argument("Qwen4Exp requires ADP=1 (GDN/QSA heads use TP sharding)");
+    if (o.pp > total_layers)
+        throw std::invalid_argument("Qwen4Exp PP stages exceed layer count");
     if (o.pp > 1 && o.ep > o.tp)
         throw std::invalid_argument(
             "Qwen4Exp does not combine PP>1 with cross-replica EP>TP");
-    if (o.pp > total_layers)
-        throw std::invalid_argument("Qwen4Exp PP stages exceed layer count");
     if (o.pp > 1 && definition.options().mtp())
         throw std::invalid_argument("Qwen4Exp pipeline parallelism requires --spec none");
 
@@ -287,13 +306,14 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
     ParallelPlan out;
     out.topology = distributed::build_cluster_topology(deployment, stage_layers);
 
+    const auto vtp = resolved_vocab_tp(o);
     // Register Compute & Pipeline roles; PLE Transfer role is attached explicitly below ONLY when
     // DeviceSharded so its Transfer CUDA stream NEVER contends with Compute stream NCCL comms!
     distributed::add_standard_roles(out.topology,
                                     {.include_tensor     = o.tp > 1,
                                      .include_expert     = o.ep > 1,
                                      .include_attention  = false,
-                                     .include_vocabulary = o.tp > 1,
+                                     .include_vocabulary = vtp > 1,
                                      .include_context    = false,
                                      .include_pipeline   = o.pp > 1,
                                      .include_vision     = definition.options().vision && o.tp > 1,
@@ -314,15 +334,23 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
         const auto& rep = out.topology.replica_of(id.rank);
         const auto& dom = out.topology.domain_of_rank(id.rank);
         out.ranks.push_back(build_rank_plan(definition, id, world, rep.replica_id, dom.domain_id,
-                                            stage_layers.at(id.pp.rank), ple_policy));
+                                            stage_layers.at(id.pp.rank), ple_policy,
+                                            o.mtp_expert_policy));
     }
 
-    // Validate 128-aligned vocabulary coverage on every replica's final stage.
-    for (const auto& rep : out.topology.replicas) {
-        std::vector<IndexRange> vocab_slices;
-        vocab_slices.reserve(o.tp);
-        for (auto r : rep.stage_ranks(o.pp - 1)) vocab_slices.push_back(out.ranks.at(r).vocabulary);
-        validate_vocabulary_partition(c.vocabulary, vocab_slices, 128);
+    // Validate 128-aligned vocabulary coverage across every vocabulary group (or single-rank head).
+    if (vtp <= 1) {
+        for (const auto& rep : out.topology.replicas)
+            for (auto r : rep.stage_ranks(o.pp - 1))
+                validate_vocabulary_partition(c.vocabulary, {&out.ranks.at(r).vocabulary, 1}, 128);
+    } else {
+        for (const auto& role : out.topology.roles) {
+            if (role.role != "vocabulary") continue;
+            std::vector<IndexRange> vocab_slices;
+            for (auto r : out.topology.group(role.group).members)
+                vocab_slices.push_back(out.ranks.at(r).vocabulary);
+            validate_vocabulary_partition(c.vocabulary, vocab_slices, 128);
+        }
     }
 
     // Compute deterministic plan identity combining topology digest and exact weight/expert layout.

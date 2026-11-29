@@ -32,14 +32,15 @@ void RankProgramImpl::score_next(ComputeFrame& f) {
                      {host, n * sizeof(TokenId), Device::cpu(), true}, cuda);
     execution::project_head(f.sample.slice(1, work.first_target_column + f.score_at, n),
                             *parameters.text.head, buffers.logits, resources.workspace, cuda);
-    if (parallel) {
+    if (vocab_parallel &&
+        parameters.profile->local.vocab_tp_size <= parameters.profile->local.size) {
         auto stats    = resources.workspace.alloc(DType::FP32, {3, static_cast<int>(n)});
         auto gathered = resources.workspace.alloc(
-            DType::FP32, {3, static_cast<int>(n), dimension(parallel->size())});
+            DType::FP32, {3, static_cast<int>(n), dimension(vocab_parallel->size())});
         ops::vocabulary_logprob_stats(
             buffers.logits, buffers.targets, parameters.profile->local.vocabulary_begin,
             parameters.profile->public_tokens, stats, resources.workspace, cuda);
-        parallel->gather(stats, gathered, cuda);
+        vocab_parallel->gather(stats, gathered, cuda);
         ops::target_logprobs_from_stats(gathered, buffers.logprobs, cuda);
     } else
         ops::target_logprobs(buffers.logits, buffers.targets, parameters.profile->public_tokens,

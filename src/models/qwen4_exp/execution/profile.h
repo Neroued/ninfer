@@ -84,6 +84,8 @@ struct ModelProfile {
         std::uint32_t ep_rank = 0, ep_size = 1;
         std::uint32_t dp_rank = 0, dp_size = 1;
         std::uint32_t pp_rank = 0, pp_size = 1;
+        std::uint32_t vocab_tp_rank = 0, vocab_tp_size = 1;
+        std::uint32_t mtp_ep_rank = 0, mtp_ep_size = 1;
         std::uint32_t layer_begin = 0, layer_end = 0;
         std::uint32_t gdn_layer_begin = 0, gdn_layers = 0;
         std::uint32_t qsa_layer_begin = 0, qsa_layers = 0;

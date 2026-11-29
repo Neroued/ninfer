@@ -97,6 +97,11 @@ struct ReplicaStepDecision {
     std::uint32_t domain_max_tokens = 0;
     // Number of model traversals for coupled-EP Control / matching ZeroSource rounds.
     std::uint32_t control_rounds = 1;
+    // Coupled-domain MTP EP lockstep rounds (`mtp_ep > tp`): every replica in the domain runs
+    // exact `mtp_rounds` MTP EP steps (padding trailing real/zero-source MTP steps) BEFORE
+    // entering Main Target layers so coupled MTP EP collectives never deadlock.
+    std::uint32_t mtp_rounds     = 0;
+    std::uint32_t mtp_max_tokens = 0;
     // True for lightweight ZeroSource service steps (direct DeviceRetired with zero Commit RTT).
     bool auto_retire = false;
     // True when this decision belongs to a coupled EP domain (guarantees ZeroSource fallback if

@@ -342,7 +342,67 @@ void test_real_model_planning(const std::filesystem::path& artifact_path) {
                 "coupled EP exact disjoint expert coverage");
     }
 
-    // 6. Invalid combinations rejected
+    // 6. Primary 8-chip target topology: DP8 + TP1 + EP8 + Vocab_TP8 + Coupled MTP_EP=8,
+    //    plus TP4 generalization & ReplicaLocal MTP policy.
+    {
+        auto dep8              = make_deployment(8, 1, 1, 8);
+        dep8.parallel.vocab_tp = 8;
+        const auto plan8       = q4::plan_parallel(*def_mtp, dep8, PlePlacementPolicy::Auto);
+        require(plan8.ranks.size() == 8 && plan8.topology.replicas.size() == 8 &&
+                    plan8.topology.domains.size() == 1 && plan8.topology.domains[0].coupled_ep,
+                "dp8+tp1+ep8+vocab_tp8 coupled domain");
+        const auto vocab_gid = plan8.topology.role_group("vocabulary", 0);
+        const auto ep_gid    = plan8.topology.role_group("expert", 0);
+        require(vocab_gid && ep_gid && *vocab_gid == *ep_gid,
+                "dp8+tp1+ep8+vocab_tp8 shares physical 8-rank Compute group");
+        const auto total_experts = def_mtp->config().text.moe.experts;
+        for (const auto& rp : plan8.ranks) {
+            require(rp.size == 1 && rp.ep_size == 8 && rp.vocab_tp_size == 8 && rp.mtp_ep_size == 8,
+                    "dp8+tp1+ep8+vocab_tp8 orthogonal dimensions");
+            require(!rp.assemblies.empty(),
+                    "vocab_tp > 1 with tp=1 must emit sharded head assemblies");
+            require(rp.shared_intermediate == def_mtp->config().text.moe.shared_intermediate,
+                    "coupled EP keeps shared expert unsharded");
+            require(rp.experts.at(def_mtp->weights().mtp->layer.moe.bank.index).ids.size() ==
+                        total_experts / 8,
+                    "MTP experts shard across EP=8 under Auto policy");
+        }
+
+        auto dep8_local                       = dep8;
+        dep8_local.parallel.mtp_expert_policy = MtpExpertPolicy::ReplicaLocal;
+        const auto plan8_local = q4::plan_parallel(*def_mtp, dep8_local, PlePlacementPolicy::Auto);
+        for (const auto& rp : plan8_local.ranks) {
+            require(rp.mtp_ep_size == 1 &&
+                        rp.experts.at(def_mtp->weights().mtp->layer.moe.bank.index).ids.size() ==
+                            total_experts,
+                    "MTP experts stay replica-local under ReplicaLocal policy");
+        }
+
+        // 16-chip coupled EP16 + Vocab_TP16 (512 experts / 16 = 32 experts/rank)
+        auto dep16              = make_deployment(16, 1, 1, 16);
+        dep16.parallel.vocab_tp = 16;
+        const auto plan16       = q4::plan_parallel(*def_mtp, dep16, PlePlacementPolicy::Auto);
+        require(plan16.ranks.size() == 16 && plan16.ranks[0].ep_size == 16 &&
+                    plan16.ranks[0].vocab_tp_size == 16 && plan16.ranks[0].mtp_ep_size == 16 &&
+                    plan16.ranks[0].experts[0].ids.size() == total_experts / 16,
+                "16-chip DP16+TP1+EP16+Vocab_TP16 planning succeeds");
+
+        // TP=4 on a 2-KV-head model is rejected cleanly by head-divisibility (not a TP<=2 cap).
+        if (def_text->config().text.qsa.kv_heads % 4 == 0) {
+            const auto plan_tp4 =
+                q4::plan_parallel(*def_text, make_deployment(1, 1, 4, 4), PlePlacementPolicy::Auto);
+            require(plan_tp4.ranks.size() == 4 && plan_tp4.ranks[0].size == 4, "TP=4 planning");
+        } else {
+            require_throws(
+                [&] {
+                    (void)q4::plan_parallel(*def_text, make_deployment(1, 1, 4, 4),
+                                            PlePlacementPolicy::Auto);
+                },
+                "TP=4 rejected cleanly when kv_heads is not divisible by 4");
+        }
+    }
+
+    // 7. Invalid combinations rejected
     require_throws(
         [&] { (void)q4::plan_parallel(*def_mtp, make_deployment(1, 2, 1, 1)); },
         "pp2 + mtp must be rejected");

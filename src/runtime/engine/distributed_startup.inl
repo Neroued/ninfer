@@ -190,11 +190,16 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
                 auto rep_session   = idx < replica_sessions.size()
                                          ? std::move(replica_sessions[idx])
                                          : setup.replica_session(rep.replica_id);
+                const bool coupled_mtp_ep =
+                    domain.coupled_ep && options.speculative.backend == SpeculativeBackend::Mtp &&
+                    options.speculative.draft_tokens > 0 && options.deployment &&
+                    resolved_mtp_ep(options.deployment->parallel) > options.deployment->parallel.tp;
                 specs.push_back(ReplicaInstanceSpec<Types>{
                     .replica_id        = rep.replica_id,
                     .domain_id         = domain.domain_id,
                     .failure_domain_id = rep.failure_domain_id,
                     .coupled_ep        = domain.coupled_ep,
+                    .coupled_mtp_ep    = coupled_mtp_ep,
                     .pp_size           = rep.pp_size,
                     .executor          = std::move(rep_exec),
                     .prepared_session  = std::move(rep_session)});

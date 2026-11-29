@@ -12,18 +12,33 @@ namespace ninfer {
 
 enum class CommunicationPolicy : std::uint8_t { Nccl, Native, Auto };
 
+// Controls expert parallelism for MTP draft layers when ep > tp (coupled domain).
+enum class MtpExpertPolicy : std::uint8_t { Auto, ReplicaLocal, CoupledDomain };
+
 struct ParallelCoordinate {
     std::uint32_t rank = 0, size = 1;
     friend bool operator==(ParallelCoordinate, ParallelCoordinate) noexcept = default;
 };
 
 struct ParallelOptions {
-    // dp counts full-model replicas; adp counts attention DP owners within a replica (adp | tp).
-    std::uint32_t tp = 1, ep = 1, dp = 1, pp = 1, adp = 1;
+    // dp counts full-model replicas; adp counts intra-TP attention DP owners (strictly adp | tp);
+    // vocab_tp = 0 auto-resolves to tp, or may explicitly divide max(tp, ep) (e.g. vocab_tp = ep
+    // for dp8+tp1+ep8).
+    std::uint32_t tp = 1, ep = 1, dp = 1, pp = 1, adp = 1, vocab_tp = 0;
+    MtpExpertPolicy mtp_expert_policy = MtpExpertPolicy::Auto;
     // Optional explicit per-stage layer counts for weighted pipeline partitioning (empty = balanced).
     std::vector<std::uint32_t> stage_layers;
     friend bool operator==(const ParallelOptions&, const ParallelOptions&) noexcept = default;
 };
+
+[[nodiscard]] inline std::uint32_t resolved_vocab_tp(const ParallelOptions& p) noexcept {
+    return p.vocab_tp ? p.vocab_tp : p.tp;
+}
+
+[[nodiscard]] inline std::uint32_t resolved_mtp_ep(const ParallelOptions& p) noexcept {
+    if (p.ep <= p.tp) return p.ep;
+    return p.mtp_expert_policy == MtpExpertPolicy::ReplicaLocal ? p.tp : p.ep;
+}
 
 struct DeploymentNode {
     std::uint32_t id = 0;

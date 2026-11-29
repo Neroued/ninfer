@@ -25,6 +25,7 @@ struct ReplicaInstanceSpec {
     std::uint32_t domain_id         = 0;
     std::uint32_t failure_domain_id = 0;
     bool coupled_ep                 = false;
+    bool coupled_mtp_ep             = false;
     std::uint32_t pp_size           = 1;
     std::unique_ptr<Executor<typename Types::ExecutionTypes>> executor;
     typename Types::PreparedSession prepared_session;
@@ -37,19 +38,20 @@ struct ReplicaInstance {
     std::uint32_t domain_id         = 0;
     std::uint32_t failure_domain_id = 0;
     bool coupled_ep                 = false;
+    bool coupled_mtp_ep             = false;
     std::uint32_t pp_size           = 1;
     typename Types::Frontend& frontend;
     std::unique_ptr<Executor<typename Types::ExecutionTypes>> executor;
     std::unique_ptr<typename Types::Session> session;
 
     ReplicaInstance(std::uint32_t replica_id, std::uint32_t domain_id,
-                    std::uint32_t failure_domain_id, bool coupled_ep, std::uint32_t pp_size,
-                    typename Types::Frontend& frontend,
+                    std::uint32_t failure_domain_id, bool coupled_ep, bool coupled_mtp_ep,
+                    std::uint32_t pp_size, typename Types::Frontend& frontend,
                     std::unique_ptr<Executor<typename Types::ExecutionTypes>> executor,
                     typename Types::PreparedSession prepared_session)
         : replica_id(replica_id), domain_id(domain_id), failure_domain_id(failure_domain_id),
-          coupled_ep(coupled_ep), pp_size(pp_size), frontend(frontend),
-          executor(std::move(executor)),
+          coupled_ep(coupled_ep), coupled_mtp_ep(coupled_mtp_ep), pp_size(pp_size),
+          frontend(frontend), executor(std::move(executor)),
           session(std::make_unique<typename Types::Session>(std::move(prepared_session),
                                                             *this->executor)) {}
 
@@ -96,7 +98,7 @@ struct InferenceInstance : StartupMemorySummary {
         for (auto& spec : replica_specs) {
             replicas.push_back(std::make_unique<ReplicaInstance<Types>>(
                 spec.replica_id, spec.domain_id, spec.failure_domain_id, spec.coupled_ep,
-                spec.pp_size, this->frontend, std::move(spec.executor),
+                spec.coupled_mtp_ep, spec.pp_size, this->frontend, std::move(spec.executor),
                 std::move(spec.prepared_session)));
         }
     }

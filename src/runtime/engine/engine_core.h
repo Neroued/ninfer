@@ -430,6 +430,8 @@ public:
                     .force_eager       = decision.coupled_ep && !decision.use_cuda_graph,
                     .bucket_rows       = decision.use_cuda_graph ? decision.graph_bucket_rows : 0,
                     .domain_max_tokens = decision.domain_max_tokens,
+                    .mtp_rounds        = decision.mtp_rounds,
+                    .mtp_max_tokens    = decision.mtp_max_tokens,
                     .max_draft_tokens  = decision.draft_tokens,
                 };
                 if (!decision.micro_batches.empty()) {
@@ -445,24 +447,28 @@ public:
             }
             case domain::StepMode::Prefill:
             case domain::StepMode::Replay: {
+                const PrefillStepHints prefill_hints{
+                    .domain_max_tokens = decision.domain_max_tokens,
+                    .mtp_rounds        = decision.mtp_rounds,
+                    .mtp_max_tokens    = decision.mtp_max_tokens,
+                };
                 if (!decision.micro_batches.empty()) {
                     for (const auto& mb : decision.micro_batches) {
                         if (flights_.free_slots() == 0) break;
                         const auto budget =
                             mb.token_budget ? mb.token_budget : decision.prefill_token_budget;
                         const auto* filter = mb.sequence_ids.empty() ? nullptr : &mb.sequence_ids;
-                        submitted |=
-                            submit_prefill_step(budget, decision.domain_max_tokens, filter);
+                        submitted |= submit_prefill_step(budget, prefill_hints, filter);
                     }
                 } else {
-                    submitted = submit_prefill_step(decision.prefill_token_budget,
-                                                    decision.domain_max_tokens);
+                    submitted = submit_prefill_step(decision.prefill_token_budget, prefill_hints);
                 }
                 break;
             }
             case domain::StepMode::ZeroSource:
                 submitted = submit_zero_source_step(decision.auto_retire, decision.domain_max_tokens,
-                                                    decision.control_rounds);
+                                                    decision.control_rounds, decision.mtp_rounds,
+                                                    decision.mtp_max_tokens);
                 break;
             case domain::StepMode::Idle:
                 break;
@@ -472,7 +478,8 @@ public:
             // peers never deadlock waiting at the MoE collective.
             if (!submitted && decision.coupled_ep && decision.mode != domain::StepMode::Idle) {
                 submitted = submit_zero_source_step(true, decision.domain_max_tokens,
-                                                    decision.control_rounds);
+                                                    decision.control_rounds, decision.mtp_rounds,
+                                                    decision.mtp_max_tokens);
             }
             if (submitted) {
                 publish_runtime_stats();
@@ -2012,7 +2019,7 @@ private:
     }
 
     [[nodiscard]] bool submit_prefill_step(std::uint32_t token_budget_cap = 0,
-                                           std::uint32_t domain_max_tokens = 0,
+                                           PrefillStepHints hints         = {},
                                            const std::vector<std::uint64_t>* filter = nullptr) {
         if (instance_.session->has_context_operation()) {
             auto boundary = exposure_.begin_phase();
@@ -2020,14 +2027,28 @@ private:
             exposure_.finish_phase(boundary, EngineHostPhase::Boundary);
         }
         exposure_.set_work_class(HostWorkClass::Prefill);
-        return admission_.schedule_prefill(*this, token_budget_cap, domain_max_tokens, filter);
+        return admission_.schedule_prefill(*this, token_budget_cap, hints, filter);
     }
 
     [[nodiscard]] bool submit_zero_source_step(bool auto_retire, std::uint32_t domain_max_tokens,
-                                               std::uint32_t rounds = 1) {
+                                               std::uint32_t rounds = 1,
+                                               std::uint32_t mtp_rounds = 0,
+                                               std::uint32_t mtp_max_tokens = 0) {
         ExecutionCallScope call(exposure_);
-        const auto ticket =
-            instance_.session->start_zero_source(auto_retire, domain_max_tokens, rounds);
+        const auto ticket = [&]() {
+            if constexpr (requires {
+                              instance_.session->start_zero_source(
+                                  auto_retire, domain_max_tokens, rounds, mtp_rounds,
+                                  mtp_max_tokens);
+                          }) {
+                return instance_.session->start_zero_source(auto_retire, domain_max_tokens, rounds,
+                                                            mtp_rounds, mtp_max_tokens);
+            } else {
+                (void)mtp_rounds;
+                (void)mtp_max_tokens;
+                return instance_.session->start_zero_source(auto_retire, domain_max_tokens, rounds);
+            }
+        }();
         call.finish();
         if (!ticket) return false;
         ComputeFlight zf;

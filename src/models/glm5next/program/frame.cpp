@@ -255,12 +255,13 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
         const auto begin     = out.grammar_masks->region.offset;
         const auto& end      = out.grammar_masks->region;
         out.sampling_ingress = {begin, end.offset + end.bytes - begin, 256};
-        if (p.local.size > 1) {
+        if (p.local.vocab_tp_size > 1) {
             const int n =
                 out.speculative ? Vocabulary::candidates_with_lse : Vocabulary::candidates;
             out.candidates = tensor(DType::I64, {n, width, batch}, "local vocabulary candidates");
-            out.gathered_candidates = tensor(DType::I64, {n, width, batch, dimension(p.local.size)},
-                                             "gathered vocabulary candidates");
+            out.gathered_candidates =
+                tensor(DType::I64, {n, width, batch, dimension(p.local.vocab_tp_size)},
+                       "gathered vocabulary candidates");
         }
         out.sampled_ids   = tensor(DType::I32, {width, batch}, "generated tokens");
         out.output_counts = rows();

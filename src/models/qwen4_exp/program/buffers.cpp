@@ -239,13 +239,15 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     if (stage.owns_ple && device_ple)
         out.ple_embedding = tensor(DType::BF16, {dimension(c.text.ple.embedding), positions},
                                    "PLE lookup and merge");
-    if (stage.owns_head && ranks > 1) {
+    const auto vocab_ranks = stage.vocab_ranks ? stage.vocab_ranks : ranks;
+    if (stage.owns_head && vocab_ranks > 1) {
         const int candidates =
             width > 1 ? Vocabulary::candidates_with_lse : Vocabulary::candidates;
         out.vocabulary_local =
             tensor(DType::I64, {candidates, width, batch}, "local vocabulary candidates");
-        out.vocabulary_gathered = tensor(DType::I64, {candidates, width, batch, dimension(ranks)},
-                                         "gathered vocabulary candidates");
+        out.vocabulary_gathered =
+            tensor(DType::I64, {candidates, width, batch, dimension(vocab_ranks)},
+                   "gathered vocabulary candidates");
     }
     if (!scoring && stage.owns_head) {
         out.logits =

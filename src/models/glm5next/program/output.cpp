@@ -26,13 +26,16 @@ void RankProgramImpl::copy_result(int rows, bool verify, SampleKind kind) {
 
 Vocabulary RankProgramImpl::vocabulary() {
     const auto& io = frame;
+    const bool intra_vocab =
+        vocab_parallel &&
+        parameters.profile->local.vocab_tp_size <= parameters.profile->local.size;
     return {parameters.profile->local.vocabulary.begin,
             parameters.profile->public_tokens,
             resources.workspace,
             cuda,
-            parallel ? &*parallel : nullptr,
-            parallel ? io.candidates->region.bind(resources.fixed()) : MemorySpan{},
-            parallel ? io.gathered_candidates->region.bind(resources.fixed()) : MemorySpan{}};
+            intra_vocab ? &*vocab_parallel : nullptr,
+            intra_vocab ? io.candidates->region.bind(resources.fixed()) : MemorySpan{},
+            intra_vocab ? io.gathered_candidates->region.bind(resources.fixed()) : MemorySpan{}};
 }
 
 void RankProgramImpl::sample(int b, SampleKind kind) {
@@ -73,13 +76,13 @@ void RankProgramImpl::score(ComputeFrame& f) {
     const auto hidden = f.hidden.slice(1, work.first_target_column + f.score_at, n);
     ops::linear(hidden, parameters.text.head.weight, logits, parameters.text.head.policy,
                 resources.workspace, cuda);
-    if (parallel) {
+    if (vocab_parallel && local.vocab_tp_size <= local.size) {
         auto stats    = resources.workspace.alloc(DType::FP32, {3, n});
-        auto gathered = resources.workspace.alloc(DType::FP32, {3, n, dimension(local.size)});
+        auto gathered = resources.workspace.alloc(DType::FP32, {3, n, dimension(local.vocab_tp_size)});
         ops::vocabulary_logprob_stats(logits, targets, local.vocabulary.begin,
                                       parameters.profile->public_tokens, stats, resources.workspace,
                                       cuda);
-        parallel->gather(stats, gathered, cuda);
+        vocab_parallel->gather(stats, gathered, cuda);
         ops::target_logprobs_from_stats(gathered, output, cuda);
     } else
         ops::target_logprobs(logits, targets, parameters.profile->public_tokens, output, cuda);

@@ -304,6 +304,8 @@ struct Glm5SessionTraits {
         forward.rows              = rows;
         forward.visual            = std::move(visual);
         forward.domain_max_tokens = hints.domain_max_tokens;
+        forward.mtp_rounds        = hints.mtp_rounds;
+        forward.mtp_max_tokens    = hints.mtp_max_tokens;
         return {{}, std::move(forward)};
     }
 
@@ -349,12 +351,16 @@ struct Glm5SessionTraits {
                                  std::move(geometry)};
             spec.allow_graph       = use_graph;
             spec.domain_max_tokens = selection.domain_max_tokens;
+            spec.mtp_rounds        = selection.mtp_rounds;
+            spec.mtp_max_tokens    = selection.mtp_max_tokens;
             work.operation         = std::move(spec);
         } else {
             ForwardWork ordinary{ForwardKind::Ordinary, SampleKind::NextToken, rows, {},
                                  std::move(batch),      std::move(geometry)};
             ordinary.allow_graph       = use_graph;
             ordinary.domain_max_tokens = selection.domain_max_tokens;
+            ordinary.mtp_rounds        = selection.mtp_rounds;
+            ordinary.mtp_max_tokens    = selection.mtp_max_tokens;
             work.operation             = std::move(ordinary);
         }
         return work;
@@ -367,10 +373,14 @@ struct Glm5SessionTraits {
     }
 
     static Work make_zero_source_work(bool auto_retire, std::uint32_t domain_max_tokens,
-                                      std::uint32_t rounds = 1) {
+                                      std::uint32_t rounds = 1, std::uint32_t mtp_rounds = 0,
+                                      std::uint32_t mtp_max_tokens = 0) {
         Work work;
-        work.operation = ZeroSourceWork{
-            .auto_retire = auto_retire, .domain_max_tokens = domain_max_tokens, .rounds = rounds};
+        work.operation = ZeroSourceWork{.auto_retire       = auto_retire,
+                                        .domain_max_tokens = domain_max_tokens,
+                                        .rounds            = rounds,
+                                        .mtp_rounds        = mtp_rounds,
+                                        .mtp_max_tokens    = mtp_max_tokens};
         return work;
     }
 

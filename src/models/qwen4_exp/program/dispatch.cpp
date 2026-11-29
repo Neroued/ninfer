@@ -16,17 +16,29 @@ RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTy
         f->zero_source                = true;
         f->domain_max_tokens          = z->domain_max_tokens;
         f->zero_source_rounds         = std::max<std::uint32_t>(1U, z->rounds);
+        f->mtp_rounds                 = z->mtp_rounds;
+        f->mtp_max_tokens             = z->mtp_max_tokens;
         live_frames.at(f->frame_slot) = f.get();
         return f;
     }
     f->physical         = work_shape(f->request.work);
     const auto* forward = std::get_if<ForwardWork>(&f->request.work.operation);
     const auto* mtp     = std::get_if<MtpWork>(&f->request.work.operation);
-    if (mtp)
+    if (mtp) {
         f->domain_max_tokens = mtp->domain_max_tokens;
-    else if (forward)
+        f->mtp_rounds        = mtp->mtp_rounds;
+        f->mtp_max_tokens    = mtp->mtp_max_tokens;
+    } else if (forward) {
         f->domain_max_tokens = forward->domain_max_tokens;
-    const bool allow_graph = mtp ? mtp->allow_graph : (forward ? forward->allow_graph : true);
+        f->mtp_rounds        = forward->mtp_rounds;
+        f->mtp_max_tokens    = forward->mtp_max_tokens;
+    }
+    const auto& local            = parameters.profile->local;
+    const bool coupled_mtp       = local.mtp_ep_size > local.size;
+    const std::uint32_t my_steps = mtp && mtp->speculative ? mtp->speculative->mtp_steps : 0U;
+    const bool mtp_pad_mismatch  = coupled_mtp && f->mtp_rounds > my_steps;
+    const bool allow_graph =
+        !mtp_pad_mismatch && (mtp ? mtp->allow_graph : (forward ? forward->allow_graph : true));
     if (graphs && allow_graph && (mtp || (forward && forward->kind == ForwardKind::Ordinary))) {
         const auto& geometry = mtp ? mtp->speculative : forward->speculative;
         f->graph_route       = resources.plan.decode_routes->select_route(
@@ -65,6 +77,7 @@ RankProgramImpl::advance_compute_frame(ComputeFrame& f, EventQueue& out) {
 
     if (f.zero_source) {
         if (resources.distributed_moe) {
+            if (f.mtp_rounds) run_mtp_zero_source(f.mtp_rounds, f.mtp_max_tokens);
             for (std::uint32_t r = 0; r < f.zero_source_rounds; ++r) {
                 for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
                     resources.distributed_moe->execute_zero_source(

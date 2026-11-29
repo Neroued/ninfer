@@ -200,6 +200,10 @@ execution::BatchView RankProgramImpl::prepare_packed_inputs(const ComputeFrame& 
 void RankProgramImpl::prepare_packed_prefill(ComputeFrame& f, EventQueue& out) {
     auto& packed      = *f.packed;
     const auto& local = parameters.profile->local;
+    if (f.mtp_rounds) {
+        run_mtp_zero_source(f.mtp_rounds, f.mtp_max_tokens);
+        f.mtp_rounds = 0;
+    }
     if (!f.tokens) {
         if (resources.distributed_moe) {
             for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)
@@ -251,6 +255,10 @@ void RankProgramImpl::prepare_forward(ComputeFrame& f, EventQueue& out) {
     f.tokens       = f.rows.front().ids.size();
     f.first_sample = forward && forward->sample == SampleKind::FirstToken;
     resources.select_batch(f.sequence ? 1 : f.physical.rows);
+    if (f.mtp_rounds) {
+        run_mtp_zero_source(f.mtp_rounds, f.mtp_max_tokens);
+        f.mtp_rounds = 0;
+    }
     if (!f.tokens) {
         if (resources.distributed_moe) {
             for (std::uint32_t i = 0; i < parameters.text.layers.size(); ++i)

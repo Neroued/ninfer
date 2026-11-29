@@ -57,6 +57,8 @@ struct DecodeRoundRequest {
     bool force_eager                              = false;
     std::uint32_t bucket_rows                     = 0;
     std::uint32_t domain_max_tokens               = 0;
+    std::uint32_t mtp_rounds                      = 0;
+    std::uint32_t mtp_max_tokens                  = 0;
     std::optional<std::uint32_t> max_draft_tokens = std::nullopt;
 
     [[nodiscard]] bool uses_adaptive_length(SpeculativeLengthPolicy policy) const noexcept;

@@ -4,6 +4,7 @@
 
 #include "models/qwen4_exp/execution/batch.h"
 #include "models/qwen4_exp/execution/parameters.h"
+#include "models/common/moe/distributed_moe.h"
 #include "models/common/parallel_execution.h"
 #include "models/qwen4_exp/execution/workspace.h"
 
@@ -13,7 +14,10 @@ class MtpRun {
 public:
     MtpRun(const TextConfig&, const QsaConfig&, const MtpParameters&, const Tensor& conditioning,
            BatchView, ops::QsaTailStateView before, ops::QsaTailStateView after, ops::QsaCacheView,
-           MemoryArena&, CudaExecutionView, ParallelExecution* = nullptr);
+           MemoryArena&, CudaExecutionView, ParallelExecution* = nullptr,
+           moe::DistributedMoeBackend* distributed_moe = nullptr,
+           std::uint32_t distributed_moe_layer = 0,
+           std::uint32_t distributed_moe_max_peer_tokens = 0);
     void stem();
     void mixer(const QsaSubmit& = {});
     [[nodiscard]] QsaRun local_qsa();
@@ -31,6 +35,9 @@ private:
     MemoryArena& arena_;
     CudaExecutionView cuda_;
     ParallelExecution* parallel_;
+    moe::DistributedMoeBackend* distributed_moe_  = nullptr;
+    std::uint32_t distributed_moe_layer_          = 0;
+    std::uint32_t distributed_moe_max_peer_tokens_ = 0;
     MemoryArena::Scope scope_;
     workspace::Roots roots_;
 };

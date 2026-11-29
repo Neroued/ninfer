@@ -13,7 +13,8 @@ class RankProgramImpl;
 class RankProgram {
 public:
     RankProgram(const execution::Parameters&, std::unique_ptr<Resources>, DeviceContext&,
-                ParallelBinding = {}, const distributed::Group* expert = nullptr);
+                ParallelBinding = {}, const distributed::Group* expert = nullptr,
+                ParallelBinding vocab = {});
     ~RankProgram();
     RankProgram(const RankProgram&)            = delete;
     RankProgram& operator=(const RankProgram&) = delete;

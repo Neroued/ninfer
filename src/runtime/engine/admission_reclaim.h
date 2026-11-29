@@ -1250,8 +1250,8 @@ public:
 
     template <class Host>
     [[nodiscard]] bool schedule_prefill(Host& host, std::uint32_t token_budget_cap = 0,
-                                        std::uint32_t domain_max_tokens            = 0,
-                                        const std::vector<std::uint64_t>* filter   = nullptr) {
+                                        PrefillStepHints hints                   = {},
+                                        const std::vector<std::uint64_t>* filter = nullptr) {
         auto& session    = host.session();
         auto& scheduler  = host.scheduler();
         const auto slots = host.slots();
@@ -1293,7 +1293,7 @@ public:
             if (result == ResidentReservation::Pending) return false;
             if (result == ResidentReservation::Ready &&
                 prepare_semantic_capture(host, slots[lane])) {
-                if (selected.is_replay) return host.start_prefill_flight(selected, {});
+                if (selected.is_replay) return host.start_prefill_flight(selected, hints);
 
                 build_prefill_membership(session, slots, scheduler, policy, sequence,
                                          reserved_units_[lane]->unit.tokens, filter);
@@ -1322,8 +1322,7 @@ public:
                 for (std::size_t row = 0; row < selected.size(); ++row)
                     selected.grants[row].constrained =
                         slots[selected.lanes[row]]->output.constrained();
-                return host.start_prefill_flight(
-                    selected, PrefillStepHints{.domain_max_tokens = domain_max_tokens});
+                return host.start_prefill_flight(selected, hints);
             }
             if (session.has_context_operation()) return false;
             prefill_excluded_[lane] = true;

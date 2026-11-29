@@ -344,6 +344,13 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         append("distributed.parallel.dp", std::uint64_t{d.parallel.dp});
         append("distributed.parallel.pp", std::uint64_t{d.parallel.pp});
         append("distributed.parallel.adp", std::uint64_t{d.parallel.adp});
+        append("distributed.parallel.vocab_tp", std::uint64_t{resolved_vocab_tp(d.parallel)});
+        append("distributed.parallel.mtp_expert_policy",
+               std::string(d.parallel.mtp_expert_policy == MtpExpertPolicy::ReplicaLocal
+                               ? "replica-local"
+                           : d.parallel.mtp_expert_policy == MtpExpertPolicy::CoupledDomain
+                               ? "coupled-domain"
+                               : "auto"));
         for (std::size_t i = 0; i < d.nodes.size(); ++i) {
             const auto key   = "distributed.nodes[" + std::to_string(i) + "].";
             const auto& node = d.nodes[i];

@@ -120,13 +120,28 @@ void TextRun::broadcast_mla_columns(Tensor& value, int begin, int end, std::uint
 }
 
 void TextRun::exchange_packed_mla(const PackedPrefillUpdate& packed, Tensor& exchange, bool input) {
-    // Only the columns whose sequence-parallel producer and attention owner differ cross ranks.
+    // Generalized for arbitrary TP >= 2: broadcast only column spans whose SP producer and
+    // attention owner differ across ranks (zero TP==2 hardcoding).
     for (std::uint32_t root = 0; root < columns_.ranks; ++root) {
-        const TokenPartition part(columns_.columns, columns_.ranks, input ? root : 1 - root);
-        const auto own  = packed.owner_tokens[input ? 1 - root : root];
-        const int first = std::max(part.begin, extent(own.begin));
-        const int last  = std::min(part.begin + part.count, extent(own.begin + own.size));
-        broadcast_mla_columns(exchange, first, last, root);
+        if (input) {
+            const TokenPartition part(columns_.columns, columns_.ranks, root);
+            for (std::uint32_t owner = 0; owner < columns_.ranks; ++owner) {
+                if (owner == root) continue;
+                const auto own  = packed.owner_tokens[owner];
+                const int first = std::max(part.begin, extent(own.begin));
+                const int last  = std::min(part.begin + part.count, extent(own.begin + own.size));
+                broadcast_mla_columns(exchange, first, last, root);
+            }
+        } else {
+            const auto own = packed.owner_tokens[root];
+            for (std::uint32_t dest = 0; dest < columns_.ranks; ++dest) {
+                if (dest == root) continue;
+                const TokenPartition part(columns_.columns, columns_.ranks, dest);
+                const int first = std::max(part.begin, extent(own.begin));
+                const int last  = std::min(part.begin + part.count, extent(own.begin + own.size));
+                broadcast_mla_columns(exchange, first, last, root);
+            }
+        }
     }
 }
 
@@ -140,9 +155,12 @@ void TextRun::gather_input(std::optional<std::uint32_t> next_mixer) {
     }
     const auto owner = mla ? batch_.sequence_owner : std::nullopt;
     if (owner) {
-        const TokenPartition peer(columns_.columns, columns_.ranks, 1 - *owner);
-        auto half = peer.exchange(roots_.exchange_input, 1);
-        execution_.parallel->broadcast(half, peer.rank, cuda_);
+        for (std::uint32_t src = 0; src < columns_.ranks; ++src) {
+            if (src == *owner) continue;
+            const TokenPartition peer(columns_.columns, columns_.ranks, src);
+            auto slice = peer.exchange(roots_.exchange_input, 1);
+            execution_.parallel->broadcast(slice, peer.rank, cuda_);
+        }
     } else {
         execution_.parallel->gather(columns_.exchange(roots_.exchange_input, 1),
                                     roots_.exchange_input, cuda_);
@@ -186,11 +204,16 @@ void TextRun::finish_mixer(std::uint32_t layer) {
                                           extent(own.begin + own.size), owner);
                 }
         } else if (batch_.sequence_owner) {
-            auto output = columns_.split() ? TokenPartition(columns_.columns, columns_.ranks,
-                                                            1 - *batch_.sequence_owner)
-                                                 .exchange(roots_.exchange_output, 1)
-                                           : roots_.output;
-            execution_.parallel->broadcast(output, *batch_.sequence_owner, cuda_);
+            if (columns_.split()) {
+                for (std::uint32_t dest = 0; dest < columns_.ranks; ++dest) {
+                    if (dest == *batch_.sequence_owner) continue;
+                    auto slice = TokenPartition(columns_.columns, columns_.ranks, dest)
+                                     .exchange(roots_.exchange_output, 1);
+                    execution_.parallel->broadcast(slice, *batch_.sequence_owner, cuda_);
+                }
+            } else {
+                execution_.parallel->broadcast(roots_.output, *batch_.sequence_owner, cuda_);
+            }
         } else {
             execution_.parallel->gather(attention_.output, attention_.gathered, cuda_);
             const int h = dimension(profile.config.text.hidden), t = batch_.tokens;
@@ -215,10 +238,19 @@ void TextRun::ffn(std::uint32_t layer) {
         const auto valid =
             std::holds_alternative<PackedPrefillUpdate>(update_) ? Tensor{} : batch_.valid_columns;
         if (execution_.distributed_moe) {
-            execution_.distributed_moe->execute(
-                layer, roots_.input, distributed_moe_inputs(mprof, m), ops::MoeEpilogue::Write,
-                roots_.output, {valid, batch_.tokens}, execution_.workspace, cuda_,
-                execution_.distributed_moe_max_peer_tokens);
+            if (columns_.split()) {
+                auto x_in  = columns_.local(roots_.exchange_input, 1);
+                auto y_out = columns_.local(roots_.exchange_output, 1);
+                execution_.distributed_moe->execute(
+                    layer, x_in, distributed_moe_inputs(mprof, m), ops::MoeEpilogue::Write, y_out,
+                    {Tensor{}, x_in.ne[1]}, execution_.workspace, cuda_,
+                    execution_.distributed_moe_max_peer_tokens);
+            } else {
+                execution_.distributed_moe->execute(
+                    layer, roots_.input, distributed_moe_inputs(mprof, m), ops::MoeEpilogue::Write,
+                    roots_.output, {valid, batch_.tokens}, execution_.workspace, cuda_,
+                    execution_.distributed_moe_max_peer_tokens);
+            }
         } else {
             ops::topk_sigmoid_swiglu_moe(roots_.input, mprof.math, m.weights, m.subset,
                                          roots_.output, {valid, batch_.tokens},
@@ -228,7 +260,12 @@ void TextRun::ffn(std::uint32_t layer) {
 }
 
 void TextRun::finish_layer(std::uint32_t layer) {
-    reduce_output();
+    // DistributedMoeBackend returns semantically complete FFN output (Routed + Shared);
+    // only Dense FFN or intra-TP MoE layers require a trailing TP AllReduce/ReduceScatter.
+    const bool distributed_moe_layer =
+        execution_.distributed_moe &&
+        std::holds_alternative<MoeParameters>(parameters_.text.layers.at(layer).ffn);
+    if (!distributed_moe_layer) reduce_output();
     if (layer + 1 < parameters_.text.layers.size()) {
         Tensor feature;
         if (execution_.features.data) {

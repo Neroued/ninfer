@@ -102,13 +102,29 @@ public:
                       "expected auto, nccl, or native");
         }
         if (const auto* p = t.get("parallel")) {
-            const auto& values = table(*p, "distributed.parallel",
-                                       {"tp", "ep", "dp", "pp", "adp", "stage_layers"});
-            out.parallel.tp    = number(values, "tp", "distributed.parallel", 1);
-            out.parallel.ep    = number(values, "ep", "distributed.parallel", 1);
-            out.parallel.dp    = number(values, "dp", "distributed.parallel", 1);
-            out.parallel.pp    = number(values, "pp", "distributed.parallel", 1);
-            out.parallel.adp   = number(values, "adp", "distributed.parallel", 1);
+            const auto& values =
+                table(*p, "distributed.parallel",
+                      {"tp", "ep", "dp", "pp", "adp", "vocab_tp", "mtp_expert_policy",
+                       "stage_layers"});
+            out.parallel.tp       = number(values, "tp", "distributed.parallel", 1);
+            out.parallel.ep       = number(values, "ep", "distributed.parallel", 1);
+            out.parallel.dp       = number(values, "dp", "distributed.parallel", 1);
+            out.parallel.pp       = number(values, "pp", "distributed.parallel", 1);
+            out.parallel.adp      = number(values, "adp", "distributed.parallel", 1);
+            out.parallel.vocab_tp = number(values, "vocab_tp", "distributed.parallel", 0);
+            if (const auto mp = string(values, "mtp_expert_policy", "distributed.parallel", false);
+                !mp.empty()) {
+                if (mp == "auto")
+                    out.parallel.mtp_expert_policy = MtpExpertPolicy::Auto;
+                else if (mp == "replica-local")
+                    out.parallel.mtp_expert_policy = MtpExpertPolicy::ReplicaLocal;
+                else if (mp == "coupled-domain")
+                    out.parallel.mtp_expert_policy = MtpExpertPolicy::CoupledDomain;
+                else
+                    error(*values.get("mtp_expert_policy"),
+                          "distributed.parallel.mtp_expert_policy",
+                          "expected auto, replica-local, or coupled-domain");
+            }
             if (const auto* sl = values.get("stage_layers")) {
                 const auto* arr = sl->as_array();
                 if (!arr) error(*sl, "distributed.parallel.stage_layers", "expected an array");

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/moe/distributed_moe.h"
 #include "models/common/parallel_execution.h"
 #include "models/glm5next/execution/mla.h"
 #include "models/glm5next/execution/workspace.h"
@@ -12,7 +13,9 @@ struct MtpExecution {
     const CacheViews& cache;
     ops::ConstKpoolTailStateView before;
     ops::KpoolTailStateView after;
-    ParallelExecution* parallel = nullptr;
+    ParallelExecution* parallel                   = nullptr;
+    moe::DistributedMoeBackend* distributed_moe   = nullptr;
+    std::uint32_t distributed_moe_max_peer_tokens = 0;
 };
 
 class MtpRun {

@@ -41,6 +41,12 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
     if (binding.ple.group && parameters.profile->local.ple_sharded) ple_parallel.emplace(binding.ple);
     if (parameters.profile->local.ple_sharded && !ple_parallel)
         throw std::logic_error("Qwen4Exp DeviceSharded PLE requires its Transfer communicator");
+    if (binding.vocabulary.group)
+        vocab_parallel.emplace(binding.vocabulary);
+    else if (binding.tensor.group &&
+             parameters.profile->local.vocab_tp_size == parameters.profile->local.size &&
+             parameters.profile->local.vocab_tp_size > 1)
+        vocab_parallel.emplace(binding.tensor);
     if (binding.expert) expert_parallel.emplace(ParallelBinding{binding.expert});
     if (resources.ple_prepare) host_ple = std::make_unique<PlePipeline>(resources, d);
     const auto& local = parameters.profile->local;

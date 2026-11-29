@@ -77,7 +77,7 @@ void RankPreparation::create_probe(std::size_t context_bytes) {
     auto resources =
         std::make_unique<Resources>(std::move(plan), device_, ContextCommunication{}, expert_group_);
     probe_ = std::make_unique<RankProgram>(instance_->parameters, std::move(resources), device_,
-                                           binding_, expert_group_);
+                                           binding_, expert_group_, vocab_binding_);
 }
 
 void RankPreparation::calibrate() {
@@ -100,7 +100,8 @@ void RankPreparation::prepare(runtime::ContextCapacity capacity, std::size_t ava
         available_host);
     auto resources     = std::make_unique<Resources>(std::move(plan), device_, peer_, expert_group_);
     instance_->program = std::make_unique<RankProgram>(instance_->parameters, std::move(resources),
-                                                       device_, binding_, expert_group_);
+                                                       device_, binding_, expert_group_,
+                                                       vocab_binding_);
 }
 
 void RankPreparation::release_resources() {

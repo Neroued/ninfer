@@ -373,6 +373,7 @@ struct ExecutionGroup::Impl {
                 ch->replica.pp_size           = this->options.parallel.pp;
                 ch->replica.adp_size          = this->options.parallel.adp;
                 ch->replica.ep_size           = this->options.parallel.ep;
+                ch->replica.vocab_tp_size     = resolved_vocab_tp(this->options.parallel);
                 ch->replica.output_rank       = this->topology.output_rank;
                 for (const auto& id : this->topology.ranks) ch->ranks.push_back(id.rank);
                 ch->replica.ranks     = ch->ranks;

@@ -210,7 +210,7 @@ std::uint64_t ExecutionTopology::compute_digest() const noexcept {
         fnv_mix(hash, r.node);
         fnv_mix(hash, r.local_rank);
         fnv_mix(hash, static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.device)));
-        for (const auto c : {r.tp, r.ep, r.dp, r.pp, r.adp}) {
+        for (const auto c : {r.tp, r.ep, r.dp, r.pp, r.adp, r.vocab_tp}) {
             fnv_mix(hash, c.rank);
             fnv_mix(hash, c.size);
         }
@@ -240,6 +240,7 @@ std::uint64_t ExecutionTopology::compute_digest() const noexcept {
         fnv_mix(hash, rep.tp_size);
         fnv_mix(hash, rep.adp_size);
         fnv_mix(hash, rep.ep_size);
+        fnv_mix(hash, rep.vocab_tp_size);
         fnv_mix(hash, rep.output_rank);
         fnv_mix(hash, rep.ranks.size());
         for (auto member : rep.ranks) fnv_mix(hash, member);
@@ -280,12 +281,14 @@ void ExecutionTopology::validate(const DeploymentOptions& deployment) const {
             });
         if (actual.local_rank != static_cast<std::uint32_t>(local))
             throw std::invalid_argument("topology has an invalid local rank");
-        for (const auto coordinate : {actual.tp, actual.ep, actual.dp, actual.pp, actual.adp})
+        for (const auto coordinate :
+             {actual.tp, actual.ep, actual.dp, actual.pp, actual.adp, actual.vocab_tp})
             if (!coordinate.size || coordinate.rank >= coordinate.size)
                 throw std::invalid_argument("invalid parallel coordinate");
-        const auto& p = deployment.parallel;
+        const auto& p       = deployment.parallel;
+        const auto exp_vtp  = resolved_vocab_tp(p);
         if (actual.tp.size != p.tp || actual.ep.size != p.ep || actual.dp.size != p.dp ||
-            actual.pp.size != p.pp || actual.adp.size != p.adp)
+            actual.pp.size != p.pp || actual.adp.size != p.adp || actual.vocab_tp.size != exp_vtp)
             throw std::invalid_argument("topology differs from requested parallel sizes");
         const auto* node = node_by_id.at(actual.node);
         if (actual.has_explicit_fabric != node->interconnect_domain.has_value())
@@ -329,7 +332,8 @@ void ExecutionTopology::validate(const DeploymentOptions& deployment) const {
         for (std::uint32_t rep_id = 0; rep_id < replicas.size(); ++rep_id) {
             const auto& rep = replicas[rep_id];
             if (rep.replica_id != rep_id || rep.pp_size != p.pp || rep.tp_size != p.tp ||
-                rep.adp_size != p.adp || rep.ep_size != p.ep)
+                rep.adp_size != p.adp || rep.ep_size != p.ep ||
+                rep.vocab_tp_size != resolved_vocab_tp(p))
                 throw std::invalid_argument("replica topology metadata mismatch");
             if (rep.ranks.size() != static_cast<std::size_t>(p.pp) * p.tp)
                 throw std::invalid_argument("replica rank count differs from pp * tp");
@@ -421,6 +425,7 @@ ExecutionTopology build_cluster_topology(const DeploymentOptions& deployment,
     const std::uint32_t ranks_per_domain     = replicas_per_domain * p.pp * p.tp;
     const std::uint32_t tp_per_adp           = p.tp / p.adp;
     const std::uint32_t tp_per_intra_ep      = coupled_ep ? 1U : (p.tp / p.ep);
+    const std::uint32_t vtp                  = resolved_vocab_tp(p);
 
     std::map<std::uint32_t, std::uint32_t> local_counter;
     for (const auto& dr : sorted_ranks) {
@@ -441,8 +446,10 @@ ExecutionTopology build_cluster_topology(const DeploymentOptions& deployment,
             dp_rank             = dom_id * replicas_per_domain + local_dp;
             ep_rank             = in_stage;
         }
-        const auto adp_rank = tp_rank / tp_per_adp;
-        const auto* node    = node_by_id.at(dr.node);
+        const auto adp_rank      = tp_rank / tp_per_adp;
+        const auto vocab_tp_rank =
+            (vtp <= p.tp) ? (tp_rank / (p.tp / vtp)) : (ep_rank / (p.ep / vtp));
+        const auto* node         = node_by_id.at(dr.node);
 
         RankIdentity id;
         id.rank                = r;
@@ -454,6 +461,7 @@ ExecutionTopology build_cluster_topology(const DeploymentOptions& deployment,
         id.dp                  = {dp_rank, p.dp};
         id.pp                  = {pp_rank, p.pp};
         id.adp                 = {adp_rank, p.adp};
+        id.vocab_tp            = {vocab_tp_rank, vtp};
         id.has_explicit_fabric = node->interconnect_domain.has_value();
         id.interconnect_domain = node->interconnect_domain.value_or(node->id);
         id.fabric_domain_id    = dr.fabric_domain_id;
@@ -470,6 +478,7 @@ ExecutionTopology build_cluster_topology(const DeploymentOptions& deployment,
         rep.tp_size           = p.tp;
         rep.adp_size          = p.adp;
         rep.ep_size           = p.ep;
+        rep.vocab_tp_size     = vtp;
         rep.ranks.resize(static_cast<std::size_t>(p.pp) * p.tp);
         if (!stage_layers.empty()) rep.stage_layers.assign(stage_layers.begin(), stage_layers.end());
     }
@@ -502,11 +511,12 @@ void add_standard_roles(ExecutionTopology& topology, const StandardRoleOptions& 
     if (topology.replicas.empty())
         throw std::logic_error("add_standard_roles requires a populated cluster topology");
 
-    const auto& rep0 = topology.replicas.front();
-    const auto pp    = rep0.pp_size;
-    const auto tp    = rep0.tp_size;
-    const auto adp   = rep0.adp_size;
-    const auto ep    = rep0.ep_size;
+    const auto& rep0   = topology.replicas.front();
+    const auto pp      = rep0.pp_size;
+    const auto tp      = rep0.tp_size;
+    const auto adp     = rep0.adp_size;
+    const auto ep      = rep0.ep_size;
+    const auto vtp     = rep0.vocab_tp_size;
 
     // 1. Per-(replica, stage) TP groups on Compute stream.
     if (tp > 1) {
@@ -516,9 +526,6 @@ void add_standard_roles(ExecutionTopology& topology, const StandardRoleOptions& 
                 std::vector<RankId> members(span.begin(), span.end());
                 if (options.include_tensor)
                     (void)topology.add_role("tensor", members, GroupUsage::General,
-                                            StreamDomain::Compute);
-                if (options.include_vocabulary && stage == pp - 1)
-                    (void)topology.add_role("vocabulary", members, GroupUsage::General,
                                             StreamDomain::Compute);
                 if (options.include_vision && stage == 0)
                     (void)topology.add_role("vision", members, GroupUsage::General,
@@ -545,6 +552,44 @@ void add_standard_roles(ExecutionTopology& topology, const StandardRoleOptions& 
                     // Context migration runs on Transfer stream — strictly isolated from Compute.
                     (void)topology.add_role("context", members, GroupUsage::PeerExchange,
                                             StreamDomain::Transfer);
+                }
+            }
+        }
+    }
+
+    // 1b. Vocabulary groups on final stage (pp - 1), decoupled from TP (deduplicates onto
+    //     tensor/expert physical group automatically when members match!).
+    if (options.include_vocabulary && vtp > 1) {
+        const auto final_stage = pp - 1;
+        if (vtp <= tp) {
+            const auto slice_lanes = tp / vtp;
+            for (const auto& rep : topology.replicas) {
+                for (std::uint32_t lane = 0; lane < slice_lanes; ++lane) {
+                    std::vector<RankId> members;
+                    members.reserve(vtp);
+                    for (std::uint32_t v = 0; v < vtp; ++v)
+                        members.push_back(rep.global_rank(final_stage, v * slice_lanes + lane));
+                    (void)topology.add_role("vocabulary", std::move(members), GroupUsage::General,
+                                            StreamDomain::Compute);
+                }
+            }
+        } else {
+            // Cross-replica coupled-domain vocabulary sharding (e.g. dp=8, tp=1, ep=8, vocab_tp=8).
+            const auto sub_groups = ep / vtp;
+            for (const auto& dom : topology.domains) {
+                std::vector<RankId> stage_members;
+                stage_members.reserve(ep);
+                for (auto rep_id : dom.replica_ids) {
+                    const auto span = topology.replica(rep_id).stage_ranks(final_stage);
+                    stage_members.insert(stage_members.end(), span.begin(), span.end());
+                }
+                for (std::uint32_t g = 0; g < sub_groups; ++g) {
+                    std::vector<RankId> members;
+                    members.reserve(vtp);
+                    for (std::uint32_t v = 0; v < vtp; ++v)
+                        members.push_back(stage_members[v * sub_groups + g]);
+                    (void)topology.add_role("vocabulary", std::move(members), GroupUsage::General,
+                                            StreamDomain::Compute);
                 }
             }
         }

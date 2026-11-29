@@ -19,17 +19,25 @@ std::uint32_t vocabulary_alignment(std::uint32_t vocabulary, std::uint32_t tp_si
 
 RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::RankIdentity& id,
                          std::uint32_t world_size, std::uint32_t replica_id,
-                         std::uint32_t domain_id, distributed::StageLayerRange stage_layers) {
-    const auto& c       = definition.config().text;
-    const auto& w       = definition.weights();
-    const auto tp_size  = id.tp.size;
-    const auto tp_rank  = id.tp.rank;
-    const auto ep_size  = id.ep.size;
-    const auto ep_rank  = id.ep.rank;
-    const auto pp_size  = id.pp.size;
-    const auto pp_rank  = id.pp.rank;
-    const auto adp_size = id.adp.size;
-    const auto adp_rank = id.adp.rank;
+                         std::uint32_t domain_id, distributed::StageLayerRange stage_layers,
+                         MtpExpertPolicy mtp_policy) {
+    const auto& c         = definition.config().text;
+    const auto& w         = definition.weights();
+    const auto tp_size    = id.tp.size;
+    const auto tp_rank    = id.tp.rank;
+    const auto ep_size    = id.ep.size;
+    const auto ep_rank    = id.ep.rank;
+    const auto pp_size    = id.pp.size;
+    const auto pp_rank    = id.pp.rank;
+    const auto adp_size   = id.adp.size;
+    const auto adp_rank   = id.adp.rank;
+    const auto vtp_size   = id.vocab_tp.size;
+    const auto vtp_rank   = id.vocab_tp.rank;
+    const bool coupled_ep = ep_size > tp_size;
+    const auto mtp_ep_size =
+        (coupled_ep && mtp_policy == MtpExpertPolicy::ReplicaLocal) ? tp_size : ep_size;
+    const auto mtp_ep_rank =
+        (coupled_ep && mtp_policy == MtpExpertPolicy::ReplicaLocal) ? tp_rank : ep_rank;
 
     RankPlan p;
     p.rank           = id.rank;
@@ -44,6 +52,10 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
     p.pp_size        = pp_size;
     p.adp_rank       = adp_rank;
     p.adp_size       = adp_size;
+    p.vocab_tp_rank  = vtp_rank;
+    p.vocab_tp_size  = vtp_size;
+    p.mtp_ep_rank    = mtp_ep_rank;
+    p.mtp_ep_size    = mtp_ep_size;
     p.replica_id     = replica_id;
     p.domain_id      = domain_id;
     p.layer_begin    = stage_layers.begin;
@@ -54,13 +66,17 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
     p.owns_mtp       = w.mtp.has_value() && (pp_rank + 1 == pp_size);
     p.owns_draft     = w.draft.has_value() && (pp_rank + 1 == pp_size);
 
-    p.kda_heads = partition_range(c.kda.heads, tp_size, tp_rank);
-    const auto v_align = vocabulary_alignment(c.vocabulary, tp_size);
+    p.kda_heads        = partition_range(c.kda.heads, tp_size, tp_rank);
+    const auto v_align = vocabulary_alignment(c.vocabulary, vtp_size);
     p.vocabulary =
-        p.owns_head ? partition_vocabulary_range(c.vocabulary, tp_size, tp_rank, v_align)
+        p.owns_head ? partition_vocabulary_range(c.vocabulary, vtp_size, vtp_rank, v_align)
                     : IndexRange{0, 0};
-    p.dense_intermediate  = partition_range(c.dense_intermediate, tp_size, tp_rank);
-    p.shared_intermediate = partition_range(dimension(c.moe.shared_intermediate()), tp_size, tp_rank);
+    p.dense_intermediate = partition_range(c.dense_intermediate, tp_size, tp_rank);
+    // When DistributedMoeBackend handles MoE layers (ep > tp), keep the shared expert unsharded
+    // so execute() returns semantically complete FFN output without a redundant TP reduce_output().
+    p.shared_intermediate =
+        coupled_ep ? IndexRange{0, dimension(c.moe.shared_intermediate())}
+                   : partition_range(dimension(c.moe.shared_intermediate()), tp_size, tp_rank);
     if (const auto& draft = definition.config().draft; draft && p.owns_draft) {
         p.draft = {partition_range(c.hidden, tp_size, tp_rank),
                    partition_range(draft->attention.num_attention_heads, tp_size, tp_rank),
@@ -78,15 +94,29 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
         }
     }
     if (p.owns_mtp) {
-        // Under cross-replica coupled EP (ep > tp), keep the MTP draft layer replica-local
-        // (ep_mtp = tp) so per-replica speculative drafting never deadlocks across replicas.
-        const auto mtp_ep_size  = (ep_size > tp_size) ? tp_size : ep_size;
-        const auto mtp_ep_rank  = (ep_size > tp_size) ? tp_rank : ep_rank;
-        const auto mtp_place    = expert_placement_for_layer(c, mtp_ep_size, tp_size, tp_rank);
+        const auto mtp_place = expert_placement_for_layer(c, mtp_ep_size, tp_size, tp_rank);
         p.experts.at(w.mtp->moe.bank.index) = expert_partition_for_rank(mtp_place, mtp_ep_rank);
     }
 
-    if (tp_size == 1) return p;
+    const auto vocab_rows = [&](WeightId wid) {
+        const auto& shape = definition.parameter(wid).shape;
+        const auto k      = shape.at(1);
+        const auto r      = p.vocabulary;
+        ParameterAssembly a;
+        a.shape = {r.size, k};
+        a.slices.push_back({wid, r.begin, 0, r.size, k, 0, 0});
+        a.bindings.push_back({wid, {r.size, k}, 0, std::uint64_t(r.size) * k});
+        p.assemblies.push_back(std::move(a));
+    };
+
+    if (tp_size == 1) {
+        if (vtp_size > 1) {
+            if (p.owns_head) vocab_rows(w.text.head);
+            if (p.owns_mtp) vocab_rows(w.mtp->head);
+            if (p.owns_draft) vocab_rows(w.draft->output_head);
+        }
+        return p;
+    }
 
     const auto rows =
         [&](std::initializer_list<std::pair<WeightId, bool>> weights) -> ParameterAssembly& {
@@ -104,16 +134,6 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
         a.shape = {n, k};
         p.assemblies.push_back(std::move(a));
         return p.assemblies.back();
-    };
-    const auto vocab_rows = [&](WeightId wid) {
-        const auto& shape = definition.parameter(wid).shape;
-        const auto k      = shape.at(1);
-        const auto r      = p.vocabulary;
-        ParameterAssembly a;
-        a.shape = {r.size, k};
-        a.slices.push_back({wid, r.begin, 0, r.size, k, 0, 0});
-        a.bindings.push_back({wid, {r.size, k}, 0, std::uint64_t(r.size) * k});
-        p.assemblies.push_back(std::move(a));
     };
     const auto columns = [&](WeightId wid) {
         const auto& shape = definition.parameter(wid).shape;
@@ -152,13 +172,13 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
         }
         if (const auto* d = std::get_if<DenseWeights>(&layer.ffn))
             dense(*d);
-        else
+        else if (!coupled_ep)
             dense(std::get<MoeWeights>(layer.ffn).shared);
     }
-    if (p.owns_head) vocab_rows(w.text.head);
+    if (p.owns_head && vtp_size > 1) vocab_rows(w.text.head);
     if (p.owns_mtp) {
-        dense(w.mtp->moe.shared);
-        vocab_rows(w.mtp->head);
+        if (mtp_ep_size <= tp_size) dense(w.mtp->moe.shared);
+        if (vtp_size > 1) vocab_rows(w.mtp->head);
     }
     if (p.owns_draft) {
         rows({{w.draft->feature_projection, true}});
@@ -174,7 +194,7 @@ RankPlan build_rank_plan(const ModelDefinition& definition, const distributed::R
             columns(a.output);
             dense(layer.mlp);
         }
-        vocab_rows(w.draft->output_head);
+        if (vtp_size > 1) vocab_rows(w.draft->output_head);
     }
     return p;
 }
@@ -192,7 +212,7 @@ ExpertPlacementTable expert_placement_for_layer(const TextConfig& c, std::uint32
 RankPlan plan_single_rank(const ModelDefinition& definition) {
     distributed::RankIdentity id;
     const auto total_layers = static_cast<std::uint32_t>(definition.config().text.layers.size());
-    return build_rank_plan(definition, id, 1, 0, 0, {0, total_layers});
+    return build_rank_plan(definition, id, 1, 0, 0, {0, total_layers}, MtpExpertPolicy::Auto);
 }
 
 ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOptions& deployment) {
@@ -228,14 +248,24 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
         const auto& rep    = out.topology.replica_of(id.rank);
         const auto& domain = out.topology.domain_of_replica(rep.replica_id);
         out.ranks.push_back(build_rank_plan(definition, id, world_size, rep.replica_id,
-                                            domain.domain_id, stage_layers.at(id.pp.rank)));
+                                            domain.domain_id, stage_layers.at(id.pp.rank),
+                                            o.mtp_expert_policy));
     }
 
-    const auto v_align = vocabulary_alignment(c.vocabulary, o.tp);
-    for (const auto& rep : out.topology.replicas) {
-        std::vector<IndexRange> vocab_slices;
-        for (auto r : rep.stage_ranks(o.pp - 1)) vocab_slices.push_back(out.ranks.at(r).vocabulary);
-        validate_vocabulary_partition(c.vocabulary, vocab_slices, v_align);
+    const auto vtp     = resolved_vocab_tp(o);
+    const auto v_align = vocabulary_alignment(c.vocabulary, vtp);
+    if (vtp <= 1) {
+        for (const auto& rep : out.topology.replicas)
+            for (auto r : rep.stage_ranks(o.pp - 1))
+                validate_vocabulary_partition(c.vocabulary, {&out.ranks.at(r).vocabulary, 1}, 1);
+    } else {
+        for (const auto& role : out.topology.roles) {
+            if (role.role != "vocabulary") continue;
+            std::vector<IndexRange> vocab_slices;
+            for (auto r : out.topology.group(role.group).members)
+                vocab_slices.push_back(out.ranks.at(r).vocabulary);
+            validate_vocabulary_partition(c.vocabulary, vocab_slices, v_align);
+        }
     }
 
     // Mix artifact + topology + rank-local placement into a deterministic plan identity.

@@ -128,15 +128,31 @@ void RankProgramImpl::align_packed_history(const execution::BatchView& main,
         conditioning, cuda);
 }
 
-execution::MtpRun RankProgramImpl::mtp_run(std::uint32_t step, const execution::BatchView& call) {
+void RankProgramImpl::run_mtp_zero_source(std::uint32_t rounds, std::uint32_t max_peer_tokens) {
+    if (!rounds || !resources.distributed_moe || !parameters.mtp) return;
+    if (parameters.profile->local.mtp_ep_size <= parameters.profile->local.size) return;
+    const auto inputs =
+        execution::distributed_moe_inputs(parameters.profile->mtp->moe, parameters.mtp->moe);
+    for (std::uint32_t r = 0; r < rounds; ++r)
+        resources.distributed_moe->execute_zero_source(0U, inputs, resources.workspace, cuda,
+                                                       max_peer_tokens);
+}
+
+execution::MtpRun RankProgramImpl::mtp_run(std::uint32_t step, const execution::BatchView& call,
+                                           std::uint32_t max_peer_tokens) {
     const int c       = call.attention.rows;
     const auto before = step ? resources.mtp_tail(step == 1 ? 0 : 1 + (step - 2) % 2, c)
                              : resources.states.mtp_tail(call.attention.source_offsets);
     const auto after  = resources.mtp_tail(step ? 1 + (step - 1) % 2 : 0, c);
+    const bool coupled_mtp =
+        resources.distributed_moe &&
+        parameters.profile->local.mtp_ep_size > parameters.profile->local.size;
     return execution::MtpRun(
         parameters,
-        {resources.workspace, *resources.mtp, before, after, parallel ? &*parallel : nullptr}, call,
-        cuda);
+        {resources.workspace, *resources.mtp, before, after, parallel ? &*parallel : nullptr,
+         coupled_mtp ? resources.distributed_moe.get() : nullptr,
+         max_peer_tokens ? max_peer_tokens : static_cast<std::uint32_t>(call.rows)},
+        call, cuda);
 }
 
 execution::MlaSelection RankProgramImpl::mtp_selection(std::uint32_t step, int c) {
@@ -148,7 +164,8 @@ execution::MlaSelection RankProgramImpl::mtp_selection(std::uint32_t step, int c
 }
 
 void RankProgramImpl::mtp_forward(std::uint32_t step, const execution::BatchView& call,
-                                  const execution::MlaSubmit& submit) {
+                                  const execution::MlaSubmit& submit,
+                                  std::uint32_t max_peer_tokens) {
     const auto& io = frame;
     const auto& m  = *io.mtp;
     const int b = call.rows, c = call.attention.rows, h = parameters.profile->config.text.hidden;
@@ -157,7 +174,7 @@ void RankProgramImpl::mtp_forward(std::uint32_t step, const execution::BatchView
                                : resources.packed(m.previous_hidden, {h, b});
     auto next           = recursive.slice(2, step % 2, 1).view({h, b});
     {
-        auto run = mtp_run(step, call);
+        auto run = mtp_run(step, call, max_peer_tokens);
         run.stem(previous);
         run.local_attention(mtp_selection(step, c), submit);
         run.finish_attention();

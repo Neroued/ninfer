@@ -87,8 +87,20 @@ ops::QsaTailStateView RankProgramImpl::mtp_working_tail(std::uint32_t slot, std:
     return resources.mtp_working_tail(slot, batch);
 }
 
+void RankProgramImpl::run_mtp_zero_source(std::uint32_t rounds, std::uint32_t max_peer_tokens) {
+    if (!rounds || !resources.distributed_moe || !parameters.mtp) return;
+    if (parameters.profile->local.mtp_ep_size <= parameters.profile->local.size) return;
+    const auto mtp_layer = static_cast<std::uint32_t>(parameters.text.layers.size());
+    const auto inputs    = execution::distributed_moe_inputs(parameters.mtp->layer.moe);
+    for (std::uint32_t r = 0; r < rounds; ++r) {
+        resources.distributed_moe->execute_zero_source(mtp_layer, inputs, resources.workspace, cuda,
+                                                       max_peer_tokens);
+    }
+}
+
 execution::MtpRun RankProgramImpl::draft_run(std::uint32_t step, std::int32_t batch,
-                                             std::uint32_t visible) {
+                                             std::uint32_t visible,
+                                             std::uint32_t max_peer_tokens) {
     const auto& buffers = resources.buffers();
     const auto& frame   = *buffers.mtp;
     const auto channels = dimension(parameters.profile->config.text.residual_width());
@@ -99,14 +111,20 @@ execution::MtpRun RankProgramImpl::draft_run(std::uint32_t step, std::int32_t ba
     auto working        = packed_tensor(frame.hidden, {channels, batch, 2});
     const auto previous = step == 0 ? packed_tensor(frame.base_conditioning, {channels, batch})
                                     : working.slice(2, (step - 1) % 2, 1).view({channels, batch});
-    return execution::MtpRun(parameters.profile->config.text, parameters.profile->local.qsa,
-                             *parameters.mtp, previous, call, before, after,
-                             resources.mtp->layer(0), resources.workspace, cuda,
-                             parallel ? &*parallel : nullptr);
+    const bool coupled_mtp =
+        resources.distributed_moe &&
+        parameters.profile->local.mtp_ep_size > parameters.profile->local.size;
+    return execution::MtpRun(
+        parameters.profile->config.text, parameters.profile->local.qsa, *parameters.mtp, previous,
+        call, before, after, resources.mtp->layer(0), resources.workspace, cuda,
+        parallel ? &*parallel : nullptr, coupled_mtp ? resources.distributed_moe.get() : nullptr,
+        static_cast<std::uint32_t>(parameters.text.layers.size()),
+        max_peer_tokens ? max_peer_tokens : static_cast<std::uint32_t>(batch));
 }
 
 void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std::uint32_t visible,
-                                    const execution::QsaSubmit& submit) {
+                                    const execution::QsaSubmit& submit,
+                                    std::uint32_t max_peer_tokens) {
     const auto& buffers = resources.buffers();
     const auto& frame   = *buffers.mtp;
     const auto channels = dimension(parameters.profile->config.text.residual_width());
@@ -115,7 +133,7 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
     auto next           = working.slice(2, step % 2, 1).view({channels, batch});
     auto sample         = packed_tensor(frame.sample, {hidden, batch});
     {
-        auto run = draft_run(step, batch, visible);
+        auto run = draft_run(step, batch, visible, max_peer_tokens);
         run.stem();
         run.mixer(submit);
         run.feed_forward();
@@ -189,23 +207,26 @@ void RankProgramImpl::align_mtp(const ComputeFrame& f, std::span<const WorkRow> 
     }
     Tensor aligned;
     if (main_columns.split()) {
-        // The shifted history can move the partition boundary by one column.
-        const TokenPartition peer_main(dimension(tokens), main_columns.ranks, 1);
-        const TokenPartition peer_history(dimension(width), main_columns.ranks, 1);
-        const int peer_first = peer_history.begin + static_cast<int>(skip) - 1;
-        auto window          = device_tensor(*resources.buffers().prefill_conditioning);
-        if (peer_first < peer_main.begin) {
-            auto halo = packed_tensor(frame.base_conditioning, {channels, 1});
-            if (rank == 0) {
-                const auto source = conditioning.slice(1, peer_first, 1);
-                copy_bytes_async({halo.data, halo.bytes(), cuda.device()},
-                                 {source.data, source.bytes(), cuda.device()}, cuda);
-            }
-            parallel->broadcast(halo, 0, cuda);
-            if (rank == 1) {
-                auto destination = window.slice(1, 0, 1);
-                copy_bytes_async({destination.data, destination.bytes(), cuda.device()},
-                                 {halo.data, halo.bytes(), cuda.device()}, cuda);
+        // The shifted history can move each adjacent TP partition boundary by one column.
+        auto window = device_tensor(*resources.buffers().prefill_conditioning);
+        for (std::uint32_t peer_r = 1; peer_r < main_columns.ranks; ++peer_r) {
+            const TokenPartition prev_main(dimension(tokens), main_columns.ranks, peer_r - 1);
+            const TokenPartition peer_main(dimension(tokens), main_columns.ranks, peer_r);
+            const TokenPartition peer_history(dimension(width), main_columns.ranks, peer_r);
+            const int peer_first = peer_history.begin + static_cast<int>(skip) - 1;
+            if (peer_first < peer_main.begin) {
+                auto halo = packed_tensor(frame.base_conditioning, {channels, 1});
+                if (rank == peer_r - 1) {
+                    const auto source = conditioning.slice(1, peer_first - prev_main.begin, 1);
+                    copy_bytes_async({halo.data, halo.bytes(), cuda.device()},
+                                     {source.data, source.bytes(), cuda.device()}, cuda);
+                }
+                parallel->broadcast(halo, peer_r - 1, cuda);
+                if (rank == peer_r) {
+                    auto destination = window.slice(1, 0, 1);
+                    copy_bytes_async({destination.data, destination.bytes(), cuda.device()},
+                                     {halo.data, halo.bytes(), cuda.device()}, cuda);
+                }
             }
         }
         const int source_first = history_columns.begin + static_cast<int>(skip) - 1;
@@ -280,18 +301,18 @@ void RankProgramImpl::align_packed_mtp(const ComputeFrame& f) {
         total += length;
     }
     const auto history =
-        main.split() && total ? policy.partition(total, rank) : TokenPartition(std::max(1, total));
+        main.split() && total ? policy.partition(total, tp_rank) : TokenPartition(std::max(1, total));
     Tensor aligned;
     if (total) aligned = device_tensor(*buffers.prefill_aligned).slice(1, 0, history.count);
 
-    // Main columns used for causal pairs and segment-final States are disjoint. Both ranks
+    // Main columns used for causal pairs and segment-final States are disjoint. All TP ranks
     // derive the same ordered transfer list, including when MTP history is replicated.
     struct PeerColumn {
         std::int32_t main, history;
         std::uint32_t member;
     };
 
-    std::array<std::vector<PeerColumn>, 2> peer;
+    std::vector<std::vector<PeerColumn>> peer(main.ranks);
     std::int32_t history_start = 0;
     for (const auto b : packed.segments) {
         const auto& row     = f.rows[b];
@@ -322,7 +343,7 @@ void RankProgramImpl::align_packed_mtp(const ComputeFrame& f) {
             }
         }
         const auto owner = static_cast<std::uint32_t>(last / main.segment);
-        if (!main.split() || owner == rank)
+        if (!main.split() || owner == tp_rank)
             copy(state(b, true), f.conditioning.slice(1, last - main.begin, 1));
         if (main.split()) peer[owner].push_back({last, -1, b});
         history_start = end;
@@ -336,7 +357,7 @@ void RankProgramImpl::align_packed_mtp(const ComputeFrame& f) {
             for (std::size_t begin = 0; begin < columns.size(); begin += capacity) {
                 const auto count = std::min(capacity, columns.size() - begin);
                 auto transfer    = scratch.slice(1, 0, dimension(count));
-                if (rank == owner) {
+                if (tp_rank == owner) {
                     for (std::size_t i = 0; i < count;) {
                         const auto first = columns[begin + i].main;
                         std::size_t run  = 1;
@@ -349,15 +370,21 @@ void RankProgramImpl::align_packed_mtp(const ComputeFrame& f) {
                     }
                 }
                 parallel->broadcast(transfer, owner, cuda);
-                if (rank != owner) {
+                if (tp_rank != owner) {
                     for (std::size_t i = 0; i < count;) {
                         const auto& column = columns[begin + i];
                         std::size_t run    = 1;
                         if (column.history < 0) {
                             copy(state(column.member, true), transfer.slice(1, i, 1));
-                        } else {
-                            while (i + run < count && columns[begin + i + run].history ==
-                                                          column.history + dimension(run))
+                        } else if (!history.split() ||
+                                   (column.history >= history.begin &&
+                                    column.history < history.begin + history.count)) {
+                            while (i + run < count &&
+                                   columns[begin + i + run].history ==
+                                       column.history + dimension(run) &&
+                                   (!history.split() ||
+                                    columns[begin + i + run].history <
+                                        history.begin + history.count))
                                 ++run;
                             copy(aligned.slice(1, column.history - history.begin, run),
                                  transfer.slice(1, i, run));
@@ -462,13 +489,14 @@ void RankProgramImpl::prepare_mtp(ComputeFrame& f, EventQueue& out) {
                 host_ple->append_submitted(*f.ple, round.extents, step);
         } else {
             for (std::uint32_t step = 0; step < steps; ++step) {
-                draft_forward(step, batch, visible[step]);
+                draft_forward(step, batch, visible[step], {}, f.mtp_max_tokens);
                 auto ids = draft_output_ids(step, batch);
                 if (host_ple) {
                     host_ple->append_device(*f.ple, ids, round.extents, step);
                     host_ple->progress();
                 }
             }
+            if (f.mtp_rounds > steps) run_mtp_zero_source(f.mtp_rounds - steps, f.mtp_max_tokens);
         }
     }
     auto& valid = valid_rows;

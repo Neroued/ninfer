@@ -61,6 +61,8 @@ struct ForwardWork {
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
     bool allow_graph                = true;
     std::uint32_t domain_max_tokens = 0;
+    std::uint32_t mtp_rounds        = 0;
+    std::uint32_t mtp_max_tokens    = 0;
 };
 
 struct MtpWork {
@@ -70,6 +72,8 @@ struct MtpWork {
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
     bool allow_graph                = true;
     std::uint32_t domain_max_tokens = 0;
+    std::uint32_t mtp_rounds        = 0;
+    std::uint32_t mtp_max_tokens    = 0;
 };
 
 struct ResidencyBinding {
@@ -95,6 +99,8 @@ struct ZeroSourceWork {
     PhysicalBatchShape shape{};
     std::uint32_t domain_max_tokens = 0;
     std::uint32_t rounds            = 1;
+    std::uint32_t mtp_rounds        = 0;
+    std::uint32_t mtp_max_tokens    = 0;
 };
 
 struct Work {

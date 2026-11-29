@@ -11,7 +11,8 @@
 namespace ninfer::models::glm5next::detail {
 void RankProgramImpl::execute_proposal(const execution::BatchView& main,
                                        std::span<const std::uint32_t> draft_bounds,
-                                       int head_columns, bool read_drafts) {
+                                       int head_columns, bool read_drafts, std::uint32_t mtp_rounds,
+                                       std::uint32_t mtp_max_tokens) {
     const int rows = main.rows, local_rows = main.attention.rows;
     begin_proposal(main, false);
     const auto drafts =
@@ -21,7 +22,11 @@ void RankProgramImpl::execute_proposal(const execution::BatchView& main,
         for (std::uint32_t step = 0; step < draft_bounds.size(); ++step) {
             const auto call =
                 batch(frame.mtp->draft_steps[step], 1, rows, local_rows, draft_bounds[step]);
-            mtp_forward(step, call);
+            mtp_forward(step, call, {}, mtp_max_tokens);
+        }
+        if (mtp_rounds > draft_bounds.size()) {
+            run_mtp_zero_source(mtp_rounds - static_cast<std::uint32_t>(draft_bounds.size()),
+                                mtp_max_tokens);
         }
     } else {
         const auto bucket = ops::select_context_bucket(std::max(1U, draft_bounds.front()));
@@ -147,6 +152,10 @@ void RankProgramImpl::forward(ComputeFrame& f, EventQueue& out) {
     for (std::size_t i = 0; i < rows.size(); ++i)
         f.result.rows[control ? f.control_row : i].processed += rows[i].ids.size();
     if (!f.sequence && f.tokens == 1) {
+        if (f.mtp_rounds) {
+            run_mtp_zero_source(f.mtp_rounds, f.mtp_max_tokens);
+            f.mtp_rounds = 0;
+        }
         const bool sample = forward && forward->sample != SampleKind::None;
         if (graphs && forward && forward->kind == ForwardKind::Ordinary && forward->allow_graph) {
             f.graph_route =
@@ -170,6 +179,10 @@ void RankProgramImpl::forward(ComputeFrame& f, EventQueue& out) {
         return;
     }
     if (!f.sequence) upload_region(io.ingress, io.ingress.bytes);
+    if (f.mtp_rounds) {
+        run_mtp_zero_source(f.mtp_rounds, f.mtp_max_tokens);
+        f.mtp_rounds = 0;
+    }
     if (parameters.mtp && f.tokens) stage_conditioning(f.batch.rows);
     {
         auto visual     = forward ? prepare_vision(forward->visual, rows[0].main_frontier, f.tokens)
@@ -218,6 +231,10 @@ void RankProgramImpl::forward_packed_prefill(ComputeFrame& f, const ForwardWork&
     const auto& packed = *f.packed;
     const auto& layout = *frame.packed_prefill;
     const int h        = dimension(parameters.profile->config.text.hidden);
+    if (f.mtp_rounds) {
+        run_mtp_zero_source(f.mtp_rounds, f.mtp_max_tokens);
+        f.mtp_rounds = 0;
+    }
     if (f.tokens) {
         f.hidden        = resources.tensor(frame.prefill_hidden).slice(1, 0, f.tokens);
         f.timed_prefill = prefill_timer.has_value();
@@ -452,6 +469,7 @@ runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame(Comput
             throw std::logic_error(
                 "GLM5Next ZeroSourceWork requires a coupled-EP DistributedMoeBackend");
         }
+        if (f.mtp_rounds) run_mtp_zero_source(f.mtp_rounds, f.mtp_max_tokens);
         for (std::uint32_t r = 0; r < f.zero_source_rounds; ++r)
             run_distributed_moe_zero_source(f.domain_max_tokens);
         compute_done.record(cuda.stream());

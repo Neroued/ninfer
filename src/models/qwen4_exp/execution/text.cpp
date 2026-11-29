@@ -143,11 +143,20 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
 void TextRun::resident_moe(std::uint32_t i) {
     const auto& p = parameters_.text.layers[i].moe;
     if (execution_.distributed_moe) {
-        execution_.distributed_moe->execute(i, roots_.input, distributed_moe_inputs(p),
-                                            ops::MoeEpilogue::Write, roots_.output,
-                                            {batch_.valid_columns, batch_.tokens},
-                                            execution_.workspace, cuda_,
-                                            execution_.distributed_moe_max_peer_tokens);
+        if (partitioned_) {
+            auto x_in  = partition_.local(roots_.exchange_input, 1);
+            auto y_out = partition_.local(roots_.exchange_output, 1);
+            execution_.distributed_moe->execute(i, x_in, distributed_moe_inputs(p),
+                                                ops::MoeEpilogue::Write, y_out,
+                                                {Tensor{}, x_in.ne[1]}, execution_.workspace, cuda_,
+                                                execution_.distributed_moe_max_peer_tokens);
+        } else {
+            execution_.distributed_moe->execute(i, roots_.input, distributed_moe_inputs(p),
+                                                ops::MoeEpilogue::Write, roots_.output,
+                                                {batch_.valid_columns, batch_.tokens},
+                                                execution_.workspace, cuda_,
+                                                execution_.distributed_moe_max_peer_tokens);
+        }
         return;
     }
     moe::execute_softmax(roots_.input, p, p.resident, ops::MoeEpilogue::Write, roots_.output,
@@ -161,7 +170,12 @@ void TextRun::gpu_moe(const moe::GpuCall& call) {
 }
 
 void TextRun::combine(std::uint32_t i) {
-    const auto output   = reduce_output();
+    // DistributedMoeBackend returns semantically complete FFN output (Routed + Shared);
+    // skip redundant TP reduce_output() when distributed_moe handled this layer.
+    const auto output =
+        execution_.distributed_moe
+            ? (partitioned_ ? partition_.local(roots_.exchange_output, 1) : roots_.output)
+            : reduce_output();
     const auto& config  = parameters_.profile->config.text;
     const auto& local   = parameters_.profile->local;
     const auto global_i = local.layer_begin + i;

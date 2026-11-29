@@ -23,6 +23,10 @@ void encode_rank_load(Encoder& out, const RankLoadRequest& request) {
     out.u32(p.pp_size);
     out.u32(p.adp_rank);
     out.u32(p.adp_size);
+    out.u32(p.vocab_tp_rank);
+    out.u32(p.vocab_tp_size);
+    out.u32(p.mtp_ep_rank);
+    out.u32(p.mtp_ep_size);
     out.u32(p.replica_id);
     out.u32(p.domain_id);
     out.u32(p.layer_begin);
@@ -70,6 +74,10 @@ RankLoadRequest decode_rank_load(Decoder& in) {
     p.pp_size        = in.u32();
     p.adp_rank       = in.u32();
     p.adp_size       = in.u32();
+    p.vocab_tp_rank  = in.u32();
+    p.vocab_tp_size  = in.u32();
+    p.mtp_ep_rank    = in.u32();
+    p.mtp_ep_size    = in.u32();
     p.replica_id     = in.u32();
     p.domain_id      = in.u32();
     p.layer_begin    = in.u32();

@@ -49,10 +49,14 @@ void mix(const Tensor& normalized, const HcParameters& p, workspace::Roots& root
 MtpRun::MtpRun(const TextConfig& config, const QsaConfig& qsa, const MtpParameters& parameters,
                const Tensor& conditioning, BatchView batch, ops::QsaTailStateView before,
                ops::QsaTailStateView after, ops::QsaCacheView cache, MemoryArena& arena,
-               CudaExecutionView cuda, ParallelExecution* parallel)
+               CudaExecutionView cuda, ParallelExecution* parallel,
+               moe::DistributedMoeBackend* distributed_moe, std::uint32_t distributed_moe_layer,
+               std::uint32_t distributed_moe_max_peer_tokens)
     : config_(config), qsa_(qsa), parameters_(parameters), conditioning_(conditioning),
       batch_(batch), before_(before), after_(after), cache_(cache), arena_(arena), cuda_(cuda),
-      parallel_(parallel), scope_(arena.scope()),
+      parallel_(parallel), distributed_moe_(distributed_moe),
+      distributed_moe_layer_(distributed_moe_layer),
+      distributed_moe_max_peer_tokens_(distributed_moe_max_peer_tokens), scope_(arena.scope()),
       roots_(workspace::roots(arena, config, batch.tokens * batch.batch)) {}
 
 void MtpRun::stem() {
@@ -77,13 +81,22 @@ void MtpRun::mixer(const QsaSubmit& submit) {
 }
 
 void MtpRun::feed_forward() {
-    {
-        auto scratch = arena_.scope();
-        moe::execute_softmax(roots_.input, parameters_.layer.moe, parameters_.layer.moe.resident,
-                             ops::MoeEpilogue::Write, roots_.output,
-                             {batch_.valid_columns, batch_.tokens}, arena_, cuda_);
+    if (distributed_moe_) {
+        distributed_moe_->execute(distributed_moe_layer_, roots_.input,
+                                  distributed_moe_inputs(parameters_.layer.moe),
+                                  ops::MoeEpilogue::Write, roots_.output,
+                                  {batch_.valid_columns, batch_.tokens}, arena_, cuda_,
+                                  distributed_moe_max_peer_tokens_);
+    } else {
+        {
+            auto scratch = arena_.scope();
+            moe::execute_softmax(roots_.input, parameters_.layer.moe,
+                                 parameters_.layer.moe.resident, ops::MoeEpilogue::Write,
+                                 roots_.output, {batch_.valid_columns, batch_.tokens}, arena_,
+                                 cuda_);
+        }
+        if (parallel_) parallel_->sum(roots_.output, cuda_);
     }
-    if (parallel_) parallel_->sum(roots_.output, cuda_);
     ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,
                          parameters_.final_hc.norm, config_.norm_epsilon, roots_.residual,
                          roots_.normalized, cuda_);

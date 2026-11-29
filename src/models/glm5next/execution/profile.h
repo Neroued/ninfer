@@ -105,6 +105,10 @@ struct ModelProfile {
         std::uint32_t pp_size     = 1;
         std::uint32_t adp_rank    = 0;
         std::uint32_t adp_size    = 1;
+        std::uint32_t vocab_tp_rank = 0;
+        std::uint32_t vocab_tp_size = 1;
+        std::uint32_t mtp_ep_rank   = 0;
+        std::uint32_t mtp_ep_size   = 1;
     } local;
 
     std::uint32_t public_tokens;

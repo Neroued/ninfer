@@ -74,6 +74,7 @@ public:
         for (auto& [domain_id, reps] : by_domain) {
             const auto failure_domain_id = reps.front()->failure_domain_id;
             const bool coupled_ep        = reps.size() > 1 && reps.front()->coupled_ep;
+            const bool coupled_mtp_ep    = coupled_ep && reps.front()->coupled_mtp_ep;
             const auto pp_size           = reps.front()->pp_size;
 
             std::vector<std::unique_ptr<ReplicaCore>> domain_replicas;
@@ -135,6 +136,7 @@ public:
             cfg.planner.replica_count          = static_cast<std::uint32_t>(reps.size());
             cfg.planner.pp_size                = pp_size;
             cfg.planner.coupled_ep             = coupled_ep;
+            cfg.planner.coupled_mtp_ep         = coupled_mtp_ep;
             cfg.planner.max_prefill_wait_steps = 4;
             cfg.fallback_poll_interval         = std::chrono::milliseconds(1);
             cfg.on_isolated = [this](const FailureDomainIsolationResult& res) {

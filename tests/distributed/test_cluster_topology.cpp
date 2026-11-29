@@ -317,6 +317,77 @@ void test_hierarchical_fabric_profile_and_weighted_stages() {
         {.tp = 1, .ep = 1, .dp = 1, .pp = 4, .adp = 1, .stage_layers = {10, 11, 11, 10}}, 4);
 }
 
+void test_orthogonal_vocab_tp_and_dp_ep_8_16() {
+    // Primary 8-chip target topology: DP8 + TP1 + ADP1 + EP8 + Vocab_TP8
+    // Crucially: when TP == 1, ADP MUST be 1 (no DP/ADP conflation), while Vocab_TP=8
+    // is orthogonal and reuses the physical EP8 Compute group when sizes match.
+    {
+        const auto dep = make_deployment(
+            {.tp = 1, .ep = 8, .dp = 8, .pp = 1, .adp = 1, .vocab_tp = 8}, 1, 8);
+        auto topo = dist::build_cluster_topology(dep);
+        dist::add_standard_roles(
+            topo, {.include_tensor = true, .include_expert = true, .include_vocabulary = true});
+        topo.validate(dep);
+        require(topo.replicas.size() == 8 && topo.domains.size() == 1 && topo.domains[0].coupled_ep,
+                "dp8+tp1+ep8+vocab_tp8 topology");
+        require(!topo.role_group("tensor", 0).has_value(), "tp=1 has no tensor group");
+        const auto ep_gid    = topo.role_group("expert", 0);
+        const auto vocab_gid = topo.role_group("vocabulary", 0);
+        require(ep_gid && vocab_gid && *ep_gid == *vocab_gid &&
+                    topo.group(*vocab_gid).members.size() == 8,
+                "vocab_tp=8 with ep=8 shares the single physical 8-rank Compute group");
+        for (std::uint32_t r = 0; r < 8; ++r) {
+            require(topo.rank(r).adp.size == 1 && topo.rank(r).vocab_tp.size == 8 &&
+                        topo.rank(r).vocab_tp.rank == r,
+                    "dp8+tp1+ep8+vocab_tp8 rank coordinates");
+        }
+        verify_wire_roundtrip(dep, topo);
+    }
+
+    // 16-chip 2x8 decoupled DP16 + TP1 + EP8 + Vocab_TP8
+    {
+        const auto dep = make_deployment(
+            {.tp = 1, .ep = 8, .dp = 16, .pp = 1, .adp = 1, .vocab_tp = 8}, 2, 8);
+        auto topo = dist::build_cluster_topology(dep);
+        dist::add_standard_roles(topo, {.include_expert = true, .include_vocabulary = true});
+        topo.validate(dep);
+        require(topo.replicas.size() == 16 && topo.domains.size() == 2,
+                "dp16+ep8+vocab_tp8 yields 2 decoupled 8-chip domains");
+        const auto v0 = topo.role_group("vocabulary", 0);
+        const auto v8 = topo.role_group("vocabulary", 8);
+        require(v0 && v8 && *v0 != *v8 && topo.group(*v0).members.size() == 8 &&
+                    topo.group(*v8).members.size() == 8,
+                "each 8-chip domain gets its own IntraNode vocab_tp=8 group");
+        verify_wire_roundtrip(dep, topo);
+    }
+
+    // Negative checks: ADP > 1 requires TP > 1; invalid vocab_tp rejected.
+    require_throws(
+        [] {
+            validate_parallel_geometry({.tp = 1, .ep = 8, .dp = 8, .pp = 1, .adp = 8}, 8);
+        },
+        "adp > tp must be rejected (no ADP when TP=1)");
+    require_throws(
+        [] {
+            validate_parallel_geometry(
+                {.tp = 1, .ep = 8, .dp = 8, .pp = 1, .adp = 1, .vocab_tp = 3}, 8);
+        },
+        "vocab_tp not dividing max(tp, ep) must be rejected");
+    require_throws(
+        [] {
+            validate_parallel_geometry(
+                {.tp = 2, .ep = 2, .dp = 2, .pp = 1, .adp = 1, .vocab_tp = 4}, 4);
+        },
+        "vocab_tp > max(tp, ep) must be rejected");
+
+    // MTP EP policy resolution: Auto/CoupledDomain => ep, ReplicaLocal => tp.
+    const ParallelOptions p_auto{.tp = 1, .ep = 8, .dp = 8, .pp = 1, .adp = 1};
+    auto p_local              = p_auto;
+    p_local.mtp_expert_policy = MtpExpertPolicy::ReplicaLocal;
+    require(resolved_mtp_ep(p_auto) == 8 && resolved_mtp_ep(p_local) == 1,
+            "resolved_mtp_ep policy check");
+}
+
 } // namespace
 
 int main() {
@@ -325,6 +396,7 @@ int main() {
         test_16gpu_cross_node_locality_and_pp_dp();
         test_dual_spark_and_negative_validation();
         test_hierarchical_fabric_profile_and_weighted_stages();
+        test_orthogonal_vocab_tp_and_dp_ep_8_16();
         std::cout << "PASS cluster topology & stream-domain isolation\n";
         return 0;
     } catch (const std::exception& error) {

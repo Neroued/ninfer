@@ -16,7 +16,7 @@ bool same(const runtime::ExecutionMember& a, const runtime::ExecutionMember& b) 
 
 RankProgramImpl::RankProgramImpl(const execution::Parameters& p, std::unique_ptr<Resources> r,
                                  DeviceContext& d, ParallelBinding binding,
-                                 const distributed::Group* expert)
+                                 const distributed::Group* expert, ParallelBinding vocab)
     : parameters(p), device(d), cuda(d.execution_view()), owner(std::move(r)), resources(*owner),
       shape(resources.plan.shape), frame(resources.plan.frame), timer(d, shape.gpu_timing),
       compute_done(d), context_done(d), drafts_done(d) {
@@ -24,6 +24,11 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, std::unique_ptr
     if (p.profile != resources.plan.profile)
         throw std::invalid_argument("GLM5Next resources have another profile");
     if (binding.group) parallel.emplace(binding);
+    if (vocab.group)
+        vocab_parallel.emplace(vocab);
+    else if (binding.group && p.profile->local.vocab_tp_size == p.profile->local.size &&
+             p.profile->local.vocab_tp_size > 1)
+        vocab_parallel.emplace(binding);
     if (expert) expert_parallel.emplace(ParallelBinding{expert});
     if (p.profile->local.size != (parallel ? parallel->size() : 1))
         throw std::invalid_argument("GLM5Next communication differs from weight partition");
@@ -167,13 +172,20 @@ RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTy
         f->zero_source        = true;
         f->domain_max_tokens  = z->domain_max_tokens;
         f->zero_source_rounds = std::max<std::uint32_t>(1U, z->rounds);
+        f->mtp_rounds         = z->mtp_rounds;
+        f->mtp_max_tokens     = z->mtp_max_tokens;
         live_compute          = f.get();
         return f;
     }
-    if (const auto* fw = std::get_if<ForwardWork>(&request.work.operation))
+    if (const auto* fw = std::get_if<ForwardWork>(&request.work.operation)) {
         f->domain_max_tokens = fw->domain_max_tokens;
-    else if (const auto* sp = std::get_if<SpeculativeWork>(&request.work.operation))
+        f->mtp_rounds        = fw->mtp_rounds;
+        f->mtp_max_tokens    = fw->mtp_max_tokens;
+    } else if (const auto* sp = std::get_if<SpeculativeWork>(&request.work.operation)) {
         f->domain_max_tokens = sp->domain_max_tokens;
+        f->mtp_rounds        = sp->mtp_rounds;
+        f->mtp_max_tokens    = sp->mtp_max_tokens;
+    }
     f->result.rows.resize(work_rows(f->request.work).size());
     resources.compute_actions->submit(
         local_actions(f->request.work.actions, parameters.profile->local.rank));
@@ -358,8 +370,9 @@ void RankProgramImpl::reset_peaks() noexcept {
 
 namespace ninfer::models::glm5next {
 RankProgram::RankProgram(const execution::Parameters& p, std::unique_ptr<Resources> r,
-                         DeviceContext& d, ParallelBinding b, const distributed::Group* expert)
-    : impl_(std::make_unique<detail::RankProgramImpl>(p, std::move(r), d, b, expert)) {}
+                         DeviceContext& d, ParallelBinding b, const distributed::Group* expert,
+                         ParallelBinding vocab)
+    : impl_(std::make_unique<detail::RankProgramImpl>(p, std::move(r), d, b, expert, vocab)) {}
 
 RankProgram::~RankProgram() = default;
 

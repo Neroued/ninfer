@@ -68,6 +68,8 @@ struct ComputeFrame {
     bool actions_submitted           = false;
     std::uint32_t domain_max_tokens  = 0;
     std::uint32_t zero_source_rounds = 1;
+    std::uint32_t mtp_rounds         = 0;
+    std::uint32_t mtp_max_tokens     = 0;
     std::uint64_t pp_sequence = 0;
     std::optional<distributed::PpStageLink::Transfer> pp_recv_transfer;
     std::optional<distributed::PpStageLink::Transfer> pp_send_transfer;
@@ -201,9 +203,11 @@ public:
                             bool count_tokens, const SectionRecorder& repair = {},
                             const SectionRecorder& counts = {});
     [[nodiscard]] execution::MtpRun draft_run(std::uint32_t step, std::int32_t batch,
-                                              std::uint32_t visible);
+                                              std::uint32_t visible,
+                                              std::uint32_t max_peer_tokens = 0);
     void draft_forward(std::uint32_t step, std::int32_t batch, std::uint32_t visible,
-                       const execution::QsaSubmit& = {});
+                       const execution::QsaSubmit& = {}, std::uint32_t max_peer_tokens = 0);
+    void run_mtp_zero_source(std::uint32_t rounds, std::uint32_t max_peer_tokens);
     void install_decode(std::int32_t batch, std::uint32_t frame_slot = 0U);
     [[nodiscard]] Tensor draft_proposals(std::int32_t batch);
     [[nodiscard]] Tensor draft_output_ids(std::uint32_t step, std::int32_t batch);
@@ -237,6 +241,7 @@ public:
     CudaExecutionView cuda;
     std::optional<ParallelExecution> parallel;
     std::optional<ParallelExecution> ple_parallel;
+    std::optional<ParallelExecution> vocab_parallel;
     std::optional<ParallelExecution> expert_parallel;
     Resources resources;
     std::unique_ptr<PlePipeline> host_ple;

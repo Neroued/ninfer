@@ -195,7 +195,11 @@ std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition& defini
                                 rank.pp_rank,
                                 rank.pp_size,
                                 rank.adp_rank,
-                                rank.adp_size};
+                                rank.adp_size,
+                                rank.vocab_tp_rank,
+                                rank.vocab_tp_size,
+                                rank.mtp_ep_rank,
+                                rank.mtp_ep_size};
     out->public_tokens       = definition.resources().text.public_token_count;
     out->control_token_limit = definition.resources().text.control_tokens->size();
     const auto& c            = out->config.text;

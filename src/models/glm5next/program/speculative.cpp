@@ -58,7 +58,10 @@ void RankProgramImpl::prepare_speculative(ComputeFrame& f, EventQueue& out) {
             fill_local_metadata(step, 1, f.batch.attention.rows);
     f.hidden               = target_hidden(f.batch);
     const bool read_drafts = !f.decision;
-    if (graphs && work.allow_graph) {
+    const bool coupled_mtp =
+        parameters.profile->local.mtp_ep_size > parameters.profile->local.size;
+    const bool mtp_pad_mismatch = coupled_mtp && f.mtp_rounds > route.mtp_steps;
+    if (graphs && work.allow_graph && !mtp_pad_mismatch) {
         const auto& graph_route =
             f.graph_route.emplace(f.physical.shape, route.verify_width, route.mtp_steps,
                                   route.head_columns, route.graph_entry);
@@ -78,7 +81,8 @@ void RankProgramImpl::prepare_speculative(ComputeFrame& f, EventQueue& out) {
                                        {.bucket = main_bucket, .head = true, .proposal = proposal});
         }
     } else {
-        execute_proposal(f.batch, f.draft_visible, route.head_columns, read_drafts);
+        execute_proposal(f.batch, f.draft_visible, route.head_columns, read_drafts, f.mtp_rounds,
+                         f.mtp_max_tokens);
         execute_target(f.batch, true, false, f.domain_max_tokens);
     }
     f.head_ready = true;

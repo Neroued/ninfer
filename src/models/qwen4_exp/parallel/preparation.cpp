@@ -24,6 +24,8 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
         request.rank.ep_size != identity.ep.size || request.rank.ep_rank != identity.ep.rank ||
         request.rank.dp_size != identity.dp.size || request.rank.dp_rank != identity.dp.rank ||
         request.rank.pp_size != identity.pp.size || request.rank.pp_rank != identity.pp.rank ||
+        request.rank.vocab_tp_size != identity.vocab_tp.size ||
+        request.rank.vocab_tp_rank != identity.vocab_tp.rank ||
         request.rank.replica_id != rep.replica_id || request.rank.domain_id != dom.domain_id ||
         identity.adp.size != 1)
         throw std::invalid_argument("Qwen4Exp rank plan differs from worker identity");
@@ -35,6 +37,11 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
         if (!gid) throw std::invalid_argument("Qwen4Exp tensor group is absent");
         const auto& group = topology.group(*gid);
         binding_.tensor   = {&communication.group(group.id)};
+    }
+    if (identity.vocab_tp.size > 1 && request.rank.owns_head) {
+        const auto gid = topology.role_group("vocabulary", identity.rank);
+        if (!gid) throw std::invalid_argument("Qwen4Exp vocabulary group is absent");
+        binding_.vocabulary = {&communication.group(*gid)};
     }
     if (request.rank.owns_ple && request.rank.ple_sharded) {
         const auto gid = topology.role_group("ple", identity.rank);
@@ -131,7 +138,52 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
                                     conditioning * batch, 1, Reduction::Sum, owner});
             }
         }
-        if (profile_->local.owns_head) {
+        if (plan.workspace.vision)
+            for (std::uint32_t root = 0; root < binding_.tensor.group->size(); ++root)
+                work.push_back({Collective::Broadcast, DType::BF16, hidden,
+                                plan.workspace.vision->output_bytes / dtype_size(DType::BF16),
+                                hidden, Reduction::Sum, root});
+        requirements.push_back(std::move(result));
+    }
+
+    const auto add_or_merge = [&](distributed::GroupRequirements req) {
+        auto it = std::find_if(requirements.begin(), requirements.end(),
+                               [&](const auto& existing) { return existing.group == req.group; });
+        if (it == requirements.end()) {
+            requirements.push_back(std::move(req));
+            return;
+        }
+        it->collectives.insert(it->collectives.end(), req.collectives.begin(),
+                               req.collectives.end());
+        for (const auto& p : req.peers) {
+            auto pit = std::find_if(it->peers.begin(), it->peers.end(),
+                                    [&](const auto& ep) { return ep.peer == p.peer; });
+            if (pit == it->peers.end()) {
+                it->peers.push_back(p);
+            } else {
+                pit->send_bytes    = std::max(pit->send_bytes, p.send_bytes);
+                pit->receive_bytes = std::max(pit->receive_bytes, p.receive_bytes);
+            }
+        }
+        if (req.variable_all_to_all) {
+            if (!it->variable_all_to_all) {
+                it->variable_all_to_all = req.variable_all_to_all;
+            } else {
+                it->variable_all_to_all->max_peer_send_bytes =
+                    std::max(it->variable_all_to_all->max_peer_send_bytes,
+                             req.variable_all_to_all->max_peer_send_bytes);
+                it->variable_all_to_all->max_peer_receive_bytes =
+                    std::max(it->variable_all_to_all->max_peer_receive_bytes,
+                             req.variable_all_to_all->max_peer_receive_bytes);
+            }
+        }
+    };
+
+    if (binding_.vocabulary.group && binding_.vocabulary.group->size() > 1 &&
+        profile_->local.owns_head) {
+        distributed::GroupRequirements vocab_req{binding_.vocabulary.group->id(), {}, {}};
+        auto& work = vocab_req.collectives;
+        if (profile_->local.vocab_tp_size <= profile_->local.size) {
             if (shape.purpose == EnginePurpose::Generation) {
                 constexpr auto candidates = std::size_t(Vocabulary::candidates);
                 work.push_back({Collective::AllGather, DType::I64, candidates, candidates * decode,
@@ -148,13 +200,21 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
                 work.push_back({Collective::AllGather, DType::FP32, 3,
                                 3 * std::size_t(std::min(shape.prefill_chunk, 1024U)), 3});
             }
+            add_or_merge(std::move(vocab_req));
+        } else {
+            const auto vtp   = profile_->local.vocab_tp_size;
+            const auto vocab = profile_->config.text.vocabulary;
+            const auto align = (vocab >= 128U * vtp && vocab % 128U == 0) ? 128U : 1U;
+            CoupledVocabExecutor::Config vcfg;
+            vcfg.hidden           = profile_->config.text.hidden;
+            vcfg.total_vocabulary = vocab;
+            vcfg.max_slot_columns = static_cast<std::uint32_t>(decode);
+            vcfg.shard_ranges.reserve(vtp);
+            for (std::uint32_t r = 0; r < vtp; ++r)
+                vcfg.shard_ranges.push_back(partition_vocabulary_range(vocab, vtp, r, align));
+            add_or_merge(CoupledVocabExecutor::group_requirements(
+                binding_.vocabulary.group->id(), profile_->local.vocab_tp_rank, vcfg));
         }
-        if (plan.workspace.vision)
-            for (std::uint32_t root = 0; root < binding_.tensor.group->size(); ++root)
-                work.push_back({Collective::Broadcast, DType::BF16, hidden,
-                                plan.workspace.vision->output_bytes / dtype_size(DType::BF16),
-                                hidden, Reduction::Sum, root});
-        requirements.push_back(std::move(result));
     }
 
     if (binding_.ple.group && binding_.ple.group->size() > 1 &&
@@ -164,10 +224,10 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
             profile_->config.text.ple.embedding * dtype_size(DType::BF16) / dtype_size(DType::U32);
         ple_req.collectives.push_back(
             {Collective::AllReduce, DType::U32, words, words * columns, words});
-        requirements.push_back(std::move(ple_req));
+        add_or_merge(std::move(ple_req));
     }
     if (binding_.expert && binding_.expert->size() > 1 && plan.distributed_moe) {
-        requirements.push_back(
+        add_or_merge(
             moe::distributed_moe_group_requirements(binding_.expert->id(), *plan.distributed_moe));
     }
     if (pp_prev_desc_ && plan.persistent.buffers.pp_recv_staging) {

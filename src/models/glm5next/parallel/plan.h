@@ -23,6 +23,10 @@ struct RankPlan {
     std::uint32_t pp_size     = 1;
     std::uint32_t adp_rank    = 0;
     std::uint32_t adp_size    = 1;
+    std::uint32_t vocab_tp_rank = 0;
+    std::uint32_t vocab_tp_size = 1;
+    std::uint32_t mtp_ep_rank = 0;
+    std::uint32_t mtp_ep_size = 1;
     std::uint32_t replica_id  = 0;
     std::uint32_t domain_id   = 0;
     std::uint32_t layer_begin = 0;

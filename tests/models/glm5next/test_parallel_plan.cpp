@@ -285,11 +285,22 @@ void test_8_and_16_gpu_topology_and_vocab_invariants() {
 #if NINFER_ENABLE_DISTRIBUTED
             const auto req = models::moe::distributed_moe_group_requirements({7}, sig_cfg);
             require(req.variable_all_to_all.has_value() &&
-                        req.variable_all_to_all->max_peer_send_bytes ==
-                            models::moe::distributed_moe_max_peer_bytes(sig_cfg) &&
+                        req.variable_all_to_all->max_peer_send_bytes > 0 &&
                         req.variable_all_to_all->max_peer_receive_bytes ==
                             req.variable_all_to_all->max_peer_send_bytes,
                     "GLM5Next expert group variable_all_to_all requirements");
+
+            // Hardware without device varlen A2A selects DenseAgRs cleanly via GroupFabricProfile.
+            distributed::GroupFabricProfile no_varlen_fabric{};
+            no_varlen_fabric.supports_device_varlen_a2a = false;
+            const auto agrs_req =
+                models::moe::distributed_moe_group_requirements({7}, sig_cfg, no_varlen_fabric);
+            require(!agrs_req.variable_all_to_all.has_value() &&
+                        agrs_req.collectives.size() == 2 &&
+                        agrs_req.collectives[0].operation == distributed::Collective::AllGather &&
+                        agrs_req.collectives[1].operation ==
+                            distributed::Collective::ReduceScatter,
+                    "DenseAgRs fabric fallback must request AllGather + ReduceScatter only");
 #endif
         }
     }

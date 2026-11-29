@@ -12,7 +12,10 @@ ninfer_add_test(ninfer_parallel_weights_test
 
 ninfer_add_test(ninfer_distributed_moe_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_distributed_moe_policy.cpp"
-  LIBRARIES ninfer_model_loading)
+  LIBRARIES ninfer_model_loading ninfer_model_execution)
+if(NINFER_ENABLE_DISTRIBUTED)
+  target_compile_definitions(ninfer_distributed_moe_policy_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
+endif()
 set_tests_properties(ninfer_distributed_moe_policy_test PROPERTIES
   ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
 

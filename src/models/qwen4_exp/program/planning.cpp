@@ -143,6 +143,25 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
                 out.profile->local.mtp_ep_size, out.profile->local.size,
                 out.profile->local.tp_rank));
         }
+        const auto chunk_cap =
+            static_cast<std::int32_t>(moe::distributed_moe_chunk_capacity(dcfg));
+        dcfg.routed_weights_quantized =
+            (out.profile->text.layers.front().moe.math.routed.ffn.gate_up_type != QType::BF16);
+        std::size_t shared_ws = 0;
+        for (const auto& layer : out.profile->text.layers) {
+            shared_ws = std::max(shared_ws, ops::routed_swiglu_workspace_capacity_bytes(
+                                                layer.moe.math.routed, layer.moe.math.shared,
+                                                ops::ExpertSubsetKind::None, DType::BF16,
+                                                ops::MoeEpilogue::Write, 1, chunk_cap));
+        }
+        if (coupled_mtp) {
+            const auto& mm = out.profile->mtp->layer.moe.math;
+            shared_ws      = std::max(
+                shared_ws, ops::routed_swiglu_workspace_capacity_bytes(
+                               mm.routed, mm.shared, ops::ExpertSubsetKind::None, DType::BF16,
+                               ops::MoeEpilogue::Write, 1, chunk_cap));
+        }
+        dcfg.shared_workspace_bytes = shared_ws;
         out.distributed_moe_memory = moe::distributed_moe_memory_bytes(dcfg);
         out.distributed_moe        = std::move(dcfg);
     }

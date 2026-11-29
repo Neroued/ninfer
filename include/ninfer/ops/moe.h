@@ -239,7 +239,8 @@ routed_swiglu_workspace_capacity_bytes(const RoutedSwiGLUProfile& profile, Exper
 void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
                    const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                    ExpertSubset subset, MoeEpilogue epilogue, Tensor& destination,
-                   MemoryArena& workspace, CudaExecutionView execution);
+                   MemoryArena& workspace, CudaExecutionView execution,
+                   const std::uint32_t* active_tokens_dev = nullptr);
 void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
                    const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                    ExpertSubset subset, const ScaledSwiGLUTerm& shared, MoeEpilogue epilogue,

@@ -169,8 +169,9 @@ struct Storage {
     float* contributions        = nullptr;
     float* direct_product       = nullptr;
     A16Product a16_product;
-    float* routed_sum  = nullptr;
-    int* active_tokens = nullptr;
+    float* routed_sum                           = nullptr;
+    int* active_tokens                          = nullptr;
+    const std::uint32_t* active_token_count_dev = nullptr;
     Groups groups{};
 };
 

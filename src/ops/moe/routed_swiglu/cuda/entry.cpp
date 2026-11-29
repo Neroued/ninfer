@@ -102,7 +102,8 @@ std::size_t capacity(const RoutedSwiGLUProfile& profile, const SwiGLUProfile* sh
 void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiGLUExperts& experts,
              const ExpertRoutes& routes, ExpertSubset subset, const ScaledSwiGLUTerm* shared,
              MoeEpilogue mode, Tensor& destination, MemoryArena& workspace,
-             CudaExecutionView execution, int* valid_tokens) {
+             CudaExecutionView execution, int* valid_tokens,
+             const std::uint32_t* active_tokens_dev = nullptr) {
     const auto& shape = impl::shape_dispatch(profile);
     if (shared && !shape.scaled_shared)
         throw std::invalid_argument("routed_swiglu: this geometry has no scaled shared term");
@@ -154,6 +155,9 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
             allocate(scratch, plan, count, subset.kind, shared_intermediate,
                      profile.ffn.gate_up_type == QType::Q8_G32_FP16, valid_tokens != nullptr);
         if (valid_tokens) buffers.clamped.active_tokens = valid_tokens + offset;
+        const std::uint32_t* slice_active_dev =
+            (active_tokens_dev && offset == 0 && count == tokens) ? active_tokens_dev : nullptr;
+        buffers.clamped.active_token_count_dev = slice_active_dev;
 #if NINFER_TARGET_RTX5090
         if (plan.implementation == impl::Implementation::SoftcapNvfp4) {
             impl::softcap::launch(input, profile.ffn, experts, selection, subset, mode, output,
@@ -175,7 +179,8 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
 #endif
         if (plan.implementation == impl::Implementation::BlockScaled) {
             block_scaled::launch(input, experts, selection, subset, term ? &*term : nullptr, mode,
-                                 output, plan.block_scaled, buffers.block_scaled, execution);
+                                 output, plan.block_scaled, buffers.block_scaled, execution,
+                                 {.active_tokens_dev = slice_active_dev});
             continue;
         }
         const auto& storage = buffers.integer;
@@ -221,9 +226,10 @@ std::size_t routed_swiglu_workspace_capacity_bytes(const RoutedSwiGLUProfile& pr
 void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
                    const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                    ExpertSubset subset, MoeEpilogue mode, Tensor& destination,
-                   MemoryArena& workspace, CudaExecutionView execution) {
+                   MemoryArena& workspace, CudaExecutionView execution,
+                   const std::uint32_t* active_tokens_dev) {
     execute(x, profile, experts, routes, subset, nullptr, mode, destination, workspace, execution,
-            nullptr);
+            nullptr, active_tokens_dev);
 }
 
 void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,

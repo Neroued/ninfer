@@ -1,4 +1,5 @@
 #include "models/common/moe/dispatch_policy.h"
+#include "models/common/moe/distributed_moe.h"
 #include "reference_backend.h"
 
 #include <algorithm>
@@ -285,6 +286,87 @@ void test_unordered_placement_entries_by_logical_expert() {
     }
 }
 
+void test_wave_b_backend_selection_chunking_tbo_and_wire_policy() {
+    // 1. SM-gated TBO: strictly off for 20-CU hardware (Spark / low-CU targets), on for >=48 CU.
+    require(!should_enable_moe_tbo(20, 512), "20-CU hardware must disable TBO");
+    require(!should_enable_moe_tbo(47, 512), "47-CU hardware must disable TBO");
+    require(!should_enable_moe_tbo(128, 128), "small chunk (<256) must disable TBO");
+    require(should_enable_moe_tbo(48, 256), "48-CU + 256 tokens allows TBO");
+    require(should_enable_moe_tbo(170, 512), "5090 (170 SMs) + 512 tokens allows TBO");
+
+    // 2. Bounded chunking dramatically caps persistent EP VRAM for 16-chip long prefill.
+    DistributedMoeConfig cfg;
+    cfg.hidden           = 2048;
+    cfg.experts          = 256;
+    cfg.top_k            = 8;
+    cfg.max_local_tokens = 4096;
+    cfg.max_chunk_tokens = 512;
+    cfg.geometry         = {.tp_rank  = 0,
+                            .tp_size  = 1,
+                            .adp_rank = 0,
+                            .adp_size = 1,
+                            .ep_rank  = 0,
+                            .ep_size  = 16,
+                            .dp_rank  = 0,
+                            .dp_size  = 16};
+    cfg.layer_placements = {make_uniform_expert_placement(256, 512, 16, 1, 0)};
+    require(distributed_moe_chunk_capacity(cfg) == 512U, "chunk_capacity caps at 512");
+
+    auto unbounded             = cfg;
+    unbounded.max_chunk_tokens = 0; // disable chunk cap
+    const auto bounded_mem     = distributed_moe_memory_bytes(cfg);
+    const auto unbounded_mem   = distributed_moe_memory_bytes(unbounded);
+    require(bounded_mem.device_bytes * 6U < unbounded_mem.device_bytes,
+            "bounded chunking must save >6x persistent EP VRAM on EP16 prefill=4096");
+
+    // 3. Wire format resolution & FP8 Group-128 Dispatch wire bandwidth savings (~48%).
+    cfg.wire_policy              = EpWirePolicy::Auto;
+    cfg.routed_weights_quantized = false;
+    require(resolve_distributed_moe_wire_format(cfg) == ninfer::ops::EpWireFormat::Bf16,
+            "Auto wire format uses BF16 when weights are BF16");
+    cfg.routed_weights_quantized = true;
+    require(resolve_distributed_moe_wire_format(cfg) == ninfer::ops::EpWireFormat::Fp8E4m3,
+            "Auto wire format uses FP8 E4M3 when weights are quantized");
+    const auto bf16_tok = ninfer::ops::ep_wire_token_bytes(2048, ninfer::ops::EpWireFormat::Bf16);
+    const auto fp8_tok  = ninfer::ops::ep_wire_token_bytes(2048, ninfer::ops::EpWireFormat::Fp8E4m3);
+    require(bf16_tok == 4096 && fp8_tok == 2112 && fp8_tok * 100 < bf16_tok * 55,
+            "FP8 Group-128 wire format must cut token wire bytes by ~48%");
+
+#if NINFER_ENABLE_DISTRIBUTED
+    // 4. Hardware fabric profile drives automatic backend selection (zero model leakage).
+    ninfer::distributed::GroupFabricProfile direct_mesh{};
+    direct_mesh.supports_device_varlen_a2a = true;
+    direct_mesh.fabric_domain_count        = 1;
+    require(select_distributed_moe_backend_kind(cfg, direct_mesh) == MoeBackendKind::DeviceVarlenA2A,
+            "single-domain direct mesh selects DeviceVarlenA2A");
+
+    ninfer::distributed::GroupFabricProfile no_varlen{};
+    no_varlen.supports_device_varlen_a2a = false;
+    require(select_distributed_moe_backend_kind(cfg, no_varlen) == MoeBackendKind::DenseAgRs,
+            "fabric without device varlen A2A selects DenseAgRs");
+
+    ninfer::distributed::GroupFabricProfile switch_bottleneck{};
+    switch_bottleneck.supports_device_varlen_a2a = true;
+    switch_bottleneck.fabric_domain_count        = 2;
+    switch_bottleneck.ag_rs_busbw_gbps           = 400.0;
+    switch_bottleneck.flat_a2a_busbw_gbps        = 50.0; // ratio 0.125 < 0.25
+    auto cfg_ep8                                  = cfg;
+    cfg_ep8.geometry.ep_size                      = 8;
+    cfg_ep8.geometry.dp_size                      = 8;
+    cfg_ep8.layer_placements                      = {make_uniform_expert_placement(256, 512, 8, 1, 0)};
+    require(select_distributed_moe_backend_kind(cfg_ep8, switch_bottleneck) ==
+                MoeBackendKind::DenseAgRs,
+            "dual-domain switch bottleneck (ratio < 0.25, EP<=8) selects DenseAgRs");
+
+    const auto agrs_req = distributed_moe_group_requirements({3}, cfg_ep8, no_varlen);
+    require(!agrs_req.variable_all_to_all.has_value() && agrs_req.collectives.size() == 2,
+            "DenseAgRs requires AllGather + ReduceScatter only");
+    const auto a2a_req = distributed_moe_group_requirements({3}, cfg_ep8, direct_mesh);
+    require(a2a_req.variable_all_to_all.has_value() && a2a_req.collectives.empty(),
+            "DeviceVarlenA2A requires variable_all_to_all only");
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -293,7 +375,8 @@ int main() {
         test_hot_expert_replication_locality();
         test_reference_oracle_and_prot_none_zero_source();
         test_unordered_placement_entries_by_logical_expert();
-        std::cout << "PASS: DistributedMoe policy, EP8 balance, PROT_NONE ZeroSource, and L0 oracle\n";
+        test_wave_b_backend_selection_chunking_tbo_and_wire_policy();
+        std::cout << "PASS: DistributedMoe policy, backend selection, chunking, TBO, FP8 wire, and L0 oracle\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

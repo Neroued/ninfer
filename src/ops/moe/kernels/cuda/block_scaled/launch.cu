@@ -11,13 +11,22 @@
 namespace ninfer::ops::detail::moe_cuda::block_scaled {
 namespace {
 
+__device__ __forceinline__ int resolve_live_tokens(const std::uint32_t* active_tokens_dev,
+                                                   int max_tokens) {
+    if (!active_tokens_dev) return max_tokens;
+    const std::uint32_t v = *active_tokens_dev;
+    return v < static_cast<std::uint32_t>(max_tokens) ? static_cast<int>(v) : max_tokens;
+}
+
 __global__ void count_assignments(const int* ids, ExpertSubsetKind kind, const int* mask,
-                                  int* counts, int assignments) {
+                                  int* counts, int max_tokens,
+                                  const std::uint32_t* active_tokens_dev) {
     __shared__ int histogram[kExperts];
     for (int e = threadIdx.x; e < kExperts; e += blockDim.x) { histogram[e] = 0; }
     __syncthreads();
-    const int a = blockIdx.x * blockDim.x + threadIdx.x;
-    if (a < assignments) {
+    const int live_assignments = resolve_live_tokens(active_tokens_dev, max_tokens) * kTopK;
+    const int a                = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a < live_assignments) {
         const int e = ids[a];
         if (expert_in_subset(kind, mask, e)) { atomicAdd(histogram + e, 1); }
     }
@@ -69,34 +78,39 @@ __device__ __forceinline__ bool fully_covered_groups(Groups groups, int assignme
 }
 
 __global__ void index_assignments(const int* ids, ExpertSubsetKind kind, const int* mask, Groups g,
-                                  int assignments, float* output, int minimum_experts,
-                                  int expert_limit, int token_threshold) {
-    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+                                  int max_tokens, const std::uint32_t* active_tokens_dev,
+                                  float* output, int minimum_experts, int expert_limit,
+                                  int token_threshold) {
+    const int live_tokens      = resolve_live_tokens(active_tokens_dev, max_tokens);
+    const int live_assignments = live_tokens * kTopK;
+    const int a                = blockIdx.x * blockDim.x + threadIdx.x;
     if (output &&
         !pool_writes_output(g.load_range, minimum_experts, expert_limit, token_threshold)) {
-        const int elements = assignments / kTopK * kHidden;
+        const int elements = live_tokens * kHidden;
         for (int i = a * 4; i < elements; i += gridDim.x * blockDim.x * 4)
             common::store_vec(output + i, make_float4(0, 0, 0, 0));
     }
-    if (a >= assignments) { return; }
+    if (a >= live_assignments) { return; }
     const int expert = ids[a];
     if (!expert_in_subset(kind, mask, expert)) {
         if (g.inverse) { g.inverse[a] = -1; }
         return;
     }
-    const int packed      = fully_covered_groups(g, assignments) ? g.offsets[expert] + a / kTopK
-                                                                 : atomicAdd(g.cursors + expert, 1);
+    const int packed      = fully_covered_groups(g, live_assignments)
+                                ? g.offsets[expert] + a / kTopK
+                                : atomicAdd(g.cursors + expert, 1);
     g.assignments[packed] = a;
     if (g.inverse) { g.inverse[a] = packed; }
 }
 
 __global__ void group_small(const int* ids, ExpertSubsetKind kind, const int* mask, Groups g,
-                            int assignments, int columns) {
+                            int max_tokens, const std::uint32_t* active_tokens_dev, int columns) {
     __shared__ int counts[kExperts], ranks[640], scan[kExperts];
-    const int tid = threadIdx.x;
-    counts[tid]   = 0;
+    const int live_assignments = resolve_live_tokens(active_tokens_dev, max_tokens) * kTopK;
+    const int tid              = threadIdx.x;
+    counts[tid]                = 0;
     __syncthreads();
-    for (int a = tid; a < assignments; a += kExperts) {
+    for (int a = tid; a < live_assignments; a += kExperts) {
         const int e = ids[a];
         ranks[a]    = expert_in_subset(kind, mask, e) ? atomicAdd(counts + e, 1) : -1;
     }
@@ -132,8 +146,8 @@ __global__ void group_small(const int* ids, ExpertSubsetKind kind, const int* ma
         g.job_columns[first + j] = j * columns;
     }
     if (tid == kExperts - 1) { *g.jobs = scan[tid]; }
-    const bool ordered = fully_covered_groups(g, assignments);
-    for (int a = tid; a < assignments; a += kExperts) {
+    const bool ordered = fully_covered_groups(g, live_assignments);
+    for (int a = tid; a < live_assignments; a += kExperts) {
         const int packed =
             ranks[a] >= 0 ? g.offsets[ids[a]] + (ordered ? a / kTopK : ranks[a]) : -1;
         if (g.inverse) { g.inverse[a] = packed; }
@@ -142,9 +156,11 @@ __global__ void group_small(const int* ids, ExpertSubsetKind kind, const int* ma
 }
 
 template <class Output>
-__global__ void reduce(Storage storage, const float* coefficients, Output output, int elements) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < elements) {
+__global__ void reduce(Storage storage, const float* coefficients, Output output, int max_tokens,
+                       const std::uint32_t* active_tokens_dev) {
+    const int live_elements = resolve_live_tokens(active_tokens_dev, max_tokens) * kHidden;
+    const int i             = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < live_elements) {
         const int token = i / kHidden;
         const bool live = output.is_live(token);
         output.store(
@@ -262,13 +278,13 @@ void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoute
             fp8::launch_input(x, experts, input_storage, execution, !prepared.route_counts);
         }
         if (plan.single_block_grouping) {
-            group_small<<<1, kExperts, 0, stream>>>(ids, subset.kind, mask, s.groups, assignments,
-                                                    plan.job_columns());
+            group_small<<<1, kExperts, 0, stream>>>(ids, subset.kind, mask, s.groups, x.ne[1],
+                                                    prepared.active_tokens_dev, plan.job_columns());
             CUDA_CHECK(cudaGetLastError());
         } else {
             if (!prepared.route_counts) {
                 count_assignments<<<(assignments + 255) / 256, 256, 0, stream>>>(
-                    ids, subset.kind, mask, s.groups.counts, assignments);
+                    ids, subset.kind, mask, s.groups.counts, x.ne[1], prepared.active_tokens_dev);
                 CUDA_CHECK(cudaGetLastError());
             }
             scan_assignments<<<1, kExperts, 0, stream>>>(s.groups, plan.job_columns());
@@ -278,7 +294,7 @@ void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoute
                                          ? std::max(index_blocks, 2 * execution.multiprocessor_count())
                                          : index_blocks;
             index_assignments<<<blocks, 256, 0, stream>>>(
-                ids, subset.kind, mask, s.groups, assignments,
+                ids, subset.kind, mask, s.groups, x.ne[1], prepared.active_tokens_dev,
                 deferred_clear ? s.routed_sum : nullptr, plan.pool_min_experts,
                 plan.pool_expert_limit, plan.pool_token_threshold);
             CUDA_CHECK(cudaGetLastError());
@@ -296,7 +312,8 @@ void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoute
         with_output(destination, mode, [&](auto output) {
             const int elements = x.ne[1] * kHidden;
             reduce<<<(elements + 255) / 256, 256, 0, stream>>>(
-                s, static_cast<const float*>(routes.coefficients.data), output, elements);
+                s, static_cast<const float*>(routes.coefficients.data), output, x.ne[1],
+                prepared.active_tokens_dev);
         });
         CUDA_CHECK(cudaGetLastError());
     }

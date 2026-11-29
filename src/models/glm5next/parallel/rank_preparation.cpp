@@ -212,8 +212,8 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
         add_or_merge(context::peer_communication_requirements(
             *peer_.group, plan_.peer_staging.front().bytes));
     if (expert_group_ && expert_group_->size() > 1 && plan_.distributed_moe)
-        add_or_merge(
-            moe::distributed_moe_group_requirements(expert_group_->id(), *plan_.distributed_moe));
+        add_or_merge(moe::distributed_moe_group_requirements(
+            expert_group_->id(), *plan_.distributed_moe, expert_group_->fabric_profile()));
     return result;
 }
 

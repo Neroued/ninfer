@@ -84,8 +84,9 @@ struct Storage {
 };
 
 struct Preparation {
-    bool shared_activation = false;
-    bool route_counts      = false;
+    bool shared_activation                 = false;
+    bool route_counts                      = false;
+    const std::uint32_t* active_tokens_dev = nullptr;
 };
 
 void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,

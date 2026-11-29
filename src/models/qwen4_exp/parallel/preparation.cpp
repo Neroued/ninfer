@@ -227,8 +227,8 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
         add_or_merge(std::move(ple_req));
     }
     if (binding_.expert && binding_.expert->size() > 1 && plan.distributed_moe) {
-        add_or_merge(
-            moe::distributed_moe_group_requirements(binding_.expert->id(), *plan.distributed_moe));
+        add_or_merge(moe::distributed_moe_group_requirements(
+            binding_.expert->id(), *plan.distributed_moe, binding_.expert->fabric_profile()));
     }
     if (pp_prev_desc_ && plan.persistent.buffers.pp_recv_staging) {
         const auto slot_bytes =

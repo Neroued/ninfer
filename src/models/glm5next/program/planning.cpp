@@ -142,8 +142,26 @@ ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> prof
                          .dp_size  = local.dp_size};
         dcfg.layer_placements.push_back(
             expert_placement_for_layer(c, local.ep_size, local.size, local.tp_rank));
-        out.distributed_moe_memory = moe::distributed_moe_memory_bytes(dcfg);
-        out.distributed_moe        = std::move(dcfg);
+        const auto chunk_cap =
+            static_cast<std::int32_t>(moe::distributed_moe_chunk_capacity(dcfg));
+        std::size_t shared_ws = 0;
+        for (const auto& layer : out.profile->text.layers) {
+            if (const auto* m = std::get_if<execution::MoeProfile>(&layer.ffn)) {
+                if (m->math.routed.ffn.gate_up_type != QType::BF16)
+                    dcfg.routed_weights_quantized = true;
+                shared_ws = std::max(shared_ws, ops::swiglu_workspace_capacity_bytes(
+                                                    m->math.shared, 1, chunk_cap));
+            }
+        }
+        if (out.profile->mtp && local.mtp_ep_size > local.size) {
+            const auto& mm = out.profile->mtp->moe.math;
+            if (mm.routed.ffn.gate_up_type != QType::BF16) dcfg.routed_weights_quantized = true;
+            shared_ws = std::max(shared_ws,
+                                 ops::swiglu_workspace_capacity_bytes(mm.shared, 1, chunk_cap));
+        }
+        dcfg.shared_workspace_bytes = shared_ws;
+        out.distributed_moe_memory  = moe::distributed_moe_memory_bytes(dcfg);
+        out.distributed_moe         = std::move(dcfg);
     }
     LayoutBuilder b;
     const auto storage = latent_storage(o.kv_cache);

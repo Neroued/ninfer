@@ -55,7 +55,7 @@ struct GroupFabricProfile {
     double ag_rs_busbw_gbps           = 0.0; // Steady-state structured collective bus bandwidth
     double flat_a2a_busbw_gbps        = 0.0; // Steady-state flat A2A bus bandwidth
     bool supports_symmetric_window    = false;
-    bool supports_device_varlen_a2a   = false;
+    bool supports_device_varlen_a2a   = true;
     bool supports_zero_cu_ce          = false;
 
     [[nodiscard]] double a2a_to_ag_bw_ratio() const noexcept {

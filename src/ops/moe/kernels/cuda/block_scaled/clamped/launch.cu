@@ -12,13 +12,22 @@
 namespace ninfer::ops::detail::moe_cuda::block_scaled::clamped {
 namespace {
 
+__device__ __forceinline__ int resolve_live_tokens(const std::uint32_t* active_count_dev,
+                                                   int max_tokens) {
+    if (!active_count_dev) return max_tokens;
+    const std::uint32_t v = *active_count_dev;
+    return v < static_cast<std::uint32_t>(max_tokens) ? static_cast<int>(v) : max_tokens;
+}
+
 __global__ void count_assignments(const int* ids, ExpertSubsetKind kind, const int* mask,
-                                  int* counts, int assignments) {
+                                  int* counts, int max_tokens,
+                                  const std::uint32_t* active_count_dev) {
     __shared__ int histogram[kExperts];
     for (int e = threadIdx.x; e < kExperts; e += blockDim.x) { histogram[e] = 0; }
     __syncthreads();
-    const int a = blockIdx.x * blockDim.x + threadIdx.x;
-    if (a < assignments) {
+    const int live_assignments = resolve_live_tokens(active_count_dev, max_tokens) * kTopK;
+    const int a                = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a < live_assignments) {
         const int e = ids[a];
         if (expert_in_subset(kind, mask, e)) { atomicAdd(histogram + e, 1); }
     }
@@ -92,29 +101,34 @@ __global__ void scan_assignments(Groups g, int columns, bool density) {
 }
 
 __global__ void index_assignments(const int* ids, ExpertSubsetKind kind, const int* mask, Groups g,
-                                  int assignments, bool density, bool ordered) {
-    const int a = blockIdx.x * blockDim.x + threadIdx.x;
-    if (a >= assignments) { return; }
+                                  int max_tokens, const std::uint32_t* active_count_dev,
+                                  bool density, bool ordered) {
+    const int live_assignments = resolve_live_tokens(active_count_dev, max_tokens) * kTopK;
+    const int a                = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= live_assignments) { return; }
     const int expert = ids[a];
     if (!expert_in_subset(kind, mask, expert)) {
         if (g.inverse) { g.inverse[a] = -1; }
         return;
     }
-    const int packed      = fully_covered_groups<kExperts, kTopK>(g, assignments, density, ordered)
-                                ? g.offsets[expert] + a / kTopK
-                                : atomicAdd(g.cursors + expert, 1);
+    const int packed =
+        fully_covered_groups<kExperts, kTopK>(g, live_assignments, density, ordered)
+            ? g.offsets[expert] + a / kTopK
+            : atomicAdd(g.cursors + expert, 1);
     g.assignments[packed] = a;
     if (g.inverse) { g.inverse[a] = packed; }
 }
 
 __global__ void group_small(const int* ids, ExpertSubsetKind kind, const int* mask, Groups g,
-                            int assignments, int columns, bool density, bool ordered) {
+                            int max_tokens, const std::uint32_t* active_count_dev, int columns,
+                            bool density, bool ordered) {
     __shared__ int counts[kExperts], ranks[kTopK * 64], scan[kExperts],
         maxima[(kExperts + 31) / 32], actives[(kExperts + 31) / 32];
-    const int tid = threadIdx.x;
-    counts[tid]   = 0;
+    const int live_assignments = resolve_live_tokens(active_count_dev, max_tokens) * kTopK;
+    const int tid              = threadIdx.x;
+    counts[tid]                = 0;
     __syncthreads();
-    for (int a = tid; a < assignments; a += kExperts) {
+    for (int a = tid; a < live_assignments; a += kExperts) {
         const int e = ids[a];
         ranks[a]    = expert_in_subset(kind, mask, e) ? atomicAdd(counts + e, 1) : -1;
     }
@@ -152,8 +166,8 @@ __global__ void group_small(const int* ids, ExpertSubsetKind kind, const int* ma
     }
     if (tid == kExperts - 1) { *g.jobs = scan[tid]; }
     const bool ordered_groups =
-        fully_covered_groups<kExperts, kTopK>(g, assignments, density, ordered);
-    for (int a = tid; a < assignments; a += kExperts) {
+        fully_covered_groups<kExperts, kTopK>(g, live_assignments, density, ordered);
+    for (int a = tid; a < live_assignments; a += kExperts) {
         const int packed =
             ranks[a] >= 0 ? g.offsets[ids[a]] + (ordered_groups ? a / kTopK : ranks[a]) : -1;
         if (g.inverse) { g.inverse[a] = packed; }
@@ -162,9 +176,11 @@ __global__ void group_small(const int* ids, ExpertSubsetKind kind, const int* ma
 }
 
 template <class Output>
-__global__ void reduce(Storage storage, const float* coefficients, Output output, int elements) {
+__global__ void reduce(Storage storage, const float* coefficients, Output output, int max_tokens) {
+    const int live_elements =
+        resolve_live_tokens(storage.active_token_count_dev, max_tokens) * kHidden;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < elements) {
+    if (i < live_elements) {
         if (storage.partial_output && !storage.active_tokens[i / kHidden]) return;
         const int token = i / kHidden;
         const bool live = output.is_live(token);
@@ -175,10 +191,12 @@ __global__ void reduce(Storage storage, const float* coefficients, Output output
 }
 
 template <class Output>
-__global__ void reduce_atomic_vectors(Storage storage, Output output, int elements) {
+__global__ void reduce_atomic_vectors(Storage storage, Output output, int max_tokens) {
     constexpr int width = 8;
-    const int first     = (blockIdx.x * blockDim.x + threadIdx.x) * width;
-    if (first >= elements) return;
+    const int live_elements =
+        resolve_live_tokens(storage.active_token_count_dev, max_tokens) * kHidden;
+    const int first = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+    if (first >= live_elements) return;
     const bool live = !storage.active_tokens || storage.active_tokens[first / kHidden];
     common::F32Vector<width> values{};
     if (live) values = common::F32Vector<width>::load(storage.routed_sum + first);
@@ -304,22 +322,23 @@ void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoute
     if (plan.single_block_grouping) {
         if (plan.format != QType::NVFP4_MUL) {
             group_small<<<1, kExperts, 0, stream>>>(
-                ids, subset.kind, mask, s.groups, assignments, plan.job_columns(),
-                plan.format == QType::FP8_E4M3FN_BLOCK128X128_BF16, plan.token_ordered_groups);
+                ids, subset.kind, mask, s.groups, x.ne[1], s.active_token_count_dev,
+                plan.job_columns(), plan.format == QType::FP8_E4M3FN_BLOCK128X128_BF16,
+                plan.token_ordered_groups);
             CUDA_CHECK(cudaGetLastError());
         }
         if (plan.native_a4_grouped_input)
             nvfp4::launch_mul_grouped_input(x, experts, routes, subset, plan, s, execution);
     } else {
         count_assignments<<<(assignments + 255) / 256, 256, 0, stream>>>(
-            ids, subset.kind, mask, s.groups.counts, assignments);
+            ids, subset.kind, mask, s.groups.counts, x.ne[1], s.active_token_count_dev);
         scan_assignments<<<1, kExperts, 0, stream>>>(
             s.groups, plan.job_columns(), plan.format == QType::FP8_E4M3FN_BLOCK128X128_BF16);
         if (plan.native_a4_grouped_input)
             nvfp4::launch_mul_grouped_input(x, experts, routes, subset, plan, s, execution);
         else
             index_assignments<<<(assignments + 255) / 256, 256, 0, stream>>>(
-                ids, subset.kind, mask, s.groups, assignments,
+                ids, subset.kind, mask, s.groups, x.ne[1], s.active_token_count_dev,
                 plan.format == QType::FP8_E4M3FN_BLOCK128X128_BF16, plan.token_ordered_groups);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -340,11 +359,10 @@ void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoute
         if (plan.format == QType::NVFP4_MUL && plan.intermediate == 2048 && s.routed_sum &&
             reinterpret_cast<std::uintptr_t>(s.routed_sum) % 16 == 0 &&
             reinterpret_cast<std::uintptr_t>(output.data) % 16 == 0) {
-            reduce_atomic_vectors<<<(elements + 2047) / 2048, 256, 0, stream>>>(s, output,
-                                                                                elements);
+            reduce_atomic_vectors<<<(elements + 2047) / 2048, 256, 0, stream>>>(s, output, x.ne[1]);
         } else {
             reduce<<<(elements + 255) / 256, 256, 0, stream>>>(
-                s, static_cast<const float*>(routes.coefficients.data), output, elements);
+                s, static_cast<const float*>(routes.coefficients.data), output, x.ne[1]);
         }
     });
     CUDA_CHECK(cudaGetLastError());

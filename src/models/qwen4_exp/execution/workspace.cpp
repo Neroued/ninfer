@@ -110,14 +110,21 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, std::uint3
             }
         }
         scratch(ops::hc_mix_workspace_capacity_bytes(layer.moe_hc, lo, hi));
-        if (!mtp && p.local.ep_size > p.local.size) {
-            const auto max_recv = dimension(std::uint64_t(p.local.ep_size) * max_local_tokens);
+        const bool use_dist_moe =
+            mtp ? (p.local.mtp_ep_size > p.local.size) : (p.local.ep_size > p.local.size);
+        if (use_dist_moe) {
+            const auto ep_sz = mtp ? p.local.mtp_ep_size : p.local.ep_size;
+            const auto chunk_cap =
+                std::min(max_local_tokens, moe::DistributedMoeConfig{}.max_chunk_tokens);
+            const auto max_recv = dimension(std::uint64_t(ep_sz) * chunk_cap);
+            const int local_hi  = std::min<int>(columns, dimension(chunk_cap));
+            const int local_lo  = std::min<int>(minimum, local_hi);
             const moe::DistributedMoeWorkspaceSpec spec{
                 .router         = moe::DistributedMoeRouterKind::SoftmaxGated,
                 .shared         = moe::DistributedMoeSharedKind::GatedShared,
                 .routed         = layer.moe.math.routed,
                 .shared_profile = layer.moe.math.shared};
-            scratch(moe::distributed_moe_workspace_bytes(spec, minimum, columns, max_recv));
+            scratch(moe::distributed_moe_workspace_bytes(spec, local_lo, local_hi, max_recv));
         } else {
             scratch(moe::softmax_workspace_bytes(layer.moe.math, ops::MoeEpilogue::Write, minimum,
                                                  columns, layer.moe.subset));

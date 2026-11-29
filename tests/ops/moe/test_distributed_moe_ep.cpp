@@ -40,7 +40,52 @@ void require(bool cond, const std::string& msg) {
 // across diverse dynamic routing patterns (balanced + padded -1 rows, ZeroSource-like all-padded,
 // all-local 0B cross-rank, all-remote 100% cross-rank) WITHOUT re-capturing, verifying numerical
 // accuracy against independent single-GPU routed_swiglu(side0) + routed_swiglu(side1)!
-void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, bool zero_source_rank0 = false) {
+// Independent pure-C++ mathematical reference for FP8 E4M3FN (1-4-3, bias=7, max=448)
+// round-to-nearest-even quantization of a single group of up to 128 BF16 elements.
+float quant_dequant_fp8_e4m3fn_scalar(float v) {
+    if (v == 0.0f) return 0.0f;
+    const float sign = v < 0.0f ? -1.0f : 1.0f;
+    float a          = std::abs(v);
+    if (a >= 448.0f) return sign * 448.0f;
+    // Subnormals: exponent = -6, step = 2^-9 = 1/512, range [0, 7/512]
+    constexpr float kSubStep = 1.0f / 512.0f;
+    if (a < 8.0f * kSubStep) {
+        const float q = std::nearbyint(a / kSubStep);
+        return sign * q * kSubStep;
+    }
+    int exp = 0;
+    const float m = std::frexp(a, &exp); // a = m * 2^exp, m in [0.5, 1)
+    // m * 2 in [1, 2), 3 mantissa bits -> 8 steps in [1, 2)
+    const float scaled = m * 16.0f; // in [8, 16)
+    const float q      = std::nearbyint(scaled);
+    return sign * std::ldexp(q / 16.0f, exp);
+}
+
+std::vector<__nv_bfloat16> cpu_fp8_group128_roundtrip(const std::vector<__nv_bfloat16>& x_bf16,
+                                                      std::uint32_t tokens, std::uint32_t hidden) {
+    std::vector<__nv_bfloat16> out(std::size_t(tokens) * hidden);
+    const std::uint32_t groups = (hidden + ops::kEpFp8GroupSize - 1U) / ops::kEpFp8GroupSize;
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+        for (std::uint32_t g = 0; g < groups; ++g) {
+            const std::uint32_t h0 = g * ops::kEpFp8GroupSize;
+            const std::uint32_t h1 = std::min(h0 + ops::kEpFp8GroupSize, hidden);
+            float gmax             = 0.0f;
+            for (std::uint32_t h = h0; h < h1; ++h)
+                gmax = std::max(gmax, std::abs(__bfloat162float(x_bf16[std::size_t(t) * hidden + h])));
+            const float scale = std::max(gmax / 448.0f, 1e-12f);
+            const float inv   = 1.0f / scale;
+            for (std::uint32_t h = h0; h < h1; ++h) {
+                const float v = __bfloat162float(x_bf16[std::size_t(t) * hidden + h]);
+                const float q = quant_dequant_fp8_e4m3fn_scalar(v * inv) * scale;
+                out[std::size_t(t) * hidden + h] = __float2bfloat16(q);
+            }
+        }
+    }
+    return out;
+}
+
+void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, bool zero_source_rank0 = false,
+                                 ops::EpWireFormat wire_fmt = ops::EpWireFormat::Bf16) {
     constexpr std::uint32_t kEp      = 2;
     constexpr std::uint32_t kMaxTok  = 24;
     constexpr std::uint32_t kRecvCap = kEp * kMaxTok;
@@ -61,7 +106,7 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, bool zero_sour
     void* guarded = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     require(guarded != MAP_FAILED, "mmap PROT_NONE");
 
-    const std::size_t tok_wire = ops::ep_wire_token_bytes(ep::H);
+    const std::size_t tok_wire = ops::ep_wire_token_bytes(ep::H, wire_fmt);
     const std::size_t peer_cap = ops::ep_align16(std::max(
         sizeof(ops::EpWireHeader) + ops::ep_align16(std::size_t(kMaxTok) * tok_wire) +
             ops::ep_align16(std::size_t(kMaxTok) * ep::K * sizeof(ops::EpWireRoute)),
@@ -120,7 +165,7 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, bool zero_sour
             static_cast<const std::int32_t*>(owner_dev.data()),
             static_cast<std::int32_t*>(s.peer_tok_idx.data()),
             static_cast<std::int32_t*>(s.uniq_to_tok.data()), s.send_buf.data(), s.recv_buf.data(),
-            peer_cap, meta, ep::H, 0, owned_cnt[r], ep::K, r, kEp, cuda);
+            peer_cap, meta, ep::H, 0, owned_cnt[r], ep::K, r, kEp, cuda, wire_fmt);
     }
     // Simulated device-driven Dispatch A2A (rank 0 <-> rank 1).
     for (std::uint32_t src = 0; src < kEp; ++src) {
@@ -140,7 +185,7 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, bool zero_sour
             s.recv_buf.data(), peer_cap, meta, kEp, ep::H, ep::K, kRecvCap,
             static_cast<std::uint32_t*>(s.tok_cur.data()), s.x_recv.data(),
             static_cast<std::int32_t*>(s.recv_rids.data()),
-            static_cast<float*>(s.recv_rw.data()), cuda);
+            static_cast<float*>(s.recv_rw.data()), cuda, wire_fmt);
         Tensor xt(MemorySpan{s.x_recv.data(), std::size_t(kRecvCap) * ep::H * 2, device.device()},
                   DType::BF16, {ep::H, static_cast<std::int32_t>(kRecvCap)});
         Tensor yt(MemorySpan{s.y_recv.data(), std::size_t(kRecvCap) * ep::H * 2, device.device()},
@@ -153,7 +198,7 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, bool zero_sour
                     DType::FP32, {ep::K, static_cast<std::int32_t>(kRecvCap)});
         MemoryArena rws(s.routed_ws.span());
         ops::routed_swiglu(xt, profile, experts[r], {rids_t, rw_t}, wptrs[r]->subset(),
-                           ops::MoeEpilogue::Write, yt, rws, cuda);
+                           ops::MoeEpilogue::Write, yt, rws, cuda, &meta->live_recv_tokens);
     }
     // Simulated zero-copy device-driven Combine A2A (directly from y_recv + combine_send_offsets).
     for (std::uint32_t src = 0; src < kEp; ++src) {
@@ -236,6 +281,14 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, bool zero_sour
         CUDA_CHECK(cudaGraphLaunch(gexec, cuda.stream()));
         device.synchronize();
 
+        // Check device metadata invariants (trap-free overflow_flag == 0, live_recv_tokens <= kRecvCap).
+        for (std::uint32_t r = 0; r < kEp; ++r) {
+            ops::EpDeviceMeta meta_h{};
+            rs[r]->meta_dev.copy_to_host(&meta_h, sizeof(meta_h));
+            require(meta_h.overflow_flag == 0, "unexpected EP overflow_flag set");
+            require(meta_h.live_recv_tokens <= kRecvCap, "live_recv_tokens exceeded kRecvCap");
+        }
+
         // Check outputs on every active rank against independent single-GPU routed_swiglu reference.
         for (std::uint32_t r = 0; r < kEp; ++r) {
             if (owned_cnt[r] == 0) continue;
@@ -246,7 +299,17 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, bool zero_sour
             if (active[r] > 0) {
                 const auto T = active[r];
                 std::vector<float> ref_sum(std::size_t(T) * ep::H, 0.0f);
-                Tensor xt(MemorySpan{s.x_dev.data(), std::size_t(T) * ep::H * 2, device.device()},
+                DeviceBuffer x_ref_buf;
+                void* x_ref_ptr = s.x_dev.data();
+                if (wire_fmt == ops::EpWireFormat::Fp8E4m3) {
+                    std::vector<__nv_bfloat16> x_orig(std::size_t(T) * ep::H);
+                    s.x_dev.copy_to_host(x_orig.data(), x_orig.size() * 2);
+                    const auto x_q = cpu_fp8_group128_roundtrip(x_orig, T, ep::H);
+                    x_ref_buf      = DeviceBuffer(device.device(), x_q.size() * 2);
+                    x_ref_buf.copy_from_host(x_q.data(), x_q.size() * 2);
+                    x_ref_ptr = x_ref_buf.data();
+                }
+                Tensor xt(MemorySpan{x_ref_ptr, std::size_t(T) * ep::H * 2, device.device()},
                           DType::BF16, {ep::H, static_cast<std::int32_t>(T)});
                 ops::ExpertRoutes routes{
                     Tensor(MemorySpan{s.rids_dev.data(), std::size_t(T) * ep::K * 4,
@@ -277,10 +340,11 @@ void run_ep2_l2_graph_simulation(DeviceContext& device, bool fp8, bool zero_sour
                     ref2 += double(ref_sum[i]) * double(ref_sum[i]);
                 }
                 const double rel_l2 = std::sqrt(err2 / std::max(ref2, 1e-12));
-                std::cout << "L2_GRAPH " << (fp8 ? "FP8   " : "NVFP4 ") << "BF16_wire "
+                const char* wname   = wire_fmt == ops::EpWireFormat::Fp8E4m3 ? "FP8_G128 " : "BF16_wire";
+                std::cout << "L2_GRAPH " << (fp8 ? "FP8   " : "NVFP4 ") << wname << " "
                           << "round=" << round << " zs0=" << zero_source_rank0 << " rank=" << r
                           << " active=" << active[r] << " rel_l2=" << rel_l2 << '\n';
-                constexpr double tol = 0.015;
+                const double tol = 0.015;
                 require(rel_l2 < tol,
                         "L2 Graph replay rel_l2 exceeded tol: " + std::to_string(rel_l2));
             }
@@ -461,7 +525,7 @@ void run_clamped_sigmoid_ep2_l2_graph_simulation(DeviceContext& device, bool fp8
         Tensor rw_t(s.recv_rw.span(), DType::FP32, {cep::K, static_cast<std::int32_t>(kRecvCap)});
         MemoryArena ws(s.arena_buf.span());
         ops::routed_swiglu(xt, profile, experts[r], {rids_t, rw_t}, wptrs[r]->subset(),
-                           ops::MoeEpilogue::Write, yt, ws, cuda);
+                           ops::MoeEpilogue::Write, yt, ws, cuda, &meta->live_recv_tokens);
     }
     for (std::uint32_t src = 0; src < kEp; ++src) {
         const std::uint32_t dst = 1U - src;
@@ -562,6 +626,217 @@ void run_clamped_sigmoid_ep2_l2_graph_simulation(DeviceContext& device, bool fp8
 }
 #endif
 
+// Verifies that finalize_recv_meta_warp_kernel is 100% trap-free: when received unique tokens
+// exceed recv_cap, it sets overflow_flag = 1, safely clamps live_recv_tokens == recv_cap, and
+// leaves the CUDA context completely healthy (no cudaErrorIllegalInstruction from __trap()).
+void test_trap_free_overflow_safety(DeviceContext& device) {
+    constexpr std::uint32_t kEp      = 2;
+    constexpr std::uint32_t kMaxTok  = 16;
+    constexpr std::uint32_t kSmallCap = 4; // intentionally smaller than dispatched tokens
+    constexpr std::uint32_t kH       = 256;
+    constexpr std::uint32_t kK       = 2;
+
+    std::vector<std::int32_t> owner_h(8, 0); // all experts owned by rank 0
+    DeviceBuffer owner_dev(device.device(), owner_h.size() * sizeof(std::int32_t));
+    owner_dev.copy_from_host(owner_h.data(), owner_dev.size());
+
+    const std::size_t tok_wire = ops::ep_wire_token_bytes(kH, ops::EpWireFormat::Fp8E4m3);
+    const std::size_t peer_cap = ops::ep_align16(
+        sizeof(ops::EpWireHeader) + ops::ep_align16(std::size_t(kMaxTok) * tok_wire) +
+        ops::ep_align16(std::size_t(kMaxTok) * kK * sizeof(ops::EpWireRoute)));
+
+    DeviceBuffer x_dev(device.device(), std::size_t(kMaxTok) * kH * 2);
+    DeviceBuffer rids_dev(device.device(), std::size_t(kMaxTok) * kK * 4);
+    DeviceBuffer rw_dev(device.device(), std::size_t(kMaxTok) * kK * 4);
+    DeviceBuffer meta_dev(device.device(), sizeof(ops::EpDeviceMeta));
+    DeviceBuffer peer_tok_idx(device.device(), kEp * kMaxTok * 4);
+    DeviceBuffer uniq_to_tok(device.device(), kEp * kMaxTok * 4);
+    DeviceBuffer send_buf(device.device(), kEp * peer_cap);
+    DeviceBuffer recv_buf(device.device(), kEp * peer_cap);
+    DeviceBuffer tok_cur(device.device(), kSmallCap * 4);
+    DeviceBuffer x_recv(device.device(), std::size_t(kSmallCap) * kH * 2);
+    DeviceBuffer recv_rids(device.device(), kSmallCap * kK * 4);
+    DeviceBuffer recv_rw(device.device(), kSmallCap * kK * 4);
+
+    std::vector<__nv_bfloat16> x_h(std::size_t(kMaxTok) * kH, __float2bfloat16(0.25f));
+    std::vector<std::int32_t> rids_h(std::size_t(kMaxTok) * kK);
+    std::vector<float> rw_h(std::size_t(kMaxTok) * kK, 0.5f);
+    for (std::uint32_t t = 0; t < kMaxTok; ++t) {
+        rids_h[t * kK + 0] = 0;
+        rids_h[t * kK + 1] = 1;
+    }
+    x_dev.copy_from_host(x_h.data(), x_h.size() * 2);
+    rids_dev.copy_from_host(rids_h.data(), rids_h.size() * 4);
+    rw_dev.copy_from_host(rw_h.data(), rw_h.size() * 4);
+    recv_buf.fill(0);
+
+    auto cuda  = device.execution_view();
+    auto* meta = static_cast<ops::EpDeviceMeta*>(meta_dev.data());
+    ops::ep_prepare_dispatch_device(
+        x_dev.data(), static_cast<const std::int32_t*>(rids_dev.data()),
+        static_cast<const float*>(rw_dev.data()), static_cast<const std::int32_t*>(owner_dev.data()),
+        static_cast<std::int32_t*>(peer_tok_idx.data()),
+        static_cast<std::int32_t*>(uniq_to_tok.data()), send_buf.data(), recv_buf.data(), peer_cap,
+        meta, kH, 0, kMaxTok, kK, 0, kEp, cuda, ops::EpWireFormat::Fp8E4m3);
+    // Unpack with recv_cap = 4 < 16 local unique tokens: must NOT __trap()!
+    ops::ep_unpack_recv_device(recv_buf.data(), peer_cap, meta, kEp, kH, kK, kSmallCap,
+                               static_cast<std::uint32_t*>(tok_cur.data()), x_recv.data(),
+                               static_cast<std::int32_t*>(recv_rids.data()),
+                               static_cast<float*>(recv_rw.data()), cuda,
+                               ops::EpWireFormat::Fp8E4m3);
+    device.synchronize();
+
+    ops::EpDeviceMeta meta_h{};
+    meta_dev.copy_to_host(&meta_h, sizeof(meta_h));
+    require(meta_h.overflow_flag == 1, "overflow_flag must be set to 1 on recv_cap overflow");
+    require(meta_h.live_recv_tokens == kSmallCap,
+            "live_recv_tokens must clamp safely to recv_cap");
+    // Verify CUDA context is still completely healthy after overflow!
+    require(cudaGetLastError() == cudaSuccess, "CUDA context poisoned after overflow");
+    std::cout << "TRAP_FREE_OVERFLOW_SAFETY PASS (overflow_flag=1, live_recv_tokens="
+              << meta_h.live_recv_tokens << ")\n";
+}
+
+// Verifies vectorized ep_add_shared_and_epilogue_bf16_device (used by DenseAgRsReferenceBackend)
+// across Write and AddResidual epilogues with validity masking.
+void test_ep_add_shared_and_epilogue(DeviceContext& device) {
+    constexpr std::uint32_t kH = 512;
+    constexpr std::uint32_t kP = 3;
+    constexpr std::uint32_t kW = 4;
+    constexpr std::uint32_t kT = kP * kW;
+
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    std::vector<__nv_bfloat16> routed_h(kT * kH), shared_h(kT * kH), out_init_h(kT * kH);
+    for (std::size_t i = 0; i < routed_h.size(); ++i) {
+        routed_h[i]   = __float2bfloat16(dist(rng));
+        shared_h[i]   = __float2bfloat16(dist(rng));
+        out_init_h[i] = __float2bfloat16(dist(rng));
+    }
+    const std::array<std::int32_t, kP> valid_h{4, 1, 0};
+
+    DeviceBuffer routed_d(device.device(), routed_h.size() * 2);
+    DeviceBuffer shared_d(device.device(), shared_h.size() * 2);
+    DeviceBuffer out_d(device.device(), out_init_h.size() * 2);
+    DeviceBuffer valid_d(device.device(), valid_h.size() * sizeof(std::int32_t));
+    routed_d.copy_from_host(routed_h.data(), routed_d.size());
+    shared_d.copy_from_host(shared_h.data(), shared_d.size());
+    valid_d.copy_from_host(valid_h.data(), valid_d.size());
+    Tensor valid_t(valid_d.span(), DType::I32, {static_cast<std::int32_t>(kP)});
+    const ops::MoeTokenValidity validity{valid_t, static_cast<std::int32_t>(kW)};
+    auto cuda = device.execution_view();
+
+    for (auto epil : {ops::MoeEpilogue::Write, ops::MoeEpilogue::AddResidual}) {
+        out_d.copy_from_host(out_init_h.data(), out_d.size());
+        ops::ep_add_shared_and_epilogue_bf16_device(routed_d.data(), shared_d.data(), out_d.data(),
+                                                    kH, kT, epil, cuda, validity);
+        device.synchronize();
+        std::vector<__nv_bfloat16> got_h(kT * kH);
+        out_d.copy_to_host(got_h.data(), got_h.size() * 2);
+        for (std::uint32_t t = 0; t < kT; ++t) {
+            const bool active = static_cast<std::int32_t>(t % kW) < valid_h[t / kW];
+            for (std::uint32_t h = 0; h < kH; ++h) {
+                const std::size_t idx = std::size_t(t) * kH + h;
+                const float got       = __bfloat162float(got_h[idx]);
+                float expected        = 0.0f;
+                if (active) {
+                    expected = __bfloat162float(routed_h[idx]) + __bfloat162float(shared_h[idx]);
+                    if (epil == ops::MoeEpilogue::AddResidual)
+                        expected += __bfloat162float(out_init_h[idx]);
+                } else if (epil == ops::MoeEpilogue::AddResidual) {
+                    expected = __bfloat162float(out_init_h[idx]);
+                }
+                const float exp_bf16 = __bfloat162float(__float2bfloat16(expected));
+                require(std::abs(got - exp_bf16) <= 1e-4f,
+                        "ep_add_shared_and_epilogue mismatch at t=" + std::to_string(t));
+            }
+        }
+    }
+    std::cout << "EP_ADD_SHARED_AND_EPILOGUE PASS (Write + AddResidual + ValidityMask)\n";
+}
+
+// Directly verifies per-128-group FP8 E4M3 wire quantization + dequantization accuracy
+// inside ep_prepare_dispatch_device -> ep_unpack_recv_device on non-trivial hidden vectors
+// (including odd group counts like H = 384 and standard H = 2560).
+void test_fp8_wire_roundtrip_accuracy(DeviceContext& device) {
+    for (std::uint32_t kH : {384U, 2560U}) {
+        constexpr std::uint32_t kEp     = 2;
+        constexpr std::uint32_t kMaxTok = 8;
+        constexpr std::uint32_t kK      = 2;
+
+        std::vector<std::int32_t> owner_h(8, 0);
+        DeviceBuffer owner_dev(device.device(), owner_h.size() * sizeof(std::int32_t));
+        owner_dev.copy_from_host(owner_h.data(), owner_dev.size());
+
+        const std::size_t tok_wire = ops::ep_wire_token_bytes(kH, ops::EpWireFormat::Fp8E4m3);
+        const std::size_t peer_cap = ops::ep_align16(
+            sizeof(ops::EpWireHeader) + ops::ep_align16(std::size_t(kMaxTok) * tok_wire) +
+            ops::ep_align16(std::size_t(kMaxTok) * kK * sizeof(ops::EpWireRoute)));
+
+        DeviceBuffer x_dev(device.device(), std::size_t(kMaxTok) * kH * 2);
+        DeviceBuffer rids_dev(device.device(), std::size_t(kMaxTok) * kK * 4);
+        DeviceBuffer rw_dev(device.device(), std::size_t(kMaxTok) * kK * 4);
+        DeviceBuffer meta_dev(device.device(), sizeof(ops::EpDeviceMeta));
+        DeviceBuffer peer_tok_idx(device.device(), kEp * kMaxTok * 4);
+        DeviceBuffer uniq_to_tok(device.device(), kEp * kMaxTok * 4);
+        DeviceBuffer send_buf(device.device(), kEp * peer_cap);
+        DeviceBuffer recv_buf(device.device(), kEp * peer_cap);
+        DeviceBuffer tok_cur(device.device(), kMaxTok * 4);
+        DeviceBuffer x_recv(device.device(), std::size_t(kMaxTok) * kH * 2);
+        DeviceBuffer recv_rids(device.device(), kMaxTok * kK * 4);
+        DeviceBuffer recv_rw(device.device(), kMaxTok * kK * 4);
+
+        std::mt19937 rng(42 + kH);
+        std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
+        std::vector<__nv_bfloat16> x_h(std::size_t(kMaxTok) * kH);
+        for (auto& v : x_h) v = __float2bfloat16(dist(rng));
+        std::vector<std::int32_t> rids_h(std::size_t(kMaxTok) * kK, 0);
+        std::vector<float> rw_h(std::size_t(kMaxTok) * kK, 0.5f);
+        for (std::uint32_t t = 0; t < kMaxTok; ++t) rids_h[t * kK + 1] = 1;
+
+        x_dev.copy_from_host(x_h.data(), x_h.size() * 2);
+        rids_dev.copy_from_host(rids_h.data(), rids_h.size() * 4);
+        rw_dev.copy_from_host(rw_h.data(), rw_h.size() * 4);
+        recv_buf.fill(0);
+
+        auto cuda  = device.execution_view();
+        auto* meta = static_cast<ops::EpDeviceMeta*>(meta_dev.data());
+        ops::ep_prepare_dispatch_device(
+            x_dev.data(), static_cast<const std::int32_t*>(rids_dev.data()),
+            static_cast<const float*>(rw_dev.data()),
+            static_cast<const std::int32_t*>(owner_dev.data()),
+            static_cast<std::int32_t*>(peer_tok_idx.data()),
+            static_cast<std::int32_t*>(uniq_to_tok.data()), send_buf.data(), recv_buf.data(),
+            peer_cap, meta, kH, 0, kMaxTok, kK, 0, kEp, cuda, ops::EpWireFormat::Fp8E4m3);
+        ops::ep_unpack_recv_device(recv_buf.data(), peer_cap, meta, kEp, kH, kK, kMaxTok,
+                                   static_cast<std::uint32_t*>(tok_cur.data()), x_recv.data(),
+                                   static_cast<std::int32_t*>(recv_rids.data()),
+                                   static_cast<float*>(recv_rw.data()), cuda,
+                                   ops::EpWireFormat::Fp8E4m3);
+        device.synchronize();
+
+        std::vector<std::int32_t> u2t(kEp * kMaxTok);
+        uniq_to_tok.copy_to_host(u2t.data(), u2t.size() * 4);
+        std::vector<__nv_bfloat16> x_got(std::size_t(kMaxTok) * kH);
+        x_recv.copy_to_host(x_got.data(), x_got.size() * 2);
+
+        double err2 = 0.0, ref2 = 0.0;
+        for (std::uint32_t u = 0; u < kMaxTok; ++u) {
+            const std::uint32_t t = static_cast<std::uint32_t>(u2t[u]);
+            for (std::uint32_t h = 0; h < kH; ++h) {
+                const double r = __bfloat162float(x_h[std::size_t(t) * kH + h]);
+                const double g = __bfloat162float(x_got[std::size_t(u) * kH + h]);
+                err2 += (g - r) * (g - r);
+                ref2 += r * r;
+            }
+        }
+        const double rel_l2 = std::sqrt(err2 / std::max(ref2, 1e-12));
+        std::cout << "FP8_G128_ROUNDTRIP H=" << kH << " rel_l2=" << rel_l2 << '\n';
+        require(rel_l2 < 0.035,
+                "FP8_G128 wire roundtrip rel_l2 too high: " + std::to_string(rel_l2));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -569,17 +844,25 @@ int main() {
     if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) return 77;
     try {
         DeviceContext device(0);
-        // L2 Device-Driven CUDA Graph single-capture multi-replay (NVFP4/FP8 + ZeroSource PROT_NONE).
-        run_ep2_l2_graph_simulation(device, false, false);
-        run_ep2_l2_graph_simulation(device, true, false);
-        run_ep2_l2_graph_simulation(device, false, true);
-        run_ep2_l2_graph_simulation(device, true, true);
+        test_fp8_wire_roundtrip_accuracy(device);
+        test_trap_free_overflow_safety(device);
+        test_ep_add_shared_and_epilogue(device);
+        // L2 Device-Driven CUDA Graph single-capture multi-replay:
+        // Both BF16 and per-128-group FP8 E4M3 wire formats + active_tokens_dev compaction + ZeroSource.
+        run_ep2_l2_graph_simulation(device, false, false, ops::EpWireFormat::Bf16);
+        run_ep2_l2_graph_simulation(device, true, false, ops::EpWireFormat::Bf16);
+        run_ep2_l2_graph_simulation(device, false, true, ops::EpWireFormat::Bf16);
+        run_ep2_l2_graph_simulation(device, true, true, ops::EpWireFormat::Bf16);
+        run_ep2_l2_graph_simulation(device, false, false, ops::EpWireFormat::Fp8E4m3);
+        run_ep2_l2_graph_simulation(device, true, false, ops::EpWireFormat::Fp8E4m3);
+        run_ep2_l2_graph_simulation(device, false, true, ops::EpWireFormat::Fp8E4m3);
+        run_ep2_l2_graph_simulation(device, true, true, ops::EpWireFormat::Fp8E4m3);
 #if NINFER_TARGET_SPARK
         run_clamped_sigmoid_ep2_l2_graph_simulation(device, false, false);
         run_clamped_sigmoid_ep2_l2_graph_simulation(device, true, false);
         run_clamped_sigmoid_ep2_l2_graph_simulation(device, false, true);
 #endif
-        std::cout << "PASS: DistributedMoe EP2 L2 Device-Driven CUDA Graph pipeline (BF16 wire, ZeroSource PROT_NONE)\n";
+        std::cout << "PASS: DistributedMoe EP2 L2 CUDA Graph (BF16+FP8-G128 wire, active_tokens_dev, trap-free, DenseAgRs epilogue)\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

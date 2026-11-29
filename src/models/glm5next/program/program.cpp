@@ -29,6 +29,10 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, std::unique_ptr
     else if (binding.group && p.profile->local.vocab_tp_size == p.profile->local.size &&
              p.profile->local.vocab_tp_size > 1)
         vocab_parallel.emplace(binding);
+    if (p.profile->local.vocab_tp_size > p.profile->local.size)
+        throw std::invalid_argument(
+            "GLM5Next runtime execution does not yet wire cross-replica CoupledVocabExecutor "
+            "lockstep into Prefill/Decision/ZeroSource head paths (use vocab_tp <= tp)");
     if (expert) expert_parallel.emplace(ParallelBinding{expert});
     if (p.profile->local.size != (parallel ? parallel->size() : 1))
         throw std::invalid_argument("GLM5Next communication differs from weight partition");

@@ -6,9 +6,7 @@ if(WIN32 AND MSVC)
   set(NINFER_APP_MANIFEST ${CMAKE_CURRENT_SOURCE_DIR}/windows-utf8.manifest)
 endif()
 
-add_executable(ninfer
-  cli/main.cpp
-  cli/options.cpp)
+add_executable(ninfer cli/main.cpp)
 ninfer_internal_includes(ninfer)
 target_link_libraries(ninfer PRIVATE
   ninfer_engine

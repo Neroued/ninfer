@@ -233,9 +233,22 @@ __device__ __forceinline__ void consume(Shared<S>& tile, int columns, float (&ac
 
 template <class S>
 __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
-    const __grid_constant__ Maps maps, ExpertMatrixDeviceView bank, ActivationScale input_scale,
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) maps as a by-value kernel parameter
+    // (C2719), so they travel as a device pointer on Windows.
+    const Maps* maps,
+#else
+    const __grid_constant__ Maps maps,
+#endif
+    ExpertMatrixDeviceView bank, ActivationScale input_scale,
     ActivationScale product_scale, Groups groups, const float* coefficients, std::uint8_t* product,
     std::uint8_t* product_scales, float* sum, int minimum, int maximum, int subtiles, float limit) {
+#if defined(_MSC_VER)
+    const Maps& maps_ref = *maps;
+#define NINFER_CONTRACT_MAPS maps_ref
+#else
+#define NINFER_CONTRACT_MAPS maps
+#endif
     const int population_load = balanced_group_load(groups);
     if (groups.load_range[1] <= minimum ||
         (population_load ? population_load : groups.load_range[0]) > maximum)
@@ -297,7 +310,7 @@ __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
                     int((weight.codes - reinterpret_cast<const std::uint8_t*>(bank.codes)) /
                         (S::k / 2)) +
                     row0;
-                produce<S>(tile, maps, weight, physical_row, row0, begin, rotation, sequence);
+                produce<S>(tile, NINFER_CONTRACT_MAPS, weight, physical_row, row0, begin, rotation, sequence);
             } else {
                 float acc[2][S::atoms][4]{};
                 consume<S>(tile, columns, acc, sequence);
@@ -347,6 +360,7 @@ __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
         process.template operator()<true>();
     else
         process.template operator()<false>();
+#undef NINFER_CONTRACT_MAPS
 }
 
 inline CUtensorMap make_map(void* pointer, std::uint64_t columns, std::uint64_t rows,
@@ -398,6 +412,23 @@ void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoute
     if constexpr (!Gate) {
         if (subtiles > 1 && blocks > 1 && !(blocks & 1)) --blocks;
     }
+#if defined(_MSC_VER)
+    // MSVC cannot pass the over-aligned maps by value (C2719) and cannot launch
+    // through the constexpr pointer (C2326); stage the maps in device memory.
+    Maps* device_maps = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Maps), execution.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Maps), cudaMemcpyHostToDevice,
+                               execution.stream()));
+    contract<S><<<blocks, S::threads, bytes, execution.stream()>>>(
+        device_maps, bank,
+        calibration(Gate ? experts.activation_calibration.gate_up
+                         : experts.activation_calibration.down),
+        calibration(experts.activation_calibration.down), storage.groups,
+        static_cast<const float*>(routes.coefficients.data), storage.product_codes,
+        static_cast<std::uint8_t*>(storage.product_scales), storage.routed_sum, minimum, maximum,
+        subtiles, plan.clamp_limit);
+    CUDA_CHECK(cudaFreeAsync(device_maps, execution.stream()));
+#else
     kernel<<<blocks, S::threads, bytes, execution.stream()>>>(
         maps, bank,
         calibration(Gate ? experts.activation_calibration.gate_up
@@ -406,6 +437,7 @@ void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoute
         static_cast<const float*>(routes.coefficients.data), storage.product_codes,
         static_cast<std::uint8_t*>(storage.product_scales), storage.routed_sum, minimum, maximum,
         subtiles, plan.clamp_limit);
+#endif
     CUDA_CHECK(cudaGetLastError());
 }
 

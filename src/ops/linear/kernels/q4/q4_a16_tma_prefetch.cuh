@@ -117,8 +117,21 @@ inline CUtensorMap q4_tma_activation_map(const Q4LinearOperands& p) {
 
 template <class Cfg, bool Full, class Output, class Epilogue>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q4_a16_tma_prefetch_kernel(
-    Q4LinearOperands operands, const __grid_constant__ Q4A16TmaDescriptors maps, Output output,
+    Q4LinearOperands operands,
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows.
+    const Q4A16TmaDescriptors* maps,
+#else
+    const __grid_constant__ Q4A16TmaDescriptors maps,
+#endif
+    Output output,
     Epilogue epilogue, int token_begin, int token_count) {
+#if defined(_MSC_VER)
+    const Q4A16TmaDescriptors& descriptors = *maps;
+#else
+    const Q4A16TmaDescriptors& descriptors = maps;
+#endif
     const auto* __restrict__ scales = operands.scales;
     const int m = operands.rows, k = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k,
               n                     = token_begin + token_count;
@@ -203,7 +216,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q4_a16_tm
             common::cta_mbarrier_arrive_expect_tx(barrier, BN * BK * 2);
 #pragma unroll
             for (int sector = 0; sector < BK / 64; ++sector)
-                common::tma_load_2d(Bs[stage] + sector * BN * 64, &maps.x,
+                common::tma_load_2d(Bs[stage] + sector * BN * 64, &descriptors.x,
                                     k_index(kt) * BK + sector * 64, n0, barrier);
         }
     };
@@ -212,7 +225,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q4_a16_tm
             if (tid == 0)
                 asm volatile(
                     "cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(
-                        &maps.codes),
+                        &descriptors.codes),
                     "r"(code_index(group) * Group * BK / 2), "r"(m0)
                     : "memory");
         }
@@ -223,8 +236,8 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q4_a16_tm
         if (tid == 0) {
             auto* barrier = &codes_ready[stage];
             common::cta_mbarrier_arrive_expect_tx(barrier, BM * BK * Group / 2);
-            common::tma_load_2d(Cr[stage], &maps.codes, code_index(group) * Group * BK / 2, m0,
-                                barrier);
+            common::tma_load_2d(Cr[stage], &descriptors.codes,
+                                code_index(group) * Group * BK / 2, m0, barrier);
         }
     };
 
@@ -367,6 +380,12 @@ void launch_q4_a16_tma_prefetch(const Q4LinearOperands& operands, Output output,
                                    CU_TENSOR_MAP_DATA_TYPE_UINT8, operands.k / 2, operands.rows,
                                    operands.k / 2, (Schedule::kBlockK / 2) * Schedule::kCodeGroup,
                                    Schedule::kBlockRows, CU_TENSOR_MAP_SWIZZLE_NONE);
+#if defined(_MSC_VER)
+    Q4A16TmaDescriptors* device_maps = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Q4A16TmaDescriptors), stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Q4A16TmaDescriptors),
+                               cudaMemcpyHostToDevice, stream));
+#endif
     common::for_each_token_slice(
         operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
             const dim3 grid(operands.rows / Schedule::kBlockRows,
@@ -378,8 +397,16 @@ void launch_q4_a16_tma_prefetch(const Q4LinearOperands& operands, Output output,
                 static_assert(bytes >= sizeof(Q4A16TmaPrefetchStorage<Schedule>) &&
                               bytes <= 99 * 1024);
                 (void)common::prepare_shared<bytes, kernel>();
+#if defined(_MSC_VER)
+                // MSVC's cudafe cannot launch through the constexpr function-pointer variable
+                // captured by this lambda (C2326), so reference the kernel template directly.
+                q4_a16_tma_prefetch_kernel<Schedule, Full, Output, Epilogue>
+                    <<<grid, Schedule::kThreads, bytes, stream>>>(operands, device_maps, output,
+                                                                 epilogue, offset, count);
+#else
                 kernel<<<grid, Schedule::kThreads, bytes, stream>>>(operands, maps, output,
                                                                     epilogue, offset, count);
+#endif
                 CUDA_CHECK(cudaGetLastError());
             };
             if (count % Schedule::kBlockTokens == 0)
@@ -387,5 +414,8 @@ void launch_q4_a16_tma_prefetch(const Q4LinearOperands& operands, Output output,
             else
                 launch.template operator()<false>();
         });
+#if defined(_MSC_VER)
+    CUDA_CHECK(cudaFreeAsync(device_maps, stream));
+#endif
 }
 } // namespace ninfer::ops::detail

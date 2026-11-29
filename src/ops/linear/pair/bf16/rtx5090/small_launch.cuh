@@ -76,7 +76,14 @@ void launch_bf16_pair_sliced(Bf16A16Operands a, Bf16A16Operands b, LinearBf16Out
     const int bytes       = common::prepare_shared<S::kSharedBytes, kernel, true>();
     common::for_each_token_slice(a.tokens, S::kBlockTokens, [&](int offset, int count) {
         const dim3 grid(a.rows / S::kBlockRows * common::div_up(count, S::kBlockTokens), 2);
+#if defined(_MSC_VER)
+        // MSVC's cudafe cannot launch through the constexpr function-pointer variable
+        // captured by this lambda (C2326), so reference the kernel template directly.
+        bf16_pair_sliced_kernel<S>
+            <<<grid, S::kThreads, bytes, stream>>>(a, b, ya, yb, offset, count);
+#else
         kernel<<<grid, S::kThreads, bytes, stream>>>(a, b, ya, yb, offset, count);
+#endif
         CUDA_CHECK(cudaGetLastError());
     });
 }

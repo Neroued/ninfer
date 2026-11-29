@@ -233,14 +233,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                     load_scales ? kTransactionBytes : kTransactionBytes - kScaleBytes);
 
                 auto& tensors = shared.scratch.tensors;
-                common::tma_load_2d(tensors.a_codes[stage], &tma.a_codes,
+                common::tma_load_2d(tensors.a_codes[stage], &descriptors.a_codes,
                                     k_tile * Schedule::kCodeRowBytes, token_begin,
                                     &shared.full[stage]);
 #pragma unroll
                 for (int branch = 0; branch < branches; ++branch)
                     common::tma_load_2d(
                         tensors.b_codes[stage] + branch * loaded_rows * Schedule::kCodeRowBytes,
-                        &tma.b_codes, k_tile * Schedule::kCodeRowBytes,
+                        &descriptors.b_codes, k_tile * Schedule::kCodeRowBytes,
                         row_begin + branch * (output_rows / 2), &shared.full[stage]);
                 if (load_scales) {
                     // The box is tile-contiguous, so its address is a tile index rather than a
@@ -249,7 +249,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                     const int scale_tile =
                         (token_begin / Schedule::kBlockTokens) * kScaleTilesPerPlane + k_tile / 2;
                     common::tma_load_2d(tensors.a_scale4[(k_tile / 2) % Schedule::kScaleSlots],
-                                        &tma.a_scales, 0, scale_tile * 16,
+                                        &descriptors.a_scales, 0, scale_tile * 16,
                                         &shared.full[stage]);
                 }
 #pragma unroll
@@ -258,7 +258,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                         (((row_begin + branch * (output_rows / 2)) / 128) * (K / 64) +
                          k_tile * Schedule::kK64PerStage) *
                         32;
-                    common::tma_load_2d(tensors.b_scales[stage][branch], &tma.b_scales, 0,
+                    common::tma_load_2d(tensors.b_scales[stage][branch], &descriptors.b_scales, 0,
                                         scale_row, &shared.full[stage]);
                 }
             }

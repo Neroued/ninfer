@@ -99,7 +99,9 @@ class Schedule;
 
 // Immutable offload planning. A null plan selects the complete resident GPU path.
 // Concrete cache/team planning and resources are compiled only by targets providing offload.
-class Plan {
+// (struct, matching the other moe::Plan declarations: MSVC mangling distinguishes the
+// class-key, so a class declaration links to different symbols than a struct one.)
+struct Plan {
 public:
     virtual ~Plan()                                                               = default;
     [[nodiscard]] virtual const ScheduleDescription& description() const noexcept = 0;

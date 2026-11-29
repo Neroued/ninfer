@@ -22,6 +22,14 @@
 
 namespace ninfer::models::context {
 
+// Page-ownership scratch shared by the PhysicalReclaim constructor, raised from a
+// function-local struct: MSVC's std::construct_at rejects local classes in vectors.
+struct ReclaimPageOwners {
+    static constexpr auto none = std::numeric_limits<std::uint32_t>::max();
+    PageId handle;
+    std::uint32_t holders = none, position = 0, last_owner = 0;
+};
+
 struct ReclaimPool {
     const HistoryDirectory* histories = nullptr;
     const PageDirectory* pages        = nullptr;
@@ -137,12 +145,7 @@ struct PhysicalReclaim {
                 releasable[index] = true;
             }
 
-            struct PageOwners {
-                PageId handle;
-                std::uint32_t holders = none, position = 0, last_owner = 0;
-            };
-
-            std::vector<PageOwners> owners;
+            std::vector<ReclaimPageOwners> owners;
             std::vector<std::vector<std::uint32_t>> holder_sets;
             std::unordered_map<std::uint64_t, std::uint32_t> merged_sets;
             for (const auto& history : histories_by_id) {

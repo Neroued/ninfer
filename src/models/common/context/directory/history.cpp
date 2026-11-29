@@ -1890,9 +1890,7 @@ HistoryDirectory::LocalPage& HistoryDirectory::directory_slot(History& history,
     auto& chunk = history.directory[index / kChunkPages];
     if (!chunk)
         chunk = allocate_chunk(history);
-    // shared_ptr::unique() was removed in C++20 (MSVC rejects it); use_count() == 1
-    // is the same advisory last-owner check.
-    else if (chunk.use_count() != 1)
+    else if (!chunk.unique())
         chunk = allocate_chunk(history, chunk.get());
     return chunk->pages[index % kChunkPages];
 }

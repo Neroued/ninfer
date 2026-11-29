@@ -27,6 +27,11 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
             std::cerr << "[rank " << rank << "] " << message << '\n';
         });
     std::optional<typename Types::PreparedSession> session;
+    std::vector<typename Types::PreparedSession> replica_sessions;
+    const auto reset_sessions = [&] {
+        session.reset();
+        replica_sessions.clear();
+    };
     const auto initial_narrow = [&] {
         if constexpr (requires { setup.narrow_targets(options); })
             return setup.narrow_targets(options);
@@ -46,9 +51,21 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
     const auto make_control = [&]() -> ControlPreparation {
         return {[&](auto descriptions) {
                     setup.resolve(descriptions, options);
+                    reset_sessions();
+                    if constexpr (requires {
+                                      setup.replica_session(std::uint32_t{0});
+                                      setup.replica_codec(std::uint32_t{0});
+                                  }) {
+                        if (setup.topology().replicas.size() > 1) {
+                            replica_sessions.reserve(setup.topology().replicas.size());
+                            for (const auto& rep : setup.topology().replicas)
+                                replica_sessions.push_back(setup.replica_session(rep.replica_id));
+                            return;
+                        }
+                    }
                     session.emplace(setup.session());
                 },
-                [&] { session.reset(); }};
+                [&] { reset_sessions(); }};
     };
     const auto run_phase2 = [&]() {
         return prepare_group_phase2(*group, phase1, options.context_capacity,
@@ -63,7 +80,7 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
                 if (!initial_narrow) return run_phase2();
                 const auto requested    = options;
                 const auto switch_mode  = [&](bool narrow) {
-                    session.reset();
+                    reset_sessions();
                     options = requested;
                     release_group_phase2(*group, phase1, std::chrono::minutes(30),
                                          setup.reconfigure_requests(options, narrow));
@@ -104,7 +121,7 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
             }
             return run_phase2();
         } catch (const std::exception& error) {
-            session.reset();
+            reset_sessions();
             group->fail(error.what());
             throw;
         }
@@ -162,13 +179,17 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
             const auto all_obs = setup.observations();
             std::vector<ReplicaInstanceSpec<Types>> specs;
             specs.reserve(setup.topology().replicas.size());
-            for (const auto& rep : setup.topology().replicas) {
-                auto rep_group = group->extract_replica(rep.replica_id);
-                auto rep_codec = setup.replica_codec(rep.replica_id);
-                auto rep_exec  = std::make_unique<ReplicaDistributed>(
+            for (std::size_t idx = 0; idx < setup.topology().replicas.size(); ++idx) {
+                const auto& rep = setup.topology().replicas[idx];
+                auto rep_group  = group->extract_replica(rep.replica_id);
+                auto rep_codec  = setup.replica_codec(rep.replica_id);
+                auto rep_exec   = std::make_unique<ReplicaDistributed>(
                     std::move(rep_group), setup.capacity(), std::move(rep_codec),
                     options.max_concurrency, all_obs);
                 const auto& domain = setup.topology().domain_of_replica(rep.replica_id);
+                auto rep_session   = idx < replica_sessions.size()
+                                         ? std::move(replica_sessions[idx])
+                                         : setup.replica_session(rep.replica_id);
                 specs.push_back(ReplicaInstanceSpec<Types>{
                     .replica_id        = rep.replica_id,
                     .domain_id         = domain.domain_id,
@@ -176,7 +197,7 @@ build_distributed_model(const artifact::Reader& reader, EngineOptions& options,
                     .coupled_ep        = domain.coupled_ep,
                     .pp_size           = rep.pp_size,
                     .executor          = std::move(rep_exec),
-                    .prepared_session  = setup.replica_session(rep.replica_id)});
+                    .prepared_session  = std::move(rep_session)});
             }
             auto instance = std::make_unique<InferenceInstance<Types>>(
                 setup.definition(), std::move(frontend), std::move(specs), std::move(memory));

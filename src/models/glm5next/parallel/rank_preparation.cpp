@@ -60,9 +60,8 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
                                 plan_.profile->local.size,
                                 0,
                                 plan_.profile->control_token_limit};
-    memory_.host_reservation_bytes +=
-        runtime::protocol::work_payload_memory(contract.payload_capacity(rep.ranks.size()),
-                                               {1, 1}, rep.ranks.size(), control_owner_);
+    memory_.host_reservation_bytes += runtime::protocol::work_payload_memory(
+        contract.payload_capacity(rep.ranks.size()), {1, 1}, topology.ranks.size(), control_owner_);
     if (identity.tp.size > 1) {
         const auto gid = topology.role_group("tensor", identity.rank);
         if (!gid) throw std::invalid_argument("GLM5Next tensor group is absent");

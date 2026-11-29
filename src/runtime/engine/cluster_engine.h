@@ -433,14 +433,24 @@ public:
             for (std::size_t b = 0;
                  b < std::min(agg.decode_by_batch.size(), s.decode_by_batch.size()); ++b)
                 merge_counters(agg.decode_by_batch[b], s.decode_by_batch[b]);
-            agg.runtime.context_pools.insert(agg.runtime.context_pools.end(),
-                                             s.runtime.context_pools.begin(),
-                                             s.runtime.context_pools.end());
-            agg.runtime.context_resources.insert(agg.runtime.context_resources.end(),
-                                                 s.runtime.context_resources.begin(),
-                                                 s.runtime.context_resources.end());
-            agg.runtime.placements.insert(agg.runtime.placements.end(), s.runtime.placements.begin(),
-                                          s.runtime.placements.end());
+            const auto map_rank = [&](std::uint32_t rank) {
+                for (const auto& r : s.ranks)
+                    if (r.rank == rank) return rank;
+                return rank < s.ranks.size() ? s.ranks[rank].rank : rank;
+            };
+            for (auto pool : s.runtime.context_pools) {
+                pool.rank = map_rank(pool.rank);
+                agg.runtime.context_pools.push_back(std::move(pool));
+            }
+            for (auto res : s.runtime.context_resources) {
+                res.rank = map_rank(res.rank);
+                agg.runtime.context_resources.push_back(std::move(res));
+            }
+            const auto placement_offset = static_cast<std::uint32_t>(agg.runtime.placements.size());
+            for (auto p : s.runtime.placements) {
+                p.id += placement_offset;
+                agg.runtime.placements.push_back(std::move(p));
+            }
             agg.ranks.insert(agg.ranks.end(), s.ranks.begin(), s.ranks.end());
             agg.in_flight.insert(agg.in_flight.end(), s.in_flight.begin(), s.in_flight.end());
             if (options.include_requests && s.requests) {

@@ -12,22 +12,28 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
             plan_parallel(*definition_, *options.deployment, options.ple_placement);
         if (parallel.ranks.size() != 1)
             throw std::invalid_argument("Qwen4Exp distributed generation is not implemented");
+        rank_ = parallel.ranks.front();
+    } else {
+        rank_ = plan_single_rank(*definition_, options.ple_placement);
     }
-    batches_      = std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
+    batches_ = std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
         options.max_concurrency, 1,
         options.use_cuda_graph && options.purpose == EnginePurpose::Generation));
-    profile       = execution::describe_model(*definition_);
-    auto resident = resolve_load(reader_, definition_, device);
+    auto resident = resolve_rank_load(reader_, definition_, rank_, device);
+    profile       = execution::describe_model(*definition_, resident.weight_data(),
+                                              resident.expert_data(), rank_);
     table_        = resident.ple_table_owner();
     placements_.push_back({WeightPlacement::Resident,
                            resident.materialization().device_capacity_bytes,
                            resident.materialization().host_capacity_bytes});
-    offload_ = describe_moe_plan(*profile, options.moe);
-    if (offload_) {
-        const auto host = resolve_load(reader_, definition_, device, Device::cpu(), table_);
-        placements_.push_back({WeightPlacement::HostExperts,
-                               host.materialization().device_capacity_bytes,
-                               host.materialization().host_capacity_bytes});
+    if (rank_.ple_placement == ple::Placement::Disk) {
+        offload_ = describe_moe_plan(*profile, options.moe);
+        if (offload_) {
+            const auto host = resolve_load(reader_, definition_, device, Device::cpu(), table_);
+            placements_.push_back({WeightPlacement::HostExperts,
+                                   host.materialization().device_capacity_bytes,
+                                   host.materialization().host_capacity_bytes});
+        }
     }
 }
 
@@ -36,7 +42,8 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
               std::size_t available, std::size_t available_host_bytes) const {
     const bool host = placement == WeightPlacement::HostExperts;
     if (host && !offload_) return {};
-    auto planned = plan_execution(profile, table_->geometry(), options, batches_, device, available,
+    const auto ple_geometry = table_ ? table_->geometry() : ple::disk::TableGeometry{};
+    auto planned = plan_execution(profile, ple_geometry, options, batches_, device, available,
                                   host ? offload_ : nullptr, true, available_host_bytes);
     if (!planned) return {};
     const auto capacity = planned->capacity;
@@ -47,9 +54,12 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
 
 std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, WeightPlacement placement,
                                                  const StartupObserver& observer) {
-    auto resolved = resolve_load(
-        reader_, definition_, device.device(),
-        placement == WeightPlacement::HostExperts ? Device::cpu() : device.device(), table_);
+    if (placement == WeightPlacement::HostExperts) {
+        auto resolved =
+            resolve_load(reader_, definition_, device.device(), Device::cpu(), table_);
+        return materialize_model(std::move(resolved), device, &observer);
+    }
+    auto resolved = resolve_rank_load(reader_, definition_, rank_, device.device());
     return materialize_model(std::move(resolved), device, &observer);
 }
 

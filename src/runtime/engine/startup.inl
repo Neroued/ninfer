@@ -245,19 +245,20 @@ auto initialize_local_frontend(const Setup& setup, const EngineOptions& options)
 
 template <class Setup>
 BuiltModel<typename Setup::Types>
-finalize_local_model(const Setup& setup, std::unique_ptr<DeviceContext> device,
-                     std::unique_ptr<RankModelInstance<typename Setup::Types>> instance,
+finalize_local_model(const Setup& setup,
+                     std::unique_ptr<RankWorker<typename Setup::Types>> worker,
                      typename Setup::Types::Frontend frontend,
                      typename Setup::Types::PreparedSession session, StartupMemorySummary memory,
                      LoadSummary summary, std::string signature, const EngineOptions& options,
                      std::chrono::steady_clock::time_point start) {
     using Types            = typename Setup::Types;
+    const auto& device     = worker->device_context();
     auto context_cost      = resolve_context_machine_cost(
         {.hardware_class = context_cost_hardware_class(
-             device->properties().name, device->properties().major, device->properties().minor),
+             device.properties().name, device.properties().major, device.properties().minor),
          .prefill_signature = signature},
         options.context_cost.preset_path);
-    const auto& weights    = instance->model->storage_stats();
+    const auto& weights    = worker->instance().model->storage_stats();
     const auto& definition = setup.definition()->resource_stats();
     summary.architecture      = models::architecture_name(setup.architecture());
     summary.model_name        = setup.definition()->info().name;
@@ -269,11 +270,10 @@ finalize_local_model(const Setup& setup, std::unique_ptr<DeviceContext> device,
     summary.weight_formats.assign(formats.begin(), formats.end());
     summary.device_object_count = weights.device_object_count;
     summary.host_object_count   = weights.host_object_count + definition.host_object_count;
-    summary.cuda_sync_mode      = device->sync_mode();
+    summary.cuda_sync_mode      = device.sync_mode();
     summary.context_cost        = std::move(context_cost.summary);
     summary.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    auto worker    = std::make_unique<RankWorker<Types>>(std::move(device), std::move(instance));
     auto executor  = std::make_unique<LocalExecutor<Types>>(std::move(worker), next_session_epoch(),
                                                             options.max_concurrency);
     auto inference = std::make_unique<InferenceInstance<Types>>(
@@ -454,12 +454,13 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
          .planned_slack_bytes               = capacity.planned_slack_bytes,
          .retained_bytes                    = memory.startup_retained_bytes,
          .graphs                            = memory.cuda_graph});
+    auto worker =
+        std::make_unique<RankWorker<Types>>(std::move(device_owner), std::move(instance));
     auto signature =
         setup.prefill_signature(calibrated->startup.preparation, options.prefill_chunk);
-    return finalize_local_model(setup, std::move(device_owner), std::move(instance),
-                                std::move(frontend), std::move(*prepared_session),
-                                std::move(memory), std::move(summary), std::move(signature),
-                                options, start);
+    return finalize_local_model(setup, std::move(worker), std::move(frontend),
+                                std::move(*prepared_session), std::move(memory), std::move(summary),
+                                std::move(signature), options, start);
 }
 
 } // namespace ninfer::runtime::detail

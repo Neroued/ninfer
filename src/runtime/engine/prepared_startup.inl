@@ -171,8 +171,9 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     memory.device_budget_bytes    = budget.limit();
     memory.startup_retained_bytes = description.budget.retained_bytes;
     memory.rank_budgets           = {description.budget};
-    return finalize_local_model(setup, std::move(device), std::move(instance), std::move(frontend),
-                                std::move(*session), std::move(memory), std::move(load),
+    auto worker = std::make_unique<RankWorker<Types>>(std::move(device), std::move(instance));
+    return finalize_local_model(setup, std::move(worker), std::move(frontend), std::move(*session),
+                                std::move(memory), std::move(load),
                                 setup.prefill_signature(options.prefill_chunk), options, start);
 }
 

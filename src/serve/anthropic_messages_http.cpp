@@ -142,9 +142,21 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         return;
     }
 
-    auto stream  = std::make_shared<HttpGenerationStream>(std::move(prepared));
-    auto encoder = std::make_shared<AnthropicMessagesStream>(identity, input_tokens,
-                                                             request.eager_tool_inputs);
+    std::shared_ptr<HttpGenerationStream> stream;
+    std::shared_ptr<AnthropicMessagesStream> encoder;
+    try {
+        stream  = std::make_shared<HttpGenerationStream>(std::move(prepared));
+        encoder = std::make_shared<AnthropicMessagesStream>(identity, input_tokens,
+                                                            request.eager_tool_inputs);
+    } catch (const std::exception& exception) {
+        lifecycle->failure(
+            make_internal_request_failure(RequestFailurePhase::ResponseRender, exception.what()));
+        ApiError error;
+        error.status  = 500;
+        error.message = exception.what();
+        write_anthropic_error(res, error, request_id);
+        return;
+    }
 
     struct AnthropicSseHooks {
         std::shared_ptr<AnthropicMessagesStream> encoder;

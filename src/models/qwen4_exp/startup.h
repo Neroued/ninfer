@@ -50,6 +50,7 @@ private:
     std::shared_ptr<const moe::Plan> offload_;
     const artifact::Reader& reader_;
     std::shared_ptr<const ModelDefinition> definition_;
+    RankPlan rank_;
     std::shared_ptr<const ple::disk::Table> table_;
 };
 

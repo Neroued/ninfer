@@ -41,6 +41,10 @@ public:
 
     [[nodiscard]] const char* device_name() const noexcept { return device_->properties().name; }
 
+    [[nodiscard]] const DeviceContext& device_context() const noexcept { return *device_; }
+
+    [[nodiscard]] const RankModelInstance<Types>& instance() const noexcept { return *instance_; }
+
     [[nodiscard]] typename Types::RankProgram& program() noexcept { return *instance_->program; }
 
     [[nodiscard]] const typename Types::RankProgram& program() const noexcept {

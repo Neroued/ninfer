@@ -290,21 +290,30 @@ private:
                     runtime::estimate_context_token_capacity(instance->context_capacities);
                 startup.ranks = instance->rank_budgets;
                 if (instance->is_cluster()) {
+                    std::uint32_t placement_offset = 0;
                     for (std::size_t idx = 0; idx < instance->replicas.size(); ++idx) {
-                        const auto& rep = *instance->replicas[idx];
+                        const auto& rep   = *instance->replicas[idx];
+                        const auto ranks  = rep.executor->rank_descriptions();
+                        const auto map_rank = [&](std::uint32_t rank) {
+                            for (const auto& r : ranks)
+                                if (r.rank == rank) return rank;
+                            return rank < ranks.size() ? ranks[rank].rank : rank;
+                        };
                         const auto usage = rep.session->physical_usage();
                         for (const auto& pool : usage.pools)
                             description.context_pools.push_back(
-                                {pool.rank, pool.domain, pool.capacity_bytes, pool.block_bytes});
+                                {map_rank(pool.rank), pool.domain, pool.capacity_bytes,
+                                 pool.block_bytes});
                         if (idx == 0) {
                             for (const auto& pool : rep.session->kv_pools())
                                 description.kv_pools.push_back(
                                     {pool.id.index, std::string(pool.label), 0});
                         }
-                        const auto ranks = rep.executor->rank_descriptions();
                         description.ranks.insert(description.ranks.end(), ranks.begin(),
                                                  ranks.end());
-                        const auto placements = rep.session->placement_descriptions();
+                        auto placements = rep.session->placement_descriptions();
+                        for (auto& p : placements) p.id += placement_offset;
+                        placement_offset += static_cast<std::uint32_t>(placements.size());
                         description.placements.insert(description.placements.end(),
                                                       placements.begin(), placements.end());
                     }

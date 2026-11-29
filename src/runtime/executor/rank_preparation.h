@@ -258,8 +258,22 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
             if (!accepted || capacity != allocated_capacity)
                 throw std::logic_error("rank execution preparation has no accepted allocation");
             StartupPhaseScope phase(observer, StartupPhase::CudaGraphPrepare);
-            if constexpr (requires { preparing->prepare_execution(); })
-                preparing->prepare_execution();
+            try {
+                if constexpr (requires { preparing->prepare_execution(); })
+                    preparing->prepare_execution();
+            } catch (const DeviceAllocationError& error) {
+                accepted = false;
+                failure  = error.what();
+                phase.fail();
+                allocated({});
+                continue;
+            } catch (const ContextBudgetError& error) {
+                accepted = false;
+                failure  = error.what();
+                phase.fail();
+                allocated({});
+                continue;
+            }
             auto description = describe();
             if (accepted)
                 phase.complete();
@@ -285,7 +299,27 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
             remaining = remaining > remote_control ? remaining - remote_control : 0;
         else
             host_remaining = host_remaining > remote_control ? host_remaining - remote_control : 0;
-        preparing->prepare(capacity, remaining, host_remaining);
+        try {
+            preparing->prepare(capacity, remaining, host_remaining);
+        } catch (const DeviceAllocationError& error) {
+            preparing->release_resources();
+            device.synchronize();
+            entered  = false;
+            accepted = false;
+            failure  = error.what();
+            phase.fail();
+            allocated({});
+            continue;
+        } catch (const ContextBudgetError& error) {
+            preparing->release_resources();
+            device.synchronize();
+            entered  = false;
+            accepted = false;
+            failure  = error.what();
+            phase.fail();
+            allocated({});
+            continue;
+        }
         auto description   = describe();
         entered            = true;
         allocated_capacity = capacity;

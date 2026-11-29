@@ -49,12 +49,15 @@ template <class Stream, class Lifecycle, class Hooks>
 void serve_sse_stream(httplib::Response& res, GenerationService& service,
                       std::shared_ptr<Stream> stream, std::shared_ptr<Lifecycle> lifecycle,
                       Hooks hooks) {
+    std::shared_ptr<Hooks> shared_hooks;
     try {
+        shared_hooks = std::make_shared<Hooks>(std::move(hooks));
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             "text/event-stream",
-            [&service, stream, lifecycle, hooks = std::move(hooks)](
+            [&service, stream, lifecycle, shared_hooks](
                 std::size_t, httplib::DataSink& sink) mutable -> bool {
+                auto& active_hooks = *shared_hooks;
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
                     return true;
@@ -62,7 +65,7 @@ void serve_sse_stream(httplib::Response& res, GenerationService& service,
                 SseTransport transport(sink, stream->cancelled);
                 const SseSendError send_error = [&](const ApiError& error) {
                     try {
-                        hooks.write_sse_error(transport, error);
+                        active_hooks.write_sse_error(transport, error);
                         sink.done();
                         return true;
                     } catch (const ClientDisconnected&) {
@@ -75,9 +78,9 @@ void serve_sse_stream(httplib::Response& res, GenerationService& service,
                         return false;
                     }
                 };
-                if constexpr (requires { hooks.on_open(transport); }) {
+                if constexpr (requires { active_hooks.on_open(transport); }) {
                     try {
-                        hooks.on_open(transport);
+                        active_hooks.on_open(transport);
                     } catch (const ClientDisconnected&) {
                         lifecycle->failure(
                             make_client_disconnected_failure(RequestFailurePhase::Transport));
@@ -85,14 +88,14 @@ void serve_sse_stream(httplib::Response& res, GenerationService& service,
                     } catch (const ResponseRenderFailure& exception) {
                         lifecycle->failure(make_internal_request_failure(
                             RequestFailurePhase::ResponseRender, exception.what()));
-                        return send_error(hooks.make_internal(exception));
+                        return send_error(active_hooks.make_internal(exception));
                     }
                 }
 
                 GenerationOutcome outcome;
                 try {
                     StreamSink output;
-                    hooks.configure_sink(output, transport);
+                    active_hooks.configure_sink(output, transport);
                     output.is_cancelled = [&] { return transport.poll(); };
                     outcome             = service.run(stream->prepared, &output);
                 } catch (const ClientDisconnected&) {
@@ -102,15 +105,15 @@ void serve_sse_stream(httplib::Response& res, GenerationService& service,
                 } catch (const ResponseRenderFailure& exception) {
                     lifecycle->failure(make_internal_request_failure(
                         RequestFailurePhase::ResponseRender, exception.what()));
-                    return send_error(hooks.make_internal(exception));
+                    return send_error(active_hooks.make_internal(exception));
                 } catch (const ApiException& exception) {
-                    const ApiError error = hooks.normalize_error(exception.error());
+                    const ApiError error = active_hooks.normalize_error(exception.error());
                     lifecycle->failure(make_generation_request_failure(error));
                     return send_error(error);
                 } catch (const std::exception& exception) {
                     lifecycle->failure(make_internal_request_failure(
                         RequestFailurePhase::Generation, exception.what()));
-                    return send_error(hooks.make_internal(exception));
+                    return send_error(active_hooks.make_internal(exception));
                 }
 
                 lifecycle->done(outcome);
@@ -120,7 +123,7 @@ void serve_sse_stream(httplib::Response& res, GenerationService& service,
                         make_client_disconnected_failure(RequestFailurePhase::Transport));
                     return false;
                 }
-                return hooks.on_finish(outcome, transport, sink, send_error);
+                return active_hooks.on_finish(outcome, transport, sink, send_error);
             },
             [stream, lifecycle](bool successful) {
                 stream->cancelled.store(true, std::memory_order_release);
@@ -132,7 +135,8 @@ void serve_sse_stream(httplib::Response& res, GenerationService& service,
     } catch (const std::exception& exception) {
         lifecycle->failure(
             make_internal_request_failure(RequestFailurePhase::ResponseRender, exception.what()));
-        hooks.write_http_error(res, hooks.make_internal(exception));
+        const auto& err_hooks = shared_hooks ? *shared_hooks : hooks;
+        err_hooks.write_http_error(res, err_hooks.make_internal(exception));
     }
 }
 

@@ -125,9 +125,18 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
 
     const bool return_progress   = request.return_progress;
     const bool timings_per_token = request.timings_per_token;
-    auto stream                  = std::make_shared<HttpGenerationStream>(std::move(prepared));
-    auto encoder                 = std::make_shared<OpenAIChatStream>(identity, request.include_usage,
-                                                                      timings_per_token, return_progress);
+    std::shared_ptr<HttpGenerationStream> stream;
+    std::shared_ptr<OpenAIChatStream> encoder;
+    try {
+        stream  = std::make_shared<HttpGenerationStream>(std::move(prepared));
+        encoder = std::make_shared<OpenAIChatStream>(identity, request.include_usage,
+                                                     timings_per_token, return_progress);
+    } catch (const std::exception& exception) {
+        lifecycle->failure(
+            make_internal_request_failure(RequestFailurePhase::ResponseRender, exception.what()));
+        write_openai_error(res, chat_internal_error(exception));
+        return;
+    }
 
     struct ChatSseHooks {
         std::shared_ptr<OpenAIChatStream> encoder;

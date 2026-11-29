@@ -78,11 +78,10 @@ resolve_prepare_capacity(std::string_view model_label, const std::unique_ptr<Ins
         control_owner && NINFER_SHARED_PHYSICAL_MEMORY ? capacity_plan.control_bytes(capacity) : 0;
     if (reserved > available || control > available - reserved) {
         const auto required = reserved + control;
-        throw std::runtime_error(std::string(model_label) +
-                                 " rank allocation budget exceeded: required " +
-                                 std::to_string(required) + " bytes, available " +
-                                 std::to_string(available) + " bytes, shortfall " +
-                                 std::to_string(required - available) + " bytes");
+        throw runtime::ContextBudgetError(
+            std::string(model_label) + " rank allocation budget exceeded: required " +
+            std::to_string(required) + " bytes, available " + std::to_string(available) +
+            " bytes, shortfall " + std::to_string(required - available) + " bytes");
     }
     return runtime::resolve_context_capacity(
         ContextCapacityPolicy::explicit_capacity(capacity.device_bytes), capacity_plan, available,

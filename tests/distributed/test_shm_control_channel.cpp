@@ -289,6 +289,7 @@ control_host = "127.0.0.1"
 control_port = 29500
 communication_policy = "auto"
 control_transport = "shm"
+moe_backend = "dense_ag_rs"
 
 [distributed.parallel]
 dp = 8
@@ -330,6 +331,7 @@ artifact = "/tmp/model.ninfer"
         const auto dep = product::read_deployment_file(tmp);
         require(dep.control_transport_policy == ControlTransportPolicy::Shm,
                 "control_transport = shm");
+        require(dep.moe_backend == "dense_ag_rs", "moe_backend = dense_ag_rs");
         require(dep.routing.alpha_saved_prefill == 1.5 && dep.routing.delta_ep_skew == 2.0 &&
                     dep.routing.hard_eviction_kv_threshold == 0.85,
                 "distributed.routing fields parsed accurately");

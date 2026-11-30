@@ -2,18 +2,21 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "distributed/topology.h"
 #include "models/common/moe/dispatch_policy.h"
 #include "ninfer/ops/moe.h"
 #include "ninfer/ops/moe_ep.h"
 
 #if NINFER_ENABLE_DISTRIBUTED
 #    include "distributed/communication.h"
-#    include "distributed/topology.h"
 #endif
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::models::moe {
@@ -24,12 +27,14 @@ enum class DistributedMoeSharedKind : std::uint8_t { None, GatedShared, Unscaled
 enum class MoeBackendKind : std::uint8_t {
     DeviceVarlenA2A = 0,
     DenseAgRs       = 1,
+    Custom          = 2,
 };
 
 enum class MoeBackendPolicy : std::uint8_t {
     Auto            = 0,
     DeviceVarlenA2A = 1,
     DenseAgRs       = 2,
+    Custom          = 3,
 };
 
 enum class EpWirePolicy : std::uint8_t {
@@ -51,6 +56,10 @@ struct DistributedMoeConfig {
     DistributedMoeRouterKind router = DistributedMoeRouterKind::SoftmaxGated;
     DistributedMoeSharedKind shared = DistributedMoeSharedKind::GatedShared;
     MoeBackendPolicy backend_policy = MoeBackendPolicy::Auto;
+    // Optional explicit backend name ("auto", "varlen_a2a", "dense_ag_rs", or any custom
+    // registered backend name such as "packed_fp8_ag_rs"). Takes precedence when non-empty
+    // and not "auto".
+    std::string backend_name        = "auto";
     EpWirePolicy wire_policy        = EpWirePolicy::Auto;
     // Set true when routed expert weights are quantized (FP8/NVFP4) so EpWirePolicy::Auto
     // enables per-128-group FP8 E4M3 Dispatch wire compression (~48% bandwidth savings).
@@ -115,22 +124,52 @@ inline constexpr std::uint32_t kMoeTboMinComputeUnits = 48;
     return compute_units >= kMoeTboMinComputeUnits && chunk_tokens >= 256U;
 }
 
+class DistributedMoeBackend;
+
 #if NINFER_ENABLE_DISTRIBUTED
+// Pluggable distributed MoE backend factory descriptor (allows Track B platform backends such as
+// PackedFp8AgRsMoeBackend to register without modifying models/ or runtime/).
+struct DistributedMoeBackendDescriptor {
+    std::string name;
+    // If true, Auto selection prefers this backend over the built-in DenseAgRsReferenceBackend
+    // whenever the bandwidth-ratio model selects the AgRs family and `supports(cfg, fabric)` holds.
+    bool auto_prefer_for_agrs = false;
+    // Optional effective AG+RS wire bytes per element for bandwidth-ratio auto-selection
+    // (default 4.0 = BF16 AG + BF16 RS; e.g. 3.03 for FP8 AG + BF16 RS).
+    double agrs_wire_bytes_per_elem = 4.0;
+    std::function<bool(const DistributedMoeConfig&, const distributed::GroupFabricProfile&)>
+        supports;
+    std::function<DistributedMoeMemory(const DistributedMoeConfig&)> memory_bytes;
+    std::function<distributed::GroupRequirements(distributed::GroupId, const DistributedMoeConfig&)>
+        group_requirements;
+    std::function<std::unique_ptr<DistributedMoeBackend>(const DistributedMoeConfig&,
+                                                         const distributed::Group&, DeviceContext&)>
+        create;
+};
+
+void register_distributed_moe_backend(DistributedMoeBackendDescriptor descriptor);
+void unregister_distributed_moe_backend(std::string_view name);
+[[nodiscard]] bool has_registered_distributed_moe_backend(std::string_view name);
+
+// Resolves canonical backend name ("varlen_a2a", "dense_ag_rs", or registered custom name).
+// Throws std::invalid_argument on unknown explicit backend names.
+[[nodiscard]] std::string
+select_distributed_moe_backend_name(const DistributedMoeConfig& cfg,
+                                    const distributed::GroupFabricProfile& fabric = {});
+
 // Factory selection policy driven purely by hardware GroupFabricProfile + config policy.
 [[nodiscard]] MoeBackendKind
 select_distributed_moe_backend_kind(const DistributedMoeConfig& cfg,
                                     const distributed::GroupFabricProfile& fabric = {}) noexcept;
 
-[[nodiscard]] DistributedMoeMemory
-distributed_moe_memory_bytes(const DistributedMoeConfig& cfg,
-                             const distributed::GroupFabricProfile& fabric = {});
-
 [[nodiscard]] distributed::GroupRequirements
 distributed_moe_group_requirements(distributed::GroupId group_id, const DistributedMoeConfig& cfg,
                                    const distributed::GroupFabricProfile& fabric = {});
-#else
-[[nodiscard]] DistributedMoeMemory distributed_moe_memory_bytes(const DistributedMoeConfig& cfg);
 #endif
+
+[[nodiscard]] DistributedMoeMemory
+distributed_moe_memory_bytes(const DistributedMoeConfig& cfg,
+                             const distributed::GroupFabricProfile& fabric = {});
 
 // Peak transient MemoryArena bytes required by execute() / execute_zero_source() across
 // local routing, routed_swiglu(MaskOnes) over up to max_recv_tokens, and optional shared expert.

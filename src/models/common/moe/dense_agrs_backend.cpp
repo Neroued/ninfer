@@ -6,13 +6,18 @@
 
 #include <algorithm>
 #include <cuda_runtime.h>
+#include <numeric>
 #include <stdexcept>
+#include <vector>
 
 namespace ninfer::models::moe::detail {
 namespace {
 
 struct AgRsBufferPlan {
     LayoutRegion local_masks;
+    LayoutRegion zero_slot_x;
+    LayoutRegion rank_count_table;
+    LayoutRegion gathered_valid_counts;
     LayoutRegion pad_x;
     LayoutRegion gathered_x;
     LayoutRegion gathered_y;
@@ -40,6 +45,11 @@ AgRsBufferPlan plan_agrs_buffers(const DistributedMoeConfig& cfg) {
     LayoutBuilder b;
     p.local_masks =
         b.add(std::size_t(layers) * cfg.experts * sizeof(std::int32_t), 256, "agrs local masks");
+    p.zero_slot_x = b.add(std::size_t(p.chunk_cap) * cfg.hidden * elem_b, 256, "agrs zero slot x");
+    p.rank_count_table =
+        b.add(std::size_t(p.chunk_cap + 1U) * sizeof(std::int32_t), 256, "agrs count table");
+    p.gathered_valid_counts =
+        b.add(std::size_t(ep) * sizeof(std::int32_t), 256, "agrs gathered valid counts");
     p.pad_x      = b.add(std::size_t(p.chunk_cap) * cfg.hidden * elem_b, 256, "agrs pad x");
     p.gathered_x = b.add(std::size_t(total_t) * cfg.hidden * elem_b, 256, "agrs gathered x");
     p.gathered_y = b.add(std::size_t(total_t) * cfg.hidden * elem_b, 256, "agrs gathered y");
@@ -64,8 +74,10 @@ AgRsBufferPlan plan_agrs_buffers(const DistributedMoeConfig& cfg) {
 
 #if NINFER_ENABLE_DISTRIBUTED
 // Dense AllGather / ReduceScatter Reference Backend.
-// Implements the black-box DistributedMoeBackend contract via
-// AllGather(hidden) || Shared -> local MaskOnes routed_swiglu -> ReduceScatter(Sum) + epilogue.
+// Implements the black-box DistributedMoeBackend contract via:
+//   AllGather(hidden + valid_count) || Shared(CommExecutionHint)
+//   -> topk_*_route(..., MoeTokenValidity) (zero/padded/ZeroSource rows get route_ids=-1)
+//   -> local MaskOnes routed_swiglu -> ReduceScatter(Sum) + epilogue.
 class DenseAgRsReferenceBackend final : public DistributedMoeBackend {
 public:
     DenseAgRsReferenceBackend(const DistributedMoeConfig& cfg, const distributed::Group& group,
@@ -81,6 +93,14 @@ public:
 
         CUDA_CHECK(cudaMemsetAsync(storage_.data(), 0, storage_.size(), device.stream()));
         upload_expert_tables(cfg_, {}, plan_.local_masks.bind(storage_.span()), device);
+
+        std::vector<std::int32_t> counts(plan_.chunk_cap + 1U);
+        std::iota(counts.begin(), counts.end(), 0);
+        auto count_span = plan_.rank_count_table.bind(storage_.span());
+        CUDA_CHECK(cudaMemcpyAsync(count_span.data, counts.data(),
+                                   counts.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                                   device.stream()));
+
         gather_window_ =
             distributed::ScopedSymmetricWindow(group_, plan_.gathered_x.bind(storage_.span()));
         reduce_window_ =
@@ -179,23 +199,27 @@ private:
         const auto tot_tokens = ep * slot_tokens;
         const auto tot_bytes  = std::size_t(tot_tokens) * h * 2U;
 
-        auto* pad_x_p      = ptr<std::byte>(plan_.pad_x);
-        auto* gathered_x_p = ptr<std::byte>(plan_.gathered_x);
-        auto* gathered_y_p = ptr<std::byte>(plan_.gathered_y);
-        auto* reduced_y_p  = ptr<std::byte>(plan_.reduced_y);
+        auto* zero_slot_p      = ptr<std::byte>(plan_.zero_slot_x);
+        auto* count_table_p    = ptr<std::int32_t>(plan_.rank_count_table);
+        auto* gathered_valid_p = ptr<std::int32_t>(plan_.gathered_valid_counts);
+        auto* pad_x_p          = ptr<std::byte>(plan_.pad_x);
+        auto* gathered_x_p     = ptr<std::byte>(plan_.gathered_x);
+        auto* gathered_y_p     = ptr<std::byte>(plan_.gathered_y);
+        auto* reduced_y_p      = ptr<std::byte>(plan_.reduced_y);
 
-        // 1. Pad local hidden [H, local_tokens] -> [H, slot_tokens] and AllGather across EP group.
-        const void* gather_src = pad_x_p;
+        // 1. Select AllGather source with zero cudaMemsetAsync on Graph / ZeroSource hot paths.
+        const void* gather_src = zero_slot_p;
         if (!hidden || local_tokens == 0U) {
-            CUDA_CHECK(cudaMemsetAsync(pad_x_p, 0, slot_bytes, cuda.stream()));
+            gather_src = zero_slot_p;
         } else if (local_tokens == slot_tokens) {
             gather_src = hidden->data;
         } else {
             const auto live_bytes = std::size_t(local_tokens) * h * 2U;
             copy_bytes_async(MemorySpan{pad_x_p, live_bytes, dev},
                              ConstMemorySpan{hidden->data, live_bytes, dev}, cuda);
-            CUDA_CHECK(cudaMemsetAsync(pad_x_p + live_bytes, 0, slot_bytes - live_bytes,
-                                       cuda.stream()));
+            copy_bytes_async(MemorySpan{pad_x_p + live_bytes, slot_bytes - live_bytes, dev},
+                             ConstMemorySpan{zero_slot_p, slot_bytes - live_bytes, dev}, cuda);
+            gather_src = pad_x_p;
         }
 
         // Optional overlap for UnscaledShared (can start immediately without waiting for router).
@@ -203,8 +227,11 @@ private:
                                       cfg_.shared == DistributedMoeSharedKind::UnscaledShared &&
                                       plan_.shared_workspace.bytes > 0;
         std::byte* shared_out_p = nullptr;
+        distributed::CommExecutionHint ag_hint{};
         if (overlap_unscaled) {
-            shared_out_p = ptr<std::byte>(plan_.shared_out);
+            const auto cus   = group_.fabric_profile().compute_units;
+            ag_hint.max_ctas = cus ? std::max<std::uint32_t>(1U, cus / 4U) : 4U;
+            shared_out_p     = ptr<std::byte>(plan_.shared_out);
             shared_start_.record(cuda.stream());
             shared_start_.wait(shared_stream_.stream());
             MemoryArena sh_ws(plan_.shared_workspace.bind(storage_.span()));
@@ -212,10 +239,14 @@ private:
             shared_done_.record(shared_stream_.stream());
         }
 
+        // Gather local hidden AND per-rank valid token count (4 B/rank) so padded & ZeroSource
+        // tokens receive route_id = -1 via MoeTokenValidity and never invoke routed expert GEMM.
         group_.enqueue({distributed::Collective::AllGather, DType::BF16, slot_elems}, gather_src,
-                       gathered_x_p, cuda);
+                       gathered_x_p, cuda, ag_hint);
+        group_.enqueue({distributed::Collective::AllGather, DType::I32, 1},
+                       count_table_p + local_tokens, gathered_valid_p, cuda, ag_hint);
 
-        // 2. Route all gathered tokens [H, ep * slot_tokens] locally.
+        // 2. Route all gathered tokens [H, ep * slot_tokens] with per-rank validity masking.
         auto* rids_p = ptr<std::int32_t>(plan_.route_ids);
         auto* rw_p   = ptr<float>(plan_.route_weights);
         Tensor gx_t(MemorySpan{gathered_x_p, tot_bytes, dev}, DType::BF16,
@@ -225,6 +256,10 @@ private:
                       {static_cast<std::int32_t>(k), static_cast<std::int32_t>(tot_tokens)});
         Tensor rw_t(MemorySpan{rw_p, std::size_t(tot_tokens) * k * sizeof(float), dev}, DType::FP32,
                     {static_cast<std::int32_t>(k), static_cast<std::int32_t>(tot_tokens)});
+        Tensor valid_counts_t(MemorySpan{gathered_valid_p, std::size_t(ep) * sizeof(std::int32_t), dev},
+                              DType::I32, {static_cast<std::int32_t>(ep)});
+        const ops::MoeTokenValidity gathered_validity{valid_counts_t,
+                                                      static_cast<std::int32_t>(slot_tokens)};
         {
             auto scope = workspace.scope();
             ops::ExpertRoutes routes{rids_t, rw_t};
@@ -235,15 +270,17 @@ private:
                 const ops::RouteProfile rprof{static_cast<std::int32_t>(h),
                                               static_cast<std::int32_t>(e_cnt),
                                               static_cast<std::int32_t>(k)};
-                ops::topk_softmax_route(gx_t, rprof, inputs.control, routes, g_sh_t, {}, workspace,
-                                        cuda);
+                ops::topk_softmax_route(gx_t, rprof, inputs.control, routes, g_sh_t,
+                                        gathered_validity, workspace, cuda);
             } else {
                 ops::topk_sigmoid_route(gx_t, inputs.sigmoid_route, inputs.control,
-                                        inputs.correction_bias, routes, {}, workspace, cuda);
+                                        inputs.correction_bias, routes, gathered_validity,
+                                        workspace, cuda);
             }
         }
 
         // 3. Execute local experts ONLY (MaskOnes) over gathered tokens -> gathered_y.
+        //    Inactive/padded/ZeroSource rows carry route_ids == -1 and incur zero expert GEMM.
         Tensor gy_t(MemorySpan{gathered_y_p, tot_bytes, dev}, DType::BF16,
                     {static_cast<std::int32_t>(h), static_cast<std::int32_t>(tot_tokens)});
         {

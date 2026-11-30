@@ -82,8 +82,8 @@ public:
         const auto& t = table(node, "distributed",
                               {"coordinator_node", "control_host", "control_port",
                                "connect_timeout", "shutdown_timeout", "communication_policy",
-                               "control_transport", "parallel", "routing", "scheduler", "nodes",
-                               "ranks"});
+                               "control_transport", "moe_backend", "parallel", "routing",
+                               "scheduler", "nodes", "ranks"});
         DeploymentOptions out;
         out.coordinator_node    = number(t, "coordinator_node", "distributed", 0);
         out.control_host        = string(t, "control_host", "distributed", true);
@@ -112,6 +112,9 @@ public:
             else
                 error(*t.get("control_transport"), "distributed.control_transport",
                       "expected auto, tcp, or shm");
+        }
+        if (const auto mb = string(t, "moe_backend", "distributed", false); !mb.empty()) {
+            out.moe_backend = mb;
         }
         if (const auto* rt = t.get("routing")) {
             const auto& v = table(*rt, "distributed.routing",

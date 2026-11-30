@@ -92,7 +92,8 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
 ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profile,
                             ple::disk::TableGeometry table, const EngineOptions& o,
                             std::shared_ptr<const BatchExecutionPlan> batches,
-                            DeviceContext& device, const moe::Plan* schedule) {
+                            DeviceContext& device, const moe::Plan* schedule,
+                            const distributed::GroupFabricProfile& expert_fabric = {}) {
     ExecutionPlan out;
     if (!batches || batches->resident_capacity() != o.max_concurrency ||
         batches->attention_owners() != 1)
@@ -116,6 +117,8 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
         dcfg.experts          = out.profile->config.text.moe.experts;
         dcfg.top_k            = out.profile->config.text.moe.top_k;
         dcfg.max_local_tokens = out.ple.max_positions;
+        if (o.deployment && !o.deployment->moe_backend.empty())
+            dcfg.backend_name = o.deployment->moe_backend;
         // DistributedMoeBackend returns semantically complete FFN output (Routed + Shared) and
         // TextRun::combine() skips TP reduce_output() for distributed_moe layers, so each rank
         // owns the local tokens it submits (full local batch or SP local slice).
@@ -162,8 +165,8 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
                                ops::MoeEpilogue::Write, 1, chunk_cap));
         }
         dcfg.shared_workspace_bytes = shared_ws;
-        out.distributed_moe_memory = moe::distributed_moe_memory_bytes(dcfg);
-        out.distributed_moe        = std::move(dcfg);
+        out.distributed_moe_memory  = moe::distributed_moe_memory_bytes(dcfg, expert_fabric);
+        out.distributed_moe         = std::move(dcfg);
     }
     if (out.profile->local.owns_ple && out.profile->ple_placement == ple::Placement::Disk) {
         out.ple_upload        = ple::UploadSlots::memory(out.ple.max_positions, 2);
@@ -326,11 +329,12 @@ std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::Mod
                                             std::shared_ptr<const BatchExecutionPlan> batches,
                                             DeviceContext& device, std::size_t available,
                                             std::shared_ptr<const moe::Plan> prototype,
-                                            bool control_owner, std::size_t available_host_bytes) {
+                                            bool control_owner, std::size_t available_host_bytes,
+                                            const distributed::GroupFabricProfile& expert_fabric) {
     if (!profile) throw std::invalid_argument("execution planning requires a model profile");
     const auto o = options(*profile, supplied);
-    auto out =
-        physical_plan(std::move(profile), table, o, std::move(batches), device, prototype.get());
+    auto out     = physical_plan(std::move(profile), table, o, std::move(batches), device,
+                                 prototype.get(), expert_fabric);
     auto budget        = capacity_plan(out, o);
     const auto& policy = o.context_capacity;
     if (prototype) {
@@ -371,11 +375,12 @@ ExecutionPlan plan_graph_probe(std::shared_ptr<const execution::ModelProfile> pr
                                ple::disk::TableGeometry table, const EngineOptions& supplied,
                                std::shared_ptr<const BatchExecutionPlan> batches,
                                DeviceContext& device, std::shared_ptr<const moe::Plan> schedule,
-                               GraphProbeBacking backing) {
+                               GraphProbeBacking backing,
+                               const distributed::GroupFabricProfile& expert_fabric) {
     auto o                              = options(*profile, supplied);
     o.context_cache.host_capacity_bytes = 0;
-    auto plan =
-        physical_plan(std::move(profile), table, o, std::move(batches), device, schedule.get());
+    auto plan = physical_plan(std::move(profile), table, o, std::move(batches), device,
+                              schedule.get(), expert_fabric);
     plan.moe            = std::move(schedule);
     plan.graph_probe    = true;
     auto budget         = capacity_plan(plan, o);
@@ -393,11 +398,12 @@ ExecutionPlan plan_graph_probe(std::shared_ptr<const execution::ModelProfile> pr
 runtime::ContextCapacityPlan describe_execution_capacity(
     std::shared_ptr<const execution::ModelProfile> profile, const EngineOptions& supplied,
     std::shared_ptr<const BatchExecutionPlan> batches, DeviceContext& device,
-    ple::disk::TableGeometry table) {
+    ple::disk::TableGeometry table, const distributed::GroupFabricProfile& expert_fabric) {
     const auto o = options(*profile, supplied);
     if (profile->local.world_size == 1)
         throw std::invalid_argument("resident rank capacity requires partitioned execution");
-    return capacity_plan(physical_plan(profile, table, o, std::move(batches), device, nullptr), o);
+    return capacity_plan(
+        physical_plan(profile, table, o, std::move(batches), device, nullptr, expert_fabric), o);
 }
 
 } // namespace ninfer::models::qwen4_exp

@@ -118,6 +118,9 @@ struct DeploymentOptions {
     std::vector<DeploymentRank> ranks;
     CommunicationPolicy communication_policy         = CommunicationPolicy::Auto;
     ControlTransportPolicy control_transport_policy  = ControlTransportPolicy::Auto;
+    // Distributed MoE backend selector: "auto", "varlen_a2a", "dense_ag_rs", or any
+    // runtime-registered custom backend name (e.g. "packed_fp8_ag_rs").
+    std::string moe_backend                          = "auto";
     ClusterRoutingOptions routing;
     ClusterSchedulerOptions scheduler;
 };

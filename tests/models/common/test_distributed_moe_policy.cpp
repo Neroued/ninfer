@@ -333,34 +333,108 @@ void test_wave_b_backend_selection_chunking_tbo_and_wire_policy() {
             "FP8 Group-128 wire format must cut token wire bytes by ~48%");
 
 #if NINFER_ENABLE_DISTRIBUTED
-    // 4. Hardware fabric profile drives automatic backend selection (zero model leakage).
+    // 4. Hardware fabric profile drives automatic backend selection (bandwidth-ratio byte-cost model).
     ninfer::distributed::GroupFabricProfile direct_mesh{};
     direct_mesh.supports_device_varlen_a2a = true;
     direct_mesh.fabric_domain_count        = 1;
+    direct_mesh.ag_rs_busbw_gbps           = 200.0;
+    direct_mesh.flat_a2a_busbw_gbps        = 190.0; // ratio 0.95 (NVSwitch / symmetric RDMA)
     require(select_distributed_moe_backend_kind(cfg, direct_mesh) == MoeBackendKind::DeviceVarlenA2A,
-            "single-domain direct mesh selects DeviceVarlenA2A");
+            "symmetric high-bw mesh selects DeviceVarlenA2A");
 
     ninfer::distributed::GroupFabricProfile no_varlen{};
     no_varlen.supports_device_varlen_a2a = false;
     require(select_distributed_moe_backend_kind(cfg, no_varlen) == MoeBackendKind::DenseAgRs,
             "fabric without device varlen A2A selects DenseAgRs");
 
-    ninfer::distributed::GroupFabricProfile switch_bottleneck{};
-    switch_bottleneck.supports_device_varlen_a2a = true;
-    switch_bottleneck.fabric_domain_count        = 2;
-    switch_bottleneck.ag_rs_busbw_gbps           = 400.0;
-    switch_bottleneck.flat_a2a_busbw_gbps        = 50.0; // ratio 0.125 < 0.25
-    auto cfg_ep8                                  = cfg;
-    cfg_ep8.geometry.ep_size                      = 8;
-    cfg_ep8.geometry.dp_size                      = 8;
-    cfg_ep8.layer_placements                      = {make_uniform_expert_placement(256, 512, 8, 1, 0)};
-    require(select_distributed_moe_backend_kind(cfg_ep8, switch_bottleneck) ==
+    // Single-baseboard 8-GPU asymmetric fabric (domain=1, ratio 0.33) MUST select DenseAgRs!
+    ninfer::distributed::GroupFabricProfile single_baseboard_8g{};
+    single_baseboard_8g.supports_device_varlen_a2a = true;
+    single_baseboard_8g.fabric_domain_count        = 1;
+    single_baseboard_8g.ag_rs_busbw_gbps           = 125.0;
+    single_baseboard_8g.flat_a2a_busbw_gbps        = 41.0; // ratio 0.328
+    auto cfg_ep8                                   = cfg;
+    cfg_ep8.geometry.ep_size                       = 8;
+    cfg_ep8.geometry.dp_size                       = 8;
+    cfg_ep8.layer_placements                       = {make_uniform_expert_placement(256, 512, 8, 1, 0)};
+    require(select_distributed_moe_backend_kind(cfg_ep8, single_baseboard_8g) ==
                 MoeBackendKind::DenseAgRs,
-            "dual-domain switch bottleneck (ratio < 0.25, EP<=8) selects DenseAgRs");
+            "single-baseboard 8-GPU asymmetric fabric (domain=1, ratio~0.33) selects DenseAgRs");
+
+    // Dual-baseboard 16-GPU hierarchical fabric (domain=2, ep=16, ratio 0.14) MUST select DenseAgRs!
+    ninfer::distributed::GroupFabricProfile dual_baseboard_16g{};
+    dual_baseboard_16g.supports_device_varlen_a2a = true;
+    dual_baseboard_16g.fabric_domain_count        = 2;
+    dual_baseboard_16g.ag_rs_busbw_gbps           = 125.0;
+    dual_baseboard_16g.flat_a2a_busbw_gbps        = 17.5; // ratio 0.14
+    require(select_distributed_moe_backend_kind(cfg, dual_baseboard_16g) ==
+                MoeBackendKind::DenseAgRs,
+            "dual-baseboard 16-GPU asymmetric fabric (ep=16, ratio~0.14) selects DenseAgRs");
+
+    // Explicit backend_name override ("dense_ag_rs", "varlen_a2a") and unknown rejection.
+    auto cfg_force_agrs         = cfg_ep8;
+    cfg_force_agrs.backend_name = "dense_ag_rs";
+    require(select_distributed_moe_backend_kind(cfg_force_agrs, direct_mesh) ==
+                MoeBackendKind::DenseAgRs,
+            "explicit moe_backend=dense_ag_rs overrides symmetric fabric");
+    auto cfg_bad         = cfg_ep8;
+    cfg_bad.backend_name = "nonexistent_moe_backend";
+    bool threw_unknown   = false;
+    try {
+        (void)select_distributed_moe_backend_name(cfg_bad, direct_mesh);
+    } catch (const std::invalid_argument&) { threw_unknown = true; }
+    require(threw_unknown, "unknown explicit moe_backend must throw std::invalid_argument");
+
+    // Pluggable custom backend factory registration (Track B PackedFp8AgRs hook).
+    {
+        DistributedMoeBackendDescriptor mock_fp8;
+        mock_fp8.name                     = "mock_packed_fp8_ag_rs";
+        mock_fp8.auto_prefer_for_agrs     = true;
+        mock_fp8.agrs_wire_bytes_per_elem = 3.03;
+        mock_fp8.supports = [](const DistributedMoeConfig& c,
+                               const ninfer::distributed::GroupFabricProfile&) {
+            return c.routed_weights_quantized;
+        };
+        mock_fp8.memory_bytes = [](const DistributedMoeConfig&) {
+            return DistributedMoeMemory{4096ULL, 0ULL};
+        };
+        mock_fp8.group_requirements = [](ninfer::distributed::GroupId gid,
+                                         const DistributedMoeConfig& c) {
+            ninfer::distributed::GroupRequirements r{gid, {}, {}, std::nullopt};
+            r.collectives.push_back(
+                {ninfer::distributed::Collective::AllGather, ninfer::DType::U8, c.hidden,
+                 std::size_t(c.hidden) * distributed_moe_chunk_capacity(c), c.hidden});
+            return r;
+        };
+        mock_fp8.create = [](const DistributedMoeConfig&, const ninfer::distributed::Group&,
+                             ninfer::DeviceContext&) -> std::unique_ptr<DistributedMoeBackend> {
+            return nullptr;
+        };
+        register_distributed_moe_backend(std::move(mock_fp8));
+        require(has_registered_distributed_moe_backend("mock_packed_fp8_ag_rs"),
+                "custom MoE backend registered");
+        require(select_distributed_moe_backend_name(cfg_ep8, single_baseboard_8g) ==
+                    "mock_packed_fp8_ag_rs",
+                "Auto prefers registered FP8 AgRs backend on asymmetric 8-GPU fabric");
+        require(distributed_moe_memory_bytes(cfg_ep8, single_baseboard_8g).device_bytes == 4096ULL,
+                "custom backend memory_bytes invoked via unified planner entrypoint");
+        const auto custom_req =
+            distributed_moe_group_requirements({3}, cfg_ep8, single_baseboard_8g);
+        require(custom_req.collectives.size() == 1 &&
+                    custom_req.collectives[0].dtype == ninfer::DType::U8,
+                "custom backend group_requirements invoked via unified entrypoint");
+        unregister_distributed_moe_backend("mock_packed_fp8_ag_rs");
+        require(!has_registered_distributed_moe_backend("mock_packed_fp8_ag_rs"),
+                "custom MoE backend unregistered cleanly");
+    }
 
     const auto agrs_req = distributed_moe_group_requirements({3}, cfg_ep8, no_varlen);
-    require(!agrs_req.variable_all_to_all.has_value() && agrs_req.collectives.size() == 2,
-            "DenseAgRs requires AllGather + ReduceScatter only");
+    require(!agrs_req.variable_all_to_all.has_value() && agrs_req.collectives.size() == 3 &&
+                agrs_req.collectives[0].operation == ninfer::distributed::Collective::AllGather &&
+                agrs_req.collectives[1].operation == ninfer::distributed::Collective::AllGather &&
+                agrs_req.collectives[1].dtype == ninfer::DType::I32 &&
+                agrs_req.collectives[2].operation == ninfer::distributed::Collective::ReduceScatter,
+            "DenseAgRs requires AllGather(BF16) + AllGather(I32 valid) + ReduceScatter(BF16)");
     const auto a2a_req = distributed_moe_group_requirements({3}, cfg_ep8, direct_mesh);
     require(a2a_req.variable_all_to_all.has_value() && a2a_req.collectives.empty(),
             "DeviceVarlenA2A requires variable_all_to_all only");

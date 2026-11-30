@@ -6,8 +6,11 @@
 #endif
 
 #include <algorithm>
+#include <cstdlib>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 
 namespace ninfer::distributed {
@@ -113,7 +116,51 @@ const GroupPreparation& prepared_group(const CommunicationPreparation& rank, Gro
     return *found;
 }
 
+std::mutex& fabric_probe_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+FabricProfileProbe& fabric_probe_slot() {
+    static FabricProfileProbe probe;
+    return probe;
+}
+
+GroupFabricProfile probe_initial_fabric_profile(const DeviceContext& device,
+                                                const GroupDescription& description,
+                                                CommunicationPolicy policy,
+                                                GroupFabricProfile base) {
+    base.supports_symmetric_window  = true;
+    base.supports_device_varlen_a2a = true;
+    if (const auto probe = current_fabric_profile_probe()) {
+        base = probe(device, description, policy, base);
+    }
+    if (const char* env_ratio = std::getenv("NINFER_TEST_FABRIC_A2A_RATIO");
+        env_ratio && *env_ratio) {
+        const double ratio = std::stod(env_ratio);
+        if (ratio > 0.0) {
+            base.ag_rs_busbw_gbps    = 100.0;
+            base.flat_a2a_busbw_gbps = 100.0 * ratio;
+        }
+    }
+    if (const char* env_no_a2a = std::getenv("NINFER_TEST_FABRIC_NO_VARLEN_A2A");
+        env_no_a2a && std::string_view(env_no_a2a) == "1") {
+        base.supports_device_varlen_a2a = false;
+    }
+    return base;
+}
+
 } // namespace
+
+void set_fabric_profile_probe(FabricProfileProbe probe) {
+    std::lock_guard<std::mutex> lock(fabric_probe_mutex());
+    fabric_probe_slot() = std::move(probe);
+}
+
+FabricProfileProbe current_fabric_profile_probe() {
+    std::lock_guard<std::mutex> lock(fabric_probe_mutex());
+    return fabric_probe_slot();
+}
 
 void merge_group_requirements(std::vector<GroupRequirements>& target, GroupRequirements req) {
     auto it = std::find_if(target.begin(), target.end(),
@@ -505,20 +552,24 @@ struct CommunicationContext::Impl {
 
 CommunicationContext::CommunicationContext(const DeviceContext& device,
                                            const ExecutionTopology& topology, RankId rank,
-                                           std::shared_ptr<std::atomic<bool>> stop)
+                                           std::shared_ptr<std::atomic<bool>> stop,
+                                           CommunicationPolicy policy)
     : impl_(std::make_unique<Impl>(device, topology, rank, std::move(stop))) {
+    impl_->policy = policy;
     for (const auto& description : topology.groups) {
         if (std::find(description.members.begin(), description.members.end(), rank) ==
             description.members.end())
             continue;
-        auto group_impl            = std::make_unique<Group::Impl>();
-        group_impl->description    = description;
-        group_impl->owner          = this;
-        group_impl->rank           = description.index(rank);
-        group_impl->device         = device.device();
-        group_impl->fabric_profile = topology.group_fabric_profile(
-            description.id, static_cast<std::uint32_t>(device.multiprocessor_count()));
-        group_impl->stop           = impl_->stop;
+        auto group_impl         = std::make_unique<Group::Impl>();
+        group_impl->description = description;
+        group_impl->owner       = this;
+        group_impl->rank        = description.index(rank);
+        group_impl->device      = device.device();
+        group_impl->fabric_profile = probe_initial_fabric_profile(
+            device, description, policy,
+            topology.group_fabric_profile(
+                description.id, static_cast<std::uint32_t>(device.multiprocessor_count())));
+        group_impl->stop = impl_->stop;
         impl_->groups.push_back(std::unique_ptr<Group>(new Group(std::move(group_impl))));
     }
 }
@@ -677,10 +728,19 @@ void CommunicationContext::connect(std::span<const CommunicationPreparation> pee
             route.implementation->connect(peers, deadline);
             warmup_bytes = std::max(warmup_bytes, route.implementation->warmup_bytes());
         }
-        p.fabric_profile.supports_symmetric_window  = true;
-        p.fabric_profile.supports_device_varlen_a2a = p.routing.variable_all_to_all.has_value();
+        const auto pre_connect_profile = p.fabric_profile;
+        GroupFabricProfile post_profile = pre_connect_profile;
         for (const auto& route : p.backends)
-            p.fabric_profile = route.implementation->fabric_profile_override(p.fabric_profile);
+            post_profile = route.implementation->fabric_profile_override(post_profile);
+        // Post-connect backend overrides must never silently revoke capabilities or flip the
+        // fabric decision that memory planning and GroupRequirements already committed to.
+        if (p.requirements.variable_all_to_all.has_value() &&
+            !post_profile.supports_device_varlen_a2a) {
+            throw std::logic_error(
+                "communication backend revoked supports_device_varlen_a2a after connect(); "
+                "report static fabric capabilities via probe_fabric_profile() before prepare()");
+        }
+        p.fabric_profile = post_profile;
         p.state = Group::Impl::State::Connected;
     }
     ctx.warmup = DeviceBuffer(ctx.device.device(), warmup_bytes);

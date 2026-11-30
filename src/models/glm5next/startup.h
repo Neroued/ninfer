@@ -22,7 +22,7 @@ public:
     using Types    = RuntimeTypes;
     using Instance = runtime::RankModelInstance<Types>;
     RankPreparation(const artifact::Reader&, RankLoadRequest, DeviceContext&,
-                    ContextCommunication = {});
+                    ContextCommunication = {}, const distributed::Group* expert_group = nullptr);
     RankPreparation(const artifact::Reader&, std::span<const std::byte>,
                     const distributed::RankIdentity&, DeviceContext&,
                     const distributed::ExecutionTopology&, distributed::CommunicationContext&,

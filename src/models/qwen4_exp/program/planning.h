@@ -75,20 +75,21 @@ struct ExecutionPlan {
 
 // Available bytes exclude immutable GPU weights and the caller's startup headroom.
 // Shared-memory targets include planned Host preparation storage in the physical reservation.
-[[nodiscard]] std::optional<ExecutionPlan>
-plan_execution(std::shared_ptr<const execution::ModelProfile>, ple::disk::TableGeometry,
-               const EngineOptions&, std::shared_ptr<const BatchExecutionPlan>, DeviceContext&,
-               std::size_t available_bytes, std::shared_ptr<const moe::Plan> prototype = {},
-               bool control_owner = true, std::size_t available_host_bytes = SIZE_MAX);
+[[nodiscard]] std::optional<ExecutionPlan> plan_execution(
+    std::shared_ptr<const execution::ModelProfile>, ple::disk::TableGeometry, const EngineOptions&,
+    std::shared_ptr<const BatchExecutionPlan>, DeviceContext&, std::size_t available_bytes,
+    std::shared_ptr<const moe::Plan> prototype = {}, bool control_owner = true,
+    std::size_t available_host_bytes                     = SIZE_MAX,
+    const distributed::GroupFabricProfile& expert_fabric = {});
 
-[[nodiscard]] ExecutionPlan plan_graph_probe(std::shared_ptr<const execution::ModelProfile>,
-                                             ple::disk::TableGeometry, const EngineOptions&,
-                                             std::shared_ptr<const BatchExecutionPlan>,
-                                             DeviceContext&, std::shared_ptr<const moe::Plan>,
-                                             GraphProbeBacking = GraphProbeBacking::Inputs);
+[[nodiscard]] ExecutionPlan plan_graph_probe(
+    std::shared_ptr<const execution::ModelProfile>, ple::disk::TableGeometry, const EngineOptions&,
+    std::shared_ptr<const BatchExecutionPlan>, DeviceContext&, std::shared_ptr<const moe::Plan>,
+    GraphProbeBacking                                    = GraphProbeBacking::Inputs,
+    const distributed::GroupFabricProfile& expert_fabric = {});
 
-[[nodiscard]] runtime::ContextCapacityPlan
-describe_execution_capacity(std::shared_ptr<const execution::ModelProfile>, const EngineOptions&,
-                            std::shared_ptr<const BatchExecutionPlan>, DeviceContext&,
-                            ple::disk::TableGeometry = {});
+[[nodiscard]] runtime::ContextCapacityPlan describe_execution_capacity(
+    std::shared_ptr<const execution::ModelProfile>, const EngineOptions&,
+    std::shared_ptr<const BatchExecutionPlan>, DeviceContext&, ple::disk::TableGeometry = {},
+    const distributed::GroupFabricProfile& expert_fabric = {});
 } // namespace ninfer::models::qwen4_exp

@@ -707,8 +707,9 @@ WorkerConnection::WorkerConnection(WorkerBootstrap bootstrap)
             memory_origin_ = device_memory_snapshot(device_->device());
             phase.complete();
         }
-        communication_ = std::make_unique<CommunicationContext>(*device_, topology_, rank.rank,
-                                                                transport_->failure_signal());
+        communication_ = std::make_unique<CommunicationContext>(
+            *device_, topology_, rank.rank, transport_->failure_signal(),
+            bootstrap_.communication_policy);
         send(wire::Kind::Prepared);
         if (wait_msg().kind != wire::Kind::Connected)
             throw std::runtime_error("expected execution group connection completion");

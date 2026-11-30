@@ -1,7 +1,10 @@
 #include "models/common/moe/distributed_moe_internal.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cuda_runtime.h>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -112,38 +115,166 @@ ops::EpWireFormat resolve_distributed_moe_wire_format(const DistributedMoeConfig
 }
 
 #if NINFER_ENABLE_DISTRIBUTED
+namespace {
+
+std::mutex& registry_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::vector<DistributedMoeBackendDescriptor>& backend_registry() {
+    static std::vector<DistributedMoeBackendDescriptor> reg;
+    return reg;
+}
+
+std::optional<DistributedMoeBackendDescriptor> find_registered(std::string_view name) {
+    std::lock_guard<std::mutex> lock(registry_mutex());
+    for (const auto& d : backend_registry())
+        if (d.name == name) return d;
+    return std::nullopt;
+}
+
+std::optional<DistributedMoeBackendDescriptor>
+find_preferred_agrs_backend(const DistributedMoeConfig& cfg,
+                            const distributed::GroupFabricProfile& fabric) {
+    std::lock_guard<std::mutex> lock(registry_mutex());
+    for (const auto& d : backend_registry()) {
+        if (!d.auto_prefer_for_agrs) continue;
+        if (!d.supports || d.supports(cfg, fabric)) return d;
+    }
+    return std::nullopt;
+}
+
+// Physics-based wire-time comparison between AllGather+ReduceScatter and DeviceVarlenA2A:
+//   AgRs time proxy ~ (ep - 1) * agrs_wire_bytes_per_elem / ag_rs_bw
+//   A2A  time proxy ~ expected_remote_peers(ep, top_k) * (disp_bytes + comb_bytes) / flat_a2a_bw
+// Selects AgRs whenever its bandwidth-normalized wire time is lower than flat VarlenA2A,
+// covering both single-baseboard asymmetric fabrics (8-GPU, ratio ~0.30-0.37) and dual-baseboard
+// hierarchical fabrics (16-GPU, ratio ~0.14) while preserving VarlenA2A on symmetric NVSwitch/RDMA.
+bool should_auto_select_agrs(const DistributedMoeConfig& cfg,
+                             const distributed::GroupFabricProfile& fabric,
+                             double agrs_wire_bytes_per_elem) noexcept {
+    if (!fabric.supports_device_varlen_a2a) return true;
+    const double ratio = fabric.a2a_to_ag_bw_ratio();
+    if (ratio <= 0.0) return true;
+    const auto ep = std::max<std::uint32_t>(2U, cfg.geometry.ep_size);
+    const auto k  = std::max<std::uint32_t>(1U, cfg.top_k);
+    const double miss_prob =
+        std::pow(static_cast<double>(ep - 1U) / static_cast<double>(ep), static_cast<double>(k));
+    const double expected_remote_peers = static_cast<double>(ep - 1U) * (1.0 - miss_prob);
+    const auto wire_fmt                = resolve_distributed_moe_wire_format(cfg);
+    // BF16 dispatch = 2 B/elem, FP8-G128 dispatch = 1 + 4/128 = 1.03125 B/elem; combine = 2 B/elem.
+    const double a2a_bytes_per_elem =
+        (wire_fmt == ops::EpWireFormat::Fp8E4m3 ? 1.03125 : 2.0) + 2.0;
+    const double agrs_time = static_cast<double>(ep - 1U) * agrs_wire_bytes_per_elem;
+    const double a2a_time  = (expected_remote_peers * a2a_bytes_per_elem) / ratio;
+    return agrs_time <= a2a_time;
+}
+
+} // namespace
+
+void register_distributed_moe_backend(DistributedMoeBackendDescriptor descriptor) {
+    if (descriptor.name.empty() || descriptor.name == "auto" || descriptor.name == "varlen_a2a" ||
+        descriptor.name == "dense_ag_rs") {
+        throw std::invalid_argument(
+            "register_distributed_moe_backend: invalid or reserved backend name '" +
+            descriptor.name + "'");
+    }
+    if (!descriptor.memory_bytes || !descriptor.group_requirements || !descriptor.create) {
+        throw std::invalid_argument(
+            "register_distributed_moe_backend: memory_bytes, group_requirements, and create "
+            "callbacks are required");
+    }
+    std::lock_guard<std::mutex> lock(registry_mutex());
+    for (auto& existing : backend_registry()) {
+        if (existing.name == descriptor.name) {
+            existing = std::move(descriptor);
+            return;
+        }
+    }
+    backend_registry().push_back(std::move(descriptor));
+}
+
+void unregister_distributed_moe_backend(std::string_view name) {
+    std::lock_guard<std::mutex> lock(registry_mutex());
+    std::erase_if(backend_registry(), [&](const auto& d) { return d.name == name; });
+}
+
+bool has_registered_distributed_moe_backend(std::string_view name) {
+    return find_registered(name).has_value();
+}
+
+std::string
+select_distributed_moe_backend_name(const DistributedMoeConfig& cfg,
+                                    const distributed::GroupFabricProfile& fabric) {
+    if (!cfg.backend_name.empty() && cfg.backend_name != "auto") {
+        if (cfg.backend_name == "varlen_a2a" || cfg.backend_name == "dense_ag_rs")
+            return cfg.backend_name;
+        const auto custom = find_registered(cfg.backend_name);
+        if (!custom) {
+            throw std::invalid_argument("unknown distributed moe_backend '" + cfg.backend_name +
+                                        "'");
+        }
+        if (custom->supports && !custom->supports(cfg, fabric)) {
+            throw std::invalid_argument("distributed moe_backend '" + cfg.backend_name +
+                                        "' does not support this config/fabric");
+        }
+        return custom->name;
+    }
+    if (cfg.backend_policy == MoeBackendPolicy::DeviceVarlenA2A) return "varlen_a2a";
+    if (cfg.backend_policy == MoeBackendPolicy::DenseAgRs) return "dense_ag_rs";
+
+    const auto preferred_agrs = find_preferred_agrs_backend(cfg, fabric);
+    const double agrs_bytes =
+        preferred_agrs ? std::max(0.5, preferred_agrs->agrs_wire_bytes_per_elem) : 4.0;
+    if (should_auto_select_agrs(cfg, fabric, agrs_bytes)) {
+        return preferred_agrs ? preferred_agrs->name : std::string("dense_ag_rs");
+    }
+    return "varlen_a2a";
+}
+
 MoeBackendKind
 select_distributed_moe_backend_kind(const DistributedMoeConfig& cfg,
                                     const distributed::GroupFabricProfile& fabric) noexcept {
-    if (cfg.backend_policy == MoeBackendPolicy::DeviceVarlenA2A)
+    try {
+        const auto name = select_distributed_moe_backend_name(cfg, fabric);
+        if (name == "varlen_a2a") return MoeBackendKind::DeviceVarlenA2A;
+        if (name == "dense_ag_rs") return MoeBackendKind::DenseAgRs;
+        return MoeBackendKind::Custom;
+    } catch (...) {
         return MoeBackendKind::DeviceVarlenA2A;
-    if (cfg.backend_policy == MoeBackendPolicy::DenseAgRs) return MoeBackendKind::DenseAgRs;
-    if (!fabric.supports_device_varlen_a2a) return MoeBackendKind::DenseAgRs;
-    if (fabric.fabric_domain_count > 1 && fabric.a2a_to_ag_bw_ratio() < 0.25 &&
-        cfg.geometry.ep_size <= 8U) {
-        return MoeBackendKind::DenseAgRs;
     }
-    return MoeBackendKind::DeviceVarlenA2A;
 }
 
 DistributedMoeMemory distributed_moe_memory_bytes(const DistributedMoeConfig& cfg,
                                                   const distributed::GroupFabricProfile& fabric) {
-    if (select_distributed_moe_backend_kind(cfg, fabric) == MoeBackendKind::DenseAgRs)
-        return detail::plan_agrs_memory_bytes(cfg);
-    return detail::plan_a2a_memory_bytes(cfg);
+    const auto name = select_distributed_moe_backend_name(cfg, fabric);
+    if (name == "dense_ag_rs") return detail::plan_agrs_memory_bytes(cfg);
+    if (name == "varlen_a2a") return detail::plan_a2a_memory_bytes(cfg);
+    const auto custom = find_registered(name);
+    if (!custom) throw std::logic_error("registered distributed moe_backend disappeared: " + name);
+    detail::validate_config(cfg);
+    return custom->memory_bytes(cfg);
 }
 
 distributed::GroupRequirements
 distributed_moe_group_requirements(distributed::GroupId group_id, const DistributedMoeConfig& cfg,
                                    const distributed::GroupFabricProfile& fabric) {
     detail::validate_config(cfg);
-    const auto kind      = select_distributed_moe_backend_kind(cfg, fabric);
+    const auto name = select_distributed_moe_backend_name(cfg, fabric);
+    if (name != "varlen_a2a" && name != "dense_ag_rs") {
+        const auto custom = find_registered(name);
+        if (!custom)
+            throw std::logic_error("registered distributed moe_backend disappeared: " + name);
+        return custom->group_requirements(group_id, cfg);
+    }
     const auto chunk_cap = distributed_moe_chunk_capacity(cfg);
     distributed::GroupRequirements req{group_id, {}, {}, std::nullopt};
-    if (kind == MoeBackendKind::DenseAgRs) {
+    if (name == "dense_ag_rs") {
         const auto h = std::size_t(cfg.hidden);
         req.collectives.push_back(
             {distributed::Collective::AllGather, DType::BF16, h, h * chunk_cap, h});
+        req.collectives.push_back({distributed::Collective::AllGather, DType::I32, 1, 1, 1});
         req.collectives.push_back({distributed::Collective::ReduceScatter, DType::BF16, h,
                                    h * chunk_cap, h, distributed::Reduction::Sum});
         return req;
@@ -159,13 +290,18 @@ distributed_moe_group_requirements(distributed::GroupId group_id, const Distribu
 std::unique_ptr<DistributedMoeBackend>
 create_distributed_moe_backend(const DistributedMoeConfig& cfg,
                                const distributed::Group& expert_group, DeviceContext& device) {
-    const auto kind = select_distributed_moe_backend_kind(cfg, expert_group.fabric_profile());
-    if (kind == MoeBackendKind::DenseAgRs)
-        return detail::make_dense_agrs_backend(cfg, expert_group, device);
-    return detail::make_device_varlen_a2a_backend(cfg, expert_group, device);
+    const auto name = select_distributed_moe_backend_name(cfg, expert_group.fabric_profile());
+    if (name == "dense_ag_rs") return detail::make_dense_agrs_backend(cfg, expert_group, device);
+    if (name == "varlen_a2a")
+        return detail::make_device_varlen_a2a_backend(cfg, expert_group, device);
+    const auto custom = find_registered(name);
+    if (!custom) throw std::logic_error("registered distributed moe_backend disappeared: " + name);
+    detail::validate_config(cfg);
+    return custom->create(cfg, expert_group, device);
 }
 #else
-DistributedMoeMemory distributed_moe_memory_bytes(const DistributedMoeConfig& cfg) {
+DistributedMoeMemory distributed_moe_memory_bytes(const DistributedMoeConfig& cfg,
+                                                  const distributed::GroupFabricProfile&) {
     return detail::plan_a2a_memory_bytes(cfg);
 }
 #endif

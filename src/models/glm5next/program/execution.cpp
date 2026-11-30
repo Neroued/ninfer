@@ -286,7 +286,7 @@ execution::TextRun RankProgramImpl::text_run(const execution::BatchView& call,
                    : Tensor{};
     };
     const auto max_peer_tokens = domain_max_tokens.value_or(
-        static_cast<std::uint32_t>(call.rows) * (shape.draft_tokens + 1U));
+        static_cast<std::uint32_t>(call.rows) * static_cast<std::uint32_t>(call.tokens));
     return execution::TextRun(
         parameters,
         {resources.workspace, resources.states, resources.main, records(io.main_records.raw_keys),

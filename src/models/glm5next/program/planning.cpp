@@ -101,7 +101,8 @@ std::size_t ExecutionPlan::reservation_bytes() const {
 
 ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> profile,
                              const EngineOptions& o, KvCacheVectorFormat index_format, int sm_count,
-                             BatchExecutionSpec batches) {
+                             BatchExecutionSpec batches,
+                             const distributed::GroupFabricProfile& expert_fabric) {
     if (!profile)
         throw std::invalid_argument("GLM5Next execution planning requires its weight profile");
     ExecutionPlan out;
@@ -128,6 +129,8 @@ ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> prof
             std::uint64_t(out.shape.max_concurrency) * (out.shape.draft_tokens + 1ULL)));
         dcfg.router = moe::DistributedMoeRouterKind::SigmoidBiased;
         dcfg.shared = moe::DistributedMoeSharedKind::UnscaledShared;
+        if (o.deployment && !o.deployment->moe_backend.empty())
+            dcfg.backend_name = o.deployment->moe_backend;
         // DistributedMoeBackend returns semantically complete FFN output (Routed + Shared) and
         // TextRun::finish_layer() skips TP reduce_output() for distributed_moe layers, so each
         // rank owns all local tokens it passes in (full local tokens for non-SP, local SP slice
@@ -160,7 +163,7 @@ ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> prof
                                  ops::swiglu_workspace_capacity_bytes(mm.shared, 1, chunk_cap));
         }
         dcfg.shared_workspace_bytes = shared_ws;
-        out.distributed_moe_memory  = moe::distributed_moe_memory_bytes(dcfg);
+        out.distributed_moe_memory  = moe::distributed_moe_memory_bytes(dcfg, expert_fabric);
         out.distributed_moe         = std::move(dcfg);
     }
     LayoutBuilder b;

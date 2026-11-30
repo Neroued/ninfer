@@ -25,9 +25,10 @@ bool can_narrow_dflash_targets(const EngineOptions& options) noexcept {
 }
 
 RankPreparation::RankPreparation(const artifact::Reader& reader, RankLoadRequest request,
-                                 DeviceContext& device, ContextCommunication peer)
+                                 DeviceContext& device, ContextCommunication peer,
+                                 const distributed::Group* expert_group)
     : device_(device), options_(std::move(request.options)), peer_(peer),
-      control_owner_(request.control_owner) {
+      expert_group_(expert_group), control_owner_(request.control_owner) {
     if (request.artifact != reader.artifact_id())
         throw artifact::ArtifactError("GLM5Next worker artifact differs from coordinator");
     auto definition = read_definition(reader, load_options(options_));
@@ -37,8 +38,16 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, RankLoadRequest
                     load_->materialization().host_capacity_bytes, request.host_reservation_bytes};
     auto profile = execution::describe_model(load_->definition(), load_->weight_data(),
                                              load_->expert_data(), load_->rank_plan());
-    plan_        = plan_execution(std::move(profile), options_, request.index_format,
-                                  device.multiprocessor_count(), std::move(request.batches));
+#if NINFER_ENABLE_DISTRIBUTED
+    const auto expert_fabric =
+        expert_group_ ? expert_group_->fabric_profile() : distributed::GroupFabricProfile{};
+    plan_ = plan_execution(std::move(profile), options_, request.index_format,
+                           device.multiprocessor_count(), std::move(request.batches),
+                           expert_fabric);
+#else
+    plan_ = plan_execution(std::move(profile), options_, request.index_format,
+                           device.multiprocessor_count(), std::move(request.batches));
+#endif
     if (request.narrow_dflash_targets) select_narrow_targets(true);
     capacity_ = describe_execution_capacity(plan_);
 }

@@ -39,6 +39,15 @@ ContextCommunication context_group(const distributed::ExecutionTopology& topolog
     return {&communication.group(group.id), group.members};
 }
 
+const distributed::Group* resolve_expert_group(const distributed::ExecutionTopology& topology,
+                                               const distributed::RankIdentity& identity,
+                                               distributed::CommunicationContext& communication) {
+    if (identity.ep.size <= identity.tp.size) return nullptr;
+    const auto gid = topology.role_group("expert", identity.rank);
+    if (!gid) throw std::invalid_argument("GLM5Next expert group is absent");
+    return &communication.group(*gid);
+}
+
 } // namespace
 
 RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const std::byte> payload,
@@ -47,7 +56,8 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
                                  distributed::CommunicationContext& communication,
                                  const StartupObserver& observer)
     : RankPreparation(reader, request(payload, identity, observer), device,
-                      context_group(topology, identity, communication)) {
+                      context_group(topology, identity, communication),
+                      resolve_expert_group(topology, identity, communication)) {
     const auto& rep = topology.replica_of(identity.rank);
     const WorkContract contract{plan_.shape,
                                 plan_.batches,
@@ -68,11 +78,6 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
         const auto gid = topology.role_group("vocabulary", identity.rank);
         if (!gid) throw std::invalid_argument("GLM5Next vocabulary group is absent");
         vocab_binding_ = {&communication.group(*gid)};
-    }
-    if (identity.ep.size > identity.tp.size) {
-        const auto gid = topology.role_group("expert", identity.rank);
-        if (!gid) throw std::invalid_argument("GLM5Next expert group is absent");
-        expert_group_ = &communication.group(*gid);
     }
 }
 

@@ -308,6 +308,9 @@ void encode_rank_options(Encoder& out, const EngineOptions& o) {
     out.u32(o.context_cache.checkpoint_interval);
     out.boolean(o.context_cache.host_capacity_bytes.has_value());
     if (o.context_cache.host_capacity_bytes) out.u64(*o.context_cache.host_capacity_bytes);
+    const std::string moe_backend =
+        (o.deployment && !o.deployment->moe_backend.empty()) ? o.deployment->moe_backend : "auto";
+    out.string(moe_backend);
 }
 
 EngineOptions decode_rank_options(Decoder& in) {
@@ -334,6 +337,8 @@ EngineOptions decode_rank_options(Decoder& in) {
         o.context_cache.host_capacity_bytes = in.u64();
     else
         o.context_cache.host_capacity_bytes.reset();
+    if (const auto moe_backend = in.string(); !moe_backend.empty() && moe_backend != "auto")
+        o.deployment.emplace().moe_backend = moe_backend;
     return o;
 }
 

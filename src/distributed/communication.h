@@ -185,6 +185,31 @@ void validate_communication_preparation(const ExecutionTopology&,
 
 class CommunicationContext;
 
+// Static pre-connect hardware/topology fabric profile probe invoked when CommunicationContext
+// initializes each Group (BEFORE plan_execution and communication_requirements).
+// Track B platform backends (e.g. libixml) or tests can register a probe so memory planning,
+// GroupRequirements, and MoE backend creation always observe one identical finalized profile.
+using FabricProfileProbe = std::function<GroupFabricProfile(
+    const DeviceContext&, const GroupDescription&, CommunicationPolicy, GroupFabricProfile)>;
+
+void set_fabric_profile_probe(FabricProfileProbe probe);
+[[nodiscard]] FabricProfileProbe current_fabric_profile_probe();
+
+// RAII guard restoring the previous FabricProfileProbe on scope exit (for deterministic tests).
+class ScopedFabricProfileProbe {
+public:
+    explicit ScopedFabricProfileProbe(FabricProfileProbe probe)
+        : previous_(current_fabric_profile_probe()) {
+        set_fabric_profile_probe(std::move(probe));
+    }
+    ~ScopedFabricProfileProbe() { set_fabric_profile_probe(std::move(previous_)); }
+    ScopedFabricProfileProbe(const ScopedFabricProfileProbe&)            = delete;
+    ScopedFabricProfileProbe& operator=(const ScopedFabricProfileProbe&) = delete;
+
+private:
+    FabricProfileProbe previous_;
+};
+
 // A stable logical group. Preparation installs its resources before execution. The owner
 // orders all uses, including cross-stream dependencies, and retains it through Graph retirement.
 class Group {
@@ -261,7 +286,8 @@ private:
 class CommunicationContext {
 public:
     CommunicationContext(const DeviceContext&, const ExecutionTopology&, RankId,
-                         std::shared_ptr<std::atomic<bool>> stop = {});
+                         std::shared_ptr<std::atomic<bool>> stop = {},
+                         CommunicationPolicy policy              = CommunicationPolicy::Auto);
     ~CommunicationContext();
     CommunicationContext(const CommunicationContext&)            = delete;
     CommunicationContext& operator=(const CommunicationContext&) = delete;

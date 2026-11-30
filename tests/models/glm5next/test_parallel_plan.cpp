@@ -296,11 +296,13 @@ void test_8_and_16_gpu_topology_and_vocab_invariants() {
             const auto agrs_req =
                 models::moe::distributed_moe_group_requirements({7}, sig_cfg, no_varlen_fabric);
             require(!agrs_req.variable_all_to_all.has_value() &&
-                        agrs_req.collectives.size() == 2 &&
+                        agrs_req.collectives.size() == 3 &&
                         agrs_req.collectives[0].operation == distributed::Collective::AllGather &&
-                        agrs_req.collectives[1].operation ==
+                        agrs_req.collectives[1].operation == distributed::Collective::AllGather &&
+                        agrs_req.collectives[1].dtype == DType::I32 &&
+                        agrs_req.collectives[2].operation ==
                             distributed::Collective::ReduceScatter,
-                    "DenseAgRs fabric fallback must request AllGather + ReduceScatter only");
+                    "DenseAgRs fabric fallback must request AllGather(BF16+I32) + ReduceScatter");
 #endif
         }
     }

@@ -341,9 +341,17 @@ void topology_identity() {
     decoded.validate(deployment);
     const auto& rank = decoded.rank(1);
     require(rank.adp.rank == 1 && rank.adp.size == 2 && rank.dp.rank == 0 && rank.dp.size == 1 &&
-                dist::process_name(rank).find(":adp1") != std::string::npos &&
+                dist::process_name(rank) == "ninfer-worker [r1 tp1 adp1 ep1]" &&
                 dist::rank_description(rank).find("ADP=1/2") != std::string::npos,
             "topology lost independent attention ownership");
+    {
+        dist::RankIdentity coupled{3, 0, 3, 3, {0, 1}, {3, 8}, {3, 8}, {0, 1}, {0, 1}, {3, 8}};
+        require(dist::process_name(coupled) == "ninfer-worker [r3 dp3 ep3 vtp3]",
+                "coupled DP/EP/VTP worker process name mismatch");
+        dist::RankIdentity single{};
+        require(dist::process_name(single) == "ninfer-worker [r0]",
+                "single-rank worker process name mismatch");
+    }
     decoded.ranks[1].adp.rank = 2;
     rejects([&] { decoded.validate(deployment); });
     decoded.ranks[1].adp = {0, 1};

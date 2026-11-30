@@ -649,9 +649,16 @@ void add_standard_roles(ExecutionTopology& topology, const StandardRoleOptions& 
 }
 
 std::string process_name(const RankIdentity& r) {
-    return "ninfer:worker:dp" + std::to_string(r.dp.rank) + ":tp" + std::to_string(r.tp.rank) +
-           ":ep" + std::to_string(r.ep.rank) + ":pp" + std::to_string(r.pp.rank) + ":adp" +
-           std::to_string(r.adp.rank);
+    std::string out = "ninfer-worker [r" + std::to_string(r.rank);
+    if (r.dp.size > 1) out += " dp" + std::to_string(r.dp.rank);
+    if (r.pp.size > 1) out += " pp" + std::to_string(r.pp.rank);
+    if (r.tp.size > 1) out += " tp" + std::to_string(r.tp.rank);
+    if (r.adp.size > 1) out += " adp" + std::to_string(r.adp.rank);
+    if (r.ep.size > 1) out += " ep" + std::to_string(r.ep.rank);
+    if (r.vocab_tp.size > std::max<std::uint32_t>(1U, r.tp.size))
+        out += " vtp" + std::to_string(r.vocab_tp.rank);
+    out += ']';
+    return out;
 }
 
 std::string rank_description(const RankIdentity& r) {
@@ -661,7 +668,8 @@ std::string rank_description(const RankIdentity& r) {
     return "node=" + std::to_string(r.node) + " rank=" + std::to_string(r.rank) +
            " local=" + std::to_string(r.local_rank) + " cuda=" + std::to_string(r.device) +
            " | TP=" + coordinate(r.tp) + " EP=" + coordinate(r.ep) + " DP=" + coordinate(r.dp) +
-           " PP=" + coordinate(r.pp) + " ADP=" + coordinate(r.adp);
+           " PP=" + coordinate(r.pp) + " ADP=" + coordinate(r.adp) +
+           " VTP=" + coordinate(r.vocab_tp);
 }
 
 } // namespace ninfer::distributed

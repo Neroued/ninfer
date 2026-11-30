@@ -19,9 +19,12 @@ struct WorkerBootstrap {
     std::uint32_t connect_timeout_ms         = 60'000;
     std::filesystem::path artifact;
     std::map<std::string, std::string, std::less<>> environment;
-    std::uint32_t shutdown_timeout_ms        = 30'000;
-    std::uint32_t node_worker_count          = 1;
-    CommunicationPolicy communication_policy = CommunicationPolicy::Auto;
+    std::uint32_t shutdown_timeout_ms               = 30'000;
+    std::uint32_t node_worker_count                 = 1;
+    CommunicationPolicy communication_policy        = CommunicationPolicy::Auto;
+    ControlTransportPolicy control_transport_policy = ControlTransportPolicy::Auto;
+    std::uint32_t worker_active_spin_polls          = 64;
+    std::uint32_t worker_active_poll_us             = 50;
 };
 
 [[nodiscard]] WorkerBootstrap read_worker_bootstrap();

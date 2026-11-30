@@ -61,6 +61,9 @@ wire::Message bootstrap_message(const WorkerBootstrap& b, bool bind_launcher) {
     out.u32(b.shutdown_timeout_ms);
     out.u32(b.node_worker_count);
     out.u8(static_cast<std::uint8_t>(b.communication_policy));
+    out.u8(static_cast<std::uint8_t>(b.control_transport_policy));
+    out.u32(b.worker_active_spin_polls);
+    out.u32(b.worker_active_poll_us);
     out.boolean(bind_launcher);
     return {wire::Kind::Join, b.epoch, std::move(out).take()};
 }
@@ -141,7 +144,13 @@ WorkerBootstrap read_worker_bootstrap() {
     if (policy > CommunicationPolicy::Auto)
         throw std::invalid_argument("invalid bootstrap communication policy");
     out.communication_policy = policy;
-    const auto bind_launcher = in.boolean();
+    const auto ctrl_policy   = static_cast<ControlTransportPolicy>(in.u8());
+    if (ctrl_policy > ControlTransportPolicy::Shm)
+        throw std::invalid_argument("invalid bootstrap control transport policy");
+    out.control_transport_policy = ctrl_policy;
+    out.worker_active_spin_polls = in.u32();
+    out.worker_active_poll_us    = in.u32();
+    const auto bind_launcher     = in.boolean();
     in.finish();
     if (bind_launcher) {
         // Bind lifetime to launcher (resident supervisor thread locally, SSH session remotely).

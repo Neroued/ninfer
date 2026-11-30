@@ -49,7 +49,8 @@ struct ShmControlChannel::Impl {
     mutable bool peer_dead = false;
     mutable std::string peer_error_str;
     std::atomic<std::uint64_t> doorbell_writes_count{0};
-    bool closed = false;
+    bool auto_arm_doorbell = false;
+    bool closed            = false;
 
     void init_pointers() {
         hdr = static_cast<detail::ShmRingHeader*>(ring_map);
@@ -196,12 +197,43 @@ struct ShmControlChannel::Impl {
         wire::Bytes payload;
     };
 
+    bool can_write_bytes(std::size_t payload_len) const noexcept {
+        if (closed || !hdr || peer_dead) return false;
+        const std::uint32_t peer_bit = (role == ShmEndpointRole::Coordinator) ? 2U : 1U;
+        if (hdr->closed_flags.load(std::memory_order_relaxed) & peer_bit) return false;
+        const std::size_t cap = static_cast<std::size_t>(hdr->capacity);
+        const std::size_t rec_bytes =
+            detail::align16(sizeof(detail::RingRecordHeader) + payload_len);
+        if (rec_bytes > cap - 16U) return false;
+        const std::uint64_t w     = out_write->load(std::memory_order_relaxed);
+        const std::uint64_t r     = out_read->load(std::memory_order_acquire);
+        const std::size_t avail   = cap - static_cast<std::size_t>(w - r);
+        const std::size_t off     = static_cast<std::size_t>(w & (cap - 1U));
+        const std::size_t tail    = cap - off;
+        const bool wrap           = tail < rec_bytes;
+        const std::size_t advance = wrap ? (tail + rec_bytes) : rec_bytes;
+        return avail >= advance;
+    }
+
     std::optional<RawRecord> read_record() {
         if (closed || !hdr) return std::nullopt;
         const std::size_t cap = static_cast<std::size_t>(hdr->capacity);
         std::uint64_t r       = in_read->load(std::memory_order_relaxed);
-        const std::uint64_t w = in_write->load(std::memory_order_acquire);
-        if (r == w) return std::nullopt;
+        std::uint64_t w       = in_write->load(std::memory_order_acquire);
+        if (r == w) {
+            if (auto_arm_doorbell && my_sleeping->load(std::memory_order_relaxed) == 0U) {
+                if (recv_efd >= 0) posix::drain_eventfd(recv_efd);
+                my_sleeping->store(1U, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                w = in_write->load(std::memory_order_acquire);
+                if (r == w) return std::nullopt;
+                my_sleeping->store(0U, std::memory_order_relaxed);
+            } else {
+                return std::nullopt;
+            }
+        } else if (auto_arm_doorbell && my_sleeping->load(std::memory_order_relaxed) != 0U) {
+            my_sleeping->store(0U, std::memory_order_relaxed);
+        }
         std::size_t off = static_cast<std::size_t>(r & (cap - 1U));
         detail::RingRecordHeader rh{};
         std::memcpy(&rh, in_ring + off, sizeof(rh));
@@ -225,11 +257,12 @@ struct ShmControlChannel::Impl {
         return out;
     }
 
-    // Resolves a kFlagBroadcastRef payload against the mapped Broadcast Slab.
+    // Resolves a kFlagBroadcastRef or kFlagBroadcastDirect payload against the mapped Broadcast Slab.
     // Returns nullopt if this record does not reference a slab slot.
     std::optional<BroadcastDeltaView> try_resolve_broadcast_ref(const RawRecord& rec,
                                                                 bool require_valid_header) const {
-        if (!(rec.flags & detail::kFlagBroadcastRef) || slab_map == MAP_FAILED ||
+        if (!(rec.flags & (detail::kFlagBroadcastRef | detail::kFlagBroadcastDirect)) ||
+            slab_map == MAP_FAILED ||
             rec.payload.size() < sizeof(detail::BroadcastRefPayload)) {
             return std::nullopt;
         }
@@ -330,9 +363,10 @@ ShmControlChannel::create_coordinator_endpoint(ShmChannelOptions options, int sh
         impl->ring_fd        = ring_fd;
         impl->ring_map       = map;
         impl->ring_map_bytes = bytes;
-        impl->send_efd       = c2w_efd;
-        impl->recv_efd       = w2c_efd;
-        impl->liveness_fd    = sp[0];
+        impl->send_efd          = c2w_efd;
+        impl->recv_efd          = w2c_efd;
+        impl->liveness_fd       = sp[0];
+        impl->auto_arm_doorbell = options.auto_arm_doorbell;
         impl->init_pointers();
         impl->init_epoll();
 
@@ -490,6 +524,26 @@ bool ShmControlChannel::try_send_broadcast_ref(std::uint64_t epoch, std::uint64_
                                defer_doorbell);
 }
 
+bool ShmControlChannel::try_send_broadcast_direct(wire::Kind kind, std::uint64_t epoch,
+                                                  std::uint64_t step_seq, std::uint32_t slab_slot,
+                                                  std::uint32_t shared_len,
+                                                  std::span<const std::byte> rank_suffix,
+                                                  bool defer_doorbell) {
+    const detail::BroadcastRefPayload ref{step_seq, slab_slot, shared_len};
+    const auto ref_span =
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(&ref), sizeof(ref));
+    return impl_->write_record(static_cast<std::uint8_t>(kind), detail::kFlagBroadcastDirect, epoch,
+                               ref_span, rank_suffix, defer_doorbell);
+}
+
+bool ShmControlChannel::can_send_bytes(std::size_t payload_len) const noexcept {
+    return impl_->can_write_bytes(payload_len);
+}
+
+void ShmControlChannel::set_auto_arm_doorbell(bool enabled) noexcept {
+    impl_->auto_arm_doorbell = enabled;
+}
+
 void ShmControlChannel::ring_doorbell_if_sleeping() noexcept {
     if (impl_->closed || !impl_->hdr) return;
     if (impl_->send_efd >= 0 && impl_->peer_sleeping->load(std::memory_order_relaxed) != 0U) {
@@ -501,6 +555,17 @@ void ShmControlChannel::ring_doorbell_if_sleeping() noexcept {
 std::optional<wire::Message> ShmControlChannel::poll() {
     auto rec = impl_->read_record();
     if (!rec) return std::nullopt;
+    if (rec->flags & detail::kFlagBroadcastDirect) {
+        const auto view = impl_->try_resolve_broadcast_ref(*rec, /*require_valid_header=*/true);
+        wire::Bytes combined(view->shared_broadcast.size() + view->rank_delta.size());
+        if (!view->shared_broadcast.empty())
+            std::memcpy(combined.data(), view->shared_broadcast.data(),
+                        view->shared_broadcast.size());
+        if (!view->rank_delta.empty())
+            std::memcpy(combined.data() + view->shared_broadcast.size(), view->rank_delta.data(),
+                        view->rank_delta.size());
+        return wire::Message{static_cast<wire::Kind>(rec->kind), rec->epoch, std::move(combined)};
+    }
     if (const auto view = impl_->try_resolve_broadcast_ref(*rec, /*require_valid_header=*/false)) {
         return wire::Message{
             static_cast<wire::Kind>(rec->kind), rec->epoch,

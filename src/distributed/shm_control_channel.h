@@ -27,6 +27,9 @@ struct ShmChannelOptions {
     // Optional shared Broadcast Slab slot count & payload size for 1->N zero-copy step broadcast.
     std::uint32_t broadcast_slots      = 64;
     std::uint32_t max_broadcast_bytes  = 65536;
+    // Automatically arm sleep doorbell whenever poll() drains the ring to empty, making poll_fd()
+    // directly wakeable inside external epoll/ppoll reactors (ExecutionDomain, WorkerLoop).
+    bool auto_arm_doorbell             = false;
 };
 
 // Raw OS descriptors transferred from Coordinator to a same-node Worker via SCM_RIGHTS over an
@@ -44,8 +47,9 @@ struct ShmTransferFds {
 };
 
 // POSIX SCM_RIGHTS helpers to hand a ShmTransferFds bundle across a local AF_UNIX socket.
-void send_shm_transfer_fds(int unix_sock_fd, const ShmTransferFds& fds);
-[[nodiscard]] ShmTransferFds recv_shm_transfer_fds(int unix_sock_fd);
+// Handles both blocking and O_NONBLOCK AF_UNIX sockets safely up to `timeout_ms`.
+void send_shm_transfer_fds(int unix_sock_fd, const ShmTransferFds& fds, int timeout_ms = 30'000);
+[[nodiscard]] ShmTransferFds recv_shm_transfer_fds(int unix_sock_fd, int timeout_ms = 30'000);
 void close_shm_transfer_fds(ShmTransferFds& fds) noexcept;
 
 // Same-node lock-free SHM SPSC ring + eventfd doorbell + liveness-socketpair ControlChannel.
@@ -105,6 +109,20 @@ public:
                                               std::span<const std::byte> rank_delta,
                                               bool defer_doorbell = false);
 
+    // Transparent Broadcast+Delta reference that decodes directly into `wire::Message{kind, epoch,
+    // shared_prefix || rank_suffix}` on `poll()`.
+    [[nodiscard]] bool try_send_broadcast_direct(wire::Kind kind, std::uint64_t epoch,
+                                                 std::uint64_t step_seq, std::uint32_t slab_slot,
+                                                 std::uint32_t shared_len,
+                                                 std::span<const std::byte> rank_suffix,
+                                                 bool defer_doorbell = false);
+
+    // Non-blocking capacity pre-check for atomic multi-peer sends.
+    [[nodiscard]] bool can_send_bytes(std::size_t payload_len) const noexcept;
+
+    // Enables automatic doorbell arming when poll() empties the ring (for external epoll/ppoll).
+    void set_auto_arm_doorbell(bool enabled) noexcept;
+
     // Rings peer's eventfd doorbell only if peer has published sleeping=1 (call after seq_cst fence).
     void ring_doorbell_if_sleeping() noexcept;
 
@@ -154,6 +172,14 @@ public:
                                       std::span<const std::byte> shared_broadcast,
                                       std::span<const std::span<const std::byte>> per_rank_deltas);
 
+    // Atomically writes `shared_prefix` ONCE into the Broadcast Slab and fans out compact
+    // per-rank suffixes to ALL registered workers, decoded transparently as `wire::Message` by
+    // `ShmControlChannel::poll()`.
+    [[nodiscard]] bool broadcast_message(
+        wire::Kind kind, std::uint64_t epoch, std::uint64_t step_seq,
+        std::span<const std::byte> shared_prefix,
+        std::span<const std::span<const std::byte>> per_rank_suffixes);
+
     // Polls any worker with a ready reply message.
     [[nodiscard]] std::optional<IncomingMessage> poll_any();
 
@@ -166,6 +192,9 @@ public:
 
     [[nodiscard]] std::size_t worker_count() const noexcept;
     [[nodiscard]] ShmControlChannel& worker_channel(std::size_t index);
+    [[nodiscard]] std::uint32_t max_broadcast_bytes() const noexcept;
+    [[nodiscard]] std::size_t ring_capacity_bytes() const noexcept;
+    void close() noexcept;
 
 private:
     struct Impl;

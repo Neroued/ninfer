@@ -19,8 +19,9 @@ namespace ninfer::distributed::detail {
 inline constexpr std::uint32_t kShmRingMagic    = 0x4E53484DU; // "NSHM"
 inline constexpr std::uint32_t kShmSlabMagic    = 0x4E534C42U; // "NSLB"
 inline constexpr std::uint32_t kShmVersion      = 1U;
-inline constexpr std::uint32_t kWrapSentinel    = 0xFFFFFFFFU;
-inline constexpr std::uint8_t kFlagBroadcastRef = 0x01U;
+inline constexpr std::uint32_t kWrapSentinel       = 0xFFFFFFFFU;
+inline constexpr std::uint8_t kFlagBroadcastRef    = 0x01U;
+inline constexpr std::uint8_t kFlagBroadcastDirect = 0x02U;
 
 [[noreturn]] inline void throw_shm_sys(const char* op) {
     throw std::system_error(errno, std::generic_category(), op);

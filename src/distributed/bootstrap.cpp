@@ -1,12 +1,17 @@
 #include "distributed/bootstrap.h"
+#include "distributed/shm_control_channel.h"
+#include "distributed/shm_ring_layout.h"
 
 #include <poll.h>
+#include <sys/epoll.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstring>
 #include <deque>
+#include <iostream>
 #include <map>
 #include <random>
 #include <set>
@@ -81,19 +86,80 @@ struct PeerState {
 
 struct ReplicaChannel {
     ReplicaTopology replica;
-    std::uint32_t failure_domain_id = 0;
-    std::uint64_t epoch             = 0;
+    std::uint32_t failure_domain_id   = 0;
+    std::uint64_t epoch               = 0;
     std::uint32_t shutdown_timeout_ms = 30'000;
     ExecutionTopology topology;
     StartupObserver observer;
     std::shared_ptr<NodeProcessSupervisor> supervisor;
     std::unique_ptr<Transport> transport = std::make_unique<Transport>();
+    std::unique_ptr<ShmControlHub> shm_hub;
+    std::map<RankId, std::size_t> shm_rank_index;
+    std::vector<RankId> shm_ranks;
+    std::vector<RankId> tcp_ranks;
+    int merged_poll_fd                = -1;
+    std::uint64_t shm_broadcast_seq   = 0;
+    std::uint64_t broadcast_delta_hits = 0;
     std::vector<RankId> ranks;
     std::map<RankId, PeerState> peers;
     std::deque<IncomingMessage> inbox;
     std::string primary_error;
     bool device_allocation_failure = false;
+    bool shm_liveness_loss         = false;
     bool io_started = false, closing = false, closed = false;
+
+    ~ReplicaChannel() {
+        if (merged_poll_fd >= 0) ::close(merged_poll_fd);
+    }
+
+    ShmTransferFds add_shm_worker(RankId rank) {
+        if (!shm_hub) {
+            ShmChannelOptions opts;
+            opts.ring_capacity_bytes = 16ULL << 20; // 16 MiB demand-paged per direction
+            opts.broadcast_slots     = 64;
+            opts.max_broadcast_bytes = 256ULL << 10; // 256 KiB Broadcast+Delta slab
+            opts.auto_arm_doorbell   = true;
+            shm_hub = std::make_unique<ShmControlHub>(std::max<std::size_t>(1U, ranks.size()), opts);
+        }
+        auto fds              = shm_hub->add_worker(rank);
+        shm_rank_index[rank]  = shm_ranks.size();
+        shm_ranks.push_back(rank);
+        return fds;
+    }
+
+    void add_tcp_worker(RankId rank, Socket socket) {
+        transport->add(rank, std::move(socket));
+        tcp_ranks.push_back(rank);
+    }
+
+    void start_io() {
+        if (!tcp_ranks.empty()) transport->start();
+        if (shm_hub && !tcp_ranks.empty()) {
+            merged_poll_fd = ::epoll_create1(EPOLL_CLOEXEC);
+            if (merged_poll_fd < 0)
+                throw std::runtime_error("epoll_create1 failed for hybrid control channel");
+            auto add_fd = [&](int fd, std::uint64_t tag) {
+                epoll_event ev{};
+                ev.events   = EPOLLIN | EPOLLHUP | EPOLLERR;
+                ev.data.u64 = tag;
+                if (::epoll_ctl(merged_poll_fd, EPOLL_CTL_ADD, fd, &ev) < 0)
+                    throw std::runtime_error("epoll_ctl failed for hybrid control channel");
+            };
+            add_fd(shm_hub->poll_fd(), 1);
+            add_fd(transport->poll_fd(), 2);
+        }
+        io_started = true;
+    }
+
+    [[nodiscard]] int poll_fd() const noexcept {
+        if (merged_poll_fd >= 0) return merged_poll_fd;
+        if (shm_hub && tcp_ranks.empty()) return shm_hub->poll_fd();
+        return transport->poll_fd();
+    }
+
+    [[nodiscard]] ControlChannelKind control_channel_kind() const noexcept {
+        return shm_hub ? ControlChannelKind::ShmRing : ControlChannelKind::TcpSocket;
+    }
 
     std::string context(RankId rank, std::optional<StartupEvent> event = {}) const {
         std::string result = "rank " + std::to_string(rank) + " (node " +
@@ -126,39 +192,47 @@ struct ReplicaChannel {
         }
     }
 
+    void handle_incoming(IncomingMessage incoming) {
+        if (!primary_error.empty()) return;
+        auto& message = incoming.message;
+        if (message.epoch != epoch)
+            throw std::runtime_error(context(incoming.peer) + ": stale execution epoch");
+        if (message.kind == wire::Kind::Failed) {
+            const auto report = decode_failure(message.payload);
+            if (primary_error.empty()) {
+                primary_error             = context(incoming.peer, report.startup) + ": " + report.reason;
+                device_allocation_failure = report.device_allocation;
+            }
+        } else if (message.kind == wire::Kind::StartupProgress) {
+            publish(incoming.peer, message.payload);
+        } else {
+            if (startup_reply(message.kind)) {
+                wire::Decoder in(message.payload);
+                const auto snapshot = in.bytes();
+                publish(incoming.peer, snapshot);
+                message.payload.consume_prefix(sizeof(std::uint64_t) + snapshot.size());
+            }
+            if (message.kind == wire::Kind::Ready) peers[incoming.peer].ready = true;
+            inbox.push_back(std::move(incoming));
+        }
+    }
+
     void drain() {
-        while (auto event = transport->poll()) {
-            if (auto* status = std::get_if<PeerStatus>(&*event)) {
-                if (status->stopped && closing) continue;
-                auto& peer = peers[status->peer];
-                if (!peer.failed_at) peer.failed_at = std::chrono::steady_clock::now();
-                peer.receive_closed |= status->receive_closed;
-                peer.error = status->stopped ? "worker stopped unexpectedly" : status->error;
-                continue;
-            }
-            auto incoming = std::move(std::get<IncomingMessage>(*event));
-            if (!primary_error.empty()) continue;
-            auto& message = incoming.message;
-            if (message.epoch != epoch)
-                throw std::runtime_error(context(incoming.peer) + ": stale execution epoch");
-            if (message.kind == wire::Kind::Failed) {
-                const auto report = decode_failure(message.payload);
-                if (primary_error.empty()) {
-                    primary_error = context(incoming.peer, report.startup) + ": " + report.reason;
-                    device_allocation_failure = report.device_allocation;
+        if (!tcp_ranks.empty()) {
+            while (auto event = transport->poll()) {
+                if (auto* status = std::get_if<PeerStatus>(&*event)) {
+                    if (status->stopped && closing) continue;
+                    auto& peer = peers[status->peer];
+                    if (!peer.failed_at) peer.failed_at = std::chrono::steady_clock::now();
+                    peer.receive_closed |= status->receive_closed;
+                    peer.error = status->stopped ? "worker stopped unexpectedly" : status->error;
+                    continue;
                 }
-            } else if (message.kind == wire::Kind::StartupProgress) {
-                publish(incoming.peer, message.payload);
-            } else {
-                if (startup_reply(message.kind)) {
-                    wire::Decoder in(message.payload);
-                    const auto snapshot = in.bytes();
-                    publish(incoming.peer, snapshot);
-                    message.payload.consume_prefix(sizeof(std::uint64_t) + snapshot.size());
-                }
-                if (message.kind == wire::Kind::Ready) peers[incoming.peer].ready = true;
-                inbox.push_back(std::move(incoming));
+                handle_incoming(std::move(std::get<IncomingMessage>(*event)));
             }
+        }
+        if (shm_hub) {
+            while (auto incoming = shm_hub->poll_any()) handle_incoming(std::move(*incoming));
         }
     }
 
@@ -170,10 +244,32 @@ struct ReplicaChannel {
     void progress() {
         if (!primary_error.empty()) raise_failure();
         drain();
+        if (shm_hub && !closing) {
+            const auto dead = shm_hub->dead_workers();
+            if (!dead.empty()) {
+                // Drain once more so any wire::Kind::Failed written immediately before exit wins.
+                drain();
+                const auto now = std::chrono::steady_clock::now();
+                for (const auto rank : dead) {
+                    auto& peer = peers[rank];
+                    if (!peer.failed_at) peer.failed_at = now;
+                    peer.receive_closed = true;
+                    shm_liveness_loss   = true;
+                    if (peer.error.empty()) {
+                        const auto it = shm_rank_index.find(rank);
+                        std::string err =
+                            (it != shm_rank_index.end()) ? shm_hub->worker_channel(it->second).peer_error()
+                                                         : std::string{};
+                        peer.error = err.empty() ? "worker disconnected on SHM control channel" : std::move(err);
+                    }
+                }
+            }
+        }
         for (auto rank : ranks) {
             if (const auto exit = supervisor->exit_report(rank); exit && !closing) {
                 auto& peer = peers[rank];
                 if (!peer.failed_at) peer.failed_at = std::chrono::steady_clock::now();
+                if (shm_rank_index.contains(rank)) peer.receive_closed = true;
                 if (peer.error.empty()) {
                     peer.error = "worker exited with status " + std::to_string(exit->exit_status);
                     if (!exit->log_tail.empty()) peer.error += "\n" + exit->log_tail;
@@ -185,16 +281,18 @@ struct ReplicaChannel {
             const auto now = std::chrono::steady_clock::now();
             for (const auto& [rank, peer] : peers) {
                 if (!peer.failed_at) continue;
+                const bool peer_receiving =
+                    !shm_rank_index.contains(rank) && !tcp_ranks.empty() && transport->receiving();
                 // A child exit or failed write does not finish the receive stream: its last
                 // complete Failed frame takes precedence over the transport/process symptom.
-                if ((!io_started || !peer.joined || peer.receive_closed) && !transport->receiving())
+                if ((!io_started || !peer.joined || peer.receive_closed) && !peer_receiving)
                     primary_error = context(rank) + ": " + peer.error;
                 else if (now - *peer.failed_at >= std::chrono::milliseconds(shutdown_timeout_ms))
                     primary_error = context(rank) + ": " + peer.error +
                                     "; control receive did not finish before shutdown timeout";
                 if (!primary_error.empty()) break;
             }
-            if (primary_error.empty()) primary_error = transport->failure();
+            if (primary_error.empty() && !tcp_ranks.empty()) primary_error = transport->failure();
         }
         if (!primary_error.empty()) raise_failure();
     }
@@ -207,24 +305,163 @@ struct ReplicaChannel {
         return result;
     }
 
-    bool try_send(std::span<const OutgoingMessage> messages, Traffic traffic) {
-        try {
-            return transport->try_send(messages, traffic);
-        } catch (const std::runtime_error&) {
-            if (!transport->failure_signal()->load(std::memory_order_acquire)) throw;
-            const auto until = deadline(shutdown_timeout_ms);
-            do {
-                progress();
-                wait(std::chrono::milliseconds(5));
-            } while (std::chrono::steady_clock::now() < until);
-            throw;
+    struct ShmBroadcastPlan {
+        bool use_broadcast      = false;
+        wire::Kind kind         = wire::Kind::Submit;
+        std::uint64_t msg_epoch = 0;
+        std::size_t shared_len  = 0;
+        std::vector<const wire::Message*> ordered;
+    };
+
+    [[nodiscard]] ShmBroadcastPlan plan_shm_broadcast(
+        std::span<const OutgoingMessage> shm_msgs) const {
+        ShmBroadcastPlan plan;
+        if (!shm_hub || shm_msgs.size() != shm_ranks.size() || shm_ranks.empty()) return plan;
+        plan.ordered.assign(shm_ranks.size(), nullptr);
+        const wire::Kind first_kind    = shm_msgs.front().message->kind;
+        const std::uint64_t first_ep   = shm_msgs.front().message->epoch;
+        bool all_same_ptr              = true;
+        const wire::Message* first_ptr = shm_msgs.front().message.get();
+        for (const auto& m : shm_msgs) {
+            const auto it = shm_rank_index.find(m.peer);
+            if (it == shm_rank_index.end() || plan.ordered[it->second] != nullptr) return {};
+            if (m.message->kind != first_kind || m.message->epoch != first_ep) return {};
+            all_same_ptr &= (m.message.get() == first_ptr);
+            plan.ordered[it->second] = m.message.get();
         }
+        const std::size_t max_b = shm_hub->max_broadcast_bytes();
+        std::size_t shared_len  = std::min(first_ptr->payload.size(), max_b);
+        if (!all_same_ptr && plan.ordered.size() > 1) {
+            const auto* base = first_ptr->payload.data();
+            for (std::size_t i = 1; i < plan.ordered.size(); ++i) {
+                const auto& p = plan.ordered[i]->payload;
+                shared_len    = std::min(shared_len, p.size());
+                std::size_t k = 0;
+                while (k < shared_len && base[k] == p.data()[k]) ++k;
+                shared_len = k;
+            }
+        }
+        // Use Broadcast+Delta slab whenever there is non-empty shared payload (full identical
+        // payload <= slab limit, or >= 16-byte shared prefix with per-rank delta suffix).
+        if (shared_len == 0) return {};
+        if (plan.ordered.size() == 1 && first_ptr->payload.size() > max_b) return {};
+        if (plan.ordered.size() > 1 && !all_same_ptr && shared_len < 16U) return {};
+        plan.use_broadcast = true;
+        plan.kind          = first_kind;
+        plan.msg_epoch     = first_ep;
+        plan.shared_len    = shared_len;
+        return plan;
+    }
+
+    bool check_shm_can_send(std::span<const OutgoingMessage> shm_msgs) {
+        if (shm_msgs.empty()) return true;
+        for (const auto& m : shm_msgs) {
+            const auto idx = shm_rank_index.at(m.peer);
+            if (!shm_hub->worker_channel(idx).peer_alive()) {
+                progress();
+                return false;
+            }
+        }
+        const auto bplan = plan_shm_broadcast(shm_msgs);
+        if (bplan.use_broadcast) {
+            for (std::size_t i = 0; i < bplan.ordered.size(); ++i) {
+                const std::size_t ring_bytes =
+                    sizeof(detail::BroadcastRefPayload) +
+                    (bplan.ordered[i]->payload.size() - bplan.shared_len);
+                if (!shm_hub->worker_channel(i).can_send_bytes(ring_bytes)) return false;
+            }
+            return true;
+        }
+        std::vector<std::size_t> per_worker_bytes(shm_ranks.size(), 0);
+        for (const auto& m : shm_msgs) {
+            const auto idx = shm_rank_index.at(m.peer);
+            per_worker_bytes[idx] +=
+                detail::align16(sizeof(detail::RingRecordHeader) + m.message->payload.size());
+        }
+        for (std::size_t i = 0; i < per_worker_bytes.size(); ++i) {
+            if (per_worker_bytes[i] > 0 &&
+                !shm_hub->worker_channel(i).can_send_bytes(per_worker_bytes[i]))
+                return false;
+        }
+        return true;
+    }
+
+    bool send_shm(std::span<const OutgoingMessage> shm_msgs, Traffic traffic) {
+        if (shm_msgs.empty()) return true;
+        if (!check_shm_can_send(shm_msgs)) return false;
+        const auto bplan = plan_shm_broadcast(shm_msgs);
+        if (bplan.use_broadcast) {
+            std::vector<std::span<const std::byte>> suffixes(bplan.ordered.size());
+            const auto shared_prefix = std::span<const std::byte>(
+                bplan.ordered[0]->payload.data(), bplan.shared_len);
+            for (std::size_t i = 0; i < bplan.ordered.size(); ++i) {
+                const auto& p = bplan.ordered[i]->payload;
+                suffixes[i] =
+                    std::span<const std::byte>(p.data() + bplan.shared_len, p.size() - bplan.shared_len);
+            }
+            const bool ok = shm_hub->broadcast_message(bplan.kind, bplan.msg_epoch,
+                                                       ++shm_broadcast_seq, shared_prefix, suffixes);
+            if (ok) ++broadcast_delta_hits;
+            return ok;
+        }
+        for (const auto& m : shm_msgs) {
+            const auto idx = shm_rank_index.at(m.peer);
+            if (!shm_hub->worker_channel(idx).try_send(m.message->kind, m.message->epoch,
+                                                       m.message->payload, traffic)) {
+                progress();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool try_send(std::span<const OutgoingMessage> messages, Traffic traffic) {
+        if (messages.empty()) return true;
+        if (!shm_hub) {
+            try {
+                return transport->try_send(messages, traffic);
+            } catch (const std::runtime_error&) {
+                if (!transport->failure_signal()->load(std::memory_order_acquire)) throw;
+                const auto until = deadline(shutdown_timeout_ms);
+                do {
+                    progress();
+                    wait(std::chrono::milliseconds(5));
+                } while (std::chrono::steady_clock::now() < until);
+                throw;
+            }
+        }
+        if (tcp_ranks.empty()) return send_shm(messages, traffic);
+        std::vector<OutgoingMessage> shm_msgs;
+        std::vector<OutgoingMessage> tcp_msgs;
+        shm_msgs.reserve(messages.size());
+        tcp_msgs.reserve(messages.size());
+        for (const auto& m : messages) {
+            if (shm_rank_index.contains(m.peer))
+                shm_msgs.push_back(m);
+            else
+                tcp_msgs.push_back(m);
+        }
+        if (!check_shm_can_send(shm_msgs)) return false;
+        if (!tcp_msgs.empty()) {
+            try {
+                if (!transport->try_send(tcp_msgs, traffic)) return false;
+            } catch (const std::runtime_error&) {
+                if (!transport->failure_signal()->load(std::memory_order_acquire)) throw;
+                const auto until = deadline(shutdown_timeout_ms);
+                do {
+                    progress();
+                    wait(std::chrono::milliseconds(5));
+                } while (std::chrono::steady_clock::now() < until);
+                throw;
+            }
+        }
+        return send_shm(shm_msgs, traffic);
     }
 
     void wait(std::chrono::milliseconds timeout) const {
         if (!inbox.empty()) return;
         std::array<pollfd, 2> pollers{
-            {{transport->poll_fd(), POLLIN, 0}, {supervisor->exit_poll_fd(), POLLIN, 0}}};
+            {{poll_fd(), POLLIN, 0}, {supervisor->exit_poll_fd(), POLLIN, 0}}};
         const int ms = timeout.count() < 0
                            ? -1
                            : static_cast<int>(std::min<std::int64_t>(timeout.count(), INT_MAX));
@@ -245,6 +482,12 @@ struct ReplicaChannel {
         try {
             send_control(*this, epoch, ranks, wire::Kind::Shutdown);
             (void)await(wire::Kind::Stopped, deadline(shutdown_timeout_ms));
+            if (shm_hub) {
+                std::cerr << "[distributed] replica=" << replica.replica_id
+                          << " control_transport=shm broadcast_delta_hits=" << broadcast_delta_hits
+                          << std::endl;
+                shm_hub->close();
+            }
             transport->close();
             supervisor->wait_ranks_exit(ranks, deadline(shutdown_timeout_ms));
             for (auto rank : ranks) {
@@ -266,21 +509,32 @@ struct ReplicaChannel {
         try {
             if (primary_error.empty()) primary_error = message;
             if (io_started) {
-                for (auto rank : ranks) {
+                const auto payload = encode_failure({primary_error, {}});
+                for (auto rank : tcp_ranks) {
                     try {
                         const std::array target{rank};
-                        send_control(*transport, epoch, target, wire::Kind::Failed,
-                                     encode_failure({primary_error, {}}));
+                        send_control(*transport, epoch, target, wire::Kind::Failed, payload);
                     } catch (...) {}
                 }
-                const auto until = deadline(1000);
-                while (transport->sending() && transport->failure().empty() &&
-                       std::chrono::steady_clock::now() < until)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if (shm_hub) {
+                    for (std::size_t i = 0; i < shm_ranks.size(); ++i) {
+                        try {
+                            (void)shm_hub->worker_channel(i).try_send(wire::Kind::Failed, epoch,
+                                                                      payload, Traffic::Continuation);
+                        } catch (...) {}
+                    }
+                }
+                if (!tcp_ranks.empty()) {
+                    const auto until = deadline(1000);
+                    while (transport->sending() && transport->failure().empty() &&
+                           std::chrono::steady_clock::now() < until)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
             }
         } catch (...) {}
+        if (shm_hub) shm_hub->close();
         transport->close();
-        supervisor->wait_ranks_exit(ranks, deadline(1000));
+        supervisor->wait_ranks_exit(ranks, deadline(shm_liveness_loss ? 150 : 1000));
         supervisor->terminate_domain(failure_domain_id);
         closed = true;
     }
@@ -314,7 +568,7 @@ std::optional<IncomingMessage> ReplicaGroup::poll() { return impl_->channel->pol
 
 void ReplicaGroup::progress() { impl_->channel->progress(); }
 
-int ReplicaGroup::poll_fd() const noexcept { return impl_->channel->transport->poll_fd(); }
+int ReplicaGroup::poll_fd() const noexcept { return impl_->channel->poll_fd(); }
 
 int ReplicaGroup::process_exit_fd() const noexcept {
     return impl_->channel->supervisor->exit_poll_fd();
@@ -340,6 +594,14 @@ std::uint64_t ReplicaGroup::epoch() const noexcept { return impl_->channel->epoc
 
 std::chrono::milliseconds ReplicaGroup::shutdown_timeout() const noexcept {
     return std::chrono::milliseconds(impl_->channel->shutdown_timeout_ms);
+}
+
+ControlChannelKind ReplicaGroup::control_channel_kind() const noexcept {
+    return impl_->channel->control_channel_kind();
+}
+
+std::uint64_t ReplicaGroup::broadcast_delta_hits() const noexcept {
+    return impl_->channel->broadcast_delta_hits;
 }
 
 void ReplicaGroup::shutdown() { impl_->channel->shutdown(); }
@@ -398,6 +660,18 @@ struct ExecutionGroup::Impl {
     }
 
     void start(std::span<const std::string> arguments) {
+        if (options.control_transport_policy == ControlTransportPolicy::Shm) {
+            for (const auto& rank : topology.ranks) {
+                if (rank.node != options.coordinator_node) {
+                    throw std::invalid_argument(
+                        "control_transport = shm requires all ranks on the coordinator node "
+                        "(rank " +
+                        std::to_string(rank.rank) + " is on remote node " +
+                        std::to_string(rank.node) + ")");
+                }
+            }
+        }
+
         Endpoint tcp{Endpoint::Kind::Tcp, options.control_host, options.control_port};
         Endpoint unix_endpoint{
             Endpoint::Kind::Unix,
@@ -422,7 +696,10 @@ struct ExecutionGroup::Impl {
                                       {},
                                       options.shutdown_timeout_ms,
                                       workers_per_node[rank.node],
-                                      options.communication_policy};
+                                      options.communication_policy,
+                                      options.control_transport_policy,
+                                      options.scheduler.worker_active_spin_polls,
+                                      options.scheduler.worker_active_poll_us};
             const auto dom = channels[rank_to_replica.at(rank.rank)]->failure_domain_id;
             specs.push_back({*node, std::move(bootstrap), dom, local});
         }
@@ -466,15 +743,40 @@ struct ExecutionGroup::Impl {
                 if (identity.node != node || identity.device != device || !pid ||
                     !joined.insert(rank).second)
                     throw std::runtime_error("worker joined with an unexpected identity");
-                auto& ch = channel_of(rank);
-                ch.transport->add(rank, std::move(socket));
+                auto& ch           = channel_of(rank);
+                const bool use_shm = (i == 1) &&
+                                     (options.control_transport_policy != ControlTransportPolicy::Tcp);
+                if (use_shm) {
+                    auto peer_fds = ch.add_shm_worker(rank);
+                    try {
+                        send_shm_transfer_fds(socket.fd(), peer_fds,
+                                              static_cast<int>(options.connect_timeout_ms));
+                    } catch (...) {
+                        close_shm_transfer_fds(peer_fds);
+                        throw;
+                    }
+                    close_shm_transfer_fds(peer_fds);
+                    socket.close();
+                } else {
+                    ch.add_tcp_worker(rank, std::move(socket));
+                }
                 ch.peers[rank].joined = true;
             }
         }
+        std::size_t shm_count = 0, tcp_count = 0;
         for (auto& ch : channels) {
-            ch->transport->start();
-            ch->io_started = true;
+            ch->start_io();
+            shm_count += ch->shm_ranks.size();
+            tcp_count += ch->tcp_ranks.size();
         }
+        const char* mode_name =
+            (shm_count && tcp_count) ? "hybrid(shm+tcp)" : (shm_count ? "shm" : "tcp");
+        const char* policy_name =
+            options.control_transport_policy == ControlTransportPolicy::Shm
+                ? "shm"
+                : (options.control_transport_policy == ControlTransportPolicy::Tcp ? "tcp" : "auto");
+        std::cerr << "[distributed] control_transport=" << mode_name << " (policy=" << policy_name
+                  << ", shm_ranks=" << shm_count << ", tcp_ranks=" << tcp_count << ")" << std::endl;
         wire::Encoder encoded;
         wire::encode(encoded, topology);
         auto topo_bytes = std::move(encoded).take();
@@ -519,18 +821,46 @@ struct ExecutionGroup::Impl {
         if (channels.size() == 1 && channels[0]) return channels[0]->try_send(messages, traffic);
         std::map<std::uint32_t, std::vector<OutgoingMessage>> grouped;
         for (const auto& m : messages) grouped[rank_to_replica.at(m.peer)].push_back(m);
-        std::vector<Transport::SendBatch> batches;
-        batches.reserve(grouped.size());
-        for (const auto& [rep, list] : grouped) {
+        std::vector<Transport::SendBatch> tcp_batches;
+        std::vector<std::pair<ReplicaChannel*, std::vector<OutgoingMessage>>> shm_batches;
+        std::vector<std::vector<OutgoingMessage>> tcp_storage;
+        for (auto& [rep, list] : grouped) {
             if (!channels[rep]) throw std::logic_error("replica transport was already extracted");
-            batches.push_back({channels[rep]->transport.get(), list});
+            auto& ch = *channels[rep];
+            if (!ch.shm_hub) {
+                tcp_batches.push_back({ch.transport.get(), list});
+            } else if (ch.tcp_ranks.empty()) {
+                shm_batches.emplace_back(&ch, std::move(list));
+            } else {
+                std::vector<OutgoingMessage> sm, tm;
+                for (const auto& m : list) {
+                    if (ch.shm_rank_index.contains(m.peer))
+                        sm.push_back(m);
+                    else
+                        tm.push_back(m);
+                }
+                if (!sm.empty()) shm_batches.emplace_back(&ch, std::move(sm));
+                if (!tm.empty()) {
+                    tcp_storage.push_back(std::move(tm));
+                    tcp_batches.push_back({ch.transport.get(), tcp_storage.back()});
+                }
+            }
         }
-        try {
-            return Transport::try_send_all(batches, traffic);
-        } catch (const std::runtime_error&) {
-            progress();
-            throw;
+        for (auto& [ch, sm] : shm_batches) {
+            if (!ch->check_shm_can_send(sm)) return false;
         }
+        if (!tcp_batches.empty()) {
+            try {
+                if (!Transport::try_send_all(tcp_batches, traffic)) return false;
+            } catch (const std::runtime_error&) {
+                progress();
+                throw;
+            }
+        }
+        for (auto& [ch, sm] : shm_batches) {
+            if (!ch->send_shm(sm, traffic)) return false;
+        }
+        return true;
     }
 
     void wait(std::chrono::milliseconds timeout) const {
@@ -540,7 +870,7 @@ struct ExecutionGroup::Impl {
         pollers.reserve(channels.size() + 1);
         pollers.push_back({supervisor->exit_poll_fd(), POLLIN, 0});
         for (const auto& ch : channels)
-            if (ch && !ch->closed) pollers.push_back({ch->transport->poll_fd(), POLLIN, 0});
+            if (ch && !ch->closed) pollers.push_back({ch->poll_fd(), POLLIN, 0});
         const int ms = timeout.count() < 0
                            ? -1
                            : static_cast<int>(std::min<std::int64_t>(timeout.count(), INT_MAX));
@@ -620,8 +950,7 @@ std::vector<IncomingMessage> ExecutionGroup::receive_all(wire::Kind kind,
 void ExecutionGroup::progress() { impl_->progress(); }
 
 int ExecutionGroup::poll_fd() const noexcept {
-    if (impl_->channels.size() == 1 && impl_->channels[0])
-        return impl_->channels[0]->transport->poll_fd();
+    if (impl_->channels.size() == 1 && impl_->channels[0]) return impl_->channels[0]->poll_fd();
     return -1;
 }
 
@@ -643,6 +972,19 @@ std::chrono::milliseconds ExecutionGroup::shutdown_timeout() const noexcept {
     return std::chrono::milliseconds(impl_->options.shutdown_timeout_ms);
 }
 
+ControlChannelKind ExecutionGroup::control_channel_kind() const noexcept {
+    for (const auto& ch : impl_->channels)
+        if (ch && ch->shm_hub) return ControlChannelKind::ShmRing;
+    return ControlChannelKind::TcpSocket;
+}
+
+std::uint64_t ExecutionGroup::broadcast_delta_hits() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto& ch : impl_->channels)
+        if (ch) total += ch->broadcast_delta_hits;
+    return total;
+}
+
 std::unique_ptr<ReplicaGroup> ExecutionGroup::extract_replica(std::uint32_t replica_id) {
     if (replica_id >= impl_->channels.size() || !impl_->channels[replica_id])
         throw std::logic_error("replica is invalid or was already extracted");
@@ -660,11 +1002,9 @@ void ExecutionGroup::shutdown() { impl_->shutdown(); }
 
 WorkerConnection::WorkerConnection(WorkerBootstrap bootstrap)
     : bootstrap_(std::move(bootstrap)), transport_(std::make_unique<Transport>()),
+      shm_failure_signal_(std::make_shared<std::atomic<bool>>(false)),
       startup_([this](wire::Bytes payload) {
-          const std::array messages{OutgoingMessage{
-              0, std::make_shared<wire::Message>(wire::Message{
-                     wire::Kind::StartupProgress, bootstrap_.epoch, std::move(payload)})}};
-          return transport_->try_send(messages, Traffic::Diagnostic);
+          return try_send_raw(wire::Kind::StartupProgress, std::move(payload), Traffic::Diagnostic);
       }) {
     const auto until = deadline(bootstrap_.connect_timeout_ms);
     auto socket      = distributed::connect(bootstrap_.control, until);
@@ -674,8 +1014,18 @@ WorkerConnection::WorkerConnection(WorkerBootstrap bootstrap)
     hello.i32(bootstrap_.identity.device);
     hello.u64(::getpid());
     send_message(socket, {wire::Kind::Join, bootstrap_.epoch, std::move(hello).take()}, until);
-    transport_->add(0, std::move(socket));
-    transport_->start();
+    const bool use_shm = (bootstrap_.control.kind == Endpoint::Kind::Unix) &&
+                         (bootstrap_.control_transport_policy != ControlTransportPolicy::Tcp);
+    if (use_shm) {
+        auto peer_fds = recv_shm_transfer_fds(
+            socket.fd(), static_cast<int>(bootstrap_.connect_timeout_ms));
+        shm_channel_ = ShmControlChannel::attach_worker_endpoint(peer_fds);
+        shm_channel_->set_auto_arm_doorbell(true);
+        socket.close();
+    } else {
+        transport_->add(0, std::move(socket));
+        transport_->start();
+    }
     const auto wait_msg = [&]() {
         const auto phase_deadline = deadline(bootstrap_.connect_timeout_ms);
         for (;;) {
@@ -685,8 +1035,7 @@ WorkerConnection::WorkerConnection(WorkerBootstrap bootstrap)
                 throw std::runtime_error("worker communication preparation timed out");
             const auto rem =
                 std::chrono::duration_cast<std::chrono::milliseconds>(phase_deadline - now);
-            transport_->wait(
-                std::min(rem + std::chrono::milliseconds(1), std::chrono::milliseconds(50)));
+            wait(std::min(rem + std::chrono::milliseconds(1), std::chrono::milliseconds(50)));
         }
     };
     try {
@@ -708,7 +1057,8 @@ WorkerConnection::WorkerConnection(WorkerBootstrap bootstrap)
             phase.complete();
         }
         communication_ = std::make_unique<CommunicationContext>(
-            *device_, topology_, rank.rank, transport_->failure_signal(),
+            *device_, topology_, rank.rank,
+            shm_channel_ ? shm_failure_signal_ : transport_->failure_signal(),
             bootstrap_.communication_policy);
         send(wire::Kind::Prepared);
         if (wait_msg().kind != wire::Kind::Connected)
@@ -727,6 +1077,13 @@ void WorkerConnection::reserve_control_capacity(const TransportLimits& limits) {
     transport_->reserve_capacity(limits);
 }
 
+bool WorkerConnection::try_send_raw(wire::Kind kind, wire::Bytes payload, Traffic traffic) {
+    if (shm_channel_) return shm_channel_->try_send(kind, bootstrap_.epoch, payload, traffic);
+    const std::array messages{OutgoingMessage{0, std::make_shared<wire::Message>(wire::Message{
+                                                     kind, bootstrap_.epoch, std::move(payload)})}};
+    return transport_->try_send(messages, traffic);
+}
+
 void WorkerConnection::send(wire::Kind kind, wire::Bytes payload, bool continuation) {
     if (!try_send(kind, std::move(payload), continuation))
         throw std::runtime_error("worker continuation capacity exhausted");
@@ -739,10 +1096,8 @@ bool WorkerConnection::try_send(wire::Kind kind, wire::Bytes payload, bool conti
         out.raw(payload);
         payload = std::move(out).take();
     }
-    const std::array messages{OutgoingMessage{0, std::make_shared<wire::Message>(wire::Message{
-                                                     kind, bootstrap_.epoch, std::move(payload)})}};
-    const bool sent =
-        transport_->try_send(messages, continuation ? Traffic::Continuation : Traffic::Work);
+    const bool sent = try_send_raw(
+        kind, std::move(payload), continuation ? Traffic::Continuation : Traffic::Work);
     if (sent && kind == wire::Kind::Ready) {
         startup_.close();
         starting_ = false;
@@ -751,13 +1106,30 @@ bool WorkerConnection::try_send(wire::Kind kind, wire::Bytes payload, bool conti
 }
 
 bool WorkerConnection::try_send_telemetry(wire::Kind kind, wire::Bytes payload) {
-    const std::array messages{OutgoingMessage{0, std::make_shared<wire::Message>(wire::Message{
-                                                     kind, bootstrap_.epoch, std::move(payload)})}};
-    return transport_->try_send(messages, Traffic::Telemetry);
+    return try_send_raw(kind, std::move(payload), Traffic::Telemetry);
 }
 
 std::optional<wire::Message> WorkerConnection::poll() {
     if (starting_) startup_.flush();
+    if (shm_channel_) {
+        if (auto message = shm_channel_->poll()) {
+            if (message->epoch != bootstrap_.epoch)
+                throw std::runtime_error("stale coordinator epoch");
+            if (message->kind == wire::Kind::Failed) {
+                shm_failure_signal_->store(true, std::memory_order_release);
+                throw std::runtime_error("coordinator failed: " +
+                                         decode_failure(message->payload).reason);
+            }
+            return message;
+        }
+        if (!shm_channel_->peer_alive()) {
+            shm_failure_signal_->store(true, std::memory_order_release);
+            const auto err = shm_channel_->peer_error();
+            throw std::runtime_error("coordinator: " +
+                                     (err.empty() ? std::string("SHM peer closed") : err));
+        }
+        return {};
+    }
     while (auto event = transport_->poll()) {
         if (auto* status = std::get_if<PeerStatus>(&*event)) {
             if (!peer_failure_) receive_deadline_ = deadline(bootstrap_.shutdown_timeout_ms);
@@ -779,32 +1151,51 @@ std::optional<wire::Message> WorkerConnection::poll() {
     return {};
 }
 
-int WorkerConnection::poll_fd() const noexcept { return transport_->poll_fd(); }
+int WorkerConnection::poll_fd() const noexcept {
+    return shm_channel_ ? shm_channel_->poll_fd() : transport_->poll_fd();
+}
 
-void WorkerConnection::wait(std::chrono::milliseconds timeout) const { transport_->wait(timeout); }
+void WorkerConnection::wait(std::chrono::milliseconds timeout) const {
+    if (shm_channel_)
+        shm_channel_->wait(timeout);
+    else
+        transport_->wait(timeout);
+}
+
+ControlChannelKind WorkerConnection::control_channel_kind() const noexcept {
+    return shm_channel_ ? ControlChannelKind::ShmRing : ControlChannelKind::TcpSocket;
+}
 
 void WorkerConnection::shutdown() {
     if (closed_) return;
     const auto until = deadline(bootstrap_.shutdown_timeout_ms);
-    communication_->close(until);
+    if (communication_) communication_->close(until);
     send(wire::Kind::Stopped);
-    while (transport_->sending() && std::chrono::steady_clock::now() < until)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    transport_->close();
+    if (shm_channel_) {
+        shm_channel_->close();
+    } else {
+        while (transport_->sending() && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        transport_->close();
+    }
     closed_ = true;
 }
 
 void WorkerConnection::fail(std::string_view message, bool device_allocation) noexcept {
     if (closed_) return;
+    if (shm_failure_signal_) shm_failure_signal_->store(true, std::memory_order_release);
     if (communication_) communication_->request_stop();
     try {
         send(wire::Kind::Failed,
              encode_failure({std::string(message), startup_.failure_context(), device_allocation}));
-        const auto until = deadline(1000);
-        while (transport_->sending() && transport_->failure().empty() &&
-               std::chrono::steady_clock::now() < until)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!shm_channel_) {
+            const auto until = deadline(1000);
+            while (transport_->sending() && transport_->failure().empty() &&
+                   std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
     } catch (...) {}
+    if (shm_channel_) shm_channel_->close();
     transport_->close();
     startup_.close();
     closed_ = true;

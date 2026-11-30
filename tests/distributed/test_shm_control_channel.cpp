@@ -1,6 +1,8 @@
+#include "distributed/bootstrap.h"
 #include "distributed/shm_control_channel.h"
 #include "product/config/options.h"
 
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -15,6 +17,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -353,16 +356,205 @@ artifact = "/tmp/model.ninfer"
     std::cout << "TOML_ROUTING_AND_SCHEDULER_CONFIG PASS\n";
 }
 
+void test_broadcast_direct_auto_arm_and_nonblock_scm() {
+    ShmChannelOptions opts;
+    opts.ring_capacity_bytes = 256ULL << 10;
+    opts.broadcast_slots     = 32;
+    opts.max_broadcast_bytes = 4096;
+    opts.auto_arm_doorbell   = true;
+
+    constexpr std::size_t kWorkers = 4;
+    ShmControlHub hub(kWorkers, opts);
+    std::vector<pid_t> pids(kWorkers, -1);
+
+    for (std::size_t i = 0; i < kWorkers; ++i) {
+        int pair_sock[2] = {-1, -1};
+        require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair_sock) == 0,
+                "nonblock socketpair for SCM_RIGHTS");
+        ShmTransferFds fds = hub.add_worker(static_cast<RankId>(i));
+
+        const pid_t pid = ::fork();
+        require(pid >= 0, "fork direct worker failed");
+        if (pid == 0) {
+            ::close(pair_sock[0]);
+            close_shm_transfer_fds(fds);
+            try {
+                auto recv_fds = recv_shm_transfer_fds(pair_sock[1], 5000);
+                ::close(pair_sock[1]);
+                auto ch = ShmControlChannel::attach_worker_endpoint(recv_fds);
+                ch->set_auto_arm_doorbell(true);
+                while (true) {
+                    if (auto msg = ch->poll()) {
+                        if (msg->kind == wire::Kind::Shutdown) {
+                            (void)ch->try_send(wire::Kind::Stopped, msg->epoch, {});
+                            break;
+                        }
+                        if (msg->kind != wire::Kind::Submit || msg->payload.size() < 20) _exit(2);
+                        // Echo back full length + last byte so coordinator verifies prefix+suffix!
+                        wire::Bytes ack(sizeof(std::uint64_t));
+                        const std::uint64_t tag =
+                            (static_cast<std::uint64_t>(msg->payload.size()) << 8) |
+                            static_cast<std::uint8_t>(msg->payload.back());
+                        std::memcpy(ack.data(), &tag, sizeof(tag));
+                        while (!ch->try_send(wire::Kind::Event, msg->epoch, ack)) {
+                            if (!ch->peer_alive()) _exit(0);
+                        }
+                        continue;
+                    }
+                    if (!ch->peer_alive()) break;
+                    // Block directly via poll(poll_fd) just like WorkerLoop::ppoll / EventReactor!
+                    pollfd pfd{ch->poll_fd(), POLLIN, 0};
+                    (void)::poll(&pfd, 1, 50);
+                }
+                ch->close();
+                _exit(0);
+            } catch (...) { _exit(5); }
+        }
+        ::close(pair_sock[1]);
+        send_shm_transfer_fds(pair_sock[0], fds, 5000);
+        close_shm_transfer_fds(fds);
+        ::close(pair_sock[0]);
+        pids[i] = pid;
+    }
+
+    // 100 rounds of transparent broadcast_message (shared prefix + per-rank suffix) woken solely
+    // through hub.poll_fd() + auto_arm_doorbell (zero explicit hub.wait() calls!).
+    wire::Bytes prefix(256, std::byte{0xAB});
+    std::vector<wire::Bytes> suffixes(kWorkers, wire::Bytes(4));
+    std::vector<std::span<const std::byte>> suffix_spans(kWorkers);
+    for (std::size_t step = 1; step <= 100; ++step) {
+        for (std::size_t i = 0; i < kWorkers; ++i) {
+            suffixes[i][3] = static_cast<std::byte>((step + i) & 0xFFU);
+            suffix_spans[i] = suffixes[i];
+        }
+        require(hub.broadcast_message(wire::Kind::Submit, 42, step, prefix, suffix_spans),
+                "broadcast_message failed on step " + std::to_string(step));
+        std::size_t got = 0;
+        const auto deadline = Clock::now() + std::chrono::seconds(3);
+        while (got < kWorkers) {
+            if (auto msg = hub.poll_any()) {
+                require(msg->message.kind == wire::Kind::Event &&
+                            msg->message.payload.size() == sizeof(std::uint64_t),
+                        "unexpected direct broadcast ack");
+                std::uint64_t tag = 0;
+                std::memcpy(&tag, msg->message.payload.data(), sizeof(tag));
+                const std::uint64_t expected =
+                    (static_cast<std::uint64_t>(prefix.size() + 4) << 8) |
+                    static_cast<std::uint64_t>((step + msg->peer) & 0xFFU);
+                require(tag == expected, "transparent broadcast prefix+suffix mismatch");
+                ++got;
+                continue;
+            }
+            require(Clock::now() < deadline, "auto_arm_doorbell poll_fd lost wakeup!");
+            pollfd pfd{hub.poll_fd(), POLLIN, 0};
+            (void)::poll(&pfd, 1, 200);
+        }
+    }
+
+    // SIGKILL worker 1 and confirm hub.poll_fd() wakes in < 50ms!
+    const auto kill_t0 = Clock::now();
+    require(::kill(pids[1], SIGKILL) == 0, "SIGKILL direct worker failed");
+    std::vector<RankId> dead;
+    while (dead.empty()) {
+        pollfd pfd{hub.poll_fd(), POLLIN, 0};
+        (void)::poll(&pfd, 1, 20);
+        dead = hub.dead_workers();
+        require(std::chrono::duration<double, std::milli>(Clock::now() - kill_t0).count() < 200.0,
+                "poll_fd SIGKILL wake timed out");
+    }
+    const double detect_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - kill_t0).count();
+    require(detect_ms < 50.0, "auto_arm poll_fd SIGKILL exceeded 50ms: " + std::to_string(detect_ms));
+    int st = 0;
+    (void)::waitpid(pids[1], &st, 0);
+    pids[1] = -1;
+
+    // Cleanly stop remaining workers.
+    for (std::size_t i = 0; i < kWorkers; ++i) {
+        if (pids[i] > 0) (void)hub.worker_channel(i).try_send(wire::Kind::Shutdown, 42, {});
+    }
+    for (std::size_t i = 0; i < kWorkers; ++i) {
+        if (pids[i] > 0) {
+            int wst = 0;
+            require(::waitpid(pids[i], &wst, 0) == pids[i] && WIFEXITED(wst) &&
+                        WEXITSTATUS(wst) == 0,
+                    "direct worker did not exit cleanly");
+        }
+    }
+    require(count_ninfer_dev_shm_entries("ninfer_") == 0, "leaked /dev/shm files");
+    std::cout << "BROADCAST_DIRECT_AUTO_ARM_AND_NONBLOCK_SCM PASS (detect_ms=" << detect_ms
+              << "ms)\n";
+}
+
+void test_execution_group_shm_policy_and_bootstrap_wire(const char* self_exe) {
+    // 1. ControlTransportPolicy::Shm with remote node MUST fail fast BEFORE spawning!
+    {
+        DeploymentOptions dep;
+        dep.coordinator_node         = 0;
+        dep.control_host             = "127.0.0.1";
+        dep.control_port             = 0;
+        dep.control_transport_policy = ControlTransportPolicy::Shm;
+        dep.parallel                 = {.tp = 1, .ep = 2, .dp = 2, .pp = 1, .adp = 1};
+        dep.nodes                    = {{0, {}, self_exe, "/tmp/model.ninfer", {}},
+                                        {1, "127.0.0.2", self_exe, "/tmp/model.ninfer", {}}};
+        dep.ranks                    = {{0, 0, 0}, {1, 1, 0}};
+        auto topo                    = build_cluster_topology(dep);
+        bool rejected                = false;
+        try {
+            ExecutionGroup grp(dep, topo);
+        } catch (const std::invalid_argument& e) {
+            rejected = std::string(e.what()).find("control_transport = shm") != std::string::npos;
+        }
+        require(rejected, "ControlTransportPolicy::Shm with remote rank must fail fast");
+    }
+
+    // 2. WorkerBootstrap wire round-trip of control_transport_policy & worker wait policy!
+    {
+        DeploymentNode node{0, {}, self_exe, "/tmp/model.ninfer", {}};
+        WorkerBootstrap boot;
+        boot.epoch                    = 12345;
+        boot.identity.rank            = 0;
+        boot.identity.node            = 0;
+        boot.identity.device          = 0;
+        boot.control                  = {Endpoint::Kind::Unix, "@ninfer-test-unused", 0};
+        boot.control_transport_policy = ControlTransportPolicy::Shm;
+        boot.worker_active_spin_polls = 128;
+        boot.worker_active_poll_us    = 20;
+        const std::array<std::string, 1> args{"--verify-bootstrap"};
+        WorkerProcess proc(node, boot, true, args, false);
+        const auto deadline = Clock::now() + std::chrono::seconds(5);
+        std::optional<int> status;
+        while (!(status = proc.exit_status()) && Clock::now() < deadline) {
+            proc.read_logs({});
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        require(status.has_value() && *status == 0,
+                "WorkerBootstrap wire round-trip verification failed");
+    }
+    std::cout << "EXECUTION_GROUP_SHM_POLICY_AND_BOOTSTRAP_WIRE PASS\n";
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--verify-bootstrap") {
+        try {
+            const auto boot = read_worker_bootstrap();
+            if (boot.epoch != 12345 || boot.control_transport_policy != ControlTransportPolicy::Shm ||
+                boot.worker_active_spin_polls != 128 || boot.worker_active_poll_us != 20)
+                return 2;
+            return 0;
+        } catch (...) { return 3; }
+    }
     try {
         test_ring_wraparound_and_broadcast_delta_codec();
         test_named_shm_auto_unlink_zero_leak();
         test_multiprocess_hub_fanout_idle_and_sigkill(8, true);
         test_multiprocess_hub_fanout_idle_and_sigkill(16, true);
         test_toml_routing_and_scheduler_config_parsing();
-        std::cout << "PASS: Wave C1 ShmControlChannel, 8/16-worker Broadcast+Delta Hub, SIGKILL <50ms, 0-leak /dev/shm, TOML config\n";
+        test_broadcast_direct_auto_arm_and_nonblock_scm();
+        test_execution_group_shm_policy_and_bootstrap_wire(argv[0]);
+        std::cout << "PASS: Wave C1 ShmControlChannel, 8/16-worker Broadcast+Delta Hub, SIGKILL <50ms, 0-leak /dev/shm, TOML config, ExecutionGroup SHM policy & WorkerBootstrap wire\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

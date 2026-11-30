@@ -31,8 +31,11 @@ void run_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifac
             auto codec = preparing->codec(connection.topology());
             instance   = std::move(*preparing).finish();
             preparing.reset();
+            const WorkerWaitPolicy wait_policy{
+                connection.bootstrap().worker_active_spin_polls,
+                connection.bootstrap().worker_active_poll_us};
             WorkerLoop<typename Types::ExecutionTypes, typename Types::RankProgram, decltype(codec)>
-                loop(connection, *instance->program, std::move(codec));
+                loop(connection, *instance->program, std::move(codec), wait_policy);
             wire::Encoder ready;
             ready.u64(connection.topology().plan);
             ready.u32(*attempt);
@@ -57,7 +60,13 @@ void run_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifac
 void run_worker(distributed::WorkerBootstrap bootstrap) {
     distributed::WorkerConnection connection(std::move(bootstrap));
     try {
-        std::cerr << distributed::rank_description(connection.bootstrap().identity) << std::endl;
+        std::cerr << distributed::rank_description(connection.bootstrap().identity)
+                  << " control="
+                  << (connection.control_channel_kind() == distributed::ControlChannelKind::ShmRing
+                          ? "shm"
+                          : "tcp")
+                  << " spin_polls=" << connection.bootstrap().worker_active_spin_polls
+                  << " poll_us=" << connection.bootstrap().worker_active_poll_us << std::endl;
         auto message = receive_preparation_command(connection);
         if (message.kind == wire::Kind::Shutdown) {
             connection.shutdown();

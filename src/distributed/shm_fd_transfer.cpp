@@ -1,12 +1,14 @@
 #include "distributed/shm_control_channel.h"
 #include "distributed/shm_ring_layout.h"
 
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 
@@ -19,6 +21,21 @@ struct ScmMetaPayload {
     std::uint32_t max_broadcast_bytes = 0;
     std::uint8_t has_slab             = 0;
 };
+
+void wait_socket_ready(int fd, short events, std::chrono::steady_clock::time_point deadline,
+                       const char* op) {
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) throw std::runtime_error(std::string(op) + ": timed out");
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        pollfd pfd{fd, events, 0};
+        const int rc = ::poll(&pfd, 1, static_cast<int>(std::max<std::int64_t>(1, rem.count())));
+        if (rc > 0) return;
+        if (rc == 0) continue;
+        if (errno == EINTR) continue;
+        detail::throw_shm_sys(op);
+    }
+}
 
 } // namespace
 
@@ -36,7 +53,7 @@ void close_shm_transfer_fds(ShmTransferFds& fds) noexcept {
     close_one(fds.liveness_fd);
 }
 
-void send_shm_transfer_fds(int unix_sock_fd, const ShmTransferFds& fds) {
+void send_shm_transfer_fds(int unix_sock_fd, const ShmTransferFds& fds, int timeout_ms) {
     if (unix_sock_fd < 0 || fds.ring_fd < 0 || fds.c2w_efd < 0 || fds.w2c_efd < 0 ||
         fds.liveness_fd < 0)
         throw std::invalid_argument("send_shm_transfer_fds: invalid descriptor");
@@ -67,15 +84,21 @@ void send_shm_transfer_fds(int unix_sock_fd, const ShmTransferFds& fds) {
     cmsg->cmsg_len   = CMSG_LEN(sizeof(int) * static_cast<std::size_t>(count));
     std::memcpy(CMSG_DATA(cmsg), send_list.data(), sizeof(int) * static_cast<std::size_t>(count));
 
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
     for (;;) {
         const ssize_t rc = ::sendmsg(unix_sock_fd, &msg, MSG_NOSIGNAL);
         if (rc == static_cast<ssize_t>(sizeof(meta))) return;
         if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            wait_socket_ready(unix_sock_fd, POLLOUT, deadline, "sendmsg(SCM_RIGHTS)");
+            continue;
+        }
         detail::throw_shm_sys("sendmsg(SCM_RIGHTS)");
     }
 }
 
-ShmTransferFds recv_shm_transfer_fds(int unix_sock_fd) {
+ShmTransferFds recv_shm_transfer_fds(int unix_sock_fd, int timeout_ms) {
     if (unix_sock_fd < 0) throw std::invalid_argument("recv_shm_transfer_fds: invalid socket");
     ScmMetaPayload meta{};
     iovec iov{};
@@ -89,11 +112,17 @@ ShmTransferFds recv_shm_transfer_fds(int unix_sock_fd) {
     msg.msg_control    = cmsg_buf;
     msg.msg_controllen = sizeof(cmsg_buf);
 
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
     for (;;) {
         const ssize_t rc = ::recvmsg(unix_sock_fd, &msg, MSG_CMSG_CLOEXEC);
         if (rc == static_cast<ssize_t>(sizeof(meta))) break;
         if (rc == 0) throw std::runtime_error("recvmsg(SCM_RIGHTS): peer closed socket");
         if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            wait_socket_ready(unix_sock_fd, POLLIN, deadline, "recvmsg(SCM_RIGHTS)");
+            continue;
+        }
         detail::throw_shm_sys("recvmsg(SCM_RIGHTS)");
     }
 

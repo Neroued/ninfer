@@ -1,9 +1,11 @@
 #pragma once
 
 #include "distributed/communication.h"
+#include "distributed/control_channel.h"
 #include "distributed/launch.h"
 #include "distributed/startup.h"
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <memory>
@@ -14,6 +16,8 @@
 #include <vector>
 
 namespace ninfer::distributed {
+
+class ShmControlChannel;
 
 // Independent post-startup control handle for one DP replica, receiving atomic ownership
 // of that replica's dedicated Transport, buffered inbox, epoch, error priority state,
@@ -38,6 +42,8 @@ public:
     [[nodiscard]] std::uint32_t failure_domain_id() const noexcept;
     [[nodiscard]] std::uint64_t epoch() const noexcept;
     [[nodiscard]] std::chrono::milliseconds shutdown_timeout() const noexcept;
+    [[nodiscard]] ControlChannelKind control_channel_kind() const noexcept;
+    [[nodiscard]] std::uint64_t broadcast_delta_hits() const noexcept;
     void shutdown();
     void fail(std::string_view) noexcept;
 
@@ -73,6 +79,8 @@ public:
     [[nodiscard]] std::span<const RankId> controlled_ranks() const noexcept;
     [[nodiscard]] std::uint64_t epoch() const noexcept;
     [[nodiscard]] std::chrono::milliseconds shutdown_timeout() const noexcept;
+    [[nodiscard]] ControlChannelKind control_channel_kind() const noexcept;
+    [[nodiscard]] std::uint64_t broadcast_delta_hits() const noexcept;
     // Atomically extracts a replica's Transport, inbox, epoch, and error state.
     [[nodiscard]] std::unique_ptr<ReplicaGroup> extract_replica(std::uint32_t replica_id);
     void shutdown();
@@ -110,12 +118,17 @@ public:
     [[nodiscard]] std::optional<wire::Message> poll();
     [[nodiscard]] int poll_fd() const noexcept;
     void wait(std::chrono::milliseconds timeout) const;
+    [[nodiscard]] ControlChannelKind control_channel_kind() const noexcept;
     void shutdown();
     void fail(std::string_view, bool device_allocation = false) noexcept;
 private:
+    [[nodiscard]] bool try_send_raw(wire::Kind, wire::Bytes, Traffic);
+
     WorkerBootstrap bootstrap_;
     ExecutionTopology topology_;
     std::unique_ptr<Transport> transport_;
+    std::unique_ptr<ShmControlChannel> shm_channel_;
+    std::shared_ptr<std::atomic<bool>> shm_failure_signal_;
     StartupReporter startup_;
     std::unique_ptr<DeviceContext> device_;
     DeviceMemorySnapshot memory_origin_;

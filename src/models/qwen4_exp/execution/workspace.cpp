@@ -113,9 +113,8 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, std::uint3
         const bool use_dist_moe =
             mtp ? (p.local.mtp_ep_size > p.local.size) : (p.local.ep_size > p.local.size);
         if (use_dist_moe) {
-            const auto ep_sz = mtp ? p.local.mtp_ep_size : p.local.ep_size;
-            const auto chunk_cap =
-                std::min(max_local_tokens, moe::DistributedMoeConfig{}.max_chunk_tokens);
+            const auto ep_sz     = mtp ? p.local.mtp_ep_size : p.local.ep_size;
+            const auto chunk_cap = moe::distributed_moe_chunk_capacity(max_local_tokens);
             const auto max_recv = dimension(std::uint64_t(ep_sz) * chunk_cap);
             const int local_hi  = std::min<int>(columns, dimension(chunk_cap));
             const int local_lo  = std::min<int>(minimum, local_hi);

@@ -90,6 +90,8 @@ add_library(ninfer_model_execution STATIC
   common/context/storage.cpp
   common/context/transfer.cpp
   common/moe/distributed_moe.cpp
+  common/moe/varlen_a2a_backend.cpp
+  common/moe/dense_agrs_backend.cpp
   common/moe/schedule.cpp
   qwen4_exp/ple/hash.cpp
   qwen4_exp/ple/upload.cpp

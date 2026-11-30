@@ -147,36 +147,7 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
     }
 
     const auto add_or_merge = [&](distributed::GroupRequirements req) {
-        auto it = std::find_if(requirements.begin(), requirements.end(),
-                               [&](const auto& existing) { return existing.group == req.group; });
-        if (it == requirements.end()) {
-            requirements.push_back(std::move(req));
-            return;
-        }
-        it->collectives.insert(it->collectives.end(), req.collectives.begin(),
-                               req.collectives.end());
-        for (const auto& p : req.peers) {
-            auto pit = std::find_if(it->peers.begin(), it->peers.end(),
-                                    [&](const auto& ep) { return ep.peer == p.peer; });
-            if (pit == it->peers.end()) {
-                it->peers.push_back(p);
-            } else {
-                pit->send_bytes    = std::max(pit->send_bytes, p.send_bytes);
-                pit->receive_bytes = std::max(pit->receive_bytes, p.receive_bytes);
-            }
-        }
-        if (req.variable_all_to_all) {
-            if (!it->variable_all_to_all) {
-                it->variable_all_to_all = req.variable_all_to_all;
-            } else {
-                it->variable_all_to_all->max_peer_send_bytes =
-                    std::max(it->variable_all_to_all->max_peer_send_bytes,
-                             req.variable_all_to_all->max_peer_send_bytes);
-                it->variable_all_to_all->max_peer_receive_bytes =
-                    std::max(it->variable_all_to_all->max_peer_receive_bytes,
-                             req.variable_all_to_all->max_peer_receive_bytes);
-            }
-        }
+        distributed::merge_group_requirements(requirements, std::move(req));
     };
 
     if (binding_.vocabulary.group && binding_.vocabulary.group->size() > 1 &&
@@ -202,16 +173,9 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
             }
             add_or_merge(std::move(vocab_req));
         } else {
-            const auto vtp   = profile_->local.vocab_tp_size;
-            const auto vocab = profile_->config.text.vocabulary;
-            const auto align = (vocab >= 128U * vtp && vocab % 128U == 0) ? 128U : 1U;
-            CoupledVocabExecutor::Config vcfg;
-            vcfg.hidden           = profile_->config.text.hidden;
-            vcfg.total_vocabulary = vocab;
-            vcfg.max_slot_columns = static_cast<std::uint32_t>(decode);
-            vcfg.shard_ranges.reserve(vtp);
-            for (std::uint32_t r = 0; r < vtp; ++r)
-                vcfg.shard_ranges.push_back(partition_vocabulary_range(vocab, vtp, r, align));
+            const auto vcfg = CoupledVocabExecutor::make_config(
+                profile_->config.text.hidden, profile_->config.text.vocabulary,
+                static_cast<std::uint32_t>(decode), profile_->local.vocab_tp_size);
             add_or_merge(CoupledVocabExecutor::group_requirements(
                 binding_.vocabulary.group->id(), profile_->local.vocab_tp_rank, vcfg));
         }

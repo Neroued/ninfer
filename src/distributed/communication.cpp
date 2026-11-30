@@ -115,6 +115,38 @@ const GroupPreparation& prepared_group(const CommunicationPreparation& rank, Gro
 
 } // namespace
 
+void merge_group_requirements(std::vector<GroupRequirements>& target, GroupRequirements req) {
+    auto it = std::find_if(target.begin(), target.end(),
+                           [&](const auto& existing) { return existing.group == req.group; });
+    if (it == target.end()) {
+        target.push_back(std::move(req));
+        return;
+    }
+    it->collectives.insert(it->collectives.end(), req.collectives.begin(), req.collectives.end());
+    for (const auto& p : req.peers) {
+        auto pit = std::find_if(it->peers.begin(), it->peers.end(),
+                                [&](const auto& ep) { return ep.peer == p.peer; });
+        if (pit == it->peers.end()) {
+            it->peers.push_back(p);
+        } else {
+            pit->send_bytes    = std::max(pit->send_bytes, p.send_bytes);
+            pit->receive_bytes = std::max(pit->receive_bytes, p.receive_bytes);
+        }
+    }
+    if (req.variable_all_to_all) {
+        if (!it->variable_all_to_all) {
+            it->variable_all_to_all = req.variable_all_to_all;
+        } else {
+            it->variable_all_to_all->max_peer_send_bytes =
+                std::max(it->variable_all_to_all->max_peer_send_bytes,
+                         req.variable_all_to_all->max_peer_send_bytes);
+            it->variable_all_to_all->max_peer_receive_bytes =
+                std::max(it->variable_all_to_all->max_peer_receive_bytes,
+                         req.variable_all_to_all->max_peer_receive_bytes);
+        }
+    }
+}
+
 std::vector<RankCommunicationBudgetReport>
 validate_communication_budget(const ExecutionTopology& topology,
                               std::span<const GroupRequirements> all_group_requirements,

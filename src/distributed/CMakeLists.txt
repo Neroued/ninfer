@@ -8,7 +8,8 @@ if(NINFER_ENABLE_DISTRIBUTED)
   ninfer_internal_includes(ninfer_distributed_wire)
   target_link_libraries(ninfer_distributed_wire PUBLIC ninfer_deployment)
   add_library(ninfer_distributed_control STATIC
-    transport.cpp shm_control_channel.cpp launch.cpp startup.cpp bootstrap.cpp communication/preparation.cpp)
+    transport.cpp shm_fd_transfer.cpp shm_control_channel.cpp shm_control_hub.cpp
+    launch.cpp startup.cpp bootstrap.cpp communication/preparation.cpp)
   ninfer_internal_includes(ninfer_distributed_control)
   target_link_libraries(ninfer_distributed_control PUBLIC
     ninfer_distributed_wire ninfer_cpu ninfer_distributed_cuda)

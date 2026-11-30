@@ -38,6 +38,8 @@ enum class EpWirePolicy : std::uint8_t {
     Fp8E4m3 = 2,
 };
 
+inline constexpr std::uint32_t kDefaultDistributedMoeMaxChunkTokens = 512;
+
 struct DistributedMoeConfig {
     std::uint32_t hidden            = 0;
     std::uint32_t experts           = 0;
@@ -45,7 +47,7 @@ struct DistributedMoeConfig {
     std::uint32_t max_local_tokens  = 0;
     // Bounded internal chunk width to prevent O(EP * prefill_chunk * H) persistent VRAM explosion.
     // Decode batches (<= max_chunk_tokens) execute in a single Graph-capturable chunk.
-    std::uint32_t max_chunk_tokens  = 512;
+    std::uint32_t max_chunk_tokens  = kDefaultDistributedMoeMaxChunkTokens;
     DistributedMoeRouterKind router = DistributedMoeRouterKind::SoftmaxGated;
     DistributedMoeSharedKind shared = DistributedMoeSharedKind::GatedShared;
     MoeBackendPolicy backend_policy = MoeBackendPolicy::Auto;
@@ -86,9 +88,19 @@ struct DistributedMoeLayerInputs {
     ops::SwiGLUWeights shared_weights;        // used when shared != None
 };
 
-// Resolves bounded chunk capacity for a DistributedMoeConfig (<= max_local_tokens).
-[[nodiscard]] std::uint32_t
-distributed_moe_chunk_capacity(const DistributedMoeConfig& cfg) noexcept;
+// Resolves bounded chunk capacity for a token budget (<= max_local_tokens).
+[[nodiscard]] constexpr std::uint32_t distributed_moe_chunk_capacity(
+    std::uint32_t max_local_tokens,
+    std::uint32_t max_chunk_tokens = kDefaultDistributedMoeMaxChunkTokens) noexcept {
+    if (!max_local_tokens) return 0U;
+    if (!max_chunk_tokens) return max_local_tokens;
+    return max_local_tokens < max_chunk_tokens ? max_local_tokens : max_chunk_tokens;
+}
+
+[[nodiscard]] inline std::uint32_t
+distributed_moe_chunk_capacity(const DistributedMoeConfig& cfg) noexcept {
+    return distributed_moe_chunk_capacity(cfg.max_local_tokens, cfg.max_chunk_tokens);
+}
 
 // Resolves effective wire format (BF16 vs per-128-group FP8 E4M3) for DeviceVarlenA2A.
 [[nodiscard]] ops::EpWireFormat

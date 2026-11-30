@@ -145,6 +145,22 @@ CoupledVocabLayout plan_coupled_vocab_layout(std::uint32_t self_rank,
 
 } // namespace
 
+CoupledVocabExecutor::Config CoupledVocabExecutor::make_config(std::uint32_t hidden,
+                                                               std::uint32_t total_vocabulary,
+                                                               std::uint32_t max_slot_columns,
+                                                               std::uint32_t vocab_tp_size) {
+    const auto align =
+        (total_vocabulary >= 128U * vocab_tp_size && total_vocabulary % 128U == 0) ? 128U : 1U;
+    Config cfg;
+    cfg.hidden           = hidden;
+    cfg.total_vocabulary = total_vocabulary;
+    cfg.max_slot_columns = max_slot_columns;
+    cfg.shard_ranges.reserve(vocab_tp_size);
+    for (std::uint32_t r = 0; r < vocab_tp_size; ++r)
+        cfg.shard_ranges.push_back(partition_vocabulary_range(total_vocabulary, vocab_tp_size, r, align));
+    return cfg;
+}
+
 distributed::GroupRequirements
 CoupledVocabExecutor::group_requirements(distributed::GroupId group_id, std::uint32_t self_rank,
                                          const Config& cfg) {

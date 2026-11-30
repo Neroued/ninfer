@@ -94,10 +94,9 @@ std::size_t body(const ModelProfile& p, const ExecutionShape& s, int first, int 
         }
         scratch(a, attention_bytes);
         if (p.local.mtp_ep_size > p.local.size) {
-            const auto max_local = std::min<std::uint32_t>(
+            const auto max_local = moe::distributed_moe_chunk_capacity(
                 static_cast<std::uint32_t>(std::max<std::uint64_t>(
-                    s.prefill_chunk, std::uint64_t(s.max_concurrency) * (s.draft_tokens + 1ULL))),
-                moe::DistributedMoeConfig{}.max_chunk_tokens);
+                    s.prefill_chunk, std::uint64_t(s.max_concurrency) * (s.draft_tokens + 1ULL))));
             const auto max_recv = dimension(std::uint64_t(p.local.mtp_ep_size) * max_local);
             const int local_hi  = std::min<int>(columns, dimension(max_local));
             const int local_lo  = std::min<int>(minimum, local_hi);
@@ -159,11 +158,10 @@ std::size_t body(const ModelProfile& p, const ExecutionShape& s, int first, int 
         else {
             const auto& m = std::get<MoeProfile>(layer.ffn);
             if (p.local.ep_size > p.local.size) {
-                const auto max_local = std::min<std::uint32_t>(
+                const auto max_local = moe::distributed_moe_chunk_capacity(
                     static_cast<std::uint32_t>(std::max<std::uint64_t>(
                         s.prefill_chunk,
-                        std::uint64_t(s.max_concurrency) * (s.draft_tokens + 1ULL))),
-                    moe::DistributedMoeConfig{}.max_chunk_tokens);
+                        std::uint64_t(s.max_concurrency) * (s.draft_tokens + 1ULL))));
                 const auto max_recv = dimension(std::uint64_t(p.local.ep_size) * max_local);
                 const int local_hi  = std::min<int>(columns, dimension(max_local));
                 const int local_lo  = std::min<int>(minimum, local_hi);

@@ -79,6 +79,11 @@ public:
         std::vector<IndexRange> shard_ranges;
     };
 
+    // Builds aligned contiguous vocabulary shard ranges for a coupled `vocab_tp_size` group.
+    [[nodiscard]] static Config make_config(std::uint32_t hidden, std::uint32_t total_vocabulary,
+                                            std::uint32_t max_slot_columns,
+                                            std::uint32_t vocab_tp_size);
+
     [[nodiscard]] static distributed::GroupRequirements
     group_requirements(distributed::GroupId group_id, std::uint32_t self_rank, const Config&);
 

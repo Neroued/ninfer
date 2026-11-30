@@ -91,6 +91,10 @@ struct GroupRequirements {
     }
 };
 
+// Merges `req` into `target` by `req.group` (appending collectives and taking max bounds for peers
+// and variable All-to-All requirements).
+void merge_group_requirements(std::vector<GroupRequirements>& target, GroupRequirements req);
+
 struct CommunicationBudget {
     std::uint32_t max_active_groups_per_rank   = 16;
     std::size_t estimated_bytes_per_nccl_group = 64ULL << 20;

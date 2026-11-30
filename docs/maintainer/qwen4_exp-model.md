@@ -75,9 +75,9 @@ PLE 缓存不属于请求 State，只有卷积历史和真实 token 前沿参与
 | GDN / Sparse GQA | 按完整 heads TP；O 产生局部贡献后归约 |
 | QSA Indexer | 投影、评分、index cache/tail 复制，供本地 GQA 使用 |
 | HC / residual | 复制；消费完整归约结果 |
-| Routed experts | TP2/EP1 时每个 expert 的 intermediate TP；TP2/EP2 时完整 expert EP |
+| Routed experts | TP2/EP1 时每个 expert 的 intermediate TP；TP2/EP2 或跨副本 EP（`ep > tp`）为完整 expert EP（经 `DistributedMoeBackend`） |
 | Router / shared | Router 复制，shared intermediate TP；贡献统一汇合 |
-| Embedding / head | Embedding 复制，head 按词表 TP |
+| Embedding / head | Embedding 复制，head 按 `vocab_tp` 切分（`vocab_tp > tp` 时经 `CoupledVocabExecutor` 候选交换） |
 | PLE / Vision | PLE 表分片；Vision 权重复制、独立编码单元分工 |
 
 EP 保留全局 expert IDs 和 route 系数，不在本地集合重新归一化。TP 的 GU 与 down 沿对应

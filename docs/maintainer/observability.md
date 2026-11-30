@@ -74,7 +74,7 @@ Engine 的 begin/end measurement 和峰值重置在控制 worker 上执行。边
 profiler 并保留原始错误。窗口可以复用自然预热的缓存，不隐式销毁请求之外的运行时资源。
 
 使用方法见[bench](../../bench/README.md)；实现见
-[Engine 测量边界](../../src/runtime/engine/engine_schedule.inl)与
+[Engine 测量边界](../../src/runtime/engine/engine_core.h)与
 [rank 测量](../../src/runtime/executor/measurement.h)。
 
 ## 日志呈现

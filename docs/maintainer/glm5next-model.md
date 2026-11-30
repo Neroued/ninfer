@@ -83,9 +83,9 @@ Raw tail/records 保留 BF16。Prepare 的 FP8 编码消费 FP32 norm/pooling �
 | KDA | Heads TP2，conv/recurrent 分片 |
 | MLA / Indexer | 请求 ADP2；owner 处理完整 attention 并保存该请求的 latent/index history |
 | Dense / shared FFN | Intermediate TP2 |
-| Routed experts | TP2/EP1 为 expert TP；TP2/EP2 为完整 expert EP |
+| Routed experts | TP2/EP1 为 expert TP；TP2/EP2 或跨副本 EP（`ep > tp`）为完整 expert EP（经 `DistributedMoeBackend`） |
 | mHC / residual、embedding、MTP stem | 复制 |
-| Main / draft head | 词表 TP2 |
+| Main / draft head | 词表按 `vocab_tp` 切分（`vocab_tp > tp` 时经 `CoupledVocabExecutor` 候选交换） |
 | DFlash2 | Attention heads、FFN intermediate 与 feature projection 按 TP2 分片；其余小型参数复制 |
 | Vision | 权重复制，按完整 attention segment 分工 |
 

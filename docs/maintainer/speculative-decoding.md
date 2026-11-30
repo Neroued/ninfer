@@ -36,7 +36,7 @@ Greedy 路线按 target argmax 接受。Grammar、penalty 和词表截断在各�
 `W = 1` 普通 Decode 的 target 全支持集 top-1 概率 `p_top1` 为旁路后的下一轮提供唤醒信号，
 低熵转变可直接进入估计，省去周期性强制探测。TP 词表分片通过 AllGather 汇合各 shard 的
 FP32 最大分数与相对该最大值的 log-sum-exp，得到全词表域的 `p_top1` 和 MTP draft head 的
-top-1 置信度，精度遵循[词表 Op](../../include/ninfer/ops/vocabulary.h)合同。MTP 实际 proposal 为
+top-1 置信度，精度遵循[采样与词表 Op](../../include/ninfer/ops/sampling.h)合同。MTP 实际 proposal 为
 argmax 的 one-hot 分布，DFlash2 的 `q(d)` 由候选路径条件分布给出。
 
 Qwen3.5 MoE 的 Adaptive `SplitProposal` 路径（如 CPU expert offload）可在同轮 target forward

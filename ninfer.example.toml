@@ -112,16 +112,32 @@ kind = "none" # none / grammar / json_object / json_schema / regex / choice
 # control_port = 0
 # connect_timeout = "60s"
 # shutdown_timeout = "30s"
+# communication_policy = "auto" # auto / nccl / native
+# control_transport = "auto" # auto / tcp / shm
+# moe_backend = "auto" # auto / varlen_a2a / dense_ag_rs (or registered backend name)
 # [distributed.parallel]
 # tp = 2
-# ep = 1 # 1: expert TP; 2: whole-expert EP when tp = 2.
-# dp = 1 # Independent model replicas; current model deployments use 1.
+# ep = 1 # ep | (dp * tp); ep > tp couples (ep / tp) DP replicas.
+# dp = 1 # Model replicas (world_size = dp * pp * tp).
 # pp = 1
-# adp = 1 # Flash Next: 1; GLM TP2 deployment: 2 (attention DP).
+# adp = 1 # Intra-replica Attention DP (adp | tp); 1 when tp = 1.
+# vocab_tp = 0 # 0 derives from tp; explicit vocab_tp | max(tp, ep).
+# mtp_expert_policy = "auto" # auto / replica-local / coupled-domain
+# stage_layers = [] # Optional explicit layer counts per PP stage.
+# [distributed.scheduler]
+# graph_pad_skew_threshold = 2.0
+# cross_replica_prefill_budget = 0
+# max_consecutive_prefill_steps = 4
+# max_prefill_wait_steps = 4
+# allow_cross_replica_hybrid_moe = false
+# enable_decode_lookahead = false
+# worker_active_spin_polls = 64
+# worker_active_poll_us = 50
 # [[distributed.nodes]]
 # id = 0
 # worker = "/opt/ninfer/build/dgx-spark-release/apps/ninfer-worker"
 # artifact = "/srv/models/qwen3_8_flash_next.ninfer"
+# interconnect_domain = 0
 # Optional Native RDMA selection; use comma-separated local HCA names.
 # environment = { NINFER_COMM_HCA = "your-rdma-device" }
 # [[distributed.nodes]]
@@ -129,16 +145,21 @@ kind = "none" # none / grammar / json_object / json_schema / regex / choice
 # ssh = "user@192.0.2.11"
 # worker = "/opt/ninfer/build/dgx-spark-release/apps/ninfer-worker"
 # artifact = "/srv/models/qwen3_8_flash_next.ninfer"
+# interconnect_domain = 0
 # Optional Native RDMA selection; use comma-separated local HCA names.
 # environment = { NINFER_COMM_HCA = "your-rdma-device" }
 # [[distributed.ranks]]
 # rank = 0
 # node = 0
 # device = 0
+# fabric_domain_id = 0
+# local_clique_id = 0
 # [[distributed.ranks]]
 # rank = 1
 # node = 1
 # device = 0
+# fabric_domain_id = 0
+# local_clique_id = 0
 
 [observability]
 # Optional CUDA stream timing; no extra synchronization.

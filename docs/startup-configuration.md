@@ -247,31 +247,37 @@ Distributed settings are TOML fields; there are no `--tp`/`--ep` command-line al
 | `distributed.control_port` | 0..65535 / 0 | Control listener; zero selects a free port |
 | `distributed.connect_timeout` | Positive duration / `60s` | Worker connection timeout |
 | `distributed.shutdown_timeout` | Positive duration / `30s` | Worker shutdown timeout |
-| `distributed.parallel.tp` | Positive integer / 1 | Tensor parallel size |
-| `distributed.parallel.ep` | Positive integer / 1 | Expert parallel size; 1 with TP2 selects expert TP |
-| `distributed.parallel.adp` | Positive integer / 1 | Attention DP within the execution group |
-| `distributed.parallel.dp` | Positive integer / 1 | Independent model replicas; current models require 1 |
-| `distributed.parallel.pp` | Positive integer / 1 | Pipeline parallel size; current models require 1 |
+| `distributed.communication_policy` | `auto/nccl/native` / `auto` | Data-plane collective backend selection |
+| `distributed.control_transport` | `auto/tcp/shm` / `auto` | Control channel policy (`auto` uses SHM for local ranks and TCP for remote ranks) |
+| `distributed.moe_backend` | `auto/varlen_a2a/dense_ag_rs` or registered name / `auto` | Distributed MoE backend selection override (`auto` uses fabric profile) |
+| `distributed.parallel.tp` | Positive integer / 1 | Tensor parallel size per replica |
+| `distributed.parallel.ep` | Positive integer / 1 | Expert parallel size (`ep \| dp * tp`); `ep > tp` couples `ep / tp` DP replicas |
+| `distributed.parallel.adp` | Positive integer / 1 | Intra-replica Attention DP (`adp \| tp`; must be 1 when `tp = 1`) |
+| `distributed.parallel.dp` | Positive integer / 1 | Model replicas (`world_size = dp * pp * tp`) |
+| `distributed.parallel.pp` | Positive integer / 1 | Pipeline parallel stages |
+| `distributed.parallel.vocab_tp` | Nonnegative integer / 0 | Vocabulary head parallel size; 0 derives from `tp`, explicit `vocab_tp \| max(tp, ep)` |
+| `distributed.parallel.mtp_expert_policy` | `auto/replica-local/coupled-domain` / `auto` | MTP routed-expert sharding scope under coupled EP |
+| `distributed.parallel.stage_layers` | Array of positive integers / `[]` | Optional explicit layer counts per PP stage |
+| `distributed.routing.*` | Float parameters | Optional `ClusterRouter` prefix/load/pressure cost weights |
+| `distributed.scheduler.*` | Policy parameters | Domain planner & worker loop controls (`graph_pad_skew_threshold`, `cross_replica_prefill_budget`, `max_consecutive_prefill_steps`, `max_prefill_wait_steps`, `allow_cross_replica_hybrid_moe`, `enable_decode_lookahead`, `worker_active_spin_polls`, `worker_active_poll_us`) |
 | `distributed.nodes[].id` | Required unique ID | Node identity |
 | `distributed.nodes[].ssh` | SSH destination | Required for remote nodes; omitted for the coordinator node |
 | `distributed.nodes[].worker` | Required absolute path | Product `ninfer-worker` on that node |
 | `distributed.nodes[].artifact` | Required absolute path | Artifact entry on that node |
+| `distributed.nodes[].interconnect_domain` | Nonnegative integer / 0 | Optional interconnect domain grouping |
 | `distributed.nodes[].environment` | String-to-string table / empty | Worker environment, including Native RDMA or NCCL network selection |
 | `distributed.ranks[].rank` | Required unique integer | Global rank; contiguous from 0 |
 | `distributed.ranks[].node` | Required node ID | Hosting node |
 | `distributed.ranks[].device` | Nonnegative integer / 0 | CUDA ordinal on that node |
+| `distributed.ranks[].fabric_domain_id` | Nonnegative integer / 0 | Optional intra-node high-speed fabric domain ID |
+| `distributed.ranks[].local_clique_id` | Nonnegative integer / 0 | Optional direct-connected local clique ID |
 
-Current dual-Spark placements:
-
-| Model | TP | EP | ADP |
-|---|---:|---:|---:|
-| Flash Next | 2 | 1 or 2 | 1 |
-| GLM5Next | 2 | 1 or 2 | 2 |
-
-With `ep = 1`, each rank holds the TP shard of every expert. With `ep = 2`, ranks own different
-whole experts while other TP partitions remain. GLM attention DP places each request's MLA history
-on an attention owner within the same model execution group; it is not an independent model replica.
-The concurrency setting is the group-wide active-request limit.
+Common dual-Spark placements include intra-replica `tp = 2` (`dp = 1`, `ep = 1|2`, GLM `adp = 2`) and
+coupled multi-replica `dp = 2, tp = 1, ep = 2, vocab_tp = 2` (`adp = 1`). With `ep = 1` and `tp = 2`,
+each rank holds the TP shard of every expert; with `ep > 1`, ranks own whole experts. GLM attention DP
+places each request's MLA history on an attention owner within a TP replica (`adp | tp`), whereas `dp > 1`
+runs independent replicas coordinated by `ClusterRouter` and `ExecutionDomain`.
+`max_concurrency` applies per replica.
 
 Communication preparation selects routes from the declared operations, payload ranges and the
 capabilities shared by the participating ranks. Two-rank Spark groups prefer Native RDMA;

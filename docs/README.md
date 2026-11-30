@@ -31,7 +31,7 @@ Published artifact downloads are listed in the [project README](../README.md).
 |---|---|
 | [Engine architecture](maintainer/engine-architecture.md) | 所有权、启动预算、请求与执行事务、提交和退役 |
 | [Concurrent execution](maintainer/concurrent-execution.md) | 驻留容量、逻辑成员、Graph 桶、ADP 行映射与 padding |
-| [Distributed execution](maintainer/distributed-execution.md) | 集中调度、rank 准备、控制与数据通信、完整完成与失败 |
+| [Distributed execution](maintainer/distributed-execution.md) | 多副本执行域、集群路由、控制面（SHM/TCP）、分布式 MoE/词表与通信 |
 | [Context management](maintainer/context-management.md) | KV/State 统一容量、身份、预留、前缀策略、ADP 与恢复 |
 | [Frontend](maintainer/frontend.md) | 模型策略与共享文本/媒体基础、输入身份、输出与 grammar 事务 |
 | [Weights and loading](maintainer/weights-and-loading.md) | 表示、绑定、转换、保值分片物化与 backing |
@@ -56,6 +56,5 @@ Published artifact downloads are listed in the [project README](../README.md).
 
 [未完成事项](issue-checklist.md)保留待处理问题与 MLA 性能工作。
 Qwen4-27B 的[架构与量化](designs/qwen4-27b-rtx5090.md)保留独立预研的几何假设与表示选择。
-Inkling-2-Mini 的[扩展 Op 规范](designs/inkling2-extended-ops-rtx5090.md)、[新增 Op 规范](designs/inkling2-new-ops-rtx5090.md)与[整模接入方案](designs/inkling2-model-integration-rtx5090.md)保留 RTX 5090 算子合同与接入设计记录；已实现的架构说明见 [Inkling2](maintainer/inkling2-model.md)。
 
 Qwen3.8-Flash-Next 使用 Qwen4Exp；Qwen3.8-27B 使用 Qwen3.5；Inkling-2-Mini 使用 Inkling2。

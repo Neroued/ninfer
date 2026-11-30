@@ -28,7 +28,8 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
                                  DeviceContext& d, const StartupObserver& observer,
                                  StageParallelBindings binding)
     : parameters(p), device(d), cuda(d.execution_view()),
-      resources(p, std::move(plan), d, observer, binding.expert, binding.pp_prev, binding.pp_next),
+      resources(p, std::move(plan), d, observer, binding.expert, binding.pp_prev, binding.pp_next,
+                binding.vocabulary.group),
       ple_inputs(d), ple_ready(d), draft_copied(d),
       draft_output(resources.plan.pinned_draft_bytes), shape(resources.plan.shape),
       gpu_timer(d, shape.gpu_timing), context_done(d),
@@ -47,11 +48,6 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
              parameters.profile->local.vocab_tp_size == parameters.profile->local.size &&
              parameters.profile->local.vocab_tp_size > 1)
         vocab_parallel.emplace(binding.tensor);
-    if (parameters.profile->local.vocab_tp_size > parameters.profile->local.size &&
-        parameters.profile->local.owns_head)
-        throw std::invalid_argument(
-            "Qwen4Exp runtime execution does not yet wire cross-replica CoupledVocabExecutor "
-            "lockstep into Prefill/Decision/ZeroSource head paths (use vocab_tp <= tp)");
     if (binding.expert) expert_parallel.emplace(ParallelBinding{binding.expert});
     if (resources.ple_prepare) host_ple = std::make_unique<PlePipeline>(resources, d);
     const auto& local = parameters.profile->local;

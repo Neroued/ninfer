@@ -70,6 +70,10 @@ struct ComputeFrame {
     std::uint32_t zero_source_rounds = 1;
     std::uint32_t mtp_rounds         = 0;
     std::uint32_t mtp_max_tokens     = 0;
+    std::uint32_t vocab_slot_cols    = 0;
+    std::uint8_t vocab_mode          = 0;
+    bool head_ready                  = false;
+    Tensor slow_full_logits;
     std::uint64_t pp_sequence = 0;
     std::optional<distributed::PpStageLink::Transfer> pp_recv_transfer;
     std::optional<distributed::PpStageLink::Transfer> pp_send_transfer;
@@ -208,11 +212,18 @@ public:
     void draft_forward(std::uint32_t step, std::int32_t batch, std::uint32_t visible,
                        const execution::QsaSubmit& = {}, std::uint32_t max_peer_tokens = 0);
     void run_mtp_zero_source(std::uint32_t rounds, std::uint32_t max_peer_tokens);
+    void run_vocab_zero_source(std::uint32_t slot_cols, std::uint8_t mode);
+    void project_head_coupled(Tensor hidden, std::int32_t width, std::int32_t rows,
+                              std::uint32_t slot_cols, std::uint8_t mode,
+                              Tensor* slow_full_logits_out = nullptr);
+    void project_prefill_coupled(ComputeFrame&);
     void install_decode(std::int32_t batch, std::uint32_t frame_slot = 0U);
     [[nodiscard]] Tensor draft_proposals(std::int32_t batch);
     [[nodiscard]] Tensor draft_output_ids(std::uint32_t step, std::int32_t batch);
-    void sample_forward(std::int32_t batch, bool first_token);
-    void accept_forward(std::int32_t batch, std::int32_t width);
+    void sample_forward(std::int32_t batch, bool first_token, std::uint8_t vocab_mode = 0,
+                        const Tensor* slow_full_logits = nullptr);
+    void accept_forward(std::int32_t batch, std::int32_t width,
+                        const Tensor* slow_full_logits = nullptr);
     [[nodiscard]] Vocabulary vocabulary();
     void copy_sample_result(std::int32_t batch, bool verify, bool first_token = false,
                             std::uint32_t frame_slot = 0U);

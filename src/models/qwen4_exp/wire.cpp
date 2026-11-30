@@ -103,6 +103,8 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings&, std
                 out.u32(v.domain_max_tokens);
                 out.u32(v.mtp_rounds);
                 out.u32(v.mtp_max_tokens);
+                out.u32(v.vocab_slot_cols);
+                out.u8(v.vocab_mode);
                 encode_rows(out, v.rows, rank);
                 out.boolean(static_cast<bool>(v.speculative));
                 if (v.speculative) encode_route(out, *v.speculative);
@@ -127,6 +129,8 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings&, std
                 out.u32(v.domain_max_tokens);
                 out.u32(v.mtp_rounds);
                 out.u32(v.mtp_max_tokens);
+                out.u32(v.vocab_slot_cols);
+                out.u8(v.vocab_mode);
                 encode_rows(out, v.rows, rank);
                 encode_int32_vec<std::uint32_t>(out, v.draft_extents);
                 encode_route(out, *v.speculative);
@@ -154,6 +158,8 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings&, std
                 out.u32(v.rounds);
                 out.u32(v.mtp_rounds);
                 out.u32(v.mtp_max_tokens);
+                out.u32(v.vocab_slot_cols);
+                out.u8(v.vocab_mode);
             }
         },
         work.operation);
@@ -173,6 +179,8 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         v.domain_max_tokens = in.u32();
         v.mtp_rounds        = in.u32();
         v.mtp_max_tokens    = in.u32();
+        v.vocab_slot_cols   = in.u32();
+        v.vocab_mode        = in.u8();
         v.rows              = decode_rows(in, rank);
         if (in.boolean()) v.speculative = decode_route(in, v.shape, v.rows.size());
         if (in.boolean()) {
@@ -191,15 +199,19 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
     }
     case 2: {
         const PhysicalBatchShape shape{in.u32(), in.u32()};
-        const bool allow_graph             = in.boolean();
-        const std::uint32_t dom_max_tokens = in.u32();
-        const std::uint32_t mtp_rounds     = in.u32();
-        const std::uint32_t mtp_max_tokens = in.u32();
+        const bool allow_graph              = in.boolean();
+        const std::uint32_t dom_max_tokens  = in.u32();
+        const std::uint32_t mtp_rounds      = in.u32();
+        const std::uint32_t mtp_max_tokens  = in.u32();
+        const std::uint32_t vocab_slot_cols = in.u32();
+        const std::uint8_t vocab_mode       = in.u8();
         MtpWork v{decode_rows(in, rank), decode_int32_vec<std::uint32_t>(in), shape};
         v.allow_graph       = allow_graph;
         v.domain_max_tokens = dom_max_tokens;
         v.mtp_rounds        = mtp_rounds;
         v.mtp_max_tokens    = mtp_max_tokens;
+        v.vocab_slot_cols   = vocab_slot_cols;
+        v.vocab_mode        = vocab_mode;
         std::uint64_t positions = v.rows.size();
         for (auto n : v.draft_extents) positions += n;
         v.speculative  = decode_route(in, shape, positions);
@@ -235,6 +247,8 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         v.rounds            = std::max<std::uint32_t>(1U, in.u32());
         v.mtp_rounds        = in.u32();
         v.mtp_max_tokens    = in.u32();
+        v.vocab_slot_cols   = in.u32();
+        v.vocab_mode        = in.u8();
         work.operation      = v;
         break;
     }

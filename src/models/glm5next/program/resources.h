@@ -17,7 +17,8 @@ struct ContextCommunication {
 class Resources {
 public:
     Resources(ExecutionPlan, DeviceContext&, ContextCommunication = {},
-              const distributed::Group* expert = nullptr);
+              const distributed::Group* expert = nullptr,
+              const distributed::Group* vocab  = nullptr);
     ~Resources();
     Resources(const Resources&)            = delete;
     Resources& operator=(const Resources&) = delete;
@@ -59,6 +60,7 @@ public:
     std::unique_ptr<context::ContextStorage> context;
     std::unique_ptr<context::ContextMigration> compute_actions, context_actions;
     std::unique_ptr<moe::DistributedMoeBackend> distributed_moe;
+    std::unique_ptr<CoupledVocabExecutor> coupled_vocab;
 
     struct Replay {
         KdaReplayRecords records;

@@ -104,11 +104,11 @@ const CommunicationGraphWork* ProposalBody::select(DecodeGraphExecutable& execut
 void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
                            GraphPreparation& preparation, const ResidentTargetCapture& capture,
                            const ProposalCapture* proposal, bool gate_steps,
-                           ParallelExecution* extra_parallel) {
+                           std::span<ParallelExecution* const> extra_parallels) {
     const auto cuda   = device.execution_view();
     const auto stream = cuda.stream();
     parallel_         = parallel;
-    extra_parallel_   = extra_parallel;
+    extra_parallels_.assign(extra_parallels.begin(), extra_parallels.end());
     if (proposal) proposal_.emplace(device, *proposal);
     main_sites_ = prepare_readouts(cuda, capture.readouts);
     if (capture.handoff) handoff_.emplace(cuda, capture.handoff);
@@ -132,7 +132,7 @@ void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
             });
             if (capture.decision) decision_.capture(stream, capture.decision);
         },
-        parallel, extra_parallel);
+        parallel, extra_parallels_);
     if (handoff_ && !handoff_->appended())
         throw std::logic_error("target handoff was not recorded");
     if (proposal_) proposal_->finish(graph_.communication);
@@ -153,7 +153,7 @@ void ResidentBody::start(CudaExecutionView cuda, const TargetReplay& replay,
     head_.set_enabled(executable, replay.head);
     readback_.set_enabled(executable, replay.readback || replay.proposal.readback);
     decision_.set_enabled(executable, replay.decision);
-    graph_.launch(cuda, parallel_, work, extra_parallel_);
+    graph_.launch(cuda, parallel_, work, extra_parallels_);
 }
 
 void OffloadedLayeredBody::prepare(CudaExecutionView cuda, ParallelExecution* parallel,
@@ -287,7 +287,8 @@ void OffloadedLayeredBody::cancel() {
 void TargetGraphBody::prepare(DeviceContext& device, ParallelExecution* parallel,
                               GraphPreparation& preparation, moe::Schedule* schedule,
                               const TargetCapture& capture, const ProposalCapture* fused,
-                              bool gate_steps, ParallelExecution* extra_parallel) {
+                              bool gate_steps,
+                              std::span<ParallelExecution* const> extra_parallels) {
     if (schedule) {
         if (fused) throw std::logic_error("offloaded target cannot capture a fused proposal");
         body_.emplace<OffloadedLayeredBody>().prepare(device.execution_view(), parallel,
@@ -296,7 +297,7 @@ void TargetGraphBody::prepare(DeviceContext& device, ParallelExecution* parallel
     } else {
         body_.emplace<ResidentBody>().prepare(device, parallel, preparation,
                                               std::get<ResidentTargetCapture>(capture), fused,
-                                              gate_steps, extra_parallel);
+                                              gate_steps, extra_parallels);
     }
 }
 

@@ -53,6 +53,10 @@ void control_layout(LayoutBuilder& b, FrameLayout& out, PhysicalBatchShape shape
         out.sampling =
             tensor(DType::I32, {sizeof(ops::SamplingConfig) / sizeof(std::int32_t), global_rows},
                    "sampling configuration");
+    if (out.sanitized_sampling)
+        out.sanitized_sampling =
+            tensor(DType::I32, {sizeof(ops::SamplingConfig) / sizeof(std::int32_t), global_rows},
+                   "sanitized sampling configuration");
     auto& local               = out.attention;
     local.to_global           = locals();
     local.from_gather         = rows();
@@ -167,7 +171,10 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
     if (p.mtp || p.draft) out.speculative.emplace();
     if (p.draft) out.dflash.emplace();
     if (p.mtp) out.mtp.emplace();
-    if (s.purpose == EnginePurpose::Generation) out.sampling.emplace();
+    if (s.purpose == EnginePurpose::Generation) {
+        out.sampling.emplace();
+        if (p.local.vocab_tp_size > p.local.size) out.sanitized_sampling.emplace();
+    }
     control_layout(b, out, {s.max_concurrency, s.max_concurrency}, width);
     auto& local            = out.attention;
     const auto local_batch = [&](BatchLayout& io, int n, TensorRegion tables) {

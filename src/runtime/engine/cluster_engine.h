@@ -79,6 +79,7 @@ public:
             const auto failure_domain_id = reps.front()->failure_domain_id;
             const bool coupled_ep        = reps.size() > 1 && reps.front()->coupled_ep;
             const bool coupled_mtp_ep    = coupled_ep && reps.front()->coupled_mtp_ep;
+            const bool coupled_vocab     = coupled_ep && reps.front()->coupled_vocab;
             const auto pp_size           = reps.front()->pp_size;
 
             std::vector<std::unique_ptr<ReplicaCore>> domain_replicas;
@@ -141,6 +142,7 @@ public:
             cfg.planner.pp_size        = pp_size;
             cfg.planner.coupled_ep     = coupled_ep;
             cfg.planner.coupled_mtp_ep = coupled_mtp_ep;
+            cfg.planner.coupled_vocab  = coupled_vocab;
             if (options.deployment) {
                 const auto& sc = options.deployment->scheduler;
                 cfg.planner.graph_pad_skew_threshold      = sc.graph_pad_skew_threshold;

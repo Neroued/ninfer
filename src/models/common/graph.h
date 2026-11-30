@@ -4,19 +4,22 @@
 #include "models/common/parallel_execution.h"
 #include "models/common/graph_preparation.h"
 
+#include <span>
+#include <vector>
+
 namespace ninfer::models {
 
 struct GraphSegment {
     CommunicationGraphWork communication;
-    CommunicationGraphWork extra_communication;
+    std::vector<CommunicationGraphWork> extra_communications;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
 
     void prepare(CudaExecutionView, const std::function<void()>&, ParallelExecution* = nullptr,
-                 ParallelExecution* extra_parallel = nullptr);
+                 std::span<ParallelExecution* const> extra_parallels = {});
     void launch(CudaExecutionView, ParallelExecution* = nullptr,
                 const CommunicationGraphWork* replay_work = nullptr,
-                ParallelExecution* extra_parallel = nullptr);
+                std::span<ParallelExecution* const> extra_parallels = {});
 };
 
 // One active prefix of serial MTP steps in a fused round.

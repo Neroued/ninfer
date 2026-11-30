@@ -326,6 +326,8 @@ struct Qwen4SessionTraits {
         forward.domain_max_tokens = hints.domain_max_tokens;
         forward.mtp_rounds        = hints.mtp_rounds;
         forward.mtp_max_tokens    = hints.mtp_max_tokens;
+        forward.vocab_slot_cols   = hints.vocab_slot_cols;
+        forward.vocab_mode        = hints.vocab_mode;
         if (single_seq)
             forward.prefetch =
                 ple_prefetch(p, *single_seq, end, single_seq->request->summary.prompt_tokens);
@@ -382,6 +384,8 @@ struct Qwen4SessionTraits {
             mtp.domain_max_tokens = selection.domain_max_tokens;
             mtp.mtp_rounds        = selection.mtp_rounds;
             mtp.mtp_max_tokens    = selection.mtp_max_tokens;
+            mtp.vocab_slot_cols   = selection.vocab_slot_cols;
+            mtp.vocab_mode        = selection.vocab_mode;
             work.operation        = std::move(mtp);
         } else {
             ForwardWork ordinary;
@@ -394,6 +398,8 @@ struct Qwen4SessionTraits {
             ordinary.domain_max_tokens = selection.domain_max_tokens;
             ordinary.mtp_rounds        = selection.mtp_rounds;
             ordinary.mtp_max_tokens    = selection.mtp_max_tokens;
+            ordinary.vocab_slot_cols   = selection.vocab_slot_cols;
+            ordinary.vocab_mode        = selection.vocab_mode;
             work.operation             = std::move(ordinary);
         }
         return work;
@@ -411,10 +417,13 @@ struct Qwen4SessionTraits {
 
     static Work make_zero_source_work(bool auto_retire, std::uint32_t domain_max_tokens,
                                       std::uint32_t rounds = 1, std::uint32_t mtp_rounds = 0,
-                                      std::uint32_t mtp_max_tokens = 0) {
+                                      std::uint32_t mtp_max_tokens = 0,
+                                      std::uint32_t vocab_slot_cols = 0,
+                                      std::uint8_t vocab_mode = 0) {
         Work work;
-        work.operation =
-            ZeroSourceWork{auto_retire, {}, domain_max_tokens, rounds, mtp_rounds, mtp_max_tokens};
+        work.operation = ZeroSourceWork{auto_retire,     {},         domain_max_tokens,
+                                        rounds,          mtp_rounds, mtp_max_tokens,
+                                        vocab_slot_cols, vocab_mode};
         return work;
     }
 

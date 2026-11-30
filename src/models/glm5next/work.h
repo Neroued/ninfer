@@ -51,6 +51,8 @@ struct ForwardWork {
     std::uint32_t domain_max_tokens = 0;
     std::uint32_t mtp_rounds        = 0;
     std::uint32_t mtp_max_tokens    = 0;
+    std::uint32_t vocab_slot_cols   = 0;
+    std::uint8_t vocab_mode         = 0;
 };
 
 struct SpeculativeWork {
@@ -62,6 +64,8 @@ struct SpeculativeWork {
     std::uint32_t domain_max_tokens = 0;
     std::uint32_t mtp_rounds        = 0;
     std::uint32_t mtp_max_tokens    = 0;
+    std::uint32_t vocab_slot_cols   = 0;
+    std::uint8_t vocab_mode         = 0;
 };
 
 struct ResidencyBinding {
@@ -88,6 +92,8 @@ struct ZeroSourceWork {
     std::uint32_t rounds            = 1;
     std::uint32_t mtp_rounds        = 0;
     std::uint32_t mtp_max_tokens    = 0;
+    std::uint32_t vocab_slot_cols   = 0;
+    std::uint8_t vocab_mode         = 0;
 };
 
 struct Work {

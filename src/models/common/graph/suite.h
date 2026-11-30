@@ -33,7 +33,8 @@ class DecodeGraphSuite {
 public:
     DecodeGraphSuite(DeviceContext&, MemoryArena&, SpeculativeBackend, bool proposal_handoff,
                      ParallelExecution* = nullptr, moe::Schedule* = nullptr,
-                     ParallelExecution* extra_parallel = nullptr);
+                     ParallelExecution* extra_parallel   = nullptr,
+                     ParallelExecution* extra_parallel_2 = nullptr);
 
     // Run one pass with the Program's staged backing. The Program can recreate that backing
     // between Warmup and Capture as part of distributed startup calibration.
@@ -85,7 +86,7 @@ private:
     DeviceContext& device_;
     MemoryArena& workspace_;
     ParallelExecution* parallel_;
-    ParallelExecution* extra_parallel_;
+    std::vector<ParallelExecution*> extra_parallels_;
     moe::Schedule* schedule_;
     SpeculativeBackend backend_;
     ProposalTopology topology_;

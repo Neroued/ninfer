@@ -48,10 +48,13 @@ struct ComputeFrame {
     std::uint32_t domain_max_tokens  = 0;
     std::uint32_t mtp_rounds         = 0;
     std::uint32_t mtp_max_tokens     = 0;
+    std::uint32_t vocab_slot_cols    = 0;
+    std::uint8_t vocab_mode          = 0;
     std::vector<float> logprobs;
     execution::BatchView batch;
     Tensor hidden;
     Tensor sampled_hidden;
+    Tensor slow_full_logits;
     GpuExecutionObservation gpu;
     AttentionWorkCounters attention;
     bool sequence = false, timed_prefill = false, counts_pending = false;
@@ -129,6 +132,9 @@ public:
     void forward_packed_prefill(ComputeFrame&, const ForwardWork&, EventQueue&);
     void run_distributed_moe_zero_source(std::uint32_t max_peer_tokens);
     void run_mtp_zero_source(std::uint32_t rounds, std::uint32_t max_peer_tokens);
+    void run_vocab_zero_source(std::uint32_t slot_cols, std::uint8_t mode);
+    void project_head_coupled(Tensor hidden, int width, int rows, std::uint32_t slot_cols,
+                              std::uint8_t mode, Tensor* slow_full_logits_out = nullptr);
     GraphPreparationSample prepare_graphs(GraphPreparationMode);
     void release_graphs();
     void execute_proposal(const execution::BatchView&, std::span<const std::uint32_t> draft_bounds,
@@ -138,7 +144,9 @@ public:
     void readback_drafts(const Tensor& drafts);
     void prepare_verify_inputs(const execution::BatchView&, const Tensor& drafts);
     void execute_target(const execution::BatchView&, bool head, bool forced_control = false,
-                        std::optional<std::uint32_t> domain_max_tokens = {});
+                        std::optional<std::uint32_t> domain_max_tokens = {},
+                        std::uint32_t vocab_slot_cols = 0, std::uint8_t vocab_mode = 0,
+                        Tensor* slow_full_logits_out = nullptr);
     void begin_target(const execution::BatchView&, bool capture);
     [[nodiscard]] Tensor target_hidden(const execution::BatchView&);
     [[nodiscard]] execution::StateUpdate target_update(int width);
@@ -159,9 +167,10 @@ public:
                       const execution::MlaSubmit&                  = {},
                       std::optional<std::uint32_t> domain_max_tokens = {});
     void project_head(Tensor hidden);
-    void accept_mtp(int rows, int width);
+    void accept_mtp(int rows, int width, const Tensor* slow_full_logits = nullptr);
     void accept_dflash(int rows, int width, int head_columns);
-    void accept_speculative(int rows, int width, int head_columns);
+    void accept_speculative(int rows, int width, int head_columns,
+                            const Tensor* slow_full_logits = nullptr);
     [[nodiscard]] execution::DFlashRun dflash_run(int rows, ops::ContextBucket, int head_columns);
     void dflash_forward(int rows, ops::ContextBucket, int head_columns,
                         const execution::DraftSubmit& = {});
@@ -194,7 +203,8 @@ public:
     void finish_forward(ComputeFrame&);
     void request_decision(ComputeFrame&, EventQueue&);
     void decide(ComputeFrame&, EventQueue&);
-    void sample(std::int32_t rows, SampleKind);
+    void sample(std::int32_t rows, SampleKind, std::uint8_t vocab_mode = 0,
+                const Tensor* slow_full_logits = nullptr);
     void score(ComputeFrame&);
     void result(ComputeFrame&);
     void prepare_inputs(ComputeFrame&, std::span<const WorkRow>, const BatchPlan&,

@@ -76,6 +76,15 @@ void GraphInputs::prepare() {
     const auto target = r.tensor(*buffers.sampling);
     copy_bytes({target.data, target.bytes(), owner_.cuda.device()},
                {configs.data(), configs.size() * sizeof(configs[0]), Device::cpu()}, owner_.cuda);
+    if (buffers.sanitized_sampling) {
+        std::vector<ops::SamplingConfig> sanitized(
+            owner_.shape.max_concurrency,
+            ops::SamplingConfig{.temperature = 1.0f, .top_k = Vocabulary::candidates, .top_p = 1.0f});
+        const auto starget = r.tensor(*buffers.sanitized_sampling);
+        copy_bytes({starget.data, starget.bytes(), owner_.cuda.device()},
+                   {sanitized.data(), sanitized.size() * sizeof(sanitized[0]), Device::cpu()},
+                   owner_.cuda);
+    }
 }
 
 GraphInputs::~GraphInputs() {
@@ -149,6 +158,14 @@ void GraphInputs::batch(execution::BatchView call, std::uint32_t visible) {
     const auto target = owner_.resources.tensor(*buffers.sampling);
     copy_bytes({target.data, target.bytes(), owner_.cuda.device()},
                {configs.data(), configs.size() * sizeof(configs[0]), Device::cpu()}, owner_.cuda);
+    if (buffers.sanitized_sampling) {
+        std::vector<ops::SamplingConfig> sanitized(
+            b, ops::SamplingConfig{.temperature = 1.0f, .top_k = Vocabulary::candidates, .top_p = 1.0f});
+        const auto starget = owner_.resources.tensor(*buffers.sanitized_sampling);
+        copy_bytes({starget.data, starget.bytes(), owner_.cuda.device()},
+                   {sanitized.data(), sanitized.size() * sizeof(sanitized[0]), Device::cpu()},
+                   owner_.cuda);
+    }
     const auto& io = buffers.batch;
     std::vector<std::int32_t> slots(b, -1), sampling_positions(b), extents(b);
     for (std::uint32_t row = 0; row < live; ++row) {

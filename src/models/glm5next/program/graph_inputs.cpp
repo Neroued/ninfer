@@ -166,6 +166,11 @@ void GraphInputs::set(int g, int c, int width, int depth) {
         for (const auto& step : io.mtp->draft_steps) p.fill_local_metadata(step, 1, c);
     auto* configs = static_cast<ops::SamplingConfig*>(p.host(*io.sampling).data);
     for (int j = 0; j < g; ++j) configs[j] = {.temperature = 0, .top_k = 1, .top_p = 1};
+    if (io.sanitized_sampling) {
+        auto* sanitized = static_cast<ops::SamplingConfig*>(p.host(*io.sanitized_sampling).data);
+        for (int j = 0; j < g; ++j)
+            sanitized[j] = {.temperature = 1.0f, .top_k = Vocabulary::candidates, .top_p = 1.0f};
+    }
     p.upload_region(io.ingress, io.ingress.bytes);
     p.upload_region(io.commit_ingress, io.commit_ingress.bytes);
 }

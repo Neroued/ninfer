@@ -139,6 +139,14 @@ void RankProgramImpl::prepare_inputs(ComputeFrame& f, std::span<const WorkRow> r
     if (layout.sampling) {
         auto* configs = static_cast<ops::SamplingConfig*>(host(*layout.sampling).data);
         std::fill_n(configs, b, ops::SamplingConfig{.temperature = 0, .top_k = 1, .top_p = 1});
+        if (layout.sanitized_sampling) {
+            auto* sanitized =
+                static_cast<ops::SamplingConfig*>(host(*layout.sanitized_sampling).data);
+            std::fill_n(sanitized, b,
+                        ops::SamplingConfig{.temperature = 1.0f,
+                                            .top_k       = Vocabulary::candidates,
+                                            .top_p       = 1.0f});
+        }
         for (std::size_t i = 0; i < plan.members.size(); ++i)
             set_sampling_config(rows[plan.members[i]], i);
     }
@@ -150,6 +158,8 @@ void RankProgramImpl::prepare_inputs(ComputeFrame& f, std::span<const WorkRow> r
         upload_region(io.attention.valid_columns.region, c * sizeof(int));
         if (layout.sampling)
             upload_region(layout.sampling->region, b * sizeof(ops::SamplingConfig));
+        if (layout.sanitized_sampling)
+            upload_region(layout.sanitized_sampling->region, b * sizeof(ops::SamplingConfig));
     }
     std::uint32_t local_visible = 0;
     for (std::uint32_t j = own.begin; j < own.begin + own.size; ++j)
@@ -179,6 +189,18 @@ void RankProgramImpl::set_sampling_config(const WorkRow& row, int slot) {
         config.mask = {static_cast<const std::uint32_t*>(
                            resources.tensor(*frame.grammar_masks).slice(2, slot, 1).data),
                        dimension((parameters.profile->public_tokens + 31ULL) / 32)};
+    if (frame.sanitized_sampling) {
+        auto& sanitized = static_cast<ops::SamplingConfig*>(host(*frame.sanitized_sampling).data)[slot];
+        sanitized       = {.temperature       = p.temperature > 0.0f ? p.temperature : 1.0f,
+                           .top_k             = Vocabulary::candidates,
+                           .top_p             = 1.0f,
+                           .min_p             = 0.0f,
+                           .presence_penalty  = 0.0f,
+                           .frequency_penalty = 0.0f,
+                           .seed              = 0,
+                           .token_counts      = nullptr,
+                           .mask              = {}};
+    }
 }
 
 ops::RaggedSequenceView RankProgramImpl::upload_ragged(const RaggedLayout& layout, int segments) {
@@ -273,6 +295,8 @@ void RankProgramImpl::prepare_packed_inputs(ComputeFrame& f, const ForwardWork& 
         upload(global.sampling_positions, sampled);
         upload(global.count_slots, sampled);
         upload_region(frame.sampling->region, sampled * sizeof(ops::SamplingConfig));
+        if (frame.sanitized_sampling)
+            upload_region(frame.sanitized_sampling->region, sampled * sizeof(ops::SamplingConfig));
     }
     f.tokens = tokens;
     if (!tokens) return;

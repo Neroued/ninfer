@@ -13,6 +13,7 @@
 #include "models/common/moe/schedule.h"
 #include "models/common/batch.h"
 #include "models/common/speculative/round_plan.h"
+#include "models/common/vocabulary.h"
 
 namespace ninfer::models::qwen4_exp {
 struct PersistentLayout {
@@ -33,6 +34,8 @@ struct ExecutionPlan {
     std::shared_ptr<const moe::Plan> moe;
     std::optional<moe::DistributedMoeConfig> distributed_moe;
     moe::DistributedMoeMemory distributed_moe_memory{};
+    std::optional<CoupledVocabConfig> coupled_vocab;
+    std::size_t coupled_vocab_device_bytes = 0;
     ple::disk::PrepareOptions ple;
     ple::UploadMemory ple_upload{};
     std::size_t pinned_output_bytes        = 0;

@@ -1,5 +1,6 @@
 #include "models/common/moe/dispatch_policy.h"
 #include "models/common/moe/distributed_moe.h"
+#include "models/common/vocabulary.h"
 #include "reference_backend.h"
 
 #include <algorithm>
@@ -441,6 +442,44 @@ void test_wave_b_backend_selection_chunking_tbo_and_wire_policy() {
 #endif
 }
 
+void test_coupled_vocab_candidate_first_budget() {
+#if NINFER_ENABLE_DISTRIBUTED
+    // GLM-5.3-Flash DP8+TP1+EP8+Vocab_TP8 (V=154880, H=4096, B=16, width=4 -> slot_cols=64).
+    const auto cfg = CoupledVocabExecutor::make_config(4096, 154880, 64, 8, 154880);
+    require(cfg.shard_ranges.size() == 8 && cfg.token_domain == 154880,
+            "CoupledVocabExecutor 8-way config shard count and token_domain");
+
+    const auto req = CoupledVocabExecutor::group_requirements({9}, 0, cfg);
+    require(req.collectives.size() == 2 &&
+                req.collectives[0].operation == ninfer::distributed::Collective::AllGather &&
+                req.collectives[0].dtype == ninfer::DType::BF16 &&
+                req.collectives[1].operation == ninfer::distributed::Collective::AllGather &&
+                req.collectives[1].dtype == ninfer::DType::U64,
+            "Candidate-First CoupledVocab requires BF16 hidden AG + U64 sanitized SamplingConfig AG");
+    require(req.peers.size() == 7, "8-way vocab_tp declares 7 peer links");
+    // Old raw-logits A2A declared V_local * 64 * 2 = 2,478,080 B/peer (~17.35 MB total).
+    // Candidate-First + 1-col slow fallback caps peer requirement at max(21*64*8, V_local*2) = 38,720 B!
+    const std::size_t old_raw_peer_bytes = std::size_t(cfg.shard_ranges[0].size) * 64U * 2U;
+    for (const auto& peer : req.peers) {
+        require(peer.send_bytes < old_raw_peer_bytes / 32U &&
+                    peer.receive_bytes < old_raw_peer_bytes / 32U,
+                "Candidate-First peer requirement must eliminate full-batch raw-logits A2A");
+    }
+
+    // Zero persistent recv_logits: total persistent memory must be strictly smaller than old
+    // layout (which allocated recv_logits [154880, 64] = 19.8 MB on top of local_logits [19360, 512]).
+    const auto mem_bytes = CoupledVocabExecutor::device_memory_bytes(0, cfg);
+    const std::size_t local_logits_bytes = std::size_t(cfg.shard_ranges[0].size) * 64U * 8U * 2U;
+    const std::size_t recv_logits_bytes  = std::size_t(154880U) * 64U * 2U;
+    require(mem_bytes < local_logits_bytes + recv_logits_bytes,
+            "Candidate-First must not allocate persistent recv_logits");
+
+    const auto ws_bytes = CoupledVocabExecutor::workspace_bytes(0, cfg);
+    require(ws_bytes >= std::size_t(154880U) * 2U,
+            "CoupledVocab workspace covers vocabulary_candidates and 1-col slow buffer");
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -450,7 +489,8 @@ int main() {
         test_reference_oracle_and_prot_none_zero_source();
         test_unordered_placement_entries_by_logical_expert();
         test_wave_b_backend_selection_chunking_tbo_and_wire_policy();
-        std::cout << "PASS: DistributedMoe policy, backend selection, chunking, TBO, FP8 wire, and L0 oracle\n";
+        test_coupled_vocab_candidate_first_budget();
+        std::cout << "PASS: DistributedMoe policy, backend selection, chunking, TBO, FP8 wire, Candidate-First CoupledVocab, and L0 oracle\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

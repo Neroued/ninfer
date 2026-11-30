@@ -127,7 +127,16 @@ ResidentTargetCapture bind_target(RankProgramImpl& p, ops::ContextBucketRange bu
         p.timer.end_target(true);
     };
     capture.head = [&p, hidden, main] {
-        p.project_head(hidden.view({hidden.ne[0], main.tokens * main.rows}));
+        if (p.resources.coupled_vocab) {
+            const auto mode = (main.tokens == 1 && p.frame.top1_probabilities)
+                                  ? static_cast<std::uint8_t>(CoupledVocabMode::KeysWithLse)
+                                  : static_cast<std::uint8_t>(CoupledVocabMode::Keys);
+            p.project_head_coupled(hidden.view({hidden.ne[0], main.tokens * main.rows}),
+                                   main.tokens, main.rows,
+                                   static_cast<std::uint32_t>(main.tokens * main.rows), mode);
+        } else {
+            p.project_head(hidden.view({hidden.ne[0], main.tokens * main.rows}));
+        }
     };
     return capture;
 }
@@ -146,7 +155,8 @@ GraphPreparationSample RankProgramImpl::prepare_graphs(GraphPreparationMode mode
     graph_inputs->prepare();
     graphs = std::make_unique<models::DecodeGraphSuite>(
         device, resources.workspace, shape.speculative, false, parallel ? &*parallel : nullptr,
-        nullptr, expert_parallel ? &*expert_parallel : nullptr);
+        nullptr, expert_parallel ? &*expert_parallel : nullptr,
+        vocab_parallel ? &*vocab_parallel : nullptr);
 
     const auto buckets = ops::ContextBucketRange::through(shape.max_context);
     execution::BatchView main;

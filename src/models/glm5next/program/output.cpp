@@ -38,10 +38,10 @@ Vocabulary RankProgramImpl::vocabulary() {
             intra_vocab ? io.gathered_candidates->region.bind(resources.fixed()) : MemorySpan{}};
 }
 
-void RankProgramImpl::sample(int b, SampleKind kind) {
+void RankProgramImpl::sample(int b, SampleKind kind, std::uint8_t vocab_mode,
+                             const Tensor* slow_full_logits) {
     const auto& io    = frame;
     const auto& local = parameters.profile->local;
-    auto logits       = resources.packed(*io.logits, {dimension(local.vocabulary.size), 1, b});
     auto ids          = resources.packed(*io.sampled_ids, {b});
     auto positions    = resources.tensor(io.rows.sampling_positions).slice(0, 0, b);
     const auto* configs =
@@ -50,6 +50,33 @@ void RankProgramImpl::sample(int b, SampleKind kind) {
         kind == SampleKind::FirstToken ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode;
     const auto live  = row(io.rows.live_rows, b);
     const auto valid = row(io.rows.sampling_columns, b);
+    if (resources.coupled_vocab) {
+        if (slow_full_logits && slow_full_logits->data) {
+            Tensor probabilities =
+                kind == SampleKind::NextToken && io.top1_probabilities
+                    ? resources.packed(*io.top1_probabilities, {b})
+                    : Tensor{};
+            const Vocabulary full_vocab{0, parameters.profile->public_tokens, resources.workspace,
+                                        cuda};
+            full_vocab.sample(
+                slow_full_logits->view({dimension(parameters.profile->config.text.vocabulary), 1, b}),
+                configs, valid, live, positions, purpose, ids, probabilities);
+            return;
+        }
+        const bool use_lse =
+            kind == SampleKind::NextToken && io.top1_probabilities &&
+            (!vocab_mode ||
+             vocab_mode == static_cast<std::uint8_t>(CoupledVocabMode::KeysWithLse));
+        const int cand_w = use_lse ? Vocabulary::candidates_with_lse : Vocabulary::candidates;
+        auto gathered    = resources.packed(*io.gathered_candidates,
+                                            {cand_w, 1, b, dimension(local.vocab_tp_size)});
+        Tensor probabilities =
+            use_lse ? resources.packed(*io.top1_probabilities, {b}) : Tensor{};
+        ops::sample_vocabulary_candidates(gathered, configs, positions, purpose, ids,
+                                          probabilities, live, cuda);
+        return;
+    }
+    auto logits = resources.packed(*io.logits, {dimension(local.vocabulary.size), 1, b});
     Tensor probabilities =
         kind == SampleKind::NextToken && io.top1_probabilities
             ? resources.packed(*io.top1_probabilities, {b})

@@ -59,9 +59,13 @@ void RankProgramImpl::prepare_speculative(ComputeFrame& f, EventQueue& out) {
     f.hidden               = target_hidden(f.batch);
     const bool read_drafts = !f.decision;
     const bool coupled_mtp =
-        parameters.profile->local.mtp_ep_size > parameters.profile->local.size;
+        parameters.profile->local.mtp_ep_size > parameters.profile->local.size ||
+        parameters.profile->local.vocab_tp_size > parameters.profile->local.size;
     const bool mtp_pad_mismatch = coupled_mtp && f.mtp_rounds > route.mtp_steps;
-    if (graphs && work.allow_graph && !mtp_pad_mismatch) {
+    const bool vocab_graph_ok =
+        !resources.coupled_vocab ||
+        f.vocab_mode != static_cast<std::uint8_t>(CoupledVocabMode::FullLogits);
+    if (graphs && work.allow_graph && !mtp_pad_mismatch && vocab_graph_ok) {
         const auto& graph_route =
             f.graph_route.emplace(f.physical.shape, route.verify_width, route.mtp_steps,
                                   route.head_columns, route.graph_entry);
@@ -83,16 +87,18 @@ void RankProgramImpl::prepare_speculative(ComputeFrame& f, EventQueue& out) {
     } else {
         execute_proposal(f.batch, f.draft_visible, route.head_columns, read_drafts, f.mtp_rounds,
                          f.mtp_max_tokens);
-        execute_target(f.batch, true, false, f.domain_max_tokens);
+        execute_target(f.batch, true, false, f.domain_max_tokens, f.vocab_slot_cols, f.vocab_mode,
+                       &f.slow_full_logits);
     }
     f.head_ready = true;
     f.phase      = ComputePhase::Decision;
     decide(f, out);
 }
 
-void RankProgramImpl::accept_speculative(int rows, int width, int head_columns) {
+void RankProgramImpl::accept_speculative(int rows, int width, int head_columns,
+                                         const Tensor* slow_full_logits) {
     if (parameters.mtp)
-        accept_mtp(rows, width);
+        accept_mtp(rows, width, slow_full_logits);
     else
         accept_dflash(rows, width, head_columns);
 }

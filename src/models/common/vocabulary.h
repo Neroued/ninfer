@@ -63,31 +63,56 @@ private:
                                  ops::CandidateFormat format) const;
 };
 
+// Agreed cross-replica coupled vocabulary protocol mode for one step (`vocab_tp > tp`).
+enum class CoupledVocabMode : std::uint8_t {
+    None        = 0, // No replica in the coupled vocab group samples on this step.
+    Keys        = 1, // Candidate-First K=20 Keys (160 B/tok; Verify, Prefill, non-LSE Decode).
+    KeysWithLse = 2, // Candidate-First K=20 KeysWithLse (168 B/tok + sanitized SamplingConfig AG).
+    FullLogits  = 3, // Optional Eager slow path (Grammar Mask / non-zero Penalties; 0 persistent recv_logits).
+};
+
+struct CoupledVocabConfig {
+    std::uint32_t hidden           = 0;
+    std::uint32_t total_vocabulary = 0;
+    std::uint32_t token_domain     = 0; // Public token domain <= total_vocabulary (0 -> total_vocabulary)
+    std::uint32_t max_slot_columns = 0;
+    // Contiguous vocabulary shard [begin, size) owned by each rank in `vocab_group`.
+    std::vector<IndexRange> shard_ranges;
+};
+
+class CoupledVocabExecutor;
+
 #if NINFER_ENABLE_DISTRIBUTED
-// Cross-replica coupled vocabulary projector for `vocab_tp > tp` (e.g. DP8 + TP1 + EP8 + Vocab_TP8).
-// Executes: AllGather(hidden [H, B_slot]) -> local [V_local, H] head GEMM -> Peer AllToAll
-// exchange of logit shards -> 2D scatter into local complete [V_total, B_slot] BF16 logits.
-// Every replica receives complete logits for its own rows so Sampling, Penalties, Grammar masks,
-// and RNG remain 100% replica-local with zero host sync and full CUDA Graph capturability.
+// Cross-replica Candidate-First coupled vocabulary projector for `vocab_tp > tp`
+// (e.g. DP8 + TP1 + EP8 + Vocab_TP8, DP16 + TP1 + EP16 + Vocab_TP16).
+//
+// Hot path (100% CUDA Graph capturable, zero Host sync, zero recv_logits VRAM, zero cudaMemcpy2DAsync):
+//   1. AllGather(BF16 hidden [H, slot_cols]) (+ tiny sanitized SamplingConfig AG only for KeysWithLse)
+//   2. Local sharded BF16 lm_head GEMM: [V_self, H] x [H, slot_cols * vtp] -> local_logits
+//   3. Local ops::vocabulary_candidates -> compact candidate keys (16 B/tok MTP, 160-168 B/tok Main)
+//   4. Compact PeerTransfer of candidate keys -> gathered_candidates [W, width, rows, vtp]
+//   5. Replica-local ops::sample_vocabulary_candidates / accept_vocabulary_candidates.
+//
+// Optional slow path (FullLogits, ONLY when any replica uses Grammar Mask or non-zero Penalties):
+//   Lazily allocates per-call full logits buffer and exchanges 1 column at a time (still zero
+//   persistent recv_logits on default hot path and zero cudaMemcpy2DAsync).
 class CoupledVocabExecutor {
 public:
-    struct Config {
-        std::uint32_t hidden           = 0;
-        std::uint32_t total_vocabulary = 0;
-        std::uint32_t max_slot_columns = 0;
-        // Contiguous vocabulary shard [begin, size) owned by each rank in `vocab_group`.
-        std::vector<IndexRange> shard_ranges;
-    };
+    using Config = CoupledVocabConfig;
 
     // Builds aligned contiguous vocabulary shard ranges for a coupled `vocab_tp_size` group.
     [[nodiscard]] static Config make_config(std::uint32_t hidden, std::uint32_t total_vocabulary,
                                             std::uint32_t max_slot_columns,
-                                            std::uint32_t vocab_tp_size);
+                                            std::uint32_t vocab_tp_size,
+                                            std::uint32_t token_domain = 0);
 
     [[nodiscard]] static distributed::GroupRequirements
     group_requirements(distributed::GroupId group_id, std::uint32_t self_rank, const Config&);
 
     [[nodiscard]] static std::size_t device_memory_bytes(std::uint32_t self_rank, const Config&);
+
+    // Peak workspace scratch bytes required for local vocabulary_candidates across slot_cols * vtp.
+    [[nodiscard]] static std::size_t workspace_bytes(std::uint32_t self_rank, const Config&);
 
     CoupledVocabExecutor(Config, const distributed::Group& vocab_group, DeviceContext&);
     ~CoupledVocabExecutor() = default;
@@ -95,33 +120,92 @@ public:
     CoupledVocabExecutor& operator=(const CoupledVocabExecutor&) = delete;
 
     [[nodiscard]] std::size_t device_bytes() const noexcept { return storage_.size(); }
+    [[nodiscard]] const Config& config() const noexcept { return cfg_; }
+    [[nodiscard]] std::uint32_t vocab_tp_size() const noexcept {
+        return static_cast<std::uint32_t>(cfg_.shard_ranges.size());
+    }
+    [[nodiscard]] std::uint64_t candidate_exchanges() const noexcept { return candidate_exchanges_; }
+    [[nodiscard]] std::uint64_t full_logits_fallbacks() const noexcept {
+        return full_logits_fallbacks_;
+    }
 
-    // Projects `local_hidden [H, active_cols]` (0 <= active_cols <= slot_cols <= max_slot_columns)
-    // and writes complete `[V_total, slot_cols]` BF16 logits into `full_logits_out`.
-    void project(const Tensor& local_hidden, std::uint32_t slot_cols, const Weight& head_weight,
-                 ops::LinearPolicy head_policy, Tensor& full_logits_out, MemoryArena& workspace,
-                 CudaExecutionView cuda);
+    // Candidate-First main/verify path: gathers compact candidates [W, width, rows, vtp] into
+    // `gathered_candidates_out` (where W = k + (format == KeysWithLse ? 1 : 0)).
+    // `local_sanitized_configs_dev` is used ONLY when `format == KeysWithLse && k > 1` (must hold
+    // device SamplingConfig[width * rows] with null pointers and temperature = tau > 0).
+    void collect_candidates(const Tensor& local_hidden, std::uint32_t slot_cols, std::int32_t width,
+                            std::int32_t rows, const Weight& head_weight,
+                            ops::LinearPolicy head_policy, std::int32_t k,
+                            ops::CandidateFormat format,
+                            const ops::SamplingConfig* local_sanitized_configs_dev,
+                            Tensor& gathered_candidates_out, MemoryArena& workspace,
+                            CudaExecutionView cuda);
 
-    // Zero-source participation (active_cols == 0): contributes zero hidden rows while still
-    // computing this rank's vocabulary shard GEMM for active peers in the coupled group.
-    void project_zero_source(std::uint32_t slot_cols, const Weight& head_weight,
-                             ops::LinearPolicy head_policy, MemoryArena& workspace,
-                             CudaExecutionView cuda);
+    // Zero-source participation matching `collect_candidates(slot_cols, k, format)`.
+    void collect_candidates_zero_source(std::uint32_t slot_cols, const Weight& head_weight,
+                                        ops::LinearPolicy head_policy, std::int32_t k,
+                                        ops::CandidateFormat format, MemoryArena& workspace,
+                                        CudaExecutionView cuda);
+
+    // Candidate-First MTP greedy proposal (k=1, KeysWithLse, 16 B/tok on wire, configs=nullptr).
+    void propose_greedy(const Tensor& local_hidden, std::uint32_t slot_cols,
+                        const Weight& head_weight, ops::LinearPolicy head_policy,
+                        const Tensor& valid, Tensor& ids, Tensor& confidences,
+                        MemoryArena& workspace, CudaExecutionView cuda);
+
+    // Zero-source participation matching `propose_greedy(slot_cols)`.
+    void propose_greedy_zero_source(std::uint32_t slot_cols, const Weight& head_weight,
+                                    ops::LinearPolicy head_policy, MemoryArena& workspace,
+                                    CudaExecutionView cuda);
+
+    // Optional eager slow path for Grammar Mask / non-zero Penalties: returns complete
+    // `[V_total, active_cols]` BF16 logits in a lazily allocated buffer (0 bytes on hot path).
+    [[nodiscard]] Tensor project_full_logits_slow(const Tensor& local_hidden,
+                                                  std::uint32_t slot_cols,
+                                                  const Weight& head_weight,
+                                                  ops::LinearPolicy head_policy,
+                                                  MemoryArena& workspace, CudaExecutionView cuda);
+
+    // Zero-source participation matching `project_full_logits_slow(slot_cols)`.
+    void project_full_logits_slow_zero_source(std::uint32_t slot_cols, const Weight& head_weight,
+                                              ops::LinearPolicy head_policy, MemoryArena& workspace,
+                                              CudaExecutionView cuda);
 
 private:
-    void execute_impl(const Tensor* local_hidden, std::uint32_t slot_cols,
-                      const Weight& head_weight, ops::LinearPolicy head_policy,
-                      Tensor* full_logits_out, MemoryArena& workspace, CudaExecutionView cuda);
+    void gather_and_gemm(const Tensor* local_hidden, std::uint32_t slot_cols,
+                         const Weight& head_weight, ops::LinearPolicy head_policy,
+                         MemoryArena& workspace, CudaExecutionView cuda);
+
+    void collect_candidates_impl(const Tensor* local_hidden, std::uint32_t slot_cols,
+                                 std::int32_t width, std::int32_t rows, const Weight& head_weight,
+                                 ops::LinearPolicy head_policy, std::int32_t k,
+                                 ops::CandidateFormat format,
+                                 const ops::SamplingConfig* local_sanitized_configs_dev,
+                                 Tensor* gathered_candidates_out, MemoryArena& workspace,
+                                 CudaExecutionView cuda);
+
+    void full_logits_slow_impl(const Tensor* local_hidden, std::uint32_t slot_cols,
+                               const Weight& head_weight, ops::LinearPolicy head_policy,
+                               Tensor* full_logits_out, MemoryArena& workspace,
+                               CudaExecutionView cuda);
 
     Config cfg_;
     const distributed::Group& group_;
-    std::uint32_t self_rank_ = 0;
-    std::size_t hidden_pad_offset_     = 0;
-    std::size_t hidden_gather_offset_  = 0;
-    std::size_t local_logits_offset_   = 0;
-    std::size_t recv_logits_offset_    = 0;
+    std::uint32_t self_rank_                  = 0;
+    std::size_t zero_hidden_offset_           = 0;
+    std::size_t hidden_pad_offset_            = 0;
+    std::size_t hidden_gather_offset_         = 0;
+    std::size_t local_logits_offset_          = 0;
+    std::size_t local_candidates_offset_      = 0;
+    std::size_t gathered_candidates_offset_   = 0;
+    std::size_t default_configs_offset_       = 0;
+    std::size_t sanitized_configs_pad_offset_ = 0;
+    std::size_t sanitized_configs_gather_offset_ = 0;
     DeviceBuffer storage_;
     distributed::ScopedSymmetricWindow recv_window_;
+    DeviceBuffer slow_full_logits_; // Lazily allocated ONLY on Grammar/Penalty slow path.
+    std::uint64_t candidate_exchanges_   = 0;
+    std::uint64_t full_logits_fallbacks_ = 0;
 };
 #endif
 

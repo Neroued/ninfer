@@ -83,6 +83,8 @@ struct PrefillStepHints {
     std::uint32_t domain_max_tokens = 0;
     std::uint32_t mtp_rounds        = 0;
     std::uint32_t mtp_max_tokens    = 0;
+    std::uint32_t vocab_slot_cols   = 0;
+    std::uint8_t vocab_mode         = 0;
 };
 
 struct DecodeStepHints {
@@ -91,6 +93,8 @@ struct DecodeStepHints {
     std::uint32_t domain_max_tokens               = 0;
     std::uint32_t mtp_rounds                      = 0;
     std::uint32_t mtp_max_tokens                  = 0;
+    std::uint32_t vocab_slot_cols                 = 0;
+    std::uint8_t vocab_mode                       = 0;
     std::optional<std::uint32_t> max_draft_tokens = std::nullopt;
 };
 

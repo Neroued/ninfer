@@ -263,11 +263,25 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
         plan.decisions[i].coupled_ep  = true;
     }
 
+    const bool coupled_mtp = config_.coupled_mtp_ep || config_.coupled_vocab;
+    const auto finishing_prefill_rows = [](const PrefillOffer& pf,
+                                           std::uint32_t budget) -> std::uint32_t {
+        if (!pf.sequence_remaining_tokens.empty()) {
+            std::uint32_t count = 0;
+            for (const auto rem : pf.sequence_remaining_tokens)
+                if (rem <= budget) ++count;
+            return count;
+        }
+        return pf.total_remaining_tokens <= budget ? pf.runnable_sequences : 0U;
+    };
+
     const auto emit_pure_decode = [&]() {
         std::uint32_t max_rows  = 0;
         std::uint32_t min_rows  = std::numeric_limits<std::uint32_t>::max();
         std::uint32_t min_draft = std::numeric_limits<std::uint32_t>::max();
         std::uint32_t max_draft = 0;
+        bool any_full_logits    = false;
+        bool any_wants_top1     = false;
         for (const auto idx : decode_idx) {
             const auto& dec = *offers[idx].decode;
             const auto mb   = split_decode_micro_batches(dec, target_flights);
@@ -278,21 +292,30 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
             min_rows  = std::min(min_rows, eff_rows);
             min_draft = std::min(min_draft, dec.max_draft_tokens);
             max_draft = std::max(max_draft, dec.max_draft_tokens);
+            any_full_logits |= dec.needs_full_logits;
+            any_wants_top1 |= dec.wants_top1_probabilities;
         }
         const double skew =
             min_rows ? static_cast<double>(max_rows) / static_cast<double>(min_rows) : 1.0;
         const auto common_bucket = common_covering_bucket(offers, decode_idx, max_rows);
         const bool skew_disabled = (config_.graph_pad_skew_threshold <= 0.0) ||
                                    !std::isfinite(config_.graph_pad_skew_threshold);
+        const bool force_eager_for_vocab = config_.coupled_vocab && any_full_logits;
         const bool use_graph =
-            common_bucket.has_value() &&
+            !force_eager_for_vocab && common_bucket.has_value() &&
             (skew_disabled || skew <= config_.graph_pad_skew_threshold || !all_decode_eager);
+        const std::uint32_t eff_draft = use_graph ? min_draft : max_draft;
         const std::uint32_t dom_max =
-            (use_graph ? *common_bucket : max_rows) * ((use_graph ? min_draft : max_draft) + 1U);
-        const std::uint32_t eff_mtp_rounds =
-            config_.coupled_mtp_ep ? (use_graph ? min_draft : max_draft) : 0U;
+            (use_graph ? *common_bucket : max_rows) * (eff_draft + 1U);
+        const std::uint32_t eff_mtp_rounds = coupled_mtp ? eff_draft : 0U;
         const std::uint32_t eff_mtp_max =
             eff_mtp_rounds ? (use_graph ? *common_bucket : max_rows) : 0U;
+        const std::uint32_t eff_vocab_cols = config_.coupled_vocab ? dom_max : 0U;
+        const std::uint8_t eff_vocab_mode  = !config_.coupled_vocab
+                                                 ? 0U
+                                                 : (any_full_logits
+                                                        ? 3U
+                                                        : ((eff_draft == 0 && any_wants_top1) ? 2U : 1U));
         bool any_var_spec = false;
         for (const auto idx : decode_idx)
             any_var_spec |= offers[idx].decode->variable_speculative_acceptance;
@@ -303,6 +326,8 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
             d.domain_max_tokens  = dom_max;
             d.mtp_rounds         = eff_mtp_rounds;
             d.mtp_max_tokens     = eff_mtp_max;
+            d.vocab_slot_cols    = eff_vocab_cols;
+            d.vocab_mode         = eff_vocab_mode;
             d.lookahead_eligible = step_lookahead_eligible;
         }
         for (const auto idx : decode_idx) {
@@ -320,7 +345,9 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
     };
 
     const auto emit_pure_prefill = [&](std::uint32_t budget_cap) {
-        std::uint32_t dom_max = 0;
+        std::uint32_t dom_max       = 0;
+        std::uint32_t max_vocab_col = 0;
+        bool any_full_logits        = false;
         for (const auto idx : prefill_idx) {
             auto& d         = plan.decisions[idx];
             const auto& pf  = *offers[idx].prefill;
@@ -332,8 +359,19 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
                                                   std::max(1U, pf.chunk_alignment));
             d.micro_batches        = split_prefill_micro_batches(pf, target_flights, cap);
             dom_max                = std::max(dom_max, d.prefill_token_budget);
+            if (config_.coupled_vocab) {
+                const auto fin = finishing_prefill_rows(pf, d.prefill_token_budget);
+                max_vocab_col  = std::max(max_vocab_col, fin);
+                if (fin > 0) any_full_logits |= pf.needs_full_logits;
+            }
         }
-        for (auto& d : plan.decisions) d.domain_max_tokens = dom_max;
+        const std::uint8_t eff_vocab_mode =
+            (!config_.coupled_vocab || !max_vocab_col) ? 0U : (any_full_logits ? 3U : 1U);
+        for (auto& d : plan.decisions) {
+            d.domain_max_tokens = dom_max;
+            d.vocab_slot_cols   = config_.coupled_vocab ? max_vocab_col : 0U;
+            d.vocab_mode        = eff_vocab_mode;
+        }
     };
 
     const auto emit_cross_replica_hybrid = [&]() {
@@ -341,6 +379,8 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
         std::uint32_t dom_max        = 0;
         std::uint32_t max_mtp_rounds = 0;
         std::uint32_t max_mtp_rows   = 0;
+        std::uint32_t max_vocab_cols = 0;
+        bool any_full_logits         = false;
         bool any_replay              = false;
         // Each replica STILL executes strictly one native mode locally (zero intra-replica
         // Prefill+Decode merging). Replicas offering ONLY Prefill (or preferring Prefill when
@@ -355,10 +395,15 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
                 d.use_cuda_graph = false; // Eager to meet variable-length MoE with Prefill peers
                 d.draft_tokens   = o.decode->max_draft_tokens;
                 d.micro_batches  = split_decode_micro_batches(*o.decode, target_flights);
-                dom_max          = std::max(dom_max, o.decode->runnable_rows * (d.draft_tokens + 1U));
-                if (config_.coupled_mtp_ep && d.draft_tokens > 0) {
+                const auto dec_cols = o.decode->runnable_rows * (d.draft_tokens + 1U);
+                dom_max             = std::max(dom_max, dec_cols);
+                if (coupled_mtp && d.draft_tokens > 0) {
                     max_mtp_rounds = std::max(max_mtp_rounds, d.draft_tokens);
                     max_mtp_rows   = std::max(max_mtp_rows, o.decode->runnable_rows);
+                }
+                if (config_.coupled_vocab) {
+                    max_vocab_cols = std::max(max_vocab_cols, dec_cols);
+                    any_full_logits |= o.decode->needs_full_logits;
                 }
             } else if (o.prefill) {
                 const auto cap = std::min(config_.cross_replica_prefill_budget,
@@ -370,17 +415,26 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
                                                       std::max(1U, o.prefill->chunk_alignment));
                 d.micro_batches = split_prefill_micro_batches(*o.prefill, target_flights, cap);
                 dom_max         = std::max(dom_max, d.prefill_token_budget);
-            } else if (o.replay && o.replay->moe_compatible && !config_.coupled_mtp_ep) {
+                if (config_.coupled_vocab) {
+                    const auto fin = finishing_prefill_rows(*o.prefill, d.prefill_token_budget);
+                    max_vocab_cols = std::max(max_vocab_cols, fin);
+                    if (fin > 0) any_full_logits |= o.prefill->needs_full_logits;
+                }
+            } else if (o.replay && o.replay->moe_compatible && !coupled_mtp) {
                 d.mode          = StepMode::Replay;
                 d.auto_retire   = false;
                 d.micro_batches = {{0, o.replay->sequence_ids, o.replay->runnable_rows}};
                 any_replay      = true;
             }
         }
+        const std::uint8_t eff_vocab_mode =
+            (!config_.coupled_vocab || !max_vocab_cols) ? 0U : (any_full_logits ? 3U : 1U);
         for (auto& d : plan.decisions) {
             d.domain_max_tokens = any_replay ? 0U : dom_max;
             d.mtp_rounds        = max_mtp_rounds;
             d.mtp_max_tokens    = max_mtp_rows;
+            d.vocab_slot_cols   = config_.coupled_vocab ? max_vocab_cols : 0U;
+            d.vocab_mode        = eff_vocab_mode;
         }
     };
 

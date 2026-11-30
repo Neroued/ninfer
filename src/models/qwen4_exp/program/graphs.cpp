@@ -123,6 +123,16 @@ execution::TextOutputs main_outputs(RankProgramImpl& p, execution::BatchView bat
 GraphBody bind_head(RankProgramImpl& p, execution::BatchView batch, const Tensor& sample) {
     auto& r           = p.resources;
     const int columns = batch.tokens * batch.batch;
+    if (r.coupled_vocab) {
+        const auto mode = (batch.tokens == 1 && r.buffers().top1_probabilities)
+                              ? static_cast<std::uint8_t>(CoupledVocabMode::KeysWithLse)
+                              : static_cast<std::uint8_t>(CoupledVocabMode::Keys);
+        return [&p, hidden = sample.view({sample.ne[0], columns}), tokens = batch.tokens,
+                rows = batch.batch, mode]() mutable {
+            p.project_head_coupled(hidden, tokens, rows,
+                                   static_cast<std::uint32_t>(tokens * rows), mode);
+        };
+    }
     auto logits =
         r.packed(*r.buffers().logits, {dimension(p.parameters.profile->local.vocabulary), columns});
     return [&p, hidden = sample.view({sample.ne[0], columns}), logits]() mutable {
@@ -325,7 +335,8 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     graphs = std::make_unique<models::DecodeGraphSuite>(
         device, resources.workspace, speculative, host_ple != nullptr,
         parallel ? &*parallel : nullptr, resources.experts.get(),
-        expert_parallel ? &*expert_parallel : nullptr);
+        expert_parallel ? &*expert_parallel : nullptr,
+        vocab_parallel ? &*vocab_parallel : nullptr);
 
     const auto buckets = ops::ContextBucketRange::through(shape.max_context);
     execution::BatchView main;

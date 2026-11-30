@@ -43,6 +43,7 @@ struct ParallelBinding {
 class ParallelExecution {
 public:
     explicit ParallelExecution(ParallelBinding);
+    [[nodiscard]] const distributed::Group* group() const noexcept { return binding_.group; }
     [[nodiscard]] std::uint32_t size() const;
     void sum(Tensor&, CudaExecutionView);
     void sum_scatter(const Tensor&, Tensor&, CudaExecutionView);

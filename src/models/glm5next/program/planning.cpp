@@ -91,7 +91,7 @@ std::size_t ExecutionPlan::pinned_context_counts_bytes() const {
 
 std::size_t ExecutionPlan::device_bytes() const {
     return capacity.device_bytes + fixed_bytes + workspace.bytes +
-           distributed_moe_memory.device_bytes +
+           distributed_moe_memory.device_bytes + coupled_vocab_device_bytes +
            (workspace.vision ? workspace.vision->output_bytes : 0);
 }
 
@@ -166,6 +166,20 @@ ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> prof
         out.distributed_moe_memory  = moe::distributed_moe_memory_bytes(dcfg, expert_fabric);
         out.distributed_moe         = std::move(dcfg);
     }
+#if NINFER_ENABLE_DISTRIBUTED
+    if (out.shape.purpose == EnginePurpose::Generation &&
+        out.profile->local.vocab_tp_size > out.profile->local.size) {
+        const auto& local = out.profile->local;
+        const auto max_slot_cols = std::max<std::uint32_t>(
+            1U, static_cast<std::uint32_t>(std::uint64_t(out.shape.max_concurrency) *
+                                           (out.shape.draft_tokens + 1ULL)));
+        auto vcfg = CoupledVocabExecutor::make_config(
+            c.hidden, c.vocabulary, max_slot_cols, local.vocab_tp_size, out.profile->public_tokens);
+        out.coupled_vocab_device_bytes =
+            CoupledVocabExecutor::device_memory_bytes(local.vocab_tp_rank, vcfg);
+        out.coupled_vocab = std::move(vcfg);
+    }
+#endif
     LayoutBuilder b;
     const auto storage = latent_storage(o.kv_cache);
     out.main = plan_cache(b, c.mla, c.mla_layers, out.shape.max_context, out.shape.max_concurrency,
@@ -232,6 +246,7 @@ runtime::ContextCapacityPlan describe_execution_capacity(const ExecutionPlan& p)
                     count(std::uint64_t(concurrent) * (pages(short_tokens - 1) + suffix_pages))));
     out.fixed_device_bytes = p.fixed_bytes + p.workspace.bytes +
                              p.distributed_moe_memory.device_bytes +
+                             p.coupled_vocab_device_bytes +
                              (p.workspace.vision ? p.workspace.vision->output_bytes : 0) +
                              (NINFER_SHARED_PHYSICAL_MEMORY ? p.pinned_bytes() : 0);
     out.fixed_host_bytes = p.pinned_bytes();

@@ -83,8 +83,8 @@ void RankPreparation::create_probe(std::size_t context_bytes) {
     plan.capacity                           = {};
     plan.capacity.device_bytes              = context_bytes;
     plan.capacity.runtime_reservation_bytes = plan.reservation_bytes();
-    auto resources =
-        std::make_unique<Resources>(std::move(plan), device_, ContextCommunication{}, expert_group_);
+    auto resources = std::make_unique<Resources>(std::move(plan), device_, ContextCommunication{},
+                                                 expert_group_, vocab_binding_.group);
     probe_ = std::make_unique<RankProgram>(instance_->parameters, std::move(resources), device_,
                                            binding_, expert_group_, vocab_binding_);
 }
@@ -107,7 +107,8 @@ void RankPreparation::prepare(runtime::ContextCapacity capacity, std::size_t ava
     plan.capacity = rank_preparation::resolve_prepare_capacity(
         "GLM5Next", instance_, capacity_, graph_memory_, control_owner_, capacity, available,
         available_host);
-    auto resources     = std::make_unique<Resources>(std::move(plan), device_, peer_, expert_group_);
+    auto resources     = std::make_unique<Resources>(std::move(plan), device_, peer_, expert_group_,
+                                                     vocab_binding_.group);
     instance_->program = std::make_unique<RankProgram>(instance_->parameters, std::move(resources),
                                                        device_, binding_, expert_group_,
                                                        vocab_binding_);

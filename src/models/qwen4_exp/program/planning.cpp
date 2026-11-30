@@ -168,6 +168,21 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
         out.distributed_moe_memory  = moe::distributed_moe_memory_bytes(dcfg, expert_fabric);
         out.distributed_moe         = std::move(dcfg);
     }
+#if NINFER_ENABLE_DISTRIBUTED
+    if (o.purpose == EnginePurpose::Generation && out.profile->local.owns_head &&
+        out.profile->local.vocab_tp_size > out.profile->local.size) {
+        const auto& local = out.profile->local;
+        const auto max_slot_cols = std::max<std::uint32_t>(
+            1U, static_cast<std::uint32_t>(std::uint64_t(o.max_concurrency) *
+                                           (o.speculative.draft_tokens + 1ULL)));
+        auto vcfg = CoupledVocabExecutor::make_config(
+            out.profile->config.text.hidden, out.profile->config.text.vocabulary, max_slot_cols,
+            local.vocab_tp_size, out.profile->public_tokens);
+        out.coupled_vocab_device_bytes =
+            CoupledVocabExecutor::device_memory_bytes(local.vocab_tp_rank, vcfg);
+        out.coupled_vocab = std::move(vcfg);
+    }
+#endif
     if (out.profile->local.owns_ple && out.profile->ple_placement == ple::Placement::Disk) {
         out.ple_upload        = ple::UploadSlots::memory(out.ple.max_positions, 2);
         out.ple_prepare_bytes = ple::disk::PrepareService::memory_bytes(table, out.ple, 2);
@@ -239,7 +254,7 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
 
 std::size_t ExecutionPlan::device_bytes() const {
     return capacity.device_bytes + persistent.bytes + workspace.bytes + ple_upload.device_bytes +
-           distributed_moe_memory.device_bytes +
+           distributed_moe_memory.device_bytes + coupled_vocab_device_bytes +
            (workspace.vision ? workspace.vision->output_bytes : 0) +
            (moe ? moe->description().device_bytes : 0);
 }

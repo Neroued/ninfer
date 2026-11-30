@@ -29,10 +29,6 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, std::unique_ptr
     else if (binding.group && p.profile->local.vocab_tp_size == p.profile->local.size &&
              p.profile->local.vocab_tp_size > 1)
         vocab_parallel.emplace(binding);
-    if (p.profile->local.vocab_tp_size > p.profile->local.size)
-        throw std::invalid_argument(
-            "GLM5Next runtime execution does not yet wire cross-replica CoupledVocabExecutor "
-            "lockstep into Prefill/Decision/ZeroSource head paths (use vocab_tp <= tp)");
     if (expert) expert_parallel.emplace(ParallelBinding{expert});
     if (p.profile->local.size != (parallel ? parallel->size() : 1))
         throw std::invalid_argument("GLM5Next communication differs from weight partition");
@@ -178,6 +174,8 @@ RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTy
         f->zero_source_rounds = std::max<std::uint32_t>(1U, z->rounds);
         f->mtp_rounds         = z->mtp_rounds;
         f->mtp_max_tokens     = z->mtp_max_tokens;
+        f->vocab_slot_cols    = z->vocab_slot_cols;
+        f->vocab_mode         = z->vocab_mode;
         live_compute          = f.get();
         return f;
     }
@@ -185,10 +183,14 @@ RankProgramImpl::begin_compute_frame(const runtime::ExecutionRequest<ExecutionTy
         f->domain_max_tokens = fw->domain_max_tokens;
         f->mtp_rounds        = fw->mtp_rounds;
         f->mtp_max_tokens    = fw->mtp_max_tokens;
+        f->vocab_slot_cols   = fw->vocab_slot_cols;
+        f->vocab_mode        = fw->vocab_mode;
     } else if (const auto* sp = std::get_if<SpeculativeWork>(&request.work.operation)) {
         f->domain_max_tokens = sp->domain_max_tokens;
         f->mtp_rounds        = sp->mtp_rounds;
         f->mtp_max_tokens    = sp->mtp_max_tokens;
+        f->vocab_slot_cols   = sp->vocab_slot_cols;
+        f->vocab_mode        = sp->vocab_mode;
     }
     f->result.rows.resize(work_rows(f->request.work).size());
     resources.compute_actions->submit(

@@ -684,6 +684,129 @@ void test_graph_first_planner_and_lookahead_pipeline() {
     }
 }
 
+void test_coupled_vocab_planner_lockstep() {
+    DomainPlannerConfig cfg;
+    cfg.replica_count                  = 2;
+    cfg.pp_size                        = 1;
+    cfg.coupled_ep                     = true;
+    cfg.coupled_mtp_ep                 = false; // Even with ReplicaLocal MTP EP, coupled_vocab locks MTP head!
+    cfg.coupled_vocab                  = true;
+    cfg.allow_cross_replica_hybrid_moe = true;
+    DomainStepPlanner planner(cfg);
+
+    // 1. Ordinary Decode (width=1, wants_top1=true) + ZeroSource -> KeysWithLse (2) + Graph!
+    {
+        std::array<ReplicaStepOffer, 2> offers{};
+        offers[0].replica_id         = 0;
+        offers[0].free_compute_slots = 1;
+        offers[0].decode = DecodeOffer{.runnable_rows            = 3,
+                                       .max_draft_tokens         = 0,
+                                       .graph_buckets            = {1, 4, 8},
+                                       .supports_eager           = true,
+                                       .wants_top1_probabilities = true};
+        offers[1].replica_id         = 1;
+        offers[1].free_compute_slots = 1;
+        const auto plan              = planner.plan_step(offers);
+        require(plan.has_value() && plan->decisions.size() == 2, "coupled_vocab ordinary decode plan");
+        require(plan->decisions[0].mode == StepMode::Decode && plan->decisions[0].use_cuda_graph &&
+                    plan->decisions[0].graph_bucket_rows == 4,
+                "ordinary decode uses Graph bucket 4");
+        require(plan->decisions[1].mode == StepMode::ZeroSource && plan->decisions[1].auto_retire,
+                "idle replica uses auto_retire ZeroSource");
+        require(plan->decisions[0].vocab_slot_cols == 4 && plan->decisions[1].vocab_slot_cols == 4 &&
+                    plan->decisions[0].vocab_mode == 2 && plan->decisions[1].vocab_mode == 2,
+                "ordinary decode + ZeroSource agree on KeysWithLse (2) and slot_cols=4");
+    }
+
+    // 2. Speculative Decode (draft=3, width=4) + ZeroSource -> Keys (1), slot_cols=16, mtp_rounds=3!
+    {
+        std::array<ReplicaStepOffer, 2> offers{};
+        offers[0].replica_id         = 0;
+        offers[0].free_compute_slots = 1;
+        offers[0].decode = DecodeOffer{.runnable_rows            = 3,
+                                       .max_draft_tokens         = 3,
+                                       .graph_buckets            = {1, 4, 8},
+                                       .supports_eager           = true,
+                                       .wants_top1_probabilities = true};
+        offers[1].replica_id         = 1;
+        offers[1].free_compute_slots = 1;
+        const auto plan              = planner.plan_step(offers);
+        require(plan.has_value(), "coupled_vocab verify decode plan");
+        require(plan->decisions[0].use_cuda_graph && plan->decisions[0].vocab_slot_cols == 16 &&
+                    plan->decisions[1].vocab_slot_cols == 16 && plan->decisions[0].vocab_mode == 1 &&
+                    plan->decisions[1].vocab_mode == 1,
+                "verify decode + ZeroSource agree on Keys (1) and slot_cols=16");
+        require(plan->decisions[0].mtp_rounds == 3 && plan->decisions[1].mtp_rounds == 3 &&
+                    plan->decisions[0].mtp_max_tokens == 4 && plan->decisions[1].mtp_max_tokens == 4,
+                "coupled_vocab enforces MTP lockstep rounds=3 max_tokens=4 even if coupled_mtp_ep=false");
+    }
+
+    // 3. Grammar Mask / Penalty Decode -> forces Eager + FullLogits (3)!
+    {
+        std::array<ReplicaStepOffer, 2> offers{};
+        offers[0].replica_id         = 0;
+        offers[0].free_compute_slots = 1;
+        offers[0].decode = DecodeOffer{.runnable_rows     = 2,
+                                       .max_draft_tokens  = 3,
+                                       .graph_buckets     = {1, 4},
+                                       .supports_eager    = true,
+                                       .needs_full_logits = true};
+        offers[1].replica_id         = 1;
+        offers[1].free_compute_slots = 1;
+        const auto plan              = planner.plan_step(offers);
+        require(plan.has_value() && !plan->decisions[0].use_cuda_graph &&
+                    plan->decisions[0].vocab_mode == 3 && plan->decisions[1].vocab_mode == 3 &&
+                    plan->decisions[0].vocab_slot_cols == 8 && plan->decisions[1].vocab_slot_cols == 8,
+                "Grammar/Penalty decode forces Eager + FullLogits (3) across all replicas");
+    }
+
+    // 4. Prefill intermediate chunk (rem > budget) -> vocab_slot_cols=0, vocab_mode=0 (zero vocab comm)!
+    {
+        std::array<ReplicaStepOffer, 2> offers{};
+        offers[0].replica_id         = 0;
+        offers[0].free_compute_slots = 1;
+        offers[0].prefill            = PrefillOffer{.runnable_sequences        = 1,
+                                                    .total_remaining_tokens    = 2048,
+                                                    .max_chunk_tokens          = 512,
+                                                    .chunk_alignment           = 128,
+                                                    .sequence_ids              = {1},
+                                                    .sequence_remaining_tokens = {2048}};
+        offers[1].replica_id         = 1;
+        offers[1].free_compute_slots = 1;
+        const auto plan              = planner.plan_step(offers);
+        require(plan.has_value() && plan->decisions[0].vocab_slot_cols == 0 &&
+                    plan->decisions[1].vocab_slot_cols == 0 && plan->decisions[0].vocab_mode == 0,
+                "intermediate prefill skips coupled vocab completely");
+    }
+
+    // 5. Hybrid step (Decode draft=3 + Finishing Prefill) -> agreed Keys (1) + MTP lockstep!
+    {
+        DomainStepPlanner hybrid_planner(cfg);
+        std::array<ReplicaStepOffer, 2> offers{};
+        offers[0].replica_id         = 0;
+        offers[0].free_compute_slots = 1;
+        offers[0].decode = DecodeOffer{.runnable_rows    = 2,
+                                       .max_draft_tokens = 3,
+                                       .graph_buckets    = {1, 4},
+                                       .supports_eager   = true};
+        offers[1].replica_id         = 1;
+        offers[1].free_compute_slots = 1;
+        offers[1].prefill            = PrefillOffer{.runnable_sequences        = 1,
+                                                    .total_remaining_tokens    = 256,
+                                                    .max_chunk_tokens          = 512,
+                                                    .chunk_alignment           = 128,
+                                                    .sequence_ids              = {2},
+                                                    .sequence_remaining_tokens = {256}};
+        const auto plan              = hybrid_planner.plan_step(offers);
+        require(plan.has_value() && plan->is_hybrid_step &&
+                    plan->decisions[0].vocab_slot_cols == 8 &&
+                    plan->decisions[1].vocab_slot_cols == 8 &&
+                    plan->decisions[0].vocab_mode == 1 && plan->decisions[1].vocab_mode == 1 &&
+                    plan->decisions[1].mtp_rounds == 3 && plan->decisions[1].mtp_max_tokens == 2,
+                "hybrid decode+prefill agrees on Keys (1), slot_cols=8, and MTP lockstep");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -693,7 +816,8 @@ int main() {
         test_coupled_ep_multi_traversal_control_lockstep();
         test_execution_domain_reactor_end_to_end();
         test_graph_first_planner_and_lookahead_pipeline();
-        std::cout << "PASS DomainStepPlanner (incl. Graph-first), LookaheadPipeline, PP micro-batches, and ExecutionDomain Reactor\n";
+        test_coupled_vocab_planner_lockstep();
+        std::cout << "PASS DomainStepPlanner (incl. Graph-first & coupled_vocab), LookaheadPipeline, PP micro-batches, and ExecutionDomain Reactor\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

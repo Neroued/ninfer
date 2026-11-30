@@ -87,7 +87,7 @@ struct FrameLayout {
     std::optional<MtpFrameLayout> mtp;
     std::optional<DFlashFrameLayout> dflash;
     std::optional<PackedPrefillLayout> packed_prefill;
-    std::optional<TensorRegion> logits, token_counts, sampling, grammar_masks;
+    std::optional<TensorRegion> logits, token_counts, sampling, sanitized_sampling, grammar_masks;
     std::optional<TensorRegion> candidates, gathered_candidates, sampled_ids, output_counts;
     std::optional<TensorRegion> top1_probabilities, draft_confidences;
     std::optional<TensorRegion> visual_indices;

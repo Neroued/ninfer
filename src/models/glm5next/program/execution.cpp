@@ -62,11 +62,22 @@ void RankProgramImpl::prepare_verify_inputs(const execution::BatchView& main,
 
 void RankProgramImpl::execute_target(const execution::BatchView& main, bool head,
                                      bool forced_control,
-                                     std::optional<std::uint32_t> domain_max_tokens) {
+                                     std::optional<std::uint32_t> domain_max_tokens,
+                                     std::uint32_t vocab_slot_cols, std::uint8_t vocab_mode,
+                                     Tensor* slow_full_logits_out) {
     auto hidden = target_hidden(main);
     begin_target(main, false);
     target_forward(main, hidden, forced_control, {}, domain_max_tokens);
-    if (head) project_head(hidden.view({hidden.ne[0], main.tokens * main.rows}));
+    if (head) {
+        if (resources.coupled_vocab) {
+            project_head_coupled(hidden.view({hidden.ne[0], main.tokens * main.rows}), main.tokens,
+                                 main.rows, vocab_slot_cols, vocab_mode, slow_full_logits_out);
+        } else {
+            project_head(hidden.view({hidden.ne[0], main.tokens * main.rows}));
+        }
+    } else if (resources.coupled_vocab && vocab_slot_cols) {
+        run_vocab_zero_source(vocab_slot_cols, vocab_mode);
+    }
     timer.end_target();
 }
 
@@ -157,7 +168,11 @@ void RankProgramImpl::forward(ComputeFrame& f, EventQueue& out) {
             f.mtp_rounds = 0;
         }
         const bool sample = forward && forward->sample != SampleKind::None;
-        if (graphs && forward && forward->kind == ForwardKind::Ordinary && forward->allow_graph) {
+        const bool vocab_graph_ok =
+            !resources.coupled_vocab ||
+            f.vocab_mode != static_cast<std::uint8_t>(CoupledVocabMode::FullLogits);
+        if (graphs && forward && forward->kind == ForwardKind::Ordinary && forward->allow_graph &&
+            vocab_graph_ok) {
             f.graph_route =
                 resources.plan.decode_routes->select_route(f.physical.shape, shape.speculative, 0);
             const auto bucket =
@@ -165,7 +180,8 @@ void RankProgramImpl::forward(ComputeFrame& f, EventQueue& out) {
             (void)graphs->start_target(*f.graph_route, {.bucket = bucket, .head = sample});
         } else {
             execute_target(f.batch, sample, forward && forward->kind == ForwardKind::Control,
-                           f.domain_max_tokens);
+                           f.domain_max_tokens, f.vocab_slot_cols, f.vocab_mode,
+                           &f.slow_full_logits);
         }
         f.head_ready = sample;
         if (sample) {
@@ -215,9 +231,17 @@ void RankProgramImpl::forward(ComputeFrame& f, EventQueue& out) {
         if (f.timed_prefill) prefill_timer->record_stop();
     }
     if (forward && forward->sample != SampleKind::None) {
+        if (resources.coupled_vocab) {
+            const auto hidden = f.sequence ? f.hidden.slice(1, f.tokens - 1, 1) : f.hidden;
+            project_head_coupled(hidden, 1, f.sequence ? 1 : b, f.vocab_slot_cols, f.vocab_mode,
+                                 &f.slow_full_logits);
+            f.head_ready = true;
+        }
         f.phase = ComputePhase::Decision;
         decide(f, out);
     } else {
+        if (resources.coupled_vocab && f.vocab_slot_cols)
+            run_vocab_zero_source(f.vocab_slot_cols, f.vocab_mode);
         timer.record_result();
         compute_done.record(cuda.stream());
         f.phase = ComputePhase::AwaitForward;
@@ -255,9 +279,16 @@ void RankProgramImpl::forward_packed_prefill(ComputeFrame& f, const ForwardWork&
         f.sampled_hidden = resources.packed(frame.pending_hidden, {h, sampled});
         ops::gather(resources.states.hidden(row(layout.sampled_offsets, sampled)),
                     row(frame.rows.live_rows, sampled), f.sampled_hidden, cuda);
+        if (resources.coupled_vocab) {
+            project_head_coupled(f.sampled_hidden, 1, sampled, f.vocab_slot_cols, f.vocab_mode,
+                                 &f.slow_full_logits);
+            f.head_ready = true;
+        }
         f.phase = ComputePhase::Decision;
         decide(f, out);
     } else {
+        if (resources.coupled_vocab && f.vocab_slot_cols)
+            run_vocab_zero_source(f.vocab_slot_cols, f.vocab_mode);
         timer.record_result();
         compute_done.record(cuda.stream());
         f.phase = ComputePhase::AwaitForward;
@@ -320,6 +351,73 @@ void RankProgramImpl::main_forward(const execution::BatchView& call, execution::
     run.finish(output);
 }
 
+void RankProgramImpl::run_vocab_zero_source(std::uint32_t slot_cols, std::uint8_t mode) {
+#if NINFER_ENABLE_DISTRIBUTED
+    if (!slot_cols || !resources.coupled_vocab) return;
+    const auto m     = static_cast<CoupledVocabMode>(mode);
+    const auto& head = parameters.text.head;
+    if (m == CoupledVocabMode::FullLogits) {
+        resources.coupled_vocab->project_full_logits_slow_zero_source(
+            slot_cols, head.weight, head.policy, resources.workspace, cuda);
+    } else if (m == CoupledVocabMode::KeysWithLse) {
+        resources.coupled_vocab->collect_candidates_zero_source(
+            slot_cols, head.weight, head.policy, Vocabulary::candidates,
+            ops::CandidateFormat::KeysWithLse, resources.workspace, cuda);
+    } else if (m == CoupledVocabMode::Keys) {
+        resources.coupled_vocab->collect_candidates_zero_source(
+            slot_cols, head.weight, head.policy, Vocabulary::candidates,
+            ops::CandidateFormat::Keys, resources.workspace, cuda);
+    }
+#else
+    (void)slot_cols;
+    (void)mode;
+#endif
+}
+
+void RankProgramImpl::project_head_coupled(Tensor hidden, int width, int rows,
+                                           std::uint32_t slot_cols, std::uint8_t mode,
+                                           Tensor* slow_full_logits_out) {
+#if NINFER_ENABLE_DISTRIBUTED
+    if (!resources.coupled_vocab) {
+        project_head(hidden);
+        return;
+    }
+    const auto eff_slot = slot_cols ? slot_cols : static_cast<std::uint32_t>(width * rows);
+    const auto m =
+        mode ? static_cast<CoupledVocabMode>(mode)
+             : ((width == 1 && frame.top1_probabilities) ? CoupledVocabMode::KeysWithLse
+                                                       : CoupledVocabMode::Keys);
+    const auto& head = parameters.text.head;
+    if (m == CoupledVocabMode::FullLogits) {
+        Tensor full = resources.coupled_vocab->project_full_logits_slow(
+            hidden, eff_slot, head.weight, head.policy, resources.workspace, cuda);
+        if (slow_full_logits_out) *slow_full_logits_out = full;
+        return;
+    }
+    const auto format = (m == CoupledVocabMode::KeysWithLse) ? ops::CandidateFormat::KeysWithLse
+                                                             : ops::CandidateFormat::Keys;
+    const int cand_w  = Vocabulary::candidates + (format == ops::CandidateFormat::KeysWithLse ? 1 : 0);
+    auto gathered     = resources.packed(
+        *frame.gathered_candidates,
+        {cand_w, width, rows, dimension(parameters.profile->local.vocab_tp_size)});
+    const ops::SamplingConfig* sanitized =
+        (format == ops::CandidateFormat::KeysWithLse && frame.sanitized_sampling)
+            ? static_cast<const ops::SamplingConfig*>(
+                  resources.tensor(*frame.sanitized_sampling).data)
+            : nullptr;
+    resources.coupled_vocab->collect_candidates(hidden, eff_slot, width, rows, head.weight,
+                                                head.policy, Vocabulary::candidates, format,
+                                                sanitized, gathered, resources.workspace, cuda);
+#else
+    (void)width;
+    (void)rows;
+    (void)slot_cols;
+    (void)mode;
+    (void)slow_full_logits_out;
+    project_head(hidden);
+#endif
+}
+
 void RankProgramImpl::project_head(Tensor hidden) {
     auto logits = resources.packed(
         *frame.logits, {dimension(parameters.profile->local.vocabulary.size), hidden.ne[1]});
@@ -377,7 +475,8 @@ void RankProgramImpl::decide(ComputeFrame& f, EventQueue& out) {
         graphs->decide(*f.graph_route);
     } else if (verify) {
         const auto& geometry = *std::get<SpeculativeWork>(f.request.work.operation).speculative;
-        accept_speculative(b, f.batch.tokens, static_cast<int>(geometry.head_columns));
+        accept_speculative(b, f.batch.tokens, static_cast<int>(geometry.head_columns),
+                           f.slow_full_logits.data ? &f.slow_full_logits : nullptr);
         copy_result(b, true);
     } else {
         if (!f.head_ready) {
@@ -387,7 +486,7 @@ void RankProgramImpl::decide(ComputeFrame& f, EventQueue& out) {
             project_head(hidden);
         }
         const auto kind = std::get<ForwardWork>(f.request.work.operation).sample;
-        sample(b, kind);
+        sample(b, kind, f.vocab_mode, f.slow_full_logits.data ? &f.slow_full_logits : nullptr);
         copy_result(b, false, kind);
     }
     timer.record_result();
@@ -405,7 +504,11 @@ void RankProgramImpl::result(ComputeFrame& f) {
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
     if (forward && forward->sample != SampleKind::None) {
         const auto* ids    = static_cast<const TokenId*>(resources.egress().data);
-        const auto* top1   = forward->sample == SampleKind::NextToken && frame.top1_probabilities
+        const bool skip_top1 =
+            resources.coupled_vocab &&
+            f.vocab_mode == static_cast<std::uint8_t>(CoupledVocabMode::Keys);
+        const auto* top1   = forward->sample == SampleKind::NextToken && frame.top1_probabilities &&
+                             !skip_top1
                                  ? static_cast<const float*>(output(*frame.top1_probabilities).data)
                                  : nullptr;
         const auto members = f.sampling_members();
@@ -465,13 +568,16 @@ runtime::stage::ForwardStepOutcome RankProgramImpl::advance_compute_frame(Comput
                                                                           EventQueue& out) {
     using runtime::stage::ForwardStepOutcome;
     if (f.zero_source) {
-        if (!resources.distributed_moe) {
+        if (!resources.distributed_moe && !resources.coupled_vocab) {
             throw std::logic_error(
-                "GLM5Next ZeroSourceWork requires a coupled-EP DistributedMoeBackend");
+                "GLM5Next ZeroSourceWork requires a coupled-EP or coupled-vocab backend");
         }
         if (f.mtp_rounds) run_mtp_zero_source(f.mtp_rounds, f.mtp_max_tokens);
-        for (std::uint32_t r = 0; r < f.zero_source_rounds; ++r)
-            run_distributed_moe_zero_source(f.domain_max_tokens);
+        if (resources.distributed_moe) {
+            for (std::uint32_t r = 0; r < f.zero_source_rounds; ++r)
+                run_distributed_moe_zero_source(f.domain_max_tokens);
+        }
+        if (f.vocab_slot_cols) run_vocab_zero_source(f.vocab_slot_cols, f.vocab_mode);
         compute_done.record(cuda.stream());
         if (std::get<ZeroSourceWork>(f.request.work.operation).auto_retire)
             return ForwardStepOutcome::AutoRetire;

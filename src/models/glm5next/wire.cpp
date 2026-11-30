@@ -119,6 +119,8 @@ void encode_work(Encoder& out, const Work& work, std::uint32_t rank) {
                 out.u32(v.domain_max_tokens);
                 out.u32(v.mtp_rounds);
                 out.u32(v.mtp_max_tokens);
+                out.u32(v.vocab_slot_cols);
+                out.u8(v.vocab_mode);
             } else if constexpr (std::is_same_v<T, SpeculativeWork>) {
                 out.u8(2);
                 encode_batch_plan(out, v.batch);
@@ -129,6 +131,8 @@ void encode_work(Encoder& out, const Work& work, std::uint32_t rank) {
                 out.u32(v.domain_max_tokens);
                 out.u32(v.mtp_rounds);
                 out.u32(v.mtp_max_tokens);
+                out.u32(v.vocab_slot_cols);
+                out.u8(v.vocab_mode);
             } else if constexpr (std::is_same_v<T, ContextWork>) {
                 out.u8(3);
                 out.u64(v.bindings.size());
@@ -151,6 +155,8 @@ void encode_work(Encoder& out, const Work& work, std::uint32_t rank) {
                 out.u32(v.rounds);
                 out.u32(v.mtp_rounds);
                 out.u32(v.mtp_max_tokens);
+                out.u32(v.vocab_slot_cols);
+                out.u8(v.vocab_mode);
             }
         },
         work.operation);
@@ -176,6 +182,8 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         v.domain_max_tokens = in.u32();
         v.mtp_rounds        = in.u32();
         v.mtp_max_tokens    = in.u32();
+        v.vocab_slot_cols   = in.u32();
+        v.vocab_mode        = in.u8();
         work.operation      = std::move(v);
         break;
     }
@@ -189,6 +197,8 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         v.domain_max_tokens = in.u32();
         v.mtp_rounds        = in.u32();
         v.mtp_max_tokens    = in.u32();
+        v.vocab_slot_cols   = in.u32();
+        v.vocab_mode        = in.u8();
         work.operation      = std::move(v);
         break;
     }
@@ -220,6 +230,8 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         v.rounds            = std::max<std::uint32_t>(1U, in.u32());
         v.mtp_rounds        = in.u32();
         v.mtp_max_tokens    = in.u32();
+        v.vocab_slot_cols   = in.u32();
+        v.vocab_mode        = in.u8();
         work.operation      = std::move(v);
         break;
     }

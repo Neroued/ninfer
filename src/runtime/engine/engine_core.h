@@ -379,6 +379,11 @@ public:
                 ++dec.runnable_rows;
                 dec.sequence_ids.push_back(req->id);
                 dec.max_draft_tokens = std::max(dec.max_draft_tokens, speculative_positions_);
+                dec.wants_top1_probabilities |= (speculative_positions_ > 0);
+                dec.needs_full_logits |=
+                    req->output.constrained() ||
+                    req->options.execution.sampling.presence_penalty != 0.0f ||
+                    req->options.execution.sampling.frequency_penalty != 0.0f;
             } else if (req->is_replaying()) {
                 ++rep.runnable_rows;
                 rep.sequence_ids.push_back(req->id);
@@ -388,6 +393,10 @@ public:
                 ++pref.runnable_sequences;
                 pref.total_remaining_tokens += info.remaining_tokens;
                 pref.exclusive_phase |= info.exclusive;
+                pref.needs_full_logits |=
+                    req->output.constrained() ||
+                    req->options.execution.sampling.presence_penalty != 0.0f ||
+                    req->options.execution.sampling.frequency_penalty != 0.0f;
                 pref.sequence_ids.push_back(req->id);
                 pref.sequence_remaining_tokens.push_back(info.remaining_tokens);
             }
@@ -402,6 +411,10 @@ public:
                 if (info.exclusive) continue;
                 ++pref.runnable_sequences;
                 pref.total_remaining_tokens += info.remaining_tokens;
+                pref.needs_full_logits |=
+                    req->output.constrained() ||
+                    req->options.execution.sampling.presence_penalty != 0.0f ||
+                    req->options.execution.sampling.frequency_penalty != 0.0f;
                 pref.sequence_ids.push_back(req->id);
                 pref.sequence_remaining_tokens.push_back(info.remaining_tokens);
             }
@@ -432,6 +445,8 @@ public:
                     .domain_max_tokens = decision.domain_max_tokens,
                     .mtp_rounds        = decision.mtp_rounds,
                     .mtp_max_tokens    = decision.mtp_max_tokens,
+                    .vocab_slot_cols   = decision.vocab_slot_cols,
+                    .vocab_mode        = decision.vocab_mode,
                     .max_draft_tokens  = decision.draft_tokens,
                 };
                 if (!decision.micro_batches.empty()) {
@@ -451,6 +466,8 @@ public:
                     .domain_max_tokens = decision.domain_max_tokens,
                     .mtp_rounds        = decision.mtp_rounds,
                     .mtp_max_tokens    = decision.mtp_max_tokens,
+                    .vocab_slot_cols   = decision.vocab_slot_cols,
+                    .vocab_mode        = decision.vocab_mode,
                 };
                 if (!decision.micro_batches.empty()) {
                     for (const auto& mb : decision.micro_batches) {
@@ -468,18 +485,20 @@ public:
             case domain::StepMode::ZeroSource:
                 submitted = submit_zero_source_step(decision.auto_retire, decision.domain_max_tokens,
                                                     decision.control_rounds, decision.mtp_rounds,
-                                                    decision.mtp_max_tokens);
+                                                    decision.mtp_max_tokens,
+                                                    decision.vocab_slot_cols, decision.vocab_mode);
                 break;
             case domain::StepMode::Idle:
                 break;
             }
             // Coupled-EP liveness invariant: if local materialization deferred (e.g. a semantic
             // capture started a context op), fall back to auto-retire ZeroSource so coupled EP
-            // peers never deadlock waiting at the MoE collective.
+            // peers never deadlock waiting at the MoE/vocab collective.
             if (!submitted && decision.coupled_ep && decision.mode != domain::StepMode::Idle) {
                 submitted = submit_zero_source_step(true, decision.domain_max_tokens,
                                                     decision.control_rounds, decision.mtp_rounds,
-                                                    decision.mtp_max_tokens);
+                                                    decision.mtp_max_tokens,
+                                                    decision.vocab_slot_cols, decision.vocab_mode);
             }
             if (submitted) {
                 publish_runtime_stats();
@@ -2033,19 +2052,33 @@ private:
     [[nodiscard]] bool submit_zero_source_step(bool auto_retire, std::uint32_t domain_max_tokens,
                                                std::uint32_t rounds = 1,
                                                std::uint32_t mtp_rounds = 0,
-                                               std::uint32_t mtp_max_tokens = 0) {
+                                               std::uint32_t mtp_max_tokens = 0,
+                                               std::uint32_t vocab_slot_cols = 0,
+                                               std::uint8_t vocab_mode = 0) {
         ExecutionCallScope call(exposure_);
         const auto ticket = [&]() {
             if constexpr (requires {
                               instance_.session->start_zero_source(
                                   auto_retire, domain_max_tokens, rounds, mtp_rounds,
-                                  mtp_max_tokens);
+                                  mtp_max_tokens, vocab_slot_cols, vocab_mode);
                           }) {
+                return instance_.session->start_zero_source(auto_retire, domain_max_tokens, rounds,
+                                                            mtp_rounds, mtp_max_tokens,
+                                                            vocab_slot_cols, vocab_mode);
+            } else if constexpr (requires {
+                                     instance_.session->start_zero_source(
+                                         auto_retire, domain_max_tokens, rounds, mtp_rounds,
+                                         mtp_max_tokens);
+                                 }) {
+                (void)vocab_slot_cols;
+                (void)vocab_mode;
                 return instance_.session->start_zero_source(auto_retire, domain_max_tokens, rounds,
                                                             mtp_rounds, mtp_max_tokens);
             } else {
                 (void)mtp_rounds;
                 (void)mtp_max_tokens;
+                (void)vocab_slot_cols;
+                (void)vocab_mode;
                 return instance_.session->start_zero_source(auto_retire, domain_max_tokens, rounds);
             }
         }();

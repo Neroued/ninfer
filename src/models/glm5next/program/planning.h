@@ -3,6 +3,7 @@
 #include "models/common/context/directory.h"
 #include "models/common/moe/distributed_moe.h"
 #include "models/common/speculative/round_plan.h"
+#include "models/common/vocabulary.h"
 #include "models/glm5next/execution/workspace.h"
 #include "models/glm5next/program/frame.h"
 #include "models/glm5next/state/context.h"
@@ -22,6 +23,8 @@ struct ExecutionPlan {
     execution::WorkspacePlan workspace;
     std::optional<moe::DistributedMoeConfig> distributed_moe;
     moe::DistributedMoeMemory distributed_moe_memory{};
+    std::optional<CoupledVocabConfig> coupled_vocab;
+    std::size_t coupled_vocab_device_bytes = 0;
     std::array<LayoutRegion, 2> peer_staging;
     std::size_t fixed_bytes         = 0;
     std::size_t mapping_elements    = 0;

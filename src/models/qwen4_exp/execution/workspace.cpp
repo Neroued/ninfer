@@ -226,8 +226,17 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
         o.purpose == EnginePurpose::CausalScoring
             ? std::min(chunk, 1024U)
             : dimension(std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1));
-    if (p.text.head) out.finish = linear(*p.text.head, 1, head_columns);
-    if (p.mtp) out.finish = std::max(out.finish, linear(p.mtp->head, 1, o.max_concurrency));
+    const bool coupled_vocab =
+        o.purpose == EnginePurpose::Generation && p.text.head &&
+        p.local.vocab_tp_size > p.local.size;
+    const int head_linear_cols =
+        coupled_vocab ? dimension(std::uint64_t(head_columns) * p.local.vocab_tp_size)
+                      : static_cast<int>(head_columns);
+    const int mtp_linear_cols =
+        coupled_vocab ? dimension(std::uint64_t(o.max_concurrency) * p.local.vocab_tp_size)
+                      : static_cast<int>(o.max_concurrency);
+    if (p.text.head) out.finish = linear(*p.text.head, 1, head_linear_cols);
+    if (p.mtp) out.finish = std::max(out.finish, linear(p.mtp->head, 1, mtp_linear_cols));
     if (o.purpose == EnginePurpose::Generation && p.text.head) {
         const bool distributed = p.local.vocab_tp_size > 1;
         const int vocab        = dimension(p.local.vocabulary);
@@ -247,6 +256,20 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
             std::max(out.finish,
                      Vocabulary::workspace_bytes(vocab, head_columns, Vocabulary::candidates,
                                                  ops::CandidateFormat::Keys, distributed));
+#if NINFER_ENABLE_DISTRIBUTED
+        if (coupled_vocab) {
+            const auto vcfg = CoupledVocabExecutor::make_config(
+                p.config.text.hidden, p.config.text.vocabulary,
+                static_cast<std::uint32_t>(head_columns), p.local.vocab_tp_size, p.public_tokens);
+            out.finish = std::max(
+                out.finish, CoupledVocabExecutor::workspace_bytes(p.local.vocab_tp_rank, vcfg));
+            out.finish = std::max(
+                out.finish,
+                Vocabulary::workspace_bytes(dimension(p.config.text.vocabulary), head_columns,
+                                            Vocabulary::candidates,
+                                            ops::CandidateFormat::KeysWithLse, false));
+        }
+#endif
     }
     if (o.purpose == EnginePurpose::CausalScoring && p.text.head) {
         WorkspaceLayoutBuilder a;

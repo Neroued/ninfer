@@ -5,28 +5,33 @@
 namespace ninfer::models {
 
 void GraphSegment::prepare(CudaExecutionView cuda, const std::function<void()>& body,
-                           ParallelExecution* parallel, ParallelExecution* extra_parallel) {
-    const auto capture     = [&] { definition.capture(cuda.stream(), body); };
-    const auto with_extra  = [&] {
-        if (extra_parallel)
-            extra_parallel->record_graph(extra_communication, capture);
-        else
-            capture();
-    };
+                           ParallelExecution* parallel,
+                           std::span<ParallelExecution* const> extra_parallels) {
+    extra_communications.assign(extra_parallels.size(), {});
+    std::function<void()> runner = [&] { definition.capture(cuda.stream(), body); };
+    for (std::size_t i = extra_parallels.size(); i-- > 0;) {
+        auto* extra = extra_parallels[i];
+        if (!extra) continue;
+        auto inner = std::move(runner);
+        runner     = [this, i, extra, inner = std::move(inner)] {
+            extra->record_graph(extra_communications[i], inner);
+        };
+    }
     if (parallel)
-        parallel->record_graph(communication, with_extra);
+        parallel->record_graph(communication, runner);
     else
-        with_extra();
+        runner();
     executable.instantiate(definition);
     executable.upload(cuda.stream());
 }
 
 void GraphSegment::launch(CudaExecutionView cuda, ParallelExecution* parallel,
                           const CommunicationGraphWork* replay_work,
-                          ParallelExecution* extra_parallel) {
+                          std::span<ParallelExecution* const> extra_parallels) {
     executable.launch(cuda.stream());
     if (parallel) parallel->replayed(replay_work ? *replay_work : communication);
-    if (extra_parallel) extra_parallel->replayed(extra_communication);
+    for (std::size_t i = 0; i < extra_parallels.size() && i < extra_communications.size(); ++i)
+        if (extra_parallels[i]) extra_parallels[i]->replayed(extra_communications[i]);
 }
 
 void MtpGraphSteps::capture_step(cudaStream_t stream, ParallelExecution* parallel,

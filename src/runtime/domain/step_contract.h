@@ -29,6 +29,10 @@ struct DecodeOffer {
     // True when speculative verification accepts variable token counts per step (falls back from
     // device-side single-graph lookahead to host-control overlap cleanly).
     bool variable_speculative_acceptance = false;
+    // True when any runnable decode row requires full-vocabulary logits (Grammar Mask or Penalties).
+    bool needs_full_logits = false;
+    // True when Ordinary Decode collects target top-1 probabilities (KeysWithLse).
+    bool wants_top1_probabilities = false;
 };
 
 struct PrefillOffer {
@@ -40,6 +44,7 @@ struct PrefillOffer {
     bool moe_compatible                  = true;  // Can meet Decode replicas at variable-length MoE
     std::vector<std::uint64_t> sequence_ids;
     std::vector<std::uint32_t> sequence_remaining_tokens;
+    bool needs_full_logits = false; // Any prefill row has Grammar Mask or Penalties
 };
 
 struct ControlOffer {
@@ -100,11 +105,15 @@ struct ReplicaStepDecision {
     std::uint32_t domain_max_tokens = 0;
     // Number of model traversals for coupled-EP Control / matching ZeroSource rounds.
     std::uint32_t control_rounds = 1;
-    // Coupled-domain MTP EP lockstep rounds (`mtp_ep > tp`): every replica in the domain runs
-    // exact `mtp_rounds` MTP EP steps (padding trailing real/zero-source MTP steps) BEFORE
-    // entering Main Target layers so coupled MTP EP collectives never deadlock.
+    // Coupled-domain MTP EP/vocab lockstep rounds (`mtp_ep > tp` or `vocab_tp > tp`): every replica
+    // in the domain runs exact `mtp_rounds` MTP steps (padding trailing real/zero-source MTP steps)
+    // BEFORE entering Main Target layers so coupled MTP collectives never deadlock.
     std::uint32_t mtp_rounds     = 0;
     std::uint32_t mtp_max_tokens = 0;
+    // Coupled-domain vocabulary lockstep (`vocab_tp > tp`): agreed AllGather column count and
+    // CoupledVocabMode (0=None, 1=Keys, 2=KeysWithLse, 3=FullLogits) across every replica.
+    std::uint32_t vocab_slot_cols = 0;
+    std::uint8_t vocab_mode       = 0;
     // True for lightweight ZeroSource service steps (direct DeviceRetired with zero Commit RTT).
     bool auto_retire = false;
     // True when this decision belongs to a coupled EP domain (guarantees ZeroSource fallback if

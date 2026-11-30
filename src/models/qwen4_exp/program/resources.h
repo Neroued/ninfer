@@ -19,7 +19,8 @@ public:
               const StartupObserver& observer   = {},
               const distributed::Group* expert  = nullptr,
               const distributed::Group* pp_prev = nullptr,
-              const distributed::Group* pp_next = nullptr);
+              const distributed::Group* pp_next = nullptr,
+              const distributed::Group* vocab   = nullptr);
     ~Resources();
     Resources(const Resources&)            = delete;
     Resources& operator=(const Resources&) = delete;
@@ -131,6 +132,7 @@ public:
     std::unique_ptr<context::ContextMigration> context_actions;
     std::unique_ptr<distributed::PpStageLink> pp_recv, pp_send;
     std::unique_ptr<moe::DistributedMoeBackend> distributed_moe;
+    std::unique_ptr<CoupledVocabExecutor> coupled_vocab;
     std::unique_ptr<moe::Schedule> experts;
     std::unique_ptr<ple::UploadSlots> ple_upload;
     std::unique_ptr<ple::disk::PrepareService> ple_prepare;

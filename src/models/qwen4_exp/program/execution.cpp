@@ -118,6 +118,17 @@ void RankProgramImpl::prepare_main_inputs(ComputeFrame& frame, std::span<const W
                                        device_tensor(*buffers.grammar_masks).slice(2, b, 1).data),
                                    static_cast<int>((parameters.profile->public_tokens + 31) / 32)};
         }
+        if (buffers.sanitized_sampling) {
+            auto* sanitized = static_cast<ops::SamplingConfig*>(
+                host_tensor(*buffers.sanitized_sampling, slot).data);
+            for (std::size_t b = 0; b < batch; ++b)
+                sanitized[b] = {.temperature = 1.0f,
+                                .top_k       = Vocabulary::candidates,
+                                .top_p       = 1.0f};
+            for (std::size_t b = 0; b < rows.size(); ++b)
+                sanitized[b].temperature =
+                    rows[b].sampling.temperature > 0.0f ? rows[b].sampling.temperature : 1.0f;
+        }
     }
     frame.batch               = resources.main_batch(tokens, batch, frame.visible, frame.sequence);
     frame.batch.active_tokens = active_tokens;
@@ -215,6 +226,12 @@ void RankProgramImpl::prepare_packed_prefill(ComputeFrame& f, EventQueue& out) {
             f.phase = ComputePhase::PpSend;
             return;
         }
+        if (resources.coupled_vocab) {
+            if (f.first_sample)
+                project_prefill_coupled(f);
+            else if (f.vocab_slot_cols)
+                run_vocab_zero_source(f.vocab_slot_cols, f.vocab_mode);
+        }
         f.phase = ComputePhase::Decision;
         request_decision(f, out);
         return;
@@ -271,6 +288,12 @@ void RankProgramImpl::prepare_forward(ComputeFrame& f, EventQueue& out) {
             return;
         }
         f.sample = resources.states->sample_hidden(f.rows.front().states.at(local.rank).source);
+        if (resources.coupled_vocab) {
+            if (f.first_sample)
+                project_prefill_coupled(f);
+            else if (f.vocab_slot_cols)
+                run_vocab_zero_source(f.vocab_slot_cols, f.vocab_mode);
+        }
         f.phase  = ComputePhase::Decision;
         request_decision(f, out);
         return;
@@ -460,6 +483,15 @@ void RankProgramImpl::after_main(ComputeFrame& f) {
         }
     }
     if (f.timer_started) f.prefill_timer.record_stop();
+    if (resources.coupled_vocab && !f.graph_main && !f.head_ready) {
+        if (f.first_sample)
+            project_prefill_coupled(f);
+        else if (f.vocab_slot_cols && !f.verify) {
+            const auto* fwd = std::get_if<ForwardWork>(&f.request.work.operation);
+            if (!fwd || fwd->sample == SampleKind::None)
+                run_vocab_zero_source(f.vocab_slot_cols, f.vocab_mode);
+        }
+    }
     if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation)) {
         if (forward->sample == SampleKind::None) {
             if (!pp) gpu_timer.record_result();
@@ -477,21 +509,148 @@ void RankProgramImpl::after_main(ComputeFrame& f) {
         f.phase = ComputePhase::Decision;
 }
 
-void RankProgramImpl::sample_forward(std::int32_t batch, bool first_token) {
-    const auto& io = resources.buffers();
-    auto logits =
-        packed_tensor(*io.logits, {dimension(parameters.profile->local.vocabulary), 1, batch});
+void RankProgramImpl::run_vocab_zero_source(std::uint32_t slot_cols, std::uint8_t mode) {
+#if NINFER_ENABLE_DISTRIBUTED
+    if (!slot_cols || !resources.coupled_vocab || !parameters.text.head) return;
+    const auto m     = static_cast<CoupledVocabMode>(mode);
+    const auto& head = *parameters.text.head;
+    if (m == CoupledVocabMode::FullLogits) {
+        resources.coupled_vocab->project_full_logits_slow_zero_source(
+            slot_cols, head.weight, head.policy, resources.workspace, cuda);
+    } else if (m == CoupledVocabMode::KeysWithLse) {
+        resources.coupled_vocab->collect_candidates_zero_source(
+            slot_cols, head.weight, head.policy, Vocabulary::candidates,
+            ops::CandidateFormat::KeysWithLse, resources.workspace, cuda);
+    } else if (m == CoupledVocabMode::Keys) {
+        resources.coupled_vocab->collect_candidates_zero_source(
+            slot_cols, head.weight, head.policy, Vocabulary::candidates,
+            ops::CandidateFormat::Keys, resources.workspace, cuda);
+    }
+#else
+    (void)slot_cols;
+    (void)mode;
+#endif
+}
+
+void RankProgramImpl::project_head_coupled(Tensor hidden, std::int32_t width, std::int32_t rows,
+                                           std::uint32_t slot_cols, std::uint8_t mode,
+                                           Tensor* slow_full_logits_out) {
+#if NINFER_ENABLE_DISTRIBUTED
+    if (!resources.coupled_vocab || !parameters.text.head) return;
+    const auto& io      = resources.buffers();
+    const auto eff_slot = slot_cols ? slot_cols : static_cast<std::uint32_t>(width * rows);
+    const auto m =
+        mode ? static_cast<CoupledVocabMode>(mode)
+             : ((width == 1 && io.top1_probabilities) ? CoupledVocabMode::KeysWithLse
+                                                      : CoupledVocabMode::Keys);
+    const auto& head = *parameters.text.head;
+    if (m == CoupledVocabMode::FullLogits) {
+        Tensor full = resources.coupled_vocab->project_full_logits_slow(
+            hidden, eff_slot, head.weight, head.policy, resources.workspace, cuda);
+        if (slow_full_logits_out) *slow_full_logits_out = full;
+        return;
+    }
+    const auto format = (m == CoupledVocabMode::KeysWithLse) ? ops::CandidateFormat::KeysWithLse
+                                                             : ops::CandidateFormat::Keys;
+    const int cand_w  = Vocabulary::candidates + (format == ops::CandidateFormat::KeysWithLse ? 1 : 0);
+    auto gathered = packed_tensor(
+        *io.vocabulary_gathered,
+        {cand_w, width, rows, dimension(parameters.profile->local.vocab_tp_size)});
+    const ops::SamplingConfig* sanitized =
+        (format == ops::CandidateFormat::KeysWithLse && io.sanitized_sampling)
+            ? static_cast<const ops::SamplingConfig*>(device_tensor(*io.sanitized_sampling).data)
+            : nullptr;
+    resources.coupled_vocab->collect_candidates(hidden, eff_slot, width, rows, head.weight,
+                                                head.policy, Vocabulary::candidates, format,
+                                                sanitized, gathered, resources.workspace, cuda);
+#else
+    (void)hidden;
+    (void)width;
+    (void)rows;
+    (void)slot_cols;
+    (void)mode;
+    (void)slow_full_logits_out;
+#endif
+}
+
+void RankProgramImpl::project_prefill_coupled(ComputeFrame& f) {
+    if (!resources.coupled_vocab) return;
+    const auto& buffers = resources.buffers();
+    const auto slot     = f.frame_slot;
+    const auto batch    = f.packed ? dimension(f.packed->sampled_members.size()) : 1;
+    Tensor sample;
+    if (f.packed) {
+        auto* live = static_cast<std::int32_t*>(host_tensor(buffers.batch.live_rows, slot).data);
+        auto* sampled_offsets =
+            static_cast<std::int64_t*>(host_tensor(*buffers.prefill_sampled_offsets, slot).data);
+        const auto rank = parameters.profile->local.rank;
+        for (int b = 0; b < batch; ++b) {
+            live[b]             = 1;
+            const auto& row     = f.rows[f.packed->sampled_members[b]];
+            const auto& offsets = row.states.at(rank);
+            sampled_offsets[b]  = row.ids.empty() ? offsets.source : offsets.destination;
+        }
+        const auto upload = [&](const TensorRegion& region, std::size_t bytes) {
+            copy_bytes_async({device_tensor(region).data, bytes, cuda.device()},
+                             {host_tensor(region, slot).data, bytes, Device::cpu(), true}, cuda);
+        };
+        upload(buffers.batch.live_rows, std::size_t(batch) * sizeof(std::int32_t));
+        upload(*buffers.prefill_sampled_offsets, std::size_t(batch) * sizeof(std::int64_t));
+        sample = device_tensor(*buffers.prefill_sampled_hidden).slice(1, 0, batch);
+        ops::gather(
+            resources.states->sample_hidden(
+                device_tensor(*buffers.prefill_sampled_offsets).slice(0, 0, batch)),
+            device_tensor(buffers.batch.live_rows).slice(0, 0, batch), sample, cuda);
+    } else {
+        sample = f.tokens ? f.sample.slice(1, f.tokens - 1, 1) : f.sample;
+    }
+    project_head_coupled(sample, 1, batch, f.vocab_slot_cols, f.vocab_mode, &f.slow_full_logits);
+    f.head_ready = true;
+}
+
+void RankProgramImpl::sample_forward(std::int32_t batch, bool first_token, std::uint8_t vocab_mode,
+                                     const Tensor* slow_full_logits) {
+    const auto& io       = resources.buffers();
     auto configs         = device_tensor(*io.sampling);
     const auto* sampling = static_cast<const ops::SamplingConfig*>(configs.data);
     auto live            = device_tensor(io.batch.live_rows).slice(0, 0, batch);
     auto positions       = device_tensor(io.batch.sampling_positions).slice(0, 0, batch);
     auto ids             = packed_tensor(*io.sampled_ids, {batch});
+    const int purpose    = first_token ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode;
+    if (resources.coupled_vocab) {
+        if (slow_full_logits && slow_full_logits->data) {
+            Tensor probabilities =
+                !first_token && io.top1_probabilities
+                    ? packed_tensor(*io.top1_probabilities, {batch})
+                    : Tensor{};
+            const Vocabulary full_vocab{0, parameters.profile->public_tokens, resources.workspace,
+                                        cuda};
+            full_vocab.sample(
+                slow_full_logits->view(
+                    {dimension(parameters.profile->config.text.vocabulary), 1, batch}),
+                sampling, live, live, positions, purpose, ids, probabilities);
+            return;
+        }
+        const bool use_lse =
+            !first_token && io.top1_probabilities &&
+            (!vocab_mode ||
+             vocab_mode == static_cast<std::uint8_t>(CoupledVocabMode::KeysWithLse));
+        const int cand_w = use_lse ? Vocabulary::candidates_with_lse : Vocabulary::candidates;
+        auto gathered    = packed_tensor(
+            *io.vocabulary_gathered,
+            {cand_w, 1, batch, dimension(parameters.profile->local.vocab_tp_size)});
+        Tensor probabilities =
+            use_lse ? packed_tensor(*io.top1_probabilities, {batch}) : Tensor{};
+        ops::sample_vocabulary_candidates(gathered, sampling, positions, purpose, ids,
+                                          probabilities, live, cuda);
+        return;
+    }
+    auto logits =
+        packed_tensor(*io.logits, {dimension(parameters.profile->local.vocabulary), 1, batch});
     Tensor probabilities =
         !first_token && io.top1_probabilities ? packed_tensor(*io.top1_probabilities, {batch})
                                               : Tensor{};
-    vocabulary().sample(logits, sampling, live, live, positions,
-                        first_token ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode, ids,
-                        probabilities);
+    vocabulary().sample(logits, sampling, live, live, positions, purpose, ids, probabilities);
 }
 
 void RankProgramImpl::request_decision(ComputeFrame& f, EventQueue& out) {
@@ -625,9 +784,10 @@ void RankProgramImpl::prepare_decision(ComputeFrame& f, EventQueue& out) {
         graphs->decide(*f.graph_route);
     } else {
         if (f.verify) {
-            accept_forward(batch, f.verify->width);
+            accept_forward(batch, f.verify->width,
+                           f.slow_full_logits.data ? &f.slow_full_logits : nullptr);
         } else {
-            if (f.first_sample) {
+            if (f.first_sample && !f.head_ready) {
                 Tensor sample;
                 if (f.packed) {
                     sample = device_tensor(*buffers.prefill_sampled_hidden).slice(1, 0, batch);
@@ -643,7 +803,8 @@ void RankProgramImpl::prepare_decision(ComputeFrame& f, EventQueue& out) {
                 execution::project_head(sample, *parameters.text.head, logits, resources.workspace,
                                         cuda);
             }
-            sample_forward(batch, f.first_sample);
+            sample_forward(batch, f.first_sample, f.vocab_mode,
+                           f.slow_full_logits.data ? &f.slow_full_logits : nullptr);
         }
         copy_sample_result(batch, f.verify.has_value(), f.first_sample, f.frame_slot);
     }

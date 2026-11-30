@@ -91,11 +91,17 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     out.batch.count_slots         = rows();
     out.batch.sampling_positions  = rows();
     out.batch.max_positions       = positions;
-    const bool scoring            = o.purpose == EnginePurpose::CausalScoring;
-    if (!scoring && stage.owns_head)
+    const bool scoring = o.purpose == EnginePurpose::CausalScoring;
+    const auto vocab_ranks_cfg = stage.vocab_ranks ? stage.vocab_ranks : ranks;
+    if (!scoring && stage.owns_head) {
         out.sampling =
             tensor(DType::I32, {static_cast<int>(sizeof(ops::SamplingConfig) / 4), batch},
                    "sampling config");
+        if (vocab_ranks_cfg > ranks)
+            out.sanitized_sampling =
+                tensor(DType::I32, {static_cast<int>(sizeof(ops::SamplingConfig) / 4), batch},
+                       "sanitized sampling config");
+    }
     const auto metadata = [&](std::int32_t n, TensorRegion ids, bool visual) {
         MtpBatchLayout out;
         out.ids                 = ids;
@@ -114,7 +120,9 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         if (visual) out.visual_indices = tensor(DType::I32, {n}, "MTP visual indices");
         return out;
     };
-    TensorRegion last_ingress = out.sampling ? *out.sampling : out.batch.sampling_positions;
+    TensorRegion last_ingress = out.sanitized_sampling
+                                    ? *out.sanitized_sampling
+                                    : (out.sampling ? *out.sampling : out.batch.sampling_positions);
     if (stage.owns_mtp) {
         auto& mtp         = out.mtp.emplace();
         mtp.extents       = rows();
@@ -347,6 +355,9 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
     out.batch.sampling_positions  = row();
     if (out.sampling)
         out.sampling = plane(DType::I32, {static_cast<int>(sizeof(ops::SamplingConfig) / 4), n});
+    if (out.sanitized_sampling)
+        out.sanitized_sampling =
+            plane(DType::I32, {static_cast<int>(sizeof(ops::SamplingConfig) / 4), n});
     if (out.mtp) {
         out.mtp->extents       = row();
         out.mtp->previous_rope = plane(DType::I32, {3, n});

@@ -301,9 +301,15 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int
     const int columns = s.purpose == EnginePurpose::CausalScoring
                             ? dimension(std::min(s.prefill_chunk, 1024U))
                             : dimension(std::uint64_t(s.max_concurrency) * (s.draft_tokens + 1ULL));
-    out.finish        = linear(p.text.head, 1, columns);
-    if (p.mtp)
-        out.finish = std::max(out.finish, linear(p.mtp->head, 1, dimension(s.max_concurrency)));
+    const bool coupled_vocab =
+        s.purpose == EnginePurpose::Generation && p.local.vocab_tp_size > p.local.size;
+    const int head_cols =
+        coupled_vocab ? dimension(std::uint64_t(columns) * p.local.vocab_tp_size) : columns;
+    const int mtp_head_cols =
+        coupled_vocab ? dimension(std::uint64_t(s.max_concurrency) * p.local.vocab_tp_size)
+                      : dimension(s.max_concurrency);
+    out.finish = linear(p.text.head, 1, head_cols);
+    if (p.mtp) out.finish = std::max(out.finish, linear(p.mtp->head, 1, mtp_head_cols));
     if (s.purpose == EnginePurpose::Generation) {
         const bool distributed = p.local.vocab_tp_size > 1;
         const int vocab        = dimension(p.local.vocabulary.size);
@@ -323,6 +329,21 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int
             std::max(out.finish,
                      Vocabulary::workspace_bytes(vocab, columns, Vocabulary::candidates,
                                                  ops::CandidateFormat::Keys, distributed));
+#if NINFER_ENABLE_DISTRIBUTED
+        if (coupled_vocab) {
+            const auto vcfg = CoupledVocabExecutor::make_config(
+                p.config.text.hidden, p.config.text.vocabulary, static_cast<std::uint32_t>(columns),
+                p.local.vocab_tp_size, p.public_tokens);
+            out.finish = std::max(
+                out.finish, CoupledVocabExecutor::workspace_bytes(p.local.vocab_tp_rank, vcfg));
+            // Optional Grammar/Penalty slow path runs single-device Vocabulary over full logits.
+            out.finish = std::max(
+                out.finish,
+                Vocabulary::workspace_bytes(dimension(p.config.text.vocabulary), columns,
+                                            Vocabulary::candidates,
+                                            ops::CandidateFormat::KeysWithLse, false));
+        }
+#endif
     } else {
         WorkspaceLayoutBuilder a;
         (void)a.alloc(DType::BF16, {dimension(p.local.vocabulary.size), columns});

@@ -9,11 +9,31 @@
 namespace ninfer::models {
 namespace {
 
+std::vector<ParallelExecution*> collect_extra_parallels(ParallelExecution* primary,
+                                                        ParallelExecution* a,
+                                                        ParallelExecution* b) {
+    std::vector<ParallelExecution*> out;
+    const auto add = [&](ParallelExecution* p) {
+        if (!p || !p->group()) return;
+        if (primary && primary->group() == p->group()) return;
+        for (const auto* existing : out)
+            if (existing->group() == p->group()) return;
+        out.push_back(p);
+    };
+    add(a);
+    add(b);
+    return out;
+}
+
 ProposalTopology proposal_topology(SpeculativeBackend backend, bool handoff,
                                    const ParallelExecution* parallel,
+                                   std::span<ParallelExecution* const> extra_parallels,
                                    const moe::Schedule* schedule) {
     if (!handoff && !schedule) {
-        if (backend == SpeculativeBackend::Mtp && (!parallel || parallel->supports_graph_gating()))
+        bool gating_ok = (!parallel || parallel->supports_graph_gating());
+        for (const auto* extra : extra_parallels)
+            if (extra && !extra->supports_graph_gating()) gating_ok = false;
+        if (backend == SpeculativeBackend::Mtp && gating_ok)
             return ProposalTopology::FusedGatedMtp;
         if (backend == SpeculativeBackend::DFlash || backend == SpeculativeBackend::DFlash2 ||
             backend == SpeculativeBackend::DSpark)
@@ -39,10 +59,13 @@ ProposalCapture bind_proposal(const DecodeGraphBindings& bindings,
 DecodeGraphSuite::DecodeGraphSuite(DeviceContext& device, MemoryArena& workspace,
                                    SpeculativeBackend backend, bool proposal_handoff,
                                    ParallelExecution* parallel, moe::Schedule* schedule,
-                                   ParallelExecution* extra_parallel)
-    : device_(device), workspace_(workspace), parallel_(parallel), extra_parallel_(extra_parallel),
+                                   ParallelExecution* extra_parallel,
+                                   ParallelExecution* extra_parallel_2)
+    : device_(device), workspace_(workspace), parallel_(parallel),
+      extra_parallels_(collect_extra_parallels(parallel, extra_parallel, extra_parallel_2)),
       schedule_(schedule), backend_(backend),
-      topology_(proposal_topology(backend, proposal_handoff, parallel, schedule)) {}
+      topology_(proposal_topology(backend, proposal_handoff, parallel, extra_parallels_,
+                                  schedule)) {}
 
 void DecodeGraphSuite::prepare(const BatchExecutionPlan& batch,
                                const speculative::DecodeGraphRoutes& routes,
@@ -93,7 +116,7 @@ void DecodeGraphSuite::prepare(const BatchExecutionPlan& batch,
                 if (preparation.capturing()) {
                     auto& entry = decisions_.try_emplace(decision_key).first->second;
                     workspace_.reset_peak();
-                    entry.graph.prepare(cuda, body, parallel_);
+                    entry.graph.prepare(cuda, body, parallel_, extra_parallels_);
                     entry.workspace_bytes = workspace_.peak_used();
                     decide(route);
                 } else {
@@ -143,7 +166,8 @@ void DecodeGraphSuite::prepare_proposal(const speculative::RoundRoute& route,
     const auto capture = bind_proposal(bindings, route);
     entry.body.emplace(device_, capture);
     entry.graph.prepare(
-        cuda, [&] { entry.body->record(cuda, parallel_, capture, false); }, parallel_);
+        cuda, [&] { entry.body->record(cuda, parallel_, capture, false); }, parallel_,
+        extra_parallels_);
     GraphPatchCalibration calibration;
     entry.body->add_calibration(entry.graph.executable, calibration);
     calibration.run(preparation, [&] { entry.graph.executable.upload(cuda.stream()); });
@@ -163,7 +187,7 @@ void DecodeGraphSuite::prepare_target(const speculative::RoundRoute& route,
     const auto capture = bindings.target(route);
     entry.prepare(device_, parallel_, preparation, schedule_, capture,
                   proposal ? &*proposal : nullptr,
-                  fused && topology_ == ProposalTopology::FusedGatedMtp, extra_parallel_);
+                  fused && topology_ == ProposalTopology::FusedGatedMtp, extra_parallels_);
     entry.workspace_bytes = workspace_.peak_used();
     auto progress         = start_target(route, replay);
     while (progress != TargetProgress::Complete) {
@@ -180,7 +204,7 @@ void DecodeGraphSuite::launch_proposal(const speculative::RoundRoute& route,
     const auto param = std::max(route.mtp_steps, route.head_columns);
     auto& entry      = proposals_.at({route.shape, param});
     const auto* work = entry.body->select(entry.graph.executable, replay, proposal_steps(route));
-    entry.graph.launch(device_.execution_view(), parallel_, work);
+    entry.graph.launch(device_.execution_view(), parallel_, work, extra_parallels_);
     workspace_peak_ = std::max(workspace_peak_, entry.workspace_bytes);
 }
 
@@ -205,7 +229,7 @@ TargetProgress DecodeGraphSuite::start_target(const speculative::RoundRoute& rou
 
 void DecodeGraphSuite::decide(const speculative::RoundRoute& route) {
     auto& entry = decisions_.at({route.shape.rows, route.width, route.head_columns});
-    entry.graph.launch(device_.execution_view(), parallel_);
+    entry.graph.launch(device_.execution_view(), parallel_, nullptr, extra_parallels_);
     workspace_peak_ = std::max(workspace_peak_, entry.workspace_bytes);
 }
 

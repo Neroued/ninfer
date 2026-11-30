@@ -18,7 +18,7 @@ ExecutionPlan checked(ExecutionPlan p) {
 } // namespace
 
 Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunication peer,
-                     const distributed::Group* expert)
+                     const distributed::Group* expert, const distributed::Group* vocab)
     : plan(checked(std::move(input))), device_(device),
       context_(device.device(), plan.capacity.device_bytes),
       fixed_(device.device(), plan.fixed_bytes), workspace_(device.device(), plan.workspace.bytes),
@@ -48,8 +48,16 @@ Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunic
             throw std::logic_error("GLM5Next cross-replica EP requires its expert communicator");
         distributed_moe = moe::create_distributed_moe_backend(*plan.distributed_moe, *expert, device);
     }
+    if (plan.coupled_vocab) {
+        if (!vocab)
+            throw std::logic_error(
+                "GLM5Next cross-replica vocab_tp > tp requires its vocabulary communicator");
+        coupled_vocab =
+            std::make_unique<CoupledVocabExecutor>(*plan.coupled_vocab, *vocab, device);
+    }
 #else
     (void)expert;
+    (void)vocab;
 #endif
     if (plan.frame.kda_records) {
         const auto& layout = *plan.frame.kda_records;
@@ -147,8 +155,13 @@ ops::KpoolTailStateView Resources::mtp_tail(std::uint32_t slot, int rows) {
 
 RankMemoryUsage Resources::observe() const {
     RankMemoryUsage out;
+    std::size_t coupled_vocab_bytes = 0;
+#if NINFER_ENABLE_DISTRIBUTED
+    if (coupled_vocab) coupled_vocab_bytes = coupled_vocab->device_bytes();
+#endif
     out.allocations.persistent_device_bytes =
-        fixed_.size() + (distributed_moe ? distributed_moe->memory().device_bytes : 0);
+        fixed_.size() + (distributed_moe ? distributed_moe->memory().device_bytes : 0) +
+        coupled_vocab_bytes;
     out.allocations.context_device_bytes    = context_.size();
     out.allocations.workspace_device_bytes  = workspace_.size();
     out.allocations.io_pinned_bytes         = ingress_.size() + sampling_.size() + egress_.size() +

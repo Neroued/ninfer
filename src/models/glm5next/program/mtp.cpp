@@ -129,13 +129,31 @@ void RankProgramImpl::align_packed_history(const execution::BatchView& main,
 }
 
 void RankProgramImpl::run_mtp_zero_source(std::uint32_t rounds, std::uint32_t max_peer_tokens) {
-    if (!rounds || !resources.distributed_moe || !parameters.mtp) return;
-    if (parameters.profile->local.mtp_ep_size <= parameters.profile->local.size) return;
+    if (!rounds || !parameters.mtp) return;
+    const bool coupled_mtp_ep =
+        resources.distributed_moe &&
+        parameters.profile->local.mtp_ep_size > parameters.profile->local.size;
+    const bool coupled_vocab = static_cast<bool>(resources.coupled_vocab);
+    if (!coupled_mtp_ep && !coupled_vocab) return;
     const auto inputs =
         execution::distributed_moe_inputs(parameters.profile->mtp->moe, parameters.mtp->moe);
-    for (std::uint32_t r = 0; r < rounds; ++r)
-        resources.distributed_moe->execute_zero_source(0U, inputs, resources.workspace, cuda,
-                                                       max_peer_tokens);
+    const auto& head = parameters.mtp->head;
+    const auto slot_cols = std::max<std::uint32_t>(1U, max_peer_tokens);
+    for (std::uint32_t r = 0; r < rounds; ++r) {
+        if (coupled_mtp_ep) {
+            resources.distributed_moe->execute_zero_source(0U, inputs, resources.workspace, cuda,
+                                                           max_peer_tokens);
+        }
+#if NINFER_ENABLE_DISTRIBUTED
+        if (coupled_vocab) {
+            resources.coupled_vocab->propose_greedy_zero_source(
+                slot_cols, head.weight, head.policy, resources.workspace, cuda);
+        }
+#else
+        (void)head;
+        (void)slot_cols;
+#endif
+    }
 }
 
 execution::MtpRun RankProgramImpl::mtp_run(std::uint32_t step, const execution::BatchView& call,
@@ -181,26 +199,52 @@ void RankProgramImpl::mtp_forward(std::uint32_t step, const execution::BatchView
         run.ffn();
         run.finish(next);
     }
-    auto logits =
-        resources.packed(*io.logits, {dimension(parameters.profile->local.vocabulary.size), b});
-    const auto& head = parameters.mtp->head;
-    ops::linear(next, head.weight, logits, head.policy, resources.workspace, cuda);
     auto ids         = mtp_output_ids(step, b);
     auto confidences = resources.tensor(*io.draft_confidences).slice(0, step * b, b);
+    const auto& head = parameters.mtp->head;
+#if NINFER_ENABLE_DISTRIBUTED
+    if (resources.coupled_vocab) {
+        const auto slot_cols = max_peer_tokens ? max_peer_tokens : static_cast<std::uint32_t>(b);
+        resources.coupled_vocab->propose_greedy(next, slot_cols, head.weight, head.policy,
+                                                call.valid_columns, ids, confidences,
+                                                resources.workspace, cuda);
+        return;
+    }
+#endif
+    auto logits =
+        resources.packed(*io.logits, {dimension(parameters.profile->local.vocabulary.size), b});
+    ops::linear(next, head.weight, logits, head.policy, resources.workspace, cuda);
     vocabulary().propose_greedy(logits.view({logits.ne[0], 1, b}), call.valid_columns, ids,
                                 confidences);
 }
 
-void RankProgramImpl::accept_mtp(int b, int w) {
+void RankProgramImpl::accept_mtp(int b, int w, const Tensor* slow_full_logits) {
     const auto& io    = frame;
     const auto& local = parameters.profile->local;
-    auto logits       = resources.packed(*io.logits, {dimension(local.vocabulary.size), w, b});
     auto drafts       = draft_proposals(b, dimension(shape.draft_tokens));
     auto positions = row(io.rows.sampling_positions, b), extents = row(io.speculative->extents, b);
     auto licensed = resources.packed(*io.sampled_ids, {w, b});
     auto counts   = row(*io.output_counts, b);
     const auto* configs =
         static_cast<const ops::SamplingConfig*>(resources.tensor(*io.sampling).data);
+    if (resources.coupled_vocab) {
+        if (slow_full_logits && slow_full_logits->data) {
+            const Vocabulary full_vocab{0, parameters.profile->public_tokens, resources.workspace,
+                                        cuda};
+            full_vocab.accept(
+                slow_full_logits->view({dimension(parameters.profile->config.text.vocabulary), w, b}),
+                configs, row(io.decode.valid_columns, b), row(io.rows.live_rows, b), drafts,
+                extents, positions, licensed, counts);
+            return;
+        }
+        auto gathered = resources.packed(
+            *io.gathered_candidates,
+            {Vocabulary::candidates, w, b, dimension(local.vocab_tp_size)});
+        ops::accept_vocabulary_candidates(gathered, configs, drafts, extents, positions, licensed,
+                                          counts, row(io.rows.live_rows, b), cuda);
+        return;
+    }
+    auto logits = resources.packed(*io.logits, {dimension(local.vocabulary.size), w, b});
     vocabulary().accept(logits, configs, row(io.decode.valid_columns, b), row(io.rows.live_rows, b),
                         drafts, extents, positions, licensed, counts);
 }

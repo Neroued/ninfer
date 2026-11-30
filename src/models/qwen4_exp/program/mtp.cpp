@@ -88,13 +88,30 @@ ops::QsaTailStateView RankProgramImpl::mtp_working_tail(std::uint32_t slot, std:
 }
 
 void RankProgramImpl::run_mtp_zero_source(std::uint32_t rounds, std::uint32_t max_peer_tokens) {
-    if (!rounds || !resources.distributed_moe || !parameters.mtp) return;
-    if (parameters.profile->local.mtp_ep_size <= parameters.profile->local.size) return;
+    if (!rounds || !parameters.mtp) return;
+    const bool coupled_mtp_ep =
+        resources.distributed_moe &&
+        parameters.profile->local.mtp_ep_size > parameters.profile->local.size;
+    const bool coupled_vocab = static_cast<bool>(resources.coupled_vocab);
+    if (!coupled_mtp_ep && !coupled_vocab) return;
     const auto mtp_layer = static_cast<std::uint32_t>(parameters.text.layers.size());
     const auto inputs    = execution::distributed_moe_inputs(parameters.mtp->layer.moe);
+    const auto& head     = parameters.mtp->head;
+    const auto slot_cols = std::max<std::uint32_t>(1U, max_peer_tokens);
     for (std::uint32_t r = 0; r < rounds; ++r) {
-        resources.distributed_moe->execute_zero_source(mtp_layer, inputs, resources.workspace, cuda,
-                                                       max_peer_tokens);
+        if (coupled_mtp_ep) {
+            resources.distributed_moe->execute_zero_source(mtp_layer, inputs, resources.workspace,
+                                                           cuda, max_peer_tokens);
+        }
+#if NINFER_ENABLE_DISTRIBUTED
+        if (coupled_vocab) {
+            resources.coupled_vocab->propose_greedy_zero_source(
+                slot_cols, head.weight, head.policy, resources.workspace, cuda);
+        }
+#else
+        (void)head;
+        (void)slot_cols;
+#endif
     }
 }
 
@@ -139,11 +156,22 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
         run.feed_forward();
         run.finish({sample, next});
     }
+    auto ids         = draft_output_ids(step, batch);
+    auto confidences = device_tensor(*buffers.draft_confidences).slice(1, step, 1).view({batch});
+#if NINFER_ENABLE_DISTRIBUTED
+    if (resources.coupled_vocab) {
+        const auto slot_cols =
+            max_peer_tokens ? max_peer_tokens : static_cast<std::uint32_t>(batch);
+        resources.coupled_vocab->propose_greedy(sample, slot_cols, parameters.mtp->head.weight,
+                                                parameters.mtp->head.policy,
+                                                device_tensor(frame.draft_steps[step].valid_columns),
+                                                ids, confidences, resources.workspace, cuda);
+        return;
+    }
+#endif
     auto logits =
         packed_tensor(*buffers.logits, {dimension(parameters.profile->local.vocabulary), batch});
     execution::project_head(sample, parameters.mtp->head, logits, resources.workspace, cuda);
-    auto ids         = draft_output_ids(step, batch);
-    auto confidences = device_tensor(*buffers.draft_confidences).slice(1, step, 1).view({batch});
     vocabulary().propose_greedy(logits.view({logits.ne[0], 1, batch}),
                                 device_tensor(frame.draft_steps[step].valid_columns), ids,
                                 confidences);
@@ -407,21 +435,41 @@ void RankProgramImpl::align_packed_mtp(const ComputeFrame& f) {
         resources.workspace, cuda, parallel ? &*parallel : nullptr);
 }
 
-void RankProgramImpl::accept_forward(std::int32_t batch, std::int32_t width) {
-    const auto& io  = resources.buffers();
-    const auto& mtp = *io.mtp;
-    auto logits =
-        packed_tensor(*io.logits, {dimension(parameters.profile->local.vocabulary), width, batch});
+void RankProgramImpl::accept_forward(std::int32_t batch, std::int32_t width,
+                                     const Tensor* slow_full_logits) {
+    const auto& io     = resources.buffers();
+    const auto& mtp    = *io.mtp;
     auto drafts        = draft_proposals(batch);
     const auto configs = device_tensor(*io.sampling);
+    const auto* cfgs   = static_cast<const ops::SamplingConfig*>(configs.data);
     const auto row     = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
     auto extents       = row(mtp.extents);
     auto positions     = row(io.batch.sampling_positions);
     auto licensed      = packed_tensor(*io.sampled_ids, {width, batch});
     auto counts        = row(*io.output_counts);
-    vocabulary().accept(logits, static_cast<const ops::SamplingConfig*>(configs.data),
-                        row(io.batch.valid_columns), row(io.batch.live_rows), drafts, extents,
-                        positions, licensed, counts);
+    if (resources.coupled_vocab) {
+        if (slow_full_logits && slow_full_logits->data) {
+            const Vocabulary full_vocab{0, parameters.profile->public_tokens, resources.workspace,
+                                        cuda};
+            full_vocab.accept(
+                slow_full_logits->view(
+                    {dimension(parameters.profile->config.text.vocabulary), width, batch}),
+                cfgs, row(io.batch.valid_columns), row(io.batch.live_rows), drafts, extents,
+                positions, licensed, counts);
+            return;
+        }
+        auto gathered = packed_tensor(
+            *io.vocabulary_gathered,
+            {Vocabulary::candidates, width, batch,
+             dimension(parameters.profile->local.vocab_tp_size)});
+        ops::accept_vocabulary_candidates(gathered, cfgs, drafts, extents, positions, licensed,
+                                          counts, row(io.batch.live_rows), cuda);
+        return;
+    }
+    auto logits =
+        packed_tensor(*io.logits, {dimension(parameters.profile->local.vocabulary), width, batch});
+    vocabulary().accept(logits, cfgs, row(io.batch.valid_columns), row(io.batch.live_rows), drafts,
+                        extents, positions, licensed, counts);
 }
 
 void RankProgramImpl::prepare_mtp(ComputeFrame& f, EventQueue& out) {

@@ -13,6 +13,7 @@ struct DomainPlannerConfig {
     std::uint32_t pp_size       = 1;
     bool coupled_ep             = false;
     bool coupled_mtp_ep         = false;
+    bool coupled_vocab          = false;
 
     // Maximum allowed `max_active_rows / min_active_rows` skew before switching a coupled Decode
     // Graph step to Eager+MTP so all active replicas still progress together without ping-pong.

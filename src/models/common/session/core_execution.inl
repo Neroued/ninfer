@@ -254,6 +254,8 @@ SessionCore<Traits>::start_decode(std::span<const SequenceHandle> members,
     req.domain_max_tokens = hints.domain_max_tokens;
     req.mtp_rounds        = hints.mtp_rounds;
     req.mtp_max_tokens    = hints.mtp_max_tokens;
+    req.vocab_slot_cols   = hints.vocab_slot_cols;
+    req.vocab_mode        = hints.vocab_mode;
     req.max_draft_tokens  = hints.max_draft_tokens;
     return start_decode_round(members, req, constrained);
 }
@@ -444,13 +446,16 @@ template <class Traits>
 std::optional<runtime::ExecutionTicket>
 SessionCore<Traits>::start_zero_source(bool auto_retire, std::uint32_t domain_max_tokens,
                                        std::uint32_t rounds, std::uint32_t mtp_rounds,
-                                       std::uint32_t mtp_max_tokens) {
+                                       std::uint32_t mtp_max_tokens, std::uint32_t vocab_slot_cols,
+                                       std::uint8_t vocab_mode) {
     if constexpr (!Traits::kSupportsZeroSource) {
         (void)auto_retire;
         (void)domain_max_tokens;
         (void)rounds;
         (void)mtp_rounds;
         (void)mtp_max_tokens;
+        (void)vocab_slot_cols;
+        (void)vocab_mode;
         throw std::logic_error(std::string(Traits::kModelName) +
                                " does not support distributed ZeroSource steps");
     } else {
@@ -459,7 +464,8 @@ SessionCore<Traits>::start_zero_source(bool auto_retire, std::uint32_t domain_ma
         try {
             auto work = Traits::make_zero_source_work(auto_retire, domain_max_tokens,
                                                       std::max<std::uint32_t>(1U, rounds),
-                                                      mtp_rounds, mtp_max_tokens);
+                                                      mtp_rounds, mtp_max_tokens, vocab_slot_cols,
+                                                      vocab_mode);
             const auto ticket = executor->submit(std::move(*reservation), std::move(work));
             zero_source_tickets.push_back(ticket);
             return ticket;

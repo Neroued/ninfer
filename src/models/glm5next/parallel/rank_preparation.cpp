@@ -169,10 +169,15 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
                                 3 * std::size_t(std::min(shape.prefill_chunk, 1024U)), 3});
             }
             add_or_merge(std::move(vocab_req));
+        } else if (plan_.coupled_vocab) {
+            add_or_merge(CoupledVocabExecutor::group_requirements(
+                vocab_binding_.group->id(), plan_.profile->local.vocab_tp_rank,
+                *plan_.coupled_vocab));
         } else {
             const auto vcfg = CoupledVocabExecutor::make_config(
                 plan_.profile->config.text.hidden, plan_.profile->config.text.vocabulary,
-                static_cast<std::uint32_t>(decode), plan_.profile->local.vocab_tp_size);
+                static_cast<std::uint32_t>(decode), plan_.profile->local.vocab_tp_size,
+                plan_.profile->public_tokens);
             add_or_merge(CoupledVocabExecutor::group_requirements(
                 vocab_binding_.group->id(), plan_.profile->local.vocab_tp_rank, vcfg));
         }

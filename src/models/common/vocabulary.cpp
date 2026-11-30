@@ -4,6 +4,7 @@
 #include "core/transfer.h"
 
 #include <cuda_runtime.h>
+#include <iostream>
 #include <stdexcept>
 
 namespace ninfer::models {
@@ -274,6 +275,14 @@ CoupledVocabExecutor::CoupledVocabExecutor(Config cfg, const distributed::Group&
         group_,
         storage_.span().subspan(gathered_candidates_offset_, layout.gathered_candidates.bytes));
     device.synchronize();
+}
+
+CoupledVocabExecutor::~CoupledVocabExecutor() {
+    if (candidate_exchanges_ > 0 || full_logits_fallbacks_ > 0) {
+        std::cerr << "[vocab] rank=" << self_rank_
+                  << " coupled_vocab candidate_exchanges=" << candidate_exchanges_
+                  << " full_logits_fallbacks=" << full_logits_fallbacks_ << std::endl;
+    }
 }
 
 void CoupledVocabExecutor::gather_and_gemm(const Tensor* local_hidden, std::uint32_t slot_cols,

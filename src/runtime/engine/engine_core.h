@@ -375,11 +375,25 @@ public:
                         }
                     }
                 }
-            } else if (req->is_decode_ready() && !admission_.control_executed()[lane]) {
+            } else if (req->is_decode_ready() && !req->capture_pending &&
+                       !admission_.control_executed()[lane]) {
                 ++dec.runnable_rows;
                 dec.sequence_ids.push_back(req->id);
-                dec.max_draft_tokens = std::max(dec.max_draft_tokens, speculative_positions_);
+                const std::uint32_t rem =
+                    req->recovery_pending
+                        ? 1U
+                        : (req->budget
+                               ? req->output.model_token_budget_remaining(req->budget->remaining())
+                               : 1U);
+                const std::uint32_t row_drafts =
+                    (speculative_positions_ > 0 && rem > 1U)
+                        ? std::min(speculative_positions_, rem - 1U)
+                        : 0U;
+                dec.max_draft_tokens = std::max(dec.max_draft_tokens, row_drafts);
                 dec.wants_top1_probabilities |= (speculative_positions_ > 0);
+                dec.graph_verify_width =
+                    std::max(dec.graph_verify_width,
+                             speculative_positions_ > 0 ? (speculative_positions_ + 1U) : 1U);
                 dec.needs_full_logits |=
                     req->output.constrained() ||
                     req->options.execution.sampling.presence_penalty != 0.0f ||
@@ -518,8 +532,20 @@ public:
             std::lock_guard lock(queue_mutex_);
             if (failure_reason_.empty()) failure_reason_ = std::string(reason);
         }
+        // Mark the executor failed before fail_all() so SessionCore::cleanup() -> executor->drain()
+        // aborts immediately instead of waiting for a coupled peer in a dead failure domain.
+        if (!instance_.executor->failed()) instance_.executor->fail(std::string(reason));
         fail_all(std::make_exception_ptr(
             RequestError(RequestErrorKind::Unavailable, std::string(reason))));
+    }
+
+    void on_domain_stop() noexcept {
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (failure_reason_.empty()) failure_reason_ = "inference engine is shutting down";
+        }
+        fail_all(std::make_exception_ptr(
+            RequestError(RequestErrorKind::Unavailable, "inference engine is shutting down")));
     }
 
     [[nodiscard]] std::optional<Clock::time_point> next_deadline() const noexcept {

@@ -553,7 +553,8 @@ int main(int argc, char** argv) {
         test_multiprocess_hub_fanout_idle_and_sigkill(16, true);
         test_toml_routing_and_scheduler_config_parsing();
         test_broadcast_direct_auto_arm_and_nonblock_scm();
-        test_execution_group_shm_policy_and_bootstrap_wire(argv[0]);
+        test_execution_group_shm_policy_and_bootstrap_wire(
+            std::filesystem::canonical("/proc/self/exe").c_str());
         std::cout << "PASS: Wave C1 ShmControlChannel, 8/16-worker Broadcast+Delta Hub, SIGKILL <50ms, 0-leak /dev/shm, TOML config, ExecutionGroup SHM policy & WorkerBootstrap wire\n";
         return 0;
     } catch (const std::exception& e) {

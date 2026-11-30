@@ -54,7 +54,7 @@ void EventReactor::add_fd(int fd, std::uint64_t tag) {
     if (watched_.contains(fd))
         throw std::invalid_argument("reactor file descriptor is already registered");
     epoll_event ev{};
-    ev.events   = EPOLLIN;
+    ev.events   = EPOLLIN | EPOLLHUP | EPOLLERR;
     ev.data.u64 = tag;
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) < 0) sys_error("epoll_ctl add");
     watched_.emplace(fd, tag);

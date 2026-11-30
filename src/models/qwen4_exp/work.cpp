@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/work.h"
 #include "models/common/context/wire.h"
+#include "models/common/vocabulary.h"
 #include "runtime/executor/protocol.h"
 
 #include <algorithm>
@@ -384,7 +385,9 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
     opt.is_scoring                   = std::holds_alternative<ScoreWork>(work.operation);
     opt.sampled_step                 = mtp_work || (forward && forward->sample != SampleKind::None);
     opt.top1_expected                = forward && forward->sample == SampleKind::NextToken &&
-                                       shape.draft_tokens;
+                                       shape.draft_tokens &&
+                                       forward->vocab_mode !=
+                                           static_cast<std::uint8_t>(CoupledVocabMode::Keys);
     opt.allow_speculative_dest_shift = true;
     opt.check_commit_state_overlaps  = true;
     opt.use_result_processed         = true;

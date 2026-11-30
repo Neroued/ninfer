@@ -4,11 +4,13 @@
 #include "core/posix_eventfd.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -18,6 +20,7 @@
 #include <climits>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 namespace ninfer::distributed {
 
@@ -28,6 +31,8 @@ struct ShmControlChannel::Impl {
     int send_efd         = -1;
     int recv_efd         = -1;
     int liveness_fd      = -1;
+    int dead_efd         = -1;
+    int watcher_stop_efd = -1;
     int epoll_fd         = -1;
 
     void* ring_map             = MAP_FAILED;
@@ -46,7 +51,12 @@ struct ShmControlChannel::Impl {
     std::atomic<std::uint32_t>* my_sleeping   = nullptr;
 
     std::string named_shm_unlink;
-    mutable bool peer_dead = false;
+    std::atomic<bool> robust_peer_dead{false};
+    std::atomic<bool> watcher_stop{false};
+    std::thread liveness_watcher;
+    bool liveness_mutex_locked    = false;
+    pthread_t liveness_mutex_owner{};
+    mutable bool peer_dead        = false;
     mutable std::string peer_error_str;
     std::atomic<std::uint64_t> doorbell_writes_count{0};
     bool auto_arm_doorbell = false;
@@ -96,11 +106,88 @@ struct ShmControlChannel::Impl {
         }
         if (liveness_fd >= 0) {
             epoll_event ev{};
-            ev.events   = EPOLLIN | EPOLLHUP | EPOLLRDHUP | EPOLLERR;
+            ev.events   = EPOLLHUP | EPOLLRDHUP | EPOLLERR;
             ev.data.u64 = 2;
             if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, liveness_fd, &ev) < 0)
                 detail::throw_shm_sys("epoll_ctl add liveness_fd");
         }
+        if (dead_efd >= 0) {
+            epoll_event ev{};
+            ev.events   = EPOLLIN;
+            ev.data.u64 = 3;
+            if (::epoll_ctl(epoll_fd, EPOLL_CTL_ADD, dead_efd, &ev) < 0)
+                detail::throw_shm_sys("epoll_ctl add dead_efd");
+        }
+    }
+
+    void start_liveness_watcher() {
+        if (role != ShmEndpointRole::Coordinator || liveness_fd < 0 || !hdr ||
+            hdr->robust_liveness_ready.load(std::memory_order_acquire) == 0U)
+            return;
+        watcher_stop_efd = posix::create_eventfd("shm_watch_stop");
+        liveness_watcher = std::thread([this] {
+            bool armed = false;
+            while (!watcher_stop.load(std::memory_order_acquire)) {
+                std::array<pollfd, 2> pfds{
+                    {{liveness_fd, POLLIN | POLLHUP | POLLRDHUP | POLLERR, 0},
+                     {watcher_stop_efd, POLLIN, 0}}};
+                const int rc = ::poll(pfds.data(), pfds.size(), -1);
+                if (rc < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (pfds[1].revents & POLLIN) break;
+                if (pfds[0].revents & POLLIN) {
+                    char buf[16];
+                    const auto n = ::read(liveness_fd, buf, sizeof(buf));
+                    if (n > 0) {
+                        armed = true;
+                        break;
+                    }
+                    if (n == 0) {
+                        robust_peer_dead.store(true, std::memory_order_release);
+                        if (dead_efd >= 0) posix::signal_eventfd(dead_efd);
+                        return;
+                    }
+                }
+                if (pfds[0].revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL)) {
+                    robust_peer_dead.store(true, std::memory_order_release);
+                    if (dead_efd >= 0) posix::signal_eventfd(dead_efd);
+                    return;
+                }
+            }
+            if (!armed || watcher_stop.load(std::memory_order_acquire)) return;
+
+            while (!watcher_stop.load(std::memory_order_acquire)) {
+                timespec ts{};
+                ::clock_gettime(CLOCK_MONOTONIC, &ts);
+                ts.tv_nsec += 10'000'000L; // 10ms wake to check watcher_stop on Coordinator close
+                if (ts.tv_nsec >= 1'000'000'000L) {
+                    ts.tv_sec += 1;
+                    ts.tv_nsec -= 1'000'000'000L;
+                }
+                const int rc =
+                    ::pthread_mutex_clocklock(&hdr->worker_liveness_mutex, CLOCK_MONOTONIC, &ts);
+                if (rc == ETIMEDOUT) continue;
+                if (rc == EOWNERDEAD) {
+                    (void)::pthread_mutex_consistent(&hdr->worker_liveness_mutex);
+                    (void)::pthread_mutex_unlock(&hdr->worker_liveness_mutex);
+                    robust_peer_dead.store(true, std::memory_order_release);
+                    if (dead_efd >= 0) posix::signal_eventfd(dead_efd);
+                    return;
+                }
+                if (rc == 0) {
+                    (void)::pthread_mutex_unlock(&hdr->worker_liveness_mutex);
+                    if ((hdr->closed_flags.load(std::memory_order_acquire) & 2U) != 0U) {
+                        if (dead_efd >= 0) posix::signal_eventfd(dead_efd);
+                    }
+                    return;
+                }
+                robust_peer_dead.store(true, std::memory_order_release);
+                if (dead_efd >= 0) posix::signal_eventfd(dead_efd);
+                return;
+            }
+        });
     }
 
     void check_liveness_nonblocking() const noexcept {
@@ -109,6 +196,11 @@ struct ShmControlChannel::Impl {
         if (hdr && (hdr->closed_flags.load(std::memory_order_acquire) & peer_bit)) {
             peer_dead      = true;
             peer_error_str = "peer closed SHM control channel";
+            return;
+        }
+        if (robust_peer_dead.load(std::memory_order_acquire)) {
+            peer_dead      = true;
+            peer_error_str = "peer process disconnected (SIGKILL/exit detected via robust SHM liveness)";
             return;
         }
         if (liveness_fd >= 0 && detail::fd_is_hup(liveness_fd)) {
@@ -291,9 +383,17 @@ struct ShmControlChannel::Impl {
     }
 
     void cleanup() noexcept {
+        watcher_stop.store(true, std::memory_order_release);
+        if (watcher_stop_efd >= 0) posix::signal_eventfd(watcher_stop_efd);
+        if (liveness_watcher.joinable()) liveness_watcher.join();
+
         if (!closed && hdr) {
             const std::uint32_t my_bit = (role == ShmEndpointRole::Coordinator) ? 1U : 2U;
             hdr->closed_flags.fetch_or(my_bit, std::memory_order_release);
+            if (liveness_mutex_locked && ::pthread_equal(liveness_mutex_owner, ::pthread_self())) {
+                (void)::pthread_mutex_unlock(&hdr->worker_liveness_mutex);
+                liveness_mutex_locked = false;
+            }
             if (send_efd >= 0) posix::signal_eventfd(send_efd);
         }
         closed = true;
@@ -318,6 +418,8 @@ struct ShmControlChannel::Impl {
         close_one(send_efd);
         close_one(recv_efd);
         close_one(liveness_fd);
+        close_one(dead_efd);
+        close_one(watcher_stop_efd);
         if (!named_shm_unlink.empty()) {
             (void)::shm_unlink(named_shm_unlink.c_str());
             named_shm_unlink.clear();
@@ -338,13 +440,15 @@ ShmControlChannel::create_coordinator_endpoint(ShmChannelOptions options, int sh
     int ring_fd  = -1;
     int c2w_efd  = -1;
     int w2c_efd  = -1;
+    int dead_efd = -1;
     int sp[2]    = {-1, -1};
     int slab_dup = -1;
 
     try {
-        ring_fd = detail::create_memfd("ninfer_ctrl_ring", bytes);
-        c2w_efd = posix::create_eventfd("shm_c2w_efd");
-        w2c_efd = posix::create_eventfd("shm_w2c_efd");
+        ring_fd  = detail::create_memfd("ninfer_ctrl_ring", bytes);
+        c2w_efd  = posix::create_eventfd("shm_c2w_efd");
+        w2c_efd  = posix::create_eventfd("shm_w2c_efd");
+        dead_efd = posix::create_eventfd("shm_dead_efd");
         if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sp) < 0)
             detail::throw_shm_sys("socketpair(shm_liveness)");
         if (shared_slab_fd >= 0) {
@@ -357,40 +461,59 @@ ShmControlChannel::create_coordinator_endpoint(ShmChannelOptions options, int sh
         std::memset(map, 0, detail::align64(sizeof(detail::ShmRingHeader)));
         auto* hdr     = new (map) detail::ShmRingHeader();
         hdr->capacity = cap;
+        {
+            pthread_mutexattr_t mattr;
+            ::pthread_mutexattr_init(&mattr);
+            ::pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED);
+            ::pthread_mutexattr_setrobust(&mattr, PTHREAD_MUTEX_ROBUST);
+            const int mrc = ::pthread_mutex_init(&hdr->worker_liveness_mutex, &mattr);
+            ::pthread_mutexattr_destroy(&mattr);
+            if (mrc != 0)
+                throw std::system_error(mrc, std::generic_category(), "pthread_mutex_init(robust)");
+            hdr->robust_liveness_ready.store(1U, std::memory_order_release);
+        }
 
-        auto impl            = std::make_unique<Impl>();
-        impl->role           = ShmEndpointRole::Coordinator;
-        impl->ring_fd        = ring_fd;
-        impl->ring_map       = map;
-        impl->ring_map_bytes = bytes;
+        auto impl               = std::make_unique<Impl>();
+        impl->role              = ShmEndpointRole::Coordinator;
+        impl->ring_fd           = ring_fd;
+        ring_fd                 = -1;
+        impl->ring_map          = map;
+        impl->ring_map_bytes    = bytes;
         impl->send_efd          = c2w_efd;
+        c2w_efd                 = -1;
         impl->recv_efd          = w2c_efd;
+        w2c_efd                 = -1;
+        impl->dead_efd          = dead_efd;
+        dead_efd                = -1;
         impl->liveness_fd       = sp[0];
+        sp[0]                   = -1;
         impl->auto_arm_doorbell = options.auto_arm_doorbell;
         impl->init_pointers();
         impl->init_epoll();
 
         ShmTransferFds peer;
-        peer.ring_fd = ::fcntl(ring_fd, F_DUPFD_CLOEXEC, 0);
-        peer.c2w_efd = ::fcntl(c2w_efd, F_DUPFD_CLOEXEC, 0);
-        peer.w2c_efd = ::fcntl(w2c_efd, F_DUPFD_CLOEXEC, 0);
+        peer.ring_fd = ::fcntl(impl->ring_fd, F_DUPFD_CLOEXEC, 0);
+        peer.c2w_efd = ::fcntl(impl->send_efd, F_DUPFD_CLOEXEC, 0);
+        peer.w2c_efd = ::fcntl(impl->recv_efd, F_DUPFD_CLOEXEC, 0);
         if (peer.ring_fd < 0 || peer.c2w_efd < 0 || peer.w2c_efd < 0) {
             close_shm_transfer_fds(peer);
-            if (sp[1] >= 0) ::close(sp[1]);
-            if (slab_dup >= 0) ::close(slab_dup);
             detail::throw_shm_sys("fcntl(F_DUPFD_CLOEXEC peer)");
         }
         peer.liveness_fd         = sp[1];
+        sp[1]                    = -1;
         peer.slab_fd             = slab_dup;
+        slab_dup                 = -1;
         peer.ring_capacity_bytes = cap;
         peer.broadcast_slots     = options.broadcast_slots;
         peer.max_broadcast_bytes = options.max_broadcast_bytes;
 
+        impl->start_liveness_watcher();
         return {std::unique_ptr<ShmControlChannel>(new ShmControlChannel(std::move(impl))), peer};
     } catch (...) {
         if (ring_fd >= 0) ::close(ring_fd);
         if (c2w_efd >= 0) ::close(c2w_efd);
         if (w2c_efd >= 0) ::close(w2c_efd);
+        if (dead_efd >= 0) ::close(dead_efd);
         if (sp[0] >= 0) ::close(sp[0]);
         if (sp[1] >= 0) ::close(sp[1]);
         if (slab_dup >= 0) ::close(slab_dup);
@@ -434,6 +557,19 @@ std::unique_ptr<ShmControlChannel> ShmControlChannel::attach_worker_endpoint(Shm
         }
         impl->init_pointers();
         impl->init_epoll();
+        if (impl->hdr->robust_liveness_ready.load(std::memory_order_acquire) != 0U) {
+            const int mrc = ::pthread_mutex_lock(&impl->hdr->worker_liveness_mutex);
+            if (mrc == 0 || mrc == EOWNERDEAD) {
+                if (mrc == EOWNERDEAD)
+                    (void)::pthread_mutex_consistent(&impl->hdr->worker_liveness_mutex);
+                impl->liveness_mutex_locked = true;
+                impl->liveness_mutex_owner  = ::pthread_self();
+                if (impl->liveness_fd >= 0) {
+                    const char ready_byte = 'A';
+                    while (::write(impl->liveness_fd, &ready_byte, 1) < 0 && errno == EINTR) {}
+                }
+            }
+        }
         return std::unique_ptr<ShmControlChannel>(new ShmControlChannel(std::move(impl)));
     } catch (...) {
         close_shm_transfer_fds(fds);

@@ -505,10 +505,12 @@ struct ReplicaChannel {
 
     void fail(std::string_view message) noexcept {
         if (closed) return;
-        closing = true;
+        closing               = true;
+        const bool fast_abort = shm_liveness_loss ||
+                                (supervisor && supervisor->is_domain_terminating(failure_domain_id));
         try {
             if (primary_error.empty()) primary_error = message;
-            if (io_started) {
+            if (io_started && !fast_abort) {
                 const auto payload = encode_failure({primary_error, {}});
                 for (auto rank : tcp_ranks) {
                     try {
@@ -525,7 +527,7 @@ struct ReplicaChannel {
                     }
                 }
                 if (!tcp_ranks.empty()) {
-                    const auto until = deadline(1000);
+                    const auto until = deadline(100);
                     while (transport->sending() && transport->failure().empty() &&
                            std::chrono::steady_clock::now() < until)
                         std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -534,8 +536,14 @@ struct ReplicaChannel {
         } catch (...) {}
         if (shm_hub) shm_hub->close();
         transport->close();
-        supervisor->wait_ranks_exit(ranks, deadline(shm_liveness_loss ? 150 : 1000));
-        supervisor->terminate_domain(failure_domain_id);
+        if (supervisor) {
+            if (fast_abort) {
+                supervisor->signal_terminate_domain(failure_domain_id);
+            } else {
+                supervisor->wait_ranks_exit(ranks, deadline(100));
+                supervisor->signal_terminate_domain(failure_domain_id);
+            }
+        }
         closed = true;
     }
 };

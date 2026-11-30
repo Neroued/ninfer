@@ -1,5 +1,6 @@
 #include "models/glm5next/work.h"
 #include "models/common/context/wire.h"
+#include "models/common/vocabulary.h"
 #include "models/glm5next/state/continuation.h"
 #include "runtime/executor/protocol.h"
 
@@ -341,7 +342,8 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
     opt.is_prefill    = f && f->kind == ForwardKind::Prefill;
     opt.is_scoring    = std::holds_alternative<ScoreWork>(work.operation);
     opt.sampled_step  = m || (f && f->sample != SampleKind::None);
-    opt.top1_expected = f && f->sample == SampleKind::NextToken && shape.draft_tokens;
+    opt.top1_expected = f && f->sample == SampleKind::NextToken && shape.draft_tokens &&
+                        f->vocab_mode != static_cast<std::uint8_t>(CoupledVocabMode::Keys);
     work_detail::validate_commit_contract(
         work_rows(work),
         m ? std::span<const std::uint32_t>(m->draft_extents) : std::span<const std::uint32_t>{},

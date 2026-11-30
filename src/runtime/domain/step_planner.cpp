@@ -278,20 +278,22 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
     const auto emit_pure_decode = [&]() {
         std::uint32_t max_rows  = 0;
         std::uint32_t min_rows  = std::numeric_limits<std::uint32_t>::max();
-        std::uint32_t min_draft = std::numeric_limits<std::uint32_t>::max();
-        std::uint32_t max_draft = 0;
-        bool any_full_logits    = false;
-        bool any_wants_top1     = false;
+        std::uint32_t min_draft             = std::numeric_limits<std::uint32_t>::max();
+        std::uint32_t max_draft             = 0;
+        std::uint32_t max_graph_verify_w    = 0;
+        bool any_full_logits                = false;
+        bool any_wants_top1                 = false;
         for (const auto idx : decode_idx) {
             const auto& dec = *offers[idx].decode;
             const auto mb   = split_decode_micro_batches(dec, target_flights);
             const std::uint32_t eff_rows =
                 mb.empty() ? dec.runnable_rows
                            : static_cast<std::uint32_t>(mb.front().sequence_ids.size());
-            max_rows  = std::max(max_rows, eff_rows);
-            min_rows  = std::min(min_rows, eff_rows);
-            min_draft = std::min(min_draft, dec.max_draft_tokens);
-            max_draft = std::max(max_draft, dec.max_draft_tokens);
+            max_rows           = std::max(max_rows, eff_rows);
+            min_rows           = std::min(min_rows, eff_rows);
+            min_draft          = std::min(min_draft, dec.max_draft_tokens);
+            max_draft          = std::max(max_draft, dec.max_draft_tokens);
+            max_graph_verify_w = std::max(max_graph_verify_w, dec.graph_verify_width);
             any_full_logits |= dec.needs_full_logits;
             any_wants_top1 |= dec.wants_top1_probabilities;
         }
@@ -304,9 +306,15 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
         const bool use_graph =
             !force_eager_for_vocab && common_bucket.has_value() &&
             (skew_disabled || skew <= config_.graph_pad_skew_threshold || !all_decode_eager);
-        const std::uint32_t eff_draft = use_graph ? min_draft : max_draft;
-        const std::uint32_t dom_max =
-            (use_graph ? *common_bucket : max_rows) * (eff_draft + 1U);
+        const bool align_ordinary_for_top1 =
+            config_.coupled_vocab && any_wants_top1 && min_draft == 0U;
+        const std::uint32_t eff_draft =
+            (use_graph || align_ordinary_for_top1) ? min_draft : max_draft;
+        const std::uint32_t target_width =
+            (use_graph && eff_draft > 0)
+                ? std::max(eff_draft + 1U, max_graph_verify_w)
+                : (eff_draft + 1U);
+        const std::uint32_t dom_max = (use_graph ? *common_bucket : max_rows) * target_width;
         const std::uint32_t eff_mtp_rounds = coupled_mtp ? eff_draft : 0U;
         const std::uint32_t eff_mtp_max =
             eff_mtp_rounds ? (use_graph ? *common_bucket : max_rows) : 0U;
@@ -337,9 +345,10 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
             d.auto_retire   = false;
             d.use_cuda_graph = use_graph;
             d.graph_bucket_rows = use_graph ? *common_bucket : 0;
-            // Under Graph, align draft cap across participating replicas; under Eager, each
-            // replica keeps its own full MTP draft depth!
-            d.draft_tokens  = use_graph ? min_draft : dec.max_draft_tokens;
+            // Under Graph (or when aligning an ordinary top1-probability step), align draft cap
+            // across participating replicas; under Eager, each replica keeps its own MTP depth!
+            d.draft_tokens =
+                (use_graph || align_ordinary_for_top1) ? min_draft : dec.max_draft_tokens;
             d.micro_batches = split_decode_micro_batches(dec, target_flights);
         }
     };
@@ -381,6 +390,8 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
         std::uint32_t max_mtp_rows   = 0;
         std::uint32_t max_vocab_cols = 0;
         bool any_full_logits         = false;
+        bool any_spec_decode         = false;
+        bool any_ordinary_top1       = false;
         bool any_replay              = false;
         // Each replica STILL executes strictly one native mode locally (zero intra-replica
         // Prefill+Decode merging). Replicas offering ONLY Prefill (or preferring Prefill when
@@ -397,6 +408,11 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
                 d.micro_batches  = split_decode_micro_batches(*o.decode, target_flights);
                 const auto dec_cols = o.decode->runnable_rows * (d.draft_tokens + 1U);
                 dom_max             = std::max(dom_max, dec_cols);
+                if (d.draft_tokens > 0) {
+                    any_spec_decode = true;
+                } else if (o.decode->wants_top1_probabilities) {
+                    any_ordinary_top1 = true;
+                }
                 if (coupled_mtp && d.draft_tokens > 0) {
                     max_mtp_rounds = std::max(max_mtp_rounds, d.draft_tokens);
                     max_mtp_rows   = std::max(max_mtp_rows, o.decode->runnable_rows);
@@ -428,7 +444,9 @@ DomainStepPlanner::plan_coupled(std::span<const ReplicaStepOffer> offers) {
             }
         }
         const std::uint8_t eff_vocab_mode =
-            (!config_.coupled_vocab || !max_vocab_cols) ? 0U : (any_full_logits ? 3U : 1U);
+            (!config_.coupled_vocab || !max_vocab_cols)
+                ? 0U
+                : (any_full_logits ? 3U : ((!any_spec_decode && any_ordinary_top1) ? 2U : 1U));
         for (auto& d : plan.decisions) {
             d.domain_max_tokens = any_replay ? 0U : dom_max;
             d.mtp_rounds        = max_mtp_rounds;

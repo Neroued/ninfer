@@ -170,7 +170,7 @@ public:
                              RequestErrorKind::Unavailable, "inference engine is shutting down")));
             };
             cfg.on_stop = [](std::span<std::unique_ptr<ReplicaCore>> rs) {
-                for (auto& r : rs) r->on_domain_failed("inference engine is shutting down");
+                for (auto& r : rs) r->on_domain_stop();
             };
             if (domains_.empty()) {
                 cfg.next_external_deadline = [this]() {

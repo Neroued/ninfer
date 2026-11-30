@@ -59,6 +59,12 @@ public:
     void launch_all(std::vector<WorkerSpawnSpec>, std::span<const std::string> arguments = {});
     [[nodiscard]] std::optional<WorkerExitReport> exit_report(RankId) const;
     void terminate_domain(std::uint32_t failure_domain_id) noexcept;
+    // Immediately delivers SIGKILL to all non-exited workers in the failure domain without
+    // blocking the caller on kernel process reaping (e.g., CUDA/RDMA exit_mm teardown).
+    // The resident supervisor thread reaps exited workers asynchronously, and ~NodeProcessSupervisor
+    // still reaps synchronously so no zombies or orphan workers survive process exit.
+    void signal_terminate_domain(std::uint32_t failure_domain_id) noexcept;
+    [[nodiscard]] bool is_domain_terminating(std::uint32_t failure_domain_id) const noexcept;
     void terminate_all() noexcept;
     void wait_ranks_exit(std::span<const RankId> ranks, Deadline);
     void wait_domain_exit(std::uint32_t failure_domain_id, Deadline);
@@ -84,6 +90,8 @@ public:
     WorkerProcess& operator=(const WorkerProcess&) = delete;
     void read_logs(const LogSink&);
     [[nodiscard]] std::optional<int> exit_status();
+    void send_kill() noexcept;
+    [[nodiscard]] bool kill_pending() const noexcept;
     void terminate() noexcept;
     [[nodiscard]] RankId rank() const noexcept;
     [[nodiscard]] int output_fd() const noexcept;

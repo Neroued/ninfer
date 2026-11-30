@@ -741,6 +741,31 @@ void test_coupled_vocab_planner_lockstep() {
                 "coupled_vocab enforces MTP lockstep rounds=3 max_tokens=4 even if coupled_mtp_ep=false");
     }
 
+    // 2b. Partial-draft Verify Graph (remaining=3 -> draft=2, graph_verify_width=4) + ZeroSource:
+    //     active MTP rounds = 2, while target Graph width stays 4 -> dom_max & vocab_slot_cols = 16!
+    {
+        std::array<ReplicaStepOffer, 2> offers{};
+        offers[0].replica_id         = 0;
+        offers[0].free_compute_slots = 1;
+        offers[0].decode = DecodeOffer{.runnable_rows            = 3,
+                                       .max_draft_tokens         = 2,
+                                       .graph_buckets            = {1, 4, 8},
+                                       .supports_eager           = true,
+                                       .wants_top1_probabilities = true,
+                                       .graph_verify_width       = 4};
+        offers[1].replica_id         = 1;
+        offers[1].free_compute_slots = 1;
+        const auto plan              = planner.plan_step(offers);
+        require(plan.has_value() && plan->decisions[0].use_cuda_graph &&
+                    plan->decisions[0].mtp_rounds == 2 && plan->decisions[1].mtp_rounds == 2 &&
+                    plan->decisions[0].domain_max_tokens == 16 &&
+                    plan->decisions[1].domain_max_tokens == 16 &&
+                    plan->decisions[0].vocab_slot_cols == 16 &&
+                    plan->decisions[1].vocab_slot_cols == 16 &&
+                    plan->decisions[0].vocab_mode == 1 && plan->decisions[1].vocab_mode == 1,
+                "partial-draft Verify Graph aligns dom_max & vocab_slot_cols to graph_verify_width=4");
+    }
+
     // 3. Grammar Mask / Penalty Decode -> forces Eager + FullLogits (3)!
     {
         std::array<ReplicaStepOffer, 2> offers{};

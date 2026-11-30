@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -57,6 +58,12 @@ struct alignas(64) ShmRingHeader {
     alignas(64) std::atomic<std::uint64_t> w2c_write{0};
     alignas(64) std::atomic<std::uint64_t> w2c_read{0};
     alignas(64) std::atomic<std::uint32_t> coord_sleeping{0};
+
+    // Process-shared robust mutex held by the worker's main thread while attached.
+    // On SIGKILL, Linux kernel mm_release() -> exit_robust_list() wakes waiters with EOWNERDEAD
+    // immediately (<0.1ms) BEFORE mmput()/GPU driver VRAM unmap and exit_files().
+    alignas(64) pthread_mutex_t worker_liveness_mutex{};
+    std::atomic<std::uint32_t> robust_liveness_ready{0};
 };
 static_assert(alignof(ShmRingHeader) == 64);
 

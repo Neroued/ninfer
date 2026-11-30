@@ -115,7 +115,7 @@ public:
     [[nodiscard]] static std::size_t workspace_bytes(std::uint32_t self_rank, const Config&);
 
     CoupledVocabExecutor(Config, const distributed::Group& vocab_group, DeviceContext&);
-    ~CoupledVocabExecutor() = default;
+    ~CoupledVocabExecutor();
     CoupledVocabExecutor(const CoupledVocabExecutor&)            = delete;
     CoupledVocabExecutor& operator=(const CoupledVocabExecutor&) = delete;
 

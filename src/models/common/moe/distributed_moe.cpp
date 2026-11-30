@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cuda_runtime.h>
+#include <iostream>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -290,7 +291,11 @@ distributed_moe_group_requirements(distributed::GroupId group_id, const Distribu
 std::unique_ptr<DistributedMoeBackend>
 create_distributed_moe_backend(const DistributedMoeConfig& cfg,
                                const distributed::Group& expert_group, DeviceContext& device) {
-    const auto name = select_distributed_moe_backend_name(cfg, expert_group.fabric_profile());
+    const auto& fp  = expert_group.fabric_profile();
+    const auto name = select_distributed_moe_backend_name(cfg, fp);
+    std::cerr << "[moe] rank=" << expert_group.rank() << " backend=" << name
+              << " fabric_a2a_ratio=" << fp.a2a_to_ag_bw_ratio()
+              << " policy=" << (cfg.backend_name.empty() ? "auto" : cfg.backend_name) << std::endl;
     if (name == "dense_ag_rs") return detail::make_dense_agrs_backend(cfg, expert_group, device);
     if (name == "varlen_a2a")
         return detail::make_device_varlen_a2a_backend(cfg, expert_group, device);

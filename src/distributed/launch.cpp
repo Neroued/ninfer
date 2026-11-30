@@ -20,6 +20,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -167,9 +168,15 @@ WorkerBootstrap read_worker_bootstrap() {
 struct WorkerProcess::Impl {
     ~Impl() { terminate(); }
 
+    void send_kill() noexcept {
+        if (pid <= 0 || status || kill_sent) return;
+        ::kill(-pid, SIGKILL);
+        kill_sent = true;
+    }
+
     void terminate() noexcept {
         if (pid <= 0 || status) return;
-        ::kill(-pid, SIGKILL);
+        send_kill();
         int value = SIGKILL;
         while (::waitpid(pid, &value, 0) < 0 && errno == EINTR) {}
         status = value;
@@ -180,7 +187,8 @@ struct WorkerProcess::Impl {
     Socket output;
     std::string partial, tail;
     std::optional<int> status;
-    bool eof = false;
+    bool eof       = false;
+    bool kill_sent = false;
 };
 
 WorkerProcess::WorkerProcess(const DeploymentNode& node, WorkerBootstrap bootstrap, bool local,
@@ -278,6 +286,12 @@ int WorkerProcess::output_fd() const noexcept { return impl_->eof ? -1 : impl_->
 
 std::string_view WorkerProcess::log_tail() const noexcept { return impl_->tail; }
 
+void WorkerProcess::send_kill() noexcept { impl_->send_kill(); }
+
+bool WorkerProcess::kill_pending() const noexcept {
+    return impl_->kill_sent && !impl_->status;
+}
+
 void WorkerProcess::terminate() noexcept { impl_->terminate(); }
 
 std::optional<int> WorkerProcess::exit_status() {
@@ -357,11 +371,17 @@ struct NodeProcessSupervisor::Impl {
         std::promise<void> done;
     };
 
+    struct SignalTerminateDomainCommand {
+        std::uint32_t failure_domain_id = 0;
+        std::promise<void> done;
+    };
+
     struct TerminateAllCommand {
         std::promise<void> done;
     };
 
-    using Command = std::variant<LaunchCommand, TerminateDomainCommand, TerminateAllCommand>;
+    using Command = std::variant<LaunchCommand, TerminateDomainCommand,
+                                 SignalTerminateDomainCommand, TerminateAllCommand>;
 
     explicit Impl(LogSink sink) : sink(std::move(sink)) {
         thread = std::thread([this] { run(); });
@@ -413,7 +433,29 @@ struct NodeProcessSupervisor::Impl {
         exit_cv.notify_all();
     }
 
+    void signal_terminate_matching(std::uint32_t domain) noexcept {
+        // Deliver SIGKILL to all non-exited workers in the domain immediately without blocking on
+        // kernel process reaping (e.g., CUDA/RDMA exit_mm). Reaping continues in run().
+        for (auto& item : workers) {
+            if (item.failure_domain_id != domain || item.exited) continue;
+            item.process.send_kill();
+        }
+        for (auto& item : workers) {
+            if (item.failure_domain_id != domain || item.exited) continue;
+            try {
+                if (const auto code = item.process.exit_status()) record_exit(item, *code);
+            } catch (...) {}
+        }
+    }
+
     void terminate_matching(std::optional<std::uint32_t> domain) noexcept {
+        // Pass 1: broadcast SIGKILL to every matching worker in parallel before blocking on waitpid.
+        for (auto& item : workers) {
+            if (domain && item.failure_domain_id != *domain) continue;
+            if (item.exited) continue;
+            item.process.send_kill();
+        }
+        // Pass 2: reap every matching worker synchronously so no zombies or orphans survive.
         for (auto& item : workers) {
             if (domain && item.failure_domain_id != *domain) continue;
             if (item.exited) continue;
@@ -462,6 +504,9 @@ struct NodeProcessSupervisor::Impl {
                 } else if (auto* term = std::get_if<TerminateDomainCommand>(&cmd)) {
                     terminate_matching(term->failure_domain_id);
                     term->done.set_value();
+                } else if (auto* sig = std::get_if<SignalTerminateDomainCommand>(&cmd)) {
+                    signal_terminate_matching(sig->failure_domain_id);
+                    sig->done.set_value();
                 } else if (auto* all = std::get_if<TerminateAllCommand>(&cmd)) {
                     terminate_matching(std::nullopt);
                     all->done.set_value();
@@ -473,7 +518,8 @@ struct NodeProcessSupervisor::Impl {
                 return;
             }
 
-            bool any_alive = false;
+            bool any_alive        = false;
+            bool any_kill_pending = false;
             for (auto& item : workers) {
                 if (item.exited) continue;
                 try {
@@ -484,6 +530,7 @@ struct NodeProcessSupervisor::Impl {
                     }
                 } catch (...) {}
                 any_alive = true;
+                if (item.process.kill_pending()) any_kill_pending = true;
             }
 
             std::vector<pollfd> pollers;
@@ -497,7 +544,7 @@ struct NodeProcessSupervisor::Impl {
                     fd_indices.push_back(i);
                 }
             }
-            const int timeout_ms = any_alive ? 50 : -1;
+            const int timeout_ms = any_kill_pending ? 5 : (any_alive ? 50 : -1);
             const int ready      = ::poll(pollers.data(), pollers.size(), timeout_ms);
             if (ready <= 0) continue;
             if (pollers[0].revents & POLLIN) (void)posix::drain_eventfd(wake.fd());
@@ -523,6 +570,7 @@ struct NodeProcessSupervisor::Impl {
     std::deque<Command> commands;
     std::map<RankId, WorkerExitReport> exits;
     std::map<std::uint32_t, std::size_t> domain_worker_counts;
+    std::set<std::uint32_t> terminating_domains;
     std::size_t total_worker_count = 0;
     bool exit_signaled             = false;
     bool stopping                  = false;
@@ -554,11 +602,33 @@ std::optional<WorkerExitReport> NodeProcessSupervisor::exit_report(RankId rank) 
 
 void NodeProcessSupervisor::terminate_domain(std::uint32_t failure_domain_id) noexcept {
     try {
+        {
+            std::lock_guard lock(impl_->mutex);
+            impl_->terminating_domains.insert(failure_domain_id);
+        }
         std::promise<void> done;
         auto future = done.get_future();
         impl_->enqueue(Impl::TerminateDomainCommand{failure_domain_id, std::move(done)});
         future.wait();
     } catch (...) {}
+}
+
+void NodeProcessSupervisor::signal_terminate_domain(std::uint32_t failure_domain_id) noexcept {
+    try {
+        {
+            std::lock_guard lock(impl_->mutex);
+            impl_->terminating_domains.insert(failure_domain_id);
+        }
+        std::promise<void> done;
+        auto future = done.get_future();
+        impl_->enqueue(Impl::SignalTerminateDomainCommand{failure_domain_id, std::move(done)});
+        future.wait();
+    } catch (...) {}
+}
+
+bool NodeProcessSupervisor::is_domain_terminating(std::uint32_t failure_domain_id) const noexcept {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->terminating_domains.contains(failure_domain_id);
 }
 
 void NodeProcessSupervisor::terminate_all() noexcept { impl_->terminate_all(); }

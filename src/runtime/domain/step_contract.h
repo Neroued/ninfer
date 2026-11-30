@@ -33,6 +33,10 @@ struct DecodeOffer {
     bool needs_full_logits = false;
     // True when Ordinary Decode collects target top-1 probabilities (KeysWithLse).
     bool wants_top1_probabilities = false;
+    // Physical width captured by the speculative Verify CUDA Graph (draft_tokens + 1; e.g. 4 for
+    // MTP draft=3). Even when remaining budget trims active MTP rounds to 1..draft-1, the captured
+    // Verify Graph still replays at `graph_verify_width` so ZeroSource peers must match it!
+    std::uint32_t graph_verify_width = 0;
 };
 
 struct PrefillOffer {

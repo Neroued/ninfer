@@ -2704,19 +2704,44 @@ int32_t JSONSchemaConverter::GetAnyOrderRuleForProperties(
   int32_t middle_separator = NextSeparatorExpression();
   int32_t last_separator = NextSeparatorExpression(true);
 
-  // Preserve the native contract: each named property appears at most once,
+  // Preserve the native contract: each tracked property appears at most once,
   // and required names cannot be replaced by repeats of another key. Shared item
   // rules keep vocabulary masks independent of the subset-state count.
   std::vector<int32_t> items;
   std::vector<bool> required_flags;
-  int missing_required = 0;
   for (size_t index = 0; index < properties.size(); ++index) {
     const auto& property = properties[index];
     const auto value = CreateRule(property.schema, rule_name + "_prop_" + std::to_string(index));
     const auto item = FormatProperty(property.name, value, rule_name, index, property.schema);
     items.push_back(builder_.AddRuleWithHint(rule_name + "_property_" + std::to_string(index), item));
     required_flags.push_back(required.count(property.name) != 0);
-    missing_required += required_flags.back();
+  }
+  // Exact tracking needs one rule per reachable subset of names. Past the budget only required
+  // names are tracked, so optional names may repeat; the tool validator still checks the call.
+  constexpr size_t kMaxSubsetStates = size_t{1} << 13;
+  const auto subset_states = [](size_t names, int max_size) {
+    const size_t top = max_size < 0 ? names : std::min(names, static_cast<size_t>(max_size));
+    size_t total = 0;
+    size_t binomial = 1;
+    for (size_t size = 0; size <= top; ++size) {
+      total += binomial;
+      if (total > kMaxSubsetStates) return total;
+      binomial = binomial * (names - size) / (size + 1);
+    }
+    return total;
+  };
+  const auto required_count =
+      static_cast<size_t>(std::count(required_flags.begin(), required_flags.end(), true));
+  std::vector<bool> tracked(properties.size(), true);
+  if (subset_states(properties.size(), max_properties) > kMaxSubsetStates) {
+    const bool track_required = subset_states(required_count, -1) <= kMaxSubsetStates;
+    for (size_t index = 0; index < properties.size(); ++index) {
+      tracked[index] = required_flags[index] && track_required;
+    }
+  }
+  int missing_required = 0;
+  for (size_t index = 0; index < properties.size(); ++index) {
+    missing_required += tracked[index] && required_flags[index];
   }
   int32_t additional_id = -1;
   if (additional) {
@@ -2753,11 +2778,13 @@ int32_t JSONSchemaConverter::GetAnyOrderRuleForProperties(
       const auto separator = count == 0 ? first_separator : middle_separator;
       for (size_t index = 0; index < properties.size(); ++index) {
         const unsigned bit = 1u << (index % 8);
-        if ((static_cast<unsigned char>(seen[index / 8]) & bit) != 0) continue;
-        const int remaining = missing - static_cast<int>(required_flags[index]);
+        if (tracked[index] && (static_cast<unsigned char>(seen[index / 8]) & bit) != 0) continue;
+        const int remaining = missing - static_cast<int>(tracked[index] && required_flags[index]);
         if (max_properties != -1 && count + 1 + remaining > max_properties) continue;
         auto next = seen;
-        next[index / 8] = static_cast<char>(static_cast<unsigned char>(next[index / 8]) | bit);
+        if (tracked[index]) {
+          next[index / 8] = static_cast<char>(static_cast<unsigned char>(next[index / 8]) | bit);
+        }
         const auto tail = self(self, std::move(next), count + 1, remaining);
         choices.push_back(Sequence({separator, RuleRef(items[index]), RuleRef(tail)}));
       }

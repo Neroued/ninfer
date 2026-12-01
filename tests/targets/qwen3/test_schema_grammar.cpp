@@ -1,5 +1,7 @@
 #include <xgrammar/xgrammar.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <optional>
@@ -183,10 +185,43 @@ int compiler_errors() {
     return failures;
 }
 
+// Mirrors Hermes kanban_create: 20 properties, 2 required. Exact subset tracking needs 2^20 states.
+int wide_any_order() {
+    std::string properties;
+    for (int index = 0; index < 20; ++index) {
+        properties += (index == 0 ? "" : ",") + std::string("\"p") + std::to_string(index) +
+                      "\":{\"enum\":[0]}";
+    }
+    const std::string schema = R"({"type":"object","properties":{)" + properties +
+                               R"(},"required":["p0","p1"],"additionalProperties":false})";
+    xgrammar::GrammarCompiler compiler(xgrammar::TokenizerInfo({}, xgrammar::VocabType::RAW, 0), 1,
+                                       false);
+    const auto started = std::chrono::steady_clock::now();
+    const auto grammar = compile(compiler, schema, true);
+    const auto seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    const auto rules = grammar.GetGrammar().ToString();
+    const auto rule_count = std::count(rules.begin(), rules.end(), '\n');
+    int failures = 0;
+    if (seconds > 10.0 || rule_count > 2000) {
+        std::cerr << "wide any-order grammar too large: " << rule_count << " rules in " << seconds
+                  << " s\n";
+        ++failures;
+    }
+    failures += fixtures(schema,
+                         {R"({"p0":0,"p1":0})", R"({"p19":0,"p1":0,"p7":0,"p0":0})",
+                          R"({"p1":0,"p2":0,"p3":0,"p4":0,"p5":0,"p6":0,"p7":0,"p8":0,"p9":0,"p10":0,"p11":0,"p12":0,"p13":0,"p14":0,"p15":0,"p16":0,"p17":0,"p18":0,"p19":0,"p0":0})"},
+                         {R"({"p0":0})", R"({"p2":0,"p0":0})", R"({"p0":0,"p0":0,"p1":0})",
+                          R"({"p0":0,"p1":0,"x":0})", R"({"p0":0,"p1":1})"},
+                         true);
+    return failures;
+}
+
 } // namespace
 
 int main() {
-    int failures = finite_language(false) + finite_language(true) + compiler_errors();
+    int failures = finite_language(false) + finite_language(true) + compiler_errors() +
+                   wide_any_order();
     const std::string recursive = R"({
         "$defs":{
             "a1":{"enum":["left"]},

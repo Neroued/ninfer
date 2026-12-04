@@ -3,10 +3,12 @@
 #include "models/common/vocabulary.h"
 #include "core/platform.h"
 #include "ninfer/ops/gdn_control.h"
-#include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/gdn_input_conv.h"
 #include "ninfer/ops/gated_delta_net.h"
+#include "ninfer/ops/gated_rmsnorm_linear.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_split.h"
+#include "ninfer/ops/ple.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/target_logprobs.h"
@@ -53,22 +55,30 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
         scratch(linear(p.mtp->fc_hidden,
                        dimension(std::uint64_t(p.config.text.hc.streams) * minimum),
                        dimension(std::uint64_t(p.config.text.hc.streams) * columns)));
+        scratch(ops::hc_combine_norm_mix_workspace_capacity_bytes(p.mtp->layer.attention_hc,
+                                                                  minimum, columns));
     } else if (p.text.ple) {
         auto scope = a.scope();
-        (void)workspace::ple(a, p.config.text, columns, prefill);
+        (void)workspace::ple(a, p.config.text, columns, ragged);
         scratch(linear(*p.text.ple, minimum, columns));
+        if (!ragged)
+            scratch(ops::ple_gate_conv_add_workspace_capacity_bytes(
+                dimension(p.config.text.hidden), last, batch, prefill || last == 1));
     }
-    const auto layer = [&](const BlockProfile& layer, bool local) {
+    const auto layer = [&](const BlockProfile& layer, bool local, bool standalone_attention_mix) {
         const int lo = local ? local_minimum : minimum;
         const int hi = local ? partition.count : columns;
-        scratch(ops::hc_mix_workspace_capacity_bytes(layer.attention_hc, lo, hi));
+        scratch(standalone_attention_mix
+                    ? ops::hc_mix_workspace_capacity_bytes(layer.attention_hc, lo, hi)
+                    : ops::hc_combine_norm_mix_workspace_capacity_bytes(layer.attention_hc, lo,
+                                                                        hi));
         {
             auto scope = a.scope();
             if (const auto* g = std::get_if<GdnProfile>(&layer.mixer)) {
                 (void)workspace::gdn(a, p.local.gdn, columns, prefill);
-                scratch(
-                    ops::gdn_control_proj_workspace_capacity_bytes(g->control, minimum, columns));
                 if (prefill) {
+                    scratch(ops::gdn_control_proj_workspace_capacity_bytes(g->control, minimum,
+                                                                           columns));
                     scratch(ops::linear_split_workspace_capacity_bytes(g->input, g->input_rows,
                                                                        first, last));
                     const auto kh = dimension(p.local.gdn.key_heads);
@@ -77,17 +87,16 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
                                          kh, vh, 1, last, 1, options.max_concurrency)
                                    : ops::gated_delta_net_workspace_capacity_bytes(kh, vh, first,
                                                                                    last));
-                } else if (last == 1) {
-                    scratch(ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-                        g->input, batch, 1, 1));
                 } else {
-                    scratch(ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-                        g->input, batch, first, last));
+                    scratch(ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+                        g->input, g->control, batch, first, last));
                 }
-                scratch(linear(g->output, minimum, columns));
+                scratch(ops::gated_rmsnorm_linear_workspace_capacity_bytes(
+                    g->output.qtype, g->output.n, g->output.k, dimension(p.local.gdn.value_dim),
+                    g->output.policy, minimum, columns));
             } else {
                 const auto& q = std::get<QsaProfile>(layer.mixer);
-                (void)workspace::qsa(a, p.local.qsa, columns, (prefill || mtp) && !ragged);
+                (void)workspace::qsa(a, p.local.qsa, columns);
                 scratch(qsa_projection_workspace_bytes(q, minimum, columns));
                 const auto buckets = ops::ContextBucketRange::through(options.max_context);
                 const auto qh      = dimension(p.local.qsa.query_heads);
@@ -108,7 +117,7 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
                 scratch(linear(q.output, minimum, columns));
             }
         }
-        scratch(ops::hc_mix_workspace_capacity_bytes(layer.ffn_hc, lo, hi));
+        scratch(ops::hc_combine_norm_mix_workspace_capacity_bytes(layer.ffn_hc, lo, hi));
         scratch(feed_forward_workspace_bytes(layer, minimum, columns));
         if (!mtp && offload) {
             scratch(offload->workspace_bytes(std::get<MoeProfile>(layer.ffn).bank, minimum, columns,
@@ -116,14 +125,21 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
         }
     };
     if (mtp)
-        layer(p.mtp->layer, false);
+        layer(p.mtp->layer, false, false);
     else
-        for (std::size_t i = 0; i < p.text.layers.size(); ++i)
-            layer(p.text.layers[i], partition.split() && i >= p.config.text.sp_start_layer());
-    scratch(ops::hc_mix_workspace_capacity_bytes(
-        mtp ? p.mtp->final_hc : p.text.final_hc,
-        prefill && options.purpose != EnginePurpose::CausalScoring ? 1 : local_minimum,
-        partition.count));
+        for (std::size_t i = 0; i < p.text.layers.size(); ++i) {
+            const bool pre_mix =
+                i == 0 || (p.config.text.ple && i == p.config.text.ple->layer);
+            layer(p.text.layers[i], partition.split() && i >= p.config.text.sp_start_layer(),
+                  pre_mix);
+        }
+    scratch(mtp ? ops::hc_combine_norm_mix_workspace_capacity_bytes(p.mtp->final_hc, local_minimum,
+                                                                    partition.count)
+                : ops::hc_mix_workspace_capacity_bytes(
+                      p.text.final_hc,
+                      prefill && options.purpose != EnginePurpose::CausalScoring ? 1
+                                                                                 : local_minimum,
+                      partition.count));
     if (!mtp && !prefill && options.purpose == EnginePurpose::Generation)
         scratch(linear(p.text.head, minimum, columns));
     return a.peak_bytes();
@@ -150,11 +166,12 @@ std::size_t history(const ModelProfile& p, int first, int last, int batch, bool 
         scratch(linear(mtp.fc_hidden,
                        dimension(std::uint64_t(p.config.text.hc.streams) * local_minimum),
                        dimension(std::uint64_t(p.config.text.hc.streams) * partition.count)));
+        scratch(ops::hc_combine_norm_mix_workspace_capacity_bytes(mtp.history.mix, local_minimum,
+                                                                  partition.count));
     }
-    scratch(ops::hc_mix_workspace_capacity_bytes(mtp.history.mix, local_minimum, partition.count));
     {
         auto scope = a.scope();
-        (void)workspace::qsa_history(a, p.local.qsa, columns, !ragged_segments);
+        (void)workspace::qsa_history(a, p.local.qsa, columns);
         scratch(ops::linear_split_workspace_capacity_bytes(
             {mtp.history.input, {}}, mtp.history.output_rows, minimum, columns));
         if (ragged_segments)

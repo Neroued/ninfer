@@ -32,9 +32,33 @@ TextRun::TextRun(const Parameters& p, TextExecution execution, BatchView batch, 
     partition_.clear_padding(roots_.exchange_output, 1, cuda_);
 }
 
-void TextRun::mix(const HcParameters& p) {
+bool TextRun::needs_attention_mix(std::uint32_t i) const {
+    const auto& config = parameters_.profile->config.text;
+    return i == 0 || (config.ple && i == config.ple->layer);
+}
+
+void TextRun::mix(const HcParameters& p, Tensor& injection) {
     auto input = partitioned_ ? partition_.local(roots_.exchange_input, 1) : roots_.input;
-    ops::hc_mix(roots_.normalized, p.mix, execution_.workspace, input, roots_.injection, cuda_);
+    {
+        auto scratch = execution_.workspace.scope();
+        ops::hc_mix(roots_.normalized, p.mix, execution_.workspace, input, injection, cuda_);
+    }
+    if (partitioned_) {
+        const auto local = partition_.exchange(roots_.exchange_input, 1);
+        execution_.parallel->gather(local, roots_.exchange_input, cuda_);
+    }
+}
+
+void TextRun::combine_mix(const Tensor& output, const Tensor& previous_injection,
+                          const HcParameters& next, Tensor& next_injection) {
+    auto input = partitioned_ ? partition_.local(roots_.exchange_input, 1) : roots_.input;
+    {
+        auto scratch = execution_.workspace.scope();
+        ops::hc_combine_norm_mix(roots_.residual, output, previous_injection, next.norm,
+                                 parameters_.profile->config.text.norm_epsilon, next.mix,
+                                 execution_.workspace, roots_.residual, input, next_injection,
+                                 cuda_);
+    }
     if (partitioned_) {
         const auto local = partition_.exchange(roots_.exchange_input, 1);
         execution_.parallel->gather(local, roots_.exchange_input, cuda_);
@@ -96,7 +120,7 @@ QsaRun TextRun::local_qsa(std::uint32_t i) {
     const auto& p     = parameters_.text.layers[i];
     auto& arena       = execution_.workspace;
     ops::QsaRawRecordWriteView records;
-    if (!sequence_update(update_)) {
+    if (std::holds_alternative<VerifyRecords>(update_)) {
         records = {
             execution_.qsa_raw_records.slice(3, state.state_index, 1).slice(2, 0, batch_.batch),
             execution_.qsa_coordinate_records.slice(3, state.state_index, 1)
@@ -117,7 +141,7 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
     const auto& config = parameters_.profile->config.text;
     const auto& p      = parameters_.text.layers[i];
     const auto& state  = config.layers[i];
-    mix(p.attention_hc);
+    if (needs_attention_mix(i)) mix(p.attention_hc, roots_.attention_injection);
     if (const auto* g = std::get_if<GdnParameters>(&p.mixer)) {
         gdn(roots_.input, parameters_.profile->local.gdn, *g, batch_, execution_.states.gdn(),
             state.state_index, update_, config.norm_epsilon, roots_.output, execution_.workspace,
@@ -127,10 +151,7 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
     }
     if (i == 0 && execution_.first_collective_ready)
         execution_.first_collective_ready->wait(cuda_.stream());
-    const auto output = reduce_output();
-    ops::hc_combine_norm(roots_.residual, output, roots_.injection, p.ffn_hc.norm,
-                         config.norm_epsilon, roots_.residual, roots_.normalized, cuda_);
-    mix(p.ffn_hc);
+    combine_mix(reduce_output(), roots_.attention_injection, p.ffn_hc, roots_.ffn_injection);
 }
 
 void TextRun::resident_ffn(std::uint32_t i) {
@@ -150,16 +171,17 @@ void TextRun::combine(std::uint32_t i) {
     const auto output  = reduce_output();
     const auto& config = parameters_.profile->config.text;
     if (config.ple && i + 1 == config.ple->layer) {
-        ops::hc_combine(roots_.residual, output, roots_.injection, roots_.residual, cuda_);
+        ops::hc_combine(roots_.residual, output, roots_.ffn_injection, roots_.residual, cuda_);
+    } else if (i + 1 < config.layers.size()) {
+        combine_mix(output, roots_.ffn_injection, parameters_.text.layers[i + 1].attention_hc,
+                    roots_.attention_injection);
     } else {
-        const auto& norm = i + 1 < config.layers.size()
-                               ? parameters_.text.layers[i + 1].attention_hc.norm
-                               : parameters_.text.final_hc.norm;
-        auto dest        = roots_.residual;
-        if (i + 1 == config.layers.size() && execution_.conditioning.data)
+        auto dest = roots_.residual;
+        if (execution_.conditioning.data)
             dest = execution_.conditioning.view({dest.ne[0], dest.ne[1], dest.ne[2]});
-        ops::hc_combine_norm(roots_.residual, output, roots_.injection, norm, config.norm_epsilon,
-                             dest, roots_.normalized, cuda_);
+        ops::hc_combine_norm(roots_.residual, output, roots_.ffn_injection,
+                             parameters_.text.final_hc.norm, config.norm_epsilon, dest,
+                             roots_.normalized, cuda_);
     }
 }
 
@@ -167,7 +189,7 @@ void TextRun::consume_ple(const Tensor& embedding) {
     const auto& p    = parameters_.text;
     const auto start = parameters_.profile->config.text.ple->layer;
     ops::PleConvRecordWindowView records;
-    if (!sequence_update(update_))
+    if (std::holds_alternative<VerifyRecords>(update_))
         records = {execution_.ple_records.slice(2, 0, batch_.batch), batch_.record_offsets};
     const auto after = std::holds_alternative<VerifyRecords>(update_)
                            ? std::nullopt
@@ -180,10 +202,11 @@ void TextRun::consume_ple(const Tensor& embedding) {
 
 void TextRun::enter_sequence_parallel() {
     if (partition_.split()) {
-        roots_.residual   = partition_.local(roots_.residual, 2);
-        roots_.normalized = partition_.local(roots_.normalized, 2);
-        roots_.injection  = partition_.local(roots_.injection, 1);
-        partitioned_      = true;
+        roots_.residual            = partition_.local(roots_.residual, 2);
+        roots_.normalized          = partition_.local(roots_.normalized, 2);
+        roots_.attention_injection = partition_.local(roots_.attention_injection, 1);
+        roots_.ffn_injection       = partition_.local(roots_.ffn_injection, 1);
+        partitioned_               = true;
     }
 }
 

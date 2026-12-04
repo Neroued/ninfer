@@ -2,10 +2,10 @@
 #include "models/qwen4/execution/workspace.h"
 #include "ninfer/ops/causal_conv1d_silu.h"
 #include "ninfer/ops/gdn_control.h"
-#include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/gdn_input_conv.h"
 #include "ninfer/ops/gated_delta_net.h"
+#include "ninfer/ops/gated_rmsnorm_linear.h"
 #include "ninfer/ops/linear_split.h"
-#include "ninfer/ops/rmsnorm.h"
 
 #include <cmath>
 
@@ -23,11 +23,11 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
     const auto* sequence = std::get_if<SequenceState>(&update);
     const auto* packed   = std::get_if<PackedPrefillState>(&update);
     auto b               = workspace::gdn(arena, c, m, sequence_update(update));
-    {
-        auto scratch = arena.scope();
-        ops::gdn_control_proj(input, p.control, p.a_log, p.dt_bias, {b.g, b.beta}, arena, cuda);
-    }
     if (sequence || packed) {
+        {
+            auto scratch = arena.scope();
+            ops::gdn_control_proj(input, p.control, p.a_log, p.dt_bias, {b.g, b.beta}, arena, cuda);
+        }
         {
             auto scratch = arena.scope();
             const std::array outputs{b.qkv, b.z};
@@ -64,13 +64,12 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
         auto z             = b.z.view({vw, t, batch.batch});
         {
             auto scratch = arena.scope();
-            auto conv    = records.conv;
-            ops::gdn_input_proj_conv_record(input.view({input.ne[0], t, batch.batch}), p.input,
-                                            p.convolution, state.conv, batch.valid_columns,
-                                            {q.view({kw, t, batch.batch}),
-                                             k.view({kw, t, batch.batch}),
-                                             v.view({vw, t, batch.batch}), z},
-                                            conv, arena, cuda);
+            ops::gdn_input_proj_conv_control(
+                input.view({input.ne[0], t, batch.batch}), p.input, p.convolution, state.conv,
+                records.conv, batch.valid_columns,
+                {q.view({kw, t, batch.batch}), k.view({kw, t, batch.batch}),
+                 v.view({vw, t, batch.batch}), z},
+                {p.control, p.a_log, p.dt_bias, {b.g, b.beta}}, arena, cuda);
         }
         auto recurrent = b.recurrent.view({vd, vh, t, batch.batch});
         ops::gated_delta_net_replay_record(
@@ -85,25 +84,23 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
         auto z      = b.z.view({vw, 1, batch.batch});
         {
             auto scratch = arena.scope();
-            ops::gdn_input_proj_conv_update(
+            ops::gdn_input_proj_conv_control(
                 input.view({input.ne[0], 1, batch.batch}), p.input, p.convolution, before.conv,
                 after.conv, batch.valid_columns,
                 {q.view({kw, 1, batch.batch}), k.view({kw, 1, batch.batch}),
                  v.view({vw, 1, batch.batch}), z},
-                arena, cuda);
+                {p.control, p.a_log, p.dt_bias, {b.g, b.beta}}, arena, cuda);
         }
         auto recurrent = b.recurrent.view({vd, vh, 1, batch.batch});
         ops::gated_delta_net_batch_update(
             q, k, v, b.g.view({vh, 1, batch.batch}), b.beta.view({vh, 1, batch.batch}), scale, true,
             before.recurrent, after.recurrent, batch.valid_columns, recurrent, cuda);
     }
-    auto normalized       = b.normalized.view({vd, vh, m});
-    const auto gated_norm = c.output_gate_type == GdnOutputGate::Sigmoid
-                                ? ops::sigmoid_gated_rmsnorm
-                                : ops::silu_gated_rmsnorm;
-    gated_norm(b.recurrent.view({vd, vh, m}), p.norm, b.z.view({vd, vh, m}), epsilon, normalized,
-               cuda);
-    ops::linear(b.normalized, p.output.weight, output, p.output.policy, arena, cuda);
+    const auto gate_type = c.output_gate_type == GdnOutputGate::Sigmoid
+                               ? ops::GatedRmsNormGate::Sigmoid
+                               : ops::GatedRmsNormGate::SiLU;
+    ops::gated_rmsnorm_linear(b.recurrent.view({vd, vh, m}), p.norm, b.z.view({vd, vh, m}), epsilon,
+                              gate_type, p.output.weight, output, p.output.policy, arena, cuda);
 }
 
 } // namespace ninfer::models::qwen4::execution

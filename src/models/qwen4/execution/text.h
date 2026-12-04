@@ -46,7 +46,10 @@ public:
 
 
 private:
-    void mix(const HcParameters&);
+    [[nodiscard]] bool needs_attention_mix(std::uint32_t layer) const;
+    void mix(const HcParameters&, Tensor& injection);
+    void combine_mix(const Tensor& output, const Tensor& previous_injection,
+                     const HcParameters& next, Tensor& next_injection);
     [[nodiscard]] Tensor reduce_output();
     const Parameters& parameters_;
     TextExecution execution_;

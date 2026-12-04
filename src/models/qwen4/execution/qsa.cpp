@@ -5,17 +5,6 @@
 #include <algorithm>
 
 namespace ninfer::models::qwen4::execution {
-namespace {
-
-void extract(const ops::QsaTailStateView& before, ops::QsaTailStateView after,
-             const ops::QsaRawRecordWriteView& records, const BatchView& batch,
-             CudaExecutionView cuda) {
-    ops::qsa_tail_extract(
-        before,
-        {records.raw_keys, records.rope_positions, batch.base_positions, batch.valid_columns},
-        batch.valid_columns, after, batch.live_rows, cuda);
-}
-} // namespace
 
 QsaRun::QsaRun(const Tensor& input, const QsaConfig& c, const QsaParameters& p, BatchView batch,
                ops::QsaTailStateView before, std::optional<ops::QsaTailStateView> after,
@@ -23,8 +12,7 @@ QsaRun::QsaRun(const Tensor& input, const QsaConfig& c, const QsaParameters& p, 
                MemoryArena& arena, CudaExecutionView cuda, const PackedPrefillState* packed)
     : input_(input), output_(output), config_(c), parameters_(p), batch_(batch), before_(before),
       after_(after), cache_(cache), records_(records), arena_(arena), cuda_(cuda), packed_(packed),
-      scope_(arena.scope()), buffers_(workspace::qsa(arena, c, batch.tokens * batch.batch,
-                                                     !packed && !records.raw_keys.data)) {}
+      scope_(arena.scope()), buffers_(workspace::qsa(arena, c, batch.tokens * batch.batch)) {}
 
 void QsaRun::prepare() {
     const auto d = dimension(config_.head_dim), qh = dimension(config_.query_heads),
@@ -34,9 +22,6 @@ void QsaRun::prepare() {
     const auto iq = dimension(config_.index_query_width()),
                ik = dimension(config_.index_key_width());
     const auto t = batch_.tokens, b = batch_.batch, m = t * b;
-    if (!packed_ && !records_.raw_keys.data)
-        records_ = {buffers_.raw_records.view({ik, t, b}),
-                    buffers_.coordinate_records.view({3, t, b}), batch_.record_offsets};
     {
         auto scratch = arena_.scope();
         if (const auto* main = std::get_if<SplitQsaProjection>(&parameters_.input)) {
@@ -69,6 +54,12 @@ void QsaRun::prepare() {
         return;
     }
     const ops::QsaBatchView metadata{batch_.positions, batch_.valid_columns, batch_.table_rows};
+    if (after_) {
+        ops::qsa_prepare_update(projected, parameters_.prepare, metadata, batch_.rope_positions,
+                                before_, cache_, *after_, query, index_query, cuda_,
+                                batch_.live_rows);
+        return;
+    }
     ops::qsa_prepare(projected, parameters_.prepare, metadata, batch_.rope_positions, before_,
                      cache_, records_, query, index_query, cuda_);
 }
@@ -147,7 +138,6 @@ void QsaRun::finish() {
     ops::linear(
         buffers_.output.view({dimension(config_.query_width()), batch_.tokens * batch_.batch}),
         parameters_.output.weight, output_, parameters_.output.policy, arena_, cuda_);
-    if (after_ && !packed_) extract(before_, *after_, records_, batch_, cuda_);
 }
 
 void QsaRun::execute(const QsaSubmit& submit) {
@@ -186,7 +176,7 @@ void qsa_history(const Tensor& input, const QsaConfig& c, const QsaHistoryParame
     const auto t = batch.tokens, b = batch.batch, m = t * b;
     const auto d = dimension(c.head_dim), kh = dimension(c.kv_heads);
     const auto kw = dimension(c.kv_width()), ik = dimension(c.index_key_width());
-    auto buffers = workspace::qsa_history(arena, c, m, !ragged);
+    auto buffers = workspace::qsa_history(arena, c, m);
     {
         auto scratch = arena.scope();
         const std::array outputs{buffers.key.view({kw, m}), buffers.value.view({kw, m}),
@@ -202,13 +192,9 @@ void qsa_history(const Tensor& input, const QsaConfig& c, const QsaHistoryParame
                                    batch.rope_positions, before, cache, after, arena, cuda);
         return;
     }
-    const ops::QsaRawRecordWriteView records{buffers.raw_records.view({ik, t, b}),
-                                             buffers.coordinate_records.view({3, t, b}),
-                                             batch.record_offsets};
-    ops::qsa_prepare_kv(projected, p.prepare,
-                        {batch.positions, batch.valid_columns, batch.table_rows},
-                        batch.rope_positions, before, cache, records, cuda);
-    extract(before, after, records, batch, cuda);
+    ops::qsa_prepare_kv_update(projected, p.prepare,
+                               {batch.positions, batch.valid_columns, batch.table_rows},
+                               batch.rope_positions, before, cache, after, cuda, batch.live_rows);
 }
 
 } // namespace ninfer::models::qwen4::execution

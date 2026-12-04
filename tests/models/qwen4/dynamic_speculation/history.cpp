@@ -1,6 +1,8 @@
 #include "suite.h"
 #include "models/qwen4/execution/mtp.h"
 
+#include <cuda_fp16.h>
+
 #include <bit>
 #include <cmath>
 #include <numeric>
@@ -24,24 +26,37 @@ DeviceBuffer upload(Device device, std::span<const T> values) {
 
 float bf16(std::uint16_t bits) { return std::bit_cast<float>(std::uint32_t(bits) << 16); }
 
+float fp16(std::uint16_t bits) { return __half2float(std::bit_cast<__half>(bits)); }
+
 double history_relative_tolerance(const q::execution::MtpParameters& mtp) {
     // Four BF16-rounded stages (stem projections, HC combine/norm, HC mix, QSA history) run at
     // different M extents between batched step-0/repair execution and single-row prefix replay.
     double tolerance = 0.02;
-    for (const auto policy :
-         {mtp.fc_embedding.policy, mtp.fc_hidden.policy, mtp.history.attention.input.policy}) {
-        if (policy == ops::LinearPolicy::AllowA4) return 0.16;
-        if (policy == ops::LinearPolicy::AllowA8) tolerance = 0.04;
+    const auto inspect = [&](ops::LinearPolicy policy) {
+        if (policy == ops::LinearPolicy::AllowA4)
+            tolerance = std::max(tolerance, 0.16);
+        else if (policy == ops::LinearPolicy::AllowA8)
+            tolerance = std::max(tolerance, 0.04);
+    };
+    inspect(mtp.fc_embedding.policy);
+    inspect(mtp.fc_hidden.policy);
+    if (const auto* fp8 = std::get_if<ops::HcFp8FinalMixWeights>(&mtp.history.mix)) {
+        inspect(fp8->down.policy);
+        inspect(fp8->up.policy);
     }
+    inspect(mtp.history.attention.input.policy);
     return tolerance;
 }
 
 void close_words(const Tensor& a, const Tensor& b, double relative_tolerance, const char* field) {
-    const auto x = read<std::uint16_t>(a), y = read<std::uint16_t>(b);
+    check(a.dtype == b.dtype && (a.dtype == DType::BF16 || a.dtype == DType::FP16),
+          "expected matching 16-bit float reference fields");
+    const auto x      = read<std::uint16_t>(a), y = read<std::uint16_t>(b);
+    const auto decode = a.dtype == DType::FP16 ? fp16 : bf16;
     check(x.size() == y.size(), "reference field lengths differ");
     double delta = 0, norm = 0;
     for (std::size_t i = 0; i < x.size(); ++i) {
-        const auto lhs = bf16(x[i]), rhs = bf16(y[i]);
+        const auto lhs = decode(x[i]), rhs = decode(y[i]);
         delta += double(lhs - rhs) * (lhs - rhs);
         norm += double(rhs) * rhs;
     }

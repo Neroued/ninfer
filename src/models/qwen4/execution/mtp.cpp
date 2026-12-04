@@ -9,14 +9,13 @@
 
 namespace ninfer::models::qwen4::execution {
 namespace {
-void mtp_stem(const TextConfig& c, const MtpParameters& p, const Tensor& conditioning,
-              const BatchView& batch, std::optional<models::vision::EmbeddingView> visual,
-              const TokenPartition& columns, Tensor& residual, Tensor& normalized,
-              MemoryArena& arena, CudaExecutionView cuda) {
+Tensor mtp_stem_project(const TextConfig& c, const MtpParameters& p, const Tensor& conditioning,
+                        const BatchView& batch, std::optional<models::vision::EmbeddingView> visual,
+                        const TokenPartition& columns, Tensor& residual, MemoryArena& arena,
+                        CudaExecutionView cuda) {
     const auto m = columns.count;
     const auto h = dimension(c.hidden), streams = dimension(c.hc.streams);
-    auto scope = arena.scope();
-    auto b     = workspace::mtp_stem(arena, c, m, columns.columns);
+    auto b = workspace::mtp_stem(arena, c, m, columns.columns);
     ops::embedding(batch.ids.view({columns.columns}), p.embedding, b.embedding, cuda);
     if (visual)
         for (const auto& slice : visual->slices)
@@ -37,14 +36,7 @@ void mtp_stem(const TextConfig& c, const MtpParameters& p, const Tensor& conditi
         ops::linear(b.normalized_hidden.view({h, streams * m}), p.fc_hidden.weight, projected,
                     p.fc_hidden.policy, arena, cuda);
     }
-    ops::hc_combine_norm(residual, b.projected_embedding, p.layer.attention_hc.norm, c.norm_epsilon,
-                         residual, normalized, cuda);
-}
-
-void mix(const Tensor& normalized, const HcParameters& p, workspace::Roots& roots,
-         MemoryArena& arena, CudaExecutionView cuda) {
-    auto scratch = arena.scope();
-    ops::hc_mix(normalized, p.mix, arena, roots.input, roots.injection, cuda);
+    return b.projected_embedding;
 }
 } // namespace
 
@@ -58,9 +50,13 @@ MtpRun::MtpRun(const TextConfig& config, const QsaConfig& qsa, const MtpParamete
       roots_(workspace::roots(arena, config, batch.tokens * batch.batch)) {}
 
 void MtpRun::stem() {
-    mtp_stem(config_, parameters_, conditioning_, batch_, {},
-             TokenPartition(batch_.tokens * batch_.batch), roots_.residual, roots_.normalized,
-             arena_, cuda_);
+    auto scope           = arena_.scope();
+    const auto projected = mtp_stem_project(config_, parameters_, conditioning_, batch_, {},
+                                            TokenPartition(batch_.tokens * batch_.batch),
+                                            roots_.residual, arena_, cuda_);
+    ops::hc_combine_norm_mix(roots_.residual, projected, parameters_.layer.attention_hc.norm,
+                             config_.norm_epsilon, parameters_.layer.attention_hc.mix, arena_,
+                             roots_.residual, roots_.input, roots_.attention_injection, cuda_);
 }
 
 QsaRun MtpRun::local_qsa() {
@@ -69,13 +65,13 @@ QsaRun MtpRun::local_qsa() {
 }
 
 void MtpRun::mixer(const QsaSubmit& submit) {
-    mix(roots_.normalized, parameters_.layer.attention_hc, roots_, arena_, cuda_);
     local_qsa().execute(submit);
     if (parallel_) parallel_->sum(roots_.output, cuda_);
-    ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,
-                         parameters_.layer.ffn_hc.norm, config_.norm_epsilon, roots_.residual,
-                         roots_.normalized, cuda_);
-    mix(roots_.normalized, parameters_.layer.ffn_hc, roots_, arena_, cuda_);
+    auto scratch = arena_.scope();
+    ops::hc_combine_norm_mix(roots_.residual, roots_.output, roots_.attention_injection,
+                             parameters_.layer.ffn_hc.norm, config_.norm_epsilon,
+                             parameters_.layer.ffn_hc.mix, arena_, roots_.residual, roots_.input,
+                             roots_.ffn_injection, cuda_);
 }
 
 void MtpRun::finish(TextOutputs output) {
@@ -84,11 +80,11 @@ void MtpRun::finish(TextOutputs output) {
     if (parallel_) parallel_->sum(roots_.output, cuda_);
     auto dest = output.conditioning.view(
         {roots_.residual.ne[0], roots_.residual.ne[1], roots_.residual.ne[2]});
-    ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,
-                         parameters_.final_hc.norm, config_.norm_epsilon, dest, roots_.normalized,
-                         cuda_);
-    auto sample = output.sample.view({dimension(config_.hidden), batch_.tokens * batch_.batch});
-    ops::hc_mix(roots_.normalized, parameters_.final_hc.mix, arena_, sample, cuda_);
+    auto sample  = output.sample.view({dimension(config_.hidden), batch_.tokens * batch_.batch});
+    auto scratch = arena_.scope();
+    ops::hc_combine_norm_mix(roots_.residual, roots_.output, roots_.ffn_injection,
+                             parameters_.final_hc.norm, config_.norm_epsilon,
+                             parameters_.final_hc.mix, arena_, dest, sample, cuda_);
 }
 
 void mtp_forward(const TextConfig& c, const QsaConfig& qsa_config, const MtpParameters& p,
@@ -114,12 +110,13 @@ void mtp_history(const TextConfig& c, const QsaConfig& qsa_config, const MtpPara
     auto scope = arena.scope();
     auto roots = workspace::history_roots(arena, c, columns.count, columns.padded);
     columns.clear_padding(roots.input, 1, cuda);
-    mtp_stem(c, p, input.conditioning, batch, visual, columns, roots.residual, roots.normalized,
-             arena, cuda);
     {
-        auto scratch = arena.scope();
-        auto local   = columns.local(roots.input, 1);
-        ops::hc_mix(roots.normalized, p.history.mix, arena, local, cuda);
+        auto stem_scope      = arena.scope();
+        const auto projected = mtp_stem_project(c, p, input.conditioning, batch, visual, columns,
+                                                roots.residual, arena, cuda);
+        auto local           = columns.local(roots.input, 1);
+        ops::hc_combine_norm_mix(roots.residual, projected, p.layer.attention_hc.norm,
+                                 c.norm_epsilon, p.history.mix, arena, roots.residual, local, cuda);
     }
     if (columns.split()) parallel->gather(columns.exchange(roots.input, 1), roots.input, cuda);
     const auto gathered = roots.input.slice(1, 0, columns.columns);

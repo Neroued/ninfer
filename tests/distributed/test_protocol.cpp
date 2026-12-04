@@ -296,7 +296,8 @@ void topology_identity() {
 void model_preparation() {
     namespace glm = models::glm5next;
     runtime::RankPreparationReport report;
-    report.capacity.plan.reference  = {1048576, 2, 9ULL << 30};
+    report.capacity.plan.records    = {{65536, 256}, {32768, 256}, {4096, 256}};
+    report.capacity.plan.reference  = {1048576, 2, {{{0}, 2}, {{1}, 2}, {{2}, 16385}}};
     report.capacity.available_bytes = 30ULL << 30;
     wire::Encoder capacity_out;
     runtime::encode_preparation_report(capacity_out, report);
@@ -304,7 +305,8 @@ void model_preparation() {
     wire::Decoder capacity_in(capacity_bytes);
     const auto reported = runtime::decode_preparation_report(capacity_in);
     capacity_in.finish();
-    require(reported.capacity.plan.reference == report.capacity.plan.reference &&
+    require(reported.capacity.plan.records == report.capacity.plan.records &&
+                reported.capacity.plan.reference == report.capacity.plan.reference &&
                 reported.capacity.available_bytes == report.capacity.available_bytes,
             "preparation report lost the model's capacity reference");
 

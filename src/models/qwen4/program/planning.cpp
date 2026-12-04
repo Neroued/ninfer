@@ -223,7 +223,7 @@ runtime::ContextCapacityPlan capacity_plan(const ExecutionPlan& base, const Engi
     };
     auto maximum   = work("maximum context", 1, pages(o.max_context),
                           pages(o.max_context ? o.max_context - 1 : 0));
-    plan.reference = {o.max_context, 1, geometry.required_bytes(maximum.records)};
+    plan.reference = {o.max_context, 1, maximum.records};
     plan.working_sets.push_back(std::move(maximum));
     const auto short_tokens = std::min<std::uint64_t>(
         o.max_context, std::uint64_t(o.prefill_chunk) + o.speculative.draft_tokens + 1);

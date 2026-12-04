@@ -33,7 +33,8 @@ constexpr FieldSpec kFields[] = {
      "Per-rank Device capacity shared by KV and State; auto uses the startup budget.",
      Scope::Common, ConfigurationUnit::Bytes},
     {Field::MemoryHeadroom, "engine.memory_headroom", "--memory-headroom", "", "SIZE",
-     "Per-rank planning headroom (512MiB); startup may consume it. 0B adds no headroom.",
+     "Per-rank startup planning headroom (2GiB for discrete GPUs on WSL2, 512MiB otherwise). "
+     "0B disables it.",
      Scope::Common, ConfigurationUnit::Bytes},
     {Field::PrefillChunk, "engine.prefill_chunk", "--prefill-chunk", "", "N|default",
      "Positive multiple of 128; default is resolved by the model.", Scope::Common},

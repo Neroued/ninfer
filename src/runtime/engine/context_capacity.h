@@ -38,6 +38,7 @@ struct RankCapacityOffer {
 resolve_group_context_capacity(const ContextCapacityPolicy&, std::span<const RankCapacityOffer>,
                                std::optional<std::size_t> control_memory_owner);
 
+// The limiting rank bounds the token estimate for a resolved balanced group.
 [[nodiscard]] std::uint64_t
 estimate_context_token_capacity(std::span<const ContextCapacityResolution> capacities);
 

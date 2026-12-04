@@ -17,6 +17,10 @@
 #include <variant>
 #include <vector>
 
+#if defined(__linux__) && defined(__x86_64__)
+#    include <unistd.h>
+#endif
+
 namespace ninfer {
 
 using TokenId = std::int32_t;
@@ -34,8 +38,14 @@ enum class EnginePurpose : std::uint8_t {
     CausalScoring,
 };
 
-
-inline constexpr std::size_t kDefaultMemoryHeadroomBytes = 512ULL << 20;
+[[nodiscard]] inline std::size_t default_memory_headroom_bytes() noexcept {
+#if defined(__linux__) && defined(__x86_64__)
+    // The discrete GPU target runs on x86-64. Under WSL2, dxg exposes the WDDM device.
+    static const bool wddm = ::access("/dev/dxg", F_OK) == 0;
+    if (wddm) return 2ULL << 30;
+#endif
+    return 512ULL << 20;
+}
 
 struct ContextCapacityPolicy {
     ContextCapacityMode mode   = ContextCapacityMode::Automatic;
@@ -170,7 +180,7 @@ struct EngineOptions {
     std::uint32_t max_context       = 8192; // Logical ceiling of one request or score window.
     ContextCapacityPolicy context_capacity;
     // Per-rank planning allowance that startup allocations may consume. Zero adds no allowance.
-    std::size_t memory_headroom_bytes  = kDefaultMemoryHeadroomBytes;
+    std::size_t memory_headroom_bytes  = default_memory_headroom_bytes();
     std::uint32_t max_concurrency      = 1;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <map>
 
 namespace {
 using namespace ninfer;
@@ -132,12 +133,21 @@ void host() {
                                     recurrent_bytes + conv_bytes + 4096 * 2 &&
                                 p.state.owner.image_bytes == p.state.common.image_bytes + tails,
                             "GLM State does not contain the required KDA/hidden/owner-tail payload");
-                for (const auto& plan : f.plans) {
-                    const auto& reference = plan.capacity.reference;
-                    require(reference.tokens_per_request == 129 && reference.request_count == 2 &&
-                                reference.device_bytes == (5ULL + mtp) * p.state.owner.image_bytes,
-                            "ADP capacity reference omitted remote-owner State or local KV");
-                }
+                    for (const auto& plan : f.plans) {
+                        const auto capacity = glm::describe_execution_capacity(plan);
+                        const auto geometry = describe_context_pool(capacity.records);
+                        std::map<std::size_t, unsigned> counts;
+                        for (const auto& record : capacity.reference.records)
+                            counts[geometry.classes.at(record.record_class.index).spec.bytes] +=
+                                record.count;
+                        std::map<std::size_t, unsigned> expected{
+                            {plan.state.owner.image_bytes, 2}, {plan.state.common.image_bytes, 2},
+                            {plan.main.cache.page.page_bytes, 4}};
+                        if (plan.mtp) expected[plan.mtp->cache.page.page_bytes] += 4;
+                        require(capacity.reference.tokens_per_request == 129 &&
+                                    capacity.reference.request_count == 2 && counts == expected,
+                                "ADP reference lost owner State, remote KDA State, or local KV");
+                    }
                 const auto latent_bytes = storage == KvCacheStorage::BFloat16 ? 1024ULL : 516ULL;
                 const auto index_bytes =
                     index_format == KvCacheVectorFormat::BFloat16 ? 256ULL : 129ULL;

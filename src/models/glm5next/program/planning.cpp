@@ -170,7 +170,7 @@ runtime::ContextCapacityPlan describe_execution_capacity(const ExecutionPlan& p)
     for (std::uint32_t owner = 0; owner < size; ++owner)
         if (owner != rank)
             reference_records.push_back({geometry.spec_classes[owner], state_copies});
-    out.reference = {p.shape.max_context, size, geometry.required_bytes(reference_records)};
+    out.reference = {p.shape.max_context, size, std::move(reference_records)};
     out.working_sets.push_back(std::move(maximum));
     const auto concurrent   = p.shape.max_concurrency;
     const auto short_tokens = std::min<std::uint64_t>(

@@ -8,6 +8,20 @@ namespace {
 namespace dist = distributed;
 namespace wire = dist::wire;
 
+void encode_records(wire::Encoder& out, std::span<const RecordRequest> records) {
+    out.u32(records.size());
+    for (const auto& record : records) {
+        out.u32(record.record_class.index);
+        out.u32(record.count);
+    }
+}
+
+std::vector<RecordRequest> decode_records(wire::Decoder& in) {
+    std::vector<RecordRequest> records(in.u32());
+    for (auto& record : records) record = {{in.u32()}, in.u32()};
+    return records;
+}
+
 void enter(dist::ExecutionGroup& group, const GroupPreparation& prepared, std::uint32_t attempt,
            PreparationAction action) {
     std::vector<dist::OutgoingMessage> messages;
@@ -60,11 +74,7 @@ void encode_preparation_report(wire::Encoder& out, const RankPreparationReport& 
     out.u32(plan.working_sets.size());
     for (const auto& set : plan.working_sets) {
         out.string(set.name);
-        out.u32(set.records.size());
-        for (const auto& record : set.records) {
-            out.u32(record.record_class.index);
-            out.u32(record.count);
-        }
+        encode_records(out, set.records);
     }
     out.u64(plan.metadata.fixed_bytes);
     out.u64(plan.metadata.bytes_per_block);
@@ -72,7 +82,7 @@ void encode_preparation_report(wire::Encoder& out, const RankPreparationReport& 
     for (const auto bytes : plan.metadata.bytes_per_record) out.u64(bytes);
     out.u32(plan.reference.tokens_per_request);
     out.u32(plan.reference.request_count);
-    out.u64(plan.reference.device_bytes);
+    encode_records(out, plan.reference.records);
     out.u64(r.capacity.available_bytes);
     out.u64(r.capacity.available_host_bytes);
     out.boolean(r.capacity.shared_physical_memory);
@@ -100,15 +110,14 @@ RankPreparationReport decode_preparation_report(wire::Decoder& in) {
     for (auto& record : plan.records) record = {in.u64(), in.u64()};
     plan.working_sets.resize(in.u32());
     for (auto& set : plan.working_sets) {
-        set.name = in.string();
-        set.records.resize(in.u32());
-        for (auto& record : set.records) record = {{in.u32()}, in.u32()};
+        set.name    = in.string();
+        set.records = decode_records(in);
     }
     plan.metadata.fixed_bytes     = in.u64();
     plan.metadata.bytes_per_block = in.u64();
     plan.metadata.bytes_per_record.resize(in.u32());
     for (auto& bytes : plan.metadata.bytes_per_record) bytes = in.u64();
-    plan.reference                    = {in.u32(), in.u32(), in.u64()};
+    plan.reference                    = {in.u32(), in.u32(), decode_records(in)};
     r.capacity.available_bytes        = in.u64();
     r.capacity.available_host_bytes   = in.u64();
     r.capacity.shared_physical_memory = in.boolean();

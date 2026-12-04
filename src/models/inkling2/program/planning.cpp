@@ -161,7 +161,7 @@ runtime::ContextCapacityPlan describe_execution_capacity(const ExecutionPlan& p)
 
     constexpr auto state_copies = 2U;
     auto maximum  = working_set("maximum owner context", state_copies, p.shape.max_context, 1);
-    out.reference = {p.shape.max_context, 1, geometry.required_bytes(maximum.records)};
+    out.reference = {p.shape.max_context, 1, maximum.records};
     out.working_sets.push_back(std::move(maximum));
 
     const auto concurrent   = p.shape.max_concurrency;

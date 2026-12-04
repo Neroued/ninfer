@@ -749,7 +749,7 @@ make_sequence_planner_impl(std::shared_ptr<const execution::ModelProfile> profil
     const auto maximum_pages = page_count(inputs.capacity);
     auto maximum       = working_set("maximum context", 1 + transition, maximum_pages + transition,
                                      maximum_pages + transition);
-    capacity.reference = {inputs.capacity, 1, geometry.required_bytes(maximum.records)};
+    capacity.reference = {inputs.capacity, 1, maximum.records};
     capacity.working_sets.push_back(std::move(maximum));
     if (!inputs.causal_scoring) {
         const auto short_tokens = static_cast<std::uint32_t>(std::min<std::uint64_t>(

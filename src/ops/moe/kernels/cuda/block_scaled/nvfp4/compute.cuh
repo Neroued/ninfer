@@ -1,6 +1,5 @@
 #pragma once
 
-#include "core/pdl.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/launch.h"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/resolve.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/output.cuh"
@@ -10,8 +9,6 @@
 #include "ops/common/cuda/memory.cuh"
 #include "ops/common/numeric/math.cuh"
 #include "ops/common/quant/nvfp4.cuh"
-
-#include <type_traits>
 
 namespace ninfer::ops::detail::moe_cuda::block_scaled::nvfp4 {
 using common::load_vec;
@@ -476,19 +473,23 @@ __device__ __forceinline__ int vector_product_row(int row) {
 }
 
 template <int Intermediate = kIntermediate, int Hidden = kHidden, int TopK = kTopK,
-          bool Programmatic = false, bool InterleavedProduct = false, bool Persistent = false>
+          bool Mapped = false, bool InterleavedProduct = false, bool Persistent = false>
 __global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids,
                             ExpertSubsetKind kind, const int* mask, float* activation,
                             const int* selected = nullptr, int vector_route = 0,
                             int assignments = 0) {
-    if constexpr (Programmatic) pdl::wait_for_dependencies();
     if (selected && *selected != vector_route) return;
     const int end = Persistent ? assignments : blockIdx.y + 1;
     for (int assignment = blockIdx.y; assignment < end; assignment += gridDim.y) {
         const int expert = ids[assignment];
         if (!expert_in_subset(kind, mask, expert)) continue;
-        const auto weight = resolve<Hidden == 2048>(bank, expert);
+        const auto weight = resolve<Mapped>(bank, expert);
         const int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+        const int feature = InterleavedProduct ? vector_product_row<Intermediate>(row) : row;
+        if (!weight.codes) {
+            if (!lane) activation[std::int64_t(assignment) * Intermediate + feature] = 0;
+            continue;
+        }
         const auto* input = x + std::int64_t(assignment / TopK) * Hidden;
         float gate = 0, up = 0;
 #pragma unroll
@@ -511,24 +512,20 @@ __global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank,
         gate = warp_reduce_sum(gate) / weight.divisor;
         up   = warp_reduce_sum(up) / weight.divisor;
         if (!lane) {
-            const int feature = InterleavedProduct ? vector_product_row<Intermediate>(row) : row;
             activation[std::int64_t(assignment) * Intermediate + feature] = silu(gate) * up;
         }
     }
 }
 
-struct NoVectorShared {};
-
 template <int Intermediate, int Rows, int Warps = kTopK, int Hidden = kHidden, int TopK = kTopK,
-          bool InterleavedProduct = false, bool Persistent = false, class Output,
-          class Shared = NoVectorShared>
+          bool InterleavedProduct = false, bool Persistent = false, bool Mapped = false,
+          class Output>
 __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank, const int* ids,
                             const float* coefficients, ExpertSubsetKind kind, const int* mask,
                             Output output, const int* selected = nullptr, int vector_route = 0,
-                            Shared shared = {}, int tokens = 0) {
-    constexpr bool has_shared = !std::is_same_v<Shared, NoVectorShared>;
+                            int tokens = 0) {
     if (selected && *selected != vector_route) return;
-    __shared__ float values[Warps + int(has_shared)][Rows];
+    __shared__ float values[Warps][Rows];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int end = Persistent ? tokens : blockIdx.y + 1;
     for (int token = blockIdx.y; token < end; token += gridDim.y) {
@@ -538,7 +535,8 @@ __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank
             const int assignment = token * TopK + route, expert = ids[assignment];
             float sum[Rows] = {};
             if (expert_in_subset(kind, mask, expert)) {
-                const auto weight = resolve<Hidden == 2048>(bank, expert);
+                const auto weight = resolve<Mapped>(bank, expert);
+                if (!weight.codes) continue;
                 for (int group = lane; group < Intermediate / 16; group += 32) {
                     float x[16];
                     const auto* product = activation + std::int64_t(assignment) * Intermediate;
@@ -570,10 +568,6 @@ __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank
                         warp_reduce_sum(sum[r]) * (coefficients[assignment] / weight.divisor);
             }
         }
-        if constexpr (has_shared) {
-            static_assert(Warps == TopK);
-            if (warp == Warps) shared.template accumulate<Rows>(token, blockIdx.x * Rows, total);
-        }
         if (!lane) {
 #pragma unroll
             for (int r = 0; r < Rows; ++r) values[warp][r] = total[r];
@@ -582,7 +576,7 @@ __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank
         if (threadIdx.x < Rows) {
             float result = 0;
 #pragma unroll
-            for (int j = 0; j < Warps + int(has_shared); ++j) result += values[j][threadIdx.x];
+            for (int j = 0; j < Warps; ++j) result += values[j][threadIdx.x];
             const int i     = token * Hidden + blockIdx.x * Rows + threadIdx.x;
             const bool live = output.is_live(token);
             output.store(i, output.initial(i, live) + result, live);

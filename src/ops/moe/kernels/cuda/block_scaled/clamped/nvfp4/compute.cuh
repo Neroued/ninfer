@@ -97,15 +97,6 @@ struct Matrix {
     bool valid = true;
 };
 
-struct ActivationScale {
-    const float* values = nullptr;
-    float scalar        = 1;
-
-    __device__ __forceinline__ float get(int expert) const {
-        return values ? values[expert] : scalar;
-    }
-};
-
 template <bool Native = false, bool KnownCsf = false>
 __device__ __forceinline__ Matrix resolve(const ExpertMatrixDeviceView& matrix, int expert) {
     if constexpr (Native) {

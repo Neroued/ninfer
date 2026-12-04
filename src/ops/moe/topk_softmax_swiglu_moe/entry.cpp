@@ -123,15 +123,18 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
         const ScaledSwiGLUTerm shared{weights.shared, storage.shared};
 #if NINFER_TARGET_RTX5090
         if (plan.implementation == kernel::ExpertImplementation::Nvfp4H2048) {
-            const bool fused = kernel::nvfp4_h2048::launch_decode_control_shared(
-                input, weights, storage.routes, storage.shared, storage.route, storage.nvfp4,
-                token_validity, execution);
+            bool fused = false;
             if (subset.kind == ExpertSubsetKind::None) {
                 routing::launch_shared_gate(input, weights.control, storage.shared, token_validity,
                                             execution);
-            } else if (!fused) {
-                routing::launch_route(input, weights.control, storage.routes, storage.shared,
-                                      plan.router, storage.route, {}, token_validity, execution);
+            } else {
+                fused = kernel::nvfp4_h2048::launch_decode_control_shared(
+                    input, weights, storage.routes, storage.shared, storage.route, storage.nvfp4,
+                    token_validity, execution);
+                if (!fused)
+                    routing::launch_route(input, weights.control, storage.routes, storage.shared,
+                                          plan.router, storage.route, {}, token_validity,
+                                          execution);
             }
             kernel::nvfp4_h2048::launch(input, p.ffn, weights.routed, storage.routes, subset,
                                         &shared, mode, output, storage.nvfp4, token_validity,

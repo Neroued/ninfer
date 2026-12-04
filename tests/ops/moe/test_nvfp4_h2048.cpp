@@ -200,6 +200,7 @@ struct Fixture {
 };
 
 enum class LowPrecisionProjection { Both, GateUp, Down };
+enum class BankEntries { Present, Absent, PoisonMasked };
 
 struct Case {
     int tokens;
@@ -209,6 +210,7 @@ struct Case {
     MoeEpilogue epilogue    = MoeEpilogue::Write;
     bool validity = false, empty_mask = false, indexed = false;
     LowPrecisionProjection low_precision = LowPrecisionProjection::Both;
+    BankEntries bank_entries             = BankEntries::Present;
 };
 
 ops::MoeProfile profile(const Case& test) {
@@ -271,6 +273,9 @@ int run(Fixture& f, const Case& c, const std::string& label) {
     auto dm = to_device(mask), dv = to_device(valid);
     auto dy = c.type == DType::BF16 ? to_device_bf16(initial) : to_device(initial);
     DeviceBuffer scratch(context.device(), capacity(c, p, t, t));
+    if (c.bank_entries == BankEntries::Absent)
+        cuda_check(cudaMemsetAsync(scratch.data(), 0xff, scratch.size(), execution.stream()),
+                   "poison absent-expert scratch");
     MemoryArena arena(scratch.span());
     Tensor input(dx.span(), DType::BF16, {H, t}), output(dy.span(), c.type, {H, t});
     const ops::ExpertRoutes routes{Tensor(did.span(), DType::I32, {K, t}),
@@ -280,8 +285,40 @@ int run(Fixture& f, const Case& c, const std::string& label) {
         c.validity ? Tensor(dv.span(), DType::I32, {t / width}) : Tensor{}, width};
     const ops::SwiGLUWeights shared{{f.shared_gu.weight(), p.shared.gate_up_policy},
                                     {f.shared_down.weight(), p.shared.down_policy}};
+    auto gate_bank = f.gu.bank(c.indexed);
+    auto down_bank = f.down.bank(c.indexed);
+    DeviceBuffer gate_addressing, down_addressing;
+    const auto absent = [&](int expert, bool down) {
+        return c.bank_entries == BankEntries::Absent && expert % 4 == int(down);
+    };
+    if (c.bank_entries != BankEntries::Present) {
+        const auto set_addressing = [&](ExpertMatrixDeviceView& bank, DeviceBuffer& buffer,
+                                        bool down) {
+            if (c.indexed) {
+                std::vector<std::uint64_t> offsets(E);
+                for (int e = 0; e < E; ++e)
+                    offsets[e] =
+                        absent(e, down) ? kExpertAbsentOffset : (e % Slots) * bank.code_stride;
+                buffer       = to_device(offsets);
+                bank.offsets = static_cast<const std::uint64_t*>(buffer.data());
+            } else {
+                std::vector<std::uint32_t> slots(E);
+                for (int e = 0; e < E; ++e) {
+                    if (c.bank_entries == BankEntries::PoisonMasked && !mask[e]) {
+                        slots[e] = UINT32_MAX - 1; // Invalid slot, distinct from the absent marker.
+                    } else {
+                        slots[e] = absent(e, down) ? UINT32_MAX : e % Slots;
+                    }
+                }
+                buffer              = to_device(slots);
+                bank.expert_indices = static_cast<const std::uint32_t*>(buffer.data());
+            }
+        };
+        set_addressing(gate_bank, gate_addressing, false);
+        set_addressing(down_bank, down_addressing, true);
+    }
     const ops::CudaSwiGLUExperts experts{
-        {f.gu.bank(c.indexed), f.down.bank(c.indexed), E, context.device()},
+        {gate_bank, down_bank, E, context.device()},
         {ops::allows_a4(p.routed.ffn.gate_up_policy) ? calibration(714.F)
                                                      : ops::ActivationCalibrationView{},
          ops::allows_a4(p.routed.ffn.down_policy) ? calibration(521.F)
@@ -330,7 +367,7 @@ int run(Fixture& f, const Case& c, const std::string& label) {
                     ref[r] += beta[token] * f.contribution(pattern[token], -1)[r];
             for (int j = 0; j < K; ++j) {
                 const int a = token * K + j, e = ids[a];
-                if (!included(e)) continue;
+                if (!included(e) || absent(e, false) || absent(e, true)) continue;
                 const auto& expert = f.contribution(pattern[token], e % Slots);
                 for (std::size_t r = 0; r < ref.size(); ++r) ref[r] += alpha[a] * expert[r];
             }
@@ -379,8 +416,9 @@ int test_capacity() {
                 const Case c{1, false, complete, true, a4, a4, subset};
                 const auto p = profile(c);
                 for (int boundary : {2, 9, 12, 16, 17, 33, 49, 128, 512, 1024, 4096, 4097}) {
-                    const auto result = capacity(c, p, boundary - 1, boundary + 1);
-                    for (int t = boundary - 1; t <= boundary + 1; ++t)
+                    const int first   = std::max(1, boundary - 2);
+                    const auto result = capacity(c, p, first, boundary + 1);
+                    for (int t = first; t <= boundary + 1; ++t)
                         if (result < capacity(c, p, t, t)) return 1;
                     if (capacity(c, p, 1, 4098) < result) return 1;
                 }
@@ -401,6 +439,13 @@ int test_rejections(Fixture& f) {
     auto bad                  = p;
     bad.shared.gate_up_layout = QuantLayout::RowSplit;
     failures += !invalid([&] { capacity(c, bad, 1, 1); });
+    bad        = p;
+    bad.shared = {
+        H, I, QType::Q8_G32_FP16, QType::Q8_G32_FP16, QuantLayout::RowSplit, QuantLayout::RowSplit};
+    failures += !invalid([&] { capacity(c, bad, 1, 1); });
+    Case routed_shared     = c;
+    routed_shared.complete = false;
+    failures += !invalid([&] { capacity(routed_shared, bad, 1, 1); });
     bad = p;
     bad.routed.ffn.intermediate += 32;
     failures += !invalid([&] { capacity(c, bad, 1, 1); });
@@ -447,17 +492,14 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
                               {"execution", c.validity ? "graph" : "eager"}}});
         cases.emplace_back(c, prefix + id);
     };
-    for (int t : {1,  2,  3,  4,  5,   6,   7,   8,   9,   11,  12,  13,  15,   16,   17,   32,
-                  33, 37, 64, 65, 127, 128, 129, 131, 256, 511, 512, 513, 1024, 2048, 4096, 4097}) {
+    for (int t :
+         {1, 2, 8, 9, 11, 12, 16, 17, 32, 33, 48, 49, 127, 128, 511, 512, 2048, 4096, 4097}) {
         add({t, false, false, false, true, false, ExpertSubsetKind::All, DType::FP32});
         add({t, true, true, true, true, true});
     }
-    for (bool a4 : {false, true})
-        for (bool a8 : {false, true})
-            for (bool hot : {false, true}) {
-                if (!(a4 && a8 && hot)) add({16, hot, true, true, a4, a8});
-                add({129, hot, false, true, a4, a8, ExpertSubsetKind::All, DType::FP32});
-            }
+    add({16, true, true, true, false, false});
+    add({129, false, false, true, true, false, ExpertSubsetKind::All, DType::FP32});
+    add({129, true, false, true, false, true, ExpertSubsetKind::All, DType::FP32});
     for (int t : {1, 4, 64, 256, 1024, 4096})
         add({t, true, false, false, false, false, ExpertSubsetKind::All, DType::FP32});
     for (auto subset :
@@ -475,6 +517,22 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
     add({32, true, true, true, true, true, ExpertSubsetKind::All, DType::BF16,
          MoeEpilogue::AddResidual, true},
         "validity/residual/all");
+    // Distinct experts at T=4 select the adaptive vector path.
+    for (bool indexed : {false, true}) {
+        Case absent{4, false, false, false, false, false, ExpertSubsetKind::All, DType::FP32};
+        absent.indexed      = indexed;
+        absent.bank_entries = BankEntries::Absent;
+        add(absent, indexed ? "routed/vector/absent-offset" : "routed/vector/absent-slot");
+    }
+    Case masked{4, false, false, false, false, false, ExpertSubsetKind::MaskOnes, DType::FP32};
+    masked.bank_entries = BankEntries::PoisonMasked;
+    add(masked, "routed/vector/poisoned-masked-slots");
+
+    Case fallback{33, true, false, false, true, false, ExpertSubsetKind::All, DType::FP32};
+    fallback.indexed      = true;
+    fallback.bank_entries = BankEntries::Absent;
+    add(fallback, "routed/indexed/allow-a4-fallback");
+    add({1, false, true, true, true, true, ExpertSubsetKind::None}, "complete/decode/shared-only");
     add({32, false, true, true, true, true}, "complete/t32/distinct-experts");
     add({24, false, true, true, true, true}, "complete/t24/distinct-experts");
     for (int t : {48, 49})

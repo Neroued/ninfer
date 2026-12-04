@@ -161,6 +161,8 @@ void validate_scaled_shared_profile(const SwiGLUProfile& shared,
     require(shared.gate_up_type != QType::FP8_E4M3FN_ROW_BF16 ||
                 routed.ffn.gate_up_type == QType::NVFP4,
             "MoE: FP8 row-scaled shared weights require a registered NVFP4 expert profile");
+    require(routed.ffn.gate_up_type != QType::NVFP4 || shared.gate_up_type != QType::Q8_G32_FP16,
+            "MoE: Q8 shared weights are unsupported with NVFP4 routed experts");
 }
 
 void validate_moe_profile(const MoeProfile& p) {

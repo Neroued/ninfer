@@ -1,6 +1,7 @@
 #pragma once
 
-#include "ops/moe/kernels/cuda/block_scaled/clamped/nvfp4/compute.cuh"
+#include "ops/moe/kernels/cuda/block_scaled/clamped/launch.h"
+#include "ops/moe/kernels/cuda/block_scaled/clamped/nvfp4/activation_quant.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/swiglu_activation.cuh"
 #include "ops/moe/routed_swiglu/cuda/nvfp4/rtx5090/softcap.h"
 

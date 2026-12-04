@@ -1,4 +1,4 @@
-#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_i512_e256_k8.h"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_internal.h"
 #include "ops/moe/kernels/cuda/output.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_decode.cuh"
 #include "ops/moe/kernels/cuda/routing/topk.cuh"
@@ -14,6 +14,7 @@ namespace {
 
 constexpr int H = Shape::hidden, I = Shape::intermediate;
 constexpr int K = Shape::top_k, E = Shape::experts;
+constexpr int kSharedMma = 16;
 
 __device__ float dot8(uint4 x, uint4 w, float sum) {
     const unsigned xs[] = {x.x, x.y, x.z, x.w}, ws[] = {w.x, w.y, w.z, w.w};
@@ -42,40 +43,40 @@ template <int Warps>
 __global__ __launch_bounds__(Warps * 32, 2) void decode_control_shared(
     const __nv_bfloat16* x, const __nv_bfloat16* control, Fp8A16Operands shared, float* scores,
     __nv_bfloat16* product, TokenValidity validity) {
+    static_assert(I == 2 * E);
     constexpr int vectors = H / 8;
     const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
     if (!threadIdx.x) pdl::trigger_dependents();
-    if (!validity.contains(0)) return;
-    for (int task = blockIdx.x * Warps + warp; task < E + I + 1; task += gridDim.x * Warps) {
-        // Interleave BF16 control rows with pairs of FP8 gate/up rows.
-        const int group = task / 3, route = task % 3;
-        if (route == 0) {
-            const int row = group;
-            float dot     = 0;
+    const int task = blockIdx.x * Warps + warp;
+    if (task >= E + I + 1 || !validity.contains(0)) return;
+    // Interleave BF16 control rows with pairs of FP8 gate/up rows.
+    const int group = task / 3, route = task % 3;
+    if (route == 0) {
+        const int row = group;
+        float dot     = 0;
 #pragma unroll
-            for (int v = lane; v < vectors; v += 32)
-                dot = dot8(common::load_vec<uint4>(x + v * 8),
-                           common::load_vec<uint4>(control + row * H + v * 8), dot);
-            dot = common::warp_reduce_sum(dot);
-            if (!lane) scores[row] = dot;
-        } else {
-            const int row = group * 2 + route - 1;
-            float gate = 0, up = 0;
+        for (int v = lane; v < vectors; v += 32)
+            dot = dot8(common::load_vec<uint4>(x + v * 8),
+                       common::load_vec<uint4>(control + row * H + v * 8), dot);
+        dot = common::warp_reduce_sum(dot);
+        if (!lane) scores[row] = dot;
+    } else {
+        const int row = group * 2 + route - 1;
+        float gate = 0, up = 0;
 #pragma unroll
-            for (int v = lane; v < vectors; v += 32) {
-                const auto values = common::load_vec<uint4>(x + v * 8);
-                const auto g      = common::load_vec<uint2>(shared.codes + row * H + v * 8);
-                const auto u      = common::load_vec<uint2>(shared.codes + (row + I) * H + v * 8);
-                gate              = dot8(values, widen8(g), gate);
-                up                = dot8(values, widen8(u), up);
-            }
-            gate = common::warp_reduce_sum(gate);
-            up   = common::warp_reduce_sum(up);
-            if (!lane)
-                product[row] =
-                    __float2bfloat16_rn(common::silu(gate * __bfloat162float(shared.scales[row])) *
-                                        (up * __bfloat162float(shared.scales[row + I])));
+        for (int v = lane; v < vectors; v += 32) {
+            const auto values = common::load_vec<uint4>(x + v * 8);
+            const auto g      = common::load_vec<uint2>(shared.codes + row * H + v * 8);
+            const auto u      = common::load_vec<uint2>(shared.codes + (row + I) * H + v * 8);
+            gate              = dot8(values, widen8(g), gate);
+            up                = dot8(values, widen8(u), up);
         }
+        gate = common::warp_reduce_sum(gate);
+        up   = common::warp_reduce_sum(up);
+        if (!lane)
+            product[row] =
+                __float2bfloat16_rn(common::silu(gate * __bfloat162float(shared.scales[row])) *
+                                    (up * __bfloat162float(shared.scales[row + I])));
     }
 }
 
@@ -246,12 +247,11 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
                                   const ExpertRoutes& routes, const Tensor& coefficient,
                                   const routing::RouteStorage& router, const Storage& storage,
                                   TokenValidity validity, CudaExecutionView execution) {
-    if (x.ne[1] != 1 || !routes.ids.data ||
-        weights.shared.gate_up.weight.qtype != QType::FP8_E4M3FN_ROW_BF16)
-        return false;
+    if (x.ne[1] != kDecode) return false;
     const auto stream   = execution.stream();
     constexpr int warps = 5;
-    decode_control_shared<warps><<<execution.multiprocessor_count(), warps * 32, 0, stream>>>(
+    const int blocks    = common::div_up(E + I + 1, warps);
+    decode_control_shared<warps><<<blocks, warps * 32, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data),
         static_cast<const __nv_bfloat16*>(weights.control.qdata),
         fp8_a16_operands(x, weights.shared.gate_up.weight), router.scores,

@@ -1,5 +1,6 @@
-#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_i512_e256_k8.h"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_internal.h"
 
+#include "core/pdl.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_decode.cuh"
 #include "ops/linear/swiglu/paired_output.cuh"
 #include "ops/common/host/launch.h"
@@ -9,14 +10,6 @@
 
 namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
 
-void launch_shared_gate(const Tensor&, const ScaledSwiGLUTerm&, const Storage&, CudaExecutionView);
-void launch_shared_down(const Tensor&, const ScaledSwiGLUTerm&, MoeEpilogue, Tensor&,
-                        const Storage&, TokenValidity, CudaExecutionView);
-
-void launch_decode_down(const ExpertMatrixDeviceView&, const ExpertRoutes&, ExpertSubset,
-                        const ScaledSwiGLUTerm&, MoeEpilogue, Tensor&, const Storage&,
-                        TokenValidity, CudaExecutionView);
-
 namespace {
 
 constexpr int H = Shape::hidden, I = Shape::intermediate, E = Shape::experts, K = Shape::top_k;
@@ -25,23 +18,6 @@ constexpr int kSmallBatchA4Experts = 192;
 enum ExpertRoute { Vector, A16, A4, A4Wide };
 namespace nvfp4 = block_scaled::nvfp4;
 namespace a16   = grouped::nvfp4::a16;
-namespace tma   = moe_routed::softcap::tma;
-
-__device__ int inclusive_expert_scan(int value, int* totals) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-#pragma unroll
-    for (int delta = 1; delta < 32; delta *= 2) {
-        const int carry = __shfl_up_sync(0xffffffff, value, delta);
-        if (lane >= delta) value += carry;
-    }
-    if (lane == 31) totals[warp] = value;
-    __syncthreads();
-#pragma unroll
-    for (int w = 0; w < E / 32 - 1; ++w)
-        if (w < warp) value += totals[w];
-    __syncthreads();
-    return value;
-}
 
 __device__ void publish(grouped::Groups g, int count, int columns, int* selected, bool a4,
                         bool adaptive_vector, bool wide_a4) {
@@ -49,7 +25,7 @@ __device__ void publish(grouped::Groups g, int count, int columns, int* selected
     const int expert = threadIdx.x;
     g.counts[expert] = count;
     block_scaled::publish_load_range<E>(g.load_range, count);
-    const int end     = inclusive_expert_scan(count, scan);
+    const int end     = block_scaled::inclusive_expert_scan<E>(count, scan);
     g.offsets[expert] = end - count;
     if (g.cursors) g.cursors[expert] = end - count;
     if (expert == E - 1) {
@@ -69,7 +45,7 @@ __device__ void publish(grouped::Groups g, int count, int columns, int* selected
         if (*selected == A4Wide) columns = 128;
     }
     const int jobs    = (count + columns - 1) / columns;
-    const int end_job = inclusive_expert_scan(jobs, scan);
+    const int end_job = block_scaled::inclusive_expert_scan<E>(jobs, scan);
     for (int j = 0; j < jobs; ++j) {
         g.job_experts[end_job - jobs + j] = expert;
         g.job_columns[end_job - jobs + j] = j * columns;
@@ -77,78 +53,47 @@ __device__ void publish(grouped::Groups g, int count, int columns, int* selected
     if (expert == E - 1) *g.jobs = end_job;
 }
 
-__global__ void group_small(const int* ids, ExpertSubsetKind subset, const int* mask,
-                            grouped::Groups g, int tokens, int columns, int* selected, bool a4,
-                            int* packed_routes, bool programmatic) {
-    __shared__ int counts[E], ranks[K * kSingleBlock];
-    const int tid = threadIdx.x;
-    counts[tid]   = 0;
-    if (programmatic) pdl::wait_for_dependencies();
-    __syncthreads();
-    for (int a = tid; a < K * tokens; a += E) {
-        const int expert = ids[a];
-        ranks[a] = expert_in_subset(subset, mask, expert) ? atomicAdd(counts + expert, 1) : -1;
-    }
-    __syncthreads();
-    publish(g, counts[tid], columns, selected, a4, true, false);
-    __syncthreads();
-    if (*selected == Vector) return;
-    for (int a = tid; a < K * tokens; a += E) {
-        int packed = -1;
-        if (ranks[a] >= 0) {
-            const int e           = ids[a];
-            const int rank        = counts[e] == tokens ? a / K : ranks[a];
-            packed                = g.offsets[e] + rank;
-            g.assignments[packed] = a;
-        }
-        if (packed_routes) packed_routes[a] = packed;
-    }
-}
+struct SmallBatchGrouping {
+    int* selected;
+    bool a4, programmatic;
 
-__global__ void count_routes(const int* ids, ExpertSubsetKind subset, const int* mask, int* counts,
-                             int assignments) {
-    __shared__ int local[E];
-    local[threadIdx.x] = 0;
-    __syncthreads();
-    const int a = blockIdx.x * blockDim.x + threadIdx.x;
-    if (a < assignments) {
-        const int e = ids[a];
-        if (expert_in_subset(subset, mask, e)) atomicAdd(local + e, 1);
+    __device__ void wait() const {
+        if (programmatic) pdl::wait_for_dependencies();
     }
-    __syncthreads();
-    const int count = local[threadIdx.x];
-    if (count) atomicAdd(counts + threadIdx.x, count);
-}
+
+    __device__ void publish_groups(grouped::Groups groups, int count, int columns) const {
+        publish(groups, count, columns, selected, a4, true, false);
+    }
+
+    __device__ bool pack(grouped::Groups) const { return *selected != Vector; }
+};
 
 __global__ void scan_routes(grouped::Groups g, int columns, int* selected, bool a4, bool wide_a4) {
     publish(g, g.counts[threadIdx.x], columns, selected, a4, false, wide_a4);
 }
 
-__global__ void pack_routes(const int* ids, ExpertSubsetKind subset, const int* mask,
-                            grouped::Groups g, int tokens, int* packed_routes) {
-    const int a = blockIdx.x * blockDim.x + threadIdx.x;
-    if (a >= K * tokens) return;
-    const int e = ids[a];
-    int packed  = -1;
-    if (expert_in_subset(subset, mask, e)) {
-        packed = g.counts[e] == tokens ? g.offsets[e] + a / K : atomicAdd(g.cursors + e, 1);
-        g.assignments[packed] = a;
-    }
-    if (packed_routes) packed_routes[a] = packed;
-}
+struct A4InputStorage {
+    float* routed_sum;
+    std::uint8_t* codes;
+    std::uint8_t* scales;
+    const int* selected;
+    const int* packed_routes;
+    const int* load_range;
+};
 
-__global__ void prepare_a4_input(const __nv_bfloat16* x, Storage s, float divisor, int tokens) {
+__global__ void prepare_a4_input(const __nv_bfloat16* x, A4InputStorage s, float divisor,
+                                 int tokens) {
     const int token = blockIdx.x, group = threadIdx.x;
-    auto* sums = reinterpret_cast<float4*>(s.experts.routed_sum + token * H);
+    auto* sums = reinterpret_cast<float4*>(s.routed_sum + token * H);
 #pragma unroll
     for (int i = 0; i < 4; ++i) sums[group + i * (H / 16)] = {};
     if (*s.selected != A4 && *s.selected != A4Wide) return;
-    const bool broadcast = s.experts.groups.load_range[0] == tokens;
+    const bool broadcast = s.load_range[0] == tokens;
     const auto q         = common::quantize_nvfp4_k16(x + token * H + group * 16, divisor);
     const auto store     = [&](int packed) {
         const int index = packed * (H / 16) + group;
-        common::store_vec(s.experts.input_codes + index * 8, make_uint2(q.codes_lo, q.codes_hi));
-        static_cast<std::uint8_t*>(s.experts.input_scales)[index] = q.scale;
+        common::store_vec(s.codes + index * 8, make_uint2(q.codes_lo, q.codes_hi));
+        s.scales[index] = q.scale;
     };
     if (broadcast) {
         store(token);
@@ -162,14 +107,11 @@ __global__ void prepare_a4_input(const __nv_bfloat16* x, Storage s, float diviso
 }
 
 template <class Output>
-__global__ void finish(const float* routed, const float* shared, Output out, int elements) {
+__global__ void finish(const float* routed, Output out, int elements) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= elements) return;
     const bool live = out.is_live(index / H);
-    float value     = out.initial(index, live);
-    if (routed) value += routed[index];
-    if (shared) value += shared[index];
-    out.store(index, value, live);
+    out.store(index, out.initial(index, live) + routed[index], live);
 }
 
 template <int Warps, bool Wait>
@@ -220,7 +162,7 @@ void launch_vector_gate(const Tensor& x, const ExpertMatrixDeviceView& bank, con
         // Bound the cost of the vector branch when routing selects grouped MMA.
         // Resident blocks stride over the remaining assignments in sparse batches.
         const int token_groups = x.ne[1] <= kShortLoad ? 1 : 2;
-        nvfp4::vector_gate<I, H, K, false, true, true>
+        nvfp4::vector_gate<I, H, K, true, true, true>
             <<<dim3(I / 4, K * token_groups), 128, 0, stream>>>(input, bank, ids, subset.kind, mask,
                                                                 s.vector_product, s.selected,
                                                                 Vector, x.ne[1] * K);
@@ -251,10 +193,10 @@ void launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const Expe
     launch_vector_gate(x, experts.bank.gate_up, ids, subset, s, execution, programmatic);
     if (s.selected) {
         const int token_groups = x.ne[1] <= kShortLoad ? 2 : 4;
-        nvfp4::vector_down<I, 2, K, H, K, true, true>
-            <<<dim3(H / 2, token_groups), 256, 0, stream>>>(
-                s.vector_product, experts.bank.down, ids, coefficients, subset.kind, mask, output,
-                s.selected, Vector, nvfp4::NoVectorShared{}, x.ne[1]);
+        nvfp4::vector_down<I, 2, K, H, K, true, true, true>
+            <<<dim3(H / 2, token_groups), 256, 0, stream>>>(s.vector_product, experts.bank.down,
+                                                            ids, coefficients, subset.kind, mask,
+                                                            output, s.selected, Vector, x.ne[1]);
     } else {
         decode::launch_down(s.decode_product, experts.bank.down, ids, coefficients, subset.kind,
                             mask, output, execution);
@@ -273,7 +215,7 @@ void launch_a16(const Tensor& x, const ExpertMatrixDeviceView& bank, int columns
     constexpr int k_step    = Compensated ? 128 : 64;
     using Schedule = a16::Schedule<I, Gate, Rows, Columns, k_step, 2, false, false, H, Compensated>;
     constexpr auto kernel = a16::grouped<I, Gate, Rows, Columns, k_step, 2, false, false, false, H,
-                                         SwiGluProduct, true, Compensated>;
+                                         SwiGluProduct, true, Compensated, K, true>;
     const int shared      = common::prepare_shared<sizeof(a16::Tile<Schedule>), kernel>();
     kernel<<<blocks, Rows, shared, execution.stream()>>>(
         static_cast<const __nv_bfloat16*>(x.data), bank, s.experts.groups, s.experts.a16_product,
@@ -290,30 +232,36 @@ void launch_grouped(const Tensor& x, const SwiGLUProfile& profile, const CudaSwi
     const auto* ids          = static_cast<const int*>(routes.ids.data);
     const auto* mask         = static_cast<const int*>(subset.mask.data);
     const auto* coefficients = static_cast<const float*>(routes.coefficients.data);
-    const bool a4            = allow_a4(profile, tokens) && tma::supports_h2048(experts.bank);
+    const bool a4            = allow_a4(profile, tokens) && supports_h2048(experts.bank);
     const bool wide_a4       = a4 && tokens >= kWideA4Tokens;
     const float gu           = a4 ? experts.activation_calibration.gate_up.scalar_divisor() : 0;
     const auto g             = s.experts.groups;
     if (tokens <= kSingleBlock) {
+        constexpr auto group = block_scaled::group_small<E, K, kSingleBlock, true, grouped::Groups,
+                                                         SmallBatchGrouping>;
+        const SmallBatchGrouping policy{s.selected, a4, programmatic};
+        auto* packed = a4 ? s.packed_routes : nullptr;
         if (programmatic) {
-            CUDA_CHECK(pdl::launch_dependent({1, E, 0, stream}, group_small, ids, subset.kind, mask,
-                                             g, tokens, columns, s.selected, a4,
-                                             a4 ? s.packed_routes : nullptr, true));
+            CUDA_CHECK(pdl::launch_dependent({1, E, 0, stream}, group, ids, subset.kind, mask, g,
+                                             tokens, columns, packed, policy));
         } else {
-            group_small<<<1, E, 0, stream>>>(ids, subset.kind, mask, g, tokens, columns, s.selected,
-                                             a4, a4 ? s.packed_routes : nullptr, false);
+            group<<<1, E, 0, stream>>>(ids, subset.kind, mask, g, tokens, columns, packed, policy);
         }
     } else {
         CUDA_CHECK(cudaMemsetAsync(g.counts, 0, E * sizeof(int), stream));
-        count_routes<<<(assignments + E - 1) / E, E, 0, stream>>>(ids, subset.kind, mask, g.counts,
-                                                                  assignments);
+        block_scaled::count_routes<E><<<(assignments + E - 1) / E, E, 0, stream>>>(
+            ids, subset.kind, mask, g.counts, assignments);
         scan_routes<<<1, E, 0, stream>>>(g, columns, s.selected, a4, wide_a4);
-        pack_routes<<<(assignments + E - 1) / E, E, 0, stream>>>(ids, subset.kind, mask, g, tokens,
-                                                                 a4 ? s.packed_routes : nullptr);
+        block_scaled::pack_routes<K, true><<<(assignments + E - 1) / E, E, 0, stream>>>(
+            ids, subset.kind, mask, g, tokens, a4 ? s.packed_routes : nullptr);
     }
     if (a4) {
-        prepare_a4_input<<<tokens, H / 16, 0, stream>>>(static_cast<const __nv_bfloat16*>(x.data),
-                                                        s, gu, tokens);
+        prepare_a4_input<<<tokens, H / 16, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            {s.experts.routed_sum, s.experts.input_codes,
+             static_cast<std::uint8_t*>(s.experts.input_scales), s.selected, s.packed_routes,
+             g.load_range},
+            gu, tokens);
     } else {
         CUDA_CHECK(cudaMemsetAsync(s.experts.routed_sum, 0, std::size_t(H) * tokens * sizeof(float),
                                    stream));
@@ -347,15 +295,14 @@ void launch_grouped(const Tensor& x, const SwiGLUProfile& profile, const CudaSwi
     if (a4) {
         const float dn = experts.activation_calibration.down.scalar_divisor();
         // Below the population threshold, reuse alone bounds the active expert count.
-        const int broad_limit = tokens <= kSingleBlock ? kSmallBatchA4Experts : E;
-        const int a4_jobs     = assignments < broad_limit
+        const int a4_jobs     = assignments < kSmallBatchA4Experts
                                     ? assignments / columns + assignments / kMinimumA4Reuse
                                     : jobs;
         const auto launch_tma = [&](int width, int max_jobs, ExpertRoute route) {
-            tma::contract_h2048(true, width, experts.bank.gate_up, gu, dn, s.experts, coefficients,
-                                max_jobs, tokens, s.selected, route, execution);
-            tma::contract_h2048(false, width, experts.bank.down, dn, dn, s.experts, coefficients,
-                                max_jobs, tokens, s.selected, route, execution);
+            contract_h2048(true, width, experts.bank.gate_up, gu, dn, s.experts, coefficients,
+                           max_jobs, tokens, s.selected, route, execution);
+            contract_h2048(false, width, experts.bank.down, dn, dn, s.experts, coefficients,
+                           max_jobs, tokens, s.selected, route, execution);
         };
         launch_tma(columns, a4_jobs, A4);
         if (wide_a4) {
@@ -372,22 +319,17 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
             const ExpertRoutes& routes, ExpertSubset subset, const ScaledSwiGLUTerm* shared,
             MoeEpilogue mode, Tensor& destination, const Storage& s, TokenValidity validity,
             CudaExecutionView execution, bool programmatic, bool shared_prepared) {
-    const bool fp8   = shared && shared->weights.gate_up.weight.qtype == QType::FP8_E4M3FN_ROW_BF16;
     const int tokens = x.ne[1];
     if (subset.kind != ExpertSubsetKind::None) {
         if (tokens > kDecode) {
             launch_grouped(x, profile, experts, routes, subset, s, execution, programmatic);
-        } else if (fp8) {
+        } else if (shared) {
             if (!shared_prepared) launch_shared_gate(x, *shared, s, execution);
             launch_vector_gate(x, experts.bank.gate_up, static_cast<const int*>(routes.ids.data),
                                subset, s, execution, programmatic);
             launch_decode_down(experts.bank.down, routes, subset, *shared, mode, destination, s,
                                validity, execution);
             return;
-        } else if (shared) {
-            launch_vector(x, experts, routes, subset, s,
-                          FloatContribution{s.experts.routed_sum, validity}, execution,
-                          programmatic);
         } else {
             with_output(
                 destination, mode,
@@ -398,28 +340,16 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
             return;
         }
     }
-    if (fp8) {
+    if (shared) {
         if (!shared_prepared) launch_shared_gate(x, *shared, s, execution);
         launch_shared_down(x, *shared, mode, destination, s, validity, execution);
         return;
     }
-    const float* shared_values = nullptr;
-    if (shared) {
-        auto scratch                  = s.shared_q8_output;
-        auto shared_storage           = s.shared_q8;
-        shared_storage.token_validity = validity;
-        const groupwise_int::SharedPlan plan{
-            .token   = {.paths_per_block = 1, .output_rows = 4, .single_token = tokens == 1},
-            .columns = tokens >= kSharedMma ? 64 : 0};
-        groupwise_int::launch_shared_swiglu(x, *shared, MoeEpilogue::Write, scratch, shared_storage,
-                                            plan, execution);
-        shared_values = static_cast<const float*>(scratch.data);
-    }
     with_output(
         destination, mode,
         [&](auto output) {
-            finish<<<(tokens * H + 255) / 256, 256, 0, execution.stream()>>>(
-                s.experts.routed_sum, shared_values, output, tokens * H);
+            finish<<<(tokens * H + 255) / 256, 256, 0, execution.stream()>>>(s.experts.routed_sum,
+                                                                             output, tokens * H);
         },
         validity);
     CUDA_CHECK(cudaGetLastError());

@@ -19,6 +19,8 @@ struct Options {
     std::string format = "nvfp4", profile = "h2560_i640_e512_k10", policy = "allow_a4";
     std::string distribution = "all", operation = "routed", cache = "both";
     int warmup = 5, repeat = 30, shared_intermediate = I;
+
+    bool row_scaled_shared() const { return profile == "h2048_i512_e256_k8"; }
 };
 
 Options parse(int argc, char** argv) {
@@ -26,12 +28,13 @@ Options parse(int argc, char** argv) {
     for (int a = 1; a < argc; ++a) {
         const std::string key = argv[a];
         if (key == "--help") {
-            std::puts("--profile h2560_i640_e512_k10|qwen4_35b_nvfp4 --policy allow_a4|a16_only "
-                      "--format nvfp4|fp8 --tokens M[,M...] --distribution "
-                      "independent|balanced|same|mixed|all "
-                      "--operation "
-                      "routed|routed-shared|complete|route|shared --shared-intermediate 320|640 "
-                      "--cache cold|warm|both --warmup N --repeat N");
+            std::puts(
+                "--profile h2560_i640_e512_k10|h2048_i512_e256_k8 --policy allow_a4|a16_only "
+                "--format nvfp4|fp8 --tokens M[,M...] --distribution "
+                "independent|balanced|same|mixed|all "
+                "--operation "
+                "routed|routed-shared|complete|route|shared --shared-intermediate 320|512|640 "
+                "--cache cold|warm|both --warmup N --repeat N");
             std::exit(0);
         }
         if (++a == argc) { throw std::invalid_argument("missing option value"); }
@@ -63,7 +66,7 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown option: " + key);
         }
     }
-    const bool row = o.profile == "qwen4_35b_nvfp4";
+    const bool row = o.row_scaled_shared();
     if (row) o.shared_intermediate = 512;
     if ((!row && o.profile != "h2560_i640_e512_k10") || (row && o.format != "nvfp4") ||
         (o.policy != "allow_a4" && (o.policy != "a16_only" || !row)) ||
@@ -180,32 +183,49 @@ Weight fp8_row(DeviceBuffer& b, int n, int k, unsigned seed) {
     return w;
 }
 
+struct SharedWeights {
+    DeviceBuffer gate_up, down;
+    ops::SwiGLUWeights weights;
+
+    SharedWeights(const Options& options, int hidden, int intermediate) {
+        if (options.row_scaled_shared()) {
+            gate_up           = bench::make_buffer(std::size_t(2 * intermediate) * (hidden + 2));
+            down              = bench::make_buffer(std::size_t(hidden) * (intermediate + 2));
+            const auto policy = options.policy == "a16_only" ? ops::LinearPolicy::A16Only
+                                                             : ops::LinearPolicy::AllowA8;
+            weights           = {{fp8_row(gate_up, 2 * intermediate, hidden, 991), policy},
+                                 {fp8_row(down, hidden, intermediate, 1011), policy}};
+        } else {
+            gate_up = bench::make_bf16(2 * intermediate * hidden, 991, -.012F, .012F);
+            down    = bench::make_bf16(hidden * intermediate, 1011, -.025F, .025F);
+            weights = {{dense(gate_up, 2 * intermediate, hidden)},
+                       {dense(down, hidden, intermediate)}};
+        }
+    }
+};
+
 struct Fixture {
     const bool row, fp8;
     const int hidden, intermediate, experts, top_k;
     Bank gu, down;
-    DeviceBuffer control, shared_gu, shared_down;
+    DeviceBuffer control;
+    SharedWeights shared;
     bench::L2FlushBuffer flush{256ULL << 20};
     ops::MoeWeights weights;
     ops::MoeProfile profile;
 
     explicit Fixture(const Options& o)
-        : row(o.profile == "qwen4_35b_nvfp4"), fp8(o.format == "fp8"), hidden(row ? 2048 : H),
+        : row(o.row_scaled_shared()), fp8(o.format == "fp8"), hidden(row ? 2048 : H),
           intermediate(row ? 512 : I), experts(row ? 256 : E), top_k(row ? 8 : TopK),
           gu(experts, 2 * intermediate, hidden, 811, fp8),
           down(experts, hidden, intermediate, 919, fp8),
           control(bench::make_buffer(std::size_t(experts + 1) * hidden * 2)),
-          shared_gu(row ? bench::make_buffer(std::size_t(2 * intermediate) * (hidden + 2))
-                        : bench::make_bf16(2 * o.shared_intermediate * hidden, 991, -.012F, .012F)),
-          shared_down(row ? bench::make_buffer(std::size_t(hidden) * (intermediate + 2))
-                          : bench::make_bf16(hidden * o.shared_intermediate, 1011, -.025F, .025F)) {
+          shared(o, hidden, o.shared_intermediate) {
         std::vector<std::uint16_t> router(std::size_t(experts + 1) * hidden);
         for (int e = 0; e <= experts; ++e)
             router[std::size_t(e) * hidden + e] = bench::f32_to_bf16(2);
         control.copy_from_host(router.data(), control.size());
         const bool a16 = o.policy == "a16_only";
-        const auto shared_policy =
-            row && !a16 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only;
         const auto activation_calibration =
             fp8 || a16 ? ops::ExpertActivationCalibration{}
                        : ops::ExpertActivationCalibration{
@@ -213,20 +233,16 @@ struct Fixture {
                                  ops::ActivationScaleOperation::Divide, 719.7991333F),
                              ops::ActivationCalibrationView::broadcast(
                                  ops::ActivationScaleOperation::Divide, 313.927002F)};
-        const auto gu_weight   = row ? fp8_row(shared_gu, 2 * intermediate, hidden, 991)
-                                     : dense(shared_gu, 2 * o.shared_intermediate, hidden);
-        const auto down_weight = row ? fp8_row(shared_down, hidden, intermediate, 1011)
-                                     : dense(shared_down, hidden, o.shared_intermediate);
-        weights                = {dense(control, experts + 1, hidden),
-                                  {{gu.view(), down.view(), std::uint32_t(experts), control.device()},
-                                   activation_calibration},
-                                  {{gu_weight, shared_policy}, {down_weight, shared_policy}}};
-        const auto type        = gu.view().format;
-        const auto layout      = gu.view().layout;
-        const auto policy      = a16   ? ops::LinearPolicy::A16Only
-                                 : fp8 ? ops::LinearPolicy::AllowA8
-                                       : ops::LinearPolicy::AllowA4;
-        profile                = {
+        weights           = {dense(control, experts + 1, hidden),
+                             {{gu.view(), down.view(), std::uint32_t(experts), control.device()},
+                              activation_calibration},
+                             shared.weights};
+        const auto type   = gu.view().format;
+        const auto layout = gu.view().layout;
+        const auto policy = a16   ? ops::LinearPolicy::A16Only
+                            : fp8 ? ops::LinearPolicy::AllowA8
+                                  : ops::LinearPolicy::AllowA4;
+        profile           = {
             {{hidden, intermediate, type, type, layout, layout, policy, policy}, experts, top_k},
             ops::swiglu_profile(weights.shared)};
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -298,11 +314,10 @@ struct Workload {
             return ops::topk_softmax_route_workspace_capacity_bytes(
                 {p.routed.ffn.hidden, p.routed.experts, p.routed.top_k}, m, m);
         }
-        if (operation == "routed-shared" || operation == "shared") {
+        if (operation == "routed-shared") {
             return ops::routed_swiglu_workspace_capacity_bytes(
-                p.routed, p.shared,
-                operation == "shared" ? ops::ExpertSubsetKind::None : ops::ExpertSubsetKind::All,
-                DType::BF16, ops::MoeEpilogue::Write, m, m);
+                p.routed, p.shared, ops::ExpertSubsetKind::All, DType::BF16,
+                ops::MoeEpilogue::Write, m, m);
         }
         return ops::routed_swiglu_workspace_capacity_bytes(
             p.routed, ops::ExpertSubsetKind::All, DType::BF16, ops::MoeEpilogue::Write, m, m);
@@ -315,11 +330,9 @@ struct Workload {
         } else if (operation == "route") {
             ops::topk_softmax_route(x, {f.hidden, f.experts, f.top_k}, f.weights.control, routes,
                                     shared, {}, arena, cuda);
-        } else if (operation == "routed-shared" || operation == "shared") {
-            ops::routed_swiglu(
-                x, f.profile.routed, f.weights.routed, routes,
-                {operation == "shared" ? ops::ExpertSubsetKind::None : ops::ExpertSubsetKind::All},
-                {f.weights.shared, shared}, ops::MoeEpilogue::Write, y, arena, cuda);
+        } else if (operation == "routed-shared") {
+            ops::routed_swiglu(x, f.profile.routed, f.weights.routed, routes, {},
+                               {f.weights.shared, shared}, ops::MoeEpilogue::Write, y, arena, cuda);
         } else {
             ops::routed_swiglu(x, f.profile.routed, f.weights.routed, routes, {},
                                ops::MoeEpilogue::Write, y, arena, cuda);
@@ -329,17 +342,24 @@ struct Workload {
 
 void measure_shared(const Options& options) {
     const int intermediate = options.shared_intermediate;
+    const bool row         = options.row_scaled_shared();
     const bool fp8         = options.format == "fp8";
+    const int hidden       = row ? 2048 : H;
     const auto type        = fp8 ? QType::FP8_E4M3FN_BLOCK128X128_BF16 : QType::NVFP4;
     const auto layout = fp8 ? QuantLayout::BlockScaleM128K128 : QuantLayout::BlockScaleK16M128x4;
-    const auto policy = fp8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::AllowA4;
+    const auto policy = options.policy == "a16_only" ? ops::LinearPolicy::A16Only
+                        : fp8                        ? ops::LinearPolicy::AllowA8
+                                                     : ops::LinearPolicy::AllowA4;
     const ops::RoutedSwiGLUProfile routed{
-        {H, I, type, type, layout, layout, policy, policy}, E, TopK};
-    auto gate_up = bench::make_bf16(2 * intermediate * H, 991, -.012F, .012F);
-    auto down    = bench::make_bf16(H * intermediate, 1011, -.025F, .025F);
-    const ops::SwiGLUWeights weights{{dense(gate_up, 2 * intermediate, H)},
-                                     {dense(down, H, intermediate)}};
-    const auto profile   = ops::swiglu_profile(weights);
+        {hidden, row ? 512 : I, type, type, layout, layout, policy, policy},
+        row ? 256 : E,
+        row ? 8 : TopK};
+    const SharedWeights fixture(options, hidden, intermediate);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto profile  = ops::swiglu_profile(fixture.weights);
+    const bool allow_a8 = ops::allows_a8(profile.gate_up_policy);
+    const auto peak_tflops =
+        allow_a8 ? bench::kRoofline.fp8_f32_tflops : bench::kRoofline.bf16_f32_tflops;
     const auto execution = bench::device_context().execution_view();
     bench::measurement::Options timing;
     timing.warmup = options.warmup;
@@ -348,17 +368,17 @@ void measure_shared(const Options& options) {
     bench::measurement::Csv csv({}, "routed_profile,logical_bytes,useful_flops,logical_GBps,"
                                     "logical_TFLOps,memory_lower_bound_us,compute_lower_bound_us");
     for (int tokens : options.tokens) {
-        auto input          = bench::make_bf16(std::size_t(H) * tokens, 151, -.7F, .7F);
-        auto output         = bench::make_buffer(std::size_t(H) * tokens * 2);
+        auto input          = bench::make_bf16(std::size_t(hidden) * tokens, 151, -.7F, .7F);
+        auto output         = bench::make_buffer(std::size_t(hidden) * tokens * 2);
         auto coefficients   = bench::make_f32(tokens, 103, .25F, .5F);
         const auto capacity = ops::routed_swiglu_workspace_capacity_bytes(
             routed, profile, ops::ExpertSubsetKind::None, DType::BF16, ops::MoeEpilogue::Write,
             tokens, tokens);
         auto scratch = bench::make_buffer(capacity);
         MemoryArena workspace(scratch.span());
-        Tensor x(input.span(), DType::BF16, {H, tokens});
-        Tensor y(output.span(), DType::BF16, {H, tokens});
-        const ops::ScaledSwiGLUTerm shared{weights,
+        Tensor x(input.span(), DType::BF16, {hidden, tokens});
+        Tensor y(output.span(), DType::BF16, {hidden, tokens});
+        const ops::ScaledSwiGLUTerm shared{fixture.weights,
                                            Tensor(coefficients.span(), DType::FP32, {tokens})};
         const auto call = [&](CudaExecutionView cuda) {
             ops::routed_swiglu(x, routed, {}, {}, {ops::ExpertSubsetKind::None}, shared,
@@ -366,24 +386,25 @@ void measure_shared(const Options& options) {
         };
         bench::measurement::Row row;
         row.op              = "routed_swiglu/shared";
-        row.format          = "bf16";
-        row.policy          = "a16";
-        row.n               = H;
+        row.format          = options.row_scaled_shared() ? "fp8_row" : "bf16";
+        row.policy          = allow_a8 ? "allow_a8" : "a16";
+        row.n               = hidden;
         row.k               = intermediate;
         row.tokens          = tokens;
         row.workspace_bytes = capacity;
-        const auto bytes    = 6ULL * H * intermediate + (4ULL * H + 4) * tokens;
-        const double flops  = 6.0 * H * intermediate * tokens;
+        const auto bytes =
+            fixture.gate_up.size() + fixture.down.size() + (4ULL * hidden + 4) * tokens;
+        const double flops = 6.0 * hidden * intermediate * tokens;
         for (const auto& cache : bench::measurement::selections(options.cache, "cold", "warm")) {
             const auto result = bench::measurement::measure(
                 call, [](auto) {}, flush, execution, timing, "graph", cache);
             row.workspace_peak = workspace.peak_used();
             std::ostringstream metrics;
-            metrics << options.format << ',' << bytes << ',' << flops << ','
+            metrics << options.profile << ',' << bytes << ',' << flops << ','
                     << bytes / (result.gpu.median_us * 1000) << ','
                     << flops / (result.gpu.median_us * 1e6) << ','
                     << bytes / (bench::kRoofline.memory_gbs * 1000) << ','
-                    << flops / (bench::kRoofline.bf16_f32_tflops * 1e6);
+                    << flops / (peak_tflops * 1e6);
             csv.write(row, result, "graph", cache, metrics.str());
         }
     }
@@ -394,15 +415,14 @@ void measure_shared(const Options& options) {
 int main(int argc, char** argv) {
     try {
         const auto options = parse(argc, argv);
-        if (options.operation == "shared" && options.profile != "qwen4_35b_nvfp4") {
+        if (options.operation == "shared") {
             measure_shared(options);
             return 0;
         }
         Fixture fixture(options);
         const int H = fixture.hidden, I = fixture.intermediate, E = fixture.experts;
-        const int TopK         = fixture.top_k;
-        const bool shared_only = options.operation == "shared";
-        const char* policy     = fixture.fp8 ? "allow_a8" : options.policy.c_str();
+        const int TopK     = fixture.top_k;
+        const char* policy = fixture.fp8 ? "allow_a8" : options.policy.c_str();
         cudaStream_t stream;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         const auto execution = bench::device_context().execution_view(stream);
@@ -431,9 +451,7 @@ int main(int argc, char** argv) {
                     const auto stats = bench::moe::summarize(samples);
                     double flops     = options.operation == "route" ? 2.0 * H * (E + 1) * m
                                                                     : 6.0 * H * I * TopK * m;
-                    if (shared_only) flops = 0;
-                    if (options.operation == "complete" || options.operation == "routed-shared" ||
-                        options.operation == "shared") {
+                    if (options.operation == "complete" || options.operation == "routed-shared") {
                         flops += 6.0 * H * options.shared_intermediate * m;
                     }
                     if (options.operation == "complete") { flops += 2.0 * H * (E + 1) * m; }
@@ -443,21 +461,18 @@ int main(int argc, char** argv) {
                                              (fixture.gu.code_bytes + fixture.gu.scale_bytes +
                                               fixture.down.code_bytes + fixture.down.scale_bytes +
                                               (fixture.fp8 ? 0 : 8));
-                    if (shared_only) bytes = 0;
-                    if (options.operation == "complete" || options.operation == "routed-shared" ||
-                        options.operation == "shared")
+                    if (options.operation == "complete" || options.operation == "routed-shared")
                         bytes += fixture.row ? 3.0 * H * I + 2.0 * (H + 2 * I)
                                              : 6.0 * H * options.shared_intermediate;
                     if (options.operation == "complete") bytes += 2.0 * H * (E + 1);
                     std::printf(
                         "%s,%s,%s,%d,%d,%d,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%s,%s,%.0f,%d\n",
                         options.format.c_str(), options.operation.c_str(), distribution.c_str(),
-                        options.shared_intermediate, m, shared_only ? 0 : state.unique,
-                        cache.c_str(), stats.median_us, stats.p95_us, stats.min_us,
+                        options.shared_intermediate, m, state.unique, cache.c_str(),
+                        stats.median_us, stats.p95_us, stats.min_us,
                         state.workspace_bytes / 1048576.0, flops / stats.median_us / 1e6,
                         bytes / stats.median_us / 1e3, options.profile.c_str(), policy, bytes,
-                        shared_only ? 0
-                                    : *std::max_element(state.counts.begin(), state.counts.end()));
+                        *std::max_element(state.counts.begin(), state.counts.end()));
                     std::fflush(stdout);
                 }
             }

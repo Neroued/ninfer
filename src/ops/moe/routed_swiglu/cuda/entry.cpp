@@ -157,7 +157,6 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
         auto scope      = scratch.scope();
         const auto plan = shape.select(profile.ffn, count, shared_intermediate);
         auto buffers =
-
             allocate(scratch, plan, count, subset.kind, profile.ffn,
                      shared_profile ? &*shared_profile : nullptr, valid_tokens != nullptr);
         if (valid_tokens) buffers.clamped.active_tokens = valid_tokens + offset;

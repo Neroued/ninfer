@@ -5,6 +5,15 @@
 
 namespace ninfer::ops::detail::moe_cuda::block_scaled::clamped::nvfp4 {
 
+struct ActivationScale {
+    const float* values = nullptr;
+    float scalar        = 1;
+
+    __device__ __forceinline__ float get(int expert) const {
+        return values ? values[expert] : scalar;
+    }
+};
+
 struct ActivationQuantizer {
     float multiplier;
     float inverse;

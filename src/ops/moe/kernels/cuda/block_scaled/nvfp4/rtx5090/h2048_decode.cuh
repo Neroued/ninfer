@@ -3,7 +3,7 @@
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/resolve.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_i512_e256_k8.h"
 #include "ops/common/cuda/reduce.cuh"
-#include "ops/common/numeric/math.cuh"
+#include "ops/common/cuda/memory.cuh"
 #include "ops/common/quant/nvfp4.cuh"
 #include "core/pdl.cuh"
 
@@ -108,11 +108,7 @@ __global__ __launch_bounds__((K + !std::is_same_v<Shared, NoShared>)*32,
                     float even = 0, odd = 0;
                     dot_group<0>(encoded, x0, x1, even, odd);
                     dot_group<1>(encoded, x2, x3, even, odd);
-                    value = even + odd;
-#pragma unroll
-                    for (int delta = 8; delta > 0; delta /= 2)
-                        value += __shfl_xor_sync(0xffffffff, value, delta);
-                    value *= coefficient;
+                    value = common::warp_sum<16>(even + odd) * coefficient;
                 }
                 if (lane % 16 == 0) partials[route][r + half] = value;
             }

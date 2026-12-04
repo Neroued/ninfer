@@ -17,35 +17,20 @@ using moe_cuda::block_scaled::publish_load_range;
 namespace clamped = moe_cuda::block_scaled::clamped;
 namespace nvfp4   = clamped::nvfp4;
 using clamped::Groups;
+namespace grouping = moe_cuda::block_scaled;
 
-__device__ int scan_experts(int* totals, int value) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-#pragma unroll
-    for (int delta = 1; delta < 32; delta *= 2) {
-        const int carry = __shfl_up_sync(0xffffffff, value, delta);
-        if (lane >= delta) value += carry;
-    }
-    if (lane == 31) totals[warp] = value;
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < experts / 32 - 1; ++i) {
-        if (i < warp) value += totals[i];
-    }
-    __syncthreads();
-    return value;
-}
-
-__device__ void publish_groups(Groups groups, int count, int columns, int* scan) {
+__device__ void publish_groups(Groups groups, int count, int columns) {
+    __shared__ int scan[experts / 32];
     const int e      = threadIdx.x;
     groups.counts[e] = count;
     publish_load_range<experts>(groups.load_range, count);
-    const int end     = scan_experts(scan, count);
+    const int end     = grouping::inclusive_expert_scan<experts>(count, scan);
     const int begin   = end - count;
     groups.offsets[e] = begin;
     if (groups.cursors) groups.cursors[e] = begin;
     if (e == experts - 1) groups.offsets[experts] = end;
     const int jobs    = (count + columns - 1) / columns;
-    const int end_job = scan_experts(scan, jobs);
+    const int end_job = grouping::inclusive_expert_scan<experts>(jobs, scan);
     for (int j = 0; j < jobs; ++j) {
         groups.job_experts[end_job - jobs + j] = e;
         groups.job_columns[end_job - jobs + j] = j * columns;
@@ -63,62 +48,23 @@ __device__ void choose_grouped(Groups groups, int* use_grouped) {
     }
 }
 
-__global__ void group_small(const int* ids, ExpertSubsetKind subset, const int* mask, Groups groups,
-                            int assignments, int columns, int* use_grouped) {
-    __shared__ int counts[experts], scan[experts / 32], ranks[top_k * single_block_tokens];
-    const int e = threadIdx.x;
-    counts[e]   = 0;
-    __syncthreads();
-    for (int a = e; a < assignments; a += experts) {
-        const int expert = ids[a];
-        ranks[a] = expert_in_subset(subset, mask, expert) ? atomicAdd(counts + expert, 1) : -1;
-    }
-    __syncthreads();
-    const int tokens = assignments / top_k;
-    publish_groups(groups, counts[e], columns, scan);
-    __syncthreads();
-    choose_grouped(groups, use_grouped);
-    for (int a = e; a < assignments; a += experts)
-        if (ranks[a] >= 0) {
-            const int expert = ids[a];
-            const int rank   = counts[expert] == tokens ? a / top_k : ranks[a];
-            groups.assignments[groups.offsets[expert] + rank] = a;
-        }
-}
+struct SmallBatchGrouping {
+    int* use_grouped;
 
-__global__ void count_routes(const int* ids, ExpertSubsetKind subset, const int* mask, int* counts,
-                             int assignments) {
-    __shared__ int local[experts];
-    local[threadIdx.x] = 0;
-    __syncthreads();
-    const int a = blockIdx.x * blockDim.x + threadIdx.x;
-    if (a < assignments) {
-        const int e = ids[a];
-        if (expert_in_subset(subset, mask, e)) atomicAdd(local + e, 1);
+    __device__ void wait() const {}
+
+    __device__ void publish_groups(Groups groups, int count, int columns) const {
+        softcap::publish_groups(groups, count, columns);
     }
-    __syncthreads();
-    const int count = local[threadIdx.x];
-    if (count) atomicAdd(counts + threadIdx.x, count);
-}
+
+    __device__ bool pack(Groups groups) const {
+        choose_grouped(groups, use_grouped);
+        return true;
+    }
+};
 
 __global__ void scan_routes(Groups groups, int columns) {
-    __shared__ int scan[experts / 32];
-    publish_groups(groups, groups.counts[threadIdx.x], columns, scan);
-}
-
-__global__ void pack_routes(const int* ids, ExpertSubsetKind subset, const int* mask, Groups groups,
-                            int assignments) {
-    const int a = blockIdx.x * blockDim.x + threadIdx.x;
-    if (a >= assignments) return;
-    const int e = ids[a];
-    if (expert_in_subset(subset, mask, e)) {
-        // Distinct IDs give a full-load expert exactly one assignment per token.
-        // Dense down consumes that expert's packed rows in token order.
-        const int packed           = groups.counts[e] == assignments / top_k
-                                         ? groups.offsets[e] + a / top_k
-                                         : atomicAdd(groups.cursors + e, 1);
-        groups.assignments[packed] = a;
-    }
+    publish_groups(groups, groups.counts[threadIdx.x], columns);
 }
 
 nvfp4::ActivationScale calibration(const ActivationCalibrationView& value) {
@@ -588,7 +534,7 @@ void launch_a16(const Tensor& x, const CudaSwiGLUExperts& w, const ExpertRoutes&
                                    false, hidden>;
     constexpr auto kernel =
         nvfp4::a16::grouped<intermediate, Gate, rows, Columns, step, stages, false, ScaledProduct,
-                            false, hidden, SoftcappedActivation>;
+                            false, hidden, SoftcappedActivation, false, true, top_k>;
     const int bytes    = common::prepare_shared<sizeof(nvfp4::a16::Tile<S>), kernel>();
     const int subtiles = (std::min(job_columns, maximum) + Columns - 1) / Columns;
     const int blocks =
@@ -667,15 +613,17 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
     const auto& s = storage.grouped;
     const auto& g = s.groups;
     if (plan.single_block_grouping) {
-        group_small<<<1, experts, 0, stream>>>(ids, subset.kind, mask, g, assignments, plan.columns,
-                                               storage.use_grouped);
+        grouping::group_small<experts, top_k, single_block_tokens, false>
+            <<<1, experts, 0, stream>>>(ids, subset.kind, mask, g, tokens, plan.columns, nullptr,
+                                        SmallBatchGrouping{storage.use_grouped});
     } else {
         CUDA_CHECK(cudaMemsetAsync(g.counts, 0, experts * sizeof(int), stream));
-        count_routes<<<(assignments + experts - 1) / experts, experts, 0, stream>>>(
-            ids, subset.kind, mask, g.counts, assignments);
+        grouping::count_routes<experts>
+            <<<(assignments + experts - 1) / experts, experts, 0, stream>>>(ids, subset.kind, mask,
+                                                                            g.counts, assignments);
         scan_routes<<<1, experts, 0, stream>>>(g, plan.columns);
-        pack_routes<<<(assignments + 255) / 256, 256, 0, stream>>>(ids, subset.kind, mask, g,
-                                                                   assignments);
+        grouping::pack_routes<top_k, false><<<(assignments + 255) / 256, 256, 0, stream>>>(
+            ids, subset.kind, mask, g, tokens, nullptr);
     }
     const auto clear_sum = [&] {
         CUDA_CHECK(cudaMemsetAsync(s.routed_sum, 0, destination.numel() * sizeof(float), stream));
@@ -728,13 +676,13 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
     case Schedule::Bf16Bucketed: {
         const int bound = 2, medium = 128;
         const int blocks = execution.multiprocessor_count() * 6;
-        nvfp4::a16::vector_gate<intermediate, 2, false, hidden, SoftcappedActivation>
+        nvfp4::a16::vector_gate<intermediate, 2, false, hidden, SoftcappedActivation, top_k>
             <<<blocks, 128, 0, stream>>>(input, w.bank.gate_up, g, s.a16_product, activation, bound,
                                          clamped::Nvfp4A16Dispatch{});
         launch_a16<true, 32>(x, w, routes, s, activation, jobs, execution, plan.columns, bound,
                              medium);
         launch_a16<true, 64>(x, w, routes, s, activation, jobs, execution, plan.columns, medium);
-        nvfp4::a16::vector_down<intermediate, 2, false, hidden, SoftcappedActivation>
+        nvfp4::a16::vector_down<intermediate, 2, false, hidden, SoftcappedActivation, top_k>
             <<<blocks, 128, 0, stream>>>(w.bank.down, g, s.a16_product, nullptr, coefficients,
                                          s.routed_sum, bound, clamped::Nvfp4A16Dispatch{});
         launch_a16<false, 32>(x, w, routes, s, activation, jobs, execution, plan.columns, bound,

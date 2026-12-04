@@ -2,7 +2,6 @@
 
 #include "ops/linear/kernels/fp8/fp8_a8_plan.h"
 #include "ops/moe/kernels/cuda/block_scaled/clamped/launch.h"
-#include "ops/moe/kernels/cuda/groupwise_int/workspace.h"
 #include "ops/moe/kernels/cuda/routing/launch.h"
 
 #include <array>
@@ -17,7 +16,6 @@ inline constexpr int kDecode = 1, kSingleBlock = 32, kWide = 128;
 inline constexpr int kShortLoad = 8, kMediumLoad = 32, kWideA4Tokens = 512;
 inline constexpr int kWideA4Reuse    = 96;
 inline constexpr int kMinimumA4Reuse = 12;
-inline constexpr int kSharedMma      = 16;
 inline constexpr int kSharedA8       = 49;
 inline constexpr std::array kAllocationBoundaries{
     2, kMinimumA4Reuse, 17, kSingleBlock + 1, kSharedA8, kWide};
@@ -41,8 +39,6 @@ struct Storage {
     int* packed_routes            = nullptr;
     Tensor shared_product;
     Fp8A8Workspace shared_quantized;
-    groupwise_int::ExpertStorage shared_q8;
-    Tensor shared_q8_output;
 };
 
 template <class Arena>
@@ -52,16 +48,11 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     constexpr int H = Shape::hidden, I = Shape::intermediate, E = Shape::experts, K = Shape::top_k;
     const int assignments = K * tokens;
     if (shared) {
-        if (shared->gate_up_type == QType::FP8_E4M3FN_ROW_BF16) {
-            s.shared_product    = arena.alloc(DType::BF16, {I, tokens});
-            const int quantized = shared_a8(tokens, shared->gate_up_policy) ? H
-                                  : shared_a8(tokens, shared->down_policy)  ? I
-                                                                            : 0;
-            if (quantized) s.shared_quantized = allocate_fp8_a8_workspace(arena, tokens, quantized);
-        } else {
-            s.shared_q8        = groupwise_int::allocate_shared(arena, tokens);
-            s.shared_q8_output = arena.alloc(DType::FP32, {H, tokens});
-        }
+        s.shared_product    = arena.alloc(DType::BF16, {I, tokens});
+        const int quantized = shared_a8(tokens, shared->gate_up_policy) ? H
+                              : shared_a8(tokens, shared->down_policy)  ? I
+                                                                        : 0;
+        if (quantized) s.shared_quantized = allocate_fp8_a8_workspace(arena, tokens, quantized);
     }
     if (subset == ExpertSubsetKind::None) return s;
 
@@ -94,7 +85,7 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
             s.packed_routes  = ints(assignments);
         }
     }
-    if (tokens > kDecode || (shared && shared->gate_up_type == QType::Q8_G32_FP16))
+    if (tokens > kDecode)
         e.routed_sum = static_cast<float*>(arena.alloc(DType::FP32, {H, tokens}).data);
     return s;
 }
@@ -110,13 +101,3 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
                                   TokenValidity validity, CudaExecutionView execution);
 
 } // namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048
-
-namespace ninfer::ops::detail::moe_routed::softcap::tma {
-
-bool supports_h2048(const ExpertBankDeviceView& bank);
-void contract_h2048(bool gate, int columns, const ExpertMatrixDeviceView& bank, float input_divisor,
-                    float product_divisor, const moe_cuda::block_scaled::clamped::Storage& storage,
-                    const float* coefficients, int jobs, int tokens, const int* selected,
-                    int a4_route, CudaExecutionView execution);
-
-} // namespace ninfer::ops::detail::moe_routed::softcap::tma

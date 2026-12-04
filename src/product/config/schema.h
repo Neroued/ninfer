@@ -17,6 +17,7 @@ enum class Field {
     KvDtype,
     SwaKvDtype,
     LinearStateDtype,
+    PlePlacement,
     ContextCapacity,
     MemoryHeadroom,
     PrefillChunk,

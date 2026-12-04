@@ -12,15 +12,26 @@ ResolvedLoadPlan::ResolvedLoadPlan(const artifact::Reader& reader,
                                    std::shared_ptr<const ple::disk::Table> ple)
     : reader_(&reader), definition_(std::move(definition)),
       materialization_(std::move(materialization)), devices_(std::move(devices)),
-      bank_devices_(std::move(bank_devices)), ple_(std::move(ple)),
+      bank_devices_(std::move(bank_devices)), disk_ple_(std::move(ple)),
       rank_(plan_single_rank(*definition_)) {}
+
+const ple::disk::Table& ResolvedLoadPlan::disk_ple_table() {
+    if (rank_.ple_placement != ple::Placement::Disk)
+        throw std::logic_error("load plan does not use Disk PLE");
+    if (!disk_ple_)
+        disk_ple_ =
+            std::make_shared<const ple::disk::Table>(*reader_, definition_->ple_parameters());
+    return *disk_ple_;
+}
 
 ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
                               std::shared_ptr<const ModelDefinition> definition, Device cuda,
-                              std::optional<Device> main_experts,
+                              std::optional<Device> main_experts, ple::Placement placement,
                               std::shared_ptr<const ple::disk::Table> table) {
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("model definition belongs to another artifact");
+    if (placement != ple::Placement::Disk && placement != ple::Placement::Host)
+        throw artifact::ArtifactError("local Qwen4 PLE requires Disk or Host placement");
     const auto expert_device = main_experts.value_or(cuda);
     if (cuda.type() != DeviceType::CUDA ||
         (expert_device != cuda && expert_device != Device::cpu()))
@@ -39,18 +50,21 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
                                 devices[i] == Device::cpu() ? artifact::HostAccess::CudaTransfer
                                                             : artifact::HostAccess::CpuOnly});
     auto storage = artifact::plan_materialization(reader, requests);
-    if (!table)
-        table = std::make_shared<const ple::disk::Table>(reader, definition->ple_parameters());
-    return {reader,           std::move(definition), std::move(storage), std::move(devices),
-            std::move(banks), std::move(table)};
+    ResolvedLoadPlan out(reader, std::move(definition), std::move(storage), std::move(devices),
+                         std::move(banks), std::move(table));
+    out.rank_.ple_placement = placement;
+    return out;
 }
 
 ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
                                    std::shared_ptr<const ModelDefinition> definition, RankPlan rank,
                                    Device device) {
-    if (rank.size == 1) return resolve_load(reader, std::move(definition), device);
+    if (rank.size == 1)
+        return resolve_load(reader, std::move(definition), device, {}, rank.ple_placement);
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("rank definition belongs to another artifact");
+    if (rank.ple_placement != ple::Placement::Device)
+        throw artifact::ArtifactError("distributed Qwen4 requires Device PLE placement");
     auto selection = select_weights(reader, *definition, rank, device);
     auto storage   = artifact::plan_materialization(reader, selection.weights.requests);
     ResolvedLoadPlan out(reader, std::move(definition), std::move(storage), {}, {}, {});
@@ -68,6 +82,7 @@ ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
 std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceContext& device,
                                               const StartupObserver* observer) {
     if (!plan.definition_) throw artifact::ArtifactError("load plan was already consumed");
+    if (plan.rank_.ple_placement == ple::Placement::Disk) (void)plan.disk_ple_table();
     auto definition         = std::move(plan.definition_);
     auto requests           = std::move(plan.materialization_.requests);
     const auto parent_count = plan.materialization_.tensors.size();
@@ -115,9 +130,14 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
     }
     auto bound = resolve_weights(std::move(pending), backing, plan.devices_);
     auto banks = moe::bind_banks(definition->expert_banks(), backing, plan.bank_devices_);
+    PleTable table;
+    if (plan.rank_.ple_placement == ple::Placement::Host)
+        table.emplace<ple::host::Table>(*plan.reader_, definition->ple_parameters());
+    else
+        table = std::move(plan.disk_ple_);
     auto out = std::unique_ptr<ModelShard>(new ModelShard(std::move(definition), std::move(backing),
                                                           std::move(bound), std::move(banks),
-                                                          std::move(plan.ple_)));
+                                                          std::move(table)));
     out->rank_ = std::move(plan.rank_);
     return out;
 }

@@ -9,6 +9,7 @@ namespace ninfer::models::qwen4 {
 namespace {
 ExecutionPlan checked_plan(const execution::Parameters& p, ExecutionPlan plan) {
     if (plan.profile != p.profile ||
+        plan.profile->ple_placement != p.model.rank_plan().ple_placement ||
         plan.capacity.runtime_reservation_bytes != plan.device_reservation_bytes())
         throw std::invalid_argument("Qwen4 resources require the finalized parameter plan");
     return plan;
@@ -66,11 +67,18 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
                                    plan.graph_probe ? moe::ResourcePurpose::GraphCalibration
                                                     : moe::ResourcePurpose::Execution);
     }
-    if (const auto* table =
-            std::get_if<std::shared_ptr<const ple::disk::Table>>(&p.model.ple_table())) {
-        ple_upload  = std::make_unique<ple::UploadSlots>(device, plan.ple.max_positions, 2);
-        ple_prepare = std::make_unique<ple::disk::PrepareService>(
-            **table, p.profile->config.text.ple.eos, plan.ple, ple_upload->host_slots());
+    if (plan.profile->ple_placement != ple::Placement::Device) {
+        const auto row = p.model.definition().ple_parameters().row;
+        ple_upload     = std::make_unique<ple::UploadSlots>(device, plan.ple.max_positions, 2, row);
+        const auto eos = p.profile->config.text.ple.eos;
+        const auto outputs = ple_upload->host_slots();
+        const auto& table  = p.model.ple_table();
+        if (plan.profile->ple_placement == ple::Placement::Host)
+            ple_prepare = std::make_unique<ple::PrepareService>(std::get<ple::host::Table>(table),
+                                                                eos, plan.ple, outputs);
+        else
+            ple_prepare = std::make_unique<ple::PrepareService>(
+                *std::get<std::shared_ptr<const ple::disk::Table>>(table), eos, plan.ple, outputs);
         if (ple_prepare->memory_bytes() != plan.ple_prepare_bytes ||
             ple_upload->memory().device_bytes != plan.ple_upload.device_bytes)
             throw std::logic_error("PLE allocated capacity differs from the execution plan");

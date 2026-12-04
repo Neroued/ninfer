@@ -9,15 +9,17 @@ set_tests_properties(ninfer_ple_disk_table_test PROPERTIES TIMEOUT 30)
 add_executable(ninfer_ple_disk_prepare_test "${CMAKE_CURRENT_LIST_DIR}/ple/disk/test_prepare.cpp")
 ninfer_test_includes(ninfer_ple_disk_prepare_test)
 target_link_libraries(ninfer_ple_disk_prepare_test PRIVATE ninfer_model_execution)
-ninfer_test_interpose(ninfer_ple_disk_prepare_test cudaEventRecord)
-foreach(mode IN ITEMS host gpu)
+ninfer_test_interpose(ninfer_ple_disk_prepare_test cudaEventRecord
+  _ZN6ninfer14decode_nf4_rowESt4spanIKSt4byteLm18446744073709551615EERKNS_10Nf4Bf16LutES0_ItLm18446744073709551615EE)
+foreach(mode IN ITEMS host gpu resident)
   add_test(NAME ninfer_ple_disk_prepare_${mode}_test
     COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/ple/disk/test_prepare.py"
       $<TARGET_FILE:ninfer_ple_disk_prepare_test> --${mode})
   set_tests_properties(ninfer_ple_disk_prepare_${mode}_test PROPERTIES TIMEOUT 30)
 endforeach()
 set_tests_properties(ninfer_ple_disk_prepare_gpu_test PROPERTIES SKIP_RETURN_CODE 77)
-set_tests_properties(ninfer_ple_disk_prepare_host_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+set_tests_properties(ninfer_ple_disk_prepare_host_test ninfer_ple_disk_prepare_resident_test
+  PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
 
 ninfer_add_test(ninfer_ple_upload_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/ple/test_upload.cpp"

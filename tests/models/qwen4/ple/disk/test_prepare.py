@@ -83,6 +83,16 @@ def run(executable, path, mode):
 def main():
     executable, mode = sys.argv[1:]
     with tempfile.TemporaryDirectory(prefix="ninfer-ple-prepare-") as directory:
+        if mode == "--resident":
+            for width in (128, 160):
+                path = Path(directory) / f"resident-{width}.ninfer"
+                fixture(path, hash_controls=CONTROLS, width=width)
+                assert run(executable, path, mode) == b""
+                broken = Path(directory) / f"resident-broken-{width}.ninfer"
+                fixture(broken, hash_controls=CONTROLS, width=width, bad_scale=True)
+                assert run(executable, broken, "--resident-failure") == b""
+                print(f"PLE Host width {width}: exact Disk parity and window lifecycle passed")
+            return
         path = Path(directory) / "small.ninfer"
         fixture(path, hash_controls=CONTROLS)
         decoded, hashes, expected = reference(path)

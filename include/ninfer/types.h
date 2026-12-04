@@ -157,6 +157,8 @@ struct ObservabilityOptions {
     bool gpu_timing = false;
 };
 
+enum class PlePlacement : std::uint8_t { Auto, Host, Disk };
+
 struct EngineOptions {
     ObservabilityOptions observability;
     std::optional<DeploymentOptions> deployment;
@@ -175,6 +177,7 @@ struct EngineOptions {
     // Zero uses 4096 for Qwen4, GLM5Next, or CPU expert offload, otherwise 1024.
     std::uint32_t prefill_chunk = 0;
     MoeOptions moe;
+    PlePlacement ple_placement          = PlePlacement::Auto;
     KvCacheStorage kv_cache             = KvCacheStorage::BFloat16;
     KvCacheStorage swa_kv_cache         = KvCacheStorage::BFloat16;
     LinearStateDType linear_state_dtype = LinearStateDType::Float32;

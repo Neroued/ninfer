@@ -15,7 +15,9 @@ add_library(ninfer_model_loading STATIC
   common/weights.cpp
   common/moe/weights.cpp
   qwen4/ple/parameters.cpp
-  qwen4/ple/disk/table.cpp)
+  qwen4/ple/placement.cpp
+  qwen4/ple/disk/table.cpp
+  qwen4/ple/host/table.cpp)
 ninfer_internal_includes(ninfer_model_loading)
 target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops ninfer_deployment)
 
@@ -95,7 +97,8 @@ add_library(ninfer_model_execution STATIC
   qwen4/ple/hash.cpp
   qwen4/ple/upload.cpp
   qwen4/ple/disk/row_reader.cpp
-  qwen4/ple/disk/prepare.cpp)
+  qwen4/ple/host/row_decoder.cpp
+  qwen4/ple/prepare.cpp)
 ninfer_internal_includes(ninfer_model_execution)
 target_link_libraries(ninfer_model_execution
   PUBLIC ninfer_model_loading ninfer_model_control ninfer_ops ninfer_runtime_support)

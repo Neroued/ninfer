@@ -134,6 +134,13 @@ struct ContextCostSummary {
     std::filesystem::path preset_path;
 };
 
+enum class ResolvedPlePlacement : std::uint8_t { Host, Disk, Device };
+
+struct PleLoadSummary {
+    ResolvedPlePlacement placement;
+    std::uint64_t table_bytes;
+};
+
 struct LoadSummary {
     std::string architecture;
     std::string model_name;
@@ -147,6 +154,7 @@ struct LoadSummary {
     std::uint64_t max_rank_staging_bytes = 0;
     std::size_t device_object_count      = 0;
     std::size_t host_object_count        = 0;
+    std::optional<PleLoadSummary> ple;
     ContextCostSummary context_cost;
 };
 

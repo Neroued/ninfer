@@ -2,11 +2,19 @@
 
 #include "artifact/reader.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
 
 namespace ninfer::models::qwen4::ple {
+
+std::size_t LookupParameters::shard_index(std::uint32_t global_row) const {
+    if (global_row >= rows) throw std::out_of_range("PLE global row exceeds table");
+    return std::upper_bound(shards.begin(), shards.end(), global_row,
+                            [](auto row, const TableShard& shard) { return row < shard.row_end; }) -
+           shards.begin();
+}
 
 LookupParameters load_lookup_parameters(const artifact::Reader& reader,
                                         const artifact::Binding& table,
@@ -21,10 +29,14 @@ LookupParameters load_lookup_parameters(const artifact::Reader& reader,
     result.shards.reserve(table.parts.size());
     for (const auto& part : table.parts) {
         const auto& geometry = reader.geometry(part.object);
+        if (result.shards.empty() && geometry.shape.size() == 2 &&
+            geometry.shape[1] <= kMaxRowElements)
+            result.row.elements = static_cast<std::uint32_t>(geometry.shape[1]);
         if (geometry.format != QType::NF4_G16_E4M3FN ||
             geometry.layout != QuantLayout::RowPagedG16_4K || geometry.shape.size() != 2 ||
-            geometry.shape[1] != kRowElements || part.begin || part.end != geometry.elements) {
-            throw ArtifactError("PLE requires complete NF4 shards with width 160");
+            !result.row.supported() || geometry.shape[1] != result.row.elements || part.begin ||
+            part.end != geometry.elements) {
+            throw ArtifactError("PLE requires complete NF4 shards of a common width (128 or 160)");
         }
         result.rows = checked_add(result.rows, geometry.shape[0], "PLE rows");
         std::array<std::byte, 4> word{};
@@ -38,7 +50,7 @@ LookupParameters load_lookup_parameters(const artifact::Reader& reader,
         result.shards.push_back({part.object, geometry, result.rows, divisor});
     }
     if (result.rows > std::numeric_limits<std::uint32_t>::max() ||
-        checked_mul(result.rows, kRowElements, "PLE elements") != table.elements) {
+        checked_mul(result.rows, result.row.elements, "PLE elements") != table.elements) {
         throw ArtifactError("PLE table logical extent is inconsistent");
     }
     if (controls.size() != 280) throw ArtifactError("invalid PLE hash controls resource");

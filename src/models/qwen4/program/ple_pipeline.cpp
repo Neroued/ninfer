@@ -335,7 +335,7 @@ void PlePipeline::progress() {
         const auto status = resources_.ple_prepare->poll(w.ticket);
         if (status.error) w.error = status.error;
         if (!w.cancelled && !w.error && !w.uploaded &&
-            status.status == ple::disk::PrepareStatus::HostReady) {
+            status.status == ple::PrepareStatus::HostReady) {
             try {
                 resources_.ple_upload->upload(resources_.ple_prepare->embedding(w.ticket),
                                               resources_.ple_transfer());

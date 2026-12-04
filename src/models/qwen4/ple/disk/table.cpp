@@ -43,13 +43,11 @@ Table& Table::operator=(Table&&) noexcept = default;
 
 RowSource Table::row(std::uint32_t global_row) const {
     const auto& parameters = impl_->parameters;
-    if (global_row >= parameters.rows) throw std::out_of_range("PLE global row exceeds table");
-    const auto it = std::upper_bound(
-        parameters.shards.begin(), parameters.shards.end(), global_row,
-        [](std::uint32_t row, const TableShard& shard) { return row < shard.row_end; });
-    const auto local   = global_row - (it->row_end - it->geometry.shape[0]);
-    const auto& source = impl_->shards[it - parameters.shards.begin()];
-    return {source.object, weight_paged_row_offset(it->geometry, local), &source.lut};
+    const auto index       = parameters.shard_index(global_row);
+    const auto& shard      = parameters.shards[index];
+    const auto local       = global_row - (shard.row_end - shard.geometry.shape[0]);
+    const auto& source     = impl_->shards[index];
+    return {source.object, weight_paged_row_offset(shard.geometry, local), &source.lut};
 }
 
 const LookupParameters& Table::parameters() const noexcept { return impl_->parameters; }
@@ -57,7 +55,7 @@ const LookupParameters& Table::parameters() const noexcept { return impl_->param
 std::span<const io::FileView> Table::files() const noexcept { return impl_->backing.files(); }
 
 TableGeometry Table::geometry() const noexcept {
-    TableGeometry out{impl_->max_segments};
+    TableGeometry out{parameters().row, impl_->max_segments};
     for (const auto file : files()) {
         out.memory_alignment = std::max(out.memory_alignment, std::size_t(file.memory_alignment));
         out.read_alignment   = std::max({out.read_alignment, std::size_t(file.offset_alignment),

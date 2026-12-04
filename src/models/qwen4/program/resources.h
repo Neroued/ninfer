@@ -92,6 +92,6 @@ public:
     std::unique_ptr<context::ContextMigration> compute_actions, context_actions;
     std::unique_ptr<moe::Schedule> experts;
     std::unique_ptr<ple::UploadSlots> ple_upload;
-    std::unique_ptr<ple::disk::PrepareService> ple_prepare;
+    std::unique_ptr<ple::PrepareService> ple_prepare;
 };
 } // namespace ninfer::models::qwen4

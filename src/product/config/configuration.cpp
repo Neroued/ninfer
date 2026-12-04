@@ -121,6 +121,11 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::LinearStateDtype:
             value = std::string(linear_state_dtype_name(e.linear_state_dtype));
             break;
+        case Field::PlePlacement:
+            value = std::string(e.ple_placement == PlePlacement::Host   ? "host"
+                                : e.ple_placement == PlePlacement::Disk ? "disk"
+                                                                        : "auto");
+            break;
         case Field::ContextCapacity:
             if (e.context_capacity.mode == ContextCapacityMode::Automatic)
                 value = std::string("auto");

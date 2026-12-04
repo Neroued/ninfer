@@ -25,7 +25,7 @@ inline const char* name(GateSignal signal) {
 }
 
 struct GateFixture {
-    int tokens, batch, capacity;
+    int tokens, batch, capacity, H, D;
     Words projected, residual, norm_key, norm_query, norm_conv, gated, records;
     Tensor key, value;
     std::vector<int> valid, offsets;
@@ -36,8 +36,9 @@ struct GateFixture {
         return layout == GateLayout::OddStride ? 1 : layout == GateLayout::PairAligned ? 2 : 0;
     }
 
-    static std::array<std::int64_t, 4> projection_strides(int t, int b, GateLayout layout) {
-        constexpr int width = D + H;
+    static std::array<std::int64_t, 4> projection_strides(int t, int b, GateLayout layout,
+                                                          int features) {
+        const int width = (C + 1) * features;
         if (layout == GateLayout::OddStride)
             return {1, width + 3, std::int64_t(width + 3) * t + 5, 1};
         if (layout == GateLayout::Interleaved)
@@ -47,22 +48,23 @@ struct GateFixture {
         return {};
     }
 
-    static std::array<std::int64_t, 4> record_strides(int r, int b, GateLayout layout) {
+    static std::array<std::int64_t, 4> record_strides(int r, int b, GateLayout layout, int D) {
         if (layout == GateLayout::PairAligned || layout == GateLayout::PaddedColumns)
             return {1, D + 2, std::int64_t(D + 2) * r + 2, 1};
         return column_strides(r, b,
                               layout == GateLayout::OddStride     ? 1
                               : layout == GateLayout::Interleaved ? 2
-                                                                  : 0);
+                                                                  : 0,
+                              D);
     }
 
-    GateFixture(int t, int b, GateLayout layout = GateLayout::Packed)
-        : tokens(t), batch(b), capacity(t + 5),
-          projected({D + H, t, b}, leading_words(layout), projection_strides(t, b, layout)),
+    GateFixture(int t, int b, GateLayout layout = GateLayout::Packed, int features = ple::H)
+        : tokens(t), batch(b), capacity(t + 5), H(features), D(features * C),
+          projected({D + H, t, b}, leading_words(layout), projection_strides(t, b, layout, H)),
           residual({H, C, t, b}), norm_key({H, C}, leading_words(layout)),
           norm_query({H, C}, leading_words(layout)), norm_conv({H, C}, leading_words(layout)),
           gated({H, C, t, b}),
-          records({D, capacity, b}, leading_words(layout), record_strides(capacity, b, layout)),
+          records({D, capacity, b}, leading_words(layout), record_strides(capacity, b, layout, D)),
           valid(b), offsets(b), d_valid(cuda_environment().context.device(), b * 4),
           d_offsets(cuda_environment().context.device(), b * 4) {
         key     = Tensor(projected.tensor.data, projected.tensor.device, DType::BF16, {H, C, t, b});

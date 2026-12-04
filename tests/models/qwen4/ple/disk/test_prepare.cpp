@@ -1,6 +1,7 @@
 #include "models/qwen4/ple/upload.h"
 #include "models/qwen4/ple/hash.h"
-#include "models/qwen4/ple/disk/prepare.h"
+#include "models/qwen4/ple/prepare.h"
+#include "models/qwen4/ple/host/table.h"
 #include "core/buffer.h"
 #include "core/decode_graph.h"
 #include "core/transfer.h"
@@ -9,13 +10,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <iostream>
 #include <thread>
 
 namespace {
 using namespace ninfer;
 using namespace ninfer::models::qwen4::ple;
-bool fail_event_record = false;
+bool fail_event_record         = false;
+std::atomic<bool> block_decode = false;
+std::atomic<bool> decoding     = false;
 
 void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
@@ -75,7 +79,7 @@ struct Input {
     std::size_t bytes() const { return std::size_t(tokens) * batch * 5120; }
 };
 
-Ticket prepare(disk::PrepareService& service, const Input& input) {
+Ticket prepare(PrepareService& service, const Input& input) {
     std::optional<Ticket> ticket;
     until([&] {
         ticket = service.prepare(input.tokens, input.batch, input.inputs());
@@ -84,11 +88,11 @@ Ticket prepare(disk::PrepareService& service, const Input& input) {
     return *ticket;
 }
 
-void ready(disk::PrepareService& service, Ticket ticket) {
+void ready(PrepareService& service, Ticket ticket) {
     until([&] {
         const auto s = service.poll(ticket);
         if (s.error) std::rethrow_exception(s.error);
-        return s.status == disk::PrepareStatus::HostReady && s.drained;
+        return s.status == PrepareStatus::HostReady && s.drained;
     });
 }
 
@@ -176,15 +180,15 @@ void hashes(const disk::Table& source, const Input& input) {
     }
 }
 
-void host(const disk::Table& source, const Input& input, bool failure) {
+void disk_windows(const disk::Table& source, const Input& input, bool failure) {
     HostBuffer first(input.bytes()), second(input.bytes());
     const std::array outputs{first.span(), second.span()};
-    disk::PrepareService service(source, input.eos,
-                                 {.max_positions = input.tokens * input.batch,
-                                  .max_rows      = input.batch,
-                                  .io_depth      = 4,
-                                  .cache_bytes   = 512},
-                                 outputs);
+    PrepareService service(source, input.eos,
+                           {.max_positions = input.tokens * input.batch,
+                            .max_rows      = input.batch,
+                            .io_depth      = 4,
+                            .cache_bytes   = 512},
+                           outputs);
     if (!failure) {
         const std::array empty{InputRow{input.rows[0].identity, {}}};
         const auto cancelled = service.prepare(1, empty.size(), empty);
@@ -201,7 +205,7 @@ void host(const disk::Table& source, const Input& input, bool failure) {
         service.seal(full, input.lengths());
         until([&] {
             const auto s = service.poll(full);
-            return s.status == disk::PrepareStatus::Failed && s.drained;
+            return s.status == PrepareStatus::Failed && s.drained;
         });
         require(bool(service.poll(full).error), "failed window lost its error");
         rejects([&] { (void)service.embedding(full); });
@@ -228,8 +232,7 @@ void host(const disk::Table& source, const Input& input, bool failure) {
             append[b] = {b, input.rows[b].ids.subspan(t, 1)};
         service.append(*next, std::span(append).first(input.batch));
     }
-    require(service.poll(*next).status == disk::PrepareStatus::Preparing,
-            "unsealed window published E");
+    require(service.poll(*next).status == PrepareStatus::Preparing, "unsealed window published E");
     service.seal(full, input.lengths());
     service.seal(*next, input.lengths());
     rejects([&] { service.append(*next, {}); });
@@ -250,7 +253,7 @@ void host(const disk::Table& source, const Input& input, bool failure) {
     service.cancel(cancelled);
     until([&] {
         const auto s = service.poll(cancelled);
-        return s.status == disk::PrepareStatus::Cancelled && s.drained;
+        return s.status == PrepareStatus::Cancelled && s.drained;
     });
     service.cancel(cancelled);
     require(service.poll(cancelled).drained, "repeated cancel restarted retirement");
@@ -275,17 +278,170 @@ void host(const disk::Table& source, const Input& input, bool failure) {
     service.release(*zero);
 }
 
+void resident_windows(const host::Table& table, const disk::Table& disk, const Input& input) {
+    const auto row                   = table.row_geometry();
+    constexpr std::uint32_t capacity = 320;
+    const PrepareOptions options{
+        .max_positions = capacity, .max_rows = input.batch, .io_depth = 8, .cache_bytes = 4096};
+    HostBuffer first(capacity * row.embedding_bytes()), second(capacity * row.embedding_bytes());
+    HostBuffer reference(capacity * row.embedding_bytes());
+    const std::array outputs{first.span(), second.span()};
+    const std::array disk_outputs{reference.span()};
+    PrepareService memory(table, input.eos, options, outputs);
+    PrepareService storage(disk, input.eos, options, disk_outputs);
+    require(memory.memory_bytes() == PrepareService::host_memory_bytes(options, outputs.size()),
+            "PLE Host preparation memory estimate diverged");
+
+    // A short verify window begins with a known prefix and appends candidates before sealing.
+    const auto& identity = input.rows[0].identity;
+    const auto ids       = std::span(input.ids[0]);
+    const std::array initial{InputRow{identity, ids.first(1)}};
+    const std::array complete{InputRow{identity, ids}};
+    const auto verify      = memory.prepare(input.tokens, 2, initial).value();
+    const auto disk_verify = storage.prepare(input.tokens, 2, complete).value();
+    require(memory.poll(verify).drained, "small PLE preparation did not complete inline");
+    rejects([&] { memory.release(verify); });
+    memory.append(verify, std::array{Append{0, ids.subspan(1)}});
+    const std::array<std::uint32_t, 1> valid{input.tokens - 2};
+    memory.seal(verify, valid);
+    storage.seal(disk_verify, valid);
+    require(memory.poll(verify).status == PrepareStatus::HostReady,
+            "small PLE seal did not publish inline");
+    ready(storage, disk_verify);
+    auto compare = [&](Ticket actual, Ticket expected) {
+        const auto a = memory.embedding(actual);
+        const auto e = storage.embedding(expected);
+        require(a.values.bytes == e.values.bytes &&
+                    std::memcmp(a.values.data, e.values.data, a.values.bytes) == 0,
+                "Host/Disk prepared embeddings differ");
+        require(a.values.data == outputs[actual.slot].data &&
+                    std::ranges::equal(a.window.valid_columns, e.window.valid_columns) &&
+                    std::ranges::equal(a.window.segment_offsets, e.window.segment_offsets),
+                "PLE prepared view disagrees with the window or output");
+    };
+    compare(verify, disk_verify);
+    memory.release(verify);
+    storage.release(disk_verify);
+    rejects([&] { (void)memory.poll(verify); });
+
+    // Unequal packed segments cross multiple hash/decode chunks and the Host pool threshold.
+    std::vector<std::int32_t> prefill(273);
+    for (std::size_t i = 0; i < prefill.size(); ++i)
+        prefill[i] = i % 17 ? INT32_MAX - 31 * i : input.eos;
+    const auto sequence = std::span(prefill);
+    const std::array segments{InputRow{input.rows[0].identity, sequence.first(1)},
+                              InputRow{input.rows[1].identity, sequence.subspan(1, 143)},
+                              InputRow{input.rows[2].identity, sequence.subspan(144)}};
+    auto large = memory.prepare_ragged(prefill.size(), segments).value();
+    std::optional<Ticket> disk_large;
+    until([&] {
+        disk_large = storage.prepare_ragged(prefill.size(), segments);
+        return disk_large.has_value();
+    });
+    ready(memory, large);
+    ready(storage, *disk_large);
+    compare(large, *disk_large);
+    memory.release(large);
+    storage.release(*disk_large);
+
+    // Seal while work may still be in flight. The inactive suffix must stay zero once ready.
+    const std::array dense{InputRow{identity, sequence}};
+    large = memory.prepare(prefill.size(), 1, dense).value();
+    memory.seal(large, std::array<std::uint32_t, 1>{2});
+    ready(memory, large);
+    const auto embedding = memory.embedding(large);
+    const auto words     = std::span(static_cast<const std::uint16_t*>(embedding.values.data),
+                                     embedding.values.bytes / 2);
+    require(std::ranges::all_of(words.subspan(2 * row.embedding_elements()),
+                                [](auto word) { return word == 0; }),
+            "Host worker wrote to the sealed suffix");
+    memory.release(large);
+
+    large = memory.prepare_ragged(prefill.size(), segments).value();
+    memory.cancel(large);
+    until([&] {
+        const auto state = memory.poll(large);
+        return state.status == PrepareStatus::Cancelled && state.drained;
+    });
+    rejects([&] { (void)memory.embedding(large); });
+    memory.release(large);
+    const auto reused = memory.prepare_ragged(prefill.size(), segments).value();
+    require(reused.slot == large.slot && reused.generation > large.generation,
+            "cancelled Host slot was not safely reused");
+    ready(memory, reused);
+    memory.release(reused);
+    require(memory.stats().rows > 0 && memory.stats().reads == 0 && memory.stats().read_bytes == 0,
+            "resident preparation reported disk I/O");
+}
+
+void failed_resident_window(const host::Table& table) {
+    constexpr int tokens = 256;
+    HostBuffer buffer(tokens * table.row_geometry().embedding_bytes());
+    const std::array outputs{buffer.span()};
+    PrepareService service(table, 7, {.max_positions = tokens, .max_rows = 1}, outputs);
+    const std::vector<std::int32_t> ids(tokens, 1);
+    const std::array input{InputRow{{1, 7, 0, {1, 2}}, ids}};
+    const std::array single{InputRow{input.front().identity, std::span(ids).first(1)}};
+    const auto inline_ticket  = service.prepare_ragged(1, single).value();
+    const auto inline_failure = service.poll(inline_ticket);
+    require(inline_failure.status == PrepareStatus::Failed && inline_failure.drained &&
+                bool(inline_failure.error),
+            "inline failure was not immediately drained");
+    service.release(inline_ticket);
+
+    const auto ticket = service.prepare_ragged(tokens, input).value();
+    until([&] {
+        const auto state = service.poll(ticket);
+        require(state.status != PrepareStatus::HostReady,
+                "Host preparation published a corrupt pooled result");
+        if (state.status != PrepareStatus::Failed) return false;
+        require(state.drained && bool(state.error), "first pooled failure was not drained");
+        return true;
+    });
+    service.release(ticket);
+
+    const CpuTopology topology;
+    if (cpu_worker_order(topology.info()).size() < 2) return;
+
+    struct Unblock {
+        ~Unblock() {
+            block_decode.store(false, std::memory_order_release);
+            block_decode.notify_all();
+        }
+    };
+
+    block_decode.store(true, std::memory_order_release);
+    {
+        Unblock unblock;
+        const auto cancelled = service.prepare_ragged(tokens, input).value();
+        until([] { return decoding.load(std::memory_order_acquire); });
+        service.cancel(cancelled);
+        const auto in_flight = service.poll(cancelled);
+        require(in_flight.status == PrepareStatus::Cancelled && !in_flight.drained,
+                "cancelled test window did not have a live writer");
+        rejects([&] { service.release(cancelled); });
+        block_decode.store(false, std::memory_order_release);
+        block_decode.notify_all();
+        until([&] {
+            const auto state = service.poll(cancelled);
+            require(state.status == PrepareStatus::Cancelled && !state.error,
+                    "a cancelled window published a worker error");
+            return state.drained;
+        });
+        service.release(cancelled);
+    }
+}
+
 void padded_host(const disk::Table& source, const Input& input) {
     constexpr std::uint32_t capacity = 17, logical_rows = 9, physical_rows = 10;
-    HostBuffer output(std::size_t(input.tokens) * capacity * kEmbeddingBytes);
+    HostBuffer output(std::size_t(input.tokens) * capacity * RowGeometry{160}.embedding_bytes());
     const std::array outputs{output.span()};
-    const disk::PrepareOptions options{.max_positions = input.tokens * capacity,
-                                       .max_rows      = capacity,
-                                       .io_depth      = 4,
-                                       .cache_bytes   = 512};
-    disk::PrepareService service(source, input.eos, options, outputs);
-    require(service.memory_bytes() ==
-                disk::PrepareService::memory_bytes(source.geometry(), options, 1),
+    const PrepareOptions options{.max_positions = input.tokens * capacity,
+                                 .max_rows      = capacity,
+                                 .io_depth      = 4,
+                                 .cache_bytes   = 512};
+    PrepareService service(source, input.eos, options, outputs);
+    require(service.memory_bytes() == PrepareService::memory_bytes(source.geometry(), options, 1),
             "PLE metadata capacity is missing from its resource plan");
     std::vector<InputRow> rows(logical_rows, input.rows[0]);
     for (std::uint32_t row = 0; row < logical_rows; ++row) rows[row].identity.sequence += row;
@@ -301,7 +457,7 @@ void padded_host(const disk::Table& source, const Input& input) {
         view.window.batch == physical_rows && view.window.valid_columns.size() == physical_rows &&
             view.window.identities.size() == logical_rows && view.window.valid_columns.back() == 0,
         "PLE padding invented a logical identity or active row");
-    const auto row_words = std::size_t(input.tokens) * kEmbeddingElements;
+    const auto row_words = std::size_t(input.tokens) * RowGeometry{160}.embedding_elements();
     const auto* words    = static_cast<const std::uint16_t*>(view.values.data);
     for (std::uint32_t row = 1; row < logical_rows; ++row)
         require(std::equal(words, words + row_words, words + row * row_words),
@@ -321,7 +477,8 @@ void padded_host(const disk::Table& source, const Input& input) {
     require(reshaped.window.identities.size() == 1 && reshaped.window.valid_columns.size() == 12,
             "PLE reshaped window retained old identities");
     const auto* padded = static_cast<const std::uint16_t*>(reshaped.values.data);
-    require(std::all_of(padded + kEmbeddingElements, padded + 12 * kEmbeddingElements,
+    require(std::all_of(padded + RowGeometry{160}.embedding_elements(),
+                        padded + 12 * RowGeometry{160}.embedding_elements(),
                         [](auto value) { return value == 0; }),
             "PLE reused padding retained previous embeddings");
     service.release(*ticket);
@@ -329,7 +486,7 @@ void padded_host(const disk::Table& source, const Input& input) {
 
 constexpr std::uint32_t ragged_tokens = 8;
 
-Ticket prepare_ragged(disk::PrepareService& service, const Input& input) {
+Ticket prepare_ragged(PrepareService& service, const Input& input) {
     const std::array rows{input.rows[0],
                           InputRow{input.rows[1].identity, input.rows[1].ids.first(2)},
                           InputRow{input.rows[3].identity, input.rows[3].ids.first(1)}};
@@ -347,7 +504,7 @@ Ticket prepare_ragged(disk::PrepareService& service, const Input& input) {
                 std::ranges::equal(window.valid_columns, std::array{ragged_tokens}) &&
                 std::ranges::equal(window.segment_offsets, std::array{0U, 5U, 7U}) &&
                 window.identities.size() == rows.size() &&
-                embedding.values.bytes == ragged_tokens * kEmbeddingBytes,
+                embedding.values.bytes == ragged_tokens * RowGeometry{160}.embedding_bytes(),
             "ragged PLE changed its physical slab or segment boundaries");
     for (std::size_t s = 0; s < rows.size(); ++s)
         require(window.identities[s].sequence == rows[s].identity.sequence &&
@@ -357,10 +514,10 @@ Ticket prepare_ragged(disk::PrepareService& service, const Input& input) {
 }
 
 void ragged_host(const disk::Table& source, const Input& input) {
-    HostBuffer output(ragged_tokens * kEmbeddingBytes);
+    HostBuffer output(ragged_tokens * RowGeometry{160}.embedding_bytes());
     const std::array outputs{output.span()};
-    disk::PrepareService service(
-        source, input.eos, {.max_positions = ragged_tokens, .max_rows = 3, .io_depth = 4}, outputs);
+    PrepareService service(source, input.eos,
+                           {.max_positions = ragged_tokens, .max_rows = 3, .io_depth = 4}, outputs);
     // The same lengths would require 5 * 3 physical positions in a rectangular window.
     const auto ticket    = prepare_ragged(service, input);
     const auto embedding = service.embedding(ticket);
@@ -393,16 +550,16 @@ private:
 
 void gpu(const disk::Table& source, const Input& input) {
     DeviceContext context;
-    UploadSlots uploads(context, input.tokens * input.batch, 2);
-    disk::PrepareService service(source, input.eos,
-                                 {.max_positions = input.tokens * input.batch,
-                                  .max_rows      = input.batch,
-                                  .io_depth      = 4,
-                                  .cache_bytes   = 512},
-                                 uploads.host_slots());
+    UploadSlots uploads(context, input.tokens * input.batch, 2, source.parameters().row);
+    PrepareService service(source, input.eos,
+                           {.max_positions = input.tokens * input.batch,
+                            .max_rows      = input.batch,
+                            .io_depth      = 4,
+                            .cache_bytes   = 512},
+                           uploads.host_slots());
     const auto try_release = [&](Ticket ticket) {
         const auto state = service.poll(ticket);
-        if (state.status == disk::PrepareStatus::Preparing || !state.drained ||
+        if (state.status == PrepareStatus::Preparing || !state.drained ||
             !uploads.try_release(ticket)) {
             return false;
         }
@@ -426,7 +583,7 @@ void gpu(const disk::Table& source, const Input& input) {
         service.cancel(ticket);
         until([&] {
             const auto s = service.poll(ticket);
-            return s.status == disk::PrepareStatus::Cancelled && s.drained;
+            return s.status == PrepareStatus::Cancelled && s.drained;
         });
         require(!try_release(ticket), "pending H2D released its pinned source");
         rejects([&] { (void)service.embedding(ticket); });
@@ -518,6 +675,19 @@ void gpu(const disk::Table& source, const Input& input) {
 }
 } // namespace
 
+// Hold a Host row worker inside the codec until the test cancels its ticket.
+void ninfer::decode_nf4_row(std::span<const std::byte> encoded, const Nf4Bf16Lut& lut,
+                            std::span<std::uint16_t> output) {
+    static const auto real = ninfer::test::next_symbol<decltype(&ninfer::decode_nf4_row)>(
+        "_ZN6ninfer14decode_nf4_rowESt4spanIKSt4byteLm18446744073709551615EERKNS_10Nf4Bf16LutES0_"
+        "ItLm18446744073709551615EE");
+    if (block_decode.load(std::memory_order_acquire)) {
+        decoding.store(true, std::memory_order_release);
+        block_decode.wait(true, std::memory_order_acquire);
+    }
+    real(encoded, lut, output);
+}
+
 extern "C" cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
     static const auto real =
         ninfer::test::next_symbol<cudaError_t (*)(cudaEvent_t, cudaStream_t)>("cudaEventRecord");
@@ -530,7 +700,8 @@ extern "C" cudaError_t CUDARTAPI cudaEventRecord(cudaEvent_t event, cudaStream_t
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 3) throw std::invalid_argument("expected ARTIFACT --host|--gpu|--failure");
+        if (argc != 3)
+            throw std::invalid_argument("expected ARTIFACT --host|--gpu|--failure|--resident");
         const std::string_view mode = argv[2];
         if (mode == "--gpu") {
             int count         = 0;
@@ -541,21 +712,32 @@ int main(int argc, char** argv) {
             CUDA_CHECK(status);
         }
         Input input;
-        auto source = [&] {
-            artifact::Reader reader(argv[1]);
-            return disk::Table(
-                reader, load_lookup_parameters(
-                            reader, reader.directory().bindings.at("text/layers/1/ple/table"),
-                            reader.read_object(reader.directory().component("text").resources.at(
-                                "ple_hash_controls")),
-                            {3, 8}));
-        }();
-        if (mode == "--failure")
-            host(source, input, true);
+        artifact::Reader resident_reader(argv[1]);
+        auto load = [&](const artifact::Reader& reader) {
+            return load_lookup_parameters(
+                reader, reader.directory().bindings.at("text/layers/1/ple/table"),
+                reader.read_object(
+                    reader.directory().component("text").resources.at("ple_hash_controls")),
+                {3, 8});
+        };
+        auto params = load(resident_reader);
+        if (mode == "--resident-failure") {
+            params.hash.vocab_sizes[0] = 1;
+            params.hash.offsets[0]     = 0;
+            const host::Table resident(resident_reader, params);
+            failed_resident_window(resident);
+            return 0;
+        }
+        disk::Table source(resident_reader, params);
+        if (mode == "--resident") {
+            const host::Table resident(resident_reader, params);
+            resident_windows(resident, source, input);
+        } else if (mode == "--failure")
+            disk_windows(source, input, true);
         else if (mode == "--host") {
             row_reads(source);
             hashes(source, input);
-            host(source, input, false);
+            disk_windows(source, input, false);
             padded_host(source, input);
             ragged_host(source, input);
         } else if (mode == "--gpu")

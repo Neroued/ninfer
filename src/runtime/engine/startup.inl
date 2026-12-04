@@ -74,7 +74,13 @@ template <class Setup>
 auto replan(const Setup& setup, DeviceContext& device, const EngineOptions& options,
             const typename Setup::ExecutionPlan& candidate, std::size_t offered,
             std::size_t available_host) {
-    if constexpr (requires { candidate.preparation.target_widths; })
+    if constexpr (requires {
+                      setup.plan(device, options, candidate.placement, offered, available_host,
+                                 &candidate.preparation);
+                  })
+        return setup.plan(device, options, candidate.placement, offered, available_host,
+                          &candidate.preparation);
+    else if constexpr (requires { candidate.preparation.target_widths; })
         return setup.plan(device, options, candidate.placement, offered, available_host,
                           candidate.preparation.target_widths);
     else
@@ -329,7 +335,15 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
         const auto host_available = budget.available_host(snapshot);
         for (; selected < choices.size(); ++selected) {
             const auto& choice = choices[selected];
-            if (choice.device_bytes > available || choice.host_bytes > host_available) continue;
+            if (choice.device_bytes > available) continue;
+            if (choice.host_bytes > host_available) {
+                if constexpr (requires {
+                                  setup.check_host_weight_budget(options, choice.host_bytes,
+                                                                 host_available);
+                              })
+                    setup.check_host_weight_budget(options, choice.host_bytes, host_available);
+                continue;
+            }
             auto remaining = available - choice.device_bytes;
             if (snapshot.shared_physical_memory) {
                 if (choice.host_bytes > remaining) continue;
@@ -363,8 +377,15 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     summary.artifact_bytes_read = definition_stats.read_bytes;
     for (;;) {
         try {
-            auto model =
-                setup.materialize(device, choices[selected].placement, options.startup_observer);
+            auto model = [&] {
+                if constexpr (requires {
+                                  setup.materialize(device, *candidate, options.startup_observer);
+                              })
+                    return setup.materialize(device, *candidate, options.startup_observer);
+                else
+                    return setup.materialize(device, choices[selected].placement,
+                                             options.startup_observer);
+            }();
             device.synchronize();
             available_after_weights = device_memory_snapshot(device.device()).available_bytes();
             const auto& stats       = model->storage_stats();
@@ -417,6 +438,8 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     summary.host_object_count   = stats.host_object_count + definition_stats.host_object_count;
     summary.context_cost        = std::move(context_cost.summary);
     summary.cuda_sync_mode      = device.sync_mode();
+    if constexpr (requires { setup.describe_load(summary, *instance->model); })
+        setup.describe_load(summary, *instance->model);
     const auto& capacity        = memory.context_capacities.front();
     memory.rank_budgets.push_back(
         {.limit_bytes                       = memory.device_budget_bytes,

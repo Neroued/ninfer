@@ -32,16 +32,12 @@ public:
         return materialization_;
     }
 
-    [[nodiscard]] const ple::disk::Table& ple_table() const { return *ple_; }
-
-    [[nodiscard]] const std::shared_ptr<const ple::disk::Table>& ple_table_owner() const {
-        return ple_;
-    }
+    [[nodiscard]] const ple::disk::Table& disk_ple_table();
 
 private:
     friend ResolvedLoadPlan resolve_load(const artifact::Reader&,
                                          std::shared_ptr<const ModelDefinition>, Device,
-                                         std::optional<Device>,
+                                         std::optional<Device>, ple::Placement,
                                          std::shared_ptr<const ple::disk::Table>);
     friend ResolvedLoadPlan resolve_rank_load(const artifact::Reader&,
                                               std::shared_ptr<const ModelDefinition>, RankPlan,
@@ -55,7 +51,7 @@ private:
     std::shared_ptr<const ModelDefinition> definition_;
     artifact::MaterializationPlan materialization_;
     std::vector<Device> devices_, bank_devices_;
-    std::shared_ptr<const ple::disk::Table> ple_;
+    std::shared_ptr<const ple::disk::Table> disk_ple_;
     RankPlan rank_;
     std::optional<WeightSelection> selection_;
     std::vector<WeightParent> parents_;
@@ -64,7 +60,8 @@ private:
 
 [[nodiscard]] ResolvedLoadPlan resolve_load(const artifact::Reader&,
                                             std::shared_ptr<const ModelDefinition>, Device,
-                                            std::optional<Device> main_experts            = {},
+                                            std::optional<Device> main_experts = {},
+                                            ple::Placement placement = ple::Placement::Disk,
                                             std::shared_ptr<const ple::disk::Table> table = {});
 [[nodiscard]] std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                             const StartupObserver* = nullptr);

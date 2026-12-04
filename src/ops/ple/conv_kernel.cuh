@@ -38,19 +38,20 @@ __device__ inline ConvWindow window(const ConvArguments& a, int token, int seq, 
             a.history_column, a.record_column};
 }
 
-template <int Width>
+template <int Features, int Width>
 __device__ common::Bf16Vector<Width> conv_value(const ConvArguments& a, const ConvWindow& source,
                                                 std::int64_t column, int token, int channel) {
     float conv[Width]{};
 #pragma unroll
     for (int tap = 0; tap < 4; ++tap) {
         const auto n = common::Bf16Vector<Width>::load(source.at(channel, token - 9 + tap * 3));
-        const auto weight = common::Bf16Vector<Width>::load(a.kernel + tap * kChannels + channel);
+        const auto weight =
+            common::Bf16Vector<Width>::load(a.kernel + tap * (Features * kStreams) + channel);
 #pragma unroll
         for (int v = 0; v < Width; ++v)
             conv[v] = fmaf(__bfloat162float(weight.word[v]), __bfloat162float(n.word[v]), conv[v]);
     }
-    const auto offset   = column * kChannels + channel;
+    const auto offset   = column * (Features * kStreams) + channel;
     const auto residual = common::Bf16Vector<Width>::load(a.residual + offset);
     const auto gated    = common::Bf16Vector<Width>::load(a.gated + offset);
     common::Bf16Vector<Width> out;
@@ -61,9 +62,9 @@ __device__ common::Bf16Vector<Width> conv_value(const ConvArguments& a, const Co
     return out;
 }
 
-template <int Block, int Width, bool Ragged>
+template <int Features, int Block, int Width, bool Ragged>
 __global__ void conv_add_kernel(const __grid_constant__ ConvArguments a) {
-    constexpr int tiles     = (kChannels + Block * Width - 1) / (Block * Width);
+    constexpr int tiles     = ((Features * kStreams) + Block * Width - 1) / (Block * Width);
     const std::int64_t work = std::int64_t(a.tokens) * a.batch * tiles;
     for (std::int64_t job = blockIdx.x; job < work; job += gridDim.x) {
         const auto column = job / tiles;
@@ -71,11 +72,11 @@ __global__ void conv_add_kernel(const __grid_constant__ ConvArguments a) {
         const int start   = Ragged ? a.cu_seqlens[seq] : 0;
         const int t       = Ragged ? column - start : column % a.tokens;
         const int c       = (job % tiles * Block + threadIdx.x) * Width;
-        if (c >= kChannels) continue;
+        if (c >= (Features * kStreams)) continue;
         common::Bf16Vector<Width> result{};
         if (Ragged || t < a.valid[seq])
-            result = conv_value<Width>(a, window<Ragged>(a, t, seq, start), column, t, c);
-        result.store(a.updated + column * kChannels + c);
+            result = conv_value<Features, Width>(a, window<Ragged>(a, t, seq, start), column, t, c);
+        result.store(a.updated + column * (Features * kStreams) + c);
     }
 }
 
@@ -91,14 +92,14 @@ __device__ __forceinline__ void load_history(float (&history)[kHistory][Width],
     }
 }
 
-template <int Block, int Width, int Tile, bool Ragged>
+template <int Features, int Block, int Width, int Tile, bool Ragged>
 __global__ void conv_add_tiled_kernel(const __grid_constant__ ConvArguments a) {
-    constexpr int channels = (kChannels + Block * Width - 1) / (Block * Width);
+    constexpr int channels = ((Features * kStreams) + Block * Width - 1) / (Block * Width);
     const auto time_tiles  = (std::int64_t(a.tokens) + Tile - 1) / Tile;
     const auto work        = time_tiles * a.batch * channels;
     for (std::int64_t job = blockIdx.x; job < work; job += gridDim.x) {
         const int c = (job % channels * Block + threadIdx.x) * Width;
-        if (c >= kChannels) continue;
+        if (c >= (Features * kStreams)) continue;
         const int b     = Ragged ? 0 : job / channels / time_tiles;
         const int first = (Ragged ? job / channels : job / channels % time_tiles) * Tile;
         const int valid = Ragged ? a.tokens : a.valid[b];
@@ -111,7 +112,8 @@ __global__ void conv_add_tiled_kernel(const __grid_constant__ ConvArguments a) {
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const auto w = common::Bf16Vector<Width>::load(a.kernel + j * kChannels + c);
+                const auto w =
+                    common::Bf16Vector<Width>::load(a.kernel + j * (Features * kStreams) + c);
 #pragma unroll
                 for (int v = 0; v < Width; ++v) weight[j][v] = __bfloat162float(w.word[v]);
             }
@@ -120,7 +122,7 @@ __global__ void conv_add_tiled_kernel(const __grid_constant__ ConvArguments a) {
         for (int i = 0; i < Tile; ++i) {
             const auto column = std::int64_t(first) + i;
             if (column >= a.tokens) break;
-            const auto out = (std::int64_t(b) * a.tokens + column) * kChannels + c;
+            const auto out = (std::int64_t(b) * a.tokens + column) * (Features * kStreams) + c;
             common::Bf16Vector<Width> y{};
             if (Ragged || column < valid) {
                 int t = column;
@@ -156,9 +158,9 @@ __global__ void conv_add_tiled_kernel(const __grid_constant__ ConvArguments a) {
 
 // Each CTA owns a stream/token. Only rounded Y participates in the norm; the
 // same words are written to updated and retained in registers for the reduction.
-template <int Block, int Width, bool WithConv, bool Ragged>
+template <int Features, int Block, int Width, bool WithConv, bool Ragged>
 __global__ void conv_norm_kernel(const __grid_constant__ ConvArguments a) {
-    constexpr int items = (kFeatures + Block * Width - 1) / (Block * Width);
+    constexpr int items = (Features + Block * Width - 1) / (Block * Width);
     __shared__ float sums[Block / 32];
     __shared__ float inverse;
     const std::int64_t work = std::int64_t(a.tokens) * a.batch * kStreams;
@@ -181,8 +183,8 @@ __global__ void conv_norm_kernel(const __grid_constant__ ConvArguments a) {
 #pragma unroll
                 for (int i = 0; i < items; ++i) {
                     const int d = (threadIdx.x + i * Block) * Width;
-                    if (d < kFeatures) {
-                        const auto offset = column * kChannels + s * kFeatures + d;
+                    if (d < Features) {
+                        const auto offset = column * (Features * kStreams) + s * Features + d;
                         if constexpr (WithConv)
                             common::Bf16Vector<Width>{}.store(a.updated + offset);
                         common::Bf16Vector<Width>{}.store(a.normalized + offset);
@@ -197,13 +199,14 @@ __global__ void conv_norm_kernel(const __grid_constant__ ConvArguments a) {
 #pragma unroll
         for (int i = 0; i < items; ++i) {
             const int d = (threadIdx.x + i * Block) * Width;
-            if (d < kFeatures) {
-                const int c = s * kFeatures + d;
+            if (d < Features) {
+                const int c = s * Features + d;
                 if constexpr (WithConv) {
-                    values[i] = conv_value<Width>(a, source, column, t, c);
-                    values[i].store(a.updated + column * kChannels + c);
+                    values[i] = conv_value<Features, Width>(a, source, column, t, c);
+                    values[i].store(a.updated + column * (Features * kStreams) + c);
                 } else
-                    values[i] = common::Bf16Vector<Width>::load(a.updated + column * kChannels + c);
+                    values[i] = common::Bf16Vector<Width>::load(a.updated +
+                                                                column * (Features * kStreams) + c);
 #pragma unroll
                 for (int v = 0; v < Width; ++v) {
                     const float y = __bfloat162float(values[i].word[v]);
@@ -212,21 +215,21 @@ __global__ void conv_norm_kernel(const __grid_constant__ ConvArguments a) {
             }
         }
         sum = common::block_reduce_sum<Block>(sum, sums);
-        if (threadIdx.x == 0) inverse = rsqrtf(sum / kFeatures + a.epsilon);
+        if (threadIdx.x == 0) inverse = rsqrtf(sum / Features + a.epsilon);
         __syncthreads();
         const float inv = inverse;
 #pragma unroll
         for (int i = 0; i < items; ++i) {
             const int d = (threadIdx.x + i * Block) * Width;
-            if (d < kFeatures) {
-                const int c       = s * kFeatures + d;
+            if (d < Features) {
+                const int c       = s * Features + d;
                 const auto weight = common::Bf16Vector<Width>::load(a.norm + c);
                 common::Bf16Vector<Width> out;
 #pragma unroll
                 for (int v = 0; v < Width; ++v)
                     out.word[v] = __float2bfloat16_rn(__bfloat162float(values[i].word[v]) * inv *
                                                       (1.f + __bfloat162float(weight.word[v])));
-                out.store(a.normalized + column * kChannels + c);
+                out.store(a.normalized + column * (Features * kStreams) + c);
             }
         }
         __syncthreads();

@@ -31,7 +31,7 @@ struct Columns {
 };
 
 Columns columns(const Tensor& t, int count, int outer, const char* label, Device device,
-                int features = kChannels) {
+                int features) {
     common::operand::device(t.device, device, "PLE", label);
     require(count > 0 && outer > 0 && t.dtype == DType::BF16 && t.ne[0] == features &&
                 t.ne[1] == count && t.ne[2] == outer && t.ne[3] == 1 && t.nb[0] == 2 &&
@@ -81,9 +81,9 @@ bool overlaps_columns(Range a, const Columns& b) {
     return false;
 }
 
-Columns ragged_columns(const Tensor& records, int tokens, Device device) {
-    require(records.nb[1] >= kChannels * 2 && records.nb[1] % 2 == 0, "record column stride");
-    return columns(records, tokens, 1, "records", device);
+Columns ragged_columns(const Tensor& records, int tokens, Device device, int channels) {
+    require(records.nb[1] >= channels * 2 && records.nb[1] % 2 == 0, "record column stride");
+    return columns(records, tokens, 1, "records", device, channels);
 }
 
 void metadata(const Tensor& t, int batch, const char* label, Device device) {
@@ -92,9 +92,13 @@ void metadata(const Tensor& t, int batch, const char* label, Device device) {
 
 void validate_batch_extent(int batch) { require(batch >= 1, "batch extent"); }
 
-void validate_history(const ConstStateFieldView& state, int rows, Device device) {
+void validate_features(int features) {
+    require(features == kFeatures128 || features == kFeatures160, "stream width");
+}
+
+void validate_history(const ConstStateFieldView& state, int rows, Device device, int channels) {
     require(state.field.layers == 1, "history layer");
-    common::operand::state_field(state, DType::BF16, {kChannels, kHistory}, 2, "PLE", "history",
+    common::operand::state_field(state, DType::BF16, {channels, kHistory}, 2, "PLE", "history",
                                  device);
     common::operand::shape(state.records.byte_offsets, {rows, 1, 1, 1}, "PLE",
                            "state byte offsets");
@@ -107,33 +111,36 @@ void validate_gate(const PleProjectionView& projected, const Tensor& residual,
                    const PleConvRecordWindowView& records, const Tensor& gated,
                    CudaExecutionView execution) {
     const int tokens = residual.ne[2], rows = residual.ne[3];
+    const int features = residual.ne[0];
+    validate_features(features);
+    const int channels = features * kStreams;
     validate_batch_extent(rows);
     require(tokens > 0, "token extent");
     for (const Tensor* t : {&residual, &gated})
-        contiguous(*t, DType::BF16, {kFeatures, kStreams, tokens, rows}, 16, "activation",
+        contiguous(*t, DType::BF16, {features, kStreams, tokens, rows}, 16, "activation",
                    execution.device());
     for (const Tensor* t : {&parameters.norm_key, &parameters.norm_query, &parameters.norm_conv})
-        contiguous(*t, DType::BF16, {kFeatures, kStreams}, 2, "norm weight", execution.device());
+        contiguous(*t, DType::BF16, {features, kStreams}, 2, "norm weight", execution.device());
     require(std::isfinite(parameters.rms_epsilon) && parameters.rms_epsilon > 0, "norm epsilon");
     metadata(batch.valid_columns, rows, "valid columns", execution.device());
     metadata(records.offsets, rows, "record offsets", execution.device());
 
     auto key = projected.key;
-    require(key.ne[0] == kFeatures && key.ne[1] == kStreams && key.ne[2] == tokens &&
-                key.ne[3] == rows && key.nb[1] == kFeatures * 2,
+    require(key.ne[0] == features && key.ne[1] == kStreams && key.ne[2] == tokens &&
+                key.ne[3] == rows && key.nb[1] == features * 2,
             "key shape/stream stride");
-    key.ne[0]       = kChannels;
+    key.ne[0]       = channels;
     key.ne[1]       = tokens;
     key.ne[2]       = rows;
     key.ne[3]       = 1;
     key.nb[1]       = projected.key.nb[2];
     key.nb[2]       = projected.key.nb[3];
-    const auto keys = columns(key, tokens, rows, "key", execution.device());
+    const auto keys = columns(key, tokens, rows, "key", execution.device(), channels);
     const auto values =
-        columns(projected.value, tokens, rows, "value", execution.device(), kFeatures);
-    const auto record =
-        columns(records.values, records.values.ne[1], rows, "records", execution.device());
-    const auto out = common::operand::range(gated.data, gated.bytes(), "PLE");
+        columns(projected.value, tokens, rows, "value", execution.device(), features);
+    const auto record = columns(records.values, records.values.ne[1], rows, "records",
+                                execution.device(), channels);
+    const auto out    = common::operand::range(gated.data, gated.bytes(), "PLE");
     for (const Tensor* input : {&residual, &parameters.norm_key, &parameters.norm_query,
                                 &parameters.norm_conv, &batch.valid_columns, &records.offsets})
         require(!common::operand::overlaps(out, common::operand::range(*input, "PLE")),
@@ -150,29 +157,34 @@ void validate_conv(const Tensor& residual, const Tensor& gated, const Tensor& ke
                    const PleConvRecordWindowView& current, const Tensor& updated,
                    const Tensor* norm_weight, float epsilon, const Tensor* normalized,
                    CudaExecutionView execution, const RaggedSequenceView* ragged) {
-    const int tokens = ragged ? ragged->total_tokens() : residual.ne[2];
-    const int rows   = ragged ? 1 : residual.ne[3];
+    const int tokens   = ragged ? ragged->total_tokens() : residual.ne[2];
+    const int rows     = ragged ? 1 : residual.ne[3];
+    const int features = residual.ne[0];
+    validate_features(features);
+    const int channels = features * kStreams;
     validate_batch_extent(rows);
     require(tokens > 0, "token extent");
     for (const Tensor* t : {&residual, &gated, &updated})
-        contiguous(*t, DType::BF16, {kFeatures, kStreams, tokens, rows}, 16, "activation",
+        contiguous(*t, DType::BF16, {features, kStreams, tokens, rows}, 16, "activation",
                    execution.device());
     if (updated.data == residual.data)
         for (int d = 0; d < 4; ++d)
             require(updated.nb[d] == residual.nb[d], "in-place residual strides");
-    contiguous(kernel, DType::BF16, {kChannels, 4}, 2, "convolution kernel", execution.device());
-    validate_history(before.history, ragged ? ragged->num_seqs() : rows, execution.device());
+    contiguous(kernel, DType::BF16, {channels, 4}, 2, "convolution kernel", execution.device());
+    validate_history(before.history, ragged ? ragged->num_seqs() : rows, execution.device(),
+                     channels);
     if (!ragged) {
         metadata(batch.valid_columns, rows, "valid columns", execution.device());
         metadata(current.offsets, rows, "record offsets", execution.device());
     }
-    const auto records =
-        ragged ? ragged_columns(current.values, tokens, execution.device())
-               : columns(current.values, current.values.ne[1], rows, "records", execution.device());
+    const auto records = ragged
+                             ? ragged_columns(current.values, tokens, execution.device(), channels)
+                             : columns(current.values, current.values.ne[1], rows, "records",
+                                       execution.device(), channels);
     if (normalized) {
-        contiguous(*normalized, DType::BF16, {kFeatures, kStreams, tokens, rows}, 16, "normalized",
+        contiguous(*normalized, DType::BF16, {features, kStreams, tokens, rows}, 16, "normalized",
                    execution.device());
-        contiguous(*norm_weight, DType::BF16, {kFeatures, kStreams}, 2, "norm weight",
+        contiguous(*norm_weight, DType::BF16, {features, kStreams}, 2, "norm weight",
                    execution.device());
         require(std::isfinite(epsilon) && epsilon > 0, "norm epsilon");
     }
@@ -211,14 +223,18 @@ void validate_conv(const Tensor& residual, const Tensor& gated, const Tensor& ke
 void validate_extract(const ConstPleConvStateView& before, const PleConvRecordReadView& records,
                       const Tensor& accepted, const PleConvStateView& after,
                       const Tensor& live_rows, CudaExecutionView execution) {
+    const int channels = records.values.ne[0];
+    require(channels % kStreams == 0, "channel count");
+    validate_features(channels / kStreams);
     const int batch = accepted.ne[0];
     validate_batch_extent(batch);
     metadata(accepted, batch, "accepted columns", execution.device());
     if (live_rows.data) metadata(live_rows, batch, "live rows", execution.device());
     metadata(records.valid_columns, batch, "record valid columns", execution.device());
-    validate_history(before.history, batch, execution.device());
-    validate_history(after.history, batch, execution.device());
-    (void)columns(records.values, records.values.ne[1], batch, "records", execution.device());
+    validate_history(before.history, batch, execution.device(), channels);
+    validate_history(after.history, batch, execution.device(), channels);
+    (void)columns(records.values, records.values.ne[1], batch, "records", execution.device(),
+                  channels);
     // Only selected records are read/written. Their cross-row and in-place relationships
     // are Device-index promises; overlapping pool descriptors alone are not an error.
 }
@@ -229,10 +245,13 @@ void validate_extract(const ConstPleConvStateView& before, const Tensor& records
     namespace operand        = common::operand;
     constexpr const char* op = "ple_state_extract";
     const auto device        = execution.device();
+    const int channels       = records.ne[0];
+    require(channels % kStreams == 0, "channel count");
+    validate_features(channels / kStreams);
     operand::ragged_sequence(ragged, op, device);
-    validate_history(before.history, ragged.num_seqs(), device);
-    validate_history(after.history, ragged.num_seqs(), device);
-    (void)ragged_columns(records, ragged.total_tokens(), device);
+    validate_history(before.history, ragged.num_seqs(), device, channels);
+    validate_history(after.history, ragged.num_seqs(), device, channels);
+    (void)ragged_columns(records, ragged.total_tokens(), device, channels);
     // The caller guarantees disjointness of the writes selected by Device offsets.
 }
 

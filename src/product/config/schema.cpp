@@ -27,6 +27,8 @@ constexpr FieldSpec kFields[] = {
      "Sliding-window attention KV representation (bf16).", Scope::Common},
     {Field::LinearStateDtype, "engine.linear_state_dtype", "--linear-state-dtype", "", "fp32|bf16",
      "Linear attention recurrent state representation (fp32).", Scope::Common},
+    {Field::PlePlacement, "engine.ple_placement", "--ple-placement", "", "auto|host|disk",
+     "Placement for the Qwen4 PLE table (auto).", Scope::Common},
     {Field::ContextCapacity, "engine.context_capacity", "--context-capacity", "", "SIZE|auto",
      "Per-rank Device capacity shared by KV and State; auto uses the startup budget.",
      Scope::Common, ConfigurationUnit::Bytes},
@@ -388,6 +390,8 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return enumeration(value, {"bf16", "fp8"});
     case Field::LinearStateDtype:
         return enumeration(value, {"fp32", "bf16"});
+    case Field::PlePlacement:
+        return enumeration(value, {"auto", "host", "disk"});
     case Field::SpecBackend:
         return enumeration(value, {"none", "mtp", "dflash", "dflash2", "dspark"});
     case Field::ProposalHead:

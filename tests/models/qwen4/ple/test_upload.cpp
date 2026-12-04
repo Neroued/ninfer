@@ -34,11 +34,11 @@ void until(F ready) {
     }
 }
 
-void run() {
+void run(RowGeometry row) {
     DeviceContext context;
-    UploadSlots uploads(context, 6, 2);
-    DeviceBuffer copied(context.device(), 6 * kEmbeddingBytes);
-    std::vector<std::uint16_t> actual(6 * kEmbeddingElements);
+    UploadSlots uploads(context, 6, 2, row);
+    DeviceBuffer copied(context.device(), 6 * row.embedding_bytes());
+    std::vector<std::uint16_t> actual(6 * row.embedding_elements());
     std::array<std::vector<std::uint32_t>, 2> lengths{std::vector<std::uint32_t>(6),
                                                       std::vector<std::uint32_t>(6)};
     std::array<std::vector<SequenceIdentity>, 2> identities{std::vector<SequenceIdentity>(6),
@@ -51,7 +51,7 @@ void run() {
         window.valid_columns = std::span(lengths[ticket.slot]).first(batch);
         window.identities    = std::span(identities[ticket.slot]).first(batch);
         const auto values    = uploads.host_slots()[ticket.slot].subspan(
-            0, std::size_t(tokens) * batch * kEmbeddingBytes);
+            0, std::size_t(tokens) * batch * row.embedding_bytes());
         auto* words = static_cast<std::uint16_t*>(values.data);
         for (std::size_t i = 0; i < values.bytes / 2; ++i) {
             words[i] = std::uint16_t((i * 13 + ticket.slot * 97 + ticket.generation) & 0x7fff);
@@ -72,6 +72,8 @@ void run() {
         const auto binding = uploads.acquire(host.ticket, context.execution_view());
         binding.ready.wait(context.stream());
         const auto& e = binding.values;
+        require(e.ne[0] == row.embedding_elements() && e.nb[1] == row.embedding_bytes(),
+                "upload bound the wrong embedding shape");
         copy_bytes_async(copied.span().subspan(0, e.bytes()), {e.data, e.bytes(), e.device},
                          context.execution_view());
         require(!uploads.try_release(host.ticket), "acquired E released before its last reader");
@@ -145,7 +147,8 @@ int main() {
             return 77;
         }
         CUDA_CHECK(status);
-        run();
+        run({128});
+        run({160});
         std::cout << "PLE upload: exact E, independent slots and retirement passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

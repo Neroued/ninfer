@@ -60,6 +60,35 @@ struct Files {
     }
 };
 
+void test_ple_placement(const Files& files) {
+    const auto path = files.write("[model]\npath = \"model.ninfer\"\n"
+                                  "[engine]\nple_placement = \"host\"\n");
+    using ninfer::PlePlacement;
+    require(parse({"ninfer", "model.ninfer", "--prompt", "hello"}).launch.engine.ple_placement ==
+                PlePlacement::Auto,
+            "default PLE placement differs");
+    const auto config = parse({"ninfer", "--config", path.string(), "--prompt", "hello"});
+    require(config.launch.engine.ple_placement == PlePlacement::Host, "TOML did not select Host");
+    using namespace ninfer::product;
+    const auto rendered = format_configuration(configuration_view(config));
+    require(rendered.find("ple_placement") != std::string::npos &&
+                rendered.find("host", rendered.find("ple_placement")) != std::string::npos,
+            "startup config omitted Host placement");
+    for (const auto [name, expected] : {std::pair{"auto", PlePlacement::Auto},
+                                        {"host", PlePlacement::Host},
+                                        {"disk", PlePlacement::Disk}}) {
+        require(parse({"ninfer", "--config", path.string(), "--prompt", "hello", "--ple-placement",
+                       name})
+                        .launch.engine.ple_placement == expected,
+                "CLI PLE placement did not override TOML");
+    }
+    require(rejection([] {
+                (void)parse(
+                    {"ninfer", "model.ninfer", "--prompt", "hello", "--ple-placement", "gpu"});
+            }).find("ple-placement") != std::string::npos,
+            "invalid PLE placement lacked an option diagnostic");
+}
+
 void test_arguments() {
     const auto defaults = parse({"ninfer", "--prompt", "hello", "model.ninfer"});
     const auto& engine  = defaults.launch.engine;
@@ -525,6 +554,7 @@ int main() {
     try {
         Files files;
         test_arguments();
+        test_ple_placement(files);
         test_speculative_length_policy(files);
         test_memory_headroom(files);
         test_file_merge(files);

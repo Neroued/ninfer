@@ -9,8 +9,8 @@ using namespace ninfer::test::ple;
 namespace {
 
 int run(DeviceContext& device, int t, int b, GateLayout layout = GateLayout::Packed,
-        GateSignal signal = GateSignal::Random, bool graph = false) {
-    GateFixture f(t, b, layout);
+        GateSignal signal = GateSignal::Random, bool graph = false, int features = H) {
+    GateFixture f(t, b, layout, features);
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     int failures = 0;
@@ -228,6 +228,15 @@ void add_ple_gate_cases(ninfer::test::OpSuite& suite) {
             [=] { return run(cuda_environment().context, t, b, layout, signal, graph); },
             std::move(tags));
     };
+    for (auto [t, b] : {std::pair{1, 1}, {6, 4}, {256, 2}})
+        suite.add("ple_gate/h2048/t" + std::to_string(t), [=] {
+            return run(cuda_environment().context, t, b, GateLayout::Packed, GateSignal::Random,
+                       t < 128, 2048);
+        });
+    suite.add("ple_gate/h2048/strided", [] {
+        return run(cuda_environment().context, 6, 3, GateLayout::OddStride, GateSignal::Tiny, false,
+                   2048);
+    });
     for (int b = 1; b <= 8; ++b)
         add(b % 2 ? 1 : 5, b, GateLayout::Packed, GateSignal::Random, b == 8);
     add(1, 1, GateLayout::Packed, GateSignal::Random, true);

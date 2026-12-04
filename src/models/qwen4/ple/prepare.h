@@ -6,7 +6,11 @@
 
 #include <optional>
 
-namespace ninfer::models::qwen4::ple::disk {
+namespace ninfer::models::qwen4::ple {
+
+namespace host {
+class Table;
+}
 
 struct PrepareOptions {
     std::uint32_t max_positions = 0; // Maximum T*B, not max(T)*max(B).
@@ -24,14 +28,16 @@ struct WindowSnapshot {
     std::exception_ptr error;
 };
 
-// Program-owned disk preparation service with one I/O worker. Borrows the immutable table
-// and disjoint CPU outputs through destruction; each output holds max_positions*2560 BF16
-// words and supplies one window slot. Control calls come from one Program thread.
-// IDs/identities are copied before returning. The worker hashes, reads, decodes and publishes
-// output; it never calls CUDA. The caller owns transfer/consumer ordering for borrowed outputs.
+// Program-owned preparation service. Borrows the table and disjoint CPU outputs through
+// destruction. Each slot holds max_positions * row.embedding_elements() BF16 words.
+// Control calls come from one Program thread. IDs and identities are copied before returning.
+// Disk uses an I/O worker. Host decodes inline or dispatches large batches to its CPU pool.
+// The caller owns transfer/consumer ordering for borrowed outputs.
 class PrepareService {
 public:
-    PrepareService(const Table&, std::int32_t eos, PrepareOptions,
+    PrepareService(const disk::Table&, std::int32_t eos, PrepareOptions,
+                   std::span<const MemorySpan> outputs);
+    PrepareService(const host::Table&, std::int32_t eos, PrepareOptions,
                    std::span<const MemorySpan> outputs);
     ~PrepareService();
     PrepareService(const PrepareService&)            = delete;
@@ -60,15 +66,17 @@ public:
     // Preparing must first be cancelled, including when all currently known rows are ready.
     void release(Ticket);
 
-    [[nodiscard]] ReadStats stats() const;
+    [[nodiscard]] disk::ReadStats stats() const;
     // Owned Host array capacities, excluding borrowed outputs and allocator/system overhead.
     [[nodiscard]] std::size_t memory_bytes() const noexcept;
-    [[nodiscard]] static std::size_t memory_bytes(TableGeometry, const PrepareOptions&,
+    [[nodiscard]] static std::size_t memory_bytes(disk::TableGeometry, const PrepareOptions&,
                                                   std::uint32_t slots);
+
+    [[nodiscard]] static std::size_t host_memory_bytes(const PrepareOptions&, std::uint32_t slots);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace ninfer::models::qwen4::ple::disk
+} // namespace ninfer::models::qwen4::ple

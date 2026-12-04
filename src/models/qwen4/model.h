@@ -2,6 +2,7 @@
 
 #include "models/qwen4/definition.h"
 #include "models/qwen4/ple/disk/table.h"
+#include "models/qwen4/ple/host/table.h"
 #include "models/qwen4/parallel/plan.h"
 #include "ninfer/ops/ple.h"
 
@@ -14,7 +15,8 @@ struct DevicePleTable {
     std::vector<ops::Nf4EmbeddingShard> shards;
 };
 
-using PleTable = std::variant<std::shared_ptr<const ple::disk::Table>, DevicePleTable>;
+using PleTable =
+    std::variant<std::shared_ptr<const ple::disk::Table>, ple::host::Table, DevicePleTable>;
 
 // Local immutable weight storage. Borrowers finish before its backing is released.
 class ModelShard {
@@ -43,6 +45,8 @@ public:
 
     [[nodiscard]] const PleTable& ple_table() const { return ple_; }
 
+    [[nodiscard]] ple::disk::TableGeometry ple_disk_geometry() const noexcept;
+
     [[nodiscard]] const RankPlan& rank_plan() const { return rank_; }
 
     [[nodiscard]] const moe::ResidentExpertBank* resident_experts(ExpertBankId id) const {
@@ -55,8 +59,7 @@ private:
     friend std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                          const StartupObserver*);
     ModelShard(std::shared_ptr<const ModelDefinition>, artifact::MaterializedArtifact,
-               std::vector<BoundWeight>, std::vector<ExpertBankSource>,
-               std::shared_ptr<const ple::disk::Table>);
+               std::vector<BoundWeight>, std::vector<ExpertBankSource>, PleTable);
 
     std::shared_ptr<const ModelDefinition> definition_;
     artifact::MaterializedArtifact backing_;

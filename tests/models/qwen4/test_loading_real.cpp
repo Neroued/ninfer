@@ -1,4 +1,6 @@
 #include "models/qwen4/load.h"
+#include "models/qwen4/startup.h"
+#include "models/qwen4/ple/placement.h"
 #include "models/qwen4/program/resources.h"
 #include "artifact/fixture.h"
 #include "core/transfer.h"
@@ -15,6 +17,48 @@ using namespace ninfer;
 namespace q4 = models::qwen4;
 using test::artifact_fixture::require;
 constexpr std::size_t GiB = 1024ULL * 1024 * 1024;
+
+void ple_budget(const artifact::Reader& reader, DeviceContext& device) {
+    using namespace q4::ple;
+    EngineOptions options;
+    options.enable_vision                     = false;
+    options.use_cuda_graph                    = false;
+    options.max_context                       = 512;
+    options.prefill_chunk                     = 256;
+    options.context_cache.host_capacity_bytes = 0;
+    options.context_capacity = ContextCapacityPolicy::explicit_capacity(512ULL << 20);
+    const q4::Startup startup(reader, reader, options, device.device());
+
+    // Startup receives the memory offer after charging the candidate's ordinary weights.
+    constexpr auto gpu_offer = 48 * GiB;
+    constexpr auto tight     = 9 * GiB;
+    constexpr auto resident  = models::WeightPlacement::Resident;
+    const auto ample         = startup.plan(device, options, resident, gpu_offer, 64 * GiB);
+    require(ample && ample->preparation.ple_placement == Placement::Host,
+            "Auto did not choose Host with an ample offer");
+    const auto disk = startup.plan(device, options, resident, gpu_offer, tight);
+    require(disk && disk->preparation.ple_placement == Placement::Disk,
+            "Auto did not choose Disk with a tight offer");
+
+    // The same tight offer now describes memory after a successful Host table allocation.
+    const auto after =
+        startup.plan(device, options, resident, gpu_offer, tight, &ample->preparation);
+    require(after && after->preparation.ple_placement == Placement::Host &&
+                after->sequence.ple_upload.device_bytes == ample->sequence.ple_upload.device_bytes,
+            "post-materialization plan charged the Host table twice or changed placement");
+
+    options.ple_placement = PlePlacement::Host;
+    try {
+        (void)startup.plan(device, options, resident, gpu_offer, tight);
+        throw std::runtime_error("explicit Host accepted an insufficient offer");
+    } catch (const HostRamBudgetError& error) {
+        require(std::string_view(error.what()).find("PLE Host RAM budget") !=
+                    std::string_view::npos,
+                "Host rejection lacked the PLE RAM diagnostic");
+    }
+    std::cout << "Qwen4 PLE startup: Auto Host, Auto Disk, explicit rejection and locked Host "
+                 "replan passed\n";
+}
 
 void rank_loading(const artifact::Reader& reader, DeviceContext& device, std::uint32_t rank,
                   bool load, std::uint32_t ep) {
@@ -217,7 +261,7 @@ void ple_window(q4::Resources& resources, const q4::ModelShard& model, DeviceCon
     for (;;) {
         const auto status = resources.ple_prepare->poll(*ticket);
         if (status.error) std::rethrow_exception(status.error);
-        if (status.status == q4::ple::disk::PrepareStatus::HostReady && status.drained) break;
+        if (status.status == q4::ple::PrepareStatus::HostReady && status.drained) break;
         require(std::chrono::steady_clock::now() < deadline, "PLE timed out");
         std::this_thread::yield();
     }
@@ -244,6 +288,11 @@ int main(int argc, char** argv) {
     if (argc < 2) return 77;
     try {
         DeviceContext device;
+        if (argc == 3 && std::string_view(argv[2]) == "--ple-budget") {
+            const artifact::Reader reader(argv[1]);
+            ple_budget(reader, device);
+            return 0;
+        }
         bool materialize = false, host = false;
         int rank         = -1;
         std::uint32_t ep = 2;
@@ -296,7 +345,7 @@ int main(int argc, char** argv) {
                 auto load       = q4::resolve_load(reader, definition, device.device(),
                                              host ? Device::cpu() : device.device());
                 auto p          = q4::execution::describe_model(*definition);
-                const auto plan = plan_for(p, load.ple_table().geometry(), scoring, 8 * GiB);
+                const auto plan = plan_for(p, load.disk_ple_table().geometry(), scoring, 8 * GiB);
                 require(plan && !plan->persistent.buffers.logits &&
                             !plan->persistent.buffers.token_counts &&
                             plan->pinned_output_bytes == 4096 &&
@@ -326,7 +375,8 @@ int main(int argc, char** argv) {
                     placement(load, host);
                     const auto weights   = load.materialization().device_capacity_bytes;
                     const auto available = host ? 16 * GiB - weights - 256 * 1024 * 1024 : 16 * GiB;
-                    selected = plan_for(profile, load.ple_table().geometry(), options, available);
+                    selected =
+                        plan_for(profile, load.disk_ple_table().geometry(), options, available);
                     require(selected.has_value(), "runtime plan must fit the supplied capacity");
                     require(selected->ple.max_positions == 4096,
                             "PLE Mmax differs from actual call capacity");
@@ -361,8 +411,8 @@ int main(int argc, char** argv) {
                               KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
                               KvCacheStorage::Fp8KeyNvfp4Value}) {
                             multi.kv_cache = format;
-                            auto plan =
-                                plan_for(profile, load.ple_table().geometry(), multi, available);
+                            auto plan = plan_for(profile, load.disk_ple_table().geometry(), multi,
+                                                 available);
                             require(plan &&
                                         plan->capacity.device_bytes >=
                                             plan->capacity.minimum_device_bytes &&
@@ -371,7 +421,7 @@ int main(int argc, char** argv) {
                             require(plan->device_reservation_bytes() <= available,
                                     "execution exceeds Device budget");
                         }
-                        require(!plan_for(profile, load.ple_table().geometry(), options, 1),
+                        require(!plan_for(profile, load.disk_ple_table().geometry(), options, 1),
                                 "insufficient Device budget admitted");
                     }
                     if (vision && mtp && materialize) {

@@ -9,8 +9,8 @@ using namespace ninfer::test::ple;
 namespace {
 
 int run(DeviceContext& device, int t, int b, int layout, bool inplace, bool norm,
-        bool graph = false, float scale = 1.f) {
-    ConvFixture f(t, b, layout, inplace);
+        bool graph = false, float scale = 1.f, int features = H) {
+    ConvFixture f(t, b, layout, inplace, features);
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     int failures = 0;
@@ -196,19 +196,20 @@ int ragged_validation() {
 enum class RaggedConvLayout { Dense, ScalarPadded, WidePadded, PairedPadded };
 
 int ragged_conv(std::vector<int> lengths, bool norm, RaggedConvLayout layout, bool inplace,
-                bool graph) {
+                bool graph, int H = ple::H) {
+    const int D = H * C;
     RaggedFixture ragged(std::move(lengths));
     const int n = ragged.tokens(), rows = ragged.segments();
     const int width           = *std::max_element(ragged.lengths.begin(), ragged.lengths.end());
     const bool scalar         = layout == RaggedConvLayout::ScalarPadded;
     const bool wide           = layout == RaggedConvLayout::WidePadded;
     const bool paired_padding = layout == RaggedConvLayout::PairedPadded;
-    auto strides              = column_strides(n, 1, scalar ? 1 : wide ? 2 : 0);
+    auto strides              = column_strides(n, 1, scalar ? 1 : wide ? 2 : 0, D);
     if (paired_padding) {
-        constexpr std::int64_t stride = D + 2;
-        strides                       = {1, stride, stride * n, stride * n};
+        const std::int64_t stride = D + 2;
+        strides                   = {1, stride, stride * n, stride * n};
     }
-    ConvFixture f(width, rows, scalar ? 1 : 0);
+    ConvFixture f(width, rows, scalar ? 1 : 0, false, H);
     Words residual({H, C, n}), gated({H, C, n}), current({D, n}, scalar, strides),
         updated({H, C, n}), normalized({H, C, n});
     // The packed column stride is wide-aligned, while the unused batch stride is not.
@@ -273,6 +274,14 @@ int ragged_conv(std::vector<int> lengths, bool norm, RaggedConvLayout layout, bo
 
 void add_ple_conv_cases(ninfer::test::OpSuite& suite) {
     using Layout = RaggedConvLayout;
+    for (const int t : {1, 6, 128, 1024})
+        suite.add("ple_conv/h2048/t" + std::to_string(t), [=] {
+            return run(cuda_environment().context, t, t == 6 ? 4 : 1, 0, t == 6, t != 128, t < 128,
+                       1.f, 2048);
+        });
+    suite.add("ple_conv/h2048/ragged", [] {
+        return ragged_conv({1, 5, 127, 129}, true, Layout::WidePadded, true, true, 2048);
+    });
     suite.add("ple_conv/ragged/single",
               [] { return ragged_conv({17}, true, Layout::WidePadded, true, false); });
     suite.add("ple_conv/ragged/small",

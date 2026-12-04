@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <stdexcept>
 
+#if defined(__x86_64__)
+#    include <immintrin.h>
+#endif
+
 namespace ninfer {
 namespace {
 
@@ -42,6 +46,26 @@ std::uint16_t rounded_ratio(std::uint64_t numerator, std::uint64_t denominator, 
     return static_cast<std::uint16_t>(word);
 }
 
+#if defined(__x86_64__)
+__attribute__((target("avx512bw,avx512vl"))) void decode_words(const std::uint8_t* row,
+                                                               std::size_t width,
+                                                               const Nf4Bf16Lut& lut,
+                                                               std::uint16_t* output) {
+    const auto nibble = _mm_set1_epi8(15);
+    for (std::size_t group = 0; group < width / 16; ++group) {
+        const auto scale   = row[width / 2 + group];
+        const auto codes   = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + group * 8));
+        const auto lo      = _mm_and_si128(codes, nibble);
+        const auto hi      = _mm_and_si128(_mm_srli_epi16(codes, 4), nibble);
+        const auto indices = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(lo, hi));
+        const auto words =
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lut.words.data() + 16 * scale));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + group * 16),
+                            _mm256_permutexvar_epi16(indices, words));
+    }
+}
+#endif
+
 } // namespace
 
 Nf4Bf16Lut make_nf4_bf16_lut(float divisor) {
@@ -75,6 +99,12 @@ void decode_nf4_row(std::span<const std::byte> encoded, const Nf4Bf16Lut& lut,
     const auto* row = reinterpret_cast<const std::uint8_t*>(encoded.data());
     for (std::size_t group = 0; group < k / 16; ++group)
         if (row[k / 2 + group] >= 127) throw std::invalid_argument("invalid NF4 scale word");
+#if defined(__x86_64__)
+    if (__builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl")) {
+        decode_words(row, k, lut, output.data());
+        return;
+    }
+#endif
     for (std::size_t group = 0; group < k / 16; ++group) {
         const auto* table = lut.words.data() + row[k / 2 + group] * 16;
         for (unsigned j = 0; j < 8; ++j) {

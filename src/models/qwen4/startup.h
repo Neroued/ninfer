@@ -10,6 +10,7 @@ namespace ninfer::models::qwen4 {
 
 struct ExecutionPreparation {
     std::shared_ptr<const moe::Plan> experts;
+    ple::Placement ple_placement;
 };
 
 class Startup {
@@ -23,11 +24,15 @@ public:
 
     [[nodiscard]] Architecture architecture() const noexcept { return Architecture::Qwen4; }
 
-    [[nodiscard]] std::optional<ExecutionPlan> plan(DeviceContext&, const EngineOptions&,
-                                                    WeightPlacement, std::size_t available,
-                                                    std::size_t available_host_bytes) const;
-    [[nodiscard]] std::unique_ptr<ModelShard> materialize(DeviceContext&, WeightPlacement,
+    [[nodiscard]] std::optional<ExecutionPlan>
+    plan(DeviceContext&, const EngineOptions&, WeightPlacement, std::size_t available,
+         std::size_t available_host_bytes,
+         const ExecutionPreparation* materialized = nullptr) const;
+    [[nodiscard]] std::unique_ptr<ModelShard> materialize(DeviceContext&, const ExecutionPlan&,
                                                           const StartupObserver&);
+    void describe_load(LoadSummary&, const ModelShard&) const;
+    void check_host_weight_budget(const EngineOptions&, std::size_t weight_bytes,
+                                  std::size_t available) const;
     [[nodiscard]] qwen::Frontend frontend(const EngineOptions&) const;
     [[nodiscard]] GraphPreparationPlan graph_plan(const EngineOptions&,
                                                   const ExecutionPreparation&) const;
@@ -50,8 +55,13 @@ private:
     std::shared_ptr<const moe::Plan> offload_;
     const artifact::Reader& reader_;
     std::shared_ptr<const ModelDefinition> definition_;
-    std::shared_ptr<const ple::disk::Table> table_;
+    std::shared_ptr<const execution::ModelProfile> disk_profile_, host_profile_;
+    mutable std::shared_ptr<const ple::disk::Table> disk_table_;
+    std::size_t host_table_bytes_;
 };
+
+class ParallelStartup;
+void describe_load(LoadSummary&, const ParallelStartup&);
 
 [[nodiscard]] qwen::Frontend create_frontend(const ModelDefinition&, const EngineOptions&);
 

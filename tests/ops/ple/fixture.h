@@ -64,26 +64,31 @@ struct Words {
     }
 };
 
-inline std::array<std::int64_t, 4> column_strides(int columns, int outer, int layout) {
-    if (layout == 0) return {1, D, std::int64_t(D) * columns, std::int64_t(D) * columns * outer};
-    if (layout == 1) return {1, D + 3, std::int64_t(D + 3) * columns + 5, 1};
+inline std::array<std::int64_t, 4> column_strides(int columns, int outer, int layout,
+                                                  int channels = D) {
+    if (layout == 0)
+        return {1, channels, std::int64_t(channels) * columns,
+                std::int64_t(channels) * columns * outer};
+    if (layout == 1) return {1, channels + 3, std::int64_t(channels + 3) * columns + 5, 1};
     // Slot/batch interleaving is also a legal positive-stride view.
-    return {1, std::int64_t(D + 8) * outer + 16, D + 8, 1};
+    return {1, std::int64_t(channels + 8) * outer + 16, channels + 8, 1};
 }
 
-inline std::array<std::int64_t, 4> history_strides(int records, int layout) {
-    const auto stride = std::int64_t(D) * 9 + (layout ? 23 : 0);
-    return {1, D, stride, stride * records};
+inline std::array<std::int64_t, 4> history_strides(int records, int layout, int channels = D) {
+    const auto stride = std::int64_t(channels) * 9 + (layout ? 23 : 0);
+    return {1, channels, stride, stride * records};
 }
 
 inline StateFieldView history_field(const Tensor& values, MemorySpan storage, Tensor offsets) {
-    const auto bytes = std::size_t(D) * 9 * 2;
+    const auto channels = values.ne[0];
+    const auto bytes    = std::size_t(channels) * 9 * 2;
     const auto offset =
         static_cast<std::byte*>(values.data) - static_cast<std::byte*>(storage.data);
     const std::size_t alignment =
         (reinterpret_cast<std::uintptr_t>(values.data) % 4 == 0 && values.nb[2] % 4 == 0) ? 4 : 2;
-    return {{storage, offsets},
-            {{{std::size_t(offset), bytes, alignment}, DType::BF16, {D, 9, 1, 1}}, 1, bytes}};
+    return {
+        {storage, offsets},
+        {{{std::size_t(offset), bytes, alignment}, DType::BF16, {channels, 9, 1, 1}}, 1, bytes}};
 }
 
 inline std::vector<std::int64_t> history_offsets(const Tensor& values,

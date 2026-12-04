@@ -108,6 +108,8 @@ ConstructedModel construct_model(EngineOptions& options) {
     case models::Architecture::Qwen4: {
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {
+            if (options.ple_placement != PlePlacement::Auto)
+                throw std::invalid_argument("distributed Qwen4 requires Auto PLE placement");
             auto built = detail::build_distributed_model<models::qwen4::ParallelStartup>(
                 reader, options, start);
             return {std::move(built.instance), std::move(built.load),

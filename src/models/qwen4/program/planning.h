@@ -5,7 +5,7 @@
 #include "models/qwen4/state/state_image.h"
 #include "models/qwen4/state/kv_cache.h"
 #include "models/qwen4/program/buffers.h"
-#include "models/qwen4/ple/disk/prepare.h"
+#include "models/qwen4/ple/prepare.h"
 #include "models/qwen4/ple/upload.h"
 #include "runtime/engine/context_capacity.h"
 #include "models/common/graph_preparation.h"
@@ -30,7 +30,7 @@ struct ExecutionPlan {
     PersistentLayout persistent;
     execution::WorkspacePlan workspace;
     std::shared_ptr<const moe::Plan> moe;
-    ple::disk::PrepareOptions ple;
+    ple::PrepareOptions ple;
     ple::UploadMemory ple_upload{};
     std::size_t pinned_output_bytes      = 0;
     std::size_t ple_prepare_bytes        = 0;
@@ -66,12 +66,15 @@ struct ExecutionPlan {
                                                                  const MoeOptions&);
 
 // Available bytes exclude immutable GPU weights and the caller's startup headroom.
-// Shared-memory targets include planned Host preparation storage in the physical reservation.
+// Shared-memory targets include Host preparation in the physical reservation.
+// A pending Host table reduces the startup offer. The materialized table is already reflected
+// in subsequent snapshots and is excluded from Program reservations.
 [[nodiscard]] std::optional<ExecutionPlan>
 plan_execution(std::shared_ptr<const execution::ModelProfile>, ple::disk::TableGeometry,
                const EngineOptions&, std::shared_ptr<const BatchExecutionPlan>, DeviceContext&,
                std::size_t available_bytes, std::shared_ptr<const moe::Plan> prototype = {},
-               bool control_owner = true, std::size_t available_host_bytes = SIZE_MAX);
+               bool control_owner = true, std::size_t available_host_bytes = SIZE_MAX,
+               std::size_t pending_ple_host_bytes = 0);
 
 [[nodiscard]] ExecutionPlan plan_graph_probe(std::shared_ptr<const execution::ModelProfile>,
                                              ple::disk::TableGeometry, const EngineOptions&,

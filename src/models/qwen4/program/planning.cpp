@@ -1,4 +1,5 @@
 #include "models/qwen4/program/planning.h"
+#include "models/qwen4/ple/placement.h"
 #include "models/qwen4/parallel/plan.h"
 #include "models/qwen4/session/planning.h"
 #include "core/platform.h"
@@ -95,9 +96,12 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     out.ple.max_rows      = o.max_concurrency;
     out.ple.max_positions = dimension(std::max<std::uint64_t>(
         o.prefill_chunk, std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1)));
-    if (out.profile->ple_placement == ple::Placement::Disk) {
-        out.ple_upload        = ple::UploadSlots::memory(out.ple.max_positions, 2);
-        out.ple_prepare_bytes = ple::disk::PrepareService::memory_bytes(table, out.ple, 2);
+    if (out.profile->ple_placement != ple::Placement::Device) {
+        const ple::RowGeometry row{out.profile->config.text.ple.row_width};
+        out.ple_upload        = ple::UploadSlots::memory(out.ple.max_positions, 2, row);
+        out.ple_prepare_bytes = out.profile->ple_placement == ple::Placement::Host
+                                    ? ple::PrepareService::host_memory_bytes(out.ple, 2)
+                                    : ple::PrepareService::memory_bytes(table, out.ple, 2);
     }
     if (out.profile->local.size > 1 && o.context_cache.host_capacity_bytes.value_or(0)) {
         throw std::invalid_argument("Qwen4 distributed context uses device-resident storage");
@@ -108,7 +112,7 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
             : context::host_context_capacity(o.context_cache.host_capacity_bytes,
                                              out.persistent.state.images.image_bytes);
     out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
-    if (out.persistent.buffers.mtp && out.profile->ple_placement == ple::Placement::Disk)
+    if (out.persistent.buffers.mtp && out.profile->ple_placement != ple::Placement::Device)
         out.pinned_ple_handoff_bytes =
             2ULL * o.speculative.draft_tokens * o.max_concurrency * sizeof(TokenId);
     if (out.persistent.buffers.mtp && out.profile->ple_placement == ple::Placement::Device)
@@ -221,15 +225,20 @@ runtime::ContextCapacityPlan capacity_plan(const ExecutionPlan& base, const Engi
 }
 } // namespace
 
-std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::ModelProfile> profile,
-                                            ple::disk::TableGeometry table,
-                                            const EngineOptions& supplied,
-                                            std::shared_ptr<const BatchExecutionPlan> batches,
-                                            DeviceContext& device, std::size_t available,
-                                            std::shared_ptr<const moe::Plan> prototype,
-                                            bool control_owner, std::size_t available_host_bytes) {
+std::optional<ExecutionPlan> plan_execution(
+    std::shared_ptr<const execution::ModelProfile> profile, ple::disk::TableGeometry table,
+    const EngineOptions& supplied, std::shared_ptr<const BatchExecutionPlan> batches,
+    DeviceContext& device, std::size_t available, std::shared_ptr<const moe::Plan> prototype,
+    bool control_owner, std::size_t available_host_bytes, std::size_t pending_ple_host_bytes) {
     if (!profile) throw std::invalid_argument("execution planning requires a model profile");
-    const auto o = options(*profile, supplied);
+    const auto o        = options(*profile, supplied);
+    const bool host_ple = profile->ple_placement == ple::Placement::Host;
+    if (host_ple && NINFER_SHARED_PHYSICAL_MEMORY != 0) {
+        const auto system =
+            ple::host_execution_budget(available_host_bytes, 0, pending_ple_host_bytes);
+        const auto reserved = pending_ple_host_bytes + ple::kHostReserveBytes;
+        available           = std::min(system, available > reserved ? available - reserved : 0);
+    }
     auto out =
         physical_plan(std::move(profile), table, o, std::move(batches), device, prototype.get());
     auto budget        = capacity_plan(out, o);
@@ -260,6 +269,11 @@ std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::Mod
     const auto metadata =
         (control_owner && NINFER_SHARED_PHYSICAL_MEMORY != 0) ? budget.control_bytes(required) : 0;
     if (reserved > available || metadata > available - reserved) return {};
+    if (host_ple) {
+        const auto directory = control_owner ? budget.control_bytes(required) : 0;
+        available_host_bytes = ple::host_execution_budget(
+            available_host_bytes, budget.fixed_host_bytes + directory, pending_ple_host_bytes);
+    }
     out.capacity =
         runtime::resolve_context_capacity(policy, budget, available, available_host_bytes,
                                           NINFER_SHARED_PHYSICAL_MEMORY != 0, control_owner);

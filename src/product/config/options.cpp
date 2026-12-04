@@ -388,6 +388,11 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::LinearStateDtype:
             engine.linear_state_dtype = linear_state_dtype_from_option(string());
             break;
+        case Field::PlePlacement:
+            engine.ple_placement = string() == "host"   ? PlePlacement::Host
+                                   : string() == "disk" ? PlePlacement::Disk
+                                                        : PlePlacement::Auto;
+            break;
         case Field::ContextCapacity:
             if (const auto* capacity = std::get_if<std::uint64_t>(&value)) {
                 engine.context_capacity = ContextCapacityPolicy::explicit_capacity(*capacity);

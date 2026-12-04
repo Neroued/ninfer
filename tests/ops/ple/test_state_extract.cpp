@@ -14,12 +14,12 @@ using namespace ninfer::test::ple;
 
 namespace {
 int run(DeviceContext& device, int batch, int layout, bool inplace, bool sliced,
-        bool masked = false) {
+        bool masked = false, int D = ple::D) {
     constexpr int capacity = 19;
     const int slots        = batch + 3;
-    Words source({D, 9, slots}, layout == 1, history_strides(slots, layout));
-    Words destination({D, 9, batch + 1}, layout == 1, history_strides(batch + 1, layout));
-    Words records({D, capacity, batch}, layout == 1, column_strides(capacity, batch, layout));
+    Words source({D, 9, slots}, layout == 1, history_strides(slots, layout, D));
+    Words destination({D, 9, batch + 1}, layout == 1, history_strides(batch + 1, layout, D));
+    Words records({D, capacity, batch}, layout == 1, column_strides(capacity, batch, layout, D));
     source.fill(211, 1.f, true);
     destination.fill(223, 1.f, true);
     records.fill(227, 1.f, true);
@@ -131,13 +131,13 @@ int ragged_validation() {
 }
 
 int ragged_extract(int layout, std::vector<int> source, std::vector<int> destination, bool graph,
-                   std::vector<int> lengths = {1, 2, 8, 9, 10, 65}) {
+                   std::vector<int> lengths = {1, 2, 8, 9, 10, 65}, int D = ple::D) {
     RaggedFixture ragged(std::move(lengths));
     constexpr int slots = 13;
     const int rows = ragged.segments(), n = ragged.tokens();
     const bool inplace = source == destination;
-    Words history({D, 9, slots}, layout == 1, history_strides(slots, layout == 1)),
-        values({D, n}, layout == 1, column_strides(n, 1, layout));
+    Words history({D, 9, slots}, layout == 1, history_strides(slots, layout == 1, D)),
+        values({D, n}, layout == 1, column_strides(n, 1, layout, D));
     auto& device = cuda_environment().context;
     DeviceBuffer src(device.device(), rows * sizeof(std::int64_t));
     DeviceBuffer dst(device.device(), rows * sizeof(std::int64_t));
@@ -297,6 +297,12 @@ int ragged_extract_grid_slice() {
 } // namespace
 
 void add_ple_state_extract_cases(ninfer::test::OpSuite& suite) {
+    suite.add("ple_state_extract/h2048/masked",
+              [] { return run(cuda_environment().context, 7, 0, true, false, true, 8192); });
+    suite.add("ple_state_extract/h2048/ragged", [] {
+        return ragged_extract(1, {3, 1, 6, 0, 7, 9}, {3, 4, 6, 2, 8, 9}, true, {1, 2, 8, 9, 10, 65},
+                              8192);
+    });
     suite.add("ple_state_extract/ragged/contract", ragged_validation);
     suite.add("ple_state_extract/ragged/shared_storage", ragged_shared_storage);
     suite.add("ple_state_extract/ragged/grid_slice", ragged_extract_grid_slice,

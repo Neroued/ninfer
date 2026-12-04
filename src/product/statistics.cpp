@@ -1,4 +1,5 @@
 #include "product/statistics.h"
+#include "product/logging/configuration.h"
 #include "product/speculative_options.h"
 
 #include <nlohmann/json.hpp>
@@ -296,6 +297,9 @@ Json startup_resources_json(const EngineDescription& description, const StartupR
     }
     Json result{{"ranks", std::move(ranks)},
                 {"total_allocations", allocations_json(sum_allocations(snapshot.ranks))}};
+    if (const auto& ple = startup.load.ple)
+        result["ple"] = {{"placement", resolved_ple_placement_name(ple->placement)},
+                         {"table_bytes", ple->table_bytes}};
     if (startup.speculative) {
         const auto& s         = *startup.speculative;
         result["speculative"] = {{"backend", speculative_backend_name(s.backend)},

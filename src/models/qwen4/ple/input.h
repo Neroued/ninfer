@@ -40,7 +40,7 @@ struct InputWindow {
     std::span<const std::uint32_t> segment_offsets{};
 };
 
-// Ready BF16 [2560,T,P] words, dimension zero fastest; inactive columns are exact +0.
+// Ready BF16 [H,T,P] words, dimension zero fastest; inactive columns are exact +0.
 // Borrows a sealed producer window. No writer may alter it through its last consumer.
 // This view does not own a readiness event or extend the producer's lifetime.
 struct HostEmbedding {

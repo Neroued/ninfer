@@ -1,5 +1,5 @@
 #include "models/qwen4/ple/upload.h"
-#include "models/qwen4/ple/disk/prepare.h"
+#include "models/qwen4/ple/prepare.h"
 #include "artifact/materializer.h"
 #include "core/buffer.h"
 #include "core/decode_graph.h"
@@ -107,13 +107,13 @@ void run(const Options& o) {
 
     DeviceContext context;
     const auto positions = o.batch * o.tokens;
-    UploadSlots uploads(context, positions, 2);
-    disk::PrepareService service(table, eos,
-                                 {.max_positions = positions,
-                                  .max_rows      = o.batch,
-                                  .io_depth      = 128,
-                                  .cache_bytes   = std::size_t(o.cache_mib) * 1024 * 1024},
-                                 uploads.host_slots());
+    UploadSlots uploads(context, positions, 2, table.parameters().row);
+    PrepareService service(table, eos,
+                           {.max_positions = positions,
+                            .max_rows      = o.batch,
+                            .io_depth      = 128,
+                            .cache_bytes   = std::size_t(o.cache_mib) * 1024 * 1024},
+                           uploads.host_slots());
     const auto memory = uploads.memory();
     std::cerr << "device=" << context.properties().name
               << " ordinary_host=" << memory.ordinary_host_bytes + service.memory_bytes()
@@ -195,7 +195,7 @@ void run(const Options& o) {
         until([&] {
             const auto state = service.poll(*ticket);
             if (state.error) std::rethrow_exception(state.error);
-            return state.status == disk::PrepareStatus::HostReady;
+            return state.status == PrepareStatus::HostReady;
         });
         const auto host_ready = Clock::now();
         uploads.upload(service.embedding(*ticket), context.transfer_view());

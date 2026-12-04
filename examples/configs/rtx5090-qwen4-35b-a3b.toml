@@ -1,8 +1,8 @@
 # rtx5090-qwen4-35b-a3b: CLI/Serve deployment example.
 # Set model.path to your qwen4_35b_a3b.ninfer artifact before use.
-# Requires an artifact containing Text, Vision, MTP and the optimized Q4 proposal head.
+# Requires an artifact containing Text, Vision and DFlash2 (MTP and the optimized Q4 proposal head are also supported).
 # The 10M-row NF4 PLE table (10.7 GiB) automatically resides in Host RAM (ple_placement = "auto"),
-# leaving ~7-10 GiB of VRAM for the shared FP8 KV/State Context pool on a 32 GiB RTX 5090.
+# leaving ~8 GiB of VRAM for the shared FP8 KV/State Context pool on a 32 GiB RTX 5090.
 
 [model]
 path = "/srv/models/qwen4_35b_a3b.ninfer"
@@ -20,9 +20,9 @@ prefill_chunk = 4096
 cuda_graph = true
 
 [speculative]
-backend = "mtp"
-draft_tokens = 3
-proposal_head = "optimized"
+backend = "dflash2"
+draft_tokens = 7
+proposal_head = "full"
 
 [vision]
 memory_budget = "1GiB"

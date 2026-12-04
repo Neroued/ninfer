@@ -1504,7 +1504,8 @@ constexpr std::array<std::array<std::uint32_t, 512>, 48> kFlashNextExpertPriorit
 
 std::span<const std::uint32_t> default_expert_priority(const TextConfig& config,
                                                        std::size_t layer) {
-    const auto& moe = config.moe;
+    if (!config.is_moe()) return {};
+    const auto& moe = config.moe_ffn();
     if (config.hidden != 2560 || config.layers.size() != kFlashNextExpertPriority.size() ||
         moe.experts != 512 || moe.top_k != 10 || moe.intermediate != 640 ||
         moe.shared_intermediate != 640 || layer >= kFlashNextExpertPriority.size())

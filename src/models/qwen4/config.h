@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <optional>
 #include <vector>
+#include <variant>
 
 namespace ninfer::artifact {
 struct Directory;
@@ -32,8 +33,11 @@ struct HcConfig {
     std::uint32_t streams, lowrank;
 };
 
+enum class GdnOutputGate { Sigmoid, Silu };
+
 struct GdnConfig {
     std::uint32_t key_heads, value_heads, key_dim, value_dim, conv_width;
+    GdnOutputGate output_gate_type;
 
     [[nodiscard]] std::uint64_t key_width() const { return std::uint64_t(key_heads) * key_dim; }
 
@@ -67,13 +71,16 @@ struct QsaConfig {
     }
 };
 
+struct DenseFfnConfig {
+    std::uint32_t intermediate;
+};
+
 struct MoeConfig {
     std::uint32_t experts, top_k, intermediate, shared_intermediate;
 };
 
 struct PleConfig {
     std::uint32_t layer, shards, rows_per_shard;
-    std::int32_t eos;
     std::uint32_t embedding, ngram_size, heads_per_ngram, row_width, conv_width, dilation;
 
     [[nodiscard]] std::uint64_t history_columns() const {
@@ -87,8 +94,18 @@ struct TextConfig {
     HcConfig hc;
     GdnConfig gdn;
     QsaConfig qsa;
-    MoeConfig moe;
-    PleConfig ple;
+    std::variant<DenseFfnConfig, MoeConfig> ffn;
+    std::int32_t eos = 0;
+    std::optional<PleConfig> ple;
+
+    [[nodiscard]] bool is_moe() const { return std::holds_alternative<MoeConfig>(ffn); }
+
+    [[nodiscard]] const DenseFfnConfig& dense_ffn() const { return std::get<DenseFfnConfig>(ffn); }
+
+    [[nodiscard]] const MoeConfig& moe_ffn() const { return std::get<MoeConfig>(ffn); }
+
+    [[nodiscard]] std::uint32_t sp_start_layer() const { return ple ? ple->layer : 0; }
+
     std::vector<LayerConfig> layers;
     std::uint32_t gdn_layers = 0, qsa_layers = 0;
 

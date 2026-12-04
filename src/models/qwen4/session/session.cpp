@@ -9,8 +9,13 @@ SessionImpl::SessionImpl(std::shared_ptr<const ModelDefinition> model, SessionPl
     : definition(std::move(model)), plan(std::move(prepared)),
       cost_model({definition ? definition->options().speculative : SpeculativeBackend::None,
                   plan.shape.draft_tokens, 1,
-                  definition ? definition->config().text.moe.experts : 0,
-                  definition ? definition->config().text.moe.top_k : 0, 0}),
+                  definition && definition->config().text.is_moe()
+                      ? definition->config().text.moe_ffn().experts
+                      : 0,
+                  definition && definition->config().text.is_moe()
+                      ? definition->config().text.moe_ffn().top_k
+                      : 0,
+                  0}),
       shape(plan.shape), directory(plan.context),
       recovery_metadata(directory.metadata_budget(),
                         shape.purpose == EnginePurpose::Generation ? shape.max_concurrency : 0,
@@ -236,6 +241,7 @@ WorkRow SessionImpl::work_row(const Sequence& s, std::uint32_t tokens) const {
     row.mtp_frontier      = m.mtp_frontier.value_or(0);
     row.rope_delta        = m.rope_delta;
     row.ple_raw_tail      = m.ple_raw_tail;
+    row.retain_sample     = s.request->summary.publish_continuation;
     row.sampling          = s.request->sampling;
     row.sampling_position = m.main_frontier;
     const auto start      = m.main_frontier;
@@ -279,8 +285,9 @@ ContinuationMetadata SessionImpl::prepare_commit(Sequence& s, const WorkRow& row
     const auto tokens = inputs.size();
     auto metadata     = s.continuation.metadata;
     if (tokens) {
-        metadata.ple_raw_tail = {tokens > 1 ? inputs[tokens - 2] : metadata.ple_raw_tail[1],
-                                 inputs[tokens - 1]};
+        if (metadata.ple_raw_tail)
+            *metadata.ple_raw_tail = {tokens > 1 ? inputs[tokens - 2] : (*metadata.ple_raw_tail)[1],
+                                      inputs[tokens - 1]};
         metadata.main_frontier = row.main_frontier + tokens;
         if (pool_count() > 1) metadata.mtp_frontier = mtp_history_frontier(metadata.main_frontier);
     }

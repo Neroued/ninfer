@@ -52,7 +52,7 @@ public:
     BlockParameters block(const BlockWeights& w, const BlockProfile& profile) const {
         BlockParameters out;
         out.attention_hc = hc(w.attention_hc);
-        out.moe_hc       = hc(w.moe_hc);
+        out.ffn_hc       = hc(w.ffn_hc);
         if (const auto* g = std::get_if<GdnWeights>(&w.mixer)) {
             out.mixer = GdnParameters{
                 projection({g->query, g->key, g->value, g->z}),
@@ -75,19 +75,27 @@ public:
             p.output  = linear({q.output});
             out.mixer = std::move(p);
         }
-        const auto& m                  = w.moe;
-        out.moe.profile                = profile.moe.math;
-        out.moe.bank                   = m.bank;
-        out.moe.activation_calibration = profile.moe.activation_calibration;
-        out.moe.control                = linear({m.router, m.shared_score}).weight;
-        out.moe.shared = {linear({m.shared_gate, m.shared_up}), linear({m.shared_down})};
+        if (const auto* dense = std::get_if<DenseWeights>(&w.ffn)) {
+            out.ffn = ops::SwiGLUWeights{ops::prepare_linear_swiglu_weight(
+                                             model_.input(dense->gate), model_.input(dense->up)),
+                                         linear({dense->down})};
+            return out;
+        }
+        const auto& m                 = std::get<MoeWeights>(w.ffn);
+        auto& expert                  = out.ffn.emplace<moe::Parameters>();
+        const auto& desc              = std::get<MoeProfile>(profile.ffn);
+        expert.profile                = desc.math;
+        expert.bank                   = m.bank;
+        expert.activation_calibration = desc.activation_calibration;
+        expert.control                = linear({m.router, m.shared_score}).weight;
+        expert.shared = {linear({m.shared_gate, m.shared_up}), linear({m.shared_down})};
         if (const auto* bank = model_.resident_experts(m.bank)) {
-            out.moe.resident = bank->view();
-            out.moe.subset   = bank->subset();
+            expert.resident = bank->view();
+            expert.subset   = bank->subset();
         } else {
             const auto& source = model_.expert_banks()[m.bank.index];
             if (source.gate_up.parent->device.type() == DeviceType::CUDA)
-                out.moe.resident = device_expert_bank(source.gate_up, source.down);
+                expert.resident = device_expert_bank(source.gate_up, source.down);
         }
         return out;
     }
@@ -107,11 +115,13 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
     text.final_hc  = p.final_hc(w.text.final_hc);
     for (std::size_t i = 0; i < w.text.layers.size(); ++i)
         text.layers.push_back(p.block(w.text.layers[i], this->profile->text.layers.at(i)));
-    const auto& ple = w.text.ple;
-    text.ple        = {p.linear({ple.key, ple.value}),
-                       {p.hc_norm(ple.norm_key), p.hc_norm(ple.norm_query), p.hc_norm(ple.norm_conv),
-                        this->profile->config.text.norm_epsilon},
-                       p.tensor(ple.convolution)};
+    if (w.text.ple) {
+        const auto& ple = *w.text.ple;
+        text.ple        = {p.linear({ple.key, ple.value}),
+                           {p.hc_norm(ple.norm_key), p.hc_norm(ple.norm_query), p.hc_norm(ple.norm_conv),
+                            this->profile->config.text.norm_epsilon},
+                           p.tensor(ple.convolution)};
+    }
     if (w.mtp) {
         const auto& m = *w.mtp;
         mtp           = {native_weight(model.weight(m.embedding).view),

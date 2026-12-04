@@ -30,11 +30,12 @@ PersistentLayout persistent(const execution::ModelProfile& p, const EngineOption
 
 std::shared_ptr<const moe::Plan> describe_moe_plan(const execution::ModelProfile& p,
                                                    const MoeOptions& o) {
+    if (!p.config.text.is_moe()) return nullptr;
     if (o.expert_priority && o.expert_priority->size() != p.text.layers.size())
         throw std::invalid_argument("expert priority must cover every Main layer");
     std::vector<moe::LayerSpec> layers;
     for (std::size_t i = 0; i < p.text.layers.size(); ++i) {
-        const auto& m = p.text.layers[i].moe;
+        const auto& m = std::get<execution::MoeProfile>(p.text.layers[i].ffn);
         moe::LayerSpec layer{m.bank, m.math, ops::MoeEpilogue::Write, {}, {64, 15}};
         if (o.expert_priority)
             layer.priority = (*o.expert_priority)[i];
@@ -69,7 +70,7 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
         (o.max_concurrency != 1 || o.enable_vision ||
          o.speculative.backend != SpeculativeBackend::None))
         throw std::invalid_argument("scoring requires normalized single-lane text options");
-    if (!o.prefill_chunk) o.prefill_chunk = 4096;
+    if (!o.prefill_chunk) o.prefill_chunk = profile.config.text.is_moe() ? 4096 : 1024;
     if (o.prefill_chunk % 128)
         throw std::invalid_argument("prefill chunk must be a multiple of 128");
     o.prefill_chunk = std::min(o.prefill_chunk, o.max_context);
@@ -79,29 +80,40 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
 ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profile,
                             ple::disk::TableGeometry table, const EngineOptions& o,
                             std::shared_ptr<const BatchExecutionPlan> batches,
-                            DeviceContext& device, const moe::Plan* schedule) {
+                            DeviceContext& device, const moe::Plan* schedule,
+                            bool graph_probe = false) {
     ExecutionPlan out;
     if (!batches || batches->resident_capacity() != o.max_concurrency ||
         batches->attention_owners() != 1)
         throw std::invalid_argument("Qwen4 batch plan differs from execution configuration");
-    out.batches = std::move(batches);
-    out.profile = std::move(profile);
-    out.shape   = describe_execution_shape(*out.profile, o);
+    out.graph_probe = graph_probe;
+    out.batches     = std::move(batches);
+    out.profile     = std::move(profile);
+    out.shape       = describe_execution_shape(*out.profile, o);
     if (out.shape.cuda_graph)
         out.decode_routes = std::make_shared<const speculative::DecodeGraphRoutes>(
             *out.batches, o.speculative.backend, out.shape.draft_tokens);
-    out.persistent        = persistent(*out.profile, o);
-    out.workspace         = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
-                                                      device.multiprocessor_count(), schedule);
-    out.ple.max_rows      = o.max_concurrency;
-    out.ple.max_positions = dimension(std::max<std::uint64_t>(
-        o.prefill_chunk, std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1)));
-    if (out.profile->ple_placement != ple::Placement::Device) {
-        const ple::RowGeometry row{out.profile->config.text.ple.row_width};
-        out.ple_upload        = ple::UploadSlots::memory(out.ple.max_positions, 2, row);
-        out.ple_prepare_bytes = out.profile->ple_placement == ple::Placement::Host
-                                    ? ple::PrepareService::host_memory_bytes(out.ple, 2)
-                                    : ple::PrepareService::memory_bytes(table, out.ple, 2);
+    out.persistent = persistent(*out.profile, o);
+    out.workspace  = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
+                                               device.multiprocessor_count(), schedule);
+    if (out.profile->config.text.ple) {
+        auto& ple         = out.ple.emplace();
+        ple.max_rows      = o.max_concurrency;
+        ple.max_positions = out.persistent.buffers.batch.max_positions;
+    }
+    const bool handoff = out.ple && out.profile->ple_placement != ple::Placement::Device;
+    if (handoff) {
+        const ple::RowGeometry row{out.profile->config.text.ple->row_width};
+        if (graph_probe) {
+            out.ple->max_positions =
+                dimension(std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1));
+            out.ple_upload.device_bytes = 2 * row.embedding_bytes() * out.ple->max_positions;
+        } else {
+            out.ple_upload        = ple::UploadSlots::memory(out.ple->max_positions, 2, row);
+            out.ple_prepare_bytes = out.profile->ple_placement == ple::Placement::Host
+                                        ? ple::PrepareService::host_memory_bytes(*out.ple, 2)
+                                        : ple::PrepareService::memory_bytes(table, *out.ple, 2);
+        }
     }
     if (out.profile->local.size > 1 && o.context_cache.host_capacity_bytes.value_or(0)) {
         throw std::invalid_argument("Qwen4 distributed context uses device-resident storage");
@@ -112,10 +124,10 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
             : context::host_context_capacity(o.context_cache.host_capacity_bytes,
                                              out.persistent.state.images.image_bytes);
     out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
-    if (out.persistent.buffers.mtp && out.profile->ple_placement != ple::Placement::Device)
+    if (out.persistent.buffers.mtp && handoff)
         out.pinned_ple_handoff_bytes =
             2ULL * o.speculative.draft_tokens * o.max_concurrency * sizeof(TokenId);
-    if (out.persistent.buffers.mtp && out.profile->ple_placement == ple::Placement::Device)
+    if (out.persistent.buffers.mtp && !handoff)
         out.pinned_draft_bytes =
             (o.speculative.draft_tokens + 1) * o.max_concurrency * sizeof(TokenId);
     if (out.persistent.buffers.sampled_ids) {
@@ -254,8 +266,9 @@ std::optional<ExecutionPlan> plan_execution(
         if (required > available) return {};
         const auto geometries =
             moe::decode_geometries(*out.batches, o.speculative.draft_tokens + 1);
-        out.moe = prototype->resolve(available - required, out.ple.max_positions, geometries,
-                                     o.moe.cpu_workers);
+        out.moe =
+            prototype->resolve(available - required, out.persistent.buffers.batch.max_positions,
+                               geometries, o.moe.cpu_workers);
         if (!out.moe) return {};
         out.workspace = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
                                                   device.multiprocessor_count(), out.moe.get());
@@ -289,10 +302,9 @@ ExecutionPlan plan_graph_probe(std::shared_ptr<const execution::ModelProfile> pr
                                GraphProbeBacking backing) {
     auto o                              = options(*profile, supplied);
     o.context_cache.host_capacity_bytes = 0;
-    auto plan =
-        physical_plan(std::move(profile), table, o, std::move(batches), device, schedule.get());
+    auto plan           = physical_plan(std::move(profile), table, o, std::move(batches), device,
+                                        schedule.get(), true);
     plan.moe            = std::move(schedule);
-    plan.graph_probe    = true;
     auto budget         = capacity_plan(plan, o);
     const auto geometry = describe_context_pool(budget.records);
     std::vector<RecordRequest> records;

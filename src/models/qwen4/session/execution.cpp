@@ -21,9 +21,10 @@ void submit(detail::SessionImpl& session, runtime::ExecutionReservation reservat
 
 std::optional<PlePrefetch> prefetch(const detail::SessionImpl& p, const detail::Sequence& s,
                                     std::uint32_t begin, std::uint32_t limit) {
+    if (!p.definition->config().text.ple) return {};
     const auto end = p.window_end(s, begin, limit);
     if (end == begin) return {};
-    const auto eos = p.definition->config().text.ple.eos;
+    const auto eos = p.definition->config().text.eos;
     std::vector<TokenId> tokens;
     s.ledger.copy(begin, end, tokens);
     return PlePrefetch{p.member(s),

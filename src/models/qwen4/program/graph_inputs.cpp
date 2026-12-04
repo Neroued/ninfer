@@ -58,10 +58,7 @@ void GraphInputs::prepare() {
             tables.publish(b, 0, {offsets, capacity}, staging, owner_.cuda);
         }
     }
-    for (std::uint32_t slot = 0; r.ple_upload && slot < 2; ++slot) {
-        auto embedding = r.ple_upload->device_slot(slot, r.plan.ple.max_positions, 1);
-        CUDA_CHECK(cudaMemsetAsync(embedding.data, 0, embedding.bytes(), owner_.cuda.stream()));
-    }
+    owner_.ple_driver.prepare_graph_inputs();
     const auto& buffers = r.buffers();
     if (buffers.mtp) {
         for (const auto* region :
@@ -116,7 +113,7 @@ void GraphInputs::batch(execution::BatchView call, std::uint32_t visible) {
     const auto live  = visible ? owner_.resources.plan.batches->minimum_rows(b) : 0U;
     const auto valid = std::min<std::uint32_t>(t, visible);
     const auto base  = visible - valid;
-    std::vector<std::int32_t> ids(t * b, owner_.parameters.profile->config.text.ple.eos);
+    std::vector<std::int32_t> ids(t * b, owner_.parameters.profile->config.text.eos);
     std::vector<std::int32_t> positions(t * b), rope(t * b * 3), rows(b, -1), bases(b);
     std::vector<std::int64_t> state(b, -1);
     std::vector<std::int32_t> live_rows(b), counts(b), offsets(b, -1);
@@ -162,17 +159,17 @@ void GraphInputs::batch(execution::BatchView call, std::uint32_t visible) {
                                sampling_positions, owner_.cuda);
     write_values<std::int32_t>(
         owner_.resources.tensor(buffers.anchors).slice(0, 0, b),
-        std::vector<std::int32_t>(b, owner_.parameters.profile->config.text.ple.eos), owner_.cuda);
+        std::vector<std::int32_t>(b, owner_.parameters.profile->config.text.eos), owner_.cuda);
     if (buffers.mtp)
         write_values<std::int32_t>(owner_.resources.tensor(buffers.mtp->extents).slice(0, 0, b),
                                    extents, owner_.cuda);
+    if (!io.raw_tail) return;
     write_values<std::int32_t>(
-        owner_.resources.packed(io.raw_tail, {2, b}),
-        std::vector<std::int32_t>(2 * b, owner_.parameters.profile->config.text.ple.eos),
-        owner_.cuda);
+        owner_.resources.packed(*io.raw_tail, {2, b}),
+        std::vector<std::int32_t>(2 * b, owner_.parameters.profile->config.text.eos), owner_.cuda);
     std::vector<std::int64_t> tail_offsets(b, -1);
     for (std::uint32_t row = 0; row < live; ++row) tail_offsets[row] = row * 2 * sizeof(TokenId);
-    write_values<std::int64_t>(owner_.resources.tensor(io.raw_tail_offsets).slice(0, 0, b),
+    write_values<std::int64_t>(owner_.resources.tensor(*io.raw_tail_offsets).slice(0, 0, b),
                                tail_offsets, owner_.cuda);
 }
 

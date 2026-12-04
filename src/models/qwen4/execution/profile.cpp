@@ -48,7 +48,7 @@ public:
     BlockProfile block(const BlockWeights& w) const {
         BlockProfile out;
         out.attention_hc = hc(w.attention_hc);
-        out.moe_hc       = hc(w.moe_hc);
+        out.ffn_hc       = hc(w.ffn_hc);
         if (const auto* g = std::get_if<GdnWeights>(&w.mixer)) {
             out.mixer = GdnProfile{
                 projection({g->query, g->key, g->value, g->z}),
@@ -75,24 +75,28 @@ public:
             (void)qsa_projection_workspace_bytes(profile, 1, 1);
             out.mixer = profile;
         }
-        const auto& m    = w.moe;
+        if (const auto* dense = std::get_if<DenseWeights>(&w.ffn)) {
+            out.ffn = DenseFfnProfile{linear({dense->gate, dense->up}), linear({dense->down})};
+            return out;
+        }
+        const auto& m    = std::get<MoeWeights>(w.ffn);
         const auto& bank = source_.expert_banks()[m.bank.index];
         ops::ExpertInputUsage gu, down;
         gu.include(input(m.gate));
         gu.include(input(m.up));
         down.include(input(m.down));
-        const auto routed =
-            experts_.empty()
-                ? ops::routed_swiglu_profile(bank.gate_up.layout, bank.down.layout,
-                                             source_.config().text.moe.top_k, gu.policy(),
-                                             down.policy())
-                : moe::describe_experts(experts_[m.bank.index], source_.config().text.moe.top_k,
-                                        gu.policy(), down.policy());
-        out.moe = {
-            {routed,
-             ops::swiglu_profile(linear({m.shared_gate, m.shared_up}), linear({m.shared_down}))},
+        const auto routed = experts_.empty()
+                                ? ops::routed_swiglu_profile(bank.gate_up.layout, bank.down.layout,
+                                                             source_.config().text.moe_ffn().top_k,
+                                                             gu.policy(), down.policy())
+                                : moe::describe_experts(experts_[m.bank.index],
+                                                        source_.config().text.moe_ffn().top_k,
+                                                        gu.policy(), down.policy());
+        out.ffn           = MoeProfile{
+                      {routed,
+                       ops::swiglu_profile(linear({m.shared_gate, m.shared_up}), linear({m.shared_down}))},
             m.bank,
-            {gu.calibration(routed.ffn.gate_up_type), down.calibration(routed.ffn.down_type)},
+                      {gu.calibration(routed.ffn.gate_up_type), down.calibration(routed.ffn.down_type)},
             experts_.empty() ? ops::ExpertSubsetKind::All : experts_[m.bank.index].subset};
         return out;
     }
@@ -128,8 +132,8 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
     const auto& w = source.weights();
     for (const auto& layer : w.text.layers) out->text.layers.push_back(d.block(layer));
     out->text.final_hc = d.final_hc(w.text.final_hc);
-    out->text.ple      = d.linear({w.text.ple.key, w.text.ple.value});
-    out->text.head     = d.linear({w.text.head});
+    if (w.text.ple) out->text.ple = d.linear({w.text.ple->key, w.text.ple->value});
+    out->text.head = d.linear({w.text.head});
     if (w.mtp) {
         const auto& m = *w.mtp;
         out->mtp      = {d.linear({m.fc_embedding}), d.linear({m.fc_hidden}), d.linear({m.head}),

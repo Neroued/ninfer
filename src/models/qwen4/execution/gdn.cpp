@@ -97,9 +97,12 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
             q, k, v, b.g.view({vh, 1, batch.batch}), b.beta.view({vh, 1, batch.batch}), scale, true,
             before.recurrent, after.recurrent, batch.valid_columns, recurrent, cuda);
     }
-    auto normalized = b.normalized.view({vd, vh, m});
-    ops::sigmoid_gated_rmsnorm(b.recurrent.view({vd, vh, m}), p.norm, b.z.view({vd, vh, m}),
-                               epsilon, normalized, cuda);
+    auto normalized       = b.normalized.view({vd, vh, m});
+    const auto gated_norm = c.output_gate_type == GdnOutputGate::Sigmoid
+                                ? ops::sigmoid_gated_rmsnorm
+                                : ops::silu_gated_rmsnorm;
+    gated_norm(b.recurrent.view({vd, vh, m}), p.norm, b.z.view({vd, vh, m}), epsilon, normalized,
+               cuda);
     ops::linear(b.normalized, p.output.weight, output, p.output.policy, arena, cuda);
 }
 

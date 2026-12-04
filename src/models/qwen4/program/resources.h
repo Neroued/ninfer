@@ -29,15 +29,11 @@ public:
 
     [[nodiscard]] MemorySpan sampling_ingress() { return sampling_.span(); }
 
-    [[nodiscard]] MemorySpan ple_handoff() { return ple_handoff_.span(); }
-
     [[nodiscard]] MemorySpan compute_aux() { return compute_aux_.span(); }
 
     [[nodiscard]] MemorySpan context_counts() { return context_counts_.span(); }
 
     [[nodiscard]] MemorySpan workspace_storage() { return workspace_.span(); }
-
-    [[nodiscard]] CudaExecutionView ple_transfer() const { return ple_transfer_; }
 
     void synchronize() const;
 
@@ -79,10 +75,8 @@ private:
     std::vector<Replay> replay_widths_;
     std::uint32_t selected_rows_ = 0;
     DeviceBuffer context_, persistent_, workspace_;
-    PinnedHostBuffer ingress_, egress_, sampling_, ple_handoff_, compute_aux_, context_counts_;
+    PinnedHostBuffer ingress_, egress_, sampling_, compute_aux_, context_counts_;
     PinnedHostBuffer host_context_;
-    CudaStream ple_stream_;
-    CudaExecutionView ple_transfer_;
 public:
     std::optional<vision::Storage> vision;
     MemoryArena workspace;
@@ -91,7 +85,5 @@ public:
     std::unique_ptr<context::ContextStorage> context;
     std::unique_ptr<context::ContextMigration> compute_actions, context_actions;
     std::unique_ptr<moe::Schedule> experts;
-    std::unique_ptr<ple::UploadSlots> ple_upload;
-    std::unique_ptr<ple::PrepareService> ple_prepare;
 };
 } // namespace ninfer::models::qwen4

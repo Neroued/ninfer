@@ -8,7 +8,7 @@ namespace ninfer::models::qwen4 {
 
 struct RankPlan {
     std::uint32_t rank = 0, size = 1, ep_size = 1;
-    ple::Placement ple_placement = ple::Placement::Disk;
+    std::optional<ple::Placement> ple_placement;
     IndexRange gdn_keys, gdn_values, qsa_queries, qsa_kv, vocabulary, ple_shards;
     std::uint32_t shared_intermediate = 0;
     std::vector<ParameterAssembly> assemblies;

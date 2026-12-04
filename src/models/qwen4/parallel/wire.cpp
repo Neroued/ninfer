@@ -23,7 +23,8 @@ void encode_rank_load(Encoder& out, const RankLoadRequest& request) {
     out.u32(p.rank);
     out.u32(p.size);
     out.u32(p.ep_size);
-    out.u8(static_cast<std::uint8_t>(p.ple_placement));
+    out.boolean(p.ple_placement.has_value());
+    if (p.ple_placement) out.u8(static_cast<std::uint8_t>(*p.ple_placement));
     for (auto r : {p.gdn_keys, p.gdn_values, p.qsa_queries, p.qsa_kv, p.vocabulary, p.ple_shards})
         range(out, r);
     out.u32(p.shared_intermediate);
@@ -39,11 +40,11 @@ RankLoadRequest decode_rank_load(Decoder& in) {
     RankLoadRequest request;
     const auto artifact = in.raw(request.artifact.size());
     std::copy(artifact.begin(), artifact.end(), request.artifact.begin());
-    auto& p                        = request.rank;
-    p.rank                         = in.u32();
-    p.size                         = in.u32();
-    p.ep_size                      = in.u32();
-    p.ple_placement                = static_cast<ple::Placement>(in.u8());
+    auto& p   = request.rank;
+    p.rank    = in.u32();
+    p.size    = in.u32();
+    p.ep_size = in.u32();
+    if (in.boolean()) p.ple_placement = static_cast<ple::Placement>(in.u8());
     p.gdn_keys                     = range(in);
     p.gdn_values                   = range(in);
     p.qsa_queries                  = range(in);
@@ -84,7 +85,7 @@ void encode(Encoder& out, const RankExecutionDescription& r) {
 
 RankExecutionDescription decode_rank_execution(Decoder& in) {
     RankExecutionDescription r;
-    auto& p   = r.session;
+    auto& p       = r.session;
     p.shape       = {in.u32(),
                      in.u32(),
                      in.u32(),
@@ -97,12 +98,12 @@ RankExecutionDescription decode_rank_execution(Decoder& in) {
                      static_cast<SpeculativeLengthPolicy>(in.u8()),
                      static_cast<LinearStateDType>(in.u8())};
     p.decode_path = static_cast<ExecutionPath>(in.u8());
-    p.batches = std::make_shared<const BatchExecutionPlan>(decode_batch_execution_spec(in));
+    p.batches     = std::make_shared<const BatchExecutionPlan>(decode_batch_execution_spec(in));
     if (p.shape.cuda_graph)
         p.decode_routes = std::make_shared<const speculative::DecodeGraphRoutes>(
             *p.batches, p.shape.draft_tokens ? SpeculativeBackend::Mtp : SpeculativeBackend::None,
             p.shape.draft_tokens);
-    p.context = context::decode_directory(in);
+    p.context             = context::decode_directory(in);
     p.vision_max_features = in.u32();
     p.checkpoint_interval = in.u32();
     r.capacity            = {in.u32(), in.u32()};

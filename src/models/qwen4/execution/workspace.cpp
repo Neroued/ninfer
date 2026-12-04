@@ -1,4 +1,5 @@
 #include "models/qwen4/execution/workspace.h"
+#include "models/qwen4/execution/ffn.h"
 #include "models/common/vocabulary.h"
 #include "core/platform.h"
 #include "ninfer/ops/gdn_control.h"
@@ -52,10 +53,10 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
         scratch(linear(p.mtp->fc_hidden,
                        dimension(std::uint64_t(p.config.text.hc.streams) * minimum),
                        dimension(std::uint64_t(p.config.text.hc.streams) * columns)));
-    } else {
+    } else if (p.text.ple) {
         auto scope = a.scope();
         (void)workspace::ple(a, p.config.text, columns, prefill);
-        scratch(linear(p.text.ple, minimum, columns));
+        scratch(linear(*p.text.ple, minimum, columns));
     }
     const auto layer = [&](const BlockProfile& layer, bool local) {
         const int lo = local ? local_minimum : minimum;
@@ -107,20 +108,22 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
                 scratch(linear(q.output, minimum, columns));
             }
         }
-        scratch(ops::hc_mix_workspace_capacity_bytes(layer.moe_hc, lo, hi));
-        scratch(moe::workspace_bytes(layer.moe.math, ops::MoeEpilogue::Write, minimum, columns,
-                                     layer.moe.subset));
+        scratch(ops::hc_mix_workspace_capacity_bytes(layer.ffn_hc, lo, hi));
+        scratch(feed_forward_workspace_bytes(layer, minimum, columns));
         if (!mtp && offload) {
-            scratch(offload->workspace_bytes(layer.moe.bank, minimum, columns, !prefill));
+            scratch(offload->workspace_bytes(std::get<MoeProfile>(layer.ffn).bank, minimum, columns,
+                                             !prefill));
         }
     };
     if (mtp)
         layer(p.mtp->layer, false);
     else
         for (std::size_t i = 0; i < p.text.layers.size(); ++i)
-            layer(p.text.layers[i], partition.split() && i >= p.config.text.ple.layer);
-    scratch(ops::hc_mix_workspace_capacity_bytes(mtp ? p.mtp->final_hc : p.text.final_hc,
-                                                 local_minimum, partition.count));
+            layer(p.text.layers[i], partition.split() && i >= p.config.text.sp_start_layer());
+    scratch(ops::hc_mix_workspace_capacity_bytes(
+        mtp ? p.mtp->final_hc : p.text.final_hc,
+        prefill && options.purpose != EnginePurpose::CausalScoring ? 1 : local_minimum,
+        partition.count));
     if (!mtp && !prefill && options.purpose == EnginePurpose::Generation)
         scratch(linear(p.text.head, minimum, columns));
     return a.peak_bytes();
@@ -203,21 +206,18 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
         const bool distributed = p.local.size > 1;
         const int vocab        = dimension(p.local.vocabulary);
         if (o.speculative.draft_tokens) {
-            out.finish = std::max(
-                out.finish,
-                Vocabulary::workspace_bytes(vocab, o.max_concurrency, Vocabulary::candidates,
-                                            ops::CandidateFormat::KeysWithLse, distributed));
+            out.finish = std::max(out.finish, Vocabulary::workspace_bytes(
+                                                  vocab, o.max_concurrency, Vocabulary::candidates,
+                                                  ops::CandidateFormat::KeysWithLse, distributed));
             if (p.mtp)
-                out.finish = std::max(
-                    out.finish,
-                    Vocabulary::workspace_bytes(vocab, o.max_concurrency,
-                                                Vocabulary::greedy_candidates,
-                                                ops::CandidateFormat::KeysWithLse, distributed));
+                out.finish = std::max(out.finish,
+                                      Vocabulary::workspace_bytes(
+                                          vocab, o.max_concurrency, Vocabulary::greedy_candidates,
+                                          ops::CandidateFormat::KeysWithLse, distributed));
         }
-        out.finish =
-            std::max(out.finish,
-                     Vocabulary::workspace_bytes(vocab, head_columns, Vocabulary::candidates,
-                                                 ops::CandidateFormat::Keys, distributed));
+        out.finish = std::max(
+            out.finish, Vocabulary::workspace_bytes(vocab, head_columns, Vocabulary::candidates,
+                                                    ops::CandidateFormat::Keys, distributed));
     }
     if (o.purpose == EnginePurpose::CausalScoring) {
         WorkspaceLayoutBuilder a;

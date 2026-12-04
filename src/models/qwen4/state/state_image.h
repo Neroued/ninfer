@@ -15,7 +15,8 @@ struct StateLayout {
     StateImageLayout images;
     LinearAttentionStateLayout gdn;
     QsaTailLayout main_qsa;
-    StateField ple_history, sample_hidden;
+    std::optional<StateField> ple_history;
+    StateField sample_hidden;
     std::optional<StateField> conditioning;
     std::optional<QsaTailLayout> mtp_qsa;
 };

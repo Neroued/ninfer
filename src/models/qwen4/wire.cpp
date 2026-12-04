@@ -91,7 +91,9 @@ void row(Encoder& out, const WorkRow& r, std::uint32_t rank) {
     out.u32(r.main_frontier);
     out.u32(r.mtp_frontier);
     out.i32(r.rope_delta);
-    for (auto value : r.ple_raw_tail) out.i32(value);
+    out.boolean(r.ple_raw_tail.has_value());
+    if (r.ple_raw_tail)
+        for (auto value : *r.ple_raw_tail) out.i32(value);
     integers(out, r.ids);
     out.boolean(r.control_last_token.has_value());
     if (r.control_last_token) out.i32(*r.control_last_token);
@@ -101,6 +103,7 @@ void row(Encoder& out, const WorkRow& r, std::uint32_t rank) {
     out.u32(r.sampling_position);
     out.boolean(r.constrained);
     out.boolean(r.sample);
+    out.boolean(r.retain_sample);
 }
 
 WorkRow row(Decoder& in, std::uint32_t rank) {
@@ -112,7 +115,8 @@ WorkRow row(Decoder& in, std::uint32_t rank) {
     r.main_frontier = in.u32();
     r.mtp_frontier  = in.u32();
     r.rope_delta    = in.i32();
-    for (auto& value : r.ple_raw_tail) value = in.i32();
+    if (in.boolean())
+        for (auto& value : r.ple_raw_tail.emplace()) value = in.i32();
     r.ids = integers<TokenId>(in);
     if (in.boolean()) r.control_last_token = in.i32();
     r.rope_positions = integers<std::int32_t>(in);
@@ -121,6 +125,7 @@ WorkRow row(Decoder& in, std::uint32_t rank) {
     r.sampling_position = in.u32();
     r.constrained       = in.boolean();
     r.sample            = in.boolean();
+    r.retain_sample     = in.boolean();
     return r;
 }
 

@@ -12,25 +12,7 @@ from tools.artifact.schema import ResourceSpec, TensorSpec
 from tools.artifact.writer import ArtifactWriter
 
 
-def fixture(path):
-    h, vocab = 128, 257
-    config = dict(
-        architectures=["Qwen4MoeForCausalLM"], model_type="qwen4_moe_text",
-        hidden_act="silu", output_gate_type="sigmoid", tie_word_embeddings=False,
-        attention_bias=False, mamba_ssm_dtype="float32", norm_topk_prob=True,
-        hidden_size=h, vocab_size=vocab, max_position_embeddings=128, rms_norm_eps=1e-6,
-        hc_count=1, hc_lowrank=8, linear_num_key_heads=1, linear_num_value_heads=1,
-        linear_key_head_dim=2, linear_value_head_dim=2, linear_conv_kernel_dim=4,
-        num_attention_heads=1, num_key_value_heads=1, head_dim=2, indexer_n_heads=1,
-        indexer_kv_heads=1, indexer_head_dim=2, indexer_compress_ratio=4, indexer_budget=16,
-        num_experts=1, num_experts_per_tok=1, moe_intermediate_size=h,
-        shared_expert_intermediate_size=h, num_hidden_layers=1,
-        layer_types=["indexed_attention"], ple_layer_ids=[0], ple_shard_shape=[16, 160],
-        eos_token_id=256, split_ngram_parts=1, ple_embed_dim=2560, ngram_size=3,
-        heads_per_ngram=8, ple_conv_kernel_size=4, ple_conv_dilation=1,
-        rope_parameters=dict(rope_type="default", rope_theta=10000, partial_rotary_factor=1,
-                             mrope_interleaved=True, mrope_section=[1, 0, 0]),
-    )
+def text_resources():
     visible = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     other = iter(range(256, 512))
     alphabet = {chr(i if i in visible else next(other)): i for i in range(256)}
@@ -50,18 +32,42 @@ def fixture(path):
         added_tokens=[dict(id=256, content="<eos>", single_word=False, lstrip=False,
                            rstrip=False, normalized=False, special=True)],
     )
-    resources = {
+    return {
         "tokenizer.json": json.dumps(tokenizer).encode(),
         "tokenizer_config.json": b"{}",
         "generation_config.json": b'{"eos_token_id": 256}',
         "chat_template.jinja": b"{{ messages }}",
-        "ple_hash_controls": struct.pack("<35q", 1, 3, 5, *([1] * 16), *range(16)),
     }
+
+
+def fixture(path, legacy=False):
+    h, vocab = 128, 257
+    config = dict(
+        architectures=["Qwen4MoeForCausalLM"], model_type="qwen4_moe_text",
+        hidden_act="silu", output_gate_type="sigmoid", tie_word_embeddings=False,
+        attention_bias=False, mamba_ssm_dtype="float32", norm_topk_prob=True,
+        hidden_size=h, vocab_size=vocab, max_position_embeddings=128, rms_norm_eps=1e-6,
+        hc_count=1, hc_lowrank=8, linear_num_key_heads=1, linear_num_value_heads=1,
+        linear_key_head_dim=2, linear_value_head_dim=2, linear_conv_kernel_dim=4,
+        num_attention_heads=1, num_key_value_heads=1, head_dim=2, indexer_n_heads=1,
+        indexer_kv_heads=1, indexer_head_dim=2, indexer_compress_ratio=4, indexer_budget=16,
+        num_experts=1, num_experts_per_tok=1, moe_intermediate_size=h,
+        shared_expert_intermediate_size=h, num_hidden_layers=1,
+        layer_types=["indexed_attention"], ple_layer_ids=[0], ple_shard_shape=[16, 160],
+        eos_token_id=256, split_ngram_parts=1, ple_embed_dim=2560, ngram_size=3,
+        heads_per_ngram=8, ple_conv_kernel_size=4, ple_conv_dilation=1,
+        rope_parameters=dict(rope_type="default", rope_theta=10000, partial_rotary_factor=1,
+                             mrope_interleaved=True, mrope_section=[1, 0, 0]),
+    )
+    resources = text_resources()
+    resources["ple_hash_controls"] = struct.pack("<35q", 1, 3, 5, *([1] * 16), *range(16))
+    if legacy:
+        config.update(architectures=["Qwen4ExpForCausalLM"], model_type="qwen4_exp_text")
     specs = [ResourceSpec(name, len(value)) for name, value in resources.items()]
     bindings, uses = {}, []
 
-    def weight(name, shape, input_name=None):
-        specs.append(TensorSpec(name, shape, "bf16", "contiguous_le_v1"))
+    def weight(name, shape, input_name=None, fmt="bf16"):
+        specs.append(TensorSpec(name, shape, fmt, "contiguous_le_v1"))
         bindings[name] = {"object": name}
         if input_name:
             use(name, input_name)
@@ -107,13 +113,33 @@ def fixture(path):
     weight(ple + "convolution", (4, h))
     specs.append(TensorSpec("table", (16, 160), "nf4_g16_e4m3fn", "row_paged_g16_4k_v1"))
     bindings[ple + "table"] = {"object": "table"}
+    if legacy:
+        second = "text/layers/1/"
+        config.update(num_hidden_layers=2, layer_types=["indexed_attention", "linear_attention"])
+        # Share the feed-forward and HC weights between the synthetic legacy blocks.
+        def shared(name):
+            return name.startswith(tuple(layer + p for p in ("attention_hc/", "moe_hc/", "moe/")))
+        for name, binding in list(bindings.items()):
+            if shared(name):
+                bindings[name.replace(layer, second)] = binding
+        for edge in uses.copy():
+            if shared(edge["parameter"]):
+                use(edge["parameter"].replace(layer, second), edge["input"].replace(layer, second))
+        g = second + "gdn/"
+        for role in ("query", "key", "value", "z", "a_projection", "b_projection"):
+            weight(g + role, (1 if role.endswith("projection") else 2, h), second + "attention_input")
+        for role in ("a_log", "dt_bias"):
+            weight(g + role, (1,), fmt="fp32")
+        weight(g + "convolution", (4, 6))
+        weight(g + "norm", (2,))
+        weight(g + "output", (h, 2), g + "gated_output")
     components = {"text": dict(config=config, resources={name: name for name in resources})}
     with ArtifactWriter(path, specs, components=components, bindings=bindings, uses=uses) as writer:
         for name, obj in writer.by_id.items():
             data = resources.get(name)
             if data is None:
-                # Control tests bind geometry without materializing or executing weights.
-                data = bytes(obj.bytes - 4) + struct.pack("<f", 1) if name == "table" else bytes(obj.bytes)
+                # Set the single matrix divisor of each quantized table or expert bank.
+                data = bytes(obj.bytes - 4) + struct.pack("<f", 1) if name in {"table", "gu", "down"} else bytes(obj.bytes)
             writer.write_object(name, data)
 
 

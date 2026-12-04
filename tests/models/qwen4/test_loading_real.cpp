@@ -2,6 +2,7 @@
 #include "models/qwen4/startup.h"
 #include "models/qwen4/ple/placement.h"
 #include "models/qwen4/program/resources.h"
+#include "models/qwen4/program/ple_driver.h"
 #include "artifact/fixture.h"
 #include "core/transfer.h"
 #include "core/platform.h"
@@ -30,10 +31,13 @@ void ple_budget(const artifact::Reader& reader, DeviceContext& device) {
     const q4::Startup startup(reader, reader, options, device.device());
 
     // Startup receives the memory offer after charging the candidate's ordinary weights.
-    constexpr auto gpu_offer = 48 * GiB;
+    constexpr auto gpu_offer = 8 * GiB;
     constexpr auto tight     = 9 * GiB;
     constexpr auto resident  = models::WeightPlacement::Resident;
-    const auto ample         = startup.plan(device, options, resident, gpu_offer, 64 * GiB);
+    const auto device_plan   = startup.plan(device, options, resident, 96 * GiB, 64 * GiB);
+    require(device_plan && device_plan->preparation.ple_placement == Placement::Device,
+            "Auto Device PLE");
+    const auto ample = startup.plan(device, options, resident, gpu_offer, 64 * GiB);
     require(ample && ample->preparation.ple_placement == Placement::Host,
             "Auto did not choose Host with an ample offer");
     const auto disk = startup.plan(device, options, resident, gpu_offer, tight);
@@ -84,11 +88,13 @@ void rank_loading(const artifact::Reader& reader, DeviceContext& device, std::ui
     auto profile            = q4::execution::describe_model(*definition, selected.weight_data(),
                                                             selected.expert_data(), r);
     const auto& g           = std::get<q4::execution::GdnProfile>(profile->text.layers[0].mixer);
-    require(g.output.n == 2560 && g.output.k == 3072 && profile->local.gdn.key_heads == 8 &&
-                profile->local.gdn.value_heads == 24 && profile->local.qsa.query_heads == 12 &&
-                profile->local.qsa.kv_heads == 1 && profile->text.head.n == 124160 &&
-                profile->text.layers[0].moe.math.routed.experts == 512,
-            "rank-local geometry or global routing domain differs");
+    require(
+        g.output.n == 2560 && g.output.k == 3072 && profile->local.gdn.key_heads == 8 &&
+            profile->local.gdn.value_heads == 24 && profile->local.qsa.query_heads == 12 &&
+            profile->local.qsa.kv_heads == 1 && profile->text.head.n == 124160 &&
+            std::get<q4::execution::MoeProfile>(profile->text.layers[0].ffn).math.routed.experts ==
+                512,
+        "rank-local geometry or global routing domain differs");
     for (std::size_t b = 0; b < r.experts.size(); ++b) {
         std::vector<int> owners(512);
         for (const auto& p : parallel.ranks) {
@@ -100,9 +106,12 @@ void rank_loading(const artifact::Reader& reader, DeviceContext& device, std::ui
                 "expert ID coverage");
     }
     require(
-        profile->text.layers[0].moe.math.routed.ffn.intermediate == (ep == 1 ? 320 : 640) &&
-            profile->mtp->layer.moe.math.routed.ffn.intermediate == (ep == 1 ? 320 : 640) &&
-            profile->mtp->layer.moe.math.routed.ffn.gate_up_type ==
+        std::get<q4::execution::MoeProfile>(profile->text.layers[0].ffn)
+                    .math.routed.ffn.intermediate == (ep == 1 ? 320 : 640) &&
+            std::get<q4::execution::MoeProfile>(profile->mtp->layer.ffn)
+                    .math.routed.ffn.intermediate == (ep == 1 ? 320 : 640) &&
+            std::get<q4::execution::MoeProfile>(profile->mtp->layer.ffn)
+                    .math.routed.ffn.gate_up_type ==
                 (ep == 1 ? QType::FP8_E4M3FN_BLOCK64X64_BF16 : QType::FP8_E4M3FN_BLOCK128X128_BF16),
         "local expert geometry or FP8 refinement differs");
     const auto weight_bytes = selected.materialization().device_capacity_bytes;
@@ -161,8 +170,8 @@ void rank_loading(const artifact::Reader& reader, DeviceContext& device, std::ui
                 model->storage_stats().host_capacity_bytes == 0,
             "rank PLE residency or unexpected Host weight backing");
     q4::Resources resources(parameters, std::move(*plan), device);
-    require(!resources.ple_prepare && !resources.ple_upload && !resources.experts,
-            "rank created Host producers/cache");
+    q4::PleDriver ple(parameters, resources, device);
+    require(!ple.requires_handoff() && !resources.experts, "rank created Host producers/cache");
     const auto& stats = model->storage_stats();
     std::cout << "loaded rank=" << rank << " read=" << stats.read_bytes
               << " h2d=" << stats.h2d_bytes << " staging=" << stats.peak_staging_bytes
@@ -194,7 +203,8 @@ void payloads(const artifact::Reader& reader, const q4::ModelShard& model) {
     const auto& q = std::get<q4::QsaWeights>(w.text.layers[3].mixer);
     for (const auto id :
          {w.text.embedding, w.text.head, g.convolution, g.query, q.key, q.gate,
-          w.text.layers.back().moe.gate, w.mtp->layer.moe.down, w.vision->layers[0].fc1}) {
+          std::get<q4::MoeWeights>(w.text.layers.back().ffn).gate,
+          std::get<q4::MoeWeights>(w.mtp->layer.ffn).down, w.vision->layers[0].fc1}) {
         const auto& weight = model.weight(id);
         const auto& parent = *weight.view.parts.front().parent;
         const auto& object = reader.directory().tensor(
@@ -220,11 +230,12 @@ void check_parameters(const q4::ModelShard& model, const q4::execution::Paramete
             require(source.gate_up.parent->device == Device::cpu() &&
                         source.gate_up_upload.device_address,
                     "Main source must remain registered Host memory");
-            require(!p.text.layers[l].moe.resident.count,
+            require(!std::get<models::moe::Parameters>(p.text.layers[l].ffn).resident.count,
                     "Host Main Parameters acquired mutable GPU cache");
         } else {
             require(source.gate_up.parent->device.type() == DeviceType::CUDA &&
-                        p.text.layers[l].moe.resident.count == 512,
+                        std::get<models::moe::Parameters>(p.text.layers[l].ffn).resident.count ==
+                            512,
                     "Main resident bank was not bound");
         }
         for (std::uint32_t e : {0U, 17U, 511U}) {
@@ -240,47 +251,53 @@ void check_parameters(const q4::ModelShard& model, const q4::execution::Paramete
     require(p.mtp && p.vision && p.mtp->embedding.qdata == p.text.embedding.qdata &&
                 p.mtp->head.weight.qdata == p.text.head.weight.qdata,
             "MTP shared matrices");
-    require(p.mtp->layer.moe.resident.count == 512 &&
-                p.mtp->layer.moe.profile.routed.ffn.gate_up_policy == ops::LinearPolicy::AllowA8,
-            "MTP resident FP8 bank");
+    require(
+        std::get<models::moe::Parameters>(p.mtp->layer.ffn).resident.count == 512 &&
+            std::get<models::moe::Parameters>(p.mtp->layer.ffn).profile.routed.ffn.gate_up_policy ==
+                ops::LinearPolicy::AllowA8,
+        "MTP resident FP8 bank");
     const auto& gdn = std::get<q4::execution::GdnParameters>(p.text.layers[0].mixer);
     require(gdn.convolution.ne[0] == 10240 && gdn.convolution.ne[1] == 4 &&
-                p.text.ple.convolution.ne[0] == 10240,
+                p.text.ple->convolution.ne[0] == 10240,
             "stored convolution layout");
 }
 
-void ple_window(q4::Resources& resources, const q4::ModelShard& model, DeviceContext& device) {
+void ple_window(const q4::ModelShard& model, DeviceContext& device) {
     const std::array<std::int32_t, 3> ids{123, 456, 789};
-    const auto eos = model.definition().config().text.ple.eos;
+    const auto eos    = model.definition().config().text.eos;
+    const auto& table = *std::get<std::shared_ptr<const q4::ple::disk::Table>>(model.ple_table());
+    q4::ple::UploadSlots upload(device, 3, 1, table.parameters().row);
+    q4::ple::PrepareService prepare(table, eos, {.max_positions = 3, .max_rows = 1},
+                                    upload.host_slots());
     const q4::ple::InputRow row{{1, 1, 0, {eos, eos}}, ids};
-    const auto ticket = resources.ple_prepare->prepare(3, 1, {&row, 1});
+    const auto ticket = prepare.prepare(3, 1, {&row, 1});
     require(ticket.has_value(), "PLE slot unavailable");
     const std::array<std::uint32_t, 1> valid{3};
-    resources.ple_prepare->seal(*ticket, valid);
+    prepare.seal(*ticket, valid);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     for (;;) {
-        const auto status = resources.ple_prepare->poll(*ticket);
+        const auto status = prepare.poll(*ticket);
         if (status.error) std::rethrow_exception(status.error);
         if (status.status == q4::ple::PrepareStatus::HostReady && status.drained) break;
         require(std::chrono::steady_clock::now() < deadline, "PLE timed out");
         std::this_thread::yield();
     }
-    const auto host = resources.ple_prepare->embedding(*ticket);
-    resources.ple_upload->upload(host, resources.ple_transfer());
-    auto binding = resources.ple_upload->acquire(*ticket, device.execution_view());
+    const auto host = prepare.embedding(*ticket);
+    upload.upload(host, device.execution_view());
+    auto binding = upload.acquire(*ticket, device.execution_view());
     binding.ready.wait(device.stream());
     auto e = binding.values;
     DeviceBuffer copy(device.device(), e.bytes());
     copy_bytes_async(copy.span(), {e.data, e.bytes(), device.device()}, device.execution_view());
     binding.consumed.record(device.stream());
-    resources.ple_upload->consumer_submitted(*ticket, device.execution_view());
+    upload.consumer_submitted(*ticket, device.execution_view());
     device.synchronize();
     std::vector<std::byte> bytes(e.bytes());
     copy.copy_to_host(bytes.data(), bytes.size());
     require(std::memcmp(bytes.data(), host.values.data, bytes.size()) == 0,
             "PLE upload changed words");
-    require(resources.ple_upload->try_release(*ticket), "PLE consumer did not retire");
-    resources.ple_prepare->release(*ticket);
+    require(upload.try_release(*ticket), "PLE consumer did not retire");
+    prepare.release(*ticket);
 }
 } // namespace
 
@@ -378,7 +395,7 @@ int main(int argc, char** argv) {
                     selected =
                         plan_for(profile, load.disk_ple_table().geometry(), options, available);
                     require(selected.has_value(), "runtime plan must fit the supplied capacity");
-                    require(selected->ple.max_positions == 4096,
+                    require(selected->ple->max_positions == 4096,
                             "PLE Mmax differs from actual call capacity");
                     require(selected->profile->mtp.has_value() == mtp &&
                                 selected->persistent.mtp.has_value() == mtp,
@@ -416,7 +433,7 @@ int main(int argc, char** argv) {
                             require(plan &&
                                         plan->capacity.device_bytes >=
                                             plan->capacity.minimum_device_bytes &&
-                                        plan->ple.max_positions == 4096,
+                                        plan->ple->max_positions == 4096,
                                     "mixed-batch automatic capacity");
                             require(plan->device_reservation_bytes() <= available,
                                     "execution exceeds Device budget");
@@ -434,7 +451,7 @@ int main(int argc, char** argv) {
             const q4::execution::Parameters parameters(*model, profile);
             check_parameters(*model, parameters, host);
             q4::Resources resources(parameters, std::move(*selected), device);
-            ple_window(resources, *model, device);
+            ple_window(*model, device);
 
             struct rusage usage {};
 

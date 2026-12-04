@@ -33,6 +33,10 @@ struct QsaProfile {
     ops::LinearProfile output;
 };
 
+struct DenseFfnProfile {
+    ops::LinearProfile gate_up, down;
+};
+
 struct MoeProfile {
     ops::MoeProfile math;
     ExpertBankId bank;
@@ -41,15 +45,16 @@ struct MoeProfile {
 };
 
 struct BlockProfile {
-    ops::HcMixProfile attention_hc, moe_hc;
+    ops::HcMixProfile attention_hc, ffn_hc;
     std::variant<GdnProfile, QsaProfile> mixer;
-    MoeProfile moe;
+    std::variant<DenseFfnProfile, MoeProfile> ffn;
 };
 
 struct TextProfile {
     std::vector<BlockProfile> layers;
     ops::HcFinalMixProfile final_hc;
-    ops::LinearProfile ple, head;
+    std::optional<ops::LinearProfile> ple;
+    ops::LinearProfile head;
 };
 
 struct MtpHistoryProfile {
@@ -72,7 +77,7 @@ struct BankLayout {
 
 struct ModelProfile {
     Config config;
-    ple::Placement ple_placement = ple::Placement::Disk;
+    std::optional<ple::Placement> ple_placement;
 
     struct LocalGeometry {
         GdnConfig gdn;

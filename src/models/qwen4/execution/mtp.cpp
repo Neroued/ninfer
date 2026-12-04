@@ -1,4 +1,5 @@
 #include "models/qwen4/execution/mtp.h"
+#include "models/qwen4/execution/ffn.h"
 #include "models/qwen4/execution/qsa.h"
 #include "models/qwen4/execution/workspace.h"
 #include "core/transfer.h"
@@ -22,8 +23,9 @@ void mtp_stem(const TextConfig& c, const MtpParameters& p, const Tensor& conditi
             ops::scatter(slice.features, slice.columns, b.embedding, cuda);
     const auto embedding = columns.local(b.embedding, 1);
     ops::rmsnorm(embedding, p.embedding_norm, c.norm_epsilon, true, b.normalized_embedding, cuda);
-    ops::rmsnorm(conditioning.view({dimension(c.residual_width()), m}), p.hidden_norm,
-                 c.norm_epsilon, true, b.normalized_hidden, cuda);
+    auto normalized_hidden = b.normalized_hidden.view({h, streams, m});
+    ops::hc_grouped_rmsnorm(conditioning.view({h, streams, m}), p.hidden_norm.view({h, streams}),
+                            c.norm_epsilon, normalized_hidden, cuda);
     {
         auto scratch = arena.scope();
         ops::linear(b.normalized_embedding, p.fc_embedding.weight, b.projected_embedding,
@@ -71,27 +73,20 @@ void MtpRun::mixer(const QsaSubmit& submit) {
     local_qsa().execute(submit);
     if (parallel_) parallel_->sum(roots_.output, cuda_);
     ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,
-                         parameters_.layer.moe_hc.norm, config_.norm_epsilon, roots_.residual,
+                         parameters_.layer.ffn_hc.norm, config_.norm_epsilon, roots_.residual,
                          roots_.normalized, cuda_);
-    mix(roots_.normalized, parameters_.layer.moe_hc, roots_, arena_, cuda_);
-}
-
-void MtpRun::feed_forward() {
-    {
-        auto scratch = arena_.scope();
-        moe::execute(roots_.input, parameters_.layer.moe, parameters_.layer.moe.resident,
-                     ops::MoeEpilogue::Write, roots_.output, {batch_.valid_columns, batch_.tokens},
-                     arena_, cuda_);
-    }
-    if (parallel_) parallel_->sum(roots_.output, cuda_);
-    ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,
-                         parameters_.final_hc.norm, config_.norm_epsilon, roots_.residual,
-                         roots_.normalized, cuda_);
+    mix(roots_.normalized, parameters_.layer.ffn_hc, roots_, arena_, cuda_);
 }
 
 void MtpRun::finish(TextOutputs output) {
-    copy_bytes_async({output.conditioning.data, roots_.residual.bytes(), cuda_.device()},
-                     {roots_.residual.data, roots_.residual.bytes(), cuda_.device()}, cuda_);
+    feed_forward(roots_.input, parameters_.layer, roots_.output,
+                 {batch_.valid_columns, batch_.tokens}, arena_, cuda_);
+    if (parallel_) parallel_->sum(roots_.output, cuda_);
+    auto dest = output.conditioning.view(
+        {roots_.residual.ne[0], roots_.residual.ne[1], roots_.residual.ne[2]});
+    ops::hc_combine_norm(roots_.residual, roots_.output, roots_.injection,
+                         parameters_.final_hc.norm, config_.norm_epsilon, dest, roots_.normalized,
+                         cuda_);
     auto sample = output.sample.view({dimension(config_.hidden), batch_.tokens * batch_.batch});
     ops::hc_mix(roots_.normalized, parameters_.final_hc.mix, arena_, sample, cuda_);
 }
@@ -104,7 +99,6 @@ void mtp_forward(const TextConfig& c, const QsaConfig& qsa_config, const MtpPara
     MtpRun run(c, qsa_config, p, conditioning, batch, before, after, cache, arena, cuda, parallel);
     run.stem();
     run.mixer();
-    run.feed_forward();
     run.finish(output);
 }
 

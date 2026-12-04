@@ -47,9 +47,9 @@ struct MtpHistoryParameters {
 };
 
 struct BlockParameters {
-    HcParameters attention_hc, moe_hc;
+    HcParameters attention_hc, ffn_hc;
     std::variant<GdnParameters, QsaParameters> mixer;
-    moe::Parameters moe;
+    std::variant<ops::SwiGLUWeights, moe::Parameters> ffn;
 };
 
 struct PleParameters {
@@ -63,7 +63,7 @@ struct TextParameters {
     LinearParameters head;
     FinalHcParameters final_hc;
     std::vector<BlockParameters> layers;
-    PleParameters ple;
+    std::optional<PleParameters> ple;
 };
 
 struct MtpParameters {

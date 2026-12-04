@@ -52,11 +52,10 @@ ResidencyBinding SessionImpl::context_binding(BindOperation& operation) {
             checkpoints.at(*operation.source).snapshot.continuation().metadata;
         sequence.continuation.metadata.rope_delta = sequence.request->prompt.rope_delta;
     } else {
-        const auto eos                 = definition->config().text.ple.eos;
+        const auto eos                 = definition->config().text.eos;
         sequence.continuation.metadata = {
-            0,
-            sequence.request->prompt.rope_delta,
-            {eos, eos},
+            0, sequence.request->prompt.rope_delta,
+            definition->config().text.ple ? std::optional{std::array{eos, eos}} : std::nullopt,
             definition->options().mtp() ? std::optional<std::uint32_t>{0} : std::nullopt};
     }
     while (sequence.next_capture < sequence.captures.size() &&

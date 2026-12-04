@@ -14,6 +14,7 @@ from .sources.logical import LogicalSource, select_rows, transpose_source
 from .sources.safetensors import SafetensorsSource, tensor_source
 
 _VARIANTS = {
+    "Qwen4": "qwen4",
     "Qwen4Moe": "qwen4_moe",
     "Qwen4Exp": "qwen4_exp",
 }
@@ -60,16 +61,25 @@ def text_config(source):
         "indexer_head_dim",
         "indexer_compress_ratio",
         "indexer_budget",
-        "num_experts",
-        "num_experts_per_tok",
-        "moe_intermediate_size",
-        "shared_expert_intermediate_size",
-        "ple_embed_dim",
-        "ngram_size",
-        "heads_per_ngram",
-        "split_ngram_parts",
-        "ple_conv_kernel_size",
     )
+    if variant == "Qwen4":
+        keys += ("intermediate_size",)
+    else:
+        keys += (
+            "num_experts",
+            "num_experts_per_tok",
+            "moe_intermediate_size",
+            "shared_expert_intermediate_size",
+        )
+    positions = raw.get("ple_layer_ids") or []
+    if positions:
+        keys += (
+            "ple_embed_dim",
+            "ngram_size",
+            "heads_per_ngram",
+            "split_ngram_parts",
+            "ple_conv_kernel_size",
+        )
     cfg = {key: _positive(raw, key) for key in keys}
     cfg.update(
         architectures=[variant + "ForCausalLM"],
@@ -77,7 +87,6 @@ def text_config(source):
     )
     for key, expected in (
         ("hidden_act", "silu"),
-        ("output_gate_type", "sigmoid"),
         ("tie_word_embeddings", False),
         ("attention_bias", False),
         ("mamba_ssm_dtype", "float32"),
@@ -86,12 +95,17 @@ def text_config(source):
         if value != expected:
             raise ValueError(f"qwen4.{key}: expected {expected!r}")
         cfg[key] = value
+    gate = raw.get("output_gate_type")
+    cfg["output_gate_type"] = cfg["hidden_act"] if gate is None else gate
+    if cfg["output_gate_type"] not in ("sigmoid", "silu"):
+        raise ValueError("unsupported Qwen4 output_gate_type")
     cfg["rms_norm_eps"] = float(raw.get("rms_norm_eps", 1e-6))
     if not isfinite(cfg["rms_norm_eps"]) or cfg["rms_norm_eps"] <= 0:
         raise ValueError("invalid norm epsilon")
-    cfg["norm_topk_prob"] = raw.get("norm_topk_prob", True)
-    if type(cfg["norm_topk_prob"]) is not bool:
-        raise ValueError("norm_topk_prob must be boolean")
+    if variant != "Qwen4":
+        cfg["norm_topk_prob"] = raw.get("norm_topk_prob", True)
+        if cfg["norm_topk_prob"] is not True:
+            raise ValueError("Qwen4 MoE requires norm_topk_prob")
     cfg["layer_types"] = [
         {
             "full_attention": "indexed_attention",
@@ -102,13 +116,17 @@ def text_config(source):
     ]
     if len(cfg["layer_types"]) != cfg["num_hidden_layers"]:
         raise ValueError("layer_types must cover every layer")
-    cfg["ple_layer_ids"] = [x - 1 for x in raw["ple_layer_ids"]]
+    cfg["ple_layer_ids"] = [x - 1 for x in positions]
     if len(set(cfg["ple_layer_ids"])) != len(cfg["ple_layer_ids"]) or any(
         x < 0 or x >= cfg["num_hidden_layers"] for x in cfg["ple_layer_ids"]
     ):
         raise ValueError("invalid PLE layer positions")
-    cfg["ple_conv_dilation"] = cfg["ngram_size"]
-    cfg["eos_token_id"] = raw["eos_token_id"]
+    if positions:
+        cfg["ple_conv_dilation"] = cfg["ngram_size"]
+        if raw.get("eos_token_id") is None:
+            raise ValueError("PLE requires eos_token_id")
+    if raw.get("eos_token_id") is not None:
+        cfg["eos_token_id"] = raw["eos_token_id"]
     cfg["rope_parameters"] = deepcopy(raw["rope_parameters"])
     for key in (
         "image_token_id",
@@ -350,6 +368,28 @@ class Builder:
             group_attention("query", "output_gate")
             group_attention("key", "value", "index_query", "index_key")
 
+    def feed_forward(self, p, s):
+        if self.cfg["model_type"] != "qwen4_text":
+            self.hc(p + "moe_hc/", s + "mlp_hyper_connection.")
+            self.moe(p, s)
+            return
+        self.hc(p + "ffn_hc/", s + "mlp_hyper_connection.")
+        hidden, width = self.cfg["hidden_size"], self.cfg["intermediate_size"]
+        for role in ("gate", "up"):
+            self.add(
+                p + "ffn/" + role,
+                s + "mlp." + role + "_proj.weight",
+                (width, hidden),
+                inputs=(p + "ffn_input",),
+            )
+        self.group(p + "ffn/gate", p + "ffn/up")
+        self.add(
+            p + "ffn/down",
+            s + "mlp.down_proj.weight",
+            (hidden, width),
+            inputs=(p + "ffn/product",),
+        )
+
     def moe(self, p, s):
         h, e, i, is_ = (
             self.cfg[x]
@@ -569,21 +609,47 @@ def build_model(
         records["vision"] = {"config": v, "target": "text"}
     if "mtp" in selected:
         raw = base.config.get("text_config", base.config)
-        m = deepcopy(raw["mtp"])
+        m = deepcopy(raw.get("mtp") or {})
+        count = next(
+            (
+                cfg[key]
+                for cfg, key in (
+                    (raw, "num_mtp_layers"),
+                    (raw, "mtp_num_hidden_layers"),
+                    (m, "num_mtp_layers"),
+                    (m, "mtp_num_hidden_layers"),
+                    (m, "num_hidden_layers"),
+                )
+                if cfg.get(key) is not None
+            ),
+            None,
+        )
+        kinds = raw.get("mtp_layer_types")
+        if kinds is None:
+            kinds = m.get("mtp_layer_types", m.get("layer_types"))
+        if kinds is None:
+            kinds = ["indexed_attention"]
         if (
-            m["num_hidden_layers"] != 1
-            or m.get("mtp_use_hidden_state_from_layer") is not None
-            or m["layer_types"] != ["full_attention"]
+            count != 1
+            or m.get(
+                "mtp_use_hidden_state_from_layer",
+                raw.get("mtp_use_hidden_state_from_layer"),
+            )
+            is not None
+            or kinds not in (["indexed_attention"], ["full_attention"])
             or raw.get("mtp_use_dedicated_embeddings", False)
         ):
             raise ValueError("unsupported Qwen4 MTP structure")
-        m.update(
+        m = dict(
             architectures=[variant + "MTP"],
             model_type=model_type + "_mtp",
+            num_hidden_layers=count,
+            hybrid=m.get("hybrid", True),
+            rope_theta=m.get("rope_theta", cfg["rope_parameters"]["rope_theta"]),
             layer_types=["indexed_attention"],
         )
         records["mtp"] = {"config": m, "target": "text"}
-    template = "qwen4.jinja" if variant == "Qwen4Moe" else "qwen3_8_flash_next.jinja"
+    template = "qwen4.jinja" if variant != "Qwen4Exp" else "qwen3_8_flash_next.jinja"
     refs, res, count, special = load_qwen_resources(
         base.root,
         vocab_size=cfg["vocab_size"],
@@ -602,9 +668,14 @@ def build_model(
     )
     b = Builder(model, base, cfg)
     h = cfg["hidden_size"]
+    prefix = (
+        "model.language_model."
+        if "model.language_model.embed_tokens.weight" in base.weight_map
+        else "model."
+    )
     b.add(
         "text/token_embedding",
-        "model.language_model.embed_tokens.weight",
+        prefix + "embed_tokens.weight",
         (cfg["vocab_size"], h),
     )
     b.add(
@@ -613,13 +684,12 @@ def build_model(
         (cfg["vocab_size"], h),
         inputs=("text/final_hidden",),
     )
-    b.hc("text/final_hc/", "model.language_model.hyper_connection_mixer.", False)
+    b.hc("text/final_hc/", prefix + "hyper_connection_mixer.", False)
     for l, kind in enumerate(cfg["layer_types"]):
         p = f"text/layers/{l}/"
-        s = f"model.language_model.layers.{l}."
+        s = f"{prefix}layers.{l}."
         b.hc(p + "attention_hc/", s + "attn_hyper_connection.")
-        b.hc(p + "moe_hc/", s + "mlp_hyper_connection.")
-        b.moe(p, s)
+        b.feed_forward(p, s)
         if kind == "linear_attention":
             b.gdn(p, s)
         else:
@@ -657,9 +727,8 @@ def build_model(
         p = "mtp/layers/0/"
         s = "mtp.layers.0."
         b.hc(p + "attention_hc/", s + "attn_hyper_connection.")
-        b.hc(p + "moe_hc/", s + "mlp_hyper_connection.")
         b.qsa(p, s, True)
-        b.moe(p, s)
+        b.feed_forward(p, s)
     if "vision" in selected:
         b.vision(records["vision"]["config"])
     expected = {

@@ -73,3 +73,20 @@ if(NINFER_ENABLE_DISTRIBUTED)
 endif()
 set_tests_properties(ninfer_qwen4_dynamic_speculation_real_test PROPERTIES
   SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
+
+add_executable(ninfer_qwen4_exp_loading_test "${CMAKE_CURRENT_LIST_DIR}/test_family_loading.cpp")
+ninfer_test_includes(ninfer_qwen4_exp_loading_test)
+target_link_libraries(ninfer_qwen4_exp_loading_test PRIVATE ninfer_model_execution)
+foreach(family IN ITEMS exp exp-state dense dense-gpu)
+  if(family STREQUAL "exp")
+    set(family_test ninfer_qwen4_exp_loading_test)
+  elseif(family STREQUAL "exp-state")
+    set(family_test ninfer_qwen4_exp_state_test)
+  else()
+    set(family_test ninfer_${family}_qwen4_loading_test)
+  endif()
+  add_test(NAME ${family_test}
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_family_loading.py"
+      $<TARGET_FILE:ninfer_qwen4_exp_loading_test> ${family})
+endforeach()
+set_tests_properties(ninfer_dense-gpu_qwen4_loading_test ninfer_qwen4_exp_state_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu")

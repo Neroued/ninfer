@@ -60,7 +60,7 @@ public:
                     "scoring unexpectedly uses an MTP history");
             require(row.rope_positions.empty(),
                     "fresh linear-coordinate scoring did not use implicit RoPE");
-            const auto eos = implementation.parameters.profile->config.text.ple.eos;
+            const auto eos = implementation.parameters.profile->config.text.eos;
             require(row.ple_raw_tail == std::array<TokenId, 2>{eos, eos},
                     "fresh scoring inherited the previous PLE raw tail");
             if (starts) {

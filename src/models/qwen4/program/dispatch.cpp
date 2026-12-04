@@ -41,13 +41,15 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
         f.request.work.operation);
     if (forward && forward->kind == ForwardKind::Prefill && !forward->visual) {
         auto& packed = f.packed.emplace();
-        packed.last_columns.reserve(f.rows.size());
+        packed.sample_columns.reserve(f.rows.size());
         for (std::uint32_t b = 0; b < f.rows.size(); ++b) {
             const auto& row = f.rows[b];
             f.tokens += row.ids.size();
             if (!row.ids.empty()) packed.segments.push_back(b);
             if (row.sample) packed.sampled_members.push_back(b);
-            packed.last_columns.push_back(row.ids.empty() ? -1 : dimension(f.tokens) - 1);
+            packed.sample_columns.push_back(!row.ids.empty() && (row.sample || row.retain_sample)
+                                                ? dimension(f.tokens) - 1
+                                                : -1);
         }
     }
     resources.compute_actions->submit(
@@ -69,45 +71,25 @@ void RankProgramImpl::advance_compute() {
             break;
         case ComputePhase::Prefix:
             if (f.graph ? f.graph->advance_until(*f.graph->hook_layer()) != TargetProgress::Complete
-                        : !advance_layers(parameters.profile->config.text.ple.layer))
+                        : !advance_layers(parameters.profile->config.text.sp_start_layer()))
                 return;
             f.phase = ComputePhase::AwaitPle;
             break;
         case ComputePhase::AwaitPle: {
             request_decision();
-            if (!host_ple) {
-                ple_ready.wait(cuda.stream());
-                f.run->consume_ple(device_embedding(f.tokens, f.sequence ? 1 : f.physical.rows));
-                f.phase = ComputePhase::Suffix;
-                break;
-            }
-            const auto embedding = host_ple->try_consume(*f.ple);
-            if (!embedding) return;
-            request_decision();
-            if (f.graph) {
-                std::optional<nvtx::ScopedRange> range;
-                if (f.verify) range.emplace(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp);
-                if (f.graph->hook_layer()) {
-                    f.graph->launch_hook(f.ple->slot);
-                } else {
-                    f.target_replay.slot = f.ple->slot;
+            const auto launch = [&](std::uint32_t slot) {
+                if (f.graph->hook_layer())
+                    f.graph->launch_hook(slot);
+                else {
+                    f.target_replay.slot = slot;
                     (void)graphs->start_target(*f.graph_route, f.target_replay);
                 }
-            } else {
-                embedding->ready.wait(cuda.stream());
-                f.run->consume_ple(embedding->values);
-                embedding->consumed.record(cuda.stream());
-            }
-            host_ple->consumer_submitted(*f.ple);
+            };
+            if (!ple_driver.consume(f.ple, f.run.get(), f.batch, launch)) return;
+            if (f.run) f.run->enter_sequence_parallel();
             if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-                forward && forward->prefetch) {
-                const auto& next = *forward->prefetch;
-                const ple::InputRow input{{next.member.sequence.value,
-                                           next.member.sequence.generation, next.frontier,
-                                           next.raw_tail},
-                                          next.ids};
-                host_ple->prefetch(next.ids.size(), {&input, 1});
-            }
+                forward && forward->prefetch)
+                ple_driver.prefetch(*forward->prefetch);
             f.phase =
                 f.graph && !f.graph->hook_layer() ? ComputePhase::AfterMain : ComputePhase::Suffix;
             break;
@@ -124,7 +106,13 @@ void RankProgramImpl::advance_compute() {
                                            {dimension(parameters.profile->local.vocabulary),
                                             static_cast<int>(f.tokens),
                                             static_cast<int>(f.sequence ? 1 : f.physical.rows)});
-                f.run->finish({f.sample, f.conditioning}, logits);
+                const std::int32_t last = dimension(f.tokens) - 1;
+                std::span<const std::int32_t> columns;
+                if (f.packed)
+                    columns = f.packed->sample_columns;
+                else if (f.sequence && forward)
+                    columns = {&last, 1};
+                f.run->finish(f.sample, logits, columns);
             }
             f.phase = ComputePhase::AfterMain;
             break;
@@ -175,7 +163,7 @@ void RankProgramImpl::advance_compute() {
         case ComputePhase::PendingCommit:
             return;
         case ComputePhase::Retiring:
-            if (!compute_done.ready() || (host_ple && !host_ple->retired(f.request.ticket))) return;
+            if (!compute_done.ready() || !ple_driver.retired(f.request.ticket)) return;
             retire_compute();
             return;
         }
@@ -258,6 +246,20 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
         commit_mtp(commit);
     else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
              work && work->sample != SampleKind::None) {
+        if (work->kind == ForwardKind::Ordinary) {
+            // Only published continuations need a sample after the decision consumes logits.
+            for (std::size_t i = 0; i < commit.rows.size(); ++i) {
+                const auto& decision = commit.rows[i];
+                if (!work->rows[i].retain_sample || !decision.accepted || decision.failed ||
+                    decision.cancelled)
+                    continue;
+                const auto value = f.sample.slice(2, i, 1);
+                auto state       = resources.states->sample_hidden(
+                    decision.states.at(parameters.profile->local.rank).destination);
+                copy_bytes_async({state.data, state.bytes(), cuda.device()},
+                                 {value.data, value.bytes(), cuda.device()}, cuda);
+            }
+        }
         const auto& io = resources.buffers();
         const int batch =
             f.packed ? dimension(f.packed->sampled_members.size()) : dimension(commit.rows.size());
@@ -309,7 +311,7 @@ void RankProgramImpl::discard(runtime::ExecutionTicket ticket, runtime::CommandS
     gpu_timer.resolve();
     f.release_vision = true;
     f.retirement     = command;
-    if (host_ple) host_ple->cancel(ticket);
+    ple_driver.cancel(ticket);
     if (f.graph) f.graph->cancel();
     if (resources.experts) resources.experts->cancel();
     f.run.reset();
@@ -344,7 +346,7 @@ void RankProgramImpl::retire_compute() {
 }
 
 std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
-    if (host_ple) host_ple->progress();
+    ple_driver.progress();
     advance_context();
     advance_compute();
     if (events.empty()) return {};
@@ -364,11 +366,11 @@ void RankProgramImpl::drain() {
         }
     };
     if (compute) {
-        if (host_ple) attempt([&] { host_ple->cancel(compute->request.ticket); });
+        attempt([&] { ple_driver.cancel(compute->request.ticket); });
         if (compute->graph) attempt([&] { compute->graph->cancel(); });
     }
     if (resources.experts) attempt([&] { resources.experts->cancel(); });
-    if (host_ple) attempt([&] { host_ple->drain(); });
+    attempt([&] { ple_driver.drain(); });
     attempt([&] { resources.synchronize(); });
     compute.reset();
     context.reset();

@@ -6,7 +6,7 @@ StateLayout plan_state_image(const Config& config, const GdnConfig& gdn,
     const auto& c = config.text;
     StateImageBuilder b;
     StateLayout out;
-    out.gdn        = plan_linear_attention_state(
+    out.gdn = plan_linear_attention_state(
         b, {c.gdn_layers, dimension(gdn.conv_channels()), dimension(gdn.conv_width - 1),
             dimension(gdn.value_heads), dimension(gdn.value_dim), dimension(gdn.key_dim),
             DType::BF16, to_dtype(linear_state_dtype)});
@@ -18,9 +18,10 @@ StateLayout plan_state_image(const Config& config, const GdnConfig& gdn,
             b.add(DType::I32, {3}, layers, "QSA block coordinates")};
     };
     out.main_qsa = qsa(c.qsa_layers);
-    out.ple_history =
-        b.add(DType::BF16, {dimension(c.residual_width()), dimension(c.ple.history_columns())}, 1,
-              "PLE history");
+    if (c.ple)
+        out.ple_history =
+            b.add(DType::BF16, {dimension(c.residual_width()), dimension(c.ple->history_columns())},
+                  1, "PLE history");
     out.sample_hidden = b.add(DType::BF16, {dimension(c.hidden)}, 1, "Main sample hidden");
     if (config.mtp) {
         out.conditioning =
@@ -50,7 +51,7 @@ ops::QsaTailStateView StateViews::mtp_tail(Tensor offsets) const {
 }
 
 ops::PleConvStateView StateViews::ple(Tensor offsets) const {
-    return {storage_.field(layout_.ple_history, offsets)};
+    return {storage_.field(layout_.ple_history.value(), offsets)};
 }
 
 StateFieldView StateViews::sample_hidden(Tensor offsets) const {

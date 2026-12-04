@@ -22,8 +22,9 @@ void RankProgramImpl::prepare_control_window() {
     if (begin) {
         row.states.at(parameters.profile->local.rank).source =
             row.states.at(parameters.profile->local.rank).destination;
-        row.ple_raw_tail = {begin > 1 ? original.ids[begin - 2] : original.ple_raw_tail[1],
-                            original.ids[begin - 1]};
+        if (original.ple_raw_tail)
+            row.ple_raw_tail = {begin > 1 ? original.ids[begin - 2] : (*original.ple_raw_tail)[1],
+                                original.ids[begin - 1]};
         for (int axis = 0; axis < 3; ++axis)
             row.previous_rope[axis] =
                 original.rope_positions.empty()

@@ -13,32 +13,36 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
     const auto& c = definition.config().text;
     const auto& w = definition.weights();
     RankPlan p;
-    p.rank                = rank;
-    p.size                = size;
-    p.ep_size             = ep_size;
-    p.ple_placement       = size == 1 ? ple::Placement::Disk : ple::Placement::Device;
-    p.gdn_keys            = partition_range(c.gdn.key_heads, size, rank);
-    p.gdn_values          = partition_range(c.gdn.value_heads, size, rank);
-    p.qsa_queries         = partition_range(c.qsa.query_heads, size, rank);
-    p.qsa_kv              = partition_range(c.qsa.kv_heads, size, rank);
-    p.vocabulary          = partition_range(c.vocabulary, size, rank);
-    p.ple_shards          = partition_range(c.ple.shards, size, rank);
-    p.shared_intermediate = partition_range(c.moe.shared_intermediate, size, rank).size;
-    (void)partition_range(c.moe.experts, ep_size, ep_size == 1 ? 0 : rank);
-    p.experts.resize(definition.expert_banks().size());
-    for (std::size_t layer = 0; layer < p.experts.size(); ++layer) {
-        auto& bank = p.experts[layer];
-        bank.intermediate =
-            partition_range(c.moe.intermediate, size / ep_size, ep_size == 1 ? rank : 0);
-        if (ep_size == 1) {
-            bank.ids.resize(c.moe.experts);
-            std::iota(bank.ids.begin(), bank.ids.end(), 0);
-        } else {
-            const auto priority = layer < w.text.layers.size() ? default_expert_priority(c, layer)
-                                                               : std::span<const std::uint32_t>{};
-            for (std::uint32_t index = rank; index < c.moe.experts; index += ep_size)
-                bank.ids.push_back(priority.empty() ? index : priority[index]);
-            std::sort(bank.ids.begin(), bank.ids.end());
+    p.rank    = rank;
+    p.size    = size;
+    p.ep_size = ep_size;
+    if (c.ple) p.ple_placement = size == 1 ? ple::Placement::Disk : ple::Placement::Device;
+    p.gdn_keys    = partition_range(c.gdn.key_heads, size, rank);
+    p.gdn_values  = partition_range(c.gdn.value_heads, size, rank);
+    p.qsa_queries = partition_range(c.qsa.query_heads, size, rank);
+    p.qsa_kv      = partition_range(c.qsa.kv_heads, size, rank);
+    p.vocabulary  = partition_range(c.vocabulary, size, rank);
+    if (c.ple) p.ple_shards = partition_range(c.ple->shards, size, rank);
+    if (c.is_moe()) {
+        const auto& m         = c.moe_ffn();
+        p.shared_intermediate = partition_range(m.shared_intermediate, size, rank).size;
+        (void)partition_range(m.experts, ep_size, ep_size == 1 ? 0 : rank);
+        p.experts.resize(definition.expert_banks().size());
+        for (std::size_t layer = 0; layer < p.experts.size(); ++layer) {
+            auto& bank = p.experts[layer];
+            bank.intermediate =
+                partition_range(m.intermediate, size / ep_size, ep_size == 1 ? rank : 0);
+            if (ep_size == 1) {
+                bank.ids.resize(m.experts);
+                std::iota(bank.ids.begin(), bank.ids.end(), 0);
+            } else {
+                const auto priority = layer < w.text.layers.size()
+                                          ? default_expert_priority(c, layer)
+                                          : std::span<const std::uint32_t>{};
+                for (std::uint32_t index = rank; index < m.experts; index += ep_size)
+                    bank.ids.push_back(priority.empty() ? index : priority[index]);
+                std::sort(bank.ids.begin(), bank.ids.end());
+            }
         }
     }
     if (size == 1) return p;
@@ -105,7 +109,12 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
             }
             columns(q.output);
         }
-        const auto& m = b.moe;
+        if (const auto* dense = std::get_if<DenseWeights>(&b.ffn)) {
+            rows({{dense->gate, true}, {dense->up, true}});
+            columns(dense->down);
+            return;
+        }
+        const auto& m = std::get<MoeWeights>(b.ffn);
         rows({{m.router, false}, {m.shared_score, false}});
         rows({{m.shared_gate, true}, {m.shared_up, true}});
         columns(m.shared_down);
@@ -166,7 +175,7 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
     mix(static_cast<std::uint64_t>(definition.options().proposal_head));
     for (const auto& rank : out.ranks) {
         mix(rank.rank);
-        mix(static_cast<std::uint64_t>(rank.ple_placement));
+        mix(rank.ple_placement ? static_cast<std::uint64_t>(*rank.ple_placement) + 1 : 0);
         for (const auto& bank : rank.experts) {
             mix(bank.intermediate.begin);
             mix(bank.intermediate.size);
@@ -188,7 +197,9 @@ ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOp
     out.topology.plan = identity ? identity : 1;
     if (size > 1) {
         out.topology.groups.push_back({0, {0, 1}});
-        out.topology.roles = {{"tensor", 0}, {"expert", 0}, {"ple", 0}, {"vocabulary", 0}};
+        out.topology.roles = {{"tensor", 0}, {"vocabulary", 0}};
+        if (definition.config().text.is_moe()) out.topology.roles.push_back({"expert", 0});
+        if (definition.config().text.ple) out.topology.roles.push_back({"ple", 0});
     }
     out.topology.validate(deployment);
     return out;

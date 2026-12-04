@@ -1,4 +1,5 @@
 #include "models/qwen4/startup.h"
+#include "core/nf4.h"
 #include "models/qwen4/ple/placement.h"
 #include "models/common/frontend/digest.h"
 
@@ -17,15 +18,25 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         if (parallel.ranks.size() != 1)
             throw std::invalid_argument("Qwen4 distributed generation is not implemented");
     }
-    batches_          = std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
+    batches_      = std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
         options.max_concurrency, 1,
         options.use_cuda_graph && options.purpose == EnginePurpose::Generation));
-    disk_profile_     = execution::describe_model(*definition_);
-    auto host_profile = std::make_shared<execution::ModelProfile>(*disk_profile_);
-    host_profile->ple_placement = ple::Placement::Host;
-    host_profile_               = std::move(host_profile);
-    host_table_bytes_           = ple::host::Table::memory_bytes(definition_->ple_parameters());
-    auto resident               = resolve_load(reader_, definition_, device);
+    disk_profile_ = execution::describe_model(*definition_);
+    auto resident = resolve_load(reader_, definition_, device);
+    if (definition_->config().text.ple) {
+        auto with_placement = [&](ple::Placement placement) {
+            auto profile           = std::make_shared<execution::ModelProfile>(*disk_profile_);
+            profile->ple_placement = placement;
+            return profile;
+        };
+        host_profile_     = with_placement(ple::Placement::Host);
+        device_profile_   = with_placement(ple::Placement::Device);
+        host_table_bytes_ = ple::host::Table::memory_bytes(definition_->ple_parameters());
+        auto device_plan  = resolve_load(reader_, definition_, device, {}, ple::Placement::Device);
+        device_table_bytes_ = device_plan.materialization().device_capacity_bytes -
+                              resident.materialization().device_capacity_bytes +
+                              definition_->ple_parameters().shards.size() * sizeof(Nf4Bf16Lut);
+    }
     placements_.push_back({WeightPlacement::Resident,
                            resident.materialization().device_capacity_bytes,
                            resident.materialization().host_capacity_bytes});
@@ -45,15 +56,23 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
     const auto experts = placement == WeightPlacement::HostExperts ? offload_ : nullptr;
     if (placement == WeightPlacement::HostExperts && !experts) return {};
 
-    const auto try_plan = [&](ple::Placement ple_placement) -> std::optional<ExecutionPlan> {
-        const bool host = ple_placement == ple::Placement::Host;
-        if (!host && !disk_table_)
+    const auto try_plan =
+        [&](std::optional<ple::Placement> ple_placement) -> std::optional<ExecutionPlan> {
+        const bool host      = ple_placement == ple::Placement::Host;
+        const bool on_device = ple_placement == ple::Placement::Device;
+        const bool on_disk   = ple_placement == ple::Placement::Disk;
+        if (on_disk && !disk_table_)
             disk_table_ =
                 std::make_shared<const ple::disk::Table>(reader_, definition_->ple_parameters());
-        const auto geometry = host ? ple::disk::TableGeometry{} : disk_table_->geometry();
-        auto planned        = plan_execution(
-            host ? host_profile_ : disk_profile_, geometry, options, batches_, device, available,
-            experts, true, available_host_bytes, host && !materialized ? host_table_bytes_ : 0);
+        const auto charge = on_device && !materialized ? device_table_bytes_ : 0;
+        if (charge > available) return {};
+        auto planned =
+            plan_execution(on_device ? device_profile_
+                           : host    ? host_profile_
+                                     : disk_profile_,
+                           on_disk ? disk_table_->geometry() : ple::disk::TableGeometry{}, options,
+                           batches_, device, available - charge, experts, true,
+                           available_host_bytes, host && !materialized ? host_table_bytes_ : 0);
         if (!planned) return {};
         const auto capacity = planned->capacity;
         const auto chunk    = planned->shape.prefill_chunk;
@@ -61,6 +80,7 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
         return ExecutionPlan{std::move(*planned), capacity, placement, chunk, {moe, ple_placement}};
     };
 
+    if (!definition_->config().text.ple) return try_plan(std::nullopt);
     if (materialized) return try_plan(materialized->ple_placement);
     switch (options.ple_placement) {
     case PlePlacement::Host:
@@ -68,6 +88,8 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
     case PlePlacement::Disk:
         return try_plan(ple::Placement::Disk);
     case PlePlacement::Auto:
+        if (placement == WeightPlacement::Resident)
+            if (auto gpu = try_plan(ple::Placement::Device)) return gpu;
         try {
             if (auto host = try_plan(ple::Placement::Host)) return host;
         } catch (const ple::HostRamBudgetError&) {}
@@ -90,7 +112,7 @@ std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, const Ex
 
 void Startup::check_host_weight_budget(const EngineOptions& options, std::size_t weight_bytes,
                                        std::size_t available) const {
-    if (options.ple_placement == PlePlacement::Host)
+    if (definition_->config().text.ple && options.ple_placement == PlePlacement::Host)
         (void)ple::host_execution_budget(available, weight_bytes, host_table_bytes_);
 }
 
@@ -104,16 +126,16 @@ void Startup::describe_load(LoadSummary& summary, const ModelShard& model) const
         std::uint64_t bytes = 0;
         for (const auto& shard : (*disk)->parameters().shards) bytes += shard.geometry.bytes;
         summary.ple = PleLoadSummary{ResolvedPlePlacement::Disk, bytes};
-    } else {
-        const auto& device  = std::get<DevicePleTable>(table);
-        std::uint64_t bytes = device.decode.size();
-        for (const auto& shard : device.shards) bytes += shard.pages.bytes;
+    } else if (const auto* device = std::get_if<DevicePleTable>(&table)) {
+        std::uint64_t bytes = device->decode.size();
+        for (const auto& shard : device->shards) bytes += shard.pages.bytes;
         summary.ple = PleLoadSummary{ResolvedPlePlacement::Device, bytes};
     }
 }
 
 #if NINFER_ENABLE_DISTRIBUTED
 void describe_load(LoadSummary& summary, const ParallelStartup& startup) {
+    if (!startup.definition()->config().text.ple) return;
     // All successfully prepared Qwen4 ranks jointly own disjoint Device PLE shards.
     std::uint64_t bytes = 0;
     for (const auto& shard : startup.definition()->ple_parameters().shards)
@@ -149,7 +171,8 @@ std::unique_ptr<RankProgram> create_rank_program(const execution::Parameters& p,
 
 GraphPreparationPlan Startup::graph_plan(const EngineOptions& options,
                                          const ExecutionPreparation& preparation) const {
-    return describe_graph_preparation(options, *batches_, preparation.experts.get());
+    return describe_graph_preparation(options, *batches_, preparation.experts.get(),
+                                      preparation.ple_placement);
 }
 
 Startup::Calibration Startup::calibrate(const execution::Parameters& parameters,
@@ -162,16 +185,21 @@ std::string prefill_signature(const ModelDefinition& model, const moe::Plan* moe
                               std::uint32_t chunk) {
     using Json    = nlohmann::json;
     const auto& c = model.config().text;
-    Json facts{{"implementation", "qwen4-exp-eager-1"},
-               {"chunk", chunk},
-               {"hidden", c.hidden},
-               {"vocabulary", c.vocabulary},
-               {"hc", {c.hc.streams, c.hc.lowrank}},
-               {"gdn", {c.gdn.key_heads, c.gdn.value_heads, c.gdn.key_dim, c.gdn.value_dim}},
-               {"qsa",
-                {c.qsa.query_heads, c.qsa.kv_heads, c.qsa.head_dim, c.qsa.compression,
-                 c.qsa.block_budget}},
-               {"ple", {c.ple.layer, c.ple.shards, c.ple.rows_per_shard}}};
+    Json facts{
+        {"implementation", "qwen4-eager-2"},
+        {"chunk", chunk},
+        {"hidden", c.hidden},
+        {"vocabulary", c.vocabulary},
+        {"hc", {c.hc.streams, c.hc.lowrank}},
+        {"gdn", {c.gdn.key_heads, c.gdn.value_heads, c.gdn.key_dim, c.gdn.value_dim}},
+        {"qsa",
+         {c.qsa.query_heads, c.qsa.kv_heads, c.qsa.head_dim, c.qsa.compression,
+          c.qsa.block_budget}},
+        {"ffn", c.is_moe() ? "moe" : "dense"},
+        {"output_gate_type", c.gdn.output_gate_type == GdnOutputGate::Sigmoid ? "sigmoid" : "silu"},
+        {"ple", c.ple ? Json{c.ple->layer, c.ple->shards, c.ple->rows_per_shard, c.ple->embedding,
+                             c.ple->row_width}
+                      : Json(nullptr)}};
     auto& layers = facts["layers"] = Json::array();
     if (const auto& vision = model.config().vision)
         facts["vision"] = {vision->depth,

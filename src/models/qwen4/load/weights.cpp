@@ -55,7 +55,7 @@ QsaWeights qsa(Bindings& b, const TextConfig& c, const std::string& p) {
 }
 
 MoeWeights moe_weights(Bindings& b, const TextConfig& c, const std::string& p) {
-    const auto& m     = c.moe;
+    const auto& m     = c.moe_ffn();
     const auto prefix = p + "moe/", input = p + "moe_input";
     return {b.parameter(prefix + "router", {m.experts, c.hidden}, {input}),
             b.parameter(prefix + "shared_score", {1, c.hidden}, {input}),
@@ -73,12 +73,20 @@ MoeWeights moe_weights(Bindings& b, const TextConfig& c, const std::string& p) {
 BlockWeights block(Bindings& b, const TextConfig& c, const std::string& p, MixerKind kind) {
     BlockWeights out;
     out.attention_hc = hc(b, c, p + "attention_hc/");
-    out.moe_hc       = hc(b, c, p + "moe_hc/");
+    out.ffn_hc       = hc(b, c, p + (c.is_moe() ? "moe_hc/" : "ffn_hc/"));
     if (kind == MixerKind::Gdn)
         out.mixer = gdn(b, c, p);
     else
         out.mixer = qsa(b, c, p);
-    out.moe = moe_weights(b, c, p);
+    if (c.is_moe())
+        out.ffn = moe_weights(b, c, p);
+    else {
+        const auto width = c.dense_ffn().intermediate;
+        const auto f     = p + "ffn/";
+        out.ffn = DenseWeights{b.parameter(f + "gate", {width, c.hidden}, {p + "ffn_input"}),
+                               b.parameter(f + "up", {width, c.hidden}, {p + "ffn_input"}),
+                               b.parameter(f + "down", {c.hidden, width}, {f + "product"})};
+    }
     return out;
 }
 } // namespace
@@ -91,13 +99,14 @@ TextWeights bind_text(Bindings& b, const TextConfig& c) {
     for (std::size_t l = 0; l < c.layers.size(); ++l)
         out.layers.push_back(
             block(b, c, "text/layers/" + std::to_string(l) + "/", c.layers[l].mixer));
-    const auto p = "text/layers/" + std::to_string(c.ple.layer) + "/ple/";
-    out.ple = {b.parameter(p + "key", {c.residual_width(), c.ple.embedding}, {p + "embedding"}),
-               b.parameter(p + "value", {c.hidden, c.ple.embedding}, {p + "embedding"}),
+    if (!c.ple) return out;
+    const auto p = "text/layers/" + std::to_string(c.ple->layer) + "/ple/";
+    out.ple = {b.parameter(p + "key", {c.residual_width(), c.ple->embedding}, {p + "embedding"}),
+               b.parameter(p + "value", {c.hidden, c.ple->embedding}, {p + "embedding"}),
                b.direct(p + "norm_key", {c.residual_width()}),
                b.direct(p + "norm_query", {c.residual_width()}),
                b.direct(p + "norm_conv", {c.residual_width()}),
-               b.direct(p + "convolution", {c.ple.conv_width, c.residual_width()})};
+               b.direct(p + "convolution", {c.ple->conv_width, c.residual_width()})};
     return out;
 }
 

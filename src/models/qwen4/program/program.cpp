@@ -26,15 +26,13 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
                                  DeviceContext& d, const StartupObserver& observer,
                                  ParallelBinding binding)
     : parameters(p), device(d), cuda(d.execution_view()),
-      resources(p, std::move(plan), d, observer), ple_inputs(d), ple_ready(d), draft_copied(d),
+      resources(p, std::move(plan), d, observer), ple_driver(p, resources, d), draft_copied(d),
       draft_output(resources.plan.pinned_draft_bytes), shape(resources.plan.shape),
       prefill_timer(d), gpu_timer(d, shape.gpu_timing), compute_done(d), context_done(d),
-      bindings(shape.max_concurrency), input_rows(shape.max_concurrency),
-      mtp_rows(shape.max_concurrency), valid_rows(shape.max_concurrency) {
+      bindings(shape.max_concurrency), mtp_rows(shape.max_concurrency) {
     if (binding.group) parallel.emplace(binding);
     if (parameters.profile->local.size != (parallel ? parallel->size() : 1))
         throw std::logic_error("Qwen4 Program communication differs from its weight partition");
-    if (resources.ple_prepare) host_ple = std::make_unique<PlePipeline>(resources, d);
 }
 
 RankProgramImpl::~RankProgramImpl() {
@@ -72,6 +70,8 @@ void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) c
             throw std::logic_error("Qwen4 work refers to a stale resident");
     };
     for (const auto& row : work_rows(work)) {
+        if (row.ple_raw_tail.has_value() != parameters.profile->config.text.ple.has_value())
+            throw std::invalid_argument("Qwen4 PLE token history differs from model configuration");
         check_resident(row.member);
         check_selectors(row.states.at(parameters.profile->local.rank), resources.states->storage());
         check_table(row.main_table, 0, *resources.main);

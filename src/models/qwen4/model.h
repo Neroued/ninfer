@@ -15,8 +15,8 @@ struct DevicePleTable {
     std::vector<ops::Nf4EmbeddingShard> shards;
 };
 
-using PleTable =
-    std::variant<std::shared_ptr<const ple::disk::Table>, ple::host::Table, DevicePleTable>;
+using PleTable = std::variant<std::monostate, std::shared_ptr<const ple::disk::Table>,
+                              ple::host::Table, DevicePleTable>;
 
 // Local immutable weight storage. Borrowers finish before its backing is released.
 class ModelShard {

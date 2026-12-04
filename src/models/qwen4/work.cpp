@@ -121,7 +121,7 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
         return context::write_action_capacity(rows, pools, tokens);
     };
     const auto payload = [&](std::size_t rows, std::size_t span, std::size_t token_bytes) {
-        return header + actions(rows, span) + 136 + rows * (204 + token_bytes);
+        return header + actions(rows, span) + 136 + rows * (206 + token_bytes);
     };
     const std::size_t width = shape.draft_tokens + 1;
     // Presence, physical width, proposal depth, path and optional graph entry.
@@ -129,7 +129,7 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
     const auto work =
         std::max({payload(1, chunk, 20 * chunk),
                   header + context::ragged_write_action_capacity(batch, pools, chunk) + 136 +
-                      batch * 208 + 20 * chunk,
+                      batch * 210 + 20 * chunk,
                   payload(batch, width, 16) + route_bytes,
                   payload(batch, control_token_limit, 8ULL * control_token_limit)});
     const auto context = header + context::action_batch_capacity() + 128 + 88 +
@@ -223,7 +223,7 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
             if (control && !row.ids.empty())
                 tokens(std::span<const TokenId>(row.ids).subspan(1), public_tokens);
             if (row.control_last_token) tokens({&*row.control_last_token, 1}, public_tokens);
-            tokens(row.ple_raw_tail, vocabulary);
+            if (row.ple_raw_tail) tokens(*row.ple_raw_tail, vocabulary);
             for (auto position : row.rope_positions)
                 if (position < 0) throw std::invalid_argument("negative Qwen4 RoPE position");
             if (mtp && row.main_frontier)
@@ -398,8 +398,7 @@ void validate_decision_rows(const runtime::DecisionInput& input, std::uint32_t s
         if (row.member >= positions.size() || seen[row.member] || !positions[row.member] ||
             row.positions != positions[row.member] || row.words.size() != words * row.positions ||
             (row.positions < 32 && (row.dead_positions >> row.positions)))
-            throw std::invalid_argument(
-                "Qwen4 decision mask shape or membership is inconsistent");
+            throw std::invalid_argument("Qwen4 decision mask shape or membership is inconsistent");
         seen[row.member] = true;
     }
     for (std::size_t i = 0; i < positions.size(); ++i)
@@ -424,8 +423,7 @@ void WorkContract::validate(const Work& work, const runtime::DecisionRequest& re
             throw std::invalid_argument("Qwen4 decision request has an unexpected member");
         const auto verified = mtp_work ? mtp_work->draft_extents.at(row.member) : 0U;
         if (row.drafts.size() != verified)
-            throw std::invalid_argument(
-                "Qwen4 grammar request differs from its verified prefix");
+            throw std::invalid_argument("Qwen4 grammar request differs from its verified prefix");
         positions[row.member] = verified + 1;
     }
     for (std::size_t i = 0; i < rows.size(); ++i)
@@ -480,8 +478,7 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
         }
         if (mtp_work && (results[b].accepted_drafts > results[b].drafts ||
                          results[b].tokens.size() != std::uint64_t(results[b].accepted_drafts) + 1))
-            throw std::invalid_argument(
-                "Qwen4 acceptance result differs from its verified prefix");
+            throw std::invalid_argument("Qwen4 acceptance result differs from its verified prefix");
         if (prefill && results[b].tokens.size() != std::size_t(source.sample))
             throw std::invalid_argument("Qwen4 prefill result changed its sampling membership");
         if (prefill ? source.sample : sampled) {

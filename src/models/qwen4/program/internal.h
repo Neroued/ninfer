@@ -4,7 +4,7 @@
 
 #include "models/qwen4/program/program.h"
 #include "models/qwen4/program/resources.h"
-#include "models/qwen4/program/ple_pipeline.h"
+#include "models/qwen4/program/ple_driver.h"
 #include "models/qwen4/program/graph_inputs.h"
 #include "models/qwen4/execution/text.h"
 #include "models/qwen4/execution/mtp.h"
@@ -49,7 +49,7 @@ enum class ComputePhase : std::uint8_t {
 
 struct PackedPrefill {
     std::vector<std::uint32_t> segments, sampled_members;
-    std::vector<std::int32_t> last_columns;
+    std::vector<std::int32_t> sample_columns;
     ops::RaggedSequenceView ragged;
 };
 
@@ -115,9 +115,8 @@ public:
     void prepare_forward();
     void prepare_mtp();
     void prepare_main();
-    void prepare_device_ple(const execution::BatchView&, bool read_drafts = false,
-                            const StreamSectionRecorder& readback = {});
-    [[nodiscard]] Tensor device_embedding(std::int32_t tokens, std::int32_t batch);
+    void read_drafts(const execution::BatchView&, const StreamSectionRecorder& readback = {},
+                     bool captured = false);
     void after_main();
     void prepare_decision();
     void finish_result();
@@ -135,7 +134,6 @@ public:
                                                              std::span<const std::uint32_t> members,
                                                              std::int32_t tokens, bool history,
                                                              ops::RaggedSequenceView&);
-    void prepare_packed_device_ple(const PackedInputLayout&);
     void align_packed_mtp();
     void align_mtp(std::span<const WorkRow>, std::uint32_t tokens, const Tensor& previous,
                    const Tensor& conditioning, std::optional<models::vision::EmbeddingView>);
@@ -179,8 +177,8 @@ public:
     CudaExecutionView cuda;
     std::optional<ParallelExecution> parallel;
     Resources resources;
-    std::unique_ptr<PlePipeline> host_ple;
-    CudaCompletionEvent ple_inputs, ple_ready, draft_copied;
+    PleDriver ple_driver;
+    CudaCompletionEvent draft_copied;
     PinnedHostBuffer draft_output;
     const ExecutionShape& shape;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
@@ -191,9 +189,7 @@ public:
     runtime::ExecutionGpuTimer gpu_timer;
     CudaCompletionEvent compute_done, context_done;
     std::vector<std::optional<ResidentBinding>> bindings;
-    std::vector<ple::InputRow> input_rows;
     std::vector<MtpInputRow> mtp_rows;
-    std::vector<std::uint32_t> valid_rows;
     std::optional<ComputeFrame> compute;
     std::optional<ContextFrame> context;
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;

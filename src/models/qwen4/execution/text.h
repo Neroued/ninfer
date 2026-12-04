@@ -21,6 +21,7 @@ struct TextExecution {
     ParallelExecution* parallel = nullptr;
     // A preceding producer may use the same communicator on its own stream.
     const CudaCompletionEvent* first_collective_ready = nullptr;
+    Tensor conditioning;
 };
 
 // Activations stay live across the Host PLE handoff. All borrowed views follow the Program's
@@ -28,6 +29,7 @@ struct TextExecution {
 class TextRun {
 public:
     TextRun(const Parameters&, TextExecution, BatchView, StateUpdate, CudaExecutionView);
+    void enter_sequence_parallel();
     void consume_ple(const Tensor& embedding);
 
     // GPU bodies share the same activation frame in eager execution and graph capture.
@@ -35,10 +37,10 @@ public:
     [[nodiscard]] bool advance_layer(std::uint32_t layer);
     void mixer(std::uint32_t layer, const QsaSubmit& = {});
     [[nodiscard]] QsaRun local_qsa(std::uint32_t layer);
-    void resident_moe(std::uint32_t layer);
+    void resident_ffn(std::uint32_t layer);
     void gpu_moe(const moe::GpuCall&);
     void combine(std::uint32_t layer);
-    void finish(TextOutputs, Tensor logits = {});
+    void finish(Tensor sample, Tensor logits = {}, std::span<const std::int32_t> columns = {});
 
     [[nodiscard]] Tensor& block_output() { return roots_.output; }
 

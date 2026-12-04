@@ -39,7 +39,7 @@ struct WorkRow {
     std::uint32_t main_frontier = 0;
     std::uint32_t mtp_frontier  = 0;
     std::int32_t rope_delta     = 0;
-    std::array<TokenId, 2> ple_raw_tail{};
+    std::optional<std::array<TokenId, 2>> ple_raw_tail;
     std::vector<TokenId> ids;
     std::optional<TokenId> control_last_token;
     // Axis-major [3,T], where T is ids.size().
@@ -49,6 +49,8 @@ struct WorkRow {
     std::uint32_t sampling_position = 0;
     bool constrained                = false;
     bool sample                     = false;
+    // An exact prefix hit can sample this frontier without another forward.
+    bool retain_sample = false;
 };
 
 struct PlePrefetch {

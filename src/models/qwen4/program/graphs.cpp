@@ -65,24 +65,19 @@ ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange bucket
     ProposalCapture capture;
     capture.prefix = [&p, batch] {
         p.install_decode(batch);
-        if (!p.host_ple) p.gpu_timer.begin_draft(true);
+        if (!p.ple_driver.requires_handoff()) p.gpu_timer.begin_draft(true);
     };
-    if (p.host_ple)
-        capture.handoff_stream = p.resources.ple_transfer().stream();
-    else
+    if (!p.ple_driver.requires_handoff())
         capture.before_readback = [&p] { p.gpu_timer.end_draft(true); };
-    for (std::uint32_t step = 0; step < route.mtp_steps; ++step) {
-        auto& binding   = capture.steps.emplace_back();
-        binding.forward = bind_mtp_step(p, buckets, step, batch);
-        if (p.host_ple)
-            binding.handoff = [&p, ids = p.draft_output_ids(step, batch),
-                               step](std::uint32_t slot, CudaExecutionView cuda) {
-                p.host_ple->capture_append(slot, ids, step, cuda);
-            };
-    }
+    for (std::uint32_t step = 0; step < route.mtp_steps; ++step)
+        capture.steps.emplace_back().forward = bind_mtp_step(p, buckets, step, batch);
+    p.ple_driver.bind_proposal(capture,
+                               [&](std::uint32_t step) { return p.draft_output_ids(step, batch); });
     capture.verify_ids = [&p, batch, width] { prepare_verify_ids(p, batch, width); };
     return capture;
 }
+
+execution::TextOutputs main_outputs(RankProgramImpl&, execution::BatchView);
 
 execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, CudaExecutionView cuda,
                             moe::Schedule* experts = nullptr) {
@@ -96,7 +91,8 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                                              records.coordinates,
                                              records.ple,
                                              p.parallel ? &*p.parallel : nullptr,
-                                             p.parallel && !p.host_ple ? &p.ple_ready : nullptr};
+                                             p.parallel ? p.ple_driver.collective_ready() : nullptr,
+                                             main_outputs(p, batch).conditioning};
     execution::StateUpdate update = execution::StepUpdate{};
     if (batch.tokens > 1) update.emplace<execution::VerifyRecords>(r.replay(batch.tokens).records);
     return execution::TextRun(p.parameters, execution, batch, update, cuda);
@@ -125,25 +121,20 @@ GraphBody bind_head(RankProgramImpl& p, execution::BatchView batch, const Tensor
     };
 }
 
-void consume_host_ple(RankProgramImpl& p, execution::TextRun& run, execution::BatchView batch,
-                      std::uint32_t slot, cudaStream_t stream) {
-    const auto ple = p.resources.ple_upload->binding(slot, batch.tokens, batch.batch);
-    ple.ready.wait_external(stream);
-    run.consume_ple(ple.values);
-    ple.consumed.record_external(stream);
-}
-
 void forward_resident(RankProgramImpl& p, execution::TextRun& run, execution::TextOutputs output,
                       const execution::QsaSubmit& submit, const GraphBody& ple,
                       const GraphBody& head) {
     run.stem();
     for (std::uint32_t layer = 0; layer < p.parameters.text.layers.size(); ++layer) {
-        if (layer == p.parameters.profile->config.text.ple.layer) ple();
+        if (layer == p.parameters.profile->config.text.sp_start_layer()) {
+            ple();
+            run.enter_sequence_parallel();
+        }
         run.mixer(layer, submit);
-        run.resident_moe(layer);
+        run.resident_ffn(layer);
         run.combine(layer);
     }
-    run.finish(output);
+    run.finish(output.sample);
     head();
 }
 
@@ -164,10 +155,10 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
             bind_qsa(capture.readouts, p.device, buckets, call);
         }
     }
-    if (p.host_ple)
+    if (p.ple_driver.requires_handoff())
         capture.handoff = [&p, batch](std::uint32_t slot, CudaExecutionView cuda) {
             auto run = main_run(p, batch, cuda);
-            consume_host_ple(p, run, batch, slot, cuda.stream());
+            p.ple_driver.graph_handoff(run, batch, slot, cuda);
         };
     const auto output = main_outputs(p, batch);
     capture.head      = bind_head(p, batch, output.sample);
@@ -176,9 +167,10 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
                        const GraphBody& head, const StreamSectionRecorder& readback) {
         const bool verify = batch.tokens > 1;
         if (!verify) p.install_decode(batch.batch);
-        if (!p.host_ple) {
+        if (!p.ple_driver.requires_handoff()) {
             p.gpu_timer.begin_target(true);
-            p.prepare_device_ple(batch, verify, readback);
+            if (verify) p.read_drafts(batch, readback);
+            p.ple_driver.lookup(batch, p.parallel ? &*p.parallel : nullptr);
         }
         auto run         = main_run(p, batch, p.cuda);
         std::size_t next = 0;
@@ -187,16 +179,8 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
             [&](const execution::QsaReadout& actual) {
                 record_qsa(record, expected.at(next++), actual);
             },
-            [&] {
-                if (p.host_ple) {
-                    handoff();
-                } else {
-                    p.ple_ready.wait(p.cuda.stream());
-                    run.consume_ple(p.device_embedding(batch.tokens, batch.batch));
-                }
-            },
-            head);
-        if (!p.host_ple) p.gpu_timer.end_target(true);
+            [&] { p.ple_driver.graph_consume(run, batch, handoff); }, head);
+        if (!p.ple_driver.requires_handoff()) p.gpu_timer.end_target(true);
     };
     return capture;
 }
@@ -213,6 +197,11 @@ OffloadedTargetCapture bind_offloaded(RankProgramImpl& p, ops::ContextBucketRang
                                    .physical_tokens = geometry.physical_tokens};
     capture.prefix = [&p, batch, run] {
         if (batch.tokens == 1) p.install_decode(batch.batch);
+        if (!p.ple_driver.requires_handoff()) {
+            p.gpu_timer.begin_target(true);
+            if (batch.tokens > 1) p.read_drafts(batch, {}, true);
+            p.ple_driver.lookup(batch, p.parallel ? &*p.parallel : nullptr);
+        }
         run->stem();
     };
     for (std::uint32_t i = 0; i < p.parameters.text.layers.size(); ++i) {
@@ -229,18 +218,30 @@ OffloadedTargetCapture bind_offloaded(RankProgramImpl& p, ops::ContextBucketRang
         } else {
             mixer.body = [run, i](const ReadoutRecorder&) { run->mixer(i); };
         }
-        capture.layers.emplace_back(
-            OffloadedLayerCapture{layer.moe.bank, geometry, std::move(mixer),
-                                  [run](const moe::GpuCall& call) { run->gpu_moe(call); },
-                                  [run, i] { run->combine(i); }});
+        if (!p.ple_driver.requires_handoff() && p.parameters.profile->config.text.ple &&
+            i == p.parameters.profile->config.text.ple->layer) {
+            auto body  = std::move(mixer.body);
+            mixer.body = [&p, run, batch, body = std::move(body)](const ReadoutRecorder& record) {
+                p.ple_driver.graph_consume(*run, batch);
+                body(record);
+            };
+        }
+        capture.layers.emplace_back(OffloadedLayerCapture{
+            std::get<moe::Parameters>(layer.ffn).bank, geometry, std::move(mixer),
+            [run](const moe::GpuCall& call) { run->gpu_moe(call); },
+            [run, i] { run->combine(i); }});
     }
-    capture.hook = InterLayerHookCapture{
-        p.parameters.profile->config.text.ple.layer,
-        [&p, run, batch](std::uint32_t slot, CudaExecutionView cuda) {
-            consume_host_ple(p, *run, batch, slot, cuda.stream());
-        }};
-    capture.suffix = [run, output] { run->finish(output); };
-    capture.head   = bind_head(p, batch, output.sample);
+    if (p.ple_driver.requires_handoff())
+        capture.hook =
+            InterLayerHookCapture{p.parameters.profile->config.text.ple->layer,
+                                  [&p, run, batch](std::uint32_t slot, CudaExecutionView cuda) {
+                                      p.ple_driver.graph_handoff(*run, batch, slot, cuda);
+                                  }};
+    capture.suffix = [&p, run, output] {
+        run->finish(output.sample);
+        if (!p.ple_driver.requires_handoff()) p.gpu_timer.end_target(true);
+    };
+    capture.head = bind_head(p, batch, output.sample);
     return capture;
 }
 
@@ -272,33 +273,30 @@ void warmup_readouts(RankProgramImpl& p, GraphInputs& inputs, ops::ContextBucket
 void warmup_target(RankProgramImpl& p, execution::BatchView batch) {
     const bool verify = batch.tokens > 1;
     if (!verify) p.install_decode(batch.batch);
-    if (!p.host_ple) {
+    if (!p.ple_driver.requires_handoff()) {
         p.gpu_timer.begin_target();
-        p.prepare_device_ple(batch, verify);
+        if (verify) p.read_drafts(batch);
+        p.ple_driver.lookup(batch, p.parallel ? &*p.parallel : nullptr);
     }
     auto run          = main_run(p, batch, p.cuda, p.resources.experts.get());
     const auto output = main_outputs(p, batch);
     const auto head   = bind_head(p, batch, output.sample);
-    const auto ple    = [&] {
-        if (p.host_ple) {
-            run.consume_ple(p.resources.ple_upload->device_slot(0, batch.tokens, batch.batch));
-        } else {
-            p.ple_ready.wait(p.cuda.stream());
-            run.consume_ple(p.device_embedding(batch.tokens, batch.batch));
-        }
-    };
+    const auto ple    = [&] { p.ple_driver.graph_consume(run, batch); };
     if (p.resources.experts) {
         run.stem();
         for (std::uint32_t layer = 0; layer < p.parameters.text.layers.size(); ++layer) {
-            if (layer == p.parameters.profile->config.text.ple.layer) ple();
+            if (layer == p.parameters.profile->config.text.sp_start_layer()) {
+                ple();
+                run.enter_sequence_parallel();
+            }
             while (!run.advance_layer(layer)) std::this_thread::yield();
         }
-        run.finish(output);
+        run.finish(output.sample);
         head();
     } else {
         forward_resident(p, run, output, {}, ple, head);
     }
-    if (!p.host_ple) p.gpu_timer.end_target();
+    if (!p.ple_driver.requires_handoff()) p.gpu_timer.end_target();
 }
 
 } // namespace
@@ -317,7 +315,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     const auto speculative =
         parameters.mtp && shape.draft_tokens ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
     graphs = std::make_unique<models::DecodeGraphSuite>(
-        device, resources.workspace, speculative, host_ple != nullptr,
+        device, resources.workspace, speculative, ple_driver.requires_handoff(),
         parallel ? &*parallel : nullptr, resources.experts.get());
 
     const auto buckets = ops::ContextBucketRange::through(shape.max_context);
@@ -348,19 +346,20 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
             (!verify || route.mtp_steps == shape.draft_tokens))
             graph_inputs->stage_commit(rows, width);
         draft_buckets.assign(route.mtp_steps, buckets.last);
-        const auto slot = host_ple ? std::optional<std::uint32_t>{0} : std::nullopt;
+        const auto slot =
+            ple_driver.requires_handoff() ? std::optional<std::uint32_t>{0} : std::nullopt;
         return TargetReplay{.bucket        = buckets.last,
                             .slot          = slot,
-                            .readback      = verify && !host_ple,
+                            .readback      = verify && !ple_driver.requires_handoff(),
                             .active_tokens = dimension(main.active_tokens),
                             .proposal      = {.buckets = draft_buckets, .slot = slot}};
     };
     bindings.warmup_proposal = [&](const speculative::RoundRoute& route) {
         install_decode(main.batch);
-        if (!host_ple) gpu_timer.begin_draft();
+        if (!ple_driver.requires_handoff()) gpu_timer.begin_draft();
         for (std::uint32_t step = 0; step < route.mtp_steps; ++step)
             draft_forward(step, main.batch, shape.max_context);
-        if (!host_ple) gpu_timer.end_draft();
+        if (!ple_driver.requires_handoff()) gpu_timer.end_draft();
         prepare_verify_ids(*this, main.batch, main.tokens);
     };
     bindings.warmup_target = [&](const speculative::RoundRoute&) { warmup_target(*this, main); };

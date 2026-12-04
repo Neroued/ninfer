@@ -6,10 +6,12 @@ namespace ninfer::models::qwen4 {
 
 GraphPreparationPlan describe_graph_preparation(const EngineOptions& options,
                                                 const BatchExecutionPlan& batches,
-                                                const moe::Plan* plan) {
+                                                const moe::Plan* plan,
+                                                std::optional<ple::Placement> placement) {
     GraphPreparationPlan out;
     out.batches = batches.spec();
     if (!options.use_cuda_graph) return out;
+    out.ple_placement      = placement;
     out.enabled            = true;
     out.offload            = plan != nullptr;
     out.max_context        = options.max_context;
@@ -37,7 +39,8 @@ GraphCalibration calibrate_graphs(const execution::Parameters& parameters, Devic
                                   std::shared_ptr<const BatchExecutionPlan> batches,
                                   std::shared_ptr<const moe::Plan> moe) {
     GraphCalibration result;
-    result.plan = describe_graph_preparation(options, *batches, moe.get());
+    result.plan =
+        describe_graph_preparation(options, *batches, moe.get(), parameters.profile->ple_placement);
     if (!options.use_cuda_graph) return result;
     StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaGraphCalibration);
     auto plan  = plan_graph_probe(parameters.profile, parameters.model.ple_disk_geometry(), options,

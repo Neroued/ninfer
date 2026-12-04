@@ -17,7 +17,7 @@ struct ModelDefinition::Impl {
     std::vector<moe::BankDescription> banks;
     std::vector<WeightParent> parents;
     std::vector<BoundWeight> descriptions;
-    ple::LookupParameters ple;
+    std::optional<ple::LookupParameters> ple;
 };
 
 ModelDefinition::ModelDefinition(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -60,7 +60,7 @@ ops::WeightInput ModelDefinition::input(WeightId id) const {
     return weight_input(impl_->descriptions, id);
 }
 
-const ple::LookupParameters& ModelDefinition::ple_parameters() const { return impl_->ple; }
+const ple::LookupParameters& ModelDefinition::ple_parameters() const { return impl_->ple.value(); }
 
 std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& reader,
                                                        LoadOptions options) {
@@ -77,30 +77,36 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
         out->weights.mtp = loading::bind_mtp(b, c, out->weights.text, options.proposal_head);
     if (out->config.vision)
         out->weights.vision = qwen::bind_vision(b, *out->config.vision, c.hidden);
-    const auto table =
-        binder.parameter("text/layers/" + std::to_string(c.ple.layer) + "/ple/table",
-                         {std::uint64_t(c.ple.shards) * c.ple.rows_per_shard, c.ple.row_width},
-                         QType::NF4_G16_E4M3FN);
-    auto lookup = ple::load_lookup_parameters(
-        reader, table.binding, binder.resource_bytes(binder.resource("text", "ple_hash_controls")),
-        {c.ple.ngram_size, c.ple.heads_per_ngram});
-    if (lookup.shards.size() != c.ple.shards)
-        throw artifact::ArtifactError("PLE table shard count differs from config");
-    for (const auto& shard : lookup.shards)
-        if (shard.geometry.shape[0] != c.ple.rows_per_shard)
-            throw artifact::ArtifactError("PLE shard rows differ from config");
-    out->ple        = std::move(lookup);
+    if (c.ple) {
+        const auto table = binder.parameter(
+            "text/layers/" + std::to_string(c.ple->layer) + "/ple/table",
+            {std::uint64_t(c.ple->shards) * c.ple->rows_per_shard, c.ple->row_width},
+            QType::NF4_G16_E4M3FN);
+        auto lookup = ple::load_lookup_parameters(
+            reader, table.binding,
+            binder.resource_bytes(binder.resource("text", "ple_hash_controls")),
+            {c.ple->ngram_size, c.ple->heads_per_ngram});
+        if (lookup.shards.size() != c.ple->shards)
+            throw artifact::ArtifactError("PLE table shard count differs from config");
+        for (const auto& shard : lookup.shards)
+            if (shard.geometry.shape[0] != c.ple->rows_per_shard)
+                throw artifact::ArtifactError("PLE shard rows differ from config");
+        out->ple = std::move(lookup);
+    }
     const auto bank = [&](MoeWeights& w) {
         w.bank = {static_cast<std::uint32_t>(out->banks.size())};
         out->banks.push_back(moe::describe_bank(
             reader, moe::ExpertBinding{b.at(w.gate).reference, b.at(w.up).reference,
                                        b.at(w.down).reference}));
     };
-    for (auto& layer : out->weights.text.layers) bank(layer.moe);
-    if (out->weights.mtp) bank(out->weights.mtp->layer.moe);
+    for (auto& layer : out->weights.text.layers)
+        if (auto* m = std::get_if<MoeWeights>(&layer.ffn)) bank(*m);
+    if (out->weights.mtp && c.is_moe()) bank(std::get<MoeWeights>(out->weights.mtp->layer.ffn));
     auto pending            = std::move(b.weights);
     out->prepared_resources = std::move(binder).finish();
-    out->info.name          = reader.directory().metadata.value("name", "Qwen4MoeForCausalLM");
+    out->info.name          = reader.directory().metadata.value(
+        "name",
+        reader.directory().component("text").config.at("architectures").at(0).get<std::string>());
     out->parents.resize(reader.directory().objects.size());
     out->references.reserve(pending.size());
     out->descriptions.reserve(pending.size());
@@ -123,7 +129,7 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
     stats.host_object_count        = out->prepared_resources.objects.size();
     for (const auto& resource : out->prepared_resources.objects)
         stats.retained_host_bytes += resource.data.size();
-    stats.read_bytes += sizeof(float) * out->ple.shards.size();
+    if (out->ple) stats.read_bytes += sizeof(float) * out->ple->shards.size();
     return std::shared_ptr<const ModelDefinition>(new ModelDefinition(std::move(out)));
 }
 

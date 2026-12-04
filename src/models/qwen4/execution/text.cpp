@@ -1,4 +1,5 @@
 #include "models/qwen4/execution/text.h"
+#include "models/qwen4/execution/ffn.h"
 #include "models/qwen4/execution/gdn.h"
 #include "models/qwen4/execution/qsa.h"
 #include "models/qwen4/execution/ple.h"
@@ -69,19 +70,22 @@ bool TextRun::advance_layer(std::uint32_t i) {
         if (!execution_.experts->poll()) return false;
         waiting_moe_ = false;
     } else {
-        if (execution_.experts && !execution_.experts->try_before_layer(p.moe.bank)) return false;
+        if (execution_.experts &&
+            !execution_.experts->try_before_layer(std::get<moe::Parameters>(p.ffn).bank))
+            return false;
         mixer(i);
         if (execution_.experts) {
             const auto valid = std::holds_alternative<PackedPrefillState>(update_)
                                    ? Tensor{}
                                    : batch_.valid_columns;
-            if (!execution_.experts->start(p.moe.bank, roots_.input, roots_.output,
-                                           {valid, batch_.tokens}, execution_.workspace, {})) {
+            if (!execution_.experts->start(std::get<moe::Parameters>(p.ffn).bank, roots_.input,
+                                           roots_.output, {valid, batch_.tokens},
+                                           execution_.workspace, {})) {
                 waiting_moe_ = true;
                 return false;
             }
         } else
-            resident_moe(i);
+            resident_ffn(i);
     }
     combine(i);
     return true;
@@ -124,15 +128,16 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
     if (i == 0 && execution_.first_collective_ready)
         execution_.first_collective_ready->wait(cuda_.stream());
     const auto output = reduce_output();
-    ops::hc_combine_norm(roots_.residual, output, roots_.injection, p.moe_hc.norm,
+    ops::hc_combine_norm(roots_.residual, output, roots_.injection, p.ffn_hc.norm,
                          config.norm_epsilon, roots_.residual, roots_.normalized, cuda_);
-    mix(p.moe_hc);
+    mix(p.ffn_hc);
 }
 
-void TextRun::resident_moe(std::uint32_t i) {
-    const auto& p = parameters_.text.layers[i].moe;
-    moe::execute(roots_.input, p, p.resident, ops::MoeEpilogue::Write, roots_.output,
-                 {batch_.valid_columns, batch_.tokens}, execution_.workspace, cuda_);
+void TextRun::resident_ffn(std::uint32_t i) {
+    const auto valid =
+        std::holds_alternative<PackedPrefillState>(update_) ? Tensor{} : batch_.valid_columns;
+    feed_forward(roots_.input, parameters_.text.layers[i], roots_.output, {valid, batch_.tokens},
+                 execution_.workspace, cuda_);
 }
 
 void TextRun::gpu_moe(const moe::GpuCall& call) {
@@ -144,30 +149,36 @@ void TextRun::gpu_moe(const moe::GpuCall& call) {
 void TextRun::combine(std::uint32_t i) {
     const auto output  = reduce_output();
     const auto& config = parameters_.profile->config.text;
-    if (i + 1 == config.ple.layer) {
+    if (config.ple && i + 1 == config.ple->layer) {
         ops::hc_combine(roots_.residual, output, roots_.injection, roots_.residual, cuda_);
     } else {
         const auto& norm = i + 1 < config.layers.size()
                                ? parameters_.text.layers[i + 1].attention_hc.norm
                                : parameters_.text.final_hc.norm;
+        auto dest        = roots_.residual;
+        if (i + 1 == config.layers.size() && execution_.conditioning.data)
+            dest = execution_.conditioning.view({dest.ne[0], dest.ne[1], dest.ne[2]});
         ops::hc_combine_norm(roots_.residual, output, roots_.injection, norm, config.norm_epsilon,
-                             roots_.residual, roots_.normalized, cuda_);
+                             dest, roots_.normalized, cuda_);
     }
 }
 
 void TextRun::consume_ple(const Tensor& embedding) {
     const auto& p    = parameters_.text;
-    const auto start = parameters_.profile->config.text.ple.layer;
+    const auto start = parameters_.profile->config.text.ple->layer;
     ops::PleConvRecordWindowView records;
     if (!sequence_update(update_))
         records = {execution_.ple_records.slice(2, 0, batch_.batch), batch_.record_offsets};
     const auto after = std::holds_alternative<VerifyRecords>(update_)
                            ? std::nullopt
                            : std::optional{execution_.states.ple(batch_.destination_offsets)};
-    ple(embedding, parameters_.profile->config.text, p.ple, batch_,
+    ple(embedding, parameters_.profile->config.text, *p.ple, batch_,
         execution_.states.ple(batch_.source_offsets), after, records, p.layers[start].attention_hc,
         roots_.residual, roots_.normalized, execution_.workspace, cuda_,
         std::get_if<PackedPrefillState>(&update_));
+}
+
+void TextRun::enter_sequence_parallel() {
     if (partition_.split()) {
         roots_.residual   = partition_.local(roots_.residual, 2);
         roots_.normalized = partition_.local(roots_.normalized, 2);
@@ -176,13 +187,22 @@ void TextRun::consume_ple(const Tensor& embedding) {
     }
 }
 
-void TextRun::finish(TextOutputs output, Tensor logits) {
+void TextRun::finish(Tensor sample, Tensor logits, std::span<const std::int32_t> columns) {
     const auto& p = parameters_.text;
-    if (output.conditioning.data)
-        copy_bytes_async({output.conditioning.data, output.conditioning.bytes(), cuda_.device()},
-                         {roots_.residual.data, roots_.residual.bytes(), cuda_.device()}, cuda_);
-    auto sample =
-        output.sample.view({dimension(parameters_.profile->config.text.hidden), partition_.padded});
+    if (!columns.empty()) {
+        for (std::size_t i = 0; i < columns.size(); ++i) {
+            const auto column = columns[i];
+            if (column < 0) continue; // The member resumes at a cached frontier.
+            auto dest = sample.slice(1, i, 1);
+            if (column >= partition_.begin && column < partition_.begin + partition_.count)
+                ops::hc_mix(roots_.normalized.slice(2, column - partition_.begin, 1),
+                            p.final_hc.mix, execution_.workspace, dest, cuda_);
+            if (partitioned_)
+                execution_.parallel->broadcast(dest, column / partition_.segment, cuda_);
+        }
+        return;
+    }
+    sample = sample.view({dimension(parameters_.profile->config.text.hidden), partition_.padded});
     auto local = partitioned_ ? partition_.local(sample, 1) : sample;
     ops::hc_mix(roots_.normalized, p.final_hc.mix, execution_.workspace, local, cuda_);
     if (partitioned_) {

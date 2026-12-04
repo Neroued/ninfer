@@ -10,7 +10,7 @@ RankExecutionObservation RankProgramImpl::retirement_observation() const noexcep
                                 resources.vision ? resources.vision->workspace_peak_bytes() : 0,
                                 graphs ? graphs->workspace_peak() : 0});
     out.expert_upload_bytes    = resources.experts ? resources.experts->uploaded_bytes() : 0;
-    out.ple_upload_bytes       = resources.ple_upload ? resources.ple_upload->uploaded_bytes() : 0;
+    out.ple_upload_bytes       = ple_driver.uploaded_bytes();
     out.workspace_peak_bytes   = std::max(workspace_lifetime_peak, peak);
     out.measurement_peak_bytes = peak;
     return out;
@@ -52,16 +52,7 @@ RankMemoryUsage RankProgramImpl::observe_resources() const {
         a.persistent_device_bytes += resources.vision->capacity().output_bytes;
         a.io_pinned_bytes += resources.vision->capacity().encoder.host_staging_bytes;
     }
-    if (resources.ple_prepare) {
-        const auto stats = resources.ple_prepare->stats();
-        out.ple          = PleReadStats{stats.rows,
-                               stats.cache_hits,
-                               stats.shared_rows,
-                               stats.shared_pages,
-                               stats.reads,
-                               stats.read_bytes,
-                               resources.ple_upload->uploaded_bytes()};
-    }
+    out.ple = ple_driver.stats();
     if (!resources.experts) return out;
     const auto cache        = resources.experts->cache_usage();
     const auto& description = plan.moe->description();

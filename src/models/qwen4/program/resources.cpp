@@ -23,9 +23,7 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
       persistent_(device.device(), plan.persistent.bytes),
       workspace_(device.device(), plan.workspace.bytes), ingress_(plan.pinned_io_bytes),
       egress_(plan.pinned_output_bytes), sampling_(plan.pinned_sampling_bytes),
-      ple_handoff_(plan.pinned_ple_handoff_bytes), compute_aux_(plan.pinned_aux_bytes()),
-      context_counts_(plan.pinned_context_counts_bytes()), ple_stream_(device),
-      ple_transfer_(device.execution_view(ple_stream_.stream())),
+      compute_aux_(plan.pinned_aux_bytes()), context_counts_(plan.pinned_context_counts_bytes()),
       workspace(workspace_.span().subspan(0, plan.workspace.general_bytes)) {
     if (plan.host_context_bytes) {
         StartupPhaseScope phase(observer, StartupPhase::HostContextPin, StartupProgressUnit::Bytes,
@@ -62,26 +60,11 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     }
     if (plan.moe) {
         std::vector<const moe::Parameters*> layers;
-        for (const auto& layer : p.text.layers) layers.push_back(&layer.moe);
+        for (const auto& layer : p.text.layers)
+            layers.push_back(&std::get<moe::Parameters>(layer.ffn));
         experts = plan.moe->create(layers, p.model.expert_banks(), device,
                                    plan.graph_probe ? moe::ResourcePurpose::GraphCalibration
                                                     : moe::ResourcePurpose::Execution);
-    }
-    if (plan.profile->ple_placement != ple::Placement::Device) {
-        const auto row = p.model.definition().ple_parameters().row;
-        ple_upload     = std::make_unique<ple::UploadSlots>(device, plan.ple.max_positions, 2, row);
-        const auto eos = p.profile->config.text.ple.eos;
-        const auto outputs = ple_upload->host_slots();
-        const auto& table  = p.model.ple_table();
-        if (plan.profile->ple_placement == ple::Placement::Host)
-            ple_prepare = std::make_unique<ple::PrepareService>(std::get<ple::host::Table>(table),
-                                                                eos, plan.ple, outputs);
-        else
-            ple_prepare = std::make_unique<ple::PrepareService>(
-                *std::get<std::shared_ptr<const ple::disk::Table>>(table), eos, plan.ple, outputs);
-        if (ple_prepare->memory_bytes() != plan.ple_prepare_bytes ||
-            ple_upload->memory().device_bytes != plan.ple_upload.device_bytes)
-            throw std::logic_error("PLE allocated capacity differs from the execution plan");
     }
     if (plan.persistent.buffers.mtp) {
         const auto& tail = *plan.persistent.buffers.mtp;
@@ -104,12 +87,10 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
 }
 
 Resources::~Resources() {
-    ple_prepare.reset();
     try {
         synchronize();
     } catch (const std::logic_error&) { std::terminate(); } catch (...) {
     }
-    ple_upload.reset();
 }
 
 void Resources::synchronize() const {
@@ -130,7 +111,6 @@ void Resources::synchronize() const {
             throw std::runtime_error(std::string("Qwen4 stream drain: ") +
                                      cudaGetErrorString(status));
     };
-    attempt([&] { wait_stream(ple_transfer_.stream()); });
     attempt([&] { wait_stream(device_.stream()); });
     if (failure) std::rethrow_exception(failure);
 }
@@ -164,7 +144,9 @@ Resources::MainRecords Resources::main_records(std::int32_t width, std::int32_t 
     const auto layers = dimension(qsa.layers);
     return {packed(qsa.keys, {qsa.keys.shape[0], width, batch, layers}),
             packed(qsa.coordinates, {3, width, batch, layers}),
-            packed(buffers_.ple_records, {buffers_.ple_records.shape[0], width, batch})};
+            buffers_.ple_records
+                ? packed(*buffers_.ple_records, {buffers_.ple_records->shape[0], width, batch})
+                : Tensor{}};
 }
 
 void Resources::select_batch(std::uint32_t rows) {

@@ -30,7 +30,7 @@ struct ExecutionPlan {
     PersistentLayout persistent;
     execution::WorkspacePlan workspace;
     std::shared_ptr<const moe::Plan> moe;
-    ple::PrepareOptions ple;
+    std::optional<ple::PrepareOptions> ple;
     ple::UploadMemory ple_upload{};
     std::size_t pinned_output_bytes      = 0;
     std::size_t ple_prepare_bytes        = 0;

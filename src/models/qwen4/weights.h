@@ -34,16 +34,16 @@ struct PleWeights {
 };
 
 struct BlockWeights {
-    HcWeights attention_hc, moe_hc;
+    HcWeights attention_hc, ffn_hc;
     std::variant<GdnWeights, QsaWeights> mixer;
-    MoeWeights moe;
+    std::variant<DenseWeights, MoeWeights> ffn;
 };
 
 struct TextWeights {
     WeightId embedding, head;
     HcWeights final_hc;
     std::vector<BlockWeights> layers;
-    PleWeights ple;
+    std::optional<PleWeights> ple;
 };
 
 struct MtpWeights {

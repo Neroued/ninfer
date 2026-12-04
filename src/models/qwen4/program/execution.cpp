@@ -43,13 +43,23 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
         return static_cast<std::int64_t*>(host_tensor(r).data);
     };
     const auto batch = frame.sequence ? 1U : frame.physical.rows;
-    std::memset(resources.ingress().data, 0, buffers.ingress.bytes);
-    for (std::size_t b = 0; b < batch; ++b) {
+    for (std::size_t b = rows.size(); b < batch; ++b) {
         offsets(io.source_offsets)[b]      = -1;
         offsets(io.destination_offsets)[b] = -1;
-        offsets(io.raw_tail_offsets)[b]    = -1;
-        host(io.main_tables)[b]            = -1;
-        host(io.count_slots)[b]            = -1;
+        if (io.raw_tail_offsets) offsets(*io.raw_tail_offsets)[b] = -1;
+        host(io.live_rows)[b] = host(io.valid_columns)[b] = 0;
+        host(io.base_positions)[b] = host(io.record_offsets)[b] = host(io.sampling_positions)[b] =
+            0;
+        host(buffers.anchors)[b] = 0;
+        if (buffers.mtp) {
+            host(buffers.mtp->extents)[b]                        = 0;
+            host(buffers.mtp->draft_steps.front().table_rows)[b] = -1;
+            std::fill_n(host(buffers.mtp->previous_rope) + 3 * b, 3, 0);
+        }
+        std::fill_n(host(io.positions) + tokens * b, tokens, 0);
+        std::fill_n(host(io.rope_positions) + 3 * tokens * b, 3 * tokens, 0);
+        host(io.main_tables)[b] = -1;
+        host(io.count_slots)[b] = -1;
     }
     frame.visible               = 1;
     std::uint32_t active_tokens = 0;
@@ -73,10 +83,12 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
             std::copy(row.previous_rope.begin(), row.previous_rope.end(),
                       host(buffers.mtp->previous_rope) + 3 * b);
         }
-        host(io.raw_tail)[2 * b]        = row.ple_raw_tail[0];
-        host(io.raw_tail)[2 * b + 1]    = row.ple_raw_tail[1];
-        offsets(io.raw_tail_offsets)[b] = b * 2 * sizeof(TokenId);
-        host(io.count_slots)[b]         = row.member.residency.lane.value;
+        if (io.raw_tail) {
+            const auto& tail = row.ple_raw_tail.value();
+            std::copy(tail.begin(), tail.end(), host(*io.raw_tail) + 2 * b);
+            offsets(*io.raw_tail_offsets)[b] = b * 2 * sizeof(TokenId);
+        }
+        host(io.count_slots)[b] = row.member.residency.lane.value;
         for (std::uint32_t j = 0; j < tokens; ++j) {
             const auto offset = std::min<std::size_t>(j, valid - 1);
             if (frame.sequence) host(io.ids)[j + tokens * b] = row.ids[j];
@@ -151,7 +163,7 @@ execution::BatchView RankProgramImpl::prepare_packed_inputs(const PackedInputLay
         destinations[s]   = row.states.at(rank).destination;
         table_rows[s]     = history ? row.mtp_table.index : row.main_table.index;
         if (io.raw_tail) {
-            std::copy(row.ple_raw_tail.begin(), row.ple_raw_tail.end(),
+            std::copy(row.ple_raw_tail->begin(), row.ple_raw_tail->end(),
                       i32(*io.raw_tail).begin() + 2 * s);
             host.operator()<std::int64_t>(*io.raw_tail_offsets)[s] = 2 * s * sizeof(TokenId);
         }
@@ -203,21 +215,12 @@ void RankProgramImpl::prepare_packed_prefill() {
         request_decision();
         return;
     }
-    if (host_ple) {
-        for (std::size_t s = 0; s < packed.segments.size(); ++s) {
-            const auto& row = f.rows[packed.segments[s]];
-            input_rows[s]   = {{row.member.sequence.value, row.member.sequence.generation,
-                                row.main_frontier, row.ple_raw_tail},
-                               row.ids};
-        }
-        f.ple = host_ple->try_require_ragged(f.request.ticket, f.tokens,
-                                             {input_rows.data(), packed.segments.size()});
-        if (!f.ple) return;
-    }
+    if (!ple_driver.require(f.ple, f.request.ticket, f.rows, f.tokens, 1, false, packed.segments))
+        return;
     const auto layout = packed_input_view(*resources.buffers().packed_main, dimension(f.tokens),
                                           dimension(packed.segments.size()));
     f.batch = prepare_packed_inputs(layout, packed.segments, f.tokens, false, packed.ragged);
-    if (!host_ple) prepare_packed_device_ple(layout);
+    ple_driver.lookup(f.batch, parallel ? &*parallel : nullptr, &layout, &packed.ragged);
     prepare_main();
     request_decision();
 }
@@ -246,21 +249,12 @@ void RankProgramImpl::prepare_forward() {
         request_decision();
         return;
     }
-    auto& inputs = input_rows;
-    for (std::size_t b = 0; b < f.rows.size(); ++b) {
-        const auto& row = f.rows[b];
-        inputs[b] = {{row.member.sequence.value, row.member.sequence.generation, row.main_frontier,
-                      row.ple_raw_tail},
-                     row.ids};
-    }
-    if (host_ple) {
-        f.ple = host_ple->try_require(f.request.ticket, f.tokens, f.sequence ? 1 : f.physical.rows,
-                                      {inputs.data(), f.rows.size()});
-        if (!f.ple) return;
-    }
+    if (!ple_driver.require(f.ple, f.request.ticket, f.rows, f.tokens,
+                            f.sequence ? 1 : f.physical.rows))
+        return;
     prepare_main_inputs(f.rows, f.tokens);
     if (!f.sequence && !f.graph_route) install_decode(f.physical.rows);
-    if (!host_ple && (!f.graph_route || f.sequence)) prepare_device_ple(f.batch);
+    if (!f.graph_route || f.sequence) ple_driver.lookup(f.batch, parallel ? &*parallel : nullptr);
     prepare_main();
     request_decision();
 }
@@ -280,8 +274,14 @@ void RankProgramImpl::prepare_main() {
         f.sample            = packed_tensor(layout.pending_sample, {hidden, t, batch});
         f.conditioning      = packed_tensor(*layout.pending_conditioning, {channels, t, batch});
     } else {
-        f.sample = f.sequence ? device_tensor(layout.prefill_sample).slice(1, 0, columns.padded)
-                              : packed_tensor(layout.pending_sample, {hidden, t, batch});
+        if (f.sequence) {
+            const int samples = f.packed ? dimension(f.rows.size())
+                                : std::holds_alternative<ScoreWork>(f.request.work.operation)
+                                    ? columns.padded
+                                    : 1;
+            f.sample          = device_tensor(layout.prefill_sample).slice(1, 0, samples);
+        } else
+            f.sample = packed_tensor(layout.pending_sample, {hidden, t, batch});
         if (parameters.mtp) {
             const auto channels = dimension(parameters.profile->config.text.residual_width());
             auto base           = packed_tensor(layout.mtp->base_conditioning, {channels, batch});
@@ -324,7 +324,7 @@ void RankProgramImpl::prepare_main() {
         f.target_replay     = {.bucket        = ops::select_context_bucket(f.visible),
                                .head          = f.verify || forward->sample != SampleKind::None,
                                .active_tokens = dimension(f.batch.active_tokens)};
-        if (!host_ple) {
+        if (!ple_driver.requires_handoff()) {
             if (f.verify) {
                 f.target_replay.readback = std::ranges::any_of(f.rows, &WorkRow::constrained);
                 const ProposalReplay proposal{.buckets = f.draft_buckets};
@@ -333,10 +333,11 @@ void RankProgramImpl::prepare_main() {
                 else
                     f.target_replay.proposal = proposal;
             }
-            (void)graphs->start_target(route, f.target_replay);
+            const auto progress = graphs->start_target(route, f.target_replay);
             request_decision();
             f.graph_main = true;
-            f.phase      = ComputePhase::AfterMain;
+            f.phase      = progress == TargetProgress::Complete ? ComputePhase::AfterMain
+                                                                : ComputePhase::Suffix;
         } else {
             gpu_timer.begin_target();
             if (f.graph->hook_layer()) {
@@ -358,7 +359,8 @@ void RankProgramImpl::prepare_main() {
                                              records.coordinates,
                                              records.ple,
                                              parallel ? &*parallel : nullptr,
-                                             parallel && !host_ple ? &ple_ready : nullptr};
+                                             parallel ? ple_driver.collective_ready() : nullptr,
+                                             f.conditioning};
     execution::StateUpdate update = execution::StepUpdate{};
     if (f.verify)
         update.emplace<execution::VerifyRecords>(resources.replay(t).records);
@@ -392,20 +394,27 @@ void RankProgramImpl::after_main() {
     const auto* source    = std::get_if<ForwardWork>(&f.request.work.operation);
     const bool mtp_decode = parameters.mtp && source && source->kind == ForwardKind::Ordinary;
     if (f.packed) {
-        ops::scatter_ragged_last_columns(
-            f.sample.slice(1, 0, f.tokens), f.packed->ragged,
-            resources.states->sample_hidden(f.batch.destination_offsets), cuda);
+        for (auto member : f.packed->segments) {
+            if (!f.rows[member].retain_sample) continue;
+            const auto value = f.sample.slice(1, member, 1);
+            auto state       = resources.states->sample_hidden(
+                f.rows[member].states.at(parameters.profile->local.rank).destination);
+            copy_bytes_async({state.data, state.bytes(), cuda.device()},
+                             {value.data, value.bytes(), cuda.device()}, cuda);
+        }
         if (parameters.mtp) align_packed_mtp();
     } else if (!f.verify && !mtp_decode) {
         if (parameters.mtp)
             align_mtp(f.rows, f.tokens, f.previous_conditioning, f.conditioning, f.visual);
         if (f.sequence) {
-            const auto last  = f.sample.slice(1, f.tokens - 1, 1);
+            const auto last = f.sample.slice(
+                1, std::holds_alternative<ScoreWork>(f.request.work.operation) ? f.tokens - 1 : 0,
+                1);
             auto destination = resources.states->sample_hidden(
                 f.rows[0].states.at(parameters.profile->local.rank).destination);
             copy_bytes_async({destination.data, destination.bytes(), cuda.device()},
                              {last.data, last.bytes(), cuda.device()}, cuda);
-        } else {
+        } else if (!source || source->kind != ForwardKind::Ordinary) {
             auto sample =
                 f.sample.view({dimension(parameters.profile->config.text.hidden),
                                static_cast<std::int32_t>(f.sequence ? 1 : f.physical.rows)});
@@ -439,9 +448,9 @@ void RankProgramImpl::sample_forward(std::int32_t batch, bool first_token) {
     auto live            = device_tensor(io.batch.live_rows).slice(0, 0, batch);
     auto positions       = device_tensor(io.batch.sampling_positions).slice(0, 0, batch);
     auto ids             = packed_tensor(*io.sampled_ids, {batch});
-    Tensor probabilities =
-        !first_token && io.top1_probabilities ? packed_tensor(*io.top1_probabilities, {batch})
-                                              : Tensor{};
+    Tensor probabilities = !first_token && io.top1_probabilities
+                               ? packed_tensor(*io.top1_probabilities, {batch})
+                               : Tensor{};
     vocabulary().sample(logits, sampling, live, live, positions,
                         first_token ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode, ids,
                         probabilities);
@@ -461,8 +470,7 @@ void RankProgramImpl::request_decision() {
         f.decision.emplace();
         return;
     }
-    if (f.verify && host_ple && (!f.ple || !host_ple->input_ready(*f.ple))) return;
-    if (f.verify && !host_ple && !draft_copied.ready()) return;
+    if (f.verify && !ple_driver.input_ready(f.ple, draft_copied)) return;
     runtime::DecisionRequest request;
     request.vocabulary = parameters.profile->public_tokens;
     for (std::uint32_t b = 0; b < f.rows.size(); ++b) {
@@ -471,11 +479,8 @@ void RankProgramImpl::request_decision() {
         row.member = b;
         if (f.verify) {
             const auto input =
-                host_ple
-                    ? host_ple->input(*f.ple, b)
-                    : std::span<const TokenId>(static_cast<const TokenId*>(draft_output.data()) +
-                                                   b * f.verify->width,
-                                               f.verify->extents[b] + 1);
+                ple_driver.verify_input(f.ple, b, static_cast<const TokenId*>(draft_output.data()),
+                                        f.verify->width, f.verify->extents[b] + 1);
             row.drafts.assign(input.begin() + 1, input.end());
         }
         request.rows.push_back(std::move(row));
@@ -524,10 +529,6 @@ void RankProgramImpl::install_sampling(bool speculative) {
         auto* configs = static_cast<ops::SamplingConfig*>(host_tensor(*buffers.sampling).data);
         auto* positions =
             static_cast<std::int32_t*>(host_tensor(buffers.batch.sampling_positions).data);
-        auto* sampled_offsets =
-            f.packed ? static_cast<std::int64_t*>(host_tensor(*buffers.prefill_sampled_offsets).data)
-                     : nullptr;
-        const auto rank = parameters.profile->local.rank;
         for (std::size_t b = 0; b < batch; ++b) {
             const auto& row = f.rows[member(b)];
             configs[b]      = sampling_config(row.sampling);
@@ -543,10 +544,6 @@ void RankProgramImpl::install_sampling(bool speculative) {
             positions[b] = row.sampling_position;
             static_cast<int*>(host_tensor(buffers.batch.count_slots).data)[b] =
                 row.member.residency.lane.value;
-            if (sampled_offsets) {
-                const auto& offsets = row.states.at(rank);
-                sampled_offsets[b]  = row.ids.empty() ? offsets.source : offsets.destination;
-            }
         }
         const auto upload = [&](const TensorRegion& region, std::size_t bytes) {
             copy_bytes_async({device_tensor(region).data, bytes, cuda.device()},
@@ -557,7 +554,6 @@ void RankProgramImpl::install_sampling(bool speculative) {
         if (f.packed) {
             upload(buffers.batch.count_slots, batch * sizeof(*positions));
             upload(buffers.batch.sampling_positions, batch * sizeof(*positions));
-            upload(*buffers.prefill_sampled_offsets, batch * sizeof(*sampled_offsets));
         } else {
             upload(buffers.batch.count_slots, buffers.batch.sampling_positions.region.offset +
                                                   buffers.batch.sampling_positions.region.bytes -
@@ -584,14 +580,26 @@ void RankProgramImpl::prepare_decision() {
             if (f.first_sample) {
                 Tensor sample;
                 if (f.packed) {
-                    sample = device_tensor(*buffers.prefill_sampled_hidden).slice(1, 0, batch);
-                    ops::gather(resources.states->sample_hidden(
-                                    device_tensor(*buffers.prefill_sampled_offsets)
-                                        .slice(0, 0, batch)),
-                                device_tensor(buffers.batch.live_rows).slice(0, 0, batch), sample,
-                                cuda);
+                    if (f.tokens && f.packed->segments.size() == f.rows.size() &&
+                        batch == int(f.rows.size()))
+                        sample = f.sample;
+                    else {
+                        sample = device_tensor(*buffers.prefill_sampled_hidden).slice(1, 0, batch);
+                        for (int i = 0; i < batch; ++i) {
+                            const auto member = f.packed->sampled_members[i];
+                            const auto& row   = f.rows[member];
+                            auto value =
+                                row.ids.empty()
+                                    ? resources.states->sample_hidden(
+                                          row.states.at(parameters.profile->local.rank).source)
+                                    : f.sample.slice(1, member, 1);
+                            auto dest = sample.slice(1, i, 1);
+                            copy_bytes_async({dest.data, dest.bytes(), cuda.device()},
+                                             {value.data, value.bytes(), cuda.device()}, cuda);
+                        }
+                    }
                 } else {
-                    sample = f.tokens ? f.sample.slice(1, f.tokens - 1, 1) : f.sample;
+                    sample = f.sample;
                 }
                 auto logits = device_tensor(*buffers.logits).slice(1, 0, batch);
                 execution::project_head(sample, parameters.text.head, logits, resources.workspace,

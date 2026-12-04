@@ -210,6 +210,8 @@ def main(argv=None):
             "Qwen3_5ForConditionalGeneration": build_qwen3_5,
             "Qwen3_5MoeForCausalLM": build_qwen3_5,
             "Qwen3_5MoeForConditionalGeneration": build_qwen3_5,
+            "Qwen4ForCausalLM": build_qwen4,
+            "Qwen4ForConditionalGeneration": build_qwen4,
             "Qwen4MoeForCausalLM": build_qwen4,
             "Qwen4MoeForConditionalGeneration": build_qwen4,
             "Qwen4ExpForCausalLM": build_qwen4,

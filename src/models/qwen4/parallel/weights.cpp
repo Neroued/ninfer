@@ -7,15 +7,17 @@ namespace ninfer::models::qwen4 {
 WeightSelection select_weights(const artifact::Reader& reader, const ModelDefinition& definition,
                                const RankPlan& rank, Device device) {
     std::vector<ExpertWeightPartition> partitions;
-    if (rank.size > 1) {
+    if (rank.size > 1 && definition.config().text.is_moe()) {
         const auto append = [&](const MoeWeights& weights) {
             const auto index = weights.bank.index;
             partitions.push_back({definition.expert_banks()[index],
                                   {weights.gate, weights.up, weights.down},
                                   rank.experts.at(index)});
         };
-        for (const auto& layer : definition.weights().text.layers) append(layer.moe);
-        if (definition.weights().mtp) append(definition.weights().mtp->layer.moe);
+        for (const auto& layer : definition.weights().text.layers)
+            append(std::get<MoeWeights>(layer.ffn));
+        if (definition.weights().mtp)
+            append(std::get<MoeWeights>(definition.weights().mtp->layer.ffn));
     }
     WeightSelection out;
     out.weights = models::select_weights(reader, definition.parameters(), definition.weight_data(),

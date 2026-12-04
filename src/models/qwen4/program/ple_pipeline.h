@@ -1,17 +1,20 @@
 #pragma once
 
 #include "models/qwen4/ple/upload.h"
+#include "models/qwen4/ple/prepare.h"
 #include "runtime/executor/contract.h"
 
 #include <optional>
 
 namespace ninfer::models::qwen4 {
 
-class Resources;
+struct ExecutionShape;
 
 class PlePipeline {
 public:
-    PlePipeline(Resources&, const DeviceContext&);
+    PlePipeline(const ExecutionShape&, const DeviceContext&, CudaExecutionView transfer,
+                std::uint32_t max_positions, MemorySpan handoff, ple::UploadSlots*,
+                std::unique_ptr<ple::PrepareService>&);
     ~PlePipeline();
     // A missing ticket means the required slot is still retiring. Successful calls claim
     // matching prefetch work for this execution and copy all input identities and IDs.
@@ -89,7 +92,12 @@ private:
                                                 std::uint32_t batch);
     void abandon_consumer(Window&);
     void cancel(Window&);
-    Resources& resources_;
+    const ExecutionShape& shape_;
+    CudaExecutionView transfer_;
+    std::uint32_t max_positions_;
+    MemorySpan handoff_;
+    ple::UploadSlots* upload_;
+    std::unique_ptr<ple::PrepareService>& prepare_;
     CudaExecutionView cuda_;
     std::array<Window, 2> windows_;
     std::vector<ple::Append> additions_;

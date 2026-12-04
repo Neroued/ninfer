@@ -17,7 +17,6 @@ public:
     void stem();
     void mixer(const QsaSubmit& = {});
     [[nodiscard]] QsaRun local_qsa();
-    void feed_forward();
     void finish(TextOutputs);
 
 private:

@@ -17,7 +17,7 @@ void ple(const Tensor& embedding, const TextConfig& c, const PleParameters& p,
         records = {buffers.records.view({channels, t, b}), batch.record_offsets};
     {
         auto scratch = arena.scope();
-        ops::linear(embedding.view({dimension(c.ple.embedding), m}), p.projection.weight,
+        ops::linear(embedding.view({dimension(c.ple->embedding), m}), p.projection.weight,
                     buffers.projection, p.projection.policy, arena, cuda);
     }
     const auto parent = buffers.projection.view({dimension(c.residual_width() + c.hidden), t, b});

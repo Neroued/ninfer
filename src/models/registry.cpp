@@ -21,9 +21,15 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
         return Architecture::Glm5Next;
     if (architecture == "Inkling2ForCausalLM" && model_type == "inkling2_text")
         return Architecture::Inkling2;
-    if ((architecture == "Qwen4MoeForCausalLM" && model_type == "qwen4_moe_text") ||
-        (architecture == "Qwen4ExpForCausalLM" && model_type == "qwen4_exp_text")) {
-        return Architecture::Qwen4;
+    auto family = architecture;
+    if (family.ends_with("ForCausalLM") || family.ends_with("ForConditionalGeneration")) {
+        family    = family.substr(0, family.rfind("For"));
+        auto type = model_type;
+        if (type.ends_with("_text")) type.remove_suffix(5);
+        if ((family == "Qwen4" && type == "qwen4") ||
+            (family == "Qwen4Moe" && type == "qwen4_moe") ||
+            (family == "Qwen4Exp" && type == "qwen4_exp"))
+            return Architecture::Qwen4;
     }
     if (architecture == "Qwen3_5ForCausalLM" && model_type == "qwen3_5_text") {
         return Architecture::Qwen3_5;
@@ -42,7 +48,7 @@ std::string_view architecture_name(Architecture architecture) noexcept {
     case Architecture::Inkling2:
         return "Inkling2ForCausalLM";
     case Architecture::Qwen4:
-        return "Qwen4MoeForCausalLM";
+        return "Qwen4ForCausalLM";
     case Architecture::Qwen3_5:
         return "Qwen3_5ForCausalLM";
     case Architecture::Qwen3_5Moe:

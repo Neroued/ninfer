@@ -14,8 +14,7 @@ RankPreparation::RankPreparation(const artifact::Reader& reader, std::span<const
     : device_(device) {
     const auto role = std::find_if(topology.roles.begin(), topology.roles.end(),
                                    [](const auto& r) { return r.role == "tensor"; });
-    if (role == topology.roles.end())
-        throw std::invalid_argument("Qwen4 tensor group is absent");
+    if (role == topology.roles.end()) throw std::invalid_argument("Qwen4 tensor group is absent");
     const auto& group = topology.group(role->group);
     binding_          = {&communication.group(group.id), group.index(topology.output_rank)};
     distributed::wire::Decoder in(payload);
@@ -81,6 +80,9 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
         const auto local = sequence.partition(dimension(shape.prefill_chunk), 0).segment;
         work.push_back({Collective::ReduceScatter, DType::BF16, hidden, hidden * local, hidden});
         work.push_back({Collective::AllGather, DType::BF16, hidden, hidden * local, hidden});
+        for (std::uint32_t owner = 0; owner < profile_->local.size; ++owner)
+            work.push_back(
+                {Collective::Broadcast, DType::BF16, hidden, hidden, 1, Reduction::Sum, owner});
         if (profile_->mtp) {
             const auto conditioning = std::size_t(profile_->config.text.residual_width());
             for (std::uint32_t owner = 0; owner < profile_->local.size; ++owner)
@@ -90,7 +92,7 @@ std::vector<distributed::GroupRequirements> RankPreparation::communication_requi
     }
     if (plan.persistent.buffers.ple_embedding) {
         const auto words =
-            profile_->config.text.ple.embedding * dtype_size(DType::BF16) / dtype_size(DType::U32);
+            profile_->config.text.ple->embedding * dtype_size(DType::BF16) / dtype_size(DType::U32);
         work.push_back({Collective::AllReduce, DType::U32, words, words * columns, words});
     }
     if (shape.purpose == EnginePurpose::Generation) {

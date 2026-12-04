@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 import torch
 
 from tools.artifact.reader import Artifact
@@ -692,3 +692,90 @@ def test_nvfp4_bank_bytes_match_independent_matrix_conversion(tmp_path, device):
     expected += b"".join(obj[scale_end:] for obj in matrices)
     assert bank == expected
     assert len({obj[scale_end:] for obj in matrices}) == e
+
+
+def make_dense_checkpoint(root, architecture, count_key="num_mtp_layers"):
+    cfg = json.loads((root / "config.json").read_text())
+    cfg["architectures"] = [architecture]
+    cfg["vision_config"]["model_type"] = "qwen4"
+    raw = cfg["text_config"]
+    raw.pop("mtp")
+    raw[count_key] = 1
+    raw["mtp_layer_types"] = ["full_attention"]
+    raw["intermediate_size"] = 96
+    for key in list(raw):
+        if key.startswith(
+            ("ple_", "ngram_", "moe_", "num_experts", "shared_expert")
+        ) or key in ("heads_per_ngram", "split_ngram_parts", "eos_token_id"):
+            del raw[key]
+    (root / "config.json").write_text(json.dumps(cfg))
+    weights = root / "model.safetensors"
+    prefix = "model" if architecture == "Qwen4ForCausalLM" else "model.language_model"
+    tensors = {
+        k.replace("model.language_model.", prefix + "."): v
+        for k, v in load_file(weights).items()
+        if ".ple." not in k and (".mlp." not in k or k.startswith("model.visual."))
+    }
+    for layer in (prefix + ".layers.0", prefix + ".layers.1", "mtp.layers.0"):
+        for role, shape in [
+            ("gate", (96, 128)),
+            ("up", (96, 128)),
+            ("down", (128, 96)),
+        ]:
+            tensors[f"{layer}.mlp.{role}_proj.weight"] = torch.zeros(
+                shape, dtype=torch.bfloat16
+            )
+    save_file(tensors, weights)
+
+
+@pytest.mark.parametrize("count_key", ["num_mtp_layers", "mtp_num_hidden_layers"])
+def test_dense_no_ple_mtp_mapping(qwen4_checkpoint, count_key):
+    make_dense_checkpoint(qwen4_checkpoint, "Qwen4ForCausalLM", count_key)
+    with SafetensorsSource(qwen4_checkpoint) as base:
+        model = build_model(base, components=("text", "mtp", "vision"))
+        text = model.components["text"]["config"]
+        assert text["model_type"] == "qwen4_text" and text["output_gate_type"] == "silu"
+        assert not text["ple_layer_ids"] and "eos_token_id" not in text
+        assert model.components["vision"]["config"]["model_type"] == "qwen4_vision"
+        assert model.components["mtp"]["config"]["layer_types"] == ["indexed_attention"]
+        for p in ("text/layers/0/", "text/layers/1/", "mtp/layers/0/"):
+            assert model.parameters[p + "ffn/down"].shape == (128, 96)
+            assert (p + "ffn/gate", p + "ffn/up") in model.packing_groups
+            assert p + "ffn_hc/inject" in model.parameters
+        assert "ple_hash_controls" not in model.components["text"]["resources"]
+
+
+@pytest.mark.parametrize(
+    ("architecture", "components"),
+    [("Qwen4ForCausalLM", "text"), ("Qwen4ForConditionalGeneration", "text,vision")],
+)
+def test_dense_qwen4_cli_dispatch(qwen4_checkpoint, tmp_path, architecture, components):
+    make_dense_checkpoint(qwen4_checkpoint, architecture)
+    recipe = tmp_path / "direct.py"
+    recipe.write_text("def configure(model, recipe, sources):\n    pass\n")
+    destination = tmp_path / "dense.ninfer"
+    main(
+        [
+            "--model",
+            str(qwen4_checkpoint),
+            "--recipe",
+            str(recipe),
+            "--components",
+            components,
+            "--device",
+            "cpu",
+            "--out",
+            str(destination),
+        ]
+    )
+    with Artifact(destination) as artifact:
+        directory = artifact.directory
+        assert set(directory.components) == set(components.split(","))
+        text = directory.components["text"]["config"]
+        assert text["architectures"] == ["Qwen4ForCausalLM"]
+        assert text["model_type"] == "qwen4_text"
+        assert "text/layers/0/ffn/down" in directory.bindings
+        if "vision" in directory.components:
+            assert (
+                directory.components["vision"]["config"]["model_type"] == "qwen4_vision"
+            )

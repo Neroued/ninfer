@@ -39,7 +39,7 @@ RankProgramImpl::prepare_vision(const std::optional<qwen::VisionWork>& work, std
         if (parallel) {
             // PLE reduction uses the producer stream on this same group. Vision encoding can
             // overlap it, but its broadcast must follow the reduction on every rank.
-            if (!host_ple) ple_ready.wait(cuda.stream());
+            ple_driver.wait_for_lookup(cuda.stream());
             for (const auto& block : work->window.plan->outputs) {
                 auto destination = window.output(block.feature_begin, block.token_positions.size());
                 parallel->broadcast(destination, block.rank, cuda);

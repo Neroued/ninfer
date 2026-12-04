@@ -177,10 +177,44 @@ void config_compatibility() {
                                     options);
     require(official.text.hidden == 2048 && official.text.hc.lowrank == 256 &&
                 official.text.qsa.query_heads == 16 && official.text.qsa.kv_heads == 2 &&
-                official.text.moe.experts == 256 && official.text.moe.top_k == 8 &&
-                official.text.ple.row_width == 128 && official.vision && official.mtp,
+                official.text.moe_ffn().experts == 256 && official.text.moe_ffn().top_k == 8 &&
+                official.text.ple->row_width == 128 && official.vision && official.mtp,
             "official Qwen4 config parsing");
 
+    auto dense = make_dir("Qwen4ForCausalLM", "qwen4_text", "qwen4", "Qwen4MTP", "qwen4_mtp");
+    auto& t    = dense.components.at("text").config;
+    t["ple_layer_ids"] = Json::array();
+    for (const char* key :
+         {"eos_token_id", "num_experts", "num_experts_per_tok", "moe_intermediate_size",
+          "shared_expert_intermediate_size", "output_gate_type", "norm_topk_prob"})
+        t.erase(key);
+    t["intermediate_size"] = 1792;
+    t["layer_types"][3]    = "full_attention";
+    t["hc_lowrank"]        = 72;
+    t["indexer_head_dim"]  = 96;
+    t["indexer_n_heads"]   = 6;
+    auto& m                = dense.components.at("mtp").config;
+    m.erase("num_hidden_layers");
+    m.erase("layer_types");
+    m["num_mtp_layers"]  = 1;
+    m["mtp_layer_types"] = {"full_attention"};
+    for (const std::string gate : {"", "silu", "sigmoid"}) {
+        if (!gate.empty()) t["output_gate_type"] = gate;
+        const auto c = models::qwen4::parse_config(dense, options);
+        using namespace models::qwen4;
+        require(!c.text.is_moe() && c.text.dense_ffn().intermediate == 1792 && c.mtp && c.vision &&
+                    !c.text.ple && c.text.sp_start_layer() == 0 &&
+                    c.text.layers.back().mixer == MixerKind::Qsa && c.text.qsa.index_dim == 96 &&
+                    c.text.qsa.index_heads == 6 && c.text.hc.lowrank == 72 &&
+                    c.text.gdn.output_gate_type ==
+                        (gate == "sigmoid" ? GdnOutputGate::Sigmoid : GdnOutputGate::Silu),
+                "Dense no-PLE config lost a model axis");
+    }
+    m.erase("num_mtp_layers");
+    m["mtp_num_hidden_layers"] = 1;
+    require(models::qwen4::parse_config(dense, options).mtp, "MTP layer count spelling");
+    t["output_gate_type"] = "relu";
+    rejects([&] { (void)models::qwen4::parse_config(dense, options); }, "accepted invalid gate");
     const auto legacy =
         models::qwen4::parse_config(make_dir("Qwen4ExpForCausalLM", "qwen4_exp_text",
                                              "qwen4_exp_vision", "Qwen4ExpMTP", "qwen4_exp_mtp"),
@@ -288,7 +322,7 @@ int main() {
         require(models::resolve_architecture("Qwen4ExpForCausalLM", "qwen4_exp_text") ==
                     models::Architecture::Qwen4,
                 "legacy Qwen4Exp architecture compatibility");
-        require(models::architecture_name(models::Architecture::Qwen4) == "Qwen4MoeForCausalLM",
+        require(models::architecture_name(models::Architecture::Qwen4) == "Qwen4ForCausalLM",
                 "official Qwen4 architecture name");
         rejects<std::invalid_argument>(
             [] { (void)models::resolve_architecture("Qwen4MoeForCausalLM", "qwen4_exp_text"); },

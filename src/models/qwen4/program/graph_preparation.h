@@ -15,6 +15,7 @@ struct GraphPreparationPlan {
     LinearStateDType linear_state_dtype{};
     BatchExecutionSpec batches;
     bool vision = false;
+    std::optional<ple::Placement> ple_placement;
     std::vector<moe::GraphPlan> ordinary, verify;
     friend bool operator==(const GraphPreparationPlan&, const GraphPreparationPlan&) = default;
 };
@@ -24,8 +25,10 @@ struct GraphCalibration {
     GraphMemorySummary memory;
 };
 
-[[nodiscard]] GraphPreparationPlan
-describe_graph_preparation(const EngineOptions&, const BatchExecutionPlan&, const moe::Plan*);
+[[nodiscard]] GraphPreparationPlan describe_graph_preparation(const EngineOptions&,
+                                                              const BatchExecutionPlan&,
+                                                              const moe::Plan*,
+                                                              std::optional<ple::Placement>);
 [[nodiscard]] GraphCalibration calibrate_graphs(const execution::Parameters&, DeviceContext&,
                                                 const EngineOptions&,
                                                 std::shared_ptr<const BatchExecutionPlan>,

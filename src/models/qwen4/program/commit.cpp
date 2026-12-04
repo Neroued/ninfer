@@ -89,9 +89,10 @@ void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
             resources.states->main_tail(main.source_offsets),
             {records.keys, records.coordinates, main.base_positions, main.valid_columns}, accepted,
             resources.states->main_tail(main.destination_offsets), main.live_rows, cuda);
-        ops::ple_state_extract(
-            resources.states->ple(main.source_offsets), {records.ple, main.valid_columns}, accepted,
-            resources.states->ple(main.destination_offsets), main.live_rows, cuda);
+        if (records.ple.data)
+            ops::ple_state_extract(
+                resources.states->ple(main.source_offsets), {records.ple, main.valid_columns},
+                accepted, resources.states->ple(main.destination_offsets), main.live_rows, cuda);
     }
     const auto tail       = mtp_working_tail(0, batch);
     const auto key_width  = dimension(parameters.profile->config.text.qsa.index_key_width());

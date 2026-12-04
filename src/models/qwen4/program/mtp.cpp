@@ -57,7 +57,7 @@ execution::BatchView RankProgramImpl::mtp_inputs(const MtpBatchLayout& layout,
             if (history)
                 host(layout.ids)[j + t * b] = static_cast<std::size_t>(j) < n
                                                   ? input.ids[j]
-                                                  : parameters.profile->config.text.ple.eos;
+                                                  : parameters.profile->config.text.eos;
             host(layout.positions)[j + t * b] = position;
             for (int axis = 0; axis < 3; ++axis) {
                 const auto offset =
@@ -115,7 +115,6 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
         auto run = draft_run(step, batch, visible);
         run.stem();
         run.mixer(submit);
-        run.feed_forward();
         run.finish({sample, next});
     }
     auto logits =
@@ -285,11 +284,12 @@ void RankProgramImpl::align_packed_mtp() {
 
     std::array<std::vector<PeerColumn>, 2> peer;
     std::int32_t history_start = 0;
-    for (const auto b : packed.segments) {
+    for (std::size_t i = 0; i < packed.segments.size(); ++i) {
+        const auto b        = packed.segments[i];
         const auto& row     = f.rows[b];
         const auto length   = dimension(row.ids.size());
-        const auto last     = packed.last_columns[b];
-        const auto first    = last + 1 - length;
+        const auto first    = packed.ragged.segment_begin(i);
+        const auto last     = first + length - 1;
         const auto previous = row.main_frontier > 0;
         const auto end      = history_start + length - !previous;
         if (previous && history_start >= history.begin &&
@@ -389,6 +389,22 @@ void RankProgramImpl::accept_forward(std::int32_t batch, std::int32_t width) {
                         positions, licensed, counts);
 }
 
+void RankProgramImpl::read_drafts(const execution::BatchView& batch,
+                                  const StreamSectionRecorder& readback, bool captured) {
+    const auto copy = [&] {
+        copy_bytes_async(draft_output.span().subspan(0, batch.ids.bytes()),
+                         {batch.ids.data, batch.ids.bytes(), cuda.device()}, cuda);
+    };
+    if (readback)
+        readback(cuda.stream(), copy);
+    else
+        copy();
+    if (readback || captured)
+        draft_copied.record_external(cuda.stream());
+    else
+        draft_copied.record(cuda.stream());
+}
+
 void RankProgramImpl::prepare_mtp() {
     auto& f             = *compute;
     const auto& work    = std::get<MtpWork>(f.request.work.operation);
@@ -396,18 +412,7 @@ void RankProgramImpl::prepare_mtp() {
     const auto& frame   = *buffers.mtp;
     const auto batch    = static_cast<std::int32_t>(f.physical.rows);
     const auto width    = work.speculative->verify_width;
-    auto& inputs        = input_rows;
-    for (std::size_t b = 0; b < f.rows.size(); ++b) {
-        const auto& row = f.rows[b];
-        inputs[b] = {{row.member.sequence.value, row.member.sequence.generation, row.main_frontier,
-                      row.ple_raw_tail},
-                     row.ids};
-    }
-    if (host_ple) {
-        f.ple = host_ple->try_begin(f.request.ticket, width, f.physical.rows,
-                                    {inputs.data(), f.rows.size()});
-        if (!f.ple) return;
-    }
+    if (!ple_driver.require(f.ple, f.request.ticket, f.rows, width, f.physical.rows, true)) return;
     f.verify.emplace();
     auto& round   = *f.verify;
     round.width   = width;
@@ -440,7 +445,7 @@ void RankProgramImpl::prepare_mtp() {
     }
     for (std::uint32_t step = steps; step < frame.draft_steps.size(); ++step)
         (void)mtp_inputs(frame.draft_steps[step], {}, 1, {}, false);
-    if (f.graph_route && !host_ple) {
+    if (f.graph_route && !ple_driver.requires_handoff()) {
         prepare_main();
         return;
     }
@@ -451,28 +456,23 @@ void RankProgramImpl::prepare_mtp() {
         if (f.graph_route) {
             graphs->launch_proposal(*f.graph_route,
                                     {.buckets = f.draft_buckets, .slot = f.ple->slot});
-            for (std::uint32_t step = 0; step < steps; ++step)
-                host_ple->append_submitted(*f.ple, round.extents, step);
+            ple_driver.proposal_submitted(*f.ple, round.extents, steps);
         } else {
             for (std::uint32_t step = 0; step < steps; ++step) {
                 draft_forward(step, batch, visible[step]);
                 auto ids = draft_output_ids(step, batch);
-                if (host_ple) {
-                    host_ple->append_device(*f.ple, ids, round.extents, step);
-                    host_ple->progress();
-                }
+                ple_driver.append(f.ple, ids, round.extents, step);
             }
         }
     }
-    auto& valid = valid_rows;
     gpu_timer.end_draft();
-    for (std::size_t b = 0; b < f.rows.size(); ++b) valid[b] = round.extents[b] + 1;
-    if (host_ple) host_ple->seal(*f.ple, {valid.data(), f.rows.size()});
-    if (!f.graph_route)
+    ple_driver.seal(f.ple, round.extents);
+    if (!f.graph_route) {
         ops::prepare_verify_ids(row_tensor(buffers.anchors), drafts, row_tensor(frame.extents),
                                 f.batch.ids, cuda);
-    if (!host_ple) {
-        prepare_device_ple(f.batch, std::ranges::any_of(f.rows, &WorkRow::constrained));
+        if (!ple_driver.requires_handoff() && std::ranges::any_of(f.rows, &WorkRow::constrained))
+            read_drafts(f.batch);
+        ple_driver.lookup(f.batch, parallel ? &*parallel : nullptr);
     }
     prepare_main();
 }

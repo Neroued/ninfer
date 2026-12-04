@@ -300,12 +300,13 @@ void seed_carried_axes(Fixture& f, int phase) {
     }
 }
 
-int ragged_prepare(bool kv_only, KvCacheStorage storage, int kv_heads, bool prefix_arena) {
+int ragged_prepare(bool kv_only, KvCacheStorage storage, int kv_heads, bool prefix_arena,
+                   int query_heads = 0) {
     RaggedFixture ragged(prefix_arena ? std::vector{1, 2, 3, 5, 7, 9, 15, 17, 33, 65, 127, 129}
                                       : std::vector{1, 2, 3, 5, 7});
     const int width = *std::max_element(ragged.lengths.begin(), ragged.lengths.end());
     const int n = ragged.tokens(), s = ragged.segments(), axes = kv_only ? 1 : 3;
-    Fixture f(width, s, axes, 0, 0, 0, storage, kv_heads);
+    Fixture f(width, s, axes, 0, 0, 0, storage, kv_heads, query_heads);
     f.kv_only = kv_only;
     f.reset(1, true);
     seed_carried_axes(f, 1);
@@ -446,6 +447,14 @@ int ragged_prepare(bool kv_only, KvCacheStorage storage, int kv_heads, bool pref
             ops::qsa_prepare_update(projected, f.parameters, alias, rope_positions, f.before,
                                     f.cache, after, query, index_query, arena, execution);
         });
+        auto empty_segment                   = batch;
+        auto offsets                         = ragged.prefix;
+        offsets[1]                           = 0;
+        empty_segment.ragged.host_cu_seqlens = offsets;
+        failures += rejects("packed prepare has an empty segment", [&] {
+            ops::qsa_prepare_update(projected, f.parameters, empty_segment, rope_positions,
+                                    f.before, f.cache, after, query, index_query, arena, execution);
+        });
         failures += arena.peak_used() != prefix;
         ops::qsa_prepare_update(projected, f.parameters, batch, rope_positions, f.before, f.cache,
                                 after, query, index_query, arena, execution);
@@ -584,8 +593,8 @@ int ragged_prepare_graph() {
 
 int run(DeviceContext& device, int t, int b, int axes, int alias, int layout, int capacity = 0,
         KvCacheStorage storage = KvCacheStorage::BFloat16, int kv_heads = 2, bool kv_only = false,
-        bool empty_replay = false) {
-    Fixture f(t, b, axes, alias, layout, capacity, storage, kv_heads);
+        bool empty_replay = false, int query_heads = 0) {
+    Fixture f(t, b, axes, alias, layout, capacity, storage, kv_heads, query_heads);
     f.kv_only = kv_only;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
@@ -854,7 +863,13 @@ int validation(DeviceContext& device) {
     const auto projected    = f.projected;
     f.projected.query.ne[1] = 12;
     failures += rejects("query/key head ratio", [&] { f.launch(device.execution_view()); });
-    f.projected          = projected;
+    f.projected = projected;
+#if NINFER_TARGET_RTX5090
+    for (const auto [query_heads, kv_heads] : {std::pair{16, 4}, std::pair{24, 1}}) {
+        Fixture invalid(1, 1, 1, 0, 0, 0, KvCacheStorage::BFloat16, kv_heads, query_heads);
+        failures += rejects("unregistered heads", [&] { invalid.launch(device.execution_view()); });
+    }
+#endif
     f.cache.main.storage = KvCacheStorage::Int8Group64;
     failures += rejects("storage/plane mismatch", [&] { f.launch(device.execution_view()); });
     f.cache = saved;
@@ -952,6 +967,29 @@ int main(int argc, char** argv) {
                    {"execution", "graph"},
                    {"suite", "concurrency"}});
     }
+#if NINFER_TARGET_RTX5090
+    for (const auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
+                               KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
+                               KvCacheStorage::Fp8KeyNvfp4Value}) {
+        const std::string format = kv_cache_storage_name(storage);
+        const auto label         = "qsa_prepare_h16_2/" + format;
+        for (const auto [tokens, batch, axes, alias, layout] :
+             {std::array{1, 1, 1, 0, 0}, std::array{2, 2, 3, 3, 2}, std::array{4, 4, 3, 1, 1},
+              std::array{8, 8, 1, 2, 0}, std::array{16, 8, 3, 0, 2}, std::array{64, 2, 1, 3, 1},
+              std::array{256, 1, 3, 0, 0}, std::array{1024, 1, 1, 3, 1},
+              std::array{2048, 1, 1, 0, 0}}) {
+            const auto name = label + "/t" + std::to_string(tokens) + "/b" + std::to_string(batch);
+            suite.add(name,
+                      [=] {
+                          return run(cuda_environment().context, tokens, batch, axes, alias, layout,
+                                     0, storage, 2, false, tokens <= 16, 16);
+                      },
+                      {{"format", format}});
+        }
+        suite.add(label + "/ragged", [=] { return ragged_prepare(false, storage, 2, true, 16); },
+                  {{"format", format}});
+    }
+#endif
     suite.add("qsa_prepare/bf16/ragged/graph_a1", ragged_prepare_graph,
               {{"format", "bf16"}, {"execution", "graph"}});
     for (const auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,

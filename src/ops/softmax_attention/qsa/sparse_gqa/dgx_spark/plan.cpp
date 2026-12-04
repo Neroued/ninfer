@@ -21,15 +21,16 @@ bool streaming_history(KvCacheStorage storage, int batch, int kv_heads, std::uin
 }
 } // namespace
 
-std::int64_t sparse_gqa_direct_queries(int kv_heads, int sms) {
+std::int64_t sparse_gqa_direct_queries(HeadCounts heads, int sms) {
     // A grouped CTA owns eight queries. One local KV group needs one full SM wave.
-    return kv_heads == 1 ? std::int64_t(8) * sms : 256;
+    return heads.kv == 1 ? std::int64_t(8) * sms : 256;
 }
 
-SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch, int kv_heads,
-                                     ContextBucket bucket, int sms) {
+SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch,
+                                     HeadCounts heads, ContextBucket bucket, int sms) {
+    const int kv_heads = heads.kv;
     const auto queries = std::int64_t(tokens) * batch;
-    if (queries >= sparse_gqa_direct_queries(kv_heads, sms)) {
+    if (queries >= sparse_gqa_direct_queries(heads, sms)) {
         if (tokens < 8) {
             // An eight-query prefix tile cannot fit inside one physical request.
             // Keep the same two graph nodes, with one direct attention pass.
@@ -67,8 +68,8 @@ int sparse_gqa_long_direct_tokens(ContextBucket bucket) {
     return bucket == ContextBucket::K2 ? 0 : 512;
 }
 
-SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, int, ContextBucket bucket,
-                                                 bool) {
+SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, HeadCounts,
+                                                 ContextBucket bucket, bool) {
     // The two-split Columns32 path at width 64 recovers parallelism for short
     // deep-history segments. At longer segment lengths the wider window retains reuse.
     if (bucket >= ContextBucket::K64) {
@@ -80,13 +81,13 @@ SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, int, Co
 }
 
 SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int width,
-                                                   int total_tokens, int segments, int kv_heads,
+                                                   int total_tokens, int segments, HeadCounts heads,
                                                    ContextBucket bucket, int sms) {
-    auto plan = select_sparse_gqa_plan(storage, width, 1, kv_heads, bucket, sms);
+    auto plan = select_sparse_gqa_plan(storage, width, 1, heads, bucket, sms);
     if (storage == KvCacheStorage::BFloat16 && bucket > ContextBucket::K2 &&
         total_tokens <= kSparseGqaPackedSkewQueries && plan.instance == SparseGqaInstance::Mma) {
         const int mean   = 1 + (width - 1) / segments;
-        const int target = select_sparse_gqa_plan(storage, mean, 1, kv_heads, bucket, sms).splits;
+        const int target     = select_sparse_gqa_plan(storage, mean, 1, heads, bucket, sms).splits;
         plan.splits      = std::max(plan.splits, target);
         plan.min_split_tiles = 8;
         plan.partial         = plan.splits > 1;
@@ -94,14 +95,15 @@ SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int w
     return plan;
 }
 
-SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, int kv_heads,
+SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, HeadCounts heads,
                                              ContextBucket bucket, SparseGqaPlan plan, int queries,
                                              int batch, int sms, bool vector) {
+    const int kv_heads   = heads.kv;
     const bool quantized = storage != KvCacheStorage::BFloat16;
     const auto staged    = quantized && vector ? SparseGqaLoad::Staged : SparseGqaLoad::Direct;
     if (plan.instance == SparseGqaInstance::Grouped)
         return {staged, vector, 1, SparseGqaKernel::Columns16};
-    if (queries >= sparse_gqa_direct_queries(kv_heads, sms)) {
+    if (queries >= sparse_gqa_direct_queries(heads, sms)) {
         const auto load = plan.key_rows == 16   ? staged
                           : quantized && vector ? SparseGqaLoad::InPlace
                                                 : SparseGqaLoad::Direct;

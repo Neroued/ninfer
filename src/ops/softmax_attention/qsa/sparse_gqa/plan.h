@@ -9,7 +9,7 @@ namespace ninfer::ops::detail::qsa {
 inline constexpr int kSparseGqaSlab              = 1 << 24;
 inline constexpr int kSparseGqaPackedSkewQueries = 32;
 
-std::int64_t sparse_gqa_direct_queries(int kv_heads, int sms);
+std::int64_t sparse_gqa_direct_queries(HeadCounts heads, int sms);
 enum class SparseGqaInstance { Mma, FullPrefix, Grouped };
 
 struct SparseGqaPlan {
@@ -24,8 +24,8 @@ struct SparseGqaPlan {
     bool reuse_buffer   = false;
 };
 
-SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch, int kv_heads,
-                                     ContextBucket bucket, int sms);
+SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch,
+                                     HeadCounts heads, ContextBucket bucket, int sms);
 
 // Packed windows are selected per contiguous run of short segments.
 struct SparseGqaPackedWindows {
@@ -39,13 +39,22 @@ struct SparseGqaPackedWindows {
 };
 
 int sparse_gqa_long_direct_tokens(ContextBucket bucket);
-SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, int kv_heads,
+SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, HeadCounts heads,
                                                  ContextBucket bucket, bool peeled_run = false);
 SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int width,
-                                                   int total_tokens, int segments, int kv_heads,
+                                                   int total_tokens, int segments, HeadCounts heads,
                                                    ContextBucket bucket, int sms);
 
-enum class SparseGqaKernel { Sequence, Columns16, Columns32, Columns32Wide, CompactLateSoftmax };
+enum class SparseGqaKernel {
+    Sequence,
+    Columns16,
+    Columns32,
+    Columns32Wide,
+    CompactLateSoftmax,
+    SplitD,
+    SplitDSequence,
+    SplitDFour,
+};
 
 struct SparseGqaLaunchPlan {
     SparseGqaLoad load;
@@ -54,7 +63,7 @@ struct SparseGqaLaunchPlan {
     SparseGqaKernel kernel = SparseGqaKernel::Sequence;
 };
 
-SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, int kv_heads,
+SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, HeadCounts heads,
                                              ContextBucket bucket, SparseGqaPlan plan, int queries,
                                              int batch, int sms, bool vector_cache);
 
@@ -63,7 +72,7 @@ struct SparseGqaWorkspace {
 };
 
 template <class Arguments>
-void launch_sparse_gqa_instance(Arguments arguments, KvCacheStorage storage, int kv_heads,
+void launch_sparse_gqa_instance(Arguments arguments, KvCacheStorage storage, HeadCounts heads,
                                 SparseGqaPlan plan, SparseGqaLaunchPlan launch, int queries,
                                 CudaExecutionView execution);
 

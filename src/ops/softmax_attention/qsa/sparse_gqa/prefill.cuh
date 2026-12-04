@@ -4,9 +4,9 @@
 namespace ninfer::ops::detail::qsa {
 
 template <KvCacheStorage Storage, int N, int Queries, bool Vector,
-          SparseGqaLoad Load = SparseGqaLoad::Direct, int KvHeads, bool Ragged>
+          SparseGqaLoad Load = SparseGqaLoad::Direct, class Geometry, bool Ragged>
 __device__ __forceinline__ void
-sparse_gqa_all_select(SparseGqaKernelArguments<KvHeads, Ragged> a,
+sparse_gqa_all_select(SparseGqaKernelArguments<Geometry, Ragged> a,
                       SparseGqaStorage<Storage, N, Queries, Load>& s, std::int64_t first, int head,
                       std::uint16_t* qs) {
     constexpr int Nt = N / 8, Ks = N / 16;
@@ -132,9 +132,9 @@ sparse_gqa_all_select(SparseGqaKernelArguments<KvHeads, Ragged> a,
 }
 
 template <KvCacheStorage Storage, int N, int Queries, bool Vector,
-          SparseGqaLoad Load = SparseGqaLoad::Direct, int KvHeads, bool Ragged>
+          SparseGqaLoad Load = SparseGqaLoad::Direct, class Geometry, bool Ragged>
 __launch_bounds__(Queries * 32) __global__
-    void sparse_gqa_all_select_kernel(SparseGqaKernelArguments<KvHeads, Ragged> a) {
+    void sparse_gqa_all_select_kernel(SparseGqaKernelArguments<Geometry, Ragged> a) {
     extern __shared__ __align__(16) unsigned char smem[];
     auto& s          = *reinterpret_cast<SparseGqaStorage<Storage, N, Queries, Load>*>(smem);
     const auto first = a.begin + std::int64_t(a.group_query(blockIdx.x)) * Queries,

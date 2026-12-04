@@ -6,9 +6,9 @@
 
 namespace ninfer::ops::detail::qsa {
 
-template <KvCacheStorage Storage, int KvHeads, bool Ragged>
+template <KvCacheStorage Storage, class Geometry, bool Ragged>
 __device__ __forceinline__ void
-sparse_gqa_merge_row(const SparseGqaKernelArguments<KvHeads, Ragged>& a, std::int64_t q, int h,
+sparse_gqa_merge_row(const SparseGqaKernelArguments<Geometry, Ragged>& a, std::int64_t q, int h,
                      SparseGqaWork work, float* weights) {
     const int lane = threadIdx.x % 32;
     float inverse;
@@ -49,8 +49,8 @@ sparse_gqa_merge_row(const SparseGqaKernelArguments<KvHeads, Ragged>& a, std::in
     sparse_gqa_store_vector(a, q, h, values);
 }
 
-template <KvCacheStorage Storage, int KvHeads, bool Ragged>
-__global__ void sparse_gqa_merge_kernel(SparseGqaKernelArguments<KvHeads, Ragged> a) {
+template <KvCacheStorage Storage, class Geometry, bool Ragged>
+__global__ void sparse_gqa_merge_kernel(SparseGqaKernelArguments<Geometry, Ragged> a) {
     if (!a.numerator) return;
     const auto q = a.begin + a.head_query(blockIdx.x);
     const int h = a.head_index(blockIdx.x), d = threadIdx.x * 2;
@@ -63,7 +63,7 @@ __global__ void sparse_gqa_merge_kernel(SparseGqaKernelArguments<KvHeads, Ragged
     __shared__ float weights[64], denominator;
     // A small partial set needs one warp, including the FP32 inverse value basis.
     // Preserve the four-warp load parallelism for large one-query reductions.
-    if constexpr (NINFER_TARGET_RTX5090 && (KvHeads == 2 || KvHeads == 4)) {
+    if constexpr (NINFER_TARGET_RTX5090 && (Geometry::kv_heads == 2 || Geometry::kv_heads == 4)) {
         if (work.splits <= 16) {
             if (threadIdx.x < 32) sparse_gqa_merge_row<Storage>(a, q, h, work, weights);
             return;
@@ -109,8 +109,8 @@ __global__ void sparse_gqa_merge_kernel(SparseGqaKernelArguments<KvHeads, Ragged
         sparse_gqa_store(a, q, h, d, x * inv, y * inv);
 }
 
-template <KvCacheStorage Storage, int Heads, int KvHeads, bool Ragged>
-__global__ void sparse_gqa_merge_warp_kernel(SparseGqaKernelArguments<KvHeads, Ragged> a) {
+template <KvCacheStorage Storage, int Heads, class Geometry, bool Ragged>
+__global__ void sparse_gqa_merge_warp_kernel(SparseGqaKernelArguments<Geometry, Ragged> a) {
     if (!a.numerator) return;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     constexpr int groups = (a.query_heads + Heads - 1) / Heads;

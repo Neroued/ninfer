@@ -1,7 +1,6 @@
 #include "ops/suite.h"
 #include "packed_fixture.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
-#include "ops/graph_patch_check.h"
 #include "core/platform.h"
 #include "kv_cache_storage.h"
 #include "sparse_gqa_fixture.h"
@@ -19,6 +18,9 @@ using ops::ContextBucketRange;
 
 namespace {
 namespace cache_reference = ninfer::test::qsa::prepare;
+template <class F>
+int rejects(F&& call);
+
 // Same A16 attention budget across all shapes and routes, including the fused gate and final
 // BF16 store. Inputs cover near-uniform, unit-RMS and sharper QK distributions.
 constexpr ReductionCriterion kSparseA16Criterion{2.8e-3, 1.0e-3, 2.7e-3};
@@ -124,12 +126,17 @@ int run(DeviceContext& device, int t, int b, int history, bool padded = false, i
 }
 
 int ragged_sparse(KvCacheStorage storage, std::vector<int> lengths, int kv_heads, bool natural,
-                  bool prefix_only, bool graph, ContextBucket forced_bucket = ContextBucket::K2) {
+                  bool prefix_only, bool graph, ContextBucket forced_bucket = ContextBucket::K2,
+                  int query_heads = 0) {
     RaggedFixture ragged(std::move(lengths));
     const int width = *std::max_element(ragged.lengths.begin(), ragged.lengths.end());
     const int n = ragged.tokens(), s = ragged.segments();
     const int history = prefix_only ? 192 : 2064;
-    Fixture f(width, s, history, natural, storage, natural, kv_heads == 1 ? 12 : 24, kv_heads);
+    Fixture f(width, s, history, natural, storage, natural,
+              query_heads     ? query_heads
+              : kv_heads == 1 ? 12
+                              : 24,
+              kv_heads);
     f.bucket             = std::max(f.bucket, forced_bucket);
     const int elements   = 256 * f.q_heads;
     const auto shape     = Tensor::metadata(DType::BF16, {256, f.q_heads, n});
@@ -158,6 +165,16 @@ int ragged_sparse(KvCacheStorage storage, std::vector<int> lengths, int kv_heads
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     int failures = 0;
+    if (query_heads == 16) {
+        auto empty_segment                   = batch;
+        auto offsets                         = ragged.prefix;
+        offsets[1]                           = 0;
+        empty_segment.ragged.host_cu_seqlens = offsets;
+        failures += rejects([&] {
+            ops::qsa_sparse_gqa(q, gate, f.cache, empty_segment, selected, f.bucket, arena, out,
+                                execution);
+        });
+    }
     for (int phase = 0; phase < (graph ? 2 : 1); ++phase) {
         std::vector<int> ends(s), caps(s);
         for (int b = 0; b < s; ++b) {
@@ -226,13 +243,14 @@ std::size_t run_layout_oracle(KvCacheStorage storage, int qh, int kh, ContextBuc
                               int segments, int sms, bool single = false, bool peeled = false) {
     using namespace ops::detail::qsa;
     const int width =
-        single ? n : sparse_gqa_packed_windows(storage, kh, bucket, peeled).limit(n, segments);
+        single ? n
+               : sparse_gqa_packed_windows(storage, {qh, kh}, bucket, peeled).limit(n, segments);
     std::size_t result = 0;
     for (int begin = 0; begin < n; begin += width) {
         const int count = std::min(width, n - begin);
-        const auto plan = single ? select_sparse_gqa_plan(storage, count, 1, kh, bucket, sms)
+        const auto plan = single ? select_sparse_gqa_plan(storage, count, 1, {qh, kh}, bucket, sms)
                                  : select_sparse_gqa_packed_window_plan(storage, count, n, segments,
-                                                                        kh, bucket, sms);
+                                                                        {qh, kh}, bucket, sms);
         if (!plan.partial) continue;
         const auto scalars = std::size_t(qh) * count * std::max(plan.splits, plan.natural_splits);
         const auto bytes   = scalars * sizeof(float);
@@ -270,12 +288,16 @@ std::size_t packed_partition_oracle(KvCacheStorage storage, int qh, int kh, Cont
 
 int ragged_capacity() {
     int failures = 0;
-    for (const int sms : {48, 70, 96, 160, 170, 192}) {
-        for (const int kh : {1, 2, 4}) {
-#if !NINFER_TARGET_RTX5090
-            if (kh == 4) continue;
+    const std::array head_counts{
+        std::pair{12, 1},
+        std::pair{24, 2},
+#if NINFER_TARGET_RTX5090
+        std::pair{24, 4},
+        std::pair{16, 2},
 #endif
-            const int qh = kh == 1 ? 12 : 24;
+    };
+    for (const int sms : {48, 70, 96, 160, 170, 192}) {
+        for (const auto [qh, kh] : head_counts) {
             for (const auto storage :
                  {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4m3fnGroup128Ue8m0}) {
                 for (const auto bounds : {std::array{1, 40, 1, 5}, std::array{62, 135, 2, 3},
@@ -324,7 +346,8 @@ int ragged_capacity() {
     failures +=
         ragged_sparse(storage, {witness / 2, witness - witness / 2}, 2, true, true, false, bucket);
 #if NINFER_TARGET_RTX5090
-    const int window = ops::detail::qsa::sparse_gqa_packed_windows(storage, 2, bucket).short_width;
+    const int window =
+        ops::detail::qsa::sparse_gqa_packed_windows(storage, {24, 2}, bucket).short_width;
     failures += ragged_sparse(storage, {window / 2, window / 2 + 3}, 2, true, true, false, bucket);
 #endif
     return failures;
@@ -648,11 +671,17 @@ int graph_update(DeviceContext& device, int tokens, int batch,
     return failures;
 }
 
-int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, bool padded) {
-    constexpr int tokens = 4, batch = 4, history = 256;
+int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, bool padded,
+                int query_heads = 0, int short_tokens = 0) {
+    constexpr int batch  = 4;
+    const int tokens     = short_tokens ? short_tokens : query_heads == 16 ? 16 : 4;
+    const int history    = query_heads == 16 ? 8192 : 256;
     const auto execution = device.execution_view();
-    // Four table columns cover the live contexts used with every bucket.
-    Fixture f(tokens, batch, history, padded, storage, false, kv_heads == 1 ? 12 : 24, kv_heads);
+    Fixture f(tokens, batch, history, padded, storage, false,
+              query_heads     ? query_heads
+              : kv_heads == 1 ? 12
+                              : 24,
+              kv_heads);
     const int sms    = execution.multiprocessor_count();
     const auto bytes = ops::qsa_sparse_gqa_workspace_capacity_bytes(
         storage, f.q_heads, f.kv_heads, {ContextBucket::K2, ContextBucket::K256}, batch, tokens,
@@ -660,36 +689,53 @@ int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, boo
     GuardedDeviceBuffer scratch(std::max<std::size_t>(256, bytes));
     MemoryArena workspace(scratch.span());
     f.reset();
-    std::vector<CapturedKernelSequence> captures;
+    const auto stream = execution.stream();
+    const auto launch = [&] { f.launch(workspace, execution); };
+    DecodeGraphKernelSlice slice;
+    DecodeGraphDefinition initial;
+    f.bucket = ContextBucket::K2;
+    initial.capture(stream, [&] { slice.capture(stream, launch); });
+    DecodeGraphExecutable patched, updated;
+    patched.instantiate(initial);
+    updated.instantiate(initial);
+    std::vector<DecodeGraphKernelPatch> patches;
+    std::vector<DecodeGraphDefinition> definitions;
     for (auto bucket : ops::kAllContextBuckets) {
         if (bucket > ContextBucket::K256) break;
         f.bucket = bucket;
-        captures.emplace_back(execution, [&](auto view) { f.launch(workspace, view); });
-        if (captures.back().nodes().size() != 2) {
+        patches.emplace_back().capture(stream, launch);
+        definitions.emplace_back().capture(stream, launch);
+        if (patches.back().params().size() != 2 || slice.size() != 2) {
             std::cerr << "expected two QSA kernel nodes at " << ops::context_bucket_name(bucket)
                       << '\n';
             return 1;
         }
     }
-    FlatGraphPatchHarness patch(captures.front()), update(captures.front());
-    constexpr std::array steps{
-        std::tuple{ContextBucket::K2, 253, 512},  std::tuple{ContextBucket::K8, 129, 17},
-        std::tuple{ContextBucket::K32, 65, 1},    std::tuple{ContextBucket::K64, 191, 0},
-        std::tuple{ContextBucket::K256, 127, 28}, std::tuple{ContextBucket::K2, 255, 31},
+    const std::array steps{
+        std::tuple{ContextBucket::K2, query_heads == 16 ? 2048 : 253, 512},
+        std::tuple{ContextBucket::K8, query_heads == 16 ? 8191 : 129, query_heads == 16 ? 512 : 17},
+        std::tuple{ContextBucket::K32, 65, 1},
+        std::tuple{ContextBucket::K64, 191, 0},
+        std::tuple{ContextBucket::K256, 127, 28},
+        std::tuple{ContextBucket::K2, 255, 31},
     };
     int failures = 0;
     for (const auto [bucket, context, cap] : steps) {
         f.history = context;
         f.reset(0, cap);
-        const auto& target = captures.at(static_cast<std::size_t>(bucket));
+        const auto bucket_index = static_cast<std::size_t>(bucket);
         const auto label =
             std::string(ops::context_bucket_name(bucket)) + ", cap=" + std::to_string(cap);
-        patch.patch_and_launch(target, execution);
+        patched.update_slice(slice, patches.at(bucket_index));
+        patched.upload(stream);
+        patched.launch(stream);
         device.synchronize();
         failures += verify(f, "QSA node patch " + label) + scratch.verify_guards(label);
         f.out.fill(0xff);
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
-        update.update_whole_graph_and_launch(target, execution);
+        updated.update(definitions.at(bucket_index));
+        updated.upload(stream);
+        updated.launch(stream);
         device.synchronize();
         failures += verify(f, "QSA whole-graph update " + label) + scratch.verify_guards(label);
         failures += workspace.used() != 0 || workspace.peak_used() > bytes;
@@ -749,6 +795,16 @@ int validation(DeviceContext& device) {
     const auto execution = device.execution_view();
     const auto invalid   = static_cast<ContextBucket>(255);
     const int sms        = execution.multiprocessor_count();
+    for (const auto [query_heads, kv_heads] : {std::pair{16, 4}, std::pair{24, 1}}) {
+        failures += rejects([&] {
+            (void)ops::qsa_sparse_gqa_graph_profile(f.storage, query_heads, kv_heads, f.bucket, 1,
+                                                    1, sms);
+        });
+        failures += rejects([&] {
+            (void)ops::qsa_sparse_gqa_workspace_capacity_bytes(f.storage, query_heads, kv_heads,
+                                                               f.bucket, 1, 1, 1, sms);
+        });
+    }
     for (auto bucket : {ContextBucket::K512, ContextBucket::M1, invalid}) {
         f.bucket = bucket;
         failures += rejects([&] { f.launch(workspace, execution); });
@@ -869,7 +925,8 @@ void add_case(OpSuite& suite, int t, int b, int history, bool padded = false, in
               int live_limit = std::numeric_limits<int>::max(), int query_heads = 24,
               bool dense_rows = false, int kv_heads = 0) {
     const auto format = kv_cache_storage_name(storage);
-    suite.add(std::string(kv_heads == 4       ? "sparse_gqa_h24_4/"
+    suite.add(std::string(query_heads == 16   ? "sparse_gqa_h16_2/"
+                          : kv_heads == 4     ? "sparse_gqa_h24_4/"
                           : query_heads == 12 ? "sparse_gqa_local/"
                                               : "sparse_gqa/") +
                   format + "/t" + std::to_string(t) + "/b" + std::to_string(b) + "/l" +
@@ -1175,6 +1232,46 @@ int main(int argc, char** argv) {
              {"suite", "concurrency"}});
         add_cases(suite, storage);
         add_local_cases(suite, storage);
+#if NINFER_TARGET_RTX5090
+        const auto label = std::string("sparse_gqa_h16_2/") + kv_cache_storage_name(storage);
+        for (const auto [tokens, batch, history, cap, live] :
+             {std::array{1, 1, 257, 512, 1}, std::array{1, 1, 2048, 512, 1},
+              std::array{1, 2, 32771, 512, 1}, std::array{2, 2, 2048, 512, 2},
+              std::array{4, 4, 4099, 512, 4}, std::array{8, 8, 511, 512, 8},
+              std::array{16, 4, 16384, 512, 16}, std::array{64, 1, 511, 512, 64},
+              std::array{256, 1, 2051, 512, 256}, std::array{1024, 1, 2048, 512, 1024},
+              std::array{1024, 1, 8195, 512, 1024}, std::array{2048, 1, 8192, 3, 2048},
+              std::array{4, 4, 8192, 0, 0}}) {
+            add_case(suite, tokens, batch, history, batch % 4 == 0, cap, 1.F, tokens <= 16, storage,
+                     live, 16, tokens > 16, 2);
+        }
+        if (storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0)
+            add_case(suite, 4096, 1, 8195, false, 32, 1.F, false, storage, 4096, 16, true, 2);
+        for (const bool prefix : {false, true})
+            suite.add(label + (prefix ? "/ragged/prefix" : "/ragged/sparse"),
+                      [=] {
+                          return ragged_sparse(storage, {1, 5, 11, 17, 33, 43, 65, 129, 145}, 2,
+                                               !prefix, prefix, false, ContextBucket::K2, 16);
+                      },
+                      {{"format", kv_cache_storage_name(storage)}});
+        suite.add(label + "/bucket_graph_patch",
+                  [=] {
+                      return graph_patch(cuda_environment().context, storage, 2,
+                                         storage == KvCacheStorage::BFloat16, 16);
+                  },
+                  {{"format", kv_cache_storage_name(storage)}, {"execution", "graph"}});
+        suite.add(label + "/short_bucket_graph_patch",
+                  [=] { return graph_patch(cuda_environment().context, storage, 2, false, 16, 2); },
+                  {{"format", kv_cache_storage_name(storage)}, {"execution", "graph"}});
+        suite.add(label + "/capacity",
+                  [=] {
+                      const int sms =
+                          cuda_environment().context.execution_view().multiprocessor_count();
+                      return check_capacity(storage, 16, 2, 1, 1024, sms) +
+                             check_capacity(storage, 16, 2, 8, 128, sms);
+                  },
+                  {{"format", kv_cache_storage_name(storage)}});
+#endif
     }
     suite.add("sparse_gqa/bf16/concurrency/b129",
               [] { return run(cuda_environment().context, 1, 129, 65, false, 512, 1, true); },

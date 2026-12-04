@@ -26,7 +26,7 @@ void validate_kv(const detail::qsa::ViewValidation& v, const QsaKvProjectionView
                  const RaggedSequenceView* ragged = nullptr) {
     const int tokens = p.key.ne[2], rows = p.key.ne[3], axes = rope_positions.ne[1];
     const int kv_heads = p.key.ne[1];
-    v.require(detail::qsa::registered_query_heads(kv_heads) != 0, "unsupported head geometry");
+    v.require(detail::qsa::is_registered_kv_heads(kv_heads), "unsupported head geometry");
     v.require(tokens > 0 && rows >= 1 && (axes == 1 || axes == 3), "T/B/A");
     v.require(parameters.rms_epsilon > 0 && std::isfinite(parameters.rms_epsilon) &&
                   parameters.rope_theta > 0 && std::isfinite(parameters.rope_theta),
@@ -90,8 +90,9 @@ void validate_queries(const detail::qsa::ViewValidation& v, const QsaProjectionV
                       QsaRawRecordWriteView records, const Tensor& query, const Tensor& index_query,
                       const RaggedSequenceView* ragged = nullptr,
                       const QsaTailStateView* after    = nullptr) {
-    const int tokens = p.key.ne[2], rows = p.key.ne[3],
-              query_heads = detail::qsa::registered_query_heads(p.key.ne[1]);
+    const int tokens = p.key.ne[2], rows = p.key.ne[3], query_heads = p.query.ne[1];
+    v.require(detail::qsa::is_registered_head_geometry({query_heads, int(p.key.ne[1])}),
+              "unsupported head geometry");
     v.dense(p.query, DType::BF16, {256, query_heads, tokens, rows}, 16, "query projection");
     v.dense(p.index_query, DType::BF16, {128, 4, tokens, rows}, 16, "index-query projection");
     v.dense(query, DType::BF16, {256, query_heads, tokens, rows}, 16, "query output");

@@ -14,7 +14,7 @@ using namespace detail::qsa;
 void validate_profile(KvCacheStorage storage, int query_heads, int kv_heads, int batch, int lo,
                       int hi, int sms) {
     constexpr ViewValidation v{"qsa_sparse_gqa"};
-    v.require(query_heads == registered_query_heads(kv_heads) && query_heads > 0, "query/KV heads");
+    v.require(is_registered_head_geometry({query_heads, kv_heads}), "query/KV heads");
     v.require(
         storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
             storage == KvCacheStorage::Int8Group64 || storage == KvCacheStorage::Nvfp4Group16 ||
@@ -58,7 +58,7 @@ PackedWindow packed_window(KvCacheStorage storage, int query_heads, int kv_heads
                            int sms) {
     if (!width) return {};
     const auto plan = select_sparse_gqa_packed_window_plan(storage, width, total_tokens, segments,
-                                                           kv_heads, bucket, sms);
+                                                           {query_heads, kv_heads}, bucket, sms);
     return {plan, workspace_layout(width, 1, query_heads, plan)};
 }
 
@@ -76,11 +76,12 @@ std::size_t qsa_sparse_gqa_workspace_capacity_bytes(KvCacheStorage storage, int 
     std::size_t maximum = 0;
     // Above this bound every extent uses direct output. Below it, allocation is not monotonic
     // because the split count decreases with query parallelism.
-    const auto end =
-        std::min<std::int64_t>(hi, (sparse_gqa_direct_queries(kv_heads, sms) - 1) / batch);
+    const auto end = std::min<std::int64_t>(
+        hi, (sparse_gqa_direct_queries({query_heads, kv_heads}, sms) - 1) / batch);
     buckets.for_each([&](ContextBucket bucket) {
         for (std::int64_t t = lo; t <= end; ++t) {
-            const auto plan = select_sparse_gqa_plan(storage, int(t), batch, kv_heads, bucket, sms);
+            const auto plan = select_sparse_gqa_plan(storage, int(t), batch,
+                                                     {query_heads, kv_heads}, bucket, sms);
             maximum = std::max(maximum, workspace_layout(int(t), batch, query_heads, plan).bytes);
         }
     });
@@ -91,7 +92,8 @@ OpGraphProfile qsa_sparse_gqa_graph_profile(KvCacheStorage storage, int query_he
                                             ContextBucket bucket, int batch, int tokens, int sms) {
     ContextBucketRange{bucket}.validate(ContextBucket::K256, "qsa_sparse_gqa");
     validate_profile(storage, query_heads, kv_heads, batch, tokens, tokens, sms);
-    const auto plan   = select_sparse_gqa_plan(storage, tokens, batch, kv_heads, bucket, sms);
+    const auto plan =
+        select_sparse_gqa_plan(storage, tokens, batch, {query_heads, kv_heads}, bucket, sms);
     const auto layout = workspace_layout(tokens, batch, query_heads, plan);
     const auto flags =
         std::uint64_t(plan.instance) | (std::uint64_t(plan.partial) << 8) |
@@ -118,8 +120,8 @@ OpGraphProfile qsa_sparse_gqa_graph_profile(KvCacheStorage storage, int query_he
     std::size_t at             = 18;
     const auto append_launches = [&](int width) {
         for (const bool vector_cache : {false, true}) {
-            const auto launch = select_sparse_gqa_launch(storage, kv_heads, bucket, plan, width,
-                                                         batch, sms, vector_cache);
+            const auto launch = select_sparse_gqa_launch(storage, {query_heads, kv_heads}, bucket,
+                                                         plan, width, batch, sms, vector_cache);
             words[at++]       = std::uint64_t(launch.splits) | (std::uint64_t(launch.load) << 32) |
                           (std::uint64_t(launch.kernel) << 40) |
                           (std::uint64_t(launch.vector_cache) << 48);
@@ -199,8 +201,8 @@ void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatch
     };
     auto scope = workspace.scope();
     if (!ragged || ragged->num_seqs() == 1) {
-        const auto plan =
-            select_sparse_gqa_plan(cache.storage, tokens, rows, kv_heads, bucket, sms);
+        const auto plan    = select_sparse_gqa_plan(cache.storage, tokens, rows,
+                                                    {query_heads, kv_heads}, bucket, sms);
         const auto layout  = workspace_layout(tokens, rows, query_heads, plan);
         const auto storage = layout.bytes ? workspace.alloc_bytes(layout.bytes, 256) : MemorySpan{};
         const auto scratch = bind_workspace(storage, layout);
@@ -224,7 +226,8 @@ void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatch
     };
     const auto append_short = [&](int first_segment, int end_segment, bool peeled) {
         if (first_segment == end_segment) return;
-        const auto windows = sparse_gqa_packed_windows(cache.storage, kv_heads, bucket, peeled);
+        const auto windows =
+            sparse_gqa_packed_windows(cache.storage, {query_heads, kv_heads}, bucket, peeled);
         const int count    = end_segment - first_segment;
         const int n        = offsets[end_segment] - offsets[first_segment];
         const int width    = std::min(n, windows.limit(n, count));
@@ -256,7 +259,8 @@ void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatch
     const auto launch_run = [&](const PackedRun& run) {
         if (run.direct_segment >= 0) {
             const int s = run.direct_segment, begin = run.begin, n = run.tokens;
-            auto plan   = select_sparse_gqa_plan(cache.storage, n, 1, kv_heads, bucket, sms);
+            auto plan =
+                select_sparse_gqa_plan(cache.storage, n, 1, {query_heads, kv_heads}, bucket, sms);
             plan.splits = 1;
             plan.natural_splits = 0;
             plan.partial = plan.merge_node = false;
@@ -309,7 +313,7 @@ std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(KvCacheStorage storag
     if (max_segments == 1 || max_tokens < 2) return peak;
 
     buckets.for_each([&](ContextBucket bucket) {
-        const auto windows   = sparse_gqa_packed_windows(storage, kv_heads, bucket);
+        const auto windows   = sparse_gqa_packed_windows(storage, {query_heads, kv_heads}, bucket);
         const int cutoff     = sparse_gqa_long_direct_tokens(bucket);
         const auto max_short = std::int64_t(cutoff ? cutoff - 1 : std::numeric_limits<int>::max());
         constexpr auto pivot = SparseGqaPackedWindows::kLongSegment;
@@ -321,7 +325,8 @@ std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(KvCacheStorage storag
         const auto window_period = [&](int period, std::int64_t lo, std::int64_t hi) {
             lo = std::max<std::int64_t>(lo, kSparseGqaPackedSkewQueries + 1);
             if (hi < lo) return;
-            const auto last_partial = sparse_gqa_direct_queries(kv_heads, sm_count) - 1;
+            const auto last_partial =
+                sparse_gqa_direct_queries({query_heads, kv_heads}, sm_count) - 1;
             const auto end          = std::min<std::int64_t>({period, hi, last_partial});
             for (int width = 1; width <= end; ++width) {
                 // A full window is witnessed by any total at least as large as
@@ -362,7 +367,8 @@ std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(KvCacheStorage storag
             const int min_run_segments = std::max(1, min_other - (budget - n));
             for (int s = min_run_segments; s <= std::min(n, max_run_segments); ++s) take(n, n, s);
         }
-        const auto peeled = sparse_gqa_packed_windows(storage, kv_heads, bucket, true);
+        const auto peeled =
+            sparse_gqa_packed_windows(storage, {query_heads, kv_heads}, bucket, true);
         if (peeled.short_width == peeled.long_width)
             window_period(peeled.short_width, 1, max_run);
         else {

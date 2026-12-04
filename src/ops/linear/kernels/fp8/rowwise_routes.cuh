@@ -168,7 +168,7 @@ private:
 
     static void launch_quantized(const Route& route, const Tensor& x, const Weight& w, Output out,
                                  Fp8A8Workspace scratch, cudaStream_t stream) {
-        launch_fp8_a8_quantize(x, w, scratch, stream);
+        if (x.data) launch_fp8_a8_quantize(x, w, scratch, stream);
         route.launch(fp8_a8_operands(w, scratch, x.ne[1]), out, stream, scratch.partials);
     }
 };

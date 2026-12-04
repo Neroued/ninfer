@@ -127,13 +127,6 @@ qwen::Frontend Startup::frontend(const EngineOptions& o) const {
 }
 
 qwen::Frontend create_frontend(const ModelDefinition& definition, const EngineOptions& o) {
-    const auto generation =
-        nlohmann::json::parse(definition.resources().text.generation_config_json);
-    SamplingPreset preset;
-    preset.temperature = generation.value("temperature", 1.0F);
-    preset.top_k       = generation.value("top_k", 20);
-    preset.top_p       = generation.value("top_p", 0.95F);
-    preset.min_p       = generation.value("min_p", 0.0F);
     return qwen::make_frontend(definition.resources(),
                                {.chat_template_path       = o.chat_template_path,
                                 .grammar_cache_bytes      = o.grammar_cache_bytes,
@@ -142,12 +135,11 @@ qwen::Frontend create_frontend(const ModelDefinition& definition, const EngineOp
                                 .media_cache_bytes        = o.media_cache_bytes,
                                 .media_live_bytes         = o.media_live_bytes,
                                 .media_preprocess_threads = o.media_preprocess_threads},
-                               {preset, preset});
+                               qwen::default_sampling_defaults(definition.resources()));
 }
 
 std::unique_ptr<RankProgram> create_rank_program(const execution::Parameters& p,
-                                                 qwen4::ExecutionPlan&& plan,
-                                                 DeviceContext& device,
+                                                 qwen4::ExecutionPlan&& plan, DeviceContext& device,
                                                  const StartupObserver& observer,
                                                  GraphPreparationMode mode) {
     auto program = std::make_unique<RankProgram>(p, std::move(plan), device, observer);

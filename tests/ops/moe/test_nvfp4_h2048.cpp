@@ -629,7 +629,8 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
     add({1, true, true, true, true, true, ExpertSubsetKind::All, DType::BF16,
          MoeEpilogue::AddResidual, true},
         "validity/decode/residual");
-    add({4100, false, true, true, true, true, ExpertSubsetKind::MaskOnes, DType::BF16,
+    add({8192, false, true, true, true, true}, "complete/prefill/t8192");
+    add({8200, false, true, true, true, true, ExpertSubsetKind::MaskOnes, DType::BF16,
          MoeEpilogue::Write, true},
         "validity/sliced/write");
     catalogue.push_back({prefix + "rejections", {{"format", "nvfp4_h2048"}}});

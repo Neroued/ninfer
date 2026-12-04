@@ -15,7 +15,10 @@ Plan select_plan(int tokens, int, ExpertSubsetKind) {
 
 const ShapePolicy& nvfp4_h2048_i512_e256_k8() {
     static constexpr int boundaries[]{2, 9, 12, 17, 33, 49, 128};
-    static const ShapePolicy policy{.select = select_plan, .allocation_boundaries = boundaries};
+    static const ShapePolicy policy{.select                = select_plan,
+                                    .allocation_boundaries = boundaries,
+                                    .all_slice_tokens      = 8192,
+                                    .masked_slice_tokens   = 8192};
     return policy;
 }
 

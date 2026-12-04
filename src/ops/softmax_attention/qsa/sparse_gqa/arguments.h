@@ -21,6 +21,22 @@ struct SparseGqaWork {
     int count, complete, size, tiles, splits;
 };
 
+// One descriptor covers eight adjacent queries. Each byte of membership selects
+// the queries that consume the corresponding token of the four-token block.
+struct SparseGqaUnionTile {
+    static constexpr int queries = 8, capacity = 1280;
+    static constexpr int dense = -2, fallback = -1;
+    int count;
+    unsigned live;
+
+    struct Block {
+        int id;
+        unsigned membership;
+    };
+
+    Block blocks[capacity];
+};
+
 struct SparseGqaArguments {
     const __nv_bfloat16 *query, *gate;
     __nv_bfloat16* out;
@@ -34,6 +50,7 @@ struct SparseGqaArguments {
     std::int64_t begin;
     int min_split_tiles = 1;
     bool direct_single  = false;
+    SparseGqaUnionTile* union_tiles = nullptr;
 
     __device__ int table_row(std::int64_t q) const { return table_rows[q / tokens]; }
 

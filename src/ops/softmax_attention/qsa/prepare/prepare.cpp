@@ -23,7 +23,8 @@ void validate_kv(const detail::qsa::ViewValidation& v, const QsaKvProjectionView
                  const QsaKvPrepareParameters& parameters, const QsaBatchView& batch,
                  const Tensor& rope_positions, const ConstQsaTailStateView& before,
                  QsaCacheView cache, QsaRawRecordWriteView records,
-                 const RaggedSequenceView* ragged = nullptr) {
+                 const RaggedSequenceView* ragged = nullptr,
+                 const QsaTailStateView* after    = nullptr) {
     const int tokens = p.key.ne[2], rows = p.key.ne[3], axes = rope_positions.ne[1];
     const int kv_heads = p.key.ne[1];
     v.require(detail::qsa::is_registered_kv_heads(kv_heads), "unsupported head geometry");
@@ -49,11 +50,15 @@ void validate_kv(const detail::qsa::ViewValidation& v, const QsaKvProjectionView
         v.dense(rope_positions, DType::I32, {tokens, axes, rows, 1}, 4, "RoPE positions");
         v.metadata(batch.valid_columns, rows, "valid columns");
         v.metadata(batch.table_rows, rows, "table rows");
-        v.metadata(records.offsets, rows, "record offsets");
         v.state(before, rows);
-        const int capacity = records.raw_keys.ne[1];
-        v.columns(records.raw_keys, DType::BF16, 128, capacity, rows, "raw records");
-        v.columns(records.rope_positions, DType::I32, 3, capacity, rows, "coordinate records");
+        if (after) {
+            v.state(*after, rows);
+        } else {
+            v.metadata(records.offsets, rows, "record offsets");
+            const int capacity = records.raw_keys.ne[1];
+            v.columns(records.raw_keys, DType::BF16, 128, capacity, rows, "raw records");
+            v.columns(records.rope_positions, DType::I32, 3, capacity, rows, "coordinate records");
+        }
     }
 
     const auto& main = cache.main;
@@ -127,10 +132,14 @@ void validate_queries(const detail::qsa::ViewValidation& v, const QsaProjectionV
     if (ragged) {
         for (const auto* out : {&query, &index_query})
             for (const auto* in :
-                 {&ragged->cu_seqlens, &ragged->seq_lengths, &ragged->token_to_seq,
-                  &after->raw_keys.records.byte_offsets, &after->first_rope.records.byte_offsets})
+                 {&ragged->cu_seqlens, &ragged->seq_lengths, &ragged->token_to_seq})
                 v.require(!v.overlap(*out, *in), "output/metadata overlap");
     }
+    if (after)
+        for (const auto* out : {&query, &index_query})
+            for (const auto* in :
+                 {&after->raw_keys.records.byte_offsets, &after->first_rope.records.byte_offsets})
+                v.require(!v.overlap(*out, *in), "output/state offsets overlap");
 }
 
 } // namespace
@@ -156,6 +165,36 @@ void qsa_prepare_kv(const QsaKvProjectionView& p, const QsaKvPrepareParameters& 
     validate_kv(v, p, parameters, batch, rope_positions, before, cache, records);
     detail::qsa::launch_prepare_kv(p, parameters, batch, rope_positions, before, cache, records,
                                    execution);
+}
+
+void qsa_prepare_update(const QsaProjectionView& p, const QsaPrepareParameters& parameters,
+                        const QsaBatchView& batch, const Tensor& rope,
+                        const ConstQsaTailStateView& before, QsaCacheView cache,
+                        QsaTailStateView after, Tensor& query, Tensor& index_query,
+                        CudaExecutionView execution, const Tensor& live_rows) {
+    const detail::qsa::ViewValidation v{"qsa_prepare_update", execution.device()};
+    if (live_rows.data) v.metadata(live_rows, p.key.ne[3], "live rows");
+    validate_kv(v, {p.key, p.value, p.index_key}, parameters.kv, batch, rope, before, cache, {},
+                nullptr, &after);
+    validate_queries(v, p, parameters, batch, rope, before, {}, query, index_query, nullptr,
+                     &after);
+    if (live_rows.data)
+        for (const Tensor* out : {&query, &index_query})
+            v.require(!v.overlap(*out, live_rows), "output/live rows overlap");
+    detail::qsa::launch_prepare(p, parameters, batch, rope, before, cache, {}, query, index_query,
+                                execution, &after, live_rows);
+}
+
+void qsa_prepare_kv_update(const QsaKvProjectionView& p, const QsaKvPrepareParameters& parameters,
+                           const QsaBatchView& batch, const Tensor& rope,
+                           const ConstQsaTailStateView& before, QsaCacheView cache,
+                           QsaTailStateView after, CudaExecutionView execution,
+                           const Tensor& live_rows) {
+    const detail::qsa::ViewValidation v{"qsa_prepare_kv_update", execution.device()};
+    if (live_rows.data) v.metadata(live_rows, p.key.ne[3], "live rows");
+    validate_kv(v, p, parameters, batch, rope, before, cache, {}, nullptr, &after);
+    detail::qsa::launch_prepare_kv(p, parameters, batch, rope, before, cache, {}, execution, &after,
+                                   live_rows);
 }
 
 namespace {

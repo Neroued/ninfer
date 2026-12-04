@@ -27,10 +27,16 @@ PreparePage<T> prepare_page(const PagedPlaneView& t) {
 }
 
 template <class T>
-PrepareState<T> prepare_state(const ConstStateFieldView& view) {
+PrepareState<const T> prepare_state(const ConstStateFieldView& view) {
     return {common::operand::state_field_base<const T>(view),
             static_cast<const std::int64_t*>(view.records.byte_offsets.data),
             view.field.tensor.shape[0]};
+}
+
+template <class T>
+PrepareState<T> prepare_destination(const StateFieldView& v) {
+    return {common::operand::state_field_base<T>(v),
+            static_cast<const std::int64_t*>(v.records.byte_offsets.data), v.field.tensor.shape[0]};
 }
 
 template <bool Ragged>
@@ -236,7 +242,8 @@ void launch_prepare(const QsaProjectionView& projected, const QsaPrepareParamete
                     const QsaBatchView& batch, const Tensor& rope_positions,
                     const ConstQsaTailStateView& before, QsaCacheView cache,
                     QsaRawRecordWriteView records, Tensor& query, Tensor& index_query,
-                    CudaExecutionView execution) {
+                    CudaExecutionView execution, const QsaTailStateView* after,
+                    const Tensor& live_rows) {
     auto args =
         prepare_arguments<false>({projected.key, projected.value, projected.index_key},
                                  parameters.kv, batch, rope_positions, before, cache, records);
@@ -246,6 +253,11 @@ void launch_prepare(const QsaProjectionView& projected, const QsaPrepareParamete
     args.wiq    = static_cast<const __nv_bfloat16*>(parameters.index_query_norm.data);
     args.out_q  = static_cast<__nv_bfloat16*>(query.data);
     args.out_iq = static_cast<__nv_bfloat16*>(index_query.data);
+    if (after) {
+        args.live_rows  = static_cast<const int*>(live_rows.data);
+        args.after_raw  = prepare_destination<__nv_bfloat16>(after->raw_keys);
+        args.after_rope = prepare_destination<int>(after->first_rope);
+    }
     launch<true, false>(args,
                         select_prepare_plan(args, parameters.kv.rope_theta, projected.query.ne[1]),
                         cache.main.storage, execution, projected.query.ne[1]);
@@ -255,9 +267,15 @@ void launch_prepare_kv(const QsaKvProjectionView& projected,
                        const QsaKvPrepareParameters& parameters, const QsaBatchView& batch,
                        const Tensor& rope_positions, const ConstQsaTailStateView& before,
                        QsaCacheView cache, QsaRawRecordWriteView records,
-                       CudaExecutionView execution) {
-    const auto args = prepare_arguments<false>(projected, parameters, batch, rope_positions, before,
-                                               cache, records);
+                       CudaExecutionView execution, const QsaTailStateView* after,
+                       const Tensor& live_rows) {
+    auto args = prepare_arguments<false>(projected, parameters, batch, rope_positions, before,
+                                         cache, records);
+    if (after) {
+        args.live_rows  = static_cast<const int*>(live_rows.data);
+        args.after_raw  = prepare_destination<__nv_bfloat16>(after->raw_keys);
+        args.after_rope = prepare_destination<int>(after->first_rope);
+    }
     launch<false, false>(args, select_prepare_plan(args, parameters.rope_theta, 0),
                          cache.main.storage, execution);
 }
@@ -275,8 +293,8 @@ struct TailDestination {
 };
 
 struct PrepareTailArguments {
-    PrepareState<std::uint16_t> before_raw;
-    PrepareState<int> before_rope;
+    PrepareState<const std::uint16_t> before_raw;
+    PrepareState<const int> before_rope;
     TailDestination<std::uint16_t> after_raw;
     TailDestination<int> after_rope;
     const std::uint16_t* index_key;

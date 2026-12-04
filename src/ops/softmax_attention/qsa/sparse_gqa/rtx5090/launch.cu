@@ -98,6 +98,9 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
     };
     if constexpr (Geometry::ratio == 8) {
         switch (launch_plan.kernel) {
+        case SparseGqaKernel::BlockUnion:
+            launch_block_union<Storage, VectorCache>(a, queries, execution);
+            break;
         case SparseGqaKernel::Compact:
             if (plan.instance == SparseGqaInstance::FullPrefix) {
                 if (plan.key_rows == 32)

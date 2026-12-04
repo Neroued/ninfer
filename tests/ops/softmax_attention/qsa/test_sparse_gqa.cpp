@@ -125,19 +125,25 @@ int run(DeviceContext& device, int t, int b, int history, bool padded = false, i
     return failures;
 }
 
+std::size_t packed_partition_oracle(KvCacheStorage storage, int qh, int kh, ContextBucket bucket,
+                                    std::span<const int> lengths, int sms);
+
 int ragged_sparse(KvCacheStorage storage, std::vector<int> lengths, int kv_heads, bool natural,
                   bool prefix_only, bool graph, ContextBucket forced_bucket = ContextBucket::K2,
-                  int query_heads = 0) {
+                  int query_heads = 0, bool mixed_union = false) {
     RaggedFixture ragged(std::move(lengths));
     const int width = *std::max_element(ragged.lengths.begin(), ragged.lengths.end());
     const int n = ragged.tokens(), s = ragged.segments();
-    const int history = prefix_only ? 192 : 2064;
+    const int history = mixed_union   ? int(ops::context_bucket_tokens(forced_bucket))
+                        : prefix_only ? 192
+                                      : 2064;
     Fixture f(width, s, history, natural, storage, natural,
               query_heads     ? query_heads
               : kv_heads == 1 ? 12
                               : 24,
               kv_heads);
     f.bucket             = std::max(f.bucket, forced_bucket);
+    f.mixed_union        = mixed_union && forced_bucket != ContextBucket::K2;
     const int elements   = 256 * f.q_heads;
     const auto shape     = Tensor::metadata(DType::BF16, {256, f.q_heads, n});
     const auto flat      = Tensor::metadata(DType::I32, {n});
@@ -178,7 +184,10 @@ int ragged_sparse(KvCacheStorage storage, std::vector<int> lengths, int kv_heads
     for (int phase = 0; phase < (graph ? 2 : 1); ++phase) {
         std::vector<int> ends(s), caps(s);
         for (int b = 0; b < s; ++b) {
-            if (prefix_only) {
+            if (mixed_union) {
+                ends[b] = b == 0 ? 1023 : history - b;
+                caps[b] = b == 3 ? 0 : forced_bucket == ContextBucket::K2 && b == 1 ? 17 : 512;
+            } else if (prefix_only) {
                 ends[b] = ragged.lengths[b] + (b % 3) * 5;
                 caps[b] = 512;
             } else {
@@ -233,8 +242,10 @@ int ragged_sparse(KvCacheStorage storage, std::vector<int> lengths, int kv_heads
         f.out.copy_from_host(padded.data(), padded.size() * 2);
         failures += verify(f, "ragged QSA sparse attention");
     }
+    const auto actual = packed_partition_oracle(storage, f.q_heads, kv_heads, f.bucket,
+                                                ragged.lengths, execution.multiprocessor_count());
     return failures + backing.verify_guards("ragged sparse GQA workspace") +
-           (arena.used() != prefix || arena.peak_used() != prefix + bytes);
+           (arena.used() != prefix || arena.peak_used() != prefix + actual || actual > bytes);
 }
 
 // Enumerate every launched window and compute the three-plane alignment without
@@ -245,6 +256,16 @@ std::size_t run_layout_oracle(KvCacheStorage storage, int qh, int kh, ContextBuc
     const int width =
         single ? n
                : sparse_gqa_packed_windows(storage, {qh, kh}, bucket, peeled).limit(n, segments);
+    const auto flat = select_sparse_gqa_plan(storage, n, 1, {qh, kh}, bucket, sms);
+    if (flat.instance == SparseGqaInstance::BlockUnion &&
+        (single ||
+         sparse_gqa_packed_windows(storage, {qh, kh}, bucket, peeled).use_union(n, segments))) {
+        const auto stats   = std::size_t(qh) * n * flat.splits * sizeof(float);
+        const auto aligned = [](std::size_t x) { return (x + 255) & ~std::size_t(255); };
+        const auto partial = flat.partial ? stats * 256 + 2 * aligned(stats) : 0;
+        return partial +
+               ((std::min(n, kSparseGqaUnionWindow) + 7) / 8) * sizeof(SparseGqaUnionTile);
+    }
     std::size_t result = 0;
     for (int begin = 0; begin < n; begin += width) {
         const int count = std::min(width, n - begin);
@@ -254,7 +275,8 @@ std::size_t run_layout_oracle(KvCacheStorage storage, int qh, int kh, ContextBuc
         if (!plan.partial) continue;
         const auto scalars = std::size_t(qh) * count * std::max(plan.splits, plan.natural_splits);
         const auto bytes   = scalars * sizeof(float);
-        result             = std::max(result, 257 * bytes + ((bytes + 255) & ~std::size_t(255)));
+        auto total         = 257 * bytes + ((bytes + 255) & ~std::size_t(255));
+        result             = std::max(result, total);
     }
     return result;
 }
@@ -277,6 +299,11 @@ std::size_t packed_partition_oracle(KvCacheStorage storage, int qh, int kh, Cont
     for (const int length : lengths) {
         if (cutoff && length >= cutoff) {
             finish_run();
+            const auto direct =
+                ops::detail::qsa::select_sparse_gqa_plan(storage, length, 1, {qh, kh}, bucket, sms);
+            if (direct.instance == ops::detail::qsa::SparseGqaInstance::BlockUnion)
+                peak = std::max(peak,
+                                run_layout_oracle(storage, qh, kh, bucket, length, 1, sms, true));
         } else {
             n += length;
             ++s;
@@ -392,6 +419,25 @@ int peeled_capacity() {
         }
     failures += peak != ops::qsa_sparse_gqa_ragged_workspace_capacity_bytes(storage, 24, 2, bucket,
                                                                             n, n, 3, 3, sms);
+#if NINFER_TARGET_RTX5090
+    for (int n : {511, 1024, 1025, 2046, 2049, 4096}) {
+        std::size_t peak = 0;
+        for (int i = 1; i < n; ++i) {
+            const std::array lengths{i, n - i};
+            peak = std::max(peak, packed_partition_oracle(storage, 16, 2, bucket, lengths, 170));
+        }
+        failures += peak != ops::qsa_sparse_gqa_ragged_workspace_capacity_bytes(
+                                storage, 16, 2, bucket, n, n, 2, 2, 170);
+    }
+    // No segment can reach the peel cutoff here. A one-token change crosses
+    // the mean-length or total-length eligibility boundary for the whole run.
+    for (int total : {1023, 1024, 1025})
+        for (int count : {63, 64, 65}) {
+            const auto needed = run_layout_oracle(storage, 16, 2, bucket, total, count, 170);
+            failures += needed != ops::qsa_sparse_gqa_ragged_workspace_capacity_bytes(
+                                      storage, 16, 2, bucket, total, total, count, count, 170);
+        }
+#endif
     return failures;
 }
 
@@ -644,7 +690,7 @@ int graph_update(DeviceContext& device, int tokens, int batch,
                  int query_heads = 24, int kv_heads = 0) {
     Fixture f(tokens, batch, 8192, padded, storage, false, query_heads, kv_heads);
     const auto bytes = ops::qsa_sparse_gqa_workspace_capacity_bytes(
-        storage, f.q_heads, f.kv_heads, {ContextBucket::K2, ContextBucket::K256}, batch, tokens,
+        storage, f.q_heads, f.kv_heads, {ContextBucket::K2, ContextBucket::M1}, batch, tokens,
         tokens, device.execution_view().multiprocessor_count());
     ninfer::DeviceBuffer workspace_storage(ninfer::test::cuda_environment().context.device(),
                                            std::max<std::size_t>(bytes, 256));
@@ -684,7 +730,7 @@ int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, boo
               kv_heads);
     const int sms    = execution.multiprocessor_count();
     const auto bytes = ops::qsa_sparse_gqa_workspace_capacity_bytes(
-        storage, f.q_heads, f.kv_heads, {ContextBucket::K2, ContextBucket::K256}, batch, tokens,
+        storage, f.q_heads, f.kv_heads, {ContextBucket::K2, ContextBucket::M1}, batch, tokens,
         tokens, sms);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(256, bytes));
     MemoryArena workspace(scratch.span());
@@ -701,12 +747,11 @@ int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, boo
     std::vector<DecodeGraphKernelPatch> patches;
     std::vector<DecodeGraphDefinition> definitions;
     for (auto bucket : ops::kAllContextBuckets) {
-        if (bucket > ContextBucket::K256) break;
         f.bucket = bucket;
         patches.emplace_back().capture(stream, launch);
         definitions.emplace_back().capture(stream, launch);
-        if (patches.back().params().size() != 2 || slice.size() != 2) {
-            std::cerr << "expected two QSA kernel nodes at " << ops::context_bucket_name(bucket)
+        if (patches.back().params().size() != slice.size() || slice.size() == 0) {
+            std::cerr << "QSA graph topology changed at " << ops::context_bucket_name(bucket)
                       << '\n';
             return 1;
         }
@@ -717,6 +762,8 @@ int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, boo
         std::tuple{ContextBucket::K32, 65, 1},
         std::tuple{ContextBucket::K64, 191, 0},
         std::tuple{ContextBucket::K256, 127, 28},
+        std::tuple{ContextBucket::K512, 131, 10},
+        std::tuple{ContextBucket::M1, 255, 29},
         std::tuple{ContextBucket::K2, 255, 31},
     };
     int failures = 0;
@@ -745,7 +792,7 @@ int graph_patch(DeviceContext& device, KvCacheStorage storage, int kv_heads, boo
 }
 
 int check_capacity(KvCacheStorage storage, int heads, int kv_heads, int batch, int hi, int sms) {
-    constexpr ContextBucketRange range{ContextBucket::K2, ContextBucket::K256};
+    constexpr ContextBucketRange range{ContextBucket::K2, ContextBucket::M1};
     std::size_t maximum = 0;
     range.for_each([&](ContextBucket bucket) {
         for (int t = 1; t <= hi; ++t)
@@ -805,8 +852,9 @@ int validation(DeviceContext& device) {
                                                                f.bucket, 1, 1, 1, sms);
         });
     }
-    for (auto bucket : {ContextBucket::K512, ContextBucket::M1, invalid}) {
-        f.bucket = bucket;
+    {
+        const auto bucket = invalid;
+        f.bucket          = bucket;
         failures += rejects([&] { f.launch(workspace, execution); });
         failures += rejects(
             [&] { (void)ops::qsa_sparse_gqa_graph_profile(f.storage, 24, 2, bucket, 1, 1, sms); });
@@ -1234,6 +1282,33 @@ int main(int argc, char** argv) {
         add_local_cases(suite, storage);
 #if NINFER_TARGET_RTX5090
         const auto label = std::string("sparse_gqa_h16_2/") + kv_cache_storage_name(storage);
+        if (storage == KvCacheStorage::Nvfp4Group16)
+            suite.add(label + "/ragged/window_remainder",
+                      [=] {
+                          return ragged_sparse(storage, {2049, 2050}, 2, false, false, false,
+                                               ContextBucket::K64, 16);
+                      },
+                      {{"format", kv_cache_storage_name(storage)}});
+        suite.add(label + "/ragged/peeled_union_and_packed", [=] {
+            return ragged_sparse(storage, {19, 1024, 128, 256, 384, 256}, 2, false, false, false,
+                                 ContextBucket::K8, 16);
+        });
+        for (auto bucket : {ContextBucket::K512, ContextBucket::M1})
+            suite.add(label + "/last_position/" + std::string(ops::context_bucket_name(bucket)),
+                      [=] {
+                          return run(cuda_environment().context, 1, 1,
+                                     ops::context_bucket_tokens(bucket), false, 512, 1, false,
+                                     storage, 1, 16, false, 2);
+                      },
+                      {{"format", kv_cache_storage_name(storage)}});
+        for (auto bucket :
+             {ContextBucket::K2, ContextBucket::K64, ContextBucket::K256, ContextBucket::M1})
+            suite.add(label + "/mixed_union/" + std::string(ops::context_bucket_name(bucket)),
+                      [=] {
+                          return ragged_sparse(storage, {257, 259, 505, 9}, 2, false, false, false,
+                                               bucket, 16, true);
+                      },
+                      {{"format", kv_cache_storage_name(storage)}, {"suite", "union"}});
         for (const auto [tokens, batch, history, cap, live] :
              {std::array{1, 1, 257, 512, 1}, std::array{1, 1, 2048, 512, 1},
               std::array{1, 2, 32771, 512, 1}, std::array{2, 2, 2048, 512, 2},
@@ -1264,6 +1339,11 @@ int main(int argc, char** argv) {
                                          storage == KvCacheStorage::BFloat16, 16);
                   },
                   {{"format", kv_cache_storage_name(storage)}, {"execution", "graph"}});
+        if (storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0)
+            suite.add(
+                label + "/prefill_bucket_graph_patch",
+                [=] { return graph_patch(cuda_environment().context, storage, 2, false, 16, 128); },
+                {{"format", kv_cache_storage_name(storage)}, {"execution", "graph"}});
         suite.add(label + "/short_bucket_graph_patch",
                   [=] { return graph_patch(cuda_environment().context, storage, 2, false, 16, 2); },
                   {{"format", kv_cache_storage_name(storage)}, {"execution", "graph"}});

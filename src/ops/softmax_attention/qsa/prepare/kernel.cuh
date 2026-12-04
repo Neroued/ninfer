@@ -14,13 +14,8 @@ __device__ __forceinline__ int coordinate(const PrepareArguments& a, int t, int 
 }
 
 template <bool BoundedPhase, bool StridedRope>
-__device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, int b, int lane,
-                                            std::int64_t m) {
-    const int record = a.offsets[b] + t;
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-        *a.raw_records.at(lane + 32 * j, record, b) = a.ik[m * 128 + lane + 32 * j];
-    if (lane < 3) *a.rope_records.at(lane, record, b) = coordinate<StridedRope>(a, t, b, lane);
+__device__ __forceinline__ void prepare_pool(const PrepareArguments& a, int t, int b, int lane,
+                                             std::int64_t m) {
     const int p = a.positions[m];
     if (p % 4 != 3) return;
     const int base = a.positions[std::int64_t(b) * a.tokens], first = p - 3;
@@ -44,6 +39,30 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
     auto* out       = a.index_keys.at((p / 4) % 16, 0, page);
 #pragma unroll
     for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
+}
+
+// Only the first completed block can consume the incoming tail. Its warp owns
+// the final tail write, so an in-place update cannot race another token CTA.
+template <bool StridedRope>
+__device__ void update_tail(const PrepareArguments& a, int b, int lane, int base, int valid) {
+    const int remainder = (base + valid) % 4;
+    const int first     = valid - remainder;
+    for (int j = 0; j < 3; ++j) {
+        for (int d = lane; d < 128; d += 32) {
+            __nv_bfloat16 word{};
+            if (!valid || (j < remainder && first + j < 0))
+                word = *a.tail.at(d, j, b);
+            else if (j < remainder)
+                word = a.ik[(std::int64_t(b) * a.tokens + first + j) * 128 + d];
+            *a.after_raw.at(d, j, b) = word;
+        }
+    }
+    if (lane < 3) {
+        const int rho = !valid || (remainder && first < 0) ? *a.first_rope.at(lane, 0, b)
+                        : remainder ? coordinate<StridedRope>(a, first, b, lane)
+                                    : 0;
+        *a.after_rope.at(lane, 0, b) = rho;
+    }
 }
 
 template <int QueryHeads, int KvHeads, int Warps>
@@ -70,7 +89,7 @@ __global__ __launch_bounds__(Warps *
     const bool live = t < a.valid[b];
     __shared__ float2 coefficients[32];
     // A raw-only group needs the pooled block's first coordinate, computed by
-    // prepare_raw itself; it never consumes the current token's coefficients.
+    // prepare_pool itself; it never consumes the current token's coefficients.
     const bool current_coefficients = group * Warps < Geometry::raw_task;
     if (live && current_coefficients && threadIdx.x < 32)
         coefficients[lane] = prepare_sincos<BoundedPhase>(
@@ -103,8 +122,23 @@ __global__ __launch_bounds__(Warps *
             prepare_kv<Storage, KvHeads>(a, task - Geometry::key_task, t, b, lane,
                                          coefficients[lane]);
         }
-    } else if (live && task == Geometry::raw_task) {
-        prepare_raw<BoundedPhase, StridedRope>(a, t, b, lane, m);
+    } else if (task == Geometry::raw_task) {
+        if (live) prepare_pool<BoundedPhase, StridedRope>(a, t, b, lane, m);
+        if (a.after_raw.data) {
+            if (a.live_rows && !a.live_rows[b]) return;
+            const int valid            = a.valid[b];
+            const int base             = valid ? a.positions[std::int64_t(b) * a.tokens] : 0;
+            const int first_completion = 3 - (base % 4);
+            if (t == (first_completion < valid ? first_completion : 0))
+                update_tail<StridedRope>(a, b, lane, base, valid);
+        } else if (live) {
+            const int record = a.offsets[b] + t;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                *a.raw_records.at(lane + 32 * j, record, b) = a.ik[m * 128 + lane + 32 * j];
+            if (lane < 3)
+                *a.rope_records.at(lane, record, b) = coordinate<StridedRope>(a, t, b, lane);
+        }
     }
 }
 
@@ -151,7 +185,7 @@ __launch_bounds__(Warps *
     const auto m    = std::int64_t(t);
     __shared__ float2 coefficients[32];
     // A raw-only group needs the pooled block's first coordinate, computed by
-    // prepare_raw itself; it never consumes the current token's coefficients.
+    // prepare_pool itself; it never consumes the current token's coefficients.
     const bool current_coefficients = group * Warps < Geometry::raw_task;
     if (current_coefficients && threadIdx.x < 32)
         coefficients[lane] =

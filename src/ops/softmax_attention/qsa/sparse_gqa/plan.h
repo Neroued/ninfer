@@ -5,24 +5,31 @@
 
 namespace ninfer::ops::detail::qsa {
 
+inline constexpr int kSparseGqaUnionWindow = 4096;
+
 // Slabs bound grid.x. Scratch and output indexing stay global.
 inline constexpr int kSparseGqaSlab              = 1 << 24;
 inline constexpr int kSparseGqaPackedSkewQueries = 32;
 
 std::int64_t sparse_gqa_direct_queries(HeadCounts heads, int sms);
-enum class SparseGqaInstance { Mma, FullPrefix, Grouped };
+enum class SparseGqaInstance { Mma, FullPrefix, Grouped, BlockUnion };
 
 struct SparseGqaPlan {
     int key_rows, splits;
     SparseGqaInstance instance;
     bool partial;
-    int natural_splits  = 0; // Optional partition count for naturally aligned cache loads.
-    int min_split_tiles = 1;
-    bool direct_single  = false;
-    bool delay_softmax  = false;
-    bool merge_node     = false;
-    bool reuse_buffer   = false;
+    int natural_splits      = 0; // Optional partition count for naturally aligned cache loads.
+    int min_split_tiles     = 1;
+    bool direct_single      = false;
+    bool delay_softmax      = false;
+    bool merge_node         = false;
+    bool reuse_buffer       = false;
+    bool prefix_graph_slots = false;
 };
+
+inline int sparse_gqa_slab(SparseGqaPlan plan) {
+    return plan.instance == SparseGqaInstance::BlockUnion ? kSparseGqaUnionWindow : kSparseGqaSlab;
+}
 
 SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch,
                                      HeadCounts heads, ContextBucket bucket, int sms);
@@ -32,6 +39,14 @@ struct SparseGqaPackedWindows {
     static constexpr int kLongSegment = 128;
     int short_width;
     int long_width = short_width;
+
+    int union_min_tokens            = 0;
+    static constexpr int kUnionMean = 16;
+
+    [[nodiscard]] bool use_union(int tokens, int segments) const {
+        return union_min_tokens && tokens >= union_min_tokens &&
+               tokens >= std::int64_t(segments) * kUnionMean;
+    }
 
     [[nodiscard]] int limit(int tokens, int segments) const {
         return tokens >= std::int64_t(segments) * kLongSegment ? long_width : short_width;
@@ -56,7 +71,7 @@ std::uint64_t sparse_gqa_launch_signature(KvCacheStorage storage, HeadCounts hea
                                           SparseGqaLaunchShape shape);
 
 struct SparseGqaWorkspace {
-    Tensor numerator, maximum, sum;
+    Tensor numerator, maximum, sum, union_tiles;
 };
 
 template <class Arguments>

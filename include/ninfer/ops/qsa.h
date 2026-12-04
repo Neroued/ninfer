@@ -177,7 +177,7 @@ void qsa_indexer(const Tensor& index_query, const ConstQsaIndexCacheView& cache,
                  QsaBlockSelection& out, CudaExecutionView execution);
 
 /** Capacity over every positive T in [min_tokens,max_tokens] and every bucket in the inclusive
- * range K2 through K256, with fixed storage, query/KV heads, B and physical SM count.
+ * range K2 through M1, with fixed storage, query/KV heads, B and physical SM count.
  * Includes only Op-local scratch, measured from a 256-byte-aligned workspace cursor.
  */
 [[nodiscard]] std::size_t
@@ -220,7 +220,7 @@ qsa_sparse_gqa_graph_profile(KvCacheStorage storage, std::int32_t query_heads,
  * offsets with at least one page column. Positions are contiguous I32 [T,B]; valid_columns/
  * table_rows are contiguous Device I32 [B]. Each row has 0<=n<=T, with consecutive nonnegative
  * live positions satisfying p+1<=min(context_bucket_tokens(bucket), page_columns*64).
- * Supported buckets are K2 through K256. Selection is contiguous I32
+ * Supported buckets are K2 through M1. Selection is contiguous I32
  * [512,T,B] and [T,B]; each live c lies in [0,min(512,C)], with distinct ids in [0,C). Id order is
  * unspecified; the set need not be an Indexer's actual TopK. Device metadata and readable selected
  * pages are caller guarantees. Live mathematical operands/results are finite. Cache storage
@@ -298,7 +298,7 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
  * Cache planes are dense within each record; tables have contiguous I64 record offsets and a
  * non-overlapping row stride. Both caches share the record arena and page-offset table. R is
  * positive. Every row has 0<=n<=T and 0<=offset<=offset+n<=R; R may be smaller than T. Live
- * positions are consecutive, nonnegative ordinals below 262144. before corresponds to F. RoPE
+ * positions are consecutive, nonnegative ordinals below 1048576. before corresponds to F. RoPE
  * coordinates are independent nonnegative I32 values. Epsilon/theta are positive finite floats;
  * live projection/norm values are finite. The caller provides valid live record/page mappings and
  * disjoint writes across rows. Host validation does not read Device metadata.
@@ -399,6 +399,23 @@ void qsa_tail_extract(const ConstQsaTailStateView& before, const QsaRawRecordRea
                       const Tensor& accepted_columns, QsaTailStateView after,
                       const Tensor& live_rows, CudaExecutionView execution);
 
+
+// Rectangular update accepts every valid column. It writes the same query and cache
+// results as prepare and the same canonical state as tail_extract with accepted=valid_columns.
+// A zero-length row copies before to after without reading a position or table selector.
+// An optional I32 [B] live_rows mask has the tail_extract semantics. Inactive rows have
+// zero valid columns, need no state offsets, and preserve their destinations.
+// No record buffer or global workspace is required.
+void qsa_prepare_update(const QsaProjectionView& projected, const QsaPrepareParameters& parameters,
+                        const QsaBatchView& batch, const Tensor& rope_positions,
+                        const ConstQsaTailStateView& before, QsaCacheView cache,
+                        QsaTailStateView after, Tensor& query, Tensor& index_query,
+                        CudaExecutionView execution, const Tensor& live_rows = {});
+void qsa_prepare_kv_update(const QsaKvProjectionView& projected,
+                           const QsaKvPrepareParameters& parameters, const QsaBatchView& batch,
+                           const Tensor& rope_positions, const ConstQsaTailStateView& before,
+                           QsaCacheView cache, QsaTailStateView after, CudaExecutionView execution,
+                           const Tensor& live_rows = {});
 
 // Packed prepare publishes a new tail for each segment and writes the same cache planes as
 // qsa_prepare. Projections and outputs use a flat N-token axis, and rope_positions is I32

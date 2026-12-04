@@ -116,7 +116,8 @@ private:
             std::vector<int> pos(tokens * B, -1);
             table.resize(std::size_t(logical) * B, -1);
             for (int b = 0; b < B; ++b) {
-                if (counts[b] > tokens || bases[b] > 262144 - counts[b])
+                if (counts[b] > tokens || std::int64_t(bases[b]) + counts[b] >
+                                              ops::context_bucket_tokens(ops::ContextBucket::M1))
                     throw std::invalid_argument("invalid prepare counts/positions");
                 for (int t = 0; t < counts[b]; ++t) {
                     const int p         = bases[b] + t;

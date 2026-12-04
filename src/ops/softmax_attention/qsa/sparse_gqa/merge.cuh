@@ -110,7 +110,8 @@ __global__ void sparse_gqa_merge_kernel(SparseGqaKernelArguments<Geometry, Ragge
         sparse_gqa_store(a, q, h, d, x * inv, y * inv);
 }
 
-template <KvCacheStorage Storage, int Heads, bool Programmatic = false, class Geometry, bool Ragged>
+template <KvCacheStorage Storage, int Heads, bool Programmatic = false, bool Union = false,
+          class Geometry, bool Ragged>
 __global__ void sparse_gqa_merge_warp_kernel(SparseGqaKernelArguments<Geometry, Ragged> a) {
     if (!a.numerator) {
         if constexpr (Programmatic) pdl::wait_for_dependencies();
@@ -121,7 +122,10 @@ __global__ void sparse_gqa_merge_warp_kernel(SparseGqaKernelArguments<Geometry, 
     const auto q         = a.begin + blockIdx.x / groups;
     const int h          = blockIdx.x % groups * Heads + warp;
     if (h >= a.query_heads) return;
-    const auto work = a.work(q);
+    auto work = a.work(q);
+    if constexpr (Union)
+        if (a.union_tiles[(q - a.begin) / 8].count != SparseGqaUnionTile::fallback)
+            work.splits = a.splits;
     if constexpr (Programmatic) pdl::wait_for_dependencies();
     if (a.direct_single && work.size && work.splits <= 1) return;
     if (!work.size) {

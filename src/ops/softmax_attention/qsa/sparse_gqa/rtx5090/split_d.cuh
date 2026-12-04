@@ -12,6 +12,14 @@ template <KvCacheStorage Storage, bool Ragged>
 void launch_split_d(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, SparseGqaLaunchPlan plan,
                     int queries, CudaExecutionView execution);
 
+template <KvCacheStorage Storage, bool Vector, bool Ragged>
+void launch_block_union(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, int queries,
+                        CudaExecutionView execution);
+
+template <KvCacheStorage Storage, bool Vector, bool Ragged>
+void launch_split_d_fallback(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, int queries,
+                             CudaExecutionView execution);
+
 template <int Fragments, bool ReuseKeyTile>
 struct SparseGqaSplitDScore {
     float4 score[Fragments];
@@ -34,12 +42,13 @@ struct SparseGqaSplitDStorage
 // D warps share the logits for their sequence tile. Each owns a disjoint
 // slice of the value accumulator, including when only one query is live.
 template <KvCacheStorage Storage, int N, int Warps, SparseGqaLoad Load, int MinBlocks, bool Ragged,
-          bool ReuseKeyTile>
+          bool ReuseKeyTile, bool Vector = true, bool Fallback = false>
 __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kernel(
     const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometry, Ragged> a,
     bool programmatic) {
     using Geometry = EightHeadGeometry;
-    static_assert(Load == SparseGqaLoad::Aliased || Load == SparseGqaLoad::Reused);
+    static_assert(Load == SparseGqaLoad::Aliased || Load == SparseGqaLoad::Direct ||
+                  Load == SparseGqaLoad::Reused);
     static_assert(!ReuseKeyTile || Load == SparseGqaLoad::Aliased);
     using Shared           = SparseGqaSplitDStorage<Storage, N, Warps, Load, ReuseKeyTile>;
     constexpr int DimWarps = Shared::DimWarps;
@@ -56,10 +65,13 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
     const int gid = lane / 4, lid = lane % 4;
     const int seq = warp / DimWarps, slice = warp % DimWarps;
     const int first_key = seq * Tiles * 16;
-    const auto group    = sparse_gqa_group_block(a, blockIdx.x);
+    const auto group    = Fallback ? blockIdx.x * Geometry::kv_heads + blockIdx.z
+                                   : sparse_gqa_group_block(a, blockIdx.x);
     const auto q        = a.begin + a.group_query(group);
     const int head = a.group_head(group), first_head = head * Geometry::ratio;
     const int split = sparse_gqa_split(a, blockIdx.x, blockIdx.y);
+    if constexpr (Fallback)
+        if (a.union_tiles[(q - a.begin) / 8].count != SparseGqaUnionTile::fallback) return;
     const auto work = a.work(q);
     if (!work.size) {
         if (!a.numerator && split == 0)
@@ -72,6 +84,7 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
     const int start           = split * work.tiles / work.splits * N;
     const int end             = min(work.size, (split + 1) * work.tiles / work.splits * N);
     auto* ks                  = s.kv;
+    auto* vs                  = ks + (Load == SparseGqaLoad::Direct ? N * 256 : 0);
     const auto score_fragment = [&](int w, int tile) {
         if constexpr (ReuseKeyTile) {
             // Each warp publishes into its own expired K slice. The swizzle
@@ -85,9 +98,9 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
             return shared.score + (w * Tiles + tile) * 32 + lane;
         }
     };
+    unsigned qf[QuerySteps][2];
     sparse_gqa_prepare_query<Storage, Warps, 1, Geometry::ratio, Geometry::ratio>(a, q, q + 1, head,
                                                                                   ks);
-    unsigned qf[QuerySteps][2];
 #pragma unroll
     for (int k = 0; k < QuerySteps; ++k) {
         const int r = lane & 7, d = (slice * QuerySteps + k) * 16 + ((lane >> 3) & 1) * 8;
@@ -101,7 +114,8 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
         sparse_gqa_addresses<Storage>(a, s, work, q, head, k0, end);
     };
     const auto stage = [&]<bool Key>(int k0) {
-        return sparse_gqa_stage<Storage, N, Warps, true, Key, true, NaturalPrefetch>(a, s, k0, end);
+        return sparse_gqa_stage<Storage, N, Warps, Vector, Key, true, NaturalPrefetch>(a, s, k0,
+                                                                                       end);
     };
     address(start);
     auto key_scale = stage.template operator()<true>(start);
@@ -109,8 +123,8 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
     for (int k0 = start; k0 < end; k0 += N) {
         const bool half_key = sparse_gqa_wait_stage<Storage, true>(s, key_scale);
         sparse_gqa_expand_stage<Storage, true>(s, half_key, key_scale, min(N, end - k0));
-        unsigned value_scale;
-        if constexpr (Load == SparseGqaLoad::Aliased) {
+        unsigned value_scale = 127u;
+        if constexpr (Load != SparseGqaLoad::Reused) {
             value_scale = stage.template operator()<false>(k0);
             common::cp_commit();
         }
@@ -131,7 +145,6 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
                               make_float4(score[n][0], score[n][1], score[n][2], score[n][3]));
         }
         if constexpr (Load == SparseGqaLoad::Reused) {
-            // Publish logits and retire all K reads before reusing the tile for V.
             __syncthreads();
             value_scale = stage.template operator()<false>(k0);
             common::cp_commit();
@@ -149,13 +162,14 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
         }
         if constexpr (ReuseKeyTile) __syncthreads();
         sparse_gqa_expand_stage<Storage, false>(s, half_value, value_scale, min(N, end - k0));
-        if constexpr (Load == SparseGqaLoad::Aliased) {
+        const auto stage_next_key = [&] {
             if (k0 + N < end) {
                 address(k0 + N);
                 key_scale = stage.template operator()<true>(k0 + N);
                 common::cp_commit();
             }
-        }
+        };
+        if constexpr (Load != SparseGqaLoad::Reused) stage_next_key();
         float alpha[2];
         unsigned pf[Tiles][2];
         compact_probabilities(score, state, alpha, pf, k0 + first_key, end - 1);
@@ -170,20 +184,17 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
                 unsigned vf[4];
                 common::ldmatrix_x4_t(
                     vf[0], vf[1], vf[2], vf[3],
-                    common::smem_addr(ks + r * 256 + common::swizzle_xor_64(r, d)));
+                    common::smem_addr(vs + r * 256 + common::swizzle_xor_64(r, d)));
                 common::mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], vf[0], vf[1], vf[2],
                                 vf[3], pf[k][0], pf[k][1]);
             }
         }
-        __syncthreads();
         if constexpr (Load == SparseGqaLoad::Reused) {
-            if (k0 + N < end) {
-                address(k0 + N);
-                key_scale = stage.template operator()<true>(k0 + N);
-                common::cp_commit();
-            }
+            __syncthreads();
+            stage_next_key();
         }
     }
+    __syncthreads();
     if (programmatic && threadIdx.x == 0) pdl::trigger_dependents();
 
     constexpr float scale  = common::kLog2E / 16;

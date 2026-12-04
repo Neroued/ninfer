@@ -635,6 +635,97 @@ int run(DeviceContext& device, int t, int b, int axes, int alias, int layout, in
     return failures;
 }
 
+int rectangular_update(DeviceContext& device, KvCacheStorage storage) {
+    int errors = 0;
+    for (int tokens : {1, 9}) {
+        Fixture f(tokens, 4, 3, 0, 0, 0, storage, 2, NINFER_TARGET_RTX5090 ? 16 : 24);
+        // Translate the page table into the last M1 pages without allocating unused KV.
+        constexpr int shift = 1048576 - 64;
+        f.base_origin       = 61 - tokens; // The last live row ends at M1.
+        Buffer<std::int64_t> tables(DType::I64, {16384, f.B + 1});
+        for (bool kv_only : {false, true})
+            for (bool inplace : {false, true}) {
+                f.reset(0);
+                f.kv_only = kv_only;
+                for (int b = 0; b < f.B; ++b) {
+                    f.offsets.at(b) = 0;
+                    f.slots.at(b)   = f.B - b; // A zero-length update copies the incoming state.
+                    f.bases[b] += shift;
+                    for (int t = 0; t < f.valid.at(b); ++t) f.positions.at(t, b) += shift;
+                }
+                // Exercise both empty accepted rows and inactive rows with invalid offsets.
+                std::vector<int> active(f.B, 1);
+                if (kv_only) {
+                    active[0]     = 0;
+                    f.slots.at(0) = -1;
+                }
+                auto mask         = to_device_i32(active);
+                const Tensor live = kv_only ? Tensor(mask.span(), DType::I32, {f.B}) : Tensor{};
+                f.upload();
+                std::fill(tables.host.begin(), tables.host.end(), -1);
+                for (int b = 0; b <= f.B; ++b)
+                    for (int i = 0; i < f.page_offsets.view.ne[0] && shift / 64 + i < 16384; ++i)
+                        tables.at(shift / 64 + i, b) = f.page_offsets.at(i, b);
+                tables.upload();
+                for (auto* plane :
+                     {&f.cache.main.k_pages, &f.cache.main.v_pages, &f.cache.main.k_scale_pages,
+                      &f.cache.main.v_scale_pages, &f.cache.index.keys})
+                    if (plane->data()) plane->records.page_offsets = tables.view;
+                auto base = to_device_i32(f.bases);
+                Buffer<std::uint16_t> raw(DType::BF16, {128, 3, f.B + 2});
+                Buffer<int> rho(DType::I32, {3, f.B + 2});
+                auto after = f.before;
+                if (!inplace) {
+                    after.raw_keys.records.storage   = raw.device->span();
+                    after.first_rope.records.storage = rho.device->span();
+                }
+                const auto reset_destination = [&] {
+                    raw.upload();
+                    rho.upload();
+                    f.tail.upload();
+                    f.first.upload();
+                };
+                reset_destination();
+                f.launch(device.execution_view());
+                ops::qsa_tail_extract(f.before,
+                                      {f.records.view, f.record_rope.view,
+                                       Tensor(base.span(), DType::I32, {f.B}), f.valid.view},
+                                      f.valid.view, after, live, device.execution_view());
+                device.synchronize();
+                const auto words  = (inplace ? f.tail : raw).download();
+                const auto coords = (inplace ? f.first : rho).download();
+                const auto k = f.keys.download(), v = f.values.download(),
+                           ks = f.key_scales.download(), vs = f.value_scales.download();
+                const auto ik = f.compressed.download(), q = f.out_q.download(),
+                           iq = f.out_iq.download();
+                f.upload();
+                reset_destination();
+                if (kv_only)
+                    ops::qsa_prepare_kv_update(
+                        {f.projected.key, f.projected.value, f.projected.index_key},
+                        f.parameters.kv, f.batch, f.rope.view, f.before, f.cache, after,
+                        device.execution_view(), live);
+                else
+                    ops::qsa_prepare_update(f.projected, f.parameters, f.batch, f.rope.view,
+                                            f.before, f.cache, after, f.query_output, f.iq_output,
+                                            device.execution_view());
+                device.synchronize();
+                errors +=
+                    verify_exact("updated raw tail", (inplace ? f.tail : raw).download(), words) +
+                    verify_exact("updated first coordinate", (inplace ? f.first : rho).download(),
+                                 coords) +
+                    verify_exact("updated K", f.keys.download(), k) +
+                    verify_exact("updated V", f.values.download(), v) +
+                    verify_exact("updated K scales", f.key_scales.download(), ks) +
+                    verify_exact("updated V scales", f.value_scales.download(), vs) +
+                    verify_exact("updated pooled index keys", f.compressed.download(), ik) +
+                    verify_exact("updated Q", f.out_q.download(), q) +
+                    verify_exact("updated index Q", f.out_iq.download(), iq);
+            }
+    }
+    return errors;
+}
+
 int continuation(DeviceContext& device, KvCacheStorage storage = KvCacheStorage::BFloat16,
                  int kv_heads = 2, bool kv_only = false) {
     Fixture f(4, 1, 3, 0, 2, 0, storage, kv_heads);
@@ -958,6 +1049,10 @@ int main(int argc, char** argv) {
     for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                          KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
                          KvCacheStorage::Fp8KeyNvfp4Value}) {
+        suite.add(std::string("qsa_prepare/") + kv_cache_storage_name(storage) +
+                      "/rectangular_update",
+                  [=] { return rectangular_update(cuda_environment().context, storage); },
+                  {{"format", kv_cache_storage_name(storage)}, {"suite", "update"}});
         suite.add(std::string("qsa_prepare/") + kv_cache_storage_name(storage) + "/concurrency/b17",
                   [=] {
                       return run(cuda_environment().context, 4, 17, 3, 0, 1, 0, storage, 2, false,

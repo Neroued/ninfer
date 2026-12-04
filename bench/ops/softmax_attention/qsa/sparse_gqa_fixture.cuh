@@ -113,7 +113,7 @@ struct SparseGqaFixture {
                         contexts[b] = std::clamp(lengths[b], contexts[b], target);
                 }
             }
-            const auto max_context = ops::context_bucket_tokens(ops::ContextBucket::K256);
+            const auto max_context = ops::context_bucket_tokens(ops::ContextBucket::M1);
 
             for (int b = 0; b < B; ++b) {
                 if (!lengths[b]) {

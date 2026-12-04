@@ -136,7 +136,7 @@ template <KvCacheStorage Storage, int Warps, int Queries, int PaddedHeads = 16, 
           class Geometry, bool Ragged>
 __device__ void sparse_gqa_prepare_query(const SparseGqaKernelArguments<Geometry, Ragged>& a,
                                          std::int64_t first, std::int64_t last, int head,
-                                         std::uint16_t* target) {
+                                         std::uint16_t* target, unsigned live_mask = ~0u) {
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     if constexpr (kSparseQuantized<Storage>) {
         for (int row = warp; row < Queries * PaddedHeads; row += Warps) {
@@ -144,7 +144,8 @@ __device__ void sparse_gqa_prepare_query(const SparseGqaKernelArguments<Geometry
             const int h      = PacketHeads ? column / 8 * PacketHeads + column % 8 : column;
             const auto q     = first + row / PaddedHeads;
             float values[8]{};
-            if (q < last && h < a.ratio && (!PacketHeads || column % 8 < PacketHeads)) {
+            if (q < last && ((live_mask >> (row / PaddedHeads)) & 1) && h < a.ratio &&
+                (!PacketHeads || column % 8 < PacketHeads)) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
                     values[i] = __bfloat162float(
@@ -161,8 +162,8 @@ __device__ void sparse_gqa_prepare_query(const SparseGqaKernelArguments<Geometry
             const int row = i / 32, d = i % 32 * 8, column = row % PaddedHeads;
             const int h = PacketHeads ? column / 8 * PacketHeads + column % 8 : column;
             auto* dst   = target + row * 256 + common::swizzle_xor_64(row, d);
-            if (first + row / PaddedHeads < last && h < a.ratio &&
-                (!PacketHeads || column % 8 < PacketHeads))
+            if (first + row / PaddedHeads < last && ((live_mask >> (row / PaddedHeads)) & 1) &&
+                h < a.ratio && (!PacketHeads || column % 8 < PacketHeads))
                 common::cp_async<16>(
                     dst,
                     a.query +

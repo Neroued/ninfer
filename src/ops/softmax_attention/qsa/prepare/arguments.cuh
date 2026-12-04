@@ -19,13 +19,13 @@ struct PrepareColumns {
 
 template <class T>
 struct PrepareState {
-    const T* data;
+    T* data;
     const std::int64_t* offsets;
     std::int64_t column;
 
-    __device__ const T* at(int feature, int c, int row) const {
-        const auto* base = reinterpret_cast<const std::uint8_t*>(data) + offsets[row];
-        return reinterpret_cast<const T*>(base) + feature + c * column;
+    __device__ T* at(int feature, int c, int row) const {
+        return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(data) + offsets[row]) +
+               feature + c * column;
     }
 };
 
@@ -46,8 +46,8 @@ struct PrepareArguments {
     const std::int32_t *positions, *rope, *valid, *table_rows, *offsets;
     const std::int64_t* tables;
     std::int64_t table_stride;
-    PrepareState<__nv_bfloat16> tail;
-    PrepareState<std::int32_t> first_rope;
+    PrepareState<const __nv_bfloat16> tail;
+    PrepareState<const std::int32_t> first_rope;
     PrepareColumns<__nv_bfloat16> raw_records;
     PrepareColumns<std::int32_t> rope_records;
     PreparePage<__nv_bfloat16> index_keys;
@@ -55,6 +55,9 @@ struct PrepareArguments {
     int tokens, batch, axes, kv_heads;
     float epsilon;
     double frequency[32];
+    PrepareState<__nv_bfloat16> after_raw{};
+    PrepareState<int> after_rope{};
+    const int* live_rows = nullptr;
     int token_begin = 0, row_begin = 0;
     std::int64_t rope_axis_stride = 0, rope_row_stride = 0;
 };

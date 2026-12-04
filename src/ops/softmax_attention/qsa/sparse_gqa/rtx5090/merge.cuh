@@ -1,71 +1,86 @@
 #pragma once
 
 #include "core/pdl.cuh"
-#include "ops/softmax_attention/qsa/sparse_gqa/merge.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/split_d.cuh"
 
 namespace ninfer::ops::detail::qsa {
 
+// Unrotated values allow independent 64-feature output slices. Rotated values
+// meet in one CTA to invert H256 after the entire softmax reduction.
 template <KvCacheStorage Storage>
 __global__ void sparse_gqa_dimension_merge_kernel(
     const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometry> a) {
-    constexpr int Warps    = 4;
-    constexpr int Features = 2;
-    const auto q           = a.begin + a.head_query(blockIdx.x);
-    const int h = a.head_index(blockIdx.x), d = threadIdx.x * Features;
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    constexpr bool inverse = kSparseRotatedValue<Storage>;
+    constexpr int slices = inverse ? 1 : 4, warps = 4;
+    const auto group = blockIdx.x / slices;
+    const auto q     = a.begin + a.head_query(group);
+    const int h = a.head_index(group), warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const auto work = a.work(q);
-    // Wait even for rows written directly by the producer. This node also publishes
-    // those rows to the next operation.
+    const int d     = inverse ? lane * 8 : (blockIdx.x % slices) * 64 + (lane % 16) * 4;
     pdl::wait_for_dependencies();
-    if (a.direct_single && work.size && work.splits <= 1) return;
+    if (a.direct_single && work.size && work.splits == 1) return;
     if (!work.size) {
-        *reinterpret_cast<unsigned*>(a.out + (q * a.query_heads + h) * 256 + d) = 0;
+        if (!warp && (inverse || lane < 16)) {
+            auto* dst = a.out + (q * a.query_heads + h) * 256 + d;
+            if constexpr (inverse)
+                common::store_vec(dst, make_uint4(0, 0, 0, 0));
+            else
+                common::store_vec(dst, make_uint2(0, 0));
+        }
         return;
     }
-
-    const auto row0   = a.partial_row(q, 0, h);
-    const auto stride = a.partial_row(q, 1, h) - row0;
-    __shared__ float weights[64], inverse;
-    if (warp == 0) {
-        float maximum = -CUDART_INF_F;
-        for (int i = lane; i < work.splits; i += 32)
-            maximum = fmaxf(maximum, a.maximum[row0 + i * stride]);
-        maximum           = common::warp_max(maximum);
-        float denominator = 0.f;
+    const auto row0 = a.partial_row(q, 0, h), stride = a.partial_row(q, 1, h) - row0;
+    __shared__ float weights[64], reciprocal;
+    if (!warp) {
+        float m = -CUDART_INF_F;
+        for (int i = lane; i < work.splits; i += 32) m = fmaxf(m, a.maximum[row0 + i * stride]);
+        m         = common::warp_max(m);
+        float sum = 0;
         for (int i = lane; i < work.splits; i += 32) {
-            const auto row     = row0 + i * stride;
-            const float sum    = a.sum[row];
-            const float weight = softmax_log2_state_weight(a.maximum[row], sum, maximum);
-            weights[i]         = weight;
-            denominator += weight * sum;
+            const auto row = row0 + i * stride;
+            const float s  = a.sum[row];
+            const float w  = softmax_log2_state_weight(a.maximum[row], s, m);
+            weights[i]     = w;
+            sum += w * s;
         }
-        denominator = common::warp_sum(denominator);
-        if (lane == 0) inverse = __frcp_rn(denominator);
+        sum = common::warp_sum(sum);
+        if (!lane) reciprocal = __frcp_rn(sum);
     }
     __syncthreads();
-    float values[Features]{};
-    const auto* data = a.numerator + row0 * 256 + d;
-    for (int i = 0; i < work.splits; ++i) {
-        const float weight = weights[i];
-        const auto v       = common::load_vec<float2>(data);
-        values[0] += v.x * weight;
-        values[1] += v.y * weight;
-        data += stride * 256;
-    }
+    constexpr int features = inverse ? 8 : 4, lanes = inverse ? 32 : 16;
+    float values[features]{};
+    for (int i = threadIdx.x / lanes; i < work.splits; i += warps * 32 / lanes) {
+        const auto* src = a.numerator + (row0 + i * stride) * 256 + d;
+        const float w   = weights[i];
 #pragma unroll
-    for (float& x : values) x *= inverse;
-    if constexpr (kSparseRotatedValue<Storage>) {
-        kv::hadamard_d64_fragment_inplace(values, lane);
-        __shared__ float2 fragments[Warps][32];
-        fragments[warp][lane] = make_float2(values[0], values[1]);
-        __syncthreads();
-        const auto x0 = fragments[0][lane], x1 = fragments[1][lane];
-        const auto x2 = fragments[2][lane], x3 = fragments[3][lane];
-        values[0] = kv::normalized_hadamard_d256_group_value_from_h64(x0.x, x1.x, x2.x, x3.x, warp);
-        values[1] = kv::normalized_hadamard_d256_group_value_from_h64(x0.y, x1.y, x2.y, x3.y, warp);
+        for (int j = 0; j < features; j += 4) {
+            const auto v = common::load_vec<float4>(src + j);
+            values[j] += w * v.x;
+            values[j + 1] += w * v.y;
+            values[j + 2] += w * v.z;
+            values[j + 3] += w * v.w;
+        }
     }
-    sparse_gqa_store(a, q, h, d, values[0], values[1]);
+    __shared__ float partial[warps][lanes][features];
+#pragma unroll
+    for (int j = 0; j < features; ++j) {
+        if constexpr (!inverse) values[j] += __shfl_xor_sync(~0u, values[j], 16);
+        if (lane < lanes) partial[warp][lane][j] = values[j];
+    }
+    __syncthreads();
+    if (warp || lane >= lanes) return;
+#pragma unroll
+    for (int j = 0; j < features; ++j) {
+#pragma unroll
+        for (int w = 1; w < warps; ++w) values[j] += partial[w][lane][j];
+        values[j] *= reciprocal;
+    }
+    if constexpr (inverse) {
+        kv::normalized_hadamard_d256_contiguous_inplace(values, lane);
+        sparse_gqa_store_vector(a, q, h, values);
+    } else {
+        sparse_gqa_store(a, q, h, d, values[0], values[1]);
+        sparse_gqa_store(a, q, h, d + 2, values[2], values[3]);
+    }
 }
-
 } // namespace ninfer::ops::detail::qsa

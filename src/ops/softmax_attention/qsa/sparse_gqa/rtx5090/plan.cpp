@@ -3,6 +3,7 @@
 #include "core/paged_kv_cache.h"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 
 namespace ninfer::ops::detail::qsa {
@@ -263,15 +264,24 @@ struct EightHeadDecodeTile {
     int partitions = 0; // Zero retains the occupancy-based partition count.
 };
 
-EightHeadDecodeTile eight_head_decode_tile(KvCacheStorage storage, int tokens,
-                                           std::int64_t queries) {
-    if (queries == 1) return {64, 32};
+EightHeadDecodeTile eight_head_decode_tile(KvCacheStorage storage, int tokens, std::int64_t queries,
+                                           int sms) {
     const bool decode = tokens == 1;
     const bool native = storage == KvCacheStorage::BFloat16;
     const bool int8   = storage == KvCacheStorage::Int8Group64;
     const bool fp4    = storage == KvCacheStorage::Nvfp4Group16;
-    if (queries <= 4) return {native || int8 || fp4 ? 32 : 64, 32};
-    if (queries <= 8) return {int8 || (fp4 && !decode) ? 32 : 64, 16};
+    if (native && queries <= 8)
+        return {32, int(std::clamp<std::int64_t>((sms + queries / 2) / queries, 1, 64))};
+    if (queries == 1) return int8 ? EightHeadDecodeTile{32, 64} : EightHeadDecodeTile{64, 32};
+    if (queries <= 4) {
+        if (int8 || fp4) return {32, 32};
+        // One extra partition covers the final one to three unblocked tokens.
+        return {64, (kMaxSelectedTokens + 63) / 64};
+    }
+    if (queries <= 8) {
+        if (fp4 && !decode) return {32, 32};
+        return {int8 ? 32 : 64, 16};
+    }
     if (queries <= 16) {
         if (int8 && !decode) return {};
         return {native || int8 || fp4 ? 32 : 64, int8 ? 0 : 16};
@@ -280,8 +290,23 @@ EightHeadDecodeTile eight_head_decode_tile(KvCacheStorage storage, int tokens,
     return {};
 }
 
+int union_min_queries(KvCacheStorage storage) {
+    return storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8Group64 ? 256
+                                                                                         : 512;
+}
+
 SparseGqaPlan select_eight_head_plan(KvCacheStorage storage, int tokens, std::int64_t queries,
-                                     HeadCounts heads, ContextBucket bucket, int sms) {
+                                     HeadCounts heads, ContextBucket bucket, int sms,
+                                     bool allow_union) {
+    const bool union_grid = allow_union && tokens >= 16 && queries >= union_min_queries(storage);
+    if (union_grid && bucket > ContextBucket::K2) {
+        const auto groups = ((queries + 7) / 8) * heads.kv;
+        const auto slots  = std::int64_t(sms) * (storage == KvCacheStorage::BFloat16 ? 2 : 1);
+        const int splits =
+            int(std::bit_floor(unsigned(std::clamp<std::int64_t>(slots / groups, 1, 16))));
+        return {sparse_gqa_fallback_tile(storage).rows, splits, SparseGqaInstance::BlockUnion,
+                splits > 1};
+    }
     const auto visible    = std::min(context_bucket_tokens(bucket), kMaxSelectedTokens);
     const bool native     = storage == KvCacheStorage::BFloat16;
     const bool fp4        = storage == KvCacheStorage::Nvfp4Group16;
@@ -295,7 +320,8 @@ SparseGqaPlan select_eight_head_plan(KvCacheStorage storage, int tokens, std::in
         const int splits =
             int(std::clamp((sms + groups - 1) / groups, std::int64_t{1}, std::int64_t{4}));
         SparseGqaPlan plan{prefix_rows, splits, SparseGqaInstance::FullPrefix, splits > 1};
-        plan.reuse_buffer = native;
+        plan.reuse_buffer       = native;
+        plan.prefix_graph_slots = union_grid;
         return plan;
     }
 
@@ -312,7 +338,7 @@ SparseGqaPlan select_eight_head_plan(KvCacheStorage storage, int tokens, std::in
         return plan;
     }
 
-    auto small_tile = eight_head_decode_tile(storage, tokens, queries);
+    auto small_tile = eight_head_decode_tile(storage, tokens, queries, sms);
     if (fp4 && queries >= 64) {
         // Keep enough CTA waves for the packed FP4 staging and dequantization.
         small_tile = {32, int(std::clamp(std::int64_t(sms) * 4 / queries, std::int64_t{5},
@@ -430,7 +456,7 @@ SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int bat
                                      HeadCounts heads, ContextBucket bucket, int sms) {
     const auto queries = std::int64_t(tokens) * batch;
     auto plan          = heads == HeadCounts{16, 2}
-                             ? select_eight_head_plan(storage, tokens, queries, heads, bucket, sms)
+                             ? select_eight_head_plan(storage, tokens, queries, heads, bucket, sms, true)
                              : select_plan(storage, queries, batch, heads, bucket, sms);
     // Keep the merge slot even when this bucket's attention kernel writes output directly.
     const auto direct_queries = heads.kv == 4 && storage == KvCacheStorage::BFloat16
@@ -447,7 +473,7 @@ int sparse_gqa_long_direct_tokens(ContextBucket bucket) {
 SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, HeadCounts heads,
                                                  ContextBucket bucket, bool peeled_run) {
     if (bucket == ContextBucket::K2) return {kSparseGqaSlab};
-    if (heads == HeadCounts{16, 2}) return {128, 256};
+    if (heads == HeadCounts{16, 2}) return {128, 256, 1024};
     const int kv_heads = heads.kv;
     // Short BF16 windows restore the split parallelism of compact segment histories.
     // Longer segments reuse their cache across a wider window. The 24/4 FP8 path
@@ -465,6 +491,8 @@ SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, HeadCou
 SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int width, int, int,
                                                    HeadCounts heads, ContextBucket bucket,
                                                    int sms) {
+    if (heads == HeadCounts{16, 2})
+        return select_eight_head_plan(storage, width, width, heads, bucket, sms, false);
     return select_sparse_gqa_plan(storage, width, 1, heads, bucket, sms);
 }
 
@@ -474,10 +502,10 @@ SparseGqaLaunchPlan select_producer(KvCacheStorage storage, HeadCounts heads, Sp
     const auto [tokens, batch, queries, sms, vector_cache, ragged] = shape;
     const bool native = storage == KvCacheStorage::BFloat16;
     if (heads == HeadCounts{16, 2}) {
-        // INT8 retains compact MMA between short decode/verify and long prefill.
-        const bool split_d = storage != KvCacheStorage::Int8Group64 || queries <= 8 ||
-                             (tokens == 1 && queries <= 16) || queries >= kEightHeadLongQueries;
-        if (vector_cache && plan.instance == SparseGqaInstance::Mma && split_d) {
+        if (plan.instance == SparseGqaInstance::BlockUnion)
+            return {native ? SparseGqaLoad::Direct : SparseGqaLoad::Aliased, vector_cache,
+                    plan.splits, SparseGqaKernel::BlockUnion};
+        if (vector_cache && plan.instance == SparseGqaInstance::Mma) {
             SparseGqaKernel kernel;
             if (plan.key_rows == 16) {
                 kernel = SparseGqaKernel::SplitD16;
@@ -493,8 +521,10 @@ SparseGqaLaunchPlan select_producer(KvCacheStorage storage, HeadCounts heads, Sp
                                       storage == KvCacheStorage::Fp8KeyNvfp4Value);
                 kernel = wide ? SparseGqaKernel::SplitD64Wide : SparseGqaKernel::SplitD64;
             }
-            return {native ? SparseGqaLoad::Reused : SparseGqaLoad::Aliased, true, plan.splits,
-                    kernel};
+            const auto load = !native        ? SparseGqaLoad::Aliased
+                              : queries <= 8 ? SparseGqaLoad::Direct
+                                             : SparseGqaLoad::Reused;
+            return {load, true, plan.splits, kernel};
         }
         const bool delay = plan.instance == SparseGqaInstance::Mma && plan.key_rows == 32;
         return {plan.reuse_buffer ? SparseGqaLoad::Reused
@@ -539,7 +569,7 @@ SparseGqaMerge select_merge(SparseGqaPlan plan, SparseGqaLaunchShape shape,
                             SparseGqaKernel kernel) {
     if (!(shape.ragged ? plan.partial : plan.merge_node)) return SparseGqaMerge::None;
     if (!plan.partial) return SparseGqaMerge::Empty;
-    if (shape.queries >= 256) return SparseGqaMerge::Warp8;
+    if (shape.queries >= 256 && kernel != SparseGqaKernel::BlockUnion) return SparseGqaMerge::Warp8;
     switch (kernel) {
     case SparseGqaKernel::SplitD16:
     case SparseGqaKernel::SplitD32:
@@ -548,6 +578,8 @@ SparseGqaMerge select_merge(SparseGqaPlan plan, SparseGqaLaunchShape shape,
     case SparseGqaKernel::SplitD64Wide:
         return !shape.ragged && shape.queries <= 16 ? SparseGqaMerge::DimensionPdl
                                                     : SparseGqaMerge::Warp4;
+    case SparseGqaKernel::BlockUnion:
+        return SparseGqaMerge::None;
     case SparseGqaKernel::Compact:
     case SparseGqaKernel::CompactLateSoftmax:
     case SparseGqaKernel::CompactWarpAddresses:
@@ -562,7 +594,8 @@ SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, HeadCounts 
                                              SparseGqaLaunchShape shape) {
     auto launch            = select_producer(storage, heads, plan, shape);
     launch.merge           = select_merge(plan, shape, launch.kernel);
-    launch.adjacent_splits = shape.ragged && bucket > ContextBucket::K2 && launch.splits > 1;
+    launch.adjacent_splits = shape.ragged && launch.kernel != SparseGqaKernel::BlockUnion &&
+                             bucket > ContextBucket::K2 && launch.splits > 1;
     return launch;
 }
 

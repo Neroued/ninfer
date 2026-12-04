@@ -142,13 +142,19 @@ sparse_gqa_warp_row_address(SparseGqaWarpAddresses addresses, SparseGqaPage plan
     return page + head * plane.head + (first + row % 4) * plane.row;
 }
 
+struct SparseGqaAllRows {
+    __device__ bool operator()(int) const { return true; }
+};
+
 template <KvCacheStorage Storage, int N, int Warps, bool Vector, bool Key,
           bool PrefetchFp8Scale = true, int NaturalPipeline = 0, bool WarpAddresses = false,
-          SparseGqaLoad Load, SparseGqaWarpSplit Split, int PaddedHeads>
+          SparseGqaLoad Load, SparseGqaWarpSplit Split, int PaddedHeads,
+          class RowPresent = SparseGqaAllRows>
 __device__ __forceinline__ unsigned
 sparse_gqa_stage(const SparseGqaArguments& a,
                  SparseGqaStorage<Storage, N, Warps, Load, Split, PaddedHeads>& s, int start,
-                 int end, SparseGqaWarpAddresses addresses_in_warp = {}, int head = 0) {
+                 int end, SparseGqaWarpAddresses addresses_in_warp = {}, int head = 0,
+                 RowPresent present = {}) {
     using Codec = SparseGqaCodec<Storage, Key>;
     static_assert(!WarpAddresses ||
                   (N == 16 && Warps == 1 && Vector && Load != SparseGqaLoad::Direct &&
@@ -168,7 +174,7 @@ sparse_gqa_stage(const SparseGqaArguments& a,
             std::int64_t address = 0;
             if constexpr (WarpAddresses)
                 address = sparse_gqa_warp_row_address(addresses_in_warp, scale_plane, head, row);
-            if (row < N && start + row < end) {
+            if (row < N && start + row < end && present(row)) {
                 if constexpr (!WarpAddresses)
                     address = scale_addresses[row / 4] + row % 4 * scale_plane.row;
                 scale = scale_plane.data[address + threadIdx.x % 2];
@@ -200,7 +206,7 @@ sparse_gqa_stage(const SparseGqaArguments& a,
                 std::int64_t address = 0;
                 if constexpr (WarpAddresses)
                     address = sparse_gqa_warp_row_address(addresses_in_warp, plane, head, row);
-                if (start + row < end) {
+                if (start + row < end && present(row)) {
                     if constexpr (!WarpAddresses)
                         address = addresses[row / 4] + row % 4 * plane.row;
                     sparse_gqa_copy_16<Vector, Codec::code_bytes>(dst, plane.data + address, d);
@@ -212,7 +218,7 @@ sparse_gqa_stage(const SparseGqaArguments& a,
             const int row       = threadIdx.x;
             if (row < N) {
                 auto* dst = scales + row * ScaleRow;
-                if (start + row < end) {
+                if (start + row < end && present(row)) {
                     const auto* src =
                         scale_plane.data + scale_addresses[row / 4] + row % 4 * scale_plane.row;
                     if (reinterpret_cast<std::uintptr_t>(src) % Bytes == 0)
@@ -252,7 +258,7 @@ sparse_gqa_stage(const SparseGqaArguments& a,
         for (int i = threadIdx.x; i < N * 32; i += Warps * 32) {
             const int row = i / 32, d = i % 32 * 8;
             auto* dst = decoded + row * 256 + common::swizzle_xor_64(row, d);
-            if (start + row >= end)
+            if (start + row >= end || !present(row))
                 common::store_vec(dst, make_int4(0, 0, 0, 0));
             else {
                 const auto* src = plane.data + addresses[row / 4] + row % 4 * plane.row;

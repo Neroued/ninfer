@@ -76,6 +76,7 @@ struct Fixture {
     std::unique_ptr<tool::PackedKVFixture> packed;
     std::vector<std::vector<int>> visible;
     Plane keys, values;
+    bool mixed_union = false;
     std::vector<int> populated_pages, dirty_pages;
     KvCacheStorage storage;
     std::unique_ptr<EncodedVector> encoded_key, encoded_value;
@@ -191,7 +192,14 @@ struct Fixture {
                     while (C > 0 && std::gcd(step, C) != 1) step += 2;
                     std::array<int, 512> groups;
                     for (int i = 0; i < counts[m]; ++i) {
-                        const int g = (std::int64_t(i) * step + hash(m + 31 + phase)) % C;
+                        int g = (std::int64_t(i) * step + hash(m + 31 + phase)) % C;
+                        if (mixed_union && (b == 1 || b == 2)) {
+                            // A fixed permutation scatters blocks while preserving intersections.
+                            // Row one shares 384 of 512 with its neighbor. Row two is disjoint.
+                            const int ordinal =
+                                b == 1 ? (i < 384 ? i : 128 * (t % 4) + i) : 512 * (t % 8) + i;
+                            g = (ends[b] - valid[b]) / 4 - 8192 + (ordinal * 4051 + 213) % 8192;
+                        }
                         ids[std::size_t(m) * 512 + i] = g;
                         groups[i]                     = g;
                     }

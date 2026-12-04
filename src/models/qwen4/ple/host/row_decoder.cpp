@@ -4,7 +4,7 @@
 
 namespace ninfer::models::qwen4::ple::host {
 namespace {
-constexpr std::size_t kParallelRows = 128 * kHeads;
+constexpr std::size_t kParallelRows = 16 * kHeads;
 }
 
 RowDecoder::RowDecoder(const Table& table, std::uint32_t slots, std::uint32_t rows_per_slot,
@@ -16,10 +16,41 @@ RowDecoder::RowDecoder(const Table& table, std::uint32_t slots, std::uint32_t ro
         if (!affinity.empty()) validate_cpu_affinity(topology.info(), affinity);
         if (rows_per_slot < kParallelRows) return;
         const auto cpus = affinity.empty() ? cpu_worker_order(topology.info()) : affinity;
-        workers_        = std::min(kWorkers, cpus.size());
-        if (workers_ > 1)
-            pool_ = std::make_unique<TaskPool>(TaskPoolOptions{
-                static_cast<std::uint32_t>(workers_), slots * workers_, std::move(affinity)});
+        const auto count = std::min(kWorkers, cpus.size());
+        if (count > 1)
+            workers_ = cpu_detail::start_workers(
+                count,
+                [&](std::uint32_t) {
+                    if (!affinity.empty()) bind_current_thread(topology, affinity);
+                },
+                [](void* self, std::uint32_t) noexcept { static_cast<RowDecoder*>(self)->work(); },
+                this);
+    }
+}
+
+RowDecoder::~RowDecoder() {
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+    }
+    available_.notify_all();
+    cpu_detail::join_workers(workers_);
+}
+
+void RowDecoder::work() noexcept {
+    for (;;) {
+        std::unique_lock lock(mutex_);
+        const auto next = [&] { return std::ranges::find_if(slots_, &Slot::unclaimed); };
+        available_.wait(lock, [&] { return stopping_ || next() != slots_.end(); });
+        auto slot = next();
+        if (slot == slots_.end()) return;
+        const auto task  = --slot->unclaimed;
+        const auto rows  = std::span<const RowRequest>(slot->requests);
+        const auto first = task * rows.size() / slot->tasks;
+        const auto end   = (task + 1) * rows.size() / slot->tasks;
+        lock.unlock();
+        decode(*slot, rows.subspan(first, end - first), task);
+        slot->active.fetch_sub(1, std::memory_order_acq_rel);
     }
 }
 
@@ -69,33 +100,24 @@ void RowDecoder::pump() {
         if (slot.dispatched || slot.requests.empty()) continue;
         slot.dispatched = true;
         const auto rows = std::span<const RowRequest>(slot.requests);
-        if (rows.size() < kParallelRows || !pool_) {
+        if (rows.size() < kParallelRows || workers_.empty()) {
             decode(slot, rows, 0);
             continue;
         }
-        const auto tasks = std::min(workers_, rows.size() / (32 * kHeads));
-        std::size_t task = 0;
-        slot.active.store(tasks, std::memory_order_relaxed);
-        try {
-            for (; task < tasks; ++task) {
-                const auto first = task * rows.size() / tasks;
-                const auto end   = (task + 1) * rows.size() / tasks;
-                pool_->enqueue([this, &slot, chunk = rows.subspan(first, end - first), task] {
-                    decode(slot, chunk, task);
-                    slot.active.fetch_sub(1, std::memory_order_acq_rel);
-                });
-            }
-        } catch (...) {
-            slot.errors.back() = std::current_exception();
-            slot.active.fetch_sub(tasks - task, std::memory_order_acq_rel);
+        {
+            std::lock_guard lock(mutex_);
+            slot.tasks = std::min(workers_.size(), rows.size() / (kParallelRows / 2));
+            slot.active.store(slot.tasks, std::memory_order_relaxed);
+            slot.unclaimed = slot.tasks;
         }
+        available_.notify_all();
     }
 }
 
 std::size_t RowDecoder::dynamic_bytes(std::uint32_t slots, std::uint32_t rows_per_slot) noexcept {
-    const auto queue = rows_per_slot >= kParallelRows ? kWorkers * sizeof(TaskPool::Task) : 0;
-    return std::size_t(slots) *
-           (sizeof(Slot) + std::size_t(rows_per_slot) * sizeof(RowRequest) + queue);
+    const auto threads = rows_per_slot >= kParallelRows ? kWorkers * sizeof(std::thread) : 0;
+    return std::size_t(slots) * (sizeof(Slot) + std::size_t(rows_per_slot) * sizeof(RowRequest)) +
+           threads;
 }
 
 } // namespace ninfer::models::qwen4::ple::host

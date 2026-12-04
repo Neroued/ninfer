@@ -11,13 +11,15 @@ class MemoryArena;
 
 namespace ninfer::models {
 
-enum class ProposalTopology { FusedGatedMtp, FusedBlock, SplitProposal };
+enum class ProposalTopology { FusedGatedMtp, FusedBlock, SplitProposal, FusedMtpPrefix };
 
 using SectionRecorder = std::function<void(const GraphBody&)>;
 
 // Bindings are used synchronously during preparation. Any backing referenced by the
 // captured operations stays owned by the caller through suite destruction and device retirement.
 struct DecodeGraphBindings {
+    // Combine each exact handoff depth with the resident verifier's independent prefix.
+    bool fuse_mtp_prefix = false;
     // The returned replay may borrow bucket arrays until the next stage call.
     std::function<TargetReplay(const speculative::RoundRoute&)> stage;
     std::function<void(const speculative::RoundRoute&)> warmup_proposal, warmup_target;
@@ -79,7 +81,8 @@ private:
     void prepare_proposal(const speculative::RoundRoute&, GraphPreparation&,
                           const DecodeGraphBindings&, const ProposalReplay&);
     void prepare_target(const speculative::RoundRoute&, GraphPreparation&,
-                        const DecodeGraphBindings&, const TargetReplay&, bool fused);
+                        const DecodeGraphBindings&, const TargetReplay&,
+                        std::span<const speculative::RoundRoute> proposals);
 
     DeviceContext& device_;
     MemoryArena& workspace_;

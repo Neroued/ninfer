@@ -18,6 +18,7 @@ struct Ticket {
 struct SequenceIdentity {
     std::uint64_t sequence = 0, epoch = 0, frontier = 0;
     std::array<std::int32_t, 2> raw_tail{};
+    bool operator==(const SequenceIdentity&) const = default;
 };
 
 struct InputRow {

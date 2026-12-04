@@ -22,6 +22,17 @@ struct PrepareOptions {
 
 enum class PrepareStatus { Preparing, HostReady, Cancelled, Failed };
 
+// Borrows the producer's fixed arrays until release. Only the Program thread appends IDs.
+struct InputPrefixes {
+    std::span<const SequenceIdentity> identities;
+    std::span<const std::uint32_t> offsets, lengths, valid;
+    std::span<const std::int32_t> ids;
+
+    [[nodiscard]] std::span<const std::int32_t> row(std::size_t index) const {
+        return ids.subspan(offsets[index], lengths[index]);
+    }
+};
+
 struct WindowSnapshot {
     PrepareStatus status;
     bool drained;
@@ -49,6 +60,12 @@ public:
     [[nodiscard]] std::optional<Ticket> prepare(std::uint32_t tokens, std::uint32_t physical_rows,
                                                 std::span<const InputRow> rows,
                                                 bool required = true);
+    // Finalize all supplied prefixes at admission, including trailing inactive physical rows.
+    [[nodiscard]] std::optional<Ticket> prepare_complete(std::uint32_t tokens,
+                                                         std::uint32_t physical_rows,
+                                                         std::span<const InputRow> rows,
+                                                         bool required);
+    [[nodiscard]] InputPrefixes prefixes(Ticket) const;
     // Complete positive-length segments packed into one physical row. Already sealed.
     [[nodiscard]] std::optional<Ticket> prepare_ragged(std::uint32_t total_tokens,
                                                        std::span<const InputRow> rows,
@@ -59,7 +76,7 @@ public:
     // input window; it does not commit model state. Inactive E columns become exact +0.
     void seal(Ticket, std::span<const std::uint32_t> valid_columns);
     void cancel(Ticket);
-    [[nodiscard]] WindowSnapshot poll(Ticket) const;
+    [[nodiscard]] WindowSnapshot poll(Ticket, HostEmbedding* ready = nullptr) const;
     [[nodiscard]] HostEmbedding embedding(Ticket) const;
     // Requires a terminal, Host-drained window and no external users of its output.
     // Invalidates the handle immediately; worker reclamation makes its slot available again.

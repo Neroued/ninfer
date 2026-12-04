@@ -64,6 +64,7 @@ ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange bucket
     const int width = dimension(route.width);
     ProposalCapture capture;
     capture.prefix = [&p, batch] {
+        if (p.ple_driver.requires_handoff()) p.gpu_timer.begin_draft(true);
         p.install_decode(batch);
         if (!p.ple_driver.requires_handoff()) p.gpu_timer.begin_draft(true);
     };
@@ -73,7 +74,10 @@ ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange bucket
         capture.steps.emplace_back().forward = bind_mtp_step(p, buckets, step, batch);
     p.ple_driver.bind_proposal(capture,
                                [&](std::uint32_t step) { return p.draft_output_ids(step, batch); });
-    capture.verify_ids = [&p, batch, width] { prepare_verify_ids(p, batch, width); };
+    capture.verify_ids = [&p, batch, width] {
+        prepare_verify_ids(p, batch, width);
+        if (p.ple_driver.requires_handoff()) p.gpu_timer.end_draft(true);
+    };
     return capture;
 }
 
@@ -121,19 +125,26 @@ GraphBody bind_head(RankProgramImpl& p, execution::BatchView batch, const Tensor
     };
 }
 
-void forward_resident(RankProgramImpl& p, execution::TextRun& run, execution::TextOutputs output,
-                      const execution::QsaSubmit& submit, const GraphBody& ple,
-                      const GraphBody& head) {
-    run.stem();
-    for (std::uint32_t layer = 0; layer < p.parameters.text.layers.size(); ++layer) {
-        if (layer == p.parameters.profile->config.text.sp_start_layer()) {
-            ple();
-            run.enter_sequence_parallel();
-        }
+void resident_layers(execution::TextRun& run, std::size_t begin, std::size_t end,
+                     const execution::QsaSubmit& submit) {
+    for (auto layer = begin; layer < end; ++layer) {
         run.mixer(layer, submit);
         run.resident_ffn(layer);
         run.combine(layer);
     }
+}
+
+void resident_prefix(execution::TextRun& run, std::size_t boundary,
+                     const execution::QsaSubmit& submit) {
+    run.stem();
+    resident_layers(run, 0, boundary, submit);
+}
+
+void resident_suffix(RankProgramImpl& p, execution::TextRun& run, std::size_t boundary,
+                     execution::TextOutputs output, const execution::QsaSubmit& submit,
+                     const GraphBody& head) {
+    run.enter_sequence_parallel();
+    resident_layers(run, boundary, p.parameters.text.layers.size(), submit);
     run.finish(output.sample);
     head();
 }
@@ -141,7 +152,12 @@ void forward_resident(RankProgramImpl& p, execution::TextRun& run, execution::Te
 ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange buckets,
                                     execution::BatchView batch) {
     ResidentTargetCapture capture;
-    std::vector<execution::QsaReadout> expected;
+    const bool host_handoff = p.ple_driver.requires_handoff();
+    const bool split = host_handoff && (batch.tokens > 1 || p.parameters.profile->ple_placement !=
+                                                                ple::Placement::Host);
+    const auto boundary = p.parameters.profile->config.text.sp_start_layer();
+    std::vector<execution::QsaReadout> expected, prefix_expected;
+    if (split) capture.prefix.emplace().layers = boundary;
     {
         // The fused proposal and target reuse workspace. Bind the target without holding its
         // arena scope while the suite records the proposal.
@@ -150,37 +166,55 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
             if (!std::holds_alternative<execution::QsaParameters>(
                     p.parameters.text.layers[layer].mixer))
                 continue;
-            const auto call = run.local_qsa(layer).readout(buckets);
-            expected.push_back(call);
-            bind_qsa(capture.readouts, p.device, buckets, call);
+            const auto call   = run.local_qsa(layer).readout(buckets);
+            const bool prefix = split && layer < boundary;
+            (prefix ? prefix_expected : expected).push_back(call);
+            bind_qsa(prefix ? capture.prefix->forward.readouts : capture.readouts, p.device,
+                     buckets, call);
         }
     }
-    if (p.ple_driver.requires_handoff())
+    if (split) {
+        capture.prefix->forward.body = [&p, batch, boundary, expected = std::move(prefix_expected)](
+                                           const ReadoutRecorder& record) {
+            p.gpu_timer.begin_target(true);
+            if (batch.tokens == 1) p.install_decode(batch.batch);
+            auto run         = main_run(p, batch, p.cuda);
+            std::size_t next = 0;
+            resident_prefix(run, boundary, [&](const execution::QsaReadout& actual) {
+                record_qsa(record, expected.at(next++), actual);
+            });
+        };
+    }
+    if (host_handoff)
         capture.handoff = [&p, batch](std::uint32_t slot, CudaExecutionView cuda) {
             auto run = main_run(p, batch, cuda);
             p.ple_driver.graph_handoff(run, batch, slot, cuda);
         };
     const auto output = main_outputs(p, batch);
     capture.head      = bind_head(p, batch, output.sample);
-    capture.body      = [&p, batch, output, expected = std::move(expected)](
-                       const ReadoutRecorder& record, const GraphBody& handoff,
-                       const GraphBody& head, const StreamSectionRecorder& readback) {
+    capture.body      = [&p, batch, output, split, host_handoff, boundary,
+                    expected = std::move(expected)](const ReadoutRecorder& record,
+                                                    const GraphBody& handoff, const GraphBody& head,
+                                                    const StreamSectionRecorder& readback) {
         const bool verify = batch.tokens > 1;
-        if (!verify) p.install_decode(batch.batch);
-        if (!p.ple_driver.requires_handoff()) {
+        if (!split) {
+            if (!verify) p.install_decode(batch.batch);
             p.gpu_timer.begin_target(true);
             if (verify) p.read_drafts(batch, readback);
             p.ple_driver.lookup(batch, p.parallel ? &*p.parallel : nullptr);
         }
-        auto run         = main_run(p, batch, p.cuda);
-        std::size_t next = 0;
-        forward_resident(
-            p, run, output,
-            [&](const execution::QsaReadout& actual) {
-                record_qsa(record, expected.at(next++), actual);
-            },
-            [&] { p.ple_driver.graph_consume(run, batch, handoff); }, head);
-        if (!p.ple_driver.requires_handoff()) p.gpu_timer.end_target(true);
+        auto run          = main_run(p, batch, p.cuda);
+        std::size_t next  = 0;
+        const auto submit = [&](const execution::QsaReadout& actual) {
+            record_qsa(record, expected.at(next++), actual);
+        };
+        if (!split) resident_prefix(run, boundary, submit);
+        if (host_handoff)
+            handoff();
+        else
+            p.ple_driver.graph_consume(run, batch);
+        resident_suffix(p, run, boundary, output, submit, head);
+        p.gpu_timer.end_target(true);
     };
     return capture;
 }
@@ -294,7 +328,10 @@ void warmup_target(RankProgramImpl& p, execution::BatchView batch) {
         run.finish(output.sample);
         head();
     } else {
-        forward_resident(p, run, output, {}, ple, head);
+        const auto boundary = p.parameters.profile->config.text.sp_start_layer();
+        resident_prefix(run, boundary, {});
+        ple();
+        resident_suffix(p, run, boundary, output, {}, head);
     }
     if (!p.ple_driver.requires_handoff()) p.gpu_timer.end_target();
 }
@@ -322,6 +359,8 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     execution::BatchView main;
     std::vector<ops::ContextBucket> draft_buckets;
     DecodeGraphBindings bindings;
+    bindings.fuse_mtp_prefix = speculative == SpeculativeBackend::Mtp && !resources.experts &&
+                               parameters.profile->ple_placement == ple::Placement::Host;
     bindings.stage = [&](const speculative::RoundRoute& route) {
         const auto rows = route.shape.rows, width = route.width;
         const bool verify = width > 1;
@@ -366,9 +405,12 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     bindings.proposal      = [&](const speculative::RoundRoute& route) {
         return bind_proposal(*this, buckets, route);
     };
-    bindings.target = [&](const speculative::RoundRoute&) -> TargetCapture {
+    bindings.target = [&](const speculative::RoundRoute& route) -> TargetCapture {
         if (resources.experts) return bind_offloaded(*this, buckets, main);
-        return bind_resident(*this, buckets, main);
+        auto target = bind_resident(*this, buckets, main);
+        // Distributed sampling includes collectives outside the switchable kernel/copy contract.
+        if (!parallel) target.decision = [&, route] { bindings.decision(route); };
+        return target;
     };
     bindings.decision = [&](const speculative::RoundRoute& route) {
         const bool verify = route.width > 1;

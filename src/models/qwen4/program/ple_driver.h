@@ -35,8 +35,7 @@ public:
     void bind_proposal(ProposalCapture&, std::function<Tensor(std::uint32_t)> ids);
     void graph_handoff(execution::TextRun&, const execution::BatchView&, std::uint32_t slot,
                        CudaExecutionView);
-    void graph_consume(execution::TextRun&, const execution::BatchView&,
-                       const GraphBody& handoff = {});
+    void graph_consume(execution::TextRun&, const execution::BatchView&);
     void prepare_graph_inputs();
     void progress();
     void cancel(runtime::ExecutionTicket);

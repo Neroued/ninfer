@@ -13,8 +13,7 @@ struct ExecutionShape;
 class PlePipeline {
 public:
     PlePipeline(const ExecutionShape&, const DeviceContext&, CudaExecutionView transfer,
-                std::uint32_t max_positions, MemorySpan handoff, ple::UploadSlots*,
-                std::unique_ptr<ple::PrepareService>&);
+                MemorySpan handoff, ple::UploadSlots*, std::unique_ptr<ple::PrepareService>&);
     ~PlePipeline();
     // A missing ticket means the required slot is still retiring. Successful calls claim
     // matching prefetch work for this execution and copy all input identities and IDs.
@@ -60,9 +59,8 @@ private:
         std::optional<runtime::ExecutionTicket> owner;
         std::uint32_t tokens = 0, physical_rows = 0;
         bool allocated = false;
-        std::vector<ple::SequenceIdentity> rows;
-        std::vector<std::int32_t> ids;
-        std::vector<std::uint32_t> known, valid;
+        ple::InputPrefixes prefixes{};
+        std::vector<std::uint32_t> valid; // Requested final lengths while draft DMAs are in flight.
         void reset();
         bool seal_requested = false, sealed = false;
         bool ragged                = false;
@@ -73,10 +71,8 @@ private:
 
     struct DeviceAppend {
         CudaCompletionEvent produced, copied;
-        ple::Ticket ticket{};
         std::vector<std::uint8_t> active;
-        std::uint32_t batch = 0;
-        bool pending        = false;
+        bool pending = false;
 
         DeviceAppend(const DeviceContext& device, std::uint32_t capacity)
             : produced(device), copied(device), active(capacity) {}
@@ -86,15 +82,16 @@ private:
                                std::span<const ple::InputRow>) const;
     [[nodiscard]] std::optional<ple::Ticket> prepare(std::uint32_t, std::uint32_t,
                                                      std::span<const ple::InputRow>,
-                                                     std::optional<runtime::ExecutionTicket> owner);
+                                                     std::optional<runtime::ExecutionTicket> owner,
+                                                     bool complete);
     Window& window(ple::Ticket);
+    void collect_appends(Window&);
     [[nodiscard]] MemorySpan append_destination(std::uint32_t slot, std::uint32_t step,
                                                 std::uint32_t batch);
     void abandon_consumer(Window&);
     void cancel(Window&);
     const ExecutionShape& shape_;
     CudaExecutionView transfer_;
-    std::uint32_t max_positions_;
     MemorySpan handoff_;
     ple::UploadSlots* upload_;
     std::unique_ptr<ple::PrepareService>& prepare_;

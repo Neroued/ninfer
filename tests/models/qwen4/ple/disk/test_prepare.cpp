@@ -18,6 +18,7 @@ namespace {
 using namespace ninfer;
 using namespace ninfer::models::qwen4::ple;
 bool fail_event_record         = false;
+std::atomic<bool> fail_decode{false};
 std::atomic<bool> block_decode = false;
 std::atomic<bool> decoding     = false;
 
@@ -166,12 +167,29 @@ void row_reads(const disk::Table& source) {
 }
 
 void hashes(const disk::Table& source, const Input& input) {
+    // Include INT64_MIN, a unit divisor, exact multiples and the largest representable head.
+    HashControls edge{};
+    edge.multipliers[0] = INT64_MIN;
+    edge.vocab_sizes.fill(1);
+    edge.vocab_sizes[0] = std::int64_t{1} << 32;
+    edge.vocab_sizes[1] = UINT32_MAX;
+    edge.vocab_sizes[2] = 17;
+    edge.offsets[3]     = UINT32_MAX;
+    std::array<std::uint32_t, kHeads> indices;
+    TokenHasher(edge).hash(std::array{1}, {}, input.eos, indices);
+    for (std::size_t h = 0; h < kHeads; ++h) {
+        const auto remainder = INT64_MIN % edge.vocab_sizes[h];
+        const auto expected =
+            edge.offsets[h] + (remainder < 0 ? remainder + edge.vocab_sizes[h] : remainder);
+        require(indices[h] == expected, "signed reciprocal reduction differs from modulo");
+    }
+    const TokenHasher hasher(source.parameters().hash);
     for (const auto& row : input.inputs()) {
         std::vector<std::uint32_t> full(input.tokens * 16), split(full.size());
-        hash_tokens(row.ids, row.identity.raw_tail, input.eos, source.parameters().hash, full);
+        hasher.hash(row.ids, row.identity.raw_tail, input.eos, full);
         auto tail = row.identity.raw_tail;
         for (std::uint32_t t = 0; t < input.tokens; ++t) {
-            hash_tokens(row.ids.subspan(t, 1), tail, input.eos, source.parameters().hash,
+            hasher.hash(row.ids.subspan(t, 1), tail, input.eos,
                         std::span(split).subspan(t * 16, 16));
             tail = {tail[1], row.ids[t]};
         }
@@ -374,7 +392,7 @@ void resident_windows(const host::Table& table, const disk::Table& disk, const I
             "resident preparation reported disk I/O");
 }
 
-void failed_resident_window(const host::Table& table) {
+void resident_worker_lifecycle(const host::Table& table) {
     constexpr int tokens = 256;
     HostBuffer buffer(tokens * table.row_geometry().embedding_bytes());
     const std::array outputs{buffer.span()};
@@ -382,6 +400,7 @@ void failed_resident_window(const host::Table& table) {
     const std::vector<std::int32_t> ids(tokens, 1);
     const std::array input{InputRow{{1, 7, 0, {1, 2}}, ids}};
     const std::array single{InputRow{input.front().identity, std::span(ids).first(1)}};
+    fail_decode               = true;
     const auto inline_ticket  = service.prepare_ragged(1, single).value();
     const auto inline_failure = service.poll(inline_ticket);
     require(inline_failure.status == PrepareStatus::Failed && inline_failure.drained &&
@@ -400,6 +419,7 @@ void failed_resident_window(const host::Table& table) {
     });
     service.release(ticket);
 
+    fail_decode = false;
     const CpuTopology topology;
     if (cpu_worker_order(topology.info()).size() < 2) return;
 
@@ -676,15 +696,17 @@ void gpu(const disk::Table& source, const Input& input) {
 } // namespace
 
 // Hold a Host row worker inside the codec until the test cancels its ticket.
-void ninfer::decode_nf4_row(std::span<const std::byte> encoded, const Nf4Bf16Lut& lut,
-                            std::span<std::uint16_t> output) {
-    static const auto real = ninfer::test::next_symbol<decltype(&ninfer::decode_nf4_row)>(
-        "_ZN6ninfer14decode_nf4_rowESt4spanIKSt4byteLm18446744073709551615EERKNS_10Nf4Bf16LutES0_"
+void ninfer::decode_nf4_row_validated(std::span<const std::byte> encoded, const Nf4Bf16Lut& lut,
+                                      std::span<std::uint16_t> output) {
+    static const auto real = ninfer::test::next_symbol<decltype(&ninfer::decode_nf4_row_validated)>(
+        "_ZN6ninfer24decode_nf4_row_validatedESt4spanIKSt4byteLm18446744073709551615EERKNS_"
+        "10Nf4Bf16LutES0_"
         "ItLm18446744073709551615EE");
     if (block_decode.load(std::memory_order_acquire)) {
         decoding.store(true, std::memory_order_release);
         block_decode.wait(true, std::memory_order_acquire);
     }
+    if (fail_decode.load()) throw std::runtime_error("injected decode failure");
     real(encoded, lut, output);
 }
 
@@ -722,16 +744,21 @@ int main(int argc, char** argv) {
         };
         auto params = load(resident_reader);
         if (mode == "--resident-failure") {
-            params.hash.vocab_sizes[0] = 1;
-            params.hash.offsets[0]     = 0;
-            const host::Table resident(resident_reader, params);
-            failed_resident_window(resident);
-            return 0;
+            try {
+                const host::Table resident(resident_reader, params);
+            } catch (const artifact::ArtifactError& error) {
+                require(std::string_view(error.what()).find("invalid NF4 scale word") !=
+                            std::string_view::npos,
+                        "wrong error for corrupt resident scale");
+                return 0;
+            }
+            throw std::runtime_error("resident loader accepted corrupt NF4 scale");
         }
         disk::Table source(resident_reader, params);
         if (mode == "--resident") {
             const host::Table resident(resident_reader, params);
             resident_windows(resident, source, input);
+            resident_worker_lifecycle(resident);
         } else if (mode == "--failure")
             disk_windows(source, input, true);
         else if (mode == "--host") {

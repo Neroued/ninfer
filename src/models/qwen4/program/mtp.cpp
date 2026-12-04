@@ -445,12 +445,15 @@ void RankProgramImpl::prepare_mtp() {
     }
     for (std::uint32_t step = steps; step < frame.draft_steps.size(); ++step)
         (void)mtp_inputs(frame.draft_steps[step], {}, 1, {}, false);
-    if (f.graph_route && !ple_driver.requires_handoff()) {
+    if (f.graph_route && (!ple_driver.requires_handoff() ||
+                          graphs->topology() == ProposalTopology::FusedMtpPrefix)) {
         prepare_main();
         return;
     }
-    if (!f.graph_route) install_decode(batch);
-    gpu_timer.begin_draft();
+    if (!f.graph_route) {
+        install_decode(batch);
+        gpu_timer.begin_draft();
+    }
     {
         const nvtx::ScopedRange range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp);
         if (f.graph_route) {
@@ -465,7 +468,7 @@ void RankProgramImpl::prepare_mtp() {
             }
         }
     }
-    gpu_timer.end_draft();
+    if (!f.graph_route) gpu_timer.end_draft();
     ple_driver.seal(f.ple, round.extents);
     if (!f.graph_route) {
         ops::prepare_verify_ids(row_tensor(buffers.anchors), drafts, row_tensor(frame.extents),

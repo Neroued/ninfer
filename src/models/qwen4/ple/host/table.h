@@ -3,6 +3,7 @@
 #include "models/qwen4/ple/parameters.h"
 #include "core/nf4.h"
 
+#include <cstdlib>
 #include <memory>
 
 namespace ninfer::models::qwen4::ple::host {
@@ -36,7 +37,11 @@ private:
     friend class RowDecoder;
 
     struct Shard {
-        std::unique_ptr<std::byte[]> rows;
+        struct Free {
+            void operator()(std::byte* ptr) const noexcept { std::free(ptr); }
+        };
+
+        std::unique_ptr<std::byte, Free> rows;
         Nf4Bf16Lut lut;
         std::uint64_t end;
     };

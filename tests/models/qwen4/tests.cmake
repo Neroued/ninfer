@@ -10,7 +10,7 @@ add_executable(ninfer_ple_disk_prepare_test "${CMAKE_CURRENT_LIST_DIR}/ple/disk/
 ninfer_test_includes(ninfer_ple_disk_prepare_test)
 target_link_libraries(ninfer_ple_disk_prepare_test PRIVATE ninfer_model_execution)
 ninfer_test_interpose(ninfer_ple_disk_prepare_test cudaEventRecord
-  _ZN6ninfer14decode_nf4_rowESt4spanIKSt4byteLm18446744073709551615EERKNS_10Nf4Bf16LutES0_ItLm18446744073709551615EE)
+  _ZN6ninfer24decode_nf4_row_validatedESt4spanIKSt4byteLm18446744073709551615EERKNS_10Nf4Bf16LutES0_ItLm18446744073709551615EE)
 foreach(mode IN ITEMS host gpu resident)
   add_test(NAME ninfer_ple_disk_prepare_${mode}_test
     COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/ple/disk/test_prepare.py"
@@ -90,3 +90,11 @@ foreach(family IN ITEMS exp exp-state dense dense-gpu)
       $<TARGET_FILE:ninfer_qwen4_exp_loading_test> ${family})
 endforeach()
 set_tests_properties(ninfer_dense-gpu_qwen4_loading_test ninfer_qwen4_exp_state_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu")
+
+add_executable(ninfer_qwen4_graph_decision_real_test "${CMAKE_CURRENT_LIST_DIR}/test_graph_decision_real.cpp")
+target_link_libraries(ninfer_qwen4_graph_decision_real_test PRIVATE ninfer_engine)
+foreach(mode IN ITEMS ordinary mtp)
+  add_test(NAME ninfer_qwen4_graph_decision_${mode}_real_test COMMAND ninfer_qwen4_graph_decision_real_test ${mode})
+  set_tests_properties(ninfer_qwen4_graph_decision_${mode}_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
+endforeach()

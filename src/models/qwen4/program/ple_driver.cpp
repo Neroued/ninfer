@@ -56,9 +56,8 @@ struct PleDriver::HostPle {
             inputs.resize(plan.shape.max_concurrency);
             lengths.resize(plan.shape.max_concurrency);
         }
-        pipeline =
-            std::make_unique<PlePipeline>(plan.shape, d, d.execution_view(stream.stream()),
-                                          slot_capacity, handoff.span(), upload.get(), prepare);
+        pipeline = std::make_unique<PlePipeline>(plan.shape, d, d.execution_view(stream.stream()),
+                                                 handoff.span(), upload.get(), prepare);
     }
 
     ple::DeviceEmbedding binding(unsigned slot, int tokens, int batch) {
@@ -262,13 +261,9 @@ void PleDriver::graph_handoff(execution::TextRun& run, const execution::BatchVie
     binding.consumed.record_external(cuda.stream());
 }
 
-void PleDriver::graph_consume(execution::TextRun& run, const execution::BatchView& batch,
-                              const GraphBody& handoff) {
+void PleDriver::graph_consume(execution::TextRun& run, const execution::BatchView& batch) {
     if (auto* h = host()) {
-        if (handoff)
-            handoff();
-        else
-            run.consume_ple(h->binding(0, batch.tokens, batch.batch).values);
+        run.consume_ple(h->binding(0, batch.tokens, batch.batch).values);
     } else if (auto* d = device()) {
         d->ready.wait(d->consumer.stream());
         run.consume_ple(d->embedding(batch));

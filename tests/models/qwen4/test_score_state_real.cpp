@@ -205,7 +205,7 @@ int main() {
         auto selected          = test::flash_next::plan_rank(startup, *device, options);
         const auto& definition = startup.definition();
         auto plan              = q4::plan_session(selected.sequence);
-        auto model             = startup.materialize(*device, selected.placement, {});
+        auto model             = startup.materialize(*device, selected, {});
         auto instance          = std::make_unique<runtime::RankModelInstance<ObservedTypes>>(
             std::move(model), startup.profile);
         instance->program = std::make_unique<ObservedRank>(instance->parameters,

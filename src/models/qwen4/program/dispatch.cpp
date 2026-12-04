@@ -76,7 +76,9 @@ void RankProgramImpl::advance_compute() {
             f.phase = ComputePhase::AwaitPle;
             break;
         case ComputePhase::AwaitPle: {
-            request_decision();
+            if (f.graph && !f.ple &&
+                !ple_driver.require(f.ple, f.request.ticket, f.rows, f.tokens, f.physical.rows))
+                return;
             const auto launch = [&](std::uint32_t slot) {
                 if (f.graph->hook_layer())
                     f.graph->launch_hook(slot);
@@ -85,13 +87,11 @@ void RankProgramImpl::advance_compute() {
                     (void)graphs->start_target(*f.graph_route, f.target_replay);
                 }
             };
-            if (!ple_driver.consume(f.ple, f.run.get(), f.batch, launch)) return;
+            const bool consumed = ple_driver.consume(f.ple, f.run.get(), f.batch, launch);
+            request_decision();
+            if (!consumed) return;
             if (f.run) f.run->enter_sequence_parallel();
-            if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-                forward && forward->prefetch)
-                ple_driver.prefetch(*forward->prefetch);
-            f.phase =
-                f.graph && !f.graph->hook_layer() ? ComputePhase::AfterMain : ComputePhase::Suffix;
+            f.phase = ComputePhase::Suffix;
             break;
         }
         case ComputePhase::Suffix:
@@ -118,6 +118,9 @@ void RankProgramImpl::advance_compute() {
             break;
         case ComputePhase::AfterMain:
             after_main();
+            if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+                forward && forward->prefetch)
+                ple_driver.prefetch(*forward->prefetch);
             break;
         case ComputePhase::Decision:
             prepare_decision();
@@ -346,7 +349,10 @@ void RankProgramImpl::retire_compute() {
 }
 
 std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
-    ple_driver.progress();
+    // AwaitPle drives its pending upload from consume(). Other phases can retire slots
+    // and service prefetched windows while the target stream is busy.
+    if (!compute || compute->phase != ComputePhase::AwaitPle || !compute->ple)
+        ple_driver.progress();
     advance_context();
     advance_compute();
     if (events.empty()) return {};

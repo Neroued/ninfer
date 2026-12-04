@@ -65,7 +65,7 @@ void local(const artifact::Reader& reader, const EngineOptions& o) {
     auto device = std::make_unique<DeviceContext>();
     q::Startup startup(reader, reader, o, device->device());
     auto selected      = plan_rank(startup, *device, o);
-    auto shard         = startup.materialize(*device, selected.placement, {});
+    auto shard         = startup.materialize(*device, selected, {});
     auto plan          = q::plan_session(selected.sequence);
     const bool offload = selected.placement == models::WeightPlacement::HostExperts;
     const auto path    = !o.use_cuda_graph ? ExecutionPath::Eager

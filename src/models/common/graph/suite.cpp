@@ -47,6 +47,11 @@ void DecodeGraphSuite::prepare(const BatchExecutionPlan& batch,
                                const speculative::DecodeGraphRoutes& routes,
                                GraphPreparation& preparation, const DecodeGraphBindings& bindings) {
     if (!targets_.empty()) throw std::logic_error("decode graph suite is already prepared");
+    if (bindings.fuse_mtp_prefix) {
+        if (backend_ != SpeculativeBackend::Mtp || schedule_)
+            throw std::logic_error("proposal-prefix fusion requires a resident MTP target");
+        topology_ = ProposalTopology::FusedMtpPrefix;
+    }
     std::optional<moe::Schedule::Preparation> schedule_preparation;
     if (schedule_) schedule_preparation.emplace(*schedule_);
     std::set<TargetKey> targets;
@@ -81,7 +86,12 @@ void DecodeGraphSuite::prepare(const BatchExecutionPlan& batch,
             }
             if (new_target) {
                 if (preparation.capturing()) {
-                    prepare_target(route, preparation, bindings, replay, fused);
+                    std::span<const speculative::RoundRoute> fused_routes;
+                    if (fused)
+                        fused_routes = topology_ == ProposalTopology::FusedMtpPrefix
+                                           ? entries.subspan(1)
+                                           : std::span(&route, 1);
+                    prepare_target(route, preparation, bindings, replay, fused_routes);
                 } else {
                     if (fused) bindings.warmup_proposal(route);
                     bindings.warmup_target(route);
@@ -153,16 +163,25 @@ void DecodeGraphSuite::prepare_proposal(const speculative::RoundRoute& route,
 void DecodeGraphSuite::prepare_target(const speculative::RoundRoute& route,
                                       GraphPreparation& preparation,
                                       const DecodeGraphBindings& bindings,
-                                      const TargetReplay& replay, bool fused) {
+                                      const TargetReplay& replay,
+                                      std::span<const speculative::RoundRoute> proposals) {
     auto& entry =
         targets_.try_emplace(TargetKey{route.shape, route.width, route.head_columns}).first->second;
     workspace_.reset_peak();
     std::optional<ProposalCapture> proposal;
-    if (fused) proposal.emplace(bind_proposal(bindings, route));
-    const auto capture = bindings.target(route);
+    auto capture = bindings.target(route);
+    if (!proposals.empty()) {
+        if (topology_ == ProposalTopology::FusedMtpPrefix) {
+            auto& prefix = std::get<ResidentTargetCapture>(capture).prefix.value();
+            for (const auto& depth : proposals)
+                prefix.proposals.push_back(bind_proposal(bindings, depth));
+        } else {
+            proposal.emplace(bind_proposal(bindings, route));
+        }
+    }
     entry.prepare(device_, parallel_, preparation, schedule_, capture,
                   proposal ? &*proposal : nullptr,
-                  fused && topology_ == ProposalTopology::FusedGatedMtp);
+                  proposal && topology_ == ProposalTopology::FusedGatedMtp);
     entry.workspace_bytes = workspace_.peak_used();
     auto progress         = start_target(route, replay);
     while (progress != TargetProgress::Complete) {
@@ -184,9 +203,12 @@ void DecodeGraphSuite::launch_proposal(const speculative::RoundRoute& route,
 }
 
 bool DecodeGraphSuite::contains(const speculative::RoundRoute& route) const {
-    if (!targets_.contains({route.shape, route.width, route.head_columns}) ||
+    const auto entry = targets_.find({route.shape, route.width, route.head_columns});
+    if (entry == targets_.end() ||
         !decisions_.contains({route.shape.rows, route.width, route.head_columns}))
         return false;
+    if (route.width > 1 && topology_ == ProposalTopology::FusedMtpPrefix)
+        return route.mtp_steps && route.mtp_steps <= entry->second.prefix_proposal_depths();
     return route.width <= 1 || topology_ != ProposalTopology::SplitProposal ||
            proposals_.contains({route.shape, std::max(route.mtp_steps, route.head_columns)});
 }

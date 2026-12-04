@@ -249,7 +249,9 @@ void RankProgramImpl::prepare_forward() {
         request_decision();
         return;
     }
-    if (!ple_driver.require(f.ple, f.request.ticket, f.rows, f.tokens,
+    // Graph dispatch admits known IDs at the captured handoff, before or within the target.
+    if ((!f.graph_route || f.sequence) &&
+        !ple_driver.require(f.ple, f.request.ticket, f.rows, f.tokens,
                             f.sequence ? 1 : f.physical.rows))
         return;
     prepare_main_inputs(f.rows, f.tokens);
@@ -318,15 +320,22 @@ void RankProgramImpl::prepare_main() {
     else
         for (const auto& row : f.rows) f.attention.valid_positions += row.ids.size();
     if (f.graph_route && !f.sequence) {
-        const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-        const auto& route   = *f.graph_route;
-        f.graph             = &graphs->target(route);
-        f.target_replay     = {.bucket        = ops::select_context_bucket(f.visible),
-                               .head          = f.verify || forward->sample != SampleKind::None,
-                               .active_tokens = dimension(f.batch.active_tokens)};
+        const auto* forward    = std::get_if<ForwardWork>(&f.request.work.operation);
+        const auto& route      = *f.graph_route;
+        f.graph                = &graphs->target(route);
+        f.target_replay        = {.bucket        = ops::select_context_bucket(f.visible),
+                                  .head          = f.verify || forward->sample != SampleKind::None,
+                                  .active_tokens = dimension(f.batch.active_tokens)};
+        const bool constrained = std::ranges::any_of(f.rows, &WorkRow::constrained);
+        if (f.target_replay.head && !f.first_sample && !constrained &&
+            f.graph->supports_decision()) {
+            request_decision();
+            install_sampling(f.verify.has_value());
+            f.target_replay.decision = true;
+        }
         if (!ple_driver.requires_handoff()) {
             if (f.verify) {
-                f.target_replay.readback = std::ranges::any_of(f.rows, &WorkRow::constrained);
+                f.target_replay.readback = constrained;
                 const ProposalReplay proposal{.buckets = f.draft_buckets};
                 if (graphs->topology() == ProposalTopology::SplitProposal)
                     graphs->launch_proposal(route, proposal);
@@ -339,8 +348,15 @@ void RankProgramImpl::prepare_main() {
             f.phase      = progress == TargetProgress::Complete ? ComputePhase::AfterMain
                                                                 : ComputePhase::Suffix;
         } else {
-            gpu_timer.begin_target();
-            if (f.graph->hook_layer()) {
+            f.graph_main = !resources.experts;
+            if (!f.graph_main) gpu_timer.begin_target();
+            if (f.verify && graphs->topology() == ProposalTopology::FusedMtpPrefix) {
+                f.target_replay.proposal = {.buckets = f.draft_buckets, .slot = f.ple->slot};
+                (void)graphs->start_target(route, f.target_replay);
+                ple_driver.proposal_submitted(*f.ple, f.verify->extents, route.mtp_steps);
+                ple_driver.seal(f.ple, f.verify->extents);
+                f.phase = ComputePhase::AwaitPle;
+            } else if (f.graph->hook_layer()) {
                 f.graph->begin_prefix(cuda, f.target_replay);
                 f.phase = ComputePhase::Prefix;
             } else {
@@ -423,15 +439,11 @@ void RankProgramImpl::after_main() {
         }
     }
     if (f.timer_started) prefill_timer.record_stop();
-    if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation)) {
-        if (forward->sample == SampleKind::None) {
-            gpu_timer.record_result();
-            compute_done.record(cuda.stream());
-            f.phase = ComputePhase::AwaitResult;
-            return;
-        }
-    }
-    if (std::holds_alternative<ScoreWork>(f.request.work.operation)) {
+    if (f.target_replay.decision || (source && source->sample == SampleKind::None)) {
+        gpu_timer.record_result();
+        compute_done.record(cuda.stream());
+        f.phase = ComputePhase::AwaitResult;
+    } else if (std::holds_alternative<ScoreWork>(f.request.work.operation)) {
         gpu_timer.record_result();
         compute_done.record(cuda.stream());
         f.phase = ComputePhase::Score;

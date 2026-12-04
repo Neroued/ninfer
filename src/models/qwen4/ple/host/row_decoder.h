@@ -1,10 +1,12 @@
 #pragma once
 
 #include "models/qwen4/ple/host/table.h"
-#include "core/cpu/task_pool.h"
+#include "core/cpu/system.h"
 
 #include <atomic>
 #include <exception>
+#include <condition_variable>
+#include <mutex>
 
 namespace ninfer::models::qwen4::ple::host {
 
@@ -13,6 +15,7 @@ namespace ninfer::models::qwen4::ple::host {
 class RowDecoder {
 public:
     RowDecoder(const Table&, std::uint32_t slots, std::uint32_t rows_per_slot, CpuAffinity);
+    ~RowDecoder();
     void begin(std::uint32_t slot, std::span<std::uint16_t> output, bool);
     void request(std::uint32_t slot, std::uint32_t destination, std::uint32_t row);
 
@@ -42,18 +45,21 @@ private:
     struct Slot {
         std::span<std::uint16_t> output;
         std::vector<RowRequest> requests;
-        std::array<std::exception_ptr, kWorkers + 1> errors;
+        std::array<std::exception_ptr, kWorkers> errors;
         std::atomic<std::size_t> active = 0;
+        std::size_t tasks = 0, unclaimed = 0; // Protected by mutex_.
         bool dispatched                 = false;
     };
 
     void decode(Slot&, std::span<const RowRequest>, std::size_t task) const noexcept;
+    void work() noexcept;
     const Table& table_;
     std::vector<Slot> slots_;
-    std::size_t workers_          = 0;
+    std::mutex mutex_;
+    std::condition_variable available_;
+    bool stopping_ = false;
+    std::vector<std::thread> workers_;
     std::uint64_t requested_rows_ = 0;
-    // Destroy first so its tasks can no longer reference slots_.
-    std::unique_ptr<TaskPool> pool_;
 };
 
 } // namespace ninfer::models::qwen4::ple::host

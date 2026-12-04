@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <iostream>
+#include <cmath>
 #include <stdexcept>
 #include <vector>
 
@@ -17,6 +18,34 @@ void rejects(F fn) {
         fn();
     } catch (const std::invalid_argument&) { return; }
     throw std::runtime_error("invalid NF4 input accepted");
+}
+
+void decoded_words() {
+    // Each group permutes every code. The binary32 code times the E4M3 scale and
+    // the power-of-two divisor are exactly representable in binary64.
+    constexpr unsigned groups = 127;
+    std::vector<std::byte> row(groups * 9);
+    std::vector<std::uint16_t> out(groups * 16);
+    for (unsigned s = 0; s < groups; ++s) {
+        row[groups * 8 + s] = std::byte(s);
+        for (unsigned j = 0; j < 8; ++j)
+            row[8 * s + j] = std::byte(((2 * j + s) % 16) | (((2 * j + s + 1) % 16) << 4));
+    }
+    ninfer::decode_nf4_row(row, ninfer::make_nf4_bf16_lut(2), out);
+    for (unsigned s = 0; s < groups; ++s) {
+        const auto scale =
+            std::ldexp(double(s < 8 ? s : 8 + (s & 7)), s < 8 ? -9 : int(s >> 3) - 10);
+        for (unsigned j = 0; j < 16; ++j) {
+            const double value = double(ninfer::nf4_code_value((s + j) % 16)) * scale / 2;
+            unsigned word      = std::signbit(value) ? 0x8000 : 0;
+            if (value != 0) {
+                const auto power   = std::ilogb(value);
+                const auto rounded = std::lrint(std::ldexp(std::abs(value), 7 - power));
+                word |= ((power + 127) << 7) + rounded - 128;
+            }
+            require(out[s * 16 + j] == word);
+        }
+    }
 }
 
 void validation() {
@@ -49,6 +78,7 @@ int main(int argc, char**) {
     try {
         if (argc == 1) {
             validation();
+            decoded_words();
             return 0;
         }
         // Binary test protocol: divisor word -> success word and LUT, or zero on rejection.

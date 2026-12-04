@@ -4,7 +4,6 @@
 #include "core/transfer.h"
 
 #include <algorithm>
-#include <numeric>
 #include <string>
 #include <thread>
 
@@ -19,22 +18,16 @@ void synchronize(cudaStream_t stream) {
 } // namespace
 
 PlePipeline::PlePipeline(const ExecutionShape& shape, const DeviceContext& device,
-                         CudaExecutionView transfer, std::uint32_t max_positions,
-                         MemorySpan handoff, ple::UploadSlots* upload,
+                         CudaExecutionView transfer, MemorySpan handoff, ple::UploadSlots* upload,
                          std::unique_ptr<ple::PrepareService>& prepare)
-    : shape_(shape), transfer_(transfer), max_positions_(max_positions), handoff_(handoff),
-      upload_(upload), prepare_(prepare), cuda_(device.execution_view()) {
+    : shape_(shape), transfer_(transfer), handoff_(handoff), upload_(upload), prepare_(prepare),
+      cuda_(device.execution_view()) {
     appends_.reserve(2 * shape_.draft_tokens);
     for (std::uint32_t i = 0; i < 2 * shape_.draft_tokens; ++i)
         appends_.emplace_back(device, shape_.max_concurrency);
     if (!prepare_) return; // Calibration only captures the proposal append events.
     additions_.resize(shape_.max_concurrency);
-    for (auto& window : windows_) {
-        window.ids.resize(max_positions_);
-        window.rows.reserve(shape_.max_concurrency);
-        window.known.resize(shape_.max_concurrency);
-        window.valid.resize(shape_.max_concurrency);
-    }
+    for (auto& window : windows_) window.valid.resize(shape_.max_concurrency);
 }
 
 PlePipeline::~PlePipeline() {
@@ -48,7 +41,7 @@ PlePipeline::~PlePipeline() {
 void PlePipeline::Window::reset() {
     allocated = false;
     owner.reset();
-    rows.clear();
+    prefixes       = {};
     seal_requested = sealed = ragged = uploaded = acquired = consumed = cancelled = false;
     append_count = next_append = 0;
     error                      = {};
@@ -57,38 +50,26 @@ void PlePipeline::Window::reset() {
 bool PlePipeline::matches(const Window& w, std::uint32_t tokens, std::uint32_t physical_rows,
                           std::span<const ple::InputRow> rows) const {
     if (w.ragged || w.cancelled || w.acquired || w.tokens != tokens ||
-        w.physical_rows != physical_rows || w.rows.size() != rows.size())
+        w.physical_rows != physical_rows || w.prefixes.identities.size() != rows.size())
         return false;
-    std::size_t offset = 0;
     for (std::size_t b = 0; b < rows.size(); ++b) {
-        const auto& a = w.rows[b];
-        const auto& c = rows[b].identity;
-        if (a.sequence != c.sequence || a.epoch != c.epoch || a.frontier != c.frontier ||
-            a.raw_tail != c.raw_tail || w.known[b] != rows[b].ids.size() ||
-            !std::equal(rows[b].ids.begin(), rows[b].ids.end(), w.ids.begin() + offset) ||
-            (w.seal_requested && w.valid[b] != rows[b].ids.size()))
+        if (w.prefixes.identities[b] != rows[b].identity ||
+            !std::ranges::equal(rows[b].ids, w.prefixes.row(b)))
             return false;
-        offset += tokens;
     }
     return true;
 }
 
 std::optional<ple::Ticket> PlePipeline::prepare(std::uint32_t tokens, std::uint32_t physical_rows,
                                                 std::span<const ple::InputRow> rows,
-                                                std::optional<runtime::ExecutionTicket> owner) {
+                                                std::optional<runtime::ExecutionTicket> owner,
+                                                bool complete) {
     if (drained_) throw std::logic_error("PLE pipeline is shut down");
-    if (!tokens || rows.empty() || rows.size() > physical_rows ||
-        physical_rows > shape_.max_concurrency ||
-        std::uint64_t(tokens) * physical_rows > max_positions_)
-        throw std::invalid_argument("invalid PLE input shape");
-    for (const auto& row : rows)
-        if (row.ids.size() > tokens) throw std::invalid_argument("invalid PLE input prefix");
     nvtx::ScopedRange prepare(nvtx::Name::PlePrepare, nvtx::Category::Runtime,
                               tokens * rows.size());
-    progress();
     for (auto& w : windows_) {
-        if (!w.allocated || !matches(w, tokens, physical_rows, rows) ||
-            (owner && w.owner && w.owner != owner))
+        if (!w.allocated || w.owner || w.sealed != complete ||
+            !matches(w, tokens, physical_rows, rows))
             continue;
         if (owner) {
             if (w.error) std::rethrow_exception(w.error);
@@ -103,7 +84,9 @@ std::optional<ple::Ticket> PlePipeline::prepare(std::uint32_t tokens, std::uint3
         }
         return w.ticket;
     }
-    auto ticket = prepare_->prepare(tokens, physical_rows, rows, owner.has_value());
+    auto ticket = complete
+                      ? prepare_->prepare_complete(tokens, physical_rows, rows, owner.has_value())
+                      : prepare_->prepare(tokens, physical_rows, rows, owner.has_value());
     if (!ticket) {
         if (owner)
             for (auto& w : windows_)
@@ -118,32 +101,22 @@ std::optional<ple::Ticket> PlePipeline::prepare(std::uint32_t tokens, std::uint3
     w.tokens        = tokens;
     w.physical_rows = physical_rows;
     w.ticket        = *ticket;
-    for (std::size_t b = 0; b < rows.size(); ++b) {
-        w.rows.push_back(rows[b].identity);
-        std::copy(rows[b].ids.begin(), rows[b].ids.end(), w.ids.begin() + b * tokens);
-        w.known[b] = rows[b].ids.size();
-        w.valid[b] = 0;
-    }
+    w.prefixes      = prepare_->prefixes(*ticket);
+    w.sealed = w.seal_requested = complete;
     return ticket;
 }
 
 std::optional<ple::Ticket> PlePipeline::try_begin(runtime::ExecutionTicket owner,
                                                   std::uint32_t tokens, std::uint32_t physical_rows,
                                                   std::span<const ple::InputRow> rows) {
-    return prepare(tokens, physical_rows, rows, owner);
+    return prepare(tokens, physical_rows, rows, owner, false);
 }
 
 std::optional<ple::Ticket> PlePipeline::try_require(runtime::ExecutionTicket owner,
                                                     std::uint32_t tokens,
                                                     std::uint32_t physical_rows,
                                                     std::span<const ple::InputRow> rows) {
-    const auto ticket = try_begin(owner, tokens, physical_rows, rows);
-    if (ticket && !window(*ticket).seal_requested) {
-        auto& valid = window(*ticket).valid;
-        for (std::size_t b = 0; b < rows.size(); ++b) valid[b] = rows[b].ids.size();
-        seal(*ticket, {valid.data(), rows.size()});
-    }
-    return ticket;
+    return prepare(tokens, physical_rows, rows, owner, true);
 }
 
 std::optional<ple::Ticket> PlePipeline::try_require_ragged(runtime::ExecutionTicket owner,
@@ -169,13 +142,7 @@ std::optional<ple::Ticket> PlePipeline::try_require_ragged(runtime::ExecutionTic
     w.tokens                                             = tokens;
     w.physical_rows                                      = 1;
     w.ticket                                             = *ticket;
-    std::size_t offset                                   = 0;
-    for (std::size_t b = 0; b < rows.size(); ++b) {
-        w.rows.push_back(rows[b].identity);
-        w.known[b] = w.valid[b] = rows[b].ids.size();
-        std::copy(rows[b].ids.begin(), rows[b].ids.end(), w.ids.begin() + offset);
-        offset += w.known[b];
-    }
+    w.prefixes                                           = prepare_->prefixes(*ticket);
     return ticket;
 }
 
@@ -183,7 +150,7 @@ void PlePipeline::append_device(ple::Ticket ticket, const Tensor& ids,
                                 std::span<const std::uint32_t> extents, std::uint32_t step) {
     auto& w      = window(ticket);
     const auto k = shape_.draft_tokens;
-    if (w.ragged || step >= k || extents.size() != w.rows.size() ||
+    if (w.ragged || step >= k || extents.size() != w.prefixes.identities.size() ||
         ids.numel() != static_cast<std::int64_t>(w.physical_rows) || ids.dtype != DType::I32 ||
         !ids.is_contiguous())
         throw std::logic_error("invalid PLE draft handoff");
@@ -228,16 +195,14 @@ void PlePipeline::append_submitted(ple::Ticket ticket, std::span<const std::uint
                                    std::uint32_t step) {
     auto& w      = window(ticket);
     const auto k = shape_.draft_tokens;
-    if (step >= k || extents.size() != w.rows.size() || w.seal_requested || w.cancelled ||
-        !w.owner || step != w.next_append + w.append_count)
+    if (step >= k || extents.size() != w.prefixes.identities.size() || w.seal_requested ||
+        w.cancelled || !w.owner || step != w.next_append + w.append_count)
         throw std::logic_error("invalid PLE draft handoff");
     if (w.error) std::rethrow_exception(w.error);
     for (const auto extent : extents)
         if (extent > k) throw std::logic_error("invalid PLE draft extent");
     auto& transfer = appends_.at(ticket.slot * k + step);
     if (transfer.pending) throw std::logic_error("PLE draft handoff is still live");
-    transfer.ticket = ticket;
-    transfer.batch  = extents.size();
     for (std::size_t b = 0; b < extents.size(); ++b) transfer.active[b] = step < extents[b];
     transfer.pending = true;
     ++w.append_count;
@@ -245,14 +210,13 @@ void PlePipeline::append_submitted(ple::Ticket ticket, std::span<const std::uint
 
 void PlePipeline::seal(ple::Ticket ticket, std::span<const std::uint32_t> valid) {
     auto& w = window(ticket);
-    if (w.seal_requested || w.cancelled || valid.size() != w.rows.size())
+    if (w.seal_requested || w.cancelled || valid.size() != w.prefixes.identities.size())
         throw std::logic_error("invalid PLE seal");
     if (w.error) std::rethrow_exception(w.error);
     for (const auto length : valid)
         if (length > w.tokens) throw std::logic_error("PLE seal exceeds its window");
     std::copy(valid.begin(), valid.end(), w.valid.begin());
     w.seal_requested = true;
-    progress();
 }
 
 bool PlePipeline::input_ready(ple::Ticket ticket) {
@@ -264,20 +228,13 @@ bool PlePipeline::input_ready(ple::Ticket ticket) {
 std::span<const std::int32_t> PlePipeline::input(ple::Ticket ticket, std::uint32_t row) {
     const auto& w = window(ticket);
     if (w.error) std::rethrow_exception(w.error);
-    if (!w.sealed || w.cancelled || row >= w.rows.size())
+    if (!w.sealed || w.cancelled || row >= w.prefixes.identities.size())
         throw std::logic_error("PLE IDs are not complete");
-    const auto offset =
-        w.ragged ? std::accumulate(w.valid.begin(), w.valid.begin() + row, 0U) : row * w.tokens;
-    return std::span<const std::int32_t>(w.ids).subspan(offset, w.valid[row]);
+    return w.prefixes.row(row).first(w.prefixes.valid[row]);
 }
 
 void PlePipeline::prefetch(std::uint32_t tokens, std::span<const ple::InputRow> rows) {
-    if (auto ticket = prepare(tokens, rows.size(), rows, {});
-        ticket && !window(*ticket).owner && !window(*ticket).seal_requested) {
-        auto& valid = window(*ticket).valid;
-        for (std::size_t b = 0; b < rows.size(); ++b) valid[b] = rows[b].ids.size();
-        seal(*ticket, {valid.data(), rows.size()});
-    }
+    if (prepare(tokens, rows.size(), rows, {}, true)) progress();
 }
 
 PlePipeline::Window& PlePipeline::window(ple::Ticket ticket) {
@@ -286,33 +243,19 @@ PlePipeline::Window& PlePipeline::window(ple::Ticket ticket) {
     return w;
 }
 
-void PlePipeline::progress() {
-    if (drained_) return;
-    for (auto& w : windows_) {
-        if (!w.allocated) continue;
-        const auto status = prepare_->poll(w.ticket);
-        if (status.error) w.error = status.error;
-    }
-    for (std::size_t i = 0; i < appends_.size(); ++i) {
-        auto& transfer = appends_[i];
-        if (!transfer.pending || !transfer.copied.ready()) continue;
-        auto& w = window(transfer.ticket);
-        if (i % shape_.draft_tokens != w.next_append) continue;
+void PlePipeline::collect_appends(Window& w) {
+    while (w.append_count) {
+        auto& transfer = appends_[w.ticket.slot * shape_.draft_tokens + w.next_append];
+        if (!transfer.copied.ready()) return;
         if (!w.cancelled && !w.error) {
             try {
-                const auto offset = i * shape_.max_concurrency * sizeof(std::int32_t);
-                const auto* ids   = reinterpret_cast<const std::int32_t*>(
-                    handoff_.subspan(offset, transfer.batch * sizeof(std::int32_t)).data);
-                auto& additions   = additions_;
+                const auto batch  = w.prefixes.identities.size();
+                const auto source = append_destination(w.ticket.slot, w.next_append, batch);
+                const auto* ids   = static_cast<const std::int32_t*>(source.data);
                 std::size_t count = 0;
-                for (std::uint32_t b = 0; b < transfer.batch; ++b)
-                    if (transfer.active[b]) {
-                        if (w.known[b] >= w.tokens)
-                            throw std::logic_error("PLE draft exceeds its window");
-                        w.ids[b * w.tokens + w.known[b]++] = ids[b];
-                        additions[count++]                 = {b, {ids + b, 1}};
-                    }
-                if (count) prepare_->append(w.ticket, {additions.data(), count});
+                for (std::uint32_t b = 0; b < batch; ++b)
+                    if (transfer.active[b]) additions_[count++] = {b, {ids + b, 1}};
+                if (count) prepare_->append(w.ticket, std::span(additions_).first(count));
             } catch (...) {
                 const auto status = prepare_->poll(w.ticket);
                 w.error           = status.error ? status.error : std::current_exception();
@@ -322,41 +265,49 @@ void PlePipeline::progress() {
         ++w.next_append;
         transfer.pending = false;
     }
-    for (auto& entry : windows_) {
-        if (!entry.allocated) continue;
-        auto& w = entry;
+}
+
+void PlePipeline::progress() {
+    if (drained_) return;
+    for (auto& w : windows_) {
+        if (!w.allocated) continue;
+        collect_appends(w);
         if (w.seal_requested && !w.sealed && !w.append_count && !w.cancelled && !w.error) {
             try {
-                prepare_->seal(w.ticket, {w.valid.data(), w.rows.size()});
+                prepare_->seal(w.ticket, {w.valid.data(), w.prefixes.identities.size()});
                 w.sealed = true;
             } catch (...) {
                 const auto status = prepare_->poll(w.ticket);
                 w.error           = status.error ? status.error : std::current_exception();
             }
         }
-        const auto status = prepare_->poll(w.ticket);
+        if (w.cancelled || w.consumed) {
+            if (!w.append_count && upload_->try_release(w.ticket) &&
+                prepare_->poll(w.ticket).drained) {
+                prepare_->release(w.ticket);
+                w.reset();
+            }
+            continue;
+        }
+        if (w.uploaded || w.error) continue;
+        ple::HostEmbedding embedding{};
+        const auto status = prepare_->poll(w.ticket, &embedding);
         if (status.error) w.error = status.error;
-        if (!w.cancelled && !w.error && !w.uploaded &&
-            status.status == ple::PrepareStatus::HostReady) {
+        if (status.status == ple::PrepareStatus::HostReady) {
             try {
-                upload_->upload(prepare_->embedding(w.ticket), transfer_);
+                upload_->upload(embedding, transfer_);
                 w.uploaded = true;
             } catch (...) {
                 const auto failed = prepare_->poll(w.ticket);
                 w.error           = failed.error ? failed.error : std::current_exception();
             }
         }
-        if ((w.consumed || w.cancelled) && !w.append_count && status.drained &&
-            upload_->try_release(w.ticket)) {
-            prepare_->release(w.ticket);
-            entry.reset();
-        }
     }
 }
 
 std::optional<ple::DeviceEmbedding> PlePipeline::try_consume(ple::Ticket ticket) {
-    progress();
     auto& w = window(ticket);
+    if (!w.uploaded) progress();
     if (w.error) std::rethrow_exception(w.error);
     if (w.cancelled || w.acquired || !w.owner)
         throw std::logic_error("invalid PLE window consumption");
@@ -395,8 +346,8 @@ void PlePipeline::cancel(runtime::ExecutionTicket owner) {
 void PlePipeline::cancel_sequence(std::uint64_t sequence) {
     for (auto& w : windows_) {
         if (w.allocated && !w.owner &&
-            std::any_of(w.rows.begin(), w.rows.end(),
-                        [&](const auto& row) { return row.sequence == sequence; }))
+            std::ranges::any_of(w.prefixes.identities,
+                                [&](const auto& row) { return row.sequence == sequence; }))
             cancel(w);
     }
     progress();

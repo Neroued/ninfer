@@ -5,9 +5,10 @@ namespace ninfer::ops::detail::qsa {
 namespace {
 constexpr int kPrefillScoreBudget = 32 * 1024 * 1024;
 constexpr int kGraphScoreBudget   = 32 * 1024 * 1024;
+constexpr int kGraphPatchMaxSlots = 256;
 
 int graph_score_slots(int columns) {
-    return std::min(64, kGraphScoreBudget / int(columns * sizeof(float)));
+    return std::min(kGraphPatchMaxSlots, kGraphScoreBudget / int(columns * sizeof(float)));
 }
 } // namespace
 
@@ -19,7 +20,7 @@ IndexerPlan select_indexer_plan(int tokens, int batch, ContextBucket bucket) {
     const auto slots  = std::int64_t(tokens) * batch;
     const int columns = context_bucket_tokens(bucket) / 4;
     const int parts   = columns <= kIndexerSelected ? 0 : std::max(1, columns / kIndexerPartition);
-    const int patch_nodes = slots <= 64 ? 3 : 0;
+    const int patch_nodes = slots <= kGraphPatchMaxSlots ? 3 : 0;
     if (!parts) return {tokens, 0, columns, 0, batch, false, patch_nodes};
 
     const int capacity = patch_nodes

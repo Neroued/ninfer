@@ -24,7 +24,8 @@ struct TextResources {
 std::vector<TokenId> parse_stop_tokens(std::string_view generation_config,
                                        const text::Tokenizer& tokenizer);
 
-void parse_text_resources(TextResources& resources, std::uint32_t embedding_rows);
+void parse_text_resources(TextResources& resources, std::uint32_t embedding_rows,
+                          std::span<const std::string_view> visible_added_tokens = {});
 
 void prepare_control_tokens(TextResources&, std::string_view text, std::string_view close);
 

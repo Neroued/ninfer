@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/common/frontend/resources.h"
+#include "models/common/qwen/frontend/chat_protocol.h"
 
 #include <memory>
 #include <optional>
@@ -48,6 +49,7 @@ struct FrontendResources {
     std::string_view preprocessor_config_json;
     std::string_view video_preprocessor_config_json;
     std::optional<frontend::ProcessorOptions> processor;
+    frontend::ChatProtocol protocol = frontend::ChatProtocol::Legacy;
 };
 
 struct MediaGeometry {
@@ -59,9 +61,14 @@ struct MediaGeometry {
 frontend::ProcessorOptions parse_processor_options(std::string_view image_json,
                                                    std::string_view video_json);
 
-void prepare_control_tokens(models::frontend::TextResources&);
+void prepare_control_tokens(models::frontend::TextResources&,
+                            frontend::ChatProtocol protocol = frontend::ChatProtocol::Legacy);
 
 void parse_resources(FrontendResources& resources, std::uint32_t embedding_rows,
                      std::optional<MediaGeometry> vision);
+
+void validate_tokenizer_config(std::string_view tokenizer_config_json);
+
+[[nodiscard]] ModelSamplingDefaults default_sampling_defaults(const FrontendResources& resources);
 
 } // namespace ninfer::models::qwen

@@ -645,7 +645,8 @@ std::size_t word_end_o200k(std::string_view text, std::size_t begin) {
     const std::int32_t cp          = first.value;
     const bool is_prefix           = is_non_newline_non_letter_non_number(cp);
 
-    // Branch 1: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|...)?
+    // Branch 1:
+    // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|...)?
     if (is_prefix) {
         if (const std::size_t body = match_o200k_lower_word_body(text, after_first)) {
             return match_contraction_end(text, body);
@@ -655,7 +656,8 @@ std::size_t word_end_o200k(std::string_view text, std::size_t begin) {
         return match_contraction_end(text, body);
     }
 
-    // Branch 2: [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|...)?
+    // Branch 2:
+    // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|...)?
     if (is_prefix) {
         if (const std::size_t body = match_o200k_upper_word_body(text, after_first)) {
             return match_contraction_end(text, body);
@@ -677,7 +679,7 @@ std::size_t word_end_o200k(std::string_view text, std::size_t begin) {
     }
 
     // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
-    const auto is_sym   = [](std::int32_t c) noexcept {
+    const auto is_sym = [](std::int32_t c) noexcept {
         return !uni::is_whitespace(c) && !uni::is_letter(c) && !uni::is_number(c);
     };
     const bool has_next     = after_first < text.size();
@@ -730,6 +732,7 @@ std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t beg
     }
     return begin + 1;
 }
+
 bool is_stop_token_id(std::span<const int> stop_token_ids, int id) {
     return std::find(stop_token_ids.begin(), stop_token_ids.end(), id) != stop_token_ids.end();
 }
@@ -997,7 +1000,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
 
 } // namespace
 
-Tokenizer::Tokenizer(TokenizerResources resources) {
+Tokenizer::Tokenizer(TokenizerResources resources) try {
     if (resources.tokenizer_json.empty() || resources.tokenizer_config_json.empty()) {
         throw std::invalid_argument("embedded tokenizer resources are empty");
     }
@@ -1022,6 +1025,13 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
                                vocab_metadata.occupied_ids, vocab_metadata.token_to_id,
                                added_tokens_);
+    if (!resources.visible_added_tokens.empty()) {
+        for (auto& token : added_tokens_) {
+            if (std::ranges::find(resources.visible_added_tokens, token.content) !=
+                resources.visible_added_tokens.end())
+                token.special = false;
+        }
+    }
     for (std::size_t index = 0; index < added_tokens_.size(); ++index) {
         const std::string& content = added_tokens_[index].content;
         if (!content.empty()) {
@@ -1056,6 +1066,9 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         for (const int id : vocab_metadata.occupied_ids)
             whole_token_ids_.emplace(decoded_token_bytes_[static_cast<std::size_t>(id)], id);
     }
+} catch (const Json::exception& error) {
+
+    throw std::invalid_argument(std::string("invalid tokenizer resource: ") + error.what());
 }
 
 std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options) const {

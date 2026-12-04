@@ -11,8 +11,6 @@
 #include "text/tokenizer.h"
 #include "runtime/contract/request.h"
 
-#include <nlohmann/json.hpp>
-
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -30,42 +28,22 @@
 namespace ninfer::models::qwen {
 namespace {
 
-using Json   = nlohmann::json;
 using Clock  = std::chrono::steady_clock;
 namespace fi = frontend;
 
-Json parse_resource_json(std::string_view bytes, std::string_view name) {
-    try {
-        Json result = Json::parse(bytes);
-        if (!result.is_object()) {
-            throw std::invalid_argument(std::string(name) + " must contain a JSON object");
-        }
-        return result;
-    } catch (const nlohmann::json::exception& error) {
-        throw std::invalid_argument("malformed " + std::string(name) + ": " + error.what());
-    }
-}
-
-void validate_tokenizer_config(const FrontendResources& resources) {
-    const Json tokenizer_config =
-        parse_resource_json(resources.text.tokenizer_config_json, "tokenizer_config.json");
-    if (tokenizer_config.value("add_bos_token", true) ||
-        tokenizer_config.value("add_prefix_space", true)) {
-        throw std::invalid_argument(
-            "tokenizer_config.json does not match Qwen tokenizer prefix semantics");
-    }
-    if (!tokenizer_config.contains("pad_token") || !tokenizer_config.at("pad_token").is_string() ||
-        tokenizer_config.at("pad_token").get<std::string>() != "<|endoftext|>") {
-        throw std::invalid_argument(
-            "tokenizer_config.json does not use the official <|endoftext|> pad token");
-    }
-}
-
 fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resources,
                                                const std::filesystem::path& override_path) {
-    validate_tokenizer_config(resources);
-    return fi::CompiledChatTemplate(
-        models::frontend::load_chat_template(resources.text, override_path));
+    validate_tokenizer_config(resources.text.tokenizer_config_json);
+    fi::CompiledChatTemplate compiled(
+        models::frontend::load_chat_template(resources.text, override_path), resources.protocol);
+    try {
+        compiled.validate_protocol();
+    } catch (const std::invalid_argument& error) {
+        const auto name =
+            override_path.empty() ? "artifact:chat_template.jinja" : override_path.string();
+        throw std::invalid_argument(name + ": " + error.what());
+    }
+    return compiled;
 }
 
 [[noreturn]] void throw_processor_error(const fi::ProcessorError& error) {
@@ -236,7 +214,8 @@ public:
         : chat_template(compile_chat_template(resources, options.chat_template_path)),
           tokenizer(resources.text.tokenizer),
           processor(options.vision_enabled ? resources.processor.value() : fi::ProcessorOptions{}),
-          vision_enabled(options.vision_enabled), max_context(options.max_context) {
+          sampling(sampling_defaults), vision_enabled(options.vision_enabled),
+          max_context(options.max_context) {
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
@@ -259,8 +238,8 @@ public:
             throw std::invalid_argument(
                 "Frontend requires the parsed model tokenizer and public token domain");
         }
-        sampling = sampling_defaults;
-        output = std::make_shared<fi::OutputResources>(resources.text, options.grammar_cache_bytes);
+        output = std::make_shared<fi::OutputResources>(resources.text, options.grammar_cache_bytes,
+                                                       resources.protocol);
     }
 
     fi::CompiledChatTemplate chat_template;
@@ -422,8 +401,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             processed.stats.media_preprocess_work_seconds;
         result.prepare.tokenize_seconds    = processed.stats.tokenize_seconds;
         result.identity.rewrite_checkpoint = processed.rewrite_checkpoint;
-        message_boundaries = std::move(processed.message_boundaries);
-        cache_boundaries   = std::move(processed.cache_boundaries);
+        message_boundaries                 = std::move(processed.message_boundaries);
+        cache_boundaries                   = std::move(processed.cache_boundaries);
     } else {
         const fi::RenderedChat rendered = impl_->chat_template.render(
             messages, render_options(options, rendered_markers), control);
@@ -443,8 +422,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         }
         result.token_ids                   = std::move(encoded.input_ids);
         result.identity.rewrite_checkpoint = encoded.rewrite_checkpoint;
-        message_boundaries = std::move(encoded.message_boundaries);
-        cache_boundaries   = std::move(encoded.cache_boundaries);
+        message_boundaries                 = std::move(encoded.message_boundaries);
+        cache_boundaries                   = std::move(encoded.cache_boundaries);
         assign_text_positions(result);
     }
     (void)checked_token_count(result.token_ids.size());

@@ -20,5 +20,11 @@ struct PromptLayout {
 };
 
 [[nodiscard]] PromptLayout inspect_prompt_layout(const text::TemplateOutput& rendered,
-                                                 std::span<const models::frontend::Modality> media);
+                                                 std::span<const models::frontend::Modality> media,
+                                                 std::span<const std::size_t> media_order = {});
+
+// Tagged empty strings mark the start of a segment without changing the rendered prompt.
+[[nodiscard]] std::vector<std::size_t> extract_segment_boundaries(text::TemplateOutput& output,
+                                                                  std::uint32_t control_tag,
+                                                                  std::uint32_t data_tag);
 } // namespace ninfer::models::qwen::frontend

@@ -2,11 +2,10 @@
 
 #include "models/common/frontend/output_session.h"
 #include "models/common/frontend/output_resources.h"
+#include "models/common/qwen/frontend/chat_protocol.h"
 #include "models/common/qwen/frontend/tool_contract.h"
 
 namespace ninfer::models::qwen::frontend {
-
-inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</think>\n\n";
 
 struct PreparedOutput {
     std::shared_ptr<const ToolCallOutputContract> tools;
@@ -19,7 +18,8 @@ struct PreparedOutput {
 class OutputResources {
 public:
     OutputResources(const models::frontend::TextResources& resources,
-                    std::size_t grammar_cache_bytes);
+                    std::size_t grammar_cache_bytes, ChatProtocol protocol);
+    ChatProtocol protocol;
     models::frontend::OutputResources text;
     std::shared_ptr<const models::frontend::ReasoningFormat> normal;
     std::shared_ptr<const models::frontend::ReasoningFormat> constrained;

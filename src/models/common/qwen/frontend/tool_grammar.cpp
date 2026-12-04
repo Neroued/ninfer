@@ -59,7 +59,8 @@ int32_t basic_arguments(xgrammar::GrammarBuilder& builder, const Contract::Tool&
                                    builder.AddRepeatFromExpr("parameter", parameter, 0, -1));
 }
 
-xgrammar::Grammar build(const Contract& contract, const std::optional<OutputConstraint>& body) {
+xgrammar::Grammar build(const Contract& contract, const std::optional<OutputConstraint>& body,
+                        ChatProtocol protocol) {
     std::optional<xgrammar::Grammar> json;
     if (body) json = text::build_json_grammar(*body);
     if (json && contract.tools.empty()) return *json;
@@ -96,12 +97,16 @@ xgrammar::Grammar build(const Contract& contract, const std::optional<OutputCons
             {builder.AddByteString("\n<function=" + tool.name + ">\n"),
              builder.AddRuleRef(parameters), builder.AddByteString("</function>\n</tool_call>")}));
     }
-    const auto call_body = builder.AddRuleWithHint("call_body", builder.AddChoices(choices));
-    const auto next_call = builder.AddSequence(
-        {builder.AddByteString("\n<tool_call>"), builder.AddRuleRef(call_body)});
-    const auto tail  = contract.parallel ? builder.AddRepeatFromExpr("calls", next_call, 0, -1)
-                                         : builder.AddEmptyStr();
-    const auto first = builder.AddRuleWithHint(
+    const auto call_body    = builder.AddRuleWithHint("call_body", builder.AddChoices(choices));
+    const auto with_newline = builder.AddByteString("\n<tool_call>");
+    const auto next_open =
+        protocol == ChatProtocol::Qwen4
+            ? builder.AddChoices({builder.AddByteString(std::string(kToolOpen)), with_newline})
+            : with_newline;
+    const auto next_call = builder.AddSequence({next_open, builder.AddRuleRef(call_body)});
+    const auto tail      = contract.parallel ? builder.AddRepeatFromExpr("calls", next_call, 0, -1)
+                                             : builder.AddEmptyStr();
+    const auto first     = builder.AddRuleWithHint(
         "calls", builder.AddSequence({builder.AddRuleRef(call_body), tail}));
     const auto root =
         (contract.required || body)
@@ -116,10 +121,11 @@ xgrammar::Grammar build(const Contract& contract, const std::optional<OutputCons
 std::unique_ptr<text::GrammarSession>
 compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
                      std::string_view reasoning_close, std::string_view continuation,
-                     const std::optional<OutputConstraint>& body) {
+                     const std::optional<OutputConstraint>& body, ChatProtocol protocol) {
     Json identity{{"qwen_tools", Json::array()},
                   {"required", contract.required},
-                  {"parallel", contract.parallel}};
+                  {"parallel", contract.parallel},
+                  {"protocol", static_cast<int>(protocol)}};
     if (body && !body->choices.empty())
         throw RequestError(RequestErrorKind::InvalidJsonSchema,
                            "JSON constraints do not accept literal alternatives");
@@ -140,7 +146,8 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
         identity["qwen_tools"].push_back(std::move(entry));
     }
     return compiler.compile_model(
-        identity.dump(), [&] { return build(contract, body); }, reasoning_close, continuation,
+        identity.dump(), [&] { return build(contract, body, protocol); }, reasoning_close,
+        continuation,
         contract.tools.empty()
             ? nullptr
             : make_tool_name_constraint(compiler.vocabulary(), reasoning_close, body.has_value()));

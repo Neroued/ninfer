@@ -473,6 +473,17 @@ std::size_t map_expanded_boundary(std::size_t boundary, std::size_t source_size,
     return completed.rendered_end + boundary - completed.source_end;
 }
 
+void order_media_parts(std::vector<ChatPart*>& parts, const RenderedChat& rendered) {
+    if (rendered.media_placeholders.size() != parts.size())
+        throw std::invalid_argument("chat media count does not match rendered placeholders");
+    if (std::is_sorted(rendered.media_placeholders.begin(), rendered.media_placeholders.end(),
+                       [](const auto& a, const auto& b) { return a.item_index < b.item_index; }))
+        return;
+    const auto original = parts;
+    for (std::size_t i = 0; i < parts.size(); ++i)
+        parts[i] = original.at(rendered.media_placeholders[i].item_index);
+}
+
 RenderedChat expand_placeholders(RenderedChat rendered,
                                  const std::vector<models::frontend::VisionItem>& items) {
     if (!rendered.media_token_runs.empty()) {
@@ -490,7 +501,7 @@ RenderedChat expand_placeholders(RenderedChat rendered,
     for (std::size_t index = 0; index < items.size(); ++index) {
         const models::frontend::VisionItem& item   = items[index];
         const MediaPlaceholderByteSpec placeholder = rendered.media_placeholders[index];
-        if (placeholder.item_index != index || placeholder.modality != item.modality) {
+        if (placeholder.modality != item.modality) {
             throw std::invalid_argument("chat media order does not match rendered placeholders");
         }
         const std::string_view needle =
@@ -517,6 +528,8 @@ RenderedChat expand_placeholders(RenderedChat rendered,
         span.begin = map_boundary(span.begin, "literal span");
         span.end   = map_boundary(span.end, "literal span");
     }
+    for (auto& boundary : rendered.segment_boundaries)
+        boundary = map_boundary(boundary, "protocol segment boundary");
     if (rendered.rewrite_checkpoint) {
         rendered.rewrite_checkpoint->offset =
             map_boundary(rendered.rewrite_checkpoint->offset, "rewrite checkpoint");
@@ -532,6 +545,66 @@ RenderedChat expand_placeholders(RenderedChat rendered,
     rendered.media_placeholders.clear();
     rendered.text = std::move(expanded);
     return rendered;
+}
+
+text::BoundaryEncodedText tokenize_rendered(const text::Tokenizer& tokenizer,
+                                            const RenderedChat& rendered,
+                                            std::span<const std::size_t> boundaries,
+                                            std::size_t maximum_tokens) {
+    if (rendered.segment_boundaries.empty())
+        return tokenizer.encode_with_boundaries(
+            rendered.text, boundaries, {.max_tokens = maximum_tokens}, rendered.literal_spans);
+
+    std::vector<std::size_t> ordered;
+    ordered.reserve(boundaries.size());
+    for (std::size_t i = 0; i < boundaries.size(); ++i) ordered.push_back(i);
+    std::sort(ordered.begin(), ordered.end(),
+              [&](auto a, auto b) { return boundaries[a] < boundaries[b]; });
+    if (!ordered.empty() && boundaries[ordered.back()] > rendered.text.size())
+        throw std::out_of_range("Tokenizer byte boundary exceeds input text");
+    text::BoundaryEncodedText result;
+    result.boundaries.resize(boundaries.size());
+    std::size_t begin = 0, request = 0, literal = 0;
+    std::vector<std::size_t> local_boundaries;
+    std::vector<text::ByteSpan> local_literals;
+    const auto append_segment = [&](std::size_t end) {
+        local_boundaries.clear();
+        local_literals.clear();
+        const auto first = request;
+        while (request < ordered.size() && boundaries[ordered[request]] <= end)
+            local_boundaries.push_back(boundaries[ordered[request++]] - begin);
+        while (literal < rendered.literal_spans.size() &&
+               rendered.literal_spans[literal].end <= begin)
+            ++literal;
+        for (auto i = literal; i < rendered.literal_spans.size(); ++i) {
+            const auto span = rendered.literal_spans[i];
+            if (span.begin >= end) break;
+            local_literals.push_back(
+                {std::max(begin, span.begin) - begin, std::min(end, span.end) - begin});
+        }
+        const auto base     = result.input_ids.size();
+        const bool ordinary = local_literals.size() == 1 && local_literals.front().begin == 0 &&
+                              local_literals.front().end == end - begin;
+        auto segment = tokenizer.encode_with_boundaries(
+            std::string_view(rendered.text).substr(begin, end - begin), local_boundaries,
+            {.parse_added_tokens = !ordinary, .max_tokens = maximum_tokens - base},
+            ordinary ? std::span<const text::ByteSpan>{} : std::span(local_literals));
+        result.input_ids.insert(result.input_ids.end(), segment.input_ids.begin(),
+                                segment.input_ids.end());
+        if (result.input_ids.size() == maximum_tokens) return false;
+        for (std::size_t i = 0; i < local_boundaries.size(); ++i) {
+            auto frontier = segment.boundaries[i];
+            if (frontier.exact_frontier) *frontier.exact_frontier += base;
+            frontier.stable_frontier += base;
+            result.boundaries[ordered[first + i]] = frontier;
+        }
+        begin = end;
+        return true;
+    };
+    for (const auto end : rendered.segment_boundaries)
+        if (!append_segment(end)) return result;
+    (void)append_segment(rendered.text.size());
+    return result;
 }
 
 void add_budget(PreprocessStats& stats, const models::frontend::VisionItem& item) {
@@ -697,9 +770,8 @@ EncodedChat encode_rendered_chat(const text::Tokenizer& tokenizer, const Rendere
         byte_boundaries.push_back(run.bytes.end);
     }
 
-    text::BoundaryEncodedText tokenized = tokenizer.encode_with_boundaries(
-        rendered.text, byte_boundaries, text::EncodeOptions{.max_tokens = maximum_tokens},
-        rendered.literal_spans);
+    text::BoundaryEncodedText tokenized =
+        tokenize_rendered(tokenizer, rendered, byte_boundaries, maximum_tokens);
     encoded.input_ids = std::move(tokenized.input_ids);
     if (encoded.input_ids.size() == maximum_tokens) { return encoded; }
     std::size_t boundary_index = 0;
@@ -798,9 +870,10 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
                                     ChatRenderOptions render_options,
                                     const PreparationControl& control) const {
     models::frontend::check_preparation_control(control);
-    const std::vector<ChatPart*> parts = media_parts(messages);
+    auto parts = media_parts(messages);
     (void)validate_media_inputs(parts, options_);
     RenderedChat rendered = chat_template_.render(messages, std::move(render_options), control);
+    order_media_parts(parts, rendered);
     models::frontend::MediaPreparationPermit request_permit =
         media_cache_->acquire_request(control);
     const media::decode::Policy policy{
@@ -841,9 +914,10 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                                   const PreparationControl& control,
                                   std::size_t maximum_prompt_tokens) const {
     models::frontend::check_preparation_control(control);
-    const std::vector<ChatPart*> parts = media_parts(messages);
-    const std::size_t media_bytes      = validate_media_inputs(parts, options_);
+    auto parts                    = media_parts(messages);
+    const std::size_t media_bytes = validate_media_inputs(parts, options_);
     RenderedChat rendered = chat_template_.render(messages, std::move(render_options), control);
+    order_media_parts(parts, rendered);
     const std::size_t encode_limit =
         maximum_prompt_tokens == std::numeric_limits<std::size_t>::max()
             ? maximum_prompt_tokens
@@ -852,11 +926,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     if (maximum_prompt_tokens != std::numeric_limits<std::size_t>::max()) {
         const auto preliminary_started = Clock::now();
         const std::size_t preliminary_tokens =
-            tokenizer_
-                .encode_with_boundaries(rendered.text, {},
-                                        text::EncodeOptions{.max_tokens = encode_limit},
-                                        rendered.literal_spans)
-                .input_ids.size();
+            tokenize_rendered(tokenizer_, rendered, {}, encode_limit).input_ids.size();
         preliminary_tokenize_seconds =
             std::chrono::duration<double>(Clock::now() - preliminary_started).count();
         models::frontend::check_preparation_control(control, "tokenization");
@@ -1000,14 +1070,14 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                              runtime::context_length_error_message(encoded.input_ids.size(),
                                                                    maximum_prompt_tokens, true));
     }
-    output.enable_thinking             = rendered.enable_thinking;
-    output.starts_in_reasoning         = rendered.starts_in_reasoning;
-    output.continuation_content        = rendered.continuation_content;
-    output.input_ids                   = std::move(encoded.input_ids);
-    output.rewrite_checkpoint          = encoded.rewrite_checkpoint;
-    output.message_boundaries          = std::move(encoded.message_boundaries);
-    output.cache_boundaries            = std::move(encoded.cache_boundaries);
-    stats.prompt_tokens                = output.input_ids.size();
+    output.enable_thinking      = rendered.enable_thinking;
+    output.starts_in_reasoning  = rendered.starts_in_reasoning;
+    output.continuation_content = rendered.continuation_content;
+    output.input_ids            = std::move(encoded.input_ids);
+    output.rewrite_checkpoint   = encoded.rewrite_checkpoint;
+    output.message_boundaries   = std::move(encoded.message_boundaries);
+    output.cache_boundaries     = std::move(encoded.cache_boundaries);
+    stats.prompt_tokens         = output.input_ids.size();
     enforce_media_resource_limits(stats, options_);
 
     stats.media_cache_hits              = cache_stats.hits;

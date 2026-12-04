@@ -44,6 +44,8 @@ struct DecodedTokenView {
 struct TokenizerResources {
     std::string_view tokenizer_json;
     std::string_view tokenizer_config_json;
+    // Preserve added-token encoding while exposing model framing to byte decoders.
+    std::span<const std::string_view> visible_added_tokens = {};
 };
 
 struct BpeMergeRule {

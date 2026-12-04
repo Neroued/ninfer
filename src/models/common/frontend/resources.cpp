@@ -28,9 +28,10 @@ std::vector<TokenId> parse_stop_tokens(std::string_view generation_config,
     return stops;
 }
 
-void parse_text_resources(TextResources& resources, std::uint32_t embedding_rows) {
-    auto tokenizer = std::make_shared<const text::Tokenizer>(
-        text::TokenizerResources{resources.tokenizer_json, resources.tokenizer_config_json});
+void parse_text_resources(TextResources& resources, std::uint32_t embedding_rows,
+                          std::span<const std::string_view> visible_added_tokens) {
+    auto tokenizer   = std::make_shared<const text::Tokenizer>(text::TokenizerResources{
+        resources.tokenizer_json, resources.tokenizer_config_json, visible_added_tokens});
     const auto count = tokenizer->vocab_size();
     if (!count || count > embedding_rows || !tokenizer->has_exact_token_domain(count))
         throw artifact::ArtifactError(

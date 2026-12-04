@@ -8,6 +8,7 @@ ninfer_add_test(ninfer_sequence_parallel_test
 
 ninfer_add_test(ninfer_qwen_frontend_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/qwen/test_frontend.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/qwen/test_qwen4_frontend.cpp"
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_control ninfer_core ninfer::json)
 

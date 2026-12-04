@@ -30,8 +30,8 @@ python3 -m tools.convert \
 
 `--components` defaults to `text`. Include only the optional components you want to distribute.
 `--proposal` adds the architecture's optimized proposal head. Qwen3.5-based models use the
-repository's token ranking and default to a 131,072-row shortlist; Qwen4Exp and GLM5Next keep the
-complete vocabulary and quantize an additional Q4 A16 head. The ordinary target output head is retained.
+repository's token ranking and default to a 131,072-row shortlist; Qwen4 (Qwen4-35B-A3B and Flash Next)
+and GLM5Next keep the complete vocabulary and quantize an additional Q4 A16 head. The ordinary target output head is retained.
 
 The built-in recipes are ordinary Python functions in
 [`official_recipes.py`](../tools/convert/official_recipes.py):
@@ -44,6 +44,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
 | `qwen3_8_flash_next` | Q8 main projections, NVIDIA NVFP4 experts, block-FP8 MTP experts, NF4 PLE, BF16 auxiliary projections/Vision | `nvidia` |
+| `qwen4_35b_a3b` / `qwen4_35b_a3b_a16` | Calibrated NVFP4 routed experts (`AllowA4` / `A16Only`), row-scaled FP8 linear/shared/vocabulary, NF4 PLE, Q4/Q5/Q6/Q8 Vision, Q4 full-vocab proposal head | None (BF16 primary source; offline W4A4 activation calibration optional via `qwen4_35b_a3b_a16` → calibrate) |
 | `glm5next` | NVIDIA NVFP4 Main experts/dense MLP, Q8 KDA and MLA output/shared projections, block-FP8 MTP experts; BF16 Main head, embedding and Vision | None; NVIDIA checkpoint is the primary source |
 | `glm5next_fp4_local` | Native multiplier NVFP4/CSF, MXFP8 and block-FP8 with FP32 scales; retained floating-point parameters | None; NVIDIA FP4 Local checkpoint is the primary source |
 | `inkling2` | Native `nvfp4_mul` (layers 0–19) and `mxfp8` (layers 20–23) routed MoE experts; BF16/FP32 backbone, PE-Lang Vision and 3-layer DSpark | None (`mtp.safetensors` from `--model` or `--source dspark=PATH`) |
@@ -101,7 +102,33 @@ DFlash/DFlash2 and indexed proposal execution are unsupported for Qwen4Exp.
 The recipe keeps imported NVFP4/block-FP8 codes and calibration values. PLE is converted from the
 BF16 source to NF4 with bounded batches. The complete recipe, including the optimized head,
 is written as a multi-part artifact.
-See the [Qwen4Exp architecture reference](maintainer/qwen4_exp-model.md) for its representation choices.
+See the [Qwen4 architecture reference](maintainer/qwen4_exp-model.md) for its representation choices.
+
+### Qwen4-35B-A3B
+
+The unified Qwen4 adapter converts `Qwen/Qwen4-35B-A3B` directly from the BF16 Hugging Face
+checkpoint into a single ~31.5 GiB v3 artifact containing Text, Vision, native 1-layer MTP, and the
+optimized full-vocabulary Q4 proposal head:
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen4-35B-A3B \
+  --recipe qwen4_35b_a3b_a16 \
+  --components text,vision,mtp \
+  --proposal \
+  --name Qwen4-35B-A3B \
+  --out models/qwen4_35b_a3b.ninfer
+```
+
+`qwen4_35b_a3b` marks the 40 Main + 1 MTP routed MoE expert banks (`nvfp4`, `g16_fp64_exhaustive_e4m3fn_v1`)
+with `AllowA4` for Blackwell W4A4 execution once offline activation calibration objects are attached;
+`qwen4_35b_a3b_a16` produces the same encoded weights with `A16Only` before calibration. Linear
+projections, shared experts, token embedding, and the Main output head use row-scaled FP8
+(`fp8_e4m3fn_row_bf16`); the 10M-row n-gram PLE table uses paged NF4 (`nf4_g16_e4m3fn`, ~10.7 GiB in
+Host RAM); `--proposal` adds an extra full-vocabulary Q4 A16 draft head without modifying the FP8
+Main head. The adapter defaults to the maintained [`qwen4.jinja`](../tools/chat_templates/qwen4.jinja)
+chat template. See the [Qwen4 architecture reference](maintainer/qwen4_exp-model.md) for layout and
+placement details.
 
 ### GLM-5.3-Flash
 
@@ -507,8 +534,9 @@ checks divisor consistency within that matrix; block-FP8 writes complete 128-row
 
 Text includes `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` and
 `generation_config.json`. Vision adds the processor resources used by that architecture. Resources come from
-`--model`, except that Qwen4Exp defaults to the maintained Flash Next chat template.
-`--resource ROLE=PATH` replaces a selected resource:
+`--model`, except that Qwen4 defaults to [`qwen4.jinja`](../tools/chat_templates/qwen4.jinja) for
+Qwen4-35B-A3B and [`qwen3_8_flash_next.jinja`](../tools/chat_templates/qwen3_8_flash_next.jinja)
+for Flash Next. `--resource ROLE=PATH` replaces a selected resource:
 
 ```text
 --resource chat_template.jinja=/path/to/chat_template.jinja
@@ -521,6 +549,7 @@ The official conversion examples select these maintained templates:
 | Qwen3.6 Dense/MoE | [qwen3_6.jinja](../tools/chat_templates/qwen3_6.jinja) | thinking on; closed-turn reasoning omitted |
 | Qwen3.8 27B | [qwen3_8.jinja](../tools/chat_templates/qwen3_8.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
 | Qwen3.8 Flash Next | [qwen3_8_flash_next.jinja](../tools/chat_templates/qwen3_8_flash_next.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
+| Qwen4-35B-A3B | [qwen4.jinja](../tools/chat_templates/qwen4.jinja) | thinking on; effort `high`; `preserve_thinking=true`; `off`/`low`/`high`/`xhigh` (`none`→`off`, `minimal`→`low`, `medium`→`high`, `max`→`xhigh`) |
 | GLM-5.3-Flash | Primary checkpoint template | thinking enabled; effort and history defaults from that template |
 | Inkling-2-Mini | Primary checkpoint template | thinking on; effort `high` (`0.9`); closed-turn reasoning retained |
 

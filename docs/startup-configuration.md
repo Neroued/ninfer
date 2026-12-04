@@ -85,9 +85,10 @@ are not opened.
 | `engine.kv_dtype` | `--kv-dtype` | `bf16/int8/fp8/nvfp4/k8v4` / `bf16` | Runtime KV representation; GLM latent KV and Inkling2 full-attention KV support BF16 and FP8 |
 | `engine.swa_kv_dtype` | `--swa-kv-dtype` | `bf16/fp8` / `bf16` | Runtime sliding-window attention KV representation (Inkling2) |
 | `engine.linear_state_dtype` | `--linear-state-dtype` | `fp32/bf16` / `fp32` | Runtime linear-attention (GDN/KDA) recurrent state representation; conv history stays BF16 |
+| `engine.ple_placement` | `--ple-placement` | `auto/host/disk` / `auto` | Qwen4 PLE table placement: `auto` prefers Device when resident weights fit, then Host RAM, then Disk |
 | `engine.context_capacity` | `--context-capacity` | Positive bytes or `auto` / `auto` | Shared Device KV/State capacity per rank |
 | `engine.memory_headroom` | `--memory-headroom` | Nonnegative bytes / `512MiB` | Per-rank startup planning allowance; `0B` adds no headroom |
-| `engine.prefill_chunk` | `--prefill-chunk` | Positive multiple of 128 or `default` | Qwen4Exp, GLM5Next, Inkling2 and CPU expert offload default to 4096; other paths to 1024; bounded by max context |
+| `engine.prefill_chunk` | `--prefill-chunk` | Positive multiple of 128 or `default` | Qwen4 (Qwen4-35B-A3B and Flash Next), GLM5Next, Inkling2 and CPU expert offload default to 4096; other paths to 1024; bounded by max context |
 | `engine.cuda_graph` | `--cuda-graph` / `--no-cuda-graph` | bool / true | CUDA Graph decode; prefill and Vision encoding remain eager |
 | `engine.max_concurrency` | `--max-concurrency` | positive integer / 1 | Maximum resident request lanes across the deployment; startup checks the required resources |
 | `engine.max_pending_requests` | `--max-pending-requests` | Positive uint32 / 16 | Additional waiting requests |

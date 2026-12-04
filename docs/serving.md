@@ -362,9 +362,13 @@ post-close model token, preparation is rejected with HTTP 400 code
 `thinking_budget_capacity_insufficient` rather than partially inserting control. The server does
 not promise that the model will emit nonempty content or a tool call after the marker.
 
-For Chat Completions, `reasoning_effort: "none"` requests disabled thinking on Qwen and Inkling-2-Mini. GLM rejects
-disabled thinking and accepts only `low`, `high` and `max`. Other effort values depend on the
-selected template; see the [model table](cli.md#thinking-and-sampling).
+For Chat Completions, `reasoning_effort: "none"` (or `chat_template_kwargs.reasoning_effort: "off"`
+for Qwen4) requests disabled thinking on Qwen and Inkling-2-Mini. When sampling fields are omitted,
+Qwen4 automatically selects its official thinking preset (`T=1.0, top_p=0.95, top_k=20,
+presence_penalty=0.0`) when thinking is active and its non-thinking preset (`T=0.7, top_p=0.80,
+top_k=20, presence_penalty=1.5`) when thinking is disabled. GLM rejects disabled thinking and
+accepts only `low`, `high` and `max`. Other effort values depend on the selected template; see the
+[model table](cli.md#thinking-and-sampling).
 Conflicting explicit `enable_thinking` and effort values return `conflicting_template_option`.
 
 `preserve_thinking` controls reasoning retention according to the selected template. Request

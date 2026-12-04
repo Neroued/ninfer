@@ -1,9 +1,10 @@
-# Qwen4Exp 架构
+# Qwen4 架构（Qwen4-35B-A3B / Qwen3.8-Flash-Next）
 
-Qwen3.8-Flash-Next 使用 Qwen4Exp：GDN/QSA、四路 Gated Residual、MoE 与 PLE 的组合。
-实例维度来自 config，逻辑权重来自绑定；不根据 checkpoint 名称选择另一套层实现。
-主要入口为 [config](../../src/models/qwen4_exp/config.cpp)、
-[load](../../src/models/qwen4_exp/load/)和 [execution](../../src/models/qwen4_exp/execution/)。
+Qwen4-35B-A3B 与 Qwen3.8-Flash-Next（兼容历史 `Qwen4Exp` 制品）共用统一 Qwen4 架构：GDN/QSA、
+四路 Gated Residual（HC）、MoE 与可选 PLE 的组合。实例维度来自 config，逻辑权重来自绑定；
+不根据 checkpoint 名称选择另一套层实现。
+主要入口为 [config](../../src/models/qwen4/config.cpp)、
+[load](../../src/models/qwen4/load/)和 [execution](../../src/models/qwen4/execution/)。
 
 ## 主干与状态
 
@@ -16,7 +17,8 @@ embedding / Vision features → 四路 residual
 
 PLE 在配置指定层的 attention HC 前加入。HC 的 streams 是特征轴，不增加 GDN、QSA 或 MoE
 的 token 数。Final mixer 的 sample hidden 与 mixer 前的四流 residual 是不同结果，
-MTP conditioning 使用后者。
+MTP conditioning 使用后者，并在进入 MTP stem `fc_hidden` 前对其完整 `4*H` 宽度执行全局
+`ops::rmsnorm`（`pre_fc_norm_hidden`）。
 
 GDN 从 HC 输入形成 QKVZ 和 controls。Q/K/V 经过因果卷积与 SiLU，Z 绕过卷积；
 递推输出经过直接 gamma 的 head norm 和 `sigmoid(Z)`，再投影回 hidden。
@@ -31,8 +33,21 @@ Raw token 账本与模型前沿归 Session。具体恢复、共享和分配沿�
 
 ## 权重选择与合并
 
-Flash Next recipe 采用以下主要取舍；精确参数映射由
-[converter](../../tools/convert/qwen4_exp.py)维护。
+精确参数映射由 [converter](../../tools/convert/qwen4.py) 与
+[official_recipes.py](../../tools/convert/official_recipes.py) 维护。两个正式 recipe 的主要取舍：
+
+### Qwen4-35B-A3B（`qwen4_35b_a3b`）
+
+| 角色 | 选择 |
+|---|---|
+| Main 与 MTP routed experts（40 + 1 层，E=256, K=8, I=512） | NVFP4（`batched_block_scale_k16_m128x4_v1`）+ 离线激活校准（82 组），允许 A4 |
+| GDN / QSA / HC / Shared Expert / MTP 线性投影、Token Embedding、Main Head | 行缩放 FP8（`fp8_e4m3fn_row_bf16`），线性投影允许 A8 |
+| GDN `a/b` 控制投影、Router、Norms、卷积 tap | BF16 / FP32 保留精度 |
+| Vision（27 层 ViT） | Q4/Q5/Q6/Q8/BF16 混合精度（~0.26 GiB） |
+| PLE table（10M 行 × 2048 维，128 分片） | NF4（`row_paged_g16_4k_v1`，约 10.7 GiB 驻留 Host RAM） |
+| Optimized MTP head | 额外生成完整词表 Q4 A16，Main FP8 head 保持不变 |
+
+### Qwen3.8-Flash-Next（`qwen3_8_flash_next`）
 
 | 角色 | 选择 |
 |---|---|
@@ -47,10 +62,10 @@ Offset norm 保留源 offset words，`1+w` 与 HC 缩放不提前折入低精度
 GDN/PLE convolution 转为 tap 外、channel 连续的布局，保持 tap 时间次序。
 NVFP4 weight divisor 与 activation divisor 分属权重和 Use，见[权重与加载](weights-and-loading.md)。
 
-合并投影保留逻辑角色。Main QSA 的不同表示分开；MTP 的 K、V、index-K 放在同一个 BF16 parent
-的连续前缀，随后才是 Q、gate、index-Q。完整投影与 history-only 计算共享权重，避免补齐历史时
-多次小 Linear。TP 先按角色切片再合并，不能把整个 QKV 类 parent 简单对半截断。
-LinearSplit 直接写各段连续输出，模型不重复整理这些投影结果。
+合并投影保留逻辑角色。Main QSA 支持按表示分开（Flash Next）或单 parent 融合（Qwen4-35B-A3B FP8
+按 `key_value_index_key_query_output_gate_index_query` 排列）；MTP 的 K、V、index-K 放在连续前缀，
+完整投影与 history-only 计算共享权重，避免补齐历史时多次小 Linear。TP 先按角色切片再合并，不能把整个
+QKV 类 parent 简单对半截断。LinearSplit 直接写各段连续输出，模型不重复整理这些投影结果。
 
 ## PLE
 
@@ -58,15 +73,17 @@ PLE 根据 raw token 的二、三元组 hash 查表，组合 lookup embedding，
 带 dilation 的卷积作用于 residual。视觉特征不替换 hash 输入的 token IDs。
 Lookup、投影和卷积有各自表示与历史合同，表的驻留位置不改变 Main 的消费语义。
 
-磁盘路径从 V3 NF4 表按行读取，使用有界行缓存和准备/上传槽；输入已知部分可以增量准备，
-计算消费稳定的 embedding 与就绪依赖。上传槽直到最后 GPU 消费者结束才复用。
+运行时支持三种表驻留方式（由 `--ple-placement auto|host|disk` 控制）：
+- **Device 路径**：双机 Spark 等显存充裕场景按分片驻留 Device，各 rank lookup 后合并精确 words。
+- **Host RAM 路径**：单卡 RTX 5090 运行 Qwen4-35B-A3B 时，`auto` 自动将约 10.7 GiB 的 NF4 PLE 表驻留
+  主机内存，使用低延迟 CPU/AVX 查表与固定槽位异步上传至 GPU，完全避免 MoE 专家卸载或磁盘随机读瓶颈。
+- **Disk 路径**：单机 Spark 运行 Flash Next 或内存受限时，从 V3 NF4 表按行读取，使用有界行缓存和准备/上传槽。
 
-双机 Device 路径按表 shards 放置，各 rank lookup 后合并精确 words，再执行复制的 PLE 计算。
-数据生产可与前序计算重叠；Main 抓图不按磁盘或 Device 来源任意切碎。
+数据生产可与前序计算重叠；Main 抓图不按 Host/Disk/Device 来源任意切碎。
 PLE 缓存不属于请求 State，只有卷积历史和真实 token 前沿参与恢复。
 
-实现入口：[PLE](../../src/models/qwen4_exp/ple/)、
-[Device lookup 组合](../../src/models/qwen4_exp/program/device_ple.cpp)。
+实现入口：[PLE](../../src/models/qwen4/ple/)、
+[Device lookup 组合](../../src/models/qwen4/program/device_ple.cpp)。
 
 ## 并行与放置
 
@@ -85,25 +102,26 @@ intermediate 同时切分，block-FP8 必要时保值 refine。共享专家只�
 
 Router/Indexer 的复制决策使用一致的输入与计算条件；模型需要共同的离散结果，不能用单个
 Op 的近似精度容限替代一致性要求。具体切片、expert 映射与通信由
-[ParallelPlan](../../src/models/qwen4_exp/parallel/plan.cpp)维护。
+[ParallelPlan](../../src/models/qwen4/parallel/plan.cpp)维护。
 
-RTX 5090 还可通过[expert cache](expert-weight-cache.md)执行 Main experts 的 CPU/GPU 混合路径。
+RTX 5090 运行 Qwen4-35B-A3B 时全部 Main/MTP/Vision 权重（~20.5 GiB）直接常驻显存，仅 PLE 驻留 Host RAM；
+运行超大模型（Flash Next）时仍可通过[expert cache](expert-weight-cache.md)执行 Main experts 的 CPU/GPU 混合路径。
 Spark 使用 GPU 计算；Context 每 rank 持有本地 State/KV，普通 TP histories 构成完整共同恢复点。
 
 ## MTP、Vision 与 Graph
 
 MTP 使用私有 HC/QSA/MoE 层，与 Main 共享 embedding，默认共享 Main head；optimized 时只改变
-其 draft head 绑定。Conditioning 为 Main 四流 residual，stem 保持这一特征关系。
+其 draft head 绑定。Conditioning 为 Main 四流 residual，经全局 `4*H` RMSNorm 后进入 stem。
 稳定前沿、首步采用和真实 conditioning 的 history repair 见[Speculative 执行](speculative-decoding.md)。
 
 Vision 复用 Qwen tower 与 MRoPE 输入机制。编码 features 与 prefill 窗口按真实媒体 spans 交接，
 状态与前缀身份同时包含媒体和位置。资源机制见[Frontend](frontend.md)。
 
-Resident decode 捕获连续设备主体，QSA 按 `ContextBucket` 在扁平图内更新局部 kernel 参数切片。
-普通/MTP 的决定与最终状态采用保留各自依赖边界。Offload 保留 CPU expert 所需交接，
-Prefill、Replay 与 Vision encoder 使用 eager。纯文本多请求 Prefill 在 eager 路径上沿
+Resident decode 捕获连续设备主体，QSA 按 `ContextBucket` 在扁平图内更新局部 kernel 参数切片（RTX 5090
+单机支持最高 256 槽位 bucket patch）。普通/MTP 的决定与最终状态采用保留各自依赖边界。Offload 保留 CPU
+expert 所需交接，Prefill、Replay 与 Vision encoder 使用 eager。纯文本多请求 Prefill 在 eager 路径上沿
 GDN、因果卷积、Host/Device PLE（`ngram_embedding_lookup` / `ple_conv` / `ple_state_extract`）、
 QSA（`prepare_update` / `indexer` / `sparse_gqa`）与 MTP 历史补齐（`qsa_prepare_kv_update`）全链路执行原生 ragged 打包，
 末尾以 `scatter_ragged_last_columns` 与 `ops::gather` 完成 `sample_hidden` 写回及批量采样汇聚。
-图目录和节点选择属于 [Program](../../src/models/qwen4_exp/program/)，
+图目录和节点选择属于 [Program](../../src/models/qwen4/program/)，
 不在文档维护 executable 数量或逐 shape 的分派表。

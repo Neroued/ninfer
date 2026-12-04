@@ -111,6 +111,7 @@ The maintained templates and model frontends have these behaviors:
 | Qwen3.6 Dense/MoE | On by default; can be disabled | No effort-specific prompt in the maintained template |
 | Qwen3.8-27B | On by default; can be disabled | `low`, `medium`, `xhigh` (default) |
 | Qwen3.8-Flash-Next | On by default; can be disabled | `low`, `medium`, `xhigh` (default); `minimal` maps to low, `high`/`max` to xhigh |
+| Qwen4-35B-A3B | On by default; can be disabled | `off`, `low`, `high` (default), `xhigh`; `none` maps to `off`, `minimal` to `low`, `medium` to `high`, `max` to `xhigh` |
 | GLM-5.3-Flash | Always enabled | `low`, `high`, `max`; default comes from the artifact template |
 | Inkling-2-Mini | On by default; can be disabled | `none` (0.0), `minimal` (0.1), `low` (0.2), `medium` (0.7), `high` (0.9, default), `xhigh`/`max` (0.99); HTTP kwargs also accept numeric `[0.0, 0.99]` |
 
@@ -229,8 +230,8 @@ Select a backend at startup; its weights must be present in the artifact:
 
 `--proposal-head full` uses the artifact's full head in its stored representation;
 `optimized` selects additional conversion-time weights.
-Qwen3.5-family optimized heads use a selected vocabulary. Flash Next and GLM use an additional
-full-vocabulary Q4 A16 head, keeping the main head unchanged. Inkling-2-Mini DSpark uses
+Qwen3.5-family optimized heads use a selected vocabulary. Qwen4 (Qwen4-35B-A3B and Flash Next)
+and GLM use an additional full-vocabulary Q4 A16 head, keeping the main head unchanged. Inkling-2-Mini DSpark uses
 `--proposal-head full`. The artifact must contain the selected
 head. Only one backend is active per Engine; `--spec none` disables speculation.
 
@@ -271,12 +272,17 @@ and rendered prompt mode. The current official models use:
 | Qwen3.8-27B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 | Qwen3.6-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `1.5` |
 | Qwen3.6-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
+| Qwen4-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
+| Qwen4-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 
-Frequency penalty is `0` in these Qwen3.5-family presets. Task-specific profiles such as Qwen's
-precise-coding profile use explicit sampling overrides.
+Frequency penalty is `0` in these Qwen3.5 and Qwen4 presets. Qwen4 reads its thinking preset from
+the artifact's `generation_config.json` and automatically switches to the non-thinking preset when
+thinking is disabled (`--no-thinking` or `--reasoning-effort none`). Task-specific profiles such as
+Qwen's precise-coding profile use explicit sampling overrides.
 
-Flash Next, GLM and Inkling-2-Mini read their sampling defaults from the artifact's `generation_config.json`.
-Explicit sampling flags override these values; GLM retains its thinking-only prompt mode.
+Flash Next (legacy Qwen4 protocol), GLM and Inkling-2-Mini read their sampling defaults from the
+artifact's `generation_config.json`. Explicit sampling flags override these values; GLM retains its
+thinking-only prompt mode.
 
 Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions. Use
 `--raw-output` to expose the frontend's raw output stream and `--print-token-ids` to include
@@ -311,7 +317,10 @@ NINFER_VRAM_BUDGET_MIB=16384 ./build/rtx5090-release/apps/ninfer out/qwen3_6_35b
 Flash Next's conversion recipe needs approximately 63.3 GiB of Host Main-expert backing on this
 path, plus other runtime/system memory. Its NF4 PLE rows are read from the artifact on disk.
 On one Spark, experts are GPU resident and PLE remains disk-backed; on two Sparks, the PLE table is
-sharded across Device memory. These placements are selected by the model deployment.
+sharded across Device memory. Qwen4-35B-A3B keeps all Text, Vision, MTP, and proposal weights
+resident in RTX 5090 VRAM (~20.5 GiB total) without MoE expert offload, and places its 10.7 GiB NF4
+PLE table in Host RAM by default (`--ple-placement auto`, with `host` or `disk` overrides). These
+placements are selected by the model deployment.
 
 The default prefill chunk is listed in [startup configuration](startup-configuration.md#model-and-execution).
 Use a positive multiple of 128 to choose it explicitly. The Host context-cache budget is separate

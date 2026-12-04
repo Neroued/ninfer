@@ -70,7 +70,7 @@ saved conditioning = Main 在 F-1 的真实特征
 ```
 
 MTP ordinal p 配对 Main 特征 `H[p]` 与 token `x[p+1]`；递归 draft 的后续步骤才使用预测层自身
-hidden。Main conditioning 的具体表示由模型决定：Qwen3.5/GLM 使用最终 hidden，Qwen4Exp 使用
+hidden。Main conditioning 的具体表示由模型决定：Qwen3.5/GLM 使用最终 hidden，Qwen4 使用
 final HC mixer 前的四流 residual。媒体 embedding 的配对规则也归模型。
 
 每轮从 canonical 状态执行 Draft → Verify → Decision → Commit。首步使用真实 conditioning，

@@ -93,6 +93,6 @@ Host 入队、网络推进与设备完成分别处理，后续工作按实际 st
 权重分片后的普通 Linear/MoE 贡献遵循既有输出数值合同，分布式层不统一强制 FP32。
 Router、selection 和 token 决策需要共同离散结果时，由模型保证生产方式与消费一致。
 
-模型放置见 [Qwen4Exp](qwen4_exp-model.md#并行与放置)和
+模型放置见 [Qwen4](qwen4_exp-model.md#并行与放置)和
 [GLM5Next](glm5next-model.md#并行与放置)；通信代码见
 [distributed](../../src/distributed/)和[collective Op](../../include/ninfer/ops/collective.h)。

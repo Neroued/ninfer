@@ -141,7 +141,10 @@ public:
     std::deque<rt::ExecutionEvent<glm::ExecutionTypes>> events;
     rt::ExecutionPool pool{{1, 1}};
     std::uint64_t next      = 0;
-    std::size_t peer_copies = 0;
+    std::size_t peer_copies      = 0;
+    std::size_t decode_steps     = 0;
+    std::size_t decode_rows      = 0;
+    std::size_t max_decode_batch = 0;
     bool failure            = false;
     std::atomic<bool> hold_poll{false};
     std::atomic<bool> fail_poll{false};
@@ -231,6 +234,11 @@ public:
                         r.target_top1_probability = 0.75f;
                 }
                 result.rows.push_back(std::move(r));
+            }
+            if (forward && forward->kind == glm::ForwardKind::Ordinary) {
+                ++decode_steps;
+                decode_rows += rows.size();
+                max_decode_batch = std::max<std::size_t>(max_decode_batch, rows.size());
             }
             if (forward && forward->kind == glm::ForwardKind::Replay && replay_submitted)
                 replay_submitted();
@@ -1933,6 +1941,85 @@ void cancelled_prefix_statistics(std::shared_ptr<const glm::ModelDefinition> def
             "cancelled prefill retained execution resources");
 }
 
+void non_owner_cold_cache_reclaim_under_pressure(
+    std::shared_ptr<const glm::ModelDefinition> definition) {
+    // Tight 4-page pool with prefix caching enabled: a request captures a reusable checkpoint
+    // before pressure starts, then finishes under active pressure so its pages become cold
+    // cached_bytes while free pages remain scarce. Non-owner resident decode must be able to
+    // reclaim that cold cache via OptionalWrite and stay co-batched with the progress owner.
+    auto p = plan(*definition, true);
+    Fixture f(definition, std::move(p));
+
+    struct Instance {
+        using ModelContract = glm::RuntimeTypes;
+        glm::Frontend& frontend;
+        Executor* executor;
+        glm::Session* session;
+    } instance{f.frontend, &f.executor, &f.session};
+
+    EngineOptions options;
+    options.max_context           = 256;
+    options.max_concurrency       = 3;
+    options.context_cache.enabled = true;
+    f.executor.unit_time_ns       = 200'000'000;
+    f.executor.defer_binding      = 3;
+    f.executor.hold_poll          = true;
+    rt::EngineCore<Instance> engine(instance, options, {});
+
+    auto make_request = [](unsigned output_tokens, bool cache) {
+        rt::ResolvedRequestOptions r;
+        r.execution.requested_output_tokens = output_tokens;
+        r.execution.allow_prefix_reuse      = cache;
+        r.output.raw                        = true;
+        r.stop.include_model_defaults       = false;
+        return r;
+    };
+
+    using Submission = decltype(engine)::Submission;
+    std::array<Submission, 3> submitted;
+    // Row 0 (64 tok, cache on, short decode): captures a 1-page prefix, triggers pressure
+    // against row 2, then finishes and leaves a 1-page cold cached checkpoint in Device memory.
+    // Row 1 (64 tok -> 2 pages) & Row 2 (96 tok -> stays on 2 pages for 32 decode steps):
+    // both fit simultaneously in 4 pages once non-owner reclaims row 0's cold cache.
+    const std::array<unsigned, 3> lengths{64U, 64U, 96U};
+    const std::array<unsigned, 3> outputs{4U, 40U, 40U};
+    const std::array<bool, 3> caches{true, false, false};
+    for (unsigned row = 0; row < submitted.size(); ++row) {
+        auto prompt = f.frontend.prepare_tokens(std::vector<TokenId>(lengths[row], row), true);
+        const auto summary = prompt.summary();
+        submitted[row] =
+            engine.submit(std::move(prompt), summary, 0, make_request(outputs[row], caches[row]),
+                          OutputConsumerMode::Aggregate, {});
+    }
+    f.executor.hold_poll = false;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::array<GenerationResult, 3> results;
+    std::array<std::exception_ptr, 3> errors;
+    std::array<std::jthread, 3> consumers;
+    for (unsigned row = 0; row < submitted.size(); ++row)
+        consumers[row] = std::jthread([&, row] {
+            try {
+                results[row] = submitted[row].wait(
+                    nullptr,
+                    CancellationView([&] { return std::chrono::steady_clock::now() >= deadline; }));
+            } catch (...) { errors[row] = std::current_exception(); }
+        });
+    for (auto& consumer : consumers) consumer.join();
+    for (auto error : errors)
+        if (error) std::rethrow_exception(error);
+    for (unsigned row = 0; row < results.size(); ++row)
+        require(results[row].finish_reason == FinishReason::OutputLimit &&
+                    results[row].generated_token_ids.size() == outputs[row],
+                "pressure request with cold cache did not complete");
+    const auto snapshot = engine.snapshot().runtime;
+    require(snapshot.preemptions != 0, "cold-cache pressure test did not enter pressure");
+    require(f.executor.max_decode_batch >= 2 && f.executor.decode_rows > f.executor.decode_steps,
+            "non-owner residents never co-batched with the owner while cold cache was reclaimable");
+    require(!snapshot.running_requests && !snapshot.paused_requests,
+            "cold-cache pressure test leaked resident or paused requests");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1962,6 +2049,7 @@ int main(int argc, char** argv) {
         engine_packed_prefill(glm::read_definition(reader, {}), true);
         independent_prefill(glm::read_definition(reader, {}));
         cancelled_prefix_statistics(glm::read_definition(reader, {}));
+        non_owner_cold_cache_reclaim_under_pressure(glm::read_definition(reader, {}));
         engine_pressure(glm::read_definition(reader, {}), false, true);
         auto mtp = glm::read_definition(reader, {.speculative = SpeculativeBackend::Mtp});
         calibrate_attention_owners(mtp);

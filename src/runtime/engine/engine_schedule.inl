@@ -953,9 +953,14 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
         execution_decisions_[lane].reset();
         return ResidentReservation::Ready;
     }
-    auto& decision  = execution_decisions_[lane];
+    const bool non_owner =
+        scheduler_.progress_owner() && scheduler_.progress_owner() != request->id;
+    const ReclaimRights rights{
+        non_owner ? ReclaimPurpose::OptionalWrite : ReclaimPurpose::Execution, request->id};
+    auto& decision = execution_decisions_[lane];
     if (decision && (decision->unit.sequence != unit.sequence || decision->unit.kind != unit.kind ||
-                     decision->unit.tokens != unit.tokens))
+                     decision->unit.tokens != unit.tokens ||
+                     decision->reclaim.rights.purpose != rights.purpose))
         decision.reset();
     for (;;) {
         const auto result = instance_.session->reserve_units({&unit, 1});
@@ -967,20 +972,20 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
         if (result.status == UnitReservationStatus::ExecutionUnavailable ||
             instance_.session->has_context_operation())
             return ResidentReservation::Unavailable;
-        // Only the turn owner may change capacity ownership under pressure.
-        if (scheduler_.progress_owner() && scheduler_.progress_owner() != request->id) {
+        if (!decision)
+            decision.emplace(ExecutionDecision{
+                unit, resources_.begin_reclaim(*instance_.session, std::nullopt, rights)});
+        const auto reclaimed = reclaim(result.assessment, false, {}, &decision->reclaim);
+        if (reclaimed == ReclaimProgress::Transferring) return ResidentReservation::Pending;
+        if (reclaimed == ReclaimProgress::Deferred)
+            return non_owner ? ResidentReservation::Unavailable : ResidentReservation::Pending;
+        if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry) continue;
+        // Only the turn owner may preempt residents or revoke paused snapshots under pressure.
+        if (non_owner) {
+            decision.reset();
             scheduler_.require_progress(request->id);
             return ResidentReservation::Unavailable;
         }
-        if (!decision)
-            decision.emplace(ExecutionDecision{
-                unit,
-                resources_.begin_reclaim(*instance_.session, std::nullopt,
-                                         ReclaimRights{ReclaimPurpose::Execution, request->id})});
-        const auto reclaimed = reclaim(result.assessment, false, {}, &decision->reclaim);
-        if (reclaimed == ReclaimProgress::Transferring || reclaimed == ReclaimProgress::Deferred)
-            return ResidentReservation::Pending;
-        if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry) continue;
         if (request->recovery_pending)
             throw std::logic_error("protected recovery exceeded its Native reservation");
         scheduler_.require_progress(request->id);

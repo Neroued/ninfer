@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ninfer/ops/context_kv_materialize.h"
+#include "ops/kv_cache/context_materialize/dispatch.h"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/host/operands.h"
 #include "ops/kv_cache/kernels/layout.cuh"
@@ -11,9 +11,7 @@
 
 namespace ninfer::ops::detail::context_kv {
 
-constexpr int kLayers  = static_cast<int>(kContextKVMaterializeLayers);
-constexpr int kRows    = 1024;
-constexpr int kHeadDim = 128;
+constexpr int kLayers = static_cast<int>(kContextKVMaterializeLayers);
 
 __device__ __forceinline__ int context_column(int column, int width, int prefix) {
     return width == prefix ? column : column / prefix * width + column % prefix;
@@ -75,8 +73,9 @@ __device__ __forceinline__ void store_key_head(const float* input, DeviceLayerVi
     float sin0, cos0, sin1, cos1;
     rope_d128_sincos(frequencies, positions[column], j, &sin0, &cos0);
     rope_d128_sincos(frequencies, positions[column], j + 1, &sin1, &cos1);
-    const auto dst = offsets[request] / sizeof(__nv_bfloat16) +
-                     kv::cyclic_offset<128, 2048>(positions[column], head, layer.padded_capacity);
+    const auto dst =
+        offsets[request] / sizeof(__nv_bfloat16) +
+        kv::cyclic_offset<kHeadDim, kCapacity>(positions[column], head, layer.padded_capacity);
     auto* out      = reinterpret_cast<__nv_bfloat162*>(layer.cache_k + dst);
     out[lane]      = __floats2bfloat162_rn(x0 * cos0 - y0 * sin0, x1 * cos1 - y1 * sin1);
     out[lane + 32] = __floats2bfloat162_rn(y0 * cos0 + x0 * sin0, y1 * cos1 + x1 * sin1);
@@ -85,12 +84,19 @@ __device__ __forceinline__ void store_key_head(const float* input, DeviceLayerVi
 __device__ __forceinline__ void store_value(int row, int column, std::int64_t offset,
                                             const int* positions, DeviceLayerView layer,
                                             float result) {
-    const auto dst =
-        offset / sizeof(__half) + kv::cyclic_offset<128, 2048>(positions[column], row / 128,
-                                                               layer.padded_capacity, row % 128);
+    const auto dst = offset / sizeof(__half) +
+                     kv::cyclic_offset<kHeadDim, kCapacity>(positions[column], row / kHeadDim,
+                                                            layer.padded_capacity, row % kHeadDim);
     layer.cache_v[dst] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(result)));
 }
 
+template <int KVHeads>
+__device__ __forceinline__ std::int64_t key_scratch_column(int packed_column, int prefix, int batch,
+                                                           int layer_index) {
+    return (KVHeads * kHeadDim) * (packed_column + std::int64_t(prefix) * batch * layer_index);
+}
+
+template <int KVHeads>
 struct MaterializeProjectionEpilogue {
     DeviceLayerView layer;
     const int* positions;
@@ -111,8 +117,8 @@ struct MaterializeProjectionEpilogue {
             if (count < min_count || count > max_count || column % width >= count) return;
         }
         if (!value)
-            scratch[row + 1024LL * (packed_column + std::int64_t(max_count) * batch * layer_index)] =
-                result;
+            scratch[row + key_scratch_column<KVHeads>(packed_column, max_count, batch,
+                                                      layer_index)] = result;
         else { store_value(row, column, offsets[request], positions, layer, result); }
     }
 

@@ -18,13 +18,12 @@
 namespace ninfer::ops::detail {
 namespace {
 
-template <int Capacity, class Schedule>
+template <int Capacity, class Schedule, int kHidden>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_grouped_ksplit_topk_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ weight_codes,
     const __nv_bfloat16* __restrict__ row_scales, std::int32_t valid_rows,
     std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, int columns) {
-    constexpr int kHidden    = Fp8N248320K5120::kInputRows;
     constexpr int kTileK     = Schedule::kTileKPerWarp;
     constexpr int kWarps     = Schedule::kKWarps;
     constexpr int kRows      = Schedule::kBlockRows;
@@ -220,6 +219,20 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_groupe
     }
 
     grouped_ksplit_topk_publish(topk, partial_keys, producer_groups, columns);
+}
+
+template <int kHidden, int Capacity>
+void launch_fp8_topk_sliced(const Tensor& hidden, const Weight& head, const Tensor*,
+                            const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+    using Schedule = Fp8A16SlicedKMmaSchedule<8, Capacity, 2>;
+    fp8_grouped_ksplit_topk_kernel<Capacity, Schedule, kHidden>
+        <<<workspace.producer_groups, Schedule::kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(hidden.data),
+            static_cast<const std::uint8_t*>(head.qdata),
+            static_cast<const __nv_bfloat16*>(head.scales), kLinearTopKFullValidRows,
+            static_cast<std::uint64_t*>(workspace.partial_keys.data), workspace.producer_groups,
+            hidden.ne[1]);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace

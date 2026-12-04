@@ -19,7 +19,7 @@ void execute(const Tensor& hidden, const Weight& head, detail::LinearTopKProfile
             throw std::invalid_argument("linear_topk: activation/output belongs to another device");
         }
     }
-    detail::validate_topk_io(hidden, ids, scores);
+    detail::validate_topk_io(hidden, head.k, ids, scores);
     detail::validate_topk_head(head, profile, id_map);
     for (int first = 0; first < hidden.ne[1];) {
         const int columns = detail::linear_topk_chunk_columns(

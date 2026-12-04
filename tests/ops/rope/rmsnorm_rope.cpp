@@ -32,6 +32,7 @@ struct Profile {
 };
 
 constexpr Profile kQwen{32, 8, 1.e-6F, 1.e7F};
+constexpr Profile kQwen35B{16, 2, 1.e-6F, 1.e7F};
 constexpr Profile kGlm{16, 4, 1.e-5F, 10000.F};
 constexpr Profile kInkling{24, 8, 1.e-6F, 1.e6F};
 
@@ -470,6 +471,27 @@ void add_rmsnorm_rope_cases(ninfer::test::OpSuite& suite) {
     single(64, 262'080, 0x2003U);
     single(1024, 130'048, 0x2004U);
     single(2048, 260'032, 0x2005U);
+    for (float theta : {kQwen35B.theta, 1.e-4F}) {
+        auto profile             = kQwen35B;
+        profile.theta            = theta;
+        const std::string angles = theta < 1.F ? "wide_angles" : "standard_angles";
+        for (int width : {2, 8, 16}) {
+            for (int batch : {1, 4, 8, 32}) {
+                suite.add("rmsnorm_rope/qwen35b/pair/" + angles + "/w" + std::to_string(width) +
+                              "/b" + std::to_string(batch),
+                          [=] {
+                              return run_pair_case(width, batch, 262000, 0x7000U + width + batch,
+                                                   false, profile);
+                          });
+            }
+        }
+        for (int tokens : {1, 64}) {
+            const bool graph = tokens > 1;
+            suite.add("rmsnorm_rope/qwen35b/single/" + angles + "/t" + std::to_string(tokens),
+                      [=] { return run_single_case(tokens, 262000, 0x7100U, graph, profile); },
+                      {{"execution", graph ? "graph" : "eager"}});
+        }
+    }
     for (const auto [width, batch] : {std::pair{2, 1}, {4, 2}, {8, 3}, {16, 8}}) {
         suite.add("rmsnorm_rope/glm/pair/w" + std::to_string(width) + "/b" + std::to_string(batch),
                   [=] { return run_pair_case(width, batch, 1'048'560, 0x3000U, false, kGlm); });

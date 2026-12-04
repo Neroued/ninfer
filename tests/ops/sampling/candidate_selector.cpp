@@ -692,12 +692,116 @@ struct Fixture {
     }
 };
 
+int weight_contracts() {
+    constexpr int steps = 7, batch = 1, rows = 64, domain = rows - 4;
+    const auto e        = cuda_environment().context.execution_view();
+    const auto device   = e.device();
+    const auto capacity = ops::candidate_selector_path_workspace_capacity_bytes(
+        ops::CandidateSelectorInput::Candidates, steps, steps, batch, batch);
+    DeviceBuffer pred_codes(device, rows * 256 + capacity),
+        succ_codes(device, rows * 512 + capacity),
+        pred_scales(device, std::max<std::size_t>(rows * 256, rows * 16 + capacity)),
+        succ_scales(device, rows * 16 + capacity), scratch(device, capacity);
+    const auto make_q8 = [&](const DeviceBuffer& codes, const DeviceBuffer& scales) {
+        Weight weight;
+        weight.device   = device;
+        weight.qtype    = QType::Q8_G32_FP16;
+        weight.layout   = QuantLayout::RowSplit;
+        weight.ndim     = 2;
+        weight.shape[0] = weight.padded_shape[0] = weight.n = rows;
+        weight.shape[1] = weight.padded_shape[1] = weight.k = 256;
+        weight.group_size = weight.group = 32;
+        weight.scale_dtype               = DType::FP16;
+        weight.qdata                     = codes.data();
+        weight.scales                    = scales.data();
+        return weight;
+    };
+    const auto pred = make_q8(pred_codes, pred_scales), succ = make_q8(succ_codes, succ_scales);
+    DeviceBuffer ids_storage(device, 16 * steps * 4), unary_storage(device, 16 * steps * 4),
+        hidden_storage(device, 256 * steps * 2), anchor_storage(device, 4),
+        positions_storage(device, 4), config_storage(device, sizeof(ops::SamplingConfig)),
+        drafts_storage(device, steps * 4), q_storage(device, 16 * steps * 4),
+        confidence_storage(device, steps * 4), validity_storage(device, 4);
+    validity_storage.fill(0);
+    const Tensor ids(ids_storage.span(), DType::I32, {16, steps, batch}),
+        unary(unary_storage.span(), DType::FP32, {16, steps, batch}),
+        hidden(hidden_storage.span(), DType::BF16, {256, steps, batch}),
+        anchors(anchor_storage.span(), DType::I32, {batch}),
+        positions(positions_storage.span(), DType::I32, {batch}),
+        valid(validity_storage.span(), DType::I32, {batch}),
+        q(q_storage.span(), DType::FP32, {16, steps, batch});
+    Tensor drafts(drafts_storage.span(), DType::I32, {steps, batch}),
+        confidence(confidence_storage.span(), DType::FP32, {steps, batch});
+    const auto* configs = static_cast<const ops::SamplingConfig*>(config_storage.data());
+    MemoryArena arena(scratch.span());
+    int failures        = 0;
+    const auto rejected = [&](const char* name, const Weight& p, const Weight& s, int tokens,
+                              Tensor output, MemoryArena& workspace) {
+        try {
+            ops::candidate_selector_path(ids, unary, hidden, anchors, p, s, tokens, positions,
+                                         configs, drafts, output, confidence, valid, workspace, e);
+            std::cerr << "accepted invalid Weight selector input: " << name << '\n';
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+        failures += workspace.used() != 0;
+    };
+    const auto bad_successor = [&](const char* name, auto mutate) {
+        auto weight = succ;
+        mutate(weight);
+        rejected(name, pred, weight, domain, q, arena);
+    };
+    bad_successor("different qtype", [](Weight& w) {
+        w.qtype  = QType::BF16;
+        w.layout = QuantLayout::Contiguous;
+        w.scales = nullptr;
+        w.group = w.group_size = 0;
+    });
+    bad_successor("unsupported qtype", [](Weight& w) { w.qtype = QType::FP32; });
+    bad_successor("transposed shape", [](Weight& w) { std::swap(w.shape[0], w.shape[1]); });
+    bad_successor("wrong rank", [](Weight& w) { w.ndim = 3; });
+    bad_successor("padded row", [](Weight& w) { w.padded_shape[1] += 32; });
+    bad_successor("different row count", [](Weight& w) {
+        --w.n;
+        --w.shape[0];
+        --w.padded_shape[0];
+    });
+    bad_successor("wrong layout", [](Weight& w) { w.layout = QuantLayout::Contiguous; });
+    bad_successor("wrong group", [](Weight& w) { w.group = 64; });
+    bad_successor("wrong group size", [](Weight& w) { w.group_size = 64; });
+    bad_successor("wrong scale dtype", [](Weight& w) { w.scale_dtype = DType::BF16; });
+    bad_successor("unexpected high plane", [](Weight& w) { w.qhigh = w.qdata; });
+    bad_successor("missing scales", [](Weight& w) { w.scales = nullptr; });
+    bad_successor("unaligned data",
+                  [](Weight& w) { w.qdata = static_cast<const std::byte*>(w.qdata) + 8; });
+    bad_successor("unaligned scales",
+                  [](Weight& w) { w.scales = static_cast<const std::byte*>(w.scales) + 2; });
+    bad_successor("wrong device", [](Weight& w) { w.device = Device::cpu(); });
+    bad_successor("same code plane", [&](Weight& w) { w.qdata = pred.qdata; });
+    bad_successor("same scale plane", [&](Weight& w) { w.scales = pred.scales; });
+    bad_successor("code plane aliases other scales", [&](Weight& w) { w.qdata = pred.scales; });
+    bad_successor("code plane aliases own scales", [](Weight& w) { w.scales = w.qdata; });
+    for (int tokens : {0, -1, rows + 1}) rejected("invalid domain", pred, succ, tokens, q, arena);
+
+    const auto reject_plane_overlap = [&](DeviceBuffer& plane, std::size_t plane_bytes) {
+        const Tensor aliased(plane.span().subspan(plane_bytes - 16), DType::FP32,
+                             {16, steps, batch});
+        rejected("proposal q aliases codebook tail", pred, succ, domain, aliased, arena);
+        MemoryArena aliased_workspace(plane.span().subspan(plane_bytes - 256, capacity));
+        rejected("workspace aliases codebook tail", pred, succ, domain, q, aliased_workspace);
+    };
+    for (auto* plane : {&pred_codes, &succ_codes}) reject_plane_overlap(*plane, rows * 256);
+    for (auto* plane : {&pred_scales, &succ_scales}) reject_plane_overlap(*plane, rows * 16);
+    cuda_synchronize(e.stream());
+    return failures;
+}
+
 } // namespace
 
 void add_gathered_selector_cases(ninfer::test::OpSuite& suite);
 
 void add_candidate_selector_cases(ninfer::test::OpSuite& suite) {
     add_gathered_selector_cases(suite);
+    suite.add("selector/weight/contracts", weight_contracts, {{"suite", "selector"}});
     for (int steps = 1; steps <= 15; ++steps)
         suite.add("candidate_selector/k" + std::to_string(steps),
                   [=] { return Fixture(steps).run(); },

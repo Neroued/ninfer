@@ -21,8 +21,10 @@ __global__ __launch_bounds__(HeadsPerBlock* LanesPerHead) void rmsnorm_rope_d128
     constexpr bool CacheWeights = QueryHeads == 32 && HeadsPerBlock == 8 && LanesPerHead == 32;
     static_assert(LanesPerHead == 16 || LanesPerHead == 32);
     static_assert(HeadsPerBlock * LanesPerHead >= 64);
+    static_assert(HeadsPerBlock * LanesPerHead % common::kWarpSize == 0);
     const int token      = blockIdx.x / Groups;
     const int head       = (blockIdx.x % Groups) * HeadsPerBlock + threadIdx.x / LanesPerHead;
+    const bool valid     = head < QueryHeads + KeyHeads;
     const int lane       = threadIdx.x % LanesPerHead;
     const bool query     = head < QueryHeads;
     const int local_head = query ? head : head - QueryHeads;
@@ -52,7 +54,8 @@ __global__ __launch_bounds__(HeadsPerBlock* LanesPerHead) void rmsnorm_rope_d128
     if constexpr (CacheWeights) __syncthreads();
     float2 first[Items]{}, second[Items]{}, gain0[Items]{}, gain1[Items]{};
     float square = 0;
-    if (head < QueryHeads + KeyHeads) {
+    // All lanes participate in the shuffles and barrier, including an incomplete head group.
+    if (valid) {
 #pragma unroll
         for (int j = 0; j < Items; ++j) {
             const int i = lane + j * LanesPerHead;
@@ -68,7 +71,7 @@ __global__ __launch_bounds__(HeadsPerBlock* LanesPerHead) void rmsnorm_rope_d128
     float inverse = lane == 0 ? rsqrtf(square * (1.F / 128.F) + epsilon) : 0.F;
     inverse       = __shfl_sync(common::kFullWarpMask, inverse, 0, LanesPerHead);
     if constexpr (!CacheWeights) __syncthreads();
-    if (head < QueryHeads + KeyHeads) {
+    if (valid) {
 #pragma unroll
         for (int j = 0; j < Items; ++j) {
             const int i         = lane + j * LanesPerHead;

@@ -24,6 +24,12 @@ using namespace ninfer::test;
 
 namespace {
 
+bool is_graph_case(int width, int batch) {
+    return (width == 3 && batch == 3) || (width == 7 && batch == 7) ||
+           (width == 14 && batch == 7) || (width == 16 && batch >= 8) ||
+           (width == 8 && batch == 6) || width * batch >= 256;
+}
+
 template <int Hidden, bool EpsilonProbe = false, int MaximumTokens = 128>
 struct PrepareFixture {
     static constexpr std::int32_t kHidden          = Hidden;
@@ -242,9 +248,6 @@ struct PrepareFixture {
         for (auto [width, batch] : cases) max_batch = std::max(max_batch, batch);
         const auto capacity = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
             kHidden, 2, 16, 1, max_batch);
-        ninfer::DeviceBuffer workspace_storage(ninfer::test::cuda_environment().context.device(),
-                                               capacity);
-        MemoryArena workspace(workspace_storage.span());
         cudaStream_t stream = nullptr;
         cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
         const auto stream_execution =
@@ -258,38 +261,32 @@ struct PrepareFixture {
             const std::size_t pe = static_cast<std::size_t>(kHidden) * width * batch;
             const std::size_t fe = static_cast<std::size_t>(kGroups) * 2 * width * batch;
             GuardedDeviceBuffer pd(pe * sizeof(std::uint16_t)), fd(fe * sizeof(std::uint16_t));
+            const auto exact = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
+                kHidden, width, width, batch, batch);
+            if (exact > capacity)
+                throw std::runtime_error("prepare workspace interval does not cover exact shape");
+            GuardedDeviceBuffer scratch(exact);
+            MemoryArena workspace(scratch.span());
             Tensor residual(residual_device.span(), DType::BF16, {kHidden, width, batch});
             Tensor prepared(pd.span(), DType::BF16, {kHidden, width, batch});
             Tensor finish(fd.span(), DType::BF16, {kGroups, kTaps, width, batch});
-            const bool graph_case = (width == 3 && batch == 3) || (width == 7 && batch == 7) ||
-                                    (width == 14 && batch == 7) || (width == 16 && batch >= 8) ||
-                                    width * batch >= 256;
-            for (int replay = 0; replay < (graph_case ? 2 : 1); ++replay) {
+            const auto reset = [&] {
                 pd.fill(0xff);
                 fd.fill(0xff);
                 // Fixture fills use the default stream; execution intentionally uses a nonblocking
                 // stream.
                 cuda_check(cudaStreamSynchronize(nullptr), "fixture fill synchronize");
-                workspace.reset_peak();
-                const auto launch = [&] {
-                    ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, kEps, base, weight,
-                                                              prepared, finish, workspace,
-                                                              stream_execution);
-                };
-                if (replay) {
-                    DecodeGraphDefinition definition;
-                    DecodeGraphExecutable executable;
-                    definition.capture(stream, launch);
-                    executable.instantiate(definition);
-                    executable.launch(stream);
-                    executable.launch(stream);
-                    cuda_check(cudaStreamSynchronize(stream), "graph synchronize");
-                } else
-                    launch();
-                cuda_synchronize();
-                const std::string label = "dynamic conv prepare W=" + std::to_string(width) +
-                                          " B=" + std::to_string(batch) +
-                                          " graph=" + std::to_string(replay);
+            };
+            const auto launch = [&] {
+                ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, kEps, base, weight,
+                                                          prepared, finish, workspace,
+                                                          stream_execution);
+            };
+            const auto verify = [&](std::string_view mode) {
+                cuda_synchronize(stream);
+                const std::string label = "dynamic conv prepare H=" + std::to_string(kHidden) +
+                                          " W=" + std::to_string(width) +
+                                          " B=" + std::to_string(batch) + " " + std::string(mode);
                 failures += verify_reduction(label + " prepared", from_device_bf16(pd.data(), pe),
                                              std::span<const double>(reference.prepared.data(), pe),
                                              kPreparedCriterion);
@@ -299,12 +296,25 @@ struct PrepareFixture {
                                      kFinishDeltaCriterion);
                 failures += pd.verify_guards(label);
                 failures += fd.verify_guards(label);
-                const auto exact =
-                    ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-                        kHidden, width, width, batch, batch);
+                failures += scratch.verify_guards(label + " workspace");
                 if (workspace.used() != 0 || workspace.peak_used() != exact) {
                     std::cerr << label << ": workspace mismatch\n";
                     ++failures;
+                }
+            };
+            reset();
+            launch();
+            verify("eager");
+            if (is_graph_case(width, batch)) {
+                workspace.reset_peak();
+                DecodeGraphDefinition definition;
+                DecodeGraphExecutable executable;
+                definition.capture(stream, launch);
+                executable.instantiate(definition);
+                for (int replay = 0; replay < 2; ++replay) {
+                    reset();
+                    executable.launch(stream);
+                    verify("graph replay " + std::to_string(replay));
                 }
             }
         }
@@ -319,21 +329,23 @@ struct PrepareFixture {
 
 } // namespace
 
-template <int Hidden>
+template <int Hidden, int MaximumTokens = 128>
 void add_prepare_profile(ninfer::test::OpSuite& suite) {
     std::vector<std::pair<int, int>> shapes;
     if constexpr (Hidden == 5120) {
         for (int width = 2; width <= 16; ++width)
             for (int batch = 1; batch <= 8; ++batch) shapes.emplace_back(width, batch);
-    } else {
+    } else if constexpr (Hidden == 4096) {
         shapes = {{2, 1}, {2, 8}, {3, 3}, {3, 8},  {4, 1},  {4, 8},  {7, 7},  {8, 1},  {8, 2},
                   {8, 4}, {8, 6}, {8, 8}, {14, 7}, {15, 1}, {15, 8}, {16, 1}, {16, 4}, {16, 8}};
+    } else {
+        for (int width : {2, 4, 8, 16})
+            for (int batch : {1, 2, 4, 8, 16, 32}) shapes.emplace_back(width, batch);
+        shapes.insert(shapes.end(), {{8, 6}, {7, 7}, {15, 17}, {7, 37}});
     }
     std::vector<OpCase> cases;
     for (auto [width, batch] : shapes) {
-        const bool graph = (width == 3 && batch == 3) || (width == 7 && batch == 7) ||
-                           (width == 14 && batch == 7) || (width == 16 && batch >= 8) ||
-                           width * batch >= 256;
+        const bool graph = is_graph_case(width, batch);
         cases.push_back({"conv_prepare/k" + std::to_string(Hidden) + "/w" + std::to_string(width) +
                              "/b" + std::to_string(batch),
                          {{"execution", graph ? "graph" : "eager"}, {"format", "bf16"}}});
@@ -341,13 +353,22 @@ void add_prepare_profile(ninfer::test::OpSuite& suite) {
     suite.add(std::move(cases), [shapes = std::move(shapes)](auto selected) {
         std::vector<std::pair<int, int>> cases;
         for (auto i : selected) cases.push_back(shapes[i]);
-        return PrepareFixture<Hidden>{}.run(cases);
+        return PrepareFixture<Hidden, false, MaximumTokens>{}.run(cases);
     });
 }
 
 void add_conv_prepare_cases(ninfer::test::OpSuite& suite) {
     add_prepare_profile<5120>(suite);
     add_prepare_profile<4096>(suite);
+    add_prepare_profile<2048, 512>(suite);
+    suite.add({"conv_prepare/k2048/w9/b57", {{"format", "bf16"}, {"execution", "graph"}}}, [] {
+        const std::array cases{std::pair{9, 57}};
+        return PrepareFixture<2048, false, 513>{}.run(cases);
+    });
+    suite.add({"conv_prepare/k2048/w7/b147", {{"format", "bf16"}, {"execution", "graph"}}}, [] {
+        const std::array cases{std::pair{7, 147}};
+        return PrepareFixture<2048, false, 1029>{}.run(cases);
+    });
     suite.add({"conv_prepare/k4096/w7/b19", {{"format", "bf16"}, {"suite", "concurrency"}}}, [] {
         const std::array cases{std::pair{7, 19}};
         return PrepareFixture<4096, false, 144>{}.run(cases);
@@ -375,19 +396,18 @@ void add_conv_prepare_cases(ninfer::test::OpSuite& suite) {
     suite.add(
         {"conv_prepare/workspace-profile", {{"format", "bf16"}, {"suite", "concurrency"}}}, [] {
             int failures = 0;
-            for (int hidden : {4096, 5120}) {
+            for (int hidden : {2048, 4096, 5120}) {
                 const auto capacity =
                     ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(hidden, 2,
                                                                                        16, 1, 64);
                 for (int width = 2; width <= 16; ++width)
-                    for (int batch : {1, 8, 9, 17, 24, 25, 64})
+                    for (int batch = 1; batch <= 64; ++batch)
                         if (ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
                                 hidden, width, width, batch, batch) > capacity)
                             ++failures;
             }
-            for (int hidden : {4096, 5120})
-                for (int width : {4, 7}) {
-                    const int last = (256 + width - 1) / width;
+            for (int hidden : {2048, 4096, 5120})
+                for (auto [width, last] : {std::pair{8, 7}, {4, 64}, {7, 37}}) {
                     const auto capacity =
                         ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
                             hidden, width, width, 1, last);

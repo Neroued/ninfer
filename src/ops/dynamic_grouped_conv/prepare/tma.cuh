@@ -121,6 +121,7 @@ template <int Hidden, int Rows, int Tokens, int K, int WarpRows, int WarpTokens,
           bool Streaming = false>
 void launch_tma_fused(const NormSource& source, const Tensor& input, const Weight& weight,
                       const Tensor& base, Tensor& prepared, Tensor& finish, cudaStream_t stream) {
+    static_assert(Hidden % (4 * Rows) == 0 && Hidden % K == 0);
     using Base = std::conditional_t<
         RegisterB, Bf16A16TmaRegisterBSchedule<Rows, Tokens, K, WarpRows, WarpTokens, 2, Raster>,
         Bf16A16TmaMmaSchedule<Rows, Tokens, K, WarpRows, WarpTokens, Stages>>;

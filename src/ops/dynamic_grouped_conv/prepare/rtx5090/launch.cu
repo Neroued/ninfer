@@ -8,7 +8,7 @@ void launch_profile(const NormSource& source, const Tensor& normalized, const Te
                     const Weight& projection, Tensor& prepared, Tensor& finish,
                     cudaStream_t stream) {
     const int tokens = normalized.ne[1] * normalized.ne[2];
-    if (tokens <= (Hidden == 4096 ? 512 : 256))
+    if (tokens <= (Hidden <= 4096 ? 512 : 256))
         return launch_tma_fused<Hidden, 32, 64, 64, 16, 32, 3>(source, normalized, projection, base,
                                                                prepared, finish, stream);
     if (tokens <= 512)
@@ -24,7 +24,9 @@ void launch_profile(const NormSource& source, const Tensor& normalized, const Te
 
 void launch_fused(const NormSource& source, const Tensor& normalized, const Tensor& base,
                   const Weight& projection, Tensor& prepared, Tensor& finish, cudaStream_t stream) {
-    if (normalized.ne[0] == 4096)
+    if (normalized.ne[0] == 2048)
+        launch_profile<2048>(source, normalized, base, projection, prepared, finish, stream);
+    else if (normalized.ne[0] == 4096)
         launch_profile<4096>(source, normalized, base, projection, prepared, finish, stream);
     else
         launch_profile<5120>(source, normalized, base, projection, prepared, finish, stream);

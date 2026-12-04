@@ -29,40 +29,22 @@ SelectorPlan select_candidate_path(CandidateSelectorInput input, int steps, int 
 void execute_candidate_path(CandidateSelectorInput input, const Tensor& candidate_ids,
                             const Tensor& unary_scores, const Tensor& keys,
                             const Tensor& projected_hidden, const Tensor& anchors,
-                            const Tensor& predecessor_codebook, const Tensor& successor_codebook,
-                            const Tensor& base_positions, const SamplingConfig* configs,
-                            Tensor& drafts, Tensor& proposal_q, const Tensor& confidence,
-                            const Tensor& live_rows, MemoryArena& workspace, cudaStream_t stream) {
+                            Codebooks codebooks, const Tensor& base_positions,
+                            const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
+                            const Tensor& confidence, const Tensor& live_rows,
+                            std::span<const common::operand::Range> operands,
+                            MemoryArena& workspace, cudaStream_t stream) {
     const auto plan = select_candidate_path(input, candidate_ids.ne[1], candidate_ids.ne[2]);
     auto scope      = workspace.scope();
     const auto scratch =
         allocate_selector_workspace(workspace, plan, candidate_ids.ne[1], candidate_ids.ne[2]);
-    const Tensor* live[]{
-        &candidate_ids,        input == CandidateSelectorInput::Candidates ? &unary_scores : &keys,
-        &projected_hidden,     &anchors,
-        &predecessor_codebook, &successor_codebook,
-        &base_positions,       &drafts,
-        &proposal_q,           &confidence};
-    for (const auto* work : {&scratch.edges}) {
-        if (!work->data) continue;
-        const auto range = common::operand::range(*work, "candidate_selector_path workspace");
-        for (const auto* tensor : live)
-            if (tensor->data)
-                common::operand::disjoint(
-                    range, common::operand::range(*tensor, "candidate_selector_path"),
-                    "candidate_selector_path workspace");
-        if (live_rows.data)
-            common::operand::disjoint(range,
-                                      common::operand::range(live_rows, "candidate_selector_path"),
-                                      "candidate_selector_path workspace");
-        common::operand::disjoint(
-            range,
-            common::operand::range(configs, candidate_ids.ne[2] * sizeof(SamplingConfig),
-                                   "candidate_selector_path"),
-            "candidate_selector_path workspace");
+    if (scratch.edges.data) {
+        constexpr const char* kWorkspace = "candidate_selector_path workspace";
+        const auto range                 = common::operand::range(scratch.edges, kWorkspace);
+        for (const auto operand : operands) common::operand::disjoint(range, operand, kWorkspace);
     }
     launch_candidate_path(plan, input, candidate_ids, unary_scores, keys, projected_hidden, anchors,
-                          predecessor_codebook, successor_codebook, base_positions, configs, drafts,
-                          proposal_q, confidence, live_rows, scratch, stream);
+                          codebooks, base_positions, configs, drafts, proposal_q, confidence,
+                          live_rows, scratch, stream);
 }
 } // namespace ninfer::ops::candidate_path_detail

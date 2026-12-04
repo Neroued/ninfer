@@ -20,7 +20,7 @@ union alignas(16) MaterializeStorage {
     float scores[Columns][Rows];
 };
 
-template <int Rows, int Columns, int BlockK, int ColumnWarps>
+template <int Hidden, int KVHeads, int Rows, int Columns, int BlockK, int ColumnWarps>
 __global__
 __launch_bounds__(Rows / 16 * ColumnWarps * 32,
                   Rows == 64 && Columns == 32
@@ -36,9 +36,9 @@ __launch_bounds__(Rows / 16 * ColumnWarps * 32,
     constexpr int kColumnWarps  = ColumnWarps;
     constexpr int kWarps = Rows / 16 * kColumnWarps, kThreads = kWarps * 32;
     constexpr int kWarpColumns = Columns / kColumnWarps, kTokenMmas = kWarpColumns / 8;
-    constexpr int kKTiles = 5120 / kBlockK;
-    static_assert((Rows == 64 || Rows == 128) && Columns % (8 * ColumnWarps) == 0);
-    static_assert(5120 % kBlockK == 0 && kThreads <= 1024);
+    constexpr int kKTiles = Hidden / kBlockK;
+    static_assert(kHeadDim % Rows == 0 && Rows % 16 == 0 && Columns % (8 * ColumnWarps) == 0);
+    static_assert(Hidden % kBlockK == 0 && kThreads <= 1024);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int warp_row = warp / kColumnWarps, warp_col = warp % kColumnWarps;
     const int gid = lane >> 2, lid = lane & 3;
@@ -70,7 +70,7 @@ __launch_bounds__(Rows / 16 * ColumnWarps * 32,
                         destination, hidden +
                                          static_cast<std::int64_t>(context_column(
                                              column_begin + column, width, max_count)) *
-                                             5120 +
+                                             Hidden +
                                          k_begin + k8 * 8);
                 } else {
                     common::cp_async_zfill<16, Cache::ca>(destination, hidden + k_begin + k8 * 8,
@@ -87,12 +87,12 @@ __launch_bounds__(Rows / 16 * ColumnWarps * 32,
                 const int chunk     = item - local_row * (kBlockK / 16);
                 common::cp_async<16, Cache::cg>(
                     &mainloop.codes[local_row][chunk * 16],
-                    weight_codes + static_cast<std::int64_t>(row_begin + local_row) * 5120 +
+                    weight_codes + static_cast<std::int64_t>(row_begin + local_row) * Hidden +
                         k_begin + chunk * 16);
             }
             for (int local_row = tid; local_row < kBlockRows; local_row += kThreads) {
                 const std::int64_t group =
-                    static_cast<std::int64_t>(row_begin + local_row) * (5120 / 32) + k_begin / 32;
+                    static_cast<std::int64_t>(row_begin + local_row) * (Hidden / 32) + k_begin / 32;
                 common::cp_async<kBlockK / 32 * sizeof(std::uint16_t)>(
                     &mainloop.scales[local_row][0], weight_scales + group * sizeof(std::uint16_t));
             }
@@ -233,10 +233,10 @@ __launch_bounds__(Rows / 16 * ColumnWarps * 32,
             const int count = counts[request];
             if (count < min_count || count > max_count || column % width >= count) continue;
         }
-        if constexpr (Rows == 128) {
+        if constexpr (Rows == kHeadDim) {
             if (!value) {
                 store_key_head(storage.scores[local], layer, positions, layer.offsets, column,
-                               request, row_begin / 128, layers.epsilon, layers.frequencies);
+                               request, row_begin / kHeadDim, layers.epsilon, layers.frequencies);
                 continue;
             }
         }
@@ -244,9 +244,8 @@ __launch_bounds__(Rows / 16 * ColumnWarps * 32,
             const int row      = row_begin + r;
             const float result = storage.scores[local][r];
             if (!value) {
-                key_scratch[row +
-                            1024LL * (packed_column + std::int64_t(max_count) * batch * layer_index)] =
-                    result;
+                key_scratch[row + key_scratch_column<KVHeads>(packed_column, max_count, batch,
+                                                              layer_index)] = result;
             } else {
                 store_value(row, column, layer.offsets[request], positions, layer, result);
             }
@@ -254,12 +253,12 @@ __launch_bounds__(Rows / 16 * ColumnWarps * 32,
     }
 }
 
-template <int Columns, int KWarps = 8>
+template <int Hidden, int Columns, int KWarps>
 using GroupedSchedule =
     Q8A16SlicedKMmaSchedule<Columns, KWarps, 1, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
-                            Q8ActivationStage::ActiveOnly, 5120>;
+                            Q8ActivationStage::ActiveOnly, Hidden>;
 
-template <int Columns, int KWarps = 8>
+template <int Hidden, int KVHeads, int Columns, int KWarps>
 __global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_kernel(
     const __nv_bfloat16* x, const int* positions, const int* counts, const int* token_to_seq,
     const __grid_constant__ DeviceLayers layers, float* scratch, int width, int batch,
@@ -269,17 +268,17 @@ __global__ __launch_bounds__(KWarps * 32, 1) void context_kv_grouped_kernel(
     const auto layer   = layers.layer[l];
     const auto* codes  = value ? layer.value_codes : layer.key_codes;
     const auto* scales = value ? layer.value_scales : layer.key_scales;
-    const MaterializeProjectionEpilogue epilogue{layer,   positions, counts,    token_to_seq,
-                                                 layer.offsets,      scratch,   l,
-                                                 width,   batch,     min_count, max_count,
-                                                 value};
-    q8_a16_sliced_k_mma<GroupedSchedule<Columns, KWarps>, true>(
-        Q8LinearOperands{x, codes, scales, 1024, 5120, max_count * batch, 5120},
+    const MaterializeProjectionEpilogue<KVHeads> epilogue{
+        layer, positions, counts, token_to_seq, layer.offsets, scratch,
+        l,     width,     batch,  min_count,    max_count,     value};
+    q8_a16_sliced_k_mma<GroupedSchedule<Hidden, Columns, KWarps>, true>(
+        Q8LinearOperands{x, codes, scales, KVHeads * kHeadDim, Hidden, max_count * batch, Hidden},
         LinearBf16Output{nullptr, 0}, epilogue, Q8SlicedKIdentityRows{}, 0,
         ContextPrefixColumns{width, max_count});
 }
 
-__global__ __launch_bounds__(256) void context_kv_key_post_kernel(
+template <int KVHeads>
+__global__ __launch_bounds__(KVHeads * 32) void context_kv_key_post_kernel(
     const float* __restrict__ key_scratch, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ counts, const std::int32_t* __restrict__ token_to_seq,
     const __grid_constant__ DeviceLayers layers, std::int32_t batch_size, std::int32_t width,
@@ -288,7 +287,7 @@ __global__ __launch_bounds__(256) void context_kv_key_post_kernel(
     const int physical_column =
         token_to_seq ? packed_column : context_column(packed_column, width, max_count);
     const int layer_index = static_cast<int>(blockIdx.y);
-    const int request     = token_to_seq ? token_to_seq[physical_column] : (physical_column / width);
+    const int request = token_to_seq ? token_to_seq[physical_column] : (physical_column / width);
     if (!token_to_seq) {
         const int local = physical_column % width;
         const int count = counts[request];
@@ -298,7 +297,7 @@ __global__ __launch_bounds__(256) void context_kv_key_post_kernel(
     const int head   = threadIdx.x >> 5;
     const float* input =
         key_scratch +
-        std::int64_t(kRows) * (packed_column + std::int64_t(max_count) * batch_size * layer_index) +
+        key_scratch_column<KVHeads>(packed_column, max_count, batch_size, layer_index) +
         head * kHeadDim;
     store_key_head(input, layer, positions, layer.offsets, physical_column, request, head,
                    layers.epsilon, layers.frequencies);

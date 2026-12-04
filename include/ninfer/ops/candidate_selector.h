@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 #include "core/arena.h"
+#include "core/weight.h"
 #include "ninfer/ops/sampling.h"
 
 namespace ninfer::ops {
@@ -10,6 +11,7 @@ namespace ninfer::ops {
 enum class CandidateSelectorInput { Candidates, GatheredKeys };
 
 // Capacity for every K/B pair in the inclusive intervals, K=1..15 and B>=1, K*B<=INT32_MAX.
+// The same capacity covers Tensor and Weight codebooks in all supported formats.
 [[nodiscard]] std::size_t
 candidate_selector_path_workspace_capacity_bytes(CandidateSelectorInput input,
                                                  std::int32_t min_steps, std::int32_t max_steps,
@@ -93,6 +95,50 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
 void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
                              const Tensor& anchors, const Tensor& predecessor_codebook,
                              const Tensor& successor_codebook, std::int32_t token_domain,
+                             const Tensor& base_positions, const SamplingConfig* configs,
+                             Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
+                             Tensor& confidence, const Tensor& live_rows, MemoryArena& workspace,
+                             CudaExecutionView execution);
+
+/**
+ * Weight codebook forms use the same path, sampling, output, and Graph replay contracts.
+ * Both codebooks must be on the execution device, with identical qtype and logical and padded
+ * shapes [V,256] (V rows, 256 consecutive features per row), 0<token_domain<=V,
+ * 16-byte-aligned qdata, and no qhigh plane.
+ *
+ * BF16 Contiguous stores 256 BF16 words per row, as in the Tensor form.
+ * Q8_G32_FP16 RowSplit has group=group_size=32, with 256 signed int8 codes per qdata row and
+ * 8 FP16 values per scales row. scales must be 4-byte-aligned. The represented value at
+ * feature r is float(code[r]) * float(scale[r/32]).
+ * Each codebook plane participates in the pairwise operand and workspace disjointness checks.
+ */
+void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
+                             const Tensor& projected_hidden, const Tensor& anchors,
+                             const Weight& predecessor_codebook, const Weight& successor_codebook,
+                             std::int32_t token_domain, const Tensor& base_positions,
+                             const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
+                             const Tensor& live_rows, MemoryArena& workspace,
+                             CudaExecutionView execution);
+
+void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
+                             const Tensor& anchors, const Weight& predecessor_codebook,
+                             const Weight& successor_codebook, std::int32_t token_domain,
+                             const Tensor& base_positions, const SamplingConfig* configs,
+                             Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
+                             const Tensor& live_rows, MemoryArena& workspace,
+                             CudaExecutionView execution);
+
+void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
+                             const Tensor& projected_hidden, const Tensor& anchors,
+                             const Weight& predecessor_codebook, const Weight& successor_codebook,
+                             std::int32_t token_domain, const Tensor& base_positions,
+                             const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
+                             Tensor& confidence, const Tensor& live_rows, MemoryArena& workspace,
+                             CudaExecutionView execution);
+
+void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
+                             const Tensor& anchors, const Weight& predecessor_codebook,
+                             const Weight& successor_codebook, std::int32_t token_domain,
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
                              Tensor& confidence, const Tensor& live_rows, MemoryArena& workspace,

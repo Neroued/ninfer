@@ -42,16 +42,19 @@ void dispatch(const Tensor& positions, const Tensor* q_norm_weight, const Tensor
                     launch<32, 8, 8, 32, WideAngles>(positions, q_norm_weight, k_norm_weight, q, k,
                                                            tokens, epsilon, frequencies, stream);
                 else
-                    launch<16, 4, 4, 16, WideAngles>(positions, q_norm_weight, k_norm_weight, q, k,
-                                                           tokens, epsilon, frequencies, stream);
+                    launch<QueryHeads, KeyHeads, 4, 16, WideAngles>(positions, q_norm_weight,
+                                                                          k_norm_weight, q, k, tokens,
+                                                                          epsilon, frequencies, stream);
             } else
                 launch<QueryHeads, KeyHeads, 20, 16, WideAngles>(positions, q_norm_weight,
                                                                        k_norm_weight, q, k, tokens,
                                                                        epsilon, frequencies, stream);
         } else {
-            launch<0, KeyHeads, KeyHeads, 16, WideAngles>(positions, nullptr, k_norm_weight,
-                                                                nullptr, k, tokens, epsilon, frequencies,
-                                                                stream);
+            // Phase preparation needs at least 64 threads per CTA.
+            constexpr int lanes = KeyHeads == 2 ? 32 : 16;
+            launch<0, KeyHeads, KeyHeads, lanes, WideAngles>(positions, nullptr, k_norm_weight,
+                                                                   nullptr, k, tokens, epsilon,
+                                                                   frequencies, stream);
         }
     };
     if (theta >= 1.F)
@@ -164,9 +167,9 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     }
     const int query_heads = q.ne[1], key_heads = k.ne[1];
     if (!((query_heads == 32 && key_heads == 8) || (query_heads == 24 && key_heads == 8) ||
-          (query_heads == 16 && key_heads == 4)))
+          (query_heads == 16 && (key_heads == 4 || key_heads == 2))))
         throw std::invalid_argument(
-            "rmsnorm_rope: pair (Hq,Hkv) must be (32,8), (24,8), or (16,4)");
+            "rmsnorm_rope: pair (Hq,Hkv) must be (32,8), (24,8), (16,4), or (16,2)");
     require_tensor(q, DType::BF16, {kHeadDim, query_heads, width, batch}, "q", execution.device());
     require_tensor(k, DType::BF16, {kHeadDim, key_heads, width, batch}, "k", execution.device());
     require_tensor(q_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "q norm weight",
@@ -175,7 +178,10 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
                    execution.device());
     require_tensor(positions, DType::I32, {width, batch, 1, 1}, "positions", execution.device());
     require_pair_nonoverlap(positions, q_norm_weight, k_norm_weight, q, k);
-    if (query_heads == 16)
+    if (key_heads == 2)
+        dispatch<16, 2>(positions, &q_norm_weight, k_norm_weight, &q, k, width * batch, epsilon,
+                        theta, stream);
+    else if (query_heads == 16)
         dispatch<16, 4>(positions, &q_norm_weight, k_norm_weight, &q, k, width * batch, epsilon,
                         theta, stream);
     else if (query_heads == 24)
@@ -194,14 +200,16 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, float epsi
     const std::int32_t tokens = x.ne[2];
     if (tokens < 1) { throw std::invalid_argument("rmsnorm_rope: single T must be positive"); }
     const int heads = x.ne[1];
-    if (heads != 4 && heads != 8)
-        throw std::invalid_argument("rmsnorm_rope: single Hkv must be 4 or 8");
+    if (heads != 2 && heads != 4 && heads != 8)
+        throw std::invalid_argument("rmsnorm_rope: single Hkv must be 2, 4, or 8");
     require_tensor(x, DType::BF16, {kHeadDim, heads, tokens, 1}, "x", execution.device());
     require_tensor(norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "norm weight",
                    execution.device());
     require_tensor(positions, DType::I32, {tokens, 1, 1, 1}, "positions", execution.device());
     require_single_nonoverlap(positions, norm_weight, x);
-    if (heads == 4)
+    if (heads == 2)
+        dispatch<0, 2>(positions, nullptr, norm_weight, nullptr, x, tokens, epsilon, theta, stream);
+    else if (heads == 4)
         dispatch<0, 4>(positions, nullptr, norm_weight, nullptr, x, tokens, epsilon, theta, stream);
     else
         dispatch<0, 8>(positions, nullptr, norm_weight, nullptr, x, tokens, epsilon, theta, stream);

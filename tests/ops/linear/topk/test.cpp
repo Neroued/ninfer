@@ -5,6 +5,7 @@
 
 #include "core/device.h"
 #include "core/decode_graph.h"
+#include "core/platform.h"
 #include "ops/op_tester.h"
 #include "ops/linear/support.h"
 #include "ops/quantized_weight.h"
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -46,12 +48,12 @@ std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) {
     return ((value + alignment - 1) / alignment) * alignment;
 }
 
-FixtureWeight make_rowsplit(QType qtype, std::int32_t rows) {
+FixtureWeight make_rowsplit(QType qtype, std::int32_t rows, int width = kHidden) {
     const std::int32_t group         = qtype == QType::Q8_G32_FP16 ? 32 : 64;
-    const std::uint64_t groups       = static_cast<std::uint64_t>(rows) * (kHidden / group);
+    const std::uint64_t groups       = static_cast<std::uint64_t>(rows) * (width / group);
     const std::uint64_t code_bytes   = qtype == QType::Q8_G32_FP16
-                                           ? static_cast<std::uint64_t>(rows) * kHidden
-                                           : static_cast<std::uint64_t>(rows) * kHidden / 2;
+                                           ? static_cast<std::uint64_t>(rows) * width
+                                           : static_cast<std::uint64_t>(rows) * width / 2;
     const std::uint64_t scale_offset = align_up(code_bytes, 256);
     const std::uint64_t scale_bytes  = groups * sizeof(std::uint16_t);
     FixtureWeight result{DeviceBuffer(ninfer::test::cuda_environment().context.device(),
@@ -66,23 +68,23 @@ FixtureWeight make_rowsplit(QType qtype, std::int32_t rows) {
     result.weight.qtype            = qtype;
     result.weight.group_size       = group;
     result.weight.shape[0]         = rows;
-    result.weight.shape[1]         = kHidden;
+    result.weight.shape[1]         = width;
     result.weight.padded_shape[0]  = rows;
-    result.weight.padded_shape[1]  = kHidden;
+    result.weight.padded_shape[1]  = width;
     result.weight.ndim             = 2;
     result.weight.qdata            = result.payload.data();
     result.weight.qhigh            = nullptr;
     result.weight.scales      = static_cast<std::uint8_t*>(result.payload.data()) + scale_offset;
     result.weight.n           = rows;
-    result.weight.k           = kHidden;
+    result.weight.k           = width;
     result.weight.group       = group;
     result.weight.layout      = QuantLayout::RowSplit;
     result.weight.scale_dtype = DType::FP16;
     return result;
 }
 
-FixtureWeight make_fp8() {
-    const std::uint64_t code_bytes   = static_cast<std::uint64_t>(kFullRows) * kHidden;
+FixtureWeight make_fp8(int width = kHidden) {
+    const std::uint64_t code_bytes   = static_cast<std::uint64_t>(kFullRows) * width;
     const std::uint64_t scale_offset = align_up(code_bytes, 256);
     const std::uint64_t scale_bytes  = static_cast<std::uint64_t>(kFullRows) * 2;
     FixtureWeight result{DeviceBuffer(ninfer::test::cuda_environment().context.device(),
@@ -95,18 +97,18 @@ FixtureWeight make_fp8() {
     result.weight.payload_bytes    = result.payload.size();
     result.weight.high_plane_bytes = 0;
     result.weight.qtype            = QType::FP8_E4M3FN_ROW_BF16;
-    result.weight.group_size       = kHidden;
+    result.weight.group_size       = width;
     result.weight.shape[0]         = kFullRows;
-    result.weight.shape[1]         = kHidden;
+    result.weight.shape[1]         = width;
     result.weight.padded_shape[0]  = kFullRows;
-    result.weight.padded_shape[1]  = kHidden;
+    result.weight.padded_shape[1]  = width;
     result.weight.ndim             = 2;
     result.weight.qdata            = result.payload.data();
     result.weight.qhigh            = nullptr;
     result.weight.scales      = static_cast<std::uint8_t*>(result.payload.data()) + scale_offset;
     result.weight.n           = kFullRows;
-    result.weight.k           = kHidden;
-    result.weight.group       = kHidden;
+    result.weight.k           = width;
+    result.weight.group       = width;
     result.weight.layout      = QuantLayout::RowScale;
     result.weight.scale_dtype = DType::BF16;
     result.weight.scale_ne[0] = kFullRows;
@@ -467,6 +469,191 @@ int run_profile(const Profile& profile, DeviceBuffer& hidden, const std::vector<
     return failures;
 }
 
+#if NINFER_TARGET_RTX5090
+constexpr int kFull2048Width = 2048;
+constexpr std::array kFull2048Columns{1, 7, 14, 16, 24, 28, 56, 80, 112, 128, 129, 256, 260, 300};
+
+std::vector<double> write_full2048_row(FixtureWeight& fixture, std::span<const int> rows, int phase,
+                                       int factor) {
+    const bool fp8       = fixture.weight.qtype == QType::FP8_E4M3FN_ROW_BF16;
+    const int num_scales = fp8 ? 1 : kFull2048Width / 64;
+    std::vector<std::uint8_t> codes(fp8 ? kFull2048Width : kFull2048Width / 2);
+    std::vector<std::uint16_t> scales(num_scales);
+    for (int g = 0; g < num_scales; ++g) {
+        scales[g] = fp8 ? f32_to_bf16(static_cast<float>(factor))
+                        : quantized_weight::detail::f32_to_f16((factor + (g + phase) % 5) / 64.0F);
+    }
+    for (int k = 0; k < kFull2048Width; ++k) {
+        const int sample    = k * 3 + k / 13 + phase * 5;
+        const bool negative = (k / 7 + phase) % 5 == 0;
+        if (fp8) {
+            constexpr std::uint8_t magnitudes[]{0x18, 0x24, 0x30, 0x32, 0x34, 0x38, 0x3e, 0x40};
+            codes[k] = magnitudes[sample % 8] | (negative ? 0x80 : 0);
+        } else {
+            const int magnitude = 1 + sample % 7;
+            const int code      = negative ? -magnitude : magnitude;
+            codes[k / 2] |= (code & 15) << (4 * (k % 2));
+        }
+    }
+    for (int row : rows) {
+        fixture.payload.copy_from_host(codes.data(), codes.size(), row * codes.size());
+        fixture.payload.copy_from_host(scales.data(), scales.size() * sizeof(scales[0]),
+                                       fixture.scale_offset +
+                                           row * scales.size() * sizeof(scales[0]));
+    }
+
+    // Decode the uploaded bytes into the represented weights for the FP64 dot products.
+    std::vector<double> weights(kFull2048Width);
+    for (int k = 0; k < kFull2048Width; ++k) {
+        if (fp8) {
+            weights[k] = static_cast<double>(quantized_weight::detail::decode_e4m3fn(codes[k])) *
+                         bf16_to_f32(scales[0]);
+        } else {
+            const int nibble = (codes[k / 2] >> (4 * (k % 2))) & 15;
+            const int value  = nibble < 8 ? nibble : nibble - 16;
+            weights[k] =
+                static_cast<double>(value) * quantized_weight::detail::f16_to_f32(scales[k / 64]);
+        }
+    }
+    return weights;
+}
+
+template <class F>
+int expect_invalid_topk(const char* label, F&& run) {
+    try {
+        run();
+    } catch (const std::invalid_argument&) { return 0; }
+    std::cerr << "linear_topk accepted " << label << '\n';
+    return 1;
+}
+
+int run_full2048(QType qtype, std::span<const std::size_t> selected) {
+    const int max_columns = kFull2048Columns[selected.back()];
+    auto fixture          = qtype == QType::FP8_E4M3FN_ROW_BF16
+                                ? make_fp8(kFull2048Width)
+                                : make_rowsplit(qtype, kFullRows, kFull2048Width);
+    std::vector<std::vector<double>> weights;
+    for (std::size_t i = 0; i < kFullWinnerRows.size(); ++i) {
+        // Tie the first and last planted rows, including the last valid physical row.
+        const bool tied = i == 0 || i + 1 == kFullWinnerRows.size();
+        weights.push_back(write_full2048_row(fixture, std::span(&kFullWinnerRows[i], 1),
+                                             tied ? 0 : static_cast<int>(i),
+                                             tied ? 32 : static_cast<int>(i)));
+    }
+    std::array<int, kFullRows - kValidRows> padded_rows;
+    for (int row = kValidRows; row < kFullRows; ++row) padded_rows[row - kValidRows] = row;
+    const auto sentinel = write_full2048_row(fixture, padded_rows, 0, 512);
+
+    // All other rows represent zero. Only the first 16 of those can reach the top 16.
+    std::vector<std::pair<double, int>> zero_candidates;
+    for (int row = 0; zero_candidates.size() < kTopK; ++row) {
+        if (std::find(kFullWinnerRows.begin(), kFullWinnerRows.end(), row) == kFullWinnerRows.end())
+            zero_candidates.emplace_back(0.0, row);
+    }
+    std::vector<std::uint16_t> input(static_cast<std::size_t>(kFull2048Width) * max_columns);
+    std::vector<std::pair<double, int>> reference;
+    for (int column = 0; column < max_columns; ++column) {
+        const auto offset = static_cast<std::size_t>(column) * kFull2048Width;
+        const bool zero   = column % 19 == 6;
+        for (int k = 0; k < kFull2048Width; ++k) {
+            const int sample  = (column * 13 + k * 11 + (column + 3) * (k / 16)) % 25 - 4;
+            input[offset + k] = f32_to_bf16(zero ? 0.0F : sample / 32.0F);
+        }
+        const auto dot = [&](const std::vector<double>& row) {
+            double score = 0.0;
+            for (int k = 0; k < kFull2048Width; ++k)
+                score += row[k] * bf16_to_f32(input[offset + k]);
+            return score;
+        };
+        auto candidates = zero_candidates;
+        for (std::size_t i = 0; i < weights.size(); ++i)
+            candidates.emplace_back(dot(weights[i]), kFullWinnerRows[i]);
+        std::partial_sort(candidates.begin(), candidates.begin() + kTopK, candidates.end(),
+                          [](const auto& lhs, const auto& rhs) {
+                              return lhs.first > rhs.first ||
+                                     (lhs.first == rhs.first && lhs.second < rhs.second);
+                          });
+        if (!zero && dot(sentinel) <= candidates.front().first)
+            throw std::logic_error("linear_topk fixture sentinel must outrank the valid prefix");
+        reference.insert(reference.end(), candidates.begin(), candidates.begin() + kTopK);
+    }
+
+    const auto capacity = [qtype](int first, int last) {
+        return ops::linear_topk_workspace_capacity_bytes(qtype, kFullRows, kFull2048Width, first,
+                                                         last);
+    };
+    const auto execution = cuda_environment().default_execution;
+    auto hidden          = to_device(input);
+    int failures         = 0;
+    for (const auto index : selected) {
+        const int columns = kFull2048Columns[index];
+        const auto label =
+            std::string(linear_suite::format_name(qtype)) + " K=2048 T=" + std::to_string(columns);
+        const auto exact = capacity(columns, columns);
+        const auto count = static_cast<std::size_t>(columns) * kTopK;
+        GuardedDeviceBuffer ids(count * sizeof(int)), scores(count * sizeof(float)), scratch(exact);
+        ids.fill(0xcd);
+        scores.fill(0xff);
+        const Tensor x(hidden.span(), DType::BF16, {kFull2048Width, columns});
+        Tensor out_ids(ids.span(), DType::I32, {kTopK, columns});
+        Tensor out_scores(scores.span(), DType::FP32, {kTopK, columns});
+        MemoryArena workspace(scratch.span());
+        if (index == selected.front()) {
+            for (int invalid : {0, kValidRows - 1, kValidRows + 1, kFullRows})
+                failures += expect_invalid_topk("an invalid valid_rows", [&] {
+                    ops::linear_topk(x, fixture.weight, invalid, out_ids, out_scores, workspace,
+                                     execution);
+                });
+            const Tensor wrong_width(hidden.span(), DType::BF16, {kFull2048Width - 16, columns});
+            failures += expect_invalid_topk("a mismatched hidden width", [&] {
+                ops::linear_topk(wrong_width, fixture.weight, kValidRows, out_ids, out_scores,
+                                 workspace, execution);
+            });
+            auto missing_scales   = fixture.weight;
+            missing_scales.scales = nullptr;
+            failures += expect_invalid_topk("a missing weight scale plane", [&] {
+                ops::linear_topk(x, missing_scales, kValidRows, out_ids, out_scores, workspace,
+                                 execution);
+            });
+        }
+        ops::linear_topk(x, fixture.weight, kValidRows, out_ids, out_scores, workspace, execution);
+        cuda_synchronize();
+        const auto got_ids    = from_device<int>(ids.data(), count);
+        const auto got_scores = from_device<float>(scores.data(), count);
+        std::vector<double> expected_scores(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto [expected_score, expected_id] = reference[i];
+            if (got_ids[i] != expected_id) {
+                std::cerr << label << " column=" << i / kTopK << " rank=" << i % kTopK
+                          << " id=" << got_ids[i] << " expected=" << expected_id
+                          << (got_ids[i] >= kValidRows ? " (outside valid rows)" : "") << '\n';
+                ++failures;
+            }
+            expected_scores[i] = expected_score;
+        }
+        failures +=
+            verify_reduction(label, std::vector<double>(got_scores.begin(), got_scores.end()),
+                             expected_scores, kA16ScoreCriterion);
+        if (workspace.used() != 0 || align_up(workspace.peak_used(), 256) != exact) {
+            std::cerr << label << " workspace capacity does not match aligned peak usage\n";
+            ++failures;
+        }
+        failures += ids.verify_guards("full 2048 ids") + scores.verify_guards("full 2048 scores") +
+                    scratch.verify_guards("full 2048 workspace");
+    }
+    std::size_t point_maximum = 0;
+    for (int columns = 1; columns <= max_columns; ++columns)
+        point_maximum = std::max(point_maximum, capacity(columns, columns));
+    if (capacity(1, max_columns) != point_maximum) {
+        std::cerr << "linear_topk interval workspace capacity misses a point high-water mark\n";
+        ++failures;
+    }
+    failures += linear_common::verify_preserved(hidden.data(), std::as_bytes(std::span(input)),
+                                                "full 2048 hidden");
+    return failures;
+}
+#endif
+
 } // namespace
 
 void add_topk_keys_cases(ninfer::test::linear_suite::Suite&);
@@ -474,6 +661,18 @@ void add_topk_keys_cases(ninfer::test::linear_suite::Suite&);
 int main(int argc, char** argv) {
     linear_suite::Suite suite;
     add_topk_keys_cases(suite);
+#if NINFER_TARGET_RTX5090
+    for (const auto qtype : {QType::FP8_E4M3FN_ROW_BF16, QType::Q4_G64_FP16}) {
+        std::vector<linear_suite::Case> cases;
+        for (int columns : kFull2048Columns) {
+            cases.push_back(linear_suite::make_case(
+                linear_suite::format_name(qtype), kFullRows, kFull2048Width, columns,
+                ops::LinearPolicy::A16Only, linear_suite::Execution::Eager, "valid-prefix/ranked"));
+        }
+        suite.add(std::move(cases),
+                  [qtype](auto selected, auto) { return run_full2048(qtype, selected); });
+    }
+#endif
     const Profile profiles[]{
         {.qtype       = QType::Q8_G32_FP16,
          .label       = "q8-full",

@@ -20,9 +20,18 @@ struct BlockSlidingWindowAttentionPlan : SlidingWindowLaunchShape {
     Group3Schedule schedule;
 };
 
+struct CausalSlidingWindowAttentionPlan : SlidingWindowLaunchShape {
+    int key_block;
+};
+
 [[nodiscard]] SlidingWindowLaunchShape
 select_sliding_window_attention_plan(AttentionHeadGeometry geometry, std::uint32_t window,
                                      ContextBucket bucket, std::int32_t batch, std::int32_t tokens);
+
+[[nodiscard]] CausalSlidingWindowAttentionPlan
+select_causal_sliding_window_attention_plan(AttentionHeadGeometry geometry, std::uint32_t window,
+                                            ContextBucket bucket, std::int32_t batch,
+                                            std::int32_t tokens);
 
 [[nodiscard]] BlockSlidingWindowAttentionPlan
 select_block_sliding_window_attention_plan(AttentionHeadGeometry geometry, std::uint32_t window,

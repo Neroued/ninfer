@@ -71,6 +71,35 @@ void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tens
     AttentionHeadGeometry geometry, std::uint32_t window, ContextBucketRange buckets,
     std::int32_t batch_size, std::int32_t min_tokens, std::int32_t max_tokens);
 
+// Equal profiles permit capture reuse at fixed operands and workspace. Device positions,
+// valid columns and record offsets remain replay inputs.
+[[nodiscard]] OpGraphProfile
+causal_sliding_window_attention_graph_profile(AttentionHeadGeometry geometry, std::uint32_t window,
+                                              ContextBucket bucket, std::int32_t batch_size,
+                                              std::int32_t tokens);
+
+/**
+ * Causal sliding-window GQA with D=128, (Hq,Hkv)=(16,2), window=2048, scale=1/sqrt(128),
+ * T=1..16, B>0 and buckets K2 through M1.
+ *
+ * Uses the operand layouts, cyclic cache, aliasing, bucket bounds, and exact zero tails of
+ * sliding_window_attention. Q, temporary K/V and out are 16-byte aligned. For a live query
+ * at p_i=L+i, a populated key at p_j is visible iff 0 <= p_i-p_j < window. This includes
+ * temporary columns 0 through i and excludes committed keys at distance window.
+ * The grouped-head mapping and represented-input softmax formula are the same.
+ */
+void causal_sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
+                                     const Tensor& positions, const Tensor& valid_columns,
+                                     AttentionHeadGeometry geometry, std::uint32_t window,
+                                     float scale, const ConstCyclicKVCacheLayerView& context,
+                                     ContextBucket bucket, MemoryArena& workspace, Tensor& out,
+                                     CudaExecutionView execution);
+
+/** Return transient capacity for the inclusive bucket and T ranges at the exact batch size. */
+[[nodiscard]] std::size_t causal_sliding_window_attention_workspace_capacity_bytes(
+    AttentionHeadGeometry geometry, std::uint32_t window, ContextBucketRange buckets,
+    std::int32_t batch_size, std::int32_t min_tokens, std::int32_t max_tokens);
+
 // Equal profiles permit capture reuse at fixed operands and workspace. Device context lengths,
 // valid columns and record offsets remain replay inputs.
 [[nodiscard]] OpGraphProfile

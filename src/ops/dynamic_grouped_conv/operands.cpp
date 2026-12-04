@@ -36,40 +36,36 @@ void validate_prepare_weight(const Weight& weight, PrepareGeometry geometry) {
     }
 }
 
-std::uint64_t required_q8_payload_bytes(std::int32_t input_rows) {
-    const std::uint64_t rows       = kHidden;
-    const std::uint64_t columns    = static_cast<std::uint64_t>(input_rows);
-    const std::uint64_t code_bytes = rows * columns;
-    const std::uint64_t groups     = columns / 32U;
-    return code_bytes + rows * groups * sizeof(std::uint16_t);
-}
+struct Q8PlaneSizes {
+    std::size_t codes, scales;
+};
 
-void validate_add_weight(const Weight& weight, std::int32_t input_rows) {
-    const std::uint64_t payload_bytes = required_q8_payload_bytes(input_rows);
+Q8PlaneSizes validate_add_weight(const Weight& weight, int hidden, int input_rows) {
+    const Q8PlaneSizes sizes{std::size_t(hidden) * input_rows,
+                             std::size_t(hidden) * (input_rows / 32) * sizeof(std::uint16_t)};
     if (weight.qtype != QType::Q8_G32_FP16 || weight.layout != QuantLayout::RowSplit ||
         weight.scale_dtype != DType::FP16 || weight.group_size != 32 || weight.group != 32 ||
-        weight.ndim != 2 || weight.n != kHidden || weight.k != input_rows ||
-        weight.shape[0] != kHidden || weight.shape[1] != input_rows || weight.shape[2] != 1 ||
-        weight.shape[3] != 1 || weight.padded_shape[0] != kHidden ||
+        weight.ndim != 2 || weight.n != hidden || weight.k != input_rows ||
+        weight.shape[0] != hidden || weight.shape[1] != input_rows || weight.shape[2] != 1 ||
+        weight.shape[3] != 1 || weight.padded_shape[0] != hidden ||
         weight.padded_shape[1] != input_rows || weight.padded_shape[2] != 1 ||
         weight.padded_shape[3] != 1 || weight.qhigh != nullptr || weight.high_plane_bytes != 0 ||
-        weight.payload_bytes < payload_bytes || !common::operand::aligned(weight.qdata, 16) ||
+        weight.payload_bytes < sizes.codes + sizes.scales ||
+        !common::operand::aligned(weight.qdata, 16) ||
         !common::operand::aligned(weight.scales, 16)) {
         throw std::invalid_argument("linear dynamic grouped conv add: invalid projection_weight");
     }
+    return sizes;
 }
 
 void require_add_nonoverlap(const Tensor& x, const Weight& projection_weight,
                             const Tensor& base_kernel, const Tensor& finish_delta,
-                            const Tensor& residual, const MemoryArena& workspace) {
-    const std::size_t code_bytes =
-        static_cast<std::size_t>(kHidden) * static_cast<std::size_t>(x.ne[0]);
-    const std::size_t scale_bytes = static_cast<std::size_t>(kHidden) *
-                                    static_cast<std::size_t>(x.ne[0] / 32) * sizeof(std::uint16_t);
+                            const Tensor& residual, const MemoryArena& workspace,
+                            Q8PlaneSizes sizes) {
     const std::array<common::operand::Range, 7> ranges{{
         common::operand::range(x.data, x.bytes(), "dynamic grouped conv"),
-        common::operand::range(projection_weight.qdata, code_bytes, "dynamic grouped conv"),
-        common::operand::range(projection_weight.scales, scale_bytes, "dynamic grouped conv"),
+        common::operand::range(projection_weight.qdata, sizes.codes, "dynamic grouped conv"),
+        common::operand::range(projection_weight.scales, sizes.scales, "dynamic grouped conv"),
         common::operand::range(base_kernel.data, base_kernel.bytes(), "dynamic grouped conv"),
         common::operand::range(finish_delta.data, finish_delta.bytes(), "dynamic grouped conv"),
         common::operand::range(residual.data, residual.bytes(), "dynamic grouped conv"),
@@ -108,13 +104,15 @@ void validate_interval(int min_width, int max_width, int min_batch, int max_batc
         throw std::invalid_argument(std::string(op) + ": invalid W/B interval");
 }
 
-void validate_input_rows(int input_rows) {
-    if (input_rows != 4096 && input_rows != 17408)
-        throw std::invalid_argument("linear dynamic grouped conv add: C must be 4096 or 17408");
+void validate_add_geometry(int hidden, int input_rows) {
+    if ((hidden == 2048 && (input_rows == 2048 || input_rows == 6144)) ||
+        (hidden == 5120 && (input_rows == 4096 || input_rows == 17408)))
+        return;
+    throw std::invalid_argument("linear dynamic grouped conv add: unsupported (H, C) geometry");
 }
 
 PrepareGeometry prepare_geometry(int hidden) {
-    if (hidden != 4096 && hidden != 5120)
+    if (hidden != 2048 && hidden != 4096 && hidden != 5120)
         throw std::invalid_argument("dynamic grouped conv prepare: unsupported hidden size");
     return {hidden};
 }
@@ -155,22 +153,24 @@ void validate_add(const Tensor& x, const Weight& projection_weight, const Tensor
                   const Tensor& finish_delta, const Tensor& residual, const MemoryArena& workspace,
                   CudaExecutionView execution) {
     const std::int32_t input_rows = x.ne[0];
+    const std::int32_t hidden     = residual.ne[0];
     const std::int32_t batch_size = x.ne[2];
     const std::int32_t width      = x.ne[1];
     validate_interval(width, width, batch_size, batch_size, kAddOp);
-    validate_input_rows(input_rows);
+    validate_add_geometry(hidden, input_rows);
     require_tensor(x, DType::BF16, input_rows, width, batch_size, 1, kAddOp, "x",
                    execution.device());
-    require_tensor(base_kernel, DType::BF16, kHidden, kTaps, kSides, 1, kAddOp, "base_kernel",
+    require_tensor(base_kernel, DType::BF16, hidden, kTaps, kSides, 1, kAddOp, "base_kernel",
                    execution.device());
-    require_tensor(finish_delta, DType::BF16, kGroups, kTaps, width, batch_size, kAddOp,
-                   "finish_delta", execution.device());
-    require_tensor(residual, DType::BF16, kHidden, width, batch_size, 1, kAddOp, "residual",
+    require_tensor(finish_delta, DType::BF16, hidden / kGroupWidth, kTaps, width, batch_size,
+                   kAddOp, "finish_delta", execution.device());
+    require_tensor(residual, DType::BF16, hidden, width, batch_size, 1, kAddOp, "residual",
                    execution.device());
     common::operand::device(projection_weight.device, execution.device(), kAddOp, "weight");
     common::operand::device(workspace.device(), execution.device(), kAddOp, "workspace");
-    validate_add_weight(projection_weight, input_rows);
-    require_add_nonoverlap(x, projection_weight, base_kernel, finish_delta, residual, workspace);
+    const auto sizes = validate_add_weight(projection_weight, hidden, input_rows);
+    require_add_nonoverlap(x, projection_weight, base_kernel, finish_delta, residual, workspace,
+                           sizes);
 }
 
 } // namespace ninfer::ops::detail::dynamic_grouped_conv

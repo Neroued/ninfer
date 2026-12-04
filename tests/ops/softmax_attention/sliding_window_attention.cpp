@@ -60,7 +60,9 @@ struct Cache {
 
     bool block() const { return window == 1024; }
 
-    int query_heads() const { return kv_heads * (block() ? 3 : 4); }
+    bool causal() const { return kv_heads == 2; }
+
+    int query_heads() const { return kv_heads * (causal() ? 8 : block() ? 3 : 4); }
 
     void set_block_boundary(int length) {
         std::fill(v.begin(), v.end(), 0.F);
@@ -72,6 +74,21 @@ struct Cache {
                     v[index(lane, head, length - window, d)] = 512.F;
                     if (length > window) v[index(lane, head, window, d)] = 128.F;
                 }
+        v_bits = fp16_bits(v);
+        device_v.copy_from_host(v_bits.data(), v_bits.size() * 2);
+    }
+
+    void set_causal_boundary(int length, int width) {
+        std::fill(v.begin(), v.end(), 0.F);
+        for (int i = 0; i < width; ++i) {
+            const int oldest_visible = length + i - (window - 1);
+            for (int lane = 0; lane < Lanes; ++lane)
+                for (int head = 0; head < kv_heads; ++head) {
+                    v[index(lane, head, oldest_visible, 2 * i)] = 512.F;
+                    if (oldest_visible > 0)
+                        v[index(lane, head, oldest_visible - 1, 2 * i + 1)] = 1024.F;
+                }
+        }
         v_bits = fp16_bits(v);
         device_v.copy_from_host(v_bits.data(), v_bits.size() * 2);
     }
@@ -190,6 +207,7 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
                         [&](int, int key) {
                             const int kp =
                                 key < context_count ? start + key : length + key - context_count;
+                            if (cache.causal()) return kp <= p && p - kp < cache.window;
                             return cache.block() ||
                                    std::abs(static_cast<std::int64_t>(kp) - p) < cache.window;
                         },
@@ -206,7 +224,7 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
 enum class Prefix { Full, Mixed, Zero };
 
 int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket initial_bucket,
-             Prefix prefix, bool replay, bool cross_bucket = false) {
+             Prefix prefix, bool replay, bool cross_bucket = false, bool perturb_future = false) {
     const int Hkv = cache.kv_heads, Hq = cache.query_heads();
     const ops::AttentionHeadGeometry geometry{D, Hq, Hkv};
     const std::size_t q_count  = static_cast<std::size_t>(D) * Hq * width * batch;
@@ -216,7 +234,7 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
         fill_uniform(q, 101U + width * 131 + batch, -0.35f, 0.35f);
         fill_uniform(qk, 211U + width * 137 + batch, -0.4f, 0.4f);
         fill_uniform(qv, 307U + width * 139 + batch, -0.8f, 0.8f);
-    } else {
+    } else if (!cache.causal()) {
         for (int b = 0; b < batch; ++b)
             for (int h = 0; h < Hkv; ++h)
                 for (int d = 0; d < D; ++d)
@@ -244,9 +262,10 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
     }
     const ContextBucketRange buckets =
         cross_bucket ? ContextBucketRange{ContextBucket::K2, ContextBucket::M1} : initial_bucket;
-    const auto capacity_query = cache.block()
-                                    ? ops::block_sliding_window_attention_workspace_capacity_bytes
-                                    : ops::sliding_window_attention_workspace_capacity_bytes;
+    const auto capacity_query =
+        cache.block()    ? ops::block_sliding_window_attention_workspace_capacity_bytes
+        : cache.causal() ? ops::causal_sliding_window_attention_workspace_capacity_bytes
+                         : ops::sliding_window_attention_workspace_capacity_bytes;
     const auto capacity = capacity_query(geometry, cache.window, buckets, batch, width, width);
     auto sequence       = cache.block() ? lengths : positions;
     GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
@@ -264,9 +283,10 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
     auto context = cache.view(tlane);
     DeviceContext device;
     const auto execution = device.execution_view();
+    const auto attention = cache.block()    ? ops::block_sliding_window_attention
+                           : cache.causal() ? ops::causal_sliding_window_attention
+                                            : ops::sliding_window_attention;
     const auto launch    = [&](ContextBucket bucket, CudaExecutionView cuda) {
-        const auto attention =
-            cache.block() ? ops::block_sliding_window_attention : ops::sliding_window_attention;
         attention(tq, tk, tv, tp, tvalid, geometry, cache.window, Scale, context, bucket, workspace,
                      to, cuda);
     };
@@ -278,9 +298,55 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
                                ContextBucket::M1, ContextBucket::K2};
     int failures = 0;
     if (cross_bucket) {
+        if (cache.causal()) {
+            const auto reject = [&](const char* label, auto&& call) {
+                try {
+                    call();
+                    std::cerr << "causal SWA accepted " << label << '\n';
+                    ++failures;
+                } catch (const std::invalid_argument&) {}
+            };
+            const auto invoke = [&](const Tensor& key, const Tensor& pos, float scale,
+                                    const ConstCyclicKVCacheLayerView& record, MemoryArena& scratch,
+                                    Tensor& dst) {
+                attention(tq, key, tv, pos, tvalid, geometry, cache.window, scale, record,
+                          initial_bucket, scratch, dst, execution);
+            };
+            auto alias = tq;
+            reject("Q/out alias", [&] { invoke(tk, tp, Scale, context, workspace, alias); });
+            reject("temporary K/V alias", [&] { invoke(tv, tp, Scale, context, workspace, to); });
+            auto misaligned = tk;
+            misaligned.data = static_cast<std::byte*>(tk.data) + 2;
+            reject("misaligned K", [&] { invoke(misaligned, tp, Scale, context, workspace, to); });
+            auto bad_positions  = tp;
+            bad_positions.dtype = DType::FP32;
+            reject("non-I32 positions",
+                   [&] { invoke(tk, bad_positions, Scale, context, workspace, to); });
+            reject("unsupported scale", [&] { invoke(tk, tp, 1.F, context, workspace, to); });
+            auto bad_context = context;
+            --bad_context.capacity;
+            reject("wrong cyclic capacity",
+                   [&] { invoke(tk, tp, Scale, bad_context, workspace, to); });
+            auto output_offsets                   = context;
+            output_offsets.v.records.byte_offsets = Tensor(to.data, to.device, DType::I64, {batch});
+            reject("output/cache-offset alias",
+                   [&] { invoke(tk, tp, Scale, output_offsets, workspace, to); });
+            Tensor scratch_output(scratch.span(), to.dtype, {D, Hq, width, batch});
+            reject("output/workspace alias",
+                   [&] { invoke(tk, tp, Scale, context, workspace, scratch_output); });
+            if (workspace.used() != 0) {
+                std::cerr << "causal SWA validation did not restore the arena cursor\n";
+                ++failures;
+            }
+            workspace.reset_peak();
+            if (failures) return failures;
+            definition.capture(device.stream(), [&] { launch(ContextBucket::K2, execution); });
+            graph.instantiate(definition);
+        }
         const auto profile = [&](ContextBucket bucket) {
-            const auto query = cache.block() ? ops::block_sliding_window_attention_graph_profile
-                                             : ops::sliding_window_attention_graph_profile;
+            const auto query = cache.block()    ? ops::block_sliding_window_attention_graph_profile
+                               : cache.causal() ? ops::causal_sliding_window_attention_graph_profile
+                                                : ops::sliding_window_attention_graph_profile;
             return query(geometry, cache.window, bucket, batch, width);
         };
         const auto first  = profile(ContextBucket::K2);
@@ -304,10 +370,11 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
         updated.emplace(captures.front());
     }
     const int phases = cross_bucket ? static_cast<int>(steps.size()) : replay ? 2 : 1;
+    std::vector<std::uint16_t> original_output;
     for (int phase = 0; phase < phases; ++phase) {
         const auto bucket = cross_bucket ? steps[phase] : initial_bucket;
         const int bound   = static_cast<int>(ops::context_bucket_tokens(bucket));
-        if (phase)
+        if (phase && !perturb_future)
             for (int b = 0; b < batch; ++b) {
                 lanes[b] = LaneOrder[(b + 3) % 8];
                 if (prefix != Prefix::Zero) valid[b] = valid[b] == 0 ? width : valid[b] - 1;
@@ -322,8 +389,14 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
             for (int t = 0; t < width; ++t)
                 positions[b * width + t] = t < valid[b] ? lengths[b] + t : -1234567;
         auto q_bits = q_base, k_bits = k_base, v_bits = v_base;
-        auto value = qv;
-        if (phase) {
+        auto key = qk, value = qv;
+        if (phase && perturb_future) {
+            const int begin = (width / 2) * Hkv * D;
+            std::fill_n(key.begin() + begin, Hkv * D, 0.5F);
+            std::fill_n(value.begin() + begin, Hkv * D, 131072.F);
+            k_bits = bf16_bits(key);
+            v_bits = bf16_bits(value);
+        } else if (phase) {
             for (auto& bits : v_bits) bits ^= 0x8000;
             for (auto& x : value) x = -x;
         }
@@ -357,7 +430,7 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
             definition.capture(device.stream(), [&] { launch(bucket, execution); });
             graph.instantiate(definition);
         }
-        const auto expected     = oracle(cache, width, batch, q, qk, value, lengths, valid, lanes);
+        const auto expected     = oracle(cache, width, batch, q, key, value, lengths, valid, lanes);
         const std::string label = "SWA window=" + std::to_string(cache.window) +
                                   " W=" + std::to_string(width) + " B=" + std::to_string(batch) +
                                   " L=" + std::to_string(base_context) +
@@ -373,14 +446,41 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
                 // Zero logits give every key equal weight. Check the oldest key's
                 // contribution at every query, including the anchor and the last column.
                 const double sum = 512. + (base_context > cache.window ? 128. : 0.) + 64.;
-                const auto expected_word = bf16_bits(
-                    {static_cast<float>(sum / (cache.window + width))}).front();
+                const auto expected_word =
+                    bf16_bits({static_cast<float>(sum / (cache.window + width))}).front();
                 for (int i = 0; i < batch * width; ++i)
                     if (out_bits[i * Hq * D] != expected_word) {
                         std::cerr << check << ": oldest-key sentinel mismatch at column " << i
                                   << '\n';
                         ++failures;
                     }
+            }
+            if (cache.causal() && cache.boundary) {
+                // All logits are zero, and every column sees exactly 2048 keys.
+                // Each pair of sentinel dimensions isolates the two sides of the boundary.
+                const auto included_word = f32_to_bf16(512.F / 2048.F);
+                for (int b = 0; b < batch; ++b)
+                    for (int t = 0; t < width; ++t)
+                        for (int h = 0; h < Hq; ++h) {
+                            const int index = ((b * width + t) * Hq + h) * D + 2 * t;
+                            if (out_bits[index] != included_word || out_bits[index + 1] != 0) {
+                                std::cerr << check << ": causal boundary mismatch at row " << b
+                                          << " column " << t << " head " << h << '\n';
+                                ++failures;
+                            }
+                        }
+            }
+            if (perturb_future && phase == 0) original_output = out_bits;
+            if (perturb_future && phase == 1) {
+                const auto changed_column = (width / 2) * Hq * D;
+                if (!std::equal(out_bits.begin(), out_bits.begin() + changed_column,
+                                original_output.begin()) ||
+                    std::equal(out_bits.begin() + changed_column,
+                               out_bits.begin() + changed_column + Hq * D,
+                               original_output.begin() + changed_column)) {
+                    std::cerr << check << ": unexpected influence from changed query K/V column\n";
+                    ++failures;
+                }
             }
             for (int b = 0; b < batch; ++b) {
                 const auto begin =
@@ -394,6 +494,12 @@ int run_case(Cache& cache, int width, int batch, int base_context, ContextBucket
             failures += output.verify_guards(check) + scratch.verify_guards(check + " scratch");
         };
         if (cross_bucket) {
+            if (cache.causal()) {
+                graph.launch(device.stream());
+                verify("reused K2 capture");
+                output.fill(0xff);
+                scratch.fill(0xa7);
+            }
             const auto& target = captures[static_cast<std::size_t>(bucket)];
             patched->patch_and_launch(target, execution);
             verify("node patch");
@@ -533,14 +639,32 @@ int main(int argc, char** argv) {
     add(group3, 8, 1, 1031, Prefix::Zero, true);
     add(group3, 8, 128, 65, Prefix::Mixed, true);
 
+    const Recipe causal{2048, false, 2};
+    constexpr std::array causal_lengths{0, 1, 31, 32, 2047, 2048, 2049, 4095, 10000};
+    for (int batch : {1, 2, 4, 8})
+        for (int width : {1, 2, 4, 7, 8, 16})
+            add(causal, width, batch, causal_lengths[(batch + width) % causal_lengths.size()],
+                Prefix::Mixed, false);
+    for (int width = 1; width <= 16; ++width) add(causal, width, 1, 4095, Prefix::Full, false);
+    for (int length : causal_lengths) add(causal, 8, 1, length, Prefix::Full, false);
+    for (int length : {2047, 2048, 2049})
+        for (int batch : {1, 2}) add({2048, true, 2}, 8, batch, length, Prefix::Full, false);
+    add({2048, true, 2}, 1, 1, 2047, Prefix::Full, false);
+    add(causal, 8, 16, 4095, Prefix::Full, false);
+    add(causal, 8, 2, 0, Prefix::Zero, false);
+    add(causal, 16, 1, 0, Prefix::Zero, true);
+
     for (const auto& [recipe, cases] : groups) {
         const auto [window, boundary, heads] = recipe;
         std::vector<OpCase> catalogue;
         for (auto c : cases)
             catalogue.push_back(
                 {"swa/window" + std::to_string(window) + (boundary ? "/boundary" : "/random") +
-                     (heads == 4 ? "/q16" : "") + "/w" + std::to_string(c.width) + "/b" +
-                     std::to_string(c.batch) + "/context" + std::to_string(c.context) + "/bucket" +
+                     (heads == 2   ? "/causal"
+                      : heads == 4 ? "/q16"
+                                   : "") +
+                     "/w" + std::to_string(c.width) + "/b" + std::to_string(c.batch) + "/context" +
+                     std::to_string(c.context) + "/bucket" +
                      std::string(ops::context_bucket_name(c.bucket)) + "/prefix" +
                      std::to_string(int(c.prefix)) + (c.graph ? "/graph" : "/eager"),
                  {{"suite", c.batch > 8 ? "concurrency" : "swa"},
@@ -551,6 +675,7 @@ int main(int argc, char** argv) {
             for (auto i : selected) {
                 auto c = cases[i];
                 if (cache.block() && boundary) cache.set_block_boundary(c.context);
+                if (cache.causal() && boundary) cache.set_causal_boundary(c.context, c.width);
                 failures +=
                     run_case(cache, c.width, c.batch, c.context, c.bucket, c.prefix, c.graph);
             }
@@ -565,7 +690,14 @@ int main(int argc, char** argv) {
         const auto failures = run_case(cache, 8, 1, 1031, ContextBucket::K2, Prefix::Full, false);
         return failures + cache.verify();
     });
-    for (const auto& [window, heads] : {std::pair{1024, 8}, {2048, 4}, {2048, 8}, {4096, 8}})
+    suite.add("swa/causal/future-perturbation", [] {
+        Cache cache(2048, false, 2);
+        const auto failures =
+            run_case(cache, 8, 1, 2049, ContextBucket::K8, Prefix::Full, true, false, true);
+        return failures + cache.verify();
+    });
+    for (const auto& [window, heads] :
+         {std::pair{1024, 8}, {2048, 2}, {2048, 4}, {2048, 8}, {4096, 8}})
         suite.add("swa/cross-bucket/window" + std::to_string(window) + "/h" + std::to_string(heads),
                   [=] {
                       Cache cache(window, false, heads);
@@ -578,11 +710,12 @@ int main(int argc, char** argv) {
         int failures = 0;
         constexpr ContextBucketRange buckets{ContextBucket::K2, ContextBucket::M1};
         for (auto [query_heads, heads, window] :
-             {std::tuple{16, 4, 2048}, {32, 8, 2048}, {24, 8, 1024}})
+             {std::tuple{16, 2, 2048}, {16, 4, 2048}, {32, 8, 2048}, {24, 8, 1024}})
             for (int batch = 1; batch <= 8; ++batch) {
                 const ops::AttentionHeadGeometry geometry{D, query_heads, heads};
                 const auto capacity =
                     window == 1024 ? ops::block_sliding_window_attention_workspace_capacity_bytes
+                    : heads == 2   ? ops::causal_sliding_window_attention_workspace_capacity_bytes
                                    : ops::sliding_window_attention_workspace_capacity_bytes;
                 for (auto [lo, hi] : {std::pair{1, 16}, {4, 5}, {8, 9}}) {
                     std::size_t peak = 0;
@@ -631,6 +764,17 @@ int main(int argc, char** argv) {
         reject([&] {
             (void)ops::block_sliding_window_attention_workspace_capacity_bytes(geometry, 2048,
                                                                                buckets, 1, 1, 16);
+        });
+        const ops::AttentionHeadGeometry causal_geometry{D, 16, 2};
+        const auto causal_profile  = ops::causal_sliding_window_attention_graph_profile;
+        const auto causal_capacity = ops::causal_sliding_window_attention_workspace_capacity_bytes;
+        reject([&] { (void)causal_profile(geometry, 2048, ContextBucket::K2, 1, 8); });
+        reject([&] { (void)causal_profile(causal_geometry, 4096, ContextBucket::K2, 1, 8); });
+        reject([&] { (void)causal_profile(causal_geometry, 2048, ContextBucket::K2, 0, 8); });
+        reject([&] { (void)causal_profile(causal_geometry, 2048, ContextBucket::K2, 1, 17); });
+        reject([&] { (void)causal_capacity(causal_geometry, 2048, buckets, 1, 8, 7); });
+        reject([&] {
+            (void)causal_profile(causal_geometry, 2048, static_cast<ContextBucket>(255), 1, 8);
         });
         if (failures) std::cerr << "SWA workspace or profile validation failed\n";
         return failures;

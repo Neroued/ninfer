@@ -100,7 +100,7 @@ void run_profile(std::int32_t input_rows, const Options& options, bench::L2Flush
     PackedQuantizedWeight packed =
         make_row_split_weight(QType::Q8_G32_FP16, kHidden, input_rows, input_rows, 501U);
     const std::size_t capacity = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-        input_rows, min_width, max_width, min_batch, max_batch);
+        kHidden, input_rows, min_width, max_width, min_batch, max_batch);
     ninfer::DeviceBuffer workspace_storage(ninfer::bench::device_context().device(),
                                            std::max<std::size_t>(capacity, 256));
     MemoryArena workspace(workspace_storage.span());

@@ -40,7 +40,8 @@ struct SlidingWindowAttentionPolicy {
     }
 };
 
-template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput, int KVHeads>
+template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput, int KVHeads,
+          int Group = kContextQueryGroup, bool Causal = false>
 __launch_bounds__(WarpsPerCta * 32, 2) __global__
     void sliding_window_attention_split_partial_kernel(
         const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ query_k,
@@ -63,13 +64,14 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__
         .window_mask    = window_mask,
     };
     context_query_split_partial_body<SlidingWindowAttentionPolicy, Tokens, WarpsPerCta, KeyBlock,
-                                     DirectOutput, float, KVHeads>(
+                                     DirectOutput, float, KVHeads, Group, Causal>(
         q, query_k, query_v, valid, context_k, context_v, policy,
         valid > 0 ? batch_positions[0] : 0, max_context, split_capacity, scale, partial_acc,
         partial_m, partial_l, out);
 }
 
-template <int Tokens, int KeyBlock, int WarpsPerBlock, int KVHeads>
+template <int Tokens, int KeyBlock, int WarpsPerBlock, int KVHeads, int MaxSplits = 32,
+          int Group = kContextQueryGroup>
 __launch_bounds__(WarpsPerBlock * 32, 2) __global__ void sliding_window_attention_reduce_kernel(
     const float* __restrict__ partial_acc, const float* __restrict__ partial_m,
     const float* __restrict__ partial_l, const std::int32_t* __restrict__ positions,
@@ -77,7 +79,7 @@ __launch_bounds__(WarpsPerBlock * 32, 2) __global__ void sliding_window_attentio
     int split_capacity, __nv_bfloat16* __restrict__ out) {
     const int batch  = blockIdx.z;
     const int length = valid_columns[batch] > 0 ? positions[std::int64_t(Tokens) * batch] : 0;
-    context_query_reduce_body<Tokens, KeyBlock, WarpsPerBlock, KVHeads, 32>(
+    context_query_reduce_body<Tokens, KeyBlock, WarpsPerBlock, KVHeads, MaxSplits, Group>(
         partial_acc, partial_m, partial_l, length, min(length, window_mask), valid_columns,
         max_context, split_capacity, out);
 }

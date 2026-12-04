@@ -10,7 +10,7 @@ void execute_bias(const Tensor& x, const Weight& weight, const Tensor& bias,
                   CudaExecutionView execution) {
     const auto& shape =
         split::select_split_bias_shape(weight.qtype, weight.n, weight.k, policy, outputs);
-    split::validate_operands(x, {weight, nullptr, policy}, outputs, shape.segments, execution);
+    split::validate_operands(x, {weight, nullptr, policy}, outputs, execution);
     split::validate_bias(bias, weight.n, outputs, execution);
     const auto bytes = shape.capacity ? shape.capacity(policy, x.ne[1], x.ne[1]) : 0;
     if (!bytes) {

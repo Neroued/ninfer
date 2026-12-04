@@ -58,6 +58,20 @@ void hc_combine(const Tensor& residual, const Tensor& block_output, const Tensor
                 Tensor& updated_residual, CudaExecutionView execution);
 
 /**
+ * output[d,m] = BF16_RNE((residual[d,0,m] + residual[d,1,m] +
+ *                         residual[d,2,m] + residual[d,3,m]) * 0.25f).
+ * Accumulates in FP32 and rounds once to BF16.
+ *
+ * Residual is contiguous BF16 [H,4,M], with H a positive multiple of 8 and M>=1.
+ * Output is BF16 [H,M] with nb[0]=2 and nb[1]>=2*H a multiple of 16 bytes.
+ * Both bases are 16-byte aligned and belong to execution.device(). The residual is
+ * disjoint from the output's bounding byte extent (M-1)*nb[1]+2*H. Writes every output
+ * element, preserving both the residual and any column padding. Uses no workspace
+ * and supports Graph capture/replay with current contents at the bound addresses.
+ */
+void hc_stream_mean(const Tensor& residual, Tensor& output, CudaExecutionView execution);
+
+/**
  * hc_combine followed by hc_grouped_rmsnorm. Normalization consumes the actual BF16
  * updated_residual words. The offset gain 1+next_norm_weight is not rounded to BF16.
  *

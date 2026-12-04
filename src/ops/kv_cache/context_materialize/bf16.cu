@@ -329,8 +329,8 @@ void launch(const Tensor& x, const Tensor& positions, const Tensor& counts,
 }
 
 template <class S, bool Tma = false>
-constexpr ContextKVMaterializeImplementation implementation() {
-    return {launch<S, Tma>, S::kBlockRows < 128};
+constexpr ContextKVMaterializeImplementation implementation(int last_column) {
+    return {last_column, launch<S, Tma>, S::kBlockRows < 128};
 }
 
 using Small = Bf16ScheduleInstance<
@@ -360,14 +360,17 @@ using Long = Bf16ScheduleInstance<
 } // namespace ninfer::ops::detail::context_kv::bf16
 
 namespace ninfer::ops::detail {
-ContextKVMaterializeImplementation select_bf16_context_kv_materialize(std::int32_t columns) {
+ContextKVMaterializeSchedule bf16_context_kv_materialize_schedule() {
     using namespace context_kv::bf16;
-    if (columns <= 16) return implementation<Small>();
-    if (columns <= 32) return implementation<Narrow, true>();
-    if (columns <= 64) return implementation<Medium>();
-    if (columns <= 128) return implementation<Block>();
-    if (columns <= 256) return implementation<Transition, true>();
-    if (columns <= 512) return implementation<Wide, true>();
-    return implementation<Long, true>();
+    static constexpr std::array schedule{
+        implementation<Small>(16),
+        implementation<Narrow, true>(32),
+        implementation<Medium>(64),
+        implementation<Block>(128),
+        implementation<Transition, true>(256),
+        implementation<Wide, true>(512),
+        implementation<Long, true>(INT32_MAX),
+    };
+    return schedule;
 }
 } // namespace ninfer::ops::detail

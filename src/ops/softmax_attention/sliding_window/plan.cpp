@@ -62,6 +62,43 @@ SlidingWindowLaunchShape select_sliding_window_attention_plan(AttentionHeadGeome
     };
 }
 
+CausalSlidingWindowAttentionPlan
+select_causal_sliding_window_attention_plan(AttentionHeadGeometry geometry, std::uint32_t window,
+                                            ContextBucket bucket, std::int32_t batch,
+                                            std::int32_t tokens) {
+    if (geometry.head_dim != 128 || geometry.query_heads != 16 || geometry.kv_heads != 2 ||
+        window != 2048)
+        throw std::invalid_argument(
+            "causal_sliding_window_attention: unsupported head/window profile");
+    validate_extent(bucket, batch, tokens, "causal_sliding_window_attention");
+
+    // On SM120a, 16-key tiles shorten the work per split for thin query blocks.
+    // At B=1, T=8 they also expose two query CTAs per KV head. The larger tile
+    // reuses each K/V load across more query rows at higher batch and query widths.
+    const bool narrow_keys =
+        (tokens <= 2 && batch <= 16) || (tokens <= 4 && batch <= 8) || (tokens == 8 && batch == 1);
+    const int key_block    = narrow_keys ? 16 : 32;
+    const int reduce_warps = batch <= 2 || (batch <= 8 && tokens <= 4) ? 1 : 4;
+    int splits;
+    if (batch == 1)
+        splits = tokens <= 4 ? 48 : 32;
+    else if (batch == 2)
+        splits = tokens <= 2 ? 64 : tokens <= 8 ? 32 : 16;
+    else if (batch <= 4)
+        splits = tokens <= 4 ? 32 : 16;
+    else if (batch <= 8)
+        splits = tokens <= 8 ? 16 : 8;
+    else if (batch <= 16)
+        splits = tokens <= 2 ? 16 : tokens <= 8 ? 8 : 4;
+    else {
+        const int target = tokens <= 8 ? 128 : 64;
+        splits           = std::max(2, 1 + (target - 1) / batch);
+    }
+    return {{geometry, tokens, reduce_warps, splits, std::numeric_limits<std::int32_t>::max(),
+             static_cast<int>(window)},
+            key_block};
+}
+
 BlockSlidingWindowAttentionPlan
 select_block_sliding_window_attention_plan(AttentionHeadGeometry geometry, std::uint32_t window,
                                            ContextBucket bucket, std::int32_t batch,

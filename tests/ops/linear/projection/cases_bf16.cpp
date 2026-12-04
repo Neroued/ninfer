@@ -112,6 +112,28 @@ void run_selector_linear(Suite& suite) {
               bf16_fixture(256, 5120, 419U, Comparison::Full, calls));
 }
 
+void run_hidden_projection(Suite& suite) {
+    using namespace ninfer::test::linear;
+    const std::array full{Invocation{1, CallForm::A16Convenience},
+                          Invocation{7},
+                          Invocation{14},
+                          Invocation{28},
+                          Invocation{56},
+                          Invocation{76},
+                          Invocation{77},
+                          Invocation{112, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+                          Invocation{160},
+                          Invocation{161}};
+    add_shape(suite, QType::BF16, ActivationRecipe::TokenBlocks, make_bf16_weight,
+              bf16_fixture(256, 2048, 421U, Comparison::Full, full));
+
+    const std::array large{Invocation{640},  Invocation{641},  Invocation{1024}, Invocation{1025},
+                           Invocation{1280}, Invocation{1281}, Invocation{2048}, Invocation{4097}};
+    add_shape(suite, QType::BF16, ActivationRecipe::TokenBlocks, make_bf16_weight,
+              bf16_fixture(256, 2048, 421U, Comparison::Sampled, large));
+    add_workspace_cases(suite, QType::BF16, 256, 2048, 4097);
+}
+
 enum class ColumnDomain { Text, RawPatch, Merger };
 
 struct Geometry {
@@ -647,6 +669,7 @@ void run_bf16(Suite& suite) {
         run_bf16_projection(suite, shape.n, shape.k, shape.seed);
     }
     { run_selector_linear(suite); }
+    run_hidden_projection(suite);
     for (const auto& shape : kNewGeometries) { run_new_bf16_geometry(suite, shape); }
 #if NINFER_TARGET_RTX5090
     run_inkling_bf16_projection(suite, 3072, 1024,

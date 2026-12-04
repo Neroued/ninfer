@@ -44,8 +44,9 @@ struct ContextKVMaterializeExecutionEnvelope {
  *
  * context is contiguous BF16 [H,C,B], positions is Device I32 [C,B], counts is Device I32 [B].
  * C=1..16/B>0 or C=1..2048/B=1. Profile epsilon/theta are positive and finite.
- * Registered (H,D,Hkv,capacity,weight_type) are (5120,128,8,2048,Q8_G32_FP16) and
- * (4096,128,4,2048,BF16). Per-layer key/value weights are [D*Hkv,H]. Q8 uses RowSplit
+ * Registered (H,D,Hkv,capacity,weight_type) are (5120,128,8,2048,Q8_G32_FP16),
+ * (2048,128,2,2048,Q8_G32_FP16), and (4096,128,4,2048,BF16).
+ * Per-layer key/value weights are [D*Hkv,H]. Q8 uses RowSplit
  * FP16 scales; BF16 uses Contiguous consecutive K/V row views of one [2*D*Hkv,H]
  * parent prefix. Thus the BF16 form consumes [K512;V512] without computing parent Q rows.
  * Each key norm is contiguous BF16 [D], a direct multiplicative gain.
@@ -97,6 +98,7 @@ context_kv_materialize_workspace_capacity_bytes(const ContextKVMaterializeProfil
  * s=ragged.token_to_seq[t] and is written to cyclic slot positions[t] mod capacity of record s
  * with the exact math and rounding rules of batched context_kv_materialize. Every segment has
  * length <= capacity (2048); total tokens N may exceed 2048 across multiple segments.
+ * Capture/replay supports updated Device positions and record offsets for the same ragged layout.
  */
 void context_kv_materialize(
     const Tensor& context, const RaggedSequenceView& ragged, const Tensor& positions,

@@ -212,5 +212,19 @@ void add_rmsnorm_pack_tail_cases(ninfer::test::OpSuite& suite) {
               [] { return run_case(16, 8, 1902U, true, 2304); }, {{"execution", "graph"}});
     suite.add("rmsnorm_pack_tail/h2304/epsilon",
               [] { return run_case(2, 1, 1903U, false, 2304, 1.e-6F, 1.e-4F); });
+    for (int width : {2, 8, 16}) {
+        for (int columns : {1, 7, 15}) {
+            if (columns >= width) continue;
+            for (int batch : {1, 4, 8, 32}) {
+                suite.add("rmsnorm_pack_tail/h2048/w" + std::to_string(width) + "/b" +
+                              std::to_string(batch) + "/g" + std::to_string(columns),
+                          [=] {
+                              return run_case(width, batch, 2000U + width * 64 + batch + columns,
+                                              false, 2048, 1.e-6F, 2.F, columns);
+                          },
+                          {{"execution", "eager"}});
+            }
+        }
+    }
     suite.add("rmsnorm_pack_tail/contract", contract);
 }

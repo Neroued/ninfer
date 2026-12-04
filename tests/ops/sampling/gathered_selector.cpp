@@ -1,13 +1,16 @@
 #include "ops/suite.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
+#include "core/weight_view.h"
 #include "../../../tools/support/gathered_selector_fixture.h"
 
+#include <cuda_fp16.h>
 #include <numeric>
 #include <bit>
 #include <array>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <tuple>
 
 using namespace ninfer;
@@ -30,14 +33,23 @@ double uniform(std::uint64_t seed, int position) {
     return double(std::uint32_t(k >> 40)) / 16777216.;
 }
 
-int verify_math(const F& f, const std::vector<int>& drafts, const std::vector<float>& q,
-                std::span<const float> confidence, std::span<const int> live_rows = {}) {
+template <class Fixture, class CodebookValue>
+int verify_math(const Fixture& f, const std::vector<int>& drafts, const std::vector<float>& q,
+                std::span<const float> confidence, std::span<const int> live_rows,
+                CodebookValue codebook_value) {
     std::vector<double> reference(q.size());
     std::vector<double> confidence_reference(confidence.size());
     int failures = 0;
     for (int b = 0; b < f.batch; ++b) {
         if (!live_rows.empty() && !live_rows[b]) {
-            for (int step = 0; step < f.steps; ++step) failures += drafts[b * f.steps + step] != 0;
+            for (int step = 0; step < f.steps; ++step) {
+                const int col = b * f.steps + step;
+                failures += drafts[col] != 0;
+                for (int c = 0; c < 16; ++c)
+                    failures += std::bit_cast<std::uint32_t>(q[col * 16 + c]) != 0;
+                if (!confidence.empty())
+                    failures += std::bit_cast<std::uint32_t>(confidence[col]) != 0;
+            }
             continue;
         }
         int predecessor = f.anchors[b];
@@ -54,18 +66,20 @@ int verify_math(const F& f, const std::vector<int>& drafts, const std::vector<fl
                 ++live;
                 double sum = f.unary[col * 16 + c];
                 for (int r = 0; r < 256; ++r)
-                    sum += double(F::value(F::weight(predecessor, r, true))) *
+                    sum += codebook_value(predecessor, r, true) *
                            double(F::value(f.hidden_bits[col * 256 + r])) *
-                           double(F::value(F::weight(token, r, false)));
+                           codebook_value(token, r, false);
                 edge[c] = sum;
             }
             const int maximum = int(std::max_element(edge.begin(), edge.end()) - edge.begin());
             const double temperature = f.sampling[b].temperature;
-            double full_mass         = 0;
-            for (int c = 0; c < live; ++c)
-                full_mass +=
-                    std::exp((edge[c] - edge[maximum]) / (temperature > 0 ? temperature : 1.0));
-            confidence_reference[col] = 1.0 / full_mass;
+            if (!confidence.empty()) {
+                double full_mass = 0;
+                for (int c = 0; c < live; ++c)
+                    full_mass +=
+                        std::exp((edge[c] - edge[maximum]) / (temperature > 0 ? temperature : 1.0));
+                confidence_reference[col] = 1.0 / full_mass;
+            }
             if (temperature <= 0)
                 reference[col * 16 + maximum] = 1;
             else {
@@ -80,7 +94,8 @@ int verify_math(const F& f, const std::vector<int>& drafts, const std::vector<fl
             for (int c = 0; c < 16; ++c) {
                 mass += q[col * 16 + c];
                 if (!std::isfinite(q[col * 16 + c]) || q[col * 16 + c] < 0 ||
-                    (c >= live && q[col * 16 + c] != 0))
+                    (c >= live && std::bit_cast<std::uint32_t>(q[col * 16 + c]) != 0) ||
+                    (temperature <= 0 && q[col * 16 + c] != reference[col * 16 + c]))
                     ++failures;
             }
             failures += std::abs(mass - 1) > 2.e-6;
@@ -102,12 +117,250 @@ int verify_math(const F& f, const std::vector<int>& drafts, const std::vector<fl
             predecessor = drafts[col];
         }
     }
-    return failures +
-           verify_pointwise("gathered selector independent conditional q",
-                            std::vector<double>(q.begin(), q.end()), reference, kQCriterion) +
-           verify_pointwise("selector independent conditional confidence",
-                            std::vector<double>(confidence.begin(), confidence.end()),
-                            confidence_reference, kQCriterion);
+    failures += verify_pointwise("selector independent conditional q",
+                                 std::vector<double>(q.begin(), q.end()), reference, kQCriterion);
+    if (!confidence.empty())
+        failures += verify_pointwise("selector independent conditional confidence",
+                                     std::vector<double>(confidence.begin(), confidence.end()),
+                                     confidence_reference, kQCriterion);
+    return failures;
+}
+
+int verify_math(const F& f, const std::vector<int>& drafts, const std::vector<float>& q,
+                std::span<const float> confidence, std::span<const int> live_rows = {}) {
+    return verify_math(f, drafts, q, confidence, live_rows, [](int token, int r, bool pred) {
+        return double(F::value(F::weight(token, r, pred)));
+    });
+}
+
+constexpr int kWeightRows = 248320, kWeightDomain = 248077, kRowsPerEnd = 32;
+
+struct SelectorWeight {
+    static int token(int row) {
+        return row < kRowsPerEnd ? row : kWeightDomain - 2 * kRowsPerEnd + row;
+    }
+
+    DeviceBuffer storage;
+    Weight weight;
+    std::int8_t codes[2 * kRowsPerEnd][256];
+    __half scales[2 * kRowsPerEnd][8];
+    std::uint16_t bf16[2 * kRowsPerEnd][256];
+
+    SelectorWeight(Device device, QType type, bool pred, bool offset_scales) {
+        const bool q8     = type == QType::Q8_G32_FP16;
+        const auto layout = q8 ? QuantLayout::RowSplit : QuantLayout::Contiguous;
+        const std::array<std::uint64_t, 2> shape{kWeightRows, 256};
+        auto geometry           = weight_geometry(type, layout, shape);
+        const auto scale_offset = geometry.scale_offset + (q8 && offset_scales ? 4 : 0);
+        storage          = DeviceBuffer(device, geometry.bytes + (q8 && offset_scales ? 4 : 0));
+        const auto* base = static_cast<const std::byte*>(storage.data());
+        const WeightParent parent{geometry, device, base, {}};
+        weight = native_weight({{shape[0], shape[1]}, {{&parent, 0, geometry.elements}}});
+        if (q8) weight.scales = base + scale_offset;
+        for (int row = 0; row < 2 * kRowsPerEnd; ++row) {
+            const int id    = token(row);
+            const bool zero = id == (pred ? 0 : kWeightDomain - 1);
+            if (q8) {
+                for (int g = 0; g < 8; ++g)
+                    scales[row][g] = __float2half_rn(
+                        zero || (row + g) % 13 == 0
+                            ? 0.F
+                            : (179 + 29 * g + (row * 7 + int(pred) * 17) % 59) / 65536.F);
+                for (int r = 0; r < 256; ++r)
+                    codes[row][r] =
+                        int(F::mix(id * 233U + r * 1999U + (pred ? 519U : 712U)) % 256U) - 128;
+            } else {
+                for (int r = 0; r < 256; ++r) bf16[row][r] = zero ? 0 : F::weight(id, r, pred);
+            }
+        }
+        for (int first : {0, kRowsPerEnd}) {
+            const auto id = std::size_t(token(first));
+            if (q8) {
+                storage.copy_from_host(codes[first], kRowsPerEnd * sizeof(codes[0]), id * 256);
+                storage.copy_from_host(scales[first], kRowsPerEnd * sizeof(scales[0]),
+                                       scale_offset + id * sizeof(scales[0]));
+            } else {
+                storage.copy_from_host(bf16[first], kRowsPerEnd * sizeof(bf16[0]),
+                                       id * sizeof(bf16[0]));
+            }
+        }
+    }
+
+    double value(int id, int r) const {
+        const int row = id < kRowsPerEnd ? id : id - (kWeightDomain - 2 * kRowsPerEnd);
+        if (id < 0 || (id >= kRowsPerEnd && id < kWeightDomain - kRowsPerEnd) ||
+            id >= kWeightDomain)
+            throw std::logic_error("selector reference received a token outside its fixture");
+        if (weight.qtype == QType::BF16) return F::value(bf16[row][r]);
+        return double(codes[row][r]) * double(__half2float(scales[row][r / 32]));
+    }
+};
+
+struct WeightInputs {
+    int steps, batch;
+    std::vector<unsigned long long> keys;
+    std::vector<int> ids, anchors, positions;
+    std::vector<float> unary;
+    std::vector<std::uint16_t> hidden_bits;
+    std::vector<ops::SamplingConfig> sampling;
+
+    WeightInputs(int steps, int batch, bool gathered)
+        : steps(steps), batch(batch), keys(32 * steps * batch), ids(16 * steps * batch, INT_MAX),
+          anchors(batch), positions(batch), unary(ids.size(), -INFINITY),
+          hidden_bits(256 * steps * batch), sampling(batch) {
+        for (int b = 0; b < batch; ++b) {
+            anchors[b]              = SelectorWeight::token((b * 17) % (2 * kRowsPerEnd));
+            positions[b]            = 1048560 + b * 97;
+            sampling[b].temperature = b % 2 ? .7F : -1.F;
+            sampling[b].seed        = 0xa55a123400ULL + b * 7919;
+        }
+        for (int col = 0; col < steps * batch; ++col) {
+            std::vector<F::Candidate> all;
+            const auto descending = [](F::Candidate a, F::Candidate b) {
+                return a.score > b.score || (a.score == b.score && a.id < b.id);
+            };
+            for (int rank = 0; rank < 2; ++rank) {
+                std::vector<F::Candidate> local;
+                const int count = gathered ? (col % 3 == 0 ? 3 + rank * 2 : 16) : 8;
+                for (int c = 0; c < count; ++c) {
+                    const int row = (col * 3 + c * 5 + 31) % kRowsPerEnd;
+                    const int id  = SelectorWeight::token(rank * kRowsPerEnd + row);
+                    const float score =
+                        col == 0 ? 0.F
+                                 : (int(F::mix(col * 37U + c * 101U + rank * 997U) % 513U) - 256) /
+                                       512.F;
+                    local.push_back({id, score});
+                }
+                std::sort(local.begin(), local.end(), descending);
+                for (int c = 0; c < count; ++c)
+                    keys[(rank * steps * batch + col) * 16 + c] =
+                        F::pack(local[c].score, local[c].id);
+                all.insert(all.end(), local.begin(), local.end());
+            }
+            if (gathered) std::sort(all.begin(), all.end(), descending);
+            for (int c = 0; c < std::min<int>(16, all.size()); ++c) {
+                ids[col * 16 + c]   = all[c].id;
+                unary[col * 16 + c] = all[c].score;
+            }
+            for (int r = 0; r < 256; ++r)
+                hidden_bits[col * 256 + r] =
+                    F::bf16((int(F::mix(col * 257U + r) % 257U) - 128) / 512.F);
+        }
+    }
+};
+
+int run_weight_selector(QType type, ops::CandidateSelectorInput input, int steps, int batch) {
+    const auto e        = cuda_environment().context.execution_view();
+    const bool gathered = input == ops::CandidateSelectorInput::GatheredKeys;
+    WeightInputs f(steps, batch, gathered);
+    const SelectorWeight predecessor(e.device(), type, true, false);
+    const SelectorWeight successor(e.device(), type, false, steps == 7);
+    auto ids_buffer = to_device(f.ids), unary_buffer = to_device(f.unary);
+    auto keys_buffer = to_device(f.keys), hidden_buffer = to_device(f.hidden_bits);
+    auto anchors_buffer = to_device(f.anchors), positions_buffer = to_device(f.positions);
+    auto config_buffer = to_device(f.sampling);
+    std::vector<int> live(batch, 1);
+    auto live_buffer  = to_device(live);
+    const int columns = steps * batch;
+    GuardedDeviceBuffer draft_buffer(columns * 4), q_buffer(f.ids.size() * 4),
+        confidence_buffer(columns * 4), merged_buffer(f.ids.size() * 4);
+    Tensor ids(ids_buffer.span(), DType::I32, {16, steps, batch}),
+        unary(unary_buffer.span(), DType::FP32, {16, steps, batch}),
+        keys(keys_buffer.span(), DType::I64, {16, steps, batch, 2}),
+        hidden(hidden_buffer.span(), DType::BF16, {256, steps, batch}),
+        anchors(anchors_buffer.span(), DType::I32, {batch}),
+        positions(positions_buffer.span(), DType::I32, {batch}),
+        validity(live_buffer.span(), DType::I32, {batch}),
+        drafts(draft_buffer.span(), DType::I32, {steps, batch}),
+        q(q_buffer.span(), DType::FP32, {16, steps, batch}),
+        confidence(confidence_buffer.span(), DType::FP32, {steps, batch}),
+        merged(merged_buffer.span(), DType::I32, {16, steps, batch});
+    const auto capacity =
+        ops::candidate_selector_path_workspace_capacity_bytes(input, steps, steps, batch, batch);
+    GuardedDeviceBuffer scratch(capacity);
+    MemoryArena arena(scratch.span());
+    const auto* sampling = static_cast<const ops::SamplingConfig*>(config_buffer.data());
+    const auto& pred     = predecessor.weight;
+    const auto& succ     = successor.weight;
+    const auto launch    = [&](bool with_confidence, const Tensor& active) {
+        using ops::candidate_selector_path;
+        if (gathered && with_confidence)
+            candidate_selector_path(keys, hidden, anchors, pred, succ, kWeightDomain, positions,
+                                       sampling, merged, drafts, q, confidence, active, arena, e);
+        else if (gathered)
+            candidate_selector_path(keys, hidden, anchors, pred, succ, kWeightDomain, positions,
+                                       sampling, merged, drafts, q, active, arena, e);
+        else if (with_confidence)
+            candidate_selector_path(ids, unary, hidden, anchors, pred, succ, kWeightDomain,
+                                       positions, sampling, drafts, q, confidence, active, arena, e);
+        else
+            candidate_selector_path(ids, unary, hidden, anchors, pred, succ, kWeightDomain,
+                                       positions, sampling, drafts, q, active, arena, e);
+    };
+    const auto verify = [&](bool with_confidence, bool masked) {
+        cuda_synchronize(e.stream());
+        const auto actual_confidence = with_confidence
+                                           ? from_device<float>(confidence_buffer.data(), columns)
+                                           : std::vector<float>{};
+        int failures =
+            verify_math(f, from_device<int>(draft_buffer.data(), columns),
+                        from_device<float>(q_buffer.data(), f.ids.size()), actual_confidence,
+                        masked ? std::span<const int>(live) : std::span<const int>{},
+                        [&](int id, int r, bool is_pred) {
+                            return (is_pred ? predecessor : successor).value(id, r);
+                        });
+        if (gathered) {
+            auto expected_ids = f.ids;
+            for (int b = 0; masked && b < batch; ++b)
+                if (!live[b]) std::fill_n(expected_ids.begin() + b * steps * 16, steps * 16, 0);
+            failures +=
+                verify_exact("Weight gathered IDs",
+                             from_device<int>(merged_buffer.data(), f.ids.size()), expected_ids);
+        }
+        failures += arena.used() != 0 || arena.peak_used() != capacity;
+        return failures;
+    };
+    const auto poison_outputs = [&] {
+        draft_buffer.fill(0xff);
+        q_buffer.fill(0xff);
+        confidence_buffer.fill(0xff);
+        if (gathered) merged_buffer.fill(0xff);
+    };
+    poison_outputs();
+    launch(true, {});
+    int failures = verify(true, false);
+    poison_outputs();
+    launch(false, {});
+    failures += verify(false, false);
+
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable executable;
+    definition.capture(e.stream(), [&] { launch(true, validity); });
+    executable.instantiate(definition);
+    for (int replay = 0; replay < 2; ++replay) {
+        auto masked_anchors = f.anchors;
+        for (int b = 0; b < batch; ++b) {
+            live[b] = b % 2 == replay;
+            if (!live[b]) masked_anchors[b] = INT_MIN;
+            f.sampling[b].temperature = b % 2 ? -1.F : .7F;
+            ++f.positions[b];
+        }
+        live_buffer.copy_from_host(live.data(), live_buffer.size());
+        anchors_buffer.copy_from_host(masked_anchors.data(), anchors_buffer.size());
+        config_buffer.copy_from_host(f.sampling.data(), config_buffer.size());
+        positions_buffer.copy_from_host(f.positions.data(), positions_buffer.size());
+        poison_outputs();
+        executable.launch(e.stream());
+        failures += verify(true, true);
+        poison_outputs();
+        launch(false, validity);
+        failures += verify(false, true);
+    }
+    return failures + draft_buffer.verify_guards("Weight drafts") +
+           q_buffer.verify_guards("Weight q") +
+           confidence_buffer.verify_guards("Weight confidence") +
+           merged_buffer.verify_guards("Weight merged IDs") +
+           scratch.verify_guards("Weight scratch");
 }
 
 int masked_rows(ops::CandidateSelectorInput input, int steps, int batch) {
@@ -334,6 +587,17 @@ int run(int steps, int batch, F::Pattern pattern, bool graph) {
 } // namespace
 
 void add_gathered_selector_cases(OpSuite& suite) {
+    for (auto [type, format] :
+         {std::pair{QType::BF16, "bf16"}, {QType::Q8_G32_FP16, "q8_g32_fp16"}})
+        for (auto [input, form] : {std::pair{ops::CandidateSelectorInput::Candidates, "candidates"},
+                                   {ops::CandidateSelectorInput::GatheredKeys, "gathered"}})
+            for (auto [steps, batch] :
+                 {std::pair{1, 1}, {7, 1}, {7, 2}, {15, 4}, {7, 8}, {15, 16}, {15, 64}})
+                suite.add("selector/weight/" + std::string(format) + "/" + form + "/k" +
+                              std::to_string(steps) + "/b" + std::to_string(batch),
+                          [=] { return run_weight_selector(type, input, steps, batch); },
+                          {{"suite", "selector"}, {"execution", "graph"}});
+
     for (auto [input, steps, batch] :
          {std::tuple{ops::CandidateSelectorInput::Candidates, 3, 9},
           std::tuple{ops::CandidateSelectorInput::Candidates, 7, 3},

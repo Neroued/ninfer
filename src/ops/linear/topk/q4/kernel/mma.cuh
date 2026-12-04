@@ -6,6 +6,7 @@
 #include "ops/common/cuda/memory.cuh"
 #include "core/weight.h"
 #include "ops/linear/topk/dispatch.h"
+#include "ops/linear/topk/epilogue.cuh"
 
 #include "core/device.h"
 #include "ops/linear/topk/workspace.h"
@@ -18,9 +19,6 @@
 
 namespace ninfer::ops::detail {
 namespace {
-
-constexpr int kGroupsPerRow = kLinearTopKHidden / 64;
-constexpr int kCodeRowBytes = kLinearTopKHidden / 2;
 
 using MmaWarpSort              = cub::WarpMergeSort<std::uint64_t, 2, 32>;
 constexpr int kRowsPerProducer = 64;
@@ -56,14 +54,16 @@ union alignas(16) Q4MmaReusableStorage {
     Q4MmaReductionStorage<TileColumns, kBlockK> reduction;
 };
 
-template <int TileColumns, int kBlockK = 128>
+template <int kHidden, int TileColumns, int kBlockK>
 __global__
-__launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void q4_mma_linear_topk_kernel(
-    const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ weight_codes,
-    const std::uint8_t* __restrict__ weight_scales,
-    const std::int32_t* __restrict__ row_to_global_ids, std::uint64_t* __restrict__ partial_keys,
-    std::int32_t producer_groups, std::int32_t columns) {
-    constexpr int kKTiles       = kLinearTopKHidden / kBlockK;
+__launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads,
+                  2) void q4_mma_linear_topk_kernel(const __nv_bfloat16* __restrict__ hidden,
+                                                    const std::uint8_t* __restrict__ weight_codes,
+                                                    const std::uint8_t* __restrict__ weight_scales,
+                                                    TopKHeadOutput output, int rows, int columns) {
+    constexpr int kKTiles       = kHidden / kBlockK;
+    constexpr int kGroupsPerRow = kHidden / 64;
+    constexpr int kCodeRowBytes = kHidden / 2;
     constexpr int kBlockRows    = 64;
     constexpr int kSortItems    = 2;
     constexpr int kWarps        = MmaSchedule<TileColumns, kBlockK>::kWarps;
@@ -73,11 +73,12 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void q4_mma_li
     constexpr int kWarpColumns  = kBlockColumns / kColumnWarps;
     constexpr int kTokenMmas    = kWarpColumns / 8;
     static_assert(TileColumns % 8 == 0 && TileColumns <= 128);
+    static_assert(kHidden % kBlockK == 0);
     extern __shared__ __align__(16) unsigned char shared_bytes[];
     auto& reusable = *reinterpret_cast<Q4MmaReusableStorage<TileColumns, kBlockK>*>(shared_bytes);
     const int column_begin = static_cast<int>(blockIdx.y) * TileColumns;
     const int live_columns = min(TileColumns, columns - column_begin);
-    hidden += static_cast<std::int64_t>(column_begin) * kLinearTopKHidden;
+    hidden += static_cast<std::int64_t>(column_begin) * kHidden;
 
     auto& mainloop = reusable.mainloop;
 
@@ -110,9 +111,8 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void q4_mma_li
                     &mainloop.activations[column][common::swizzle_xor_64(column, k8 * 8)];
                 if (column < live_columns) {
                     common::cp_async<16, Cache::ca>(
-                        destination, hidden +
-                                         static_cast<std::int64_t>(column) * kLinearTopKHidden +
-                                         k_begin + k8 * 8);
+                        destination,
+                        hidden + static_cast<std::int64_t>(column) * kHidden + k_begin + k8 * 8);
                 } else {
                     common::cp_async_zfill<16, Cache::ca>(destination, hidden + k_begin + k8 * 8,
                                                           0);
@@ -257,29 +257,40 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void q4_mma_li
 #pragma unroll
         for (int item = 0; item < 2; ++item) {
             const int local_row = reducer_lane * 2 + item;
-            const int row       = row_begin + local_row;
-            if (row < kLinearTopKMappedRows)
-                keys[item] = common::score_id_order_key(
-                    reusable.reduction.scores[column][local_row], row_to_global_ids[row]);
+            keys[item]          = output.key(reusable.reduction.scores[column][local_row],
+                                             row_begin + local_row, rows);
         }
         MmaWarpSort(reusable.reduction.sort[reducer_warp])
             .Sort(keys, common::ScoreIdOrderGreater{});
 #pragma unroll
         for (int item = 0; item < kSortItems; ++item) {
             const int rank = reducer_lane * kSortItems + item;
-            if (rank < kLinearTopK) {
-                if (column < live_columns) {
-                    const auto dst =
-                        (static_cast<std::int64_t>(column_begin + column) * producer_groups +
-                         blockIdx.x) *
-                            kLinearTopK +
-                        rank;
-                    partial_keys[dst] = keys[item];
-                }
-            }
+            if (rank < kLinearTopK)
+                output.publish(blockIdx.x, column_begin + column, rank, keys[item]);
         }
     }
     __syncthreads();
+}
+
+template <int kHidden, int TileColumns, int kBlockK>
+void launch_q4_topk_mma(const Tensor& hidden, const Weight& head, const Tensor* map,
+                        const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+    constexpr int shared_bytes = sizeof(Q4MmaReusableStorage<TileColumns, kBlockK>);
+    if constexpr (shared_bytes > 48 * 1024) {
+        CUDA_CHECK(cudaFuncSetAttribute(q4_mma_linear_topk_kernel<kHidden, TileColumns, kBlockK>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+    }
+    const TopKHeadOutput output{static_cast<std::uint64_t*>(workspace.partial_keys.data),
+                                map ? static_cast<const int*>(map->data) : nullptr,
+                                workspace.producer_groups, workspace.row_begin,
+                                map ? kLinearTopKMappedRows : kLinearTopKFullValidRows};
+    q4_mma_linear_topk_kernel<kHidden, TileColumns, kBlockK>
+        <<<dim3(workspace.producer_groups, common::div_up(hidden.ne[1], TileColumns)),
+           MmaSchedule<TileColumns, kBlockK>::kThreads, shared_bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(hidden.data),
+            static_cast<const std::uint8_t*>(head.qdata),
+            static_cast<const std::uint8_t*>(head.scales), output, head.n, hidden.ne[1]);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace

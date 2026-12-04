@@ -2,54 +2,25 @@
 
 #include "core/pdl.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/merge.cuh"
+#include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/split_d.cuh"
 
 namespace ninfer::ops::detail::qsa {
 
-template <KvCacheStorage Storage, int Heads, class Geometry, bool Ragged>
-__global__ void sparse_gqa_eight_head_merge_kernel(
-    const __grid_constant__ SparseGqaKernelArguments<Geometry, Ragged> a, bool programmatic) {
-    static_assert(Geometry::ratio == 8 && Geometry::query_heads % Heads == 0);
-    if (!a.numerator) {
-        if (programmatic) pdl::wait_for_dependencies();
-        return;
-    }
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    constexpr int groups = Geometry::query_heads / Heads;
-    const auto q         = a.begin + blockIdx.x / groups;
-    const int h          = blockIdx.x % groups * Heads + warp;
-    const auto work      = a.work(q);
-    // Wait even for rows written directly by the producer. Completion of
-    // this graph node also publishes those rows to the next operation.
-    if (programmatic) pdl::wait_for_dependencies();
-    if (a.direct_single && work.size && work.splits <= 1) return;
-    if (!work.size) {
-        reinterpret_cast<uint4*>(a.out + (q * a.query_heads + h) * 256)[lane] =
-            make_uint4(0, 0, 0, 0);
-        return;
-    }
-    __shared__ float weights[Heads][64];
-    sparse_gqa_merge_row<Storage>(a, q, h, work, weights[warp]);
-}
-
-template <KvCacheStorage Storage, int Warps, class Geometry, bool Ragged>
+template <KvCacheStorage Storage>
 __global__ void sparse_gqa_dimension_merge_kernel(
-    const __grid_constant__ SparseGqaKernelArguments<Geometry, Ragged> a, bool programmatic) {
-    static_assert(Geometry::ratio == 8 && (Warps == 2 || Warps == 4));
-    if (!a.numerator) {
-        if (programmatic) pdl::wait_for_dependencies();
-        return;
-    }
-    constexpr int Features = 8 / Warps;
+    const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometry> a) {
+    constexpr int Warps    = 4;
+    constexpr int Features = 2;
     const auto q           = a.begin + a.head_query(blockIdx.x);
     const int h = a.head_index(blockIdx.x), d = threadIdx.x * Features;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const auto work = a.work(q);
-    if (programmatic) pdl::wait_for_dependencies();
+    // Wait even for rows written directly by the producer. This node also publishes
+    // those rows to the next operation.
+    pdl::wait_for_dependencies();
     if (a.direct_single && work.size && work.splits <= 1) return;
     if (!work.size) {
-        auto* dst = reinterpret_cast<unsigned*>(a.out + (q * a.query_heads + h) * 256 + d);
-#pragma unroll
-        for (int j = 0; j < Features / 2; ++j) dst[j] = 0;
+        *reinterpret_cast<unsigned*>(a.out + (q * a.query_heads + h) * 256 + d) = 0;
         return;
     }
 
@@ -77,55 +48,24 @@ __global__ void sparse_gqa_dimension_merge_kernel(
     const auto* data = a.numerator + row0 * 256 + d;
     for (int i = 0; i < work.splits; ++i) {
         const float weight = weights[i];
-        if constexpr (Features == 4) {
-            const auto v = common::load_vec<float4>(data);
-            values[0] += v.x * weight;
-            values[1] += v.y * weight;
-            values[2] += v.z * weight;
-            values[3] += v.w * weight;
-        } else {
-            const auto v = common::load_vec<float2>(data);
-            values[0] += v.x * weight;
-            values[1] += v.y * weight;
-        }
+        const auto v       = common::load_vec<float2>(data);
+        values[0] += v.x * weight;
+        values[1] += v.y * weight;
         data += stride * 256;
     }
 #pragma unroll
     for (float& x : values) x *= inverse;
     if constexpr (kSparseRotatedValue<Storage>) {
-        // The low dimensions transform within each warp. Exchange just the
-        // resulting fragments for the last butterfly across D slices.
-#pragma unroll
-        for (int span = 1; span < Features; span *= 2) {
-#pragma unroll
-            for (int i = 0; i < Features; i += 2 * span) {
-#pragma unroll
-                for (int j = 0; j < span; ++j) {
-                    const float x = values[i + j], y = values[i + j + span];
-                    values[i + j]        = __fadd_rn(x, y);
-                    values[i + j + span] = __fsub_rn(x, y);
-                }
-            }
-        }
-        kv::hadamard_d32_columns_inplace(values, lane);
-        __shared__ float fragments[Warps][256 / Warps];
-#pragma unroll
-        for (int j = 0; j < Features; ++j) fragments[warp][lane * Features + j] = values[j];
+        kv::hadamard_d64_fragment_inplace(values, lane);
+        __shared__ float2 fragments[Warps][32];
+        fragments[warp][lane] = make_float2(values[0], values[1]);
         __syncthreads();
-#pragma unroll
-        for (int j = 0; j < Features; ++j) {
-            const int column = lane * Features + j;
-            const float x = fragments[0][column], y = fragments[1][column];
-            if constexpr (Warps == 2)
-                values[j] = (warp == 0 ? __fadd_rn(x, y) : __fsub_rn(x, y)) * 0x1p-4f;
-            else
-                values[j] = kv::normalized_hadamard_d256_group_value_from_h64(
-                    x, y, fragments[2][column], fragments[3][column], warp);
-        }
+        const auto x0 = fragments[0][lane], x1 = fragments[1][lane];
+        const auto x2 = fragments[2][lane], x3 = fragments[3][lane];
+        values[0] = kv::normalized_hadamard_d256_group_value_from_h64(x0.x, x1.x, x2.x, x3.x, warp);
+        values[1] = kv::normalized_hadamard_d256_group_value_from_h64(x0.y, x1.y, x2.y, x3.y, warp);
     }
-#pragma unroll
-    for (int j = 0; j < Features; j += 2)
-        sparse_gqa_store(a, q, h, d + j, values[j], values[j + 1]);
+    sparse_gqa_store(a, q, h, d, values[0], values[1]);
 }
 
 } // namespace ninfer::ops::detail::qsa

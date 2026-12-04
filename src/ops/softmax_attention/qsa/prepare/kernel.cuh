@@ -35,7 +35,7 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
     }
 #pragma unroll
     for (int c = 0; c < 4; ++c) pooled[c] = __bfloat162float(__float2bfloat16_rn(pooled[c]));
-    const int axis = lane % 3;
+    const int axis  = lane % 3;
     const int rho   = first < base ? *a.first_rope.at(axis, 0, b)
                                    : coordinate<StridedRope>(a, first - base, b, axis);
     const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
@@ -46,20 +46,22 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
     for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
 }
 
-template <int KvHeads, int QueryHeads, int Warps>
+template <int QueryHeads, int KvHeads, int Warps>
 struct PrepareGeometry {
     static constexpr int key_task = QueryHeads ? QueryHeads + 4 : 0;
-    static constexpr int raw_task    = key_task + KvHeads;
-    static constexpr int groups      = (raw_task + Warps) / Warps;
+    static constexpr int raw_task = key_task + KvHeads;
+    static constexpr int groups   = (raw_task + Warps) / Warps;
 };
 
 // Each warp owns one head/role; CTAs share the token's rotary coefficients.
 // Compression reads immutable projections/tail, never records.
 // A carried block retains its first token's three axes even when current coordinates use A=1.
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, bool TokenMajor,
-          int KvHeads, int QueryHeads, bool VectorKv = KvHeads == 4, bool StridedRope = false, int Warps = 4>
-__global__ __launch_bounds__(Warps * 32) void prepare_kernel(const __grid_constant__ PrepareArguments a) {
-    using Geometry = PrepareGeometry<KvHeads, QueryHeads, Warps>;
+          int QueryHeads, int KvHeads, bool VectorKv = KvHeads == 4, bool StridedRope = false,
+          int Warps = 4>
+__global__ __launch_bounds__(Warps *
+                             32) void prepare_kernel(const __grid_constant__ PrepareArguments a) {
+    using Geometry = PrepareGeometry<QueryHeads, KvHeads, Warps>;
     const int t    = a.token_begin + (TokenMajor ? blockIdx.x / Geometry::groups : blockIdx.x);
     const int b = a.row_begin + blockIdx.y, lane = threadIdx.x % 32;
     const int group = TokenMajor ? blockIdx.x % Geometry::groups : blockIdx.z;
@@ -137,10 +139,11 @@ __device__ __forceinline__ void prepare_ragged_pool(const RaggedPrepareArguments
 }
 
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, bool TokenMajor,
-          int KvHeads, int QueryHeads, bool VectorKv, bool SingleSegment, int Warps = 4>
-__global__ __launch_bounds__(Warps * 32) void prepare_ragged_kernel(
-    const __grid_constant__ RaggedPrepareArguments a) {
-    using Geometry  = PrepareGeometry<KvHeads, QueryHeads, Warps>;
+          int QueryHeads, int KvHeads, bool VectorKv, bool SingleSegment, int Warps = 4>
+__global__
+__launch_bounds__(Warps *
+                  32) void prepare_ragged_kernel(const __grid_constant__ RaggedPrepareArguments a) {
+    using Geometry  = PrepareGeometry<QueryHeads, KvHeads, Warps>;
     const int t     = a.token_begin + (TokenMajor ? blockIdx.x / Geometry::groups : blockIdx.x);
     const int lane  = threadIdx.x % 32;
     const int group = TokenMajor ? blockIdx.x % Geometry::groups : blockIdx.z;

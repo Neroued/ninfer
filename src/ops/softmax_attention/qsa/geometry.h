@@ -40,6 +40,7 @@ struct HeadGeometry {
     static constexpr int query_heads = QueryHeads;
     static constexpr int kv_heads    = KvHeads;
     static constexpr int ratio       = QueryHeads / KvHeads;
+    static constexpr HeadCounts counts{QueryHeads, KvHeads};
 };
 
 template <class Launch>

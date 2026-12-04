@@ -1241,10 +1241,14 @@ int main(int argc, char** argv) {
               std::array{16, 4, 16384, 512, 16}, std::array{64, 1, 511, 512, 64},
               std::array{256, 1, 2051, 512, 256}, std::array{1024, 1, 2048, 512, 1024},
               std::array{1024, 1, 8195, 512, 1024}, std::array{2048, 1, 8192, 3, 2048},
-              std::array{4, 4, 8192, 0, 0}}) {
+              std::array{4, 3, 8192, 0, 0}}) {
             add_case(suite, tokens, batch, history, batch % 4 == 0, cap, 1.F, tokens <= 16, storage,
                      live, 16, tokens > 16, 2);
         }
+        // A 5090 has 170 SMs. At 4096 queries and K8, these formats select 16-key tiles.
+        if (storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8Group64 ||
+            storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0)
+            add_case(suite, 4096, 1, 8192, false, 32, 1.F, false, storage, 4096, 16, true, 2);
         if (storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0)
             add_case(suite, 4096, 1, 8195, false, 32, 1.F, false, storage, 4096, 16, true, 2);
         for (const bool prefix : {false, true})

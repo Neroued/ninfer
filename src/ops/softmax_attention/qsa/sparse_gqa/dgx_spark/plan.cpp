@@ -1,4 +1,4 @@
-#include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
+#include "ops/softmax_attention/qsa/sparse_gqa/dgx_spark/plan.h"
 
 #include <algorithm>
 
@@ -86,9 +86,9 @@ SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int w
     auto plan = select_sparse_gqa_plan(storage, width, 1, heads, bucket, sms);
     if (storage == KvCacheStorage::BFloat16 && bucket > ContextBucket::K2 &&
         total_tokens <= kSparseGqaPackedSkewQueries && plan.instance == SparseGqaInstance::Mma) {
-        const int mean   = 1 + (width - 1) / segments;
+        const int mean       = 1 + (width - 1) / segments;
         const int target     = select_sparse_gqa_plan(storage, mean, 1, heads, bucket, sms).splits;
-        plan.splits      = std::max(plan.splits, target);
+        plan.splits          = std::max(plan.splits, target);
         plan.min_split_tiles = 8;
         plan.partial         = plan.splits > 1;
     }
@@ -96,11 +96,12 @@ SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int w
 }
 
 SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, HeadCounts heads,
-                                             ContextBucket bucket, SparseGqaPlan plan, int queries,
-                                             int batch, int sms, bool vector) {
-    const int kv_heads   = heads.kv;
-    const bool quantized = storage != KvCacheStorage::BFloat16;
-    const auto staged    = quantized && vector ? SparseGqaLoad::Staged : SparseGqaLoad::Direct;
+                                             ContextBucket bucket, SparseGqaPlan plan,
+                                             SparseGqaLaunchShape shape) {
+    const auto [tokens, batch, queries, sms, vector, ragged] = shape;
+    const int kv_heads                                       = heads.kv;
+    const bool quantized                                     = storage != KvCacheStorage::BFloat16;
+    const auto staged = quantized && vector ? SparseGqaLoad::Staged : SparseGqaLoad::Direct;
     if (plan.instance == SparseGqaInstance::Grouped)
         return {staged, vector, 1, SparseGqaKernel::Columns16};
     if (queries >= sparse_gqa_direct_queries(heads, sms)) {
@@ -132,5 +133,13 @@ SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, HeadCounts 
     const auto wave3   = std::int64_t(3) * sms;
     const bool inplace = (blocks + wave3 - 1) / wave3 < (blocks + wave2 - 1) / wave2;
     return {inplace ? SparseGqaLoad::InPlace : SparseGqaLoad::Staged, true, plan.splits};
+}
+
+std::uint64_t sparse_gqa_launch_signature(KvCacheStorage storage, HeadCounts heads,
+                                          ContextBucket bucket, SparseGqaPlan plan,
+                                          SparseGqaLaunchShape shape) {
+    const auto launch = select_sparse_gqa_launch(storage, heads, bucket, plan, shape);
+    return std::uint64_t(launch.splits) | (std::uint64_t(launch.load) << 32) |
+           (std::uint64_t(launch.kernel) << 40) | (std::uint64_t(launch.vector_cache) << 48);
 }
 } // namespace ninfer::ops::detail::qsa

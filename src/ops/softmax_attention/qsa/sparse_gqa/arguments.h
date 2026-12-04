@@ -70,7 +70,7 @@ struct SparseGqaArguments {
 struct RaggedSparseGqaArguments : SparseGqaArguments {
     const int* token_to_seq;
     int window_queries;
-    bool adjacent_splits;
+    bool adjacent_splits = false;
 
     __device__ int table_row(std::int64_t q) const { return table_rows[token_to_seq[q]]; }
 

@@ -7,8 +7,9 @@
 namespace ninfer::ops::detail::qsa {
 
 template <class Geometry, bool Ragged>
-__device__ __forceinline__ void sparse_gqa_store(const SparseGqaKernelArguments<Geometry, Ragged>& a,
-                                                 std::int64_t q, int h, int d, float x, float y) {
+__device__ __forceinline__ void
+sparse_gqa_store(const SparseGqaKernelArguments<Geometry, Ragged>& a, std::int64_t q, int h, int d,
+                 float x, float y) {
     const auto offset = (q * a.query_heads + h) * 256 + d;
     const float2 gate =
         __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a.gate + offset));

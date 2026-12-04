@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/cache.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/epilogue.cuh"
 #include "ops/softmax_attention/kernels/softmax.cuh"
@@ -109,15 +110,19 @@ __global__ void sparse_gqa_merge_kernel(SparseGqaKernelArguments<Geometry, Ragge
         sparse_gqa_store(a, q, h, d, x * inv, y * inv);
 }
 
-template <KvCacheStorage Storage, int Heads, class Geometry, bool Ragged>
+template <KvCacheStorage Storage, int Heads, bool Programmatic = false, class Geometry, bool Ragged>
 __global__ void sparse_gqa_merge_warp_kernel(SparseGqaKernelArguments<Geometry, Ragged> a) {
-    if (!a.numerator) return;
+    if (!a.numerator) {
+        if constexpr (Programmatic) pdl::wait_for_dependencies();
+        return;
+    }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     constexpr int groups = (a.query_heads + Heads - 1) / Heads;
     const auto q         = a.begin + blockIdx.x / groups;
     const int h          = blockIdx.x % groups * Heads + warp;
     if (h >= a.query_heads) return;
     const auto work = a.work(q);
+    if constexpr (Programmatic) pdl::wait_for_dependencies();
     if (a.direct_single && work.size && work.splits <= 1) return;
     if (!work.size) {
         reinterpret_cast<uint4*>(a.out + (q * a.query_heads + h) * 256)[lane] =

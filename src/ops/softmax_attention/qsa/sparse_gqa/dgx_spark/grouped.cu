@@ -13,13 +13,13 @@ void launch(const SparseGqaInput<Ragged>& arguments, int splits, int queries,
     constexpr auto kernel =
         sparse_gqa_grouped_kernel<Storage, Instance::kKeyRows, Instance::kParts, Instance::kQueries,
                                   true, Load, Geometry, Ragged>;
-    constexpr int bytes   = Instance::template shared_bytes<true, Load>;
-    const int shared      = common::prepare_shared<bytes, kernel, true>();
+    constexpr int bytes = Instance::template shared_bytes<true, Load>;
+    const int shared    = common::prepare_shared<bytes, kernel, true>();
     SparseGqaKernelArguments<Geometry, Ragged> a{arguments};
     a.splits   = splits;
     a.key_rows = Instance::kKeyRows;
-    kernel<<<common::div_up(queries, Instance::kQueries) * Geometry::kv_heads, Instance::kWarps * 32, shared,
-             execution.stream()>>>(a);
+    kernel<<<common::div_up(queries, Instance::kQueries) * Geometry::kv_heads,
+             Instance::kWarps * 32, shared, execution.stream()>>>(a);
 }
 
 } // namespace

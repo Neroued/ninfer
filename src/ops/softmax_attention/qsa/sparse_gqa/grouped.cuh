@@ -6,16 +6,16 @@
 namespace ninfer::ops::detail::qsa {
 template <KvCacheStorage Storage, int N, int Parts, int Queries, bool Vector, SparseGqaLoad Load,
           class Geometry, bool Ragged>
-__global__ __launch_bounds__(Queries * Parts * Geometry::ratio * 2) void sparse_gqa_grouped_kernel(
+__global__ __launch_bounds__(Queries* Parts* Geometry::ratio * 2) void sparse_gqa_grouped_kernel(
     const __grid_constant__ SparseGqaKernelArguments<Geometry, Ragged> a) {
     // Query heads occupy consecutive MMA rows, without per-query padding.
     constexpr int Ratio = Geometry::ratio, Rows = Queries * Ratio;
     static_assert(Rows % 16 == 0 && N % 16 == 0 && 256 % (Parts * 8) == 0);
     constexpr int Warps = Rows / 16 * Parts, Columns = 256 / Parts / 8;
     extern __shared__ __align__(16) unsigned char packed_smem[];
-    using Tile       = SparseGqaGroupedTile<Storage, N, Warps, Vector, Load>;
-    auto& tile       = *reinterpret_cast<Tile*>(packed_smem);
-    auto& s          = static_cast<typename Tile::Base&>(tile);
+    using Tile = SparseGqaGroupedTile<Storage, N, Warps, Vector, Load>;
+    auto& tile = *reinterpret_cast<Tile*>(packed_smem);
+    auto& s    = static_cast<typename Tile::Base&>(tile);
     auto* qs   = reinterpret_cast<std::uint16_t*>(packed_smem + (sizeof(Tile) + 15) / 16 * 16);
     const auto first = a.begin + std::int64_t(a.group_query(blockIdx.x)) * Queries,
                total = std::int64_t(a.tokens) * a.batch;
@@ -46,8 +46,8 @@ __global__ __launch_bounds__(Queries * Parts * Geometry::ratio * 2) void sparse_
             auto* dst    = qs + row * 256 + common::swizzle_xor_64(row, d);
             const auto q = first + row / Ratio;
             if (q < last)
-                common::cp_async<16>(dst, a.query +
-                                              (q * a.query_heads + head * Ratio + row % Ratio) * 256 + d);
+                common::cp_async<16>(
+                    dst, a.query + (q * a.query_heads + head * Ratio + row % Ratio) * 256 + d);
             else
                 common::store_vec(dst, make_int4(0, 0, 0, 0));
         }

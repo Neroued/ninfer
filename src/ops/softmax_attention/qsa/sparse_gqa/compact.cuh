@@ -15,6 +15,7 @@ struct SparseGqaCompactHeads {
     template <int Warps>
     static constexpr int queries = Warps / packets;
 };
+
 __device__ __forceinline__ float sparse_gqa_key_max(float x) {
 #pragma unroll
     for (int delta = 4; delta <= 16; delta *= 2)
@@ -74,10 +75,12 @@ __device__ __forceinline__ void
 sparse_gqa_compact(const SparseGqaKernelArguments<Geometry, Ragged>& a,
                    SparseGqaStorage<Storage, N, Warps, Load, SparseGqaWarpSplit::Sequence, 8>& s,
                    std::int64_t first, int head, int split,
-                   int packed = Prefix ? SparseGqaCompactHeads<Geometry>::template queries<Warps> : 1) {
-    using Heads = SparseGqaCompactHeads<Geometry>;
+                   int packed = Prefix ? SparseGqaCompactHeads<Geometry>::template queries<Warps>
+                                       : 1) {
+    using Heads               = SparseGqaCompactHeads<Geometry>;
     constexpr int PaddedHeads = Heads::columns, HeadPackets = Heads::packets;
-    constexpr int PacketHeads = Heads::heads_per_packet, SequenceWarps = Heads::template queries<Warps>;
+    constexpr int PacketHeads   = Heads::heads_per_packet,
+                  SequenceWarps = Heads::template queries<Warps>;
     // Keep two-head decoded fragments inside the five-CTA register budget.
     constexpr int NaturalPrefetch = Geometry::ratio == 12 && Load == SparseGqaLoad::Reused &&
                                             (Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
@@ -126,8 +129,8 @@ sparse_gqa_compact(const SparseGqaKernelArguments<Geometry, Ragged>& a,
     auto* ks           = s.kv;
     auto* vs =
         s.kv + (Load == SparseGqaLoad::Aliased || Load == SparseGqaLoad::Reused ? 0 : N * 256);
-    sparse_gqa_prepare_query<Storage, Warps, Queries, PaddedHeads * HeadPackets, PacketHeads>(a, first, last,
-                                                                                    head, ks);
+    sparse_gqa_prepare_query<Storage, Warps, Queries, PaddedHeads * HeadPackets, PacketHeads>(
+        a, first, last, head, ks);
     unsigned qf[16][2];
 #pragma unroll
     for (int k = 0; k < 16; ++k) {

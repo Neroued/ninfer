@@ -18,8 +18,8 @@ if(NINFER_TARGET STREQUAL "dgx_spark")
   target_sources(ninfer_ops_non_rdc PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/indexer/dgx_spark/launch.cu"
     "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/dgx_spark/grouped.cu")
-else()
+elseif(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/indexer/${NINFER_TARGET}/launch.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/indexer/rtx5090/launch.cu"
     "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/rtx5090/split_d.cu")
 endif()

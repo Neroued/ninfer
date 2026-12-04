@@ -45,27 +45,15 @@ SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int w
                                                    int total_tokens, int segments, HeadCounts heads,
                                                    ContextBucket bucket, int sms);
 
-enum class SparseGqaKernel {
-    Sequence,
-    Columns16,
-    Columns32,
-    Columns32Wide,
-    CompactLateSoftmax,
-    SplitD,
-    SplitDSequence,
-    SplitDFour,
-};
-
-struct SparseGqaLaunchPlan {
-    SparseGqaLoad load;
+struct SparseGqaLaunchShape {
+    int tokens, batch, queries, sms;
     bool vector_cache;
-    int splits;
-    SparseGqaKernel kernel = SparseGqaKernel::Sequence;
+    bool ragged = false;
 };
 
-SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, HeadCounts heads,
-                                             ContextBucket bucket, SparseGqaPlan plan, int queries,
-                                             int batch, int sms, bool vector_cache);
+std::uint64_t sparse_gqa_launch_signature(KvCacheStorage storage, HeadCounts heads,
+                                          ContextBucket bucket, SparseGqaPlan plan,
+                                          SparseGqaLaunchShape shape);
 
 struct SparseGqaWorkspace {
     Tensor numerator, maximum, sum;
@@ -73,8 +61,8 @@ struct SparseGqaWorkspace {
 
 template <class Arguments>
 void launch_sparse_gqa_instance(Arguments arguments, KvCacheStorage storage, HeadCounts heads,
-                                SparseGqaPlan plan, SparseGqaLaunchPlan launch, int queries,
-                                CudaExecutionView execution);
+                                ContextBucket bucket, SparseGqaPlan plan, int queries,
+                                bool vector_cache, CudaExecutionView execution);
 
 void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
                        const ConstPagedKVBatchLayerView& cache, const QsaBatchView& batch,

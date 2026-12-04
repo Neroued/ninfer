@@ -1,67 +1,77 @@
 #pragma once
 
 #include "core/pdl.cuh"
+#include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/plan.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/compact.cuh"
 
 namespace ninfer::ops::detail::qsa {
 
-template <KvCacheStorage Storage, int N, int Warps, int DimWarps, SparseGqaLoad Load,
-          bool ReuseKeyTile = false>
-struct SparseGqaSplitDStorage {
-    static constexpr int SequenceWarps = Warps / DimWarps;
-    static constexpr int Tiles         = N / SequenceWarps / 16;
-    SparseGqaStorage<Storage, N, Warps, Load, SparseGqaWarpSplit::Output, 8> cache;
+using EightHeadGeometry = HeadGeometry<16, 2>;
 
-    union {
-        float4 score[ReuseKeyTile ? 1 : Warps * Tiles * 32];
+template <KvCacheStorage Storage, bool Ragged>
+void launch_split_d(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, SparseGqaLaunchPlan plan,
+                    int queries, CudaExecutionView execution);
 
-        struct {
-            float maximum[SequenceWarps][8];
-            float sum[SequenceWarps][8];
-        } statistics;
-    };
+template <int Fragments, bool ReuseKeyTile>
+struct SparseGqaSplitDScore {
+    float4 score[Fragments];
+};
+
+template <int Fragments>
+struct SparseGqaSplitDScore<Fragments, true> {};
+
+template <KvCacheStorage Storage, int N, int Warps, SparseGqaLoad Load, bool ReuseKeyTile>
+struct SparseGqaSplitDStorage
+    : SparseGqaStorage<Storage, N, Warps, Load, SparseGqaWarpSplit::Output,
+                       EightHeadGeometry::ratio>,
+      SparseGqaSplitDScore<(N / 16) * 2 * 32, ReuseKeyTile> {
+    using Cache = SparseGqaStorage<Storage, N, Warps, Load, SparseGqaWarpSplit::Output,
+                                   EightHeadGeometry::ratio>;
+    static constexpr int DimWarps = 2, SequenceWarps = Warps / DimWarps;
+    static constexpr int Tiles = N / SequenceWarps / 16;
 };
 
 // D warps share the logits for their sequence tile. Each owns a disjoint
 // slice of the value accumulator, including when only one query is live.
-template <KvCacheStorage Storage, int N, int Warps, int DimWarps, bool Vector, SparseGqaLoad Load,
-          class Geometry, int MinBlocks, bool Ragged, bool ReuseKeyTile = false>
+template <KvCacheStorage Storage, int N, int Warps, SparseGqaLoad Load, int MinBlocks, bool Ragged,
+          bool ReuseKeyTile>
 __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kernel(
-    const __grid_constant__ SparseGqaKernelArguments<Geometry, Ragged> a, bool programmatic) {
-    static_assert(Geometry::ratio == 8 && (DimWarps == 2 || DimWarps == 4));
-    static_assert(Warps % DimWarps == 0 && N % (16 * (Warps / DimWarps)) == 0);
+    const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometry, Ragged> a,
+    bool programmatic) {
+    using Geometry = EightHeadGeometry;
+    static_assert(Load == SparseGqaLoad::Aliased || Load == SparseGqaLoad::Reused);
     static_assert(!ReuseKeyTile || Load == SparseGqaLoad::Aliased);
-    using Shared = SparseGqaSplitDStorage<Storage, N, Warps, DimWarps, Load, ReuseKeyTile>;
+    using Shared           = SparseGqaSplitDStorage<Storage, N, Warps, Load, ReuseKeyTile>;
+    constexpr int DimWarps = Shared::DimWarps;
+    static_assert(Warps % DimWarps == 0 && N % (16 * Shared::SequenceWarps) == 0);
     constexpr int SequenceWarps = Shared::SequenceWarps, Tiles = Shared::Tiles;
     constexpr int QuerySteps = 16 / DimWarps, OutputTiles = 16 / DimWarps;
     constexpr int NaturalPrefetch = kSparseQuantized<Storage> ? 2 : 4;
 
     extern __shared__ __align__(16) unsigned char smem[];
     auto& shared = *reinterpret_cast<Shared*>(smem);
-    auto& s      = shared.cache;
-    static_assert(sizeof(s.kv) >= SequenceWarps * 8 * 256 * sizeof(float));
+    auto& s      = static_cast<typename Shared::Cache&>(shared);
+    static_assert(sizeof(s.kv) >= SequenceWarps * Geometry::ratio * 256 * sizeof(float));
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int gid = lane / 4, lid = lane % 4;
     const int seq = warp / DimWarps, slice = warp % DimWarps;
     const int first_key = seq * Tiles * 16;
     const auto group    = sparse_gqa_group_block(a, blockIdx.x);
     const auto q        = a.begin + a.group_query(group);
-    const int head = a.group_head(group), first_head = head * 8;
+    const int head = a.group_head(group), first_head = head * Geometry::ratio;
     const int split = sparse_gqa_split(a, blockIdx.x, blockIdx.y);
     const auto work = a.work(q);
     if (!work.size) {
         if (!a.numerator && split == 0)
-            for (int i = threadIdx.x; i < 8 * 128; i += Warps * 32)
+            for (int i = threadIdx.x; i < Geometry::ratio * 128; i += Warps * 32)
                 reinterpret_cast<unsigned*>(a.out + (q * a.query_heads + first_head) * 256)[i] = 0;
         return;
     }
     if (split >= work.splits) return;
-    const bool direct = !a.numerator || (a.direct_single && work.splits == 1);
-    const int start   = split * work.tiles / work.splits * N;
-    const int end     = min(work.size, (split + 1) * work.tiles / work.splits * N);
-    auto* ks          = s.kv;
-    auto* vs =
-        s.kv + (Load == SparseGqaLoad::Reused || Load == SparseGqaLoad::Aliased ? 0 : N * 256);
+    const bool direct         = !a.numerator || (a.direct_single && work.splits == 1);
+    const int start           = split * work.tiles / work.splits * N;
+    const int end             = min(work.size, (split + 1) * work.tiles / work.splits * N);
+    auto* ks                  = s.kv;
     const auto score_fragment = [&](int w, int tile) {
         if constexpr (ReuseKeyTile) {
             // Each warp publishes into its own expired K slice. The swizzle
@@ -75,7 +85,8 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
             return shared.score + (w * Tiles + tile) * 32 + lane;
         }
     };
-    sparse_gqa_prepare_query<Storage, Warps, 1, 8, 8>(a, q, q + 1, head, ks);
+    sparse_gqa_prepare_query<Storage, Warps, 1, Geometry::ratio, Geometry::ratio>(a, q, q + 1, head,
+                                                                                  ks);
     unsigned qf[QuerySteps][2];
 #pragma unroll
     for (int k = 0; k < QuerySteps; ++k) {
@@ -90,8 +101,7 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
         sparse_gqa_addresses<Storage>(a, s, work, q, head, k0, end);
     };
     const auto stage = [&]<bool Key>(int k0) {
-        return sparse_gqa_stage<Storage, N, Warps, Vector, Key, true, NaturalPrefetch>(a, s, k0,
-                                                                                       end);
+        return sparse_gqa_stage<Storage, N, Warps, true, Key, true, NaturalPrefetch>(a, s, k0, end);
     };
     address(start);
     auto key_scale = stage.template operator()<true>(start);
@@ -100,7 +110,7 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
         const bool half_key = sparse_gqa_wait_stage<Storage, true>(s, key_scale);
         sparse_gqa_expand_stage<Storage, true>(s, half_key, key_scale, min(N, end - k0));
         unsigned value_scale;
-        if constexpr (Load != SparseGqaLoad::Reused) {
+        if constexpr (Load == SparseGqaLoad::Aliased) {
             value_scale = stage.template operator()<false>(k0);
             common::cp_commit();
         }
@@ -114,12 +124,7 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
                 unsigned kf[4];
                 common::ldmatrix_x4(kf[0], kf[1], kf[2], kf[3],
                                     common::smem_addr(ks + r * 256 + common::swizzle_xor_64(r, d)));
-                if constexpr (kSparseQuantized<Storage>)
-                    common::mma_f16(score[n][0], score[n][1], score[n][2], score[n][3], kf[0],
-                                    kf[1], kf[2], kf[3], qf[k][0], qf[k][1]);
-                else
-                    common::mma_bf16(score[n][0], score[n][1], score[n][2], score[n][3], kf[0],
-                                     kf[1], kf[2], kf[3], qf[k][0], qf[k][1]);
+                sparse_gqa_qk<Storage>(score[n], kf, qf[k]);
             }
             if constexpr (ReuseKeyTile) __syncwarp();
             common::store_vec(score_fragment(warp, n),
@@ -131,33 +136,25 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
             value_scale = stage.template operator()<false>(k0);
             common::cp_commit();
         }
+        // The CTA barrier inside wait_stage publishes each D warp's logits before its peer
+        // reads them. When logits alias K, retire those reads before V overwrites the tile.
         const bool half_value = sparse_gqa_wait_stage<Storage, false>(s, value_scale);
 #pragma unroll
         for (int n = 0; n < Tiles; ++n) {
-            if constexpr (DimWarps == 2) {
-                const auto x = common::load_vec<float4>(score_fragment(warp ^ 1, n));
-                score[n][0] += x.x;
-                score[n][1] += x.y;
-                score[n][2] += x.z;
-                score[n][3] += x.w;
-            } else {
-                const int w   = seq * DimWarps;
-                const auto x0 = common::load_vec<float4>(score_fragment(w, n));
-                const auto x1 = common::load_vec<float4>(score_fragment(w + 1, n));
-                const auto x2 = common::load_vec<float4>(score_fragment(w + 2, n));
-                const auto x3 = common::load_vec<float4>(score_fragment(w + 3, n));
-                score[n][0]   = (x0.x + x1.x) + (x2.x + x3.x);
-                score[n][1]   = (x0.y + x1.y) + (x2.y + x3.y);
-                score[n][2]   = (x0.z + x1.z) + (x2.z + x3.z);
-                score[n][3]   = (x0.w + x1.w) + (x2.w + x3.w);
-            }
+            const auto x = common::load_vec<float4>(score_fragment(warp ^ 1, n));
+            score[n][0] += x.x;
+            score[n][1] += x.y;
+            score[n][2] += x.z;
+            score[n][3] += x.w;
         }
         if constexpr (ReuseKeyTile) __syncthreads();
         sparse_gqa_expand_stage<Storage, false>(s, half_value, value_scale, min(N, end - k0));
-        if (Load != SparseGqaLoad::Reused && k0 + N < end) {
-            address(k0 + N);
-            key_scale = stage.template operator()<true>(k0 + N);
-            common::cp_commit();
+        if constexpr (Load == SparseGqaLoad::Aliased) {
+            if (k0 + N < end) {
+                address(k0 + N);
+                key_scale = stage.template operator()<true>(k0 + N);
+                common::cp_commit();
+            }
         }
         float alpha[2];
         unsigned pf[Tiles][2];
@@ -173,16 +170,18 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
                 unsigned vf[4];
                 common::ldmatrix_x4_t(
                     vf[0], vf[1], vf[2], vf[3],
-                    common::smem_addr(vs + r * 256 + common::swizzle_xor_64(r, d)));
+                    common::smem_addr(ks + r * 256 + common::swizzle_xor_64(r, d)));
                 common::mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], vf[0], vf[1], vf[2],
                                 vf[3], pf[k][0], pf[k][1]);
             }
         }
         __syncthreads();
-        if (Load == SparseGqaLoad::Reused && k0 + N < end) {
-            address(k0 + N);
-            key_scale = stage.template operator()<true>(k0 + N);
-            common::cp_commit();
+        if constexpr (Load == SparseGqaLoad::Reused) {
+            if (k0 + N < end) {
+                address(k0 + N);
+                key_scale = stage.template operator()<true>(k0 + N);
+                common::cp_commit();
+            }
         }
     }
     if (programmatic && threadIdx.x == 0) pdl::trigger_dependents();
@@ -219,38 +218,40 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
     for (int j = 0; j < 2; ++j) {
         const int h = lid * 2 + j;
         if (gid == 0 && slice == 0) {
-            shared.statistics.maximum[seq][h] = maximum[j];
-            shared.statistics.sum[seq][h]     = sum[j];
+            s.statistics.maximum[seq * Geometry::ratio + h] = maximum[j];
+            s.statistics.sum[seq * Geometry::ratio + h]     = sum[j];
         }
 #pragma unroll
         for (int n = 0; n < OutputTiles; ++n) {
             const int d = (slice * OutputTiles + n) * 16 + gid;
-            auto* row   = rows + (seq * 8 + h) * 256;
+            auto* row   = rows + (seq * Geometry::ratio + h) * 256;
             row[d]      = acc[n][j];
             row[d + 8]  = acc[n][j + 2];
         }
     }
     __syncthreads();
-    for (int h = warp; h < 8; h += Warps) {
-        float m     = shared.statistics.maximum[0][h];
-        float denom = shared.statistics.sum[0][h];
+    for (int h = warp; h < Geometry::ratio; h += Warps) {
+        float m     = s.statistics.maximum[h];
+        float denom = s.statistics.sum[h];
         float weights[SequenceWarps];
         weights[0] = 1.f;
         if constexpr (SequenceWarps > 1) {
 #pragma unroll
-            for (int w = 1; w < SequenceWarps; ++w) m = fmaxf(m, shared.statistics.maximum[w][h]);
+            for (int w = 1; w < SequenceWarps; ++w)
+                m = fmaxf(m, s.statistics.maximum[w * Geometry::ratio + h]);
             denom = 0;
 #pragma unroll
             for (int w = 0; w < SequenceWarps; ++w) {
-                const float d = shared.statistics.sum[w][h];
-                weights[w]    = softmax_log2_state_weight(shared.statistics.maximum[w][h], d, m);
+                const float d = s.statistics.sum[w * Geometry::ratio + h];
+                weights[w] =
+                    softmax_log2_state_weight(s.statistics.maximum[w * Geometry::ratio + h], d, m);
                 denom += weights[w] * d;
             }
         }
         float values[8]{};
 #pragma unroll
         for (int w = 0; w < SequenceWarps; ++w) {
-            const auto* row = rows + (w * 8 + h) * 256 + lane * 8;
+            const auto* row = rows + (w * Geometry::ratio + h) * 256 + lane * 8;
             const auto lo = common::load_vec<float4>(row), hi = common::load_vec<float4>(row + 4);
             const float x[8]{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
 #pragma unroll

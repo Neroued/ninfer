@@ -120,11 +120,9 @@ OpGraphProfile qsa_sparse_gqa_graph_profile(KvCacheStorage storage, int query_he
     std::size_t at             = 18;
     const auto append_launches = [&](int width) {
         for (const bool vector_cache : {false, true}) {
-            const auto launch = select_sparse_gqa_launch(storage, {query_heads, kv_heads}, bucket,
-                                                         plan, width, batch, sms, vector_cache);
-            words[at++]       = std::uint64_t(launch.splits) | (std::uint64_t(launch.load) << 32) |
-                          (std::uint64_t(launch.kernel) << 40) |
-                          (std::uint64_t(launch.vector_cache) << 48);
+            words[at++] =
+                sparse_gqa_launch_signature(storage, {query_heads, kv_heads}, bucket, plan,
+                                            {tokens, batch, width, sms, vector_cache});
         }
     };
     const auto queries = std::int64_t(tokens) * batch;
@@ -228,9 +226,9 @@ void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatch
         if (first_segment == end_segment) return;
         const auto windows =
             sparse_gqa_packed_windows(cache.storage, {query_heads, kv_heads}, bucket, peeled);
-        const int count    = end_segment - first_segment;
-        const int n        = offsets[end_segment] - offsets[first_segment];
-        const int width    = std::min(n, windows.limit(n, count));
+        const int count = end_segment - first_segment;
+        const int n     = offsets[end_segment] - offsets[first_segment];
+        const int width = std::min(n, windows.limit(n, count));
         append({offsets[first_segment], n, -1, width,
                 packed_window(cache.storage, query_heads, kv_heads, bucket, width, n, count, sms),
                 packed_window(cache.storage, query_heads, kv_heads, bucket, n % width, n, count,
@@ -261,7 +259,7 @@ void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatch
             const int s = run.direct_segment, begin = run.begin, n = run.tokens;
             auto plan =
                 select_sparse_gqa_plan(cache.storage, n, 1, {query_heads, kv_heads}, bucket, sms);
-            plan.splits = 1;
+            plan.splits         = 1;
             plan.natural_splits = 0;
             plan.partial = plan.merge_node = false;
             const QsaBatchView single{batch.positions.slice(0, begin, n),
@@ -327,7 +325,7 @@ std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(KvCacheStorage storag
             if (hi < lo) return;
             const auto last_partial =
                 sparse_gqa_direct_queries({query_heads, kv_heads}, sm_count) - 1;
-            const auto end          = std::min<std::int64_t>({period, hi, last_partial});
+            const auto end = std::min<std::int64_t>({period, hi, last_partial});
             for (int width = 1; width <= end; ++width) {
                 // A full window is witnessed by any total at least as large as
                 // the period. For a remainder use the greatest matching total.

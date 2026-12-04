@@ -227,6 +227,12 @@ auto release_key(const RecordRelease& value) {
                       value.allocation.index, value.allocation.generation);
 }
 
+bool is_normalized_releases(std::span<const RecordRelease> records) noexcept {
+    for (std::size_t i = 1; i < records.size(); ++i)
+        if (!(release_key(records[i - 1]) < release_key(records[i]))) return false;
+    return true;
+}
+
 std::vector<RecordRelease> normalized_releases(std::span<const RecordRelease> records) {
     std::vector<RecordRelease> result(records.begin(), records.end());
     const auto less = [](const auto& left, const auto& right) {
@@ -236,6 +242,13 @@ std::vector<RecordRelease> normalized_releases(std::span<const RecordRelease> re
         std::sort(result.begin(), result.end(), less);
     result.erase(std::unique(result.begin(), result.end()), result.end());
     return result;
+}
+
+std::span<const RecordRelease> normalized_release_view(std::span<const RecordRelease> records,
+                                                       std::vector<RecordRelease>& storage) {
+    if (is_normalized_releases(records)) return records;
+    storage = normalized_releases(records);
+    return storage;
 }
 } // namespace
 
@@ -317,12 +330,29 @@ bool ContextReleaseSet::operator==(const ContextReleaseSet& other) const {
            equal_release(catalog, other.catalog);
 }
 
+void ContextReleaseSet::clear() noexcept {
+    records.clear();
+    states.clear();
+    pages.clear();
+    histories.clear();
+    catalog.clear();
+}
+
 void ContextReleaseSet::normalize() {
     normalize_release(records);
     normalize_release(states);
     normalize_release(pages);
     normalize_release(histories);
     normalize_release(catalog);
+}
+
+void ContextReleaseSet::append(const ContextReleaseSet& other) {
+    if (this == &other || other.empty()) return;
+    records.insert(records.end(), other.records.begin(), other.records.end());
+    states.insert(states.end(), other.states.begin(), other.states.end());
+    pages.insert(pages.end(), other.pages.begin(), other.pages.end());
+    histories.insert(histories.end(), other.histories.begin(), other.histories.end());
+    catalog.insert(catalog.end(), other.catalog.begin(), other.catalog.end());
 }
 
 void ContextReleaseSet::merge(const ContextReleaseSet& other) {
@@ -523,9 +553,10 @@ ContextAssessment ContextDirectory::assess_impl(const ContextDemand& demand,
         return result;
     }
     const auto requests = record_demand(demand);
-    const auto releases = normalized_releases(released.records);
-    result.placement = immediate ? records_.assess_immediate(requests, immediate->physical_classes)
-                                 : records_.assess(requests, releases);
+    std::vector<RecordRelease> normalized_storage;
+    const auto releases = normalized_release_view(released.records, normalized_storage);
+    result.placement    = immediate ? records_.assess_immediate(requests, immediate->physical_classes)
+                                    : records_.assess(requests, releases);
     if (immediate && !result.placement.ready()) {
         result.status = ContextAvailability::NeedsReclaim;
         return result;
@@ -717,15 +748,18 @@ ContextDirectory::reserve_assessed(const ContextDemand& demand, OptionalAdmissio
 }
 
 std::size_t ContextDirectory::released_bytes(const ContextReleaseSet& release) const {
-    std::size_t bytes = 0;
-    for (const auto& record : normalized_releases(release.records))
+    std::vector<RecordRelease> normalized_storage;
+    const auto records = normalized_release_view(release.records, normalized_storage);
+    std::size_t bytes  = 0;
+    for (const auto& record : records)
         bytes += records_.pool(record.domain).resolve(record.allocation).bytes;
     return bytes;
 }
 
 std::size_t ContextDirectory::useful_release_bytes(const ContextReleaseSet& release,
                                                    const ContextAssessment& assessment) const {
-    const auto records = normalized_releases(release.records);
+    std::vector<RecordRelease> normalized_storage;
+    const auto records = normalized_release_view(release.records, normalized_storage);
     std::size_t useful = 0;
     for (const auto& domain : assessment.placement.domains) {
         if (!domain.placement.reclaim_bytes) continue;
@@ -751,7 +785,8 @@ runtime::ContextReleaseMeasure
 ContextDirectory::release_measure(const ContextReleaseSet& release,
                                   const ContextAssessment& assessment) const {
     runtime::ContextReleaseMeasure result;
-    const auto records = normalized_releases(release.records);
+    std::vector<RecordRelease> normalized_storage;
+    const auto records = normalized_release_view(release.records, normalized_storage);
     for (const auto& domain : assessment.placement.domains) {
         if (domain.placement.status == PoolAvailability::Ready) continue;
         std::uint64_t bytes = 0;

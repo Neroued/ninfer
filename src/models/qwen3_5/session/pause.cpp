@@ -131,7 +131,7 @@ std::vector<PauseOption> SessionImpl::pause_options(SequenceHandle handle) const
             const auto image      = state.continuation.image;
             const auto own_reader = state.pending_write.valid() ? 1U : 0U;
             if (state_store->source_pins(image) == own_reader)
-                host.released.merge(
+                host.released.append(
                     directory.state_release(image).replicas(context::ContextMemory::Device));
             const auto collect = [&](const context::HistoryDirectory& histories,
                                      const context::PageDirectory& pages,
@@ -139,13 +139,14 @@ std::vector<PauseOption> SessionImpl::pause_options(SequenceHandle handle) const
                 for (std::uint32_t i = 0; i < histories.mapped_pages(history); ++i) {
                     const auto page = histories.logical_page(history, i);
                     if (pages.active_history_references(page) == 1 && !pages.source_pins(page))
-                        host.released.merge(
+                        host.released.append(
                             directory.page_release(page).replicas(context::ContextMemory::Device));
                 }
             };
             collect(*text_kv_histories, *text_kv_pages, state.kv->text.handle());
             if (state.kv->backend)
                 collect(*backend_kv_histories, *backend_kv_pages, state.kv->backend->handle());
+            host.released.normalize();
             result.push_back(std::move(host));
         }
     }
@@ -157,11 +158,11 @@ std::vector<PauseOption> SessionImpl::pause_options(SequenceHandle handle) const
         (state_store->can_release(image) ||
          (state.pending_write.valid() && !state_store->checkpoint_references(image) &&
           state_store->source_pins(image) == 1)))
-        replay.released.merge(directory.state_release(image));
+        replay.released.append(directory.state_release(image));
     const auto collect = [&](const context::HistoryDirectory& histories,
                              context::HistoryId history) {
         for (const auto page : histories.released_pages(history))
-            replay.released.merge(directory.page_release(page));
+            replay.released.append(directory.page_release(page));
         const auto released = histories.released_histories(history);
         replay.released.histories.insert(replay.released.histories.end(), released.begin(),
                                          released.end());

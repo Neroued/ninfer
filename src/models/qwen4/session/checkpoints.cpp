@@ -342,7 +342,7 @@ std::vector<PauseOption> Session::pause_options(SequenceHandle h) const {
             write.kv_pages.resize(p.pool_count());
             ContextReleaseSet released = preparation_release;
             if (states.source_pins(image) == static_cast<std::uint32_t>(abort_writer))
-                released.merge(
+                released.append(
                     p.directory.state_release(image).replicas(context::ContextMemory::Device));
             for (std::uint32_t pool = 0; pool < p.pool_count(); ++pool) {
                 const auto& storage = p.directory.pool(pool);
@@ -354,10 +354,11 @@ std::vector<PauseOption> Session::pause_options(SequenceHandle h) const {
                     if (storage.pages().active_history_references(page) > 1) continue;
                     if (!storage.pages().host_replica_current(page)) ++write.kv_pages[pool];
                     if (!storage.pages().source_pins(page) && storage.pages().can_pin_source(page))
-                        released.merge(p.directory.page_release(page).replicas(
+                        released.append(p.directory.page_release(page).replicas(
                             context::ContextMemory::Device));
                 }
             }
+            released.normalize();
             checkpoint_demand.add_host(write);
             result.push_back({.action     = {runtime::PauseKind::HostSnapshot, {}},
                               .demand     = std::move(checkpoint_demand),
@@ -369,12 +370,12 @@ std::vector<PauseOption> Session::pause_options(SequenceHandle h) const {
     ContextReleaseSet released = std::move(preparation_release);
     if (states.can_release(image) ||
         (abort_writer && !states.checkpoint_references(image) && states.source_pins(image) == 1))
-        released.merge(p.directory.state_release(image));
+        released.append(p.directory.state_release(image));
     for (std::uint32_t pool = 0; pool < p.pool_count(); ++pool) {
         const auto& histories = p.directory.pool(pool).histories();
         const auto history    = s.histories[pool].handle();
         for (const auto page : histories.released_pages(history))
-            released.merge(p.directory.page_release(page));
+            released.append(p.directory.page_release(page));
         const auto retired = histories.released_histories(history);
         released.histories.insert(released.histories.end(), retired.begin(), retired.end());
     }

@@ -4,10 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
+#include <span>
 
 namespace ninfer::models::context {
 
 class HistoryDirectory;
+class HistoryPrefix;
 struct HistoryBindingDemand;
 
 using Clock = std::chrono::steady_clock;
@@ -29,5 +31,8 @@ kv_transfer_requirement(runtime::ContextTransferResource resource,
 // Copy work selected by the same binding demand that prepares a writable history.
 [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
 history_tail_requirements(const HistoryDirectory&, const HistoryBindingDemand&);
+[[nodiscard]] std::vector<runtime::ContextTransferRequirement>
+history_tail_requirements(const HistoryDirectory&, const HistoryPrefix&,
+                          std::span<const HistoryPrefix* const> retired = {});
 
 } // namespace ninfer::models::context

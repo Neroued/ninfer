@@ -8,14 +8,20 @@
 
 namespace ninfer::models::glm5next::detail {
 namespace {
-context::PhysicalReclaim physical_facts(const SessionImpl& session,
-                                        std::span<const CheckpointHandle> allowed,
-                                        std::span<const CheckpointHandle> excluded = {}) {
+std::vector<context::ReclaimPool> reclaim_pools(const SessionImpl& session) {
     std::vector<context::ReclaimPool> pools;
+    pools.reserve(session.directory.pool_count());
     for (std::uint16_t i = 0; i < session.directory.pool_count(); ++i) {
         const auto& pool = session.directory.pool(i);
         pools.push_back({&pool.histories(), &pool.pages()});
     }
+    return pools;
+}
+
+context::PhysicalReclaim physical_facts(const SessionImpl& session,
+                                        std::span<const CheckpointHandle> allowed,
+                                        std::span<const CheckpointHandle> excluded = {}) {
+    const auto pools = reclaim_pools(session);
     return {session.checkpoints, session.directory, pools, allowed, excluded};
 }
 
@@ -50,17 +56,13 @@ SessionImpl::checkpoint_pages(std::span<const CheckpointHandle> records, std::ui
 
 ContextReleaseSet SessionImpl::footprint(std::span<const CheckpointHandle> input,
                                          bool released) const {
-    ContextReleaseSet result;
     if (released) {
-        if (std::any_of(input.begin(), input.end(),
-                        [&](auto handle) { return !checkpoints.erasable(handle); }))
-            return result;
-        const auto facts = physical_facts(*this, input);
-        auto selected    = facts.inventory->select();
-        auto probe       = selected.probe(input);
-        return selected.released();
+        const auto pools = reclaim_pools(*this);
+        return context::checkpoint_release_set(checkpoints, directory, pools, input)
+            .value_or(ContextReleaseSet{});
     }
-    for (const auto image : checkpoint_images(input)) result.merge(directory.state_release(image));
+    ContextReleaseSet result;
+    for (const auto image : checkpoint_images(input)) result.append(directory.state_release(image));
     for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
         for (const auto page : checkpoint_pages(input, pool)) {
             const auto facts = directory.page_release(page);
@@ -78,12 +80,8 @@ SessionImpl::plan_releases(std::span<const CheckpointHandle> allowed,
     auto facts = physical_facts(*this, allowed, excluded);
     context::ReleasePlan<ContextRelease, ContextReleaseSet> result{{}, facts.inventory};
     if (operation) return result;
-    auto selected = facts.inventory->select();
-    for (const auto& group : facts.groups) {
-        auto probe = selected.probe(group.sources);
-        if (!selected.released().empty())
-            result.releases.push_back({group.sources, selected.released()});
-    }
+    for (auto& sources : context::release_groups(facts))
+        result.releases.push_back({std::move(sources)});
     return result;
 }
 
@@ -248,13 +246,23 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
                          std::span<const CheckpointHandle> selected) const {
     if (!removed_device.empty()) throw std::invalid_argument("GLM has no Host demotion");
     const auto& p = *impl_;
-    std::vector<RecoveryPoint> result;
+    const context::RecordReleaseLookup removed;
+    std::vector<CheckpointHandle> handles;
+    std::vector<const detail::Snapshot*> snapshots;
     for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
         const auto handle = p.checkpoints.handle(i);
         if (!p.checkpoints.valid(handle)) continue;
         if (!selected.empty() &&
             std::find(selected.begin(), selected.end(), handle) == selected.end())
             continue;
+        handles.push_back(handle);
+        snapshots.push_back(&p.checkpoints.at(handle).snapshot);
+    }
+    auto restores = context::batch_restore_requirements(p.directory, snapshots, removed);
+    std::vector<RecoveryPoint> result;
+    result.reserve(handles.size());
+    for (std::size_t idx = 0; idx < handles.size(); ++idx) {
+        const auto handle  = handles[idx];
         const auto& record = p.checkpoints.at(handle);
         runtime::RecoveryDescription value;
         value.restores.reserve(p.placements.size());
@@ -270,7 +278,7 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
         for (auto target : p.placements) {
             auto transfers =
                 target == value.placement
-                    ? record.snapshot.restore_requirements(p.directory)
+                    ? std::move(restores[idx])
                     : detail::conversion_requirements(p.plan, record.snapshot, target.value);
             if (target == value.placement)
                 for (std::uint32_t rank = 0; rank < p.plan.states.size(); ++rank)
@@ -401,7 +409,7 @@ Session::maintenance_work(const ContextAssessment& assessment) const {
 }
 
 std::vector<runtime::ContextTransferRequirement>
-Session::demotion_work(const ContextDemotion&, std::span<const CheckpointHandle>) const {
+Session::demotion_work(const ContextDemotion&, const ContextReleaseSet&) const {
     throw std::invalid_argument("GLM has no Host demotion");
 }
 

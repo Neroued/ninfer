@@ -785,7 +785,7 @@ struct Program {
     }
 
     std::vector<ninfer::runtime::ContextTransferRequirement>
-    demotion_work(const Demotion& plan, std::span<const Handle> = {}) const {
+    demotion_work(const Demotion& plan, const Usage& = {}) const {
         if (!plan.host_bytes) return {};
         return {{.direction   = ninfer::runtime::ContextTransferDirection::DeviceToHost,
                  .image_count = 1,

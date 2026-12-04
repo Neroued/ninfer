@@ -79,6 +79,9 @@ public:
                   freed_(selection.freed_.size()) {
                 ++selection.inventory_->work_.probes;
                 for (const auto handle : additions) selection.add(handle);
+                if constexpr (kBatchMerge) {
+                    if (selection.freed_.size() > freed_) selection.released_.normalize();
+                }
             }
 
             Probe(const Probe&)            = delete;
@@ -109,6 +112,11 @@ public:
         }
 
     private:
+        static constexpr bool kBatchMerge = requires(Value& target, const Value& source) {
+            target.append(source);
+            target.normalize();
+        };
+
         const Value& value(std::uint32_t object) const {
             if constexpr (std::is_same_v<Value, Resources>)
                 if (values_.empty()) return inventory_->objects_[object].released;
@@ -124,23 +132,50 @@ public:
             for (const auto object : inventory_->objects_by_handle_[handle.index]) {
                 ++inventory_->work_.owner_visits;
                 if (!--remaining_[object]) {
-                    released_.merge(value(object));
+                    if constexpr (kBatchMerge)
+                        released_.append(value(object));
+                    else
+                        released_.merge(value(object));
                     freed_.push_back(object);
                 }
             }
         }
 
         void rollback(std::size_t size, std::size_t freed) {
-            while (handles_.size() > size) {
-                const auto handle = handles_.back();
-                handles_.pop_back();
-                selected_[handle.index] = false;
-                for (const auto object : inventory_->objects_by_handle_[handle.index]) {
-                    if (!remaining_[object]++ && size != 0) released_.subtract(value(object));
+            if constexpr (kBatchMerge) {
+                Value removed;
+                bool any_removed = false;
+                while (handles_.size() > size) {
+                    const auto handle = handles_.back();
+                    handles_.pop_back();
+                    selected_[handle.index] = false;
+                    for (const auto object : inventory_->objects_by_handle_[handle.index]) {
+                        if (!remaining_[object]++ && size != 0) {
+                            removed.append(value(object));
+                            any_removed = true;
+                        }
+                    }
                 }
+                freed_.resize(freed);
+                if (size == 0) {
+                    if constexpr (requires(Value& v) { v.clear(); })
+                        released_.clear();
+                    else
+                        released_ = {};
+                } else if (any_removed)
+                    released_.subtract(removed);
+            } else {
+                while (handles_.size() > size) {
+                    const auto handle = handles_.back();
+                    handles_.pop_back();
+                    selected_[handle.index] = false;
+                    for (const auto object : inventory_->objects_by_handle_[handle.index]) {
+                        if (!remaining_[object]++ && size != 0) released_.subtract(value(object));
+                    }
+                }
+                freed_.resize(freed);
+                if (size == 0) released_ = {};
             }
-            freed_.resize(freed);
-            if (size == 0) released_ = {};
         }
 
         const ReleaseInventory* inventory_;

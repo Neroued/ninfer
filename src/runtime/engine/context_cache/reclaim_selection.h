@@ -78,13 +78,17 @@ public:
                      const Cursor& cursor, Evaluation& evaluation, const Inventory& inventory,
                      std::span<const Release> releases,
                      std::span<const Admission* const> admissions,
-                     std::span<const Handle> excluded        = {},
-                     std::span<const Handle> later_snapshots = {})
+                     std::span<const Handle> excluded                 = {},
+                     std::span<const Handle> later_snapshots          = {},
+                     std::span<const ContextReleaseMeasure> measures  = {})
         : policy_(policy), session_(session), cursor_(cursor), evaluation_(evaluation),
           index_(policy.recovery(session, evaluation)), inventory_(inventory), releases_(releases),
           limits_(session.release_limits(assessment)),
-          measures_(measure(session, assessment, inventory)),
-          measured_(inventory.select(std::span<const ContextReleaseMeasure>(measures_))),
+          measures_(measures.empty() ? measure(session, assessment, inventory)
+                                     : std::vector<ContextReleaseMeasure>{}),
+          measured_(inventory.select(measures.empty()
+                                         ? std::span<const ContextReleaseMeasure>(measures_)
+                                         : measures)),
           committed_(index_.capacity()) {
         std::vector<std::uint32_t> parents(index_.component_capacity());
         std::iota(parents.begin(), parents.end(), 0);
@@ -264,9 +268,22 @@ public:
         auto& candidate = candidates_[choice.index];
         auto chosen     = measured_.probe(releases_[choice.index].sources);
         chosen.commit();
-        for (const auto object : measured_.freed().subspan(materialized_objects_))
-            released_.merge(inventory_.objects()[object].released);
-        materialized_objects_ = measured_.freed().size();
+        const auto added = measured_.freed().subspan(materialized_objects_);
+        if (!added.empty()) {
+            if constexpr (requires(decltype(released_)& target,
+                                   const decltype(released_)& source) {
+                              target.append(source);
+                              target.normalize();
+                          }) {
+                for (const auto object : added)
+                    released_.append(inventory_.objects()[object].released);
+                released_.normalize();
+            } else {
+                for (const auto object : added)
+                    released_.merge(inventory_.objects()[object].released);
+            }
+            materialized_objects_ = measured_.freed().size();
+        }
         for (const auto& part : candidate.parts) {
             auto& group = groups_[part.group];
             for (const auto h : part.additions)

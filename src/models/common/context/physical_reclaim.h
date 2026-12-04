@@ -13,8 +13,10 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -92,7 +94,7 @@ struct PhysicalReclaim {
                     !states.can_release_after_checkpoint_references(image.handle,
                                                                     image.holders.size()))
                     continue;
-                group.released.merge(directory.state_release(image.handle));
+                group.released.append(directory.state_release(image.handle));
             }
         }
 
@@ -217,5 +219,86 @@ struct PhysicalReclaim {
         }
     }
 };
+
+// Direct release proof for a specific checkpoint subset without building the full store inventory.
+template <class Store>
+std::optional<ContextReleaseSet> checkpoint_release_set(const Store& checkpoints,
+                                                        const ContextDirectory& directory,
+                                                        std::span<const ReclaimPool> pools,
+                                                        std::span<const CheckpointHandle> input) {
+    ContextReleaseSet result;
+    if (input.empty()) return result;
+
+    struct ImageOwners {
+        StateId image;
+        std::uint32_t references = 0;
+    };
+
+    std::vector<ImageOwners> images;
+    std::vector<std::vector<const HistoryPrefix*>> prefixes(pools.size());
+    std::unordered_set<std::uint32_t> seen;
+    seen.reserve(input.size());
+    for (const auto handle : input) {
+        if (!checkpoints.erasable(handle)) return std::nullopt;
+        if (!seen.insert(handle.index).second) continue;
+        result.catalog.push_back(checkpoints.retirement(handle));
+        const auto& snapshot = checkpoints.at(handle).snapshot;
+        const auto image     = snapshot.continuation().image;
+        const auto found     = std::find_if(images.begin(), images.end(),
+                                            [&](const auto& entry) { return entry.image == image; });
+        if (found == images.end())
+            images.push_back({image, 1});
+        else
+            ++found->references;
+        for (std::size_t pool = 0; pool < pools.size(); ++pool) {
+            if (!pools[pool].histories || pool >= snapshot.prefixes().size()) continue;
+            prefixes[pool].push_back(&snapshot.prefix(pool));
+        }
+    }
+
+    const auto& states = directory.states();
+    for (const auto& entry : images) {
+        if (entry.references == states.checkpoint_references(entry.image) &&
+            states.can_release_after_checkpoint_references(entry.image, entry.references))
+            result.append(directory.state_release(entry.image));
+    }
+
+    for (std::size_t pool = 0; pool < pools.size(); ++pool) {
+        if (!pools[pool].histories || prefixes[pool].empty()) continue;
+        const auto& histories = *pools[pool].histories;
+        const auto retired    = histories.released_histories(prefixes[pool]);
+        result.histories.insert(result.histories.end(), retired.begin(), retired.end());
+        for (const auto page : histories.released_pages(prefixes[pool]))
+            result.append(directory.page_release(page));
+    }
+
+    result.normalize();
+    return result;
+}
+
+inline std::vector<std::vector<CheckpointHandle>> release_groups(const PhysicalReclaim& facts) {
+    struct ReleaseCount {
+        std::uint32_t value = 0;
+        void merge(ReleaseCount other) noexcept { value += other.value; }
+        void subtract(ReleaseCount other) noexcept { value -= other.value; }
+    };
+
+    std::vector<ReleaseCount> counts;
+    counts.reserve(facts.inventory->objects().size());
+    for (const auto& object : facts.inventory->objects())
+        counts.push_back({object.released.empty() ? 0U : 1U});
+    auto selected = facts.inventory->select(std::span<const ReleaseCount>(counts));
+    std::vector<std::vector<CheckpointHandle>> result;
+    result.reserve(facts.groups.size());
+    for (const auto& group : facts.groups) {
+        if (!group.released.empty()) {
+            result.push_back(group.sources);
+            continue;
+        }
+        auto probe = selected.probe(group.sources);
+        if (selected.released().value != 0) result.push_back(group.sources);
+    }
+    return result;
+}
 
 } // namespace ninfer::models::context

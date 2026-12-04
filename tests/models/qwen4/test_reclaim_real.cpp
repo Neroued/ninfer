@@ -165,10 +165,14 @@ void reclaim(q4::detail::SessionImpl& p, Executor& executor) {
     }
     const bool has_host = std::ranges::any_of(
         p.directory.records().ranks(), [](const auto& rank) { return rank.host_bytes != 0; });
+    const auto materialize = [&](std::span<const q4::CheckpointHandle> sources) {
+        auto probe = selection.probe(sources);
+        return selection.released();
+    };
     if (!has_host) {
         require(plan.demotions.empty(),
                 "Device-only reclamation quoted an unavailable Host migration");
-        const auto quoted   = p.directory.released_bytes(family_release->released);
+        const auto quoted   = p.directory.released_bytes(materialize(family_release->sources));
         const auto occupied = live_bytes(ContextMemoryDomain::Device);
         p.checkpoints.clear();
         require(occupied - live_bytes(ContextMemoryDomain::Device) == quoted &&
@@ -186,7 +190,7 @@ void reclaim(q4::detail::SessionImpl& p, Executor& executor) {
                      [&](const auto& quote) { return quote.sources.size() == all.size(); });
     require(tail != plan.demotions.end() && family != plan.demotions.end(),
             "complete physical migration cohorts missing");
-    require(tail->released.records.size() < tail_release->released.records.size(),
+    require(tail->released.records.size() < materialize(tail_release->sources).records.size(),
             "partial physical move was confused with deletion of its checkpoint");
     const auto extra = *p.checkpoints.reserve();
     p.checkpoints.publish(extra, p.checkpoints.at(deep));

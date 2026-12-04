@@ -1612,6 +1612,8 @@ private:
             HostReleasePlan plan;
             std::vector<Handle> selected;
             ContextReleaseSet released;
+            std::optional<ContextAssessment> measured_assessment;
+            std::vector<ContextReleaseMeasure> measures;
         };
 
         std::optional<Host> host;
@@ -1649,7 +1651,7 @@ private:
     template <class PauseOption>
     std::vector<RecoveryPoint<Handle>> pause_projection(Session& session,
                                                         const PauseOption& option) const {
-        if (!option.host_write) return {};
+        if (!option.host_write || option.released.records.empty()) return {};
         auto projected = session.recovery_points(option.released);
         auto current   = session.recovery_points();
         std::sort(current.begin(), current.end(),
@@ -1978,19 +1980,23 @@ private:
         auto& values      = recovery(session, evaluation);
         const auto points = session.recovery_points(plan.released, plan.sources);
         auto projection   = values.project(points);
-        auto released     = plan.released;
-        if (!victims.empty()) {
+        const ContextReleaseSet empty_release;
+        const auto& host_released = [&]() -> const ContextReleaseSet& {
+            if (victims.empty()) return empty_release;
             if (!evaluation.host ||
                 !std::equal(victims.begin(), victims.end(), evaluation.host->selected.begin(),
                             evaluation.host->selected.end()))
                 throw std::logic_error("demotion lost its complete Host release quote");
-            released.merge(evaluation.host->released);
-        }
+            return evaluation.host->released;
+        }();
+        auto released = plan.released;
+        if (!victims.empty()) released.merge(host_released);
         return {cursor.id,
                 cursor.ledger->revision,
                 {victims.begin(), victims.end()},
                 values.total_loss(victims),
-                price_context_transfer_requirements(costs_, session.demotion_work(plan, victims)),
+                price_context_transfer_requirements(costs_,
+                                                    session.demotion_work(plan, host_released)),
                 needs_budget(cursor, victims) || needs_budget(cursor, plan.sources),
                 action_cost(session.maintenance_work(session.assess(target.demand, released)))};
     }
@@ -2098,14 +2104,51 @@ private:
         if (!evaluation.host || evaluation.host->allowed != allowed)
             evaluation.host.emplace(
                 typename Evaluation::Host{allowed, session.plan_releases(allowed, {}, demand)});
-        const auto& plan       = evaluation.host->plan;
+        auto& host_cache       = *evaluation.host;
+        const auto& plan       = host_cache.plan;
+        const auto same_axes   = [&](const ContextAssessment& a, const ContextAssessment& b) {
+            if constexpr (requires {
+                              a.metadata_shortage;
+                              a.placement.domains;
+                          }) {
+                if (a.metadata_shortage != b.metadata_shortage) return false;
+                auto it_a = a.placement.domains.begin();
+                auto it_b = b.placement.domains.begin();
+                for (;;) {
+                    while (it_a != a.placement.domains.end() &&
+                           it_a->placement.status == decltype(it_a->placement.status)::Ready)
+                        ++it_a;
+                    while (it_b != b.placement.domains.end() &&
+                           it_b->placement.status == decltype(it_b->placement.status)::Ready)
+                        ++it_b;
+                    const bool end_a = it_a == a.placement.domains.end();
+                    const bool end_b = it_b == b.placement.domains.end();
+                    if (end_a != end_b) return false;
+                    if (end_a) return true;
+                    if (it_a->domain != it_b->domain) return false;
+                    ++it_a;
+                    ++it_b;
+                }
+            } else {
+                return false;
+            }
+        };
+        if (!host_cache.measured_assessment ||
+            !same_axes(*host_cache.measured_assessment, assessment)) {
+            host_cache.measures.clear();
+            host_cache.measures.reserve(plan.inventory->objects().size());
+            for (const auto& object : plan.inventory->objects())
+                host_cache.measures.push_back(session.release_measure(object.released, assessment));
+            host_cache.measured_assessment = assessment;
+        }
         auto protected_sources = std::vector<Handle>(excluded.begin(), excluded.end());
         if (incoming) protected_sources.push_back(*incoming);
         const std::array<const Admission*, 2> admissions{
             admission ? &*admission : nullptr, cursor.admission ? &*cursor.admission : nullptr};
         ReclaimSelection<ResourceManager> selection(*this, session, assessment, cursor, evaluation,
                                                     *plan.inventory, plan.releases, admissions,
-                                                    protected_sources, later_snapshots);
+                                                    protected_sources, later_snapshots,
+                                                    host_cache.measures);
         while (!session.can_place_host(write, selection.released())) {
             const auto next = selection.best();
             if (!next) return std::nullopt;

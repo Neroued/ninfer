@@ -662,6 +662,12 @@ std::vector<std::uint32_t> PageDirectory::ranks(PageId handle) const {
     return result;
 }
 
+bool PageDirectory::has_rank(PageId handle, std::uint32_t rank) const {
+    const auto& parts = require(handle).parts;
+    return std::any_of(parts.begin(), parts.end(),
+                       [rank](const Part& local) { return local.rank == rank; });
+}
+
 ContextRecordBinding PageDirectory::physical(PageId handle, std::uint32_t rank) const {
     const auto& local = part(require(handle), rank);
     if (!local.device) throw std::logic_error("KV page has no Device replica on this rank");
@@ -693,6 +699,17 @@ std::vector<RecordRelease> PageDirectory::records(PageId handle, ContextMemory m
         if (record) result.push_back({record->record.domain(), record->record.allocation()});
     }
     return result;
+}
+
+std::optional<RecordRelease> PageDirectory::record(PageId handle, ContextMemory memory,
+                                                   std::uint32_t rank) const {
+    for (const auto& local : require(handle).parts) {
+        if (local.rank != rank) continue;
+        const auto* replica = memory == ContextMemory::Device ? local.device : local.host;
+        if (!replica) return std::nullopt;
+        return RecordRelease{replica->record.domain(), replica->record.allocation()};
+    }
+    return std::nullopt;
 }
 
 bool PageDirectory::device_resident(PageId handle) const {

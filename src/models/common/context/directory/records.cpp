@@ -619,6 +619,30 @@ void RecordDomains::prepare_returns(RecordReservation& reservation, const Record
     }
 }
 
+RecordReleaseLookup::RecordReleaseLookup(std::span<const RecordRelease> records) {
+    if (records.empty()) return;
+    if (records.size() <= kInlineLimit) {
+        count_ = records.size();
+        std::copy(records.begin(), records.end(), small_.begin());
+        return;
+    }
+    std::size_t capacity = 32;
+    while (capacity < records.size() * 2) capacity <<= 1;
+    table_.resize(capacity);
+    mask_ = capacity - 1;
+    for (const auto& record : records) {
+        std::size_t slot = hash_record(record) & mask_;
+        while (table_[slot].occupied) {
+            if (table_[slot].value == record) break;
+            slot = (slot + 1) & mask_;
+        }
+        if (!table_[slot].occupied) {
+            table_[slot] = {record, true};
+            ++count_;
+        }
+    }
+}
+
 std::size_t RecordDomains::metadata_bytes() const {
     std::size_t bytes = sizeof(*this);
     for (const auto& value : domains_)

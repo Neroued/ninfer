@@ -89,7 +89,9 @@ struct ContextReleaseSet {
     std::vector<HistoryId> histories;
     std::vector<MetadataRelease> catalog;
     [[nodiscard]] ContextReleaseSet replicas(ContextMemory) const;
+    void clear() noexcept;
     void normalize();
+    void append(const ContextReleaseSet&);
     void merge(const ContextReleaseSet&);
     void subtract(const ContextReleaseSet&);
     bool operator==(const ContextReleaseSet&) const;

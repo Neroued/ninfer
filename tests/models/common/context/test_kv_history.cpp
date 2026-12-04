@@ -886,6 +886,7 @@ void qwen_reclaim_facts(DeviceContext& device) {
     namespace q4   = models::qwen4;
     namespace qwen = models::qwen;
     using Store    = std::conditional_t<four, q4::detail::Checkpoints, q35::detail::Checkpoints>;
+    using Snapshot = std::conditional_t<four, q4::detail::Snapshot, q35::detail::Snapshot>;
     Fixture f(device, 32, 4, {.planes = {{DType::BF16, 8, 2, 256}}}, 2);
     auto main_owner = f.create(200, 0, 0), backend_owner = f.create(64, 0, 1);
     auto& states = f.directory->states();
@@ -1010,11 +1011,58 @@ void qwen_reclaim_facts(DeviceContext& device) {
            "external snapshot holders were lost or backend frontiers were replaced with Main");
     // Release the independent snapshot without retaining a replacement copy.
     { auto temporary = std::move(external); }
-    auto full = counts(release(facts()));
+    const auto full_set = release(facts());
+    auto full           = counts(full_set);
     expect(full == std::array<std::size_t, 4>{7, 4, 1, 5},
            "Native holder inventory double-counted aliases or omitted a pool");
+    const auto direct_full = context::checkpoint_release_set(store, *f.directory, pools, all);
+    expect(direct_full && *direct_full == full_set,
+           "direct checkpoint_release_set diverged from PhysicalReclaim on full set");
+    const auto direct_empty = context::checkpoint_release_set(store, *f.directory, pools, {});
+    expect(direct_empty && direct_empty->empty(),
+           "direct checkpoint_release_set did not return empty on empty input");
+    const std::array dup_subset{left, left, kept_left};
+    const auto subset_facts = context::PhysicalReclaim(store, *f.directory, pools, dup_subset, {});
+    auto subset_sel         = subset_facts.inventory->select();
+    auto subset_probe       = subset_sel.probe(dup_subset);
+    const auto direct_sub   = context::checkpoint_release_set(store, *f.directory, pools, dup_subset);
+    expect(direct_sub && *direct_sub == subset_sel.released(),
+           "direct checkpoint_release_set diverged from PhysicalReclaim on subset");
+    for (auto page : main_pages) {
+        expect(f.pages->has_rank(page, 0) && !f.pages->has_rank(page, 9),
+               "PageDirectory::has_rank did not match page parts");
+        const auto dev_rec = f.pages->record(page, context::ContextMemory::Device, 0);
+        const auto recs    = f.pages->records(page, context::ContextMemory::Device);
+        expect(dev_rec.has_value() == !recs.empty() && (!dev_rec || *dev_rec == recs.front()),
+               "PageDirectory::record diverged from PageDirectory::records");
+    }
+    const auto removed_dev = full_set.replicas(context::ContextMemory::Device);
+    const context::RecordReleaseLookup removed_lookup(removed_dev.records);
+    expect(store.at(left).snapshot.restore_requirements(*f.directory, removed_dev) ==
+               store.at(left).snapshot.restore_requirements(*f.directory, removed_lookup),
+           "restore_requirements diverged between ContextReleaseSet and RecordReleaseLookup");
+    std::vector<const Snapshot*> all_snaps;
+    for (auto h : all) all_snaps.push_back(&store.at(h).snapshot);
+    const auto batched_restores =
+        context::batch_restore_requirements(*f.directory, all_snaps, removed_lookup);
+    expect(batched_restores.size() == all.size(), "batch_restore_requirements size mismatch");
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        expect(batched_restores[i] ==
+                   store.at(all[i]).snapshot.restore_requirements(*f.directory, removed_dev),
+               "batch_restore_requirements diverged from per-snapshot restore_requirements");
+        for (const auto& prefix : store.at(all[i]).snapshot.prefixes()) {
+            const auto& histories = f.directory->pool(prefix.history().pool_id).histories();
+            expect(context::history_tail_requirements(histories, prefix) ==
+                       context::history_tail_requirements(
+                           histories,
+                           histories.binding_demand(&prefix, prefix.frontier(), prefix.frontier())),
+                   "history_tail_requirements(prefix) diverged from binding_demand");
+        }
+    }
     {
         auto lease = store.lease(root);
+        expect(!context::checkpoint_release_set(store, *f.directory, pools, all).has_value(),
+               "direct checkpoint_release_set accepted a leased checkpoint");
         expect(counts(release(facts()))[1] == 2 && counts(release(facts()))[2] == 0,
                "checkpoint reader did not veto its physical cohorts");
     }

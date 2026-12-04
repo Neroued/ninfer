@@ -4,6 +4,7 @@
 #include "models/common/context/contract.h"
 #include "models/common/context/directory/metadata.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -111,6 +112,55 @@ struct RecordRelease {
     ContextDomainId domain;
     AllocationId allocation;
     friend bool operator==(RecordRelease, RecordRelease) = default;
+};
+
+class RecordReleaseLookup {
+public:
+    RecordReleaseLookup() noexcept = default;
+    explicit RecordReleaseLookup(std::span<const RecordRelease> records);
+
+    [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+
+    [[nodiscard]] bool contains(const RecordRelease& record) const noexcept {
+        if (!count_) return false;
+        if (table_.empty()) {
+            for (std::size_t i = 0; i < count_; ++i)
+                if (small_[i] == record) return true;
+            return false;
+        }
+        std::size_t slot = hash_record(record) & mask_;
+        while (table_[slot].occupied) {
+            if (table_[slot].value == record) return true;
+            slot = (slot + 1) & mask_;
+        }
+        return false;
+    }
+
+private:
+    struct Slot {
+        RecordRelease value;
+        bool occupied = false;
+    };
+
+    [[nodiscard]] static std::size_t hash_record(const RecordRelease& record) noexcept {
+        std::uint64_t h = (static_cast<std::uint64_t>(record.domain.rank) << 33) ^
+                          (static_cast<std::uint64_t>(record.domain.memory) << 32) ^
+                          (static_cast<std::uint64_t>(record.allocation.pool_id) << 16) ^
+                          static_cast<std::uint64_t>(record.allocation.index);
+        h ^= record.allocation.generation * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        return static_cast<std::size_t>(h);
+    }
+
+    static constexpr std::size_t kInlineLimit = 16;
+    std::size_t count_                        = 0;
+    std::array<RecordRelease, kInlineLimit> small_{};
+    std::vector<Slot> table_;
+    std::size_t mask_ = 0;
 };
 
 struct DomainAssessment {

@@ -60,12 +60,12 @@ std::vector<PauseOption> Session::pause_options(SequenceHandle h) const {
     ContextReleaseSet released = std::move(preparation_release);
     if (states.can_release(image) ||
         (abort_writer && !states.checkpoint_references(image) && states.source_pins(image) == 1))
-        released.merge(p.directory.state_release(image));
+        released.append(p.directory.state_release(image));
     for (std::uint32_t pool = 0; pool < p.pool_count(); ++pool) {
         const auto& histories = p.directory.pool(pool).histories();
         const auto history    = s.histories[pool].handle();
         for (const auto page : histories.released_pages(history))
-            released.merge(p.directory.page_release(page));
+            released.append(p.directory.page_release(page));
         const auto retired = histories.released_histories(history);
         released.histories.insert(released.histories.end(), retired.begin(), retired.end());
     }

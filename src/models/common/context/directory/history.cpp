@@ -812,6 +812,101 @@ std::span<const std::uint32_t> HistoryDirectory::placement(HistoryId h) const {
     return require(h).placement;
 }
 
+std::vector<std::vector<HistoryDirectory::RestorePart>>
+HistoryDirectory::missing_device_parts(std::span<const HistoryPrefix* const> prefixes,
+                                       const RecordReleaseLookup& removed_device) const {
+    std::vector<std::vector<RestorePart>> result(prefixes.size());
+    if (prefixes.empty()) return result;
+
+    struct Query {
+        std::uint32_t history_index = 0;
+        std::uint32_t frontier      = 0;
+        std::size_t input_index     = 0;
+        HistoryId history;
+    };
+
+    std::vector<Query> queries;
+    queries.reserve(prefixes.size());
+    for (std::size_t i = 0; i < prefixes.size(); ++i) {
+        const auto* prefix = prefixes[i];
+        if (!prefix || prefix->store_ != this)
+            throw std::invalid_argument("foreign KV prefix restore query");
+        const auto handle = prefix->history();
+        (void)require(handle);
+        queries.push_back({handle.index, prefix->frontier(), i, handle});
+    }
+    std::sort(queries.begin(), queries.end(), [](const Query& a, const Query& b) {
+        if (a.history_index != b.history_index) return a.history_index < b.history_index;
+        return a.frontier < b.frontier;
+    });
+
+    const auto& layout_parts = pages_->layout().parts;
+    const bool check_removed = !removed_device.empty();
+    for (std::size_t begin = 0; begin < queries.size();) {
+        auto end = begin + 1;
+        while (end < queries.size() && queries[end].history_index == queries[begin].history_index)
+            ++end;
+        const auto& history = require(queries[begin].history);
+        const auto max_f    = queries[end - 1].frontier;
+        if (max_f == 0) {
+            begin = end;
+            continue;
+        }
+        const auto max_pages = page_count(max_f);
+        if (max_pages > history.page_count) throw std::out_of_range("KV block is outside history");
+        for (const auto& part : layout_parts) {
+            const auto rank = part.rank;
+            const auto accumulate = [&](std::uint32_t page_idx, std::uint32_t columns,
+                                        std::uint32_t& missing, TransferWork& work) {
+                const auto page_id = membership(history, page_idx);
+                const auto& page   = pages_->require(page_id);
+                const PageDirectory::Part* local = nullptr;
+                for (const auto& candidate : page.parts) {
+                    if (candidate.rank == rank) {
+                        local = &candidate;
+                        break;
+                    }
+                }
+                if (!local) return;
+                const bool resident = local->device && local->device->columns >= columns;
+                bool removed        = false;
+                if (resident && check_removed) {
+                    const RecordRelease rec{local->device->record.domain(),
+                                            local->device->record.allocation()};
+                    removed = removed_device.contains(rec);
+                }
+                if (resident && !removed) return;
+                const auto* replica = resident ? local->device : local->host;
+                if (!replica)
+                    throw std::logic_error(resident ? "KV page has no Device replica on this rank"
+                                                    : "KV page has no Host replica on this rank");
+                work.payload_bytes += replica->record.binding().bytes;
+                ++work.copy_operations;
+                ++missing;
+            };
+
+            std::uint32_t scanned_full = 0;
+            std::uint32_t full_missing = 0;
+            TransferWork full_work{};
+            for (std::size_t q = begin; q < end; ++q) {
+                const auto frontier   = queries[q].frontier;
+                const auto full_pages = frontier / kPageTokens;
+                const auto tail       = frontier % kPageTokens;
+                while (scanned_full < full_pages) {
+                    accumulate(scanned_full, kPageTokens, full_missing, full_work);
+                    ++scanned_full;
+                }
+                auto missing = full_missing;
+                auto work    = full_work;
+                if (tail != 0) accumulate(full_pages, tail, missing, work);
+                if (missing) result[queries[q].input_index].push_back({rank, missing, work});
+            }
+        }
+        begin = end;
+    }
+    return result;
+}
+
 void HistoryDirectory::update_ranges(History& history, std::uint32_t old_visible,
                                      std::uint32_t new_visible, std::uint32_t old_protected,
                                      std::uint32_t new_protected) {
@@ -1061,6 +1156,36 @@ HistoryOwner HistoryDirectory::fork_history(const HistoryPrefix& source, std::ui
     return result;
 }
 
+bool HistoryDirectory::requires_tail_copy(const HistoryPrefix& source, std::uint32_t frontier,
+                                          std::span<const HistoryPrefix* const> retired) const {
+    if (source.store_ != this || frontier > source.frontier())
+        throw std::invalid_argument("KV prefix does not cover binding");
+    const auto& history = require(source.history());
+    if (frontier % kPageTokens == 0) return false;
+    const bool reuse_history =
+        !history.owned && retained_after(source.history(), retired) <= frontier;
+    const auto tail     = membership(history, page_count(frontier) - 1);
+    const auto id       = reuse_history ? writer(source.history()) : UINT64_MAX;
+    const bool writable = pages_->writer_identity(tail) == 0 || pages_->writer_identity(tail) == id;
+    auto required       = pages_->required_references_above(tail, frontier % kPageTokens);
+    std::vector<HistoryId> touched;
+    for (const auto* prefix : retired) {
+        if (!prefix || prefix->store_ != this)
+            throw std::invalid_argument("foreign retired KV prefix");
+        const auto h = prefix->history();
+        if (std::find(touched.begin(), touched.end(), h) != touched.end()) continue;
+        touched.push_back(h);
+        const auto& other = require(h);
+        const auto index  = page_count(frontier) - 1;
+        if (other.page_count <= index || membership(other, index) != tail) continue;
+        const auto before = std::max(other.owned ? other.frontier : 0, other.retained);
+        const auto after  = std::max(other.owned ? other.frontier : 0, retained_after(h, retired));
+        required -= coverage(before, index) > frontier % kPageTokens;
+        required += coverage(after, index) > frontier % kPageTokens;
+    }
+    return !writable || pages_->source_pins(tail) != 0 || required != 0;
+}
+
 HistoryBindingDemand
 HistoryDirectory::binding_demand(const HistoryPrefix* source, std::uint32_t frontier,
                                  std::uint32_t peak, std::span<const HistoryPrefix* const> retired,
@@ -1111,30 +1236,9 @@ HistoryDirectory::binding_demand(const HistoryPrefix* source, std::uint32_t fron
         }
         result.restore_pages += restoring;
     }
-    if (frontier % kPageTokens) {
-        const auto tail = membership(history, page_count(frontier) - 1);
-        const auto id   = result.reuse_history ? writer(source->history()) : UINT64_MAX;
-        const bool writable =
-            pages_->writer_identity(tail) == 0 || pages_->writer_identity(tail) == id;
-        auto required = pages_->required_references_above(tail, frontier % kPageTokens);
-        std::vector<HistoryId> touched;
-        for (const auto* prefix : retired) {
-            if (!prefix || prefix->store_ != this)
-                throw std::invalid_argument("foreign retired KV prefix");
-            const auto h = prefix->history();
-            if (std::find(touched.begin(), touched.end(), h) != touched.end()) continue;
-            touched.push_back(h);
-            const auto& other = require(h);
-            const auto index  = page_count(frontier) - 1;
-            if (other.page_count <= index || membership(other, index) != tail) continue;
-            const auto before = std::max(other.owned ? other.frontier : 0, other.retained);
-            const auto after =
-                std::max(other.owned ? other.frontier : 0, retained_after(h, retired));
-            required -= coverage(before, index) > frontier % kPageTokens;
-            required += coverage(after, index) > frontier % kPageTokens;
-        }
-        result.tail_copies = !writable || pages_->source_pins(tail) != 0 || required != 0;
-        if (result.tail_copies) result.reuse_history = false;
+    if (requires_tail_copy(*source, frontier, retired)) {
+        result.tail_copies   = 1;
+        result.reuse_history = false;
     }
     for (auto& demand : result.records) demand.count += result.tail_copies;
     result.logical_pages += result.tail_copies;

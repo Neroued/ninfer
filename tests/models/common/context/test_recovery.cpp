@@ -414,10 +414,49 @@ void reserved_decision_metadata() {
     require(store.erase(*handle), "decision metadata prevented checkpoint retirement");
 }
 
+void record_release_lookup() {
+    const context::RecordReleaseLookup empty;
+    require(empty.empty() && !empty.contains({{0, context::ContextMemory::Device}, {0, 0, 1}}),
+            "empty RecordReleaseLookup reported a hit");
+
+    std::vector<context::RecordRelease> small;
+    for (std::uint32_t i = 0; i < 12; ++i)
+        small.push_back({{i % 2, i % 3 == 0 ? context::ContextMemory::Host
+                                            : context::ContextMemory::Device},
+                         {i % 4, i, static_cast<std::uint64_t>(i + 1)}});
+    small.push_back(small.front());
+    const context::RecordReleaseLookup inline_lookup(small);
+    require(!inline_lookup.empty(), "inline RecordReleaseLookup appeared empty");
+    for (const auto& record : small)
+        require(inline_lookup.contains(record), "inline RecordReleaseLookup missed an entry");
+    require(!inline_lookup.contains({{0, context::ContextMemory::Device}, {0, 99, 1}}) &&
+                !inline_lookup.contains({{1, context::ContextMemory::Host}, {0, 0, 1}}),
+            "inline RecordReleaseLookup matched an absent entry");
+
+    std::vector<context::RecordRelease> large;
+    for (std::uint32_t i = 0; i < 256; ++i)
+        large.push_back({{i % 4, i % 2 == 0 ? context::ContextMemory::Device
+                                            : context::ContextMemory::Host},
+                         {i % 3, i * 3 + 1, static_cast<std::uint64_t>(i + 10)}});
+    large.push_back(large[17]);
+    const context::RecordReleaseLookup table_lookup(large);
+    require(!table_lookup.empty(), "hashed RecordReleaseLookup appeared empty");
+    for (const auto& record : large)
+        require(table_lookup.contains(record), "hashed RecordReleaseLookup missed an entry");
+    for (std::uint32_t i = 0; i < 256; ++i) {
+        const context::RecordRelease wrong_gen{
+            {i % 4, i % 2 == 0 ? context::ContextMemory::Device : context::ContextMemory::Host},
+            {i % 3, i * 3 + 1, static_cast<std::uint64_t>(i + 999)}};
+        require(!table_lookup.contains(wrong_gen),
+                "hashed RecordReleaseLookup ignored allocation generation");
+    }
+}
+
 } // namespace
 
 int main() {
     try {
+        record_release_lookup();
         recovery_workspace_returns_idle_high_water();
         reserved_decision_metadata();
         catalog_reclamation();

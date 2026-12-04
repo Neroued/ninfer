@@ -28,16 +28,38 @@ maintenance_work(const ContextAssessment& assessment) {
 inline std::vector<runtime::ContextTransferRequirement>
 demotion_work(const ContextDirectory& directory, const ContextReleaseSet& released,
               bool restore = false) {
-    auto unique = released;
+    if (released.records.empty()) return {};
+    ContextReleaseSet unique;
+    unique.records.reserve(released.records.size());
+    for (const auto& record : released.records)
+        if (record.domain.memory == ContextMemory::Device) unique.records.push_back(record);
+    if (unique.records.empty()) return {};
     unique.normalize();
+    const auto direction = restore ? runtime::ContextTransferDirection::HostToDevice
+                                   : runtime::ContextTransferDirection::DeviceToHost;
     std::vector<runtime::ContextTransferRequirement> result;
+    const auto add = [&](std::uint32_t rank, runtime::ContextTransferResource resource,
+                         std::size_t bytes, bool is_state) {
+        auto found = std::find_if(result.begin(), result.end(), [&](const auto& entry) {
+            return entry.rank == rank && entry.resource == resource;
+        });
+        if (found == result.end()) {
+            runtime::ContextTransferRequirement entry;
+            entry.resource  = resource;
+            entry.direction = direction;
+            entry.rank      = rank;
+            result.push_back(entry);
+            found = std::prev(result.end());
+        }
+        if (is_state)
+            ++found->image_count;
+        else
+            ++found->page_groups;
+        found->work.payload_bytes += bytes;
+        ++found->work.copy_operations;
+    };
     for (const auto& record : unique.records) {
-        if (record.domain.memory != ContextMemory::Device) continue;
         const auto rank = record.domain.rank;
-        runtime::ContextTransferRequirement work;
-        work.direction = restore ? runtime::ContextTransferDirection::HostToDevice
-                                 : runtime::ContextTransferDirection::DeviceToHost;
-        work.rank      = rank;
         if (const auto image = directory.states().image_for_allocation(record.allocation)) {
             const auto allocations = directory.states().allocations(*image);
             if (!restore &&
@@ -45,21 +67,15 @@ demotion_work(const ContextDirectory& directory, const ContextReleaseSet& releas
                     return copy.domain.rank == rank && copy.domain.memory == ContextMemory::Host;
                 }))
                 continue;
-            work.image_count = 1;
-            work.work        = {directory.states().device_binding(*image, rank).bytes, 1};
-            result.push_back(work);
+            add(rank, {}, directory.states().device_binding(*image, rank).bytes, true);
             continue;
         }
         for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
             const auto& pages = directory.pool(pool).pages();
             const auto page   = pages.page_for_allocation(record.allocation);
             if (!page) continue;
-            if (restore || !pages.host_covers(*page, rank, pages.committed_columns(*page))) {
-                work.resource.pool = runtime::KvPoolId{pool};
-                work.page_groups   = 1;
-                work.work          = {pages.physical(*page, rank).bytes, 1};
-                result.push_back(work);
-            }
+            if (restore || !pages.host_covers(*page, rank, pages.committed_columns(*page)))
+                add(rank, {runtime::KvPoolId{pool}}, pages.physical(*page, rank).bytes, false);
             break;
         }
     }
@@ -95,16 +111,25 @@ host_write_work(const ContextDirectory& directory, const HostWriteRequirements& 
 inline std::vector<runtime::ContextTransferRequirement>
 pause_restore_work(const ContextDirectory& directory, StateId image,
                    std::span<const HistoryId> histories, const ContextReleaseSet& released) {
-    auto contents = directory.state_release(image);
+    const RecordReleaseLookup released_lookup(released.records);
+    if (released_lookup.empty()) return {};
+    ContextReleaseSet contents;
+    for (const auto& record : directory.state_release(image).records)
+        if (released_lookup.contains(record)) contents.records.push_back(record);
     for (std::uint16_t pool = 0; pool < histories.size(); ++pool) {
-        const auto& mapping = directory.pool(pool).histories();
-        for (std::uint32_t page = 0; page < mapping.mapped_pages(histories[pool]); ++page)
-            contents.merge(directory.page_release(mapping.logical_page(histories[pool], page)));
+        const auto& storage = directory.pool(pool);
+        const auto& mapping = storage.histories();
+        const auto& pages   = storage.pages();
+        for (std::uint32_t page = 0; page < mapping.mapped_pages(histories[pool]); ++page) {
+            const auto handle = mapping.logical_page(histories[pool], page);
+            for (const auto& part : pages.layout().parts) {
+                if (!pages.has_rank(handle, part.rank)) continue;
+                if (const auto record = pages.record(handle, ContextMemory::Device, part.rank);
+                    record && released_lookup.contains(*record))
+                    contents.records.push_back(*record);
+            }
+        }
     }
-    std::erase_if(contents.records, [&](const auto& record) {
-        return std::find(released.records.begin(), released.records.end(), record) ==
-               released.records.end();
-    });
     return demotion_work(directory, contents, true);
 }
 

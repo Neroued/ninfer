@@ -22,12 +22,12 @@ public:
         return ops::describe_linear_weight(inputs);
     }
 
-    ops::HcBf16MixProfile hc(const HcWeights& w) const {
-        return {linear({w.down, w.injection.value()}), linear({w.up})};
+    ops::HcMixProfile hc(const HcWeights& w) const {
+        return ops::describe_hc_mix(input(w.down), input(w.up), input(w.injection.value()));
     }
 
-    ops::HcBf16FinalMixProfile final_hc(const HcWeights& w) const {
-        return {linear({w.down}), linear({w.up})};
+    ops::HcFinalMixProfile final_hc(const HcWeights& w) const {
+        return ops::describe_hc_mix(input(w.down), input(w.up));
     }
 
     ops::ProjectionProfile projection(std::initializer_list<WeightId> ids) const {
@@ -45,7 +45,7 @@ public:
                 {rows(q.key), rows(q.value), rows(q.index_key)}};
     }
 
-    BlockProfile block(const BlockWeights& w, bool mtp) const {
+    BlockProfile block(const BlockWeights& w) const {
         BlockProfile out;
         out.attention_hc = hc(w.attention_hc);
         out.moe_hc       = hc(w.moe_hc);
@@ -61,11 +61,12 @@ public:
             QsaProfile profile;
             profile.output_rows = {rows(q.key),   rows(q.value), rows(q.index_key),
                                    rows(q.query), rows(q.gate),  rows(q.index_query)};
-            if (mtp)
-                profile.input =
-                    linear({q.key, q.value, q.index_key, q.query, q.gate, q.index_query});
+            const std::array all{input(q.key),   input(q.value), input(q.index_key),
+                                 input(q.query), input(q.gate),  input(q.index_query)};
+            if (ops::linear_rows_are_contiguous(all))
+                profile.input = ops::describe_linear_weight(all);
             else
-                profile.input = MainQsaProjectionProfile{
+                profile.input = SplitQsaProjectionProfile{
                     linear({q.query, q.gate}),
                     linear({q.key, q.value, q.index_query, q.index_key}),
                     {rows(q.query), rows(q.gate)},
@@ -125,14 +126,14 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
     out->control_token_limit   = source.resources().text.control_tokens->size();
     const Describe d(source, weights, experts);
     const auto& w = source.weights();
-    for (const auto& layer : w.text.layers) out->text.layers.push_back(d.block(layer, false));
+    for (const auto& layer : w.text.layers) out->text.layers.push_back(d.block(layer));
     out->text.final_hc = d.final_hc(w.text.final_hc);
     out->text.ple      = d.linear({w.text.ple.key, w.text.ple.value});
     out->text.head     = d.linear({w.text.head});
     if (w.mtp) {
         const auto& m = *w.mtp;
         out->mtp      = {d.linear({m.fc_embedding}), d.linear({m.fc_hidden}), d.linear({m.head}),
-                         d.block(m.layer, true),     d.final_hc(m.final_hc),  d.history(m.layer)};
+                         d.block(m.layer),           d.final_hc(m.final_hc),  d.history(m.layer)};
     }
     if (w.vision)
         out->vision = qwen::describe_vision(*w.vision,
@@ -158,7 +159,7 @@ std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition& source
 
 std::size_t qsa_projection_workspace_bytes(const QsaProfile& p, std::int32_t first,
                                            std::int32_t last) {
-    if (const auto* main = std::get_if<MainQsaProjectionProfile>(&p.input)) {
+    if (const auto* main = std::get_if<SplitQsaProjectionProfile>(&p.input)) {
         return std::max(ops::linear_split_workspace_capacity_bytes(
                             {main->query_gate, {}}, main->query_gate_rows, first, last),
                         ops::linear_split_workspace_capacity_bytes(

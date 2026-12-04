@@ -6,7 +6,10 @@
 #include "core/weight.h"
 #include "ninfer/ops/projection_weights.h"
 
+#include <variant>
+
 namespace ninfer::ops {
+struct WeightInput;
 
 /**
  * Four-stream expansion and offset RMSNorm, with S=4 and a supported residual width H:
@@ -113,6 +116,20 @@ struct HcFp8FinalMixProfile {
     LinearProfile down, up;
 };
 
+using HcMixWeights      = std::variant<HcBf16MixWeights, HcFp8MixWeights>;
+using HcFinalMixWeights = std::variant<HcBf16FinalMixWeights, HcFp8FinalMixWeights>;
+using HcMixProfile      = std::variant<HcBf16MixProfile, HcFp8MixProfile>;
+using HcFinalMixProfile = std::variant<HcBf16FinalMixProfile, HcFp8FinalMixProfile>;
+
+// Prepare/describe the represented logical matrices without allocation or repacking.
+// BF16 down/injection share one contiguous parent region; FP8 retains separate injection.
+[[nodiscard]] HcMixProfile describe_hc_mix(const WeightInput& down, const WeightInput& up,
+                                           const WeightInput& injection);
+[[nodiscard]] HcFinalMixProfile describe_hc_mix(const WeightInput& down, const WeightInput& up);
+[[nodiscard]] HcMixWeights prepare_hc_mix(const WeightInput& down, const WeightInput& up,
+                                          const WeightInput& injection);
+[[nodiscard]] HcFinalMixWeights prepare_hc_mix(const WeightInput& down, const WeightInput& up);
+
 /**
  * Low-rank mixing, independently for each column:
  *   [a,b] = down_injection * flatten(normalized), with a:320 and b:4
@@ -192,5 +209,15 @@ void hc_mix(const Tensor& normalized, const HcFp8FinalMixWeights& weights, Memor
 [[nodiscard]] std::size_t hc_mix_workspace_capacity_bytes(const HcBf16FinalMixProfile& profile,
                                                           std::int32_t min_tokens,
                                                           std::int32_t max_tokens);
+
+// Representation-dispatched forms preserve the corresponding mix and workspace contracts.
+void hc_mix(const Tensor& normalized, const HcMixWeights& weights, MemoryArena& workspace,
+            Tensor& block_input, Tensor& injection, CudaExecutionView execution);
+void hc_mix(const Tensor& normalized, const HcFinalMixWeights& weights, MemoryArena& workspace,
+            Tensor& sample_hidden, CudaExecutionView execution);
+[[nodiscard]] std::size_t hc_mix_workspace_capacity_bytes(const HcMixProfile& profile,
+                                                          std::int32_t first, std::int32_t last);
+[[nodiscard]] std::size_t hc_mix_workspace_capacity_bytes(const HcFinalMixProfile& profile,
+                                                          std::int32_t first, std::int32_t last);
 
 } // namespace ninfer::ops

@@ -1,6 +1,9 @@
 #include "models/qwen4/parallel/plan.h"
 
+#include "ninfer/ops/weight_input.h"
+
 #include <algorithm>
+#include <array>
 #include <numeric>
 
 namespace ninfer::models::qwen4 {
@@ -64,7 +67,7 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
         a.bindings.push_back({id, a.shape, 0, n * r.size});
         p.assemblies.push_back(std::move(a));
     };
-    const auto block = [&](const BlockWeights& b, bool mtp) {
+    const auto block = [&](const BlockWeights& b) {
         if (const auto* g = std::get_if<GdnWeights>(&b.mixer)) {
             rows({{g->query, true}, {g->key, true}, {g->value, true}, {g->z, true}});
             rows({{g->a, true}, {g->b, true}});
@@ -85,7 +88,10 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
             p.assemblies.push_back(std::move(conv));
         } else {
             const auto& q = std::get<QsaWeights>(b.mixer);
-            if (mtp)
+            const std::array all{definition.input(q.key),       definition.input(q.value),
+                                 definition.input(q.index_key), definition.input(q.query),
+                                 definition.input(q.gate),      definition.input(q.index_query)};
+            if (ops::linear_rows_are_contiguous(all))
                 rows({{q.key, true},
                       {q.value, true},
                       {q.index_key, false},
@@ -104,10 +110,10 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
         rows({{m.shared_gate, true}, {m.shared_up, true}});
         columns(m.shared_down);
     };
-    for (const auto& b : w.text.layers) block(b, false);
+    for (const auto& b : w.text.layers) block(b);
     rows({{w.text.head, true}});
     if (w.mtp) {
-        block(w.mtp->layer, true);
+        block(w.mtp->layer);
         rows({{w.mtp->head, true}});
     }
     return p;

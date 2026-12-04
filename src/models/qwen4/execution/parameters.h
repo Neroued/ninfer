@@ -12,12 +12,12 @@ using LinearParameters = ops::SingleProjectionWeight;
 
 struct HcParameters {
     Tensor norm;
-    ops::HcBf16MixWeights mix;
+    ops::HcMixWeights mix;
 };
 
 struct FinalHcParameters {
     Tensor norm;
-    ops::HcBf16FinalMixWeights mix;
+    ops::HcFinalMixWeights mix;
 };
 
 struct GdnParameters {
@@ -26,12 +26,12 @@ struct GdnParameters {
     LinearParameters output;
 };
 
-struct MainQsaProjection {
+struct SplitQsaProjection {
     LinearParameters query_gate, kv_index;
 };
 
 struct QsaParameters {
-    std::variant<MainQsaProjection, LinearParameters> input;
+    std::variant<SplitQsaProjection, LinearParameters> input;
     ops::QsaPrepareParameters prepare;
     LinearParameters output;
 };
@@ -42,7 +42,7 @@ struct QsaHistoryParameters {
 };
 
 struct MtpHistoryParameters {
-    ops::HcBf16FinalMixWeights mix;
+    ops::HcFinalMixWeights mix;
     QsaHistoryParameters attention;
 };
 

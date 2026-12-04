@@ -27,12 +27,12 @@ public:
     }
 
     HcParameters hc(const HcWeights& w) const {
-        return {hc_norm(w.norm),
-                {linear({w.down, w.injection.value()}).weight, linear({w.up}).weight}};
+        return {hc_norm(w.norm), ops::prepare_hc_mix(model_.input(w.down), model_.input(w.up),
+                                                     model_.input(w.injection.value()))};
     }
 
     FinalHcParameters final_hc(const HcWeights& w) const {
-        return {hc_norm(w.norm), {linear({w.down}).weight, linear({w.up}).weight}};
+        return {hc_norm(w.norm), ops::prepare_hc_mix(model_.input(w.down), model_.input(w.up))};
     }
 
     ops::QsaKvPrepareParameters kv_prepare(const QsaWeights& q) const {
@@ -44,11 +44,12 @@ public:
 
     MtpHistoryParameters history(const BlockWeights& w) const {
         const auto& q = std::get<QsaWeights>(w.mixer);
-        return {{linear({w.attention_hc.down}).weight, linear({w.attention_hc.up}).weight},
-                {linear({q.key, q.value, q.index_key}), kv_prepare(q)}};
+        return {
+            ops::prepare_hc_mix(model_.input(w.attention_hc.down), model_.input(w.attention_hc.up)),
+            {linear({q.key, q.value, q.index_key}), kv_prepare(q)}};
     }
 
-    BlockParameters block(const BlockWeights& w, const BlockProfile& profile, bool mtp) const {
+    BlockParameters block(const BlockWeights& w, const BlockProfile& profile) const {
         BlockParameters out;
         out.attention_hc = hc(w.attention_hc);
         out.moe_hc       = hc(w.moe_hc);
@@ -64,11 +65,12 @@ public:
         } else {
             const auto& q = std::get<QsaWeights>(w.mixer);
             QsaParameters p;
-            if (mtp)
+            if (std::holds_alternative<ops::LinearProfile>(
+                    std::get<QsaProfile>(profile.mixer).input))
                 p.input = linear({q.key, q.value, q.index_key, q.query, q.gate, q.index_query});
             else
-                p.input = MainQsaProjection{linear({q.query, q.gate}),
-                                            linear({q.key, q.value, q.index_query, q.index_key})};
+                p.input = SplitQsaProjection{linear({q.query, q.gate}),
+                                             linear({q.key, q.value, q.index_query, q.index_key})};
             p.prepare = {kv_prepare(q), tensor(q.query_norm), tensor(q.index_query_norm)};
             p.output  = linear({q.output});
             out.mixer = std::move(p);
@@ -104,7 +106,7 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
     text.head      = p.linear({w.text.head});
     text.final_hc  = p.final_hc(w.text.final_hc);
     for (std::size_t i = 0; i < w.text.layers.size(); ++i)
-        text.layers.push_back(p.block(w.text.layers[i], this->profile->text.layers.at(i), false));
+        text.layers.push_back(p.block(w.text.layers[i], this->profile->text.layers.at(i)));
     const auto& ple = w.text.ple;
     text.ple        = {p.linear({ple.key, ple.value}),
                        {p.hc_norm(ple.norm_key), p.hc_norm(ple.norm_query), p.hc_norm(ple.norm_conv),
@@ -118,7 +120,7 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
                          p.linear({m.fc_hidden}),
                          p.tensor(m.embedding_norm),
                          p.tensor(m.hidden_norm),
-                         p.block(m.layer, this->profile->mtp.value().layer, true),
+                         p.block(m.layer, this->profile->mtp.value().layer),
                          p.final_hc(m.final_hc),
                          p.history(m.layer)};
     }

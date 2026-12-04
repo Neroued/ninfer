@@ -166,6 +166,10 @@ auto projection_regions(std::span<const WeightInput> rows, Make make) {
 
 } // namespace
 
+bool linear_rows_are_contiguous(std::span<const WeightInput> rows) {
+    return contiguous(concatenate_rows(rows));
+}
+
 SingleProjectionWeight prepare_linear_weight(const WeightInput& input) {
     return single({&input, 1});
 }

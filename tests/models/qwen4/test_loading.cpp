@@ -2,7 +2,10 @@
 #include "models/common/moe/weights.h"
 #include "models/qwen4/config.h"
 #include "models/registry.h"
+#include "ninfer/ops/gated_residual.h"
+#include "ninfer/ops/weight_input.h"
 
+#include <array>
 #include <bit>
 #include <iostream>
 
@@ -203,12 +206,82 @@ void config_compatibility() {
         "mismatched Qwen4 MTP arch/model_type admitted");
 }
 
+void hc_and_qsa_layouts() {
+    const auto make_parent = [](QType format, QuantLayout layout, std::uint64_t rows,
+                                std::uint64_t cols) {
+        const std::array<std::uint64_t, 2> shape{rows, cols};
+        return WeightParent{.geometry = weight_geometry(format, layout, shape)};
+    };
+    const auto bf16_down_inj = make_parent(QType::BF16, QuantLayout::Contiguous, 260, 8192);
+    const auto bf16_up       = make_parent(QType::BF16, QuantLayout::Contiguous, 8192, 256);
+    WeightView down_bf16{{256, 8192}, {{&bf16_down_inj, 0, 256 * 8192}}};
+    WeightView inj_bf16{{4, 8192}, {{&bf16_down_inj, 256 * 8192, 260 * 8192}}};
+    WeightView up_bf16{{8192, 256}, {{&bf16_up, 0, 8192 * 256}}};
+    const auto bf16_profile = ops::describe_hc_mix({down_bf16, ops::LinearPolicy::A16Only},
+                                                   {up_bf16, ops::LinearPolicy::A16Only},
+                                                   {inj_bf16, ops::LinearPolicy::A16Only});
+    require(std::holds_alternative<ops::HcBf16MixProfile>(bf16_profile) &&
+                std::get<ops::HcBf16MixProfile>(bf16_profile).down_injection.n == 260,
+            "BF16 HC mix profile");
+
+    const auto fp8_down = make_parent(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 256, 8192);
+    const auto fp8_up   = make_parent(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 8192, 256);
+    const auto separate_inj = make_parent(QType::BF16, QuantLayout::Contiguous, 4, 8192);
+    WeightView down_fp8{{256, 8192}, {{&fp8_down, 0, 256 * 8192}}};
+    WeightView up_fp8{{8192, 256}, {{&fp8_up, 0, 8192 * 256}}};
+    WeightView inj_sep{{4, 8192}, {{&separate_inj, 0, 4 * 8192}}};
+    const auto fp8_profile = ops::describe_hc_mix({down_fp8, ops::LinearPolicy::AllowA8},
+                                                  {up_fp8, ops::LinearPolicy::AllowA8},
+                                                  {inj_sep, ops::LinearPolicy::AllowA8});
+    require(std::holds_alternative<ops::HcFp8MixProfile>(fp8_profile) &&
+                std::get<ops::HcFp8MixProfile>(fp8_profile).down.policy ==
+                    ops::LinearPolicy::AllowA8 &&
+                std::get<ops::HcFp8MixProfile>(fp8_profile).injection.policy ==
+                    ops::LinearPolicy::A16Only,
+            "FP8 HC mix profile");
+    require(std::holds_alternative<ops::HcFp8FinalMixProfile>(ops::describe_hc_mix(
+                {down_fp8, ops::LinearPolicy::AllowA8}, {up_fp8, ops::LinearPolicy::AllowA8})),
+            "FP8 HC final mix profile");
+    rejects<std::invalid_argument>(
+        [&] {
+            (void)ops::describe_hc_mix({down_fp8, ops::LinearPolicy::AllowA8},
+                                       {up_bf16, ops::LinearPolicy::A16Only},
+                                       {inj_sep, ops::LinearPolicy::A16Only});
+        },
+        "mixed FP8/BF16 HC down/up admitted");
+
+    const auto qsa_all = make_parent(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 9856, 2048);
+    WeightView k{{512, 2048}, {{&qsa_all, 0, 512 * 2048}}};
+    WeightView v{{512, 2048}, {{&qsa_all, 512 * 2048, 1024 * 2048}}};
+    WeightView ik{{128, 2048}, {{&qsa_all, 1024 * 2048, 1152 * 2048}}};
+    WeightView q{{4096, 2048}, {{&qsa_all, 1152 * 2048, 5248 * 2048}}};
+    WeightView g{{4096, 2048}, {{&qsa_all, 5248 * 2048, 9344 * 2048}}};
+    WeightView iq{{512, 2048}, {{&qsa_all, 9344 * 2048, 9856 * 2048}}};
+    const std::array<ops::WeightInput, 6> contiguous_qsa{{{k, ops::LinearPolicy::AllowA8},
+                                                          {v, ops::LinearPolicy::AllowA8},
+                                                          {ik, ops::LinearPolicy::AllowA8},
+                                                          {q, ops::LinearPolicy::AllowA8},
+                                                          {g, ops::LinearPolicy::AllowA8},
+                                                          {iq, ops::LinearPolicy::AllowA8}}};
+    require(ops::linear_rows_are_contiguous(contiguous_qsa), "1-parent QSA contiguous detection");
+
+    const auto other_parent = make_parent(QType::BF16, QuantLayout::Contiguous, 512, 2048);
+    WeightView k_split{{512, 2048}, {{&other_parent, 0, 512 * 2048}}};
+    const std::array<ops::WeightInput, 6> split_qsa{{{k_split, ops::LinearPolicy::A16Only},
+                                                     {v, ops::LinearPolicy::AllowA8},
+                                                     {ik, ops::LinearPolicy::AllowA8},
+                                                     {q, ops::LinearPolicy::AllowA8},
+                                                     {g, ops::LinearPolicy::AllowA8},
+                                                     {iq, ops::LinearPolicy::AllowA8}}};
+    require(!ops::linear_rows_are_contiguous(split_qsa), "2-parent QSA split detection");
+}
 } // namespace
 
 int main() {
     try {
         bank_binding();
         config_compatibility();
+        hc_and_qsa_layouts();
         require(models::resolve_architecture("Qwen4MoeForCausalLM", "qwen4_moe_text") ==
                     models::Architecture::Qwen4,
                 "official Qwen4 architecture identity");

@@ -39,7 +39,7 @@ void QsaRun::prepare() {
                     buffers_.coordinate_records.view({3, t, b}), batch_.record_offsets};
     {
         auto scratch = arena_.scope();
-        if (const auto* main = std::get_if<MainQsaProjection>(&parameters_.input)) {
+        if (const auto* main = std::get_if<SplitQsaProjection>(&parameters_.input)) {
             const std::array qg{buffers_.query.view({qw, m}), buffers_.gate.view({qw, m})};
             ops::linear_split(input_, main->query_gate, qg, arena_, cuda_);
         } else {
@@ -50,7 +50,7 @@ void QsaRun::prepare() {
                               cuda_);
         }
     }
-    if (const auto* main = std::get_if<MainQsaProjection>(&parameters_.input)) {
+    if (const auto* main = std::get_if<SplitQsaProjection>(&parameters_.input)) {
         auto scratch = arena_.scope();
         const std::array kv{buffers_.key.view({kw, m}), buffers_.value.view({kw, m}),
                             buffers_.index_query.view({iq, m}), buffers_.index_key};

@@ -85,7 +85,7 @@ BlockWeights block(Bindings& b, const TextConfig& c, const std::string& p, Mixer
 
 TextWeights bind_text(Bindings& b, const TextConfig& c) {
     TextWeights out;
-    out.embedding = b.parameter("text/token_embedding", {c.vocabulary, c.hidden}, {}, QType::BF16);
+    out.embedding = b.parameter("text/token_embedding", {c.vocabulary, c.hidden}, {});
     out.head     = b.parameter("text/output_head", {c.vocabulary, c.hidden}, {"text/final_hidden"});
     out.final_hc = hc(b, c, "text/final_hc/", true);
     for (std::size_t l = 0; l < c.layers.size(); ++l)
@@ -104,7 +104,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& c) {
 MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
                     ProposalHead proposal_head) {
     MtpWeights out;
-    out.embedding = b.parameter("mtp/token_embedding", {c.vocabulary, c.hidden}, {}, QType::BF16);
+    out.embedding     = b.parameter("mtp/token_embedding", {c.vocabulary, c.hidden}, {});
     const auto shared = [&](const artifact::ParameterReference& parameter, WeightId target_id) {
         const auto& a      = parameter.binding.parts;
         const auto& target = b.at(target_id).reference.binding.parts;

@@ -416,6 +416,37 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
         recipe.place("vision/*", (1,))
     if "mtp" in model.components:
         recipe.place("mtp/*", (2, 0))
+    if "dflash2" in model.components:
+        recipe.place("dflash2/*", (2, 3))
+        for name, parameter in model.parameters.items():
+            if not name.startswith("dflash2/"):
+                continue
+            if name in (
+                "dflash2/candidate_selector/predecessor_codebook",
+                "dflash2/candidate_selector/successor_codebook",
+            ):
+                _assign(recipe, name, Q8)
+                continue
+            if not parameter.projection:
+                continue
+            if name in ("dflash2/token_embedding", "dflash2/output_head") or name.endswith(
+                (
+                    "/attention/context_key",
+                    "/attention/context_value",
+                    "/attention_conv/kernel_projection",
+                    "/mlp_conv/kernel_projection",
+                    "/candidate_selector/hidden_projection",
+                )
+            ):
+                continue
+            _assign(recipe, name, Q8)
+        for role in ("token_embedding", "output_head"):
+            recipe.share("dflash2/" + role, "text/" + role)
+        layers = model.components["dflash2"]["config"]["num_hidden_layers"]
+        for layer in range(layers):
+            prefix = f"dflash2/layers/{layer}/attention/"
+            for role in ("key", "value"):
+                recipe.share(prefix + "context_" + role, prefix + role)
     for name, parameter in model.parameters.items():
         if name in ("text/token_embedding", "text/output_head"):
             recipe.assign(name, format=FP8, method=fp8_row_maxabs)
@@ -493,7 +524,7 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
                 layout="row_paged_g16_4k_v1",
                 order=(4, layer, shard),
             )
-    if "mtp" in model.components:
+    if "mtp" in model.components or "dflash2" in model.components:
         add_official_proposal(recipe)
         recipe.place("proposal/*", (2, 2))
 

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from . import dflash
 from .model import Model, Parameter
 from .qwen_resources import load_qwen_resources
 from .sources.logical import LogicalSource, select_rows, transpose_source
@@ -231,6 +232,41 @@ class Builder:
 
     def group(self, *names):
         self.model.packing_groups.append(tuple(names))
+
+    def draft(self, store, config):
+        consumed = set()
+
+        def add(name, source, field, shape, *, inputs=()):
+            shape = tuple(shape)
+
+            def factory(selected, format=None):
+                if format not in (None, "bf16"):
+                    raise ValueError(f"{name}: DFlash2 source representation is bf16")
+                info = selected.describe(field)
+                if info.shape != shape or info.dtype != "BF16":
+                    raise ValueError(
+                        f"{field}: expected BF16 {shape}, got {info.dtype} {info.shape}"
+                    )
+                return tensor_source(selected, field, shape)
+
+            consumed.add(field)
+            self.model.add(
+                Parameter(
+                    name,
+                    shape,
+                    factory(source),
+                    source_factory=factory,
+                    inputs=tuple(inputs),
+                    residency="dflash2",
+                )
+            )
+
+        dflash.add_draft(self.model, add, store, config, self.cfg, "dflash2")
+        if consumed != set(store.weight_map):
+            raise ValueError(
+                f"DFlash2 source coverage differs: missing {sorted(set(store.weight_map) - consumed)}, "
+                f"extra {sorted(consumed - set(store.weight_map))}"
+            )
 
     def hc(self, p, s, inject=True):
         h, c, r = (self.cfg[x] for x in ("hidden_size", "hc_count", "hc_lowrank"))
@@ -592,8 +628,11 @@ def build_model(
     base, *, components=("text",), companions=None, resource_overrides=None
 ):
     selected = set(components)
-    if "text" not in selected or selected - {"text", "vision", "mtp"}:
-        raise ValueError("Qwen4 supports text, vision and mtp components")
+    if "text" not in selected or selected - {"text", "vision", "mtp", "dflash2"}:
+        raise ValueError("Qwen4 supports text, vision, mtp and dflash2 components")
+    companions = companions or {}
+    if "dflash2" in selected and "dflash2" not in companions:
+        raise ValueError("selected dflash2 component requires --source dflash2=PATH")
     cfg = text_config(base.config)
     variant = cfg["architectures"][0].removesuffix("ForCausalLM")
     model_type = _VARIANTS[variant]
@@ -649,6 +688,13 @@ def build_model(
             layer_types=["indexed_attention"],
         )
         records["mtp"] = {"config": m, "target": "text"}
+    if "dflash2" in selected:
+        records["dflash2"] = {
+            "config": dflash.draft_config(
+                companions["dflash2"].config, cfg, "dflash2"
+            ),
+            "target": "text",
+        }
     template = "qwen4.jinja" if variant != "Qwen4Exp" else "qwen3_8_flash_next.jinja"
     refs, res, count, special = load_qwen_resources(
         base.root,
@@ -729,6 +775,26 @@ def build_model(
         b.hc(p + "attention_hc/", s + "attn_hyper_connection.")
         b.qsa(p, s, True)
         b.feed_forward(p, s)
+    if "dflash2" in selected:
+        for role, target in [
+            ("token_embedding", "text/token_embedding"),
+            ("output_head", "text/output_head"),
+        ]:
+            original = model.parameters[target]
+            model.add(
+                Parameter(
+                    "dflash2/" + role,
+                    original.shape,
+                    original.source,
+                    inputs=("dflash2/final_hidden",) if role == "output_head" else (),
+                    direct_format=original.direct_format,
+                    residency="dflash2",
+                )
+            )
+        draft = records["dflash2"]["config"]
+        if draft["dflash_config"]["selector_top_k"] > count:
+            raise ValueError("DFlash2 selector_top_k exceeds public token domain")
+        b.draft(companions["dflash2"], draft)
     if "vision" in selected:
         b.vision(records["vision"]["config"])
     expected = {

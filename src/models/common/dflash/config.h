@@ -47,6 +47,7 @@ struct Config {
     float rope_theta                      = 0;
     std::vector<AttentionKind> layer_types;
     std::optional<std::uint32_t> sliding_window;
+    bool is_causal = false;
     std::vector<std::uint32_t> target_layer_ids;
     std::uint32_t mask_token_id = 0;
     std::optional<std::uint32_t> training_block_size;

@@ -9,14 +9,19 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
     expect_value(raw, "model_type", "qwen3", backend)
     expect_value(raw, "hidden_act", "silu", backend)
     expect_value(raw, "attention_bias", False, backend)
-    expect_value(raw, "is_causal", False, backend)
+    is_causal = raw.get("is_causal", False)
+    if type(is_causal) is not bool:
+        raise ValueError(f"{backend}.is_causal: expected boolean, got {is_causal!r}")
     for key, value in (
         ("hidden_size", target["hidden_size"]),
         ("vocab_size", target["vocab_size"]),
-        ("num_target_layers", target["num_hidden_layers"]),
     ):
         expect_value(raw, key, value, backend)
+    if raw.get("num_target_layers") is not None:
+        expect_value(raw, "num_target_layers", target["num_hidden_layers"], backend)
     result = {"architectures": [architecture], "model_type": "qwen3"}
+    if is_causal:
+        result["is_causal"] = True
     for key in (
         "intermediate_size",
         "num_attention_heads",

@@ -1,6 +1,5 @@
 #include "product/config/options.h"
 #include "product/logging/configuration.h"
-#include "core/platform.h"
 
 #include <algorithm>
 #include <chrono>
@@ -95,7 +94,8 @@ void test_arguments() {
     const auto& engine  = defaults.launch.engine;
     require(engine.max_context == 8192 &&
                 engine.linear_state_dtype == ninfer::LinearStateDType::Float32 &&
-                engine.context_capacity.mode == ninfer::ContextCapacityMode::Automatic,
+                engine.context_capacity.mode == ninfer::ContextCapacityMode::Automatic &&
+                engine.memory_headroom_bytes == (512ULL << 20),
             "shared context defaults differ");
     require(!engine.context_cache.enabled && engine.context_cache.host_capacity_bytes == 0,
             "CLI cache defaults differ");
@@ -234,11 +234,6 @@ cli.prompt = 'hello'
 )");
     for (const auto entry :
          {EntryPoint::Cli, EntryPoint::Serve, EntryPoint::Bench, EntryPoint::Perplexity}) {
-        const auto expected = !NINFER_SHARED_PHYSICAL_MEMORY && fs::exists("/dev/dxg")
-                                  ? (2ULL << 30)
-                                  : (512ULL << 20);
-        require(default_launch_options(entry).engine.memory_headroom_bytes == expected,
-                "default planning headroom differs from the GPU platform");
         const auto parse_shared = [&](std::vector<std::string> arguments) {
             std::vector<char*> argv;
             for (auto& argument : arguments) argv.push_back(argument.data());
@@ -263,10 +258,6 @@ cli.prompt = 'hello'
             }
             require(shown, "startup configuration lost effective headroom or its source");
         }
-        const auto explicit_512 =
-            parse_shared({"ninfer", "--config", path.string(), "--memory-headroom", "512MiB"});
-        require(explicit_512.launch.engine.memory_headroom_bytes == (512ULL << 20),
-                "explicit 512MiB was treated as an automatic platform default");
         const auto fractional =
             parse_shared({"ninfer", "--config", path.string(), "--memory-headroom", "0.25GiB"});
         require(fractional.launch.engine.memory_headroom_bytes == (256ULL << 20),

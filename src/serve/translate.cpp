@@ -124,8 +124,9 @@ PromptOptionInputs collect_prompt_options(const GenerationRequest& request,
         if (!kwargs["reasoning_effort"].is_string())
             invalid_prompt_option("reasoning_effort must be a string", "reasoning_effort",
                                   "invalid_template_option");
-        const auto nested =
-            parse_requested_reasoning_effort(kwargs["reasoning_effort"].get<std::string>());
+        const auto raw    = kwargs["reasoning_effort"].get<std::string>();
+        const auto nested = raw == "off" ? std::optional(RequestedReasoningEffort::None)
+                                         : parse_requested_reasoning_effort(raw);
         if (!nested)
             invalid_prompt_option("invalid reasoning_effort", "reasoning_effort",
                                   "invalid_template_option");

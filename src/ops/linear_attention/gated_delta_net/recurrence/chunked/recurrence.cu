@@ -8,9 +8,15 @@
 #include <atomic>
 #include <climits>
 
+#include "core/platform.h"
+#if NINFER_TARGET_RTX5090
+#    include "ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh"
+#endif
+
 namespace ninfer::ops::detail::gated_delta_net::chunked {
 namespace {
 
+#if !NINFER_TARGET_RTX5090
 template <int DV>
 inline constexpr int kThreads = DV >= 32 ? 256 : 128;
 
@@ -429,6 +435,8 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
         if constexpr (Packed) i += gridDim.y;
     } while (Packed && i < packed->chunked_segments);
 }
+
+#endif
 
 template <int DV, class StateT, class... Metadata>
 void opt_in_shared_memory() {

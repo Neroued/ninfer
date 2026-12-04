@@ -54,7 +54,7 @@ std::size_t convolution_capacity(const WeightProfile& weights, Publication publi
     const auto at = [&](std::int32_t tokens) {
         const auto plan = select_conv_plan(weights, {tokens, batch});
         return workspace_bytes(weights, plan.projection, tokens * batch,
-                               publication == Publication::Snapshot && plan.materialized());
+                               publication != Publication::Record && plan.materialized());
     };
     std::size_t capacity = 0;
     // Short-window routes are not monotone. Above 16, B=1 always materializes and the

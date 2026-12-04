@@ -9,7 +9,7 @@ inline constexpr int kInputRows       = 2048;
 inline constexpr int kProjectedRows   = 12288;
 inline constexpr int kValueRows       = 4096;
 inline constexpr int kChannels        = kProjectedRows - kValueRows;
-inline constexpr int kLastFusedTokens = 4;
+inline constexpr int kLastFusedTokens = 6;
 
 gdn_input::ConvPlan select_conv_plan(LinearPolicy policy, gdn_input::Batch batch);
 

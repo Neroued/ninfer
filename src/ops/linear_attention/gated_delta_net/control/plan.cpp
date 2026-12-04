@@ -21,8 +21,13 @@ constexpr std::array kN96K5120{
     Route{2049, 4096, mma(128, 2)}, Route{4097, kLast, mma(128, 1)},
 };
 constexpr std::array kN64K2048{
-    Route{1, 127, mma(64, 16)},    Route{128, 1024, mma(64, 8)},   Route{1025, 2048, mma(64, 4)},
-    Route{2049, 4096, mma(64, 2)}, Route{4097, kLast, mma(64, 1)},
+#if NINFER_TARGET_RTX5090
+    Route{1, 16, {Kernel::TiledGemv, 1}}, Route{17, 127, mma(64, 16)},
+#else
+    Route{1, 127, mma(64, 16)},
+#endif
+    Route{128, 1024, mma(64, 8)},         Route{1025, 2048, mma(64, 4)},
+    Route{2049, 4096, mma(64, 2)},        Route{4097, kLast, mma(64, 1)},
 };
 
 // Materialized norm+control owns its tuning independently of control projection.

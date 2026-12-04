@@ -57,4 +57,18 @@ void silu_gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, 
 void sigmoid_gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, float eps,
                            Tensor& out, CudaExecutionView execution);
 
+/**
+ * FP8 A8 outputs for gated RMSNorm over each 128-element head. Inputs x and z
+ * are contiguous BF16 [128,32,M], weight is BF16 [128], M > 0. For each token
+ * the FP32 scale is max(abs(ideal))/448 across all 32 heads. Codes store
+ * E4M3 finite, round-to-nearest-even(ideal/scale), or zero for an all-zero token.
+ * The unrounded gated result supplies both the scale and codes.
+ * Outputs are contiguous U8 [4096,M] and FP32 [M], disjoint from each other
+ * and from inputs. Inputs require 8-byte alignment, outputs 4-byte alignment.
+ * Both forms use caller-owned outputs and zero scratch.
+ */
+void silu_gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, float eps,
+                        Tensor& codes, Tensor& scales, CudaExecutionView execution);
+void sigmoid_gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, float eps,
+                           Tensor& codes, Tensor& scales, CudaExecutionView execution);
 } // namespace ninfer::ops

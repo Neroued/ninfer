@@ -1,4 +1,5 @@
 #include "ops/suite.h"
+#include "ops/float_codec.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "cuda_fixture.h"
 #include "core/buffer.h"
@@ -104,6 +105,66 @@ std::vector<double> gated_rmsnorm_oracle(const std::vector<float>& input,
         }
     }
     return output;
+}
+
+int fp8_case(Gate kind, int tokens, bool tiny_gain = false) {
+    const GatedShape shape{128, 32, tokens};
+    std::vector<float> x(shape.elements()), z(x.size()), w(shape.d);
+    fill_uniform(x, 313, -4.F, 4.F);
+    fill_uniform(z, 317, -5.F, 5.F);
+    fill_uniform(w, 331, -1.F, 1.F);
+    if (tiny_gain)
+        for (float& gain : w) gain = std::ldexp(gain, -130);
+    std::fill_n(x.begin(), 4096, 0.F);
+    for (std::size_t i = 0; i < x.size(); ++i) z[i] *= float((i / 4096) % 7);
+    round_to_bf16(x);
+    round_to_bf16(z);
+    round_to_bf16(w);
+    auto dx = make_input(x, 0), dz = make_input(z, 0), dw = make_input(w, 0);
+    auto xt = shape.tensor(dx.memory), zt = shape.tensor(dz.memory);
+    Tensor wt(dw.memory, DType::BF16, {128});
+    GuardedDeviceBuffer code_memory(x.size()), scale_memory(shape.tokens * sizeof(float));
+    Tensor codes(code_memory.span(), DType::U8, {4096, shape.tokens});
+    Tensor scales(scale_memory.span(), DType::FP32, {shape.tokens});
+    auto e = cuda_environment().default_execution;
+    if (kind == Gate::Silu)
+        ops::silu_gated_rmsnorm(xt, wt, zt, kEps, codes, scales, e);
+    else
+        ops::sigmoid_gated_rmsnorm(xt, wt, zt, kEps, codes, scales, e);
+    cuda_synchronize(e.stream());
+    const auto reference = gated_rmsnorm_oracle(x, w, z, shape, kEps, kind);
+    const auto actual    = from_device<std::uint8_t>(codes.data, x.size());
+    const auto scale     = from_device<float>(scales.data, shape.tokens);
+    for (int m = 0; m < shape.tokens; ++m) {
+        const auto* ref = reference.data() + 4096 * m;
+        double maximum  = 0;
+        for (int i = 0; i < 4096; ++i) maximum = std::max(maximum, std::abs(ref[i]));
+        const float expected_scale = static_cast<float>(maximum / 448.);
+        if (!std::isfinite(scale[m]) ||
+            std::abs(scale[m] - expected_scale) >
+                2.e-6 * expected_scale + std::numeric_limits<float>::denorm_min()) {
+            std::cerr << gate_name(kind) << " token " << m << " scale " << scale[m] << " expected "
+                      << expected_scale << '\n';
+            return 1;
+        }
+        for (int i = 0; i < 4096; ++i) {
+            const auto code = actual[4096 * m + i];
+            // Check against the nearest representable E4M3 value. At a rounding
+            // boundary either adjacent code may be nearest to the FP32 result.
+            const double scaled = expected_scale ? ref[i] / expected_scale : 0.;
+            const auto nearest  = float_codec::encode_e4m3fn_rne_satfinite(float(scaled));
+            const auto decoded  = float_codec::decode_e4m3fn(code);
+            const auto error    = std::abs(decoded - scaled);
+            if (!std::isfinite(decoded) ||
+                error > std::abs(float_codec::decode_e4m3fn(nearest) - scaled) +
+                            2.e-5 * std::max(1., std::abs(scaled))) {
+                std::cerr << gate_name(kind) << " token " << m << " feature " << i << " code "
+                          << unsigned(code) << " scaled reference " << scaled << '\n';
+                return 1;
+            }
+        }
+    }
+    return code_memory.verify_guards("FP8 codes") + scale_memory.verify_guards("FP8 scales");
 }
 
 int run_case(CudaExecutionView execution, Gate kind, const char* description, const Case& c) {
@@ -305,6 +366,11 @@ void add_gated_rmsnorm_cases(ninfer::test::OpSuite& suite) {
         add(Gate::Sigmoid, ("D128/H24 pattern" + std::to_string(int(pattern))).c_str(),
             {{128, 24, 6, 8}, 7000U, 4.F, false, true, pattern});
     for (Gate kind : {Gate::Silu, Gate::Sigmoid}) {
+        for (int tokens : {1, 7, 8192})
+            suite.add(std::string(gate_name(kind)) + "/fp8-token-scale/" + std::to_string(tokens),
+                      [=] { return fp8_case(kind, tokens); });
+        suite.add(std::string(gate_name(kind)) + "/fp8-subnormal-scale",
+                  [=] { return fp8_case(kind, 7, true); });
         add(kind, "single column", {{128, 48}, 1401U});
         for (int columns :
              {2, 4, 7, 8, 9, 16, 48, 55, 56, 57, 58, 64, 96, 127, 128, 129, 512, 1024, 2048})

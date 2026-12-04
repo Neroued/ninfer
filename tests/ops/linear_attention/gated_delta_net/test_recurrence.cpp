@@ -1097,7 +1097,7 @@ int ragged_recurrence(Case c, std::vector<int> lengths, RaggedStateMode mode, bo
 int ragged_capacity_enumeration() {
     constexpr int max_tokens = 37, max_segments = 5;
     int failures = 0;
-    for (const auto [qk, heads] : {std::pair{4, 4}, std::pair{8, 24}}) {
+    for (const auto [qk, heads] : {std::pair{4, 4}, std::pair{8, 24}, std::pair{16, 32}}) {
         const auto packet = ops::gated_delta_net_workspace_capacity_bytes(qk, heads, 16, 16);
         const auto count  = [&](int tokens) {
             int packets = 0;
@@ -1137,6 +1137,18 @@ int ragged_capacity_enumeration() {
                         }
                     }
                 }
+            }
+        }
+    }
+    if (NINFER_TARGET_RTX5090) {
+        const auto packet = ops::gated_delta_net_workspace_capacity_bytes(16, 32, 16, 16);
+        for (const auto [n, witness] : {std::pair{12, 0}, std::pair{13, 1}, std::pair{14, 2}}) {
+            const auto got =
+                ops::gated_delta_net_ragged_workspace_capacity_bytes(16, 32, n, n, 8, 8);
+            if (got != packet * witness) {
+                std::cerr << "35B ragged capacity missed the eight-row solo crossover at " << n
+                          << '\n';
+                ++failures;
             }
         }
     }
@@ -1202,6 +1214,11 @@ int main(int argc, char** argv) {
     add_ragged({"long-last", 8, 24, 0, false}, {1, 4095}, Mode::Permuted);
     add_ragged({"recurrent-multitoken", 16, 48, 0, false}, std::vector<int>(8, 3), Mode::Mixed,
                true);
+    add_ragged({"solo-short", 16, 32, 0, true}, {5, 1, 1, 1, 1, 1, 1, 1}, Mode::Mixed, true, false,
+               false, true);
+    std::vector<int> inline_mixed(64, 1);
+    inline_mixed[31] = 17;
+    add_ragged({"inline-mixed-35b", 16, 32, 0, true}, inline_mixed, Mode::Mixed);
     add_ragged({"all-singletons", 16, 32, 0, true}, std::vector<int>(32, 1), Mode::SharedSource);
     add_ragged({"sparse-chunked", 16, 48, 0, false}, {256, 1, 1, 1, 256}, Mode::Permuted, true);
     add_ragged({"boundary-isolation", 4, 4, 0, false}, {17, 17, 15, 17, 1, 17}, Mode::Mixed, false,
@@ -1436,6 +1453,10 @@ int main(int argc, char** argv) {
     }
     add_bf16({"27b-recurrent", 16, 48, 1, true}, 42001U, InputPattern::Ordinary, true);
     add_bf16({"27b-chunked", 16, 48, 1025, true}, 42002U, InputPattern::Ordinary, false);
+    for (int t : {1, 2, 3, 4, 5, 6, 8, 12, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192}) {
+        add({"35b prefill", 16, 32, t, true}, 32110U + t, InputPattern::Ordinary);
+        add_bf16({"35b prefill", 16, 32, t, true}, 33110U + t, InputPattern::Ordinary, true);
+    }
     add_bf16({"35b-chunked", 16, 32, 1025, false}, 42003U, InputPattern::Ordinary, true);
     add_bf16({"zero-query", 8, 24, 17, true}, 42010U, InputPattern::ZeroQuery, false);
     add_bf16({"zero-signal", 8, 24, 17, true}, 42011U, InputPattern::ZeroSignal, true);

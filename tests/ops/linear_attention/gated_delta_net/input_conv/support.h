@@ -76,6 +76,7 @@ struct SnapshotCase {
     std::vector<int> valid;
     unsigned conv_seed       = 0;
     bool alias_last_snapshot = false;
+    bool combined            = false;
 };
 
 struct RecordCase {
@@ -83,6 +84,7 @@ struct RecordCase {
     std::vector<int> valid;
     unsigned seed;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+    bool combined            = false;
 };
 
 int run_snapshot(Weights& weights, const SnapshotCase& c);

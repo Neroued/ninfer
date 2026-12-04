@@ -103,6 +103,8 @@ void validate_interval(std::int32_t first, std::int32_t last) {
 void validate_batch_interval(Publication publication, std::int32_t batch, std::int32_t first,
                              std::int32_t last) {
     validate_interval(first, last);
+    if (publication == Publication::Update && (first != 1 || last != 1))
+        throw std::invalid_argument("GDN input update requires one token per row");
     if (batch < 1 || std::int64_t(batch) * last > std::numeric_limits<std::int32_t>::max() ||
         (batch > 1 && last > 16) ||
         (publication == Publication::Record && (first < 2 || last > 16)))
@@ -133,6 +135,15 @@ Batch validate_convolution(const Tensor& x, const WeightOperands& weights,
         require_tensor(destination, DType::BF16, g.channels(), batch.tokens, batch.rows, 16,
                        "convolution record");
     return batch;
+}
+
+void validate_update_destination(const StateFieldView& destination, int channels, Batch batch,
+                                 Device device) {
+    common::operand::state_field(destination, DType::BF16, {channels, 3}, 16, "GDN input",
+                                 "destination", device);
+    if (destination.field.layers != 1 || destination.records.byte_offsets.ne[0] != batch.rows) {
+        throw std::invalid_argument("GDN input: destination row count differs from batch");
+    }
 }
 
 void validate_storage(const WeightOperands& weights, std::span<const Tensor* const> tensors,

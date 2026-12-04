@@ -1,4 +1,6 @@
 #include "support.h"
+#include "../control/support.h"
+#include "ninfer/ops/gdn_input_conv.h"
 
 #include "cuda_fixture.h"
 #include "ops/state_fixture.h"
@@ -151,8 +153,14 @@ int run_record(Weights& weights, const RecordCase& c) {
                                       key.tensor().view({p.qk_rows, width, batch}),
                                       value.tensor().view({value_rows, width, batch}),
                                       z.tensor().view({value_rows, width, batch})};
+    std::optional<gdn_control::Fixture> ctrl;
+    if (c.combined) ctrl.emplace(gdn_control::Profile{32, 2048}, gdn_control::Case{columns}, false);
     const auto capacity =
-        ops::gdn_input_proj_conv_record_workspace_capacity_bytes(projection, batch, width, width);
+        ctrl ? ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+                   ops::projection_profile(projection),
+                   ops::projection_profile(ctrl->weights.prepared), batch, width, width)
+             : ops::gdn_input_proj_conv_record_workspace_capacity_bytes(projection, batch, width,
+                                                                        width);
     auto& context = cuda_environment().context;
     DeviceBuffer scratch(context.device(), std::max<std::size_t>(256, capacity));
     MemoryArena workspace(scratch.span());
@@ -161,6 +169,11 @@ int run_record(Weights& weights, const RecordCase& c) {
     const auto execution = context.execution_view(stream);
     cuda_synchronize();
     const auto launch = [&] {
+        if (ctrl)
+            return ops::gdn_input_proj_conv_control(
+                x, projection, conv_weight, history.view(initial), conv_record, valid, outputs,
+                {ctrl->weights.prepared, ctrl->a_log_tensor, ctrl->dt_bias_tensor, ctrl->outputs},
+                workspace, execution);
         ops::gdn_input_proj_conv_record(x, projection, conv_weight, history.view(initial), valid,
                                         outputs, conv_record, workspace, execution);
     };
@@ -199,6 +212,11 @@ int run_record(Weights& weights, const RecordCase& c) {
 
     int failures = verify_projection(weights, c, activation, conv_weight_bits, state_before, slots,
                                      valid_columns, record, query, key, value, z);
+    if (ctrl) {
+        ctrl->x = activation;
+        failures += gdn_control::verify_projection("record controls", *ctrl,
+                                                   gdn_control::projection_reference(*ctrl));
+    }
     history.copy_back();
     failures += history.verify_guards("record history");
     failures += verify_preserved("record source history", state, state_before);

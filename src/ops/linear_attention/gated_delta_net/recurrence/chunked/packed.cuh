@@ -5,6 +5,19 @@
 
 namespace ninfer::ops::detail::gated_delta_net::chunked {
 
+__device__ __forceinline__ ChunkIndexEntry sequence_for_chunk(const ChunkIndexEntry* index,
+                                                              int segments, int chunk) {
+    int first = 0, last = segments;
+    while (first + 1 < last) {
+        const int mid = first + (last - first) / 2;
+        if (index[mid].first_chunk <= chunk)
+            first = mid;
+        else
+            last = mid;
+    }
+    return index[first];
+}
+
 struct ChunkCount {
     int segments;
     int chunks;

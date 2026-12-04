@@ -68,9 +68,10 @@ std::vector<SnapshotCase> cases(Profile p) {
         return result;
     }
     if (p.format == QType::FP8_E4M3FN_ROW_BF16 && p.hidden == 2048) {
-        for (const int t : {4, 5, 8, 9, 16, 17, 24, 25, 32, 33, 48, 49, 64, 65, 2048, 2049, 4096})
+        for (const int t :
+             {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 25, 32, 33, 48, 49, 64, 65, 2048, 2049, 4096})
             batch(t, 1, {}, 1731U + t);
-        for (const int t : {24, 25, 31, 32, 48, 49, 128, 129, 192, 193, 640, 641, 4096}) {
+        for (const int t : {24, 25, 31, 32, 48, 49, 128, 129, 192, 193, 640, 641, 4096, 8192}) {
             batch(t, 1, {}, 1771U + t, Policy::AllowA8);
             result.back().alias_last_snapshot = t == 192;
         }
@@ -80,6 +81,11 @@ std::vector<SnapshotCase> cases(Profile p) {
             batch(width, 1, {}, 1801U + width, policy);
             result.back().alias_last_snapshot = true;
             result.back().graph               = width == 8;
+        }
+        for (int b : {1, 2}) {
+            batch(1, b, std::vector<int>(b, 1), 1843U);
+            result.back().combined = true;
+            result.back().graph    = true;
         }
         batch(4, 2, {4, 2}, 1831U);
         batch(8, 4, {8, 0, 7, 3}, 1832U, Policy::AllowA8);
@@ -343,6 +349,7 @@ int main(int argc, char** argv) {
                              std::to_string(profile.hidden) + "/t" + std::to_string(c.width) +
                              (c.batch ? "/batch" + std::to_string(c.batch) : "/single") + "/" +
                              policy_name(c.policy) + (c.graph ? "/graph" : "/eager");
+            if (c.combined) id += "/control";
             if (c.alias_last_snapshot) id += "/last-slot-alias";
             if (std::find(c.valid.begin(), c.valid.end(), 0) != c.valid.end()) id += "/inactive";
             catalogue.push_back({id,

@@ -12,10 +12,10 @@ struct RecurrencePlan {
 };
 
 int first_chunked_tokens(int qk_heads, int value_heads);
+// A single eligible segment can still use the batched recurrent kernel.
+int first_solo_chunk_tokens(int qk_heads, int value_heads, int batch);
 // A finite cap fits the inline index. Oversize segments run directly in their own windows.
 int max_packed_window_chunks(int qk_heads, int value_heads);
-int select_value_tile_by_waves(int value_heads, int longest, int segments, int total_chunks,
-                               int sm_count);
 int select_ragged_value_tile(int qk_heads, int value_heads, int longest, int segments,
                              int total_chunks, int sm_count);
 std::size_t ragged_workspace_capacity(int qk_heads, int value_heads, int max_tokens,

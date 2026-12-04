@@ -335,7 +335,7 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     const auto device        = execution.device();
     operand::ragged_sequence(seq, op, device);
     operand::device(ws.device(), device, op, "workspace");
-    const int n            = seq.total_tokens(), h = v.ne[1];
+    const int n = seq.total_tokens(), h = v.ne[1];
     const DType state_type = source.field.tensor.dtype;
     if (!gdn::is_supported_state_dtype(state_type) ||
         destination.field.tensor.dtype != state_type) {
@@ -391,10 +391,14 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     chunked::PackedChunks packed{};
     packed.segments = {static_cast<const int*>(seq.cu_seqlens.data),
                        static_cast<const int*>(seq.seq_lengths.data), segments};
-    int longest     = 0;
+    int longest = 0, short_segments = 0;
     for (int s = 0; s < segments; ++s) {
         const int length = seq.segment_length(s);
-        if (length < first) continue;
+        if (length < first) {
+            if (segments <= chunked::kInlineSeqs)
+                packed.inline_index[chunked::kInlineSeqs - 1 - short_segments++].segment = s;
+            continue;
+        }
         longest = std::max(longest, length);
         if (packed.chunked_segments < chunked::kInlineSeqs)
             packed.inline_index[packed.chunked_segments] = {s, packed.total_chunks};
@@ -403,7 +407,9 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     }
     auto args = make_operands(q, k, v, g, beta, scale, src, dst, out, src_offsets, dst_offsets);
     const auto stream = execution.stream();
-    if (packed.chunked_segments == 0) {
+    if (!packed.chunked_segments ||
+        (packed.chunked_segments == 1 &&
+         longest < gdn::first_solo_chunk_tokens(geometry.qk_heads, h, segments))) {
         gdn::launch_recurrent_ragged(args, packed.segments, normalize_qk, 0, nullptr, stream);
         return;
     }
@@ -430,6 +436,14 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     auto* qk             = static_cast<chunked::QkChunk*>(layout.qk.bind(backing).data);
     auto* control        = static_cast<chunked::ControlChunk*>(layout.control.bind(backing).data);
     const bool has_short = packed.chunked_segments != segments;
+    if (has_short && !windowed && segments <= chunked::kInlineSeqs &&
+        chunked::launch_mixed_prepare(args, packed, qk, control, normalize_qk, stream)) {
+        const int tile =
+            gdn::select_ragged_value_tile(geometry.qk_heads, h, longest, packed.chunked_segments,
+                                          packed.total_chunks, execution.multiprocessor_count());
+        chunked::launch_recurrence_ragged(args, packed, qk, control, tile, stream);
+        return;
+    }
     if (packed.device_index) {
         if (has_short) {
             gdn::launch_recurrent_ragged(args, packed.segments, normalize_qk, first,

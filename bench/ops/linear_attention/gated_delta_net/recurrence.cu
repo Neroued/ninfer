@@ -3,6 +3,7 @@
 // Graph/eager timing and cache conditioning use the shared Op measurement harness.
 #include "ops/linear_attention/gated_delta_net/recurrence/plan.h"
 #include "core/buffer.h"
+#include "core/platform.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/l2norm.h"
 #include "op_measurement.cuh"
@@ -64,8 +65,9 @@ gdn::Traffic prepare_traffic(const Problem& p) {
     gdn::Traffic result;
     result.logical                  = {2 * p.qk_bytes() + 2 * p.gate_bytes(), packet_bytes(p)};
     result.workspace_requests.write = packet_bytes(p);
-    result.modeled_request_bytes    = 2 * p.qk_bytes() * (p.value_heads / p.qk_heads) +
-                                   2 * p.gate_bytes() + result.workspace_requests.write;
+    result.modeled_request_bytes =
+        2 * p.qk_bytes() * (NINFER_TARGET_RTX5090 ? 1 : p.value_heads / p.qk_heads) +
+        2 * p.gate_bytes() + result.workspace_requests.write;
     result.active_rows  = p.batch;
     result.valid_tokens = p.tokens * p.batch;
     return result;

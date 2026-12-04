@@ -5,6 +5,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/fp8/projection_a8.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/projection_decode.cu"
   "${CMAKE_CURRENT_LIST_DIR}/input_conv.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/control.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/convolution_decode.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/convolution_window.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/projection_a16.cu"

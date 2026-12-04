@@ -55,6 +55,8 @@ Batch validate_convolution(const Tensor& x, const WeightOperands& weights,
                            const Tensor& convolution, const ConstStateFieldView& history,
                            const Tensor& valid_columns, const GdnConvOutputs& outputs,
                            Publication publication, const Tensor& destination);
+void validate_update_destination(const StateFieldView& destination, int channels, Batch batch,
+                                 Device device);
 void validate_storage(const WeightOperands& weights, std::span<const Tensor* const> tensors,
                       CudaExecutionView execution, MemorySpan scratch = {},
                       const Tensor* alias_first = nullptr, const Tensor* alias_second = nullptr);

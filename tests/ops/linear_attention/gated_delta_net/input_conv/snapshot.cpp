@@ -1,4 +1,6 @@
 #include "support.h"
+#include "../control/support.h"
+#include "ninfer/ops/gdn_input_conv.h"
 #include "ops/state_fixture.h"
 #include "core/weight.h"
 #include "cuda_fixture.h"
@@ -278,7 +280,8 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
                      std::size_t workspace_bytes, const ReductionCriterion& criterion,
                      ProjectQkv&& project_qkv, ProjectZ&& project_z, Launch&& launch,
                      int qk_rows = kQueryRows, bool graph = false, bool full_reference = false,
-                     bool check_history_words = false, bool alias_last_snapshot = false) {
+                     bool check_history_words = false, bool alias_last_snapshot = false,
+                     gdn_control::Fixture* ctrl = nullptr) {
     const std::int32_t channels          = qk_rows + qk_rows + value_rows;
     const std::int32_t aggregate_columns = width * batch;
     const std::int32_t slots             = aggregate_columns + batch;
@@ -391,6 +394,11 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
     }
 
     int failures                           = 0;
+    if (ctrl) {
+        ctrl->x = activation;
+        failures += gdn_control::verify_projection("update controls", *ctrl,
+                                                   gdn_control::projection_reference(*ctrl));
+    }
     const std::vector<double> query_values = query.values();
     const std::vector<double> key_values   = key.values();
     const std::vector<double> value_values = value.values();
@@ -1000,8 +1008,13 @@ int run_snapshot(Weights& weights, const SnapshotCase& c) {
     const int channels    = 2 * p.qk_rows + p.value_rows();
     const auto conv       = make_conv_weight(channels, c.conv_seed);
     const auto projection = weights.projection(c.policy);
-    const auto capacity   = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-        projection, c.batch ? c.batch : 1, c.width, c.width);
+    std::optional<gdn_control::Fixture> ctrl;
+    if (c.combined) ctrl.emplace(gdn_control::Profile{32, 2048}, gdn_control::Case{c.batch}, false);
+    const auto capacity = ctrl ? ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+                                     ops::projection_profile(projection),
+                                     ops::projection_profile(ctrl->weights.prepared), c.batch, 1, 1)
+                               : ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                                     projection, c.batch ? c.batch : 1, c.width, c.width);
     const auto criterion =
         p.format == QType::Q8_G32_FP16 ? kQ8GdnInputProjConvSnapshotA16Tolerance
         : p.format == QType::FP8_E4M3FN_ROW_BF16
@@ -1022,6 +1035,12 @@ int run_snapshot(Weights& weights, const SnapshotCase& c) {
         [&](const Tensor& x, const Tensor& conv, StateFieldView source, StateFieldView destination,
             Tensor& state, const Tensor& valid, const Tensor& bases, Tensor& q, Tensor& k,
             Tensor& v, Tensor& z, MemoryArena& arena, CudaExecutionView execution) {
+            if (ctrl)
+                return ops::gdn_input_proj_conv_control(x, projection, conv, source, destination,
+                                                        valid, {q, k, v, z},
+                                                        {ctrl->weights.prepared, ctrl->a_log_tensor,
+                                                         ctrl->dt_bias_tensor, ctrl->outputs},
+                                                        arena, execution);
             if (x.ne[1] == 1)
                 ops::gdn_input_proj_conv_update(x, projection, conv, source, destination, valid,
                                                 {q, k, v, z}, arena, execution);
@@ -1029,6 +1048,7 @@ int run_snapshot(Weights& weights, const SnapshotCase& c) {
                 ops::gdn_input_proj_conv_snapshot(x, projection, conv, {source, state, bases},
                                                   valid, {q, k, v, z}, arena, execution);
         },
-        p.qk_rows, c.graph, c.full_reference, check_history_words, c.alias_last_snapshot);
+        p.qk_rows, c.graph, c.full_reference, check_history_words, c.alias_last_snapshot,
+        ctrl ? &*ctrl : nullptr);
 }
 } // namespace ninfer::test::gdn_input_conv

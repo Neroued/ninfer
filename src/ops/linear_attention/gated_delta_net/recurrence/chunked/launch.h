@@ -19,6 +19,9 @@ struct PackedChunks {
 
 void launch_build_chunk_index(RaggedSegments segments, int first_chunked, ChunkIndexEntry* index,
                               cudaStream_t stream);
+// Short inline segments occupy the back of inline_index, in reverse order.
+bool launch_mixed_prepare(const RecurrenceOperands& args, const PackedChunks& packed, QkChunk* qk,
+                          ControlChunk* control, bool normalize_qk, cudaStream_t stream);
 void launch_prepare_ragged(const RecurrenceOperands& args, const PackedChunks& packed, QkChunk* qk,
                            ControlChunk* control, bool normalize_qk, cudaStream_t stream);
 void launch_recurrence_ragged(const RecurrenceOperands& args, const PackedChunks& packed,

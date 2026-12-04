@@ -200,6 +200,9 @@ std::string prefill_signature(const ModelDefinition& model, const moe::Plan* moe
         {"ple", c.ple ? Json{c.ple->layer, c.ple->shards, c.ple->rows_per_shard, c.ple->embedding,
                              c.ple->row_width}
                       : Json(nullptr)}};
+    if (const auto& draft = model.config().draft)
+        facts["draft_context"] = {draft->num_hidden_layers, draft->sliding_window.value(),
+                                  draft->target_layer_ids, draft->is_causal};
     auto& layers = facts["layers"] = Json::array();
     if (const auto& vision = model.config().vision)
         facts["vision"] = {vision->depth,

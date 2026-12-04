@@ -80,6 +80,11 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
                        qsa.index_key_width() * (qsa.compression - 1) * sizeof(std::uint16_t));
         upload_offsets(tail.tail_coordinate_offsets, 3 * sizeof(std::int32_t));
     }
+    if (const auto& draft = plan.persistent.buffers.dflash) {
+        const auto count = dimension(plan.profile->draft->context.capacity);
+        copy_bytes(draft->window_count.region.bind(backing), {&count, sizeof(count), Device::cpu()},
+                   device.execution_view());
+    }
     if (const auto& counts = plan.persistent.buffers.token_counts)
         CUDA_CHECK(
             cudaMemsetAsync(counts->bind(backing).data, 0, counts->region.bytes, device.stream()));
@@ -180,7 +185,7 @@ execution::BatchView bind_batch(Resources& resources, const Layout& layout,
 execution::BatchView Resources::main_batch(std::int32_t tokens, std::int32_t batch,
                                            std::uint32_t visible, bool sequence) {
     const auto& layout = sequence ? buffers_.batch : buffers_.decode;
-    const auto& ids    = !sequence && tokens > 1 ? buffers_.mtp->verify_ids : layout.ids;
+    const auto& ids    = !sequence && tokens > 1 ? buffers_.speculative->verify_ids : layout.ids;
     return bind_batch(*this, layout, layout.main_tables, ids, tokens, batch, visible);
 }
 

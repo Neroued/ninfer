@@ -11,6 +11,8 @@ namespace ninfer::models::qwen4 {
 struct GraphPreparationPlan {
     bool enabled = false, offload = false;
     std::uint32_t max_context = 0, max_concurrency = 0, draft_tokens = 0, prefill_chunk = 0;
+    SpeculativeBackend speculative = SpeculativeBackend::None;
+    bool narrow_dflash             = false;
     KvCacheStorage kv_cache{};
     LinearStateDType linear_state_dtype{};
     BatchExecutionSpec batches;

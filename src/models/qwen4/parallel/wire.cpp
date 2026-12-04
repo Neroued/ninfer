@@ -1,4 +1,5 @@
 #include "models/qwen4/parallel/wire.h"
+#include "models/qwen4/work.h"
 #include "runtime/executor/protocol.h"
 #include "models/common/parallel_wire.h"
 #include "models/common/context/wire.h"
@@ -72,11 +73,19 @@ void encode(Encoder& out, const RankExecutionDescription& r) {
     out.boolean(s.gpu_timing);
     out.u8(static_cast<std::uint8_t>(s.length_policy));
     out.u8(static_cast<std::uint8_t>(s.linear_state_dtype));
+    out.u8(static_cast<std::uint8_t>(s.speculative));
+    out.boolean(s.narrow_dflash_targets);
     out.u8(static_cast<std::uint8_t>(p.decode_path));
     encode_batch_execution_spec(out, p.batches->spec());
     context::encode_directory(out, p.context);
     out.u32(p.vision_max_features);
     out.u32(p.checkpoint_interval);
+    out.boolean(p.draft_context.has_value());
+    if (p.draft_context) {
+        out.u64(p.draft_context->offset);
+        out.u64(p.draft_context->bytes);
+        out.u64(p.draft_context->alignment);
+    }
     out.u32(r.capacity.compute_frames);
     out.u32(r.capacity.context_frames);
     runtime::protocol::encode(out, r.budget);
@@ -86,26 +95,26 @@ void encode(Encoder& out, const RankExecutionDescription& r) {
 RankExecutionDescription decode_rank_execution(Decoder& in) {
     RankExecutionDescription r;
     auto& p       = r.session;
-    p.shape       = {in.u32(),
-                     in.u32(),
-                     in.u32(),
-                     in.u32(),
-                     static_cast<KvCacheStorage>(in.u8()),
-                     static_cast<EnginePurpose>(in.u8()),
-                     in.boolean(),
-                     in.boolean(),
-                     in.boolean(),
-                     static_cast<SpeculativeLengthPolicy>(in.u8()),
-                     static_cast<LinearStateDType>(in.u8())};
+    p.shape         = {in.u32(),
+                       in.u32(),
+                       in.u32(),
+                       in.u32(),
+                       static_cast<KvCacheStorage>(in.u8()),
+                       static_cast<EnginePurpose>(in.u8()),
+                       in.boolean(),
+                       in.boolean(),
+                       in.boolean(),
+                       static_cast<SpeculativeLengthPolicy>(in.u8()),
+                       static_cast<LinearStateDType>(in.u8()),
+                       static_cast<SpeculativeBackend>(in.u8()),
+                       in.boolean()};
     p.decode_path = static_cast<ExecutionPath>(in.u8());
     p.batches     = std::make_shared<const BatchExecutionPlan>(decode_batch_execution_spec(in));
-    if (p.shape.cuda_graph)
-        p.decode_routes = std::make_shared<const speculative::DecodeGraphRoutes>(
-            *p.batches, p.shape.draft_tokens ? SpeculativeBackend::Mtp : SpeculativeBackend::None,
-            p.shape.draft_tokens);
+    p.decode_routes = make_decode_routes(p.shape, *p.batches);
     p.context             = context::decode_directory(in);
     p.vision_max_features = in.u32();
     p.checkpoint_interval = in.u32();
+    if (in.boolean()) p.draft_context = LayoutRegion{in.u64(), in.u64(), in.u64()};
     r.capacity            = {in.u32(), in.u32()};
     r.budget              = runtime::protocol::memory_budget(in);
     r.observation         = runtime::protocol::rank_snapshot(in);

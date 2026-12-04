@@ -28,12 +28,20 @@ StateLayout plan_state_image(const Config& config, const GdnConfig& gdn,
             b.add(DType::BF16, {dimension(c.residual_width())}, 1, "Main MTP conditioning");
         out.mtp_qsa = qsa(1);
     }
+    if (config.draft) {
+        const auto& d = *config.draft;
+        out.draft     = plan_cyclic_kv_cache(b, d.num_hidden_layers, d.sliding_window.value(),
+                                             dimension(d.attention.num_key_value_heads),
+                                             dimension(d.attention.head_dim));
+    }
     out.images = b.finish();
     return out;
 }
 
 StateViews::StateViews(MemorySpan backing, const StateLayout& layout)
-    : layout_(layout), storage_(backing, layout.images), gdn_(storage_, layout.gdn) {}
+    : layout_(layout), storage_(backing, layout.images), gdn_(storage_, layout.gdn) {
+    if (layout.draft) draft_.emplace(storage_, *layout.draft);
+}
 
 ops::QsaTailStateView StateViews::main_tail(Tensor offsets) const {
     return {storage_.field(layout_.main_qsa.raw_keys, offsets),
@@ -68,6 +76,12 @@ StateFieldView StateViews::conditioning(Tensor offsets) const {
 
 Tensor StateViews::conditioning(std::int64_t offset) const {
     return storage_.tensor(layout_.conditioning.value(), offset);
+}
+
+const CyclicKVCacheView& StateViews::draft() const { return draft_.value(); }
+
+CyclicKVCacheLayerView StateViews::draft_layer(std::uint32_t layer, const Tensor& offsets) const {
+    return draft().layer_view(layer, offsets);
 }
 
 } // namespace ninfer::models::qwen4

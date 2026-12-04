@@ -214,19 +214,21 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 s.membership_mark == mark)
                 throw std::logic_error("decode row is not executable");
             s.membership_mark = mark;
-            const auto hard   = options.mtp() && f
-                                    ? std::min({p.shape.draft_tokens, selection.draft_budget(b),
-                                                p.shape.max_context - f - 1})
-                                    : 0U;
+            const auto room        = p.shape.max_context - f - 1;
+            const bool can_propose = options.mtp() ? f != 0 : p.shape.draft_tokens <= room;
+            const auto hard =
+                can_propose ? std::min({p.shape.draft_tokens, selection.draft_budget(b), room})
+                            : 0U;
             limits.push_back({0, hard, hard});
             if (measure_cost) frontiers.push_back(f);
             if (adaptive_length) adaptive.push_back({limits.back(), f, &s.speculative_state});
             if (hard) {
                 growth[b].text.emplace(p.directory.pool(0).histories(), s.histories[0].handle(), f,
                                        f + 1);
-                growth[b].backend.emplace(p.directory.pool(1).histories(), s.histories[1].handle(),
-                                          *s.continuation.metadata.mtp_frontier,
-                                          mtp_history_frontier(f + 1));
+                if (options.mtp())
+                    growth[b].backend.emplace(
+                        p.directory.pool(1).histories(), s.histories[1].handle(),
+                        *s.continuation.metadata.mtp_frontier, mtp_history_frontier(f + 1));
             }
         }
         grant_windows(p.directory, growth, limits);
@@ -237,7 +239,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         tx.round = selection.select(p.shape.length_policy, shape, path, p.plan.decode_routes.get(),
                                     p.cost_model, limits, adaptive, p.shape.max_context);
         if (!tx.round) return {};
-        if (p.definition->options().mtp()) {
+        if (p.shape.draft_tokens) {
             tx.could_speculate.reserve(limits.size());
             for (const auto& row : limits) tx.could_speculate.push_back(row.granted_limit > 0);
         }
@@ -258,13 +260,13 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         }
         Work work;
         auto geometry =
-            options.mtp()
+            p.shape.draft_tokens
                 ? std::make_shared<const SpeculativeExecutionGeometry>(tx.round->geometry(path))
                 : nullptr;
-        if (tx.round->route().mtp_steps) {
-            tx.kind = Kind::Mtp;
-            work.operation =
-                MtpWork{tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
+        if (tx.round->route().width > 1) {
+            tx.kind        = Kind::Speculative;
+            work.operation = SpeculativeWork{
+                tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
         } else {
             ForwardWork ordinary{ForwardKind::Ordinary, SampleKind::NextToken, tx.rows};
             ordinary.shape       = shape;

@@ -22,7 +22,7 @@ public:
 
     void start(runtime::ExecutionRequest<q::ExecutionTypes>&& request) {
         if (q::ExecutionTypes::describe_work(request.work).speculative) {
-            const auto plane = resources.tensor(resources.buffers().mtp->drafts);
+            const auto plane = resources.tensor(resources.buffers().speculative->drafts);
             CUDA_CHECK(cudaMemsetAsync(plane.data, 0xff, plane.bytes(), cuda.stream()));
         }
         RankProgramImpl::start(std::move(request));
@@ -32,7 +32,7 @@ public:
                 q::Commit&& adopted) {
         const auto geometry = q::ExecutionTypes::describe_work(compute->request.work).speculative;
         if (geometry) {
-            const auto plane = resources.tensor(resources.buffers().mtp->drafts);
+            const auto plane = resources.tensor(resources.buffers().speculative->drafts);
             std::vector<TokenId> ids(plane.numel());
             CUDA_CHECK(cudaMemcpy(ids.data(), plane.data, plane.bytes(), cudaMemcpyDeviceToHost));
             for (unsigned d = 0; d < shape.draft_tokens; ++d) {

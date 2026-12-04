@@ -75,6 +75,8 @@ ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
         return resolve_load(reader, std::move(definition), device, {}, rank.ple_placement);
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("rank definition belongs to another artifact");
+    if (definition->config().draft)
+        throw std::invalid_argument("Qwen4 DFlash2 requires a single GPU");
     if (definition->config().text.ple && rank.ple_placement != ple::Placement::Device)
         throw artifact::ArtifactError("distributed Qwen4 requires Device PLE placement");
     auto selection = select_weights(reader, *definition, rank, device);

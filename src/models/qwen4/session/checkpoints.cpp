@@ -296,6 +296,9 @@ runtime::ContextStart Session::start_capture(SequenceHandle h) {
                                                 : s.continuation.metadata.mtp_frontier.value()));
         context::prepare_capture_state(migration, p.directory.states(), s.continuation.image,
                                        reservation.host);
+        if (const auto& group = p.plan.draft_context;
+            group && p.directory.states().device_resident(migration.state_destination().image()))
+            migration.add_state_group(s.continuation.image, group->offset, group->bytes);
         tx.snapshot.emplace(p.directory.states(), s.continuation, std::move(prefixes),
                             std::move(reservation.identity));
         p.submit_context();

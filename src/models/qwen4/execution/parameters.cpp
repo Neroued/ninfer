@@ -13,6 +13,8 @@ public:
         return ops::prepare_linear_weight(inputs);
     }
 
+    Weight weight(WeightId id) const { return native_weight(model_.weight(id).view); }
+
     Tensor tensor(WeightId id) const { return parameter_tensor(model_.weight(id)); }
 
     Tensor hc_norm(WeightId id) const {
@@ -99,6 +101,31 @@ public:
         }
         return out;
     }
+
+    DraftParameters draft(const dflash::Weights& w) const {
+        DraftParameters out{weight(w.token_embedding),
+                            linear({w.feature_projection}),
+                            linear({w.output_head}),
+                            linear({w.selector->hidden_projection}),
+                            tensor(w.context_norm),
+                            tensor(w.final_norm),
+                            weight(w.selector->predecessor_codebook),
+                            weight(w.selector->successor_codebook),
+                            {}};
+        const auto conv = [&](const dflash::DynamicConvWeights& c) {
+            return DynamicConvParameters{tensor(c.base_kernel), linear({c.kernel_projection})};
+        };
+        for (const auto& layer : w.layers) {
+            const auto& a = layer.attention;
+            out.layers.push_back({tensor(layer.input_norm), tensor(layer.post_attention_norm),
+                                  tensor(a.query_norm), tensor(a.key_norm),
+                                  linear({a.query, a.key, a.value}), linear({a.output}),
+                                  linear({layer.mlp.gate, layer.mlp.up}), linear({layer.mlp.down}),
+                                  weight(a.context_key), weight(a.context_value),
+                                  conv(*layer.attention_conv), conv(*layer.mlp_conv)});
+        }
+        return out;
+    }
 private:
     const ModelShard& model_;
     const ModelProfile& profile_;
@@ -134,6 +161,7 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
                          p.final_hc(m.final_hc),
                          p.history(m.layer)};
     }
+    if (w.draft) draft = p.draft(*w.draft);
     if (w.vision) vision = qwen::prepare_vision(model.weight_data(), *w.vision);
 }
 } // namespace ninfer::models::qwen4::execution

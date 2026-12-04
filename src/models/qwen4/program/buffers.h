@@ -32,8 +32,22 @@ struct MtpBufferLayout {
     std::vector<MtpBatchLayout> draft_steps;
     TensorRegion base_conditioning, alignment_conditioning, hidden, sample;
     TensorRegion tail_keys, tail_coordinates, tail_key_offsets, tail_coordinate_offsets;
-    TensorRegion drafts, extents, verify_ids;
     TensorRegion last_columns, active_columns, skip_first, previous_rope, history_base_positions;
+};
+
+struct SpeculativeBufferLayout {
+    TensorRegion drafts, extents, verify_ids;
+};
+
+struct PackedDraftLayout {
+    TensorRegion source_indices, cu_seqlens, seq_lengths, token_to_seq;
+    LayoutRegion ingress;
+};
+
+struct DFlashBufferLayout {
+    TensorRegion features, valid_columns, proposal_rows, ids, positions;
+    TensorRegion candidate_ids, proposal_q, window_count, last_columns;
+    std::optional<PackedDraftLayout> packed;
 };
 
 struct PackedInputLayout {
@@ -59,6 +73,8 @@ struct BufferLayout {
     std::optional<TensorRegion> ple_records;
     std::optional<GdnReplayRecordLayout> gdn_records;
     std::optional<MtpBufferLayout> mtp;
+    std::optional<SpeculativeBufferLayout> speculative;
+    std::optional<DFlashBufferLayout> dflash;
     std::optional<TensorRegion> logits;
     std::optional<TensorRegion> ple_embedding, vocabulary_local, vocabulary_gathered;
     std::optional<TensorRegion> sampled_ids, output_counts;

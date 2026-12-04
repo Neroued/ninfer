@@ -40,7 +40,7 @@ void SessionImpl::finish_result(ComputeResult result) {
                 .capture_ready           = s.capture && s.captures[s.next_capture].frontier == end,
             });
         }
-        if (tx.kind != Kind::Mtp && row.processed != tx.rows[b].ids.size())
+        if (tx.kind != Kind::Speculative && row.processed != tx.rows[b].ids.size())
             throw std::logic_error("Qwen4 result changed its input extent");
     }
     if (generated) {
@@ -231,7 +231,7 @@ CommitResult Session::commit(PendingBatch&& batch,
             if (decision.cancelled || decision.failed) continue;
             const auto count = decision.accepted_tokens;
             s.ledger.prepare_append(count);
-            if (tx.kind == detail::ComputeTransaction::Kind::Mtp) {
+            if (tx.kind == detail::ComputeTransaction::Kind::Speculative) {
                 // Accepted drafts are the licensed output prefix before the correction/bonus.
                 // Main consumed the previous anchor followed by exactly those draft tokens.
                 std::vector<TokenId> inputs(count);
@@ -265,15 +265,18 @@ CommitResult Session::commit(PendingBatch&& batch,
         auto& s              = p.sequence(tx.members[b]);
         const auto& decision = decisions[b];
         auto& row            = result.rows[b];
-        if (batch.decode_ && p.definition->options().mtp()) {
+        if (batch.decode_ && p.shape.draft_tokens) {
             const auto& output = tx.result->rows[b];
             auto* feedback     = p.shape.length_policy == SpeculativeLengthPolicy::Adaptive
                                      ? &s.speculative_state
                                      : nullptr;
+            const auto proposed =
+                output.drafts && p.shape.speculative == SpeculativeBackend::DFlash2
+                    ? tx.round->route().head_columns
+                    : output.drafts;
             speculative::record_speculative_commit(
-                s.speculative, feedback, decision, tx.could_speculate[b], output.drafts,
-                output.drafts, output.accepted_drafts, output.draft_confidences,
-                output.target_top1_probability);
+                s.speculative, feedback, decision, tx.could_speculate[b], proposed, output.drafts,
+                output.accepted_drafts, output.draft_confidences, output.target_top1_probability);
         }
         row.speculative = s.speculative;
 
@@ -282,7 +285,7 @@ CommitResult Session::commit(PendingBatch&& batch,
                                                  : runtime::CommitDisposition::FailedReleased;
         } else {
             p.adopt_commit(s, completed[b],
-                           tx.kind == detail::ComputeTransaction::Kind::Mtp ||
+                           tx.kind == detail::ComputeTransaction::Kind::Speculative ||
                                tx.result->rows[b].processed != 0,
                            false);
             if (tx.kind == detail::ComputeTransaction::Kind::Prefill)

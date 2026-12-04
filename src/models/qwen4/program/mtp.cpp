@@ -127,12 +127,15 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
                                 confidences);
 }
 
-Tensor RankProgramImpl::draft_proposals(std::int32_t batch) {
-    return device_tensor(resources.buffers().mtp->drafts).slice(0, 0, batch).permute({1, 0, 2, 3});
+Tensor RankProgramImpl::draft_proposals(std::int32_t batch, std::int32_t columns) {
+    const auto& drafts = resources.buffers().speculative->drafts;
+    return parameters.mtp
+               ? device_tensor(drafts).slice(0, 0, batch).slice(1, 0, columns).permute({1, 0, 2, 3})
+               : packed_tensor(drafts, {columns, batch});
 }
 
 Tensor RankProgramImpl::draft_output_ids(std::uint32_t step, std::int32_t batch) {
-    return device_tensor(resources.buffers().mtp->drafts)
+    return device_tensor(resources.buffers().speculative->drafts)
         .slice(1, step, 1)
         .slice(0, 0, batch)
         .view({batch});
@@ -372,15 +375,15 @@ void RankProgramImpl::align_packed_mtp() {
         resources.workspace, cuda, parallel ? &*parallel : nullptr);
 }
 
-void RankProgramImpl::accept_forward(std::int32_t batch, std::int32_t width) {
+void RankProgramImpl::accept_mtp(std::int32_t batch, std::int32_t width) {
     const auto& io  = resources.buffers();
-    const auto& mtp = *io.mtp;
+    const auto& spec = *io.speculative;
     auto logits =
         packed_tensor(*io.logits, {dimension(parameters.profile->local.vocabulary), width, batch});
-    auto drafts        = draft_proposals(batch);
+    auto drafts        = draft_proposals(batch, dimension(shape.draft_tokens));
     const auto configs = device_tensor(*io.sampling);
     const auto row     = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
-    auto extents       = row(mtp.extents);
+    auto extents       = row(spec.extents);
     auto positions     = row(io.batch.sampling_positions);
     auto licensed      = packed_tensor(*io.sampled_ids, {width, batch});
     auto counts        = row(*io.output_counts);
@@ -407,7 +410,7 @@ void RankProgramImpl::read_drafts(const execution::BatchView& batch,
 
 void RankProgramImpl::prepare_mtp() {
     auto& f             = *compute;
-    const auto& work    = std::get<MtpWork>(f.request.work.operation);
+    const auto& work    = std::get<SpeculativeWork>(f.request.work.operation);
     const auto& buffers = resources.buffers();
     const auto& frame   = *buffers.mtp;
     const auto batch    = static_cast<std::int32_t>(f.physical.rows);
@@ -420,10 +423,7 @@ void RankProgramImpl::prepare_mtp() {
     f.tokens      = width;
     f.sequence    = false;
     prepare_main_inputs(f.rows, width);
-    const auto row_tensor = [&](const TensorRegion& region) {
-        return device_tensor(region).slice(0, 0, batch);
-    };
-    auto drafts      = draft_proposals(batch);
+
     const auto steps = work.speculative->mtp_steps;
     std::vector<std::uint32_t> visible;
     if (f.graph_route)
@@ -471,8 +471,7 @@ void RankProgramImpl::prepare_mtp() {
     if (!f.graph_route) gpu_timer.end_draft();
     ple_driver.seal(f.ple, round.extents);
     if (!f.graph_route) {
-        ops::prepare_verify_ids(row_tensor(buffers.anchors), drafts, row_tensor(frame.extents),
-                                f.batch.ids, cuda);
+        prepare_verify_ids(f.batch, dimension(shape.draft_tokens));
         if (!ple_driver.requires_handoff() && std::ranges::any_of(f.rows, &WorkRow::constrained))
             read_drafts(f.batch);
         ple_driver.lookup(f.batch, parallel ? &*parallel : nullptr);

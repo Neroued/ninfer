@@ -110,6 +110,8 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
                                              std::span<const BoundWeight> weights,
                                              std::span<const moe::ExpertDescription> experts,
                                              const RankPlan& rank) {
+    if (source.config().draft && rank.size != 1)
+        throw std::invalid_argument("Qwen4 DFlash2 requires a single GPU");
     if (rank.size > 1 && experts.size() != source.expert_banks().size())
         throw std::invalid_argument("Qwen4 local expert descriptions are incomplete");
     auto out                   = std::make_shared<ModelProfile>();
@@ -138,6 +140,40 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
         const auto& m = *w.mtp;
         out->mtp      = {d.linear({m.fc_embedding}), d.linear({m.fc_hidden}), d.linear({m.head}),
                          d.block(m.layer),           d.final_hc(m.final_hc),  d.history(m.layer)};
+    }
+    out->text.feature_slots.assign(out->text.layers.size(), -1);
+    if (w.draft) {
+        const auto& dw           = *w.draft;
+        const auto& dc           = *out->config.draft;
+        const auto& a            = dc.attention;
+        auto& draft              = out->draft.emplace();
+        draft.feature_projection = d.linear({dw.feature_projection});
+        draft.head               = d.linear({dw.output_head});
+        draft.selector           = d.linear({dw.selector->hidden_projection});
+        draft.attention          = {dimension(a.head_dim), dimension(a.num_attention_heads),
+                                    dimension(a.num_key_value_heads)};
+        draft.context            = {dimension(out->config.text.hidden),
+                                    draft.attention.head_dim,
+                                    draft.attention.kv_heads,
+                                    dc.sliding_window.value(),
+                                    d.linear({dw.layers.front().attention.context_key}).qtype,
+                                    dc.rms_norm_eps,
+                                    dc.rope_theta};
+        for (const auto& layer : dw.layers) {
+            const auto& attn = layer.attention;
+            draft.layers.push_back(
+                {d.linear({attn.query, attn.key, attn.value}), d.linear({attn.output}),
+                 d.linear({layer.mlp.gate, layer.mlp.up}), d.linear({layer.mlp.down}),
+                 d.linear({layer.attention_conv->kernel_projection}),
+                 d.linear({layer.mlp_conv->kernel_projection})});
+        }
+        for (std::size_t i = 0; i < dc.target_layer_ids.size(); ++i) {
+            const auto layer = dc.target_layer_ids[i];
+            if (layer + 1 >= out->text.layers.size())
+                throw std::invalid_argument(
+                    "Qwen4 DFlash2 feature capture requires a following attention_hc boundary");
+            out->text.feature_slots.at(layer + 1) = dimension(i);
+        }
     }
     if (w.vision)
         out->vision = qwen::describe_vision(*w.vision,

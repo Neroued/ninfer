@@ -192,14 +192,26 @@ std::uint64_t GdnConfig::conv_channels() const {
 }
 
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
-    if (options.masked_draft() || options.dspark())
-        throw ArtifactError("Qwen4 supports native MTP");
+    if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2())
+        throw ArtifactError("Qwen4 supports MTP and DFlash2 speculation");
     try {
         if (resolve_architecture(directory) != Architecture::Qwen4)
             throw ArtifactError("expected Qwen4 text architecture");
     } catch (const std::invalid_argument& e) { throw ArtifactError(e.what()); }
     Config out{text_config(directory.component("text").config), {}, options.mtp()};
     if (options.vision) out.vision = vision_config(companion(directory, "vision"), out.text.hidden);
+    if (options.dflash2()) {
+        out.draft = dflash::parse_config(directory.component("dflash2"),
+                                         {out.text.hidden, out.text.vocabulary,
+                                          static_cast<std::uint32_t>(out.text.layers.size())},
+                                         true);
+        if (!out.draft->dflash2 || out.draft->full_layer_count() || !out.draft->sliding_window)
+            throw ArtifactError("Qwen4 DFlash2 requires only sliding-window layers");
+        for (const auto layer : out.draft->target_layer_ids)
+            if (layer + 1 >= out.text.layers.size())
+                throw ArtifactError(
+                    "Qwen4 DFlash2 feature capture requires a following attention_hc boundary");
+    }
     if (out.mtp) {
         const auto& m     = companion(directory, "mtp");
         const auto type   = directory.component("text").config.at("model_type");

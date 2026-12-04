@@ -4,6 +4,8 @@
 #include "models/common/weights.h"
 #include "models/qwen4/ple/parameters.h"
 #include "ninfer/ops/moe.h"
+#include "ninfer/ops/attention_geometry.h"
+#include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/gated_residual.h"
 #include "models/common/moe/weights.h"
 
@@ -52,6 +54,7 @@ struct BlockProfile {
 
 struct TextProfile {
     std::vector<BlockProfile> layers;
+    std::vector<int> feature_slots;
     ops::HcFinalMixProfile final_hc;
     std::optional<ops::LinearProfile> ple;
     ops::LinearProfile head;
@@ -68,6 +71,18 @@ struct MtpProfile {
     BlockProfile layer;
     ops::HcFinalMixProfile final_hc;
     MtpHistoryProfile history;
+};
+
+struct DraftLayerProfile {
+    ops::LinearProfile query_key_value, output, gate_up, down;
+    ops::LinearProfile attention_conv, mlp_conv;
+};
+
+struct DraftProfile {
+    ops::LinearProfile feature_projection, head, selector;
+    ops::AttentionHeadGeometry attention;
+    ops::ContextKVMaterializeProfile context;
+    std::vector<DraftLayerProfile> layers;
 };
 
 // Immutable, address-free descriptions of the selected actual representations.
@@ -91,6 +106,7 @@ struct ModelProfile {
     std::uint32_t control_token_limit = 0;
     TextProfile text;
     std::optional<MtpProfile> mtp;
+    std::optional<DraftProfile> draft;
     std::optional<qwen::VisionProfile> vision;
     std::vector<BankLayout> banks;
 };

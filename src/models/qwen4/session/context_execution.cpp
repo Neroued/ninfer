@@ -28,8 +28,8 @@ ResidencyBinding SessionImpl::context_binding(BindOperation& operation) {
         sequence.captures     = operation.request->captures;
         sequence.last_saved   = operation.frontier;
         sequence.resume_phase = Phase::Prefill;
-        if (definition->options().mtp()) {
-            sequence.speculative.backend      = SpeculativeBackend::Mtp;
+        if (shape.draft_tokens) {
+            sequence.speculative.backend      = shape.speculative;
             sequence.speculative.enabled      = true;
             sequence.speculative.draft_window = shape.draft_tokens;
             sequence.speculative.attempted_per_position.resize(shape.draft_tokens);
@@ -95,6 +95,9 @@ void SessionImpl::prepare_binding_resources(context::ContextReservation& reserve
     migration.own_state(*destination);
     if (bind.state_action == StateBindingAction::Root) {
         migration.clear_state();
+    } else if (bind.state_action == StateBindingAction::Fork) {
+        if (const auto& group = plan.draft_context)
+            migration.add_state_group(bind.source_image, group->offset, group->bytes);
     } else if (bind.state_action == StateBindingAction::Restore) {
         auto transfer = states.reserve_host_to_device(bind.source_image, *destination,
                                                       std::move(state_records));

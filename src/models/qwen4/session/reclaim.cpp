@@ -700,6 +700,16 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
                                                 p.shape.prefill_chunk, p.plan.vision_max_features);
             record.recovery_work_cache = value.work;
         }
+        const auto image   = record.snapshot.continuation().image;
+        const auto& states = p.directory.states();
+        if (const auto transfer = p.plan.draft_fork_transfer();
+            transfer && states.device_resident(image) &&
+            (!states.host_resident(image) || states.source_pins(image)) &&
+            std::ranges::none_of(restores[idx], [](const auto& restore) {
+                return restore.image_count &&
+                       restore.direction == runtime::ContextTransferDirection::HostToDevice;
+            }))
+            restores[idx].push_back(*transfer);
         value.restores.push_back({value.placement, std::move(restores[idx]),
                                   record.snapshot.replay_requirements(p.directory)});
         result.push_back(
@@ -806,6 +816,9 @@ runtime::CaptureCostQuote Session::capture_cost(SequenceHandle h, std::uint32_t 
     quote.work = quote.retained->restores.front().transfers;
     for (auto& transfer : quote.work)
         transfer.direction = runtime::ContextTransferDirection::DeviceToHost;
+    if (!host)
+        if (const auto transfer = impl_->plan.draft_fork_transfer())
+            quote.work.push_back(*transfer);
     return quote;
 }
 

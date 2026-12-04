@@ -7,8 +7,7 @@ namespace ninfer::models::qwen4::detail {
 
 SessionImpl::SessionImpl(std::shared_ptr<const ModelDefinition> model, SessionPlan prepared)
     : definition(std::move(model)), plan(std::move(prepared)),
-      cost_model({definition ? definition->options().speculative : SpeculativeBackend::None,
-                  plan.shape.draft_tokens, 1,
+      cost_model({plan.shape.speculative, plan.shape.draft_tokens, 1,
                   definition && definition->config().text.is_moe()
                       ? definition->config().text.moe_ffn().experts
                       : 0,
@@ -233,12 +232,13 @@ WorkRow SessionImpl::work_row(const Sequence& s, std::uint32_t tokens) const {
     row.member     = member(s);
     row.states     = selectors(s);
     row.main_table = directory.pool(0).histories().execution_row(s.histories[0].handle()).handle();
-    if (pool_count() > 1)
+    const auto& m  = s.continuation.metadata;
+    if (pool_count() > 1) {
         row.mtp_table =
             directory.pool(1).histories().execution_row(s.histories[1].handle()).handle();
-    const auto& m         = s.continuation.metadata;
+        row.mtp_frontier = m.mtp_frontier.value();
+    }
     row.main_frontier     = m.main_frontier;
-    row.mtp_frontier      = m.mtp_frontier.value_or(0);
     row.rope_delta        = m.rope_delta;
     row.ple_raw_tail      = m.ple_raw_tail;
     row.retain_sample     = s.request->summary.publish_continuation;

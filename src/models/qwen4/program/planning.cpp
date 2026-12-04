@@ -1,4 +1,6 @@
 #include "models/qwen4/program/planning.h"
+#include "models/qwen4/execution/dflash.h"
+#include "models/qwen4/work.h"
 #include "models/qwen4/ple/placement.h"
 #include "models/qwen4/parallel/plan.h"
 #include "models/qwen4/session/planning.h"
@@ -62,10 +64,13 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
             "execution options differ from selected Qwen4 components or domain");
     if (o.speculative.backend == SpeculativeBackend::None) {
         if (o.speculative.draft_tokens || o.speculative.proposal_head != ProposalHead::Full)
-            throw std::invalid_argument("disabled MTP requires zero drafts and the full head");
-    } else if (o.speculative.backend != SpeculativeBackend::Mtp || !o.speculative.draft_tokens ||
-               o.speculative.draft_tokens > 5)
+            throw std::invalid_argument(
+                "disabled speculation requires zero drafts and the full head");
+    } else if (profile.mtp && (!o.speculative.draft_tokens || o.speculative.draft_tokens > 5)) {
         throw std::invalid_argument("Qwen4 MTP draft count must be in [1,5]");
+    } else if (profile.draft && (!o.speculative.draft_tokens || o.speculative.draft_tokens > 15)) {
+        throw std::invalid_argument("Qwen4 DFlash2 draft count must be in [1,15]");
+    }
     if (o.purpose == EnginePurpose::CausalScoring &&
         (o.max_concurrency != 1 || o.enable_vision ||
          o.speculative.backend != SpeculativeBackend::None))
@@ -75,6 +80,22 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
         throw std::invalid_argument("prefill chunk must be a multiple of 128");
     o.prefill_chunk = std::min(o.prefill_chunk, o.max_context);
     return o;
+}
+
+execution::WorkspacePlan runtime_workspace(const execution::ModelProfile& profile,
+                                           const ExecutionShape& shape, const EngineOptions& o,
+                                           int multiprocessors, const moe::Plan* schedule) {
+    auto workspace =
+        execution::plan_workspace(profile, o, o.prefill_chunk, multiprocessors, schedule);
+    if (profile.draft) {
+        const auto proposal = execution::draft_workspace_capacity(
+            profile, dimension(shape.draft_tokens + 1), dimension(shape.max_concurrency),
+            shape.max_context);
+        const auto context = execution::draft_context_workspace_capacity(profile, shape);
+        workspace.general_bytes = std::max({workspace.general_bytes, proposal, context});
+        workspace.bytes         = std::max(workspace.bytes, workspace.general_bytes);
+    }
+    return workspace;
 }
 
 ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profile,
@@ -90,12 +111,10 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     out.batches     = std::move(batches);
     out.profile     = std::move(profile);
     out.shape       = describe_execution_shape(*out.profile, o);
-    if (out.shape.cuda_graph)
-        out.decode_routes = std::make_shared<const speculative::DecodeGraphRoutes>(
-            *out.batches, o.speculative.backend, out.shape.draft_tokens);
+    out.decode_routes = make_decode_routes(out.shape, *out.batches);
     out.persistent = persistent(*out.profile, o);
-    out.workspace  = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
-                                               device.multiprocessor_count(), schedule);
+    out.workspace  = runtime_workspace(*out.profile, out.shape, o, device.multiprocessor_count(),
+                                       schedule);
     if (out.profile->config.text.ple) {
         auto& ple         = out.ple.emplace();
         ple.max_rows      = o.max_concurrency;
@@ -124,10 +143,10 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
             : context::host_context_capacity(o.context_cache.host_capacity_bytes,
                                              out.persistent.state.images.image_bytes);
     out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
-    if (out.persistent.buffers.mtp && handoff)
+    if (out.persistent.buffers.speculative && handoff)
         out.pinned_ple_handoff_bytes =
             2ULL * o.speculative.draft_tokens * o.max_concurrency * sizeof(TokenId);
-    if (out.persistent.buffers.mtp && !handoff)
+    if (out.persistent.buffers.speculative && !handoff)
         out.pinned_draft_bytes =
             (o.speculative.draft_tokens + 1) * o.max_concurrency * sizeof(TokenId);
     if (out.persistent.buffers.sampled_ids) {
@@ -144,6 +163,12 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
 }
 } // namespace
 
+bool narrow_dflash_targets(const EngineOptions& o) noexcept {
+    return o.use_cuda_graph && o.speculative.backend == SpeculativeBackend::DFlash2 &&
+           o.speculative.draft_tokens >= 4 &&
+           o.speculative.length_policy == SpeculativeLengthPolicy::Adaptive;
+}
+
 ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
                                         const EngineOptions& supplied) {
     const auto o = options(profile, supplied);
@@ -157,7 +182,9 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.use_cuda_graph,
             o.observability.gpu_timing,
             o.speculative.length_policy,
-            o.linear_state_dtype};
+            o.linear_state_dtype,
+            o.speculative.backend,
+            narrow_dflash_targets(o)};
 }
 
 std::size_t ExecutionPlan::device_bytes() const {
@@ -264,14 +291,16 @@ std::optional<ExecutionPlan> plan_execution(
             ((control_owner && NINFER_SHARED_PHYSICAL_MEMORY != 0) ? budget.control_bytes(capacity)
                                                                    : 0);
         if (required > available) return {};
-        const auto geometries =
-            moe::decode_geometries(*out.batches, o.speculative.draft_tokens + 1);
+        auto geometries = moe::decode_geometries(*out.batches, o.speculative.draft_tokens + 1);
+        if (out.shape.narrow_dflash_targets)
+            for (auto rows : out.batches->graph_rows())
+                geometries.push_back(moe::decode_geometry(*out.batches, rows, 4));
         out.moe =
             prototype->resolve(available - required, out.persistent.buffers.batch.max_positions,
                                geometries, o.moe.cpu_workers);
         if (!out.moe) return {};
-        out.workspace = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
-                                                  device.multiprocessor_count(), out.moe.get());
+        out.workspace = runtime_workspace(*out.profile, out.shape, o, device.multiprocessor_count(),
+                                          out.moe.get());
         budget        = capacity_plan(out, o);
     }
     const auto minimum  = budget.minimum_capacity();

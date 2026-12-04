@@ -81,19 +81,7 @@ void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
     const auto sample       = packed_tensor(io.pending_sample, {hidden, width, batch});
     const auto conditioning = packed_tensor(*io.pending_conditioning, {channels, width, batch});
     auto aligned            = packed_tensor(mtp.alignment_conditioning, {channels, k, batch});
-    if (width > 1) {
-        const auto records = resources.main_records(width, batch);
-        resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets,
-                                             accepted, cuda);
-        ops::qsa_tail_extract(
-            resources.states->main_tail(main.source_offsets),
-            {records.keys, records.coordinates, main.base_positions, main.valid_columns}, accepted,
-            resources.states->main_tail(main.destination_offsets), main.live_rows, cuda);
-        if (records.ple.data)
-            ops::ple_state_extract(
-                resources.states->ple(main.source_offsets), {records.ple, main.valid_columns},
-                accepted, resources.states->ple(main.destination_offsets), main.live_rows, cuda);
-    }
+    if (width > 1) fold_main(width, batch, main, accepted);
     const auto tail       = mtp_working_tail(0, batch);
     const auto key_width  = dimension(parameters.profile->config.text.qsa.index_key_width());
     const auto tail_width = dimension(parameters.profile->config.text.qsa.compression - 1);
@@ -137,6 +125,29 @@ void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
         ops::StateColumnScatter{source_keys, active, key_store},
         ops::StateColumnScatter{coordinates, active, destination.first_rope}};
     ops::scatter_state_fields(fields, cuda);
+    update_decode_counts(width, batch, record_counts, count_tokens);
+}
+
+void RankProgramImpl::fold_main(int width, int batch, const execution::BatchView& main,
+                                const Tensor& accepted) {
+    const auto records = resources.main_records(width, batch);
+    resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets, accepted,
+                                         cuda);
+    ops::qsa_tail_extract(
+        resources.states->main_tail(main.source_offsets),
+        {records.keys, records.coordinates, main.base_positions, main.valid_columns}, accepted,
+        resources.states->main_tail(main.destination_offsets), main.live_rows, cuda);
+    if (records.ple.data)
+        ops::ple_state_extract(
+            resources.states->ple(main.source_offsets), {records.ple, main.valid_columns}, accepted,
+            resources.states->ple(main.destination_offsets), main.live_rows, cuda);
+}
+
+void RankProgramImpl::update_decode_counts(int width, int batch,
+                                           const SectionRecorder& record_counts,
+                                           bool count_tokens) {
+    const auto& io = resources.buffers();
+    const auto row = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
     const auto update_counts = [&] {
         auto counts = device_tensor(*io.token_counts);
         ops::increment_token_counts_batch(packed_tensor(*io.sampled_ids, {width, batch}),
@@ -147,6 +158,59 @@ void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
         record_counts(update_counts);
     else if (count_tokens)
         update_counts();
+}
+
+void RankProgramImpl::commit_dflash(const Commit& commit) {
+    const auto& f    = *compute;
+    const auto& io   = resources.buffers();
+    const auto batch = dimension(f.physical.rows);
+    const auto i32   = [&](const TensorRegion& r) {
+        return static_cast<std::int32_t*>(host_tensor(r).data);
+    };
+    auto* accepted      = i32(io.batch.accepted_columns);
+    auto* count_columns = i32(io.batch.count_columns);
+    auto* last          = i32(io.dflash->last_columns);
+    auto* dest = static_cast<std::int64_t*>(host_tensor(io.commit_destination_offsets).data);
+    bool any = false, count_tokens = false;
+    for (int b = 0; b < batch; ++b) {
+        accepted[b] = count_columns[b] = 0;
+        last[b] = dest[b] = -1;
+    }
+    for (std::size_t b = 0; b < f.rows.size(); ++b) {
+        const auto& decision = commit.rows[b];
+        accepted[b]          = dimension(decision.accepted);
+        last[b]              = accepted[b] - 1;
+        dest[b]              = decision.states.at(parameters.profile->local.rank).destination;
+        const auto& sampling = f.rows[b].sampling;
+        if (sampling.presence_penalty || sampling.frequency_penalty) count_columns[b] = accepted[b];
+        any |= accepted[b] != 0;
+        count_tokens |= count_columns[b] != 0;
+    }
+    if (!any) return;
+    copy_bytes_async(io.commit_ingress.bind(resources.persistent()),
+                     resources.ingress().subspan(io.commit_ingress.offset - io.host_region.offset,
+                                                 io.commit_ingress.bytes),
+                     cuda);
+    if (f.graph)
+        graphs->commit(*f.graph_route, false, count_tokens);
+    else
+        execute_dflash_commit(batch, dimension(f.tokens), count_tokens);
+}
+
+void RankProgramImpl::execute_dflash_commit(int batch, int width, bool count_tokens,
+                                            const SectionRecorder& record_counts) {
+    const auto& io = resources.buffers();
+    const auto row = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
+    const auto accepted      = row(io.batch.accepted_columns);
+    auto main                = resources.main_batch(width, batch, shape.max_context);
+    main.destination_offsets = row(io.commit_destination_offsets);
+    if (width > 1) fold_main(width, batch, main, accepted);
+    append_dflash_context(main, accepted, {0, static_cast<std::uint32_t>(width)});
+    const auto sample = packed_tensor(
+        io.pending_sample, {dimension(parameters.profile->config.text.hidden), width, batch});
+    ops::scatter_batch_columns(sample, row(io.dflash->last_columns),
+                               resources.states->sample_hidden(main.destination_offsets), cuda);
+    update_decode_counts(width, batch, record_counts, count_tokens);
 }
 
 } // namespace ninfer::models::qwen4::detail

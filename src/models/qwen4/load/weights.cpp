@@ -110,35 +110,33 @@ TextWeights bind_text(Bindings& b, const TextConfig& c) {
     return out;
 }
 
-MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
-                    ProposalHead proposal_head) {
-    MtpWeights out;
-    out.embedding     = b.parameter("mtp/token_embedding", {c.vocabulary, c.hidden}, {});
-    const auto shared = [&](const artifact::ParameterReference& parameter, WeightId target_id) {
-        const auto& a      = parameter.binding.parts;
-        const auto& target = b.at(target_id).reference.binding.parts;
-        if (!std::equal(a.begin(), a.end(), target.begin(), target.end(),
-                        [](const auto& x, const auto& y) {
-                            return x.object == y.object && x.begin == y.begin && x.end == y.end;
-                        }))
-            throw artifact::ArtifactError("Qwen4 MTP embedding/head must share Main storage");
-    };
-    shared(b.at(out.embedding).reference, main.embedding);
-    shared(b.binder.parameter("mtp/output_head", {c.vocabulary, c.hidden}), main.head);
-    switch (proposal_head) {
+namespace {
+WeightId bind_proposal_head(Bindings& b, const TextConfig& c, WeightId main_head,
+                            const std::string& component, ProposalHead head) {
+    const auto full = component + "/output_head";
+    const auto use  = component + "/final_hidden";
+    require_shared_binding(b.binder.parameter(full, {c.vocabulary, c.hidden}),
+                           b.at(main_head).reference);
+    switch (head) {
     case ProposalHead::Full:
-        out.head = b.parameter("mtp/output_head", {c.vocabulary, c.hidden}, {"mtp/final_hidden"});
-        break;
+        return b.parameter(full, {c.vocabulary, c.hidden}, {use});
     case ProposalHead::Optimized: {
         const auto& proposal = b.binder.reader().directory().component("text").proposal;
         if (!proposal || proposal->indexed)
             throw artifact::ArtifactError("Qwen4 requires a full-vocabulary proposal head");
-        out.head = b.parameter("proposal/head", {c.vocabulary, c.hidden}, {"mtp/final_hidden"});
-        break;
+        return b.parameter("proposal/head", {c.vocabulary, c.hidden}, {use});
     }
-    default:
-        throw artifact::ArtifactError("invalid Qwen4 proposal head selection");
     }
+    throw artifact::ArtifactError("invalid Qwen4 proposal head selection");
+}
+} // namespace
+
+MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
+                    ProposalHead proposal_head) {
+    MtpWeights out;
+    out.embedding = b.parameter("mtp/token_embedding", {c.vocabulary, c.hidden}, {});
+    require_shared_binding(b.at(out.embedding).reference, b.at(main.embedding).reference);
+    out.head           = bind_proposal_head(b, c, main.head, "mtp", proposal_head);
     out.embedding_norm = b.direct("mtp/pre_fc_embedding_norm", {c.hidden});
     out.hidden_norm    = b.direct("mtp/pre_fc_hidden_norm", {c.residual_width()});
     out.fc_embedding =
@@ -147,6 +145,24 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
         b.parameter("mtp/fc_hidden", {c.hidden, c.hidden}, {"mtp/normalized_hidden_streams"});
     out.layer    = block(b, c, "mtp/layers/0/", MixerKind::Qsa);
     out.final_hc = hc(b, c, "mtp/final_hc/", true);
+    return out;
+}
+
+dflash::Weights bind_dflash2(Bindings& b, const Config& config, const TextWeights& main,
+                             ProposalHead head) {
+    const auto& c = config.text;
+    auto out      = dflash::bind_weights(
+        b, *config.draft, {c.hidden, c.vocabulary, static_cast<std::uint32_t>(c.layers.size())},
+        "dflash2");
+    out.token_embedding = b.parameter("dflash2/token_embedding", {c.vocabulary, c.hidden}, {});
+    require_shared_binding(b.at(out.token_embedding).reference, b.at(main.embedding).reference);
+    out.output_head     = bind_proposal_head(b, c, main.head, "dflash2", head);
+    out.output_head_use = b.use(out.output_head, "dflash2/final_hidden");
+    for (const auto& layer : out.layers) {
+        const auto& a = layer.attention;
+        require_shared_binding(b.at(a.context_key).reference, b.at(a.key).reference);
+        require_shared_binding(b.at(a.context_value).reference, b.at(a.value).reference);
+    }
     return out;
 }
 

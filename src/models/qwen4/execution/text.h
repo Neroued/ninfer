@@ -22,6 +22,7 @@ struct TextExecution {
     // A preceding producer may use the same communicator on its own stream.
     const CudaCompletionEvent* first_collective_ready = nullptr;
     Tensor conditioning;
+    Tensor features;
 };
 
 // Activations stay live across the Host PLE handoff. All borrowed views follow the Program's

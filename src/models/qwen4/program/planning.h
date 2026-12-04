@@ -59,6 +59,8 @@ struct ExecutionPlan {
     [[nodiscard]] std::size_t context_capacity() const { return capacity.device_bytes; }
 };
 
+[[nodiscard]] bool narrow_dflash_targets(const EngineOptions&) noexcept;
+
 [[nodiscard]] ExecutionShape describe_execution_shape(const execution::ModelProfile&,
                                                       const EngineOptions&);
 

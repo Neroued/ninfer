@@ -34,6 +34,10 @@ public:
     void capture_append(std::uint32_t slot, const Tensor& ids, std::uint32_t step,
                         CudaExecutionView);
     void append_submitted(ple::Ticket, std::span<const std::uint32_t> extents, std::uint32_t step);
+    void append_device_block(ple::Ticket, const Tensor&, std::span<const std::uint32_t> extents);
+    void capture_append_block(std::uint32_t slot, const Tensor&, CudaExecutionView);
+    void append_block_submitted(ple::Ticket, std::span<const std::uint32_t> extents,
+                                std::uint32_t steps);
     void seal(ple::Ticket, std::span<const std::uint32_t> valid_columns);
     [[nodiscard]] bool input_ready(ple::Ticket);
     // IDs are available once appends have retired, before embedding preparation completes.
@@ -64,18 +68,18 @@ private:
         void reset();
         bool seal_requested = false, sealed = false;
         bool ragged                = false;
-        std::uint32_t append_count = 0, next_append = 0;
+        std::uint32_t append_count = 0, next_append = 0, block_steps = 0;
         bool uploaded = false, acquired = false, consumed = false, cancelled = false;
         std::exception_ptr error;
     };
 
     struct DeviceAppend {
         CudaCompletionEvent produced, copied;
-        std::vector<std::uint8_t> active;
+        std::vector<std::uint8_t> lengths;
         bool pending = false;
 
         DeviceAppend(const DeviceContext& device, std::uint32_t capacity)
-            : produced(device), copied(device), active(capacity) {}
+            : produced(device), copied(device), lengths(capacity) {}
     };
 
     [[nodiscard]] bool matches(const Window&, std::uint32_t, std::uint32_t,
@@ -86,6 +90,8 @@ private:
                                                      bool complete);
     Window& window(ple::Ticket);
     void collect_appends(Window&);
+    void submit_append(Window&, DeviceAppend&, const Tensor&, MemorySpan destination);
+    [[nodiscard]] std::uint32_t appends_per_slot() const noexcept;
     [[nodiscard]] MemorySpan append_destination(std::uint32_t slot, std::uint32_t step,
                                                 std::uint32_t batch);
     void abandon_consumer(Window&);

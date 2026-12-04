@@ -222,6 +222,28 @@ void PleDriver::proposal_submitted(ple::Ticket ticket, std::span<const std::uint
         host()->pipeline->append_submitted(ticket, extents, step);
 }
 
+void PleDriver::append_block(std::optional<ple::Ticket> ticket, const Tensor& ids,
+                             std::span<const std::uint32_t> extents) {
+    if (auto* h = host()) {
+        h->pipeline->append_device_block(ticket.value(), ids, extents);
+        h->pipeline->progress();
+    }
+}
+
+void PleDriver::proposal_block_submitted(ple::Ticket ticket, std::span<const std::uint32_t> extents,
+                                         std::uint32_t steps) {
+    host()->pipeline->append_block_submitted(ticket, extents, steps);
+}
+
+void PleDriver::bind_proposal_block(ProposalCapture& capture, const Tensor& ids) {
+    if (auto* h = host()) {
+        capture.handoff_stream      = h->stream.stream();
+        capture.steps.at(0).handoff = [h, ids](auto slot, auto cuda) {
+            h->pipeline->capture_append_block(slot, ids, cuda);
+        };
+    }
+}
+
 void PleDriver::seal(std::optional<ple::Ticket> ticket, std::span<const std::uint32_t> extents) {
     if (auto* h = host()) {
         auto lengths = std::span(h->lengths).first(extents.size());

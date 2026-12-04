@@ -18,11 +18,15 @@ struct SessionPlan {
 
     std::shared_ptr<const speculative::DecodeGraphRoutes> decode_routes;
     ExecutionPath decode_path = ExecutionPath::Eager;
+    std::optional<LayoutRegion> draft_context;
+
+    [[nodiscard]] std::optional<runtime::ContextTransferRequirement> draft_fork_transfer() const;
 
     bool operator==(const SessionPlan& other) const {
         return decode_path == other.decode_path && shape == other.shape &&
                context == other.context && vision_max_features == other.vision_max_features &&
-               checkpoint_interval == other.checkpoint_interval && batches && other.batches &&
+               checkpoint_interval == other.checkpoint_interval &&
+               draft_context == other.draft_context && batches && other.batches &&
                batches->spec() == other.batches->spec();
     }
 };

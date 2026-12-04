@@ -105,3 +105,9 @@ foreach(mode IN ITEMS ordinary mtp)
   set_tests_properties(ninfer_qwen4_graph_decision_${mode}_real_test PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
 endforeach()
+
+ninfer_add_test(ninfer_qwen4_dflash2_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dflash2_real.cpp"
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen4_dflash2_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")

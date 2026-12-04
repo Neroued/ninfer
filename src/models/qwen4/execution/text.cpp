@@ -142,6 +142,20 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
     const auto& p      = parameters_.text.layers[i];
     const auto& state  = config.layers[i];
     if (needs_attention_mix(i)) mix(p.attention_hc, roots_.attention_injection);
+    if (execution_.features.data) {
+        const auto slot = parameters_.profile->text.feature_slots[i];
+        if (slot >= 0) {
+            const auto width = std::size_t(roots_.input.ne[0]) * sizeof(std::uint16_t);
+            const auto rows  = static_cast<std::size_t>(roots_.input.ne[1]);
+            auto dest        = execution_.features.view({execution_.features.ne[0], roots_.input.ne[1]})
+                            .slice(0, slot * roots_.input.ne[0], roots_.input.ne[0]);
+            const auto pitch      = static_cast<std::size_t>(dest.nb[1]);
+            const auto dest_bytes = (rows - 1) * pitch + width;
+            copy_rows_async({dest.data, dest_bytes, dest.device}, pitch,
+                            {roots_.input.data, roots_.input.bytes(), roots_.input.device},
+                            static_cast<std::size_t>(roots_.input.nb[1]), width, rows, cuda_);
+        }
+    }
     if (const auto* g = std::get_if<GdnParameters>(&p.mixer)) {
         gdn(roots_.input, parameters_.profile->local.gdn, *g, batch_, execution_.states.gdn(),
             state.state_index, update_, config.norm_epsilon, roots_.output, execution_.workspace,

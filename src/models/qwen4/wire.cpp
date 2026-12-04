@@ -168,6 +168,7 @@ namespace {
 void decode_route(Encoder& out, const SpeculativeExecutionGeometry& g) {
     out.u32(g.verify_width);
     out.u32(g.mtp_steps);
+    out.u32(g.head_columns);
     out.u8(static_cast<std::uint8_t>(g.path));
     out.boolean(g.graph_entry.has_value());
     if (g.graph_entry) out.u32(*g.graph_entry);
@@ -182,6 +183,7 @@ decode_route(Decoder& in, PhysicalBatchShape shape, std::uint64_t positions) {
     g->owner_target_tokens = {positions};
     g->verify_width        = in.u32();
     g->mtp_steps           = in.u32();
+    g->head_columns        = in.u32();
     g->path                = static_cast<ExecutionPath>(in.u8());
     if (in.boolean()) g->graph_entry = in.u32();
     return g;
@@ -216,7 +218,7 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
                     for (auto value : v.prefetch->raw_tail) out.i32(value);
                     integers(out, v.prefetch->ids);
                 }
-            } else if constexpr (std::is_same_v<T, MtpWork>) {
+            } else if constexpr (std::is_same_v<T, SpeculativeWork>) {
                 out.u8(2);
                 out.u32(v.shape.rows);
                 out.u32(v.shape.attention_rows);
@@ -273,7 +275,7 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
     }
     case 2: {
         const PhysicalBatchShape shape{in.u32(), in.u32()};
-        MtpWork v{rows(in, rank), integers<std::uint32_t>(in), shape};
+        SpeculativeWork v{rows(in, rank), integers<std::uint32_t>(in), shape};
         std::uint64_t positions = v.rows.size();
         for (auto n : v.draft_extents) positions += n;
         v.speculative  = decode_route(in, shape, positions);

@@ -21,19 +21,24 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
     f.request           = std::move(request);
     f.physical          = work_shape(f.request.work);
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-    const auto* mtp     = std::get_if<MtpWork>(&f.request.work.operation);
-    if (graphs && (mtp || (forward && forward->kind == ForwardKind::Ordinary))) {
-        const auto& geometry = mtp ? mtp->speculative : forward->speculative;
-        f.graph_route        = resources.plan.decode_routes->select_route(
-            f.physical, geometry ? SpeculativeBackend::Mtp : SpeculativeBackend::None,
-            geometry ? geometry->mtp_steps : 0);
+    const auto* proposal = std::get_if<SpeculativeWork>(&f.request.work.operation);
+    if (graphs && (proposal || (forward && forward->kind == ForwardKind::Ordinary))) {
+        const auto& geometry = proposal ? proposal->speculative : forward->speculative;
+        if (geometry) {
+            // The frozen target can be wider than the largest row extent in this round.
+            f.graph_route.emplace(f.physical, geometry->verify_width, geometry->mtp_steps,
+                                  geometry->head_columns, geometry->graph_entry);
+        } else {
+            f.graph_route =
+                resources.plan.decode_routes->select_route(f.physical, shape.speculative, 0);
+        }
     }
     resources.select_batch(f.physical.rows);
     f.retirement = f.request.command;
     std::visit(
         [&](const auto& work) {
             using T = std::decay_t<decltype(work)>;
-            if constexpr (std::is_same_v<T, ForwardWork> || std::is_same_v<T, MtpWork>)
+            if constexpr (std::is_same_v<T, ForwardWork> || std::is_same_v<T, SpeculativeWork>)
                 f.rows = work.rows;
             else if constexpr (std::is_same_v<T, ScoreWork>)
                 f.rows = {&work.row, 1};
@@ -63,10 +68,14 @@ void RankProgramImpl::advance_compute() {
     for (;;) {
         switch (f.phase) {
         case ComputePhase::Prepare:
-            if (std::holds_alternative<MtpWork>(f.request.work.operation))
-                prepare_mtp();
-            else
+            if (std::holds_alternative<SpeculativeWork>(f.request.work.operation)) {
+                if (parameters.draft)
+                    prepare_dflash();
+                else
+                    prepare_mtp();
+            } else {
                 prepare_forward();
+            }
             if (f.phase == ComputePhase::Prepare) return;
             break;
         case ComputePhase::Prefix:
@@ -193,7 +202,10 @@ void RankProgramImpl::finish_result() {
             : nullptr;
     const auto* confidence     = f.verify ? probabilities(*buffers.draft_confidences) : nullptr;
     const std::int32_t* counts = nullptr;
+    std::uint32_t head_columns = 0;
     if (f.verify) {
+        head_columns =
+            std::get<SpeculativeWork>(f.request.work.operation).speculative->head_columns;
         counts = reinterpret_cast<const std::int32_t*>(
             resources.egress()
                 .subspan(buffers.output_counts->region.offset - buffers.sampled_ids->region.offset)
@@ -204,8 +216,10 @@ void RankProgramImpl::finish_result() {
         row.processed = f.verify ? 0 : f.rows[b].ids.size();
         row.drafts    = f.verify ? f.verify->extents[b] : 0;
         if (top1) row.target_top1_probability = top1[b];
-        for (std::uint32_t step = 0; step < row.drafts; ++step)
-            row.draft_confidences.push_back(confidence[step * f.physical.rows + b]);
+        for (std::uint32_t step = 0; step < row.drafts; ++step) {
+            const auto index = head_columns ? b * head_columns + step : step * f.physical.rows + b;
+            row.draft_confidences.push_back(confidence[index]);
+        }
         if (sampled && !f.packed) {
             const auto count = counts ? counts[b] : 1;
             if (count < 1 || static_cast<std::uint32_t>(count) > row.drafts + 1)
@@ -245,10 +259,13 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
     auto& f = *compute;
     gpu_timer.resolve();
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-    if (f.verify || (parameters.mtp && forward && forward->kind == ForwardKind::Ordinary))
-        commit_mtp(commit);
-    else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
-             work && work->sample != SampleKind::None) {
+    if (shape.draft_tokens && (f.verify || (forward && forward->kind == ForwardKind::Ordinary))) {
+        if (parameters.draft)
+            commit_dflash(commit);
+        else
+            commit_mtp(commit);
+    } else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
+               work && work->sample != SampleKind::None) {
         if (work->kind == ForwardKind::Ordinary) {
             // Only published continuations need a sample after the decision consumes logits.
             for (std::size_t i = 0; i < commit.rows.size(); ++i) {

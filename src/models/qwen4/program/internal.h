@@ -8,6 +8,7 @@
 #include "models/qwen4/program/graph_inputs.h"
 #include "models/qwen4/execution/text.h"
 #include "models/qwen4/execution/mtp.h"
+#include "models/qwen4/execution/dflash.h"
 #include "models/common/graph/suite.h"
 #include "models/common/qwen/vision/vision.h"
 #include "models/common/vocabulary.h"
@@ -66,7 +67,7 @@ struct ComputeFrame {
     std::optional<speculative::RoundRoute> graph_route;
     TargetReplay target_replay;
     execution::BatchView batch;
-    Tensor sample, conditioning, previous_conditioning;
+    Tensor sample, conditioning, previous_conditioning, features;
     std::optional<models::vision::EmbeddingView> visual;
     std::optional<runtime::DecisionInput> decision;
     bool decision_requested = false, sequence = false;
@@ -114,6 +115,21 @@ public:
     void advance_context();
     void prepare_forward();
     void prepare_mtp();
+    void prepare_dflash();
+    [[nodiscard]] execution::DFlashRun dflash_run(int batch, ops::ContextBucket, int steps);
+    void dflash_forward(int batch, ops::ContextBucket, int steps,
+                        const execution::DraftSubmit& = {});
+    void accept_dflash(int batch, int width, int steps);
+    [[nodiscard]] Tensor draft_features(const execution::BatchView&);
+    void append_dflash_context(const execution::BatchView&, const Tensor& counts,
+                               ops::ContextKVMaterializeExecutionEnvelope);
+    void append_packed_dflash_context(const PackedPrefill&);
+    void prepare_verify_ids(const execution::BatchView&, int proposal_columns);
+    void commit_dflash(const Commit&);
+    void execute_dflash_commit(int batch, int width, bool count_tokens,
+                               const SectionRecorder& count_record = {});
+    void fold_main(int width, int batch, const execution::BatchView&, const Tensor& accepted);
+    void update_decode_counts(int width, int batch, const SectionRecorder&, bool count_tokens);
     void prepare_main();
     void read_drafts(const execution::BatchView&, const StreamSectionRecorder& readback = {},
                      bool captured = false);
@@ -146,10 +162,11 @@ public:
     void draft_forward(std::uint32_t step, std::int32_t batch, std::uint32_t visible,
                        const execution::QsaSubmit& = {});
     void install_decode(std::int32_t batch);
-    [[nodiscard]] Tensor draft_proposals(std::int32_t batch);
+    [[nodiscard]] Tensor draft_proposals(int batch, int columns);
     [[nodiscard]] Tensor draft_output_ids(std::uint32_t step, std::int32_t batch);
     void sample_forward(std::int32_t batch, bool first_token);
-    void accept_forward(std::int32_t batch, std::int32_t width);
+    void accept_forward(int batch, int width, int proposal_columns);
+    void accept_mtp(int batch, int width);
     [[nodiscard]] Vocabulary vocabulary();
     void copy_sample_result(std::int32_t batch, bool verify, bool first_token = false);
     [[nodiscard]] execution::BatchView mtp_inputs(const MtpBatchLayout&, std::span<const WorkRow>,

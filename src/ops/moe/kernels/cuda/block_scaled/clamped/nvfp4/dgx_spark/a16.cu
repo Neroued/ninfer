@@ -42,7 +42,7 @@ void mma(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& 
                 s.contributions, static_cast<const float*>(routes.coefficients.data), s.routed_sum,
                 p.job_columns(), p.clamp_limit, minimum, maximum_load,
                 Gate ? 0 : p.nvfp4.down_row_window,
-                dispatch);
+                dispatch, nullptr, 0);
             CUDA_CHECK(cudaGetLastError());
         }
     };

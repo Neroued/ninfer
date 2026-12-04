@@ -1,5 +1,6 @@
 #include "ops/suite.h"
 #include "core/buffer.h"
+#include "core/platform.h"
 #include "ninfer/ops/moe.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
@@ -698,11 +699,20 @@ void add_shared320_cases(OpSuite& suite, bool fp8) {
 } // namespace
 } // namespace ninfer::test::moe_block_scaled
 
+#if NINFER_TARGET_RTX5090
+namespace ninfer::test {
+void add_nvfp4_h2048_cases(OpSuite&);
+}
+#endif
+
 int main(int argc, char** argv) {
     using namespace ninfer;
     using namespace ninfer::test;
     using namespace ninfer::test::moe_block_scaled;
     OpSuite suite;
+#if NINFER_TARGET_RTX5090
+    add_nvfp4_h2048_cases(suite);
+#endif
     for (bool fp8 : {false, true}) {
         add_shared320_cases(suite, fp8);
         const std::string format = fp8 ? "fp8" : "nvfp4";

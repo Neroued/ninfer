@@ -60,6 +60,11 @@ ninfer_add_op_test(ninfer_moe_block_scaled_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_block_scaled.cpp"
   LIBRARIES ninfer_ops)
 
+if(NINFER_TARGET STREQUAL "rtx5090")
+  target_sources(ninfer_moe_block_scaled_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_h2048.cpp")
+endif()
+
 ninfer_add_op_test(ninfer_moe_ep_test
   PROCESSORS 2 COST 100
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ep.cpp"

@@ -597,7 +597,7 @@ void launch_a16(const Tensor& x, const CudaSwiGLUExperts& w, const ExpertRoutes&
     kernel<<<blocks, S::threads, bytes, execution.stream()>>>(
         static_cast<const __nv_bfloat16*>(x.data), Gate ? w.bank.gate_up : w.bank.down, s.groups,
         s.a16_product, nullptr, static_cast<const float*>(routes.coefficients.data), s.routed_sum,
-        job_columns, activation, minimum, maximum, 0, clamped::Nvfp4A16Dispatch{});
+        job_columns, activation, minimum, maximum, 0, clamped::Nvfp4A16Dispatch{}, nullptr, 0);
 }
 
 template <bool Gate, int Columns>

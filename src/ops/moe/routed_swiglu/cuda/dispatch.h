@@ -20,7 +20,8 @@ enum class Implementation {
     BlockScaled,
     ClampedBlockScaled,
     SoftcapNvfp4,
-    SoftcapMxfp8
+    SoftcapMxfp8,
+    Nvfp4H2048
 };
 
 struct Plan {

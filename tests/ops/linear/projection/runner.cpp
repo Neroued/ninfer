@@ -544,18 +544,20 @@ void add_shape(Suite& suite, QType format, ActivationRecipe recipe, WeightGenera
     });
 }
 
-void add_workspace_cases(Suite& suite, QType format, int n, int k) {
+void add_workspace_cases(Suite& suite, QType format, int n, int k, int max_tokens) {
     auto test     = linear_suite::make_case(linear_suite::format_name(format), n, k, 0,
                                             ops::LinearPolicy::A16Only, linear_suite::Execution::Eager,
                                             "workspace-intervals");
     test.policies = 7;
-    suite.add(std::move(test), [=] { return verify_workspace_envelopes(format, n, k); });
+    suite.add(std::move(test),
+              [=] { return verify_workspace_envelopes(format, n, k, max_tokens); });
 }
 
-int verify_workspace_envelopes(QType qtype, std::int32_t n, std::int32_t k) {
+int verify_workspace_envelopes(QType qtype, std::int32_t n, std::int32_t k, int max_tokens) {
     int failures = 0;
     std::vector<std::pair<int, int>> intervals{{1, 4},  {2, 4},    {1, 128},
-                                               {9, 25}, {24, 129}, {1, 2048}};
+                                               {9, 25}, {24, 129}, {1, max_tokens}};
+    intervals.reserve(16);
     if (qtype == QType::NVFP4) intervals.emplace_back(1, 4097);
     const bool block_tail = qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 && n == 4096 && k == 16384;
     if (block_tail) {
@@ -574,16 +576,20 @@ int verify_workspace_envelopes(QType qtype, std::int32_t n, std::int32_t k) {
         for (auto [first, last] : intervals) {
             const auto capacity =
                 ops::linear_workspace_capacity_bytes(qtype, n, k, policy, first, last);
-            std::size_t interval_peak = 0;
+            std::size_t interval_peak = 0, previous = 0;
             for (int t = first;; ++t) {
+                const auto prefix =
+                    ops::linear_workspace_capacity_bytes(qtype, n, k, policy, first, t);
                 const auto point = ops::linear_workspace_capacity_bytes(qtype, n, k, policy, t, t);
                 interval_peak    = std::max(interval_peak, point);
-                if (point > capacity) {
+                if (prefix < previous || prefix < interval_peak || prefix > capacity) {
                     std::cerr << "Linear workspace interval [" << first << ',' << last
-                              << "] cannot cover T=" << t << " for [" << n << ',' << k << "]\n";
+                              << "] has an invalid prefix ending at T=" << t << " for [" << n << ','
+                              << k << "]\n";
                     ++failures;
                     break;
                 }
+                previous = prefix;
                 if (t == last) break;
             }
             observed_peak = std::max(observed_peak, interval_peak);

@@ -391,15 +391,25 @@ int run(const Profile& profile, std::span<const Invocation> calls) {
                                       prepared, profile.outputs, first, last);
         };
         if (call.workspace_intervals) {
-            for (auto [first, last] : {std::pair{1, 48}, std::pair{1, 128}, std::pair{33, 129},
-                                       std::pair{513, 1025}, std::pair{1, 4097}}) {
+            for (auto [first, last] : {std::pair{1, 48}, std::pair{33, 129}, std::pair{513, 1025},
+                                       std::pair{1793, 2816}, std::pair{1, 4609}}) {
                 const auto capacity = workspace_capacity(first, last);
                 if (profile.zero_workspace && capacity != 0) {
                     std::cerr << call.id << ": expected zero workspace capacity\n";
                     ++failures;
                 }
-                for (int t = first; t <= last; ++t)
-                    if (workspace_capacity(t, t) > capacity) ++failures;
+                std::size_t previous = 0, point_peak = 0;
+                for (int t = first; t <= last; ++t) {
+                    const auto prefix = workspace_capacity(first, t);
+                    point_peak        = std::max(point_peak, workspace_capacity(t, t));
+                    if (prefix < previous || prefix < point_peak || prefix > capacity) {
+                        std::cerr << call.id << ": invalid workspace prefix ending at T=" << t
+                                  << '\n';
+                        ++failures;
+                        break;
+                    }
+                    previous = prefix;
+                }
             }
             continue;
         }

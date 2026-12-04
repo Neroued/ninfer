@@ -38,6 +38,7 @@ enum class Profile {
     Q8D5120,
     Q8D2048,
     Fp8D5120,
+    Fp8D2048,
 };
 
 struct ProfileSpec {
@@ -62,6 +63,8 @@ constexpr ProfileSpec profile_spec(Profile profile) {
         return {"q8-d2048", QType::Q8_G32_FP16, 2048, 32};
     case Profile::Fp8D5120:
         return {"fp8-d5120", QType::FP8_E4M3FN_ROW_BF16, 5120, 5120};
+    case Profile::Fp8D2048:
+        return {"fp8-d2048", QType::FP8_E4M3FN_ROW_BF16, 2048, 2048};
     }
     throw std::logic_error("unknown embedding profile");
 }
@@ -73,8 +76,9 @@ Profile parse_profile(const char* raw) {
     if (!std::strcmp(raw, "q8-d5120")) return Profile::Q8D5120;
     if (!std::strcmp(raw, "q8-d2048")) return Profile::Q8D2048;
     if (!std::strcmp(raw, "fp8-d5120")) return Profile::Fp8D5120;
-    throw std::invalid_argument(
-        "--format must be bf16-d2560, bf16-d4096, q6-d5120, q8-d5120, q8-d2048, or fp8-d5120");
+    if (!std::strcmp(raw, "fp8-d2048")) return Profile::Fp8D2048;
+    throw std::invalid_argument("--format must be bf16-d2560, bf16-d4096, q6-d5120, q8-d5120, "
+                                "q8-d2048, fp8-d5120, or fp8-d2048");
 }
 
 std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) {
@@ -263,7 +267,7 @@ Options parse_options(int argc, char** argv) {
         if (arg == "--help") {
             std::puts(
                 "usage: ninfer_embedding_bench [--format "
-                "bf16-d2560|bf16-d4096|q6-d5120|q8-d5120|q8-d2048|fp8-d5120] "
+                "bf16-d2560|bf16-d4096|q6-d5120|q8-d5120|q8-d2048|fp8-d5120|fp8-d2048] "
                 "[--tokens T,...] [--id-pattern normal|repeated|masked] [--block-width 2..16] "
                 "[--execution "
                 "eager|graph] [--cache cold|warm] [--graph-calls 1..64] [--warmup N] [--repeat N] "

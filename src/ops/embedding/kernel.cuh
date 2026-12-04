@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/numeric/math.h"
+#include "ops/common/numeric/convert.cuh"
 #include "ops/common/quant/integer.cuh"
 #include "ops/common/quant/fp8.cuh"
 
@@ -19,6 +20,53 @@ inline constexpr std::int32_t kEmbedGatherQ8Group          = common::Q8RowSplitS
 inline constexpr std::int32_t kEmbedGatherQ8D              = 2048;
 inline constexpr std::int32_t kEmbedGatherQ8Groups         = kEmbedGatherQ8D / kEmbedGatherQ8Group;
 inline constexpr std::int32_t kEmbedGatherFp8D             = 5120;
+inline constexpr std::int32_t kEmbedGatherFp8D2048         = 2048;
+inline constexpr std::int32_t kEmbedGatherFp8Vocab         = 248320;
+
+__device__ __forceinline__ unsigned fp8_scaled_pair(unsigned codes, float scale) {
+    const auto decoded = common::fp8_code2_to_float2(static_cast<std::uint16_t>(codes));
+    return common::pack_bf16x2(decoded.x * scale, decoded.y * scale);
+}
+
+inline constexpr int kFp8D2048Vectors = kEmbedGatherFp8D2048 / 16;
+template <int BlocksPerToken>
+inline constexpr int kFp8D2048Threads = kFp8D2048Vectors / BlocksPerToken;
+
+template <int BlocksPerToken, bool VectorStores>
+__launch_bounds__(kFp8D2048Threads<BlocksPerToken>) __global__
+    void embed_gather_fp8_d2048_kernel(const std::int32_t* ids, const uint4* codes,
+                                       const __nv_bfloat16* scales, void* out) {
+    constexpr int kVectors = kFp8D2048Vectors;
+    constexpr int kThreads = kFp8D2048Threads<BlocksPerToken>;
+    static_assert(kVectors % BlocksPerToken == 0 && kThreads % 32 == 0);
+    const auto token = blockIdx.x / BlocksPerToken;
+    const int vector = blockIdx.x % BlocksPerToken * kThreads + threadIdx.x;
+    const int row    = ids[token];
+    float scale      = 0.0f;
+    if ((threadIdx.x & 31) == 0) scale = __bfloat162float(scales[row]);
+    scale              = __shfl_sync(0xffffffff, scale, 0);
+    const uint4 packed = codes[std::int64_t{row} * kVectors + vector];
+    const uint4 low{fp8_scaled_pair(packed.x, scale), fp8_scaled_pair(packed.x >> 16, scale),
+                    fp8_scaled_pair(packed.y, scale), fp8_scaled_pair(packed.y >> 16, scale)};
+    const uint4 high{fp8_scaled_pair(packed.z, scale), fp8_scaled_pair(packed.z >> 16, scale),
+                     fp8_scaled_pair(packed.w, scale), fp8_scaled_pair(packed.w >> 16, scale)};
+    const auto offset = std::int64_t{token} * kVectors + vector;
+    if constexpr (VectorStores) {
+        auto* dst = static_cast<uint4*>(out) + 2 * offset;
+        dst[0]    = low;
+        dst[1]    = high;
+    } else {
+        auto* dst = static_cast<unsigned*>(out) + 8 * offset;
+        dst[0]    = low.x;
+        dst[1]    = low.y;
+        dst[2]    = low.z;
+        dst[3]    = low.w;
+        dst[4]    = high.x;
+        dst[5]    = high.y;
+        dst[6]    = high.z;
+        dst[7]    = high.w;
+    }
+}
 
 template <int BlocksPerToken, int Threads>
 __launch_bounds__(Threads) __global__

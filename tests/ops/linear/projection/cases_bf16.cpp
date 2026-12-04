@@ -678,6 +678,8 @@ void run_bf16(Suite& suite) {
     run_inkling_bf16_projection(suite, 2304, 3072,
                                 {1, 8, 16, 24, 64, 72, 128, 192, 256, 384, 576, 768, 1152, 1280});
     run_inkling_bf16_projection(suite, 200064, 2304, {1, 8, 16, 32, 64, 128, 640});
+    run_inkling_bf16_projection(suite, 10240, 2048,
+                                {1, 16, 32, 64, 96, 128, 160, 192, 256, 288, 320});
     run_inkling_bf16_projection(
         suite, 2304, 9216,
         {1, 16, 32, 64, 72, 80, 96, 192, 256, 384, 576, 768, 1152, 1280, 1728, 3072});

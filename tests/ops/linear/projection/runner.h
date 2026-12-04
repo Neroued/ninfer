@@ -65,10 +65,10 @@ void cpu_linear_gemm_fp64(const float* weight, const float* activation, double* 
 
 void add_shape(Suite& suite, QType format, ActivationRecipe recipe, WeightGenerator generator,
                const ShapeCase& shape);
-void add_workspace_cases(Suite& suite, QType format, int n, int k);
+void add_workspace_cases(Suite& suite, QType format, int n, int k, int max_tokens = 2048);
 
 // A declared token interval must reserve enough space for every public point it contains.
-int verify_workspace_envelopes(QType qtype, std::int32_t n, std::int32_t k);
+int verify_workspace_envelopes(QType qtype, std::int32_t n, std::int32_t k, int max_tokens = 2048);
 
 void add_bf16_cases(Suite& suite);
 void add_q4_cases(Suite& suite);

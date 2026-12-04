@@ -60,6 +60,7 @@ namespace ninfer::ops::detail {
 [[nodiscard]] Bf16Launch select_bf16_n1024_k2304(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n768_k2304(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n8576_k2304(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n10240_k2048(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n6528_k2304(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n5120_k2304(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n2048_k2304(std::int32_t tokens);

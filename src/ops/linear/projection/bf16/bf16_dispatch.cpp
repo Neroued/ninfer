@@ -17,6 +17,7 @@ constexpr std::array kShapes{
     ShapeEntry{1024, 2304, select_bf16_n1024_k2304},
     ShapeEntry{768, 2304, select_bf16_n768_k2304},
     ShapeEntry{8576, 2304, select_bf16_n8576_k2304},
+    ShapeEntry{10240, 2048, select_bf16_n10240_k2048},
     ShapeEntry{6528, 2304, select_bf16_n6528_k2304},
     ShapeEntry{5120, 2304, select_bf16_n5120_k2304},
     ShapeEntry{2048, 2304, select_bf16_n2048_k2304},

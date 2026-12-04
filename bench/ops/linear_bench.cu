@@ -552,7 +552,26 @@ std::string join_labels(const std::vector<std::string>& labels) {
     return out;
 }
 
-double registered_tensor_peak_tflops(const BenchPoint& point, const char*& profile) {
+double registered_tensor_peak_tflops(const BenchPoint& point, const char*& profile,
+                                     [[maybe_unused]] std::size_t workspace_bytes) {
+#if NINFER_TARGET_RTX5090
+    if (point.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        ((point.n == 2048 && (point.k == 2048 || point.k == 4096) && point.t > 1) ||
+         (point.n == 248320 && point.k == 2048))) {
+        if (workspace_bytes != 0) {
+            profile = "MXFP8_F32ACC";
+            return bench::kRoofline.mxfp8_f32_tflops;
+        }
+        profile = "BF16_F32ACC";
+        return bench::kRoofline.bf16_f32_tflops;
+    }
+    if (point.k == 2048 && point.t > 1 &&
+        ((point.qtype == QType::Q4_G64_FP16 && point.n == 248320) ||
+         (point.qtype == QType::BF16 && point.n == 10240))) {
+        profile = "BF16_F32ACC";
+        return bench::kRoofline.bf16_f32_tflops;
+    }
+#endif
     if (point.qtype == QType::MXFP8) {
         const auto compute =
             ops::detail::select_mxfp8_linear_route(point.n, point.k, point.t, point.policy).compute;
@@ -804,7 +823,8 @@ Result make_result(const BenchPoint& point, const LinearBenchWeight& weight,
     result.dram_spec_pct      = result.effective_gbs / bench::kRoofline.memory_gbs * 100.0;
     result.sustained_read_pct = result.effective_gbs / bench::kRoofline.sustained_read_gbs * 100.0;
     result.useful_tflops      = useful_flops / seconds / 1.0e12;
-    result.tensor_peak_tflops = registered_tensor_peak_tflops(point, result.tensor_profile);
+    result.tensor_peak_tflops = registered_tensor_peak_tflops(point, result.tensor_profile,
+                                                              result.workspace_capacity_bytes);
     if (std::isfinite(result.tensor_peak_tflops)) {
         result.tensor_peak_pct  = result.useful_tflops / result.tensor_peak_tflops * 100.0;
         result.compute_floor_us = useful_flops / (result.tensor_peak_tflops * 1.0e6);

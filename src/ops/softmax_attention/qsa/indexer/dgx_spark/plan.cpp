@@ -1,10 +1,17 @@
 #include "ops/softmax_attention/qsa/indexer/plan.h"
 
 namespace ninfer::ops::detail::qsa {
-int indexer_window_capacity(int) { return kIndexerMaxWindowQueries; }
+int indexer_workspace_breakpoint(int, ContextBucket) { return 0; }
+
+IndexerPlan select_indexer_plan(int tokens, int batch, ContextBucket bucket) {
+    const int width   = std::max(1, kIndexerMaxWindowQueries / batch);
+    const int columns = context_bucket_tokens(bucket) / 4;
+    const int parts   = columns <= kIndexerSelected ? 0 : std::max(1, columns / kIndexerPartition);
+    return {width, std::min(tokens, width) * batch, columns, parts, batch, false, 3};
+}
 
 IndexerWindowPlan select_indexer_window(IndexerPlan plan, int width, int batch, int sms,
-                                        bool tma_cache) {
+                                        bool tma_cache, int) {
     const int slots = width * batch;
     if (plan.partitions == 0) return {0, 0, indexer_workers(2, sms, slots)};
     const int tile            = width <= 4    ? 4

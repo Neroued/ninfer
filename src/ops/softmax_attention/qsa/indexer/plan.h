@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/layout.h"
+#include "core/platform.h"
 #include "ops/softmax_attention/qsa/indexer/arguments.h"
 #include "ninfer/ops/qsa.h"
 
@@ -13,19 +14,20 @@ namespace ninfer::ops::detail::qsa {
 
 inline constexpr int kIndexerPartition = 4096;
 
+inline constexpr auto kIndexerLastBucket =
+    NINFER_TARGET_RTX5090 ? ContextBucket::M1 : ContextBucket::K256;
+
 struct IndexerPlan {
     int window_tokens, window_queries, columns, partitions;
+    int window_batch;
+    bool partition_scores_on_chip;
+    int patch_nodes;
 };
 
-int indexer_window_capacity(int batch);
+IndexerPlan select_indexer_plan(int tokens, int batch, ContextBucket bucket);
 
-inline IndexerPlan select_indexer_plan(int tokens, int batch, ContextBucket bucket) {
-    const int window_tokens = std::max(1, indexer_window_capacity(batch) / batch);
-    const int columns       = context_bucket_tokens(bucket) / 4;
-    const int partitions =
-        columns <= kIndexerSelected ? 0 : std::max(1, columns / kIndexerPartition);
-    return {window_tokens, std::min(tokens, window_tokens) * batch, columns, partitions};
-}
+// Last width before a target may switch to a smaller scratch layout (zero if monotone).
+int indexer_workspace_breakpoint(int batch, ContextBucket bucket);
 
 inline int indexer_workers(int waves, int sms, std::int64_t tasks) {
     return static_cast<int>(std::clamp<std::int64_t>(std::min(std::int64_t(waves) * sms, tasks), 1,
@@ -43,7 +45,8 @@ struct IndexerWindowPlan {
 };
 
 IndexerWindowPlan select_indexer_window(IndexerPlan plan, int width, int batch, int sms,
-                                        bool tma_cache);
+                                        bool tma_cache,
+                                        int max_query_span = std::numeric_limits<int>::max());
 
 template <class Arguments, class Launch>
 void for_each_indexer_window(Arguments input, IndexerPlan plan, Launch&& launch) {
@@ -66,7 +69,7 @@ single_segment_indexer_window(const RaggedIndexerArguments& a,
     const auto segment       = after - offsets.begin() - 1;
     const std::int64_t first = offsets[segment];
     IndexerArguments row     = a;
-    row.query += first * 512;
+    row.query += first * kIndexHeads * kIndexHeadDim;
     row.positions += first;
     row.valid += segment;
     row.table_rows += segment;
@@ -90,7 +93,8 @@ template <class Allocator>
 IndexerWorkspace allocate_indexer_workspace(Allocator& allocator, IndexerPlan plan) {
     IndexerWorkspace out;
     if (plan.partitions == 0) return out;
-    out.scores = allocator.alloc(DType::FP32, {plan.columns, plan.window_queries}, 256);
+    if (!plan.partition_scores_on_chip)
+        out.scores = allocator.alloc(DType::FP32, {plan.columns, plan.window_queries}, 256);
     if (plan.partitions > 1)
         out.candidates = allocator.alloc(
             DType::I64, {kIndexerSelected, plan.partitions, plan.window_queries}, 256);

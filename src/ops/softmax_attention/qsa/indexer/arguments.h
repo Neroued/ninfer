@@ -7,8 +7,14 @@
 namespace ninfer::ops::detail::qsa {
 
 inline constexpr int kIndexerMaxWindowQueries = 128;
+inline constexpr int kIndexHeads              = 4;
+inline constexpr int kIndexHeadDim            = 128;
 inline constexpr int kIndexerSelected         = 512;
 inline constexpr int kIndexerKeyTile          = 64;
+
+// Keep each key stage within 16 KiB for both 128- and 256-element heads.
+template <int IndexHeadDim>
+inline constexpr int kIndexerStageKeys = 8192 / IndexHeadDim;
 
 struct IndexerArguments {
     static constexpr bool ragged = false;
@@ -21,11 +27,13 @@ struct IndexerArguments {
     std::int32_t *ids, *counts;
     int tokens, batch, begin, width, columns, partitions;
 
-    __device__ std::int64_t column(int slot) const {
+    template <class Slot>
+    __device__ std::int64_t column(Slot slot) const {
         return begin + slot % width + std::int64_t(slot / width) * tokens;
     }
 
-    __device__ int visible(int slot) const {
+    template <class Slot>
+    __device__ int visible(Slot slot) const {
         const int t = begin + slot % width, b = slot / width;
         return t < valid[b] ? (positions[t + std::int64_t(b) * tokens] + 1) / 4 : 0;
     }
@@ -34,7 +42,7 @@ struct IndexerArguments {
         auto group        = *this;
         const auto column = std::int64_t(first) * tokens;
         const auto slot   = std::int64_t(first) * width;
-        group.query += column * 512;
+        group.query += column * kIndexHeads * kIndexHeadDim;
         group.positions += column;
         group.valid += first;
         group.table_rows += first;
@@ -59,9 +67,15 @@ struct RaggedIndexerArguments : IndexerArguments {
     int segments;
     static constexpr bool ragged = true;
 
-    __device__ std::int64_t column(int slot) const { return begin + slot; }
+    template <class Slot>
+    __device__ std::int64_t column(Slot slot) const {
+        return begin + slot;
+    }
 
-    __device__ int visible(int slot) const { return (positions[column(slot)] + 1) / 4; }
+    template <class Slot>
+    __device__ int visible(Slot slot) const {
+        return (positions[column(slot)] + 1) / 4;
+    }
 };
 
 template <class Arguments>

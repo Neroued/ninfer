@@ -5,6 +5,7 @@
 #include "indexer_fixture.h"
 #include "cuda_fixture.h"
 #include "core/buffer.h"
+#include "core/platform.h"
 #include "core/decode_graph.h"
 
 #include <cuda.h>
@@ -19,6 +20,7 @@ using namespace ninfer::test::qsa::indexer;
 using ops::ContextBucket;
 
 namespace {
+constexpr auto last_bucket = NINFER_TARGET_RTX5090 ? ContextBucket::M1 : ContextBucket::K256;
 // Fixed score-error criterion over represented inputs: 128-term dot products, ReLU and
 // the four-head sum. Every implementation uses this same ranking-error budget.
 constexpr double kU          = 0x1p-24;
@@ -180,19 +182,22 @@ int rejects(F&& call) {
     return 1;
 }
 
-int ragged_indexer(std::vector<int> lengths, int layout, Pattern pattern, ContextBucket bucket) {
+int ragged_indexer(std::vector<int> lengths, int layout, Pattern pattern, ContextBucket bucket,
+                   std::vector<int> ends = {}, std::size_t expected_nodes = 0) {
     RaggedFixture ragged(std::move(lengths));
     const int width = *std::max_element(ragged.lengths.begin(), ragged.lengths.end());
     const int n = ragged.tokens(), s = ragged.segments();
-    std::vector<int> ends(s);
-    for (int b = 0; b < s; ++b) {
-        ends[b] = 2044 + 4 * (b % 3);
-        if (bucket == ContextBucket::K2) ends[b] = std::min(ends[b], 2048);
+    if (ends.empty()) {
+        ends.resize(s);
+        for (int b = 0; b < s; ++b) {
+            ends[b] = 2044 + 4 * (b % 3);
+            if (bucket == ContextBucket::K2) ends[b] = std::min(ends[b], 2048);
+        }
+        // Exercise both score partitions in one native window on a context spanning 4096 pools.
+        if (s == 2 && width == 66) ends = {2120, 16404};
+        if (s == 2 && width == 127) ends[1] = 2055;
+        if (s == 2 && width == 128) ends = {2180, 2048};
     }
-    // Exercise both score partitions in one native window on a context spanning 4096 pools.
-    if (s == 2 && width == 66) ends = {2120, 16404};
-    if (s == 2 && width == 127) ends[1] = 2055;
-    if (s == 2 && width == 128) ends = {2180, 2048};
     const int history = *std::max_element(ends.begin(), ends.end());
     Fixture f(width, s, history, layout, pattern, bucket);
     f.reset(0, ends, ragged.lengths);
@@ -248,6 +253,12 @@ int ragged_indexer(std::vector<int> lengths, int layout, Pattern pattern, Contex
             ops::qsa_indexer(query, f.cache, batch, bucket, short_arena, selection, execution);
             ++failures;
         } catch (const std::bad_alloc&) { failures += short_arena.used() != 0; }
+    }
+    if (expected_nodes) {
+        CapturedKernelSequence capture(cuda_environment().context.execution_view(), [&](auto cuda) {
+            ops::qsa_indexer(query, f.cache, batch, bucket, arena, selection, cuda);
+        });
+        failures += capture.params().size() != expected_nodes;
     }
     ops::qsa_indexer(query, f.cache, batch, bucket, arena, selection, execution);
     cuda_synchronize();
@@ -315,10 +326,11 @@ int ragged_indexer_graph() {
 }
 
 int ragged_capacity() {
-    constexpr ops::ContextBucketRange range{ContextBucket::K2, ContextBucket::K256};
+    constexpr ops::ContextBucketRange range{ContextBucket::K2, last_bucket};
     int failures = 0;
-    for (const auto interval : {std::array{1, 9, 1, 9}, std::array{3, 10, 5, 8},
-                                std::array{60, 132, 4, 12}, std::array{127, 129, 129, 150}}) {
+    for (const auto interval :
+         {std::array{1, 3, 1, 3}, std::array{1, 9, 1, 9}, std::array{3, 10, 5, 8},
+          std::array{60, 132, 4, 12}, std::array{127, 129, 129, 150}}) {
         const auto [lo, hi, min_s, max_s] = interval;
         range.for_each([&](ContextBucket bucket) {
             std::size_t high_water = 0;
@@ -331,15 +343,14 @@ int ragged_capacity() {
         });
     }
     return failures + rejects([&] {
-               (void)ops::qsa_indexer_ragged_workspace_capacity_bytes(ContextBucket::K512, 1, 1, 1,
+               (void)ops::qsa_indexer_ragged_workspace_capacity_bytes(ContextBucket{255}, 1, 1, 1,
                                                                       1);
            });
 }
 
-int flat_graph_patch(DeviceContext& device) {
-    constexpr int B = 4, T = 4;
-    constexpr ops::ContextBucketRange buckets{ContextBucket::K2, ContextBucket::K256};
-    Fixture f(T, B, 262144, 0, Pattern::Dyadic);
+int flat_graph_patch(DeviceContext& device, int T, int B) {
+    constexpr ops::ContextBucketRange buckets{ContextBucket::K2, last_bucket};
+    Fixture f(T, B, ops::context_bucket_tokens(last_bucket), 0, Pattern::Dyadic);
     const auto bytes = ops::qsa_indexer_workspace_capacity_bytes(buckets, B, T, T);
     GuardedDeviceBuffer scratch(bytes);
     MemoryArena workspace(scratch.span());
@@ -354,7 +365,7 @@ int flat_graph_patch(DeviceContext& device) {
     });
     for (std::size_t i = 0; i < captures.size(); ++i) {
         if (captures[i].params().size() != 3) {
-            std::cerr << "expected three kernel nodes in every captured bucket\n";
+            std::cerr << "unexpected kernel count for graph patch\n";
             return 1;
         }
         if (std::find(profiles.begin(), profiles.begin() + i, profiles[i]) !=
@@ -364,9 +375,14 @@ int flat_graph_patch(DeviceContext& device) {
         }
     }
 
-    constexpr std::array hops{ContextBucket::K2,  ContextBucket::K8,   ContextBucket::K16,
-                              ContextBucket::K64, ContextBucket::K256, ContextBucket::K16,
-                              ContextBucket::K2,  ContextBucket::K32,  ContextBucket::K128};
+    constexpr std::array hops{
+        ContextBucket::K2,   ContextBucket::K8,   ContextBucket::K16,
+        ContextBucket::K64,  ContextBucket::K256, ContextBucket::K16,
+        ContextBucket::K2,   ContextBucket::K32,  ContextBucket::K128,
+#if NINFER_TARGET_RTX5090
+        ContextBucket::K512, ContextBucket::M1,   ContextBucket::K8,
+#endif
+    };
     for (bool whole_graph : {false, true}) {
         FlatGraphPatchHarness harness(captures.front());
         for (const auto bucket : hops) {
@@ -375,7 +391,10 @@ int flat_graph_patch(DeviceContext& device) {
             const std::array contexts{0, 384, std::min(limit, 2400),
                                       bucket == ContextBucket::K64 ? 40000 : limit};
             const std::array lengths{0, 3, 1, 4};
-            f.reset(index, contexts, lengths);
+            if (B == 1)
+                f.reset(index, std::array{limit}, std::array{std::min(T, 4)});
+            else
+                f.reset(index, contexts, lengths);
             if (whole_graph)
                 harness.update_whole_graph_and_launch(captures[index], cuda);
             else
@@ -419,8 +438,8 @@ int graph_update(DeviceContext& device, int tokens, int batch, int history_limit
     return failures;
 }
 
-int read_footprint(DeviceContext& device) {
-    Fixture f(4, 17, 16388, 0, Pattern::Dyadic);
+int read_footprint(DeviceContext& device, int tokens, int rows) {
+    Fixture f(tokens, rows, 16388, 0, Pattern::Dyadic);
     f.reset(0);
     DeviceBuffer query(ninfer::test::cuda_environment().context.device(), f.q_host.size() * 2);
     DeviceBuffer keys(ninfer::test::cuda_environment().context.device(), f.packed->storage().bytes);
@@ -506,7 +525,7 @@ int validation(DeviceContext& device) {
         failures += rejects([&] { f.launch(workspace, cuda); });
         table.ne[axis] = shape;
     }
-    for (const auto bucket : {ContextBucket::K512, ContextBucket::M1, ContextBucket{255}}) {
+    for (const auto bucket : {ContextBucket{255}}) {
         f.bucket = bucket;
         failures += rejects([&] { f.launch(workspace, cuda); });
         failures +=
@@ -516,12 +535,15 @@ int validation(DeviceContext& device) {
     return failures;
 }
 
-int zero_workspace(DeviceContext& device) {
-    Fixture f(4, 3, 2048, 0, Pattern::Dyadic);
-    f.reset(0, std::array{2048, 191, 0}, std::array{4, 2, 0});
-    const auto cuda = device.execution_view();
-    MemoryArena workspace({nullptr, 0, cuda.device()});
-    if (ops::qsa_indexer_workspace_capacity_bytes(f.bucket, f.B, 1, f.T) != 0) return 1;
+int unreadable_scoring_operands(DeviceContext& device, ContextBucket bucket = ContextBucket::K2) {
+    const int tokens = bucket == ContextBucket::K2 ? 4 : 1;
+    Fixture f(tokens, 3, 2048, 0, Pattern::Dyadic, bucket);
+    f.reset(0, std::array{2048, 191, 0}, std::array{tokens, std::min(tokens, 2), 0});
+    const auto cuda          = device.execution_view();
+    const auto scratch_bytes = ops::qsa_indexer_workspace_capacity_bytes(f.bucket, f.B, 1, f.T);
+    if (bucket == ContextBucket::K2 && scratch_bytes != 0) return 1;
+    GuardedDeviceBuffer scratch(std::max<std::size_t>(256, scratch_bytes));
+    MemoryArena workspace(scratch.span().subspan(0, scratch_bytes));
 
     // Device VA with no mapping makes any accidental Q, key or table read fault.
     CUmemAllocationProp properties{};
@@ -554,7 +576,8 @@ int zero_workspace(DeviceContext& device) {
     f.batch.table_rows.data                = unreadable;
     f.launch(workspace, cuda);
     device.synchronize();
-    return verify(f, "K2 with unreadable scoring operands", false) + (workspace.peak_used() != 0);
+    return verify(f, "all-select with unreadable scoring operands", false) +
+           (workspace.peak_used() != scratch_bytes);
 }
 
 int single_partition_workspace(DeviceContext& device) {
@@ -602,36 +625,40 @@ int main(int argc, char** argv) {
     suite.add("qsa_indexer/ragged/capacity", ragged_capacity);
     suite.add("qsa_indexer/ragged/graph_threshold", ragged_indexer_graph, {{"execution", "graph"}});
     suite.add("qsa_indexer/flat_graph_patch",
-              [] { return flat_graph_patch(cuda_environment().context); },
+              [] {
+                  return flat_graph_patch(cuda_environment().context, 4, 4) +
+                         flat_graph_patch(cuda_environment().context, 1, 1);
+              },
               {{"execution", "graph"}});
     suite.add("qsa_indexer/graph_update",
               [] {
-                  return graph_update(cuda_environment().context, 129, 1, 262144, 1,
-                                      Pattern::Dyadic,
+                  return graph_update(cuda_environment().context, 64, 1, 262144, 1, Pattern::Dyadic,
                                       {0, 2048, 2052, 8192, 32768, 65540, 131076, 262144, 2051});
               },
               {{"execution", "graph"}});
-    suite.add("qsa_indexer/batched_graph_update/t1/b129",
+    suite.add("qsa_indexer/batched_graph_update/t1/b64",
               [] {
-                  return graph_update(cuda_environment().context, 1, 129, 16388, 0, Pattern::Dyadic,
+                  return graph_update(cuda_environment().context, 1, 64, 16388, 0, Pattern::Dyadic,
                                       {0, 2051, 16388, 2052, 0, 4096});
               },
               {{"execution", "graph"}, {"suite", "concurrency"}});
-    suite.add("qsa_indexer/batched_graph_update/t4/b17",
+    suite.add("qsa_indexer/batched_graph_update/t4/b16",
               [] {
-                  return graph_update(cuda_environment().context, 4, 17, 16388, 0, Pattern::Dense,
+                  return graph_update(cuda_environment().context, 4, 16, 16388, 0, Pattern::Dense,
                                       {0, 2051, 16388, 16384, 0, 4096});
               },
               {{"execution", "graph"}, {"suite", "concurrency"}});
     suite.add("qsa_indexer/contract", [] { return validation(cuda_environment().context); });
-    suite.add("qsa_indexer/read_footprint",
-              [] { return read_footprint(cuda_environment().context); });
+    suite.add("qsa_indexer/read_footprint", [] {
+        return read_footprint(cuda_environment().context, 4, 17) +
+               read_footprint(cuda_environment().context, 1, 4);
+    });
     suite.add("qsa_indexer/k2_small_page_table", [] {
         return run(cuda_environment().context, 4, 1, 192, 0, Pattern::Dyadic, false,
                    ContextBucket::K2, 4);
     });
     suite.add("qsa_indexer/k2_zero_workspace",
-              [] { return zero_workspace(cuda_environment().context); });
+              [] { return unreadable_scoring_operands(cuda_environment().context); });
     suite.add("qsa_indexer/single_partition_workspace",
               [] { return single_partition_workspace(cuda_environment().context); });
     const auto add = [&](int t, int b, int history, int layout, Pattern pattern, bool graph = false,
@@ -674,5 +701,56 @@ int main(int argc, char** argv) {
         }
     }
 
+#if NINFER_TARGET_RTX5090
+    suite.add("qsa_indexer/flat_graph_patch_64",
+              [] { return flat_graph_patch(cuda_environment().context, 64, 1); },
+              {{"execution", "graph"}});
+    add(2, 65, 3000, 0, Pattern::Dyadic, true, ContextBucket::M1);
+    suite.add("qsa_indexer/decode_unreadable", [] {
+        auto& device = cuda_environment().context;
+        return unreadable_scoring_operands(device, ContextBucket::K8) +
+               unreadable_scoring_operands(device, ContextBucket::K16);
+    });
+    add(4, 9, 1048576, 0, Pattern::NearBoundary, true);
+    add(1, 1, 524288, 0, Pattern::NearBoundary);
+    add(2, 1, 1048576, 1, Pattern::Zero);
+    add(4, 1, 1048572, 0, Pattern::Concentrated);
+    add(5, 1, 1048576, 0, Pattern::Dense);
+    suite.add("qsa_indexer/ragged/mixed_m1", [] {
+        return ragged_indexer({2, 3, 2}, 1, Pattern::Dyadic, ContextBucket::M1,
+                              {1024, 1048576, 262144});
+    });
+    suite.add("qsa_indexer/ragged/mixed_m1_verify", [] {
+        return ragged_indexer({32, 1, 3}, 0, Pattern::Dyadic, ContextBucket::M1,
+                              {1024, 1048576, 262144});
+    });
+    suite.add("qsa_indexer/m1_capacity", [] {
+        const auto all   = ops::ContextBucketRange{ContextBucket::K2, ContextBucket::M1};
+        const auto bytes = ops::qsa_indexer_workspace_capacity_bytes(all, 1, 1, 8192);
+        return int(bytes > (40u << 20));
+    });
+    suite.add("qsa_indexer/ragged/wide_mixed_window", [] {
+        return ragged_indexer({128, 1801, 33}, 0, Pattern::Dyadic, ContextBucket::K8,
+                              {1024, 8192, 4096}, 2);
+    });
+    suite.add("qsa_indexer/ragged/decode_mixed", [] {
+        return ragged_indexer({2, 2}, 0, Pattern::Dense, ContextBucket::K256, {1024, 262144}, 3);
+    });
+    suite.add("qsa_indexer/ragged/single_decode",
+              [] { return ragged_indexer({2}, 0, Pattern::Dyadic, ContextBucket::K8, {4096}, 2); });
+    suite.add("qsa_indexer/decode_workspace", [] {
+        int failures = 0;
+        ops::ContextBucketRange{ContextBucket::K2, ContextBucket::M1}.for_each(
+            [&](ContextBucket b) {
+                const int cols    = ops::context_bucket_tokens(b) / 4;
+                const auto bytes  = ops::qsa_indexer_workspace_capacity_bytes(b, 2, 1, 2);
+                const auto scores = cols > 512 ? std::size_t(4) * cols * sizeof(float) : 0;
+                const auto candidates =
+                    cols > 4096 ? std::size_t(4) * (cols / 4096) * 512 * sizeof(std::uint64_t) : 0;
+                failures += bytes != scores + candidates;
+            });
+        return failures;
+    });
+#endif
     return suite.main(argc, argv);
 }

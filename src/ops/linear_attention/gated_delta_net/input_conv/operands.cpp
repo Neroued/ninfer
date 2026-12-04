@@ -58,6 +58,10 @@ WeightProfile describe_profile(const ProjectionProfile& weights) {
         if (w.n == 8192 && w.k == 2560) return {Format::Q8, {2560, 3072, 1024, 1024}, w.policy};
 #endif
     }
+#if NINFER_TARGET_RTX5090
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16 && w.n == 12288 && w.k == 2048)
+        return {Format::Fp8, {2048, 4096}, w.policy};
+#endif
     if (w.n == 16384 && w.k == 5120) {
         if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) return {Format::Fp8, {5120, 6144}, w.policy};
         if (w.qtype == QType::NVFP4) return {Format::Nvfp4, {5120, 6144}, w.policy};

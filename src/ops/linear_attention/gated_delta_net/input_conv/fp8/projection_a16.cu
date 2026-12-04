@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 #include "core/weight.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/fp8/launch.h"
@@ -7,6 +8,10 @@
 #include "ops/linear/kernels/fp8/fp8_a16_simt.cuh"
 #include "ops/linear/kernels/fp8/fp8_a16_sliced_k_mma.cuh"
 #include "ops/linear/kernels/fp8/fp8_a16_mma.cuh"
+
+#if NINFER_TARGET_RTX5090
+#    include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/n12288_k2048.h"
+#endif
 
 namespace ninfer::ops::detail {
 namespace {
@@ -72,6 +77,10 @@ Launcher select_projection(int columns) {
 
 void launch_fp8_gdn_input_matrix(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                  cudaStream_t stream) {
+#if NINFER_TARGET_RTX5090
+    if (weight.k == gdn_fp8_n12288_k2048::kInputRows)
+        return gdn_fp8_n12288_k2048::launch_matrix(x, weight, qkv, z, stream);
+#endif
     select_projection(x.ne[1])(x, weight, qkv, z, stream);
 }
 } // namespace ninfer::ops::detail

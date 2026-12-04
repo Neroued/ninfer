@@ -277,7 +277,8 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
                      std::vector<std::int32_t> valid_columns, const std::vector<float>& conv_weight,
                      std::size_t workspace_bytes, const ReductionCriterion& criterion,
                      ProjectQkv&& project_qkv, ProjectZ&& project_z, Launch&& launch,
-                     int qk_rows = kQueryRows, bool graph = false, bool full_reference = false) {
+                     int qk_rows = kQueryRows, bool graph = false, bool full_reference = false,
+                     bool check_history_words = false, bool alias_last_snapshot = false) {
     const std::int32_t channels          = qk_rows + qk_rows + value_rows;
     const std::int32_t aggregate_columns = width * batch;
     const std::int32_t slots             = aggregate_columns + batch;
@@ -293,7 +294,9 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
     for (std::int32_t batch_row = 0; batch_row < batch; ++batch_row) {
         snapshot_bases[static_cast<std::size_t>(batch_row)] = batch_row * width;
         initial_slots[static_cast<std::size_t>(batch_row)] =
-            batch_row == 0 ? 0 : aggregate_columns + batch_row;
+            alias_last_snapshot ? (batch_row + 1) * width - 1
+            : batch_row == 0    ? 0
+                                : aggregate_columns + batch_row;
         std::vector<float> initial(slot_stride);
         fill_uniform(initial, 1201U + static_cast<std::uint32_t>(batch_row), -0.05F, 0.05F);
         round_to_bf16(initial);
@@ -320,7 +323,7 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
     Tensor conv(device_conv_weight.span(), DType::BF16, {channels, 4});
     Tensor conv_state(state.span(), DType::BF16, {channels, 3, slots});
     RecordStateFixture history(conv_state, 2);
-    const bool source_aliases_snapshots = width == 4 && batch == 2;
+    const bool source_aliases_snapshots = (width == 4 && batch == 2) || alias_last_snapshot;
     auto initial_offsets                = history.record_offsets(initial_slots);
     if (source_aliases_snapshots)
         for (int row = 0; row < batch; ++row)
@@ -415,6 +418,22 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
             slot_stride;
         const std::span<const std::uint16_t> initial_state(state_before.data() + initial_base,
                                                            slot_stride);
+        if (check_history_words) {
+            // Only the incoming column is newly rounded. Each of the first two
+            // history words comes verbatim from the prior history for this channel.
+            auto previous = initial_state;
+            for (int token = 0; token < valid_extent; ++token) {
+                const std::size_t slot = snapshot_bases[batch_row] + token;
+                const std::span<const std::uint16_t> next(state_after.data() + slot * slot_stride,
+                                                          slot_stride);
+                if (!std::equal(previous.begin() + channels, previous.end(), next.begin())) {
+                    std::cerr << label << ": publication did not preserve shifted history words\n";
+                    ++failures;
+                    break;
+                }
+                previous = next;
+            }
+        }
         const SnapshotOracle oracle = snapshot_oracle(
             value_rows, valid_extent, conv_weight, initial_state,
             [&](std::int32_t row, std::int32_t column) {
@@ -960,8 +979,9 @@ int run_fp8_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPol
 
 namespace ninfer::test::gdn_input_conv {
 int run_snapshot(Weights& weights, const SnapshotCase& c) {
-    const auto p      = weights.profile;
-    const int initial = c.initial < 0 ? c.width + 1 : c.initial;
+    const auto p                   = weights.profile;
+    const bool check_history_words = p.format == QType::FP8_E4M3FN_ROW_BF16 && p.hidden == 2048;
+    const int initial              = c.initial < 0 ? c.width + 1 : c.initial;
     if (!c.batch && p.qk_rows == 2048) {
         switch (p.format) {
         case QType::Q4_G64_FP16:
@@ -1009,6 +1029,6 @@ int run_snapshot(Weights& weights, const SnapshotCase& c) {
                 ops::gdn_input_proj_conv_snapshot(x, projection, conv, {source, state, bases},
                                                   valid, {q, k, v, z}, arena, execution);
         },
-        p.qk_rows, c.graph, c.full_reference);
+        p.qk_rows, c.graph, c.full_reference, check_history_words, c.alias_last_snapshot);
 }
 } // namespace ninfer::test::gdn_input_conv

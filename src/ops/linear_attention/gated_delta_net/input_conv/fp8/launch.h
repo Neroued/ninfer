@@ -11,7 +11,8 @@
 
 namespace ninfer::ops::detail {
 
-[[nodiscard]] std::size_t fp8_gdn_input_partial_capacity_bytes(std::int32_t max_tokens);
+[[nodiscard]] std::size_t fp8_gdn_input_partial_capacity_bytes(std::int32_t input_rows,
+                                                               std::int32_t max_tokens);
 
 void launch_fp8_gdn_input_decode(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                  cudaStream_t stream);

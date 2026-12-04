@@ -51,6 +51,7 @@ inline constexpr Profile profiles[]{{QType::Q4_G64_FP16, 5120, "q4_q5"},
                                     {QType::NVFP4, 5120, "nvfp4"},
                                     {QType::FP8_E4M3FN_ROW_BF16, 5120, "fp8"}};
 
+inline constexpr Profile fp8_n12288_k2048{QType::FP8_E4M3FN_ROW_BF16, 2048, "fp8"};
 inline constexpr Profile local_profile{QType::Q8_G32_FP16, 2560, "q8_local", 1024};
 
 const char* policy_name(ops::LinearPolicy policy);
@@ -73,7 +74,8 @@ struct SnapshotCase {
     bool full_reference      = false;
     int batch                = 0; // Zero selects the single-request state form.
     std::vector<int> valid;
-    unsigned conv_seed = 0;
+    unsigned conv_seed       = 0;
+    bool alias_last_snapshot = false;
 };
 
 struct RecordCase {

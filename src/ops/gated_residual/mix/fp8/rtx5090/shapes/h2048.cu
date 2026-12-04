@@ -164,6 +164,11 @@ decltype(auto) Schedule::with_segments(Plan p, int m, bool injection, F&& f) {
 
 using G = Schedule;
 
+bool use_stream_mix(LinearPolicy up, bool injection, int m) {
+    if (m == 1) return injection;
+    return m <= G::kDownVectorColumns && (!allows_a8(up) || (!injection && m <= 3));
+}
+
 void launch_down_a16(Fp8A16Operands a, LinearBf16Output down, int m, cudaStream_t stream) {
     using Thin = Fp8ScheduleInstance<
         Fp8A16SlicedKMmaSchedule<8, 16, 2, Cache::ca, Cache::cg, Fp8ActivationStage::ActiveOnly, 2>,
@@ -262,13 +267,24 @@ void launch_up_a16(Fp8A16Operands a, UpOutput output, cudaStream_t stream) {
 
 std::size_t capacity_h2048(LinearPolicy down, LinearPolicy up, bool injection, int first,
                            int last) {
-    return capacity_for<G>(down, up, injection, first, last);
+    if (first > G::kDownVectorColumns) return capacity_for<G>(down, up, injection, first, last);
+    std::size_t peak = 0;
+    for (int m = first; m <= std::min(last, G::kDownVectorColumns); ++m)
+        peak = std::max(peak, use_stream_mix(up, injection, m)
+                                  ? h2048_stream_partial_bytes(m)
+                                  : capacity_for<G>(down, up, injection, m, m));
+    if (last > G::kDownVectorColumns)
+        peak =
+            std::max(peak, capacity_for<G>(down, up, injection, G::kDownVectorColumns + 1, last));
+    return peak;
 }
 
 void launch_h2048(Weights w, const Tensor& z, Tensor& out, Tensor* j, Workspace workspace,
                   CudaExecutionView e) {
-    const auto stream    = e.stream();
-    const int m          = z.ne[2];
+    const auto stream = e.stream();
+    const int m       = z.ne[2];
+    if (use_stream_mix(w.up.policy, j != nullptr, m))
+        return launch_h2048_stream_mix(w, z, out, j, workspace, e);
     const auto p         = G::select(w.down.policy, w.up.policy, m);
     const auto segmented = segmented_storage<G>(p, m, j != nullptr);
     const auto s         = workspace.allocate(layout_for<G>(p, m, segmented));

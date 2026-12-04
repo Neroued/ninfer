@@ -2,6 +2,7 @@
 
 #include "ops/gated_residual/mix/fp8/kernel/output.cuh"
 #include "ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh"
+#include "ops/gated_residual/mix/fp8/rtx5090/folded_up.cuh"
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 
@@ -16,7 +17,7 @@ struct TmaUpSchedule : S {
 
 // Each stage has four contiguous weight slices, one for each stream. K=256
 // fits in two independent 128-byte stages, so neither stage is recycled.
-template <class G, class S, class Epilogue>
+template <class G, class S, class Epilogue, bool FoldStreams = false>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void up_tma(
     const __grid_constant__ Fp8TmaDescriptors maps, Fp8A8Operands a, UpOutput output, int offset,
     int count) {
@@ -53,19 +54,29 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void up_tma(
 #pragma unroll
     for (int k = 0; k < S::kStages; ++k) {
         common::cta_mbarrier_wait(barriers + k, 0U);
-        fp8_mma_compute_stage<S>(shared + k * Tokens * K, weights + k * Rows * K, sum, warp, lane);
+        if constexpr (FoldStreams)
+            folded_stage<S>(shared + k * Tokens * K, weights + k * Rows * K, sum,
+                            warp % S::kWarpsRows, warp / S::kWarpsRows, lane);
+        else
+            fp8_mma_compute_stage<S>(shared + k * Tokens * K, weights + k * Rows * K, sum, warp,
+                                     lane);
     }
     // fp8_finish_mma_tile synchronizes before the collective epilogue.
-    fp8_finish_mma_tile<S, false>(output, Epilogue{}, StreamRows<G, F>{}, shared, sum, a.x_scales,
-                                  a.scales, first, token, a.rows, offset + count, warp, lane);
+    if constexpr (FoldStreams)
+        store_folded<G, S>(a, output, first / G::kStreams, token, sum, warp % S::kWarpsRows,
+                           warp / S::kWarpsRows, lane);
+    else
+        fp8_finish_mma_tile<S, false>(output, Epilogue{}, StreamRows<G, F>{}, shared, sum,
+                                      a.x_scales, a.scales, first, token, a.rows, offset + count,
+                                      warp, lane);
 }
 
-template <class G, class S, class Epilogue>
+template <class G, class S, class Epilogue, bool FoldStreams = false>
 void launch_tma_up(Fp8A8Operands a, UpOutput output, cudaStream_t stream) {
     const Fp8TmaDescriptors maps{
         fp8_tma_map(a.x, a.tokens, a.k, S::kBlockTokens, S::kBlockK),
         fp8_tma_map(a.codes, a.rows, a.k, S::kBlockRows / G::kStreams, S::kBlockK)};
-    constexpr auto kernel = up_tma<G, S, Epilogue>;
+    constexpr auto kernel = up_tma<G, S, Epilogue, FoldStreams>;
     const int bytes       = common::prepare_shared<S::kSharedBytes, kernel, true>();
     common::for_each_token_slice(a.tokens, S::kBlockTokens, [&](int offset, int count) {
         const int blocks = a.rows / S::kBlockRows * common::div_up(count, S::kBlockTokens);

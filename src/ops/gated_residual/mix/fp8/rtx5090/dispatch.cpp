@@ -5,7 +5,7 @@
 namespace ninfer::ops::detail::hc::mix::fp8 {
 namespace {
 constexpr Implementation kImplementations[] = {
-    {Hc2048::kWidth, Hc2048::kRank, capacity_h2048, launch_h2048},
+    {Hc2048::kWidth, Hc2048::kRank, capacity_h2048, launch_h2048, &fused_h2048},
     {Hc5120::kWidth, Hc5120::kRank, capacity_h5120, launch_h5120},
 };
 } // namespace

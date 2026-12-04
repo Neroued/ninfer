@@ -1,5 +1,6 @@
 #pragma once
 #include "ops/gated_residual/kernel/combine.cuh"
+#include "ops/gated_residual/kernel/norm_word.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/cuda/memory.cuh"
 
@@ -41,12 +42,9 @@ __launch_bounds__(Block) __global__ void norm_kernel(Operands o, std::int64_t fi
     __syncthreads();
 #pragma unroll
     for (int v = 0; v < kValues; ++v) {
-        const int d  = threadIdx.x + v * Block;
-        const auto x = __bfloat1622float2(values[v]);
-        const auto w = __bfloat1622float2(weights[v]);
+        const int d = threadIdx.x + v * Block;
         if constexpr (Kind != Form::GroupedNorm) residual[base + d] = values[v];
-        normalized[base + d] =
-            __floats2bfloat162_rn(x.x * inverse * (1.0f + w.x), x.y * inverse * (1.0f + w.y));
+        normalized[base + d] = normalize_pair(values[v], weights[v], inverse);
     }
 }
 
@@ -113,10 +111,7 @@ __launch_bounds__(Block* Rows) __global__ void norm_vector_kernel(Operands o, st
             common::Bf16x8Pack normalized;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const auto x = __bfloat1622float2(values[v].pair[i]);
-                const auto w = __bfloat1622float2(weight.pair[i]);
-                normalized.pair[i] =
-                    __floats2bfloat162_rn(x.x * inverse * (1.F + w.x), x.y * inverse * (1.F + w.y));
+                normalized.pair[i] = normalize_pair(values[v].pair[i], weight.pair[i], inverse);
             }
             if constexpr (Kind != Form::GroupedNorm)
                 static_cast<uint4*>(o.residual)[row * kVectors + d] =

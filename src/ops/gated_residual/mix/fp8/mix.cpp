@@ -78,7 +78,7 @@ std::size_t checked_capacity(LinearProfile d, LinearProfile u, const LinearProfi
     return profile(d, u, j, first, last).capacity(d.policy, u.policy, j != nullptr, first, last);
 }
 
-void execute(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor* j,
+auto binding(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor* j,
              CudaExecutionView e) {
     const auto jp = w.injection ? injection_profile(*w.injection) : LinearProfile{};
     const int m   = z.ne[2];
@@ -100,15 +100,36 @@ void execute(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor
     }
     ins[kInputRanges]     = x;
     ins[kInputRanges + 1] = jr;
-    auto scope            = arena.scope();
-    target.launch(w, z, out, j, {arena, ins}, e);
+    return std::pair{&target, ins};
+}
+
+void execute(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor* j,
+             CudaExecutionView e) {
+    const auto [target, ins] = binding(w, z, arena, out, j, e);
+    auto scope               = arena.scope();
+    target->launch(w, z, out, j, {arena, ins}, e);
 }
 } // namespace
 
-Scratch Workspace::allocate(Layout l) const {
-    auto mem        = arena.alloc_bytes(l.bytes, 256);
+void validate_mix(Weights w, const Tensor& z, MemoryArena& arena, Tensor& x, Tensor* j,
+                  CudaExecutionView e, common::operand::Range scratch,
+                  common::operand::Range updated) {
+    const auto [target, ranges] = binding(w, z, arena, x, j, e);
+    for (auto r : ranges) common::operand::disjoint(scratch, r, kOp);
+    // ranges[0] is the updated residual used as the logical mix shape.
+    for (std::size_t i = 1; i < ranges.size(); ++i)
+        common::operand::disjoint(updated, ranges[i], kOp);
+}
+
+MemorySpan Workspace::reserve(std::size_t bytes) const {
+    auto mem        = arena.alloc_bytes(bytes, 256);
     const auto work = common::operand::range(mem.data, mem.bytes, kOp);
     for (auto operand : operands) common::operand::disjoint(work, operand, kOp);
+    return mem;
+}
+
+Scratch Workspace::allocate(Layout l) const {
+    const auto mem = reserve(l.bytes);
     Scratch s{};
     s.u = l.u.bytes ? static_cast<__nv_bfloat16*>(l.u.bind(mem).data) : nullptr;
     if (l.codes.bytes) {

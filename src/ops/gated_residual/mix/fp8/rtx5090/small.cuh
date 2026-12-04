@@ -247,7 +247,7 @@ struct GroupedUpSchedule
 
 // Scales and normalized values enter shared memory with the first K group.
 // Their consumers then stay off the global-memory dependency path.
-template <class G, int Tokens>
+template <class G, int Tokens, bool Normalize = false>
 __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* input,
                                                             const float* input_scales,
                                                             const std::uint8_t* weights,
@@ -353,9 +353,15 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
         if (group + 2 < Groups) stage(slot, group + 2);
     }
     const auto load = [&](int row, int token, int) {
+        auto z =
+            common::load_vec<Pair>(normalized + A8UpEpilogue<G>::template at<Tokens>(row, token));
+        if constexpr (Normalize) {
+            const int stream = row / (Rows / 4), d = row_begin / 4 + row % (Rows / 4);
+            z = normalize_pair(z, common::load_vec<Pair>(output.gain + stream * G::kWidth + d),
+                               output.inverses[token * 4 + stream]);
+        }
         return typename A8UpEpilogue<G>::GateInput{
-            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(
-                normalized + A8UpEpilogue<G>::template at<Tokens>(row, token))),
+            __bfloat1622float2(z),
             __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(row_scales + row))};
     };
     A8UpEpilogue<G>::template finish<S, true>(output, shared, sum, row_begin, 0, load);

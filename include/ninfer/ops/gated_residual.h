@@ -220,4 +220,46 @@ void hc_mix(const Tensor& normalized, const HcFinalMixWeights& weights, MemoryAr
 [[nodiscard]] std::size_t hc_mix_workspace_capacity_bytes(const HcFinalMixProfile& profile,
                                                           std::int32_t first, std::int32_t last);
 
+/**
+ * Combine, normalize, and mix each column. For each stream s:
+ *   updated[d,s,m] = BF16(residual[d,s,m] + previous[s,m] * block[d,m])
+ *   z[d,s,m] = BF16(updated[d,s,m] * inv_rms[s,m] * (1 + norm_weight[d,s]))
+ *   inv_rms[s,m] = 1 / sqrt(mean_d(updated[d,s,m]^2) + epsilon).
+ * hc_mix consumes these internal BF16 z words with the supplied weights and
+ * activation policies. The unit form uses coefficient one. Final weights omit next.
+ * Layouts and epsilon follow hc_combine_norm. updated may exactly alias residual.
+ * Output, next, and live workspace must be disjoint from all other live operands.
+ * updated must also be disjoint from the weights. All outputs are fully written.
+ */
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block, const Tensor& previous,
+                         const Tensor& norm_weight, float epsilon, const HcMixWeights& weights,
+                         MemoryArena& workspace, Tensor& updated, Tensor& output, Tensor& next,
+                         CudaExecutionView execution);
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block, const Tensor& norm_weight,
+                         float epsilon, const HcMixWeights& weights, MemoryArena& workspace,
+                         Tensor& updated, Tensor& output, Tensor& next,
+                         CudaExecutionView execution);
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block, const Tensor& previous,
+                         const Tensor& norm_weight, float epsilon, const HcFinalMixWeights& weights,
+                         MemoryArena& workspace, Tensor& updated, Tensor& output,
+                         CudaExecutionView execution);
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block, const Tensor& norm_weight,
+                         float epsilon, const HcFinalMixWeights& weights, MemoryArena& workspace,
+                         Tensor& updated, Tensor& output, CudaExecutionView execution);
+
+// Caller-owned capacity covering every M in the inclusive interval, from a 256-byte-aligned
+// cursor. Both bound-weight and address-free profile queries inspect only host metadata.
+[[nodiscard]] std::size_t hc_combine_norm_mix_workspace_capacity_bytes(const HcMixWeights& weights,
+                                                                       std::int32_t first,
+                                                                       std::int32_t last);
+[[nodiscard]] std::size_t hc_combine_norm_mix_workspace_capacity_bytes(const HcMixProfile& weights,
+                                                                       std::int32_t first,
+                                                                       std::int32_t last);
+[[nodiscard]] std::size_t
+hc_combine_norm_mix_workspace_capacity_bytes(const HcFinalMixWeights& weights, std::int32_t first,
+                                             std::int32_t last);
+[[nodiscard]] std::size_t
+hc_combine_norm_mix_workspace_capacity_bytes(const HcFinalMixProfile& weights, std::int32_t first,
+                                             std::int32_t last);
+
 } // namespace ninfer::ops

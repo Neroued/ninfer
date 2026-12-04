@@ -1,19 +1,27 @@
 #pragma once
 #include "ops/common/cuda/memory.cuh"
+#include "ops/gated_residual/kernel/norm_word.cuh"
 #include "ops/common/numeric/math.cuh"
 #include "ops/common/numeric/convert.cuh"
 #include <cuda_bf16.h>
 #include <cstdint>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
+using Bf   = __nv_bfloat16;
+using Pair = __nv_bfloat162;
+
 struct DownEpilogue {
     __device__ float apply(int, int, float value) const { return common::silu(value * 0.25F); }
 };
 
 struct UpOutput {
+    // A normalizing epilogue reads the BF16 updated residual here and uses gain
+    // and inverses below. The standalone mixer reads its normalized input here.
     const __nv_bfloat16* z;
     __nv_bfloat16* x;
     int columns;
+    const Bf* gain        = nullptr;
+    const float* inverses = nullptr;
 };
 
 // All four streams for a feature tile belong to the same CTA, without repacking weights.
@@ -37,7 +45,7 @@ struct PackedGateOutput {
                row % 8;
     }
 
-    template <class S, bool Full = false>
+    template <class S, bool Full = false, bool Normalize = false>
     __device__ static void store(UpOutput o, const float* shared, int first, int token0) {
         constexpr int Features = S::kBlockRows / G::kStreams;
         constexpr int Tokens = S::kBlockTokens, Vectors = Features / 8;
@@ -51,11 +59,27 @@ struct PackedGateOutput {
                 for (int stream = 0; stream < G::kStreams; ++stream) {
                     const auto* z =
                         o.z + token * G::kTotal + stream * G::kWidth + first / G::kStreams + d;
-                    const uint4 bits    = common::load_vec<uint4>(z);
-                    const auto residual = common::load_vec<common::Bf16x8Pack>(&bits);
-                    const auto* source  = shared + at<Tokens>(stream * Features + d, t);
-                    const auto lo       = common::load_vec<float4>(source);
-                    const auto hi       = common::load_vec<float4>(source + 4);
+                    const uint4 bits = [&] {
+                        if constexpr (Normalize) {
+                            if constexpr (S::kTmaSwizzle) {
+                                return common::streaming_load(reinterpret_cast<const uint4*>(z));
+                            }
+                        }
+                        return common::load_vec<uint4>(z);
+                    }();
+                    auto residual = common::load_vec<common::Bf16x8Pack>(&bits);
+                    if constexpr (Normalize) {
+                        const auto weight = common::load_vec<common::Bf16x8Pack>(
+                            o.gain + stream * G::kWidth + first / G::kStreams + d);
+                        const float inverse = o.inverses[token * G::kStreams + stream];
+#pragma unroll
+                        for (int p = 0; p < 4; ++p)
+                            residual.pair[p] =
+                                normalize_pair(residual.pair[p], weight.pair[p], inverse);
+                    }
+                    const auto* source = shared + at<Tokens>(stream * Features + d, t);
+                    const auto lo      = common::load_vec<float4>(source);
+                    const auto hi      = common::load_vec<float4>(source + 4);
                     const float2 gates[4]{{lo.x, lo.y}, {lo.z, lo.w}, {hi.x, hi.y}, {hi.z, hi.w}};
 #pragma unroll
                     for (int pair = 0; pair < 4; ++pair) {
@@ -135,7 +159,7 @@ struct A16UpEpilogue {
 
 // Pairwise, 8x8 microtiles match A8 MMA lanes. A 64-bit shared transaction
 // touches each bank once per half warp; adjacent normalized BF16 values share a load.
-template <class G, bool Coalesced = false>
+template <class G, bool Coalesced = false, bool Normalize = false>
 struct A8UpEpilogue {
     struct GateInput {
         float2 normalized;
@@ -222,15 +246,17 @@ struct A8UpEpilogue {
             }
             __syncthreads();
             // Full describes the encoded tile and can include private padding.
-            Packed::template store<S>(o, c, first, token0);
+            Packed::template store<S, false, Normalize>(o, c, first, token0);
         } else {
             const auto load = [&](int row, int, int token) {
                 constexpr int Features = S::kBlockRows / 4;
                 const int stream = row / Features, d = first / 4 + row % Features;
-                return GateInput{
-                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(
-                        o.z + std::int64_t(token) * G::kTotal + stream * G::kWidth + d)),
-                    make_float2(1.F, 1.F)};
+                auto z = common::load_vec<Pair>(o.z +
+                                                (std::int64_t(token) * 4 + stream) * G::kWidth + d);
+                if constexpr (Normalize)
+                    z = normalize_pair(z, common::load_vec<Pair>(o.gain + stream * G::kWidth + d),
+                                       o.inverses[token * 4 + stream]);
+                return GateInput{__bfloat1622float2(z), make_float2(1.F, 1.F)};
             };
             // Full describes the private encoded tile; public output columns may be fewer.
             finish<S, false>(o, storage, values, first, token0, load);

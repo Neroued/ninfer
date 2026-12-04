@@ -107,6 +107,28 @@ inline const __nv_bfloat16* injection_weight(Weights w) {
     return w.injection ? static_cast<const __nv_bfloat16*>(w.injection->qdata) : nullptr;
 }
 
+template <class G, int Columns, bool Encode, bool Injection>
+void launch_encoded_segments(const Weight& weight, int m, float* j, Fp8A8Workspace down,
+                             __nv_bfloat16* u, Fp8A8Workspace up, cudaStream_t stream) {
+    using D = SmallDownSchedule<G, Columns>;
+    const Fp8TmaDescriptors maps{fp8_tma_map(down.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
+                                 fp8_tma_map(static_cast<const std::uint8_t*>(weight.qdata),
+                                             G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
+    constexpr auto kernel = down_small<G, Columns>;
+    const int bytes       = common::prepare_shared<D::kSharedBytes, kernel, true>();
+    const dim3 grid(G::kRank / D::kBlockRows * G::kSegmentPartitions,
+                    G::kTokenMajorPartials ? common::div_up(m, Columns) : 1);
+    kernel<<<grid, D::kThreads, bytes, stream>>>(maps, down.partials);
+    CUDA_CHECK(cudaGetLastError());
+
+    CUDA_CHECK(
+        pdl::launch_dependent({dim3(G::kRank / G::kUpGroup, m), dim3(G::kUpGroup), 0, stream},
+                              finish_small_down<G, true, Encode, Injection, Columns>, down.partials,
+                              static_cast<const __nv_bfloat16*>(weight.scales), down.scales, u,
+                              up.codes, up.scales, j, m));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <class G, int Columns, UpEncoding Encoding, bool Injection>
 void launch_segmented(Weights w, const __nv_bfloat16* z, int m, float* j, Scratch s,
                       cudaStream_t stream) {
@@ -118,25 +140,9 @@ void launch_segmented(Weights w, const __nv_bfloat16* z, int m, float* j, Scratc
             z, injection_weight(w), s.encoded.codes, s.encoded.scales, m);
     CUDA_CHECK(cudaGetLastError());
 
-    using D = SmallDownSchedule<G, Columns>;
-    const Fp8TmaDescriptors maps{
-        fp8_tma_map(s.encoded.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
-        fp8_tma_map(static_cast<const std::uint8_t*>(w.down.weight.qdata), G::kRank, G::kTotal,
-                    D::kBlockRows, D::kBlockK)};
-    constexpr auto kernel = down_small<G, Columns>;
-    const int bytes       = common::prepare_shared<D::kSharedBytes, kernel, true>();
-    const dim3 grid(G::kRank / D::kBlockRows * G::kSegmentPartitions,
-                    G::kTokenMajorPartials ? common::div_up(m, Columns) : 1);
-    kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.encoded.partials);
-    CUDA_CHECK(cudaGetLastError());
-
-    constexpr bool Encode = Encoding != UpEncoding::None;
-    CUDA_CHECK(pdl::launch_dependent(
-        {dim3(G::kRank / G::kUpGroup, m), dim3(G::kUpGroup), 0, stream},
-        finish_small_down<G, true, Encode, Injection, Columns>, s.encoded.partials,
-        static_cast<const __nv_bfloat16*>(w.down.weight.scales), s.encoded.scales, s.u,
-        s.encoded.codes, s.encoded.scales + down_control_elements<G>(m, Injection), j, m));
-    CUDA_CHECK(cudaGetLastError());
+    Fp8A8Workspace up{s.encoded.codes, s.encoded.scales + down_control_elements<G>(m, Injection)};
+    launch_encoded_segments<G, Columns, Encoding != UpEncoding::None, Injection>(
+        w.down.weight, m, j, s.encoded, s.u, up, stream);
 }
 
 template <class G, int Parts, bool Encoded>
@@ -164,12 +170,12 @@ void launch_split_vector(Weights w, const __nv_bfloat16* z, int m, float* j, Scr
     });
 }
 
-template <class G>
+template <class G, bool Normalize = false>
 void launch_grouped_up(const Weight& up, UpOutput output, Scratch s, int controls,
                        cudaStream_t stream) {
     const auto submit = [&]<int Tokens>() {
         using S               = GroupedUpSchedule<G, Tokens>;
-        constexpr auto kernel = grouped_up_kernel<G, Tokens>;
+        constexpr auto kernel = grouped_up_kernel<G, Tokens, Normalize>;
         const int bytes       = common::prepare_shared<S::kSharedBytes, kernel>();
         CUDA_CHECK(pdl::launch_dependent(
             {dim3(G::kTotal / S::kBlockRows), dim3(S::kThreads), std::size_t(bytes), stream},

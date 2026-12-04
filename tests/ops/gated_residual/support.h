@@ -49,6 +49,8 @@ struct Reference {
     std::vector<std::uint16_t> residual_words;
 };
 
+std::uint16_t rounded_word(double);
+void add_combine_mix_cases(OpSuite& suite);
 Reference reference(const Fixture& fixture);
 std::vector<double> grouped_norm(std::span<const double> input, std::span<const float> weight,
                                  int columns, float epsilon, int width = kWidth);

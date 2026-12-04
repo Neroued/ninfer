@@ -10,7 +10,7 @@ if(NINFER_BUILD_ENGINE)
   include(inference/benchmarks.cmake)
   include(context_cost/benchmarks.cmake)
   include(models/qwen3_5/benchmarks.cmake)
-  include(models/qwen4_exp/benchmarks.cmake)
+  include(models/qwen4/benchmarks.cmake)
 endif()
 
 if(NINFER_TARGET STREQUAL "rtx5090")

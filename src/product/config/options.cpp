@@ -662,7 +662,7 @@ std::string startup_usage_text(std::string_view executable, EntryPoint entry) {
                "diagnostics use stderr.\n";
     out << "\nCapacities: bytes or B/KiB/MiB/GiB; durations: milliseconds or ms/s.\n"
         << "Boolean options also accept --flag=true|false.\n"
-        << "Default prefill chunk: Qwen4Exp/GLM5Next/CPU expert offload 4096, otherwise 1024.\n"
+        << "Default prefill chunk: Qwen4/GLM5Next/CPU expert offload 4096, otherwise 1024.\n"
         << "Context capacity defaults to auto; KV and State share each rank's Device budget.\n";
     if (applies_to(field_spec(Field::HostCapacity), entry))
         out << "Host context: CLI 0B; serve RTX 5090 8GiB + 8 StateImages, Spark 0B.\n";

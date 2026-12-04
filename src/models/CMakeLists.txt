@@ -14,8 +14,8 @@ add_library(ninfer_model_loading STATIC
   common/vision/resources.cpp
   common/weights.cpp
   common/moe/weights.cpp
-  qwen4_exp/ple/parameters.cpp
-  qwen4_exp/ple/disk/table.cpp)
+  qwen4/ple/parameters.cpp
+  qwen4/ple/disk/table.cpp)
 ninfer_internal_includes(ninfer_model_loading)
 target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops ninfer_deployment)
 
@@ -92,10 +92,10 @@ add_library(ninfer_model_execution STATIC
   common/context/transfer.cpp
   common/moe/execution.cpp
   common/moe/schedule.cpp
-  qwen4_exp/ple/hash.cpp
-  qwen4_exp/ple/upload.cpp
-  qwen4_exp/ple/disk/row_reader.cpp
-  qwen4_exp/ple/disk/prepare.cpp)
+  qwen4/ple/hash.cpp
+  qwen4/ple/upload.cpp
+  qwen4/ple/disk/row_reader.cpp
+  qwen4/ple/disk/prepare.cpp)
 ninfer_internal_includes(ninfer_model_execution)
 target_link_libraries(ninfer_model_execution
   PUBLIC ninfer_model_loading ninfer_model_control ninfer_ops ninfer_runtime_support)
@@ -111,17 +111,17 @@ if(NINFER_TARGET STREQUAL "rtx5090")
 endif()
 
 include(qwen3_5/loading_sources.cmake)
-include(qwen4_exp/loading_sources.cmake)
+include(qwen4/loading_sources.cmake)
 include(glm5next/loading_sources.cmake)
 include(inkling2/loading_sources.cmake)
 include(common/qwen/sources.cmake)
 include(qwen3_5/execution_sources.cmake)
-include(qwen4_exp/execution_sources.cmake)
+include(qwen4/execution_sources.cmake)
 include(glm5next/execution_sources.cmake)
 include(inkling2/execution_sources.cmake)
 include(qwen3_5/program_sources.cmake)
 include(qwen3_5/session_sources.cmake)
-include(qwen4_exp/session_sources.cmake)
+include(qwen4/session_sources.cmake)
 
 include(glm5next/session_sources.cmake)
 include(inkling2/session_sources.cmake)

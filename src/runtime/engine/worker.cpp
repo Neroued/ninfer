@@ -1,7 +1,7 @@
 #include "runtime/engine/worker.h"
 #include "distributed/bootstrap.h"
 
-#include "models/qwen4_exp/parallel/preparation.h"
+#include "models/qwen4/parallel/preparation.h"
 #include "models/glm5next/startup.h"
 #include "models/glm5next/parallel/codec.h"
 #include "models/registry.h"
@@ -78,8 +78,8 @@ void run_worker(distributed::WorkerBootstrap bootstrap) {
             phase.complete();
         }
         switch (models::resolve_architecture(reader->directory())) {
-        case models::Architecture::Qwen4Exp:
-            run_rank<models::qwen4_exp::RankPreparation>(connection, std::move(reader), request);
+        case models::Architecture::Qwen4:
+            run_rank<models::qwen4::RankPreparation>(connection, std::move(reader), request);
             break;
         case models::Architecture::Glm5Next:
             run_rank<models::glm5next::RankPreparation>(connection, std::move(reader), request);

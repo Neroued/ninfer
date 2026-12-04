@@ -3,8 +3,8 @@
 #include "distributed/communication/preparation.h"
 #include "distributed/communication/selection.h"
 #include "models/common/qwen/vision/control.h"
-#include "models/qwen4_exp/wire.h"
-#include "models/qwen4_exp/parallel/wire.h"
+#include "models/qwen4/wire.h"
+#include "models/qwen4/parallel/wire.h"
 #include "models/glm5next/parallel/wire.h"
 #include "runtime/executor/protocol.h"
 #include "runtime/executor/preparation.h"
@@ -21,7 +21,7 @@ namespace {
 using namespace ninfer;
 namespace dist = distributed;
 namespace wire = distributed::wire;
-namespace q    = models::qwen4_exp;
+namespace q    = models::qwen4;
 namespace ctx  = models::context;
 
 void require(bool value, const char* message) {

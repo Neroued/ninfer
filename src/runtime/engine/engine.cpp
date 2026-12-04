@@ -182,7 +182,7 @@ public:
     using Qwen35         = runtime::InferenceInstance<models::qwen3_5::RuntimeTypes>;
     using GenerationCore = runtime::EngineCore<Qwen35>;
     using ScoringCore    = runtime::CausalScoreCore<Qwen35>;
-    using Qwen4          = runtime::InferenceInstance<models::qwen4_exp::RuntimeTypes>;
+    using Qwen4          = runtime::InferenceInstance<models::qwen4::RuntimeTypes>;
     using Glm            = runtime::InferenceInstance<models::glm5next::RuntimeTypes>;
     using Inkling        = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
     using Core =

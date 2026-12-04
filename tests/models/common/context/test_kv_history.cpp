@@ -7,7 +7,7 @@
 #include "models/common/context/transfer.h"
 #include "models/common/context/recovery_store.h"
 #include "models/qwen3_5/session/internal.h"
-#include "models/qwen4_exp/session/internal.h"
+#include "models/qwen4/session/internal.h"
 
 #include <array>
 #include <atomic>
@@ -883,7 +883,7 @@ void mixed_snapshot(DeviceContext& device) {
 template <bool four>
 void qwen_reclaim_facts(DeviceContext& device) {
     namespace q35  = models::qwen3_5;
-    namespace q4   = models::qwen4_exp;
+    namespace q4   = models::qwen4;
     namespace qwen = models::qwen;
     using Store    = std::conditional_t<four, q4::detail::Checkpoints, q35::detail::Checkpoints>;
     Fixture f(device, 32, 4, {.planes = {{DType::BF16, 8, 2, 256}}}, 2);

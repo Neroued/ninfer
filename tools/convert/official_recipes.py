@@ -187,7 +187,7 @@ def qwen3_8_27b_nvfp4(model, recipe, sources):
 
 
 def qwen3_8_flash_next(model, recipe, sources):
-    """Qwen4Exp: NVIDIA NVFP4/FP8 expert banks, Q8 projections and paged NF4 PLE."""
+    """Qwen4 (Flash-Next): NVIDIA NVFP4/FP8 expert banks, Q8 projections and paged NF4 PLE."""
     recipe.provenance.update(
         mapping="qwen4_exp_v1",
         nvidia_nvfp4="preserve_codes_scales; RN_FP32(1/multiplier) divisors",
@@ -198,7 +198,7 @@ def qwen3_8_flash_next(model, recipe, sources):
     )
     cfg = model.config
     expected = {
-        "architectures": ["Qwen4ExpForCausalLM"],
+        "architectures": ["Qwen4MoeForCausalLM"],
         "hidden_size": 2560,
         "vocab_size": 248320,
         "num_hidden_layers": 48,

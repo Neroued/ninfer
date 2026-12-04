@@ -12,14 +12,14 @@ namespace ninfer::bench::ple {
 
 inline constexpr int H = 2560, C = 4, D = H * C;
 
-inline StateFieldView history_view(MemorySpan storage, const Tensor& offsets) {
-    constexpr std::size_t bytes = std::size_t(D) * 9 * 2;
-    return {{storage, offsets}, {{{0, bytes, 16}, DType::BF16, {D, 9, 1, 1}}, 1, bytes}};
+inline StateFieldView history_view(MemorySpan storage, const Tensor& offsets, int channels = D) {
+    const std::size_t bytes = std::size_t(channels) * 9 * 2;
+    return {{storage, offsets}, {{{0, bytes, 16}, DType::BF16, {channels, 9, 1, 1}}, 1, bytes}};
 }
 
-inline DeviceBuffer make_state_offsets(int count) {
+inline DeviceBuffer make_state_offsets(int count, int channels = D) {
     std::vector<std::int64_t> values(count);
-    for (int i = 0; i < count; ++i) values[i] = std::int64_t(i) * D * 9 * 2;
+    for (int i = 0; i < count; ++i) values[i] = std::int64_t(i) * channels * 9 * 2;
     auto result = make_buffer(values.size() * sizeof(std::int64_t));
     result.copy_from_host(values.data(), result.size());
     return result;
@@ -27,19 +27,23 @@ inline DeviceBuffer make_state_offsets(int count) {
 
 struct GateFixture {
     const Options& options;
+    const int H, D;
     int tokens, capacity;
     DeviceBuffer projected, residual, norm_key, norm_query, norm_conv, gated, records;
     std::vector<int> counts;
     DeviceBuffer valid, offsets;
 
     GateFixture(const Options& o, int t)
-        : options(o), tokens(t), capacity(t + o.offset),
+        : options(o), H(o.features), D(H * C), tokens(t), capacity(t + o.offset),
           projected(make_bf16(std::size_t(D + H) * t * o.batch, 301, -1, 1)),
           residual(make_bf16(std::size_t(D) * t * o.batch, 307, -1, 1)),
           norm_key(make_bf16(D, 311, -.4f, .4f)), norm_query(make_bf16(D, 313, -.4f, .4f)),
           norm_conv(make_bf16(D, 317, -.4f, .4f)),
-          gated(make_zeros(std::size_t(D) * t * o.batch * 2)),
-          records(make_zeros(std::size_t(D) * capacity * o.batch * 2)),
+          gated(o.op == "gate" || o.separate ? make_zeros(std::size_t(D) * t * o.batch * 2)
+                                             : DeviceBuffer{}),
+          records(o.op == "gate-conv-norm-update" && !o.separate
+                      ? DeviceBuffer{}
+                      : make_zeros(std::size_t(D) * capacity * o.batch * 2)),
           counts(extents(o.valid, t, o.batch)), valid(measurement::make_i32(counts)),
           offsets(measurement::make_i32(std::vector<int>(o.batch, o.offset))) {}
 
@@ -53,29 +57,39 @@ struct GateFixture {
                sizeof(int) * (counts.size() + rows);
     }
 
-    void launch(CudaExecutionView execution) {
-        const int b = options.batch;
-        Tensor parent(projected.span(), DType::BF16, {D + H, tokens, b});
-        const auto keys = parent.slice(0, 0, D);
-        Tensor key(keys.data, keys.device, DType::BF16, {H, C, tokens, b});
+    ops::PleProjectionView projection() {
+        Tensor parent(projected.span(), DType::BF16, {D + H, tokens, options.batch});
+        Tensor key(parent.data, parent.device, DType::BF16, {H, C, tokens, options.batch});
         key.nb[2] = parent.nb[1];
         key.nb[3] = parent.nb[2];
-        Tensor h(residual.span(), DType::BF16, {H, C, tokens, b}),
-            u(gated.span(), DType::BF16, {H, C, tokens, b});
-        const ops::PleGateParameters parameters{Tensor(norm_key.span(), DType::BF16, {H, C}),
-                                                Tensor(norm_query.span(), DType::BF16, {H, C}),
-                                                Tensor(norm_conv.span(), DType::BF16, {H, C}),
-                                                1e-6f};
-        ops::ple_gate({key, parent.slice(0, D, H)}, h, parameters,
-                      {Tensor(valid.span(), DType::I32, {b})},
-                      {Tensor(records.span(), DType::BF16, {D, capacity, b}),
-                       Tensor(offsets.span(), DType::I32, {b})},
-                      u, execution);
+        return {key, parent.slice(0, D, H)};
+    }
+
+    ops::PleGateParameters parameters() {
+        return {Tensor(norm_key.span(), DType::BF16, {H, C}),
+                Tensor(norm_query.span(), DType::BF16, {H, C}),
+                Tensor(norm_conv.span(), DType::BF16, {H, C}), 1e-6f};
+    }
+
+    ops::PleConvRecordWindowView window() {
+        return {Tensor(records.span(), DType::BF16, {D, capacity, options.batch}),
+                Tensor(offsets.span(), DType::I32, {options.batch})};
+    }
+
+    Tensor activation(DeviceBuffer& buffer) {
+        return Tensor(buffer.span(), DType::BF16, {H, C, tokens, options.batch});
+    }
+
+    void launch(CudaExecutionView execution) {
+        auto u = activation(gated);
+        ops::ple_gate(projection(), activation(residual), parameters(),
+                      {Tensor(valid.span(), DType::I32, {options.batch})}, window(), u, execution);
     }
 };
 
 struct ConvFixture {
     const Options& options;
+    const int H, D;
     int tokens, capacity;
     DeviceBuffer residual;
     DeviceBuffer gated;
@@ -92,7 +106,7 @@ struct ConvFixture {
     std::unique_ptr<SavedBuffer> saved;
 
     ConvFixture(const Options& o, int t)
-        : options(o), tokens(t), capacity(t + o.offset),
+        : options(o), H(o.features), D(H * C), tokens(t), capacity(t + o.offset),
           residual(make_bf16(std::size_t(D) * t * o.batch, 101, -1, 1)),
           gated(make_bf16(std::size_t(D) * t * o.batch, 103, -1, 1)),
           kernel(make_bf16(D * 4, 107, -.25f, .25f)), norm(make_bf16(D, 109)),
@@ -103,7 +117,7 @@ struct ConvFixture {
                                              : DeviceBuffer{}),
           counts(extents(o.valid, t, o.batch)), valid(measurement::make_i32(counts)),
           offsets(measurement::make_i32(std::vector<int>(o.batch, o.offset))) {
-        state_offsets = make_state_offsets(o.batch);
+        state_offsets = make_state_offsets(o.batch, D);
         if (o.inplace) saved = std::make_unique<SavedBuffer>(residual);
     }
 
@@ -135,7 +149,7 @@ struct ConvFixture {
             y(options.inplace ? residual.span() : updated.span(), DType::BF16, {H, C, tokens, b});
         const ops::PleBatchView batch{Tensor(valid.span(), DType::I32, {b})};
         const ops::PleConvStateView before{
-            history_view(history.span(), Tensor(state_offsets.span(), DType::I64, {b}))};
+            history_view(history.span(), Tensor(state_offsets.span(), DType::I64, {b}), D)};
         const ops::PleConvRecordWindowView current{
             Tensor(records.span(), DType::BF16, {D, capacity, b}),
             Tensor(offsets.span(), DType::I32, {b})};
@@ -150,6 +164,7 @@ struct ConvFixture {
 
 struct ExtractFixture {
     const Options& options;
+    const int H, D;
     int tokens;
     DeviceBuffer history;
     DeviceBuffer records;
@@ -161,7 +176,8 @@ struct ExtractFixture {
     std::unique_ptr<SavedBuffer> saved;
 
     ExtractFixture(const Options& o, int t)
-        : options(o), tokens(t), history(make_bf16(std::size_t(D) * 9 * o.batch, 211)),
+        : options(o), H(o.features), D(H * C), tokens(t),
+          history(make_bf16(std::size_t(D) * 9 * o.batch, 211)),
           records(make_bf16(std::size_t(D) * t * o.batch, 223)),
           after(o.inplace ? DeviceBuffer{} : make_zeros(std::size_t(D) * 9 * o.batch * 2)),
           counts(extents(o.valid, t, o.batch)),
@@ -169,7 +185,7 @@ struct ExtractFixture {
         for (int i = 0; i < o.batch; ++i)
             if (commits[i] > counts[i])
                 throw std::invalid_argument("accepted exceeds recorded prefix");
-        state_offsets = make_state_offsets(o.batch);
+        state_offsets = make_state_offsets(o.batch, D);
         valid         = measurement::make_i32(counts);
         accepted      = measurement::make_i32(commits);
         if (o.inplace) saved = std::make_unique<SavedBuffer>(history);
@@ -191,10 +207,10 @@ struct ExtractFixture {
         const Tensor indices(state_offsets.span(), DType::I64, {b}),
             a(accepted.span(), DType::I32, {b});
         ops::ple_state_extract(
-            {history_view(history.span(), indices)},
+            {history_view(history.span(), indices, D)},
             {Tensor(records.span(), DType::BF16, {D, tokens, b}),
              Tensor(valid.span(), DType::I32, {b})},
-            a, {history_view(options.inplace ? history.span() : after.span(), indices)}, {},
+            a, {history_view(options.inplace ? history.span() : after.span(), indices, D)}, {},
             execution);
     }
 };

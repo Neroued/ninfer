@@ -26,11 +26,11 @@ using Tma256x128Split170 =
 
 constexpr Route kA8Routes[]{
     Route::tma<Tma32x32Split340>(96),
-    Route::tma<Tma64x32>(256),
+    Route::tma<Tma64x32>(192),
     Route::tma<Tma64x64>(576),
     Route::tma<Tma64x128>(960),
     Route::tma<Tma128x64Split170>(1280),
-    Route::tma<Tma128x128Split170>(2816),
+    Route::tma<Tma128x128Split170>(6144),
     Route::tma<Tma256x128Split170>(Route::kLastToken),
 };
 using Dispatch = Fp8RowwiseDispatch<kFirstA8, kA8Routes>;
@@ -43,7 +43,7 @@ void launch_a16(const Fp8A16Operands& p, Output out, cudaStream_t stream) {
         launch_fp8_a16_mma<Schedule<S>>(p, out, LinearIdentityEpilogue{}, stream);
     };
     if (p.tokens == 1) return launch_fp8_a16_split_k_gemv<kInput, 4, 2, 16>(p, out, stream);
-    if (p.tokens <= 2) return launch_fp8_a16_split_k_gemv<kInput, 4, 4, 8>(p, out, stream);
+    if (p.tokens <= 8) return sliced.template operator()<Fp8SlicedInstance<8, 8, 2>>();
     if (p.tokens <= 32) return sliced.template operator()<Fp8SlicedInstance<16, 8, 2>>();
     if (p.tokens <= 48) return sliced.template operator()<Fp8SlicedInstance<24, 4, 2>>();
     if (p.tokens <= 64) return sliced.template operator()<Fp8SlicedInstance<32, 4, 2>>();

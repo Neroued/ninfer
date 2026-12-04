@@ -18,19 +18,14 @@ using Tma64x128  = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
 using Tma128x128 = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
 using Tma128x128Split170 =
     Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>, 170, 4, 4>;
-using Tma256x128 = Fp8A8TmaMmaSchedule<256, 128, 128, 2, 4, 2, 1>;
-using Tma256x128Split170 =
-    Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<256, 128, 128, 2, 4, 2, 1>, 170, 4, 4>;
+using Tma256x128        = Fp8A8TmaMmaSchedule<256, 128, 128, 2, 4, 2, 1>;
+using Tma256x128RowFast = Fp8A8TmaMmaSchedule<256, 128, 128, 4, 2, 2, 1, Fp8MmaRaster::RowFast>;
 
 constexpr Route kA8Routes[]{
-    Route::mma<Mma16x128>(48),
-    Route::tma<Tma32x64>(64),
-    Route::tma<Tma32x128>(96),
-    Route::tma<Tma64x128>(128),
-    Route::tma<Tma128x128>(256),
-    Route::tma<Tma256x128>(448),
-    Route::tma<Tma128x128Split170>(1344),
-    Route::tma<Tma256x128Split170>(Route::kLastToken),
+    Route::mma<Mma16x128>(48),           Route::tma<Tma32x64>(64),
+    Route::tma<Tma32x128>(96),           Route::tma<Tma64x128>(128),
+    Route::tma<Tma128x128>(256),         Route::tma<Tma256x128>(512),
+    Route::tma<Tma128x128Split170>(896), Route::tma<Tma256x128RowFast>(Route::kLastToken),
 };
 using Dispatch = Fp8RowwiseDispatch<kFirstA8, kA8Routes>;
 
@@ -45,8 +40,8 @@ void launch_a16(const Fp8A16Operands& p, Output out, cudaStream_t stream) {
         return launch_fp8_a16_gemv<
             Schedule<Fp8A16GemvSchedule<4, 4, 16, 4, Fp8CodeCache::Default, 1, 2>>>(
             p, out, LinearIdentityEpilogue{}, stream);
-    if (p.tokens <= 8) return sliced.template operator()<Fp8SlicedInstance<16, 8, 1>>();
-    if (p.tokens <= 16) return sliced.template operator()<Fp8SlicedInstance<8, 4, 1>>();
+    if (p.tokens <= 8) return sliced.template operator()<Fp8SlicedInstance<8, 4, 2>>();
+    if (p.tokens <= 16) return sliced.template operator()<Fp8SlicedInstance<16, 4, 2>>();
     if (p.tokens <= 32) return sliced.template operator()<Fp8SlicedInstance<16, 4, 1>>();
     if (p.tokens <= 40) return sliced.template operator()<Fp8SlicedInstance<40, 4, 1>>();
     if (p.tokens <= 64)

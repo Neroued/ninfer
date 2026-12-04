@@ -15,8 +15,9 @@ struct Options {
     std::vector<int> tokens{1};
     std::vector<ragged::SegmentSpec> ragged_specs;
     ragged::StateOffsetForm state_form = ragged::StateOffsetForm::Distinct;
-    int batch = 1, offset = 0;
-    bool inplace = false;
+    int batch = 1, offset = 0, features = 2560;
+    bool separate = false;
+    bool inplace  = false;
 };
 
 inline Options parse_options(int argc, char** argv) {
@@ -26,18 +27,27 @@ inline Options parse_options(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--help" || flag == "-h") {
-            std::cout << "PLE lookup, gate, convolution and state extraction benchmark\n"
-                         "  --op lookup|gate|conv-add|conv-add-norm|state-extract\n"
-                         "  --lookup-shards lower|upper|alternating|all|none (lookup only)\n"
-                         "  --tokens T[,T...] or --sweep START:END[:STEP] --batch B\n"
-                         "  --valid dense|mixed|N[,N...] --offset N (gate/convolution)\n"
-                         "  --accepted dense|mixed|N[,N...] (state extraction) --inplace\n"
-                         "  --ragged-segments SPEC (lookup, convolution and extraction)\n"
-                         "  --state-form distinct|alias|mixed|permuted|shared-source (ragged)\n"
-                         "  alias and mixed state forms require state-extract.\n"
-                         "H=2560, streams=4, history=9, B>=1. Defaults: conv-add-norm, T=B=1.\n";
+            std::cout
+                << "PLE lookup, gate, convolution and state extraction benchmark\n"
+                   "  --op "
+                   "lookup|gate|conv-add|conv-add-norm|state-extract|gate-conv-norm-record|gate-"
+                   "conv-norm-update\n"
+                   "  --features 2048|2560 (dense PLE), --separate (time the composed gate-conv "
+                   "entries)\n"
+                   "  --lookup-shards lower|upper|alternating|all|none (lookup only)\n"
+                   "  --tokens T[,T...] or --sweep START:END[:STEP] --batch B\n"
+                   "  --valid dense|mixed|N[,N...] --offset N (gate/convolution)\n"
+                   "  --accepted dense|mixed|N[,N...] (state extraction) --inplace\n"
+                   "  --ragged-segments SPEC (lookup, convolution and extraction)\n"
+                   "  --state-form distinct|alias|mixed|permuted|shared-source (ragged)\n"
+                   "  alias and mixed state forms require state-extract.\n"
+                   "Default H=2560, streams=4, history=9, B>=1. Defaults: conv-add-norm, T=B=1.\n";
             measurement::help();
             std::exit(0);
+        }
+        if (flag == "--separate") {
+            o.separate = true;
+            continue;
         }
         if (flag == "--inplace") {
             o.inplace = true;
@@ -46,6 +56,8 @@ inline Options parse_options(int argc, char** argv) {
         const auto value = measurement::take(argc, argv, i);
         if (flag == "--op")
             o.op = value;
+        else if (flag == "--features")
+            o.features = measurement::integer(value);
         else if (flag == "--tokens" || flag == "--sweep") {
             if (explicit_tokens) throw std::invalid_argument("specify one token extent or sweep");
             explicit_tokens = true;
@@ -70,14 +82,22 @@ inline Options parse_options(int argc, char** argv) {
         } else if (!measurement::parse(o.timing, flag, value))
             throw std::invalid_argument("unknown option: " + std::string(flag));
     }
-    if (o.op != "gate" && o.op != "conv-add" && o.op != "conv-add-norm" &&
+    const bool combined = o.op == "gate-conv-norm-record" || o.op == "gate-conv-norm-update";
+    if (o.features != 2048 && o.features != 2560) throw std::invalid_argument("invalid PLE width");
+    if ((ragged_text || o.op == "lookup") && o.features != 2560)
+        throw std::invalid_argument("--features applies to dense PLE");
+    if (o.separate && !combined)
+        throw std::invalid_argument("--separate requires a gate-conv workload");
+    if (o.op == "gate-conv-norm-update" && o.offset)
+        throw std::invalid_argument("state update uses record origin zero");
+    if (!combined && o.op != "gate" && o.op != "conv-add" && o.op != "conv-add-norm" &&
         o.op != "state-extract" && o.op != "lookup")
         throw std::invalid_argument("unsupported Op");
     if (ragged_text) {
         if (explicit_tokens)
             throw std::invalid_argument(
                 "--ragged-segments is mutually exclusive with --tokens and --sweep");
-        if (o.op == "gate" || o.offset || o.batch != 1 || o.valid != "dense" ||
+        if (combined || o.op == "gate" || o.offset || o.batch != 1 || o.valid != "dense" ||
             o.accepted != "dense")
             throw std::invalid_argument("ragged segments require lookup, convolution or "
                                         "extraction, offset 0, batch 1 and dense prefixes");

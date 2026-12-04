@@ -104,26 +104,21 @@ void validate_history(const ConstStateFieldView& state, int rows, Device device,
                            "state byte offsets");
 }
 
-} // namespace
-
-void validate_gate(const PleProjectionView& projected, const Tensor& residual,
-                   const PleGateParameters& parameters, const PleBatchView& batch,
-                   const PleConvRecordWindowView& records, const Tensor& gated,
-                   CudaExecutionView execution) {
+std::pair<Columns, Columns> gate_inputs(const PleProjectionView& projected, const Tensor& residual,
+                                        const PleGateParameters& parameters,
+                                        const PleBatchView& batch, CudaExecutionView execution) {
     const int tokens = residual.ne[2], rows = residual.ne[3];
     const int features = residual.ne[0];
     validate_features(features);
     const int channels = features * kStreams;
     validate_batch_extent(rows);
     require(tokens > 0, "token extent");
-    for (const Tensor* t : {&residual, &gated})
-        contiguous(*t, DType::BF16, {features, kStreams, tokens, rows}, 16, "activation",
-                   execution.device());
+    contiguous(residual, DType::BF16, {features, kStreams, tokens, rows}, 16, "activation",
+               execution.device());
     for (const Tensor* t : {&parameters.norm_key, &parameters.norm_query, &parameters.norm_conv})
         contiguous(*t, DType::BF16, {features, kStreams}, 2, "norm weight", execution.device());
     require(std::isfinite(parameters.rms_epsilon) && parameters.rms_epsilon > 0, "norm epsilon");
     metadata(batch.valid_columns, rows, "valid columns", execution.device());
-    metadata(records.offsets, rows, "record offsets", execution.device());
 
     auto key = projected.key;
     require(key.ne[0] == features && key.ne[1] == kStreams && key.ne[2] == tokens &&
@@ -138,6 +133,19 @@ void validate_gate(const PleProjectionView& projected, const Tensor& residual,
     const auto keys = columns(key, tokens, rows, "key", execution.device(), channels);
     const auto values =
         columns(projected.value, tokens, rows, "value", execution.device(), features);
+    return {keys, values};
+}
+} // namespace
+
+void validate_gate(const PleProjectionView& projected, const Tensor& residual,
+                   const PleGateParameters& parameters, const PleBatchView& batch,
+                   const PleConvRecordWindowView& records, const Tensor& gated,
+                   CudaExecutionView execution) {
+    const int rows = residual.ne[3], channels = residual.ne[0] * kStreams;
+    const auto [keys, values] = gate_inputs(projected, residual, parameters, batch, execution);
+    contiguous(gated, DType::BF16, {residual.ne[0], kStreams, residual.ne[2], rows}, 16, "gated",
+               execution.device());
+    metadata(records.offsets, rows, "record offsets", execution.device());
     const auto record = columns(records.values, records.values.ne[1], rows, "records",
                                 execution.device(), channels);
     const auto out    = common::operand::range(gated.data, gated.bytes(), "PLE");
@@ -150,6 +158,54 @@ void validate_gate(const PleProjectionView& projected, const Tensor& residual,
             "gate output/projection or record overlap");
     // Record writes depend on Device offsets/counts. Their disjointness from inputs is a
     // caller promise; unrelated columns and gaps may share an allocation with another view.
+}
+
+void validate_gate_conv(const PleProjectionView& projected, const Tensor& residual,
+                        const PleGateParameters& parameters, const Tensor& kernel,
+                        const PleBatchView& batch, const ConstPleConvStateView& before,
+                        const PleConvRecordWindowView* records, const PleConvStateUpdate* state,
+                        const Tensor& updated, const PleConvNormOutput* norm,
+                        CudaExecutionView execution) {
+    const auto dev            = execution.device();
+    const auto [keys, values] = gate_inputs(projected, residual, parameters, batch, execution);
+    const int h = residual.ne[0], d = h * kStreams, b = residual.ne[3];
+    const auto shape = {h, kStreams, residual.ne[2], b};
+    contiguous(kernel, DType::BF16, {d, 4}, 2, "convolution kernel", dev);
+    contiguous(updated, DType::BF16, shape, 16, "updated residual", dev);
+    if (updated.data == residual.data)
+        for (int axis = 0; axis < 4; ++axis)
+            require(updated.nb[axis] == residual.nb[axis], "in-place residual strides");
+    validate_history(before.history, b, dev, d);
+    if (state) {
+        validate_history(state->after.history, b, dev, d);
+        if (state->live_rows.data) metadata(state->live_rows, b, "live rows", dev);
+    }
+    if (records) metadata(records->offsets, b, "record offsets", dev);
+    if (norm) {
+        contiguous(norm->weight, DType::BF16, {h, kStreams}, 2, "norm weight", dev);
+        contiguous(norm->normalized, DType::BF16, shape, 16, "normalized", dev);
+        require(std::isfinite(norm->epsilon) && norm->epsilon > 0, "norm epsilon");
+    }
+    const auto record =
+        records ? columns(records->values, records->values.ne[1], b, "records", dev, d) : Columns{};
+    for (const Tensor* output : {&updated, norm ? &norm->normalized : nullptr}) {
+        if (!output) continue;
+        const auto out = common::operand::range(*output, "PLE");
+        require(!overlaps_columns(out, keys) && !overlaps_columns(out, values) &&
+                    (!records || !overlaps_columns(out, record)),
+                "fused output overlap");
+        for (const Tensor* input :
+             {&kernel, &parameters.norm_key, &parameters.norm_query, &parameters.norm_conv,
+              &batch.valid_columns, &before.history.records.byte_offsets,
+              records ? &records->offsets : nullptr,
+              state ? &state->after.history.records.byte_offsets : nullptr,
+              state && state->live_rows.data ? &state->live_rows : nullptr,
+              norm ? &norm->weight : nullptr, output == &updated ? nullptr : &updated,
+              output == &updated && updated.data == residual.data ? nullptr : &residual})
+            if (input)
+                require(!common::operand::overlaps(out, common::operand::range(*input, "PLE")),
+                        "fused output/input overlap");
+    }
 }
 
 void validate_conv(const Tensor& residual, const Tensor& gated, const Tensor& kernel,

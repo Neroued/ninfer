@@ -10,11 +10,8 @@ using Output         = LinearBf16Output;
 template <class S>
 using Schedule         = Fp8Rtx5090Schedule<S, kRows, kInput>;
 using Route            = Fp8A8Route<kRows, kInput, Output>;
-constexpr int kFirstA8 = 49;
+constexpr int kFirstA8 = 33;
 
-using Tma64x32 = Fp8A8TmaMmaSchedule<64, 32, 128, 2, 2, 3, 2>;
-using Tma32x64Split340 =
-    Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>, 340, 8, 2>;
 using Tma32x32   = Fp8A8TmaMmaSchedule<32, 32, 128, 1, 2, 3, 3>;
 using Tma64x64   = Fp8A8TmaMmaSchedule<64, 64, 128, 2, 2, 3, 2>;
 using Tma128x64  = Fp8A8TmaMmaSchedule<128, 64, 128, 2, 2, 3, 1>;
@@ -27,9 +24,8 @@ using Tma128x128Split170 =
     Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>, 170, 4, 4>;
 
 constexpr Route kA8Routes[]{
-    Route::tma<Tma64x32>(64),
-    Route::tma<Tma32x64Split340>(96),
-    Route::tma<Tma32x32>(128),
+    Route::tma<Tma32x32>(96),
+    Route::tma<Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>>(128),
     Route::tma<Tma64x64>(320),
     Route::tma<Tma128x64>(448),
     Route::tma<Tma64x128>(640),

@@ -158,7 +158,7 @@ __global__ void conv_add_tiled_kernel(const __grid_constant__ ConvArguments a) {
 
 // Each CTA owns a stream/token. Only rounded Y participates in the norm; the
 // same words are written to updated and retained in registers for the reduction.
-template <int Features, int Block, int Width, bool WithConv, bool Ragged>
+template <int Features, int Block, int Width, bool Ragged>
 __global__ void conv_norm_kernel(const __grid_constant__ ConvArguments a) {
     constexpr int items = (Features + Block * Width - 1) / (Block * Width);
     __shared__ float sums[Block / 32];
@@ -170,12 +170,10 @@ __global__ void conv_norm_kernel(const __grid_constant__ ConvArguments a) {
         int t             = 0;
         ConvWindow source{};
         if constexpr (Ragged) {
-            if constexpr (WithConv) {
-                const int seq   = a.token_to_seq[column];
-                const int start = a.cu_seqlens[seq];
-                t               = column - start;
-                source          = window<true>(a, t, seq, start);
-            }
+            const int seq   = a.token_to_seq[column];
+            const int start = a.cu_seqlens[seq];
+            t               = column - start;
+            source          = window<true>(a, t, seq, start);
         } else {
             const int b = column / a.tokens;
             t           = column % a.tokens;
@@ -185,14 +183,13 @@ __global__ void conv_norm_kernel(const __grid_constant__ ConvArguments a) {
                     const int d = (threadIdx.x + i * Block) * Width;
                     if (d < Features) {
                         const auto offset = column * (Features * kStreams) + s * Features + d;
-                        if constexpr (WithConv)
-                            common::Bf16Vector<Width>{}.store(a.updated + offset);
+                        common::Bf16Vector<Width>{}.store(a.updated + offset);
                         common::Bf16Vector<Width>{}.store(a.normalized + offset);
                     }
                 }
                 continue;
             }
-            if constexpr (WithConv) source = window<false>(a, t, b);
+            source = window<false>(a, t, b);
         }
         common::Bf16Vector<Width> values[items];
         float sum = 0;
@@ -201,12 +198,8 @@ __global__ void conv_norm_kernel(const __grid_constant__ ConvArguments a) {
             const int d = (threadIdx.x + i * Block) * Width;
             if (d < Features) {
                 const int c = s * Features + d;
-                if constexpr (WithConv) {
-                    values[i] = conv_value<Features, Width>(a, source, column, t, c);
-                    values[i].store(a.updated + column * (Features * kStreams) + c);
-                } else
-                    values[i] = common::Bf16Vector<Width>::load(a.updated +
-                                                                column * (Features * kStreams) + c);
+                values[i]   = conv_value<Features, Width>(a, source, column, t, c);
+                values[i].store(a.updated + column * (Features * kStreams) + c);
 #pragma unroll
                 for (int v = 0; v < Width; ++v) {
                     const float y = __bfloat162float(values[i].word[v]);

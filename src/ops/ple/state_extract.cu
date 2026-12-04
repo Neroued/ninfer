@@ -67,7 +67,7 @@ using ExtractLaunch = void (*)(const ExtractArguments&, int, cudaStream_t);
 template <int Channels, bool Ragged>
 ExtractLaunch select_extract(const ConstStateFieldView& before, const Tensor& records,
                              const StateFieldView& after) {
-    return field_aligned(before, 4) && field_aligned(after, 4) && pair_aligned(records)
+    return field_aligned(before, 4) && field_aligned(after, 4) && vector_aligned(records, 4)
                ? launch_extract<Channels, std::uint32_t, Ragged>
                : launch_extract<Channels, std::uint16_t, Ragged>;
 }

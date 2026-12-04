@@ -364,15 +364,20 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
 
     std::vector<Invocation> vocabulary{
         {1, CallForm::A16Convenience},
+        {4}, {8}, {9},
+        {17, CallForm::Policy, Policy::AllowA8, true},
+        {48, CallForm::Policy, Policy::AllowA8},
+        {128, CallForm::Policy, Policy::AllowA8},
         {161, CallForm::Policy, Policy::AllowA8, true},
         {288, CallForm::Policy, Policy::AllowA4},
+        {8192, CallForm::Policy, Policy::AllowA8},
     };
     for (int t :
          {16, 32, 33, 64, 65, 96, 97, 128, 129, 160, 192, 193, 224, 225, 256, 257, 289, 4096})
         vocabulary.push_back({t, CallForm::Policy, Policy::A16Only, t == 224 || t == 289});
     add_shape(suite, fp8, ActivationRecipe::Hashed, make_fp8_weight,
               {248320, 2048, 887U, Comparison::Sampled, false, vocabulary});
-    add_workspace_cases(suite, fp8, 248320, 2048, 4096);
+    add_workspace_cases(suite, fp8, 248320, 2048, 8192);
 
     const std::vector<Invocation> a16{
         {1, CallForm::A16Convenience}, {2}, {16}, {24}, {32}, {64}, {128}, {2048}};

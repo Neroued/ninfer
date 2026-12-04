@@ -11,22 +11,19 @@ using Schedule         = Fp8Rtx5090Schedule<S, kRows, kInput>;
 using Route            = Fp8A8Route<kRows, kInput, Output>;
 constexpr int kFirstA8 = 17;
 
-using Mma32x128  = Fp8A8T32R128K128;
-using Tma32x128  = Fp8A8TmaMmaSchedule<32, 128, 128, 1, 4, 2, 2>;
-using Tma128x128 = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
-using Mma64x128  = Fp8A8T64R128K128;
-using Tma256x128 = Fp8A8TmaMmaSchedule<256, 128, 128, 2, 4, 2, 1>;
-using Tma128x256 = Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>;
-using Tma256x128Split170 =
-    Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<256, 128, 128, 2, 4, 2, 1>, 170, 4, 4>;
-
+using Mma32x128         = Fp8A8T32R128K128;
+using Tma32x128         = Fp8A8TmaMmaSchedule<32, 128, 128, 1, 4, 2, 2>;
+using Tma128x128        = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
+using Mma64x128         = Fp8A8T64R128K128;
+using Tma256x128        = Fp8A8TmaMmaSchedule<256, 128, 128, 2, 4, 2, 1>;
+using Tma128x256        = Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>;
+using Tma128x256RowFast = Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1, Fp8MmaRaster::RowFast>;
 constexpr Route kA8Routes[]{
     Route::mma<Mma32x128>(32),    Route::tma<Tma32x128>(64),
-    Route::mma<Mma32x128>(96),    Route::tma<Tma128x128>(128),
-    Route::mma<Mma64x128>(192),   Route::tma<Tma256x128>(256),
-    Route::tma<Tma128x256>(384),  Route::tma<Tma128x128>(640),
-    Route::tma<Tma128x256>(960),  Route::tma<Tma256x128Split170>(1792),
-    Route::tma<Tma128x256>(2816), Route::tma<Tma256x128Split170>(Route::kLastToken),
+    Route::tma<Tma128x128>(128),  Route::mma<Mma64x128>(192),
+    Route::tma<Tma256x128>(256),  Route::tma<Tma128x256>(384),
+    Route::tma<Tma128x128>(640),  Route::tma<Tma256x128>(896),
+    Route::tma<Tma128x128>(1792), Route::tma<Tma128x256RowFast>(Route::kLastToken),
 };
 using Dispatch = Fp8RowwiseDispatch<kFirstA8, kA8Routes>;
 
@@ -39,7 +36,7 @@ void launch_a16(const Fp8A16Operands& p, Output out, cudaStream_t stream) {
     };
     if (p.tokens == 1)
         return launch_fp8_a16_gemv<
-            Schedule<Fp8A16GemvSchedule<8, 2, 8, 4, Fp8CodeCache::Default, 2, 2>>>(
+            Schedule<Fp8A16GemvSchedule<4, 2, 8, 4, Fp8CodeCache::Default, 2, 2>>>(
             p, out, LinearIdentityEpilogue{}, stream);
     if (p.tokens <= 8) return sliced.template operator()<Fp8SlicedInstance<8, 4, 1>>();
     if (p.tokens <= 16) return sliced.template operator()<Fp8SlicedInstance<16, 4, 1>>();

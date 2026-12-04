@@ -155,6 +155,28 @@ struct GateFixture {
                       gated.tensor, execution);
     }
 
+    double reference_gate(int b, int t, int s) const {
+        double kk = 0, qq = 0;
+        for (int d = 0; d < H; ++d) {
+            const double k = bf16_to_f32(projected.host[index(key, d, s, t, b)]);
+            const double q = ple::value(residual, d, s, t, b);
+            kk += k * k;
+            qq += q * q;
+        }
+        const double ik = 1. / std::sqrt(kk / H + eps), iq = 1. / std::sqrt(qq / H + eps);
+        double dot = 0;
+        for (int d = 0; d < H; ++d) {
+            const double k = bf16_to_f32(projected.host[index(key, d, s, t, b)]) * ik *
+                             (1. + ple::value(norm_key, d, s));
+            const double q =
+                ple::value(residual, d, s, t, b) * iq * (1. + ple::value(norm_query, d, s));
+            dot += k * q;
+        }
+        const double score = dot / std::sqrt(double(H));
+        const double sign  = double(score > 0) - double(score < 0);
+        return 1. / (1. + std::exp(-sign * std::sqrt(std::max(std::abs(score), 1e-6))));
+    }
+
     int verify(const std::string& label) const {
         const auto u = gated.download(), n = records.download();
         auto untouched = records.host;
@@ -169,28 +191,8 @@ struct GateFixture {
                             if (u[base + d] != 0) ++failures;
                         continue;
                     }
-                    double kk = 0, qq = 0;
-                    for (int d = 0; d < H; ++d) {
-                        const double k = bf16_to_f32(projected.host[index(key, d, s, t, b)]);
-                        const double q = ple::value(residual, d, s, t, b);
-                        kk += k * k;
-                        qq += q * q;
-                    }
-                    const double ik = 1. / std::sqrt(kk / H + eps),
-                                 iq = 1. / std::sqrt(qq / H + eps);
-                    double dot      = 0;
-                    for (int d = 0; d < H; ++d) {
-                        const double k = bf16_to_f32(projected.host[index(key, d, s, t, b)]) * ik *
-                                         (1. + ple::value(norm_key, d, s));
-                        const double q = ple::value(residual, d, s, t, b) * iq *
-                                         (1. + ple::value(norm_query, d, s));
-                        dot += k * q;
-                    }
-                    const double score = dot / std::sqrt(double(H));
-                    const double sign  = double(score > 0) - double(score < 0);
-                    const double gate =
-                        1. / (1. + std::exp(-sign * std::sqrt(std::max(std::abs(score), 1e-6))));
-                    double uu = 0;
+                    const double gate = reference_gate(b, t, s);
+                    double uu         = 0;
                     for (int d = 0; d < H; ++d) {
                         got_u[base + d] = bf16_to_f32(u[base + d]);
                         ref_u[base + d] = gate * bf16_to_f32(projected.host[index(value, d, t, b)]);

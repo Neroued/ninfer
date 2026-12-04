@@ -2,7 +2,7 @@
 #include "core/platform.h"
 #include "ninfer/ops/linear_split.h"
 
-#include <array>
+#include <algorithm>
 #include <iostream>
 #include <set>
 
@@ -68,9 +68,37 @@ Profile qwen4_fp8_split_profile(int parent_rows, std::vector<int> outputs,
     return profile;
 }
 
+int verify_fp8_split_intervals(int n, int k, const std::vector<int>& rows) {
+    const ops::ProjectionProfile profile{
+        {QType::FP8_E4M3FN_ROW_BF16, n, k, ops::LinearPolicy::AllowA8, QuantLayout::RowScale}, {}};
+    const auto capacity = [&](int first, int last) {
+        return ops::linear_split_workspace_capacity_bytes(profile, rows, first, last);
+    };
+    // The minimum interval capacity is the largest singleton requirement in it.
+    // The allocation peak can move when a shape selects a different contraction.
+    for (auto [first, last] :
+         {std::pair{1, 128}, std::pair{65, 896}, std::pair{513, 2816}, std::pair{1793, 2816}}) {
+        std::size_t peak = 0;
+        for (int t = first; t <= last; ++t) peak = std::max(peak, capacity(t, t));
+        if (capacity(first, last) != peak) {
+            std::cerr << "FP8 split workspace interval [" << first << ',' << last << "] requires "
+                      << peak << " bytes\n";
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void add_qwen4_fp8_split(Suite& suite, const Profile& profile, std::initializer_list<int> a16,
                          std::initializer_list<int> a8, int a4_tokens, int graph_tokens) {
     using Policy = ops::LinearPolicy;
+    const int n  = profile.weights.front().rows;
+    suite.add(linear_suite::make_case("fp8", n, profile.k, 0, Policy::AllowA8,
+                                      linear_suite::Execution::Eager,
+                                      "disjoint-workspace-interval"),
+              [n, k = profile.k, rows = profile.outputs] {
+                  return verify_fp8_split_intervals(n, k, rows);
+              });
     std::vector<Invocation> calls{
         {.t = 0, .validate_operands = true},
         {.t = 0, .workspace_intervals = true},
@@ -93,21 +121,6 @@ void add_qwen4_fp8_split(Suite& suite, const Profile& profile, std::initializer_
     add_profile(suite, profile, std::move(calls));
 }
 
-int verify_qwen4_gdn_workspace_intervals() {
-    constexpr ops::ProjectionProfile profile{{QType::FP8_E4M3FN_ROW_BF16, 12288, 2048,
-                                              ops::LinearPolicy::AllowA8, QuantLayout::RowScale},
-                                             {}};
-    constexpr std::array rows{8192, 4096};
-    const auto capacity = [&](int first, int last) {
-        return ops::linear_split_workspace_capacity_bytes(profile, rows, first, last);
-    };
-    const auto plain = capacity(2816, 2816);
-    if (capacity(1793, 2816) != plain || capacity(961, 2816) <= plain) {
-        std::cerr << "GDN FP8 workspace did not respect the requested interval\n";
-        return 1;
-    }
-    return 0;
-}
 
 } // namespace
 #endif
@@ -130,10 +143,6 @@ void add_segmented_cases(Suite& suite) {
                         {8, 16, 24, 32, 40, 64, 96, 128, 192, 256, 448, 4096},
                         {16, 17, 32, 64, 96, 128, 192, 256, 384, 640, 960, 1024, 2816, 4096}, 1024,
                         960);
-    suite.add(linear_suite::make_case("fp8", 12288, 2048, 0, ops::LinearPolicy::AllowA8,
-                                      linear_suite::Execution::Eager,
-                                      "disjoint-workspace-interval"),
-              verify_qwen4_gdn_workspace_intervals);
     add_inkling_split(suite, 8576, {1024, 1024, 3072, 3072, 384},
                       {1, 16, 64, 96, 128, 160, 240, 320, 336, 400, 512});
     add_inkling_split(suite, 6528, {3072, 3072, 384},

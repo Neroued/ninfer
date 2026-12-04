@@ -95,9 +95,9 @@ struct ConvFixture {
                               state_view(), record_view(), y, execution);
     }
 
-    int verify(bool with_norm, const std::string& label,
-               const std::vector<std::uint16_t>* observed      = nullptr,
-               const std::vector<std::uint16_t>* observed_norm = nullptr) const {
+    int verify_values(bool with_norm, const std::string& label,
+                      const std::vector<std::uint16_t>* observed      = nullptr,
+                      const std::vector<std::uint16_t>* observed_norm = nullptr) const {
         const auto words =
             observed ? *observed
                      : from_device<std::uint16_t>(y.data, std::size_t(D) * tokens * batch);
@@ -145,6 +145,13 @@ struct ConvFixture {
             }
             failures += verify_reduction(label + " norm(actual Y)", got, reference, norm_criterion);
         }
+        return failures;
+    }
+
+    int verify(bool with_norm, const std::string& label,
+               const std::vector<std::uint16_t>* observed      = nullptr,
+               const std::vector<std::uint16_t>* observed_norm = nullptr) const {
+        int failures = verify_values(with_norm, label, observed, observed_norm);
         for (const Words* w : {&gated, &kernel, &norm, &history, &records})
             failures += w->preserved(label.c_str());
         if (!inplace) failures += residual.preserved(label.c_str());

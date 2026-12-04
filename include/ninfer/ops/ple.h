@@ -2,12 +2,14 @@
 
 #include "ninfer/ops/ragged.h"
 
+#include "core/arena.h"
 #include "core/device.h"
 #include "core/tensor.h"
 #include "core/record_view.h"
 
 #include <array>
 #include <span>
+#include <variant>
 
 namespace ninfer::ops {
 
@@ -95,7 +97,8 @@ void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns
  * interpreted from the stored weights without an additional public BF16 cast of 1+w.
  *
  * Workspace / execution:
- * The entries require no caller-owned global workspace and allocate no hidden Device storage. They
+ * Only the combined gate/convolution entry borrows caller-owned global workspace. The entries
+ * allocate no hidden Device storage. They
  * submit to execution.stream(), with execution.multiprocessor_count() positive. They support CUDA
  * Graph capture/replay; Device metadata is consumed at execution time. Multiple ordered kernels are
  * permitted. The caller supplies ready inputs, writable output ranges and storage lifetimes through
@@ -217,6 +220,40 @@ void ple_conv_add_norm(const Tensor& residual, const Tensor& gated_value, const 
                        const PleConvRecordWindowView& current, const Tensor& next_hc_norm_weight,
                        float next_hc_epsilon, Tensor& updated_residual, Tensor& normalized,
                        CudaExecutionView execution);
+
+struct PleConvStateUpdate {
+    PleConvStateView after;
+    Tensor live_rows; // Optional I32 [B], as in ple_state_extract.
+};
+
+struct PleConvNormOutput {
+    Tensor weight; // BF16 [H,C], unit-offset gain.
+    float epsilon;
+    Tensor normalized;
+};
+
+/**
+ * Compose ple_gate and ple_conv_add, optionally applying the next stream norm.
+ * U, N and updated_residual retain their BF16 representation boundaries. A record
+ * destination receives N at the gate's record offsets. A state destination extracts
+ * the trailing nine columns after valid_columns[b], with the alias and live-row rules
+ * of ple_state_extract. An inactive state row must have zero valid columns.
+ * Empty live_rows selects all rows, including a live zero-length prefix.
+ * updated_residual may exactly alias residual. Other output regions must be mutually
+ * disjoint and disjoint from addressed inputs, except for permitted in-place history.
+ * The shared PLE tensor and execution rules apply. Supply a 256-byte-aligned workspace
+ * of the queried capacity. max_tokens and max_batch cover all smaller positive extents.
+ * A state destination consumes the entire live prefix. Scratch is borrowed on the
+ * execution stream and must be disjoint from all operands.
+ */
+[[nodiscard]] std::size_t ple_gate_conv_add_workspace_capacity_bytes(int features, int max_tokens,
+                                                                       int max_batch, bool update_history);
+void ple_gate_conv_add(const PleProjectionView& projected, const Tensor& residual,
+                       const PleGateParameters& parameters, const Tensor& kernel,
+                       const PleBatchView& batch, const ConstPleConvStateView& before,
+                       const std::variant<PleConvRecordWindowView, PleConvStateUpdate>& destination,
+                       Tensor& updated_residual, const PleConvNormOutput* norm,
+                       MemoryArena& workspace, CudaExecutionView execution);
 
 /**
  * Extract the trailing nine columns after an accepted prefix.

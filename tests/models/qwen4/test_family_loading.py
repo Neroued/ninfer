@@ -219,7 +219,7 @@ def dense(path, replay=False):
                 out.seek(offset + obj.offset)
                 out.write(resources[obj.id])
             elif obj.id == "mtp/fc_hidden":
-                # Project coordinate zero of each independently normalized HC stream.
+                # Project coordinate zero of each globally normalized HC stream.
                 out.seek(offset + obj.offset)
                 out.write(b"\x38")
                 out.seek(

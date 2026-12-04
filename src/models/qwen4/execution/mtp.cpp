@@ -22,9 +22,8 @@ Tensor mtp_stem_project(const TextConfig& c, const MtpParameters& p, const Tenso
             ops::scatter(slice.features, slice.columns, b.embedding, cuda);
     const auto embedding = columns.local(b.embedding, 1);
     ops::rmsnorm(embedding, p.embedding_norm, c.norm_epsilon, true, b.normalized_embedding, cuda);
-    auto normalized_hidden = b.normalized_hidden.view({h, streams, m});
-    ops::hc_grouped_rmsnorm(conditioning.view({h, streams, m}), p.hidden_norm.view({h, streams}),
-                            c.norm_epsilon, normalized_hidden, cuda);
+    ops::rmsnorm(conditioning.view({dimension(c.residual_width()), m}), p.hidden_norm,
+                 c.norm_epsilon, true, b.normalized_hidden, cuda);
     {
         auto scratch = arena.scope();
         ops::linear(b.normalized_embedding, p.fc_embedding.weight, b.projected_embedding,

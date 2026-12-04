@@ -63,10 +63,10 @@ int check_dense_gpu(const artifact::Reader& reader, std::shared_ptr<const q4::Mo
         const auto call   = program.resources.mtp_batch(frame.draft_steps[0], 1, 1, 1);
         inputs.batch(call, 1);
         const int streams = q4::dimension(def->config().text.hc.streams);
-        std::vector<std::uint16_t> conditioning(hidden * streams);
-        for (int i = 0; i < streams; ++i)
-            std::fill_n(conditioning.begin() + i * hidden, hidden,
-                        std::uint16_t(0x3f80 + (i << 7)));
+        std::vector<std::uint16_t> conditioning(hidden * streams, 0);
+        // Place 2.0 in one stream of four so global RMS across all streams is 1.0 (output 2.0),
+        // whereas per-stream grouped RMSNorm would normalize that stream to 1.0.
+        std::fill_n(conditioning.begin() + (streams - 1) * hidden, hidden, std::uint16_t{0x4000});
         DeviceBuffer source(device.device(), 2 * conditioning.size()),
             dest(device.device(), source.size());
         source.copy_from_host(conditioning.data(), source.size());
@@ -79,11 +79,11 @@ int check_dense_gpu(const artifact::Reader& reader, std::shared_ptr<const q4::Mo
                                    program.resources.workspace, program.cuda);
         device.synchronize();
         dest.copy_to_host(conditioning.data(), dest.size());
-        // RMSNorm of each constant positive stream is one at BF16 precision. Only fc_hidden[0,0] is
-        // nonzero.
+        // Global RMSNorm across all streams leaves the nonzero stream at 2.0; only fc_hidden[0,0]
+        // is nonzero.
         for (std::size_t i = 0; i < conditioning.size(); ++i)
-            require(conditioning[i] == (i % hidden ? 0 : 0x3f80),
-                    "MTP grouped conditioning projection");
+            require(conditioning[i] == (i == std::size_t(streams - 1) * hidden ? 0x4000 : 0),
+                    "MTP global conditioning projection");
     }
     program.initialize_graphs();
     require(program.graphs->topology() == models::ProposalTopology::FusedGatedMtp,

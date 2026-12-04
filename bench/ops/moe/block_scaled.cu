@@ -4,6 +4,7 @@
 #include "timing.h"
 #include "op_measurement.cuh"
 
+#include <fstream>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -18,6 +19,7 @@ struct Options {
     std::vector<int> tokens{1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
     std::string format = "nvfp4", profile = "h2560_i640_e512_k10", policy = "allow_a4";
     std::string distribution = "all", operation = "routed", cache = "both";
+    std::string route_file;
     int warmup = 5, repeat = 30, shared_intermediate = I;
 
     bool row_scaled_shared() const { return profile == "h2048_i512_e256_k8"; }
@@ -31,7 +33,8 @@ Options parse(int argc, char** argv) {
             std::puts(
                 "--profile h2560_i640_e512_k10|h2048_i512_e256_k8 --policy allow_a4|a16_only "
                 "--format nvfp4|fp8 --tokens M[,M...] --distribution "
-                "independent|balanced|same|mixed|all "
+                "independent|balanced|same|mixed|correlated|all --route-ids FILE (one token count, "
+                "K whitespace-separated IDs per token) "
                 "--operation "
                 "routed|routed-shared|complete|route|shared --shared-intermediate 320|512|640 "
                 "--cache cold|warm|both --warmup N --repeat N");
@@ -52,6 +55,8 @@ Options parse(int argc, char** argv) {
             while (std::getline(input, part, ',')) { o.tokens.push_back(std::stoi(part)); }
         } else if (key == "--distribution") {
             o.distribution = value;
+        } else if (key == "--route-ids") {
+            o.route_file = value;
         } else if (key == "--operation") {
             o.operation = value;
         } else if (key == "--shared-intermediate") {
@@ -66,6 +71,14 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown option: " + key);
         }
     }
+    if (!o.route_file.empty()) {
+        if (o.distribution != "all" || o.tokens.size() != 1 || o.operation == "shared")
+            throw std::invalid_argument(
+                "--route-ids requires a single token count and a routed operation");
+        o.distribution = "trace";
+    } else if (o.distribution == "trace") {
+        throw std::invalid_argument("trace distribution requires --route-ids");
+    }
     const bool row = o.row_scaled_shared();
     if (row) o.shared_intermediate = 512;
     if ((!row && o.profile != "h2560_i640_e512_k10") || (row && o.format != "nvfp4") ||
@@ -75,7 +88,8 @@ Options parse(int argc, char** argv) {
         o.warmup < 0 || o.repeat <= 0 ||
         (!row && o.shared_intermediate != 320 && o.shared_intermediate != 640) ||
         (o.distribution != "all" && o.distribution != "independent" && o.distribution != "same" &&
-         o.distribution != "mixed" && o.distribution != "balanced") ||
+         o.distribution != "mixed" && o.distribution != "correlated" &&
+         o.distribution != "balanced" && o.distribution != "trace") ||
         (o.operation != "routed" && o.operation != "routed-shared" && o.operation != "complete" &&
          o.operation != "route" && o.operation != "shared") ||
         (o.cache != "cold" && o.cache != "warm" && o.cache != "both")) {
@@ -258,7 +272,8 @@ struct Workload {
     int unique;
     std::vector<int> counts;
 
-    Workload(Fixture& f, int m, const std::string& distribution, const std::string& operation)
+    Workload(Fixture& f, int m, const std::string& distribution, const std::string& operation,
+             const std::string& route_file)
         : input(bench::make_buffer(std::size_t(m) * f.hidden * 2)),
           output(bench::make_buffer(std::size_t(m) * f.hidden * 2)),
           ids(bench::make_buffer(std::size_t(m) * f.top_k * 4)),
@@ -276,12 +291,29 @@ struct Workload {
         if (distribution == "balanced") std::shuffle(balanced.begin(), balanced.end(), rng);
         std::vector<std::uint16_t> values(std::size_t(m) * f.hidden);
         std::vector<float> coefficients(m * TopK), shared_coefficients(m, .5F);
+        std::ifstream trace;
+        if (distribution == "trace") {
+            trace.open(route_file);
+            if (!trace) throw std::runtime_error("cannot open route IDs: " + route_file);
+        }
         for (int t = 0; t < m; ++t) {
             std::iota(pool.begin(), pool.end(), 0);
             if (distribution == "independent") { std::shuffle(pool.begin(), pool.end(), rng); }
+            // Three common experts per token approximate overlap within a verify step.
+            if (distribution == "correlated") std::shuffle(pool.begin() + 3, pool.end(), rng);
             if (distribution == "mixed") { std::shuffle(pool.begin() + 6, pool.end(), rng); }
             if (distribution == "balanced")
                 for (int j = 0; j < TopK; ++j) pool[j] = balanced[(t * TopK + j) % E];
+            if (distribution == "trace") {
+                for (int j = 0; j < TopK; ++j) {
+                    int id;
+                    if (!(trace >> id) || id < 0 || id >= E ||
+                        std::find(pool.begin(), pool.begin() + j, id) != pool.begin() + j)
+                        throw std::runtime_error("invalid or missing expert ID at token " +
+                                                 std::to_string(t));
+                    pool[j] = id;
+                }
+            }
             for (int h = 0; h < H; ++h) {
                 values[std::size_t(t) * H + h] = bench::f32_to_bf16(
                     h < E ? -.75F
@@ -298,6 +330,8 @@ struct Workload {
             }
             values[std::size_t(t) * H + E] = 0;
         }
+        if (distribution == "trace" && !(trace >> std::ws).eof())
+            throw std::runtime_error("extra route IDs after final token");
         unique = std::count_if(counts.begin(), counts.end(), [](int n) { return n != 0; });
         input.copy_from_host(values.data(), input.size());
         ids.copy_from_host(selected.data(), ids.size());
@@ -429,12 +463,15 @@ int main(int argc, char** argv) {
         std::puts("format,operation,distribution,shared_intermediate,M,unique,cache,median_us,p95_"
                   "us,min_us,workspace_MiB,"
                   "useful_TFLOPs,unique_weight_GBps,profile,policy,weight_bytes,max_load");
-        for (const std::string distribution : {"independent", "same", "mixed", "balanced"}) {
-            if (distribution == "balanced" && options.distribution == "all" && !fixture.row)
+        for (const std::string distribution :
+             {"independent", "same", "mixed", "balanced", "correlated", "trace"}) {
+            if (distribution == "trace" && options.route_file.empty()) continue;
+            if ((distribution == "balanced" || distribution == "correlated") &&
+                options.distribution == "all" && !fixture.row)
                 continue;
             if (options.distribution != "all" && options.distribution != distribution) { continue; }
             for (int m : options.tokens) {
-                Workload state(fixture, m, distribution, options.operation);
+                Workload state(fixture, m, distribution, options.operation, options.route_file);
                 state.launch(fixture, options.operation, execution);
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 bench::moe::BodyTimedGraph graph;

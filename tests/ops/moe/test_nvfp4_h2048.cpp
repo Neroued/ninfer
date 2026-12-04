@@ -211,6 +211,7 @@ struct Case {
     bool validity = false, empty_mask = false, indexed = false;
     LowPrecisionProjection low_precision = LowPrecisionProjection::Both;
     BankEntries bank_entries             = BankEntries::Present;
+    bool single_expert                   = false;
 };
 
 ops::MoeProfile profile(const Case& test) {
@@ -263,7 +264,10 @@ int run(Fixture& f, const Case& c, const std::string& label) {
         std::copy(in.x.begin(), in.x.end(), x.begin() + token * H);
         std::copy(in.alpha.begin(), in.alpha.end(), alpha.begin() + token * K);
         std::copy(in.ids.begin(), in.ids.end(), ids.begin() + token * K);
-        if (!c.complete && token % 19 == 18) {
+        if (c.single_expert) {
+            std::fill_n(ids.begin() + token * K, K, -1);
+            ids[token * K + token % K] = 11;
+        } else if (!c.complete && token % 19 == 18) {
             ids[token * K + K - 1]   = -1;
             alpha[token * K + K - 1] = 9.F; // An absent assignment ignores its coefficient.
         }
@@ -384,7 +388,8 @@ int run(Fixture& f, const Case& c, const std::string& label) {
                                 : c.shared && c.a8 ? kA8
                                                    : kA16);
     };
-    if (!c.validity) {
+    const bool small_graph = c.complete && t <= 16 && c.subset != ExpertSubsetKind::None;
+    if (!c.validity && !small_graph) {
         call();
         return verify();
     }
@@ -394,15 +399,36 @@ int run(Fixture& f, const Case& c, const std::string& label) {
                "capture h2048 MoE");
     call();
     cuda_check(cudaStreamEndCapture(execution.stream(), &graph), "end h2048 capture");
+    if (small_graph) {
+        std::size_t count = 0;
+        cuda_check(cudaGraphGetNodes(graph, nullptr, &count), "count small-batch graph nodes");
+        std::vector<cudaGraphNode_t> nodes(count);
+        cuda_check(cudaGraphGetNodes(graph, nodes.data(), &count), "inspect small-batch graph");
+        int kernels = 0, memsets = 0;
+        for (auto node : nodes) {
+            cudaGraphNodeType type;
+            cuda_check(cudaGraphNodeGetType(node, &type), "inspect small-batch node type");
+            kernels += type == cudaGraphNodeTypeKernel;
+            memsets += type == cudaGraphNodeTypeMemset;
+        }
+        if (kernels != 4 || memsets) {
+            cudaGraphDestroy(graph);
+            std::cerr << label << " captured " << kernels << " kernels and " << memsets
+                      << " memsets\n";
+            return 1;
+        }
+    }
     cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate MoE");
     cuda_check(cudaGraphLaunch(executable, execution.stream()), "partial-valid replay");
     int failures = verify();
-    std::fill(valid.begin(), valid.end(), 0);
-    dv.copy_from_host(valid.data(), dv.size());
-    const std::vector<std::uint16_t> reset(elements, f32_to_bf16(residual));
-    dy.copy_from_host(reset.data(), dy.size());
-    cuda_check(cudaGraphLaunch(executable, execution.stream()), "zero-valid replay");
-    failures += verify();
+    if (c.validity) {
+        std::fill(valid.begin(), valid.end(), 0);
+        dv.copy_from_host(valid.data(), dv.size());
+        const std::vector<std::uint16_t> reset(elements, f32_to_bf16(residual));
+        dy.copy_from_host(reset.data(), dy.size());
+        cuda_check(cudaGraphLaunch(executable, execution.stream()), "zero-valid replay");
+        failures += verify();
+    }
     cuda_check(cudaGraphExecDestroy(executable), "release executable");
     cuda_check(cudaGraphDestroy(graph), "release graph");
     return failures;
@@ -497,6 +523,32 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
         add({t, false, false, false, true, false, ExpertSubsetKind::All, DType::FP32});
         add({t, true, true, true, true, true});
     }
+    for (int t = 1; t <= 16; ++t) {
+        add({t, false, true, true, false, false}, "complete/small/a16/t" + std::to_string(t));
+        add({t, false, true, true, true, true}, "complete/small/a4/t" + std::to_string(t));
+    }
+    for (int t : {16, 4096}) {
+        Case one{t, false, false, true, true, true, ExpertSubsetKind::All, DType::FP32};
+        one.single_expert = true;
+        add(one, "routed/one-expert/t" + std::to_string(t));
+    }
+    Case sparse{1024, true, false, true, true, true, ExpertSubsetKind::MaskOnes, DType::FP32};
+    sparse.empty_mask = true;
+    add(sparse, "routed/unified/empty-mask");
+    sparse.empty_mask   = false;
+    sparse.bank_entries = BankEntries::Absent;
+    add(sparse, "routed/unified/absent-slots");
+    sparse.tokens  = 4096;
+    sparse.hotspot = false;
+    sparse.subset  = ExpertSubsetKind::All;
+    add(sparse, "routed/persistent/absent-slots");
+    for (int t : {747, 748}) {
+        Case one{t, false, false, true, false, false, ExpertSubsetKind::All, DType::FP32};
+        one.single_expert = true;
+        add(one, "routed/a16/one-expert/t" + std::to_string(t));
+    }
+    add({8192, true, true, true, true, true});
+    add({8192, false, true, true, false, false});
     add({16, true, true, true, false, false});
     add({129, false, false, true, true, false, ExpertSubsetKind::All, DType::FP32});
     add({129, true, false, true, false, true, ExpertSubsetKind::All, DType::FP32});
@@ -517,16 +569,28 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
     add({32, true, true, true, true, true, ExpertSubsetKind::All, DType::BF16,
          MoeEpilogue::AddResidual, true},
         "validity/residual/all");
-    // Distinct experts at T=4 select the adaptive vector path.
+    // The small contraction must honor both address maps before reading weights.
     for (bool indexed : {false, true}) {
         Case absent{4, false, false, false, false, false, ExpertSubsetKind::All, DType::FP32};
         absent.indexed      = indexed;
         absent.bank_entries = BankEntries::Absent;
         add(absent, indexed ? "routed/vector/absent-offset" : "routed/vector/absent-slot");
+        absent.complete = absent.shared = absent.a4 = absent.a8 = true;
+        absent.type                                             = DType::BF16;
+        add(absent, indexed ? "complete/small/absent-offset" : "complete/small/absent-slot");
     }
     Case masked{4, false, false, false, false, false, ExpertSubsetKind::MaskOnes, DType::FP32};
     masked.bank_entries = BankEntries::PoisonMasked;
     add(masked, "routed/vector/poisoned-masked-slots");
+    masked.complete = masked.shared = masked.a4 = masked.a8 = true;
+    masked.type                                             = DType::BF16;
+    add(masked, "complete/small/poisoned-masked-slots");
+    for (auto low : {LowPrecisionProjection::GateUp, LowPrecisionProjection::Down}) {
+        Case mixed{4, false, true, true, true, true};
+        mixed.low_precision = low;
+        add(mixed, low == LowPrecisionProjection::GateUp ? "complete/small/mixed-gate"
+                                                         : "complete/small/mixed-down");
+    }
 
     Case fallback{33, true, false, false, true, false, ExpertSubsetKind::All, DType::FP32};
     fallback.indexed      = true;

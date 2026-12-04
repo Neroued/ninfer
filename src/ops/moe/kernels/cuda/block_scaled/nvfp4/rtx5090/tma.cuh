@@ -29,7 +29,7 @@ struct Shape {
     using Activation                          = ActivationFn;
     static_assert(Step == 128 || Step == 256);
     static constexpr bool persistent = Persistent;
-    static_assert(!Persistent || Gate);
+
     static_assert(Stages >= 2);
     static constexpr int columns = Columns, features = Features, stages = Stages;
     static constexpr int k      = Gate ? hidden : intermediate;
@@ -292,7 +292,9 @@ emit_tile(const Job job, const ExpertMatrixDeviceView& bank, const Destinations<
                                                 : input_multiplier * weight_multiplier;
     if constexpr (S::gate) {
         const auto quantizer = [&] {
-            if constexpr (S::divisors)
+            if constexpr (requires { activation.quantizer(product_scale.scalar); })
+                return activation.quantizer(product_scale.scalar);
+            else if constexpr (S::divisors)
                 return DivisorQuantizer{product_scale.scalar};
             else
                 return ActivationQuantizer(product_scale.get(expert));
@@ -381,11 +383,11 @@ emit_coalesced(const Job job, const ExpertMatrixDeviceView& bank,
                const Destinations<S>& destinations, ActivationScale input_scale, float* output,
                float* scratch, int lane, int warp,
                const float (&acc)[S::mmas_tokens][1][S::mmas_rows][4]) {
-    static_assert(!S::persistent);
+
     constexpr int rows    = S::warp_features;
     constexpr int stride  = rows + 4;
     constexpr int entries = 16 * stride;
-    static_assert(entries * S::warps * sizeof(float) <= sizeof(Tile<S>));
+    static_assert(S::persistent || entries * S::warps * sizeof(float) <= sizeof(Tile<S>));
     const int first_col = (warp / S::row_warps) * S::warp_columns;
     const int first_row = job.row_begin + (warp % S::row_warps) * rows;
     if (first_col >= job.columns) return;
@@ -452,7 +454,7 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
     extern __shared__ __align__(S::code_bytes == 64 ? 512 : 1024) std::uint8_t buffer[];
     auto& tile = *reinterpret_cast<Tile<S>*>(buffer);
     __shared__ Destinations<S> destinations;
-    if constexpr (!S::gate) {
+    if constexpr (!S::gate && !S::persistent) {
         const auto job = get_job<S>(groups, bank, task_at(0));
         if (job.physical != UINT32_MAX && threadIdx.x < job.columns) {
             const int assignment                   = groups.assignments[job.packed + threadIdx.x];
@@ -495,16 +497,30 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
         const auto job = get_job<S>(groups, bank, task);
         if (job.physical != UINT32_MAX) {
             float acc[S::mmas_tokens][S::branches][S::mmas_rows][4]{};
+            if constexpr (!S::gate && S::persistent) {
+                constexpr int consumers = S::warps * 32;
+                const int tid           = threadIdx.x - S::producer_warps * 32;
+                for (int col = tid; col < job.columns; col += consumers) {
+                    const int a                    = groups.assignments[job.packed + col];
+                    destinations.tokens[col]       = a / S::top_k;
+                    destinations.coefficients[col] = coefficients[a];
+                }
+                asm volatile("bar.sync 1, %0;" : : "r"(consumers) : "memory");
+            }
             consume<S>(tile, job.row_begin, lane, warp, job.columns, acc, epoch++);
             if constexpr (S::coalesced) {
                 constexpr int consumers = S::warps * 32;
-                asm volatile("bar.sync 1, %0;" : : "r"(consumers) : "memory");
+                if constexpr (!S::persistent)
+                    asm volatile("bar.sync 1, %0;" : : "r"(consumers) : "memory");
+                auto* epilogue = buffer + (S::persistent ? sizeof(Tile<S>) : 0);
                 emit_coalesced<S>(job, bank, destinations, input_scale, output,
-                                  reinterpret_cast<float*>(buffer), lane, warp, acc);
+                                  reinterpret_cast<float*>(epilogue), lane, warp, acc);
             } else {
                 emit_tile<S>(job, bank, destinations, input_scale, product_scale, activation,
                              product, scales, output, lane, warp, acc);
             }
+            if constexpr (!S::gate && S::persistent)
+                asm volatile("bar.sync 1, %0;" : : "r"(S::warps * 32) : "memory");
         } else if constexpr (S::gate) {
             constexpr int threads = S::warps * 32;
             const int tid         = threadIdx.x - S::producer_warps * 32;
@@ -519,32 +535,35 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
     }
 }
 
-template <class S>
+template <class S, CUtensorMapL2promotion WeightPromotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+          int BlocksPerSm = 2>
 void launch(const ExpertMatrixDeviceView& bank, ActivationScale input_scale,
             ActivationScale product_scale, typename S::Activation activation,
             const clamped::Storage& storage, const float* coefficients, int jobs, int tokens,
             bool broadcast, CudaExecutionView execution, const int* selected = nullptr,
             int a4_route = 0) {
     constexpr int k = S::k, rows = S::rows * S::branches;
-    const auto slots         = bank.physical_count - 1;
-    const int assignments    = tokens * S::top_k;
-    constexpr auto promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+    const auto slots      = bank.physical_count - 1;
+    const int assignments = tokens * S::top_k;
+
     constexpr auto code_swizzle =
         S::step_k == 128 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B;
     Maps maps{make_map(S::gate ? storage.input_codes : storage.product_codes, k / 2, assignments,
                        S::code_bytes, S::columns, code_swizzle),
               make_map(bank.codes, k / 2, slots * (bank.code_stride / (k / 2)) + rows,
-                       S::code_bytes, S::features, code_swizzle, promotion),
+                       S::code_bytes, S::features, code_swizzle, WeightPromotion),
               make_map(S::gate ? storage.input_scales : storage.product_scales,
                        S::input_scale_stride, assignments, 16, S::columns,
                        CU_TENSOR_MAP_SWIZZLE_NONE),
               make_map(bank.scales, 16, slots * (bank.scale_stride / 16) + rows * k / 256, 16,
-                       S::scale_box_rows, CU_TENSOR_MAP_SWIZZLE_NONE, promotion)};
-    const int shared = common::prepare_shared<sizeof(Tile<S>), kernel<S>, true>();
+                       S::scale_box_rows, CU_TENSOR_MAP_SWIZZLE_NONE, WeightPromotion)};
+    constexpr int epilogue =
+        S::persistent && S::coalesced ? 16 * (S::warp_features + 4) * S::warps * sizeof(float) : 0;
+    const int shared = common::prepare_shared<sizeof(Tile<S>) + epilogue, kernel<S>, true>();
     const int tasks  = jobs * (S::rows / S::features);
-    const int blocks =
-        S::persistent ? std::min(common::div_up(tasks, 2), 2 * execution.multiprocessor_count())
-                      : tasks;
+    const int blocks = S::persistent ? std::min(common::div_up(tasks, 2),
+                                                BlocksPerSm * execution.multiprocessor_count())
+                                     : tasks;
     kernel<S><<<blocks, S::threads, shared, execution.stream()>>>(
         maps, bank, storage.groups, input_scale, product_scale, activation, coefficients,
         storage.product_codes, static_cast<std::uint8_t*>(storage.product_scales),

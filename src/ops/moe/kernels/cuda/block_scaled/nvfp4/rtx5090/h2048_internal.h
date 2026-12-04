@@ -12,10 +12,13 @@ void launch_decode_down(const ExpertMatrixDeviceView&, const ExpertRoutes&, Expe
                         const ScaledSwiGLUTerm&, MoeEpilogue, Tensor&, const Storage&,
                         TokenValidity, CudaExecutionView);
 
+void launch_small(const Tensor&, const CudaSwiGLUExperts&, const ExpertRoutes&, ExpertSubset,
+                  const ScaledSwiGLUTerm*, MoeEpilogue, Tensor&, const Storage&, TokenValidity,
+                  CudaExecutionView, bool shared_prepared);
+
 bool supports_h2048(const ExpertBankDeviceView& bank);
 void contract_h2048(bool gate, int columns, const ExpertMatrixDeviceView& bank, float input_divisor,
                     float product_divisor, const grouped::Storage& storage,
-                    const float* coefficients, int jobs, int tokens, const int* selected,
-                    int a4_route, CudaExecutionView execution);
+                    const float* coefficients, int jobs, int tokens, CudaExecutionView execution);
 
 } // namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048

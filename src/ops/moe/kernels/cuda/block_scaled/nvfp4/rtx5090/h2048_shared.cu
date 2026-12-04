@@ -1,6 +1,6 @@
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_internal.h"
 #include "ops/moe/kernels/cuda/output.cuh"
-#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_decode.cuh"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_small_batch.cuh"
 #include "ops/moe/kernels/cuda/routing/topk.cuh"
 
 #include "core/pdl.cuh"
@@ -39,16 +39,35 @@ __device__ uint4 widen8(uint2 codes) {
                       common::fp8_e4m3x2_to_bf16x2_bits(codes.y >> 16));
 }
 
-template <int Warps>
+template <int Warps, bool Small, bool Packed>
 __global__ __launch_bounds__(Warps * 32, 2) void decode_control_shared(
     const __nv_bfloat16* x, const __nv_bfloat16* control, Fp8A16Operands shared, float* scores,
-    __nv_bfloat16* product, TokenValidity validity) {
+    __nv_bfloat16* product, TokenValidity validity, PackedRows input, float divisor) {
     static_assert(I == 2 * E);
     constexpr int vectors = H / 8;
     const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
     if (!threadIdx.x) pdl::trigger_dependents();
+    const int token = Small ? blockIdx.y : 0;
+    x += token * H;
+    if constexpr (Small) {
+        __shared__ __align__(16) __nv_bfloat16 activations[H];
+        for (int i = threadIdx.x; i < vectors; i += Warps * 32)
+            common::store_vec(activations + i * 8, common::load_vec<uint4>(x + i * 8));
+        __syncthreads();
+        x = activations;
+    }
+    scores += token * Shape::score_rows;
+    product += token * I;
+    if constexpr (Packed) {
+        if (!blockIdx.x && threadIdx.x < H / 16) {
+            const auto q = common::quantize_nvfp4_k16(x + threadIdx.x * 16, divisor);
+            common::store_vec(input.codes + token * (H / 2) + threadIdx.x * 8,
+                              make_uint2(q.codes_lo, q.codes_hi));
+            input.scales[token * (H / 16) + threadIdx.x] = q.scale;
+        }
+    }
     const int task = blockIdx.x * Warps + warp;
-    if (task >= E + I + 1 || !validity.contains(0)) return;
+    if (task >= E + I + 1 || !validity.contains(token)) return;
     // Interleave BF16 control rows with pairs of FP8 gate/up rows.
     const int group = task / 3, route = task % 3;
     if (route == 0) {
@@ -80,13 +99,24 @@ __global__ __launch_bounds__(Warps * 32, 2) void decode_control_shared(
     }
 }
 
+template <bool Group>
 __global__ void decode_select(const float* scores, int* ids, float* coefficients, float* beta,
-                              TokenValidity validity) {
-    __shared__ float selected[K];
+                              TokenValidity validity, int tokens, SmallGroups groups) {
+    __shared__ float logits[Group ? E / 32 : 1][K];
     if (!threadIdx.x) pdl::trigger_dependents();
     pdl::wait_for_dependencies();
-    routing::select_experts<Shape, true>(scores, ids, coefficients, beta, selected,
-                                         validity.contains(0));
+    if constexpr (Group) {
+        const int warp = threadIdx.x / 32;
+        for (int t = warp; t < tokens; t += blockDim.x / 32)
+            routing::select_experts<Shape, true>(scores + t * Shape::score_rows, ids + t * K,
+                                                 coefficients + t * K, beta + t, logits[warp],
+                                                 validity.contains(t));
+        __syncthreads();
+        small::compact(ids, tokens, groups);
+    } else {
+        routing::select_experts<Shape, true>(scores, ids, coefficients, beta, logits[0],
+                                             validity.contains(0));
+    }
 }
 
 template <class Output>
@@ -206,12 +236,34 @@ struct DecodeSharedDown {
     const float* beta;
     TokenValidity validity;
 
+    template <int Rows, int Warps>
+    __device__ void batch(int warp, int tokens, int first,
+                          float (&dense)[kSmallBatch][Rows]) const {
+        const int lane = threadIdx.x % 32;
+        for (int r = warp; r < Rows; r += Warps) {
+            const auto* w     = p.codes + (first + r) * I + lane * 8;
+            const auto a      = widen8(common::load_vec<uint2>(w)),
+                       b      = widen8(common::load_vec<uint2>(w + 256));
+            const float scale = __bfloat162float(p.scales[first + r]);
+            for (int t = 0; t < tokens; ++t) {
+                float v = 0;
+                if (validity.contains(t)) {
+                    const auto* x = p.x + t * I + lane * 8;
+                    v = common::warp_reduce_sum(dot8(common::load_vec<uint4>(x + 256), b,
+                                                     dot8(common::load_vec<uint4>(x), a, 0))) *
+                        beta[t] * scale;
+                }
+                if (!lane) dense[t][r] = v;
+            }
+        }
+    }
+
     template <int Rows>
     __device__ __forceinline__ void accumulate(int token, int first_row, float (&total)[Rows]) {
         if (!validity.contains(token)) return;
         const int lane = threadIdx.x & 31;
-        const auto x0  = common::load_vec<uint4>(p.x + lane * 8);
-        const auto x1  = common::load_vec<uint4>(p.x + lane * 8 + 256);
+        const auto x0  = common::load_vec<uint4>(p.x + token * I + lane * 8);
+        const auto x1  = common::load_vec<uint4>(p.x + token * I + lane * 8 + 256);
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
             const int row   = first_row + r;
@@ -243,24 +295,84 @@ void launch_decode_down(const ExpertMatrixDeviceView& bank, const ExpertRoutes& 
     CUDA_CHECK(cudaGetLastError());
 }
 
+void launch_small(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
+                  ExpertSubset subset, const ScaledSwiGLUTerm* shared, MoeEpilogue mode,
+                  Tensor& dst, const Storage& s, TokenValidity validity,
+                  CudaExecutionView execution, bool shared_prepared) {
+    const int tokens  = x.ne[1];
+    const auto stream = execution.stream();
+    const auto* ids   = static_cast<const int*>(routes.ids.data);
+    const auto* alpha = static_cast<const float*>(routes.coefficients.data);
+    const auto* mask  = static_cast<const int*>(subset.mask.data);
+    if (!shared_prepared) {
+        small::group_routes<<<1, E, 0, stream>>>(ids, tokens, s.small);
+        CUDA_CHECK(cudaGetLastError());
+        if (shared) launch_shared_gate(x, *shared, s, execution);
+    }
+    const auto run = [&]<bool Packed>() {
+        constexpr int Stripes   = Packed ? 2 : 1;
+        constexpr int gate_rows = Packed ? 16 : 8, down_rows = (Packed ? 8 : 4) * Stripes;
+        const float gu = Packed ? experts.activation_calibration.gate_up.scalar_divisor() : 0;
+        const float dn = Packed ? experts.activation_calibration.down.scalar_divisor() : 0;
+        const int blocks =
+            std::min(tokens * K * (I / gate_rows), execution.multiprocessor_count() * 6);
+        CUDA_CHECK(pdl::launch_dependent({blocks, 256, 0, stream}, small::vector_gate<Packed>,
+                                         static_cast<const __nv_bfloat16*>(x.data),
+                                         experts.bank.gate_up, s.small, subset.kind, mask,
+                                         s.decode_product, s.small_input, s.small_product, gu, dn));
+        with_output(
+            dst, mode,
+            [&](auto out) {
+                const auto down = [&](auto dense) {
+                    using Shared = decltype(dense);
+                    constexpr int threads =
+                        (8 + 2 * !std::is_same_v<Shared, decode::NoShared>)*32 * Stripes;
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {H / down_rows, threads, 0, stream},
+                        small::vector_down<Packed, down_rows, Stripes, decltype(out), Shared>,
+                        s.decode_product, s.small_product, experts.bank.down, s.small, alpha,
+                        subset.kind, mask, tokens, dn, out, dense));
+                };
+                if (shared)
+                    down(DecodeSharedDown{
+                        fp8_a16_operands(s.shared_product, shared->weights.down.weight),
+                        static_cast<const float*>(shared->coefficients.data), validity});
+                else
+                    down(decode::NoShared{});
+            },
+            validity);
+    };
+    if (shared_prepared && s.small_input.codes)
+        run.template operator()<true>();
+    else
+        run.template operator()<false>();
+}
+
 bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
                                   const ExpertRoutes& routes, const Tensor& coefficient,
                                   const routing::RouteStorage& router, const Storage& storage,
                                   TokenValidity validity, CudaExecutionView execution) {
-    if (x.ne[1] != kDecode) return false;
+    const int tokens = x.ne[1];
+    if (tokens > kSmallBatch) return false;
     const auto stream   = execution.stream();
     constexpr int warps = 5;
     const int blocks    = common::div_up(E + I + 1, warps);
-    decode_control_shared<warps><<<blocks, warps * 32, 0, stream>>>(
+    const bool packed   = storage.small_input.codes != nullptr;
+    const auto control  = packed        ? decode_control_shared<warps, true, true>
+                          : tokens == 1 ? decode_control_shared<warps, false, false>
+                                        : decode_control_shared<warps, true, false>;
+    control<<<dim3(blocks, tokens), warps * 32, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data),
         static_cast<const __nv_bfloat16*>(weights.control.qdata),
         fp8_a16_operands(x, weights.shared.gate_up.weight), router.scores,
-        static_cast<__nv_bfloat16*>(storage.shared_product.data), validity);
+        static_cast<__nv_bfloat16*>(storage.shared_product.data), validity, storage.small_input,
+        packed ? weights.routed.activation_calibration.gate_up.scalar_divisor() : 1.F);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(pdl::launch_dependent({1, 32, 0, stream}, decode_select, router.scores,
-                                     static_cast<int*>(routes.ids.data),
-                                     static_cast<float*>(routes.coefficients.data),
-                                     static_cast<float*>(coefficient.data), validity));
+    const auto select = tokens == kDecode ? decode_select<false> : decode_select<true>;
+    CUDA_CHECK(pdl::launch_dependent(
+        {1, tokens == kDecode ? 32 : E, 0, stream}, select, router.scores,
+        static_cast<int*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
+        static_cast<float*>(coefficient.data), validity, tokens, storage.small));
     return true;
 }
 

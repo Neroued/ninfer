@@ -4,12 +4,13 @@
 #include "ops/direct_bf16_weight.h"
 
 namespace ninfer::test::hc::mix::fp8 {
-inline constexpr int H = 5120, R = 640, K = 4 * H, Catalog = 7;
+inline constexpr int Catalog = 7;
 enum class Pattern { Dense, Mapping, Saturation, Zero };
 
 struct Weights {
-    Weights(Pattern);
+    Weights(Pattern, int width = 5120, int rank = 640);
     Pattern pattern;
+    int width, rank, total;
     quantized_weight::PackedWeight down, up;
     direct_bf16_weight::HostWeight inject;
     std::vector<float> wd, wu;
@@ -17,7 +18,7 @@ struct Weights {
     ops::HcFp8MixWeights bound;
 };
 
-std::vector<float> input(Pattern, int phase = 0);
+std::vector<float> input(const Weights&, int phase = 0);
 
 struct Ref {
     std::vector<double> output, injection;

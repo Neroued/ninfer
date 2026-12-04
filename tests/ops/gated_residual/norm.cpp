@@ -91,6 +91,30 @@ void add_norm_cases(OpSuite& suite) {
 #if NINFER_TARGET_RTX5090
     for (Form form :
          {Form::ExpandNorm, Form::GroupedNorm, Form::Combine, Form::CombineNorm, Form::AddNorm}) {
+        const auto add = [&](int m, Pattern pattern, bool alias, bool graph) {
+            suite.add(
+                std::string(name(form)) + "/h2048/m" + std::to_string(m) + "/pattern" +
+                    std::to_string(int(pattern)) + (alias ? "/alias" : "/disjoint") +
+                    (graph ? "/graph" : "/eager"),
+                [=] {
+                    return run(form, m, pattern, alias, graph,
+                               cuda_environment().context.execution_view(), 2048);
+                },
+                {{"width", "2048"}, {"format", "bf16"}, {"execution", graph ? "graph" : "eager"}});
+        };
+        for (int m : {1,   2,   3,    4,    7,    8,    16,   32,   33,   64,   128, 256,
+                      512, 513, 1024, 1535, 1536, 2047, 2048, 2049, 3071, 3072, 4096})
+            add(m, Pattern::Random, false, m == 7);
+        if (form == Form::Combine || form == Form::CombineNorm || form == Form::AddNorm) {
+            add(3, Pattern::Midpoint, true, true);
+            add(2049, Pattern::Random, true, false);
+        }
+        suite.add(std::string(name(form)) + "/h2048/contract",
+                  [=] { return validate(form, cuda_environment().context.execution_view(), 2048); },
+                  {{"width", "2048"}, {"format", "bf16"}});
+    }
+    for (Form form :
+         {Form::ExpandNorm, Form::GroupedNorm, Form::Combine, Form::CombineNorm, Form::AddNorm}) {
         const auto add = [&](int m, Pattern pattern, bool alias = false, bool graph = false) {
             const auto id = std::string(name(form)) + "/h5120/m" + std::to_string(m) + "/pattern" +
                             std::to_string(int(pattern)) + (alias ? "/alias" : "/disjoint") +

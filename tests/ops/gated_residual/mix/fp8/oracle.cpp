@@ -4,6 +4,7 @@
 
 namespace ninfer::test::hc::mix::fp8 {
 Ref reference(const Weights& w, std::span<const float> z) {
+    const int H = w.width, R = w.rank, K = w.total;
     Ref ref{std::vector<double>(Catalog * H), std::vector<double>(Catalog * 4)};
     parallel_rows(Catalog, std::uint64_t(Catalog) * R * K, [&](int first, int last) {
         for (int c = first; c < last; ++c) {
@@ -38,6 +39,7 @@ Ref reference(const Weights& w, std::span<const float> z) {
 
 int Fixture::check(std::span<const float>, const Ref& ref, const std::string& label,
                    bool preserve_input) const {
+    const int H       = weights.width;
     const auto actual = from_device_bf16(x.data, std::size_t(H) * m);
     // Two permitted A8 activation encodings each have E4M3 unit roundoff 1/16.
     // A16 staging uses only BF16; the criteria are selected by public policy.
@@ -45,7 +47,7 @@ int Fixture::check(std::span<const float>, const Ref& ref, const std::string& la
         policy == ops::LinearPolicy::A16Only && up_policy == ops::LinearPolicy::A16Only
             ? ReductionCriterion{.008, 1.e-5, .016}
             : ReductionCriterion{.025, 1.e-5, .08};
-    int failed = 0;
+    int failed                       = 0;
     std::atomic<int> column_failures = 0;
     parallel_rows(m, std::uint64_t(m) * H, [&](int first, int last) {
         int errors = 0;

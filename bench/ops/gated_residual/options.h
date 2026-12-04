@@ -57,6 +57,7 @@ struct Options {
     std::vector<int> tokens{1};
     int batch                = 1;
     int width                = kWidth;
+    int rank                 = kRank;
     bool fp8_mix             = false;
     ops::LinearPolicy policy = ops::LinearPolicy::AllowA8;
     bool in_place            = false;
@@ -73,7 +74,7 @@ inline int columns(int tokens, int batch) {
 inline Options parse(int argc, char** argv) {
     Options o;
     bool have_tokens = false, have_sweep = false, have_width = false;
-    bool have_mix_format = false, have_policy = false;
+    bool have_mix_format = false, have_policy = false, have_rank = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--help" || flag == "-h") {
@@ -81,11 +82,11 @@ inline Options parse(int argc, char** argv) {
                 << "HC gated residual Op benchmark\n"
                    "  --op expand-norm|grouped-rmsnorm|combine|combine-norm|add-norm\n"
                    "       |combine-then-norm|add-then-norm|block-mix|final-mix\n"
-                   "  --alias disjoint|inplace --batch B --width H --condition-us N\n"
+                   "  --alias disjoint|inplace --batch B --width H --rank R --condition-us N\n"
                    "  --mix-format bf16|fp8 --policy a16|a8 (mix only)\n"
                    "  --tokens T[,T...] or --sweep START:END[:STEP]\n"
                    "Norm/combine width defaults to 2560; streams=4, M=tokens*batch.\n"
-                   "Mix uses its native fixed fixture; --width applies to norm/combine only.\n"
+                   "FP8 mix defaults to 5120/640. Select 2048/256 with --width 2048 --rank 256.\n"
                    "Staged comparisons time both public Ops.\n"
                    "GPU activity prelude: 200 us by default; 0 disables it. Outside Op timing.\n"
                    "In-place input restoration precedes timing and cold-cache eviction.\n";
@@ -110,6 +111,9 @@ inline Options parse(int argc, char** argv) {
         } else if (flag == "--width") {
             o.width    = measurement::integer(value);
             have_width = true;
+        } else if (flag == "--rank") {
+            o.rank    = measurement::integer(value);
+            have_rank = true;
         } else if (flag == "--mix-format") {
             if (value != "bf16" && value != "fp8")
                 throw std::invalid_argument("mix-format: bf16|fp8");
@@ -134,8 +138,14 @@ inline Options parse(int argc, char** argv) {
     }
     if (have_tokens && have_sweep)
         throw std::invalid_argument("tokens and sweep are mutually exclusive");
-    if (have_width && mixes(o.op))
-        throw std::invalid_argument("--width applies to the norm/combine benchmark fixture");
+    if (mixes(o.op) && o.fp8_mix) {
+        if (!have_width) o.width = 5120;
+        if (!have_rank) o.rank = o.width == 2048 ? 256 : 640;
+        if (!((o.width == 2048 && o.rank == 256) || (o.width == 5120 && o.rank == 640)))
+            throw std::invalid_argument(
+                "FP8 mixer fixture expects width/rank 2048/256 or 5120/640");
+    } else if (have_rank || (have_width && mixes(o.op)))
+        throw std::invalid_argument("--rank and mixer --width apply to the FP8 mixer fixture");
     if (have_mix_format && !mixes(o.op))
         throw std::invalid_argument("mix-format applies to mixer fixtures");
     if (have_policy && (!mixes(o.op) || !o.fp8_mix))

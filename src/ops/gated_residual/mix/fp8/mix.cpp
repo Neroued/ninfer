@@ -6,15 +6,15 @@
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 #if !NINFER_TARGET_RTX5090
-void launch(Weights, const Tensor&, Tensor&, Tensor*, Scratch, Plan, CudaExecutionView) {
+void launch(Shape, Weights, const Tensor&, Tensor&, Tensor*, Scratch, Plan, CudaExecutionView) {
     throw std::invalid_argument("hc_mix FP8: unsupported backend");
 }
 
-Plan plan(LinearPolicy, LinearPolicy, int) { return {}; }
+Plan plan(Shape, LinearPolicy, LinearPolicy, int) { return {}; }
 
-int up_token_tile(UpSchedule) { return 0; }
+Layout layout(Shape, int, Plan, bool) { return {}; }
 
-Layout layout(int, Plan, bool) { return {}; }
+std::size_t capacity(Shape, LinearPolicy, LinearPolicy, bool, int, int) { return 0; }
 #endif
 namespace {
 constexpr const char* kOp = "hc_mix FP8";
@@ -23,19 +23,26 @@ void require(bool x, const char* why) {
     if (!x) throw std::invalid_argument(std::string(kOp) + ": " + why);
 }
 
-void profile(LinearProfile d, LinearProfile u, const LinearProfile* j, int first, int last) {
+template <class G>
+bool matches(LinearProfile d, LinearProfile u) {
+    return d.n == G::kRank && d.k == G::kTotal && u.n == G::kTotal && u.k == G::kRank;
+}
+
+Shape profile(LinearProfile d, LinearProfile u, const LinearProfile* j, int first, int last) {
     require(NINFER_TARGET_RTX5090, "unsupported backend");
     require(first > 0 && last >= first, "invalid column interval");
-    const auto fp = [](LinearProfile p, int n, int k) {
+    const auto fp = [](LinearProfile p) {
         return p.qtype == QType::FP8_E4M3FN_ROW_BF16 && p.layout == QuantLayout::RowScale &&
-               p.n == n && p.k == k &&
                (p.policy == LinearPolicy::A16Only || p.policy == LinearPolicy::AllowA8);
     };
-    require(fp(d, kRank, kTotal) && fp(u, kTotal, kRank), "unsupported geometry, format or policy");
+    require(fp(d) && fp(u), "unsupported format or policy");
+    const bool h5120 = matches<Hc5120>(d, u);
+    require(h5120 || matches<Hc2048>(d, u), "unsupported down/up geometry");
     if (j)
         require(j->qtype == QType::BF16 && j->layout == QuantLayout::Contiguous &&
-                    j->n == kStreams && j->k == kTotal && j->policy == LinearPolicy::A16Only,
+                    j->n == Hc5120::kStreams && j->k == d.k && j->policy == LinearPolicy::A16Only,
                 "invalid injection profile");
+    return h5120 ? Shape::H5120 : Shape::H2048;
 }
 
 LinearProfile injection_profile(const Weight& j) {
@@ -43,6 +50,8 @@ LinearProfile injection_profile(const Weight& j) {
 }
 
 std::array<common::operand::Range, 7> inputs(Weights w, const Tensor& z) {
+    constexpr int kStreams = Hc5120::kStreams;
+    const int kTotal       = w.down.weight.k;
     std::array<common::operand::Range, 7> a{};
     a[0]  = common::operand::range(z.data, z.bytes(), kOp);
     int i = 1;
@@ -74,25 +83,22 @@ common::operand::Range tensor(const Tensor& t, DType type, int n, int s, int m, 
     return common::operand::range(t.data, t.bytes(), kOp);
 }
 
-std::size_t capacity(LinearProfile d, LinearProfile u, const LinearProfile* j, int first,
-                     int last) {
-    profile(d, u, j, first, last);
-    auto bytes = layout(last, plan(d.policy, u.policy, last), j != nullptr).bytes;
-    for (const int boundary : {kDownVectorColumns, kSmallColumns})
-        if (first <= boundary && last > boundary)
-            bytes = std::max(
-                bytes, layout(boundary, plan(d.policy, u.policy, boundary), j != nullptr).bytes);
-    return bytes;
+std::size_t checked_capacity(LinearProfile d, LinearProfile u, const LinearProfile* j, int first,
+                             int last) {
+    return capacity(profile(d, u, j, first, last), d.policy, u.policy, j != nullptr, first, last);
 }
 
 void execute(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor* j,
              CudaExecutionView e) {
     const auto jp = w.injection ? injection_profile(*w.injection) : LinearProfile{};
     const int m   = z.ne[2];
-    profile(linear_profile(w.down), linear_profile(w.up), w.injection ? &jp : nullptr, m, m);
+    const auto shape =
+        profile(linear_profile(w.down), linear_profile(w.up), w.injection ? &jp : nullptr, m, m);
     common::operand::device(arena.device(), e.device(), kOp, "workspace");
     for (const auto* p : {&w.down.weight, &w.up.weight, w.injection})
         if (p) common::operand::device(p->device, e.device(), kOp, "weight");
+    constexpr int kStreams = Hc5120::kStreams;
+    const int kWidth       = w.down.weight.k / kStreams;
     (void)tensor(z, DType::BF16, kWidth, kStreams, m, e.device());
     const auto x   = tensor(out, DType::BF16, kWidth, m, 1, e.device());
     const auto ins = inputs(w, z);
@@ -103,8 +109,8 @@ void execute(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor
         common::operand::disjoint(x, jr, kOp);
         for (auto r : ins) common::operand::disjoint(jr, r, kOp);
     }
-    const auto p    = plan(w.down.policy, w.up.policy, m);
-    const auto l    = layout(m, p, w.injection != nullptr);
+    const auto p    = plan(shape, w.down.policy, w.up.policy, m);
+    const auto l    = layout(shape, m, p, w.injection != nullptr);
     auto scope      = arena.scope();
     auto mem        = arena.alloc_bytes(l.bytes, 256);
     const auto work = common::operand::range(mem.data, mem.bytes, kOp);
@@ -117,7 +123,7 @@ void execute(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor
         s.encoded.scales = static_cast<float*>(l.scales.bind(mem).data);
     }
     if (l.partials.bytes) s.encoded.partials = static_cast<float*>(l.partials.bind(mem).data);
-    launch(w, z, out, j, s, p, e);
+    launch(shape, w, z, out, j, s, p, e);
 }
 } // namespace
 } // namespace ninfer::ops::detail::hc::mix::fp8
@@ -136,11 +142,11 @@ void hc_mix(const Tensor& z, const HcFp8FinalMixWeights& w, MemoryArena& a, Tens
 }
 
 std::size_t hc_mix_workspace_capacity_bytes(const HcFp8MixProfile& p, int first, int last) {
-    return f::capacity(p.down, p.up, &p.injection, first, last);
+    return f::checked_capacity(p.down, p.up, &p.injection, first, last);
 }
 
 std::size_t hc_mix_workspace_capacity_bytes(const HcFp8FinalMixProfile& p, int first, int last) {
-    return f::capacity(p.down, p.up, nullptr, first, last);
+    return f::checked_capacity(p.down, p.up, nullptr, first, last);
 }
 
 std::size_t hc_mix_workspace_capacity_bytes(const HcFp8MixWeights& w, int first, int last) {

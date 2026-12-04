@@ -8,7 +8,7 @@ from fnmatch import fnmatchcase
 from math import prod
 from typing import Sequence
 
-from tools.artifact.layouts import encoded_size
+from tools.artifact.layouts import BATCHED_BLOCK_SCALE_K16_M128X4_V1, encoded_size
 from tools.artifact.formats import (
     DirectFormat,
     Fp8BlockFormat,
@@ -418,9 +418,11 @@ class Recipe:
                     raise ValueError("explicit parent shape changes its element count")
                 return chosen, sources
             first = sources[0].shape
-            direct = isinstance(get_format(items[0][1].format), DirectFormat)
+            selection = items[0][1]
+            direct = isinstance(get_format(selection.format), DirectFormat)
             if len(sources) == 1:
-                if direct or len(first) == 2:
+                batched = selection.layout == BATCHED_BLOCK_SCALE_K16_M128X4_V1.name
+                if direct or len(first) == 2 or batched:
                     return first, sources
                 return (prod(first[:-1]), first[-1]) if first else (1, 1), sources
             if all(len(source.shape) == 1 for source in sources):

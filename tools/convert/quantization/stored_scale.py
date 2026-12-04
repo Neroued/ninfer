@@ -91,10 +91,50 @@ def quantize_stored_scale(
     if not bool(torch.isfinite(values).all()):
         raise ValueError("stored-scale source contains NaN or infinity")
     if target.type == "cuda":
-        codes, scales = _cuda_module().quantize(values, d, format == "nf4_g16_e4m3fn")
+        codes, scales = _cuda_module().quantize(
+            values, d, format == "nf4_g16_e4m3fn", None
+        )
     elif target.type == "cpu":
         codes, scales = _cpu_words(values.numpy(), d, format == "nf4_g16_e4m3fn")
         codes, scales = torch.from_numpy(codes), torch.from_numpy(scales)
     else:
         raise ValueError("stored-scale MSE supports CPU or CUDA")
     return QuantizedMatrix(codes.reshape(n, k // 2), scales.reshape(n, k // 16))
+
+
+def quantize_nvfp4_bank(
+    weight: torch.Tensor, *, device="cuda"
+) -> tuple[QuantizedMatrix, torch.Tensor]:
+    """Encode [E,N,K] with an independently rounded FP32 divisor per expert."""
+    if (
+        weight.ndim != 3
+        or min(weight.shape) <= 0
+        or weight.shape[-1] % 16
+        or not weight.dtype.is_floating_point
+    ):
+        raise ValueError(
+            "NVFP4 requires a floating [E,N,K] bank with K divisible by 16"
+        )
+    e, n, k = weight.shape
+    target = torch.device(device)
+    values = weight.detach().to(device=target).float().contiguous()
+    maxima = values.abs().amax(dim=(1, 2))
+    divisors = torch.where(maxima == 0, 1.0, 2688.0 / maxima.double()).float()
+    if not bool(
+        (torch.isfinite(maxima) & torch.isfinite(divisors) & (divisors > 0)).all()
+    ):
+        raise ValueError("nonfinite NVFP4 source or invalid FP32 matrix divisor")
+    if target.type == "cuda":
+        codes, scales = _cuda_module().quantize(values, 0.0, False, divisors)
+    elif target.type == "cpu":
+        matrices = [
+            _cpu_words(matrix.numpy(), divisor, False)
+            for matrix, divisor in zip(values, divisors.tolist())
+        ]
+        codes, scales = (torch.from_numpy(np.stack(plane)) for plane in zip(*matrices))
+    else:
+        raise ValueError("stored-scale MSE supports CPU or CUDA")
+    return (
+        QuantizedMatrix(codes.reshape(e, n, k // 2), scales.reshape(e, n, k // 16)),
+        divisors,
+    )

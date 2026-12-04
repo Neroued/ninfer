@@ -28,7 +28,7 @@ from tools.artifact.tensor_output import TensorOutput
 from .quantization.fp8_block import quantize_blocks
 from .quantization.fp8_row import quantize_bf16_rows
 from .quantization.groupwise import quantize_matrix
-from .quantization.stored_scale import quantize_stored_scale
+from .quantization.stored_scale import quantize_nvfp4_bank, quantize_stored_scale
 from .sources.logical import EncodedRows, LogicalSource
 
 UseKey = tuple[str, str]
@@ -419,17 +419,55 @@ def import_encoded(request: PrepareRequest) -> PreparedMethod:
 
 
 def stored_scale_mse(request: PrepareRequest) -> PreparedMethod:
-    """Two-pass object amax and exhaustive G16 stored-scale MSE encoding."""
-    if (
-        request.target.format not in ("nf4_g16_e4m3fn", "nvfp4")
-        or len(request.target.shape) != 2
+    """Exhaustive G16 stored-scale MSE with a divisor per matrix."""
+    shape = request.target.shape
+    format = request.target.format
+    if format not in ("nf4_g16_e4m3fn", "nvfp4") or (
+        len(shape) != 2 and not (format == "nvfp4" and len(shape) == 3)
     ):
-        raise ValueError("stored_scale_mse requires an NF4 or NVFP4 matrix")
+        raise ValueError("stored_scale_mse requires an NF4 matrix or NVFP4 matrix/bank")
+    if format == "nvfp4":
+        for item in request.inputs:
+            for use in item.uses:
+                if (
+                    request.policies[use] == "AllowA4"
+                    and (*use, "activation_input_divisor")
+                    not in request.auxiliary_overrides
+                ):
+                    raise ValueError(
+                        f"{use[0]}: provide an activation divisor for AllowA4 "
+                        "or select A16Only"
+                    )
     _preflight(request)
-    n, k = request.target.shape
-    chunk = request.chunk_rows(
-        k * 4, alignment=128 if request.target.format == "nvfp4" else 1
-    )
+    n, k = shape[-2:]
+    if len(shape) == 3:
+        elements = n * k
+        batch = request.chunk_rows(k * 4, alignment=n) // n
+
+        def read(begin, end):
+            return request.values(begin * elements, end * elements)
+
+        def produce_bank(output):
+            for begin, end, values in request.read_chunks(read, shape[0], batch):
+                words, divisors = quantize_nvfp4_bank(
+                    values.reshape(end - begin, n, k), device=request.device
+                )
+                codes, scales = words.codes.cpu(), words.scales.cpu()
+                scalar_bytes = (
+                    divisors.cpu().numpy().astype("<f4", copy=False).tobytes()
+                )
+                for i in range(end - begin):
+                    output.write_codes(
+                        0,
+                        codes[i],
+                        scales[i],
+                        scalar_bytes[4 * i : 4 * (i + 1)],
+                        matrix=begin + i,
+                    )
+
+        return request.job(produce=produce_bank)
+
+    chunk = request.chunk_rows(k * 4, alignment=128 if format == "nvfp4" else 1)
 
     def produce(output):
         maximum = torch.zeros((), dtype=torch.float32, device=request.device)
@@ -442,7 +480,7 @@ def stored_scale_mse(request: PrepareRequest) -> PreparedMethod:
         maximum = maximum.item()
         if not isfinite(maximum):
             raise ValueError("stored-scale source contains NaN or infinity")
-        limit = 448.0 if request.target.format == "nf4_g16_e4m3fn" else 2688.0
+        limit = 448.0 if format == "nf4_g16_e4m3fn" else 2688.0
         divisor = struct.pack("<f", limit / maximum if maximum else 1.0)
         if not valid_positive_fp32_word(struct.unpack("<I", divisor)[0]):
             raise ValueError("amax produces an invalid FP32 object divisor")
@@ -454,7 +492,7 @@ def stored_scale_mse(request: PrepareRequest) -> PreparedMethod:
         for begin, end, values in blocks:
             values = values.reshape((end - begin) // k, k)
             encoded = quantize_stored_scale(
-                values, request.target.format, divisor, device=request.device
+                values, format, divisor, device=request.device
             )
             output.write_codes(begin // k, encoded.codes, encoded.scales, divisor)
 

@@ -137,6 +137,9 @@ def main(argv=None):
         help="override a final frontend resource",
     )
     parser.add_argument(
+        "--chat-template", type=Path, help="override chat_template.jinja"
+    )
+    parser.add_argument(
         "--proposal",
         action="store_true",
         help="include the architecture's optimized proposal head",
@@ -175,6 +178,10 @@ def main(argv=None):
     if "base" in paths:
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
+    if args.chat_template is not None:
+        if "chat_template.jinja" in overrides:
+            parser.error("provide only one chat_template.jinja override")
+        overrides["chat_template.jinja"] = args.chat_template
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
         sources = SourceInputs(base, paths, stack)
@@ -219,7 +226,7 @@ def main(argv=None):
         )
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)
-        if args.proposal:
+        if args.proposal and "proposal" not in model.components["text"]:
             add_official_proposal(
                 recipe,
                 ranking=args.ranking,

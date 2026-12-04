@@ -54,6 +54,13 @@ def add_proposal(
     model = recipe.model
     if "proposal/head" in model.parameters:
         raise ValueError("proposal head already configured")
+    inputs = tuple(
+        component + "/final_hidden"
+        for component in ("mtp", "dflash", "dflash2")
+        if component in model.components
+    )
+    if not inputs:
+        raise ValueError("proposal head requires mtp, dflash or dflash2")
     if source is None:
         selections = recipe.selections["text/output_head"]
         if len(selections) != 1:
@@ -73,11 +80,6 @@ def add_proposal(
         )
         ids = torch.from_numpy(selected).to(torch.int32)
     head = source if ids is None else gather_source(source, ids)
-    inputs = tuple(
-        component + "/final_hidden"
-        for component in ("mtp", "dflash", "dflash2")
-        if component in model.components
-    )
     model.components["text"]["proposal"] = (
         {"domain": "full"} if ids is None else {"domain": "indexed", "rows": rows}
     )

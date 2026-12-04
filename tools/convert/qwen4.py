@@ -13,6 +13,11 @@ from .qwen_resources import load_qwen_resources
 from .sources.logical import LogicalSource, select_rows, transpose_source
 from .sources.safetensors import SafetensorsSource, tensor_source
 
+_VARIANTS = {
+    "Qwen4Moe": "qwen4_moe",
+    "Qwen4Exp": "qwen4_exp",
+}
+
 
 def _positive(raw, key):
     value = raw.get(key)
@@ -22,12 +27,17 @@ def _positive(raw, key):
 
 
 def text_config(source):
-    if source.get("architectures") not in (
-        ["Qwen4MoeForConditionalGeneration"],
-        ["Qwen4MoeForCausalLM"],
-        ["Qwen4ExpForConditionalGeneration"],
-        ["Qwen4ExpForCausalLM"],
-    ):
+    architectures = source.get("architectures")
+    variant = next(
+        (
+            name
+            for name in _VARIANTS
+            if architectures
+            in ([name + "ForConditionalGeneration"], [name + "ForCausalLM"])
+        ),
+        None,
+    )
+    if variant is None:
         raise ValueError("expected Qwen4 architecture")
     raw = source.get("text_config", source)
     keys = (
@@ -61,7 +71,10 @@ def text_config(source):
         "ple_conv_kernel_size",
     )
     cfg = {key: _positive(raw, key) for key in keys}
-    cfg.update(architectures=["Qwen4MoeForCausalLM"], model_type="qwen4_moe_text")
+    cfg.update(
+        architectures=[variant + "ForCausalLM"],
+        model_type=_VARIANTS[variant] + "_text",
+    )
     for key, expected in (
         ("hidden_act", "silu"),
         ("output_gate_type", "sigmoid"),
@@ -109,11 +122,17 @@ def text_config(source):
 
 
 def bank_source(store, name, shape, role):
+    if role not in ("gate", "up", "down"):
+        raise ValueError(f"unsupported expert bank role {role!r}")
     e, n, k = shape
     source_shape = (e, 2 * n, k) if role in ("gate", "up") else shape
     info = store.describe(name)
     if info.shape != source_shape or info.dtype != "BF16":
-        raise ValueError(f"{name}: expert bank shape mismatch")
+        raise ValueError(
+            f"{name}: expected BF16 {source_shape}, got {info.dtype} {info.shape}"
+        )
+    if role == "down":
+        return tensor_source(store, name, shape)
     width = n * k
 
     def read(begin, end):
@@ -121,15 +140,13 @@ def bank_source(store, name, shape, role):
         while begin < end:
             expert, local = divmod(begin, width)
             stop = min(end, (expert + 1) * width)
-            offset = (
-                (2 * expert + int(role == "up")) * width
-                if role in ("gate", "up")
-                else expert * width
-            )
+            offset = (2 * expert + int(role == "up")) * width
             pieces.append(
                 store.read_flat(name, offset + local, offset + local + stop - begin)
             )
             begin = stop
+        if len(pieces) == 1:
+            return pieces[0]
         return torch.cat(pieces) if pieces else torch.empty(0, dtype=torch.bfloat16)
 
     return LogicalSource(shape, f"{store.path}:{name}/{role}", read)
@@ -321,16 +338,17 @@ class Builder:
             self.add(
                 p + "attention/" + role, s + "self_attn." + field + ".weight", (n,)
             )
-        groups = (
-            [("key", "value", "index_key", "query", "output_gate", "index_query")]
-            if mtp
-            else [
-                ("query", "output_gate"),
-                ("key", "value", "index_query", "index_key"),
-            ]
-        )
-        for group in groups:
+
+        def group_attention(*group):
             self.group(*(p + "attention/" + x for x in group))
+
+        group_attention(
+            "key", "value", "index_key", "query", "output_gate", "index_query"
+        )
+        if not mtp:
+            # Mixed representations can still pack in the runtime's split order.
+            group_attention("query", "output_gate")
+            group_attention("key", "value", "index_query", "index_key")
 
     def moe(self, p, s):
         h, e, i, is_ = (
@@ -354,12 +372,11 @@ class Builder:
                 (n, h),
                 inputs=(p + "moe_input",),
             )
-        self.group(
-            *(
-                p + "moe/" + x
-                for x in ("router", "shared_score", "shared/gate", "shared/up")
-            )
-        )
+        control = (p + "moe/router", p + "moe/shared_score")
+        shared = (p + "moe/shared/gate", p + "moe/shared/up")
+        self.group(*control, *shared)
+        self.group(*control)
+        self.group(*shared)
         self.add(
             p + "moe/shared/down",
             s + "mlp.shared_expert.down_proj.weight",
@@ -381,6 +398,7 @@ class Builder:
 
     def ple(self, p, s):
         h, c, ed = (self.cfg[x] for x in ("hidden_size", "hc_count", "ple_embed_dim"))
+        heads = (self.cfg["ngram_size"] - 1) * self.cfg["heads_per_ngram"]
         for role, n in [("key", h * c), ("value", h)]:
             self.add(
                 p + "ple/" + role,
@@ -404,6 +422,8 @@ class Builder:
             for j in range(self.cfg["split_ngram_parts"])
         ]
         shard_shape = self.base.describe(names[0]).shape
+        if len(shard_shape) != 2 or shard_shape[0] <= 0 or shard_shape[1] * heads != ed:
+            raise ValueError(f"{names[0]}: invalid PLE shard shape {shard_shape}")
         for name in names:
             if (
                 self.base.describe(name).shape != shard_shape
@@ -435,11 +455,11 @@ class Builder:
             ("layer_multipliers", self.cfg["ngram_size"]),
             (
                 "ngram_heads_vocab_sizes",
-                (self.cfg["ngram_size"] - 1) * self.cfg["heads_per_ngram"],
+                heads,
             ),
             (
                 "ngram_heads_offsets",
-                (self.cfg["ngram_size"] - 1) * self.cfg["heads_per_ngram"],
+                heads,
             ),
         ]:
             name = s + "ple.ple_embedding." + role
@@ -535,10 +555,12 @@ def build_model(
     if "text" not in selected or selected - {"text", "vision", "mtp"}:
         raise ValueError("Qwen4 supports text, vision and mtp components")
     cfg = text_config(base.config)
+    variant = cfg["architectures"][0].removesuffix("ForCausalLM")
+    model_type = _VARIANTS[variant]
     records = {"text": {"config": cfg}}
     if "vision" in selected:
         v = deepcopy(base.config["vision_config"])
-        v["model_type"] = "qwen4_moe_vision"
+        v["model_type"] = model_type + "_vision"
         if (
             v.get("deepstack_visual_indexes", [])
             or v["out_hidden_size"] != cfg["hidden_size"]
@@ -546,31 +568,28 @@ def build_model(
             raise ValueError("unsupported Vision merger/deepstack configuration")
         records["vision"] = {"config": v, "target": "text"}
     if "mtp" in selected:
-        m = deepcopy(base.config["text_config"]["mtp"])
+        raw = base.config.get("text_config", base.config)
+        m = deepcopy(raw["mtp"])
         if (
             m["num_hidden_layers"] != 1
             or m.get("mtp_use_hidden_state_from_layer") is not None
             or m["layer_types"] != ["full_attention"]
-            or base.config["text_config"].get("mtp_use_dedicated_embeddings", False)
+            or raw.get("mtp_use_dedicated_embeddings", False)
         ):
             raise ValueError("unsupported Qwen4 MTP structure")
         m.update(
-            architectures=["Qwen4MoeMTP"],
-            model_type="qwen4_moe_mtp",
+            architectures=[variant + "MTP"],
+            model_type=model_type + "_mtp",
             layer_types=["indexed_attention"],
         )
         records["mtp"] = {"config": m, "target": "text"}
-    overrides = {
-        "chat_template.jinja": Path(__file__).resolve().parents[1]
-        / "chat_templates"
-        / "qwen3_8_flash_next.jinja",
-        **(resource_overrides or {}),
-    }
+    template = "qwen4.jinja" if variant == "Qwen4Moe" else "qwen3_8_flash_next.jinja"
     refs, res, count, special = load_qwen_resources(
         base.root,
         vocab_size=cfg["vocab_size"],
         vision_config=records.get("vision", {}).get("config"),
-        overrides=overrides,
+        overrides=resource_overrides,
+        chat_template=Path(__file__).resolve().parents[1] / "chat_templates" / template,
     )
     for c, values in refs.items():
         records[c]["resources"] = values

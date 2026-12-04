@@ -11,8 +11,10 @@ from .methods import (
     import_encoded,
     stored_scale_mse,
 )
+from .proposal import add_official_proposal
 from .recipe import AuxiliaryReference
 from .sources.fp8_block import fp8_block_source
+from .sources.logical import select_rows
 from .sources.modelopt_nvfp4 import ModelOptNvfp4
 from .sources.safetensors import tensor_source
 
@@ -28,7 +30,7 @@ def _assign(recipe, name, format, *, source=None):
     recipe.assign(name, format=format, method=method, source=source)
 
 
-def _optional(model, recipe):
+def _optional(model, recipe, *, drafts=True):
     for name, parameter in model.parameters.items():
         if not parameter.projection:
             continue
@@ -44,7 +46,7 @@ def _optional(model, recipe):
             else:
                 format = Q5
             _assign(recipe, name, format)
-        elif name.startswith(("mtp/", "dflash/", "dflash2/")):
+        elif drafts and name.startswith(("mtp/", "dflash/", "dflash2/")):
             if name.endswith(
                 (
                     "/moe/router",
@@ -57,7 +59,7 @@ def _optional(model, recipe):
                 continue
             _assign(recipe, name, Q8)
     for backend in ("dflash", "dflash2"):
-        if backend not in model.components:
+        if not drafts or backend not in model.components:
             continue
         layers = model.components[backend]["config"]["num_hidden_layers"]
         for layer in range(layers):
@@ -197,8 +199,12 @@ def qwen3_8_flash_next(model, recipe, sources):
         convolution_order="tap_channel",
     )
     cfg = model.config
+    if cfg.get("architectures") not in (
+        ["Qwen4ExpForCausalLM"],
+        ["Qwen4MoeForCausalLM"],
+    ):
+        raise ValueError("qwen3_8_flash_next requires Qwen4 mathematics")
     expected = {
-        "architectures": ["Qwen4MoeForCausalLM"],
         "hidden_size": 2560,
         "vocab_size": 248320,
         "num_hidden_layers": 48,
@@ -390,6 +396,116 @@ def qwen3_8_flash_next(model, recipe, sources):
             method=stored_scale_mse,
             order=(4, shard),
         )
+
+
+def _qwen4_35b_a3b(model, recipe, expert_policy):
+    cfg = model.config
+    if cfg.get("architectures") != ["Qwen4MoeForCausalLM"]:
+        raise ValueError("qwen4_35b_a3b requires Qwen4MoE mathematics")
+    recipe.provenance.update(
+        mapping="qwen4_moe_v1",
+        stored_scale_mse="g16_fp64_exhaustive_e4m3fn_v1",
+        nvfp4_matrix_divisor="per-expert RN_FP32(2688 / amax), 1 for a zero matrix",
+        qsa_input_order="key_value_index_key_query_output_gate_index_query",
+        q_gate_order="all_query_heads_then_all_gate_heads",
+        convolution_order="tap_channel",
+    )
+    _optional(model, recipe, drafts=False)
+    recipe.place("text/*", (0,))
+    if "vision" in model.components:
+        recipe.place("vision/*", (1,))
+    if "mtp" in model.components:
+        recipe.place("mtp/*", (2, 0))
+    for name, parameter in model.parameters.items():
+        if name in ("text/token_embedding", "text/output_head"):
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs)
+        elif (
+            name.startswith(("text/", "mtp/"))
+            and parameter.projection
+            and (
+                name.endswith(("_hc/down", "_hc/up", "/fc_embedding", "/fc_hidden"))
+                or any(
+                    part in name for part in ("/attention/", "/gdn/", "/moe/shared/")
+                )
+            )
+            and not name.endswith(("/gdn/a_projection", "/gdn/b_projection"))
+        ):
+            recipe.assign(
+                name, format=FP8, method=fp8_row_maxabs, activation_policy="AllowA8"
+            )
+    if "mtp" in model.components:
+        for role in ("token_embedding", "output_head"):
+            recipe.share("mtp/" + role, "text/" + role)
+
+    h, e, i = (
+        cfg[key] for key in ("hidden_size", "num_experts", "moe_intermediate_size")
+    )
+    bank = dict(
+        format="nvfp4",
+        method=stored_scale_mse,
+        layout="batched_block_scale_k16_m128x4_v1",
+    )
+    for component in ("text", "mtp"):
+        if component not in model.components:
+            continue
+        layers = model.components[component]["config"]["num_hidden_layers"]
+        for layer in range(layers):
+            prefix = f"{component}/layers/{layer}/moe/experts/"
+            gate, up, down = (prefix + role for role in ("gate", "up", "down"))
+            sources = {
+                name: model.parameters[name].source.reshape((e * i, h))
+                for name in (gate, up)
+            }
+            gate_up_parts = []
+            for expert in range(e):
+                begin, end = expert * i, (expert + 1) * i
+                for name in (gate, up):
+                    source = select_rows(sources[name], ((begin, end),))
+                    gate_up_parts.append((name, begin * h, end * h, source))
+            order = (3, layer) if component == "text" else (2, 1, layer)
+            recipe.parent(gate_up_parts, shape=(e, 2 * i, h), order=(*order, 0), **bank)
+            recipe.parent(
+                [(down, 0, e * h * i, model.parameters[down].source)],
+                shape=(e, h, i),
+                order=(*order, 1),
+                **bank,
+            )
+            recipe.assign((gate, up, down), activation_policy=expert_policy)
+
+    rows, width = cfg["ple_shard_shape"]
+    for layer in cfg["ple_layer_ids"]:
+        name = f"text/layers/{layer}/ple/table"
+        source = model.parameters[name].source
+        for shard in range(cfg["split_ngram_parts"]):
+            begin, end = shard * rows, (shard + 1) * rows
+            recipe.parent(
+                [
+                    (
+                        name,
+                        begin * width,
+                        end * width,
+                        select_rows(source, ((begin, end),)),
+                    )
+                ],
+                shape=(rows, width),
+                format="nf4_g16_e4m3fn",
+                method=stored_scale_mse,
+                layout="row_paged_g16_4k_v1",
+                order=(4, layer, shard),
+            )
+    if "mtp" in model.components:
+        add_official_proposal(recipe)
+        recipe.place("proposal/*", (2, 2))
+
+
+def qwen4_35b_a3b(model, recipe, sources):
+    """Qwen4-35B-A3B with calibrated A4 routed experts."""
+    _qwen4_35b_a3b(model, recipe, "AllowA4")
+
+
+def qwen4_35b_a3b_a16(model, recipe, sources):
+    """Use the same expert weights with uncalibrated A16 activations."""
+    _qwen4_35b_a3b(model, recipe, "A16Only")
 
 
 def _glm_dflash2(model, recipe):
@@ -761,4 +877,6 @@ RECIPES = {
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
     "qwen3_8_flash_next": qwen3_8_flash_next,
+    "qwen4_35b_a3b": qwen4_35b_a3b,
+    "qwen4_35b_a3b_a16": qwen4_35b_a3b_a16,
 }

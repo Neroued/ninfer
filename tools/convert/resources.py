@@ -6,9 +6,12 @@ import json
 from pathlib import Path
 from typing import Mapping, Sequence
 
-TEXT_RESOURCES = (
+TOKENIZER_RESOURCES = (
     "tokenizer.json",
     "tokenizer_config.json",
+)
+TEXT_RESOURCES = (
+    *TOKENIZER_RESOURCES,
     "chat_template.jinja",
     "generation_config.json",
 )

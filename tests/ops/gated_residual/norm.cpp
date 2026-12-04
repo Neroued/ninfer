@@ -102,9 +102,22 @@ void add_norm_cases(OpSuite& suite) {
                 },
                 {{"width", "2048"}, {"format", "bf16"}, {"execution", graph ? "graph" : "eager"}});
         };
-        for (int m : {1,   2,   3,    4,    7,    8,    16,   32,   33,   64,   128, 256,
-                      512, 513, 1024, 1535, 1536, 2047, 2048, 2049, 3071, 3072, 4096})
-            add(m, Pattern::Random, false, m == 7);
+        if (form == Form::Combine) {
+            for (int m : {1, 7, 2047, 2048, 2049}) add(m, Pattern::Random, false, m == 7);
+        } else {
+            for (int m : {1, 7, 32, 33, 512, 513, 1535, 1536, 2047, 2048, 2049, 3071, 3072, 4096})
+                add(m, Pattern::Random, false, m == 7);
+        }
+        const int packed = form == Form::ExpandNorm                             ? 2048
+                           : form == Form::CombineNorm || form == Form::AddNorm ? 3072
+                                                                                : 3;
+        for (auto pattern : {Pattern::Affine, Pattern::Zero, Pattern::Constant,
+                             Pattern::Cancellation, Pattern::Small, Pattern::Gain}) {
+            if (form == Form::Combine && pattern == Pattern::Gain) continue;
+            const bool alias = form == Form::AddNorm ||
+                               (form == Form::CombineNorm && pattern == Pattern::Cancellation);
+            add(packed, pattern, alias, false);
+        }
         if (form == Form::Combine || form == Form::CombineNorm || form == Form::AddNorm) {
             add(3, Pattern::Midpoint, true, true);
             add(2049, Pattern::Random, true, false);

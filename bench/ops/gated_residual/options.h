@@ -141,9 +141,6 @@ inline Options parse(int argc, char** argv) {
     if (mixes(o.op) && o.fp8_mix) {
         if (!have_width) o.width = 5120;
         if (!have_rank) o.rank = o.width == 2048 ? 256 : 640;
-        if (!((o.width == 2048 && o.rank == 256) || (o.width == 5120 && o.rank == 640)))
-            throw std::invalid_argument(
-                "FP8 mixer fixture expects width/rank 2048/256 or 5120/640");
     } else if (have_rank || (have_width && mixes(o.op)))
         throw std::invalid_argument("--rank and mixer --width apply to the FP8 mixer fixture");
     if (have_mix_format && !mixes(o.op))

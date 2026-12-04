@@ -1,53 +1,18 @@
 #pragma once
-#include "ninfer/ops/gated_residual.h"
+
 #include "core/layout.h"
+#include "ninfer/ops/gated_residual.h"
+#include "ops/common/host/operands.h"
 #include "ops/linear/kernels/fp8/fp8_a8_plan.h"
+
 #include <cuda_bf16.h>
+#include <span>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
-template <int Width, int Rank>
-struct Geometry {
-    static constexpr int kWidth = Width, kRank = Rank, kStreams = 4, kTotal = Width * kStreams;
-};
-
-using Hc5120 = Geometry<5120, 640>;
-using Hc2048 = Geometry<2048, 256>;
-
-enum class Shape { H5120, H2048 };
-
 struct Weights {
     const SingleProjectionWeight& down;
     const SingleProjectionWeight& up;
     const Weight* injection;
-};
-
-enum class DownSchedule {
-    SplitVector,
-    Vector,
-    A16Mma,
-    A16Split,
-    A8Segmented,
-    A8Thin,
-    A8Medium,
-    A8Wide,
-    A8Bulk,
-    A8Prefill
-};
-
-enum class UpSchedule { Thin, Medium, WideRows, WideTokens };
-enum class UpEncoding { None, Row, Group };
-
-struct Plan {
-    DownSchedule down;
-    UpEncoding up_encoding;
-    UpSchedule up;
-    int down_columns;
-
-    bool down_a8() const { return down >= DownSchedule::A8Segmented; }
-
-    bool up_a8() const { return up_encoding != UpEncoding::None; }
-
-    bool grouped_up() const { return up_encoding == UpEncoding::Group; }
 };
 
 struct Scratch {
@@ -60,10 +25,19 @@ struct Layout {
     std::size_t bytes;
 };
 
-Plan plan(Shape shape, LinearPolicy down, LinearPolicy up, int columns);
-Layout layout(Shape shape, int columns, Plan plan, bool injection);
-std::size_t capacity(Shape shape, LinearPolicy down, LinearPolicy up, bool injection, int first,
-                     int last);
-void launch(Shape shape, Weights weights, const Tensor& z, Tensor& output, Tensor* injection,
-            Scratch scratch, Plan plan, CudaExecutionView execution);
+struct Workspace {
+    MemoryArena& arena;
+    std::span<const common::operand::Range> operands;
+
+    Scratch allocate(Layout layout) const;
+};
+
+struct Implementation {
+    int width, rank;
+    std::size_t (*capacity)(LinearPolicy down, LinearPolicy up, bool injection, int first,
+                            int last);
+    void (*launch)(Weights, const Tensor&, Tensor&, Tensor*, Workspace, CudaExecutionView);
+};
+
+const Implementation& implementation(LinearProfile down, LinearProfile up);
 } // namespace ninfer::ops::detail::hc::mix::fp8

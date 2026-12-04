@@ -4,10 +4,12 @@
 #include "ninfer/ops/gated_residual.h"
 #include "bf16_fixture.cuh"
 
+#include <limits>
+
 namespace ninfer::bench::hc {
 struct Fp8MixWeights {
     explicit Fp8MixWeights(const Options& o)
-        : total(o.width * kStreams), policy(o.policy),
+        : total(validate_profile(o)), policy(o.policy),
           down(make_fp8_weight(o.rank, total, 6203, 2.F / std::sqrt(float(total)))),
           up(make_fp8_weight(total, o.rank, 6207, 8.F / std::sqrt(float(o.rank)))),
           inject(o.op == Op::BlockMix
@@ -27,6 +29,27 @@ struct Fp8MixWeights {
     }
 
     ops::HcFp8FinalMixWeights final() const { return {{down.weight, policy}, {up.weight, policy}}; }
+
+private:
+    static int validate_profile(const Options& o) {
+        const auto rows = std::int64_t(o.width) * kStreams;
+        if (rows > std::numeric_limits<int>::max())
+            throw std::invalid_argument("FP8 mixer fixture row count overflow");
+        const int total = int(rows);
+        const ops::LinearProfile down{QType::FP8_E4M3FN_ROW_BF16, o.rank, total, o.policy,
+                                      QuantLayout::RowScale};
+        const ops::LinearProfile up{QType::FP8_E4M3FN_ROW_BF16, total, o.rank, o.policy,
+                                    QuantLayout::RowScale};
+        if (o.op == Op::BlockMix) {
+            const ops::LinearProfile injection{QType::BF16, kStreams, total,
+                                               ops::LinearPolicy::A16Only, QuantLayout::Contiguous};
+            (void)ops::hc_mix_workspace_capacity_bytes(ops::HcFp8MixProfile{down, up, injection}, 1,
+                                                       1);
+        } else {
+            (void)ops::hc_mix_workspace_capacity_bytes(ops::HcFp8FinalMixProfile{down, up}, 1, 1);
+        }
+        return total;
+    }
 };
 
 struct Fp8MixFixture {

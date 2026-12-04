@@ -4,6 +4,9 @@
 #include "ops/gated_residual/mix/fp8/kernel/output.cuh"
 #include "ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
+#include "ops/common/cuda/reduce.cuh"
+
+#include <cuda_fp8.h>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 
@@ -124,7 +127,6 @@ __global__ __launch_bounds__(G::kSegmentThreads) void encode_segments(const __nv
             }
         }
     }
-    __shared__ float maxima[Warps], sums[G::kStreams][Warps];
     if constexpr (Warps == 1) {
         maximum = common::warp_max(maximum);
         if constexpr (Injection) {
@@ -137,19 +139,29 @@ __global__ __launch_bounds__(G::kSegmentThreads) void encode_segments(const __nv
             }
         }
     } else {
+        __shared__ float reductions[1 + (Injection ? G::kStreams : 0)][Warps];
         maximum = common::warp_max(maximum);
-        if (lane == 0) maxima[warp] = maximum;
+        if (lane == 0) reductions[0][warp] = maximum;
         if constexpr (Injection) {
 #pragma unroll
             for (int stream = 0; stream < G::kStreams; ++stream) {
                 const float value = common::warp_sum(dots[stream]);
-                if (lane == 0) sums[stream][warp] = value;
+                if (lane == 0) reductions[1 + stream][warp] = value;
             }
         }
         __syncthreads();
-        maximum = maxima[0];
+        maximum = reductions[0][0];
 #pragma unroll
-        for (int i = 1; i < Warps; ++i) maximum = fmaxf(maximum, maxima[i]);
+        for (int i = 1; i < Warps; ++i) maximum = fmaxf(maximum, reductions[0][i]);
+        if constexpr (Injection) {
+            if (tid < G::kStreams) {
+                float sum = reductions[1 + tid][0];
+#pragma unroll
+                for (int i = 1; i < Warps; ++i) sum += reductions[1 + tid][i];
+                control[columns * G::kSegmentPartitions +
+                        (token * G::kSegmentPartitions + part) * G::kStreams + tid] = sum;
+            }
+        }
     }
     const float scale   = maximum > 0 ? maximum / 448.F : 0.F;
     const float inverse = scale > 0 ? 1.F / scale : 0.F;
@@ -162,15 +174,6 @@ __global__ __launch_bounds__(G::kSegmentThreads) void encode_segments(const __nv
                                      __NV_SATFINITE, __NV_E4M3);
     }
     if (tid == 0) control[token * G::kSegmentPartitions + part] = scale;
-    if constexpr (Injection && Warps > 1) {
-        if (tid < G::kStreams) {
-            float sum = sums[tid][0];
-#pragma unroll
-            for (int i = 1; i < Warps; ++i) sum += sums[tid][i];
-            control[columns * G::kSegmentPartitions +
-                    (token * G::kSegmentPartitions + part) * G::kStreams + tid] = sum;
-        }
-    }
 }
 
 // The compact TMA route puts every rank row of a token/partition together.
@@ -181,6 +184,7 @@ template <class G, bool Segmented, bool EncodeUp, bool Injection, int PartialCol
 __global__ __launch_bounds__(G::kUpGroup) void finish_small_down(
     const float* partial, const __nv_bfloat16* weights, const float* control, __nv_bfloat16* u,
     std::uint8_t* codes, float* scales, float* injection, int columns) {
+    static_assert(!Segmented || Partitions == G::kSegmentPartitions);
     if (threadIdx.x == 0) pdl::trigger_dependents();
     pdl::wait_for_dependencies();
     const int tid = threadIdx.x, token = blockIdx.y, group = blockIdx.x;
@@ -234,7 +238,8 @@ template <class G, int Tokens>
 struct GroupedUpSchedule
     : Fp8A8MmaSchedule<Tokens, 32, G::kUpGroup, Tokens / 16, 64 / Tokens, 2, 2, Cache::cg,
                        Cache::ca, Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast> {
-    static constexpr int kScaleOffset       = 2 * (Tokens + 32) * G::kUpGroup;
+    static constexpr int kStages            = G::kRank == G::kUpGroup ? 1 : 2;
+    static constexpr int kScaleOffset       = kStages * (Tokens + 32) * G::kUpGroup;
     static constexpr int kWeightScaleOffset = kScaleOffset + Tokens * (G::kRank / G::kUpGroup) * 4;
     static constexpr int kNormalizedOffset  = kWeightScaleOffset + 32 * 2;
     static constexpr int kSharedBytes       = kNormalizedOffset + Tokens * 32 * 2;
@@ -251,12 +256,14 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     using S            = GroupedUpSchedule<G, Tokens>;
     constexpr int Rows = S::kBlockRows, Group = G::kUpGroup, Groups = G::kRank / Group;
     constexpr int Threads = S::kThreads;
-    auto* shared          = common::shared_storage<S::kSharedBytes>();
-    auto* x               = shared;
-    auto* w               = x + S::kStages * Tokens * Group;
-    auto* scales          = reinterpret_cast<float*>(shared + S::kScaleOffset);
-    auto* row_scales      = reinterpret_cast<__nv_bfloat16*>(shared + S::kWeightScaleOffset);
-    auto* normalized      = reinterpret_cast<__nv_bfloat16*>(shared + S::kNormalizedOffset);
+    static_assert(G::kRank % Group == 0);
+    static_assert(A8UpEpilogue<G>::template kSharedBytes<S> <= S::kScaleOffset);
+    auto* shared     = common::shared_storage<S::kSharedBytes>();
+    auto* x          = shared;
+    auto* w          = x + S::kStages * Tokens * Group;
+    auto* scales     = reinterpret_cast<float*>(shared + S::kScaleOffset);
+    auto* row_scales = reinterpret_cast<__nv_bfloat16*>(shared + S::kWeightScaleOffset);
+    auto* normalized = reinterpret_cast<__nv_bfloat16*>(shared + S::kNormalizedOffset);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const int row_begin     = blockIdx.x * Rows;
     const auto stage_weight = [&](int slot, int group) {
@@ -320,7 +327,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     float sum[S::kMmaTokens][S::kMmaRows][4]{};
 #pragma unroll
     for (int group = 0; group < Groups; ++group) {
-        const int slot = group % 2;
+        const int slot = group % S::kStages;
         if (group + 2 <= Groups)
             common::cp_wait<1>();
         else

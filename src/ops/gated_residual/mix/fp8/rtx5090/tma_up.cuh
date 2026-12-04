@@ -23,6 +23,8 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void up_tma(
     constexpr int Rows = S::kBlockRows, Tokens = S::kBlockTokens, K = S::kBlockK;
     constexpr int F = Rows / G::kStreams;
     static_assert(K == 128 && G::kRank == 2 * K);
+    static_assert(Rows % G::kStreams == 0 && (Rows / G::kStreams) % 8 == 0);
+    static_assert(Epilogue::template kSharedBytes<S> <= S::kOperandBytes);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     int row_tile, token_tile;
     fp8_mma_tile_coordinates<S>(blockIdx.x, a.rows / Rows, common::div_up(count, Tokens), row_tile,

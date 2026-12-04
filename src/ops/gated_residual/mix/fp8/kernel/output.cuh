@@ -1,10 +1,9 @@
 #pragma once
-#include "ops/gated_residual/mix/fp8/operands.h"
+#include "ops/common/cuda/memory.cuh"
 #include "ops/common/numeric/math.cuh"
 #include "ops/common/numeric/convert.cuh"
-#include "ops/common/cuda/reduce.cuh"
-#include "ops/common/quant/fp8.cuh"
-#include "ops/linear/kernels/fp8/fp8_operands.h"
+#include <cuda_bf16.h>
+#include <cstdint>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 struct DownEpilogue {
@@ -33,6 +32,7 @@ template <class G>
 struct PackedGateOutput {
     template <int Tokens>
     __device__ static int at(int row, int token) {
+        static_assert(Tokens % 8 == 0);
         return ((row / 8) * (Tokens / 8) + token / 8) * 64 + ((token % 8) ^ ((row / 8) % 4)) * 8 +
                row % 8;
     }
@@ -41,7 +41,7 @@ struct PackedGateOutput {
     __device__ static void store(UpOutput o, const float* shared, int first, int token0) {
         constexpr int Features = S::kBlockRows / G::kStreams;
         constexpr int Tokens = S::kBlockTokens, Vectors = Features / 8;
-        static_assert(Features % 8 == 0);
+        static_assert(S::kBlockRows % (G::kStreams * 8) == 0);
         for (int i = threadIdx.x; i < Tokens * Vectors; i += S::kThreads) {
             const int t = i / Vectors, d = i % Vectors * 8;
             const auto token = std::int64_t(token0) + t;
@@ -133,21 +133,6 @@ struct A16UpEpilogue {
     }
 };
 
-// Injection consumes original BF16 z even when the down projection uses A8.
-template <class G>
-__global__ __launch_bounds__(256) void injection(const __nv_bfloat16* z, const __nv_bfloat16* w,
-                                                 float* out, int m) {
-    const auto col = std::int64_t(blockIdx.x);
-    const int s    = blockIdx.y;
-    float dot      = 0;
-    for (int k = threadIdx.x; k < G::kTotal; k += 256)
-        dot = fmaf(__bfloat162float(z[col * G::kTotal + k]), __bfloat162float(w[s * G::kTotal + k]),
-                   dot);
-    __shared__ float sums[8];
-    dot = common::block_reduce_sum<256>(dot, sums);
-    if (threadIdx.x == 0) out[col * 4 + s] = 2.F * common::sigmoid(dot * 0.25F);
-}
-
 // Pairwise, 8x8 microtiles match A8 MMA lanes. A 64-bit shared transaction
 // touches each bank once per half warp; adjacent normalized BF16 values share a load.
 template <class G, bool Coalesced = false>
@@ -162,6 +147,7 @@ struct A8UpEpilogue {
 
     template <int Tokens>
     __device__ static int at(int r, int t) {
+        static_assert(Tokens % 8 == 0);
         return ((r / 8) * (Tokens / 8) + t / 8) * 64 + (t % 8) * 8 + r % 8;
     }
 
@@ -169,6 +155,7 @@ struct A8UpEpilogue {
     __device__ __forceinline__ static void finish(UpOutput o, unsigned char* storage, A& values,
                                                   int first, int token0, LoadGateInput load) {
         constexpr int Rows = S::kBlockRows, Tokens = S::kBlockTokens, F = Rows / 4;
+        static_assert(Rows % (4 * 8) == 0);
         const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
         const int wr = warp % S::kWarpsRows, wt = warp / S::kWarpsRows;
         auto* c          = reinterpret_cast<float*>(storage);

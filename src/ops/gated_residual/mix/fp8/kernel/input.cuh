@@ -1,19 +1,36 @@
 #pragma once
-#include "ops/gated_residual/mix/fp8/operands.h"
+#include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/numeric/math.cuh"
 #include "ops/common/numeric/convert.cuh"
 #include <cuda_fp8.h>
+#include <cstdint>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
+// Injection consumes original BF16 z even when the down projection uses A8.
+template <class G>
+__global__ __launch_bounds__(256) void inject_bf16(const __nv_bfloat16* z, const __nv_bfloat16* w,
+                                                   float* out) {
+    const auto col = std::int64_t(blockIdx.x);
+    const int s    = blockIdx.y;
+    float dot      = 0;
+    for (int k = threadIdx.x; k < G::kTotal; k += 256)
+        dot = fmaf(__bfloat162float(z[col * G::kTotal + k]), __bfloat162float(w[s * G::kTotal + k]),
+                   dot);
+    __shared__ float sums[8];
+    dot = common::block_reduce_sum<256>(dot, sums);
+    if (threadIdx.x == 0) out[col * G::kStreams + s] = 2.F * common::sigmoid(dot * 0.25F);
+}
+
 // Encode the down input and compute all four BF16/A16 injection dots from the
 // same original values. The encoded activation is never used by injection.
 template <class G, int Threads>
-__global__ __launch_bounds__(Threads) void encode_injection(const __nv_bfloat16* input,
-                                                            const __nv_bfloat16* weight,
-                                                            std::uint8_t* codes, float* scales,
-                                                            float* injection) {
+__global__ __launch_bounds__(Threads) void encode_injection_pairs(const __nv_bfloat16* input,
+                                                                  const __nv_bfloat16* weight,
+                                                                  std::uint8_t* codes,
+                                                                  float* scales, float* injection) {
     constexpr int Pairs = G::kTotal / 2, Slots = Pairs / Threads;
+    static_assert(Pairs % Threads == 0);
     const auto m  = std::int64_t(blockIdx.x);
     const int tid = threadIdx.x;
     __nv_bfloat162 values[Slots];
@@ -60,6 +77,7 @@ __global__ __launch_bounds__(Threads) void encode_injection_vector(const __nv_bf
                                                                    std::uint8_t* codes,
                                                                    float* scales,
                                                                    float* injection) {
+    static_assert(G::kTotal % (8 * Threads) == 0 && Threads % 32 == 0 && Threads <= 1024);
     constexpr int Streams = G::kStreams, Slots = G::kTotal / (8 * Threads);
     const auto token = std::int64_t(blockIdx.x);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -156,10 +174,11 @@ __global__ __launch_bounds__(Threads) void encode_up(const __nv_bfloat16* input,
                                       : make_float2(0, 0);
         maximum        = fmaxf(maximum, fmaxf(fabsf(values[item].x), fabsf(values[item].y)));
     }
-    const float bound = Threads == common::kWarpSize
-                            ? common::warp_max(maximum)
-                            : common::block_max_broadcast<Threads>(maximum);
-    const float scale = bound > 0 ? bound / 448.F : 0.F, inv = scale > 0 ? 1.F / scale : 0.F;
+    if constexpr (Threads == common::kWarpSize)
+        maximum = common::warp_max(maximum);
+    else
+        maximum = common::block_max_broadcast<Threads>(maximum);
+    const float scale = maximum > 0 ? maximum / 448.F : 0.F, inv = scale > 0 ? 1.F / scale : 0.F;
 #pragma unroll
     for (int item = 0; item < Slots; ++item) {
         const int pair = tid + item * Threads;

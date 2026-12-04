@@ -1,8 +1,10 @@
 #pragma once
 
 #include "core/pdl.cuh"
-#include "ops/gated_residual/mix/fp8/kernel/output.cuh"
+#include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/mma.cuh"
+#include "ops/common/quant/fp8.cuh"
+#include "ops/linear/kernels/fp8/fp8_operands.h"
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 
@@ -13,6 +15,8 @@ __global__ __launch_bounds__(128, 3) void down_a16_partition(Fp8A16Operands a,
                                                              const __nv_bfloat16* injection,
                                                              float* partials) {
     constexpr int Rows = 16, Warps = 4, Segment = G::kTotal / Parts;
+    static_assert(G::kTotal % (Parts * Warps * 16) == 0);
+    static_assert(G::kRank % Rows == 0 && Tokens % 8 == 0 && G::kStreams <= 8);
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     if (tid == 0) pdl::trigger_dependents();
     const int row     = blockIdx.x * Rows + lane / 4;

@@ -2,16 +2,18 @@
 
 #include "core/pdl.cuh"
 #include "ops/gated_residual/mix/fp8/kernel/output.cuh"
-#include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/numeric/convert.cuh"
 #include "ops/common/numeric/math.cuh"
 #include "ops/common/quant/fp8.cuh"
+#include "ops/linear/kernels/fp8/fp8_operands.h"
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 
 template <int Columns, int Rows, int Values, int Accumulators>
 struct VectorDownSchedule {
+    static_assert(Values == 4 || Values == 8 || Values == 16);
+
     static constexpr int kRows         = Rows;
     static constexpr int kValues       = Values;
     static constexpr int kAccumulators = Accumulators;
@@ -32,6 +34,7 @@ __global__ __launch_bounds__(128, 2) void down_vector(const __nv_bfloat16* input
     if (threadIdx.x == 0) pdl::trigger_dependents();
     constexpr int Rows = S::kRows, Values = S::kValues, Accumulators = S::kAccumulators;
     constexpr int Step = 32 * Values, Chunks = G::kTotal / Step;
+    static_assert(G::kTotal % Step == 0 && G::kRank % (4 * Rows) == 0);
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, part = blockIdx.z;
     const int first = part * Chunks / Partitions;
     const int last  = (part + 1) * Chunks / Partitions;
@@ -140,6 +143,7 @@ template <class G, int Columns>
 __global__ __launch_bounds__(128, 2) void up_vector(Fp8A16Operands weights, UpOutput output) {
     constexpr int Group = 8, Values = 8, Chunks = G::kRank / (Group * Values);
     constexpr int Accumulators = Columns == 2 ? 2 : 1;
+    static_assert(G::kRank % (Group * Values) == 0 && G::kWidth % 4 == 0);
     const int tid = threadIdx.x, lane = tid % Group, stream = tid / Group % G::kStreams;
     const int feature = blockIdx.x * 4 + tid / 32, parent = stream * G::kWidth + feature;
     __shared__ __align__(16) __nv_bfloat16 input[Columns * G::kRank];

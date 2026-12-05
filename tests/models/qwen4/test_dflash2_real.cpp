@@ -129,7 +129,8 @@ void constrained(Engine& engine) {
     input.messages.push_back(
         {.role  = ChatRole::User,
          .parts = {{.kind = MessagePartKind::Text, .text = "Describe what happened."}}});
-    auto request                        = greedy(32);
+    // Budget covers worst-case subword splits of the 64-byte grammar plus stop token.
+    auto request                        = greedy(96);
     request.stop.include_model_defaults = true;
     request.constraint = OutputConstraint::grammar("root ::= \"" + std::string(answer) + "\"");
     // Exercise count commits and the sparse stochastic acceptance path with a singleton grammar.

@@ -318,7 +318,10 @@ bool SessionImpl::begin_pause(SequenceHandle handle, runtime::PauseAction action
                       : control.lifecycle == Lifecycle::Replaying
                           ? control.replay_target
                           : state.continuation.metadata.execution_frontier;
-    if (control.lifecycle == Lifecycle::Replaying) { control.lifecycle = control.resume_lifecycle; }
+    if (control.lifecycle == Lifecycle::Replaying) {
+        control.lifecycle                              = control.resume_lifecycle;
+        state.continuation.metadata.execution_frontier = saved->frontier;
+    }
     if (save_snapshot) {
         saved->snapshot = detach_checkpoint(state, std::move(pause_reservation_->checkpoint));
         if (!saved->snapshot) throw std::logic_error("prepared pause lost its complete checkpoint");

@@ -18,13 +18,14 @@ namespace ninfer::bench::qsa {
 // Every storage profile starts with the same represented BF16 source values. Existing row
 // codecs initialize persistent bytes outside timing; the benchmark owns plane copying.
 __global__ void initialize_sparse_source(__nv_bfloat16* words, std::size_t count, bool value,
-                                         int heads) {
+                                         int heads, std::size_t first) {
     const unsigned seed = value ? 1311u : 701u;
     for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
          i += std::size_t(gridDim.x) * blockDim.x) {
-        const auto token = i / (256 * heads);
-        unsigned x = unsigned((token / 64 * heads + i / 256 % heads) * 64 * 256 + token % 64 * 256 +
-                              i % 256) +
+        const auto index = first + i;
+        const auto token = index / (256 * heads);
+        unsigned x       = unsigned((token / 64 * heads + index / 256 % heads) * 64 * 256 +
+                              token % 64 * 256 + index % 256) +
                      seed;
         x ^= x >> 16;
         x *= 0x7feb352dU;
@@ -65,6 +66,7 @@ struct SparseGqaFixture {
     std::vector<int> contexts, lengths;
     Tensor query, gate, out;
     PagedKVBatchLayerView cache;
+    ops::QsaIndexCacheView index_cache;
     ops::QsaBatchView batch;
     const RaggedBatchFixture* ragged_batch;
     ops::QsaBlockSelection selected;
@@ -73,12 +75,13 @@ struct SparseGqaFixture {
     std::optional<MemoryArena> workspace;
     std::size_t workspace_bytes, selected_tokens = 0, unique_tokens = 0, token_bytes = 0;
     std::size_t active_queries = 0, selected_ids = 0, table_entries = 0, active_rows = 0;
+    int shared_prefix = 0;
 
     SparseGqaFixture(const Options& o, int tokens, CudaExecutionView execution,
                      const RaggedBatchFixture* packed_batch)
         : ragged_batch(packed_batch) {
-        const int B       = packed_batch ? 1 : o.batch;
-        int shared_prefix = 0, max_visible = 0;
+        const int B     = packed_batch ? 1 : o.batch;
+        int max_visible = 0;
         std::optional<RaggedPageMap> mapping;
         if (packed_batch) {
             contexts        = packed_batch->ends;
@@ -162,23 +165,23 @@ struct SparseGqaFixture {
         add(layout.value.data_dtype, layout.value.data_leading_extent);
         add(layout.key.scale_dtype, layout.key.scale_leading_extent);
         add(layout.value.scale_dtype, layout.value.scale_leading_extent);
+        const int main_planes = int(geometry.planes.size());
+        if (o.op == "chain") geometry.planes.push_back({DType::BF16, 128, 1, 256, 4});
         packed = std::make_unique<tool::PackedKVFixture>(execution.device(), geometry, pages);
         {
-            const int rows = pages * 64;
+            // Reuse the scratch for cache initialization even at 32 rows of M1 history.
+            const int chunk_pages = std::min(512, pages);
+            const int rows        = chunk_pages * 64;
             DeviceBuffer raw_key(ninfer::bench::device_context().device(),
                                  std::size_t(rows) * 256 * o.kv_heads * 2);
             DeviceBuffer raw_value(ninfer::bench::device_context().device(), raw_key.size());
-            initialize_sparse_source<<<1024, 256, 0, execution.stream()>>>(
-                static_cast<__nv_bfloat16*>(raw_key.data()), raw_key.size() / 2, false, o.kv_heads);
-            initialize_sparse_source<<<1024, 256, 0, execution.stream()>>>(
-                static_cast<__nv_bfloat16*>(raw_value.data()), raw_value.size() / 2, true,
-                o.kv_heads);
             const int encoded_tokens = rows * o.kv_heads / 2;
             std::vector<int> coordinates(encoded_tokens);
             std::iota(coordinates.begin(), coordinates.end(), 0);
             auto source_positions   = measurement::make_i32(coordinates);
             const int encoded_pages = (encoded_tokens + 63) / 64;
             auto encoded_geometry   = geometry;
+            encoded_geometry.planes.resize(main_planes);
             for (auto& plane : encoded_geometry.planes) plane.head_extent = 2;
             tool::PackedKVFixture encoded_cache(execution.device(), encoded_geometry,
                                                 encoded_pages);
@@ -197,25 +200,40 @@ struct SparseGqaFixture {
                 2,
                 o.storage};
             CUDA_CHECK(cudaStreamSynchronize(nullptr));
-            ops::kv_cache_append(Tensor(raw_key.span(), DType::BF16, {256, 2, encoded_tokens}),
-                                 Tensor(raw_value.span(), DType::BF16, {256, 2, encoded_tokens}),
-                                 Tensor(source_positions.span(), DType::I32, {encoded_tokens}),
-                                 encoded, execution);
-            for (std::size_t i = 0; i < geometry.planes.size(); ++i) {
-                const auto& source  = encoded_cache.layout().planes[i];
-                const auto& target  = packed->layout().planes[i];
-                const int row_bytes = target.row_stride_bytes();
-                copy_sparse_plane<<<1024, 256, 0, execution.stream()>>>(
-                    static_cast<const std::uint8_t*>(encoded_cache.storage().data) +
-                        encoded_cache.physical_offset(0) + source.tensor.region.offset,
-                    encoded_cache.record_stride(),
-                    static_cast<std::uint8_t*>(packed->storage().data) +
-                        packed->physical_offset(0) + target.tensor.region.offset,
-                    packed->record_stride(), row_bytes, std::size_t(rows) * o.kv_heads * row_bytes,
-                    o.kv_heads);
+            for (int first = 0; first < pages; first += chunk_pages) {
+                const int rows   = 64 * std::min(chunk_pages, pages - first);
+                const auto start = std::size_t(first) * 64 * 256 * o.kv_heads;
+                const auto words = std::size_t(rows) * 256 * o.kv_heads;
+                initialize_sparse_source<<<1024, 256, 0, execution.stream()>>>(
+                    static_cast<__nv_bfloat16*>(raw_key.data()), words, false, o.kv_heads, start);
+                initialize_sparse_source<<<1024, 256, 0, execution.stream()>>>(
+                    static_cast<__nv_bfloat16*>(raw_value.data()), words, true, o.kv_heads, start);
+                const int count = rows * o.kv_heads / 2;
+                ops::kv_cache_append(Tensor(raw_key.span(), DType::BF16, {256, 2, count}),
+                                     Tensor(raw_value.span(), DType::BF16, {256, 2, count}),
+                                     Tensor(source_positions.span(), DType::I32, {count}), encoded,
+                                     execution);
+                for (int i = 0; i < main_planes; ++i) {
+                    const auto& source  = encoded_cache.layout().planes[i];
+                    const auto& target  = packed->layout().planes[i];
+                    const int row_bytes = target.row_stride_bytes();
+                    copy_sparse_plane<<<1024, 256, 0, execution.stream()>>>(
+                        static_cast<const std::uint8_t*>(encoded_cache.storage().data) +
+                            encoded_cache.physical_offset(0) + source.tensor.region.offset,
+                        encoded_cache.record_stride(),
+                        static_cast<std::uint8_t*>(packed->storage().data) +
+                            packed->physical_offset(first) + target.tensor.region.offset,
+                        packed->record_stride(), row_bytes,
+                        std::size_t(rows) * o.kv_heads * row_bytes, o.kv_heads);
+                }
             }
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaStreamSynchronize(execution.stream()));
+        }
+        if (o.op == "chain") {
+            auto index_data = make_bf16(std::size_t(pages) * 16 * 128, 113);
+            packed->upload_plane(main_planes,
+                                 Tensor(index_data.span(), DType::BF16, {128, 16, 1, pages}));
         }
         std::vector<int> pos(packed_batch ? 0 : std::size_t(tokens) * B, -1), selectors(B, -1),
             table, physical(pages), block_ids(std::size_t(512) * tokens * B, -1),
@@ -228,7 +246,6 @@ struct SparseGqaFixture {
         else
             table.resize(std::size_t(logical) * B, -1);
         int next = shared_pages;
-        std::vector<bool> shared_seen(std::size_t(shared_pages) * 64);
         for (int b = 0; b < static_cast<int>(lengths.size()); ++b) {
             if (!packed_batch) {
                 selectors[b] = lengths[b] ? B - 1 - b : -1;
@@ -237,16 +254,18 @@ struct SparseGqaFixture {
                         physical[p < shared_pages ? p : next++];
             }
             const int start = packed_batch ? packed_batch->segment_begin(b) : b * tokens;
+            if (!packed_batch && lengths[b])
+                std::iota(pos.begin() + start, pos.begin() + start + lengths[b],
+                          contexts[b] - lengths[b]);
+            if (o.op == "chain") continue;
             std::vector<int> order(contexts[b] / 4);
             std::iota(order.begin(), order.end(), 0);
             std::shuffle(order.begin(), order.end(), random);
             std::vector<int> random_order(order.size());
             std::iota(random_order.begin(), random_order.end(), 0);
-            std::vector<bool> seen(contexts[b]);
             for (int t = 0; t < lengths[b]; ++t) {
                 const int m = start + t, p = contexts[b] - lengths[b] + t, C = (p + 1) / 4,
-                          c = std::min(o.selected_blocks, C);
-                if (!packed_batch) pos[m] = p;
+                          c     = std::min(o.selected_blocks, C);
                 block_counts[m] = c;
                 std::vector<int> chosen;
                 if (o.selection == "shared") {
@@ -265,34 +284,10 @@ struct SparseGqaFixture {
                         chosen.push_back(random_order[i]);
                     }
                 }
-                for (int i = 0; i < c; ++i) {
-                    block_ids[std::size_t(m) * 512 + i] = chosen[i];
-                    for (int j = 0; j < 4; ++j) seen[chosen[i] * 4 + j] = true;
-                }
-                for (int j = C * 4; j <= p; ++j) seen[j] = true;
-                const auto support = c * 4 + (p + 1) % 4;
-                selected_tokens += support;
-                active_queries += support != 0;
-                // A full selection is known from its count without inspecting ids.
-                if (c < C) selected_ids += c;
+                for (int i = 0; i < c; ++i) block_ids[std::size_t(m) * 512 + i] = chosen[i];
             }
-            const bool shares_prefix =
-                !packed_batch || packed_batch->spec.histories[b] >= shared_prefix;
-            const auto shared = shares_prefix ? std::min(shared_seen.size(), seen.size()) : 0;
-            for (std::size_t j = 0; j < shared; ++j)
-                if (seen[j]) shared_seen[j] = true;
-            unique_tokens += std::count(seen.begin() + shared, seen.end(), true);
-            bool active = false;
-            for (std::size_t first = 0; first < seen.size(); first += 64) {
-                const bool used = std::any_of(seen.begin() + first,
-                                              seen.begin() + std::min(first + 64, seen.size()),
-                                              [](bool v) { return v; });
-                table_entries += used;
-                active |= used;
-            }
-            active_rows += active;
         }
-        unique_tokens += std::count(shared_seen.begin(), shared_seen.end(), true);
+        if (o.op != "chain") selection_metrics(tokens, block_ids, block_counts);
         CUDA_CHECK(cudaStreamSynchronize(execution.stream()));
         if (!packed_batch) {
             positions  = measurement::make_i32(pos);
@@ -311,6 +306,7 @@ struct SparseGqaFixture {
         gate   = Tensor(gate_data.span(), DType::BF16, {256, o.query_heads, tokens, B});
         out    = Tensor(output_data.span(), DType::BF16, {256, o.query_heads, tokens, B});
         Tensor page_offsets(tables.span(), DType::I64, {logical, table_height});
+        if (o.op == "chain") index_cache = {packed->plane(main_planes, page_offsets)};
         cache             = {packed->plane(0, page_offsets),
                              packed->plane(1, page_offsets),
                  layout.key.has_scale() ? packed->plane(2, page_offsets) : PagedPlaneView{},
@@ -325,6 +321,54 @@ struct SparseGqaFixture {
             packed_batch ? workspace_bytes : std::max<std::size_t>(256, workspace_bytes));
         workspace.emplace(workspace_storage.span());
         CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    }
+
+    void selection_metrics(int tokens, std::span<const int> ids, std::span<const int> counts) {
+        selected_tokens = unique_tokens = active_queries = selected_ids = table_entries =
+            active_rows                                                 = 0;
+        std::vector<bool> shared_seen(shared_prefix);
+        for (std::size_t b = 0; b < lengths.size(); ++b) {
+            const auto start = ragged_batch ? ragged_batch->segment_begin(int(b)) : b * tokens;
+            std::vector<bool> seen(contexts[b]);
+            for (int t = 0; t < lengths[b]; ++t) {
+                const auto m       = start + t;
+                const int end      = contexts[b] - lengths[b] + t + 1;
+                const int complete = end / 4, count = counts[m];
+                if (count < 0 || count > std::min(complete, 512))
+                    throw std::runtime_error("invalid sparse selection count");
+                if (count == complete) {
+                    std::fill_n(seen.begin(), end, true);
+                } else {
+                    for (int i = 0; i < count; ++i) {
+                        const int id = ids[m * 512 + i];
+                        if (id < 0 || id >= complete)
+                            throw std::runtime_error("invalid sparse selection id");
+                        std::fill_n(seen.begin() + 4 * id, 4, true);
+                    }
+                    std::fill(seen.begin() + 4 * complete, seen.begin() + end, true);
+                    selected_ids += count;
+                }
+                const int support = count * 4 + end % 4;
+                selected_tokens += support;
+                active_queries += support != 0;
+            }
+            const bool shares_prefix =
+                !ragged_batch || ragged_batch->spec.histories[b] >= shared_prefix;
+            const auto shared = shares_prefix ? std::min(shared_seen.size(), seen.size()) : 0;
+            for (std::size_t t = 0; t < shared; ++t)
+                if (seen[t]) shared_seen[t] = true;
+            unique_tokens += std::count(seen.begin() + shared, seen.end(), true);
+            bool active = false;
+            for (std::size_t first = 0; first < seen.size(); first += 64) {
+                const bool used = std::any_of(seen.begin() + first,
+                                              seen.begin() + std::min(first + 64, seen.size()),
+                                              [](bool v) { return v; });
+                table_entries += used;
+                active |= used;
+            }
+            active_rows += active;
+        }
+        unique_tokens += std::count(shared_seen.begin(), shared_seen.end(), true);
     }
 
     void launch(CudaExecutionView execution) {

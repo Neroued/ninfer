@@ -10,7 +10,7 @@ inline constexpr int kIndexerSimtThreads = 256;
 // next paged-key load with FP32 dot products, including on a one-tile stripe.
 template <bool Vector, class Arguments, int IndexHeads = kIndexHeads,
           int IndexHeadDim = kIndexHeadDim>
-__global__ __launch_bounds__(kIndexerSimtThreads) void indexer_score_simt_kernel(
+__global__ __launch_bounds__(kIndexerSimtThreads) void indexer_score_simt_pipeline_kernel(
     const __grid_constant__ Arguments a) {
     constexpr int Threads = kIndexerSimtThreads, Lanes = IndexHeadDim / 8;
     constexpr int Tile = kIndexerKeyTile, Stage = Tile / 2;

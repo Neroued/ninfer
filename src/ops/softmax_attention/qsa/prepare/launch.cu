@@ -124,8 +124,11 @@ template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int Que
           int KvHeads, bool Ragged>
 void submit(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t stream) {
     const auto launch = [&]<bool TokenMajor, int Warps = 4>() {
-        constexpr int groups      = PrepareGeometry<QueryHeads, KvHeads, Warps>::groups;
-        constexpr bool vector_kv  = KvHeads == 4 || (NINFER_TARGET_RTX5090 && KvHeads == 2);
+        constexpr int groups = PrepareGeometry<QueryHeads, KvHeads, Warps>::groups;
+        // GB10 benefits from vector BF16 stores in either geometry. Keep the existing
+        // quantized schedule for 24 query heads and use contiguous KV for 16 heads and KV-only.
+        constexpr bool vector_kv  = KvHeads >= 2 && (NINFER_TARGET_RTX5090 || QueryHeads != 24 ||
+                                                    Storage == KvCacheStorage::BFloat16);
         constexpr int token_limit = TokenMajor ? INT_MAX / groups : INT_MAX;
         for (std::int64_t row = 0; row < args.batch; row += 65535) {
             for (std::int64_t token = 0; token < args.tokens; token += token_limit) {

@@ -3,9 +3,7 @@
 #include "ops/softmax_attention/qsa/indexer/plan.h"
 #include "ops/softmax_attention/qsa/indexer/work_map.cuh"
 #include "ops/softmax_attention/kernels/topk_512.cuh"
-#if NINFER_TARGET_RTX5090
-#    include "ops/softmax_attention/qsa/indexer/rtx5090/radix.cuh"
-#endif
+#include "ops/softmax_attention/qsa/indexer/radix.cuh"
 
 namespace ninfer::ops::detail::qsa {
 
@@ -52,12 +50,12 @@ inline void launch_indexer_select_all(IndexerArguments a, int workers, cudaStrea
     for (int n = 1; n < nodes; ++n) indexer_idle_kernel<<<1, 1, 0, stream>>>();
 }
 
-template <int Partition>
+template <int Partition, bool Vector = true>
 __device__ __forceinline__ void indexer_load_score_keys(std::uint64_t (&keys)[Partition / 256],
                                                         const float* scores, int first, int count) {
     // The short-partition store consumes the first count entries in striped order.
     // For radix selection, key membership is independent of register ordering.
-    if (NINFER_TARGET_RTX5090 && count > kIndexerSelected) {
+    if (Vector && count > kIndexerSelected) {
 #pragma unroll
         for (int j = 0; j < Partition / 256; j += 4) {
             const int i = 256 * j + 4 * threadIdx.x;
@@ -83,12 +81,10 @@ __device__ __forceinline__ void indexer_load_score_keys(std::uint64_t (&keys)[Pa
 template <bool ScoreArray, int Items, int Bits, int Copies, class Store>
 __device__ void indexer_select_keys(std::uint64_t (&keys)[Items], int count,
                                     Top512Storage<Bits, Copies>& radix, Store store) {
-#if NINFER_TARGET_RTX5090
-    if constexpr (ScoreArray) {
+    if constexpr (ScoreArray && Bits == 8) {
         indexer_select_top512(keys, count, radix, store);
         return;
     }
-#endif
     select_top512(keys, count, radix, store);
 }
 
@@ -106,7 +102,8 @@ __launch_bounds__(256) void indexer_single_select_kernel(const __grid_constant__
         const auto column = a.column(slot);
         const auto select = [&]<int Extent>() {
             std::uint64_t keys[Extent / 256];
-            indexer_load_score_keys<Extent>(keys, a.scores + slot * a.columns, 0, visible);
+            indexer_load_score_keys<Extent, Bits == 8>(keys, a.scores + slot * a.columns, 0,
+                                                       visible);
             indexer_select_keys<true>(keys, visible, radix,
                                       Top512StoreIds{a.ids + column * kIndexerSelected});
         };
@@ -146,7 +143,7 @@ __device__ void indexer_select_partition(const Arguments& group, int slot, int p
     const int first = part * Partition;
     const int count = min(Partition, visible - first);
     std::uint64_t keys[Partition / 256];
-    indexer_load_score_keys<Partition>(
+    indexer_load_score_keys<Partition, Bits == 8>(
         keys, group.scores + std::int64_t(slot) * group.columns + first, first, count);
     indexer_store_partition<Partition, true>(group, slot, part, visible, keys, radix);
 }

@@ -50,16 +50,15 @@ struct PrepareFixture {
     ops::QsaRawRecordWriteView records;
     ops::QsaCacheView cache;
     Tensor rho, query, index_query;
-    bool kv_only;
+    bool kv_only, update;
 
     PrepareFixture(const Options& o, int tokens, const RaggedBatchFixture* ragged_batch)
         : PrepareFixture(o, tokens, ragged_batch ? 1 : o.batch, ragged_batch) {}
 
 private:
     PrepareFixture(const Options& o, int tokens, int B, const RaggedBatchFixture* packed_batch)
-        : q(o.op == "prepare-kv"
-                ? DeviceBuffer{}
-                : make_bf16(std::size_t(256 * o.query_heads) * tokens * B, 101)),
+        : q(o.op == "prepare-kv" ? DeviceBuffer{}
+                                 : make_bf16(std::size_t(256 * o.query_heads) * tokens * B, 101)),
           k(make_bf16(std::size_t(256 * o.kv_heads) * tokens * B, 103)),
           v(make_bf16(std::size_t(256 * o.kv_heads) * tokens * B, 107)),
           iq(o.op == "prepare-kv" ? DeviceBuffer{} : make_bf16(std::size_t(512) * tokens * B, 109)),
@@ -75,7 +74,8 @@ private:
           counts(packed_batch         ? packed_batch->spec.lengths
                  : o.valid == "dense" ? std::vector<int>(B, tokens)
                                       : broadcast(measurement::integers(o.valid, 0), B)),
-          kv_only(o.op == "prepare-kv") {
+          kv_only(o.op == "prepare-kv"),
+          update(packed_batch || o.op == "prepare-update" || o.op == "chain") {
         const auto device = device_context().device();
         const int A = o.axes, S = static_cast<int>(counts.size());
         int logical, pages, table_height;
@@ -109,6 +109,8 @@ private:
             workspace_storage   = DeviceBuffer(device, workspace_bytes);
             workspace.emplace(workspace_storage.span());
         } else {
+            if (update)
+                for (int b = 0; b < B; ++b) destinations[b] = B + b;
             logical = (*std::max_element(bases.begin(), bases.end()) + tokens + 63) / 64;
             const int pages_per_row = (tokens + 126) / 64;
             pages                   = B * pages_per_row + 2;
@@ -132,15 +134,17 @@ private:
             valid      = measurement::make_i32(counts);
             table_rows = measurement::make_i32(sources);
             offsets    = measurement::make_i32(std::vector<int>(B));
-            record_raw.emplace(128, tokens, B, DType::BF16, o.layout);
-            record_rope.emplace(3, tokens, B, DType::I32, o.layout);
-            record_raw->upload();
-            record_rope->upload();
-            records = {record_raw->view, record_rope->view,
-                       Tensor(offsets.span(), DType::I32, {B})};
-            batch   = {Tensor(positions.span(), DType::I32, {tokens, B}),
-                       Tensor(valid.span(), DType::I32, {B}),
-                       Tensor(table_rows.span(), DType::I32, {B})};
+            if (!update) {
+                record_raw.emplace(128, tokens, B, DType::BF16, o.layout);
+                record_rope.emplace(3, tokens, B, DType::I32, o.layout);
+                record_raw->upload();
+                record_rope->upload();
+                records = {record_raw->view, record_rope->view,
+                           Tensor(offsets.span(), DType::I32, {B})};
+            }
+            batch = {Tensor(positions.span(), DType::I32, {tokens, B}),
+                     Tensor(valid.span(), DType::I32, {B}),
+                     Tensor(table_rows.span(), DType::I32, {B})};
         }
         for (int s = 0; s < S; ++s) {
             for (int j = 0; j < 3; ++j)
@@ -158,7 +162,7 @@ private:
         rope_offsets = ragged::upload_offsets(device, before_rope.offsets(sources, true));
         before       = {before_raw.field(ragged::offset_tensor(raw_offsets)),
                         before_rope.field(ragged::offset_tensor(rope_offsets), true)};
-        if (packed_batch) {
+        if (update) {
             after_raw_offsets = ragged::upload_offsets(device, before_raw.offsets(destinations));
             after_rope_offsets =
                 ragged::upload_offsets(device, before_rope.offsets(destinations, true));
@@ -197,8 +201,7 @@ private:
                       plane(value_scale_plane), 256, o.kv_heads, o.storage},
                      {plane(index_plane)}};
         projected = {kv_only ? Tensor{}
-                             : Tensor(q.span(), DType::BF16,
-                                      {256, o.query_heads, tokens, B}),
+                             : Tensor(q.span(), DType::BF16, {256, o.query_heads, tokens, B}),
                      Tensor(k.span(), DType::BF16, {256, o.kv_heads, tokens, B}),
                      Tensor(v.span(), DType::BF16, {256, o.kv_heads, tokens, B}),
                      kv_only ? Tensor{} : Tensor(iq.span(), DType::BF16, {128, 4, tokens, B}),
@@ -210,8 +213,7 @@ private:
         rho         = Tensor(rope.span(), DType::I32, {tokens, A, B});
         query       = kv_only     ? Tensor{}
                       : o.inplace ? projected.query
-                                  : Tensor(out_q.span(), DType::BF16,
-                                           {256, o.query_heads, tokens, B});
+                                  : Tensor(out_q.span(), DType::BF16, {256, o.query_heads, tokens, B});
         index_query = kv_only     ? Tensor{}
                       : o.inplace ? projected.index_query
                                   : Tensor(out_iq.span(), DType::BF16, {128, 4, tokens, B});
@@ -222,7 +224,7 @@ private:
     }
 
     static int state_records(const Options& o, const RaggedBatchFixture* batch) {
-        if (!batch) return o.batch;
+        if (!batch) return o.batch * ((o.op == "prepare-update" || o.op == "chain") ? 2 : 1);
         const int S = batch->view.ragged.num_seqs();
         return S + (o.state_alias == StateAlias::Disjoint ? S
                     : o.state_alias == StateAlias::Mixed  ? S / 2
@@ -250,7 +252,10 @@ public:
             else
                 ops::qsa_prepare_update(projected, parameters, ragged_batch->view, rho, before,
                                         cache, after, query, index_query, *workspace, execution);
-        } else if (kv_only)
+        } else if (update)
+            ops::qsa_prepare_update(projected, parameters, batch, rho, before, cache, after, query,
+                                    index_query, execution);
+        else if (kv_only)
             ops::qsa_prepare_kv({projected.key, projected.value, projected.index_key},
                                 parameters.kv, batch, rho, before, cache, records, execution);
         else

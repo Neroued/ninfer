@@ -635,10 +635,10 @@ int run(DeviceContext& device, int t, int b, int axes, int alias, int layout, in
     return failures;
 }
 
-int rectangular_update(DeviceContext& device, KvCacheStorage storage) {
+int rectangular_update(DeviceContext& device, KvCacheStorage storage, int query_heads) {
     int errors = 0;
     for (int tokens : {1, 9}) {
-        Fixture f(tokens, 4, 3, 0, 0, 0, storage, 2, NINFER_TARGET_RTX5090 ? 16 : 24);
+        Fixture f(tokens, 4, 3, 0, 0, 0, storage, 2, query_heads);
         // Translate the page table into the last M1 pages without allocating unused KV.
         constexpr int shift = 1048576 - 64;
         f.base_origin       = 61 - tokens; // The last live row ends at M1.
@@ -1051,7 +1051,10 @@ int main(int argc, char** argv) {
                          KvCacheStorage::Fp8KeyNvfp4Value}) {
         suite.add(std::string("qsa_prepare/") + kv_cache_storage_name(storage) +
                       "/rectangular_update",
-                  [=] { return rectangular_update(cuda_environment().context, storage); },
+                  [=] {
+                      return rectangular_update(cuda_environment().context, storage,
+                                                NINFER_TARGET_RTX5090 ? 16 : 24);
+                  },
                   {{"format", kv_cache_storage_name(storage)}, {"suite", "update"}});
         suite.add(std::string("qsa_prepare/") + kv_cache_storage_name(storage) + "/concurrency/b17",
                   [=] {
@@ -1062,12 +1065,16 @@ int main(int argc, char** argv) {
                    {"execution", "graph"},
                    {"suite", "concurrency"}});
     }
-#if NINFER_TARGET_RTX5090
     for (const auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                                KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
                                KvCacheStorage::Fp8KeyNvfp4Value}) {
         const std::string format = kv_cache_storage_name(storage);
         const auto label         = "qsa_prepare_h16_2/" + format;
+        if (NINFER_TARGET_SPARK && (storage == KvCacheStorage::BFloat16 ||
+                                    storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0))
+            suite.add(label + "/rectangular_update",
+                      [=] { return rectangular_update(cuda_environment().context, storage, 16); },
+                      {{"format", format}, {"suite", "update"}});
         for (const auto [tokens, batch, axes, alias, layout] :
              {std::array{1, 1, 1, 0, 0}, std::array{2, 2, 3, 3, 2}, std::array{4, 4, 3, 1, 1},
               std::array{8, 8, 1, 2, 0}, std::array{16, 8, 3, 0, 2}, std::array{64, 2, 1, 3, 1},
@@ -1084,7 +1091,6 @@ int main(int argc, char** argv) {
         suite.add(label + "/ragged", [=] { return ragged_prepare(false, storage, 2, true, 16); },
                   {{"format", format}});
     }
-#endif
     suite.add("qsa_prepare/bf16/ragged/graph_a1", ragged_prepare_graph,
               {{"format", "bf16"}, {"execution", "graph"}});
     for (const auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,

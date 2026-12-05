@@ -20,7 +20,7 @@ using namespace ninfer::test::qsa::indexer;
 using ops::ContextBucket;
 
 namespace {
-constexpr auto last_bucket = NINFER_TARGET_RTX5090 ? ContextBucket::M1 : ContextBucket::K256;
+constexpr auto last_bucket = ContextBucket::M1;
 // Fixed score-error criterion over represented inputs: 128-term dot products, ReLU and
 // the four-head sum. Every implementation uses this same ranking-error budget.
 constexpr double kU          = 0x1p-24;
@@ -350,7 +350,8 @@ int ragged_capacity() {
 
 int flat_graph_patch(DeviceContext& device, int T, int B) {
     constexpr ops::ContextBucketRange buckets{ContextBucket::K2, last_bucket};
-    Fixture f(T, B, ops::context_bucket_tokens(last_bucket), 0, Pattern::Dyadic);
+    const int live_rows = std::min(B, 4);
+    Fixture f(T, B, ops::context_bucket_tokens(last_bucket), 0, Pattern::Dyadic, {}, 0, live_rows);
     const auto bytes = ops::qsa_indexer_workspace_capacity_bytes(buckets, B, T, T);
     GuardedDeviceBuffer scratch(bytes);
     MemoryArena workspace(scratch.span());
@@ -363,8 +364,14 @@ int flat_graph_patch(DeviceContext& device, int T, int B) {
         profiles.push_back(
             ops::qsa_indexer_graph_profile(bucket, B, T, cuda.multiprocessor_count()));
     });
+    const std::size_t expected_nodes =
+        std::int64_t(T) * B <= 256 ? 3 : captures.front().params().size();
+    if (expected_nodes == 0 || expected_nodes % 3 != 0) {
+        std::cerr << "unexpected base kernel count for graph patch\n";
+        return 1;
+    }
     for (std::size_t i = 0; i < captures.size(); ++i) {
-        if (captures[i].params().size() != 3) {
+        if (captures[i].params().size() != expected_nodes) {
             std::cerr << "unexpected kernel count for graph patch\n";
             return 1;
         }
@@ -376,25 +383,26 @@ int flat_graph_patch(DeviceContext& device, int T, int B) {
     }
 
     constexpr std::array hops{
-        ContextBucket::K2,   ContextBucket::K8,   ContextBucket::K16,
-        ContextBucket::K64,  ContextBucket::K256, ContextBucket::K16,
-        ContextBucket::K2,   ContextBucket::K32,  ContextBucket::K128,
-#if NINFER_TARGET_RTX5090
-        ContextBucket::K512, ContextBucket::M1,   ContextBucket::K8,
-#endif
+        ContextBucket::K2,   ContextBucket::K8,   ContextBucket::K16, ContextBucket::K64,
+        ContextBucket::K256, ContextBucket::K16,  ContextBucket::K2,  ContextBucket::K32,
+        ContextBucket::K128, ContextBucket::K512, ContextBucket::M1,  ContextBucket::K8,
     };
     for (bool whole_graph : {false, true}) {
         FlatGraphPatchHarness harness(captures.front());
         for (const auto bucket : hops) {
             const auto index = static_cast<std::size_t>(bucket);
             const int limit  = ops::context_bucket_tokens(bucket);
-            const std::array contexts{0, 384, std::min(limit, 2400),
-                                      bucket == ContextBucket::K64 ? 40000 : limit};
-            const std::array lengths{0, 3, 1, 4};
+            std::vector<int> contexts(B), lengths(B);
             if (B == 1)
                 f.reset(index, std::array{limit}, std::array{std::min(T, 4)});
-            else
+            else {
+                const std::array ends{0, 384, std::min(limit, 2400),
+                                      bucket == ContextBucket::K64 ? 40000 : limit};
+                const std::array valid{0, std::min(T, 3), 1, std::min(T, 4)};
+                std::copy_n(ends.begin(), live_rows, contexts.begin());
+                std::copy_n(valid.begin(), live_rows, lengths.begin());
                 f.reset(index, contexts, lengths);
+            }
             if (whole_graph)
                 harness.update_whole_graph_and_launch(captures[index], cuda);
             else
@@ -701,10 +709,20 @@ int main(int argc, char** argv) {
         }
     }
 
-#if NINFER_TARGET_RTX5090
     suite.add("qsa_indexer/flat_graph_patch_64",
               [] { return flat_graph_patch(cuda_environment().context, 64, 1); },
               {{"execution", "graph"}});
+    for (auto [width, batch] : {std::pair{16, 16}, std::pair{8, 32}, std::pair{256, 1}})
+        suite.add("qsa_indexer/flat_graph_patch_256/w" + std::to_string(width) + "/b" +
+                      std::to_string(batch),
+                  [=] { return flat_graph_patch(cuda_environment().context, width, batch); },
+                  {{"execution", "graph"}});
+    add(129, 1, 32768, 0, Pattern::Dyadic, false, ContextBucket::K32);
+    add(256, 1, 32768, 0, Pattern::Dyadic, true, ContextBucket::K32);
+    if (NINFER_TARGET_SPARK)
+        suite.add("qsa_indexer/flat_graph_patch_257/w257/b1",
+                  [] { return flat_graph_patch(cuda_environment().context, 257, 1); },
+                  {{"execution", "graph"}});
     add(2, 65, 3000, 0, Pattern::Dyadic, true, ContextBucket::M1);
     suite.add("qsa_indexer/decode_unreadable", [] {
         auto& device = cuda_environment().context;
@@ -724,20 +742,30 @@ int main(int argc, char** argv) {
         return ragged_indexer({32, 1, 3}, 0, Pattern::Dyadic, ContextBucket::M1,
                               {1024, 1048576, 262144});
     });
+    if (NINFER_TARGET_SPARK)
+        suite.add("qsa_indexer/ragged/m1_prefill_windows", [] {
+            return ragged_indexer({127, 129, 5}, 0, Pattern::NearBoundary, ContextBucket::M1,
+                                  {1048576, 2048, 524288});
+        });
     suite.add("qsa_indexer/m1_capacity", [] {
         const auto all   = ops::ContextBucketRange{ContextBucket::K2, ContextBucket::M1};
         const auto bytes = ops::qsa_indexer_workspace_capacity_bytes(all, 1, 1, 8192);
-        return int(bytes > (40u << 20));
+        const auto graph_bytes =
+            ops::qsa_indexer_workspace_capacity_bytes(ContextBucket::M1, 1, 256, 256);
+        constexpr auto prefill_limit = (NINFER_TARGET_SPARK ? 160u : 64u) << 20;
+        return int(bytes < graph_bytes || graph_bytes > (64u << 20) || bytes > prefill_limit);
     });
     suite.add("qsa_indexer/ragged/wide_mixed_window", [] {
         return ragged_indexer({128, 1801, 33}, 0, Pattern::Dyadic, ContextBucket::K8,
-                              {1024, 8192, 4096}, 2);
+                              {1024, 8192, 4096}, NINFER_TARGET_RTX5090 ? 2 : 0);
     });
     suite.add("qsa_indexer/ragged/decode_mixed", [] {
         return ragged_indexer({2, 2}, 0, Pattern::Dense, ContextBucket::K256, {1024, 262144}, 3);
     });
-    suite.add("qsa_indexer/ragged/single_decode",
-              [] { return ragged_indexer({2}, 0, Pattern::Dyadic, ContextBucket::K8, {4096}, 2); });
+    suite.add("qsa_indexer/ragged/single_decode", [] {
+        return ragged_indexer({2}, 0, Pattern::Dyadic, ContextBucket::K8, {4096},
+                              NINFER_TARGET_RTX5090 ? 2 : 0);
+    });
     suite.add("qsa_indexer/decode_workspace", [] {
         int failures = 0;
         ops::ContextBucketRange{ContextBucket::K2, ContextBucket::M1}.for_each(
@@ -751,6 +779,5 @@ int main(int argc, char** argv) {
             });
         return failures;
     });
-#endif
     return suite.main(argc, argv);
 }

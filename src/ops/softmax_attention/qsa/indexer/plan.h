@@ -14,8 +14,8 @@ namespace ninfer::ops::detail::qsa {
 
 inline constexpr int kIndexerPartition = 4096;
 
-inline constexpr auto kIndexerLastBucket =
-    NINFER_TARGET_RTX5090 ? ContextBucket::M1 : ContextBucket::K256;
+inline constexpr auto kIndexerLastBucket        = ContextBucket::M1;
+inline constexpr int kIndexerGraphPatchMaxSlots = 256;
 
 struct IndexerPlan {
     int window_tokens, window_queries, columns, partitions;
@@ -26,7 +26,7 @@ struct IndexerPlan {
 
 IndexerPlan select_indexer_plan(int tokens, int batch, ContextBucket bucket);
 
-// Last width before a target may switch to a smaller scratch layout (zero if monotone).
+// Last width before a graph window may switch from materialized to on-chip scores.
 int indexer_workspace_breakpoint(int batch, ContextBucket bucket);
 
 inline int indexer_workers(int waves, int sms, std::int64_t tasks) {

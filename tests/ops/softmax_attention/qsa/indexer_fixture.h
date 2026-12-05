@@ -45,9 +45,10 @@ struct Fixture {
     ops::ContextBucket bucket;
 
     Fixture(int tokens, int batch_size, int max_history, int layout, Pattern values,
-            std::optional<ops::ContextBucket> bucket_override = {}, int page_table_width = 0)
+            std::optional<ops::ContextBucket> bucket_override = {}, int page_table_width = 0,
+            int backed_rows = 0)
         : T(tokens), B(batch_size), history(max_history), pages_per_row((history + 63) / 64),
-          pages(pages_per_row * B + 2),
+          pages(pages_per_row * (backed_rows ? backed_rows : B) + 2),
           table_width(page_table_width ? page_table_width : std::max(1, pages_per_row)),
           table_stride(table_width), pattern(values), key_row_stride(128),
           key_page_stride(16 * key_row_stride), q_host(std::size_t(512) * T * B),

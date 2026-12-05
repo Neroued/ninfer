@@ -318,9 +318,9 @@ int ragged_capacity() {
     const std::array head_counts{
         std::pair{12, 1},
         std::pair{24, 2},
+        std::pair{16, 2},
 #if NINFER_TARGET_RTX5090
         std::pair{24, 4},
-        std::pair{16, 2},
 #endif
     };
     for (const int sms : {48, 70, 96, 160, 170, 192}) {
@@ -1280,8 +1280,33 @@ int main(int argc, char** argv) {
              {"suite", "concurrency"}});
         add_cases(suite, storage);
         add_local_cases(suite, storage);
-#if NINFER_TARGET_RTX5090
         const auto label = std::string("sparse_gqa_h16_2/") + kv_cache_storage_name(storage);
+        if (NINFER_TARGET_SPARK && storage != KvCacheStorage::BFloat16 &&
+            storage != KvCacheStorage::Fp8E4m3fnGroup128Ue8m0) {
+            for (const auto [tokens, batch, history, cap, live] :
+                 {std::array{1, 1, 2048, 512, 1}, std::array{4, 4, 4099, 512, 4},
+                  std::array{16, 4, 16384, 512, 16}, std::array{256, 1, 2051, 512, 256}})
+                add_case(suite, tokens, batch, history, batch % 4 == 0, cap, 1.F, tokens <= 16,
+                         storage, live, 16, tokens > 16, 2);
+            suite.add(label + "/ragged/generic_16_2",
+                      [=] {
+                          return ragged_sparse(storage, {19, 65}, 2, false, false, false,
+                                               ContextBucket::K8, 16);
+                      },
+                      {{"format", kv_cache_storage_name(storage)}});
+            suite.add(label + "/last_position/M1",
+                      [=] {
+                          return run(cuda_environment().context, 1, 1,
+                                     ops::context_bucket_tokens(ContextBucket::M1), false, 512, 1,
+                                     false, storage, 1, 16, false, 2);
+                      },
+                      {{"format", kv_cache_storage_name(storage)}});
+            continue;
+        }
+        if (NINFER_TARGET_SPARK) {
+            add_case(suite, 9, 8, 8195, true, 17, 1.F, true, storage, 9, 16, false, 2);
+            add_case(suite, 8, 32, 256, false, 17, 1.F, true, storage, 7, 16, false, 2);
+        }
         if (storage == KvCacheStorage::Nvfp4Group16)
             suite.add(label + "/ragged/window_remainder",
                       [=] {
@@ -1320,7 +1345,7 @@ int main(int argc, char** argv) {
             add_case(suite, tokens, batch, history, batch % 4 == 0, cap, 1.F, tokens <= 16, storage,
                      live, 16, tokens > 16, 2);
         }
-        // A 5090 has 170 SMs. At 4096 queries and K8, these formats select 16-key tiles.
+        // Include the largest chunk with a short selection and a different cache format.
         if (storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8Group64 ||
             storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0)
             add_case(suite, 4096, 1, 8192, false, 32, 1.F, false, storage, 4096, 16, true, 2);
@@ -1355,7 +1380,6 @@ int main(int argc, char** argv) {
                              check_capacity(storage, 16, 2, 8, 128, sms);
                   },
                   {{"format", kv_cache_storage_name(storage)}});
-#endif
     }
     suite.add("sparse_gqa/bf16/concurrency/b129",
               [] { return run(cuda_environment().context, 1, 129, 65, false, 512, 1, true); },

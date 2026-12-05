@@ -41,9 +41,12 @@ WorkspaceLayout workspace_layout(int tokens, int batch, int query_heads, SparseG
         layout.sum = builder.add_tensor(DType::FP32, {query_heads, tokens, parts}, 256, "QSA sum");
     }
     if (plan.instance == SparseGqaInstance::BlockUnion) {
-        const auto n = std::min<std::int64_t>(std::int64_t(tokens) * batch, kSparseGqaUnionWindow);
+        const int n =
+            int(std::min<std::int64_t>(std::int64_t(tokens) * batch, kSparseGqaUnionWindow));
+        const int groups   = sparse_gqa_union_rows(tokens) ? batch * sparse_gqa_union_groups(tokens)
+                                                           : sparse_gqa_union_groups(n);
         layout.union_tiles = builder.add_tensor(
-            DType::U8, {int(sizeof(SparseGqaUnionTile)), int((n + 7) / 8)}, 256, "QSA block union");
+            DType::U8, {int(sizeof(SparseGqaUnionTile)), groups}, 256, "QSA block union");
     }
     layout.bytes = builder.finish(1);
     return layout;
@@ -100,8 +103,11 @@ std::size_t qsa_sparse_gqa_workspace_capacity_bytes(KvCacheStorage storage, int 
     std::size_t maximum = 0;
     // Split workspace can shrink as query parallelism grows. Beyond the direct-output
     // threshold only the bounded union descriptor array can grow.
-    const auto end = std::min<std::int64_t>(
-        hi, (sparse_gqa_direct_queries({query_heads, kv_heads}, sms) - 1) / batch);
+    const HeadCounts heads{query_heads, kv_heads};
+    const auto partial_end = (sparse_gqa_direct_queries(heads, sms) - 1) / batch;
+    const auto verify_end =
+        heads == EightHeadGeometry::counts ? 2 * SparseGqaUnionTile::queries : 0;
+    const auto end = std::min<std::int64_t>(hi, std::max<std::int64_t>(partial_end, verify_end));
     buckets.for_each([&](ContextBucket bucket) {
         const auto last =
             select_sparse_gqa_plan(storage, hi, batch, {query_heads, kv_heads}, bucket, sms);

@@ -75,7 +75,7 @@ struct RaggedIndexerSlots {
 };
 
 struct RaggedScoreTile {
-    unsigned bits;
+    std::uint64_t bits;
 
     // Seven bits each for the start slot and length minus one. The remaining bits
     // hold the last query's frontier beyond the 2048-token all-select threshold.
@@ -94,16 +94,15 @@ template <int Capacity>
 struct RaggedScoreJobs {
     static_assert(Capacity <= kIndexerMaxWindowQueries);
     RaggedScoreTile tiles[Capacity];
-    // K256 permits up to 128 * 1024 jobs. With separate high bytes the complete
-    // map fits below the 1024-byte dynamic-shared alignment on Spark.
+    // M1 permits up to 128 * 4096 jobs. Keep the job ends in 24 bits each.
     std::uint16_t end_low[Capacity];
     std::uint8_t end_high[Capacity];
     int groups;
 
     template <int QueryTile, int KeyTile = kIndexerKeyTile>
     __device__ bool build(const RaggedIndexerArguments& a) {
-        const int tid       = threadIdx.x;
-        unsigned descriptor = 0;
+        const int tid            = threadIdx.x;
+        std::uint64_t descriptor = 0;
         if (tid < a.width) {
             const int col = a.begin + tid, seg = a.token_to_seq[col];
             const int start = max(a.begin, a.cu_seqlens[seg]);
@@ -112,7 +111,7 @@ struct RaggedScoreJobs {
                 const int frontier = a.positions[col + len - 1] + 1;
                 if (frontier / 4 > kIndexerSelected)
                     descriptor = unsigned(tid) | (unsigned(len - 1) << 7) |
-                                 (unsigned(frontier - 4 * kIndexerSelected) << 14);
+                                 (std::uint64_t(frontier - 4 * kIndexerSelected) << 14);
             }
         }
         if (tid < Capacity) tiles[tid] = {descriptor};

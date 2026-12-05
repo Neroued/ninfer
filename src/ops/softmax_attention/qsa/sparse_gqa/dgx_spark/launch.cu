@@ -46,6 +46,8 @@ void launch_mma(SparseGqaKernelArguments<Geometry, Ragged> a, SparseGqaLaunchPla
             <<<dim3(queries * a.kv_heads, a.splits), 64,
                sizeof(SparseGqaStorage<Storage, 32, 2, Load>), stream>>>(a);
         break;
+    case SparseGqaKernel::SplitD:
+        throw std::logic_error("qsa_sparse_gqa: split-D requires ratio-8 geometry");
     }
 }
 
@@ -55,6 +57,21 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
     SparseGqaKernelArguments<Geometry, Ragged> a{arguments};
     const auto stream = execution.stream();
     a.splits          = selected.splits;
+    if constexpr (Geometry::counts == EightHeadGeometry::counts &&
+                  (Storage == KvCacheStorage::BFloat16 ||
+                   Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0)) {
+        if (plan.instance == SparseGqaInstance::BlockUnion) {
+            launch_block_union<Storage, Vector>(a, queries, execution);
+            return;
+        }
+        if (selected.kernel == SparseGqaKernel::SplitD) {
+            launch_split_d<Storage, Vector>(a, queries, execution);
+            if (plan.partial || plan.merge_node)
+                sparse_gqa_merge_warp_kernel<Storage, 4>
+                    <<<plan.partial ? queries * 4 : 1, 128, 0, stream>>>(a);
+            return;
+        }
+    }
     // The merge must interpret the same sequence partition as the producing kernel.
     a.key_rows           = selected.kernel == SparseGqaKernel::Columns16 ? 16 : 32;
     constexpr bool Async = kSparseQuantized<Storage> && Vector;

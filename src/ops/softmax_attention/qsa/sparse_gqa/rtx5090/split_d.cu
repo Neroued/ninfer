@@ -80,40 +80,6 @@ void launch_split_d(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, Spars
     }
 }
 
-template <KvCacheStorage Storage, bool Vector, bool Ragged>
-void launch_split_d_fallback(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, int queries,
-                             CudaExecutionView execution) {
-    constexpr auto load =
-        kSparseQuantized<Storage> ? SparseGqaLoad::Aliased : SparseGqaLoad::Direct;
-    constexpr auto tile      = sparse_gqa_fallback_tile(Storage);
-    constexpr bool reuse_key = kSparseQuantized<Storage> && tile.rows == 64;
-    constexpr auto kernel =
-        sparse_gqa_split_d_kernel<Storage, tile.rows, tile.warps, load, tile.min_blocks, Ragged,
-                                  reuse_key, Vector, true>;
-    constexpr int bytes =
-        sizeof(SparseGqaSplitDStorage<Storage, tile.rows, tile.warps, load, reuse_key>);
-    const int shared = common::prepare_shared<bytes, kernel, true>();
-    // Keep one KV head's pages resident across neighboring query CTAs.
-    kernel<<<dim3(queries, a.splits, a.kv_heads), tile.warps * 32, shared, execution.stream()>>>(
-        a, false);
-}
-
-#define FALLBACK(S, V, R)                                                                          \
-    template void launch_split_d_fallback<KvCacheStorage::S, V, R>(                                \
-        SparseGqaKernelArguments<EightHeadGeometry, R>, int, CudaExecutionView)
-#define CODEC(S)                                                                                   \
-    FALLBACK(S, true, true);                                                                       \
-    FALLBACK(S, true, false);                                                                      \
-    FALLBACK(S, false, true);                                                                      \
-    FALLBACK(S, false, false)
-CODEC(BFloat16);
-CODEC(Int8Group64);
-CODEC(Fp8E4m3fnGroup128Ue8m0);
-CODEC(Nvfp4Group16);
-CODEC(Fp8KeyNvfp4Value);
-#undef CODEC
-#undef FALLBACK
-
 #define NINFER_INSTANTIATE_SPLIT_D(Storage)                                                        \
     template void launch_split_d<KvCacheStorage::Storage>(                                         \
         SparseGqaKernelArguments<EightHeadGeometry, false>, SparseGqaLaunchPlan, int,              \

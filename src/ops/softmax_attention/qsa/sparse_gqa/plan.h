@@ -5,7 +5,8 @@
 
 namespace ninfer::ops::detail::qsa {
 
-inline constexpr int kSparseGqaUnionWindow = 4096;
+inline constexpr int kSparseGqaUnionWindow        = 4096;
+inline constexpr std::uint32_t kMaxSelectedTokens = 512 * 4 + 3;
 
 // Slabs bound grid.x. Scratch and output indexing stay global.
 inline constexpr int kSparseGqaSlab              = 1 << 24;
@@ -69,6 +70,30 @@ struct SparseGqaLaunchShape {
 std::uint64_t sparse_gqa_launch_signature(KvCacheStorage storage, HeadCounts heads,
                                           ContextBucket bucket, SparseGqaPlan plan,
                                           SparseGqaLaunchShape shape);
+
+struct SparseGqaFallbackTile {
+    int rows, warps, min_blocks;
+};
+
+constexpr SparseGqaFallbackTile sparse_gqa_fallback_tile(KvCacheStorage storage) {
+    switch (storage) {
+    case KvCacheStorage::BFloat16:
+        return {16, 2, 2};
+    case KvCacheStorage::Nvfp4Group16:
+        return {32, 4, 4};
+    case KvCacheStorage::Int8Group64:
+    case KvCacheStorage::Fp8KeyNvfp4Value:
+        return {64, 8, 2};
+    case KvCacheStorage::Fp8E4m3fnGroup128Ue8m0:
+        return NINFER_TARGET_SPARK ? SparseGqaFallbackTile{32, 4, 3}
+                                   : SparseGqaFallbackTile{64, 8, 2};
+    }
+    throw std::logic_error("qsa_sparse_gqa: unsupported fallback storage");
+}
+
+template <KvCacheStorage Storage, bool Vector, bool Ragged>
+void launch_block_union(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, int queries,
+                        CudaExecutionView execution);
 
 struct SparseGqaWorkspace {
     Tensor numerator, maximum, sum, union_tiles;

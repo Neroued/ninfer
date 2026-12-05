@@ -18,8 +18,8 @@ inline constexpr std::array kRegisteredHeadCounts{
     HeadCounts{24, 2},
 #if NINFER_TARGET_RTX5090
     HeadCounts{24, 4},
-    HeadCounts{16, 2},
 #endif
+    HeadCounts{16, 2},
 };
 
 constexpr bool is_registered_head_geometry(HeadCounts heads) {

@@ -1,6 +1,7 @@
+#include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
 #include "ops/common/host/launch.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/merge.cuh"
-#include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/split_d.cuh"
+#include "ops/softmax_attention/qsa/sparse_gqa/split_d.cuh"
 
 namespace ninfer::ops::detail::qsa {
 namespace {
@@ -13,8 +14,9 @@ __global__ void
 classify_tiles(const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometry, Ragged> a,
                int queries, int limit) {
     const int tid = threadIdx.x, m = tid / 32, lane = tid % 32;
-    const int offset = blockIdx.x * Tile::queries;
-    const int n      = min(Tile::queries, queries - offset);
+    const int offset = a.union_start(blockIdx.x);
+    const int n =
+        min(Tile::queries, a.union_rows() ? a.tokens - offset % a.tokens : queries - offset);
     const auto first = a.begin + offset;
     auto& tile       = a.union_tiles[blockIdx.x];
     if (!a.same_segment(first, first + n)) {
@@ -120,15 +122,15 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void qsa_shared_kv(
     // Two adjacent dense groups share one tile if they belong to the same
     // segment. At a transition either half can run independently.
     // Later prefix tiles have the longest causal histories. Schedule them first.
-    const int group = (queries + 7) / 8 - 1 - int(blockIdx.x), head = blockIdx.z;
+    const int group = int(gridDim.x) - 1 - int(blockIdx.x), head = blockIdx.z;
     const int count = a.union_tiles[group].count;
     if (Dense ? count != Tile::dense : count < 0) return;
-    const int offset = group * 8;
+    const int offset = a.union_start(group);
     const auto first = a.begin + offset;
-    int packed       = min(8, queries - offset);
+    int packed       = min(8, a.union_rows() ? a.tokens - offset % a.tokens : queries - offset);
     if constexpr (Dense) {
         const int pair = group & ~1, pair_width = min(16, queries - pair * 8);
-        if (pair_width > 8 && a.union_tiles[pair + 1].count == Tile::dense &&
+        if (!a.union_rows() && pair_width > 8 && a.union_tiles[pair + 1].count == Tile::dense &&
             a.union_tiles[pair].count == Tile::dense &&
             a.same_segment(a.begin + pair * 8, a.begin + pair * 8 + pair_width)) {
             if (group & 1) return;
@@ -341,12 +343,32 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void qsa_shared_kv(
         }
     }
 }
+
+template <KvCacheStorage Storage, bool Vector, bool Ragged>
+void launch_split_d_fallback(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, int queries,
+                             CudaExecutionView execution) {
+    constexpr auto load =
+        kSparseQuantized<Storage> ? SparseGqaLoad::Aliased : SparseGqaLoad::Direct;
+    constexpr auto tile      = sparse_gqa_fallback_tile(Storage);
+    constexpr bool reuse_key = kSparseQuantized<Storage> && tile.rows == 64;
+    constexpr auto kernel =
+        sparse_gqa_split_d_kernel<Storage, tile.rows, tile.warps, load, tile.min_blocks, Ragged,
+                                  reuse_key, Vector, true>;
+    constexpr int bytes =
+        sizeof(SparseGqaSplitDStorage<Storage, tile.rows, tile.warps, load, reuse_key>);
+    const int shared = common::prepare_shared<bytes, kernel, true>();
+    // Keep one KV head's pages resident across neighboring query CTAs.
+    kernel<<<dim3(queries, a.splits, a.kv_heads), tile.warps * 32, shared, execution.stream()>>>(
+        a, false);
+}
+
 } // namespace
 
 template <KvCacheStorage Storage, bool Vector, bool Ragged>
 void launch_block_union(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, int queries,
                         CudaExecutionView execution) {
-    const int groups = (queries + 7) / 8;
+    const int groups = a.union_rows() ? a.batch * sparse_gqa_union_groups(a.tokens)
+                                      : sparse_gqa_union_groups(queries);
     // Short, low-overlap FP4-value groups recoup the per-query fallback cost
     // before the descriptor fills. Larger grids amortize the wider union.
     const int limit = kSparseRotatedValue<Storage> && queries <= 512 ? 768 : Tile::capacity;
@@ -375,10 +397,12 @@ void launch_block_union(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, i
     INSTANTIATE(S, false, true);                                                                   \
     INSTANTIATE(S, false, false)
 CODEC(BFloat16);
-CODEC(Int8Group64);
 CODEC(Fp8E4m3fnGroup128Ue8m0);
+#if !NINFER_TARGET_SPARK
+CODEC(Int8Group64);
 CODEC(Nvfp4Group16);
 CODEC(Fp8KeyNvfp4Value);
+#endif
 #undef CODEC
 #undef INSTANTIATE
 } // namespace ninfer::ops::detail::qsa

@@ -8,6 +8,8 @@
 
 namespace ninfer::ops::detail::qsa {
 
+using EightHeadGeometry = HeadGeometry<16, 2>;
+
 enum class SparseGqaWarpSplit { Sequence, Output };
 
 enum class SparseGqaLoad { Direct, Staged, InPlace, Aliased, Reused };
@@ -37,6 +39,15 @@ struct SparseGqaUnionTile {
     Block blocks[capacity];
 };
 
+// Short rectangular calls tile within each request so odd verify widths can reuse KV.
+__host__ __device__ constexpr int sparse_gqa_union_groups(int tokens) {
+    return 1 + (tokens - 1) / SparseGqaUnionTile::queries;
+}
+
+__host__ __device__ constexpr bool sparse_gqa_union_rows(int tokens) {
+    return tokens <= 2 * SparseGqaUnionTile::queries && tokens % SparseGqaUnionTile::queries != 0;
+}
+
 struct SparseGqaArguments {
     const __nv_bfloat16 *query, *gate;
     __nv_bfloat16* out;
@@ -48,8 +59,8 @@ struct SparseGqaArguments {
     float *numerator, *maximum, *sum;
     int tokens, batch, splits, key_rows;
     std::int64_t begin;
-    int min_split_tiles = 1;
-    bool direct_single  = false;
+    int min_split_tiles             = 1;
+    bool direct_single              = false;
     SparseGqaUnionTile* union_tiles = nullptr;
 
     __device__ int table_row(std::int64_t q) const { return table_rows[q / tokens]; }
@@ -112,6 +123,24 @@ struct SparseGqaKernelArguments : SparseGqaInput<Ragged> {
     static constexpr int kv_heads    = Geometry::kv_heads;
     static constexpr int query_heads = Geometry::query_heads;
     static constexpr int ratio       = Geometry::ratio;
+
+    __host__ __device__ bool union_rows() const {
+        return !Ragged && sparse_gqa_union_rows(this->tokens);
+    }
+
+    __device__ int union_start(int group) const {
+        constexpr int width = SparseGqaUnionTile::queries;
+        if (!union_rows()) return group * width;
+        const int groups = sparse_gqa_union_groups(this->tokens);
+        return group / groups * this->tokens + (group % groups) * width;
+    }
+
+    __device__ int union_group(int offset) const {
+        constexpr int width = SparseGqaUnionTile::queries;
+        if (!union_rows()) return offset / width;
+        return offset / this->tokens * sparse_gqa_union_groups(this->tokens) +
+               offset % this->tokens / width;
+    }
 
     __device__ static unsigned group_query(unsigned x) { return x / Geometry::kv_heads; }
 

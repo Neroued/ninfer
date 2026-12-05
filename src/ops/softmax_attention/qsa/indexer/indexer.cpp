@@ -18,7 +18,8 @@ std::size_t qsa_indexer_workspace_capacity_bytes(ContextBucketRange buckets,
     // Switching from full scores to partition candidates can lower the exact requirement.
     buckets.for_each([&](ContextBucket bucket) {
         const int breakpoint = detail::qsa::indexer_workspace_breakpoint(batch_size, bucket);
-        for (int tokens : {max_tokens, breakpoint}) {
+        for (int tokens :
+             {max_tokens, breakpoint, detail::qsa::kIndexerGraphPatchMaxSlots / batch_size}) {
             if (tokens < min_tokens || tokens > max_tokens) continue;
             auto scope = layout.scope();
             detail::qsa::allocate_indexer_workspace(

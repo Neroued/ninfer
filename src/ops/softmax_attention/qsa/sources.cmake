@@ -7,6 +7,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/sparse_gqa.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/launch.cu"
 )
+target_sources(ninfer_ops_non_rdc PRIVATE "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/block_union.cu")
 
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/indexer/${NINFER_TARGET}/plan.cpp"
@@ -17,11 +18,11 @@ target_sources(ninfer_ops PRIVATE
 if(NINFER_TARGET STREQUAL "dgx_spark")
   target_sources(ninfer_ops_non_rdc PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/indexer/dgx_spark/launch.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/dgx_spark/grouped.cu")
+    "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/dgx_spark/grouped.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/dgx_spark/split_d.cu")
 elseif(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/indexer/rtx5090/launch.cu")
   target_sources(ninfer_ops_non_rdc PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/rtx5090/block_union.cu"
     "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/rtx5090/split_d.cu")
 endif()

@@ -8,10 +8,9 @@
 
 namespace ninfer::ops::detail::qsa {
 namespace {
-constexpr int kSplitQueries                = 4096;
-constexpr int kEightHeadLongQueries        = 512;
-constexpr std::uint64_t kSplitCacheBytes   = 64ULL << 20;
-constexpr std::uint32_t kMaxSelectedTokens = 512 * 4 + 3;
+constexpr int kSplitQueries              = 4096;
+constexpr int kEightHeadLongQueries      = 512;
+constexpr std::uint64_t kSplitCacheBytes = 64ULL << 20;
 
 std::uint32_t two_head_prefix_limit(KvCacheStorage storage, std::int64_t queries, int sms) {
     if (storage == KvCacheStorage::BFloat16) {

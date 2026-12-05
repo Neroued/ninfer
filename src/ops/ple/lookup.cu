@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ninfer/ops/ple.h"
 #include "ops/common/host/operands.h"
 
@@ -33,6 +34,7 @@ struct Arguments {
     std::uint64_t multipliers[3];
     HashHead heads[kHeads];
     Shard shards[128];
+    std::uint32_t shard_rows = 0, shard_reciprocal = 0;
     const std::int32_t *cu_seqlens = nullptr, *token_to_seq = nullptr;
 };
 
@@ -98,6 +100,21 @@ Arguments arguments(const Tensor& ids, const Tensor& valid, const NgramTokenTail
                        static_cast<const std::uint16_t*>(shard.decode.data), shard.row_begin,
                        shard.rows};
     }
+    if constexpr (NINFER_TARGET_SPARK && Width == 128) {
+        // A resident table normally has equal, consecutive shards. Partial
+        // and irregular tables use the same per-head binary search as before.
+        if (!shards.empty() && shards.front().rows > 1) {
+            const auto count = shards.front().rows;
+            const auto first = std::uint64_t(shards.front().row_begin);
+            bool consecutive = true;
+            for (std::size_t i = 1; i < shards.size(); ++i)
+                consecutive &= shards[i].rows == count && shards[i].row_begin == first + i * count;
+            if (consecutive) {
+                a.shard_rows       = count;
+                a.shard_reciprocal = (1ULL << 32) / count;
+            }
+        }
+    }
     for (int h = 0; h < kHeads; ++h) {
         const auto vocab = hash.vocab_sizes[h], offset = hash.offsets[h];
         const auto end = std::uint64_t(offset) + vocab;
@@ -134,7 +151,7 @@ __device__ std::uint32_t hash_row(std::uint64_t word, const HashHead& head) {
     return head.offset + static_cast<std::uint32_t>(remainder);
 }
 
-template <int Width, int Warps, bool Ragged>
+template <int Width, int Warps, bool Ragged, bool Packed = false>
 __global__ __launch_bounds__(Warps * 32) void lookup_kernel(const __grid_constant__ Arguments a) {
     constexpr int row_bytes     = Width * 9 / 16;
     constexpr int rows_per_page = 4096 / row_bytes;
@@ -171,19 +188,31 @@ __global__ __launch_bounds__(Warps * 32) void lookup_kernel(const __grid_constan
                                                                                  : tail[0]);
             auto word           = current * a.multipliers[0] ^ previous * a.multipliers[1];
             if (head_index >= 8) word ^= older * a.multipliers[2];
-            row       = hash_row(word, head);
-            int first = head.first, last = head.last;
-            while (first < last) {
-                const int middle = (first + last) / 2;
-                if (a.shards[middle].begin <= row)
-                    first = middle + 1;
-                else
-                    last = middle;
+            row = hash_row(word, head);
+            if constexpr (Packed) {
+                if (a.shard_rows > 0) {
+                    if (row >= a.shards[0].begin) {
+                        const auto relative = row - a.shards[0].begin;
+                        auto candidate      = __umulhi(relative, a.shard_reciprocal);
+                        candidate += relative - candidate * a.shard_rows >= a.shard_rows;
+                        if (candidate < std::uint32_t(head.last)) owner = candidate;
+                    }
+                }
             }
-            const int candidate = first - 1;
-            if (candidate >= head.first &&
-                row - a.shards[candidate].begin < a.shards[candidate].rows)
-                owner = candidate;
+            if (!Packed || a.shard_rows == 0) {
+                int first = head.first, last = head.last;
+                while (first < last) {
+                    const int middle = (first + last) / 2;
+                    if (a.shards[middle].begin <= row)
+                        first = middle + 1;
+                    else
+                        last = middle;
+                }
+                const int candidate = first - 1;
+                if (candidate >= head.first &&
+                    row - a.shards[candidate].begin < a.shards[candidate].rows)
+                    owner = candidate;
+            }
         }
         owner                       = __shfl_sync(0xffffffffU, owner, 0);
         row                         = __shfl_sync(0xffffffffU, row, 0);
@@ -196,14 +225,28 @@ __global__ __launch_bounds__(Warps * 32) void lookup_kernel(const __grid_constan
                       (local % rows_per_page) * row_bytes;
             decode = shard.decode;
         }
-        for (int pair = lane; pair < Width / 2; pair += 32) {
-            std::uint32_t value = 0;
-            if (owner >= 0) {
-                const auto codes = encoded[pair], scale = encoded[Width / 2 + pair / 8];
-                value = decode[scale * 16 + (codes & 15)] |
-                        (std::uint32_t(decode[scale * 16 + (codes >> 4)]) << 16);
+        if constexpr (Packed) {
+            uint2 words{};
+            if (decode) {
+                // The two bytes share one scale and produce four consecutive BF16 words.
+                const auto codes = (reinterpret_cast<std::uintptr_t>(encoded) & 1)
+                                       ? (int(encoded[2 * lane + 1]) << 8) | encoded[2 * lane]
+                                       : reinterpret_cast<const std::uint16_t*>(encoded)[lane];
+                const auto* lut  = decode + encoded[64 + lane / 4] * 16;
+                words.x          = lut[codes & 15] | (std::uint32_t(lut[(codes >> 4) & 15]) << 16);
+                words.y          = lut[(codes >> 8) & 15] | (std::uint32_t(lut[codes >> 12]) << 16);
             }
-            a.out[task * (Width / 2) + pair] = value;
+            reinterpret_cast<uint2*>(a.out)[task * 32 + lane] = words;
+        } else {
+            for (int pair = lane; pair < Width / 2; pair += 32) {
+                std::uint32_t value = 0;
+                if (owner >= 0) {
+                    const auto codes = encoded[pair], scale = encoded[Width / 2 + pair / 8];
+                    value = decode[scale * 16 + (codes & 15)] |
+                            (std::uint32_t(decode[scale * 16 + (codes >> 4)]) << 16);
+                }
+                a.out[task * (Width / 2) + pair] = value;
+            }
         }
     }
 }
@@ -212,6 +255,24 @@ template <int Width, bool Ragged>
 void launch_lookup(const Arguments& a, CudaExecutionView execution) {
     const auto columns = std::int64_t(a.tokens) * a.batch;
     const auto tasks   = columns * kHeads;
+    if constexpr (NINFER_TARGET_SPARK && Width == 128) {
+        const auto launch = [&]<int Warps>() {
+            const int blocks = int(std::min((tasks + Warps - 1) / Warps,
+                                            std::int64_t(execution.multiprocessor_count()) * 16));
+            lookup_kernel<Width, Warps, Ragged, true>
+                <<<blocks, Warps * 32, 0, execution.stream()>>>(a);
+        };
+        // Spread smaller gathers across SMs and keep more warps resident when
+        // the large gather reaches the CTA cap.
+        if (columns <= 8)
+            launch.template operator()<1>();
+        else if (columns < 1024)
+            launch.template operator()<4>();
+        else
+            launch.template operator()<8>();
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (columns <= 8) {
         lookup_kernel<Width, 1, Ragged><<<int(tasks), 32, 0, execution.stream()>>>(a);
     } else {

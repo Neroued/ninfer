@@ -1,5 +1,4 @@
 #include "models/qwen4/session/planning.h"
-#include "models/common/context/work.h"
 #include "models/qwen4/program/planning.h"
 #include "models/qwen4/session/internal.h"
 
@@ -13,15 +12,9 @@ std::uint32_t count(std::uint64_t value) {
 }
 } // namespace
 
-std::optional<runtime::ContextTransferRequirement> SessionPlan::draft_fork_transfer() const {
-    if (!draft_context) return {};
-    return context::state_transfer_requirement({draft_context->bytes, 1},
-                                               runtime::ContextTransferDirection::DeviceToDevice);
-}
-
 SessionPlan plan_session(const ExecutionPlan& execution) {
     SessionPlan plan{execution.shape, execution.batches};
-    plan.decode_routes       = execution.decode_routes;
+    plan.decode_routes = execution.decode_routes;
     if (execution.persistent.state.draft)
         plan.draft_context = execution.persistent.state.draft->group;
     plan.decode_path         = execution.batches->graph_rows().empty() ? ExecutionPath::Eager

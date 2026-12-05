@@ -6,6 +6,12 @@
 
 namespace ninfer::models::qwen4 {
 
+std::optional<runtime::ContextTransferRequirement> SessionPlan::draft_fork_transfer() const {
+    if (!draft_context) return {};
+    return context::state_transfer_requirement({draft_context->bytes, 1},
+                                               runtime::ContextTransferDirection::DeviceToDevice);
+}
+
 std::size_t Session::checkpoint_extent() const noexcept { return impl_->checkpoints.size(); }
 
 std::uint64_t Session::checkpoint_catalog_revision() const noexcept {

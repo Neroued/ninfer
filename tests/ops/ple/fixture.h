@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <memory>
 
 namespace ninfer::test::ple {
@@ -84,8 +85,9 @@ inline StateFieldView history_field(const Tensor& values, MemorySpan storage, Te
     const auto bytes    = std::size_t(channels) * 9 * 2;
     const auto offset =
         static_cast<std::byte*>(values.data) - static_cast<std::byte*>(storage.data);
-    const std::size_t alignment =
-        (reinterpret_cast<std::uintptr_t>(values.data) % 4 == 0 && values.nb[2] % 4 == 0) ? 4 : 2;
+    const auto address_and_stride =
+        reinterpret_cast<std::uintptr_t>(values.data) | std::uintptr_t(values.nb[2]);
+    const std::size_t alignment = 1U << std::min(4, std::countr_zero(address_and_stride));
     return {
         {storage, offsets},
         {{{std::size_t(offset), bytes, alignment}, DType::BF16, {channels, 9, 1, 1}}, 1, bytes}};

@@ -10,14 +10,14 @@
 
 namespace ninfer::bench::ple {
 
-inline constexpr int H = 2560, C = 4, D = H * C;
+inline constexpr int C = 4;
 
-inline StateFieldView history_view(MemorySpan storage, const Tensor& offsets, int channels = D) {
+inline StateFieldView history_view(MemorySpan storage, const Tensor& offsets, int channels) {
     const std::size_t bytes = std::size_t(channels) * 9 * 2;
     return {{storage, offsets}, {{{0, bytes, 16}, DType::BF16, {channels, 9, 1, 1}}, 1, bytes}};
 }
 
-inline DeviceBuffer make_state_offsets(int count, int channels = D) {
+inline DeviceBuffer make_state_offsets(int count, int channels) {
     std::vector<std::int64_t> values(count);
     for (int i = 0; i < count; ++i) values[i] = std::int64_t(i) * channels * 9 * 2;
     auto result = make_buffer(values.size() * sizeof(std::int64_t));
@@ -216,13 +216,15 @@ struct ExtractFixture {
 };
 
 struct RaggedHistory {
-    static constexpr std::size_t record_bytes = std::size_t(D) * 9 * 2;
+    const int channels;
+    const std::size_t record_bytes;
     ragged::StateOffsets offsets;
     DeviceBuffer history, sources, destinations;
     std::optional<SavedBuffer> initial;
 
-    RaggedHistory(int segments, ragged::StateOffsetForm form, bool writes_history)
-        : offsets(ragged::make_state_offsets(segments, form, record_bytes, 16)),
+    RaggedHistory(int channels, int segments, ragged::StateOffsetForm form, bool writes_history)
+        : channels(channels), record_bytes(std::size_t(channels) * 9 * 2),
+          offsets(ragged::make_state_offsets(segments, form, record_bytes, 16)),
           history(make_bf16((writes_history ? offsets.backing_bytes() : offsets.source_bytes()) / 2,
                             writes_history ? 211 : 113, -1, 1)),
           sources(ragged::upload_offsets(device_context().device(), offsets.source_offsets_host)) {
@@ -234,26 +236,26 @@ struct RaggedHistory {
     }
 
     ops::ConstPleConvStateView before() {
-        return {history_view(history.span(), ragged::offset_tensor(sources))};
+        return {history_view(history.span(), ragged::offset_tensor(sources), channels)};
     }
 
     ops::PleConvStateView after() {
-        return {history_view(history.span(), ragged::offset_tensor(destinations))};
+        return {history_view(history.span(), ragged::offset_tensor(destinations), channels)};
     }
 };
 
 struct RaggedConvFixture {
     const ops::RaggedSequenceView seq;
-    const int n;
+    const int H, D, n;
     const bool inplace, with_norm;
     RaggedHistory history;
     DeviceBuffer residual, gated, kernel, norm, current, updated, normalized;
     std::optional<SavedBuffer> initial;
 
     RaggedConvFixture(const Options& options, ops::RaggedSequenceView ragged_view)
-        : seq(ragged_view), n(seq.total_tokens()), inplace(options.inplace),
-          with_norm(options.op == "conv-add-norm"),
-          history(seq.num_seqs(), options.state_form, false),
+        : seq(ragged_view), H(options.features), D(H * C), n(seq.total_tokens()),
+          inplace(options.inplace), with_norm(options.op == "conv-add-norm"),
+          history(D, seq.num_seqs(), options.state_form, false),
           residual(make_bf16(std::size_t(D) * n, 101, -1, 1)),
           gated(make_bf16(std::size_t(D) * n, 103, -1, 1)),
           kernel(make_bf16(D * 4, 107, -.25F, .25F)),
@@ -299,11 +301,13 @@ struct RaggedConvFixture {
 
 struct RaggedExtractFixture {
     const ops::RaggedSequenceView seq;
+    const int D;
     RaggedHistory history;
     DeviceBuffer records;
 
     RaggedExtractFixture(const Options& options, ops::RaggedSequenceView ragged_view)
-        : seq(ragged_view), history(seq.num_seqs(), options.state_form, true),
+        : seq(ragged_view), D(options.features * C),
+          history(D, seq.num_seqs(), options.state_form, true),
           records(make_bf16(std::size_t(D) * seq.total_tokens(), 223)) {}
 
     void restore(CudaExecutionView cuda) const {
@@ -320,7 +324,7 @@ struct RaggedExtractFixture {
         }
         if (history.offsets.num_source_records == 1) old_columns = max_old_columns;
         return (current_columns + old_columns) * D * 2 +
-               (RaggedHistory::record_bytes + 2 * sizeof(std::int64_t)) * seq.num_seqs() +
+               (history.record_bytes + 2 * sizeof(std::int64_t)) * seq.num_seqs() +
                seq.seq_lengths.bytes();
     }
 

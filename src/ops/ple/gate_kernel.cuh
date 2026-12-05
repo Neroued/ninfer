@@ -14,9 +14,11 @@ struct GateArguments {
     std::int64_t key_token, key_batch, value_token, value_batch, record_token, record_batch;
     int tokens, batch;
     float epsilon;
+    float* scales = nullptr;
 };
 
-template <int Features, int Block, int Width, bool WriteGated = false, class Consumer>
+template <int Features, int Block, int Width, bool WriteGated = false, bool WriteScale = false,
+          class Consumer>
 __device__ __forceinline__ void gate_column(const GateArguments& a, int b, int t, int s,
                                             std::int64_t base, Consumer consume) {
     constexpr int items = (Features + Block * Width - 1) / (Block * Width);
@@ -65,7 +67,9 @@ __device__ __forceinline__ void gate_column(const GateArguments& a, int b, int t
         }
     }
     __syncthreads();
-    const float gate  = scalar;
+    const float gate = scalar;
+    if constexpr (WriteScale)
+        if (thread == 0) a.scales[base / Features] = gate;
     const auto* value = a.value + b * a.value_batch + t * a.value_token;
     common::Bf16Vector<Width> values[items];
     float uu = 0;

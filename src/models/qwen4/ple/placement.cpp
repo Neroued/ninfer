@@ -1,9 +1,16 @@
 #include "models/qwen4/ple/placement.h"
+#include "core/platform.h"
 
 #include <stdexcept>
 #include <string>
 
 namespace ninfer::models::qwen4::ple {
+
+void require_host_placement() {
+    if constexpr (NINFER_SHARED_PHYSICAL_MEMORY != 0)
+        throw std::invalid_argument(
+            "PLE host placement is unsupported on unified-memory devices. Use 'auto' or 'disk'.");
+}
 
 std::size_t host_execution_budget(std::size_t offered, std::size_t required_runtime,
                                   std::size_t pending_table) {

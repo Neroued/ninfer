@@ -57,6 +57,7 @@ std::shared_ptr<const moe::Plan> describe_moe_plan(const execution::ModelProfile
 
 namespace {
 EngineOptions options(const execution::ModelProfile& profile, const EngineOptions& supplied) {
+    if (profile.ple_placement == ple::Placement::Host) ple::require_host_placement();
     auto o = supplied;
     if (load_options(o) != profile.options || o.max_concurrency == 0 || !o.max_context ||
         o.max_context > profile.config.text.max_context)
@@ -272,12 +273,6 @@ std::optional<ExecutionPlan> plan_execution(
     if (!profile) throw std::invalid_argument("execution planning requires a model profile");
     const auto o        = options(*profile, supplied);
     const bool host_ple = profile->ple_placement == ple::Placement::Host;
-    if (host_ple && NINFER_SHARED_PHYSICAL_MEMORY != 0) {
-        const auto system =
-            ple::host_execution_budget(available_host_bytes, 0, pending_ple_host_bytes);
-        const auto reserved = pending_ple_host_bytes + ple::kHostReserveBytes;
-        available           = std::min(system, available > reserved ? available - reserved : 0);
-    }
     auto out =
         physical_plan(std::move(profile), table, o, std::move(batches), device, prototype.get());
     auto budget        = capacity_plan(out, o);

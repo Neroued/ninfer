@@ -1,5 +1,6 @@
 #include "conv_fixture.h"
 #include "gate_fixture.h"
+#include "core/decode_graph.h"
 #include "ops/suite.h"
 
 namespace {
@@ -7,12 +8,13 @@ using namespace ninfer;
 using namespace ninfer::test;
 using namespace ninfer::test::ple;
 
-int run(int h, int t, int b, bool strided = false, bool live_zero = false) {
+int run(int h, int t, int b, bool strided = false, bool live_zero = false, bool graph = false,
+        GateSignal signal = GateSignal::Random) {
     auto& device    = cuda_environment().context;
     const auto cuda = device.execution_view();
     GateFixture g(t, b, strided ? GateLayout::OddStride : GateLayout::Packed, h);
     ConvFixture c(t, b, strided ? 1 : 0, false, h);
-    g.prepare(live_zero ? GateSignal::ZeroKey : GateSignal::Random);
+    g.prepare(live_zero ? GateSignal::ZeroKey : signal);
     if (live_zero) {
         // Constant magnitudes give an exact square sum. Alternating signs make
         // token/channel swaps observable in the appended BF16 words.
@@ -58,9 +60,20 @@ int run(int h, int t, int b, bool strided = false, bool live_zero = false) {
     DeviceBuffer scratch(device.device(), bytes);
     MemoryArena workspace(scratch.span());
     const auto call = [&](const auto& destination, Tensor& y, bool with_norm) {
-        ops::ple_gate_conv_add({g.key, g.value}, g.residual.tensor, g.parameters(), c.kernel.tensor,
-                               g.batch_view(), source, destination, y, with_norm ? &norm : nullptr,
-                               workspace, cuda);
+        const auto launch = [&] {
+            ops::ple_gate_conv_add({g.key, g.value}, g.residual.tensor, g.parameters(),
+                                   c.kernel.tensor, g.batch_view(), source, destination, y,
+                                   with_norm ? &norm : nullptr, workspace, cuda);
+        };
+        DecodeGraphExecutable executable;
+        if (graph) {
+            DecodeGraphDefinition definition;
+            definition.capture(device.stream(), launch);
+            executable.instantiate(definition);
+            executable.launch(device.stream());
+        } else {
+            launch();
+        }
         device.synchronize();
     };
     c.updated.upload();
@@ -169,6 +182,12 @@ void add_ple_gate_conv_cases(ninfer::test::OpSuite& suite) {
                               std::to_string(b),
                           [=] { return run(h, t, b); });
     suite.add("ple_gate_conv/live-zero", [] { return run(2048, 2, 3, false, true); });
+    suite.add("ple_gate_conv/h2048/verify-graph",
+              [] { return run(2048, 16, 2, false, false, true); });
+    // A zero key gives an exact gate scale while exercising strided BF16
+    // operands, history aliases and inactive rows through graph replay.
+    suite.add("ple_gate_conv/h2048/strided-prefill-graph",
+              [] { return run(2048, 65, 3, true, false, true, GateSignal::ZeroKey); });
     suite.add("ple_gate_conv/strided-short", [] { return run(2560, 7, 1, true); });
     suite.add("ple_gate_conv/strided-prefill", [] { return run(2560, 12, 3, true); });
 }

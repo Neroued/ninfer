@@ -32,12 +32,45 @@ void ple_budget(const artifact::Reader& reader, DeviceContext& device) {
 
     // Startup receives the memory offer after charging the candidate's ordinary weights.
     constexpr auto gpu_offer = 8 * GiB;
-    constexpr auto tight     = 9 * GiB;
     constexpr auto resident  = models::WeightPlacement::Resident;
     const auto device_plan   = startup.plan(device, options, resident, 96 * GiB, 64 * GiB);
     require(device_plan && device_plan->preparation.ple_placement == Placement::Device,
             "Auto Device PLE");
-    const auto ample = startup.plan(device, options, resident, gpu_offer, 64 * GiB);
+#if NINFER_SHARED_PHYSICAL_MEMORY
+    require(!device_plan->sequence.ple_upload.device_bytes &&
+                !device_plan->sequence.pinned_ple_handoff_bytes,
+            "Device PLE reserved handoff resources");
+    const auto disk = startup.plan(device, options, resident, gpu_offer, 64 * GiB);
+    require(disk && disk->preparation.ple_placement == Placement::Disk, "Auto Disk PLE");
+    options.ple_placement    = PlePlacement::Disk;
+    const auto explicit_disk = startup.plan(device, options, resident, 96 * GiB, 64 * GiB);
+    require(explicit_disk && explicit_disk->preparation.ple_placement == Placement::Disk,
+            "explicit Disk PLE");
+    options.ple_placement   = PlePlacement::Host;
+    const auto rejects_host = [](auto&& action) {
+        try {
+            action();
+        } catch (const std::invalid_argument& error) {
+            require(std::string_view(error.what()).find("unified-memory") != std::string_view::npos,
+                    "Host rejection lacked the unified-memory diagnostic");
+            return;
+        }
+        throw std::runtime_error("explicit Host accepted on unified memory");
+    };
+    rejects_host([&] { (void)startup.plan(device, options, resident, 96 * GiB, 64 * GiB); });
+    rejects_host([&] { startup.check_host_weight_budget(options, 0, 64 * GiB); });
+    auto host_profile =
+        std::make_shared<q4::execution::ModelProfile>(*device_plan->sequence.profile);
+    host_profile->ple_placement = Placement::Host;
+    rejects_host([&] {
+        (void)q4::plan_execution(host_profile, {}, options, device_plan->sequence.batches, device,
+                                 96 * GiB);
+    });
+    std::cout
+        << "Qwen4 PLE startup: Auto Device, Auto Disk, explicit Disk and Host rejection passed\n";
+#else
+    constexpr auto tight = 9 * GiB;
+    const auto ample     = startup.plan(device, options, resident, gpu_offer, 64 * GiB);
     require(ample && ample->preparation.ple_placement == Placement::Host,
             "Auto did not choose Host with an ample offer");
     const auto disk = startup.plan(device, options, resident, gpu_offer, tight);
@@ -62,6 +95,7 @@ void ple_budget(const artifact::Reader& reader, DeviceContext& device) {
     }
     std::cout << "Qwen4 PLE startup: Auto Host, Auto Disk, explicit rejection and locked Host "
                  "replan passed\n";
+#endif
 }
 
 void rank_loading(const artifact::Reader& reader, DeviceContext& device, std::uint32_t rank,

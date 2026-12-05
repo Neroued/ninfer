@@ -2,6 +2,7 @@
 
 #include "models/common/bindings.h"
 #include "core/nf4.h"
+#include "models/qwen4/ple/placement.h"
 
 namespace ninfer::models::qwen4 {
 
@@ -35,6 +36,7 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
         placement.reset();
     else if (!placement)
         throw artifact::ArtifactError("missing local Qwen4 PLE placement");
+    if (placement == ple::Placement::Host) ple::require_host_placement();
     const auto expert_device = main_experts.value_or(cuda);
     if (cuda.type() != DeviceType::CUDA ||
         (expert_device != cuda && expert_device != Device::cpu()))

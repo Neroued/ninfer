@@ -32,7 +32,7 @@ inline Options parse_options(int argc, char** argv) {
                    "  --op "
                    "lookup|gate|conv-add|conv-add-norm|state-extract|gate-conv-norm-record|gate-"
                    "conv-norm-update\n"
-                   "  --features 2048|2560 (dense PLE), --separate (time the composed gate-conv "
+                   "  --features 2048|2560, --separate (time the composed gate-conv "
                    "entries)\n"
                    "  --lookup-shards lower|upper|alternating|all|none (lookup only)\n"
                    "  --tokens T[,T...] or --sweep START:END[:STEP] --batch B\n"
@@ -84,8 +84,6 @@ inline Options parse_options(int argc, char** argv) {
     }
     const bool combined = o.op == "gate-conv-norm-record" || o.op == "gate-conv-norm-update";
     if (o.features != 2048 && o.features != 2560) throw std::invalid_argument("invalid PLE width");
-    if ((ragged_text || o.op == "lookup") && o.features != 2560)
-        throw std::invalid_argument("--features applies to dense PLE");
     if (o.separate && !combined)
         throw std::invalid_argument("--separate requires a gate-conv workload");
     if (o.op == "gate-conv-norm-update" && o.offset)

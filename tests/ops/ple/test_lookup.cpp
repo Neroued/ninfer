@@ -386,6 +386,8 @@ int invalid_ragged() {
 
 void add_ple_lookup_cases(ninfer::test::OpSuite& suite) {
     suite.add("ngram_embedding_lookup/w128/dense", [] { return run(6, 4, 0, true, false, 128); });
+    suite.add("ngram_embedding_lookup/w128/aligned-prefill",
+              [] { return run(257, 1, 0, false, false, 128); });
     suite.add("ngram_embedding_lookup/w128/ragged",
               [] { return ragged_lookup({1, 5, 137}, true, false, 128); });
     for (auto [t, b] :

@@ -99,6 +99,7 @@ if(NINFER_TARGET STREQUAL "rtx5090")
 endif()
 
 add_executable(ninfer_qwen4_graph_decision_real_test "${CMAKE_CURRENT_LIST_DIR}/test_graph_decision_real.cpp")
+ninfer_test_includes(ninfer_qwen4_graph_decision_real_test)
 target_link_libraries(ninfer_qwen4_graph_decision_real_test PRIVATE ninfer_engine)
 foreach(mode IN ITEMS ordinary mtp)
   add_test(NAME ninfer_qwen4_graph_decision_${mode}_real_test COMMAND ninfer_qwen4_graph_decision_real_test ${mode})

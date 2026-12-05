@@ -1,4 +1,5 @@
 #include "ninfer/engine.h"
+#include "core/platform.h"
 
 #include <array>
 #include <cstdlib>
@@ -53,12 +54,18 @@ int main(int argc, char** argv) {
         options.prefill_chunk   = 128;
         options.max_concurrency = 4;
         options.enable_vision   = false;
-        options.ple_placement   = PlePlacement::Host;
-        options.use_cuda_graph  = true;
+        options.ple_placement =
+            NINFER_SHARED_PHYSICAL_MEMORY ? PlePlacement::Auto : PlePlacement::Host;
+        options.use_cuda_graph = true;
         if (speculative)
             options.speculative = {SpeculativeBackend::Mtp, 3, ProposalHead::Optimized,
                                    SpeculativeLengthPolicy::Fixed};
         Engine engine(options);
+        if constexpr (NINFER_SHARED_PHYSICAL_MEMORY != 0) {
+            const auto& ple = engine.startup_report().load.ple;
+            if (!ple || ple->placement != ResolvedPlePlacement::Device)
+                throw std::runtime_error("graph decision test did not use Device PLE");
+        }
         for (auto mask : {0U, 0b1011U, 0U}) check_round(engine, mask, speculative);
         const auto snapshot = engine.snapshot();
         if (snapshot.decode_by_batch.size() < 4 || !snapshot.decode_by_batch[3].units)

@@ -1,4 +1,5 @@
 #include "ninfer/engine.h"
+#include "core/platform.h"
 
 #include <algorithm>
 #include <array>
@@ -148,12 +149,13 @@ void run(const std::filesystem::path& path, std::string_view mode) {
     const bool eager    = mode == "eager";
     const auto head     = mode == "full" ? ProposalHead::Full : ProposalHead::Optimized;
     EngineOptions options;
-    options.artifact_path                     = path;
-    options.max_context                       = adaptive ? 3072 : 512;
-    options.prefill_chunk                     = adaptive ? 3072 : 512;
-    options.max_concurrency                   = adaptive ? 4 : 1;
-    options.kv_cache                          = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
-    options.ple_placement                     = eager ? PlePlacement::Auto : PlePlacement::Host;
+    options.artifact_path   = path;
+    options.max_context     = adaptive ? 3072 : 512;
+    options.prefill_chunk   = adaptive ? 3072 : 512;
+    options.max_concurrency = adaptive ? 4 : 1;
+    options.kv_cache        = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
+    options.ple_placement =
+        eager || NINFER_SHARED_PHYSICAL_MEMORY ? PlePlacement::Auto : PlePlacement::Host;
     options.use_cuda_graph                    = !eager;
     options.context_cache.host_capacity_bytes = 0;
     if (!adaptive)
@@ -165,6 +167,8 @@ void run(const std::filesystem::path& path, std::string_view mode) {
     Engine engine(options);
     const auto& ple = engine.startup_report().load.ple;
     require(ple.has_value(), "calibrated Qwen4 artifact did not load PLE");
+    if constexpr (NINFER_SHARED_PHYSICAL_MEMORY != 0)
+        require(ple->placement == ResolvedPlePlacement::Device, "DFlash2 did not use Device PLE");
     std::cout << "PLE placement="
               << (ple->placement == ResolvedPlePlacement::Host     ? "Host"
                   : ple->placement == ResolvedPlePlacement::Device ? "Device"

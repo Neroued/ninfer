@@ -1,4 +1,6 @@
 #include "ops/ple/operands.h"
+#include "ops/ple/composition.h"
+#include "core/platform.h"
 #include "core/layout.h"
 #include "ops/ple/gate_kernel.cuh"
 
@@ -6,21 +8,31 @@
 
 namespace ninfer::ops::detail::ple {
 namespace {
-bool small_window(int tokens, int batch) { return std::int64_t(tokens) * batch <= 8; }
+bool compact_gate(int features) { return NINFER_TARGET_SPARK && features == kFeatures128; }
+
+bool cluster_window(int features, int tokens, int batch) {
+    const auto columns = std::int64_t(tokens) * batch;
+    if (compact_gate(features)) return tokens <= 8 && columns <= 32;
+    return columns <= 8;
+}
 
 struct GateConvWorkspace {
-    Tensor gated;
+    Tensor gated, scales;
     PleConvRecordWindowView records;
 };
 
 template <class Arena>
 GateConvWorkspace gate_conv_workspace(Arena& arena, int h, int t, int b, bool update) {
     GateConvWorkspace work{};
-    if (!small_window(t, b)) {
-        work.gated = arena.alloc(DType::BF16, {h, kStreams, t, b});
-        if (update)
-            work.records = {arena.alloc(DType::BF16, {h * kStreams, t, b}),
-                            arena.alloc(DType::I32, {b})};
+    if (!cluster_window(h, t, b)) {
+        if (compact_gate(h))
+            work.scales = arena.alloc(DType::FP32, {kStreams, t, b});
+        else
+            work.gated = arena.alloc(DType::BF16, {h, kStreams, t, b});
+        if (update) {
+            work.records.values = arena.alloc(DType::BF16, {h * kStreams, t, b});
+            if (!compact_gate(h)) work.records.offsets = arena.alloc(DType::I32, {b});
+        }
     }
     return work;
 }
@@ -36,16 +48,14 @@ struct FusedArguments {
 
 // One cluster owns a batch row and stream. Each CTA publishes its token's
 // represented N in shared memory for the other convolution taps.
-constexpr int kGateConvBlock = 256;
-
-template <int H, int Width, int Cluster>
+template <int H, int Width, int Cluster, int Block>
 __global__
-__launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ FusedArguments a) {
-    constexpr int items    = (H + kGateConvBlock * Width - 1) / (kGateConvBlock * Width);
+__launch_bounds__(Block) void gate_conv_kernel(const __grid_constant__ FusedArguments a) {
+    constexpr int items    = (H + Block * Width - 1) / (Block * Width);
     constexpr int channels = H * kStreams;
     using Vec              = common::Bf16Vector<Width>;
     __shared__ __align__(16) __nv_bfloat16 recent[H];
-    __shared__ float sums[kGateConvBlock / 32], inverse;
+    __shared__ float sums[Block / 32], inverse;
 
     const auto cluster = cooperative_groups::this_cluster();
     const int t        = Cluster == 1 ? 0 : cluster.block_rank();
@@ -56,7 +66,7 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
 
     Vec gated[items], values[items]{};
     if (t < count) {
-        gate_column<H, kGateConvBlock, Width>(g, b, t, s, base, [&](int i, int d, Vec u, Vec n) {
+        gate_column<H, Block, Width>(g, b, t, s, base, [&](int i, int d, Vec u, Vec n) {
             gated[i] = u;
             n.store(recent + d);
             if (g.records)
@@ -80,7 +90,7 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
     if (t < count) {
 #pragma unroll
         for (int i = 0; i < items; ++i) {
-            const int d = (threadIdx.x + i * kGateConvBlock) * Width;
+            const int d = (threadIdx.x + i * Block) * Width;
             if (d >= H) continue;
             float conv[Width]{};
 #pragma unroll
@@ -103,7 +113,7 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
             }
         }
         if (a.normalized) {
-            yy = common::block_reduce_sum<kGateConvBlock>(yy, sums);
+            yy = common::block_reduce_sum<Block>(yy, sums);
             if (threadIdx.x == 0) inverse = rsqrtf(yy / H + a.epsilon);
             __syncthreads();
         }
@@ -111,7 +121,7 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
     if (t < g.tokens) {
 #pragma unroll
         for (int i = 0; i < items; ++i) {
-            const int d = (threadIdx.x + i * kGateConvBlock) * Width;
+            const int d = (threadIdx.x + i * Block) * Width;
             if (d >= H) continue;
             values[i].store(a.updated + base + d);
             if (a.normalized) {
@@ -134,7 +144,7 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
         // Each lane shifts its own features in ascending order for an aliased history.
         if (update) {
             for (int j = 0; j < kHistory; ++j)
-                for (int d = threadIdx.x * Width; d < H; d += kGateConvBlock * Width)
+                for (int d = threadIdx.x * Width; d < H; d += Block * Width)
                     Vec::load(column(count - kHistory + j) + d).store(after + j * channels + d);
         }
     } else {
@@ -148,7 +158,7 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
                 const auto* from = column(count - kHistory + j);
 #pragma unroll
                 for (int i = 0; i < items; ++i) {
-                    const int d = (threadIdx.x + i * kGateConvBlock) * Width;
+                    const int d = (threadIdx.x + i * Block) * Width;
                     if (d < H) tail[c][i] = Vec::load(from + d);
                 }
             }
@@ -163,7 +173,7 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
                 if (j >= kHistory) continue;
 #pragma unroll
                 for (int i = 0; i < items; ++i) {
-                    const int d = (threadIdx.x + i * kGateConvBlock) * Width;
+                    const int d = (threadIdx.x + i * Block) * Width;
                     if (d < H) tail[c][i].store(after + j * channels + d);
                 }
             }
@@ -171,11 +181,11 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
     }
 }
 
-template <int H, int Width, int Cluster>
+template <int H, int Width, int Cluster, int Block>
 void launch_window(const FusedArguments& a, cudaStream_t stream) {
     const dim3 grid(Cluster * kStreams, a.gate.batch);
     if constexpr (Cluster == 1) {
-        gate_conv_kernel<H, Width, 1><<<grid, kGateConvBlock, 0, stream>>>(a);
+        gate_conv_kernel<H, Width, 1, Block><<<grid, Block, 0, stream>>>(a);
         CUDA_CHECK(cudaGetLastError());
     } else {
         cudaLaunchAttribute attr{};
@@ -183,21 +193,24 @@ void launch_window(const FusedArguments& a, cudaStream_t stream) {
         attr.val.clusterDim = {Cluster, 1, 1};
         cudaLaunchConfig_t config{};
         config.gridDim  = grid;
-        config.blockDim = dim3(kGateConvBlock);
+        config.blockDim = dim3(Block);
         config.stream   = stream;
         config.attrs    = &attr;
         config.numAttrs = 1;
-        CUDA_CHECK(cudaLaunchKernelEx(&config, gate_conv_kernel<H, Width, Cluster>, a));
+        CUDA_CHECK(cudaLaunchKernelEx(&config, gate_conv_kernel<H, Width, Cluster, Block>, a));
     }
 }
 
 template <int H>
 void launch_fused(const FusedArguments& a, bool wide, cudaStream_t stream) {
     const auto launch = [&]<int Cluster>() {
-        if (wide)
-            launch_window<H, 8, Cluster>(a, stream);
-        else
-            launch_window<H, 1, Cluster>(a, stream);
+        if (wide) {
+            if constexpr (NINFER_TARGET_SPARK && H == kFeatures128 && Cluster > 1)
+                if (a.after) return launch_window<H, 4, Cluster, 512>(a, stream);
+            launch_window<H, 8, Cluster, 256>(a, stream);
+        } else {
+            launch_window<H, 1, Cluster, 256>(a, stream);
+        }
     };
     if (a.gate.tokens == 1) return launch.template operator()<1>();
     if (a.gate.tokens == 2) return launch.template operator()<2>();
@@ -229,25 +242,33 @@ void ple_gate_conv_add(const PleProjectionView& projected, const Tensor& residua
     const auto* state   = std::get_if<PleConvStateUpdate>(&destination);
     validate_gate_conv(projected, residual, parameters, kernel, batch, before, records, state,
                        updated, norm, execution);
-    if (!small_window(residual.ne[2], residual.ne[3])) {
+    if (!cluster_window(residual.ne[0], residual.ne[2], residual.ne[3])) {
         common::operand::device(workspace.device(), execution.device(), "ple_gate_conv_add",
                                 "workspace");
         auto scope = workspace.scope();
         auto work  = gate_conv_workspace(workspace, residual.ne[0], residual.ne[2], residual.ne[3],
                                          state != nullptr);
-        if (state)
-            CUDA_CHECK(cudaMemsetAsync(work.records.offsets.data, 0, work.records.offsets.bytes(),
-                                       execution.stream()));
-        else
-            work.records = *records;
-        ple_gate(projected, residual, parameters, batch, work.records, work.gated, execution);
-        if (norm) {
-            auto z = norm->normalized;
-            ple_conv_add_norm(residual, work.gated, kernel, batch, before, work.records,
-                              norm->weight, norm->epsilon, updated, z, execution);
-        } else
-            ple_conv_add(residual, work.gated, kernel, batch, before, work.records, updated,
-                         execution);
+        if (records) work.records = *records;
+        if (compact_gate(residual.ne[0])) {
+            // The private gate scale is enough to reproduce the rounded U.
+            // N remains materialized for the causal taps and history update.
+            gate_for_conv(projected, residual, parameters, batch, work.records, work.scales,
+                          execution);
+            conv_from_gate(residual, projected.value, work.scales, kernel, batch, before,
+                           work.records, updated, norm, execution);
+        } else {
+            if (state)
+                CUDA_CHECK(cudaMemsetAsync(work.records.offsets.data, 0,
+                                           work.records.offsets.bytes(), execution.stream()));
+            ple_gate(projected, residual, parameters, batch, work.records, work.gated, execution);
+            if (norm) {
+                auto z = norm->normalized;
+                ple_conv_add_norm(residual, work.gated, kernel, batch, before, work.records,
+                                  norm->weight, norm->epsilon, updated, z, execution);
+            } else
+                ple_conv_add(residual, work.gated, kernel, batch, before, work.records, updated,
+                             execution);
+        }
         if (state)
             ple_state_extract(before, {work.records.values, batch.valid_columns},
                               batch.valid_columns, state->after, state->live_rows, execution);

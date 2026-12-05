@@ -1,5 +1,6 @@
 #include "models/qwen4/startup.h"
 #include "core/nf4.h"
+#include "core/platform.h"
 #include "models/qwen4/ple/placement.h"
 #include "models/common/frontend/digest.h"
 
@@ -29,10 +30,12 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
             profile->ple_placement = placement;
             return profile;
         };
-        host_profile_     = with_placement(ple::Placement::Host);
-        device_profile_   = with_placement(ple::Placement::Device);
-        host_table_bytes_ = ple::host::Table::memory_bytes(definition_->ple_parameters());
-        auto device_plan  = resolve_load(reader_, definition_, device, {}, ple::Placement::Device);
+        if constexpr (NINFER_SHARED_PHYSICAL_MEMORY == 0) {
+            host_profile_     = with_placement(ple::Placement::Host);
+            host_table_bytes_ = ple::host::Table::memory_bytes(definition_->ple_parameters());
+        }
+        device_profile_  = with_placement(ple::Placement::Device);
+        auto device_plan = resolve_load(reader_, definition_, device, {}, ple::Placement::Device);
         device_table_bytes_ = device_plan.materialization().device_capacity_bytes -
                               resident.materialization().device_capacity_bytes +
                               definition_->ple_parameters().shards.size() * sizeof(Nf4Bf16Lut);
@@ -53,6 +56,9 @@ std::optional<Startup::ExecutionPlan>
 Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlacement placement,
               std::size_t available, std::size_t available_host_bytes,
               const ExecutionPreparation* materialized) const {
+    if (options.ple_placement == PlePlacement::Host ||
+        (materialized && materialized->ple_placement == ple::Placement::Host))
+        ple::require_host_placement();
     const auto experts = placement == WeightPlacement::HostExperts ? offload_ : nullptr;
     if (placement == WeightPlacement::HostExperts && !experts) return {};
 
@@ -90,9 +96,11 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
     case PlePlacement::Auto:
         if (placement == WeightPlacement::Resident)
             if (auto gpu = try_plan(ple::Placement::Device)) return gpu;
-        try {
-            if (auto host = try_plan(ple::Placement::Host)) return host;
-        } catch (const ple::HostRamBudgetError&) {}
+        if constexpr (NINFER_SHARED_PHYSICAL_MEMORY == 0) {
+            try {
+                if (auto host = try_plan(ple::Placement::Host)) return host;
+            } catch (const ple::HostRamBudgetError&) {}
+        }
         return try_plan(ple::Placement::Disk);
     }
     throw std::invalid_argument("invalid PLE placement policy");
@@ -112,7 +120,9 @@ std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, const Ex
 
 void Startup::check_host_weight_budget(const EngineOptions& options, std::size_t weight_bytes,
                                        std::size_t available) const {
-    if (definition_->config().text.ple && options.ple_placement == PlePlacement::Host)
+    if (options.ple_placement != PlePlacement::Host) return;
+    ple::require_host_placement();
+    if (definition_->config().text.ple)
         (void)ple::host_execution_budget(available, weight_bytes, host_table_bytes_);
 }
 

@@ -1,0 +1,30 @@
+# Single DGX Spark CLI/Serve deployment example.
+# Requires a Qwen4-35B-A3B artifact containing Text, Vision and DFlash2.
+
+[model]
+path = "/srv/models/qwen4_35b_a3b.ninfer"
+vision = true
+
+[engine]
+max_context = 262144 # Per-request limit. Shared physical capacity is planned separately.
+max_concurrency = 8
+kv_dtype = "fp8"
+linear_state_dtype = "fp32"
+ple_placement = "auto" # Device when it fits, with Disk fallback.
+context_capacity = "auto"
+memory_headroom = "1GiB"
+prefill_chunk = 4096
+cuda_graph = true
+
+[speculative]
+backend = "dflash2"
+draft_tokens = 15
+proposal_head = "full"
+
+[vision]
+memory_budget = "1GiB"
+
+[server]
+host = "127.0.0.1" # Use 0.0.0.0 for LAN access.
+port = 8080
+model_id = "qwen4-35b-a3b"

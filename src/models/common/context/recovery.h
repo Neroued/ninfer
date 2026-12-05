@@ -416,6 +416,55 @@ public:
         return index_->nodes_.size();
     }
 
+    [[nodiscard]] std::size_t node_count() const {
+        check();
+        return index_->nodes_.size();
+    }
+
+    [[nodiscard]] std::uint32_t node_of(Handle handle) const {
+        check();
+        return require_node(handle);
+    }
+
+    [[nodiscard]] std::uint32_t parent_node(std::uint32_t node) const noexcept {
+        return index_->nodes_[node].parent;
+    }
+
+    [[nodiscard]] std::uint32_t first_child(std::uint32_t node) const noexcept {
+        return index_->nodes_[node].first_child;
+    }
+
+    [[nodiscard]] std::uint32_t next_sibling(std::uint32_t node) const noexcept {
+        return index_->nodes_[node].next;
+    }
+
+    [[nodiscard]] std::uint32_t node_frontier(std::uint32_t node) const noexcept {
+        return index_->nodes_[node].frontier;
+    }
+
+    [[nodiscard]] std::uint32_t node_component(std::uint32_t node) const noexcept {
+        return index_->nodes_[node].component;
+    }
+
+    [[nodiscard]] std::uint32_t node_begin(std::uint32_t node) const noexcept {
+        return index_->nodes_[node].begin;
+    }
+
+    [[nodiscard]] std::uint32_t node_end(std::uint32_t node) const noexcept {
+        return index_->nodes_[node].end;
+    }
+
+    [[nodiscard]] std::uint32_t preorder_node(std::size_t i) const noexcept {
+        return index_->preorder_[i];
+    }
+
+    template <class Visit>
+    void visit_aliases(std::uint32_t node, Visit&& visit) const {
+        for (auto slot = index_->nodes_[node].first_alias; slot != none;
+             slot      = index_->slots_[slot].next)
+            visit(index_->slots_[slot].handle);
+    }
+
     [[nodiscard]] const Work& work() const noexcept { return work_; }
 
 private:

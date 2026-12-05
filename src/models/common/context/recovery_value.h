@@ -60,6 +60,13 @@ demotion_work(const ContextDirectory& directory, const ContextReleaseSet& releas
     };
     for (const auto& record : unique.records) {
         const auto rank = record.domain.rank;
+        if (const auto page = directory.page_for_allocation(record.allocation)) {
+            const auto& pages = directory.pool(page->pool_id).pages();
+            if (restore || !pages.host_covers(*page, rank, pages.committed_columns(*page)))
+                add(rank, {runtime::KvPoolId{static_cast<std::uint16_t>(page->pool_id)}},
+                    pages.physical(*page, rank).bytes, false);
+            continue;
+        }
         if (const auto image = directory.states().image_for_allocation(record.allocation)) {
             const auto allocations = directory.states().allocations(*image);
             if (!restore &&
@@ -68,15 +75,6 @@ demotion_work(const ContextDirectory& directory, const ContextReleaseSet& releas
                 }))
                 continue;
             add(rank, {}, directory.states().device_binding(*image, rank).bytes, true);
-            continue;
-        }
-        for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
-            const auto& pages = directory.pool(pool).pages();
-            const auto page   = pages.page_for_allocation(record.allocation);
-            if (!page) continue;
-            if (restore || !pages.host_covers(*page, rank, pages.committed_columns(*page)))
-                add(rank, {runtime::KvPoolId{pool}}, pages.physical(*page, rank).bytes, false);
-            break;
         }
     }
     return result;
@@ -150,6 +148,11 @@ public:
         : memory_(budget), frontier_(frontier), chunk_(chunk), features_(features),
           media_(std::move(media)) {
         memory_.acquire(sizeof(*this));
+    }
+
+    [[nodiscard]] std::optional<std::uint32_t> text_chunk() const noexcept override {
+        if (!media_ && input_.empty()) return chunk_;
+        return std::nullopt;
     }
 
     runtime::PrefillWork rebuild(std::uint32_t begin) const override {
@@ -232,6 +235,7 @@ inline std::size_t recovery_value_storage_bytes(std::size_t capacity, std::size_
     return records * (2 * concurrency + runtime::kRecoveryAuxiliaryViews) * priced +
            (2 * records + concurrency + 3) * native +
            (2 * records + 1) * runtime::kRecoveryEvaluationEntryLimit +
+           (2 * records + 1) * placements * runtime::kRecoveryEvaluationPlacementLimit +
            RecoveryIndex<runtime::RecoveryHandle>::metadata_bytes(2 * records);
 }
 

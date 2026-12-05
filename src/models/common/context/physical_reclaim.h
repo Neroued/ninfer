@@ -192,19 +192,21 @@ struct PhysicalReclaim {
                     }
                 }
             }
+            std::vector<Group*> cohort_for_set(holder_sets.size(), nullptr);
+            for (std::size_t s = 0; s < holder_sets.size(); ++s) {
+                if (!permitted(holder_sets[s])) continue;
+                auto& group = cohorts[holder_sets[s]];
+                if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
+                cohort_for_set[s] = &group;
+            }
             for (std::uint32_t i = 0; i < owners.size(); ++i) {
                 const auto& entry = owners[i];
-                if (entry.holders == none || !permitted(holder_sets[entry.holders])) continue;
-                auto& group = cohorts[holder_sets[entry.holders]];
-                if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
+                if (entry.holders == none) continue;
+                auto* group = cohort_for_set[entry.holders];
+                if (!group) continue;
                 const bool released = i < releasable.size() && releasable[i];
-                group.pages[pool].push_back({entry.handle, entry.position, released});
-                if (released) {
-                    const auto facts = directory.page_release(entry.handle);
-                    group.released.records.insert(group.released.records.end(),
-                                                  facts.records.begin(), facts.records.end());
-                    group.released.pages.push_back(entry.handle);
-                }
+                group->pages[pool].push_back({entry.handle, entry.position, released});
+                if (released) directory.append_page_release(entry.handle, group->released);
             }
         }
         for (auto& [indices, group] : cohorts) {
@@ -234,7 +236,8 @@ std::optional<ContextReleaseSet> checkpoint_release_set(const Store& checkpoints
         std::uint32_t references = 0;
     };
 
-    std::vector<ImageOwners> images;
+    std::unordered_map<std::uint32_t, ImageOwners> images;
+    images.reserve(input.size());
     std::vector<std::vector<const HistoryPrefix*>> prefixes(pools.size());
     std::unordered_set<std::uint32_t> seen;
     seen.reserve(input.size());
@@ -244,12 +247,8 @@ std::optional<ContextReleaseSet> checkpoint_release_set(const Store& checkpoints
         result.catalog.push_back(checkpoints.retirement(handle));
         const auto& snapshot = checkpoints.at(handle).snapshot;
         const auto image     = snapshot.continuation().image;
-        const auto found     = std::find_if(images.begin(), images.end(),
-                                            [&](const auto& entry) { return entry.image == image; });
-        if (found == images.end())
-            images.push_back({image, 1});
-        else
-            ++found->references;
+        auto [it, inserted]  = images.emplace(image.index, ImageOwners{image, 0});
+        ++it->second.references;
         for (std::size_t pool = 0; pool < pools.size(); ++pool) {
             if (!pools[pool].histories || pool >= snapshot.prefixes().size()) continue;
             prefixes[pool].push_back(&snapshot.prefix(pool));
@@ -257,7 +256,7 @@ std::optional<ContextReleaseSet> checkpoint_release_set(const Store& checkpoints
     }
 
     const auto& states = directory.states();
-    for (const auto& entry : images) {
+    for (const auto& [_, entry] : images) {
         if (entry.references == states.checkpoint_references(entry.image) &&
             states.can_release_after_checkpoint_references(entry.image, entry.references))
             result.append(directory.state_release(entry.image));
@@ -269,7 +268,7 @@ std::optional<ContextReleaseSet> checkpoint_release_set(const Store& checkpoints
         const auto retired    = histories.released_histories(prefixes[pool]);
         result.histories.insert(result.histories.end(), retired.begin(), retired.end());
         for (const auto page : histories.released_pages(prefixes[pool]))
-            result.append(directory.page_release(page));
+            directory.append_page_release(page, result);
     }
 
     result.normalize();

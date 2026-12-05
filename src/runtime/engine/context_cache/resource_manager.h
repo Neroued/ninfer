@@ -41,7 +41,14 @@ public:
     using SessionKey        = typename Model::CacheSessionKey;
     using OwnerToken        = ContinuationOwnerToken;
     using Ledger            = RecoveryLedger<Session, Handle>;
+    using Recovery          = RecoveryCostEvaluation<Session, Handle>;
+    using HostReleasePlan   = decltype(std::declval<Session&>().plan_releases(
+        std::span<const Handle>{}, std::span<const Handle>{}, ContextDemand{}));
 
+private:
+    struct Owner;
+
+public:
     using DemandKey = typename decltype(std::declval<const Base&>().prefix_key(0))::value_type;
 
     // Optional writes carry only their own demand evidence. Necessary execution has no
@@ -96,6 +103,64 @@ public:
         // Reserved in admission/ranking, paid only if that later maintenance starts.
         std::uint64_t followup_cost = 0;
         std::vector<Handle> changed;
+    };
+
+    // Synchronous evaluation cache. Must remain stack-local and be discarded before any
+    // directory/catalog mutation or scheduling yield so MetadataBudget bounds hold.
+    struct Evaluation {
+        const ReclaimCursor* cursor = nullptr;
+        std::optional<std::vector<Handle>> retained;
+        std::optional<Recovery> recovery;
+
+        struct HostBounds {
+            bool has_cold               = false;
+            std::uint64_t min_cold_loss = UINT64_MAX;
+            std::vector<std::uint8_t> cold_comps;
+            bool has_reused                 = false;
+            std::uint64_t min_reused_loss   = UINT64_MAX;
+            std::uint64_t min_reused_demand = UINT64_MAX;
+            bool has_waiting                = false;
+            std::uint64_t max_waiting       = 0;
+            std::uint64_t min_waiting_loss  = UINT64_MAX;
+        };
+
+        struct Host {
+            std::vector<Handle> allowed;
+            HostReleasePlan plan;
+            std::vector<Handle> selected;
+            ContextReleaseSet released;
+            std::optional<ContextAssessment> measured_assessment;
+            std::vector<ContextReleaseMeasure> measures;
+            std::optional<HostBounds> bounds;
+            std::vector<Handle> bounds_excluded;
+        };
+
+        std::optional<Host> host;
+
+        struct FactsIndex {
+            struct Entry {
+                std::optional<Handle> handle, removed;
+                CacheRetentionPriority priority;
+                std::size_t order  = 0;
+                bool private_owner = false, explicit_hint = false;
+                std::vector<std::uint32_t> proofs;
+            };
+
+            std::vector<Entry> entries;
+            std::vector<const Owner*> owners;
+            std::vector<std::uint64_t> removed_stamps, proof_stamps;
+            std::uint64_t stamp = 0;
+        };
+
+        std::optional<FactsIndex> facts;
+
+        void reset(const ReclaimCursor* next_cursor = nullptr) noexcept {
+            cursor = next_cursor;
+            retained.reset();
+            recovery.reset();
+            host.reset();
+            facts.reset();
+        }
     };
 
     struct SourceChoice {
@@ -240,26 +305,50 @@ public:
             }
             return total;
         };
-        std::stable_sort(result.begin(), result.end(), [&](const auto& a, const auto& b) {
-            const auto left = cost(a.source), right = cost(b.source);
-            if (left != right) { return left < right; }
-            if (bytes(a.source) != bytes(b.source)) { return bytes(a.source) < bytes(b.source); }
-            if (a.source.reused_tokens != b.source.reused_tokens) {
-                return a.source.reused_tokens > b.source.reused_tokens;
+
+        struct ScoredChoice {
+            SourceChoice choice;
+            std::uint64_t cost;
+            std::uint64_t bytes;
+        };
+
+        std::vector<ScoredChoice> scored;
+        scored.reserve(result.size());
+        for (auto& choice : result) {
+            const auto c = cost(choice.source);
+            const auto b = bytes(choice.source);
+            scored.push_back({std::move(choice), c, b});
+        }
+        std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            if (a.cost != b.cost) { return a.cost < b.cost; }
+            if (a.bytes != b.bytes) { return a.bytes < b.bytes; }
+            if (a.choice.source.reused_tokens != b.choice.source.reused_tokens) {
+                return a.choice.source.reused_tokens > b.choice.source.reused_tokens;
             }
-            if (a.session_hint != b.session_hint) { return a.session_hint; }
-            if (bool(a.owner) != bool(b.owner)) { return bool(a.owner); }
-            if (a.publication_order != b.publication_order) {
-                return a.publication_order > b.publication_order;
+            if (a.choice.session_hint != b.choice.session_hint) { return a.choice.session_hint; }
+            if (bool(a.choice.owner) != bool(b.choice.owner)) { return bool(a.choice.owner); }
+            if (a.choice.publication_order != b.choice.publication_order) {
+                return a.choice.publication_order > b.choice.publication_order;
             }
-            return a.ordinal < b.ordinal;
+            return a.choice.ordinal < b.choice.ordinal;
         });
         // Equal handles are the same Native contents. Independently computed states with equal
         // semantic keys remain separate candidates; Native must not splice their KV and state.
         std::vector<SourceChoice> unique;
-        for (auto& choice : result) {
+        unique.reserve(scored.size());
+        std::unordered_map<std::uint64_t, std::vector<std::size_t>> buckets;
+        buckets.reserve(scored.size());
+        for (auto& entry : scored) {
+            auto& choice = entry.choice;
+            const std::uint64_t key =
+                (std::uint64_t(choice.source.checkpoint ? choice.source.checkpoint->index
+                                                        : UINT32_MAX)
+                 << 32) |
+                choice.source.placement.value;
+            auto& indices = buckets[key];
             const auto duplicate =
-                std::any_of(unique.begin(), unique.end(), [&](const auto& prior) {
+                std::any_of(indices.begin(), indices.end(), [&](std::size_t idx) {
+                    const auto& prior = unique[idx];
                     return prior.source.checkpoint == choice.source.checkpoint &&
                            prior.source.placement == choice.source.placement &&
                            prior.source.consume_source == choice.source.consume_source &&
@@ -267,7 +356,10 @@ public:
                            prior.source.private_points == choice.source.private_points &&
                            prior.source.retired_points == choice.source.retired_points;
                 });
-            if (!duplicate) { unique.push_back(std::move(choice)); }
+            if (!duplicate) {
+                indices.push_back(unique.size());
+                unique.push_back(std::move(choice));
+            }
         }
         return unique;
     }
@@ -724,7 +816,7 @@ public:
 
     [[nodiscard]] std::optional<std::vector<Handle>>
     capture_victims(Session& session, const ContextAssessment& assessment,
-                    const ReclaimCursor& cursor) const {
+                    const ReclaimCursor& cursor, Evaluation* shared = nullptr) const {
         if (assessment.ready()) return std::vector<Handle>{};
         if (assessment.impossible() || assessment.waiting()) return {};
         const auto referenced = referenced_handles(session);
@@ -733,7 +825,9 @@ public:
             if (session.valid_checkpoint(victim.handle) && referenced[victim.handle.index])
                 allowed.push_back(victim.handle);
         auto plan = session.plan_releases(allowed, {}, assessment.demand);
-        Evaluation evaluation{.cursor = &cursor};
+        std::optional<Evaluation> local_eval;
+        auto& evaluation  = shared ? *shared : local_eval.emplace();
+        evaluation.cursor = &cursor;
         const std::array<const Admission*, 1> admissions{cursor.admission ? &*cursor.admission
                                                                           : nullptr};
         ReclaimSelection<ResourceManager> selection(*this, session, assessment, cursor, evaluation,
@@ -748,7 +842,8 @@ public:
 
     [[nodiscard]] ReclaimProgress preserve_capture(Session& session,
                                                    const ContextAssessment& assessment,
-                                                   const ReclaimCursor& cursor) const {
+                                                   const ReclaimCursor& cursor,
+                                                   Evaluation* shared = nullptr) const {
         if (session.has_context_operation()) return ReclaimProgress::Transferring;
         const auto referenced = referenced_handles(session);
         std::vector<Handle> allowed;
@@ -756,7 +851,9 @@ public:
             if (session.valid_checkpoint(victim.handle) && referenced[victim.handle.index])
                 allowed.push_back(victim.handle);
         auto plans = session.plan_reclaim(allowed, {}, assessment.demand);
-        Evaluation evaluation{.cursor = &cursor};
+        std::optional<Evaluation> local_eval;
+        auto& evaluation  = shared ? *shared : local_eval.emplace();
+        evaluation.cursor = &cursor;
         using Demotion = typename decltype(plans.demotions)::value_type;
         std::optional<Demotion> combined;
         std::vector<bool> selected(plans.demotions.size());
@@ -823,14 +920,15 @@ public:
         return ReclaimProgress::Blocked;
     }
 
-    [[nodiscard]] std::optional<std::vector<Handle>>
-    host_victims(Session& session, const HostRequirement& write, std::optional<Handle> incoming,
-                 std::span<const Handle> later_snapshots = {},
-                 std::span<const Handle> excluded        = {},
-                 std::optional<Admission> admission      = std::nullopt,
-                 const ReclaimCursor* decision = nullptr, ReclaimRights rights = {}) {
+    [[nodiscard]] std::optional<std::vector<Handle>> host_victims(
+        Session& session, const HostRequirement& write, std::optional<Handle> incoming,
+        std::span<const Handle> later_snapshots = {}, std::span<const Handle> excluded = {},
+        std::optional<Admission> admission = std::nullopt, const ReclaimCursor* decision = nullptr,
+        ReclaimRights rights = {}, Evaluation* shared = nullptr) {
         prune(session);
-        Evaluation evaluation{.cursor = decision};
+        std::optional<Evaluation> local_eval;
+        auto& evaluation  = shared ? *shared : local_eval.emplace();
+        evaluation.cursor = decision;
         if (decision) {
             return host_victims_in_order(session, write, incoming, later_snapshots, excluded,
                                          decision->admission, *decision, evaluation);
@@ -843,9 +941,16 @@ public:
 
     [[nodiscard]] ReclaimActionQuote quote_release(Session& session,
                                                    std::span<const Handle> handles,
-                                                   const ReclaimCursor& cursor) const {
-        include_required_snapshots(session, cursor, handles);
-        Evaluation evaluation{.cursor = &cursor};
+                                                   const ReclaimCursor& cursor,
+                                                   Evaluation* shared = nullptr) const {
+        const bool added = include_required_snapshots(session, cursor, handles);
+        std::optional<Evaluation> local_eval;
+        auto& evaluation  = shared ? *shared : local_eval.emplace();
+        evaluation.cursor = &cursor;
+        if (added) {
+            evaluation.recovery.reset();
+            evaluation.facts.reset();
+        }
         auto& values = recovery(session, evaluation);
         return {cursor.id,
                 cursor.ledger->revision,
@@ -889,6 +994,26 @@ public:
 
     [[nodiscard]] std::vector<Handle> pause_sources(Session& session) const {
         return advertised(session);
+    }
+
+    [[nodiscard]] std::uint64_t pause_cost_from_receipt(const PauseCostQuote& quote,
+                                                        const ReclaimActionQuote& action,
+                                                        const ReclaimCursor& decision) const {
+        if (quote.unpriced_work) return UINT64_MAX;
+        const auto price = [&](std::span<const ContextTransferRequirement> transfers) {
+            if (!costs_.prefill_measured &&
+                std::any_of(transfers.begin(), transfers.end(),
+                            [](const auto& t) { return t.peer.has_value(); }))
+                return UINT64_MAX;
+            return action_cost(transfers);
+        };
+        auto future = UINT64_MAX;
+        for (const auto& route : quote.recovery)
+            future = std::min(future, add_recovery_cost(price(route.transfers),
+                                                        costs_.prefill_ns(route.rebuild)));
+        const auto cost = add_recovery_cost(price(quote.work), future);
+        return add_recovery_cost(
+            cost, recovery_cost_increase(decision.ledger->loss_after, action.loss_after));
     }
 
     template <class PauseOption>
@@ -958,10 +1083,224 @@ public:
         return price_context_transfer_requirements(costs_, work);
     }
 
+    [[nodiscard]] bool affords_reserved_capture(Session& session, const Base& base,
+                                                std::uint32_t frontier,
+                                                const CaptureCostQuote& capture,
+                                                std::span<const Handle> excluded = {}) const {
+        const auto action = action_cost(capture.work);
+        if (action == UINT64_MAX) return false;
+        if (action == 0) return true;
+        const auto& target  = *capture.retained;
+        std::uint64_t after = UINT64_MAX;
+        for (const auto& restore : target.restores)
+            if (restore.placement == target.placement) {
+                after = recovery_restore_cost(costs_, restore);
+                break;
+            }
+        if (after == UINT64_MAX) return false;
+        auto before = costs_.prefill_ns(target.work->rebuild(0));
+        std::vector<Handle> matching;
+        for (const auto h : index_.matches(session, base)) {
+            if (!session.valid_checkpoint(h) || contains(excluded, h)) continue;
+            if (session.checkpoint_metadata(h).frontier > frontier) continue;
+            if (!contains(matching, h)) matching.push_back(h);
+        }
+        if (!matching.empty()) {
+            const auto points = session.recovery_points({}, matching);
+            for (const auto& pt : points) {
+                const auto& desc     = *pt.description;
+                const bool is_replay = desc.frontier < frontier;
+                std::uint64_t rcost  = UINT64_MAX;
+                for (const auto& restore : desc.restores)
+                    if (restore.placement == target.placement) {
+                        rcost = recovery_restore_cost(costs_, restore, is_replay);
+                        break;
+                    }
+                if (rcost == UINT64_MAX) continue;
+                const auto pcost =
+                    is_replay ? costs_.prefill_ns(target.work->rebuild(desc.frontier)) : 0;
+                before = std::min(before, add_recovery_cost(rcost, pcost));
+            }
+        }
+        const auto gain = (before == UINT64_MAX || before <= after) ? 0 : before - after;
+        return action < gain;
+    }
+
+    [[nodiscard]] std::vector<Handle> cold_capture_candidates(Session& session,
+                                                              const Admission& admission,
+                                                              std::size_t limit = 4) const {
+        std::vector<Handle> result;
+        result.reserve(limit + 1);
+        const auto is_protected = [&](Handle h) {
+            const auto found = references_.find(h);
+            if (found == references_.end()) return true;
+            if (!found->second.waiting.empty()) return true;
+            for (const auto owner_id : found->second.owners) {
+                const auto* owner = find_owner(owner_id);
+                if (!owner) continue;
+                const bool own_replacement = owner->token == admission.owner &&
+                                             admission.replacement && h == *admission.replacement;
+                if (!own_replacement && owner->priority.at(request_epoch_).reused()) return true;
+                if (owner->active && owner->token != admission.owner) {
+                    for (const auto& pt : owner->points)
+                        if (pt.handle == h && pt.role == CheckpointRole::InputReplay) return true;
+                }
+            }
+            for (const auto sid : found->second.shared) {
+                const auto it = shared_lookup_.find(sid);
+                if (it != shared_lookup_.end() && it->second->priority.at(request_epoch_).reused())
+                    return true;
+            }
+            return false;
+        };
+        const auto on_device = [&](Handle h) {
+            if constexpr (requires(const Session& s) { s.checkpoint_state_on_device(h); }) {
+                return session.checkpoint_state_on_device(h);
+            }
+            return true;
+        };
+        if (admission.purpose == CheckpointRole::InputReplay && admission.replacement &&
+            session.valid_checkpoint(*admission.replacement) &&
+            !is_protected(*admission.replacement) && on_device(*admission.replacement)) {
+            result.push_back(*admission.replacement);
+        }
+
+        struct Entry {
+            Handle handle;
+            std::uint64_t age;
+        };
+
+        std::vector<Entry> coldest;
+        coldest.reserve(limit + 1);
+        const auto consider = [&](Handle h, std::uint64_t age) {
+            if (!session.valid_checkpoint(h)) return;
+            if (admission.replacement && h == *admission.replacement) return;
+            if (!on_device(h) || is_protected(h)) return;
+            if (admission.base &&
+                session.checkpoint_recovery_frontier(h, *admission.base, admission.frontier) > 0)
+                return;
+            for (const auto& e : coldest)
+                if (e.handle == h) return;
+            if (coldest.size() < limit || age < coldest.back().age) {
+                coldest.push_back({h, age});
+                std::sort(coldest.begin(), coldest.end(),
+                          [](const Entry& a, const Entry& b) { return a.age < b.age; });
+                if (coldest.size() > limit) coldest.pop_back();
+            }
+        };
+        for (const auto& owner : owners_) {
+            if (owner.priority.at(request_epoch_).reused()) continue;
+            for (const auto& pt : owner.points) consider(pt.handle, owner.retained_at);
+        }
+        for (const auto& sh : shared_) {
+            if (sh.priority.at(request_epoch_).reused()) continue;
+            consider(sh.handle, sh.retained_at);
+        }
+        for (const auto& e : coldest) result.push_back(e.handle);
+        return result;
+    }
+
+    void forget_retired(Session& session, std::span<const Handle> handles) {
+        for (const auto h : handles) forget(h, true);
+        prune(session);
+    }
+
+    // Opportunistically demote coldest Tier-1 non-reused Device checkpoints into
+    // already-free Host space while GPU compute is in flight. Never touches Tier-2
+    // reused or Tier-3 waiting checkpoints and never evicts Host entries.
+    [[nodiscard]] bool try_proactive_demote(Session& session) {
+        if constexpr (requires(const Session& s) {
+                          s.has_host_context();
+                          s.device_needs_proactive_demote();
+                      }) {
+            if (!session.has_host_context() || session.has_context_operation() ||
+                !session.device_needs_proactive_demote())
+                return false;
+            prune(session);
+            constexpr std::size_t kMaxProbeHandles        = 16;
+            constexpr std::size_t kMaxProactiveBatchBytes = 64ULL << 20;
+            constexpr std::size_t kMaxSinglePlanBytes     = 96ULL << 20;
+
+            struct ColdEntry {
+                Handle handle;
+                std::uint64_t age;
+            };
+
+            std::vector<ColdEntry> coldest;
+            coldest.reserve(kMaxProbeHandles + 1);
+            const auto is_cold_eligible = [&](Handle h) {
+                if (!session.valid_checkpoint(h)) return false;
+                const auto found = references_.find(h);
+                if (found == references_.end() || !found->second.waiting.empty()) return false;
+                for (const auto owner_id : found->second.owners) {
+                    const auto* owner = find_owner(owner_id);
+                    if (owner && owner->priority.at(request_epoch_).reused()) return false;
+                }
+                for (const auto sid : found->second.shared) {
+                    const auto it = shared_lookup_.find(sid);
+                    if (it != shared_lookup_.end() &&
+                        it->second->priority.at(request_epoch_).reused())
+                        return false;
+                }
+                return true;
+            };
+            const auto consider = [&](Handle h, std::uint64_t age) {
+                if (!is_cold_eligible(h)) return;
+                for (const auto& e : coldest)
+                    if (e.handle == h) return;
+                if (coldest.size() < kMaxProbeHandles || age < coldest.back().age) {
+                    coldest.push_back({h, age});
+                    std::sort(coldest.begin(), coldest.end(),
+                              [](const ColdEntry& a, const ColdEntry& b) { return a.age < b.age; });
+                    if (coldest.size() > kMaxProbeHandles) coldest.pop_back();
+                }
+            };
+            for (const auto& owner : owners_) {
+                if (owner.priority.at(request_epoch_).reused()) continue;
+                for (const auto& pt : owner.points) consider(pt.handle, owner.retained_at);
+            }
+            for (const auto& sh : shared_) {
+                if (sh.priority.at(request_epoch_).reused()) continue;
+                consider(sh.handle, sh.retained_at);
+            }
+            if (coldest.empty()) return false;
+            std::vector<Handle> allowed;
+            allowed.reserve(coldest.size());
+            for (const auto& e : coldest) allowed.push_back(e.handle);
+            auto plans = session.plan_reclaim(allowed, {}, {});
+            if (plans.demotions.empty()) return false;
+            std::stable_sort(
+                plans.demotions.begin(), plans.demotions.end(),
+                [](const auto& a, const auto& b) { return a.host_bytes < b.host_bytes; });
+            using Demotion = typename decltype(plans.demotions)::value_type;
+            std::optional<Demotion> batch;
+            for (const auto& plan : plans.demotions) {
+                if (plan.host_bytes > kMaxSinglePlanBytes) continue;
+                if (!session.can_place_host(session.demotion_host_requirements(plan))) continue;
+                if (!batch) {
+                    batch = plan;
+                    if (batch->host_bytes >= kMaxProactiveBatchBytes) break;
+                    continue;
+                }
+                if (batch->host_bytes == 0 && plan.host_bytes > 0) break;
+                if (batch->host_bytes + plan.host_bytes > kMaxProactiveBatchBytes) break;
+                const std::array parts{*batch, plan};
+                auto combined = session.combine_demotions(parts);
+                if (!session.can_place_host(session.demotion_host_requirements(combined))) break;
+                batch = std::move(combined);
+            }
+            if (!batch) return false;
+            return session.start_demote(*batch, {}) == ContextStart::Started;
+        }
+        return false;
+    }
+
     [[nodiscard]] std::optional<ReclaimActionQuote>
     quote_capture(Session& session, const CaptureCostQuote& capture, const ReclaimCursor& cursor,
-                  std::span<const Handle> removed = {}) const {
-        Evaluation evaluation{.cursor = &cursor};
+                  std::span<const Handle> removed = {}, Evaluation* shared = nullptr) const {
+        std::optional<Evaluation> local_eval;
+        auto& evaluation   = shared ? *shared : local_eval.emplace();
+        evaluation.cursor  = &cursor;
         auto& values       = recovery(session, evaluation);
         const auto loss    = values.total_loss(removed);
         const auto action  = action_cost(capture.work);
@@ -974,8 +1313,11 @@ public:
     }
 
     [[nodiscard]] ReclaimProgress maintain(Session& session, const ContextAssessment& assessment,
-                                           const ReclaimCursor& cursor) const {
-        Evaluation evaluation{.cursor = &cursor};
+                                           const ReclaimCursor& cursor,
+                                           Evaluation* shared = nullptr) const {
+        std::optional<Evaluation> local_eval;
+        auto& evaluation  = shared ? *shared : local_eval.emplace();
+        evaluation.cursor = &cursor;
         auto& values    = recovery(session, evaluation);
         const auto cost = action_cost(session.maintenance_work(assessment));
         if (cursor.admission) {
@@ -1036,14 +1378,16 @@ public:
     }
 
     [[nodiscard]] ReclaimProgress reclaim(Session& session, const ContextAssessment& assessment,
-                                          std::span<const Handle> excluded = {}) {
+                                          std::span<const Handle> excluded = {},
+                                          std::uint32_t active_lanes       = 1) {
         if (session.has_context_operation()) return ReclaimProgress::Transferring;
         auto cursor = begin_reclaim(session);
-        return reclaim(session, assessment, excluded, cursor);
+        return reclaim(session, assessment, excluded, cursor, active_lanes);
     }
 
     [[nodiscard]] ReclaimProgress reclaim(Session& session, const ContextAssessment& assessment,
-                                          std::span<const Handle> excluded, ReclaimCursor& cursor) {
+                                          std::span<const Handle> excluded, ReclaimCursor& cursor,
+                                          std::uint32_t active_lanes = 1) {
         if (session.has_context_operation()) return ReclaimProgress::Transferring;
         if (assessment.waiting()) return ReclaimProgress::Deferred;
         const auto current = session.assess(assessment.demand);
@@ -1052,167 +1396,496 @@ public:
         if (current.waiting()) return ReclaimProgress::Deferred;
         if (current.impossible()) return ReclaimProgress::Blocked;
         prune(session);
-        std::vector<Handle> allowed;
+        std::vector<Handle> allowed, all_host_allowed;
         const auto referenced = referenced_handles(session);
+        bool has_cold_allowed = false;
+        allowed.reserve(cursor.victims.size());
+        all_host_allowed.reserve(cursor.victims.size());
         for (const auto& victim : cursor.victims) {
-            if (session.valid_checkpoint(victim.handle) && referenced[victim.handle.index] &&
-                !contains(excluded, victim.handle))
-                allowed.push_back(victim.handle);
+            if (session.valid_checkpoint(victim.handle) && referenced[victim.handle.index]) {
+                all_host_allowed.push_back(victim.handle);
+                if (!contains(excluded, victim.handle)) {
+                    allowed.push_back(victim.handle);
+                    if (!victim.priority.reused() && !waiting_ticket({&victim.handle, 1}) &&
+                        may_revoke({&victim.handle, 1}, cursor.rights))
+                        has_cold_allowed = true;
+                }
+            }
         }
-        auto plans = session.plan_reclaim(allowed, excluded, current.demand);
-        Evaluation evaluation{.cursor = &cursor};
-        using Demotion = typename decltype(plans.demotions)::value_type;
 
-        struct Action {
-            Demotion demotion;
-            std::vector<Handle> host_victims;
-            Admission preservation;
-            ActionRank rank;
-        };
-
-        const bool needs_host_cleanup =
-            std::any_of(plans.demotions.begin(), plans.demotions.end(), [&](const auto& plan) {
-                return !session.can_place_host(session.demotion_host_requirements(plan));
-            });
-        const bool existing_host_destination =
-            std::any_of(plans.demotions.begin(), plans.demotions.end(),
-                        [](const auto& plan) { return plan.host_bytes == 0; });
-        if (needs_host_cleanup && !existing_host_destination &&
-            session.release_redundant_host(excluded))
-            return ReclaimProgress::Changed;
-
-        std::vector<Action> actions;
-        actions.reserve(plans.demotions.size());
-        for (auto& plan : plans.demotions) {
-            const auto bytes = session.released_bytes(plan.released, current);
-            if (!bytes) continue;
-            auto facts = action_facts(session, plan.sources, cursor, evaluation);
-            if (!admits(session, plan.sources, facts, cursor.admission, cursor, evaluation, true))
-                continue;
-            auto protected_sources = std::vector<Handle>(excluded.begin(), excluded.end());
-            protected_sources.insert(protected_sources.end(), plan.sources.begin(),
-                                     plan.sources.end());
-            auto preservation =
-                preservation_admission(session, plan.sources, cursor, facts.priority);
-            auto host = session.demotion_host_requirements(plan);
-            auto victims =
-                host_victims_in_order(session, host, preservation.checkpoint, {}, protected_sources,
-                                      preservation, cursor, evaluation);
-            if (!victims) continue;
-            const auto useful = session.useful_release_bytes(plan.released, current);
-            auto rank         = rank_action(session, plan.sources, facts, useful, evaluation, true);
-            auto host_facts   = action_facts(session, *victims, cursor, evaluation);
-            const auto host_rank = rank_action(session, *victims, host_facts, useful, evaluation);
-            const auto quote = quote_demotion(session, plan, *victims, cursor, evaluation, current);
-            if (!admits_action(session, quote, cursor, evaluation)) continue;
-            rank.loss        = recovery_cost_increase(cursor.ledger->loss_after, quote.loss_after);
-            rank.action_cost = add_recovery_cost(quote.action_cost, quote.followup_cost);
-            rank.explicit_hint = rank.explicit_hint || host_rank.explicit_hint;
-            rank.waiting       = host_rank.waiting;
-            rank.order         = std::max(rank.order, host_rank.order);
-            if (host_rank.priority.reused() &&
-                (!rank.priority.reused() ||
-                 host_rank.priority.last_demand > rank.priority.last_demand))
-                rank.priority = host_rank.priority;
-            if (cursor.admission &&
-                (rank.action_cost == UINT64_MAX ||
-                 !admits_limits(rank.priority, add_recovery_cost(rank.loss, rank.action_cost),
-                                *cursor.admission, cursor)))
-                continue;
-            actions.push_back({.demotion     = std::move(plan),
-                               .host_victims = std::move(*victims),
-                               .preservation = std::move(preservation),
-                               .rank         = rank});
+        // Batch-reclaim up to a record-class/rank-aware watermark only for Tier-0/1 cold
+        // non-reused cache on required execution/admission reclaims. If satisfying the
+        // minimal demand would touch Tier-2 reused or Tier-3 waiting cache, fall back to
+        // strict minimal current.demand.
+        std::optional<ContextAssessment> watermark_assessment;
+        if (!cursor.admission && has_cold_allowed) {
+            if constexpr (requires(const Session& s) {
+                              s.watermark_demand(current, active_lanes);
+                          }) {
+                if (const auto wm = session.watermark_demand(current, active_lanes)) {
+                    auto wm_assess = session.assess(*wm);
+                    bool accept =
+                        !wm_assess.feasible() && !wm_assess.waiting() && !wm_assess.impossible();
+                    if constexpr (requires { wm_assess.metadata_shortage; }) {
+                        if (wm_assess.metadata_shortage) accept = false;
+                    }
+                    if (accept) watermark_assessment.emplace(std::move(wm_assess));
+                }
+            }
         }
-        std::stable_sort(actions.begin(), actions.end(),
-                         [](const auto& a, const auto& b) { return less_rank(a.rank, b.rank); });
-        const std::array<const Admission*, 1> admissions{cursor.admission ? &*cursor.admission
-                                                                          : nullptr};
-        ReclaimSelection<ResourceManager> selection(*this, session, current, cursor, evaluation,
-                                                    *plans.inventory, plans.releases, admissions);
-        while (!session.assess(current.demand, selection.released()).feasible()) {
-            const auto next_release = selection.best();
-            if (!actions.empty() &&
-                (!next_release || !less_rank(next_release->rank, actions.front().rank))) {
-                const auto& action = actions.front();
-                // Earlier tentative deletions remain uncommitted. A preservation action
-                // uses the current directory, including all of those surviving sources.
-                auto plan = action.demotion;
-                // Consecutive preservation actions with free Host destinations can share one
-                // native transaction. Stop as soon as the complete demand fits; Host eviction
-                // remains an individually ranked decision.
-                if (action.host_victims.empty()) {
-                    for (std::size_t next = 1;
-                         next < actions.size() &&
-                         !session.assess(current.demand, plan.released).feasible();
-                         ++next) {
-                        if (!actions[next].host_victims.empty() ||
-                            (next_release && less_rank(next_release->rank, actions[next].rank)))
-                            break;
-                        const std::array parts{plan, actions[next].demotion};
-                        auto combined = session.combine_demotions(parts);
-                        if (!session.can_place_host(session.demotion_host_requirements(combined)))
-                            break;
-                        if (cursor.admission) {
-                            const auto quote =
-                                quote_demotion(session, combined, {}, cursor, evaluation, current);
-                            if (!admits_action(session, quote, cursor, evaluation)) break;
-                            const auto loss =
-                                recovery_cost_increase(cursor.ledger->loss_after, quote.loss_after);
-                            if (quote.action_cost == UINT64_MAX ||
-                                !admits_limits(
-                                    action.rank.priority,
-                                    add_recovery_cost(loss, add_recovery_cost(quote.action_cost,
-                                                                              quote.followup_cost)),
-                                    *cursor.admission, cursor))
-                                break;
-                        }
-                        plan = std::move(combined);
+
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool use_watermark      = (pass == 0) && watermark_assessment.has_value();
+            const auto& target_assessment = use_watermark ? *watermark_assessment : current;
+            const auto& target_demand     = target_assessment.demand;
+            auto plans                    = session.plan_reclaim(allowed, excluded, target_demand);
+            Evaluation evaluation{.cursor = &cursor};
+            using Demotion = typename decltype(plans.demotions)::value_type;
+
+            struct Action {
+                Demotion demotion;
+                std::vector<Handle> host_victims;
+                ContextReleaseSet host_released;
+                Admission preservation;
+                ActionRank rank;
+                std::size_t original_index = 0;
+            };
+
+            struct PendingGroup2 {
+                Demotion demotion;
+                HostRequirement host;
+                ActionFacts facts;
+                Admission preservation;
+                std::uint64_t useful   = 0;
+                std::uint64_t d2h_cost = 0;
+                ActionRank lb_rank;
+                bool tightened             = false;
+                std::size_t original_index = 0;
+            };
+
+            const bool needs_host_cleanup =
+                std::any_of(plans.demotions.begin(), plans.demotions.end(), [&](const auto& plan) {
+                    return !session.can_place_host(session.demotion_host_requirements(plan));
+                });
+            const bool existing_host_destination =
+                std::any_of(plans.demotions.begin(), plans.demotions.end(),
+                            [](const auto& plan) { return plan.host_bytes == 0; });
+            if (needs_host_cleanup && !existing_host_destination &&
+                session.release_redundant_host(excluded))
+                return ReclaimProgress::Changed;
+
+            std::vector<Action> actions;
+            std::vector<PendingGroup2> group2;
+            actions.reserve(plans.demotions.size());
+            group2.reserve(plans.demotions.size());
+            for (std::size_t plan_idx = 0; plan_idx < plans.demotions.size(); ++plan_idx) {
+                auto& plan       = plans.demotions[plan_idx];
+                const auto bytes = session.released_bytes(plan.released, target_assessment);
+                if (!bytes) continue;
+                auto facts = action_facts(session, plan.sources, cursor, evaluation);
+                if (!admits(session, plan.sources, facts, cursor.admission, cursor, evaluation,
+                            true))
+                    continue;
+                auto preservation =
+                    preservation_admission(session, plan.sources, cursor, facts.priority);
+                auto host         = session.demotion_host_requirements(plan);
+                const auto useful = session.useful_release_bytes(plan.released, target_assessment);
+                if (session.can_place_host(host)) {
+                    auto rank = rank_action(session, plan.sources, facts, useful, evaluation, true);
+                    const auto quote =
+                        quote_demotion(session, plan, {}, cursor, evaluation, current);
+                    if (!admits_action(session, quote, cursor, evaluation)) continue;
+                    rank.loss = recovery_cost_increase(cursor.ledger->loss_after, quote.loss_after);
+                    rank.action_cost = add_recovery_cost(quote.action_cost, quote.followup_cost);
+                    if (cursor.admission &&
+                        (rank.action_cost == UINT64_MAX ||
+                         !admits_limits(rank.priority,
+                                        add_recovery_cost(rank.loss, rank.action_cost),
+                                        *cursor.admission, cursor)))
+                        continue;
+                    actions.push_back({.demotion       = std::move(plan),
+                                       .host_victims   = {},
+                                       .preservation   = std::move(preservation),
+                                       .rank           = rank,
+                                       .original_index = plan_idx});
+                } else {
+                    const auto d2h = price_context_transfer_requirements(
+                        costs_, session.demotion_work(plan, {}));
+                    auto lb = rank_action(session, plan.sources, facts, useful, evaluation, true);
+                    lb.loss = 0;
+                    lb.action_cost = d2h;
+                    if (cursor.admission &&
+                        (lb.action_cost == UINT64_MAX ||
+                         !admits_limits(lb.priority, lb.action_cost, *cursor.admission, cursor)))
+                        continue;
+                    group2.push_back({.demotion       = std::move(plan),
+                                      .host           = std::move(host),
+                                      .facts          = std::move(facts),
+                                      .preservation   = std::move(preservation),
+                                      .useful         = useful,
+                                      .d2h_cost       = d2h,
+                                      .lb_rank        = lb,
+                                      .tightened      = false,
+                                      .original_index = plan_idx});
+                }
+            }
+            const auto action_before = [](const Action& a, const Action& b) {
+                if (less_rank(a.rank, b.rank)) return true;
+                if (less_rank(b.rank, a.rank)) return false;
+                return a.original_index < b.original_index;
+            };
+            std::sort(actions.begin(), actions.end(), action_before);
+            const std::array<const Admission*, 1> admissions{cursor.admission ? &*cursor.admission
+                                                                              : nullptr};
+            ReclaimSelection<ResourceManager> selection(*this, session, target_assessment, cursor,
+                                                        evaluation, *plans.inventory,
+                                                        plans.releases, admissions);
+
+            struct CachedHostPlan {
+                HostRequirement host;
+                bool feasible = false;
+                std::vector<Handle> victims;
+                ContextReleaseSet released;
+                std::uint64_t loss = 0;
+                CacheRetentionPriority priority;
+                std::uint64_t waiting = 0;
+            };
+
+            std::vector<CachedHostPlan> unconstrained_host_cache;
+
+            const auto unconstrained_host_for =
+                [&](const HostRequirement& host) -> const CachedHostPlan& {
+                for (const auto& entry : unconstrained_host_cache)
+                    if (entry.host == host) return entry;
+                CachedHostPlan entry{.host = host};
+                if (auto victims = host_victims_in_order(session, host, std::nullopt, {}, excluded,
+                                                         std::nullopt, cursor, evaluation)) {
+                    entry.feasible = true;
+                    entry.victims  = std::move(*victims);
+                    if (evaluation.host) entry.released = evaluation.host->released;
+                    if (!entry.victims.empty()) {
+                        entry.loss = recovery(session, evaluation).loss(entry.victims);
+                        entry.priority =
+                            action_facts(session, entry.victims, cursor, evaluation).priority;
+                        entry.waiting = waiting_ticket(entry.victims);
                     }
                 }
-                const auto host        = session.demotion_host_requirements(plan);
-                auto protected_sources = std::vector<Handle>(excluded.begin(), excluded.end());
-                protected_sources.insert(protected_sources.end(), plan.sources.begin(),
-                                         plan.sources.end());
-                const auto victims = host_victims_in_order(
-                    session, host, action.preservation.checkpoint, {}, protected_sources,
-                    action.preservation, cursor, evaluation);
-                if (!victims || *victims != action.host_victims) {
-                    actions.erase(actions.begin());
+                unconstrained_host_cache.push_back(std::move(entry));
+                return unconstrained_host_cache.back();
+            };
+
+            const auto tighten_group2 = [&](PendingGroup2& cand) -> bool {
+                const auto demand          = session.host_demand(cand.host);
+                const auto host_assessment = session.assess(demand);
+                if (host_assessment.impossible() || host_assessment.waiting()) return false;
+                if (host_assessment.feasible()) return true;
+                const auto& bounds =
+                    host_bounds_for(session, demand, host_assessment, all_host_allowed, excluded,
+                                    cursor, evaluation);
+                if (!bounds.has_cold && !bounds.has_reused && !bounds.has_waiting) return false;
+                auto& values            = recovery(session, evaluation);
+                std::uint64_t self_loss = 0;
+                {
+                    const auto points =
+                        session.recovery_points(cand.demotion.released, cand.demotion.sources);
+                    auto projection = values.project(points);
+                    self_loss =
+                        recovery_cost_increase(cursor.ledger->loss_after, values.total_loss({}));
+                }
+                bool shares_cold_comp = false;
+                for (const auto h : cand.demotion.sources) {
+                    if (values.contains(h)) {
+                        const auto c = values.component(h);
+                        if (c < bounds.cold_comps.size() && bounds.cold_comps[c]) {
+                            shares_cold_comp = true;
+                            break;
+                        }
+                    }
+                }
+                if (!cand.facts.priority.reused()) {
+                    if (bounds.has_cold) {
+                        cand.lb_rank.loss =
+                            shares_cold_comp ? std::max(self_loss, bounds.min_cold_loss)
+                                             : add_recovery_cost(self_loss, bounds.min_cold_loss);
+                    } else if (bounds.has_reused) {
+                        cand.lb_rank.priority = CacheRetentionPriority{bounds.min_reused_demand};
+                        cand.lb_rank.loss     = std::max(self_loss, bounds.min_reused_loss);
+                    } else {
+                        cand.lb_rank.waiting = bounds.max_waiting;
+                        cand.lb_rank.loss    = std::max(self_loss, bounds.min_waiting_loss);
+                    }
+                } else {
+                    if (bounds.has_cold || bounds.has_reused) {
+                        cand.lb_rank.loss = std::max(
+                            self_loss, std::min(bounds.min_cold_loss, bounds.min_reused_loss));
+                    } else {
+                        cand.lb_rank.waiting = bounds.max_waiting;
+                        cand.lb_rank.loss    = std::max(self_loss, bounds.min_waiting_loss);
+                    }
+                }
+                if (cursor.admission &&
+                    !admits_limits(cand.lb_rank.priority,
+                                   add_recovery_cost(cand.lb_rank.loss, cand.lb_rank.action_cost),
+                                   *cursor.admission, cursor))
+                    return false;
+                return true;
+            };
+
+            const auto evaluate_group2_cand = [&](PendingGroup2& cand) {
+                std::optional<std::vector<Handle>> victims;
+                const auto& base_plan = unconstrained_host_for(cand.host);
+                if (!base_plan.feasible) return;
+                if (!cursor.admission && !cand.preservation.demand.reused() &&
+                    (base_plan.priority.reused() || base_plan.waiting != 0))
+                    return;
+                bool reuse_base = true;
+                for (const auto s : cand.demotion.sources) {
+                    if (contains(base_plan.victims, s)) {
+                        reuse_base = false;
+                        break;
+                    }
+                }
+                if (reuse_base && cand.preservation.checkpoint &&
+                    contains(base_plan.victims, *cand.preservation.checkpoint))
+                    reuse_base = false;
+                if (reuse_base &&
+                    !admits_limits(base_plan.priority, base_plan.loss, cand.preservation, cursor))
+                    reuse_base = false;
+                if (reuse_base) {
+                    auto& values    = recovery(session, evaluation);
+                    const auto gain = recovery_gain(session, cand.preservation, {}, evaluation);
+                    if (!cand.preservation.demand.reused() && gain <= base_plan.loss)
+                        reuse_base = false;
+                    else if (!base_plan.victims.empty() &&
+                             values.dependencies({}, cand.demotion.sources)
+                                 .intersects(base_plan.victims))
+                        reuse_base = false;
+                }
+                if (reuse_base) {
+                    victims = base_plan.victims;
+                    if (evaluation.host) {
+                        evaluation.host->selected = base_plan.victims;
+                        evaluation.host->released = base_plan.released;
+                    }
+                } else {
+                    auto protected_sources = std::vector<Handle>(excluded.begin(), excluded.end());
+                    protected_sources.insert(protected_sources.end(), cand.demotion.sources.begin(),
+                                             cand.demotion.sources.end());
+                    victims = host_victims_in_order(
+                        session, cand.host, cand.preservation.checkpoint, {}, protected_sources,
+                        cand.preservation, cursor, evaluation);
+                }
+                if (!victims) return;
+                auto rank = rank_action(session, cand.demotion.sources, cand.facts, cand.useful,
+                                        evaluation, true);
+                auto host_facts = action_facts(session, *victims, cursor, evaluation);
+                const auto host_rank =
+                    rank_action(session, *victims, host_facts, cand.useful, evaluation);
+                const auto quote =
+                    quote_demotion(session, cand.demotion, *victims, cursor, evaluation, current);
+                if (!admits_action(session, quote, cursor, evaluation)) return;
+                rank.loss = recovery_cost_increase(cursor.ledger->loss_after, quote.loss_after);
+                rank.action_cost   = add_recovery_cost(quote.action_cost, quote.followup_cost);
+                rank.explicit_hint = rank.explicit_hint || host_rank.explicit_hint;
+                rank.waiting       = host_rank.waiting;
+                rank.order         = std::max(rank.order, host_rank.order);
+                if (host_rank.priority.reused() &&
+                    (!rank.priority.reused() ||
+                     host_rank.priority.last_demand > rank.priority.last_demand))
+                    rank.priority = host_rank.priority;
+                if (cursor.admission &&
+                    (rank.action_cost == UINT64_MAX ||
+                     !admits_limits(rank.priority, add_recovery_cost(rank.loss, rank.action_cost),
+                                    *cursor.admission, cursor)))
+                    return;
+                ContextReleaseSet chosen_host_released;
+                if (!victims->empty() && evaluation.host)
+                    chosen_host_released = evaluation.host->released;
+                Action action{.demotion       = std::move(cand.demotion),
+                              .host_victims   = std::move(*victims),
+                              .host_released  = std::move(chosen_host_released),
+                              .preservation   = std::move(cand.preservation),
+                              .rank           = rank,
+                              .original_index = cand.original_index};
+                const auto pos =
+                    std::lower_bound(actions.begin(), actions.end(), action, action_before);
+                actions.insert(pos, std::move(action));
+            };
+
+            bool fallback_to_minimal = false;
+            while (!session.assess(target_demand, selection.released()).feasible()) {
+                const bool minimal_met =
+                    use_watermark &&
+                    session.assess(current.demand, selection.released()).feasible();
+                const auto next_release = selection.best();
+                if (minimal_met) {
+                    if (!next_release || next_release->rank.priority.reused() ||
+                        next_release->rank.waiting != 0)
+                        break;
+                    if (!actions.empty() && !less_rank(next_release->rank, actions.front().rank))
+                        break;
+                    selection.commit(*next_release);
                     continue;
                 }
-                if (!may_revoke(action.host_victims, cursor.rights))
-                    throw std::logic_error("demotion lacks Host victim revocation rights");
-                const auto host_assessment = session.assess(session.host_demand(host));
-                if (host_assessment.requires_maintenance())
-                    return maintain(session, host_assessment, cursor);
-                const auto quote =
-                    quote_demotion(session, plan, action.host_victims, cursor, evaluation, current);
-                const auto started = session.start_demote(plan, action.host_victims);
-                if (started == ContextStart::Started) {
-                    for (const auto victim : action.host_victims) {
-                        if (session.valid_checkpoint(victim))
-                            throw std::logic_error("demotion did not release its Host victims");
-                        forget(victim, true);
+                while (!group2.empty()) {
+                    const bool ceiling_is_action =
+                        !actions.empty() &&
+                        (!next_release || !less_rank(next_release->rank, actions.front().rank));
+                    const std::optional<ActionRank> ceiling =
+                        ceiling_is_action
+                            ? std::optional(actions.front().rank)
+                            : (next_release ? std::optional(next_release->rank) : std::nullopt);
+                    auto best_it = group2.end();
+                    for (auto it = group2.begin(); it != group2.end(); ++it) {
+                        if (ceiling) {
+                            if (less_rank(*ceiling, it->lb_rank)) continue;
+                            if (ceiling_is_action && !less_rank(it->lb_rank, *ceiling) &&
+                                it->original_index > actions.front().original_index)
+                                continue;
+                        }
+                        if (best_it == group2.end() || less_rank(it->lb_rank, best_it->lb_rank) ||
+                            (!less_rank(best_it->lb_rank, it->lb_rank) &&
+                             it->original_index < best_it->original_index)) {
+                            best_it = it;
+                        }
                     }
-                    auto changed = plan.sources;
-                    changed.insert(changed.end(), action.host_victims.begin(),
-                                   action.host_victims.end());
-                    cursor.ledger->accept(changed, action.host_victims, quote.loss_after,
-                                          quote.action_cost, quote.budgeted);
-                    prune(session);
-                    return session.has_context_operation() ? ReclaimProgress::Transferring
-                                                           : ReclaimProgress::Changed;
+                    if (best_it == group2.end()) break;
+                    if (!best_it->tightened) {
+                        best_it->tightened = true;
+                        if (!tighten_group2(*best_it)) {
+                            group2.erase(best_it);
+                            continue;
+                        }
+                        for (auto it = group2.begin(); it != group2.end();) {
+                            if (it->tightened) {
+                                ++it;
+                                continue;
+                            }
+                            it->tightened = true;
+                            if (!tighten_group2(*it)) {
+                                it = group2.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        continue;
+                    }
+                    auto cand = std::move(*best_it);
+                    group2.erase(best_it);
+                    evaluate_group2_cand(cand);
                 }
-                // A failed preservation does not grant permission to delete its source.
-                return started == ContextStart::Deferred ? ReclaimProgress::Deferred
-                                                         : ReclaimProgress::Retry;
+                if (!actions.empty() &&
+                    (!next_release || !less_rank(next_release->rank, actions.front().rank))) {
+                    const auto& action = actions.front();
+                    if (use_watermark &&
+                        (action.rank.priority.reused() || action.rank.waiting != 0)) {
+                        fallback_to_minimal = true;
+                        break;
+                    }
+                    // Earlier tentative deletions remain uncommitted. A preservation action
+                    // uses the current directory, including all of those surviving sources.
+                    auto plan = action.demotion;
+                    // Consecutive preservation actions with free Host destinations can share one
+                    // native transaction. Stop as soon as the target demand fits; Host eviction
+                    // remains an individually ranked decision.
+                    if (action.host_victims.empty()) {
+                        constexpr std::size_t kMaxForegroundDemoteBytes = 64ULL << 20;
+                        for (std::size_t next = 1;
+                             next < actions.size() &&
+                             !session.assess(target_demand, plan.released).feasible();
+                             ++next) {
+                            const bool plan_minimal_met =
+                                use_watermark &&
+                                session.assess(current.demand, plan.released).feasible();
+                            if (!actions[next].host_victims.empty() ||
+                                (next_release && less_rank(next_release->rank, actions[next].rank)))
+                                break;
+                            if (plan_minimal_met &&
+                                (actions[next].rank.priority.reused() ||
+                                 actions[next].rank.waiting != 0 ||
+                                 (plan.host_bytes == 0 && actions[next].demotion.host_bytes > 0) ||
+                                 plan.host_bytes + actions[next].demotion.host_bytes >
+                                     kMaxForegroundDemoteBytes))
+                                break;
+                            const std::array parts{plan, actions[next].demotion};
+                            auto combined = session.combine_demotions(parts);
+                            if (!session.can_place_host(
+                                    session.demotion_host_requirements(combined)))
+                                break;
+                            if (cursor.admission) {
+                                const auto quote = quote_demotion(session, combined, {}, cursor,
+                                                                  evaluation, current);
+                                if (!admits_action(session, quote, cursor, evaluation)) break;
+                                const auto loss = recovery_cost_increase(cursor.ledger->loss_after,
+                                                                         quote.loss_after);
+                                if (quote.action_cost == UINT64_MAX ||
+                                    !admits_limits(
+                                        action.rank.priority,
+                                        add_recovery_cost(loss,
+                                                          add_recovery_cost(quote.action_cost,
+                                                                            quote.followup_cost)),
+                                        *cursor.admission, cursor))
+                                    break;
+                            }
+                            plan = std::move(combined);
+                        }
+                    }
+                    const auto host = session.demotion_host_requirements(plan);
+                    if (!action.host_victims.empty()) {
+                        if (evaluation.host) {
+                            evaluation.host->selected = action.host_victims;
+                            evaluation.host->released = action.host_released;
+                        }
+                    } else if (!session.can_place_host(host)) {
+                        actions.erase(actions.begin());
+                        continue;
+                    }
+                    if (!may_revoke(action.host_victims, cursor.rights))
+                        throw std::logic_error("demotion lacks Host victim revocation rights");
+                    const auto host_assessment = session.assess(session.host_demand(host));
+                    if (host_assessment.requires_maintenance())
+                        return maintain(session, host_assessment, cursor);
+                    const auto quote   = quote_demotion(session, plan, action.host_victims, cursor,
+                                                        evaluation, current);
+                    const auto started = session.start_demote(plan, action.host_victims);
+                    if (started == ContextStart::Started) {
+                        for (const auto victim : action.host_victims) {
+                            if (session.valid_checkpoint(victim))
+                                throw std::logic_error("demotion did not release its Host victims");
+                            forget(victim, true);
+                        }
+                        auto changed = plan.sources;
+                        changed.insert(changed.end(), action.host_victims.begin(),
+                                       action.host_victims.end());
+                        cursor.ledger->accept(changed, action.host_victims, quote.loss_after,
+                                              quote.action_cost, quote.budgeted);
+                        prune(session);
+                        return session.has_context_operation() ? ReclaimProgress::Transferring
+                                                               : ReclaimProgress::Changed;
+                    }
+                    // A failed preservation does not grant permission to delete its source.
+                    return started == ContextStart::Deferred ? ReclaimProgress::Deferred
+                                                             : ReclaimProgress::Retry;
+                }
+                if (!next_release) {
+                    if (use_watermark) {
+                        fallback_to_minimal = true;
+                        break;
+                    }
+                    return ReclaimProgress::Blocked;
+                }
+                if (use_watermark &&
+                    (next_release->rank.priority.reused() || next_release->rank.waiting != 0)) {
+                    fallback_to_minimal = true;
+                    break;
+                }
+                selection.commit(*next_release);
             }
-            if (!next_release) return ReclaimProgress::Blocked;
-            selection.commit(*next_release);
+            if (fallback_to_minimal) continue;
+            commit_release(session, selection.handles(), cursor, selection.loss());
+            return ReclaimProgress::Changed;
         }
-        commit_release(session, selection.handles(), cursor, selection.loss());
-        return ReclaimProgress::Changed;
+        return ReclaimProgress::Blocked;
     }
 
     void release_all(Session& session) noexcept {
@@ -1596,52 +2269,120 @@ private:
         return kept;
     }
 
-    using Recovery        = RecoveryCostEvaluation<Session, Handle>;
-    using HostReleasePlan = decltype(std::declval<Session&>().plan_releases(
-        std::span<const Handle>{}, std::span<const Handle>{}, ContextDemand{}));
-
-    // These facts live only until this synchronous evaluation mutates resources or yields.
-    // The fixed victim cursor may outlive them; newly published points still count as fallback.
-    struct Evaluation {
-        const ReclaimCursor* cursor = nullptr;
-        std::optional<std::vector<Handle>> retained;
-        std::optional<Recovery> recovery;
-
-        struct Host {
-            std::vector<Handle> allowed;
-            HostReleasePlan plan;
-            std::vector<Handle> selected;
-            ContextReleaseSet released;
-            std::optional<ContextAssessment> measured_assessment;
-            std::vector<ContextReleaseMeasure> measures;
-        };
-
-        std::optional<Host> host;
-
-        struct FactsIndex {
-            struct Entry {
-                std::optional<Handle> handle, removed;
-                CacheRetentionPriority priority;
-                std::size_t order  = 0;
-                bool private_owner = false, explicit_hint = false;
-                std::vector<std::uint32_t> proofs;
-            };
-
-            std::vector<Entry> entries;
-            std::vector<const Owner*> owners;
-            std::vector<std::uint64_t> removed_stamps, proof_stamps;
-            std::uint64_t stamp = 0;
-        };
-
-        std::optional<FactsIndex> facts;
-    };
-
     struct ActionFacts {
         CacheRetentionPriority priority;
         std::size_t order = 0;
         std::optional<std::uint64_t> loss;
         bool explicit_hint = false;
     };
+
+    static bool same_assessment_axes(const ContextAssessment& a, const ContextAssessment& b) {
+        if constexpr (requires {
+                          a.metadata_shortage;
+                          a.placement.domains;
+                      }) {
+            if (a.metadata_shortage != b.metadata_shortage) return false;
+            auto it_a = a.placement.domains.begin();
+            auto it_b = b.placement.domains.begin();
+            for (;;) {
+                while (it_a != a.placement.domains.end() &&
+                       it_a->placement.status == decltype(it_a->placement.status)::Ready)
+                    ++it_a;
+                while (it_b != b.placement.domains.end() &&
+                       it_b->placement.status == decltype(it_b->placement.status)::Ready)
+                    ++it_b;
+                const bool end_a = it_a == a.placement.domains.end();
+                const bool end_b = it_b == b.placement.domains.end();
+                if (end_a != end_b) return false;
+                if (end_a) return true;
+                if (it_a->domain != it_b->domain) return false;
+                ++it_a;
+                ++it_b;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    typename Evaluation::Host& prepare_host_cache(Session& session, const ContextDemand& demand,
+                                                  const ContextAssessment& assessment,
+                                                  const std::vector<Handle>& allowed,
+                                                  Evaluation& evaluation) const {
+        if (!evaluation.host || evaluation.host->allowed != allowed)
+            evaluation.host.emplace(
+                typename Evaluation::Host{allowed, session.plan_releases(allowed, {}, demand)});
+        auto& host_cache = *evaluation.host;
+        const auto& plan = host_cache.plan;
+        if (!host_cache.measured_assessment ||
+            !same_assessment_axes(*host_cache.measured_assessment, assessment)) {
+            host_cache.measures.clear();
+            host_cache.measures.reserve(plan.inventory->objects().size());
+            for (const auto& object : plan.inventory->objects())
+                host_cache.measures.push_back(session.release_measure(object.released, assessment));
+            host_cache.measured_assessment = assessment;
+            host_cache.bounds.reset();
+        }
+        return host_cache;
+    }
+
+    const typename Evaluation::HostBounds&
+    host_bounds_for(Session& session, const ContextDemand& demand,
+                    const ContextAssessment& assessment, const std::vector<Handle>& allowed,
+                    std::span<const Handle> excluded, const ReclaimCursor& cursor,
+                    Evaluation& evaluation) const {
+        auto& host_cache = prepare_host_cache(session, demand, assessment, allowed, evaluation);
+        if (host_cache.bounds &&
+            std::equal(excluded.begin(), excluded.end(), host_cache.bounds_excluded.begin(),
+                       host_cache.bounds_excluded.end()))
+            return *host_cache.bounds;
+        typename Evaluation::HostBounds bounds;
+        auto& index = recovery(session, evaluation);
+        bounds.cold_comps.assign(index.component_capacity(), 0);
+        auto measured = host_cache.plan.inventory->select(
+            std::span<const ContextReleaseMeasure>(host_cache.measures));
+        for (const auto& release : host_cache.plan.releases) {
+            if (!may_revoke(release.sources, cursor.rights)) continue;
+            if (std::any_of(release.sources.begin(), release.sources.end(), [&](auto h) {
+                    return contains(excluded, h) || contains(cursor.protected_points, h);
+                }))
+                continue;
+            auto probe        = measured.probe(release.sources);
+            const auto& value = measured.released();
+            if (value.total_bytes() == 0 && value.metadata_objects == 0) continue;
+            const auto w      = waiting_ticket(release.sources);
+            const auto rfacts = action_facts(session, release.sources, cursor, evaluation);
+            if (w == 0) {
+                if (!rfacts.priority.reused()) {
+                    bounds.has_cold = true;
+                    for (const auto h : release.sources) {
+                        if (index.contains(h)) {
+                            const auto c = index.component(h);
+                            if (c < bounds.cold_comps.size()) bounds.cold_comps[c] = 1;
+                        }
+                    }
+                    if (bounds.min_cold_loss > 0)
+                        bounds.min_cold_loss =
+                            std::min(bounds.min_cold_loss, index.loss(release.sources));
+                } else {
+                    bounds.has_reused = true;
+                    bounds.min_reused_demand =
+                        std::min(bounds.min_reused_demand, rfacts.priority.last_demand);
+                    if (bounds.min_reused_loss > 0)
+                        bounds.min_reused_loss =
+                            std::min(bounds.min_reused_loss, index.loss(release.sources));
+                }
+            } else {
+                bounds.has_waiting = true;
+                bounds.max_waiting = std::max(bounds.max_waiting, w);
+                if (bounds.min_waiting_loss > 0)
+                    bounds.min_waiting_loss =
+                        std::min(bounds.min_waiting_loss, index.loss(release.sources));
+            }
+        }
+        host_cache.bounds = bounds;
+        host_cache.bounds_excluded.assign(excluded.begin(), excluded.end());
+        return *host_cache.bounds;
+    }
 
     [[nodiscard]] std::span<const Handle> retained(Session& session, Evaluation& evaluation) const {
         if (!evaluation.retained) { evaluation.retained = advertised(session); }
@@ -1688,16 +2429,17 @@ private:
         cursor.ledger_catalog_revision = revision;
     }
 
-    void include_required_snapshots(Session& session, const ReclaimCursor& cursor,
+    bool include_required_snapshots(Session& session, const ReclaimCursor& cursor,
                                     std::span<const Handle> handles) const {
         prepare_ledger(session, cursor);
-        if (cursor.admission || cursor.rights.purpose != ReclaimPurpose::Execution) return;
+        if (cursor.admission || cursor.rights.purpose != ReclaimPurpose::Execution) return false;
         std::vector<Handle> added;
         for (auto h : handles)
             if (!cursor.ledger->contains(h) && session.valid_checkpoint(h)) added.push_back(h);
-        if (added.empty()) return;
+        if (added.empty()) return false;
         const auto points = session.recovery_points({}, added);
         cursor.ledger->include_required(session, points, advertised(session), costs_);
+        return true;
     }
 
     [[nodiscard]] Recovery& recovery(Session& session, Evaluation& evaluation) const {
@@ -2088,8 +2830,8 @@ private:
         // Paused snapshots are offered only by required recovery and keep their explicit
         // Engine order; ordinary optional writes cannot acquire these rights.
         if (!admission) {
-            if (!later_snapshots.empty()) {
-                include_required_snapshots(session, cursor, later_snapshots);
+            if (!later_snapshots.empty() &&
+                include_required_snapshots(session, cursor, later_snapshots)) {
                 evaluation.recovery.reset();
                 evaluation.facts.reset();
             }
@@ -2101,46 +2843,8 @@ private:
         }
         // Exclusions filter whole physical actions below; they do not change store facts.
         // All Device candidates and the final Host preflight reuse this synchronous inventory.
-        if (!evaluation.host || evaluation.host->allowed != allowed)
-            evaluation.host.emplace(
-                typename Evaluation::Host{allowed, session.plan_releases(allowed, {}, demand)});
-        auto& host_cache       = *evaluation.host;
-        const auto& plan       = host_cache.plan;
-        const auto same_axes   = [&](const ContextAssessment& a, const ContextAssessment& b) {
-            if constexpr (requires {
-                              a.metadata_shortage;
-                              a.placement.domains;
-                          }) {
-                if (a.metadata_shortage != b.metadata_shortage) return false;
-                auto it_a = a.placement.domains.begin();
-                auto it_b = b.placement.domains.begin();
-                for (;;) {
-                    while (it_a != a.placement.domains.end() &&
-                           it_a->placement.status == decltype(it_a->placement.status)::Ready)
-                        ++it_a;
-                    while (it_b != b.placement.domains.end() &&
-                           it_b->placement.status == decltype(it_b->placement.status)::Ready)
-                        ++it_b;
-                    const bool end_a = it_a == a.placement.domains.end();
-                    const bool end_b = it_b == b.placement.domains.end();
-                    if (end_a != end_b) return false;
-                    if (end_a) return true;
-                    if (it_a->domain != it_b->domain) return false;
-                    ++it_a;
-                    ++it_b;
-                }
-            } else {
-                return false;
-            }
-        };
-        if (!host_cache.measured_assessment ||
-            !same_axes(*host_cache.measured_assessment, assessment)) {
-            host_cache.measures.clear();
-            host_cache.measures.reserve(plan.inventory->objects().size());
-            for (const auto& object : plan.inventory->objects())
-                host_cache.measures.push_back(session.release_measure(object.released, assessment));
-            host_cache.measured_assessment = assessment;
-        }
+        auto& host_cache = prepare_host_cache(session, demand, assessment, allowed, evaluation);
+        const auto& plan = host_cache.plan;
         auto protected_sources = std::vector<Handle>(excluded.begin(), excluded.end());
         if (incoming) protected_sources.push_back(*incoming);
         const std::array<const Admission*, 2> admissions{

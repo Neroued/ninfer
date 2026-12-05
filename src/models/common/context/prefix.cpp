@@ -869,6 +869,20 @@ PrefixId PrefixQuery::endpoint(std::uint32_t f) const {
     return store_->ancestor(found.edge, std::min(f, found.frontier));
 }
 
+PrefixKey PrefixQuery::key(std::uint32_t f) const {
+    if (!fingerprints_.contains(f) && store_ && matched_.edge.owner &&
+        store_->valid(matched_.edge)) {
+        const auto limit = std::min(f, matched_.frontier);
+        const auto base  = store_->ancestor(matched_.edge, limit);
+        if (base.owner) {
+            const auto k = store_->key(base);
+            fingerprints_.seed(k.frontier, k.digests);
+            if (k.frontier == f) return k;
+        }
+    }
+    return fingerprints_.key(domain_, input_, f);
+}
+
 PrefixRef PrefixStore::retain(PrefixId id) { return PrefixRef(*this, id); }
 
 void PrefixStore::release(PrefixId id) noexcept {

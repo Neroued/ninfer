@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ninfer::models::qwen3_5::detail {
@@ -77,21 +78,19 @@ SessionImpl::checkpoint_release_set(std::span<const CheckpointHandle> handles) c
         std::uint32_t references = 0;
     };
 
-    std::vector<ImageOwners> images;
+    std::unordered_map<std::uint32_t, ImageOwners> images;
+    images.reserve(handles.size());
     std::vector<const context::HistoryPrefix*> main, backend;
     std::unordered_set<std::uint32_t> seen;
+    seen.reserve(handles.size());
     for (const auto handle : handles) {
         if (!can_release_checkpoint(handle)) return {};
         if (!seen.insert(handle.index).second) continue;
         result.catalog.push_back(checkpoints.retirement(handle));
-        const auto& record = checkpoint(handle);
-        const auto image   = record.continuation().image;
-        const auto found   = std::find_if(images.begin(), images.end(),
-                                          [&](const auto& entry) { return entry.image == image; });
-        if (found == images.end())
-            images.push_back({image, 1});
-        else
-            ++found->references;
+        const auto& record  = checkpoint(handle);
+        const auto image    = record.continuation().image;
+        auto [it, inserted] = images.emplace(image.index, ImageOwners{image, 0});
+        ++it->second.references;
         main.push_back(&record.text_prefix());
         if (const auto* prefix = record.backend_prefix()) backend.push_back(prefix);
     }
@@ -100,18 +99,15 @@ SessionImpl::checkpoint_release_set(std::span<const CheckpointHandle> handles) c
         const auto retired = backend_kv_histories->released_histories(backend);
         result.histories.insert(result.histories.end(), retired.begin(), retired.end());
     }
-    for (const auto& image : images)
+    for (const auto& [_, image] : images)
         if (image.references == state_store->checkpoint_references(image.image) &&
             state_store->can_release_after_checkpoint_references(image.image, image.references))
             result.append(directory.state_release(image.image));
-    const auto append_page = [&](context::PageId page) {
-        const auto facts = directory.page_release(page);
-        result.records.insert(result.records.end(), facts.records.begin(), facts.records.end());
-        result.pages.push_back(page);
-    };
-    for (const auto page : text_kv_histories->released_pages(main)) append_page(page);
+    for (const auto page : text_kv_histories->released_pages(main))
+        directory.append_page_release(page, result);
     if (backend_kv_histories)
-        for (const auto page : backend_kv_histories->released_pages(backend)) append_page(page);
+        for (const auto page : backend_kv_histories->released_pages(backend))
+            directory.append_page_release(page, result);
     result.normalize();
     return result;
 }
@@ -120,7 +116,7 @@ namespace {
 
 void append_demotions(const SessionImpl& session, const PhysicalFacts::Group& group,
                       std::span<const CheckpointHandle> excluded, const ContextDemand& demand,
-                      std::vector<ContextDemotion>& output) {
+                      std::vector<ContextDemotion>& output, bool skip_kv_d2h = false) {
     const auto make_plan = [&] {
         auto plan     = std::make_shared<DemotionPlan>();
         plan->owner   = &session;
@@ -157,14 +153,25 @@ void append_demotions(const SessionImpl& session, const PhysicalFacts::Group& gr
             const bool host = pages.host_replica_current(page);
             selected.push_back({page, entry.position, pages.content_epoch(page),
                                 pages.committed_columns(page), host});
-            const auto records =
-                session.directory.page_release(page).replicas(context::ContextMemory::Device);
-            candidate.released.records.insert(candidate.released.records.end(),
-                                              records.records.begin(), records.records.end());
-            record_ends.push_back(candidate.released.records.size());
-            if (!host) candidate.host_bytes += pages.layout().parts.front().record.bytes;
         }
         if (!selected.empty()) {
+            std::stable_sort(selected.begin(), selected.end(), [](const auto& a, const auto& b) {
+                return a.host_covers_prefix && !b.host_covers_prefix;
+            });
+            std::size_t zero_copy = 0;
+            while (zero_copy < selected.size() && selected[zero_copy].host_covers_prefix)
+                ++zero_copy;
+            if (zero_copy > 0)
+                selected.resize(zero_copy);
+            else if (skip_kv_d2h)
+                continue;
+            for (const auto& item : selected) {
+                session.directory.append_page_device_records(item.handle,
+                                                             candidate.released.records);
+                record_ends.push_back(candidate.released.records.size());
+                if (!item.host_covers_prefix)
+                    candidate.host_bytes += pages.layout().parts.front().record.bytes;
+            }
             if (session.directory.assess(demand, candidate.released).feasible()) {
                 std::size_t low = 1, high = selected.size();
                 while (low < high) {
@@ -205,8 +212,42 @@ ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> a
     const bool demote = host_context_enabled &&
                         (demand.empty() || demand.uses_memory(context::ContextMemory::Device));
     if (demote) {
+        bool skip_kv_d2h = false;
+        if (!demand.empty()) {
+            ContextDemand state_only, kv_only;
+            for (const auto& item : demand.items) {
+                if (const auto* st = std::get_if<context::StateDemand>(&item)) {
+                    if (st->memory == context::ContextMemory::Device && st->count > 0)
+                        state_only.items.push_back(item);
+                } else if (const auto* hd = std::get_if<context::HistoryDemand>(&item)) {
+                    for (const auto& rd : hd->records) {
+                        if (rd.memory == context::ContextMemory::Device && rd.count > 0) {
+                            kv_only.items.push_back(item);
+                            break;
+                        }
+                    }
+                }
+            }
+            const bool needs_state =
+                !state_only.empty() && !directory.assess(state_only).feasible();
+            const bool needs_kv = !kv_only.empty() && !directory.assess(kv_only).feasible();
+            if (needs_state && !needs_kv) {
+                const auto& states = *state_store;
+                for (const auto& group : result.impl_->facts.groups) {
+                    for (const auto image : group.states) {
+                        if (states.role(image) == context::StateRole::CheckpointImmutable &&
+                            states.can_release_after_checkpoint_references(
+                                image, states.checkpoint_references(image))) {
+                            skip_kv_d2h = true;
+                            break;
+                        }
+                    }
+                    if (skip_kv_d2h) break;
+                }
+            }
+        }
         for (const auto& group : result.impl_->facts.groups)
-            append_demotions(*this, group, excluded, demand, result.demotions);
+            append_demotions(*this, group, excluded, demand, result.demotions, skip_kv_d2h);
     }
     return result;
 }
@@ -278,50 +319,86 @@ runtime::ContextStart SessionImpl::start_demote(const ContextDemotion& quote,
         return runtime::ContextStart::Stale;
     const auto& plan = *quote.impl;
     if (quote.sources != plan.allowed) return runtime::ContextStart::Stale;
-    for (const auto source : plan.allowed)
+    std::vector<std::uint8_t> allowed_mask(checkpoints.size(), 0);
+    for (const auto source : plan.allowed) {
         if (!can_release_checkpoint(source) ||
             std::find(plan.excluded.begin(), plan.excluded.end(), source) != plan.excluded.end())
             return runtime::ContextStart::Stale;
-    const auto facts = physical_facts(*this, plan.allowed, plan.excluded);
-    std::unordered_set<std::uint32_t> states;
-    std::array<std::unordered_set<std::uint32_t>, 2> eligible_pages;
-    for (const auto& group : facts.groups) {
-        for (const auto state : group.states) states.insert(state.index);
-        for (std::uint32_t pool = 0; pool < directory.pool_count(); ++pool)
-            for (const auto& page : group.pages[pool])
-                eligible_pages[pool].insert(page.handle.index);
+        allowed_mask[source.index] = 1;
     }
     ContextReleaseSet actual;
     std::size_t host_bytes = 0;
-    for (const auto& expected : plan.states) {
-        if (!state_store->valid(expected.handle) || !states.contains(expected.handle.index) ||
-            state_store->role(expected.handle) != context::StateRole::CheckpointImmutable ||
-            !state_store->device_resident(expected.handle) ||
-            state_store->content_epoch(expected.handle) != expected.content_epoch ||
-            state_store->host_resident(expected.handle) != expected.host_resident ||
-            !state_store->can_release_after_checkpoint_references(
-                expected.handle, state_store->checkpoint_references(expected.handle)))
-            return runtime::ContextStart::Stale;
-        actual.merge(
-            directory.state_release(expected.handle).replicas(context::ContextMemory::Device));
-        host_bytes += expected.host_resident ? 0 : state_store->image_bytes();
+    if (!plan.states.empty()) {
+        std::unordered_set<std::uint32_t> allowed_states, disallowed_states;
+        for (std::uint32_t i = 0; i < checkpoints.size(); ++i) {
+            const auto& slot = checkpoints[i];
+            if (!slot.value) continue;
+            const auto img = slot.value->continuation().image.index;
+            if (allowed_mask[i])
+                allowed_states.insert(img);
+            else
+                disallowed_states.insert(img);
+        }
+        for (const auto& expected : plan.states) {
+            if (!state_store->valid(expected.handle) ||
+                !allowed_states.contains(expected.handle.index) ||
+                disallowed_states.contains(expected.handle.index) ||
+                state_store->role(expected.handle) != context::StateRole::CheckpointImmutable ||
+                !state_store->device_resident(expected.handle) ||
+                state_store->content_epoch(expected.handle) != expected.content_epoch ||
+                state_store->host_resident(expected.handle) != expected.host_resident ||
+                !state_store->can_release_after_checkpoint_references(
+                    expected.handle, state_store->checkpoint_references(expected.handle)))
+                return runtime::ContextStart::Stale;
+            actual.merge(
+                directory.state_release(expected.handle).replicas(context::ContextMemory::Device));
+            host_bytes += expected.host_resident ? 0 : state_store->image_bytes();
+        }
     }
     for (std::uint32_t pool = 0; pool < directory.pool_count(); ++pool) {
-        const auto& pages = directory.pool(pool).pages();
+        if (plan.pages[pool].empty()) continue;
+        const auto& pages     = directory.pool(pool).pages();
+        const auto& histories = directory.pool(pool).histories();
+
+        struct HistBounds {
+            context::HistoryId handle;
+            std::uint32_t max_allowed    = 0;
+            std::uint32_t max_disallowed = 0;
+        };
+
+        std::unordered_map<std::uint32_t, HistBounds> hbounds;
+        for (std::uint32_t i = 0; i < checkpoints.size(); ++i) {
+            const auto& slot = checkpoints[i];
+            if (!slot.value || pool >= slot.value->snapshot.prefixes().size()) continue;
+            const auto& prefix = slot.value->snapshot.prefix(pool);
+            const auto h       = prefix.history();
+            const auto npages  = context::kv_pages_for_frontier(prefix.frontier());
+            auto& entry        = hbounds[h.index];
+            entry.handle       = h;
+            if (allowed_mask[i])
+                entry.max_allowed = std::max(entry.max_allowed, npages);
+            else
+                entry.max_disallowed = std::max(entry.max_disallowed, npages);
+        }
         for (const auto& expected : plan.pages[pool]) {
-            if (!pages.valid(expected.handle) ||
-                !eligible_pages[pool].contains(expected.handle.index) ||
-                !pages.device_resident(expected.handle) ||
+            if (!pages.valid(expected.handle) || !pages.device_resident(expected.handle) ||
                 pages.active_history_references(expected.handle) ||
                 pages.source_pins(expected.handle) || !pages.can_pin_source(expected.handle) ||
                 pages.content_epoch(expected.handle) != expected.content_epoch ||
                 pages.committed_columns(expected.handle) != expected.committed_columns ||
                 pages.host_replica_current(expected.handle) != expected.host_covers_prefix)
                 return runtime::ContextStart::Stale;
-            const auto records =
-                directory.page_release(expected.handle).replicas(context::ContextMemory::Device);
-            actual.records.insert(actual.records.end(), records.records.begin(),
-                                  records.records.end());
+            bool found_allowed = false;
+            for (const auto& [_, hb] : hbounds) {
+                if (hb.max_disallowed > expected.position &&
+                    histories.logical_page(hb.handle, expected.position) == expected.handle)
+                    return runtime::ContextStart::Stale;
+                if (!found_allowed && hb.max_allowed > expected.position &&
+                    histories.logical_page(hb.handle, expected.position) == expected.handle)
+                    found_allowed = true;
+            }
+            if (!found_allowed) return runtime::ContextStart::Stale;
+            directory.append_page_device_records(expected.handle, actual.records);
             if (!expected.host_covers_prefix)
                 host_bytes += pages.layout().parts.front().record.bytes;
         }
@@ -431,14 +508,27 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
     const context::RecordReleaseLookup removed(removed_device.records);
     std::vector<CheckpointHandle> handles;
     std::vector<const detail::Snapshot*> snapshots;
-    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
-        const auto handle = p.checkpoints.handle(i);
-        if (!p.checkpoints.valid(handle)) continue;
-        if (!selected.empty() &&
-            std::find(selected.begin(), selected.end(), handle) == selected.end())
-            continue;
-        handles.push_back(handle);
-        snapshots.push_back(&p.checkpoints.at(handle).snapshot);
+    if (selected.empty()) {
+        for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
+            const auto handle = p.checkpoints.handle(i);
+            if (!p.checkpoints.valid(handle)) continue;
+            handles.push_back(handle);
+            snapshots.push_back(&p.checkpoints.at(handle).snapshot);
+        }
+    } else {
+        handles.reserve(selected.size());
+        for (const auto handle : selected) {
+            if (!p.checkpoints.valid(handle)) continue;
+            if (selected.size() > 1 &&
+                std::find(handles.begin(), handles.end(), handle) != handles.end())
+                continue;
+            handles.push_back(handle);
+        }
+        if (handles.size() > 1)
+            std::sort(handles.begin(), handles.end(),
+                      [](auto a, auto b) { return a.index < b.index; });
+        snapshots.reserve(handles.size());
+        for (const auto handle : handles) snapshots.push_back(&p.checkpoints.at(handle).snapshot);
     }
     auto restores = context::batch_restore_requirements(p.directory, snapshots, removed);
     std::vector<RecoveryPoint> result;

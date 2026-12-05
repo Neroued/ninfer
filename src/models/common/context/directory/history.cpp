@@ -3,6 +3,7 @@
 #include "models/common/context/directory.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 #include <limits>
 #include <map>
@@ -336,8 +337,11 @@ void HistoryDirectory::release_metadata(std::span<const std::uint32_t> ids) noex
 HistoryDirectory::MetadataRetirement
 HistoryDirectory::metadata_retirement(std::span<const HistoryId> released) const {
     MetadataRetirement result;
-    std::map<std::uint32_t, std::uint32_t> dropped;
+    std::unordered_set<std::uint32_t> seen;
+    seen.reserve(released.size() * 2 + 1);
+    std::unordered_map<std::uint32_t, std::uint32_t> dropped;
     const auto include = [&](std::uint32_t index) {
+        if (!seen.insert(index).second) return;
         result.histories.push_back(index);
         const auto& history = histories_[index];
         for (const auto* chunk : history.spare_chunks) result.chunks.push_back(chunk->index);
@@ -348,9 +352,7 @@ HistoryDirectory::metadata_retirement(std::span<const HistoryId> released) const
         const auto& history = require(handle);
         if (history.owned)
             throw std::logic_error("active KV writer cannot be retired by a cache quote");
-        if (std::find(result.histories.begin(), result.histories.end(), handle.index) !=
-            result.histories.end())
-            continue;
+        if (seen.contains(handle.index)) continue;
         if (history.branch_descriptor.remaining()) include(history.branch_descriptor.last());
         include(handle.index);
     }
@@ -779,6 +781,7 @@ HistoryId HistoryDirectory::allocate(std::span<const std::uint32_t> placement,
     history.reserved   = false;
     history.occupied = history.owned = true;
     ++occupied_;
+    ++residency_revision_;
     return {pages_->pool_id(), index, history.generation};
 }
 
@@ -978,6 +981,7 @@ void HistoryDirectory::add_prefix(HistoryId h, std::uint32_t frontier) {
     ++entry->count;
     ++history.prefix_count;
     history.retained = std::max(old, frontier);
+    ++residency_revision_;
     update_ranges(history, std::max(history.owned ? history.frontier : 0, old),
                   std::max(history.owned ? history.frontier : 0, history.retained), old,
                   history.retained);
@@ -995,6 +999,7 @@ void HistoryDirectory::remove_prefix(HistoryId h, std::uint32_t frontier) noexce
         if (--it->count == 0) history.prefixes.erase(it);
         --history.prefix_count;
         history.retained = history.prefixes.empty() ? 0 : history.prefixes.rbegin()->frontier;
+        ++residency_revision_;
         update_ranges(history, std::max(history.owned ? history.frontier : 0, old),
                       std::max(history.owned ? history.frontier : 0, history.retained), old,
                       history.retained);
@@ -1005,10 +1010,18 @@ void HistoryDirectory::remove_prefix(HistoryId h, std::uint32_t frontier) noexce
 std::uint32_t
 HistoryDirectory::retained_after(HistoryId h, std::span<const HistoryPrefix* const> removed) const {
     const auto& history = require(h);
+    std::vector<std::uint32_t> frontiers;
+    for (const auto* prefix : removed)
+        if (prefix && prefix->history() == h) frontiers.push_back(prefix->frontier());
+    std::sort(frontiers.begin(), frontiers.end(), std::greater<std::uint32_t>{});
+    std::size_t pos = 0;
     for (auto it = history.prefixes.rbegin(); it != history.prefixes.rend(); ++it) {
-        const auto erased = std::count_if(removed.begin(), removed.end(), [&](auto* prefix) {
-            return prefix && prefix->history() == h && prefix->frontier() == it->frontier;
-        });
+        while (pos < frontiers.size() && frontiers[pos] > it->frontier) ++pos;
+        std::size_t erased = 0;
+        while (pos < frontiers.size() && frontiers[pos] == it->frontier) {
+            ++erased;
+            ++pos;
+        }
         if (erased > it->count) throw std::logic_error("KV release counts a prefix more than once");
         if (erased < it->count) return it->frontier;
     }
@@ -1018,40 +1031,81 @@ HistoryDirectory::retained_after(HistoryId h, std::span<const HistoryPrefix* con
 std::vector<HistoryId>
 HistoryDirectory::released_histories(std::span<const HistoryPrefix* const> removed) const {
     std::vector<HistoryId> result;
+    std::unordered_map<std::uint32_t, std::pair<HistoryId, std::size_t>> counts;
+    counts.reserve(removed.size());
+    std::vector<std::uint32_t> order;
+    order.reserve(removed.size());
     for (const auto* prefix : removed) {
         if (!prefix || prefix->store_ != this)
             throw std::invalid_argument("foreign history retirement proof");
-        const auto handle   = prefix->history();
-        const auto& history = require(handle);
-        if (history.owned || std::find(result.begin(), result.end(), handle) != result.end())
-            continue;
-        const auto count = std::count_if(removed.begin(), removed.end(),
-                                         [&](const auto* p) { return p->history() == handle; });
-        if (count == history.prefix_count) result.push_back(handle);
+        const auto handle = prefix->history();
+        (void)require(handle);
+        auto [it, inserted] = counts.emplace(handle.index, std::pair{handle, std::size_t{0}});
+        if (inserted) order.push_back(handle.index);
+        ++it->second.second;
+    }
+    for (const auto index : order) {
+        const auto [handle, count] = counts[index];
+        const auto& history        = require(handle);
+        if (!history.owned && count == history.prefix_count) result.push_back(handle);
     }
     return result;
 }
 
 std::vector<PageId>
 HistoryDirectory::released_pages(std::span<const HistoryPrefix* const> removed) const {
-    std::map<std::uint32_t, HistoryId> touched;
+    struct Entry {
+        std::uint32_t history_index;
+        HistoryId handle;
+        std::uint32_t frontier;
+    };
+
+    std::vector<Entry> grouped;
+    grouped.reserve(removed.size());
     for (const auto* prefix : removed) {
         if (!prefix || prefix->store_ != this)
             throw std::invalid_argument("foreign KV prefix release");
-        (void)require(prefix->history());
-        touched.emplace(prefix->history().index, prefix->history());
+        const auto handle = prefix->history();
+        (void)require(handle);
+        grouped.push_back({handle.index, handle, prefix->frontier()});
     }
+    std::sort(grouped.begin(), grouped.end(), [](const Entry& a, const Entry& b) {
+        if (a.history_index != b.history_index) return a.history_index < b.history_index;
+        return a.frontier > b.frontier;
+    });
 
     std::vector<PageId> candidates;
-    for (const auto& [index, handle] : touched) {
+    for (std::size_t g_begin = 0; g_begin < grouped.size();) {
+        auto g_end = g_begin + 1;
+        while (g_end < grouped.size() &&
+               grouped[g_end].history_index == grouped[g_begin].history_index)
+            ++g_end;
+        const auto handle   = grouped[g_begin].handle;
         const auto& history = require(handle);
-        if (history.owned) continue;
-        const auto retained = retained_after(handle, removed);
-        for (auto i = page_count(retained); i < history.page_count; ++i) {
-            const auto page = membership(history, i);
-            (void)pages_->descriptor_index(page);
-            candidates.push_back(page);
+        if (!history.owned) {
+            std::uint32_t retained = 0;
+            std::size_t pos        = g_begin;
+            for (auto it = history.prefixes.rbegin(); it != history.prefixes.rend(); ++it) {
+                while (pos < g_end && grouped[pos].frontier > it->frontier) ++pos;
+                std::size_t erased = 0;
+                while (pos < g_end && grouped[pos].frontier == it->frontier) {
+                    ++erased;
+                    ++pos;
+                }
+                if (erased > it->count)
+                    throw std::logic_error("KV release counts a prefix more than once");
+                if (erased < it->count) {
+                    retained = it->frontier;
+                    break;
+                }
+            }
+            for (auto i = page_count(retained); i < history.page_count; ++i) {
+                const auto page = membership(history, i);
+                (void)pages_->descriptor_index(page);
+                candidates.push_back(page);
+            }
         }
+        g_begin = g_end;
     }
     std::vector<PageId> result;
     std::sort(candidates.begin(), candidates.end(),
@@ -1120,6 +1174,7 @@ void HistoryDirectory::collect(HistoryId h) {
     history.spare_chunks = std::move(spare_chunks);
     history.prefixes     = std::move(prefixes);
     --occupied_;
+    ++residency_revision_;
     histories_.vacate(h.index);
     free_[free_count_++] = h.index;
 }
@@ -1133,6 +1188,7 @@ void HistoryDirectory::release_owner(HistoryId h) noexcept {
         history.reservation.clear();
         trim_prepared_metadata(history, 0);
         history.owned = false;
+        ++residency_revision_;
         update_ranges(history, before, history.retained, history.retained, history.retained);
         collect(h);
     } catch (...) { std::terminate(); }
@@ -1276,6 +1332,7 @@ HistoryBinding HistoryDirectory::prepare_binding(const HistoryPrefix* source,
         if (source) {
             auto& original   = require(source->history());
             original.owned   = true;
+            ++residency_revision_;
             binding.history_ = HistoryOwner(*this, source->history());
         } else {
             std::vector<std::uint32_t> ranks;
@@ -1462,6 +1519,7 @@ HistoryOwner HistoryDirectory::commit(HistoryBinding& binding) {
     history.reservation = std::move(binding.reservation_);
     for (std::uint32_t i = 0; i < history.page_count; ++i)
         pages_->retain_active_reference(membership(history, i));
+    ++residency_revision_;
     binding.store_ = nullptr;
     return std::move(binding.history_);
 }
@@ -1480,6 +1538,7 @@ void HistoryDirectory::deactivate(HistoryId handle, ContextTransaction& transact
     }
     history.reservation.clear();
     trim_prepared_metadata(history, 0);
+    ++residency_revision_;
 }
 
 void HistoryDirectory::deactivate_retired(HistoryId handle) {
@@ -1493,6 +1552,7 @@ void HistoryDirectory::deactivate_retired(HistoryId handle) {
     history.row.reset();
     history.reservation.clear();
     trim_prepared_metadata(history, 0);
+    ++residency_revision_;
 }
 
 const RowLease& HistoryDirectory::execution_row(HistoryId h) const {
@@ -1727,6 +1787,7 @@ void HistoryDirectory::commit_frontier(HistoryId handle, std::uint32_t frontier)
     update_ranges(history, std::max(history.frontier, history.retained),
                   std::max(frontier, history.retained), history.retained, history.retained);
     history.frontier = frontier;
+    ++residency_revision_;
 }
 
 void HistoryDirectory::branch_owner(HistoryOwner& owner, std::uint32_t frontier,
@@ -1786,6 +1847,7 @@ void HistoryDirectory::trim(HistoryOwner& owner, std::uint32_t frontier,
     }
     truncate_membership(history, page_count(frontier));
     history.frontier = frontier;
+    ++residency_revision_;
 }
 
 void HistoryDirectory::update_mapping(TableRow row, std::uint32_t begin,

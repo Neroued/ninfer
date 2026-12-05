@@ -4,9 +4,12 @@
 #include "runtime/engine/context_cache/context_cost.h"
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace ninfer::runtime {
@@ -110,12 +113,22 @@ struct RecoveryLedger {
 
     std::vector<Effect> effects;
     std::uint64_t loss_after = 0, paid_actions = 0, revision = 0;
-    bool bounded_actions = false;
+    std::uint64_t catalog_revision = 0, residency_revision = 0;
+    bool bounded_actions  = false;
+    bool tracks_residency = false;
     std::optional<std::uint64_t> target_before, initial_gain;
 
     RecoveryLedger(Session& session, std::span<const Handle> visible,
                    const ContextMachineCostModel& costs)
         : memory(session.recovery_budget()) {
+        if constexpr (requires(const Session& s) {
+                          s.checkpoint_catalog_revision();
+                          s.residency_revision();
+                      }) {
+            catalog_revision   = session.checkpoint_catalog_revision();
+            residency_revision = session.residency_revision();
+            tracks_residency   = true;
+        }
         const auto native = session.recovery_points();
         memory.acquire(native.capacity() * sizeof(RecoveryPoint<Handle>));
         memory.reserve(basis, native.size());
@@ -289,6 +302,7 @@ struct RecoveryLedger {
         }
         memory.reserve(effects, basis.size());
         if (changed) {
+            tracks_residency = false;
             project_relations(session);
             ++revision;
         }
@@ -331,23 +345,60 @@ class RecoveryCostEvaluation {
     struct Entry {
         Handle handle;
         std::shared_ptr<const Value> reference, current, projected;
-        bool reference_visible = false, current_visible = false, target = false;
-        bool restored_reference = false, externally_removed = false;
-        std::uint32_t next_slot = UINT32_MAX;
-        std::optional<std::uint64_t> reference_cost, current_cost;
+        std::uint64_t ref_cost              = 0;
+        std::uint64_t scratch_value         = 0;
+        std::uint32_t next_slot             = UINT32_MAX;
+        mutable std::uint32_t removed_stamp = 0;
+        std::uint32_t unavail_stamp         = 0;
+        std::uint16_t placement_idx         = 0;
+        bool reference_visible              = false;
+        bool current_visible                = false;
+        bool target                         = false;
+        bool restored_reference             = false;
+        bool externally_removed             = false;
+        bool ref_cost_valid                 = false;
     };
 
     using NativeSlot = std::uint32_t;
 
     struct Component {
-        std::vector<RecoveryHandle> targets;
-        std::uint64_t baseline = 0;
-        bool changed           = false;
-        std::size_t projected  = 0;
+        std::vector<std::uint32_t> changed_nodes;
+        std::uint64_t baseline       = 0;
+        std::uint32_t max_frontier   = 0;
+        std::uint32_t projected      = 0;
+        std::uint32_t placement_mask = 0;
+        bool has_targets             = false;
+        bool changed                 = false;
+        bool baseline_ready          = false;
+        bool all_text                = true;
+        bool may_saturate            = false;
+        bool has_unpriced_ref        = false;
     };
 
-    static_assert(sizeof(Entry) + sizeof(Component) + sizeof(NativeSlot) + 2 * sizeof(std::size_t) +
-                      sizeof(RecoveryHandle) <=
+    struct NodePlacement {
+        std::uint64_t ref_local_ns  = UINT64_MAX;
+        std::uint64_t ref_replay_ns = UINT64_MAX;
+        bool ref_dominates          = false;
+    };
+
+    struct ParetoEntry {
+        std::uint32_t frontier  = 0;
+        std::uint32_t reserved_ = 0;
+        std::uint64_t replay_ns = 0;
+    };
+
+    struct DfsFrame {
+        std::uint32_t node       = 0;
+        std::uint32_t next_child = UINT32_MAX;
+        std::uint32_t undo_begin = 0;
+        std::uint32_t pushed     = 0;
+    };
+
+    static_assert(sizeof(NodePlacement) <= kRecoveryEvaluationPlacementLimit);
+    static_assert(sizeof(Entry) + sizeof(Component) + sizeof(PrefixRelation) + sizeof(NativeSlot) +
+                      sizeof(std::uint64_t) + 8 * sizeof(std::uint32_t) + sizeof(RecoveryHandle) +
+                      sizeof(DfsFrame) + 2 * sizeof(ParetoEntry) +
+                      sizeof(std::pair<std::uint32_t, std::shared_ptr<const Value>>) <=
                   kRecoveryEvaluationEntryLimit);
 
     struct View {
@@ -371,41 +422,74 @@ public:
                            std::span<const Point> projected = {})
         : memory_(session.recovery_budget()), session_(session), ledger_(ledger), costs_(costs),
           view_{*this}, topology_(session.recovery_budget()) {
-        auto current = session.recovery_points();
-        memory_.acquire(current.capacity() * sizeof(Point));
-        const auto by_slot = [](const auto& a, const auto& b) {
-            return a.handle.index < b.handle.index;
-        };
-        std::sort(current.begin(), current.end(), by_slot);
-        memory_.reserve(entries_, current.size() + (ledger ? ledger->basis.size() : 0));
-        for (auto& point : current) {
-            if (ledger && !ledger->contains(point.handle)) continue;
-            auto value = std::make_shared<Value>(session, *point.description, costs);
-            Entry entry{point.handle, value, value, value, false, false, !ledger};
-            if (ledger) {
-                auto old =
-                    std::lower_bound(ledger->basis.begin(), ledger->basis.end(), point, by_slot);
-                while (old != ledger->basis.end() && old->handle.index == point.handle.index &&
-                       old->handle != point.handle)
-                    ++old;
-                entry.target = old != ledger->basis.end() && old->handle == point.handle;
-                if (entry.target && ledger->affected(point.handle)) {
-                    entry.reference          = old->description;
-                    entry.restored_reference = true;
-                }
+        const bool reuse_ledger = [&]() {
+            if (!ledger || !ledger->tracks_residency || !ledger->effects.empty()) return false;
+            if constexpr (requires(const Session& s) {
+                              s.checkpoint_catalog_revision();
+                              s.residency_revision();
+                          }) {
+                return ledger->catalog_revision == session.checkpoint_catalog_revision() &&
+                       ledger->residency_revision == session.residency_revision();
             }
-            entries_.push_back(std::move(entry));
-        }
-        if (ledger)
+            return false;
+        }();
+        std::size_t temp_bytes = 0;
+        if (reuse_ledger) {
+            memory_.reserve(entries_, ledger->basis.size());
             for (const auto& old : ledger->basis) {
-                const auto live = std::lower_bound(current.begin(), current.end(), old, by_slot);
-                if (live != current.end() && live->handle == old.handle) continue;
-                // External deletion is absent from both source views. Its identity remains
-                // a scoring target; only our own deletion restores a reference source.
-                const bool ours = ledger->retired(old.handle);
-                entries_.push_back(
-                    {old.handle, old.description, {}, {}, false, false, true, ours, !ours});
+                entries_.push_back(Entry{.handle    = old.handle,
+                                         .reference = old.description,
+                                         .current   = old.description,
+                                         .projected = old.description,
+                                         .target    = true});
             }
+        } else {
+            auto current = session.recovery_points();
+            temp_bytes   = current.capacity() * sizeof(Point);
+            memory_.acquire(temp_bytes);
+            const auto by_slot = [](const auto& a, const auto& b) {
+                return a.handle.index < b.handle.index;
+            };
+            std::sort(current.begin(), current.end(), by_slot);
+            memory_.reserve(entries_, current.size() + (ledger ? ledger->basis.size() : 0));
+            for (auto& point : current) {
+                if (ledger && !ledger->contains(point.handle)) continue;
+                auto value = std::make_shared<Value>(session, *point.description, costs);
+                Entry entry{.handle    = point.handle,
+                            .reference = value,
+                            .current   = value,
+                            .projected = value,
+                            .target    = !ledger};
+                if (ledger) {
+                    auto old = std::lower_bound(ledger->basis.begin(), ledger->basis.end(), point,
+                                                by_slot);
+                    while (old != ledger->basis.end() && old->handle.index == point.handle.index &&
+                           old->handle != point.handle)
+                        ++old;
+                    entry.target = old != ledger->basis.end() && old->handle == point.handle;
+                    if (entry.target && ledger->affected(point.handle)) {
+                        entry.reference          = old->description;
+                        entry.restored_reference = true;
+                    }
+                }
+                entries_.push_back(std::move(entry));
+            }
+            if (ledger)
+                for (const auto& old : ledger->basis) {
+                    const auto live =
+                        std::lower_bound(current.begin(), current.end(), old, by_slot);
+                    if (live != current.end() && live->handle == old.handle) continue;
+                    // External deletion is absent from both source views. Its identity remains
+                    // a scoring target; only our own deletion restores a reference source.
+                    const bool ours = ledger->retired(old.handle);
+                    entries_.push_back(Entry{.handle             = old.handle,
+                                             .reference          = old.description,
+                                             .target             = true,
+                                             .restored_reference = ours,
+                                             .externally_removed = !ours});
+                }
+            memory_.release(temp_bytes);
+        }
         for (const auto& entry : entries_)
             native_capacity_ = std::max<std::size_t>(native_capacity_, entry.handle.index + 1);
         memory_.reserve(native_slots_, native_capacity_);
@@ -450,33 +534,79 @@ public:
         }
         topology_.synchronize(view_);
         core_.emplace(topology_.evaluate({}));
-        memory_.reserve(components_, core_->component_capacity());
-        components_.resize(core_->component_capacity());
+        const auto nodes = core_->node_count();
+        memory_.reserve(components_, nodes);
+        components_.resize(nodes);
+        memory_.reserve(projected_nodes_, entries_.size());
         for (std::uint32_t i = 0; i < entries_.size(); ++i) {
-            const auto& entry = entries_[i];
-            auto& group       = components_[core_->component({i})];
-            group.changed |= entry.current != entry.reference && !entry.externally_removed;
-            group.projected += entry.current != entry.projected;
-        }
-        std::vector<std::size_t> target_counts(components_.size());
-        memory_.acquire(target_counts.capacity() * sizeof(std::size_t));
-        for (std::uint32_t i = 0; i < entries_.size(); ++i)
-            if (entries_[i].target) ++target_counts[core_->component({i})];
-        for (std::size_t c = 0; c < components_.size(); ++c)
-            memory_.reserve(components_[c].targets, target_counts[c]);
-        for (std::uint32_t i = 0; i < entries_.size(); ++i) {
-            auto& entry = entries_[i];
-            if (!entry.target) continue;
-            auto& targets = components_[core_->component({i})].targets;
-            targets.push_back({i});
-            const auto placement = description({i}).placement;
-            if (!contains(placements_, placement)) placements_.push_back(placement);
+            auto& entry        = entries_[i];
+            const auto node    = core_->node_of({i});
+            const auto comp_id = core_->node_component(node);
+            auto& group        = components_[comp_id];
+            const auto& desc   = description({i});
+            group.max_frontier = std::max(group.max_frontier, desc.frontier);
+            if (!desc.work || !desc.work->text_chunk().has_value()) group.all_text = false;
+            const bool changed = (entry.current != entry.reference ||
+                                  entry.current_visible != entry.reference_visible) &&
+                                 !entry.externally_removed;
+            if (changed) {
+                group.changed = true;
+                group.changed_nodes.push_back(node);
+            }
+            if (entry.current != entry.projected) {
+                ++group.projected;
+                projected_nodes_.push_back(node);
+            }
+            if (entry.target) {
+                group.has_targets    = true;
+                const auto placement = desc.placement;
+                auto it              = std::find(placements_.begin(), placements_.end(), placement);
+                std::size_t p_idx    = 0;
+                if (it == placements_.end()) {
+                    p_idx = placements_.size();
+                    placements_.push_back(placement);
+                } else {
+                    p_idx = static_cast<std::size_t>(it - placements_.begin());
+                }
+                entry.placement_idx = static_cast<std::uint16_t>(p_idx);
+                if (p_idx < 32) group.placement_mask |= (1U << p_idx);
+            }
         }
         memory_.acquire(placements_.capacity() * sizeof(PlacementId));
-        memory_.reserve(component_stamps_, components_.size());
-        component_stamps_.resize(components_.size());
-        memory_.reserve(dirty_components_, components_.size());
-        memory_.reserve(projected_components_, components_.size());
+        for (auto& group : components_) {
+            if (!group.changed_nodes.empty()) {
+                std::sort(group.changed_nodes.begin(), group.changed_nodes.end());
+                group.changed_nodes.erase(
+                    std::unique(group.changed_nodes.begin(), group.changed_nodes.end()),
+                    group.changed_nodes.end());
+                memory_.acquire(group.changed_nodes.capacity() * sizeof(std::uint32_t));
+            }
+            if (group.has_targets && group.max_frontier > 0) {
+                const auto check_work = make_prefill_work(0, group.max_frontier, 0, 0, 1);
+                group.may_saturate =
+                    costs_.prefill_ns(check_work) == UINT64_MAX ||
+                    (!group.all_text && (costs_.prefill.vision_item_ns >= (1ULL << 48) ||
+                                         costs_.prefill.vision_patch_ns_q32 >= (1ULL << 48)));
+            }
+        }
+        memory_.reserve(component_stamps_, nodes);
+        component_stamps_.resize(nodes);
+        memory_.reserve(dirty_components_, nodes);
+        memory_.reserve(projected_components_, nodes);
+        memory_.reserve(node_mod_stamps_, nodes);
+        node_mod_stamps_.resize(nodes);
+        memory_.reserve(modified_nodes_, nodes);
+        memory_.reserve(modified_roots_, nodes);
+        memory_.reserve(anc_chain_, nodes);
+        memory_.reserve(touched_handles_, entries_.size());
+        memory_.reserve(dfs_stack_, nodes);
+        memory_.reserve(pareto_, nodes);
+        memory_.reserve(pareto_undo_, nodes);
+        if (!placements_.empty()) {
+            const auto np_count = nodes * placements_.size();
+            memory_.reserve(node_placements_, np_count);
+            node_placements_.resize(np_count);
+        }
         for (std::uint32_t c = 0; c < components_.size(); ++c) {
             auto& component = components_[c];
             if (component.projected) projected_components_.push_back(c);
@@ -485,8 +615,6 @@ public:
         }
         baseline_ = baseline_sum_.value();
         if (ledger_) ledger_->loss_after = baseline_;
-        memory_.release(current.capacity() * sizeof(Point) +
-                        target_counts.capacity() * sizeof(std::size_t));
     }
 
     bool contains(Handle h) const { return find(h).has_value(); }
@@ -503,7 +631,8 @@ public:
 
     class Projection {
     public:
-        Projection(RecoveryCostEvaluation& owner, std::span<const Point> points) : owner_(&owner) {
+        Projection(RecoveryCostEvaluation& owner, std::span<const Point> points)
+            : owner_(&owner), prior_projected_nodes_(owner.projected_nodes_.size()) {
             if (owner.has_projection_) throw std::logic_error("nested recovery projection");
             owner.memory_.reserve(prior_, points.size());
             for (const auto& point : points) {
@@ -513,8 +642,13 @@ public:
                 prior_.emplace_back(id->index, entry.projected);
                 entry.projected =
                     std::make_shared<Value>(owner.session_, *point.description, owner.costs_);
-                const auto c = owner.core_->component(*id);
+                const auto node = owner.core_->node_of(*id);
+                const auto c    = owner.core_->node_component(node);
                 if (!owner.components_[c].projected++) owner.projected_components_.push_back(c);
+                if (std::find(owner.projected_nodes_.begin(), owner.projected_nodes_.end(), node) ==
+                        owner.projected_nodes_.end() &&
+                    owner.projected_nodes_.size() < owner.entries_.size())
+                    owner.projected_nodes_.push_back(node);
             }
             owner.has_projection_ = true;
         }
@@ -528,11 +662,13 @@ public:
             }
             owner_->has_projection_ = false;
             owner_->projected_components_.clear();
+            owner_->projected_nodes_.resize(prior_projected_nodes_);
             owner_->memory_.release(prior_.capacity() *
                                     sizeof(typename decltype(prior_)::value_type));
         }
     private:
         RecoveryCostEvaluation* owner_;
+        std::size_t prior_projected_nodes_ = 0;
         std::vector<std::pair<std::uint32_t, std::shared_ptr<const Value>>> prior_;
     };
 
@@ -590,13 +726,50 @@ public:
     std::uint64_t recovery_cost(const RecoveryDescription& target,
                                 std::span<const Handle> removed = {}) const {
         auto before = costs_.prefill_ns(target.work->rebuild(0));
-        for (const auto& entry : entries_) {
-            const auto& source = entry.current;
-            if (!source || !entry.current_visible || contains(removed, entry.handle) ||
-                !session_.recovery_precedes(source->prefix, source->frontier, target.prefix,
-                                            target.frontier))
+        if (entries_.empty() || before == 0) return before;
+        mark_removed(removed);
+        // Top-down forest traversal prunes entire non-matching components and deeper subtrees.
+        // Retired-only nodes have stale PrefixIds and are descended conservatively without pruning.
+        std::vector<std::uint32_t> stack;
+        for (auto child = core_->first_child(0); child != Core::none;
+             child      = core_->next_sibling(child)) {
+            if (core_->node_frontier(child) <= target.frontier) stack.push_back(child);
+        }
+        while (!stack.empty()) {
+            const auto node = stack.back();
+            stack.pop_back();
+            const auto node_f        = core_->node_frontier(node);
+            const Value* live_source = nullptr;
+            core_->visit_aliases(node, [&](RecoveryHandle id) {
+                if (!live_source && entries_[id.index].current)
+                    live_source = entries_[id.index].current.get();
+            });
+            if (live_source && !session_.recovery_precedes(live_source->prefix, node_f,
+                                                           target.prefix, target.frontier))
                 continue;
-            before = std::min(before, source_cost(*source, target));
+            if (live_source) {
+                const auto lb = min_prefill_lb(node_f, target.frontier);
+                if (lb < before) {
+                    const bool is_replay  = node_f < target.frontier;
+                    std::uint64_t min_res = UINT64_MAX;
+                    core_->visit_aliases(node, [&](RecoveryHandle id) {
+                        const auto& entry = entries_[id.index];
+                        if (!entry.current || !entry.current_visible || is_removed(entry)) return;
+                        min_res = std::min(
+                            min_res, restore_cost(*entry.current, target.placement, is_replay));
+                    });
+                    if (min_res != UINT64_MAX && add_recovery_cost(min_res, lb) < before) {
+                        const auto prefill =
+                            is_replay ? costs_.prefill_ns(target.work->rebuild(node_f)) : 0;
+                        before = std::min(before, add_recovery_cost(min_res, prefill));
+                        if (before == 0) return 0;
+                    }
+                }
+            }
+            for (auto child = core_->first_child(node); child != Core::none;
+                 child      = core_->next_sibling(child)) {
+                if (core_->node_frontier(child) <= target.frontier) stack.push_back(child);
+            }
         }
         return before;
     }
@@ -615,6 +788,32 @@ public:
 private:
     enum class Mode { Reference, Current, Projected };
 
+    void mark_removed(std::span<const Handle> removed) const {
+        if (++removed_epoch_ == 0) {
+            for (const auto& entry : entries_) entry.removed_stamp = 0;
+            ++removed_epoch_;
+        }
+        for (const auto h : removed)
+            if (const auto id = find(h)) entries_[id->index].removed_stamp = removed_epoch_;
+    }
+
+    void mark_unavail(std::span<const Handle> unavailable) {
+        if (++unavail_epoch_ == 0) {
+            for (auto& entry : entries_) entry.unavail_stamp = 0;
+            ++unavail_epoch_;
+        }
+        for (const auto h : unavailable)
+            if (const auto id = find(h)) entries_[id->index].unavail_stamp = unavail_epoch_;
+    }
+
+    bool is_removed(const Entry& entry) const noexcept {
+        return entry.removed_stamp == removed_epoch_;
+    }
+
+    bool is_unavail(const Entry& entry) const noexcept {
+        return entry.unavail_stamp == unavail_epoch_;
+    }
+
     void affected_components(std::span<const Handle> removed, std::span<const Handle> unavailable,
                              bool projected) {
         dirty_components_.clear();
@@ -631,16 +830,6 @@ private:
         for (auto h : unavailable) include(component(h));
         if (projected)
             for (auto c : projected_components_) include(c);
-    }
-
-    template <class T>
-    static bool contains(std::span<const T> values, T value) {
-        return std::find(values.begin(), values.end(), value) != values.end();
-    }
-
-    template <class T>
-    static bool contains(const std::vector<T>& values, T value) {
-        return contains(std::span<const T>(values), value);
     }
 
     std::optional<RecoveryHandle> find(Handle h) const {
@@ -674,77 +863,432 @@ private:
         return UINT64_MAX;
     }
 
-    template <class Target>
-    std::uint64_t source_cost(const Value& source, const Target& target) const {
-        return add_recovery_cost(
-            restore_cost(source, target.placement, source.frontier < target.frontier),
-            costs_.prefill_ns(target.work->rebuild(source.frontier)));
+    std::uint64_t min_prefill_lb(std::uint32_t begin, std::uint32_t frontier) const noexcept {
+        if (begin >= frontier) return 0;
+        return costs_.prefill_ns(make_prefill_work(begin, frontier - begin, 0, 0, 0));
     }
 
-    std::uint64_t cost_to(RecoveryHandle target, std::span<const Handle> removed,
-                          std::span<const Handle> unavailable, Mode mode) const {
-        const auto& goal     = description(target);
-        const auto& own      = entries_[target.index];
-        const bool reference = mode == Mode::Reference;
-        const auto& local    = reference               ? own.reference
-                               : mode == Mode::Current ? own.current
-                                                       : own.projected;
-        if (local && !contains(unavailable, own.handle) && !(reference && own.externally_removed) &&
-            !(!reference && contains(removed, own.handle)) &&
-            restore_cost(*local, goal.placement) == 0)
-            return 0;
-        auto result = costs_.prefill_ns(goal.work->rebuild(0));
-        if (local && !contains(unavailable, own.handle) && !(reference && own.externally_removed) &&
-            !(!reference && contains(removed, own.handle)))
-            result = std::min(result, restore_cost(*local, goal.placement));
-        core_->visit_prefixes(target, [&](RecoveryHandle id) {
+    std::uint64_t floor_q32(std::uint64_t coeff, std::uint64_t units) const noexcept {
+        if (!coeff || !units) return 0;
+        const unsigned __int128 product = static_cast<unsigned __int128>(coeff) * units;
+        const unsigned __int128 max_scaled =
+            static_cast<unsigned __int128>(std::numeric_limits<std::uint64_t>::max()) << 32U;
+        if (product >= max_scaled) return std::numeric_limits<std::uint64_t>::max();
+        return static_cast<std::uint64_t>(product >> 32U);
+    }
+
+    std::uint64_t min_prefill_saving(std::uint32_t f1, std::uint32_t f2) const noexcept {
+        if (f2 <= f1) return 0;
+        const std::uint64_t dt        = static_cast<std::uint64_t>(f2 - f1);
+        const unsigned __int128 dp128 = static_cast<unsigned __int128>(dt) * f1 +
+                                        static_cast<unsigned __int128>(dt) * (dt + 1U) / 2U;
+        const std::uint64_t dp = dp128 > std::numeric_limits<std::uint64_t>::max()
+                                     ? std::numeric_limits<std::uint64_t>::max()
+                                     : static_cast<std::uint64_t>(dp128);
+        return add_recovery_cost(floor_q32(costs_.prefill.token_ns_q32, dt),
+                                 floor_q32(costs_.prefill.attention_pair_ns_q32, dp));
+    }
+
+    std::uint64_t prefill_from(const Value& goal, std::uint32_t begin) const {
+        if (begin >= goal.frontier) return 0;
+        if (const auto chunk = goal.work->text_chunk()) {
+            return costs_.prefill_ns(make_prefill_work(begin, goal.frontier - begin, 0, 0, *chunk));
+        }
+        return costs_.prefill_ns(goal.work->rebuild(begin));
+    }
+
+    const Value* entry_source(const Entry& entry, Mode mode, bool check_removed,
+                              bool check_unavail) const noexcept {
+        if (check_unavail && is_unavail(entry)) return nullptr;
+        if (mode == Mode::Reference) {
+            if (entry.externally_removed) return nullptr;
+            return entry.reference.get();
+        }
+        if (check_removed && is_removed(entry)) return nullptr;
+        return (mode == Mode::Current ? entry.current : entry.projected).get();
+    }
+
+    static bool entry_visible(const Entry& entry, Mode mode) noexcept {
+        return mode == Mode::Reference ? entry.reference_visible : entry.current_visible;
+    }
+
+    std::pair<std::uint64_t, std::uint64_t> node_costs(std::uint32_t node, PlacementId pl,
+                                                       Mode mode, bool check_removed,
+                                                       bool check_unavail) const noexcept {
+        std::uint64_t local_min  = UINT64_MAX;
+        std::uint64_t replay_min = UINT64_MAX;
+        core_->visit_aliases(node, [&](RecoveryHandle id) {
             const auto& entry = entries_[id.index];
-            const auto begin  = description(id).frontier;
-            // Prefixes are visited from deepest to shallowest. Text work is a monotone
-            // lower bound even when media windows alter the exact chunk segmentation.
-            auto minimum = make_prefill_work(begin, goal.frontier - begin, 0, 0, 0);
-            if (costs_.prefill_ns(minimum) >= result) return false;
-            const auto& source = reference               ? entry.reference
-                                 : mode == Mode::Current ? entry.current
-                                                         : entry.projected;
-            if (!source || contains(unavailable, entry.handle) ||
-                (reference && entry.externally_removed) ||
-                (!reference && contains(removed, entry.handle)))
-                return true;
-            const bool visible = reference ? entry.reference_visible : entry.current_visible;
-            if (!visible && entry.handle != own.handle) return true;
-            result = std::min(result, source_cost(*source, goal));
-            return true;
+            if (!entry_visible(entry, mode)) return;
+            const auto* src = entry_source(entry, mode, check_removed, check_unavail);
+            if (!src) return;
+            local_min  = std::min(local_min, restore_cost(*src, pl, false));
+            replay_min = std::min(replay_min, restore_cost(*src, pl, true));
         });
-        return result;
+        return {local_min, replay_min};
     }
 
-    std::uint64_t component_loss(const Component& group, std::span<const Handle> removed,
+    std::uint64_t target_cost_from_pareto(const Entry& entry, const Value& goal, PlacementId pl,
+                                          std::uint64_t local_min, Mode mode, bool check_removed,
+                                          bool check_unavail) const {
+        auto best = local_min;
+        if (!entry_visible(entry, mode)) {
+            if (const auto* src = entry_source(entry, mode, check_removed, check_unavail))
+                best = std::min(best, restore_cost(*src, pl, false));
+        }
+        if (best == 0) return 0;
+        const auto f_u = goal.frontier;
+        if (min_prefill_lb(0, f_u) < best) best = std::min(best, prefill_from(goal, 0));
+        for (std::size_t k = pareto_.size(); k-- > 0;) {
+            const auto& anc = pareto_[k];
+            const auto lb   = min_prefill_lb(anc.frontier, f_u);
+            if (lb >= best) break;
+            if (add_recovery_cost(anc.replay_ns, lb) >= best) continue;
+            const auto cand = add_recovery_cost(anc.replay_ns, prefill_from(goal, anc.frontier));
+            if (cand < best) best = cand;
+        }
+        return best;
+    }
+
+    std::uint32_t push_pareto(std::uint32_t frontier, std::uint64_t replay_ns, bool use_pareto,
+                              bool record_undo) {
+        if (replay_ns == UINT64_MAX) return 0;
+        if (use_pareto) {
+            while (!pareto_.empty()) {
+                const auto& prev = pareto_.back();
+                if (replay_ns <= add_recovery_cost(prev.replay_ns,
+                                                   min_prefill_saving(prev.frontier, frontier))) {
+                    if (record_undo) pareto_undo_.push_back(prev);
+                    pareto_.pop_back();
+                } else {
+                    break;
+                }
+            }
+        }
+        pareto_.push_back({frontier, 0, replay_ns});
+        return 1;
+    }
+
+    bool component_has_placement(const Component& group, std::size_t p_idx) const noexcept {
+        if (!group.has_targets) return false;
+        return p_idx >= 32 || (group.placement_mask & (1U << p_idx)) != 0;
+    }
+
+    void ensure_component_baseline(std::uint32_t comp_id) {
+        auto& group = components_[comp_id];
+        if (group.baseline_ready) return;
+        const auto num_pl     = placements_.size();
+        const bool use_pareto = group.all_text && !group.may_saturate;
+        for (std::size_t p_idx = 0; p_idx < num_pl; ++p_idx) {
+            if (!component_has_placement(group, p_idx)) continue;
+            const auto pl = placements_[p_idx];
+            pareto_.clear();
+            pareto_undo_.clear();
+            dfs_stack_.clear();
+
+            const auto enter = [&](std::uint32_t u) {
+                const auto f_u                 = core_->node_frontier(u);
+                const auto [local_m, replay_m] = node_costs(u, pl, Mode::Reference, false, false);
+                auto& np                       = node_placements_[u * num_pl + p_idx];
+                np.ref_local_ns                = local_m;
+                np.ref_replay_ns               = replay_m;
+                core_->visit_aliases(u, [&](RecoveryHandle id) {
+                    auto& e = entries_[id.index];
+                    if (!e.target || e.placement_idx != p_idx) return;
+                    const auto cost  = target_cost_from_pareto(e, description(id), pl, local_m,
+                                                               Mode::Reference, false, false);
+                    e.ref_cost       = cost;
+                    e.ref_cost_valid = true;
+                    if (cost == UINT64_MAX) group.has_unpriced_ref = true;
+                });
+                const auto undo_begin = static_cast<std::uint32_t>(pareto_undo_.size());
+                const auto pushed     = push_pareto(f_u, replay_m, use_pareto, true);
+                np.ref_dominates      = use_pareto && pareto_.size() == 1 &&
+                                   pareto_[0].frontier == f_u && pareto_[0].replay_ns == replay_m;
+                dfs_stack_.push_back({u, core_->first_child(u), undo_begin, pushed});
+            };
+
+            enter(comp_id);
+            while (!dfs_stack_.empty()) {
+                auto& top = dfs_stack_.back();
+                if (top.next_child != Core::none) {
+                    const auto child = top.next_child;
+                    top.next_child   = core_->next_sibling(child);
+                    enter(child);
+                } else {
+                    if (top.pushed) pareto_.pop_back();
+                    while (pareto_undo_.size() > top.undo_begin) {
+                        pareto_.push_back(pareto_undo_.back());
+                        pareto_undo_.pop_back();
+                    }
+                    dfs_stack_.pop_back();
+                }
+            }
+        }
+        group.baseline_ready = true;
+    }
+
+    std::uint64_t leaf_cost_to(const Entry& entry, const Value& goal, std::uint32_t node,
+                               PlacementId pl, std::uint64_t local_min, Mode mode,
+                               bool check_removed) const {
+        auto best = local_min;
+        if (!entry_visible(entry, mode)) {
+            if (const auto* src = entry_source(entry, mode, check_removed, false))
+                best = std::min(best, restore_cost(*src, pl, false));
+        }
+        if (best == 0) return 0;
+        const auto f_u = goal.frontier;
+        if (min_prefill_lb(0, f_u) < best) best = std::min(best, prefill_from(goal, 0));
+        for (auto a = core_->parent_node(node); a != 0; a = core_->parent_node(a)) {
+            const auto f_a = core_->node_frontier(a);
+            const auto lb  = min_prefill_lb(f_a, f_u);
+            if (lb >= best) break;
+            // Strict ancestors of a leaf-only modified root are guaranteed unmodified.
+            const auto [_, replay_m] = node_costs(a, pl, Mode::Reference, false, false);
+            if (replay_m == UINT64_MAX || add_recovery_cost(replay_m, lb) >= best) continue;
+            const auto cand = add_recovery_cost(replay_m, prefill_from(goal, f_a));
+            if (cand < best) best = cand;
+        }
+        return best;
+    }
+
+    std::uint64_t component_loss(Component& group, std::span<const Handle> removed,
                                  std::span<const Handle> unavailable, Mode mode) {
-        const auto id = static_cast<std::uint32_t>(&group - components_.data());
+        const auto comp_id = static_cast<std::uint32_t>(&group - components_.data());
+        if (!group.has_targets) return 0;
         // Identical source sets prove zero degradation even if their absolute price is
         // unavailable. This proof is different from subtracting two saturated estimates.
-        if (!group.changed && (mode != Mode::Projected || !group.projected) &&
-            std::none_of(removed.begin(), removed.end(),
-                         [&](auto h) { return component(h) == id; }))
+        const bool has_removed_here =
+            mode != Mode::Reference && std::any_of(removed.begin(), removed.end(),
+                                                   [&](auto h) { return component(h) == comp_id; });
+        if (!group.changed && (mode != Mode::Projected || !group.projected) && !has_removed_here)
             return 0;
+
+        const bool has_unavail = !unavailable.empty();
+        if (mode != Mode::Reference) mark_removed(removed);
+        if (has_unavail) mark_unavail(unavailable);
+
+        if (++mod_epoch_ == 0) {
+            std::fill(node_mod_stamps_.begin(), node_mod_stamps_.end(), 0);
+            ++mod_epoch_;
+        }
+        modified_nodes_.clear();
+        const auto add_mod = [&](std::uint32_t node) {
+            if (node_mod_stamps_[node] == mod_epoch_) return;
+            node_mod_stamps_[node] = mod_epoch_;
+            modified_nodes_.push_back(node);
+        };
+        for (const auto node : group.changed_nodes) add_mod(node);
+        if (mode == Mode::Projected && group.projected) {
+            for (const auto node : projected_nodes_)
+                if (core_->node_component(node) == comp_id) add_mod(node);
+        }
+        if (mode != Mode::Reference) {
+            for (const auto h : removed) {
+                const auto node = core_->node_of(require(h));
+                if (core_->node_component(node) == comp_id) add_mod(node);
+            }
+        }
+        if (modified_nodes_.empty()) return 0;
+
+        std::sort(modified_nodes_.begin(), modified_nodes_.end(),
+                  [&](auto a, auto b) { return core_->node_begin(a) < core_->node_begin(b); });
+        modified_roots_.clear();
+        std::uint32_t covered_end = 0;
+        for (const auto node : modified_nodes_) {
+            const auto b = core_->node_begin(node);
+            if (b < covered_end) continue;
+            modified_roots_.push_back(node);
+            covered_end = core_->node_end(node);
+        }
+
+        const auto num_pl = placements_.size();
+        // Fast path for leaf-only probes before baseline initialization: avoids scanning the rest
+        // of the component (e.g. probing the deepest checkpoint of a 2048-node Host chain).
+        if (!group.baseline_ready && !has_unavail && !group.may_saturate &&
+            std::all_of(modified_roots_.begin(), modified_roots_.end(),
+                        [&](auto r) { return core_->first_child(r) == Core::none; })) {
+            std::uint64_t total = 0;
+            for (std::size_t p_idx = 0; p_idx < num_pl; ++p_idx) {
+                if (!component_has_placement(group, p_idx)) continue;
+                const auto pl = placements_[p_idx];
+                touched_handles_.clear();
+                for (const auto r : modified_roots_) {
+                    const auto [ref_local, _r] = node_costs(r, pl, Mode::Reference, false, false);
+                    const auto [cur_local, _c] =
+                        node_costs(r, pl, mode, mode != Mode::Reference, false);
+                    core_->visit_aliases(r, [&](RecoveryHandle id) {
+                        auto& e = entries_[id.index];
+                        if (!e.target || e.placement_idx != p_idx) return;
+                        const auto& goal = description(id);
+                        const auto before =
+                            e.ref_cost_valid
+                                ? e.ref_cost
+                                : leaf_cost_to(e, goal, r, pl, ref_local, Mode::Reference, false);
+                        const auto after =
+                            leaf_cost_to(e, goal, r, pl, cur_local, mode, mode != Mode::Reference);
+                        const auto delta = recovery_cost_increase(before, after);
+                        if (delta > 0) {
+                            e.scratch_value = delta;
+                            touched_handles_.push_back(id);
+                        }
+                    });
+                }
+                if (!touched_handles_.empty()) {
+                    total = add_recovery_cost(
+                        total, core_->aggregate(touched_handles_, [&](RecoveryHandle h) {
+                            return entries_[h.index].scratch_value;
+                        }));
+                }
+            }
+            return total;
+        }
+
+        ensure_component_baseline(comp_id);
+        if (group.has_unpriced_ref) return UINT64_MAX;
+
+        const bool use_pareto      = group.all_text && !group.may_saturate;
+        const auto subtree_has_mod = [&](std::uint32_t w) {
+            const auto b  = core_->node_begin(w);
+            const auto e  = core_->node_end(w);
+            const auto it = std::upper_bound(
+                modified_nodes_.begin(), modified_nodes_.end(), b,
+                [&](std::uint32_t val, std::uint32_t n) { return val < core_->node_begin(n); });
+            return it != modified_nodes_.end() && core_->node_begin(*it) < e;
+        };
+
         std::uint64_t total = 0;
-        for (auto placement : placements_)
-            total = add_recovery_cost(total, core_->aggregate(group.targets, [&](RecoveryHandle h) {
-                if (description(h).placement != placement) return std::uint64_t{0};
-                auto& entry       = entries_[h.index];
-                const auto cached = [&](std::optional<std::uint64_t>& value, Mode requested) {
-                    if (!value) value = cost_to(h, {}, {}, requested);
-                    return *value;
+        for (std::size_t p_idx = 0; p_idx < num_pl; ++p_idx) {
+            if (!component_has_placement(group, p_idx)) continue;
+            const auto pl = placements_[p_idx];
+            touched_handles_.clear();
+            for (const auto r : modified_roots_) {
+                pareto_.clear();
+                pareto_undo_.clear();
+                anc_chain_.clear();
+                // Strict ancestors of minimal root r are unmodified (identical Reference & Mode),
+                // differing from baseline only when unavailable is non-empty.
+                if (!has_unavail && use_pareto) {
+                    for (auto a = core_->parent_node(r); a != 0; a = core_->parent_node(a)) {
+                        anc_chain_.push_back(a);
+                        if (node_placements_[a * num_pl + p_idx].ref_dominates) break;
+                    }
+                    for (std::size_t k = anc_chain_.size(); k-- > 0;) {
+                        const auto a = anc_chain_[k];
+                        (void)push_pareto(core_->node_frontier(a),
+                                          node_placements_[a * num_pl + p_idx].ref_replay_ns, true,
+                                          false);
+                    }
+                } else {
+                    for (auto a = core_->parent_node(r); a != 0; a = core_->parent_node(a)) {
+                        anc_chain_.push_back(a);
+                    }
+                    for (std::size_t k = anc_chain_.size(); k-- > 0;) {
+                        const auto a = anc_chain_[k];
+                        const auto replay_m =
+                            has_unavail ? node_costs(a, pl, Mode::Reference, false, true).second
+                                        : node_placements_[a * num_pl + p_idx].ref_replay_ns;
+                        (void)push_pareto(core_->node_frontier(a), replay_m, use_pareto, false);
+                    }
+                }
+
+                // When unavailable is non-empty, compute Reference(unavailable) in subtree(r)
+                // first.
+                if (has_unavail) {
+                    dfs_stack_.clear();
+                    const auto enter_ref = [&](std::uint32_t w) {
+                        const auto f_w = core_->node_frontier(w);
+                        const auto [local_m, replay_m] =
+                            node_costs(w, pl, Mode::Reference, false, true);
+                        core_->visit_aliases(w, [&](RecoveryHandle id) {
+                            auto& e = entries_[id.index];
+                            if (!e.target || e.placement_idx != p_idx) return;
+                            e.scratch_value = target_cost_from_pareto(
+                                e, description(id), pl, local_m, Mode::Reference, false, true);
+                        });
+                        const auto undo_begin = static_cast<std::uint32_t>(pareto_undo_.size());
+                        const auto pushed     = push_pareto(f_w, replay_m, use_pareto, true);
+                        dfs_stack_.push_back({w, core_->first_child(w), undo_begin, pushed});
+                    };
+                    enter_ref(r);
+                    while (!dfs_stack_.empty()) {
+                        auto& top = dfs_stack_.back();
+                        if (top.next_child != Core::none) {
+                            const auto child = top.next_child;
+                            top.next_child   = core_->next_sibling(child);
+                            enter_ref(child);
+                        } else {
+                            if (top.pushed) pareto_.pop_back();
+                            while (pareto_undo_.size() > top.undo_begin) {
+                                pareto_.push_back(pareto_undo_.back());
+                                pareto_undo_.pop_back();
+                            }
+                            dfs_stack_.pop_back();
+                        }
+                    }
+                }
+
+                // Evaluate Mode(removed, unavailable) in subtree(r) with exact fixed-point pruning.
+                dfs_stack_.clear();
+                const bool check_rem = mode != Mode::Reference;
+                const auto enter_cur = [&](std::uint32_t w) {
+                    const auto f_w         = core_->node_frontier(w);
+                    const bool is_modified = node_mod_stamps_[w] == mod_epoch_;
+                    const auto& np         = node_placements_[w * num_pl + p_idx];
+                    std::uint64_t local_m  = np.ref_local_ns;
+                    std::uint64_t replay_m = np.ref_replay_ns;
+                    if (is_modified || has_unavail) {
+                        std::tie(local_m, replay_m) =
+                            node_costs(w, pl, mode, check_rem, has_unavail);
+                    }
+                    core_->visit_aliases(w, [&](RecoveryHandle id) {
+                        auto& e = entries_[id.index];
+                        if (!e.target || e.placement_idx != p_idx) return;
+                        const auto after  = target_cost_from_pareto(e, description(id), pl, local_m,
+                                                                    mode, check_rem, has_unavail);
+                        const auto before = has_unavail ? e.scratch_value : e.ref_cost;
+                        const auto delta  = recovery_cost_increase(before, after);
+                        if (delta > 0) {
+                            e.scratch_value = delta;
+                            touched_handles_.push_back(id);
+                        }
+                    });
+                    const auto undo_begin = static_cast<std::uint32_t>(pareto_undo_.size());
+                    const auto pushed     = push_pareto(f_w, replay_m, use_pareto, true);
+                    bool prune_children   = false;
+                    if (!has_unavail && use_pareto && !is_modified && np.ref_dominates &&
+                        pareto_.size() == 1 && pareto_[0].frontier == f_w &&
+                        pareto_[0].replay_ns == np.ref_replay_ns && !subtree_has_mod(w)) {
+                        prune_children = true;
+                    }
+                    dfs_stack_.push_back({w, prune_children ? Core::none : core_->first_child(w),
+                                          undo_begin, pushed});
                 };
-                const auto before = unavailable.empty()
-                                        ? cached(entry.reference_cost, Mode::Reference)
-                                        : cost_to(h, {}, unavailable, Mode::Reference);
-                const auto after  = mode == Mode::Current && removed.empty() && unavailable.empty()
-                                        ? cached(entry.current_cost, Mode::Current)
-                                        : cost_to(h, removed, unavailable, mode);
-                return recovery_cost_increase(before, after);
-            }));
+
+                enter_cur(r);
+                while (!dfs_stack_.empty()) {
+                    auto& top = dfs_stack_.back();
+                    if (top.next_child != Core::none) {
+                        const auto child = top.next_child;
+                        top.next_child   = core_->next_sibling(child);
+                        enter_cur(child);
+                    } else {
+                        if (top.pushed) pareto_.pop_back();
+                        while (pareto_undo_.size() > top.undo_begin) {
+                            pareto_.push_back(pareto_undo_.back());
+                            pareto_undo_.pop_back();
+                        }
+                        dfs_stack_.pop_back();
+                    }
+                }
+            }
+            if (!touched_handles_.empty()) {
+                total = add_recovery_cost(total,
+                                          core_->aggregate(touched_handles_, [&](RecoveryHandle h) {
+                                              return entries_[h.index].scratch_value;
+                                          }));
+            }
+        }
         return total;
     }
 
@@ -757,9 +1301,17 @@ private:
     std::vector<NativeSlot> native_slots_;
     std::vector<Component> components_;
     std::vector<PlacementId> placements_;
+    std::vector<NodePlacement> node_placements_;
     std::vector<std::uint64_t> component_stamps_;
-    std::vector<std::uint32_t> dirty_components_, projected_components_;
-    std::uint64_t component_epoch_ = 0;
+    std::vector<std::uint32_t> dirty_components_, projected_components_, projected_nodes_;
+    std::vector<std::uint32_t> node_mod_stamps_, modified_nodes_, modified_roots_, anc_chain_;
+    std::vector<RecoveryHandle> touched_handles_;
+    std::vector<DfsFrame> dfs_stack_;
+    std::vector<ParetoEntry> pareto_, pareto_undo_;
+    std::uint64_t component_epoch_       = 0;
+    mutable std::uint32_t removed_epoch_ = 0;
+    std::uint32_t unavail_epoch_         = 0;
+    std::uint32_t mod_epoch_             = 0;
     RecoveryCostSum baseline_sum_;
     std::uint64_t revision_ = 1, baseline_ = 0;
     std::size_t native_capacity_ = 0;

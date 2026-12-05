@@ -219,18 +219,24 @@ public:
                 if (part.version != group.version) {
                     const auto changes =
                         std::span<const Handle>(group.removed).subspan(part.observed_removed);
-                    if (!group.private_proof && part.dependencies &&
-                        *part.facts.loss != UINT64_MAX && part.prior_loss != UINT64_MAX &&
-                        group.loss != UINT64_MAX && !part.dependencies->intersects(changes)) {
+                    const bool loss_reusable =
+                        part.dependencies && part.facts.loss && *part.facts.loss != UINT64_MAX &&
+                        part.prior_loss != UINT64_MAX && group.loss != UINT64_MAX &&
+                        !part.dependencies->intersects(changes);
+                    if (loss_reusable && !group.private_proof) {
                         part.facts.loss =
                             add_recovery_cost(group.loss, *part.facts.loss - part.prior_loss);
                     } else {
                         auto removed = group.removed;
                         for (const auto h : part.additions)
                             if (!committed_[h.index]) removed.push_back(h);
+                        const auto reused_loss =
+                            loss_reusable ? std::optional<std::uint64_t>(add_recovery_cost(
+                                                group.loss, *part.facts.loss - part.prior_loss))
+                                          : std::nullopt;
                         part.facts = policy_.action_facts(session_, removed, cursor_, evaluation_);
-                        part.facts.loss = index_.loss(removed);
-                        if (!group.private_proof)
+                        part.facts.loss = reused_loss ? *reused_loss : index_.loss(removed);
+                        if (!loss_reusable)
                             part.dependencies = index_.dependencies(group.removed, part.additions);
                     }
                     part.prior_loss       = group.loss;

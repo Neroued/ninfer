@@ -197,6 +197,8 @@ public:
     [[nodiscard]] std::uint32_t occupied() const noexcept;
     [[nodiscard]] std::uint32_t device_occupied() const noexcept;
     [[nodiscard]] std::uint32_t host_occupied() const noexcept;
+
+    [[nodiscard]] std::uint64_t residency_revision() const noexcept { return residency_revision_; }
     [[nodiscard]] std::optional<StateId> reserve_destination(RecordReservation reservation,
                                                              std::uint32_t variant = 0);
     [[nodiscard]] std::optional<StateId> reserve_destination(std::uint32_t variant = 0);
@@ -329,6 +331,7 @@ private:
     std::uint32_t next_generation_    = 0;
     std::uint64_t next_content_epoch_ = 0;
     std::uint64_t next_transfer_id_   = 0;
+    std::uint64_t residency_revision_ = 0;
 };
 
 template <class Metadata>

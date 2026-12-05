@@ -31,6 +31,7 @@ void StateDirectory::ReadLease::reset() noexcept {
     auto& image = store->require(image_);
     if (!image.source_pins || image.content_epoch != epoch_) std::terminate();
     --image.source_pins;
+    ++store->residency_revision_;
     if (use_ == ContextUse::Request) store->release_request_reference(image_, memory_);
     store->retire_released_owner(image_);
 }
@@ -54,6 +55,7 @@ StateDirectory::ReadLease StateDirectory::read(StateId handle, ContextMemory mem
         object.source_pins == std::numeric_limits<std::uint32_t>::max())
         throw std::logic_error("StateImage is not readable as an immutable replica");
     ++object.source_pins;
+    ++residency_revision_;
     if (use == ContextUse::Request) retain_request_reference(handle, memory);
     return ReadLease(*this, handle, object.content_epoch, memory, use);
 }
@@ -422,6 +424,7 @@ void StateDirectory::complete_initialization(StateId handle) {
     if (object.content_epoch == 0) { object.content_epoch = next_epoch(); }
     object.role = StateRole::ActiveMutable;
     refresh_usage(object);
+    ++residency_revision_;
 }
 
 void StateDirectory::complete_conversion(const ReadLease& source, StateId destination) {
@@ -436,6 +439,7 @@ void StateDirectory::complete_conversion(const ReadLease& source, StateId destin
         throw std::logic_error("State conversion has no exclusive destination or current source");
     to.content_epoch = source.epoch_;
     to.role          = StateRole::ActiveMutable;
+    ++residency_revision_;
 }
 
 bool StateDirectory::valid(StateId handle) const noexcept {
@@ -527,6 +531,7 @@ void StateDirectory::retain_checkpoint_reference(StateId handle) {
     }
     ++object.checkpoint_references;
     object.release_pending = false;
+    ++residency_revision_;
 }
 
 bool StateDirectory::can_release_checkpoint_owner(StateId handle) const noexcept {
@@ -546,6 +551,7 @@ bool StateDirectory::release_checkpoint_owner(StateId handle) noexcept {
         }
         retire_released_owner(handle);
     }
+    ++residency_revision_;
     return true;
 }
 
@@ -599,6 +605,7 @@ void StateDirectory::make_mutable(StateId handle) {
     for (auto& part : object.parts) part.host.reset();
     object.role = StateRole::ActiveMutable;
     refresh_usage(object);
+    ++residency_revision_;
 }
 
 void StateDirectory::consume_checkpoint(StateId handle) {
@@ -613,6 +620,7 @@ void StateDirectory::consume_checkpoint(StateId handle) {
     for (auto& part : object.parts) part.host.reset();
     object.role = StateRole::ActiveMutable;
     refresh_usage(object);
+    ++residency_revision_;
 }
 
 bool StateDirectory::can_recover_exclusively(StateId image, std::uint32_t retired_checkpoints,
@@ -641,6 +649,7 @@ bool StateDirectory::drop_device_replica(StateId handle) noexcept {
         return false;
     for (auto& part : object.parts) part.device.reset();
     --device_images_;
+    ++residency_revision_;
     return true;
 }
 
@@ -653,6 +662,7 @@ bool StateDirectory::drop_host_replica(StateId handle) noexcept {
         return false;
     for (auto& part : object.parts) part.host.reset();
     --host_images_;
+    ++residency_revision_;
     return true;
 }
 
@@ -673,6 +683,7 @@ void StateDirectory::split_device_replica_identity(StateId source, StateId desti
     }
     to.content_epoch = from.content_epoch;
     refresh_usage(to);
+    ++residency_revision_;
 }
 
 void StateDirectory::freeze(StateId handle) {
@@ -683,6 +694,7 @@ void StateDirectory::freeze(StateId handle) {
     }
     object.role = StateRole::CheckpointImmutable;
     refresh_usage(object);
+    ++residency_revision_;
 }
 
 StateSelectors StateDirectory::begin_write(StateId source, StateId destination,
@@ -704,6 +716,7 @@ StateSelectors StateDirectory::begin_write(StateId source, StateId destination,
     destination_object.role               = StateRole::Writing;
     destination_object.write_source       = source;
     destination_object.content_epoch      = source_object.content_epoch;
+    ++residency_revision_;
     return result;
 }
 
@@ -726,6 +739,7 @@ void StateDirectory::complete_write(StateId source, StateId destination) {
     destination_object.write_source       = {};
     destination_object.role               = StateRole::ActiveMutable;
     destination_object.content_epoch      = next_epoch();
+    ++residency_revision_;
     retire_released_owner(source);
 }
 
@@ -741,6 +755,7 @@ void StateDirectory::abort_write(StateId source, StateId destination) {
     destination_object.write_source       = {};
     destination_object.role               = StateRole::ReservedDestination;
     destination_object.content_epoch      = 0;
+    ++residency_revision_;
     retire_released_owner(source);
 }
 
@@ -797,6 +812,7 @@ StateDirectory::reserve_device_to_host(StateId source, RecordReservation reserve
     ++host_images_;
     object.transfer_id        = id;
     object.destination_pinned = true;
+    ++residency_revision_;
     return transfer;
 }
 
@@ -834,6 +850,7 @@ StateDirectory::reserve_host_to_device(StateId source, StateId destination,
     to.transfer_id        = id;
     to.destination_pinned = true;
     to.content_epoch      = from.content_epoch;
+    ++residency_revision_;
     return transfer;
 }
 
@@ -866,6 +883,7 @@ void StateDirectory::publish_transfer(Transfer& transfer, bool keep_source_repli
     destination.destination_pinned = false;
     destination.transfer_id        = 0;
     refresh_usage(destination);
+    ++residency_revision_;
     consume(transfer);
     transfer.source_.reset();
 }
@@ -882,6 +900,7 @@ void StateDirectory::abort_transfer(Transfer& transfer) noexcept {
     destination.transfer_id        = 0;
     if (transfer.source_.image() != transfer.destination_) destination.content_epoch = 0;
     refresh_usage(destination);
+    ++residency_revision_;
     consume(transfer);
     transfer.source_.reset();
 }
@@ -901,6 +920,7 @@ bool StateDirectory::release(StateId handle) noexcept {
 
     objects_.vacate(handle.index);
     free_objects_[free_object_count_++] = handle.index;
+    ++residency_revision_;
     return true;
 }
 
@@ -970,6 +990,7 @@ std::optional<StateId> StateDirectory::allocate(std::uint32_t index, StateRole r
     if (!records.empty()) ++device_images_;
     for (auto& record : records)
         part(object, record.domain().rank).device.emplace(std::move(record));
+    ++residency_revision_;
     return StateId{index, object.generation};
 }
 
@@ -995,6 +1016,7 @@ StateDirectory::ReadLease StateDirectory::pin_binding(StateId image) {
         throw std::overflow_error("State binding pin count exhausted");
     }
     ++object.source_pins;
+    ++residency_revision_;
     return ReadLease(*this, image, object.content_epoch, ContextMemory::Device, ContextUse::Cache);
 }
 

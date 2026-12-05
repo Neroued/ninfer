@@ -44,6 +44,14 @@ class PrefixFingerprints {
 public:
     [[nodiscard]] PrefixKey key(std::uint32_t domain, const InputIdentityView&,
                                 std::uint32_t frontier) const;
+
+    [[nodiscard]] bool contains(std::uint32_t frontier) const noexcept {
+        return keys_.contains(frontier);
+    }
+
+    void seed(std::uint32_t frontier, std::array<std::uint64_t, 2> digest) const {
+        keys_.try_emplace(frontier, digest);
+    }
 private:
     mutable std::map<std::uint32_t, std::array<std::uint64_t, 2>> keys_;
 };
@@ -170,9 +178,7 @@ public:
     [[nodiscard]] std::vector<PrefixId> ancestors() const;
     [[nodiscard]] PrefixId endpoint(std::uint32_t frontier) const;
 
-    [[nodiscard]] PrefixKey key(std::uint32_t f) const {
-        return fingerprints_.key(domain_, input_, f);
-    }
+    [[nodiscard]] PrefixKey key(std::uint32_t f) const;
 private:
     [[nodiscard]] PrefixMatch match() const;
     const PrefixStore* store_ = nullptr;

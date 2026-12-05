@@ -64,11 +64,8 @@ ContextReleaseSet SessionImpl::footprint(std::span<const CheckpointHandle> input
     ContextReleaseSet result;
     for (const auto image : checkpoint_images(input)) result.append(directory.state_release(image));
     for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
-        for (const auto page : checkpoint_pages(input, pool)) {
-            const auto facts = directory.page_release(page);
-            result.records.insert(result.records.end(), facts.records.begin(), facts.records.end());
-            result.pages.push_back(page);
-        }
+        for (const auto page : checkpoint_pages(input, pool))
+            directory.append_page_release(page, result);
     }
     result.normalize();
     return result;
@@ -249,14 +246,27 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
     const context::RecordReleaseLookup removed;
     std::vector<CheckpointHandle> handles;
     std::vector<const detail::Snapshot*> snapshots;
-    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
-        const auto handle = p.checkpoints.handle(i);
-        if (!p.checkpoints.valid(handle)) continue;
-        if (!selected.empty() &&
-            std::find(selected.begin(), selected.end(), handle) == selected.end())
-            continue;
-        handles.push_back(handle);
-        snapshots.push_back(&p.checkpoints.at(handle).snapshot);
+    if (selected.empty()) {
+        for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
+            const auto handle = p.checkpoints.handle(i);
+            if (!p.checkpoints.valid(handle)) continue;
+            handles.push_back(handle);
+            snapshots.push_back(&p.checkpoints.at(handle).snapshot);
+        }
+    } else {
+        handles.reserve(selected.size());
+        for (const auto handle : selected) {
+            if (!p.checkpoints.valid(handle)) continue;
+            if (selected.size() > 1 &&
+                std::find(handles.begin(), handles.end(), handle) != handles.end())
+                continue;
+            handles.push_back(handle);
+        }
+        if (handles.size() > 1)
+            std::sort(handles.begin(), handles.end(),
+                      [](auto a, auto b) { return a.index < b.index; });
+        snapshots.reserve(handles.size());
+        for (const auto handle : handles) snapshots.push_back(&p.checkpoints.at(handle).snapshot);
     }
     auto restores = context::batch_restore_requirements(p.directory, snapshots, removed);
     std::vector<RecoveryPoint> result;

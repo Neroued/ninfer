@@ -24,10 +24,11 @@ struct PrefixKey {
 
 // Besides per-lane captures and execution: admission, service/relocation, and synchronous
 // current/projected views. Startup and Native use this same control-lifetime bound.
-inline constexpr std::size_t kRecoveryAuxiliaryViews        = 5;
-inline constexpr std::size_t kRecoveryWorkMetadataLimit     = 128;
-inline constexpr std::size_t kRecoveryEvaluationEntryLimit  = 256;
-inline constexpr std::size_t kRecoveryPricedDescriptorLimit = 112;
+inline constexpr std::size_t kRecoveryAuxiliaryViews           = 5;
+inline constexpr std::size_t kRecoveryWorkMetadataLimit        = 128;
+inline constexpr std::size_t kRecoveryEvaluationEntryLimit     = 320;
+inline constexpr std::size_t kRecoveryEvaluationPlacementLimit = 32;
+inline constexpr std::size_t kRecoveryPricedDescriptorLimit    = 112;
 
 struct RecoveryRestoreCost {
     PlacementId placement;
@@ -50,6 +51,12 @@ class RecoveryWork {
 public:
     virtual ~RecoveryWork()                                              = default;
     [[nodiscard]] virtual PrefillWork rebuild(std::uint32_t begin) const = 0;
+
+    // Non-empty iff rebuild(begin) equals make_prefill_work(begin, frontier - begin, 0, 0, *chunk)
+    // for every begin <= frontier (pure text with monotone chunk counts and zero vision work).
+    [[nodiscard]] virtual std::optional<std::uint32_t> text_chunk() const noexcept {
+        return std::nullopt;
+    }
 };
 
 struct RecoveryRestore {

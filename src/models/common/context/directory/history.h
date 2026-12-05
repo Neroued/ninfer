@@ -243,6 +243,8 @@ public:
 
     [[nodiscard]] std::uint32_t capacity() const noexcept;
     [[nodiscard]] std::uint32_t occupied() const noexcept;
+
+    [[nodiscard]] std::uint64_t residency_revision() const noexcept { return residency_revision_; }
     [[nodiscard]] bool owned(HistoryId history) const;
     [[nodiscard]] bool active(HistoryId history) const;
     [[nodiscard]] std::uint32_t retained_after(HistoryId history,
@@ -442,8 +444,9 @@ private:
     std::vector<Chunk*> free_chunks_;
     ReclaimableSlots<History> histories_;
     std::uint32_t initialized_     = 0;
-    std::uint32_t occupied_        = 0;
-    std::uint32_t next_generation_ = 1;
+    std::uint32_t occupied_           = 0;
+    std::uint32_t next_generation_    = 1;
+    std::uint64_t residency_revision_ = 0;
     friend class HistoryControl;
     void prepare_free_chunks(std::size_t count);
     void add_free_chunk(Chunk*) noexcept;

@@ -77,6 +77,7 @@ struct Fixture {
     std::vector<std::vector<int>> visible;
     Plane keys, values;
     bool mixed_union = false;
+    bool sub4_union  = false;
     std::vector<int> populated_pages, dirty_pages;
     KvCacheStorage storage;
     std::unique_ptr<EncodedVector> encoded_key, encoded_value;
@@ -199,6 +200,16 @@ struct Fixture {
                             const int ordinal =
                                 b == 1 ? (i < 384 ? i : 128 * (t % 4) + i) : 512 * (t % 8) + i;
                             g = (ends[b] - valid[b]) / 4 - 8192 + (ordinal * 4051 + 213) % 8192;
+                        } else if (sub4_union && C >= 8192) {
+                            // Exercise all four sub4 outcomes across 8-query groups:
+                            // (sub4,sub4), (sub4,fallback), (fallback,sub4), (fallback,fallback).
+                            const int kind = (b / 4 * 2 + t / 8) % 4, half = (t / 4) & 1;
+                            const bool fit = kind == 0 || (kind == 1 && half == 0) ||
+                                             (kind == 2 && half == 1);
+                            const int base    = half * 2048;
+                            const int ordinal = fit ? base + (i < 384 ? i : 128 * (t % 4) + i)
+                                                    : base + 512 * (t % 4) + i;
+                            g = (ordinal * 4051 + 213) % 8192;
                         }
                         ids[std::size_t(m) * 512 + i] = g;
                         groups[i]                     = g;

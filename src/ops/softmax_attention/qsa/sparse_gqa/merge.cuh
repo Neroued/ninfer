@@ -124,8 +124,7 @@ __global__ void sparse_gqa_merge_warp_kernel(SparseGqaKernelArguments<Geometry, 
     if (h >= a.query_heads) return;
     auto work = a.work(q);
     if constexpr (Union)
-        if (a.union_tiles[a.union_group(int(q - a.begin))].count != SparseGqaUnionTile::fallback)
-            work.splits = a.splits;
+        if (!a.union_is_fallback(int(q - a.begin))) work.splits = a.splits;
     if constexpr (Programmatic) pdl::wait_for_dependencies();
     if (a.direct_single && work.size && work.splits <= 1) return;
     if (!work.size) {

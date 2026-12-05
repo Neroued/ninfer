@@ -56,8 +56,7 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_split_d_kern
     const int head = a.group_head(group), first_head = head * Geometry::ratio;
     const int split = sparse_gqa_split(a, blockIdx.x, blockIdx.y);
     if constexpr (Fallback)
-        if (a.union_tiles[a.union_group(int(q - a.begin))].count != SparseGqaUnionTile::fallback)
-            return;
+        if (!a.union_is_fallback(int(q - a.begin))) return;
     const auto work = a.work(q);
     if (!work.size) {
         if (!a.numerator && split == 0)

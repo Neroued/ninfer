@@ -88,9 +88,10 @@ int verify(Fixture& f, const std::string& label, bool preserved = true,
 int run(DeviceContext& device, int t, int b, int history, bool padded = false, int cap = 512,
         float magnitude = 1, bool graph = false, KvCacheStorage storage = KvCacheStorage::BFloat16,
         int live_limit = std::numeric_limits<int>::max(), int query_heads = 24,
-        bool dense_rows = false, int kv_heads = 0) {
+        bool dense_rows = false, int kv_heads = 0, bool sub4_union = false) {
     Fixture f(t, b, history, padded, storage, false, query_heads, kv_heads);
     f.dense_rows     = dense_rows;
+    f.sub4_union     = sub4_union;
     f.live_limit     = live_limit;
     const auto bytes = ops::qsa_sparse_gqa_workspace_capacity_bytes(
         storage, f.q_heads, f.kv_heads, f.bucket, b, t, t,
@@ -1326,6 +1327,19 @@ int main(int argc, char** argv) {
                                      storage, 1, 16, false, 2);
                       },
                       {{"format", kv_cache_storage_name(storage)}});
+        if (storage == KvCacheStorage::BFloat16) {
+            for (const auto [tokens, batch, graph] :
+                 {std::tuple{16, 8, true}, std::tuple{512, 1, false}})
+                suite.add(
+                    label + "/sub4_union/t" + std::to_string(tokens) + "/b" + std::to_string(batch),
+                    [=] {
+                        return run(cuda_environment().context, tokens, batch, 33024, false, 512,
+                                   1.F, graph, storage, tokens, 16, true, 2, true);
+                    },
+                    {{"format", kv_cache_storage_name(storage)},
+                     {"execution", graph ? "graph" : "eager"},
+                     {"suite", "union"}});
+        }
         for (auto bucket :
              {ContextBucket::K2, ContextBucket::K64, ContextBucket::K256, ContextBucket::M1})
             suite.add(label + "/mixed_union/" + std::string(ops::context_bucket_name(bucket)),

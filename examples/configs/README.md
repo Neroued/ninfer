@@ -8,7 +8,7 @@ in the [weight table](../../README.md#get-weights). Flash Next and GLM require e
 
 | Configuration | Hardware | Per-request context limit | Active requests | Speculation |
 |---|---|---:|---:|---|
-| [Qwen4-35B-A3B](rtx5090-qwen4-35b-a3b.toml) | RTX 5090 | 262,144 | 8 | MTP3 |
+| [Qwen4-35B-A3B](rtx5090-qwen4-35b-a3b.toml) | RTX 5090 | 262,144 | 8 | DFlash2 (7) |
 | [Qwen3.6-35B-A3B](rtx5090-qwen3_6-35b-a3b.toml) | RTX 5090 | 262,144 | 8 | MTP3 |
 | [Qwen3.8-27B NVFP4](rtx5090-qwen3_8-27b-nvfp4.toml) | RTX 5090 | 240,000 | 2 | MTP3 |
 | [Qwen3.8-27B groupwise](rtx5090-qwen3_8-27b-groupwise.toml) | RTX 5090 | 262,144 | 2 | MTP3 |
@@ -30,8 +30,10 @@ as a ceiling across mixed workloads. `ninfer` defaults to `fixed` for these exam
 `--spec-length-policy adaptive` to enable the same policy in the CLI.
 
 The Qwen4-35B-A3B example uses `ple_placement = "auto"`, which places its 10M-row NF4 PLE table
-(~10.7 GiB) in Host RAM while keeping Text, Vision, MTP, and the optimized Q4 proposal head
-(~20.5 GiB total) resident in RTX 5090 VRAM with zero MoE expert CPU offload.
+(~10.7 GiB) in Host RAM while keeping Text, Vision, and causal DFlash2 (`proposal_head = "full"`,
+sharing the FP8 Main head, ~20.2 GiB total) resident in RTX 5090 VRAM with zero MoE expert CPU
+offload. Native MTP (`backend = "mtp"`, `draft_tokens = 3`, `proposal_head = "optimized"`) is also
+supported with the same artifact.
 
 The Inkling-2-Mini example uses `swa_kv_dtype = "bf16"` and `proposal_head = "full"`; set
 `swa_kv_dtype = "fp8"` when targeting higher concurrency (`C=16..32`) on one RTX 5090.

@@ -219,7 +219,7 @@ Select a backend at startup; its weights must be present in the artifact:
 |---|---|---|
 | `mtp` | All supported models with MTP weights | 1..5 |
 | `dflash` | Qwen3.6-35B-A3B with DFlash companion weights | 1..15 |
-| `dflash2` | Qwen3.8-27B or GLM-5.3-Flash with DFlash2 companion weights | 1..15 |
+| `dflash2` | Qwen4-35B-A3B, Qwen3.8-27B, or GLM-5.3-Flash with DFlash2 companion weights | 1..15 |
 | `dspark` | Inkling-2-Mini with DSpark weights | 1..7 (default 7) |
 
 ```bash

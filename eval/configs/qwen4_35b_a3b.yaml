@@ -34,8 +34,8 @@ targets:
 suites:
   # Daily-config high-concurrency quick check:
   # --vision --vision-memory-budget 1GiB --kv-dtype fp8 --linear-state-dtype fp32
-  # --ple-placement auto --max-context 262144 --context-capacity auto --memory-headroom 512MiB
-  # --prefill-chunk 4096 --cuda-graph --spec mtp --draft-tokens 3 --proposal-head optimized
+  # --ple-placement auto --max-context 262144 --context-capacity auto --memory-headroom 1GiB
+  # --prefill-chunk 4096 --cuda-graph --spec dflash2 --draft-tokens 7 --proposal-head full
   # --max-concurrency 16 --max-pending-requests 16 --pending-timeout 86400s
   gpqa_quick:
     jobs:
@@ -62,9 +62,9 @@ suites:
 
   # Stage A (text reasoning + instruction):
   # --no-vision --kv-dtype fp8 --linear-state-dtype fp32 --ple-placement auto
-  # --max-context 262144 --context-capacity auto --memory-headroom 512MiB
+  # --max-context 262144 --context-capacity auto --memory-headroom 1GiB
   # --prefill-chunk 4096 --cuda-graph --thinking-budget 131072
-  # --spec mtp --draft-tokens 3 --proposal-head optimized
+  # --spec dflash2 --draft-tokens 7 --proposal-head full
   # --max-concurrency 16 --max-pending-requests 16 --pending-timeout 86400s
   text_full:
     jobs:
@@ -108,13 +108,14 @@ suites:
         repeats: 1
         generation:
           <<: *official_thinking_seeded
-          max_tokens: 65536
+          max_tokens: 163840
         backend_args: *backend
 
   # Stage B (multimodal vision):
   # --vision --vision-memory-budget 1GiB --kv-dtype fp8 --linear-state-dtype fp32
-  # --ple-placement auto --max-context 163840 --context-capacity auto --memory-headroom 512MiB
-  # --prefill-chunk 4096 --cuda-graph --spec mtp --draft-tokens 3 --proposal-head optimized
+  # --ple-placement auto --max-context 163840 --context-capacity auto --memory-headroom 1GiB
+  # --prefill-chunk 4096 --cuda-graph --thinking-budget 98304
+  # --spec dflash2 --draft-tokens 7 --proposal-head full
   # --max-concurrency 8 --max-pending-requests 8 --pending-timeout 86400s
   multimodal_full:
     jobs:
@@ -125,7 +126,7 @@ suites:
         repeats: 1
         generation: &official_vision
           <<: *official_thinking_seeded
-          max_tokens: 98304
+          max_tokens: 131072
         backend_args:
           <<: *backend
           dataset_args:
@@ -150,8 +151,9 @@ suites:
 
   # Stage C (long-context 262K-524K):
   # --no-vision --kv-dtype fp8 --linear-state-dtype fp32 --ple-placement auto
-  # --max-context 589824 --context-capacity auto --memory-headroom 256MiB
-  # --prefill-chunk 4096 --cuda-graph --no-prefix-reuse --spec none
+  # --max-context 589824 --context-capacity auto --memory-headroom 1GiB
+  # --prefill-chunk 4096 --cuda-graph --no-prefix-reuse --thinking-budget 49152
+  # --spec dflash2 --draft-tokens 7 --proposal-head full
   # --max-concurrency 1 --max-pending-requests 4 --pending-timeout 86400s
   long_context:
     jobs:

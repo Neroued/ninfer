@@ -14,7 +14,7 @@ resources required by that capacity; decode batches use the requests currently r
 |---|---|---|---|
 | Qwen3.6-27B / Qwen3.8-27B | Qwen3.5 Dense | RTX 5090 | MTP; DFlash2 for Qwen3.8-27B with companion weights |
 | Qwen3.6-35B-A3B | Qwen3.5 MoE | RTX 5090, resident or CPU expert offload | MTP or DFlash with companion weights |
-| Qwen4-35B-A3B | Qwen4 MoE | RTX 5090 (resident experts, Host RAM PLE) | MTP |
+| Qwen4-35B-A3B | Qwen4 MoE | RTX 5090 (resident experts, Host RAM PLE) | MTP or DFlash2 |
 | Qwen3.8-Flash-Next | Qwen4 (legacy Qwen4Exp) | RTX 5090 with CPU expert offload; one or two Sparks | MTP |
 | GLM-5.3-Flash | GLM5Next | Two Sparks | MTP or DFlash2 with companion weights |
 | Inkling-2-Mini | Inkling2 | RTX 5090 | DSpark |
@@ -81,9 +81,12 @@ and component resources. These official downloads are available:
 | Qwen3.8-Flash-Next | Mixed NVFP4/Q8/NF4 | `qwen3_8_flash_next.ninfer` + 3 parts | [Qwen3.8-Flash-Next](https://huggingface.co/neroued/Qwen3.8-Flash-Next-NInfer) |
 | GLM-5.3-Flash | Mixed NVFP4/Q8 | `glm5_3_flash.ninfer` + 5 parts | [GLM-5.3-Flash](https://huggingface.co/neroued/GLM-5.3-Flash-NInfer) |
 | Inkling-2-Mini | Native NVFP4_MUL/MXFP8 | `inkling2_mini.ninfer` | [Inkling-2-Mini](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) |
-| Qwen4-35B-A3B | Calibrated NVFP4/FP8/NF4 PLE | `qwen4_35b_a3b.ninfer` | [Conversion guide](docs/weight-conversion.md#qwen4-35b-a3b) |
+| Qwen4-35B-A3B | Calibrated NVFP4/FP8/NF4 PLE | `qwen4_35b_a3b.ninfer` | [Qwen4-35B-A3B](https://huggingface.co/neroued/Qwen4-35B-A3B-NInfer) |
 
 ```bash
+hf download neroued/Qwen4-35B-A3B-NInfer \
+  qwen4_35b_a3b.ninfer --local-dir models
+
 hf download neroued/Qwen3.8-27B-nvfp4-NInfer \
   qwen3_8_27b_nvfp4.ninfer --local-dir models
 
@@ -229,6 +232,19 @@ linked from each model below.
 | [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#single-request-speculative-decode) `nvfp4` | 11,191.5 tok/s | 2,510.6 tok/s | 252.2 tok/s |
 | [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `groupwise-int` | 3,331.9 tok/s | 2,139.4 tok/s | 214.7 tok/s |
 | [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `nvfp4` | 12,819.1 tok/s | 4,016.4 tok/s | 231.7 tok/s |
+
+#### Qwen4-35B-A3B (DFlash2 K=7)
+
+[Measured December 5, 2026](docs/performance/qwen4-35b-a3b.md): calibrated W4A4 NVFP4 routed MoE
+experts, row-scaled FP8 projections/head, Host RAM NF4 PLE (zero MoE offload), FP8 KV, adaptive
+DFlash2 `K=7` (full FP8 head), CUDA Graphs, and a 4,096-token prefill chunk. Structured JSONL decode
+saturation (`8,192`-token budget) scales from **1,288.6 tok/s at C=1** to **9,197.5 tok/s at C=32**
+(79.3%–92.1% acceptance, 7.14× scaling, `24.54 ms/step` at C=32), while C++ copy-edit saturation
+scales from **860.3 tok/s at C=1** to **6,210.5 tok/s at C=32** (7.22× scaling). Single-request Long
+NIAH prefill reaches **45,728.4 tok/s** at 7,691 tokens and **34,914.5 tok/s** at 260,107 tokens
+(**7.48 s** TTFT), with DFlash2 decode reaching **518.1–1,210.1 tok/s** (1.62×–3.66× over MTP0). On
+the 75-request fixed corpus, serving throughput scales from **661.5 tok/s at C=1** (859.0 tok/s
+Code, 993.7 tok/s Structured) to **1,993.6 tok/s at C=8** (2.97× makespan speedup).
 
 #### Inkling-2-Mini (DSpark K=7)
 

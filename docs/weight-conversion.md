@@ -44,7 +44,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
 | `qwen3_8_flash_next` | Q8 main projections, NVIDIA NVFP4 experts, block-FP8 MTP experts, NF4 PLE, BF16 auxiliary projections/Vision | `nvidia` |
-| `qwen4_35b_a3b` / `qwen4_35b_a3b_a16` | Calibrated NVFP4 routed experts (`AllowA4` / `A16Only`), row-scaled FP8 linear/shared/vocabulary, NF4 PLE, Q4/Q5/Q6/Q8 Vision, Q4 full-vocab proposal head | None (BF16 primary source; offline W4A4 activation calibration optional via `qwen4_35b_a3b_a16` → calibrate) |
+| `qwen4_35b_a3b` / `qwen4_35b_a3b_a16` | Calibrated NVFP4 routed experts (`AllowA4` / `A16Only`), row-scaled FP8 linear/shared/vocabulary, NF4 PLE, Q4/Q5/Q6/Q8 Vision, Q4 full-vocab proposal head, optional Q8/BF16 DFlash2 | Optional DFlash2 companion (`--dflash-model`); offline W4A4 activation calibration via `qwen4_35b_a3b_a16` → calibrate |
 | `glm5next` | NVIDIA NVFP4 Main experts/dense MLP, Q8 KDA and MLA output/shared projections, block-FP8 MTP experts; BF16 Main head, embedding and Vision | None; NVIDIA checkpoint is the primary source |
 | `glm5next_fp4_local` | Native multiplier NVFP4/CSF, MXFP8 and block-FP8 with FP32 scales; retained floating-point parameters | None; NVIDIA FP4 Local checkpoint is the primary source |
 | `inkling2` | Native `nvfp4_mul` (layers 0–19) and `mxfp8` (layers 20–23) routed MoE experts; BF16/FP32 backbone, PE-Lang Vision and 3-layer DSpark | None (`mtp.safetensors` from `--model` or `--source dspark=PATH`) |
@@ -107,14 +107,16 @@ See the [Qwen4 architecture reference](maintainer/qwen4_exp-model.md) for its re
 ### Qwen4-35B-A3B
 
 The unified Qwen4 adapter converts `Qwen/Qwen4-35B-A3B` directly from the BF16 Hugging Face
-checkpoint into a single ~31.5 GiB v3 artifact containing Text, Vision, native 1-layer MTP, and the
-optimized full-vocabulary Q4 proposal head:
+checkpoint into a single ~31.9 GiB v3 artifact containing Text, Vision, native 1-layer MTP, the
+optimized full-vocabulary Q4 proposal head, and optionally the 5-layer causal sliding-window
+DFlash2 companion (`RadixArk/Qwen4-35B-A3B-Dflash2`):
 
 ```bash
 python3 -m tools.convert \
   --model /path/to/Qwen4-35B-A3B \
+  --dflash-model /path/to/Qwen4-35B-A3B-Dflash2 \
   --recipe qwen4_35b_a3b_a16 \
-  --components text,vision,mtp \
+  --components text,vision,mtp,dflash2 \
   --proposal \
   --name Qwen4-35B-A3B \
   --out models/qwen4_35b_a3b.ninfer
@@ -126,9 +128,12 @@ with `AllowA4` for Blackwell W4A4 execution once offline activation calibration 
 projections, shared experts, token embedding, and the Main output head use row-scaled FP8
 (`fp8_e4m3fn_row_bf16`); the 10M-row n-gram PLE table uses paged NF4 (`nf4_g16_e4m3fn`, ~10.7 GiB in
 Host RAM); `--proposal` adds an extra full-vocabulary Q4 A16 draft head without modifying the FP8
-Main head. The adapter defaults to the maintained [`qwen4.jinja`](../tools/chat_templates/qwen4.jinja)
-chat template. See the [Qwen4 architecture reference](maintainer/qwen4_exp-model.md) for layout and
-placement details.
+Main head. When `--dflash-model` and `dflash2` are included, the 5-layer causal sliding-window draft
+model is stored in mixed `q8_g32_fp16` (attention/MLP projections, ~410 MiB total) and BF16/FP32,
+sharing the Main token embedding and FP8 output head (`--spec dflash2 --draft-tokens 7
+--proposal-head full`). The adapter defaults to the maintained
+[`qwen4.jinja`](../tools/chat_templates/qwen4.jinja) chat template. See the
+[Qwen4 architecture reference](maintainer/qwen4_exp-model.md) for layout and placement details.
 
 ### GLM-5.3-Flash
 

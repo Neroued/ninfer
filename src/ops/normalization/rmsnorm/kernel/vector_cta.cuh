@@ -12,7 +12,7 @@ struct alignas(Words * sizeof(unsigned)) NormVector {
     unsigned words[Words];
 };
 
-// Implements: include/ninfer/ops/rmsnorm.h. Match: RTX 5090, aligned fixed-width rows.
+// Implements: include/ninfer/ops/rmsnorm.h. Match: aligned fixed-width rows.
 // A whole row remains in packed BF16 registers across the FP32 reduction. The vector width
 // is an alignment requirement owned by the selector, not a restriction on the public Op.
 template <Epilogue Kind, int D, int Block, int Words, bool SaveInverse = false>

@@ -322,7 +322,13 @@ void launch_fp8_d2048(const Tensor& ids, const Weight& table, Tensor& out, cudaS
 EmbeddingLaunch select_fp8(const Tensor& out) {
     if (out.ne[0] == kernels::kEmbedGatherFp8D2048) {
         if (!common::operand::aligned(out.data, 16)) return launch_fp8_d2048<1, false>;
+#if NINFER_TARGET_SPARK
+        const auto tokens = out.ne[1];
+        if (tokens <= 32 || tokens >= 512) return launch_fp8_d2048<2, true>;
+        return launch_fp8_d2048<1, true>;
+#else
         return out.ne[1] <= 8 ? launch_fp8_d2048<2, true> : launch_fp8_d2048<1, true>;
+#endif
     }
     return out.ne[1] <= 176 ? launch_fp8<10> : launch_fp8<5>;
 }

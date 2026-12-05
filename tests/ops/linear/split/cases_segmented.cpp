@@ -8,8 +8,8 @@
 
 namespace ninfer::test::linear_split {
 
-#if NINFER_TARGET_RTX5090
 namespace {
+#if NINFER_TARGET_RTX5090
 
 Profile inkling_split_profile(int parent_rows, int suffix_begin, std::vector<int> outputs) {
     std::vector<Region> regions;
@@ -52,6 +52,8 @@ void add_inkling_split(Suite& suite, int rows, std::vector<int> outputs,
             if (t > 0) tokens.insert(t);
     add_inkling_split(suite, inkling_split_profile(rows, 0, std::move(outputs)), tokens);
 }
+
+#endif
 
 Profile qwen4_fp8_split_profile(int parent_rows, std::vector<int> outputs,
                                 Binding binding = Binding::Direct) {
@@ -123,16 +125,14 @@ void add_qwen4_fp8_split(Suite& suite, const Profile& profile, std::initializer_
 
 
 } // namespace
-#endif
 
 void add_segmented_cases(Suite& suite) {
-#if NINFER_TARGET_RTX5090
     add_qwen4_fp8_split(suite, qwen4_fp8_split_profile(9856, {512, 512, 128, 4096, 4096, 512}),
                         {8, 16, 32, 40, 64, 128, 192, 256, 320, 4096},
-                        {22, 23, 48, 64, 96, 128, 256, 448, 640, 4096}, 65, 640);
+                        {22, 23, 32, 33, 48, 64, 96, 128, 256, 448, 640, 4096}, 65, 640);
     add_qwen4_fp8_split(suite, qwen4_fp8_split_profile(1152, {512, 512, 128}),
                         {2, 32, 48, 64, 80, 128, 192, 448, 640, 896, 1792, 4096},
-                        {64, 65, 96, 256, 576, 960, 1280, 2560, 4096, 4609}, 4609, 1280);
+                        {16, 17, 64, 65, 96, 256, 576, 960, 1280, 2560, 4096, 4609}, 4609, 1280);
     add_profile(suite, qwen4_fp8_split_profile(9856, {512, 512, 128}, Binding::ProjectionInputs),
                 {{.t = 2, .full_rows = true},
                  {.t       = 1280,
@@ -141,8 +141,9 @@ void add_segmented_cases(Suite& suite) {
                   .columns = Columns::HeadBoundaries}});
     add_qwen4_fp8_split(suite, qwen4_fp8_split_profile(12288, {8192, 4096}),
                         {8, 16, 24, 32, 40, 64, 96, 128, 192, 256, 448, 4096},
-                        {16, 17, 32, 64, 96, 128, 192, 256, 384, 640, 960, 1024, 2816, 4096}, 1024,
-                        960);
+                        {16, 17, 32, 33, 64, 96, 128, 192, 256, 384, 640, 960, 1024, 2816, 4096},
+                        1024, 960);
+#if NINFER_TARGET_RTX5090
     add_inkling_split(suite, 8576, {1024, 1024, 3072, 3072, 384},
                       {1, 16, 64, 96, 128, 160, 240, 320, 336, 400, 512});
     add_inkling_split(suite, 6528, {3072, 3072, 384},

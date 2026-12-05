@@ -429,14 +429,15 @@ void add_gated_rmsnorm_cases(ninfer::test::OpSuite& suite) {
         add(Gate::Sigmoid, ("D128/H24 pattern" + std::to_string(int(pattern))).c_str(),
             {{128, 24, 6, 8}, 7000U, 4.F, false, true, pattern});
     for (Gate kind : {Gate::Silu, Gate::Sigmoid}) {
-#if NINFER_TARGET_RTX5090
-        for (int tokens : {1, 24, 25, 64})
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
+        constexpr int first_a8 = NINFER_TARGET_SPARK ? 33 : 25;
+        for (int tokens : {1, first_a8 - 1, first_a8, 64})
             suite.add(std::string("gated_rmsnorm_linear/") + gate_name(kind) + "/fp8_n2048_h32/t" +
                           std::to_string(tokens),
                       [=] {
                           return gated_linear_fp8_case(kind, 2048, 32, tokens,
                                                        ops::LinearPolicy::AllowA8, false,
-                                                       tokens == 25);
+                                                       tokens == first_a8);
                       });
         suite.add(std::string("gated_rmsnorm_linear/") + gate_name(kind) + "/fp8_n2048_h32/a16",
                   [=] {
@@ -445,8 +446,9 @@ void add_gated_rmsnorm_cases(ninfer::test::OpSuite& suite) {
         suite.add(std::string("gated_rmsnorm_linear/") + gate_name(kind) +
                       "/fp8_n2048_h32/subnormal",
                   [=] {
-                      return gated_linear_fp8_case(kind, 2048, 32, 32, ops::LinearPolicy::AllowA8,
-                                                   true);
+                      const int tokens = NINFER_TARGET_SPARK ? first_a8 : 32;
+                      return gated_linear_fp8_case(kind, 2048, 32, tokens,
+                                                   ops::LinearPolicy::AllowA8, true);
                   });
 #endif
         suite.add(std::string("gated_rmsnorm_linear/") + gate_name(kind) + "/fp8_n5120_h48/t32",

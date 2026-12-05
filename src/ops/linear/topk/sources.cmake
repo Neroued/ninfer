@@ -13,16 +13,14 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/q8/shapes/n248320_k5120/sliced.cu"
 )
 
-if(NINFER_TARGET STREQUAL "rtx5090")
-  target_sources(ninfer_ops PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n248320_k2048/mma.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n248320_k2048/sliced.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/q4/shapes/n248320_k2048/mma.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/q4/shapes/n248320_k2048/sliced.cu")
-  target_sources(ninfer_ops_non_rdc PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n248320_k2048/large.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/q4/shapes/n248320_k2048/large.cu")
-endif()
+target_sources(ninfer_ops PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n248320_k2048/mma.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n248320_k2048/sliced.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/q4/shapes/n248320_k2048/mma.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/q4/shapes/n248320_k2048/sliced.cu")
+target_sources(ninfer_ops_non_rdc PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n248320_k2048/large.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/q4/shapes/n248320_k2048/large.cu")
 
 if(NINFER_TARGET STREQUAL "dgx_spark")
   target_sources(ninfer_ops_non_rdc PRIVATE

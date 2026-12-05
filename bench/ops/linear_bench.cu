@@ -554,7 +554,18 @@ std::string join_labels(const std::vector<std::string>& labels) {
 
 double registered_tensor_peak_tflops(const BenchPoint& point, const char*& profile,
                                      [[maybe_unused]] std::size_t workspace_bytes) {
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_SPARK
+    const bool fp8_gemv = point.qtype == QType::FP8_E4M3FN_ROW_BF16 && point.t == 1 &&
+                          ((point.n == 2048 && (point.k == 2048 || point.k == 4096)) ||
+                           (point.n == 248320 && point.k == 2048));
+    const bool q4_simt =
+        point.qtype == QType::Q4_G64_FP16 && point.n == 248320 && point.k == 2048 && point.t <= 4;
+    if (fp8_gemv || q4_simt ||
+        (point.qtype == QType::BF16 && point.n == 10240 && point.k == 2048 && point.t == 1)) {
+        profile = "";
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+#endif
     if (point.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         ((point.n == 2048 && (point.k == 2048 || point.k == 4096) && point.t > 1) ||
          (point.n == 248320 && point.k == 2048))) {
@@ -565,13 +576,13 @@ double registered_tensor_peak_tflops(const BenchPoint& point, const char*& profi
         profile = "BF16_F32ACC";
         return bench::kRoofline.bf16_f32_tflops;
     }
-    if (point.k == 2048 && point.t > 1 &&
-        ((point.qtype == QType::Q4_G64_FP16 && point.n == 248320) ||
-         (point.qtype == QType::BF16 && point.n == 10240))) {
+    if (point.k == 2048 && ((point.qtype == QType::Q4_G64_FP16 && point.n == 248320 &&
+                             point.t > (NINFER_TARGET_SPARK ? 4 : 1)) ||
+                            (point.qtype == QType::BF16 && point.n == 10240 && point.t > 1) ||
+                            (point.qtype == QType::BF16 && point.n == 256))) {
         profile = "BF16_F32ACC";
         return bench::kRoofline.bf16_f32_tflops;
     }
-#endif
     if (point.qtype == QType::MXFP8) {
         const auto compute =
             ops::detail::select_mxfp8_linear_route(point.n, point.k, point.t, point.policy).compute;

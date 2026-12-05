@@ -20,7 +20,7 @@ constexpr Invocation graph(std::int32_t t) {
     return {t, CallForm::Policy, ninfer::ops::LinearPolicy::A16Only, true};
 }
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
 auto padded_head(std::int32_t n, std::int32_t k, std::uint32_t seed) {
     auto packed     = make_q4_g64_fp16_weight(n, k + 128, seed);
     packed.geometry = {};
@@ -30,14 +30,15 @@ auto padded_head(std::int32_t n, std::int32_t k, std::uint32_t seed) {
 #endif
 
 void q4_a16_conformance(Suite& suite) {
-#if NINFER_TARGET_RTX5090
-    const std::array proposal{
-        a16(1),   a16(2),   a16(4),   a16(5),    a16(8),    a16(9),    a16(16),  a16(17),  a16(32),
-        a16(33),  a16(48),  a16(49),  a16(64),   a16(65),   a16(96),   a16(97),  a16(128), a16(129),
-        a16(161), graph(192), a16(256), a16(257), a16(512), a16(1024), a16(2048), a16(4096), graph(17)};
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
+    const std::array proposal{a16(1),   a16(2),    a16(3),    a16(4),     a16(5),   a16(7),
+                              a16(8),   a16(9),    a16(16),   a16(17),    a16(32),  a16(33),
+                              a16(48),  a16(49),   a16(64),   a16(65),    a16(96),  a16(97),
+                              a16(128), a16(129),  a16(161),  graph(192), a16(256), a16(257),
+                              a16(512), a16(1024), a16(2048), a16(4096),  graph(17)};
     add_shape(suite, QType::Q4_G64_FP16, ActivationRecipe::Hashed, make_q4_g64_fp16_weight,
               {248320, 2048, 149U, Comparison::Sampled, false, proposal});
-    const std::array padded_proposal{a16(1), graph(4), a16(8), a16(24), a16(48)};
+    const std::array padded_proposal{a16(1), a16(3), graph(4), a16(8), a16(24), a16(48)};
     add_shape(
         suite, QType::Q4_G64_FP16, ActivationRecipe::Hashed, padded_head,
         {248320, 2048, 151U, Comparison::Sampled, true, padded_proposal, ActivationPattern::KTail});

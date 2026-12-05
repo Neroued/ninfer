@@ -717,6 +717,7 @@ void run_bf16(Suite& suite) {
                                 {1, 24, 48, 64, 128, 192, 256, 320, 448, 576, 896, 1152, 2632});
 #endif
 #if NINFER_TARGET_SPARK
+    run_bf16_projection(suite, 10240, 2048, 433U);
     run_dflash_bf16_projections(suite);
     run_bf16_extensions(suite);
 #endif

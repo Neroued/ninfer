@@ -25,7 +25,7 @@ Options parse(int argc, char** argv) {
         const std::string_view flag(argv[i]);
         if (flag == "--help") {
             std::cout
-                << "usage: ninfer_rmsnorm_pack_tail_bench [--hidden 2304|4096|5120] [--epsilon E]\n"
+                << "usage: ninfer_rmsnorm_pack_tail_bench [--hidden 2048|2304|4096|5120] [--epsilon E]\n"
                    "  --widths W,... (2..16) --batches B,... (B>=1)\n"
                    "  --calls N (1..64): repeated read-only inputs, warm cache only\n"
                 << "  " << kConditionUs << " us of GPU activity precedes each timed sample\n";
@@ -34,7 +34,7 @@ Options parse(int argc, char** argv) {
         }
         const auto value = m::take(argc, argv, i);
         if (flag == "--hidden")
-            o.hidden = m::integer(value, 2304, 5120);
+            o.hidden = m::integer(value, 2048, 5120);
         else if (flag == "--calls")
             o.calls = m::integer(value, 1, 64);
         else if (flag == "--epsilon") {
@@ -49,8 +49,8 @@ Options parse(int argc, char** argv) {
         else if (!m::parse(o.timing, flag, value))
             throw std::invalid_argument("unknown flag: " + std::string(flag));
     }
-    if (o.hidden != 2304 && o.hidden != 4096 && o.hidden != 5120)
-        throw std::invalid_argument("hidden: 2304|4096|5120");
+    if (o.hidden != 2048 && o.hidden != 2304 && o.hidden != 4096 && o.hidden != 5120)
+        throw std::invalid_argument("hidden: 2048|2304|4096|5120");
     if (o.timing.profile && o.widths.size() * o.batches.size() != 1)
         throw std::invalid_argument("profile requires one extent");
     if (o.calls > 1 && o.timing.cache != "warm")

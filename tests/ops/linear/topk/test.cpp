@@ -469,9 +469,11 @@ int run_profile(const Profile& profile, DeviceBuffer& hidden, const std::vector<
     return failures;
 }
 
-#if NINFER_TARGET_RTX5090
-constexpr int kFull2048Width = 2048;
-constexpr std::array kFull2048Columns{1, 7, 14, 16, 24, 28, 56, 80, 112, 128, 129, 256, 260, 300};
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
+constexpr int kFull2048Width        = 2048;
+constexpr int kFull2048GraphColumns = 2051;
+constexpr std::array kFull2048Columns{
+    1, 7, 14, 16, 24, 28, 47, 56, 80, 112, 128, 129, 256, 260, 300, kFull2048GraphColumns};
 
 std::vector<double> write_full2048_row(FixtureWeight& fixture, std::span<const int> rows, int phase,
                                        int factor) {
@@ -616,8 +618,23 @@ int run_full2048(QType qtype, std::span<const std::size_t> selected) {
                                  execution);
             });
         }
-        ops::linear_topk(x, fixture.weight, kValidRows, out_ids, out_scores, workspace, execution);
-        cuda_synchronize();
+        if (columns == kFull2048GraphColumns) {
+            DeviceContext context;
+            DecodeGraphDefinition definition;
+            DecodeGraphExecutable graph;
+            cuda_synchronize();
+            definition.capture(context.stream(), [&] {
+                ops::linear_topk(x, fixture.weight, kValidRows, out_ids, out_scores, workspace,
+                                 context.execution_view());
+            });
+            graph.instantiate(definition);
+            graph.launch(context.stream());
+            cuda_synchronize(context.stream());
+        } else {
+            ops::linear_topk(x, fixture.weight, kValidRows, out_ids, out_scores, workspace,
+                             execution);
+            cuda_synchronize();
+        }
         const auto got_ids    = from_device<int>(ids.data(), count);
         const auto got_scores = from_device<float>(scores.data(), count);
         std::vector<double> expected_scores(count);
@@ -661,13 +678,16 @@ void add_topk_keys_cases(ninfer::test::linear_suite::Suite&);
 int main(int argc, char** argv) {
     linear_suite::Suite suite;
     add_topk_keys_cases(suite);
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     for (const auto qtype : {QType::FP8_E4M3FN_ROW_BF16, QType::Q4_G64_FP16}) {
         std::vector<linear_suite::Case> cases;
         for (int columns : kFull2048Columns) {
+            const auto execution = columns == kFull2048GraphColumns
+                                       ? linear_suite::Execution::Graph
+                                       : linear_suite::Execution::Eager;
             cases.push_back(linear_suite::make_case(
                 linear_suite::format_name(qtype), kFullRows, kFull2048Width, columns,
-                ops::LinearPolicy::A16Only, linear_suite::Execution::Eager, "valid-prefix/ranked"));
+                ops::LinearPolicy::A16Only, execution, "valid-prefix/ranked"));
         }
         suite.add(std::move(cases),
                   [qtype](auto selected, auto) { return run_full2048(qtype, selected); });

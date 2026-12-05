@@ -2,6 +2,9 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/bias.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/bf16/shapes/n14336_k5120.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dispatch.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/${NINFER_TARGET}/shapes/n1152_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/${NINFER_TARGET}/shapes/n9856_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/${NINFER_TARGET}/shapes/n12288_k2048.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n14336_k5120/a16.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n14336_k5120/a8.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n14336_k5120/shape.cpp"
@@ -39,9 +42,6 @@ include("${CMAKE_CURRENT_LIST_DIR}/bf16/${NINFER_TARGET}/sources.cmake")
 if(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n14976_k5120.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n9856_k2048.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n1152_k2048.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n12288_k2048.cu"
     "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n2176_k5120.cu")
 endif()
 

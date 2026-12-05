@@ -1,6 +1,7 @@
 #include "ops/common/host/launch.h"
 #include "ninfer/ops/rmsnorm_pack_tail.h"
 #include "core/device.h"
+#include "core/platform.h"
 #include "ops/common/host/operands.h"
 #include "ops/common/cuda/reduce.cuh"
 #include <cmath>
@@ -197,7 +198,13 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, float epsilon,
     common::operand::disjoint(ranges, "rmsnorm_pack_tail");
 
     if (hidden == 2048) {
-        launch_rmsnorm_pack_tail<2048, 2048 / 8, uint4>(input, weight, epsilon, output, stream);
+#if NINFER_TARGET_SPARK
+        // The smaller CTA improves low-column latency. Keep the vector route for full waves.
+        if (output.ne[1] <= 32)
+            launch_rmsnorm_pack_tail<2048, 128>(input, weight, epsilon, output, stream);
+        else
+#endif
+            launch_rmsnorm_pack_tail<2048, 2048 / 8, uint4>(input, weight, epsilon, output, stream);
     } else if (hidden == 2304) {
         launch_rmsnorm_pack_tail<2304, 2304 / 8, uint4>(input, weight, epsilon, output, stream);
     } else if (hidden == 4096) {

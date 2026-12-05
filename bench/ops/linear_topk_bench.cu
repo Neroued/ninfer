@@ -1,163 +1,143 @@
-// Public cold-cache benchmark for the three registered linear_topk profiles.
-#include "core/weight.h"
-#include "core/buffer.h"
 #include "ninfer/ops/linear_topk.h"
 
 #include "op_measurement.cuh"
 #include "quantized_weight.cuh"
 
-#include <cuda_runtime.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <stdexcept>
-#include <string_view>
-#include <string>
-#include <vector>
+#include <array>
 
 using namespace ninfer;
 using namespace ninfer::bench;
 
 namespace {
 
-enum class Profile {
-    Q8,
-    Fp8,
-    Q4,
+constexpr int kTopK          = 16;
+constexpr int kValidFullRows = 248077;
+
+struct Profile {
+    std::string_view name;
+    QType qtype;
+    int rows, hidden;
+    bool mapped = false;
 };
 
-const char* profile_name(Profile profile) {
-    if (profile == Profile::Q8) { return "q8-full"; }
-    if (profile == Profile::Fp8) { return "fp8-full"; }
-    return "q4-optimized";
-}
+constexpr std::array kProfiles{
+    Profile{"q8-full", QType::Q8_G32_FP16, 248320, 5120},
+    Profile{"fp8-full", QType::FP8_E4M3FN_ROW_BF16, 248320, 5120},
+    Profile{"q4-optimized", QType::Q4_G64_FP16, 131072, 5120, true},
+    Profile{"fp8-full2048", QType::FP8_E4M3FN_ROW_BF16, 248320, 2048},
+    Profile{"q4-full2048", QType::Q4_G64_FP16, 248320, 2048},
+};
 
-void run(Profile profile, std::int32_t columns, int warmup, int repeat) {
-    constexpr std::int32_t kHidden = 5120;
-    constexpr std::int32_t kTopK   = 16;
-    const std::int32_t rows        = profile == Profile::Q4 ? 131072 : 248320;
-    const QType qtype              = profile == Profile::Q8    ? QType::Q8_G32_FP16
-                                     : profile == Profile::Fp8 ? QType::FP8_E4M3FN_ROW_BF16
-                                                               : QType::Q4_G64_FP16;
-
-    PackedQuantizedWeight packed = profile == Profile::Fp8
-                                       ? make_fp8_weight(rows, kHidden)
-                                       : make_row_split_weight(qtype, rows, kHidden, kHidden, 501U);
-    DeviceBuffer hidden          = make_bf16(static_cast<std::size_t>(kHidden) * columns, 101U);
-    DeviceBuffer ids(ninfer::bench::device_context().device(),
-                     static_cast<std::size_t>(kTopK) * columns * sizeof(std::int32_t));
-    DeviceBuffer scores(ninfer::bench::device_context().device(),
-                        static_cast<std::size_t>(kTopK) * columns * sizeof(float));
-    DeviceBuffer id_map(
-        ninfer::bench::device_context().device(),
-        profile == Profile::Q4 ? static_cast<std::size_t>(rows) * sizeof(std::int32_t) : 0);
-    if (profile == Profile::Q4) {
-        std::vector<std::int32_t> host_ids(static_cast<std::size_t>(rows));
-        for (std::int32_t row = 0; row < rows; ++row) { host_ids[row] = row; }
+void run(Profile profile, const std::vector<int>& extents, const measurement::Options& options,
+         L2FlushBuffer& flush, measurement::Csv& csv) {
+    const auto& device = device_context();
+    const auto packed  = profile.qtype == QType::FP8_E4M3FN_ROW_BF16
+                             ? make_fp8_weight(profile.rows, profile.hidden)
+                             : make_row_split_weight(profile.qtype, profile.rows, profile.hidden,
+                                                     profile.hidden, 501U);
+    const int maximum  = *std::max_element(extents.begin(), extents.end());
+    auto input         = make_bf16(std::size_t(profile.hidden) * maximum, 101U);
+    auto ids           = make_buffer(std::size_t(kTopK) * maximum * sizeof(std::int32_t));
+    auto scores        = make_buffer(std::size_t(kTopK) * maximum * sizeof(float));
+    auto id_map        = make_buffer(profile.mapped ? std::size_t(profile.rows) * sizeof(int) : 0);
+    Tensor map;
+    if (profile.mapped) {
+        std::vector<std::int32_t> host_ids(profile.rows);
+        for (int row = 0; row < profile.rows; ++row) host_ids[row] = row;
         id_map.copy_from_host(host_ids.data(), id_map.size());
+        map = Tensor(id_map.span(), DType::I32, {profile.rows});
     }
-
-    const std::size_t workspace_bytes =
-        ops::linear_topk_workspace_capacity_bytes(qtype, rows, kHidden, columns, columns);
-    ninfer::DeviceBuffer workspace_storage(ninfer::bench::device_context().device(),
-                                           workspace_bytes);
-    MemoryArena workspace(workspace_storage.span());
-    Tensor hidden_tensor(hidden.span(), DType::BF16, {kHidden, columns});
-    Tensor ids_tensor(ids.span(), DType::I32, {kTopK, columns});
-    Tensor scores_tensor(scores.span(), DType::FP32, {kTopK, columns});
-    Tensor map_tensor =
-        profile == Profile::Q4 ? Tensor(id_map.span(), DType::I32, {rows}) : Tensor{};
-    bench::L2FlushBuffer flush(256ULL << 20);
-    cudaStream_t stream = nullptr;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    const auto cuda = ninfer::bench::device_context().execution_view(stream);
-
-    const auto launch = [&](CudaExecutionView cuda) {
-        if (profile == Profile::Q4) {
-            ops::linear_topk(hidden_tensor, packed.weight, map_tensor, ids_tensor, scores_tensor,
-                             workspace, cuda);
-        } else {
-            ops::linear_topk(hidden_tensor, packed.weight, 248077, ids_tensor, scores_tensor,
-                             workspace, cuda);
-        }
-    };
-    TimedGraph graph;
-    CUDA_CHECK(cudaDeviceSynchronize());
-    graph.capture(cuda, launch);
-    const ColdTiming timing    = measure_cold_graph(graph, flush, cuda, warmup, repeat);
-    const double weight_bytes  = static_cast<double>(packed.model_weight_bytes());
-    const double effective_gbs = weight_bytes / timing.median_us / 1000.0;
-    const double useful_tflops = 2.0 * static_cast<double>(profile == Profile::Q4 ? rows : 248077) *
-                                 kHidden * columns / timing.median_us / 1.0e6;
-    std::printf("%s,%d,%.3f,%.3f,%.3f,%.1f,%.2f,%zu,%zu\n", profile_name(profile), columns,
-                timing.median_us, timing.min_us, timing.p95_us, effective_gbs, useful_tflops,
-                workspace.peak_used(), graph.nodes());
-    CUDA_CHECK(cudaStreamDestroy(stream));
-}
-
-Profile parse_profile(std::string_view value) {
-    if (value == "q8-full") { return Profile::Q8; }
-    if (value == "fp8-full") { return Profile::Fp8; }
-    if (value == "q4-optimized") { return Profile::Q4; }
-    throw std::invalid_argument("profile must be q8-full, fp8-full, or q4-optimized");
+    const auto capacity = ops::linear_topk_workspace_capacity_bytes(
+        profile.qtype, profile.rows, profile.hidden,
+        *std::min_element(extents.begin(), extents.end()), maximum);
+    auto storage = make_buffer(capacity);
+    MemoryArena workspace(storage.span());
+    for (const int columns : extents) {
+        const Tensor hidden(input.span(), DType::BF16, {profile.hidden, columns});
+        Tensor out_ids(ids.span(), DType::I32, {kTopK, columns});
+        Tensor out_scores(scores.span(), DType::FP32, {kTopK, columns});
+        const auto launch = [&](CudaExecutionView cuda) {
+            if (profile.mapped)
+                ops::linear_topk(hidden, packed.weight, map, out_ids, out_scores, workspace, cuda);
+            else
+                ops::linear_topk(hidden, packed.weight, kValidFullRows, out_ids, out_scores,
+                                 workspace, cuda);
+        };
+        const auto bytes = packed.model_weight_bytes() + hidden.bytes() + out_ids.bytes() +
+                           out_scores.bytes() + id_map.size();
+        const auto flops =
+            2ULL * (profile.mapped ? profile.rows : kValidFullRows) * profile.hidden * columns;
+        for (const auto& execution : measurement::selections(options.execution, "graph", "eager"))
+            for (const auto& cache : measurement::selections(options.cache, "cold", "warm")) {
+                workspace.reset_peak();
+                const auto timing = measurement::measure(
+                    launch, [](auto) {}, flush, device.execution_view(), options, execution, cache);
+                measurement::Row row{.op              = "linear_topk",
+                                     .format          = std::string(profile.name),
+                                     .policy          = "a16",
+                                     .n               = profile.rows,
+                                     .k               = profile.hidden,
+                                     .tokens          = columns,
+                                     .workspace_bytes = capacity,
+                                     .workspace_peak  = workspace.peak_used()};
+                csv.write(row, timing, execution, cache,
+                          std::to_string(bytes) + ',' + std::to_string(flops) + ',' +
+                              format_metric(bytes / (timing.gpu.median_us * 1000), 3, "") + ',' +
+                              format_metric(flops / (timing.gpu.median_us * 1.e6), 3, ""));
+            }
+    }
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    int devices = 0;
-    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
-        std::printf("SKIP: no usable CUDA device\n");
-        return 0;
-    }
     try {
-        std::string profile = "all";
+        measurement::Options options{.warmup = 8, .repeat = 60, .cache = "cold"};
+        std::string_view profile_name = "all";
         std::vector<int> columns;
-        int warmup = 8, repeat = 60;
         for (int i = 1; i < argc; ++i) {
-            const std::string flag = argv[i];
+            const std::string_view flag = argv[i];
             if (flag == "--help") {
-                std::printf(
-                    "usage: %s [--profile all|q8-full|fp8-full|q4-optimized] [--columns U,...] "
-                    "[--warmup N] [--repeat N]\n",
-                    argv[0]);
+                std::cout
+                    << "LinearTopK public Op benchmark\n"
+                       "  --profile all|q8-full|fp8-full|q4-optimized|fp8-full2048|q4-full2048\n"
+                       "  --columns T[,T...] --profile-run 0|1\n"
+                       "  --execution graph|eager|both --cache cold|warm|both\n"
+                       "  --warmup N --repeat N --flush-mib N --csv-out PATH\n";
                 return 0;
             }
-            if (i + 1 == argc) throw std::invalid_argument("missing option value");
-            const std::string value = argv[++i];
+            const auto value = measurement::take(argc, argv, i);
             if (flag == "--profile")
-                profile = value;
+                profile_name = value;
             else if (flag == "--columns") {
                 const auto values = measurement::integers(value);
                 columns.insert(columns.end(), values.begin(), values.end());
-            } else if (flag == "--warmup")
-                warmup = measurement::integer(value, 0);
-            else if (flag == "--repeat")
-                repeat = measurement::integer(value);
-            else
-                throw std::invalid_argument("unknown option: " + flag);
+            } else if (!measurement::parse(options, flag == "--profile-run" ? "--profile" : flag,
+                                           value))
+                throw std::invalid_argument("unknown option: " + std::string(flag));
         }
-        if (warmup < 0 || repeat < 1) throw std::invalid_argument("invalid timing counts");
-        std::vector<Profile> profiles;
-        if (profile == "all")
-            profiles = {Profile::Q8, Profile::Fp8, Profile::Q4};
-        else
-            profiles = {parse_profile(profile)};
-        std::puts(
-            "profile,U,median_us,min_us,p95_us,logical_weight_GBs,useful_TFLOPs,workspace_bytes,"
-            "graph_nodes");
-        for (auto selected : profiles) {
-            if (!columns.empty()) {
-                for (int n : columns) run(selected, n, warmup, repeat);
-            } else
-                for (int n = 1; n <= 120; ++n) run(selected, n, warmup, repeat);
+        if (options.profile && (profile_name == "all" || columns.size() != 1))
+            throw std::invalid_argument("profiling requires one profile and column extent");
+        if (columns.empty())
+            for (int n = 1; n <= 120; ++n) columns.push_back(n);
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+            std::cout << "SKIP: no usable CUDA device\n";
+            return 0;
         }
-        return 0;
+        L2FlushBuffer flush(options.flush_bytes);
+        measurement::Csv csv(options.csv_out,
+                             "logical_bytes,useful_flops,logical_gb_s,useful_tflops");
+        bool matched = false;
+        for (const auto profile : kProfiles) {
+            if (profile_name == "all" || profile.name == profile_name) {
+                matched = true;
+                run(profile, columns, options, flush, csv);
+            }
+        }
+        if (!matched) throw std::invalid_argument("unknown LinearTopK profile");
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "linear_topk benchmark: %s\n", error.what());
+        std::cerr << "linear_topk benchmark: " << error.what() << '\n';
         return 1;
     }
 }

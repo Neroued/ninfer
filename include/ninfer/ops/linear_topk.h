@@ -23,7 +23,7 @@ namespace ninfer::ops {
  *
  * hidden [K,T] is contiguous BF16, T > 0. W [N,K] has N = 248320.
  * - K = 5120 supports Q8_G32_FP16 and FP8_E4M3FN_ROW_BF16.
- * - K = 2048 supports FP8_E4M3FN_ROW_BF16 and Q4_G64_FP16 on RTX 5090.
+ * - K = 2048 supports FP8_E4M3FN_ROW_BF16 and Q4_G64_FP16.
  * valid_rows must be 248077. Each row's global ID is its physical row index.
  * Physical rows at or beyond valid_rows never participate.
  * candidate_scores is contiguous FP32 [16,T]; candidate_ids is contiguous I32 [16,T].

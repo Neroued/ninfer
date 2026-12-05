@@ -28,15 +28,20 @@ struct StreamSegments : G {
 };
 
 constexpr int kSegmentTile        = 32;
-constexpr int kDecode             = 4;
+constexpr int kDecode             = 2;
 constexpr int kA8Columns          = 64;
 constexpr int kFusedA8Columns     = 48;
 constexpr int kSegmentColumns     = 128;
 constexpr int kPrefillTileColumns = 192;
+constexpr int kA8L2Slab           = 384;
 constexpr int kA16Split           = 128;
 constexpr int kShortStagedA16     = 96;
 constexpr int kThinA16            = 64;
 constexpr int kMaxColumns         = common::kCudaGridYLimit;
+
+int slab_limit(LinearPolicy down, LinearPolicy up) {
+    return allows_a8(down) && allows_a8(up) ? kA8L2Slab : kMaxColumns;
+}
 
 struct Plan {
     bool down_a8, up_a8, split_down, segmented, staged_combine;
@@ -110,13 +115,133 @@ std::size_t capacity(LinearPolicy down, LinearPolicy up, bool inject, int first,
         allocate<Combine>(layout, select<Combine>(down, up, columns), columns, inject);
         return layout.peak_bytes(1);
     };
-    auto required = bytes(std::min(last, kMaxColumns));
-    // A call larger than the launch limit can end with any shorter slice.
-    if (last > kMaxColumns) first = 1;
+    const int limit = slab_limit(down, up);
+    auto required   = bytes(std::min(last, limit));
+    // A call larger than the slice limit can end with any shorter remainder slice.
+    if (last > limit) first = 1;
+    const int hi = std::min(last, limit);
     for (const int boundary : {kDecode, kThinA16, kShortStagedA16, kA16Split, kA8Columns - 1,
                                kFusedA8Columns - 1, kSegmentColumns})
-        if (first <= boundary && boundary < last) required = std::max(required, bytes(boundary));
+        if (first <= boundary && boundary < hi) required = std::max(required, bytes(boundary));
     return required;
+}
+
+// Register-vectorized up projection for T=1..2 on GB10: each warp owns one feature's
+// four streams (8 lanes x 32 FP8 weights = K=256), preloading W_up into registers before
+// waiting on the down projection via PDL, with zero SMEM weight staging.
+template <bool Normalize, int Columns>
+__global__ __launch_bounds__(256, 6) void up_stream_vec(const float* partials,
+                                                        const Bf* down_scales, VectorWeights w,
+                                                        UpOutput out, Bf* updated, float* next,
+                                                        const Bf* block, const float* previous) {
+    constexpr int H = Hc2048::kWidth, R = Hc2048::kRank, Stride = R + 4;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int stream = lane >> 3, chunk = lane & 7;
+    const int feature = blockIdx.x * 8 + warp;
+    const int idx     = stream * H + feature;
+    const auto* row_w = w.codes + std::int64_t(idx) * R + chunk * 32;
+    const uint4 c0    = common::load_ldg<uint4>(row_w);
+    const uint4 c1    = common::load_ldg<uint4>(row_w + 16);
+
+    __shared__ __align__(16) float latent[Columns][R];
+    pdl::wait_for_dependencies();
+#pragma unroll
+    for (int t = 0; t < Columns; ++t) {
+        const float* partial = partials + t * 4 * Stride + tid;
+        const float a = partial[0] + partial[Stride] + partial[2 * Stride] + partial[3 * Stride];
+        latent[t][tid] = __bfloat162float(
+            __float2bfloat16_rn(common::silu(a * __bfloat162float(down_scales[tid]) * .25F)));
+        if (next && blockIdx.x == 0 && tid < 4) {
+            const float* b = partial + R;
+            next[t * 4 + tid] =
+                2.F * common::sigmoid((b[0] + b[Stride] + b[2 * Stride] + b[3 * Stride]) * .25F);
+        }
+    }
+    __syncthreads();
+
+    const unsigned words[8]{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+    const float w_scale = chunk == 0 ? __bfloat162float(w.scales[idx]) : 0.F;
+    const float gain_v  = (Normalize && chunk == 0) ? 1.F + __bfloat162float(out.gain[idx]) : 0.F;
+
+#pragma unroll
+    for (int t = 0; t < Columns; ++t) {
+        const float* lat = &latent[t][chunk * 32];
+        float acc0 = 0.F, acc1 = 0.F;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float2 wf = common::fp8_code2_to_float2(
+                static_cast<std::uint16_t>(words[i >> 1] >> ((i & 1) * 16)));
+            const float2 u = common::load_vec<float2>(lat + i * 2);
+            acc0           = fmaf(wf.x, u.x, acc0);
+            acc1           = fmaf(wf.y, u.y, acc1);
+        }
+        float a = acc0 + acc1;
+        a += __shfl_xor_sync(0xffffffffu, a, 4);
+        a += __shfl_xor_sync(0xffffffffu, a, 2);
+        a += __shfl_xor_sync(0xffffffffu, a, 1);
+        float y = 0.F;
+        if (chunk == 0) {
+            Bf value = out.z[t * H * 4 + idx];
+            if constexpr (Normalize) {
+                if (block) {
+                    const auto rhs = block[t * H + feature];
+                    const auto va  = __halves2bfloat162(value, value);
+                    const auto vb  = __halves2bfloat162(rhs, rhs);
+                    value          = __low2bfloat16(
+                        previous ? hc::update<Form::CombineNorm>(va, vb, previous[t * 4 + stream])
+                                 : hc::update<Form::AddNorm>(va, vb, 1.F));
+                    updated[t * H * 4 + idx] = value;
+                }
+            }
+            float z = __bfloat162float(value);
+            if constexpr (Normalize) {
+                z = __bfloat162float(
+                    __float2bfloat16_rn(z * out.inverses[t * 4 + stream] * gain_v));
+            }
+            y = common::sigmoid(a * w_scale) * z;
+        }
+        y += __shfl_down_sync(0xffffffffu, y, 16);
+        y += __shfl_down_sync(0xffffffffu, y, 8);
+        if (lane == 0) out.x[t * H + feature] = __float2bfloat16_rn(y * .25F);
+    }
+}
+
+template <bool Combine>
+void launch_decode_vec(Weights w, hc::Operands o, float* partials, UpOutput out, float* next,
+                       cudaStream_t stream, float* inverses) {
+    if (o.columns > 1) {
+        return launch_stream<Combine, 144, 288, Combine, 16>(w, o, partials, nullptr, out, next,
+                                                             stream, inverses);
+    }
+    VectorWeights d{static_cast<const std::uint8_t*>(w.down.weight.qdata),
+                    static_cast<const Bf*>(w.down.weight.scales),
+                    w.injection ? static_cast<const Bf*>(w.injection->qdata) : nullptr};
+    VectorWeights up{static_cast<const std::uint8_t*>(w.up.weight.qdata),
+                     static_cast<const Bf*>(w.up.weight.scales), nullptr};
+    if constexpr (Combine) {
+        constexpr int Blocks = 144;
+        auto kernel = o.injection ? combine_stream_down<Blocks, 1, false, true>
+                                  : combine_stream_down<Blocks, 1, true, true>;
+        auto* updated           = static_cast<Bf*>(o.residual);
+        const bool defer_update = o.input == o.residual;
+        kernel<<<Blocks, 256, 0, stream>>>(o, d, defer_update ? nullptr : updated, partials,
+                                           inverses);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl::launch_dependent({dim3(Hc2048::kWidth / 8), dim3(256), 0, stream},
+                                         up_stream_vec<true, 1>, partials, d.scales, up, out,
+                                         updated, next,
+                                         defer_update ? static_cast<const Bf*>(o.block) : nullptr,
+                                         o.injection));
+    } else {
+        stream_down<<<dim3(common::div_up(Hc2048::kRank + (w.injection ? 4 : 0), 8) * 4, 1), 256, 0,
+                      stream>>>(static_cast<const Bf*>(o.input), d, partials);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(pdl::launch_dependent({dim3(Hc2048::kWidth / 8), dim3(256), 0, stream},
+                                         up_stream_vec<false, 1>, partials, d.scales, up, out,
+                                         static_cast<Bf*>(nullptr), next,
+                                         static_cast<const Bf*>(nullptr),
+                                         static_cast<const float*>(nullptr)));
+    }
 }
 
 const Bf* injection_weight(Weights w) {
@@ -318,8 +443,7 @@ void launch_slice(Weights w, hc::Operands o, Bf* x, float* next, Plan plan, Stor
         const Bf* z = static_cast<const Bf*>(o.input);
         if constexpr (Combine) z = static_cast<const Bf*>(o.residual);
         const UpOutput output{z, x, o.columns, static_cast<const Bf*>(o.weight), s.inverses};
-        return launch_stream<Combine, 192, 288, Combine, 16>(w, o, s.partials, nullptr, output,
-                                                             next, stream, s.inverses);
+        return launch_decode_vec<Combine>(w, o, s.partials, output, next, stream, s.inverses);
     }
     if constexpr (Combine) {
         if (plan.staged_combine) {
@@ -378,9 +502,11 @@ void launch_slice(Weights w, hc::Operands o, Bf* x, float* next, Plan plan, Stor
 template <bool Combine>
 void launch(Weights w, hc::Operands o, Tensor& out, Tensor* j, Workspace workspace,
             CudaExecutionView execution) {
-    auto* x    = static_cast<Bf*>(out.data);
-    auto* next = j ? static_cast<float*>(j->data) : nullptr;
-    common::for_each_token_slice(o.columns, 1, [&](int offset, int count) {
+    auto* x         = static_cast<Bf*>(out.data);
+    auto* next      = j ? static_cast<float*>(j->data) : nullptr;
+    const int limit = slab_limit(w.down.policy, w.up.policy);
+    for (int offset = 0; offset < o.columns; offset += limit) {
+        const int count  = std::min(limit, o.columns - offset);
         const auto scope = workspace.arena.scope();
         const auto plan  = select<Combine>(w.down.policy, w.up.policy, count);
         const auto bytes =
@@ -398,7 +524,7 @@ void launch(Weights w, hc::Operands o, Tensor& out, Tensor* j, Workspace workspa
         launch_slice<Combine>(
             w, slice, x + first * G::kWidth, next ? next + first * G::kStreams : nullptr, plan,
             allocate<Combine>(local, plan, count, j != nullptr), execution);
-    });
+    }
 }
 
 void launch_mix(Weights w, const Tensor& z, Tensor& x, Tensor* j, Workspace workspace,

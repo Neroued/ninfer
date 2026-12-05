@@ -1,0 +1,104 @@
+{
+  "schema": "ninfer.artifact-manifest",
+  "schema_version": 2,
+  "artifact": {
+    "filename": "qwen4_35b_a3b.ninfer",
+    "bytes": 34205682944,
+    "sha256": "e9a56be3a40a0976a3cb1a6fe9d9bffcd8da44afcf72d96daeed51f5e1854d85",
+    "container_version": 3,
+    "artifact_id": "43b22931feef47d8a8ad5ea9fd6f37fb",
+    "architecture": "Qwen4MoeForCausalLM",
+    "name": "Qwen4-35B-A3B",
+    "components": [
+      "text",
+      "vision",
+      "mtp",
+      "dflash2"
+    ]
+  },
+  "source": {
+    "base": {
+      "repo_id": "Qwen/Qwen4-35B-A3B",
+      "revision": "849378c8db0d4537b7c6731738147378729d8920",
+      "license": "Apache-2.0"
+    },
+    "dflash2": {
+      "repo_id": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
+    }
+  },
+  "conversion": {
+    "recipe_id": "qwen4_35b_a3b",
+    "recipe_details": {
+      "routed_experts": "nvfp4 (g16_fp64_exhaustive_e4m3fn_v1) + offline W4A4 activation calibration",
+      "linear_shared_vocab": "fp8_e4m3fn_row_bf16",
+      "ple_table": "nf4_g16_e4m3fn (128 paged shards, ~10.73 GiB)",
+      "vision": "mixed q4_g64_fp16 / q5_g64_fp16 / q6_g64_fp16 / q8_g32_fp16 / bf16",
+      "proposal_head": "full-vocabulary q4_g64_fp16 A16Only (optional for MTP/DFlash2)",
+      "dflash2": "5-layer causal sliding-window (W=2048, block=8), q8_g32_fp16 large projections + bf16/fp32 retained"
+    },
+    "calibration": {
+      "samples": 272,
+      "observed_tokens": 870979,
+      "calibrated_uses": 123,
+      "calibration_divisors": 82
+    },
+    "converter_repository": "https://github.com/Neroued/ninfer"
+  },
+  "runtime": {
+    "repository": "https://github.com/Neroued/ninfer",
+    "cuda_architecture": "sm_120a",
+    "ple_placement": "auto (Host RAM on 32 GiB RTX 5090)",
+    "dflash2_draft_tokens": {
+      "recommended": 7,
+      "minimum": 1,
+      "maximum": 15
+    },
+    "mtp_draft_tokens": {
+      "recommended": 3,
+      "minimum": 1,
+      "maximum": 5
+    },
+    "proposal_head": "full (recommended for DFlash2); optimized (optional Q4 full-vocab head)"
+  },
+  "inventory": {
+    "objects": 1443,
+    "tensors": 1436,
+    "resources": 7,
+    "bindings": 1663,
+    "uses": 1096,
+    "formats": {
+      "bf16": 613,
+      "fp32": 142,
+      "fp8_e4m3fn_row_bf16": 336,
+      "nf4_g16_e4m3fn": 128,
+      "nvfp4": 82,
+      "q4_g64_fp16": 55,
+      "q5_g64_fp16": 54,
+      "q6_g64_fp16": 1,
+      "q8_g32_fp16": 25
+    },
+    "layouts": {
+      "batched_block_scale_k16_m128x4_v1": 82,
+      "contiguous_le_v1": 755,
+      "row_paged_g16_4k_v1": 128,
+      "row_scale_v1": 336,
+      "row_split_k128_v1": 135
+    },
+    "encodings": {
+      "raw_bytes_v1": 7
+    },
+    "use_activation_policies": {
+      "A16Only": 453,
+      "AllowA4": 123,
+      "AllowA8": 520
+    },
+    "bytes": {
+      "tensor": 34190128616,
+      "resource": 13325645,
+      "object": 34203454261,
+      "payload_span": 34204011776,
+      "alignment": 557515
+    }
+  }
+}

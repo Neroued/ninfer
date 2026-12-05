@@ -11,11 +11,11 @@ targets:
       retries: 2
       retry_interval_seconds: 10
 
-  qwen4_vision_c8:
+  qwen4_vision_c24:
     protocol: openai_chat
     base_url: http://127.0.0.1:18080/v1
     model: qwen4-35b-a3b
-    max_concurrency: 8
+    max_concurrency: 24
     request:
       timeout_seconds: 86400
       retries: 2
@@ -114,15 +114,16 @@ suites:
   # Stage B (multimodal vision):
   # --vision --vision-memory-budget 1GiB --kv-dtype fp8 --linear-state-dtype fp32
   # --ple-placement auto --max-context 163840 --context-capacity auto --memory-headroom 1GiB
-  # --prefill-chunk 4096 --cuda-graph --thinking-budget 98304
-  # --spec dflash2 --draft-tokens 7 --proposal-head full
-  # --max-concurrency 8 --max-pending-requests 8 --pending-timeout 86400s
-  multimodal_full:
+  # --prefill-chunk 4096 --cuda-graph --no-prefix-reuse --host-cache-capacity 0
+  # --thinking-budget 98304 --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --max-concurrency 24 --max-pending-requests 24 --pending-timeout 86400s
+  mmmu_pro:
     jobs:
-      - id: mmmu_pro
+      - &mmmu_pro_job
+        id: mmmu_pro
         backend: evalscope
         dataset: mmmu_pro
-        target: qwen4_vision_c8
+        target: qwen4_vision_c24
         repeats: 1
         generation: &official_vision
           <<: *official_thinking_seeded
@@ -133,10 +134,14 @@ suites:
             extra_params:
               dataset_format: standard (10 options)
 
+  multimodal_full:
+    jobs:
+      - *mmmu_pro_job
+
       - id: erqa
         backend: evalscope
         dataset: erqa
-        target: qwen4_vision_c8
+        target: qwen4_vision_c24
         repeats: 1
         generation: *official_vision
         backend_args: *backend
@@ -144,7 +149,7 @@ suites:
       - id: real_world_qa
         backend: evalscope
         dataset: real_world_qa
-        target: qwen4_vision_c8
+        target: qwen4_vision_c24
         repeats: 1
         generation: *official_vision
         backend_args: *backend

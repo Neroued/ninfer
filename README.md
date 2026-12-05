@@ -306,6 +306,24 @@ scoring, one sample per question):
 The [Inkling-2-Mini model card](model-cards/Inkling-2-Mini-NInfer/README.md#evaluation) records
 all generation parameters, budgets, and retained context-truncated or unparsed samples.
 
+[Qwen4-35B-A3B](model-cards/Qwen4-35B-A3B-NInfer/README.md#evaluation) was evaluated on one RTX 5090
+with FP8 KV, FP32 linear state, Host RAM NF4 PLE, adaptive DFlash2 `K=7` (`--proposal-head full`),
+CUDA Graphs, official Qwen4 Thinking sampling (`T=1.0`, `top_p=0.95`, `top_k=20`, default
+`reasoning_effort="high"`), and EvalScope 1.10.0 (0-shot, rule scoring):
+
+| Benchmark | Metric | Score | Correct / scored | Repeats | Configuration |
+|---|---|---:|---:|---:|---|
+| GPQA-Diamond | Mean sample accuracy | 87.12% | 690 / 792 | 4 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
+| AIME 2026 | Mean sample accuracy | 94.44% | 85 / 90 | 3 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
+| AIME 2025 | Mean sample accuracy | 96.67% | 87 / 90 | 3 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
+| MMMU-Pro, standard 10 options | Accuracy | 76.30% | 1,320 / 1,730 | 1 | Vision + DFlash2 K=7, C=24, 163K ctx, 98K budget |
+| IFBench | Prompt-level strict (loose) | 45.67% (54.33%) | 137 / 300 | 1 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
+
+All 3,002 scored samples completed with zero failures and zero truncations (1 MMMU-Pro sample was
+unparsed and remains in the reported total). See the
+[Qwen4-35B-A3B model card](model-cards/Qwen4-35B-A3B-NInfer/README.md#evaluation) for full
+provenance and diagnostics.
+
 ## Docker
 
 The included Dockerfile builds the RTX 5090 CLI and server. It requires the NVIDIA Container Toolkit

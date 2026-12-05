@@ -1,0 +1,309 @@
+{
+  "schema_version": 1,
+  "artifact_id": "43b22931feef47d8a8ad5ea9fd6f37fb",
+  "evalscope_version": "1.10.0",
+  "hardware": "1 x NVIDIA GeForce RTX 5090 (32 GiB, SM 12.0)",
+  "evaluation": {
+    "few_shot_num": 0,
+    "judge_strategy": "rule",
+    "dataset_hub": "modelscope",
+    "evaluator_seed": 42
+  },
+  "runs": [
+    {
+      "dataset": "gpqa_diamond",
+      "name": "GPQA-Diamond",
+      "run_id": "20261205T111607Z-6841a9cc",
+      "started_at": "2026-12-05T11:16:07.224724+00:00",
+      "finished_at": "2026-12-05T12:10:35.988778+00:00",
+      "duration_seconds": 3267.07,
+      "serve_commit": "2e8058461",
+      "harness_commit": "22fefbb3784a7416c15b3995a0c1365311b95777",
+      "deployment": {
+        "max_concurrency": 16,
+        "max_context": 262144,
+        "kv_dtype": "fp8",
+        "linear_state_dtype": "fp32",
+        "ple_placement": "auto (host)",
+        "prefill_chunk": 4096,
+        "memory_headroom": "1GiB",
+        "host_cache_capacity": "16GiB",
+        "cuda_graph": true,
+        "vision": false,
+        "speculative_backend": "dflash2",
+        "draft_tokens": 7,
+        "proposal_head": "full",
+        "thinking_budget": 131072
+      },
+      "generation": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "thinking": true,
+        "reasoning_effort": "high (template default)",
+        "max_tokens": 163840,
+        "seed": null
+      },
+      "metrics": {
+        "accuracy": 0.8712
+      },
+      "counts": {
+        "questions": 198,
+        "scored": 792,
+        "repeats": 4,
+        "correct": 690,
+        "failed": 0,
+        "truncated": 0,
+        "empty_answers": 0,
+        "unparsed_answers": 0
+      },
+      "tokens": {
+        "input_tokens": 228888,
+        "output_tokens": 8252558
+      },
+      "notes": [
+        "Mean sample accuracy across 4 independent stochastic repeats per question (API seed omitted).",
+        "Zero failed, truncated, empty, or unparsed responses across all 792 samples."
+      ]
+    },
+    {
+      "dataset": "aime26",
+      "name": "AIME 2026",
+      "run_id": "20261205T111607Z-6841a9cc",
+      "started_at": "2026-12-05T12:10:35.989581+00:00",
+      "finished_at": "2026-12-05T12:20:05.968343+00:00",
+      "duration_seconds": 569.96,
+      "serve_commit": "2e8058461",
+      "harness_commit": "22fefbb3784a7416c15b3995a0c1365311b95777",
+      "deployment": {
+        "max_concurrency": 16,
+        "max_context": 262144,
+        "kv_dtype": "fp8",
+        "linear_state_dtype": "fp32",
+        "ple_placement": "auto (host)",
+        "prefill_chunk": 4096,
+        "memory_headroom": "1GiB",
+        "host_cache_capacity": "16GiB",
+        "cuda_graph": true,
+        "vision": false,
+        "speculative_backend": "dflash2",
+        "draft_tokens": 7,
+        "proposal_head": "full",
+        "thinking_budget": 131072
+      },
+      "generation": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "thinking": true,
+        "reasoning_effort": "high (template default)",
+        "max_tokens": 163840,
+        "seed": null
+      },
+      "metrics": {
+        "accuracy": 0.9444
+      },
+      "counts": {
+        "questions": 30,
+        "scored": 90,
+        "repeats": 3,
+        "correct": 85,
+        "failed": 0,
+        "truncated": 0,
+        "empty_answers": 0,
+        "unparsed_answers": 0
+      },
+      "tokens": {
+        "input_tokens": 15879,
+        "output_tokens": 1477439
+      }
+    },
+    {
+      "dataset": "aime25",
+      "name": "AIME 2025",
+      "run_id": "20261205T111607Z-6841a9cc",
+      "started_at": "2026-12-05T12:20:05.969058+00:00",
+      "finished_at": "2026-12-05T12:27:31.283499+00:00",
+      "duration_seconds": 445.3,
+      "serve_commit": "2e8058461",
+      "harness_commit": "22fefbb3784a7416c15b3995a0c1365311b95777",
+      "deployment": {
+        "max_concurrency": 16,
+        "max_context": 262144,
+        "kv_dtype": "fp8",
+        "linear_state_dtype": "fp32",
+        "ple_placement": "auto (host)",
+        "prefill_chunk": 4096,
+        "memory_headroom": "1GiB",
+        "host_cache_capacity": "16GiB",
+        "cuda_graph": true,
+        "vision": false,
+        "speculative_backend": "dflash2",
+        "draft_tokens": 7,
+        "proposal_head": "full",
+        "thinking_budget": 131072
+      },
+      "generation": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "thinking": true,
+        "reasoning_effort": "high (template default)",
+        "max_tokens": 163840,
+        "seed": null
+      },
+      "metrics": {
+        "accuracy": 0.9667
+      },
+      "counts": {
+        "questions": 30,
+        "scored": 90,
+        "repeats": 3,
+        "correct": 87,
+        "failed": 0,
+        "truncated": 0,
+        "empty_answers": 0,
+        "unparsed_answers": 0
+      },
+      "tokens": {
+        "input_tokens": 20241,
+        "output_tokens": 1212747
+      }
+    },
+    {
+      "dataset": "ifbench",
+      "name": "IFBench",
+      "run_id": "20261205T111607Z-6841a9cc",
+      "started_at": "2026-12-05T12:27:31.284267+00:00",
+      "finished_at": "2026-12-05T12:49:15.023592+00:00",
+      "duration_seconds": 1303.66,
+      "serve_commit": "2e8058461",
+      "harness_commit": "22fefbb3784a7416c15b3995a0c1365311b95777",
+      "deployment": {
+        "max_concurrency": 16,
+        "max_context": 262144,
+        "kv_dtype": "fp8",
+        "linear_state_dtype": "fp32",
+        "ple_placement": "auto (host)",
+        "prefill_chunk": 4096,
+        "memory_headroom": "1GiB",
+        "host_cache_capacity": "16GiB",
+        "cuda_graph": true,
+        "vision": false,
+        "speculative_backend": "dflash2",
+        "draft_tokens": 7,
+        "proposal_head": "full",
+        "thinking_budget": 131072
+      },
+      "generation": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "thinking": true,
+        "reasoning_effort": "high (template default)",
+        "max_tokens": 163840,
+        "seed": 42
+      },
+      "metrics": {
+        "prompt_level_strict": 0.4567,
+        "inst_level_strict": 0.4933,
+        "prompt_level_loose": 0.5433,
+        "inst_level_loose": 0.5717
+      },
+      "counts": {
+        "questions": 300,
+        "scored": 300,
+        "repeats": 1,
+        "prompt_strict_pass": 137,
+        "prompt_loose_pass": 163,
+        "failed": 0,
+        "truncated": 0,
+        "empty_answers": 0,
+        "unparsed_answers": 0
+      },
+      "tokens": {
+        "input_tokens": 28634,
+        "output_tokens": 3279820
+      },
+      "notes": [
+        "Evaluated at template default reasoning_effort=high with zero failed, truncated, or empty responses."
+      ]
+    },
+    {
+      "dataset": "mmmu_pro",
+      "name": "MMMU-Pro (standard, 10 options)",
+      "run_id": "20261205T155547Z-356f8c3c",
+      "started_at": "2026-12-05T15:55:47.854904+00:00",
+      "finished_at": "2026-12-05T16:24:17.745978+00:00",
+      "duration_seconds": 1707.46,
+      "serve_commit": "2e8058461",
+      "harness_commit": "22fefbb3784a7416c15b3995a0c1365311b95777",
+      "deployment": {
+        "max_concurrency": 24,
+        "max_context": 163840,
+        "kv_dtype": "fp8",
+        "linear_state_dtype": "fp32",
+        "ple_placement": "auto (host)",
+        "prefill_chunk": 4096,
+        "memory_headroom": "1GiB",
+        "prefix_reuse": false,
+        "host_cache_capacity": "0B",
+        "cuda_graph": true,
+        "vision": true,
+        "vision_memory_budget": "1GiB",
+        "speculative_backend": "dflash2",
+        "draft_tokens": 7,
+        "proposal_head": "full",
+        "thinking_budget": 98304
+      },
+      "generation": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "thinking": true,
+        "reasoning_effort": "high (template default)",
+        "max_tokens": 131072,
+        "seed": 42
+      },
+      "metrics": {
+        "accuracy": 0.763
+      },
+      "counts": {
+        "questions": 1730,
+        "scored": 1730,
+        "repeats": 1,
+        "correct": 1320,
+        "failed": 0,
+        "truncated": 0,
+        "empty_answers": 0,
+        "unparsed_answers": 1
+      },
+      "tokens": {
+        "input_tokens": 1275172,
+        "output_tokens": 3655802
+      },
+      "notes": [
+        "1 of 1,730 responses was unparsed and is retained in the scored total; zero failures or truncations."
+      ]
+    }
+  ],
+  "notes": [
+    "Original EvalScope scorer outputs are retained without dropping unparsed samples.",
+    "All evaluations ran through NInfer's public OpenAI Chat Completions API on one RTX 5090 with FP8 KV, FP32 linear state, Host RAM NF4 PLE, and adaptive DFlash2 K=7 (full FP8 head) using official Qwen4 Thinking sampling parameters."
+  ]
+}

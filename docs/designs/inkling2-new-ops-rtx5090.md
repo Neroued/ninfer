@@ -18,7 +18,7 @@
 | 理论峰值显存带宽 `memory_gbs` | **1,792.0 GB/s** | 理论下界 `bytes / 1792.0e3` (µs) |
 | 实测持续读带宽 `sustained_read_gbs` | **1,674.5 GB/s** | 带宽受限算子真实物理天花板（峰值的 93.4%） |
 | BF16 Tensor Core（FP32 累加）`bf16_f32_tflops` | **209.5 TFLOP/s** | Prefill Relative Attention、Loop Message、Markov GEMM |
-| FP8 Tensor Core（FP32 累加）`fp8_f32_tflops` | **419.0 TFLOP/s** | 参考 |
+| MXFP8 Block-Scaled MMA（FP32 累加）`mxfp8_f32_tflops` | **838.0 TFLOP/s** | 生产 FP8 MMA 路径（`kind::mxf8f6f4.block_scale`） |
 
 ### 1.2 防基准特化（Anti-Bench-Overfitting）铁律
 

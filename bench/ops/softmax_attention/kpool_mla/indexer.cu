@@ -1,6 +1,7 @@
 #include "ragged_fixture.cuh"
 #include "ops/context_bucket_workload.h"
 #include "common/gpu_activity.cuh"
+#include "common/roofline.h"
 #include "../../../../tools/support/kpool_indexer_fixture.h"
 
 using namespace ninfer;
@@ -65,7 +66,7 @@ void report(measurement::Csv& csv, const measurement::Options& options, L2FlushB
     const auto prepared_io = fp8 ? scored * 2 * (4096 + 128) : 0;
     const auto minimum_io  = key_bytes + query_bytes + output_bytes + metadata_bytes;
     const auto pipeline    = minimum_io + score_io_bytes + candidate_io_bytes + prepared_io;
-    const double peak      = fp8 ? 249.75 : 125.89;
+    const double peak      = fp8 ? kRoofline.mxfp8_f32_tflops : kRoofline.bf16_f32_tflops;
     measurement::Row row;
     row.op              = "kpool_indexer";
     row.format          = index_format == KvCacheVectorFormat::BFloat16 ? "bf16" : "fp8";

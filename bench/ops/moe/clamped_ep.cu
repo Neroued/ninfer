@@ -105,7 +105,7 @@ void run(const Options& o) {
                                         unique * (o.format == "fp8" ? 16 : 24);
             const double flops = 6.0 * ep::H * ep::I * selected.hits;
             const double peak =
-                o.format == "nvfp4" ? kRoofline.nvfp4_f32_tflops : kRoofline.fp8_f32_tflops;
+                o.format == "nvfp4" ? kRoofline.nvfp4_f32_tflops : kRoofline.mxfp8_f32_tflops;
             measurement::Row row;
             row.op              = "routed_swiglu_clamped";
             row.format          = o.format;

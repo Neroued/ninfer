@@ -18,8 +18,8 @@ struct Roofline {
     double sustained_read_gbs = std::numeric_limits<double>::quiet_NaN();
     double fp32_f32_tflops    = std::numeric_limits<double>::quiet_NaN();
     double bf16_f32_tflops    = std::numeric_limits<double>::quiet_NaN();
-    double fp8_f16_tflops     = std::numeric_limits<double>::quiet_NaN();
-    double fp8_f32_tflops     = std::numeric_limits<double>::quiet_NaN();
+    // All production FP8 MMA paths emit block-scaled MXFP8 (kind::mxf8f6f4.block_scale,
+    // FP32 accumulate), avoiding legacy plain-FP8 half-rate FP32 accumulation on SM120.
     double mxfp8_f32_tflops   = std::numeric_limits<double>::quiet_NaN();
     double nvfp4_f32_tflops   = std::numeric_limits<double>::quiet_NaN();
 };
@@ -30,8 +30,6 @@ inline constexpr Roofline kRoofline{
     .memory_gbs         = 1792.0,
     .sustained_read_gbs = 1674.5,
     .bf16_f32_tflops    = 209.5,
-    .fp8_f16_tflops     = 838.0,
-    .fp8_f32_tflops     = 419.0,
     .mxfp8_f32_tflops   = 838.0,
     .nvfp4_f32_tflops   = 1676.0,
 };
@@ -45,8 +43,6 @@ inline constexpr Roofline kRoofline{
     // 256 threads, 3/4/6/12 CTAs per SM all sustain 30.15 TF/s.
     .fp32_f32_tflops  = 30.153148,
     .bf16_f32_tflops  = 125.89,
-    .fp8_f16_tflops   = 250.80,
-    .fp8_f32_tflops   = 249.75,
     .mxfp8_f32_tflops = 249.52,
     .nvfp4_f32_tflops = 499.02,
 };

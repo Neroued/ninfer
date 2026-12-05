@@ -17,8 +17,7 @@
 | 理论显存带宽 `memory_gbs` | **1,792.0 GB/s** | — | 官方 `bandwidth_reference_us = bytes / (1792.0 × 1000)` |
 | 实测持续读带宽 `sustained_read_gbs` | **1,674.5 GB/s** | — | 流式读物理上界（理论峰值的 **93.4%**） |
 | BF16 Tensor Core（FP32 累加）`bf16_f32_tflops` | **209.5 TFLOP/s** | 116.9 / 125.1 FLOPs/B | BF16 GEMM/MMA、A16 路径与 BF16 Attention |
-| FP8 Tensor Core（FP32 累加）`fp8_f32_tflops` | **419.0 TFLOP/s** | 233.8 / 250.2 FLOPs/B | 参考 |
-| MXFP8 Block-Scaled MMA（FP32 累加）`mxfp8_f32_tflops` | **838.0 TFLOP/s** | 467.6 / 500.4 FLOPs/B | `E2` MXFP8 `AllowA8` W8A8 路径 |
+| MXFP8 Block-Scaled MMA（FP32 累加）`mxfp8_f32_tflops` | **838.0 TFLOP/s** | 467.6 / 500.4 FLOPs/B | 所有生产 FP8/MXFP8 `AllowA8` W8A8 路径 |
 | NVFP4 Block-Scaled MMA（FP32 累加）`nvfp4_f32_tflops` | **1,676.0 TFLOP/s** | 935.3 / 1,000.9 FLOPs/B | `E2` NVFP4_MUL `AllowA4` W4A4 路径 |
 
 ### 1.2 核心优化与验证铁律

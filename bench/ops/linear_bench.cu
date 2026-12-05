@@ -1020,9 +1020,7 @@ void print_header(const Options& opt) {
                 !opt.cold              ? "warm"
                 : opt.graph_calls == 1 ? "cold"
                                        : "cold-before-graph-bundle");
-    std::printf("# dense_fp8_tensor_tflops fp16_acc=%s fp32_acc=%s mxfp8_fp32_acc=%s\n",
-                bench::format_metric(bench::kRoofline.fp8_f16_tflops).c_str(),
-                bench::format_metric(bench::kRoofline.fp8_f32_tflops).c_str(),
+    std::printf("# dense_mxfp8_tensor_tflops fp32_acc=%s\n",
                 bench::format_metric(bench::kRoofline.mxfp8_f32_tflops).c_str());
     std::printf("# dense_bf16_tensor_tflops fp32_acc=%s\n",
                 bench::format_metric(bench::kRoofline.bf16_f32_tflops).c_str());

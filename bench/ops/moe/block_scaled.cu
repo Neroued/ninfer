@@ -393,7 +393,7 @@ void measure_shared(const Options& options) {
     const auto profile  = ops::swiglu_profile(fixture.weights);
     const bool allow_a8 = ops::allows_a8(profile.gate_up_policy);
     const auto peak_tflops =
-        allow_a8 ? bench::kRoofline.fp8_f32_tflops : bench::kRoofline.bf16_f32_tflops;
+        allow_a8 ? bench::kRoofline.mxfp8_f32_tflops : bench::kRoofline.bf16_f32_tflops;
     const auto execution = bench::device_context().execution_view();
     bench::measurement::Options timing;
     timing.warmup = options.warmup;

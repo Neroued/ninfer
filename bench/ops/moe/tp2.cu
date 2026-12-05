@@ -145,7 +145,7 @@ void run(const Options& o) {
                                                                   : (tokens < 128 ? 4.0 / 3 : 1))) /
                                   (kRoofline.bf16_f32_tflops * 1e6) +
                               routed_flops /
-                                  ((fp8 ? kRoofline.fp8_f32_tflops : kRoofline.nvfp4_f32_tflops) *
+                                  ((fp8 ? kRoofline.mxfp8_f32_tflops : kRoofline.nvfp4_f32_tflops) *
                                    1e6);
                 const double roofline = std::isfinite(compute_reference)
                                             ? std::max(memory_reference, compute_reference)
@@ -213,10 +213,10 @@ void run(const Options& o) {
                                       ? (complete && clamped && tokens > 1 ? "BF16_F32ACC+SIMT_FP32"
                                                                            : "SIMT_FP32")
                                   : complete && !clamped && tokens < 8
-                                      ? (fp8 ? "SIMT_FP32+FP8_F32ACC" : "SIMT_FP32+NVFP4_F32ACC")
-                                  : complete ? (fp8 ? "BF16_F32ACC+FP8_F32ACC"
+                                      ? (fp8 ? "SIMT_FP32+MXFP8_F32ACC" : "SIMT_FP32+NVFP4_F32ACC")
+                                  : complete ? (fp8 ? "BF16_F32ACC+MXFP8_F32ACC"
                                                     : "BF16_F32ACC+NVFP4_F32ACC")
-                                             : (fp8 ? "FP8_F32ACC" : "NVFP4_F32ACC"))
+                                             : (fp8 ? "MXFP8_F32ACC" : "NVFP4_F32ACC"))
                               << ',' << (complete ? full_capacity : routed_capacity) << ','
                               << staging << ',' << memory_limited << ','
                               << (cache == "cold" && memory_limited ? bandwidth >= 235 : 0);

@@ -168,7 +168,7 @@ void run(const Options& o, Fixture& gate_up, Fixture& down) {
             const double routed_flops = 6.0 * ep::H * ep::I * hits;
             const double flops        = router_flops + shared_flops + routed_flops;
             const double routed_peak =
-                o.format == "nvfp4" ? kRoofline.nvfp4_f32_tflops : kRoofline.fp8_f32_tflops;
+                o.format == "nvfp4" ? kRoofline.nvfp4_f32_tflops : kRoofline.mxfp8_f32_tflops;
             const double absent   = std::numeric_limits<double>::quiet_NaN();
             const bool shared_tc  = o.shared_format == "q8" ? t >= 2 : t >= 17;
             const bool routed_tc  = hits == 0 || (o.format == "nvfp4" ? t >= 2 : t >= 3);
@@ -194,7 +194,7 @@ void run(const Options& o, Fixture& gate_up, Fixture& down) {
                               (hits == 0             ? "empty"
                                : !routed_tc          ? "SIMT_FP32"
                                : o.format == "nvfp4" ? "NVFP4_F32ACC"
-                                                     : "FP8_F32ACC")
+                                                     : "MXFP8_F32ACC")
                         : "");
             // Explicit logical write+read minima, separate from operand traffic and DRAM.
             const std::uint64_t staging =

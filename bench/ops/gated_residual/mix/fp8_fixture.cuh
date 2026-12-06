@@ -12,7 +12,7 @@ struct Fp8MixWeights {
         : total(validate_profile(o)), policy(o.policy),
           down(make_fp8_weight(o.rank, total, 6203, 2.F / std::sqrt(float(total)))),
           up(make_fp8_weight(total, o.rank, 6207, 8.F / std::sqrt(float(o.rank)))),
-          inject(o.op != Op::FinalMix
+          inject(!o.final
                      ? make_bf16(std::size_t(kStreams) * total, 6211,
                                  -1.F / std::sqrt(float(total)), 1.F / std::sqrt(float(total)))
                      : DeviceBuffer{}),
@@ -40,7 +40,7 @@ private:
                                       QuantLayout::RowScale};
         const ops::LinearProfile up{QType::FP8_E4M3FN_ROW_BF16, total, o.rank, o.policy,
                                     QuantLayout::RowScale};
-        if (o.op != Op::FinalMix) {
+        if (!o.final) {
             const ops::LinearProfile injection{QType::BF16, kStreams, total,
                                                ops::LinearPolicy::A16Only, QuantLayout::Contiguous};
             (void)ops::hc_mix_workspace_capacity_bytes(ops::HcFp8MixProfile{down, up, injection}, 1,

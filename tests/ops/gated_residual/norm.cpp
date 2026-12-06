@@ -88,7 +88,6 @@ int run(Form form, int m, Pattern pattern, bool alias, bool captured, CudaExecut
 } // namespace
 
 void add_norm_cases(OpSuite& suite) {
-#if NINFER_TARGET_RTX5090
     for (Form form :
          {Form::ExpandNorm, Form::GroupedNorm, Form::Combine, Form::CombineNorm, Form::AddNorm}) {
         const auto add = [&](int m, Pattern pattern, bool alias, bool graph) {
@@ -126,6 +125,7 @@ void add_norm_cases(OpSuite& suite) {
                   [=] { return validate(form, cuda_environment().context.execution_view(), 2048); },
                   {{"width", "2048"}, {"format", "bf16"}});
     }
+#if NINFER_TARGET_RTX5090
     for (Form form :
          {Form::ExpandNorm, Form::GroupedNorm, Form::Combine, Form::CombineNorm, Form::AddNorm}) {
         const auto add = [&](int m, Pattern pattern, bool alias = false, bool graph = false) {

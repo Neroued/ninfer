@@ -1,0 +1,429 @@
+#include "ops/gated_residual/mix/fp8/dgx_spark/down_a16.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/a16_down.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/encoded_down.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/fused_input.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/input.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/small.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/small_mix.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/tma_up.cuh"
+#include "ops/gated_residual/operands.h"
+#include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace ninfer::ops::detail::hc::mix::fp8 {
+namespace {
+
+struct Shape : Hc2048 {
+    static constexpr int kUpGroup = kRank;
+};
+
+using G = Shape;
+
+struct StreamSegments : G {
+    static constexpr int kSegmentPartitions = kStreams, kSegmentK = kWidth;
+    static constexpr int kSmallRows           = 32;
+    static constexpr bool kTokenMajorPartials = true;
+};
+
+constexpr int kSegmentTile        = 32;
+constexpr int kDecode             = 4;
+constexpr int kA8Columns          = 64;
+constexpr int kFusedA8Columns     = 48;
+constexpr int kSegmentColumns     = 128;
+constexpr int kPrefillTileColumns = 192;
+constexpr int kA16Split           = 128;
+constexpr int kShortStagedA16     = 96;
+constexpr int kThinA16            = 64;
+constexpr int kMaxColumns         = common::kCudaGridYLimit;
+
+struct Plan {
+    bool down_a8, up_a8, split_down, segmented, staged_combine;
+    int split_parts;
+};
+
+template <bool Combine>
+Plan select(LinearPolicy down, LinearPolicy up, int columns) {
+    constexpr int crossover = Combine ? kFusedA8Columns : kA8Columns;
+    const bool down_a8      = allows_a8(down) && columns >= crossover;
+    const bool split_down   = !down_a8 && (Combine || columns <= kA16Split);
+    const bool staged       = Combine && !down_a8 && columns > kDecode && columns <= kShortStagedA16;
+    const int split_parts   = split_down ? (columns <= kThinA16 ? 8 : 4) : 0;
+    return {down_a8,
+            allows_a8(up) && columns >= crossover,
+            split_down,
+            Combine && down_a8 && columns <= kSegmentColumns,
+            staged,
+            split_parts};
+}
+
+struct Storage {
+    Bf *latent{}, *normalized{};
+    float *inverses{}, *partials{};
+    Fp8A8Workspace down{}, up{};
+};
+
+template <bool Combine, class Arena>
+Storage allocate(Arena& arena, Plan p, int columns, bool inject) {
+    Storage s;
+    const auto bytes = [&](int values, std::size_t element) {
+        return arena.alloc_bytes(std::size_t(columns) * values * element).data;
+    };
+    if constexpr (Combine) {
+        if (p.staged_combine)
+            s.normalized = static_cast<Bf*>(bytes(G::kTotal, sizeof(Bf)));
+        else
+            s.inverses = static_cast<float*>(bytes(G::kStreams, sizeof(float)));
+    }
+    if (columns <= kDecode) {
+        s.partials =
+            static_cast<float*>(bytes(G::kStreams * (G::kRank + G::kStreams), sizeof(float)));
+        return s;
+    }
+    if (p.split_down) {
+        s.partials =
+            static_cast<float*>(bytes(p.split_parts * (G::kRank + G::kStreams), sizeof(float)));
+    }
+    if (p.segmented) {
+        using S       = StreamSegments;
+        s.down.codes  = static_cast<std::uint8_t*>(bytes(G::kTotal, 1));
+        s.down.scales = static_cast<float*>(
+            arena
+                .alloc_bytes(std::size_t(down_control_elements<S>(columns, inject)) * sizeof(float))
+                .data);
+        const auto partial_bytes = common::div_up(columns, kSegmentTile) *
+                                   SmallDownSchedule<S, kSegmentTile>::kPartialBytes;
+        s.down.partials = static_cast<float*>(arena.alloc_bytes(partial_bytes).data);
+    } else if (p.down_a8)
+        s.down = allocate_fp8_a8_workspace(arena, columns, G::kTotal);
+    if (p.up_a8) s.up = allocate_fp8_a8_workspace(arena, columns, G::kRank);
+    if (!p.up_a8 || (!p.down_a8 && !p.split_down))
+        s.latent = static_cast<Bf*>(bytes(G::kRank, sizeof(Bf)));
+    return s;
+}
+
+template <bool Combine>
+std::size_t capacity(LinearPolicy down, LinearPolicy up, bool inject, int first, int last) {
+    const auto bytes = [&](int columns) {
+        WorkspaceLayoutBuilder layout;
+        allocate<Combine>(layout, select<Combine>(down, up, columns), columns, inject);
+        return layout.peak_bytes(1);
+    };
+    auto required = bytes(std::min(last, kMaxColumns));
+    // A call larger than the launch limit can end with any shorter slice.
+    if (last > kMaxColumns) first = 1;
+    for (const int boundary : {kDecode, kThinA16, kShortStagedA16, kA16Split, kA8Columns - 1,
+                               kFusedA8Columns - 1, kSegmentColumns})
+        if (first <= boundary && boundary < last) required = std::max(required, bytes(boundary));
+    return required;
+}
+
+const Bf* injection_weight(Weights w) {
+    return w.injection ? static_cast<const Bf*>(w.injection->qdata) : nullptr;
+}
+
+// A stream owns its residual update and publishes only the RMS needed to
+// reconstruct the normalized BF16 input in the two projections.
+template <bool Unit, bool Streaming>
+__global__ __launch_bounds__(128) void combine_stream_stats(hc::Operands o, float* inverses) {
+    const auto row          = std::int64_t(blockIdx.x);
+    const auto token        = row / G::kStreams;
+    const float coefficient = Unit ? 1.F : o.injection[row];
+    constexpr int Threads   = 128;
+    float sum               = 0;
+#pragma unroll
+    for (int d = threadIdx.x * 8; d < G::kWidth; d += Threads * 8)
+        (void)combine_pack<Unit, Streaming>(o, token, row, d, coefficient, sum);
+    __shared__ float sums[Threads / 32];
+    const float total = common::block_reduce_sum<Threads>(sum, sums);
+    if (threadIdx.x == 0) inverses[row] = rsqrtf(total * (1.F / G::kWidth) + o.epsilon);
+}
+
+void prepare_a16(hc::Operands o, float* inverses, cudaStream_t stream) {
+    const auto submit = [&]<bool Unit>() {
+        constexpr int Threads = 128;
+        const int blocks      = o.columns * G::kStreams;
+        if (o.columns >= 1024)
+            combine_stream_stats<Unit, true><<<blocks, Threads, 0, stream>>>(o, inverses);
+        else
+            combine_stream_stats<Unit, false><<<blocks, Threads, 0, stream>>>(o, inverses);
+    };
+    if (o.injection)
+        submit.template operator()<false>();
+    else
+        submit.template operator()<true>();
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool Combine>
+void prepare_a8(Weights w, hc::Operands o, Storage s, float* next, cudaStream_t stream) {
+    const auto* iw = injection_weight(w);
+    if constexpr (Combine) {
+        const auto submit = [&]<bool Unit, bool Inject, bool Alias>() {
+            combine_norm_encode<Unit, Inject, 256, Alias><<<o.columns, 256, 0, stream>>>(
+                o, iw, s.down.codes, s.down.scales, s.inverses, next);
+        };
+        const auto alias = [&]<bool Unit, bool Inject>() {
+            // Preserve the updated words in L2 for the up projection at intermediate sizes.
+            if (o.input == o.residual && o.columns > 1024)
+                submit.template operator()<Unit, Inject, true>();
+            else
+                submit.template operator()<Unit, Inject, false>();
+        };
+        const auto inject = [&]<bool Unit>() {
+            if (next)
+                alias.template operator()<Unit, true>();
+            else
+                alias.template operator()<Unit, false>();
+        };
+        if (o.injection)
+            inject.template operator()<false>();
+        else
+            inject.template operator()<true>();
+    } else {
+        const auto* z = static_cast<const Bf*>(o.input);
+        if (next)
+            encode_injection_vector<G, 256, true>
+                <<<o.columns, 256, 0, stream>>>(z, iw, s.down.codes, s.down.scales, next);
+        else {
+            Tensor input(const_cast<Bf*>(z), w.down.weight.device, DType::BF16,
+                         {G::kTotal, o.columns});
+            launch_fp8_a8_quantize(input, w.down.weight, s.down, stream);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// A stream owns its activation scale. The down reduction applies each scale
+// to the corresponding K partition and finishes the original-BF16 injection.
+void down_a8_segmented(Weights w, hc::Operands o, Storage s, float* next, bool encode,
+                       cudaStream_t stream) {
+    using S           = StreamSegments;
+    const auto submit = [&]<bool Inject, bool Encode>() {
+        const auto prep = [&]<bool Unit>() {
+            combine_stream_encode<S, Unit, Inject><<<o.columns * G::kStreams, 256, 0, stream>>>(
+                o, injection_weight(w), s.down.codes, s.down.scales, s.inverses);
+        };
+        if (o.injection)
+            prep.template operator()<false>();
+        else
+            prep.template operator()<true>();
+        CUDA_CHECK(cudaGetLastError());
+        launch_encoded_segments<S, kSegmentTile, Encode, Inject>(w.down.weight, o.columns, next,
+                                                                 s.down, s.latent, s.up, stream);
+    };
+    if (next) {
+        if (encode)
+            submit.template operator()<true, true>();
+        else
+            submit.template operator()<true, false>();
+    } else if (encode) {
+        submit.template operator()<false, true>();
+    } else
+        submit.template operator()<false, false>();
+}
+
+template <bool Normalize>
+void down_a16_split(Weights w, Fp8A16Operands input, UpOutput source, Storage s, int split_parts,
+                    float* next, bool encode, cudaStream_t stream) {
+    const auto submit = [&]<int Parts, int Tokens>() {
+        if constexpr (Normalize || Tokens == 16) {
+            constexpr int Rows = Tokens == 16 ? 16 : 32;
+            const auto grid =
+                dim3(G::kRank / Rows + (next ? 1 : 0), common::div_up(input.tokens, Tokens), Parts);
+            stage_down_a16<G, Rows, Tokens, Parts, Normalize><<<grid, 128, 0, stream>>>(
+                input, injection_weight(w), s.partials, source.gain, source.inverses);
+        } else {
+            const auto grid =
+                dim3(G::kRank / 16 + (next ? 1 : 0), common::div_up(input.tokens, Tokens), Parts);
+            down_a16_partition<G, Parts, Tokens>
+                <<<grid, 128, 0, stream>>>(input, injection_weight(w), s.partials);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        const auto reduce = [&]<bool Encoded, bool Inject>() {
+            CUDA_CHECK(
+                pdl::launch_dependent({dim3(1, input.tokens), dim3(G::kRank), 0, stream},
+                                      finish_small_down<G, false, Encoded, Inject, Tokens, Parts>,
+                                      s.partials, input.scales, static_cast<const float*>(nullptr),
+                                      s.latent, s.up.codes, s.up.scales, next, input.tokens));
+        };
+        if (encode) {
+            if (next)
+                reduce.template operator()<true, true>();
+            else
+                reduce.template operator()<true, false>();
+        } else if (next)
+            reduce.template operator()<false, true>();
+        else
+            reduce.template operator()<false, false>();
+    };
+    if (split_parts == 8) return submit.template operator()<8, 16>();
+    return submit.template operator()<4, 32>();
+}
+
+void down_a8(Weights w, int columns, Storage s, bool encode, cudaStream_t stream) {
+    using Thin        = Fp8A8TmaMmaSchedule<32, 64, 128, 2, 4, 3, 1, Fp8MmaRaster::RowFast>;
+    using Wide        = Fp8A8TmaMmaSchedule<64, 64, 128, 2, 4, 4, 1, Fp8MmaRaster::RowFast>;
+    const auto input  = fp8_a8_operands(w.down.weight, s.down, columns);
+    const auto submit = [&]<class S>() {
+        if (encode)
+            launch_cluster_down<S>(input, EncodeDownOutput{s.up.codes, s.up.scales}, stream);
+        else
+            launch_fp8_a8_tma_mma<S>(input, LinearBf16Output{s.latent, G::kRank}, DownEpilogue{},
+                                     stream, nullptr);
+    };
+    if (columns <= kPrefillTileColumns) return submit.template operator()<Thin>();
+    return submit.template operator()<Wide>();
+}
+
+template <bool Normalize>
+void up_a16(Weights w, const Storage& s, UpOutput output, cudaStream_t stream) {
+    using Thin = Fp8ScheduleInstance<Fp8A16MmaSchedule<32, 16, 64, 16, 8, 2, 2>, G::kRank>;
+    using Wide = Fp8ScheduleInstance<Fp8A16MmaSchedule<128, 32, 64, 32, 16, 2, 2>, G::kRank>;
+    using Bulk = Fp8ScheduleInstance<Fp8A16MmaSchedule<128, 64, 64, 32, 16, 2, 2>, G::kRank>;
+    const Tensor latent(s.latent, w.up.weight.device, DType::BF16, {G::kRank, output.columns});
+    const auto input  = fp8_a16_operands(latent, w.up.weight);
+    const auto submit = [&]<class S>() {
+        launch_fp8_a16_mma<S>(input, output, A16UpEpilogue<G, true, Normalize>{}, stream,
+                              StreamRows<G, S::kBlockRows / G::kStreams>{});
+    };
+    if (output.columns <= 16) return submit.template operator()<Thin>();
+    if (output.columns <= 128) return submit.template operator()<Wide>();
+    return submit.template operator()<Bulk>();
+}
+
+template <bool Normalize>
+void up_a8(Weights w, const Storage& s, UpOutput output, cudaStream_t stream) {
+    using Thin       = TmaUpSchedule<Fp8ScheduleInstance<
+              Fp8A8MmaSchedule<32, 128, 128, 2, 4, 2, 1, Cache::cg, Cache::ca,
+                               Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::RowFast>,
+              G::kRank>>;
+    using Wide       = TmaUpSchedule<Fp8ScheduleInstance<
+              Fp8A8MmaSchedule<64, 128, 128, 2, 4, 2, 1, Cache::cg, Cache::ca,
+                               Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::Grouped, 4>,
+              G::kRank>>;
+    const auto input = fp8_a8_operands(w.up.weight, s.up, output.columns);
+    using Epilogue   = A8UpEpilogue<G, true, Normalize>;
+    if (output.columns <= kPrefillTileColumns)
+        return launch_tma_up<G, Thin, Epilogue>(input, output, stream);
+    return launch_tma_up<G, Wide, Epilogue>(input, output, stream);
+}
+
+template <bool Combine>
+void launch_slice(Weights w, hc::Operands o, Bf* x, float* next, Plan plan, Storage s,
+                  CudaExecutionView execution) {
+    const auto stream = execution.stream();
+    if (o.columns <= kDecode) {
+        const Bf* z = static_cast<const Bf*>(o.input);
+        if constexpr (Combine) z = static_cast<const Bf*>(o.residual);
+        const UpOutput output{z, x, o.columns, static_cast<const Bf*>(o.weight), s.inverses};
+        return launch_stream<Combine, 192, 288, Combine, 16>(w, o, s.partials, nullptr, output,
+                                                             next, stream, s.inverses);
+    }
+    if constexpr (Combine) {
+        if (plan.staged_combine) {
+            auto norm_o       = o;
+            norm_o.normalized = s.normalized;
+            hc::launch_norm_combine(o.injection ? Form::CombineNorm : Form::AddNorm, norm_o,
+                                    execution);
+            UpOutput output{s.normalized, x, o.columns};
+            const Tensor input(s.normalized, w.down.weight.device, DType::BF16,
+                               {G::kTotal, o.columns});
+            const auto a = fp8_a16_operands(input, w.down.weight);
+            down_a16_split<false>(w, a, output, s, plan.split_parts, next, plan.up_a8, stream);
+            if (plan.up_a8)
+                up_a8<false>(w, s, output, stream);
+            else
+                up_a16<false>(w, s, output, stream);
+            return;
+        }
+    }
+    const auto* z    = static_cast<const Bf*>(Combine ? o.residual : o.input);
+    const auto* gain = static_cast<const Bf*>(o.weight);
+    UpOutput output{z, x, o.columns, gain, s.inverses};
+    if (plan.down_a8) {
+        if (plan.segmented)
+            down_a8_segmented(w, o, s, next, plan.up_a8, stream);
+        else {
+            prepare_a8<Combine>(w, o, s, next, stream);
+            down_a8(w, o.columns, s, plan.up_a8, stream);
+        }
+    } else {
+        if constexpr (Combine) prepare_a16(o, s.inverses, stream);
+        const Tensor input(const_cast<Bf*>(z), w.down.weight.device, DType::BF16,
+                           {G::kTotal, o.columns});
+        const auto a = fp8_a16_operands(input, w.down.weight);
+        if (plan.split_down)
+            down_a16_split<Combine>(w, a, output, s, plan.split_parts, next, plan.up_a8, stream);
+        else {
+            if (next)
+                encode_injection_vector<G, 256, false>
+                    <<<o.columns, 256, 0, stream>>>(z, injection_weight(w), nullptr, nullptr, next);
+            using Wide =
+                Fp8ScheduleInstance<Fp8A16MmaSchedule<32, 64, 128, 16, 16, 2, 2>, G::kTotal>;
+            launch_fp8_a16_mma<Wide>(a, LinearBf16Output{s.latent, G::kRank}, DownEpilogue{},
+                                     stream);
+            if (plan.up_a8)
+                encode_up<G, 32>
+                    <<<o.columns, 32, 0, stream>>>(s.latent, s.up.codes, s.up.scales, o.columns);
+        }
+    }
+    if (plan.up_a8)
+        up_a8<Combine>(w, s, output, stream);
+    else
+        up_a16<Combine>(w, s, output, stream);
+}
+
+template <bool Combine>
+void launch(Weights w, hc::Operands o, Tensor& out, Tensor* j, Workspace workspace,
+            CudaExecutionView execution) {
+    auto* x    = static_cast<Bf*>(out.data);
+    auto* next = j ? static_cast<float*>(j->data) : nullptr;
+    common::for_each_token_slice(o.columns, 1, [&](int offset, int count) {
+        const auto scope = workspace.arena.scope();
+        const auto plan  = select<Combine>(w.down.policy, w.up.policy, count);
+        const auto bytes =
+            capacity<Combine>(w.down.policy, w.up.policy, j != nullptr, count, count);
+        MemoryArena local(workspace.reserve(bytes));
+        auto slice       = o;
+        slice.columns    = count;
+        const auto first = std::int64_t(offset);
+        slice.input      = static_cast<const Bf*>(o.input) + first * G::kTotal;
+        if constexpr (Combine) {
+            slice.residual = static_cast<Bf*>(o.residual) + first * G::kTotal;
+            slice.block    = static_cast<const Bf*>(o.block) + first * G::kWidth;
+            if (o.injection) slice.injection += first * G::kStreams;
+        }
+        launch_slice<Combine>(
+            w, slice, x + first * G::kWidth, next ? next + first * G::kStreams : nullptr, plan,
+            allocate<Combine>(local, plan, count, j != nullptr), execution);
+    });
+}
+
+void launch_mix(Weights w, const Tensor& z, Tensor& x, Tensor* j, Workspace workspace,
+                CudaExecutionView execution) {
+    hc::Operands o{};
+    o.columns = z.ne[2];
+    o.input   = z.data;
+    launch<false>(w, o, x, j, workspace, execution);
+}
+
+void launch_fused(Weights w, hc::Operands o, Tensor& x, Tensor* j, MemorySpan storage,
+                  CudaExecutionView execution) {
+    MemoryArena arena(storage);
+    launch<true>(w, o, x, j, {arena, {}}, execution);
+}
+
+constexpr FusedImplementation fused{capacity<true>, launch_fused};
+constexpr Implementation mixer{G::kWidth, G::kRank, capacity<false>, launch_mix, &fused};
+
+} // namespace
+
+const Implementation& implementation(LinearProfile down, LinearProfile up) {
+    if (down.n == G::kRank && down.k == G::kTotal && up.n == G::kTotal && up.k == G::kRank)
+        return mixer;
+    throw std::invalid_argument("hc_mix FP8: unsupported down/up geometry");
+}
+
+} // namespace ninfer::ops::detail::hc::mix::fp8

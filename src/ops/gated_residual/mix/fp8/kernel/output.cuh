@@ -24,6 +24,15 @@ struct UpOutput {
     const float* inverses = nullptr;
 };
 
+template <class G>
+__device__ __forceinline__ Pair normalized_pair(const Bf* z, const Bf* gain,
+                                                 const float* inverses, std::int64_t token,
+                                                 int row) {
+    const auto value = common::load_vec<Pair>(z + token * G::kTotal + row);
+    return normalize_pair(value, common::load_vec<Pair>(gain + row),
+                          inverses[token * G::kStreams + row / G::kWidth]);
+}
+
 // All four streams for a feature tile belong to the same CTA, without repacking weights.
 template <class G, int Features>
 struct StreamRows {
@@ -60,11 +69,9 @@ struct PackedGateOutput {
                     const auto* z =
                         o.z + token * G::kTotal + stream * G::kWidth + first / G::kStreams + d;
                     const uint4 bits = [&] {
-                        if constexpr (Normalize) {
-                            if constexpr (S::kTmaSwizzle) {
+                        if constexpr (Normalize && requires { S::kTmaSwizzle; })
+                            if constexpr (S::kTmaSwizzle)
                                 return common::streaming_load(reinterpret_cast<const uint4*>(z));
-                            }
-                        }
                         return common::load_vec<uint4>(z);
                     }();
                     auto residual = common::load_vec<common::Bf16x8Pack>(&bits);
@@ -100,8 +107,10 @@ struct PackedGateOutput {
     }
 };
 
-template <class G, bool Coalesced = false>
+template <class G, bool Coalesced = false, bool Normalize = false>
 struct A16UpEpilogue {
+    static_assert(!Normalize || Coalesced);
+
     template <class S>
     static constexpr int kSharedBytes = S::kBlockRows * S::kBlockTokens * 4;
 
@@ -141,7 +150,7 @@ struct A16UpEpilogue {
             }
         __syncthreads();
         if constexpr (Coalesced) {
-            Packed::template store<S, Full>(output, c, first, token0);
+            Packed::template store<S, Full, Normalize>(output, c, first, token0);
         } else {
             for (int i = tid; i < Tokens * F; i += S::kThreads) {
                 const int t = i / F, d = i % F;

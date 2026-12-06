@@ -23,7 +23,6 @@ std::vector<float> normalized_words(const Reference& norm) {
     return z;
 }
 
-#if NINFER_TARGET_RTX5090
 struct FusedCase {
     int m;
     bool unit, final, alias;
@@ -69,7 +68,7 @@ int fp8_case(mix::fp8::Weights& weights, const Fixture& catalog, const Reference
             ops::hc_combine_norm_mix(v.z, block, previous, catalog.tw, catalog.epsilon, w, arena,
                                      updated, v.x, v.j, e);
     };
-    if (c.m == 3 || c.m == 513 || c.m == 4096) {
+    if (c.m == 3 || c.m == 48 || c.m == 513 || c.m == 4096) {
         DecodeGraphDefinition definition;
         definition.capture(e.stream(), invoke);
         DecodeGraphExecutable graph;
@@ -100,18 +99,25 @@ int fp8_case(mix::fp8::Weights& weights, const Fixture& catalog, const Reference
     return failed + (arena.used() != 0) + scratch.verify_guards("fused workspace") +
            residual.verify_guards("updated residual");
 }
-#endif
 } // namespace
 
 void add_combine_mix_cases(OpSuite& suite) {
-#if NINFER_TARGET_RTX5090
     using namespace mix::fp8;
     using enum ops::LinearPolicy;
-    for (int width : {2048, 5120}) {
+#if NINFER_TARGET_RTX5090
+    constexpr int widths[]{2048, 5120};
+#else
+    constexpr int widths[]{2048};
+#endif
+    for (int width : widths) {
+#if NINFER_TARGET_SPARK
+        const std::vector<int> extent{1, 3, 4, 5, 47, 48, 128, 129, 513, 4096};
+#else
         const std::vector<int> extent =
             width == 5120 ? std::vector<int>{3, 33}
                           : std::vector<int>{1,  2,  3,   4,   5,   6,   8,   9,    16,   32,
                                              33, 64, 128, 129, 256, 512, 513, 1024, 4096, 8192};
+#endif
         for (bool unit : {false, true}) {
             std::vector<OpCase> ids;
             std::vector<FusedCase> cases;
@@ -132,7 +138,7 @@ void add_combine_mix_cases(OpSuite& suite) {
                         }
             if (width == 2048 && !unit) {
                 for (auto down : {AllowA8, A16Only})
-                    for (int m : {3, 33, 513}) {
+                    for (int m : {3, 33, 65, 513}) {
                         cases.push_back({m, false, false, true, down, true});
                         ids.push_back({"combine-norm-mix/fp8/h2048/mixed/" +
                                            std::string(down == AllowA8 ? "a8-a16" : "a16-a8") +
@@ -227,11 +233,17 @@ void add_combine_mix_cases(OpSuite& suite) {
             const ops::HcFp8MixProfile p{ops::linear_profile(w.bound.down),
                                          ops::linear_profile(w.bound.up),
                                          {QType::BF16, 4, 8192, A16Only, QuantLayout::Contiguous}};
-            for (auto [first, last] :
-                 {std::pair{1, 9}, {8, 33}, {128, 513}, {512, 1025}, {1, 8192}}) {
+            for (auto [first, last] : {std::pair{1, 9},
+                                       {8, 33},
+                                       {47, 49},
+                                       {63, 65},
+                                       {95, 97},
+                                       {128, 513},
+                                       {512, 1025},
+                                       {1, 8192}}) {
                 const auto bytes =
                     ops::hc_combine_norm_mix_workspace_capacity_bytes(p, first, last);
-                for (int m : {first, last, 8, 9, 128, 512, 513})
+                for (int m : {first, last, 8, 9, 47, 48, 63, 64, 65, 96, 97, 128, 129, 512, 513})
                     if (m >= first && m <= last)
                         failed += ops::hc_combine_norm_mix_workspace_capacity_bytes(w.bound, m, m) >
                                   bytes;
@@ -239,7 +251,6 @@ void add_combine_mix_cases(OpSuite& suite) {
             return failed;
         },
         {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
-#endif
     for (bool final : {false, true}) {
         suite.add(final ? "combine-norm-mix/bf16/unit-final/alias" : "combine-norm-mix/bf16/alias",
                   [=] {

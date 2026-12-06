@@ -1,7 +1,8 @@
 #pragma once
 #include "core/pdl.cuh"
 #include "ops/gated_residual/kernel/combine.cuh"
-#include "ops/gated_residual/mix/fp8/rtx5090/dispatch.h"
+#include "ops/gated_residual/mix/fp8/kernel/geometry.h"
+#include "ops/gated_residual/mix/fp8/operands.h"
 #include "ops/gated_residual/mix/fp8/kernel/output.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/cuda/mma.cuh"
@@ -47,23 +48,27 @@ __global__ __launch_bounds__(256) void stream_down(const Bf* src, VectorWeights 
     if (lane == 0) partials[(t * 4 + s) * Stride + row] = value;
 }
 
-// Eight warps own eight features. They reuse up weights across all columns,
-// folding the four stream contributions into SiLU in shared memory.
+// Eight warps reuse each weight tile across the active columns. Wider feature
+// tiles divide K among fewer warps and reuse the reduced latent across more rows.
+template <bool Normalize, int Features>
 __global__ __launch_bounds__(256) void up_stream_mma(const float* partials, const Bf* down_scales,
                                                      VectorWeights w, UpOutput out,
-                                                     const Bf* staged, Bf* updated, float* next) {
+                                                     const Bf* staged, Bf* updated, float* next,
+                                                     const Bf* block, const float* previous) {
     constexpr int H = Hc2048::kWidth, R = Hc2048::kRank, Stride = R + 4;
-    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, tile = warp / 4, part = warp % 4;
-    const int feature   = blockIdx.x * 8;
-    const int local_row = tile * 16 + lane / 2;
-    const int parent    = (local_row / 8) * H + feature + local_row % 8;
-    __shared__ __align__(16) Bf weights[8][16][72], latent[8][R];
-    __shared__ __align__(8) float dots[4][32][8];
+    constexpr int Rows = Features * 4, Parts = 32 / Features, PartK = R / Parts;
+    static_assert(Features == 8 || Features == 16);
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int tile = warp / Parts, part = warp % Parts;
+    const int feature = blockIdx.x * Features, local_row = tile * 16 + lane / 2;
+    const int parent = (local_row / Features) * H + feature + local_row % Features;
+    __shared__ __align__(16) Bf weights[8][16][PartK + 8], latent[8][R];
+    __shared__ __align__(8) float dots[Parts][Rows][8];
     // Stage the independent up weights before waiting on the stream projections.
 #pragma unroll
-    for (int it = 0; it < 2; ++it) {
+    for (int it = 0; it < PartK / 32; ++it) {
         int k      = it * 32 + (lane % 2) * 16;
-        auto bytes = common::load_ldg<uint4>(w.codes + parent * R + part * 64 + k);
+        auto bytes = common::load_ldg<uint4>(w.codes + parent * R + part * PartK + k);
         const unsigned words[]{bytes.x, bytes.y, bytes.z, bytes.w};
 #pragma unroll
         for (int i = 0; i < 8; ++i)
@@ -85,13 +90,13 @@ __global__ __launch_bounds__(256) void up_stream_mma(const float* partials, cons
     __syncthreads();
     float acc[4]{};
 #pragma unroll
-    for (int k = 0; k < 64; k += 16) {
+    for (int k = 0; k < PartK; k += 16) {
         const int r = lane / 4, j = 2 * (lane % 4);
         auto load   = [](const Bf* v) { return *reinterpret_cast<const unsigned*>(v); };
         unsigned b0 = 0, b1 = 0;
         if (r < out.columns) {
-            b0 = load(&latent[r][part * 64 + k + j]);
-            b1 = load(&latent[r][part * 64 + k + j + 8]);
+            b0 = load(&latent[r][part * PartK + k + j]);
+            b1 = load(&latent[r][part * PartK + k + j + 8]);
         }
         common::mma_bf16(acc[0], acc[1], acc[2], acc[3], load(&weights[warp][r][k + j]),
                          load(&weights[warp][r + 8][k + j]), load(&weights[warp][r][k + j + 8]),
@@ -101,26 +106,46 @@ __global__ __launch_bounds__(256) void up_stream_mma(const float* partials, cons
     common::store_vec(&dots[part][d][t0], make_float2(acc[0], acc[1]));
     common::store_vec(&dots[part][d + 8][t0], make_float2(acc[2], acc[3]));
     __syncthreads();
-    const int t = tid / 32, r = tid % 32;
+    const int t = tid / Rows, stream = lane / 8;
+    const int d0 = (tid % Rows) / 32 * 8 + lane % 8;
+    const int r  = stream * Features + d0;
     if (t < out.columns) {
-        int idx       = (r / 8) * H + feature + r % 8;
-        const float a = dots[0][r][t] + dots[1][r][t] + dots[2][r][t] + dots[3][r][t];
-        float y       = common::sigmoid(a * __bfloat162float(w.scales[idx])) *
-                  __bfloat162float(out.z[t * H * 4 + idx]);
+        const int idx = stream * H + feature + d0;
+        float a       = dots[0][r][t];
+#pragma unroll
+        for (int p = 1; p < Parts; ++p) a += dots[p][r][t];
+        Bf value = out.z[t * H * 4 + idx];
+        if constexpr (Normalize) {
+            // In-place down cannot publish residual writes until its peer CTAs
+            // finish reading the old values. Each up lane owns its BF16 word.
+            if (block) {
+                const auto rhs = block[t * H + feature + d0];
+                const auto a   = __halves2bfloat162(value, value);
+                const auto b   = __halves2bfloat162(rhs, rhs);
+                value          = __low2bfloat16(
+                    previous ? hc::update<Form::CombineNorm>(a, b, previous[t * 4 + stream])
+                             : hc::update<Form::AddNorm>(a, b, 1.F));
+                updated[t * H * 4 + idx] = value;
+            }
+        }
+        float z = __bfloat162float(value);
+        if constexpr (Normalize) {
+            const float gain = 1.F + __bfloat162float(out.gain[idx]);
+            z = __bfloat162float(__float2bfloat16_rn(z * out.inverses[t * 4 + stream] * gain));
+        }
+        float y = common::sigmoid(a * __bfloat162float(w.scales[idx])) * z;
         if (staged) updated[t * H * 4 + idx] = staged[t * H * 4 + idx];
         y += __shfl_down_sync(0xffffffff, y, 16);
         y += __shfl_down_sync(0xffffffff, y, 8);
-        if (r < 8) out.x[t * H + feature + r] = __float2bfloat16_rn(y * .25F);
+        if (stream == 0) out.x[t * H + feature + d0] = __float2bfloat16_rn(y * .25F);
     }
 }
 
 // Split the grid across columns and streams. Each warp owns one down or injection
 // row and fetches its independent weights before the CTA reduces the RMS.
-template <int Blocks, int Columns, bool Unit>
-__global__ __launch_bounds__(Columns <= 2 ? 256 : 512) void combine_stream_down(hc::Operands o,
-                                                                                VectorWeights w,
-                                                                                Bf* updated,
-                                                                                float* partials) {
+template <int Blocks, int Columns, bool Unit, bool SaveInverse>
+__global__ __launch_bounds__(Columns <= 2 ? 256 : 512) void combine_stream_down(
+    hc::Operands o, VectorWeights w, Bf* updated, float* partials, float* inverses) {
     constexpr int H = Hc2048::kWidth, R = Hc2048::kRank, K = Hc2048::kTotal, Stride = R + 4;
     constexpr int Threads = Columns <= 2 ? 256 : 512, Streams = Columns * 4;
     constexpr Form Kind = Unit ? Form::AddNorm : Form::CombineNorm;
@@ -153,10 +178,15 @@ __global__ __launch_bounds__(Columns <= 2 ? 256 : 512) void combine_stream_down(
             const auto x = __bfloat1622float2(v.pair[p]);
             sum += x.x * x.x + x.y * x.y;
         }
-        if (group == 0) common::store_vec(updated + base, common::load_vec<uint4>(&v));
+        if (group == 0 && (!SaveInverse || updated))
+            common::store_vec(updated + base, common::load_vec<uint4>(&v));
     }
     sum = common::block_reduce_sum<Threads>(sum, sums);
-    if (tid == 0) inverse = rsqrtf(sum * (1.F / H) + o.epsilon);
+    if (tid == 0) {
+        inverse = rsqrtf(sum * (1.F / H) + o.epsilon);
+        if constexpr (SaveInverse)
+            if (group == 0) inverses[stream] = inverse;
+    }
     __syncthreads();
     if (tid < H / 8) {
         const auto gain = common::load_vec<common::Bf16x8Pack>(static_cast<const Bf*>(o.weight) +
@@ -164,8 +194,10 @@ __global__ __launch_bounds__(Columns <= 2 ? 256 : 512) void combine_stream_down(
 #pragma unroll
         for (int p = 0; p < 4; ++p) v.pair[p] = normalize_pair(v.pair[p], gain.pair[p], inverse);
         common::store_vec(z + tid * 8, common::load_vec<uint4>(&v));
-        if (group == 0)
-            common::store_vec(static_cast<Bf*>(o.normalized) + base, common::load_vec<uint4>(&v));
+        if constexpr (!SaveInverse)
+            if (group == 0)
+                common::store_vec(static_cast<Bf*>(o.normalized) + base,
+                                  common::load_vec<uint4>(&v));
     }
     __syncthreads();
     if (row >= end) return;
@@ -191,9 +223,11 @@ __global__ __launch_bounds__(Columns <= 2 ? 256 : 512) void combine_stream_down(
     if (lane == 0) partials[stream * Stride + row] = dot;
 }
 
-template <bool Combine>
+template <bool Combine, int OneColumnBlocks = 170, int MultiColumnBlocks = 340,
+          bool Normalize = false, int Features = 8>
 void launch_stream(Weights w, hc::Operands o, float* partials, Bf* saved, UpOutput out, float* next,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, float* inverses = nullptr) {
+    static_assert(!Normalize || Combine);
     VectorWeights d{static_cast<const std::uint8_t*>(w.down.weight.qdata),
                     static_cast<const Bf*>(w.down.weight.scales),
                     w.injection ? static_cast<const Bf*>(w.injection->qdata) : nullptr};
@@ -201,16 +235,20 @@ void launch_stream(Weights w, hc::Operands o, float* partials, Bf* saved, UpOutp
                      static_cast<const Bf*>(w.up.weight.scales), nullptr};
     if constexpr (Combine) {
         const auto submit = [&]<int Columns>() {
-            constexpr int Blocks  = Columns == 1 ? 170 : 340;
+            constexpr int Blocks  = Columns == 1 ? OneColumnBlocks : MultiColumnBlocks;
             constexpr int Threads = Columns <= 2 ? 256 : 512;
-            auto kernel           = o.injection ? combine_stream_down<Blocks, Columns, false>
-                                                : combine_stream_down<Blocks, Columns, true>;
-            kernel<<<Blocks, Threads, 0, stream>>>(
-                o, d, saved ? saved : static_cast<Bf*>(o.residual), partials);
+            auto kernel   = o.injection ? combine_stream_down<Blocks, Columns, false, Normalize>
+                                        : combine_stream_down<Blocks, Columns, true, Normalize>;
+            auto* updated = static_cast<Bf*>(o.residual);
+            const bool defer_update = Normalize && o.input == o.residual;
+            auto* destination       = saved ? saved : updated;
+            kernel<<<Blocks, Threads, 0, stream>>>(o, d, defer_update ? nullptr : destination,
+                                                   partials, inverses);
             CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(pdl::launch_dependent({dim3(256), dim3(256), 0, stream}, up_stream_mma,
-                                             partials, d.scales, up, out, saved,
-                                             static_cast<Bf*>(o.residual), next));
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(Hc2048::kWidth / Features), dim3(256), 0, stream},
+                up_stream_mma<Normalize, Features>, partials, d.scales, up, out, saved, updated,
+                next, defer_update ? static_cast<const Bf*>(o.block) : nullptr, o.injection));
         };
         switch (o.columns) {
         case 1:
@@ -227,9 +265,11 @@ void launch_stream(Weights w, hc::Operands o, float* partials, Bf* saved, UpOutp
         stream_down<<<dim3(4 * (32 + (next ? 1 : 0)), o.columns), 256, 0, stream>>>(
             static_cast<const Bf*>(o.input), d, partials);
         CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(pdl::launch_dependent({dim3(256), dim3(256), 0, stream}, up_stream_mma, partials,
-                                         d.scales, up, out, static_cast<const Bf*>(nullptr),
-                                         static_cast<Bf*>(nullptr), next));
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(Hc2048::kWidth / Features), dim3(256), 0, stream},
+            up_stream_mma<Normalize, Features>, partials, d.scales, up, out,
+            static_cast<const Bf*>(nullptr), static_cast<Bf*>(nullptr), next,
+            static_cast<const Bf*>(nullptr), static_cast<const float*>(nullptr)));
     }
 }
 } // namespace ninfer::ops::detail::hc::mix::fp8

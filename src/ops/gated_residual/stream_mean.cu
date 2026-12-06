@@ -1,4 +1,5 @@
 #include "ninfer/ops/gated_residual.h"
+#include "core/platform.h"
 #include "ops/common/host/launch.h"
 #include "ops/common/host/operands.h"
 #include "ops/common/numeric/convert.cuh"
@@ -15,7 +16,7 @@ constexpr char kOp[]          = "hc_stream_mean";
 constexpr int kVectorElements = 8;
 constexpr int kStreams        = detail::hc::kStreams;
 
-template <int Threads>
+template <int Threads, bool Streaming = false>
 __global__ __launch_bounds__(Threads) void stream_mean_kernel(const uint4* __restrict__ residual,
                                                               uint4* __restrict__ output,
                                                               int vectors,
@@ -23,8 +24,12 @@ __global__ __launch_bounds__(Threads) void stream_mean_kernel(const uint4* __res
     const int d = blockIdx.x * Threads + threadIdx.x;
     if (d >= vectors) return;
     const auto* column = residual + std::size_t(blockIdx.y) * kStreams * vectors + d;
-    const uint4 x0 = column[0], x1 = column[vectors];
-    const uint4 x2 = column[2 * vectors], x3 = column[3 * vectors];
+    const auto load    = [](const uint4* address) {
+        if constexpr (Streaming) return common::streaming_load(address);
+        return *address;
+    };
+    const uint4 x0 = load(column), x1 = load(column + vectors);
+    const uint4 x2 = load(column + 2 * vectors), x3 = load(column + 3 * vectors);
     const auto s0 = common::load_vec<common::Bf16x8Pack>(&x0);
     const auto s1 = common::load_vec<common::Bf16x8Pack>(&x1);
     const auto s2 = common::load_vec<common::Bf16x8Pack>(&x2);
@@ -40,7 +45,7 @@ __global__ __launch_bounds__(Threads) void stream_mean_kernel(const uint4* __res
     output[blockIdx.y * output_stride + d] = common::load_vec<uint4>(&result);
 }
 
-template <int Threads>
+template <int Threads, bool Streaming = false>
 void launch(const Tensor& residual, Tensor& output, cudaStream_t stream) {
     const int vectors        = residual.ne[0] / kVectorElements;
     const auto output_stride = std::size_t(output.nb[1]) / sizeof(uint4);
@@ -49,7 +54,7 @@ void launch(const Tensor& residual, Tensor& output, cudaStream_t stream) {
     common::for_each_token_slice(residual.ne[2], 1, [&](int offset, int count) {
         const dim3 grid((vectors + Threads - 1) / Threads, count);
         const auto first = std::size_t(offset);
-        stream_mean_kernel<Threads><<<grid, Threads, 0, stream>>>(
+        stream_mean_kernel<Threads, Streaming><<<grid, Threads, 0, stream>>>(
             input + first * kStreams * vectors, destination + first * output_stride, vectors,
             output_stride);
     });
@@ -82,7 +87,12 @@ void hc_stream_mean(const Tensor& residual, Tensor& output, CudaExecutionView ex
 
     // Split narrow batches across more SMs and use larger CTAs for throughput.
     const auto stream = execution.stream();
-    if (columns <= 8)
+#if NINFER_TARGET_SPARK
+    if (width == 2048 && columns >= 2048)
+        launch<128, true>(residual, output, stream);
+    else
+#endif
+        if (columns <= 8)
         launch<32>(residual, output, stream);
     else if (columns <= 64)
         launch<64>(residual, output, stream);

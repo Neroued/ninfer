@@ -14,19 +14,22 @@ struct Fixture {
                           -1.F, 1.F)),
           block(combines(op) ? make_bf16(std::size_t(width) * m, 6103, -0.75F, 0.75F)
                              : DeviceBuffer{}),
-          weight(op != Op::Combine ? make_bf16(width * kStreams, 6107, -0.25F, 0.25F)
-                                   : DeviceBuffer{}),
-          injection(combines(op) && op != Op::AddNorm ? make_f32(std::size_t(kStreams) * m, 6109,
-                                                                 op == Op::AddThenNorm ? 1.F : 0.F,
-                                                                 op == Op::AddThenNorm ? 1.F : 2.F)
-                                                      : DeviceBuffer{}),
+          weight(op != Op::Combine && op != Op::StreamMean
+                     ? make_bf16(width * kStreams, 6107, -0.25F, 0.25F)
+                     : DeviceBuffer{}),
+          injection(combines(op) && op != Op::AddNorm && options.previous
+                        ? make_f32(std::size_t(kStreams) * m, 6109,
+                                   op == Op::AddThenNorm ? 1.F : 0.F,
+                                   op == Op::AddThenNorm ? 1.F : 2.F)
+                        : DeviceBuffer{}),
           backup((in_place || options.restore_disjoint) ? make_zeros(input.size())
                                                         : DeviceBuffer{}),
-          residual(op != Op::GroupedNorm && !in_place
+          residual(op != Op::GroupedNorm && op != Op::StreamMean && !in_place
                        ? make_zeros(std::size_t(width) * kStreams * m * sizeof(__nv_bfloat16))
                        : DeviceBuffer{}),
           normalized(op != Op::Combine && op != Op::CombineMix
-                         ? make_zeros(std::size_t(width) * kStreams * m * sizeof(__nv_bfloat16))
+                         ? make_zeros(std::size_t(width) * (op == Op::StreamMean ? 1 : kStreams) *
+                                      m * sizeof(__nv_bfloat16))
                          : DeviceBuffer{}) {
         h = op == Op::ExpandNorm ? Tensor(input.span(), DType::BF16, {width, m})
                                  : Tensor(input.span(), DType::BF16, {width, kStreams, m});
@@ -36,7 +39,9 @@ struct Fixture {
         if (in_place || residual.size())
             r = Tensor(in_place ? input.span() : residual.span(), DType::BF16,
                        {width, kStreams, m});
-        if (normalized.size()) z = Tensor(normalized.span(), DType::BF16, {width, kStreams, m});
+        if (normalized.size())
+            z = op == Op::StreamMean ? Tensor(normalized.span(), DType::BF16, {width, m})
+                                     : Tensor(normalized.span(), DType::BF16, {width, kStreams, m});
         if (backup.size())
             CUDA_CHECK(
                 cudaMemcpy(backup.data(), input.data(), input.size(), cudaMemcpyDeviceToDevice));
@@ -60,6 +65,9 @@ struct Fixture {
             break;
         case Op::GroupedNorm:
             ops::hc_grouped_rmsnorm(h, w, kEpsilon, z, e);
+            break;
+        case Op::StreamMean:
+            ops::hc_stream_mean(h, z, e);
             break;
         case Op::Combine:
             ops::hc_combine(h, b, j, r, e);

@@ -2,7 +2,7 @@
 
 #include "ops/gated_residual/mix/fp8/kernel/output.cuh"
 #include "ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh"
-#include "ops/gated_residual/mix/fp8/rtx5090/folded_up.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/folded_up.cuh"
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 

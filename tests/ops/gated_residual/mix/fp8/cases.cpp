@@ -4,7 +4,6 @@
 
 namespace ninfer::test::hc {
 void add_fp8_mix_cases(OpSuite& suite) {
-#if NINFER_TARGET_RTX5090
     namespace f = mix::fp8;
     using enum ops::LinearPolicy;
 
@@ -15,13 +14,28 @@ void add_fp8_mix_cases(OpSuite& suite) {
         bool mixed = false;
     };
 
-    for (const auto [width, rank] : {std::pair{5120, 640}, std::pair{2048, 256}}) {
+#if NINFER_TARGET_RTX5090
+    constexpr std::pair<int, int> geometries[]{{5120, 640}, {2048, 256}};
+#else
+    constexpr std::pair<int, int> geometries[]{{2048, 256}};
+#endif
+    for (const auto [width, rank] : geometries) {
         const auto geometry = "/fp8/h" + std::to_string(width);
         for (auto pattern :
              {f::Pattern::Dense, f::Pattern::Mapping, f::Pattern::Saturation, f::Pattern::Zero}) {
             std::vector<Case> cases;
             for (bool final : {false, true}) {
                 if (pattern == f::Pattern::Dense && width == 2048) {
+#if NINFER_TARGET_SPARK
+                    for (int m : {1, 4, 5, 63, 64, 65, 128, 129, 512, 513, 4096})
+                        cases.push_back({m, final, m == 1 || m == 64 || m == 129, AllowA8});
+                    for (int m : {3, 5, 129, 4096})
+                        cases.push_back({m, final, m == 5, A16Only});
+                    for (auto p : {A16Only, AllowA8}) {
+                        cases.push_back({65, final, true, p, true});
+                        cases.push_back({129, final, true, p, true});
+                    }
+#else
                     for (int m : {1,   2,    4,    5,    8,    9,    16,   17,   32,
                                   33,  128,  129,  256,  257,  320,  321,  511,  512,
                                   513, 1024, 1025, 2048, 2049, 2815, 2816, 2817, 4096})
@@ -34,6 +48,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
                         cases.push_back({m, final, m == 97, AllowA8, true});
                     for (int m : {9, 32, 33, 65, 321})
                         cases.push_back({m, final, m == 9, A16Only, true});
+#endif
                 } else if (pattern == f::Pattern::Dense) {
                     for (int m : {1,  2,   4,   5,   16,  17,  32,  33,   34,   64,   65,
                                   66, 128, 129, 130, 320, 321, 322, 1024, 1025, 1026, 2048})
@@ -239,6 +254,5 @@ void add_fp8_mix_cases(OpSuite& suite) {
             },
             {{"format", "fp8"}, {"width", std::to_string(width)}});
     }
-#endif
 }
 } // namespace ninfer::test::hc

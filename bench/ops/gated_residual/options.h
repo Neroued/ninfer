@@ -1,16 +1,19 @@
 #pragma once
 #include "op_measurement.cuh"
+#include "core/platform.h"
 #include "ninfer/ops/linear.h"
 #include <limits>
 
 namespace ninfer::bench::hc {
-inline constexpr int kWidth   = 2560;
-inline constexpr int kStreams = 4;
-inline constexpr int kRank    = 320;
+inline constexpr int kWidth           = 2560;
+inline constexpr int kStreams         = 4;
+inline constexpr int kRank            = 320;
+inline constexpr int kDefaultFp8Width = NINFER_TARGET_SPARK ? 2048 : 5120;
 
 enum class Op {
     ExpandNorm,
     GroupedNorm,
+    StreamMean,
     Combine,
     CombineNorm,
     AddNorm,
@@ -28,6 +31,8 @@ inline const char* name(Op op) {
         return "expand-norm";
     case Op::GroupedNorm:
         return "grouped-rmsnorm";
+    case Op::StreamMean:
+        return "stream-mean";
     case Op::Combine:
         return "combine";
     case Op::CombineNorm:
@@ -67,6 +72,8 @@ struct Options {
     int width                = kWidth;
     int rank                 = kRank;
     bool fp8_mix             = false;
+    bool previous            = true;
+    bool final               = false;
     ops::LinearPolicy policy = ops::LinearPolicy::AllowA8;
     bool in_place            = false;
     bool restore_disjoint    = false;
@@ -83,13 +90,14 @@ inline int columns(int tokens, int batch) {
 inline Options parse(int argc, char** argv) {
     Options o;
     bool have_tokens = false, have_sweep = false, have_width = false;
+    bool have_previous = false, have_next = false;
     bool have_mix_format = false, have_policy = false, have_rank = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--help" || flag == "-h") {
             std::cout
                 << "HC gated residual Op benchmark\n"
-                   "  --op expand-norm|grouped-rmsnorm|combine|combine-norm|add-norm\n"
+                   "  --op expand-norm|grouped-rmsnorm|stream-mean|combine|combine-norm|add-norm\n"
                    "       "
                    "|combine-then-norm|add-then-norm|block-mix|final-mix|combine-norm-then-mix|"
                    "combine-norm-mix\n"
@@ -98,8 +106,11 @@ inline Options parse(int argc, char** argv) {
                    "  --mix-format bf16|fp8 --policy a16|a8 (mix only)\n"
                    "  --tokens T[,T...] or --sweep START:END[:STEP]\n"
                    "Norm/combine width defaults to 2560; streams=4, M=tokens*batch.\n"
-                   "FP8 mix defaults to 5120/640. Select 2048/256 with --width 2048 --rank 256.\n"
+                   "FP8 mix defaults to "
+                << kDefaultFp8Width << '/' << kDefaultFp8Width / 8
+                << ". Select another supported geometry with --width and --rank.\n"
                    "combine-norm-mix and combine-norm-then-mix use --mix-format fp8.\n"
+                   "  --previous weighted|unit --next block|final (combined mix only)\n"
                    "Staged comparisons time both public Ops.\n"
                    "GPU activity prelude: 200 us by default; 0 disables it. Outside Op timing.\n"
                    "disjoint-restored and inplace copy the input before timing and cold-cache "
@@ -110,9 +121,9 @@ inline Options parse(int argc, char** argv) {
         const auto value = measurement::take(argc, argv, i);
         if (flag == "--op") {
             bool found = false;
-            for (auto op : {Op::ExpandNorm, Op::GroupedNorm, Op::Combine, Op::CombineNorm,
-                            Op::AddNorm, Op::CombineThenNorm, Op::AddThenNorm, Op::BlockMix,
-                            Op::FinalMix, Op::CombineThenMix, Op::CombineMix})
+            for (auto op : {Op::ExpandNorm, Op::GroupedNorm, Op::StreamMean, Op::Combine,
+                            Op::CombineNorm, Op::AddNorm, Op::CombineThenNorm, Op::AddThenNorm,
+                            Op::BlockMix, Op::FinalMix, Op::CombineThenMix, Op::CombineMix})
                 if (value == name(op)) {
                     o.op  = op;
                     found = true;
@@ -123,6 +134,16 @@ inline Options parse(int argc, char** argv) {
                 throw std::invalid_argument("alias: disjoint|inplace|disjoint-restored");
             o.in_place         = value == "inplace";
             o.restore_disjoint = value == "disjoint-restored";
+        } else if (flag == "--previous") {
+            if (value != "weighted" && value != "unit")
+                throw std::invalid_argument("previous: weighted|unit");
+            o.previous    = value == "weighted";
+            have_previous = true;
+        } else if (flag == "--next") {
+            if (value != "block" && value != "final")
+                throw std::invalid_argument("next: block|final");
+            o.final   = value == "final";
+            have_next = true;
         } else if (flag == "--width") {
             o.width    = measurement::integer(value);
             have_width = true;
@@ -153,10 +174,13 @@ inline Options parse(int argc, char** argv) {
     }
     if (have_tokens && have_sweep)
         throw std::invalid_argument("tokens and sweep are mutually exclusive");
+    if ((have_previous || have_next) && !combines_mix(o.op))
+        throw std::invalid_argument("previous and next apply to combined mix");
+    o.final |= o.op == Op::FinalMix;
     if (combines_mix(o.op) && !o.fp8_mix)
         throw std::invalid_argument("combined mix fixture requires --mix-format fp8");
     if (mixes(o.op) && o.fp8_mix) {
-        if (!have_width) o.width = 5120;
+        if (!have_width) o.width = kDefaultFp8Width;
         if (!have_rank) o.rank = o.width == 2048 ? 256 : 640;
     } else if (have_rank || (have_width && mixes(o.op)))
         throw std::invalid_argument("--rank and mixer --width apply to the FP8 mixer fixture");

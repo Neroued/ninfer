@@ -175,6 +175,9 @@ void add_stream_mean_cases(OpSuite& suite) {
             }
         }
     }
+    suite.add("hc_stream_mean/h2048/m2048/slice/graph",
+              [] { return run_stream_mean(2048, 2048, true, true); },
+              {{"width", "2048"}, {"format", "bf16"}, {"execution", "graph"}});
     suite.add("hc_stream_mean/h5120/m8/slice/graph",
               [] { return run_stream_mean(5120, 8, true, true); },
               {{"width", "5120"}, {"format", "bf16"}, {"execution", "graph"}});

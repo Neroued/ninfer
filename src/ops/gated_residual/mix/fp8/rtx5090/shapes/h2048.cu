@@ -1,6 +1,6 @@
 #include "ops/gated_residual/mix/fp8/rtx5090/launch.cuh"
-#include "ops/gated_residual/mix/fp8/rtx5090/a16_down.cuh"
-#include "ops/gated_residual/mix/fp8/rtx5090/tma_up.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/a16_down.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/tma_up.cuh"
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 namespace {

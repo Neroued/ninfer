@@ -184,7 +184,7 @@ template <class G, bool Segmented, bool EncodeUp, bool Injection, int PartialCol
 __global__ __launch_bounds__(G::kUpGroup) void finish_small_down(
     const float* partial, const __nv_bfloat16* weights, const float* control, __nv_bfloat16* u,
     std::uint8_t* codes, float* scales, float* injection, int columns) {
-    static_assert(!Segmented || Partitions == G::kSegmentPartitions);
+    if constexpr (Segmented) static_assert(Partitions == G::kSegmentPartitions);
     if (threadIdx.x == 0) pdl::trigger_dependents();
     pdl::wait_for_dependencies();
     const int tid = threadIdx.x, token = blockIdx.y, group = blockIdx.x;
@@ -366,4 +366,26 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     };
     A8UpEpilogue<G>::template finish<S, true>(output, shared, sum, row_begin, 0, load);
 }
+template <class G, int Columns, bool Encode, bool Injection>
+void launch_encoded_segments(const Weight& weight, int m, float* j, Fp8A8Workspace down,
+                             __nv_bfloat16* u, Fp8A8Workspace up, cudaStream_t stream) {
+    using D = SmallDownSchedule<G, Columns>;
+    const Fp8TmaDescriptors maps{fp8_tma_map(down.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
+                                 fp8_tma_map(static_cast<const std::uint8_t*>(weight.qdata),
+                                             G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
+    constexpr auto kernel = down_small<G, Columns>;
+    const int bytes       = common::prepare_shared<D::kSharedBytes, kernel, true>();
+    const dim3 grid(G::kRank / D::kBlockRows * G::kSegmentPartitions,
+                    G::kTokenMajorPartials ? common::div_up(m, Columns) : 1);
+    kernel<<<grid, D::kThreads, bytes, stream>>>(maps, down.partials);
+    CUDA_CHECK(cudaGetLastError());
+
+    CUDA_CHECK(
+        pdl::launch_dependent({dim3(G::kRank / G::kUpGroup, m), dim3(G::kUpGroup), 0, stream},
+                              finish_small_down<G, true, Encode, Injection, Columns>, down.partials,
+                              static_cast<const __nv_bfloat16*>(weight.scales), down.scales, u,
+                              up.codes, up.scales, j, m));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail::hc::mix::fp8

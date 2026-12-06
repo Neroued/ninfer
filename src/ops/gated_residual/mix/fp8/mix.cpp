@@ -1,5 +1,4 @@
 #include "ops/gated_residual/mix/fp8/operands.h"
-#include "core/platform.h"
 #include "ops/common/host/operands.h"
 #include "ops/gated_residual/operands.h"
 #include <array>
@@ -7,11 +6,6 @@
 #include <string>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
-#if !NINFER_TARGET_RTX5090
-const Implementation& implementation(LinearProfile, LinearProfile) {
-    throw std::invalid_argument("hc_mix FP8: unsupported backend");
-}
-#endif
 namespace {
 constexpr const char* kOp  = "hc_mix FP8";
 constexpr int kInputRanges = 7;

@@ -4,7 +4,7 @@
 #include "ops/gated_residual/mix/fp8/kernel/input.cuh"
 #include "ops/gated_residual/mix/fp8/rtx5090/dispatch.h"
 #include "ops/gated_residual/mix/fp8/rtx5090/plan.h"
-#include "ops/gated_residual/mix/fp8/rtx5090/small.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/small.cuh"
 #include "ops/gated_residual/mix/fp8/rtx5090/vector.cuh"
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 
@@ -105,28 +105,6 @@ std::size_t capacity_for(LinearPolicy down, LinearPolicy up, bool injection, int
 
 inline const __nv_bfloat16* injection_weight(Weights w) {
     return w.injection ? static_cast<const __nv_bfloat16*>(w.injection->qdata) : nullptr;
-}
-
-template <class G, int Columns, bool Encode, bool Injection>
-void launch_encoded_segments(const Weight& weight, int m, float* j, Fp8A8Workspace down,
-                             __nv_bfloat16* u, Fp8A8Workspace up, cudaStream_t stream) {
-    using D = SmallDownSchedule<G, Columns>;
-    const Fp8TmaDescriptors maps{fp8_tma_map(down.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
-                                 fp8_tma_map(static_cast<const std::uint8_t*>(weight.qdata),
-                                             G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
-    constexpr auto kernel = down_small<G, Columns>;
-    const int bytes       = common::prepare_shared<D::kSharedBytes, kernel, true>();
-    const dim3 grid(G::kRank / D::kBlockRows * G::kSegmentPartitions,
-                    G::kTokenMajorPartials ? common::div_up(m, Columns) : 1);
-    kernel<<<grid, D::kThreads, bytes, stream>>>(maps, down.partials);
-    CUDA_CHECK(cudaGetLastError());
-
-    CUDA_CHECK(
-        pdl::launch_dependent({dim3(G::kRank / G::kUpGroup, m), dim3(G::kUpGroup), 0, stream},
-                              finish_small_down<G, true, Encode, Injection, Columns>, down.partials,
-                              static_cast<const __nv_bfloat16*>(weight.scales), down.scales, u,
-                              up.codes, up.scales, j, m));
-    CUDA_CHECK(cudaGetLastError());
 }
 
 template <class G, int Columns, UpEncoding Encoding, bool Injection>

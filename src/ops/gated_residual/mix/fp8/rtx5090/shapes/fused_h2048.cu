@@ -1,6 +1,8 @@
-#include "ops/gated_residual/mix/fp8/rtx5090/fused_prefill.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/encoded_down.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/fused_input.cuh"
 #include "ops/gated_residual/mix/fp8/rtx5090/launch.cuh"
-#include "ops/gated_residual/mix/fp8/rtx5090/small_mix.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/small_mix.cuh"
+#include "ops/gated_residual/mix/fp8/kernel/tma_up.cuh"
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 namespace {

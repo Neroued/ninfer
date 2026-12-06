@@ -39,7 +39,7 @@ void bulk(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream) {
 
 Q8Launch select_q8_spark_n2048_k10240(std::int32_t tokens) {
     if (tokens == 1) return gemv;
-    if (tokens <= 4) return launch_q8_a16_sliced<Geometry, 8, Sliced<8, 16>>;
+    if (tokens <= 8) return launch_q8_a16_sliced<Geometry, 8, Sliced<8, 16>>;
     if (tokens <= 48) return select_q8_n2048_k10240(tokens);
     if (tokens <= 128)
         return tma<Q8A16TmaMmaSchedule<32, 64, 32, 16, 2, 8, kInputRows, 64, true, true, true>>;

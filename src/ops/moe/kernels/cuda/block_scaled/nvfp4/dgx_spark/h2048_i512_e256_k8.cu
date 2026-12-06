@@ -175,6 +175,182 @@ __global__ void finish(const float* routed, Output out, int tokens) {
     out.store(index, out.initial(index, live) + (live ? routed[index] : 0.F), live);
 }
 
+__device__ __forceinline__ void decode_nvfp4_group(int2 codes, unsigned scale_code,
+                                                     unsigned (&w)[8]) {
+    const unsigned short scale_pair = static_cast<unsigned short>(scale_code * 257);
+    unsigned scale;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(scale) : "h"(scale_pair));
+    const unsigned words[2]{static_cast<unsigned>(codes.x), static_cast<unsigned>(codes.y)};
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const unsigned code = (words[p >> 2] >> ((p & 3) * 8)) & 255;
+        asm("{ .reg .b8 c;\n"
+            "  cvt.u8.u32 c, %1;\n"
+            "  cvt.rn.bf16x2.e2m1x2 %0, c;\n"
+            "  mul.rn.bf16x2 %0, %0, %2; }"
+            : "=r"(w[p])
+            : "r"(code), "r"(scale));
+    }
+}
+
+__device__ __forceinline__ void dot_nvfp4_decoded(const unsigned (&w)[8], uint4 x0, uint4 x1,
+                                                  float& even, float& odd) {
+    const unsigned xv[8]{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        asm("{ .reg .b16 a0,a1,b0,b1;\n"
+            "  mov.b32 {a0,a1}, %2;\n"
+            "  mov.b32 {b0,b1}, %3;\n"
+            "  fma.rn.f32.bf16 %0, a0, b0, %0;\n"
+            "  fma.rn.f32.bf16 %1, a1, b1, %1; }"
+            : "+f"(even), "+f"(odd)
+            : "r"(xv[p]), "r"(w[p]));
+    }
+}
+
+template <int Warps, int MaxLoad>
+__global__ __launch_bounds__(Warps * 32, 4) void grouped_vector_gate(
+    const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView bank, grouped::Groups groups,
+    grouped::A16Product product, int maximum_load, const int* selected) {
+    if (selected && *selected != 0) return;
+    if (groups.load_range && groups.load_range[0] > maximum_load) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int jobs = *groups.jobs;
+    for (int task = blockIdx.x * Warps + warp; task < jobs * I; task += gridDim.x * Warps) {
+        const int job = task / I, row = task % I;
+        const int expert = groups.job_experts[job];
+        const int begin = groups.offsets[expert], end = groups.offsets[expert + 1];
+        const int load = end - begin;
+        if (load <= 0 || load > maximum_load) continue;
+        const auto weight = decode::nvfp4::resolve<true>(bank, expert);
+        if (!weight.codes) {
+            if (!lane) {
+                for (int c = 0; c < load; ++c)
+                    a16::store_product<false, true>(product, std::int64_t(begin + c) * I + row, 0.F);
+            }
+            continue;
+        }
+        int toks[MaxLoad];
+#pragma unroll
+        for (int c = 0; c < MaxLoad; ++c)
+            toks[c] = c < load ? groups.assignments[begin + c] / K : 0;
+        // Issue all 4 contiguous 512B bursts for the entire H=2048 gate+up row together.
+        const int g0_idx = lane * 2;
+        const int g1_idx = g0_idx + 64;
+        const auto g0    = decode::load_pairs<H>(weight, row, g0_idx);
+        const auto u0    = decode::load_pairs<H>(weight, row + I, g0_idx);
+        const auto g1    = decode::load_pairs<H>(weight, row, g1_idx);
+        const auto u1    = decode::load_pairs<H>(weight, row + I, g1_idx);
+        float gate_e[MaxLoad]{}, gate_o[MaxLoad]{}, up_e[MaxLoad]{}, up_o[MaxLoad]{};
+        const auto contract_pair = [&](decode::GroupPair g, decode::GroupPair u, int base_group) {
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int col_off = (base_group + part) * 16;
+                const int2 gc = part == 0 ? make_int2(g.codes.x, g.codes.y)
+                                          : make_int2(g.codes.z, g.codes.w);
+                const int2 uc = part == 0 ? make_int2(u.codes.x, u.codes.y)
+                                          : make_int2(u.codes.z, u.codes.w);
+                unsigned w[8];
+                decode_nvfp4_group(gc, (g.scales >> (8 * part)) & 255, w);
+#pragma unroll
+                for (int c = 0; c < MaxLoad; ++c) {
+                    if (c >= load) break;
+                    const auto* xp = x + std::int64_t(toks[c]) * H + col_off;
+                    dot_nvfp4_decoded(w, common::load_vec<uint4>(xp),
+                                      common::load_vec<uint4>(xp + 8), gate_e[c], gate_o[c]);
+                }
+                decode_nvfp4_group(uc, (u.scales >> (8 * part)) & 255, w);
+#pragma unroll
+                for (int c = 0; c < MaxLoad; ++c) {
+                    if (c >= load) break;
+                    const auto* xp = x + std::int64_t(toks[c]) * H + col_off;
+                    dot_nvfp4_decoded(w, common::load_vec<uint4>(xp),
+                                      common::load_vec<uint4>(xp + 8), up_e[c], up_o[c]);
+                }
+            }
+        };
+        contract_pair(g0, u0, g0_idx);
+        contract_pair(g1, u1, g1_idx);
+        const float inv_div = 1.0F / weight.divisor;
+#pragma unroll
+        for (int c = 0; c < MaxLoad; ++c) {
+            if (c >= load) break;
+            const float g_val = common::warp_reduce_sum(gate_e[c] + gate_o[c]) * inv_div;
+            const float u_val = common::warp_reduce_sum(up_e[c] + up_o[c]) * inv_div;
+            if (!lane)
+                a16::store_product<false, true>(product, std::int64_t(begin + c) * I + row,
+                                                ExpertProduct{}(g_val, u_val));
+        }
+    }
+}
+
+template <int Warps, int MaxLoad, int RowsPerHalfWarp = 2>
+__global__ __launch_bounds__(Warps * 32, 3) void grouped_vector_down(
+    ExpertMatrixDeviceView bank, grouped::Groups groups, grouped::A16Product product,
+    const float* __restrict__ coefficients, float* __restrict__ sum, int maximum_load,
+    const int* selected) {
+    if (selected && *selected != 0) return;
+    if (groups.load_range && groups.load_range[0] > maximum_load) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int half = lane >> 4, sublane = lane & 15, group = sublane * 2;
+    const int jobs = *groups.jobs;
+    constexpr int kRowTiles = H / (2 * RowsPerHalfWarp);
+    for (int task = blockIdx.x * Warps + warp; task < jobs * kRowTiles; task += gridDim.x * Warps) {
+        const int job = task / kRowTiles, row_tile = task % kRowTiles;
+        const int expert = groups.job_experts[job];
+        const int begin = groups.offsets[expert], end = groups.offsets[expert + 1];
+        const int load = end - begin;
+        if (load <= 0 || load > maximum_load) continue;
+        const auto weight = decode::nvfp4::resolve<true>(bank, expert);
+        if (!weight.codes) continue;
+        const int base_row = row_tile * (2 * RowsPerHalfWarp) + half;
+        // Issue contiguous 256B weight bursts for all rows together for high DRAM MLP.
+        decode::GroupPair encoded[RowsPerHalfWarp];
+#pragma unroll
+        for (int r = 0; r < RowsPerHalfWarp; ++r)
+            encoded[r] = decode::load_pairs<I>(weight, base_row + r * 2, group);
+        const float inv_div = 1.0F / weight.divisor;
+        int asgn[MaxLoad];
+        float coeff[MaxLoad];
+#pragma unroll
+        for (int c = 0; c < MaxLoad; ++c) {
+            asgn[c]  = c < load ? groups.assignments[begin + c] : 0;
+            coeff[c] = c < load ? coefficients[asgn[c]] * inv_div : 0.F;
+        }
+#pragma unroll
+        for (int r = 0; r < RowsPerHalfWarp; ++r) {
+            const int row = base_row + r * 2;
+            float acc_e[MaxLoad]{}, acc_o[MaxLoad]{};
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int2 c_bits = part == 0 ? make_int2(encoded[r].codes.x, encoded[r].codes.y)
+                                              : make_int2(encoded[r].codes.z, encoded[r].codes.w);
+                unsigned w[8];
+                decode_nvfp4_group(c_bits, (encoded[r].scales >> (8 * part)) & 255, w);
+                const int col_off = (group + part) * 16;
+#pragma unroll
+                for (int c = 0; c < MaxLoad; ++c) {
+                    if (c >= load) break;
+                    const std::int64_t off = std::int64_t(begin + c) * I + col_off;
+                    dot_nvfp4_decoded(w, common::load_vec<uint4>(product.values + off),
+                                      common::load_vec<uint4>(product.values + off + 8), acc_e[c],
+                                      acc_o[c]);
+                    dot_nvfp4_decoded(w, common::load_vec<uint4>(product.residual + off),
+                                      common::load_vec<uint4>(product.residual + off + 8), acc_e[c],
+                                      acc_o[c]);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < MaxLoad; ++c) {
+                if (c >= load) break;
+                const float dot = common::warp_sum<16>(acc_e[c] + acc_o[c]);
+                if (!sublane)
+                    atomicAdd(sum + std::int64_t(asgn[c] / K) * H + row, dot * coeff[c]);
+            }
+        }
+    }
+}
+
 template <bool Gate, int Columns, int Rows, bool Compensated>
 void project_a16(const Tensor& x, const ExpertMatrixDeviceView& bank, int columns, int jobs,
                  const float* coefficients, const grouped::Storage& s, CudaExecutionView execution,
@@ -185,8 +361,9 @@ void project_a16(const Tensor& x, const ExpertMatrixDeviceView& bank, int column
     constexpr auto kernel = a16::grouped<I, Gate, Rows, Columns, kStep, 2, false, false, kRegisters,
                                          H, ExpertProduct, true, Compensated, K, true>;
     const int subtiles    = common::div_up(std::min(columns, maximum_load), Columns);
+    const int max_blocks  = (!Gate && Compensated && Columns == 8) ? 3 : 4;
     const int blocks      = std::min(jobs * ((Gate ? I : H) / S::feature_rows) * subtiles,
-                                     4 * execution.multiprocessor_count());
+                                     max_blocks * execution.multiprocessor_count());
     const int shared      = common::prepare_shared<sizeof(a16::Tile<S>), kernel>();
     kernel<<<blocks, Rows, shared, execution.stream()>>>(
         static_cast<const __nv_bfloat16*>(x.data), bank, s.groups, s.a16_product, nullptr,
@@ -299,7 +476,18 @@ void launch_grouped(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
                                                     execution, first, last, selected);
         };
         if (a16_compensated(tokens)) {
-            project.template operator()<8, 64, true>(0, 8);
+            constexpr int kGateWarps = 8, kDownWarps = 8, kVectorLoad = 2, kDownRows = 2;
+            const int sms       = execution.multiprocessor_count();
+            const int gate_grid = std::min(jobs * (I / kGateWarps), 4 * sms);
+            const int down_grid = std::min(jobs * (H / (kDownWarps * 2 * kDownRows)), 3 * sms);
+            grouped_vector_gate<kGateWarps, kVectorLoad><<<gate_grid, kGateWarps * 32, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data), experts.bank.gate_up, e.groups,
+                e.a16_product, kVectorLoad, selected);
+            grouped_vector_down<kDownWarps, kVectorLoad, kDownRows>
+                <<<down_grid, kDownWarps * 32, 0, stream>>>(experts.bank.down, e.groups,
+                                                            e.a16_product, alpha, e.routed_sum,
+                                                            kVectorLoad, selected);
+            if (tokens > kVectorLoad) project.template operator()<8, 64, true>(kVectorLoad, 8);
             if (tokens > 8) project.template operator()<16, 64, true>(8, tokens);
         } else {
             project.template operator()<32, 128, false>(0, tokens);

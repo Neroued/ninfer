@@ -50,7 +50,7 @@ LinearTopKPlan select_linear_topk(LinearTopKProfile profile, int columns) {
         }
         return select_topk_fp8_n248320_k5120_mma(columns);
     case LinearTopKProfile::Q4Mapped:
-        if (columns <= 16) return {select_topk_q4_n131072_k5120_sliced(columns), 16};
+        if (columns <= 16) return select_topk_q4_n131072_k5120_sliced(columns);
         if (columns > 128) return select_topk_q4_n131072_k5120_large();
         return select_topk_q4_n131072_k5120_mma(columns);
     case LinearTopKProfile::Fp8Full2048:
@@ -62,8 +62,7 @@ LinearTopKPlan select_linear_topk(LinearTopKProfile profile, int columns) {
         if (columns > 128) return select_topk_fp8_n248320_k2048_large();
         return select_topk_fp8_n248320_k2048_mma(columns);
     case LinearTopKProfile::Q4Full2048:
-        if (columns <= 16)
-            return {select_topk_q4_n248320_k2048_sliced(columns), kLinearTopKDirectRows};
+        if (columns <= 16) return select_topk_q4_n248320_k2048_sliced(columns);
 #if NINFER_TARGET_SPARK
         if (columns > 32 && columns <= 64) return select_topk_q4_n248320_k2048_tma(columns);
 #endif

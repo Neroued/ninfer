@@ -2,6 +2,8 @@
 #include "core/platform.h"
 #if NINFER_TARGET_RTX5090
 #    include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_i512_e256_k8.h"
+#elif NINFER_TARGET_SPARK
+#    include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_i512_e256_k8.h"
 #endif
 #include "ops/moe/kernels/cuda/block_scaled/clamped/workspace.h"
 #include "ninfer/ops/moe.h"
@@ -27,6 +29,8 @@ struct CallStorage {
 #if NINFER_TARGET_RTX5090
     impl::softcap::Storage softcap;
     impl::mxfp8_softcap::Storage mxfp8;
+#endif
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     kernel::nvfp4_h2048::Storage nvfp4;
 #endif
 };
@@ -41,9 +45,11 @@ CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, ExpertSub
                                              subset != ExpertSubsetKind::None, partial_output)};
     if (partial_output)
         throw std::invalid_argument("routed contribution requires a clamped native profile");
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     if (plan.implementation == impl::Implementation::Nvfp4H2048)
         return {.nvfp4 = kernel::nvfp4_h2048::allocate(arena, profile, shared, tokens, subset)};
+#endif
+#if NINFER_TARGET_RTX5090
     if (plan.implementation == impl::Implementation::SoftcapNvfp4)
         return {.softcap = impl::softcap::allocate(arena, plan.softcap, tokens,
                                                    subset != ExpertSubsetKind::None)};
@@ -160,13 +166,15 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
             allocate(scratch, plan, count, subset.kind, profile.ffn,
                      shared_profile ? &*shared_profile : nullptr, valid_tokens != nullptr);
         if (valid_tokens) buffers.clamped.active_tokens = valid_tokens + offset;
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
         if (plan.implementation == impl::Implementation::Nvfp4H2048) {
             kernel::nvfp4_h2048::launch(input, profile.ffn, experts, selection, subset,
                                         term ? &*term : nullptr, mode, output, buffers.nvfp4, {},
                                         execution);
             continue;
         }
+#endif
+#if NINFER_TARGET_RTX5090
         if (plan.implementation == impl::Implementation::SoftcapNvfp4) {
             impl::softcap::launch(input, profile.ffn, experts, selection, subset, mode, output,
                                   plan.softcap, buffers.softcap, execution);

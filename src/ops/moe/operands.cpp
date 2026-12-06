@@ -80,7 +80,7 @@ void validate_expert_profile(const RoutedSwiGLUProfile& p) {
 
     require(!p.ffn.clamp_limit, "routed SwiGLU: clamped profile is not registered");
     validate_route_profile({p.ffn.hidden, p.experts, p.top_k});
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     if (f.hidden == 2048 && f.gate_up_type == QType::NVFP4) {
         const auto policy = [](LinearPolicy value) {
             return value == LinearPolicy::A16Only || value == LinearPolicy::AllowA4;
@@ -125,7 +125,7 @@ void validate_expert_profile(const RoutedSwiGLUProfile& p) {
 void validate_shared_profile(const SwiGLUProfile& p, int hidden) {
     require(!p.softcap, "shared SwiGLU: softcap is not registered");
     require(!p.clamp_limit, "shared SwiGLU: clamped profile is not registered");
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     if (hidden == 2048 && p.gate_up_type == QType::FP8_E4M3FN_ROW_BF16) {
         const auto policy = [](LinearPolicy value) {
             return value == LinearPolicy::A16Only || value == LinearPolicy::AllowA8;

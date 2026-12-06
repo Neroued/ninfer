@@ -1,7 +1,7 @@
 #include "ops/moe/kernels/cuda/routing/launch.h"
 #include "core/pdl.cuh"
 #include "core/platform.h"
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
 #    include "ops/linear/kernels/bf16/bf16_template_launch.cuh"
 #endif
 #include "ops/common/numeric/convert.cuh"
@@ -168,7 +168,7 @@ __global__ void select_count_routes(const float* scores, int* ids, float* alpha,
     }
 }
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
 void launch_router_h2048(const Tensor& x, const Weight& control, float* scores,
                          cudaStream_t stream) {
     using S      = SwiGLUH2048I512E256K8;
@@ -188,6 +188,12 @@ void launch_router_h2048(const Tensor& x, const Weight& control, float* scores,
                                      S::hidden>;
             launch_bf16_a16_tma_mma<Tile>(p, out, LinearIdentityEpilogue{}, stream);
         };
+#if NINFER_TARGET_SPARK
+    if (p.tokens <= 512)
+        tma.template operator()<32, 32, 64, 16, 16, 3>();
+    else
+        tma.template operator()<64, 64, 64, 32, 16, 3>();
+#else
     if (p.tokens <= 1024)
         tma.template operator()<64, 32, 128, 32, 16, 3>();
     else if (p.tokens <= 2048)
@@ -196,6 +202,7 @@ void launch_router_h2048(const Tensor& x, const Weight& control, float* scores,
         tma.template operator()<64, 96, 64, 16, 24, 3>();
     else
         tma.template operator()<48, 160, 64, 16, 40, 3>();
+#endif
 }
 #endif
 
@@ -234,7 +241,7 @@ void launch_route_shape(const Tensor& x, const Weight& control, const ExpertRout
         } else {
             throw std::logic_error("router token tile is unsupported for this shape");
         }
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     } else if constexpr (S::hidden == 2048) {
         launch_router_h2048(x, control, storage.scores, stream);
 #endif

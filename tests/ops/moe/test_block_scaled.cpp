@@ -699,7 +699,7 @@ void add_shared320_cases(OpSuite& suite, bool fp8) {
 } // namespace
 } // namespace ninfer::test::moe_block_scaled
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
 namespace ninfer::test {
 void add_nvfp4_h2048_cases(OpSuite&);
 }
@@ -710,7 +710,7 @@ int main(int argc, char** argv) {
     using namespace ninfer::test;
     using namespace ninfer::test::moe_block_scaled;
     OpSuite suite;
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     add_nvfp4_h2048_cases(suite);
 #endif
     for (bool fp8 : {false, true}) {

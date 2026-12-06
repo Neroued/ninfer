@@ -1,5 +1,5 @@
 #include "ops/moe/routed_swiglu/cuda/nvfp4/rtx5090/softcap_tma.cuh"
-#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/tma.cuh"
 
 namespace ninfer::ops::detail::moe_routed::softcap::tma {
 

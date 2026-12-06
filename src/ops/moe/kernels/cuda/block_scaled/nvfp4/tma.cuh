@@ -20,15 +20,20 @@ struct alignas(128) Maps {
 
 template <int Hidden, int Intermediate, int TopK, class ActivationFn, bool Divisors, bool Gate,
           int Columns, int Features, int Stages, int RowWarps, int TokenWarps,
-          bool Persistent = false, int Step = 128, bool Coalesced = false>
+          bool Persistent = false, int Step = 128, bool Coalesced = false,
+          bool RowMajorDown = false, int MinBlocks = 1, bool GatherInput = false>
 struct Shape {
     static constexpr bool gate = Gate, divisors = Divisors, coalesced = Coalesced;
+    static constexpr bool gather_input    = Gate && GatherInput;
+    static constexpr int min_blocks       = MinBlocks;
+    static constexpr int epilogue_columns = MinBlocks > 1 ? 8 : 16;
     static constexpr int hidden = Hidden, intermediate = Intermediate, top_k = TopK;
     // The scale tensor map loads 16-byte chunks per packed assignment.
     static constexpr int product_scale_stride = ((Intermediate + 255) / 256) * 16;
     using Activation                          = ActivationFn;
     static_assert(Step == 128 || Step == 256);
     static constexpr bool persistent = Persistent;
+    static constexpr bool row_major_down = !Gate && RowMajorDown;
 
     static_assert(Stages >= 2);
     static constexpr int columns = Columns, features = Features, stages = Stages;
@@ -57,10 +62,12 @@ template <class S>
 struct alignas(128) Tile {
     alignas(128) std::uint8_t input[S::stages][S::columns * S::code_bytes];
     alignas(128) std::uint8_t weights[S::stages][S::branches][S::features * S::code_bytes];
-    alignas(128) unsigned input_scales[S::stages][S::columns][4];
+    alignas(128) unsigned input_scales[S::gather_input ? 1 : S::stages]
+                                      [S::gather_input ? 1 : S::columns][4];
     alignas(
         128) unsigned weight_scales[S::stages][S::branches][S::scale_tiles][S::scale_box_bytes / 4];
     std::uint64_t full[S::stages], empty[S::stages];
+    int gather_tokens[S::gather_input ? S::columns : 1];
 };
 
 template <class S>
@@ -80,7 +87,7 @@ inline CUtensorMap make_map(const void* storage, std::uint64_t columns, std::uin
                                dimensions, strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE,
                                swizzle, promotion,
                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-        throw std::runtime_error("routed SwiGLU: failed to encode SM120a TMA descriptor");
+        throw std::runtime_error("routed SwiGLU: failed to encode NVFP4 TMA descriptor");
     return map;
 }
 
@@ -99,11 +106,33 @@ __device__ __forceinline__ int swizzle(int row, int column) {
         return row * 128 + (((column / 16) ^ (row & 7)) * 16);
 }
 
+struct Job {
+    int expert, relative, packed, columns, row_begin;
+    unsigned physical;
+};
+
+__device__ __forceinline__ void tma_load_2d_gather4(void* destination, const CUtensorMap* map,
+                                                    int column, int row0, int row1, int row2,
+                                                    int row3, std::uint64_t* barrier) {
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4."
+                 "mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5, %6}], [%7];"
+                 :
+                 : "r"(common::smem_addr(destination)), "l"(map), "r"(column), "r"(row0),
+                   "r"(row1), "r"(row2), "r"(row3), "r"(common::smem_addr(barrier))
+                 : "memory");
+}
+
 template <class S>
-__device__ void produce(Tile<S>& tile, const Maps& maps, int input_begin, int code_row,
-                        int scale_row, int row_begin, int epoch) {
+__device__ void produce(Tile<S>& tile, const Maps& maps, const clamped::Groups& groups,
+                        const Job& job, int input_begin, int code_row, int scale_row, int epoch) {
     constexpr int bytes = (S::columns + S::branches * S::features) * S::code_bytes +
                           S::branches * S::scale_tiles * S::scale_box_bytes;
+    if constexpr (S::gather_input) {
+        for (int c = 0; c < S::columns; ++c) {
+            tile.gather_tokens[c] =
+                c < job.columns ? groups.assignments[job.packed + c] / S::top_k : -1;
+        }
+    }
 #pragma unroll 1
     for (int kt = 0; kt < S::steps; ++kt) {
         const int step       = (S::persistent ? epoch * S::steps : 0) + kt;
@@ -111,13 +140,24 @@ __device__ void produce(Tile<S>& tile, const Maps& maps, int input_begin, int co
         const int scale_slot = (step / S::scale_pack_steps) % S::stages;
         const int phase      = 1 ^ ((step / S::stages) & 1);
         common::cta_mbarrier_wait(&tile.empty[stage], phase);
-        const bool read_scales = kt % S::scale_pack_steps == 0;
+        const bool read_scales = !S::gather_input && (kt % S::scale_pack_steps == 0);
         auto* full             = &tile.full[stage];
         common::cta_mbarrier_arrive_expect_tx(full, bytes + (read_scales ? S::columns * 16 : 0));
-        common::tma_load_2d(tile.input[stage], &maps.codes, kt * S::code_bytes, input_begin, full);
+        if constexpr (S::gather_input) {
+#pragma unroll 4
+            for (int c = 0; c < S::columns; c += 4) {
+                tma_load_2d_gather4(tile.input[stage] + c * S::code_bytes, &maps.codes,
+                                    kt * S::code_bytes, tile.gather_tokens[c],
+                                    tile.gather_tokens[c + 1], tile.gather_tokens[c + 2],
+                                    tile.gather_tokens[c + 3], full);
+            }
+        } else {
+            common::tma_load_2d(tile.input[stage], &maps.codes, kt * S::code_bytes, input_begin,
+                                full);
+        }
 #pragma unroll
         for (int b = 0; b < S::branches; ++b) {
-            const int row = row_begin + b * S::rows;
+            const int row = job.row_begin + b * S::rows;
             common::tma_load_2d(tile.weights[stage][b], &maps.weights, kt * S::code_bytes,
                                 code_row + row, full);
 #pragma unroll
@@ -136,7 +176,8 @@ __device__ void produce(Tile<S>& tile, const Maps& maps, int input_begin, int co
 }
 
 template <class S>
-__device__ void consume(Tile<S>& tile, int row_begin, int lane, int warp, int columns,
+__device__ void consume(Tile<S>& tile, const clamped::Groups& groups, const Job& job,
+                        const std::uint8_t* token_scales, int lane, int warp,
                         float (&acc)[S::mmas_tokens][S::branches][S::mmas_rows][4], int epoch) {
     const int warp_m = warp / S::row_warps, warp_n = warp % S::row_warps;
     const int a_row  = (lane & 7) + (((lane >> 3) & 1) * 8);
@@ -145,6 +186,18 @@ __device__ void consume(Tile<S>& tile, int row_begin, int lane, int warp, int co
     const int a_scale_row  = ((lane & 1) * 8) + (lane >> 2);
     const int b_scale_row  = lane >> 2;
     const int column_begin = warp_m * S::warp_columns;
+    const int columns      = job.columns;
+    const int row_begin    = job.row_begin;
+    int my_tok[S::gather_input ? S::mmas_tokens : 1];
+    if constexpr (S::gather_input) {
+        if (column_begin < columns) {
+#pragma unroll
+            for (int m = 0; m < S::mmas_tokens; ++m) {
+                const int col = column_begin + m * 16 + a_scale_row;
+                my_tok[m]     = col < columns ? groups.assignments[job.packed + col] / S::top_k : -1;
+            }
+        }
+    }
 #pragma unroll 1
     for (int kt = 0; kt < S::steps; ++kt) {
         const int step       = (S::persistent ? epoch * S::steps : 0) + kt;
@@ -164,8 +217,16 @@ __device__ void consume(Tile<S>& tile, int row_begin, int lane, int warp, int co
                 if (base >= columns) continue;
                 const auto* ptr = tile.input[stage] + swizzle<S>(base + a_row, half * 32 + a_byte);
                 common::ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3], common::smem_addr(ptr));
-                ax[m] = tile.input_scales[scale_slot][base + a_scale_row]
-                                         [(kt % S::scale_pack_steps) * S::scale_step + half];
+                if constexpr (S::gather_input) {
+                    const int tok = my_tok[m];
+                    ax[m] = tok >= 0 ? common::load_vec<unsigned>(
+                                           token_scales + tok * S::input_scale_stride +
+                                           (kt * S::scale_step + half) * 4)
+                                     : 0;
+                } else {
+                    ax[m] = tile.input_scales[scale_slot][base + a_scale_row]
+                                             [(kt % S::scale_pack_steps) * S::scale_step + half];
+                }
             }
 #pragma unroll
             for (int b = 0; b < S::branches; ++b) {
@@ -248,19 +309,14 @@ __device__ __forceinline__ void add_output(float* destination, float x, float y,
                  : "memory");
 }
 
-struct Job {
-    int expert, relative, packed, columns, row_begin;
-    unsigned physical;
-};
-
 template <class S>
 __device__ __forceinline__ Job get_job(clamped::Groups groups, ExpertMatrixDeviceView bank,
                                        int task) {
     constexpr int row_tiles = S::rows / S::features;
-    const int j             = task / row_tiles;
+    const int j = S::row_major_down ? task % *groups.jobs : task / row_tiles;
     const int e = groups.job_experts[j], count = groups.counts[e];
-    int relative = groups.job_columns[j], row = task % row_tiles;
-    if constexpr (S::persistent) {
+    int relative = groups.job_columns[j], row = S::row_major_down ? task / *groups.jobs : task % row_tiles;
+    if constexpr (S::persistent && !S::row_major_down) {
         // Within an expert, let adjacent work share a weight row tile.
         const int grouped_tiles = (count + S::columns - 1) / S::columns;
         const int index         = (relative / S::columns) * row_tiles + row;
@@ -288,8 +344,11 @@ emit_tile(const Job job, const ExpertMatrixDeviceView& bank, const Destinations<
     if ((warp / S::row_warps) * S::warp_columns >= columns) return;
     const float input_multiplier  = input_scale.get(expert);
     const float weight_multiplier = bank.matrix_scales[physical * bank.matrix_scale_stride];
-    const float factor            = S::divisors ? 1.F / (input_multiplier * weight_multiplier)
-                                                : input_multiplier * weight_multiplier;
+    const float product_scale_f   = input_multiplier * weight_multiplier;
+    const float factor            = S::divisors ? 1.F / product_scale_f : product_scale_f;
+    const bool fast_factor =
+        isfinite(product_scale_f) && isfinite(factor) &&
+        ((input_multiplier == 0.F || weight_multiplier == 0.F) || (product_scale_f != 0.F && factor != 0.F));
     if constexpr (S::gate) {
         const auto quantizer = [&] {
             if constexpr (requires { activation.quantizer(product_scale.scalar); })
@@ -334,7 +393,7 @@ emit_tile(const Job job, const ExpertMatrixDeviceView& bank, const Destinations<
                     }
                 }
         };
-        if (__builtin_expect(isfinite(factor), true))
+        if (__builtin_expect(fast_factor, true))
             emit_products.template operator()<false>();
         else
             emit_products.template operator()<true>();
@@ -348,7 +407,8 @@ emit_tile(const Job job, const ExpertMatrixDeviceView& bank, const Destinations<
                 const int token            = live ? destinations.tokens[column] : 0;
                 const float coefficient    = live ? destinations.coefficients[column] : 0;
                 const float weighted       = live ? coefficient * factor : 0;
-                const bool finite_weighted = isfinite(weighted);
+                const bool finite_weighted =
+                    fast_factor && isfinite(weighted) && (coefficient == 0.F || weighted != 0.F);
                 const auto emit_rows       = [&]<bool Wide>() {
                     const auto rescale = [&](float value) {
                         if constexpr (Wide)
@@ -376,7 +436,7 @@ emit_tile(const Job job, const ExpertMatrixDeviceView& bank, const Destinations<
     }
 }
 
-// One warp stages a 16-token fragment at a time in the retired TMA buffer.
+// One warp stages an 8- or 16-token fragment at a time in the retired TMA buffer.
 template <class S>
 __device__ __forceinline__ void
 emit_coalesced(const Job job, const ExpertMatrixDeviceView& bank,
@@ -386,7 +446,7 @@ emit_coalesced(const Job job, const ExpertMatrixDeviceView& bank,
 
     constexpr int rows    = S::warp_features;
     constexpr int stride  = rows + 4;
-    constexpr int entries = 16 * stride;
+    constexpr int entries = S::epilogue_columns * stride;
     static_assert(S::persistent || entries * S::warps * sizeof(float) <= sizeof(Tile<S>));
     const int first_col = (warp / S::row_warps) * S::warp_columns;
     const int first_row = job.row_begin + (warp % S::row_warps) * rows;
@@ -395,53 +455,95 @@ emit_coalesced(const Job job, const ExpertMatrixDeviceView& bank,
     const float matrix_divisor = bank.matrix_scales[job.physical * bank.matrix_scale_stride];
     const float factor         = 1.F / (input_divisor * matrix_divisor);
     float* tile                = scratch + warp * entries;
+    if constexpr (S::epilogue_columns == 8) {
 #pragma unroll
-    for (int m = 0; m < S::mmas_tokens; ++m) {
-        const int base = first_col + m * 16;
+        for (int m = 0; m < S::mmas_tokens; ++m) {
+            const int base = first_col + m * 16;
 #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int fragment_col  = lane / 4 + p * 8;
-            const int col           = base + fragment_col;
-            const bool live         = col < job.columns;
-            const float coefficient = live ? destinations.coefficients[col] : 0;
-            const float weighted    = coefficient * factor;
+            for (int p = 0; p < 2; ++p) {
+                const int fragment_col  = lane / 4;
+                const int col           = base + p * 8 + fragment_col;
+                const bool live         = col < job.columns;
+                const float coefficient = live ? destinations.coefficients[col] : 0;
+                const float weighted    = coefficient * factor;
 #pragma unroll
-            for (int n = 0; n < S::mmas_rows; ++n) {
-                const float x = acc[m][0][n][p * 2], y = acc[m][0][n][p * 2 + 1];
-                const float2 products =
-                    isfinite(weighted)
-                        ? make_float2(weighted * x, weighted * y)
-                        : make_float2(scale_wide<S>(x, input_divisor, matrix_divisor, coefficient),
-                                      scale_wide<S>(y, input_divisor, matrix_divisor, coefficient));
-                *reinterpret_cast<float2*>(tile + fragment_col * stride + n * 8 + (lane & 3) * 2) =
-                    products;
+                for (int n = 0; n < S::mmas_rows; ++n) {
+                    const float x = acc[m][0][n][p * 2], y = acc[m][0][n][p * 2 + 1];
+                    const float2 products =
+                        isfinite(weighted)
+                            ? make_float2(weighted * x, weighted * y)
+                            : make_float2(
+                                  scale_wide<S>(x, input_divisor, matrix_divisor, coefficient),
+                                  scale_wide<S>(y, input_divisor, matrix_divisor, coefficient));
+                    *reinterpret_cast<float2*>(tile + fragment_col * stride + n * 8 +
+                                               (lane & 3) * 2) = products;
+                }
+                __syncwarp();
+#pragma unroll
+                for (int index = lane; index < 8 * (rows / 4); index += 32) {
+                    const int local_col = index / (rows / 4), row = (index % (rows / 4)) * 4;
+                    const int out_col = base + p * 8 + local_col;
+                    if (out_col < job.columns) {
+                        const auto value =
+                            common::load_vec<float4>(tile + local_col * stride + row);
+                        const int token = destinations.tokens[out_col];
+                        add_output(output + token * S::hidden + first_row + row, value.x, value.y,
+                                   value.z, value.w);
+                    }
+                }
+                __syncwarp();
             }
         }
-        __syncwarp();
+    } else {
 #pragma unroll
-        for (int index = lane; index < 16 * (rows / 4); index += 32) {
-            const int local_col = index / (rows / 4), row = (index % (rows / 4)) * 4;
-            const int col = base + local_col;
-            if (col < job.columns) {
-                const auto value = common::load_vec<float4>(tile + local_col * stride + row);
-                const int token  = destinations.tokens[col];
-                add_output(output + token * S::hidden + first_row + row, value.x, value.y, value.z,
-                           value.w);
+        for (int m = 0; m < S::mmas_tokens; ++m) {
+            const int base = first_col + m * 16;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int fragment_col  = lane / 4 + p * 8;
+                const int col           = base + fragment_col;
+                const bool live         = col < job.columns;
+                const float coefficient = live ? destinations.coefficients[col] : 0;
+                const float weighted    = coefficient * factor;
+#pragma unroll
+                for (int n = 0; n < S::mmas_rows; ++n) {
+                    const float x = acc[m][0][n][p * 2], y = acc[m][0][n][p * 2 + 1];
+                    const float2 products =
+                        isfinite(weighted)
+                            ? make_float2(weighted * x, weighted * y)
+                            : make_float2(
+                                  scale_wide<S>(x, input_divisor, matrix_divisor, coefficient),
+                                  scale_wide<S>(y, input_divisor, matrix_divisor, coefficient));
+                    *reinterpret_cast<float2*>(tile + fragment_col * stride + n * 8 +
+                                               (lane & 3) * 2) = products;
+                }
             }
+            __syncwarp();
+#pragma unroll
+            for (int index = lane; index < 16 * (rows / 4); index += 32) {
+                const int local_col = index / (rows / 4), row = (index % (rows / 4)) * 4;
+                const int col = base + local_col;
+                if (col < job.columns) {
+                    const auto value = common::load_vec<float4>(tile + local_col * stride + row);
+                    const int token  = destinations.tokens[col];
+                    add_output(output + token * S::hidden + first_row + row, value.x, value.y,
+                               value.z, value.w);
+                }
+            }
+            __syncwarp();
         }
-        __syncwarp();
     }
 }
 
 template <class S>
-__global__ __launch_bounds__(S::threads, 1) void kernel(
+__global__ __launch_bounds__(S::threads, S::redistribute_registers ? 1 : S::min_blocks) void kernel(
     const __grid_constant__ Maps maps, const __grid_constant__ ExpertMatrixDeviceView bank,
     const __grid_constant__ clamped::Groups groups,
     const __grid_constant__ ActivationScale input_scale,
     const __grid_constant__ ActivationScale product_scale,
     const __grid_constant__ typename S::Activation activation, const float* coefficients,
-    std::uint8_t* product, std::uint8_t* scales, float* output, int tokens, bool broadcast,
-    const int* selected, int a4_route) {
+    const std::uint8_t* token_scales, std::uint8_t* product, std::uint8_t* scales, float* output,
+    int tokens, bool broadcast, const int* selected, int a4_route) {
     if (selected && *selected != a4_route) return;
     constexpr int row_tiles = S::rows / S::features;
     const int tasks         = *groups.jobs * row_tiles;
@@ -473,8 +575,12 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
     __syncthreads();
     const bool shared_input = broadcast && groups.load_range[0] == tokens;
     if (threadIdx.x < S::producer_warps * 32) {
-        if constexpr (S::redistribute_registers)
-            asm volatile("setmaxnreg.dec.sync.aligned.u32 24;" : : : "memory");
+        if constexpr (S::redistribute_registers) {
+            if constexpr (S::gather_input)
+                asm volatile("setmaxnreg.dec.sync.aligned.u32 32;" : : : "memory");
+            else
+                asm volatile("setmaxnreg.dec.sync.aligned.u32 24;" : : : "memory");
+        }
         if (threadIdx.x != 0) return;
         int epoch = 0;
         // Keep the stage phase across jobs so this warp can fill the next tile
@@ -482,9 +588,9 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
         for (int i = 0, task; (task = task_at(i)) < tasks; ++i) {
             const auto job = get_job<S>(groups, bank, task);
             if (job.physical != UINT32_MAX)
-                produce<S>(tile, maps, shared_input ? job.relative : job.packed,
+                produce<S>(tile, maps, groups, job, shared_input ? job.relative : job.packed,
                            job.physical * (bank.code_stride / (S::k / 2)),
-                           job.physical * (bank.scale_stride / 16), job.row_begin, epoch++);
+                           job.physical * (bank.scale_stride / 16), epoch++);
             if constexpr (!S::persistent) break;
         }
         return;
@@ -507,7 +613,7 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
                 }
                 asm volatile("bar.sync 1, %0;" : : "r"(consumers) : "memory");
             }
-            consume<S>(tile, job.row_begin, lane, warp, job.columns, acc, epoch++);
+            consume<S>(tile, groups, job, token_scales, lane, warp, acc, epoch++);
             if constexpr (S::coalesced) {
                 constexpr int consumers = S::warps * 32;
                 if constexpr (!S::persistent)
@@ -548,17 +654,21 @@ void launch(const ExpertMatrixDeviceView& bank, ActivationScale input_scale,
 
     constexpr auto code_swizzle =
         S::step_k == 128 ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B;
-    Maps maps{make_map(S::gate ? storage.input_codes : storage.product_codes, k / 2, assignments,
-                       S::code_bytes, S::columns, code_swizzle),
+    const int input_rows = S::gather_input ? tokens : assignments;
+    const std::uint32_t input_box_rows = S::gather_input ? 1u : std::uint32_t(S::columns);
+    Maps maps{make_map(S::gate ? storage.input_codes : storage.product_codes, k / 2, input_rows,
+                       S::code_bytes, input_box_rows, code_swizzle),
               make_map(bank.codes, k / 2, slots * (bank.code_stride / (k / 2)) + rows,
                        S::code_bytes, S::features, code_swizzle, WeightPromotion),
               make_map(S::gate ? storage.input_scales : storage.product_scales,
-                       S::input_scale_stride, assignments, 16, S::columns,
+                       S::input_scale_stride, input_rows, 16, input_box_rows,
                        CU_TENSOR_MAP_SWIZZLE_NONE),
               make_map(bank.scales, 16, slots * (bank.scale_stride / 16) + rows * k / 256, 16,
                        S::scale_box_rows, CU_TENSOR_MAP_SWIZZLE_NONE, WeightPromotion)};
     constexpr int epilogue =
-        S::persistent && S::coalesced ? 16 * (S::warp_features + 4) * S::warps * sizeof(float) : 0;
+        S::persistent && S::coalesced
+            ? S::epilogue_columns * (S::warp_features + 4) * S::warps * sizeof(float)
+            : 0;
     const int shared = common::prepare_shared<sizeof(Tile<S>) + epilogue, kernel<S>, true>();
     const int tasks  = jobs * (S::rows / S::features);
     const int blocks = S::persistent ? std::min(common::div_up(tasks, 2),
@@ -566,8 +676,9 @@ void launch(const ExpertMatrixDeviceView& bank, ActivationScale input_scale,
                                      : tasks;
     kernel<S><<<blocks, S::threads, shared, execution.stream()>>>(
         maps, bank, storage.groups, input_scale, product_scale, activation, coefficients,
-        storage.product_codes, static_cast<std::uint8_t*>(storage.product_scales),
-        storage.routed_sum, tokens, broadcast, selected, a4_route);
+        static_cast<const std::uint8_t*>(storage.input_scales), storage.product_codes,
+        static_cast<std::uint8_t*>(storage.product_scales), storage.routed_sum, tokens, broadcast,
+        selected, a4_route);
 }
 
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled::nvfp4::tma

@@ -1,6 +1,6 @@
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_internal.h"
-#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh"
-#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_activation.cuh"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/tma.cuh"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/h2048_activation.cuh"
 
 namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
 namespace {

@@ -1,4 +1,5 @@
 #include "core/buffer.h"
+#include "core/platform.h"
 #include "ninfer/ops/moe.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
@@ -399,7 +400,7 @@ int run(Fixture& f, const Case& c, const std::string& label) {
                "capture h2048 MoE");
     call();
     cuda_check(cudaStreamEndCapture(execution.stream(), &graph), "end h2048 capture");
-    if (small_graph) {
+    if (NINFER_TARGET_RTX5090 && small_graph) {
         std::size_t count = 0;
         cuda_check(cudaGraphGetNodes(graph, nullptr, &count), "count small-batch graph nodes");
         std::vector<cudaGraphNode_t> nodes(count);
@@ -441,7 +442,8 @@ int test_capacity() {
                                 ExpertSubsetKind::MaskZeros, ExpertSubsetKind::All}) {
                 const Case c{1, false, complete, true, a4, a4, subset};
                 const auto p = profile(c);
-                for (int boundary : {2, 9, 12, 16, 17, 33, 49, 128, 512, 1024, 4096, 4097}) {
+                for (int boundary :
+                     {2, 9, 12, 16, 17, 33, 49, 128, 256, 257, 512, 1024, 4096, 4097}) {
                     const int first   = std::max(1, boundary - 2);
                     const auto result = capacity(c, p, first, boundary + 1);
                     for (int t = first; t <= boundary + 1; ++t)

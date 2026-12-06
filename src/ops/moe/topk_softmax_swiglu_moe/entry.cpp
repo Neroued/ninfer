@@ -2,6 +2,8 @@
 #include "core/platform.h"
 #if NINFER_TARGET_RTX5090
 #    include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_i512_e256_k8.h"
+#elif NINFER_TARGET_SPARK
+#    include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_i512_e256_k8.h"
 #endif
 #include "ninfer/ops/moe.h"
 #include "ops/moe/kernels/cuda/block_scaled/workspace.h"
@@ -24,7 +26,7 @@ struct CallStorage {
     routing::RouteStorage route;
     integer::ExpertStorage experts;
     block_scaled::Storage block_scaled;
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     kernel::nvfp4_h2048::Storage nvfp4;
 #endif
 };
@@ -41,7 +43,7 @@ CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, const Moe
         // Router scratch remains live during PDL overlap with expert activations.
         out.route = routing::allocate_route(arena, plan.router, tokens, p.experts);
     }
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     if (plan.implementation == kernel::ExpertImplementation::Nvfp4H2048) {
         out.nvfp4 = kernel::nvfp4_h2048::allocate(arena, p.ffn, &profile.shared, tokens, subset);
         return out;
@@ -121,8 +123,9 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
         storage.experts.token_validity      = token_validity;
         storage.block_scaled.token_validity = token_validity;
         const ScaledSwiGLUTerm shared{weights.shared, storage.shared};
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
         if (plan.implementation == kernel::ExpertImplementation::Nvfp4H2048) {
+#if NINFER_TARGET_RTX5090
             bool fused = false;
             if (subset.kind == ExpertSubsetKind::None) {
                 routing::launch_shared_gate(input, weights.control, storage.shared, token_validity,
@@ -139,6 +142,24 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
             kernel::nvfp4_h2048::launch(input, p.ffn, weights.routed, storage.routes, subset,
                                         &shared, mode, output, storage.nvfp4, token_validity,
                                         execution, fused || plan.router.programmatic, fused);
+#else
+            bool fused = false;
+            if (subset.kind == ExpertSubsetKind::None) {
+                routing::launch_shared_gate(input, weights.control, storage.shared, token_validity,
+                                            execution);
+            } else {
+                fused = kernel::nvfp4_h2048::launch_decode_control_shared(
+                    input, weights, storage.routes, storage.shared, storage.route, storage.nvfp4,
+                    token_validity, execution);
+                if (!fused)
+                    routing::launch_route(input, weights.control, storage.routes, storage.shared,
+                                          plan.router, storage.route, {}, token_validity,
+                                          execution);
+            }
+            kernel::nvfp4_h2048::launch(input, p.ffn, weights.routed, storage.routes, subset,
+                                        &shared, mode, output, storage.nvfp4, token_validity,
+                                        execution, fused);
+#endif
             continue;
         }
 #endif

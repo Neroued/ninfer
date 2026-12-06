@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_decode.cuh"
-#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_activation.cuh"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/h2048_activation.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/grouping.cuh"
 #include "ops/common/cuda/mma.cuh"
 

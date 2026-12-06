@@ -12,8 +12,9 @@ constexpr Route kA8Routes[]{
     Route::tma<Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>>(64),
     Route::tma<Fp8A8TmaMmaSchedule<64, 64, 128, 2, 2, 3, 2>>(192),
     Route::tma<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>>(384),
-    Route::tma<Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>>(768),
-    Route::tma<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>>(Route::kLastToken),
+    Route::tma<Fp8A8TmaSplitKSchedule<
+        Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1, Fp8MmaRaster::Grouped, 8>, 48, 4, 4>>(
+        Route::kLastToken),
 };
 using Dispatch = Fp8RowwiseDispatch<33, kA8Routes>;
 
@@ -50,5 +51,7 @@ void launch_a8(const Tensor& x, const Weight& w, Tensor& out, Fp8A8Workspace scr
 }
 } // namespace
 
-const Fp8LinearShape kFp8N2048K4096{kRows, kInput, launch_a16, launch_a8, Dispatch::uses_a8};
+const Fp8LinearShape kFp8N2048K4096{kRows,           kInput,
+                                    launch_a16,      launch_a8,
+                                    Dispatch::uses_a8, Dispatch::partial_capacity};
 } // namespace ninfer::ops::detail

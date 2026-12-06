@@ -22,30 +22,51 @@ __global__ __launch_bounds__(Threads,
                              2) void fp8_a8_quantize_kernel(const __nv_bfloat16* __restrict__ input,
                                                             std::uint8_t* __restrict__ codes,
                                                             float* __restrict__ scales) {
-    static_assert((ActivationGeometry::kInputRows % (Threads * 2)) == 0);
+    static_assert((ActivationGeometry::kInputRows % (Threads * 4)) == 0);
+    constexpr bool kVec8           = (ActivationGeometry::kInputRows % (Threads * 8)) == 0;
     constexpr int pairs_per_token  = ActivationGeometry::kInputRows / 2;
     constexpr int pairs_per_thread = pairs_per_token / Threads;
     constexpr int warps            = Threads / 32;
     __shared__ float warp_maxima[warps];
     __shared__ float token_scale;
 
-    const int token         = static_cast<int>(blockIdx.x);
-    const int tid           = static_cast<int>(threadIdx.x);
-    const int lane          = tid & 31;
-    const int warp          = tid >> 5;
-    const auto* input_pairs = reinterpret_cast<const std::uint32_t*>(
-        input + static_cast<std::int64_t>(token) * ActivationGeometry::kInputRows);
-    auto* output_pairs = reinterpret_cast<std::uint16_t*>(
-        codes + static_cast<std::int64_t>(token) * ActivationGeometry::kInputRows);
+    const int token   = static_cast<int>(blockIdx.x);
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int lane    = tid & 31;
+    const int warp    = tid >> 5;
+    const auto row    = static_cast<std::int64_t>(token) * ActivationGeometry::kInputRows;
+    const auto* src   = input + row;
+    auto* dst         = codes + row;
 
     float2 values[pairs_per_thread];
     float maximum = 0.0F;
+    if constexpr (kVec8) {
+        constexpr int chunks   = pairs_per_thread / 4;
+        const auto* input_vecs = reinterpret_cast<const uint4*>(src);
 #pragma unroll
-    for (int item = 0; item < pairs_per_thread; ++item) {
-        const int pair = tid + item * Threads;
-        values[item]   = common::bf16x2_bits_to_float2(input_pairs[pair]);
-        maximum        = fmaxf(maximum, fabsf(values[item].x));
-        maximum        = fmaxf(maximum, fabsf(values[item].y));
+        for (int item = 0; item < chunks; ++item) {
+            const uint4 vec        = input_vecs[tid + item * Threads];
+            const unsigned w[4]    = {vec.x, vec.y, vec.z, vec.w};
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 v         = common::bf16x2_bits_to_float2(w[p]);
+                values[item * 4 + p]   = v;
+                maximum                = fmaxf(maximum, fmaxf(fabsf(v.x), fabsf(v.y)));
+            }
+        }
+    } else {
+        constexpr int chunks   = pairs_per_thread / 2;
+        const auto* input_vecs = reinterpret_cast<const uint2*>(src);
+#pragma unroll
+        for (int item = 0; item < chunks; ++item) {
+            const uint2 vec     = input_vecs[tid + item * Threads];
+            const float2 v0     = common::bf16x2_bits_to_float2(vec.x);
+            const float2 v1     = common::bf16x2_bits_to_float2(vec.y);
+            values[item * 2]    = v0;
+            values[item * 2 + 1] = v1;
+            maximum             = fmaxf(maximum, fmaxf(fabsf(v0.x), fabsf(v0.y)));
+            maximum             = fmaxf(maximum, fmaxf(fabsf(v1.x), fabsf(v1.y)));
+        }
     }
     maximum     = common::warp_max(maximum);
     float scale = 0.0F;
@@ -64,11 +85,38 @@ __global__ __launch_bounds__(Threads,
     }
 
     const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
+    if constexpr (kVec8) {
+        constexpr int chunks = pairs_per_thread / 4;
+        auto* output_vecs    = reinterpret_cast<uint2*>(dst);
 #pragma unroll
-    for (int item = 0; item < pairs_per_thread; ++item) {
-        const int pair      = tid + item * Threads;
-        const float2 scaled = make_float2(values[item].x * inverse, values[item].y * inverse);
-        output_pairs[pair]  = __nv_cvt_float2_to_fp8x2(scaled, __NV_SATFINITE, __NV_E4M3);
+        for (int item = 0; item < chunks; ++item) {
+            const std::uint32_t p0 = __nv_cvt_float2_to_fp8x2(
+                make_float2(values[item * 4].x * inverse, values[item * 4].y * inverse),
+                __NV_SATFINITE, __NV_E4M3);
+            const std::uint32_t p1 = __nv_cvt_float2_to_fp8x2(
+                make_float2(values[item * 4 + 1].x * inverse, values[item * 4 + 1].y * inverse),
+                __NV_SATFINITE, __NV_E4M3);
+            const std::uint32_t p2 = __nv_cvt_float2_to_fp8x2(
+                make_float2(values[item * 4 + 2].x * inverse, values[item * 4 + 2].y * inverse),
+                __NV_SATFINITE, __NV_E4M3);
+            const std::uint32_t p3 = __nv_cvt_float2_to_fp8x2(
+                make_float2(values[item * 4 + 3].x * inverse, values[item * 4 + 3].y * inverse),
+                __NV_SATFINITE, __NV_E4M3);
+            output_vecs[tid + item * Threads] = make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));
+        }
+    } else {
+        constexpr int chunks = pairs_per_thread / 2;
+        auto* output_vecs    = reinterpret_cast<std::uint32_t*>(dst);
+#pragma unroll
+        for (int item = 0; item < chunks; ++item) {
+            const std::uint32_t p0 = __nv_cvt_float2_to_fp8x2(
+                make_float2(values[item * 2].x * inverse, values[item * 2].y * inverse),
+                __NV_SATFINITE, __NV_E4M3);
+            const std::uint32_t p1 = __nv_cvt_float2_to_fp8x2(
+                make_float2(values[item * 2 + 1].x * inverse, values[item * 2 + 1].y * inverse),
+                __NV_SATFINITE, __NV_E4M3);
+            output_vecs[tid + item * Threads] = p0 | (p1 << 16);
+        }
     }
     if (tid == 0) { scales[token] = scale; }
 }

@@ -12,8 +12,8 @@ constexpr Route kA8Routes[]{
     Route::tma<Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>>(64),
     Route::tma<Fp8A8TmaMmaSchedule<64, 64, 128, 2, 2, 3, 2>>(192),
     Route::tma<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>>(384),
-    Route::tma<Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>>(768),
-    Route::tma<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>>(Route::kLastToken),
+    Route::tma<Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1, Fp8MmaRaster::Grouped, 8>>(
+        Route::kLastToken),
 };
 using Dispatch = Fp8RowwiseDispatch<33, kA8Routes>;
 

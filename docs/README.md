@@ -36,7 +36,7 @@ Published artifact downloads are listed in the [project README](../README.md).
 | [Frontend](maintainer/frontend.md) | 模型策略与共享文本/媒体基础、输入身份、输出与 grammar 事务 |
 | [Weights and loading](maintainer/weights-and-loading.md) | 表示、绑定、转换、保值分片物化与 backing |
 | [Qwen3.5](maintainer/qwen3_5-model.md) | Dense/MoE、Main/MTP/DFlash、Vision 与状态组合 |
-| [Qwen4](maintainer/qwen4_exp-model.md) | Qwen4-35B-A3B 与 Flash Next：HC/GDN/QSA/PLE、量化、Host PLE、TP/EP 与执行组合 |
+| [Qwen4](maintainer/qwen4_exp-model.md) | Qwen4-35B-A3B 与 Flash Next：HC/GDN/QSA/PLE、量化、PLE 放置、TP/EP 与执行组合 |
 | [GLM5Next](maintainer/glm5next-model.md) | KDA/MLA/mHC、权重表示、ADP、MTP/DFlash2、Vision 与 Graph |
 | [Inkling2](maintainer/inkling2-model.md) | Looped Block-AttnRes、短卷积相对注意力、NVFP4_MUL/MXFP8 MoE、DSpark、PE-Lang Vision 与 Graph |
 | [Speculative execution](maintainer/speculative-decoding.md) | 自适应验证长度与启动校准、MTP 对齐、ReplaySSM、DFlash/DFlash2 与 DSpark 分布与接受前缀 |

@@ -13,6 +13,7 @@ in the [weight table](../../README.md#get-weights). Flash Next and GLM require e
 | [Qwen3.8-27B NVFP4](rtx5090-qwen3_8-27b-nvfp4.toml) | RTX 5090 | 240,000 | 2 | MTP3 |
 | [Qwen3.8-27B groupwise](rtx5090-qwen3_8-27b-groupwise.toml) | RTX 5090 | 262,144 | 2 | MTP3 |
 | [Inkling-2-Mini](rtx5090-inkling2-mini.toml) | RTX 5090 | 131,072 | 4 | DSpark (7) |
+| [Qwen4-35B-A3B](spark-qwen4-35b-a3b.toml) | One Spark | 262,144 | 8 | DFlash2 (7) |
 | [Flash Next](spark-qwen3_8-flash-next.toml) | One Spark | 262,144 | 8 | MTP3 |
 | [Flash Next TP2](spark2-qwen3_8-flash-next.toml) | Two Sparks | 262,144 | 8 | MTP3 |
 | [GLM-5.3-Flash TP2/ADP2](spark2-glm5_3-flash.toml) | Two Sparks | 1,048,576 | 8 | MTP3 |
@@ -29,11 +30,14 @@ or bypass drafts when expected acceptance drops, so DFlash2 and DSpark can use `
 as a ceiling across mixed workloads. `ninfer` defaults to `fixed` for these examples. Pass
 `--spec-length-policy adaptive` to enable the same policy in the CLI.
 
-The Qwen4-35B-A3B example uses `ple_placement = "auto"`, which places its 10M-row NF4 PLE table
-(~10.7 GiB) in Host RAM while keeping Text, Vision, and causal DFlash2 (`proposal_head = "full"`,
-sharing the FP8 Main head, ~20.2 GiB total) resident in RTX 5090 VRAM with zero MoE expert CPU
-offload. Native MTP (`backend = "mtp"`, `draft_tokens = 3`, `proposal_head = "optimized"`) is also
-supported with the same artifact.
+The Qwen4-35B-A3B examples use `ple_placement = "auto"`. On RTX 5090, `auto` places the 10M-row
+NF4 PLE table (~10.7 GiB) in Host RAM while keeping Text, Vision, and causal DFlash2
+(`proposal_head = "full"`, sharing the FP8 Main head, ~20.2 GiB total) resident in VRAM with zero
+MoE expert CPU offload. On a single DGX Spark, unified memory keeps all Text, Vision, DFlash2, and
+NF4 PLE weights resident in Device memory (with Disk fallback if constrained; explicit `host`
+placement is rejected), and the example selects `proposal_head = "optimized"` (or `"full"` to reuse
+the FP8 Main head). Native MTP (`backend = "mtp"`, `draft_tokens = 3`, `proposal_head = "optimized"`)
+is also supported on both platforms with the same artifact.
 
 The Inkling-2-Mini example uses `swa_kv_dtype = "bf16"` and `proposal_head = "full"`; set
 `swa_kv_dtype = "fp8"` when targeting higher concurrency (`C=16..32`) on one RTX 5090.

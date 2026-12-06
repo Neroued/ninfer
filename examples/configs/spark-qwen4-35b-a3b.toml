@@ -1,5 +1,7 @@
-# Single DGX Spark CLI/Serve deployment example.
-# Requires a Qwen4-35B-A3B artifact containing Text, Vision and DFlash2.
+# spark-qwen4-35b-a3b: single DGX Spark CLI/Serve deployment example.
+# Set model.path to your qwen4_35b_a3b.ninfer artifact before use.
+# Requires an artifact containing Text, Vision and DFlash2 (MTP and the full FP8 proposal head are also supported).
+# All weights including the 10M-row NF4 PLE table (~10.7 GiB) stay resident in Device memory (ple_placement = "auto").
 
 [model]
 path = "/srv/models/qwen4_35b_a3b.ninfer"
@@ -10,7 +12,7 @@ max_context = 262144 # Per-request limit. Shared physical capacity is planned se
 max_concurrency = 8
 kv_dtype = "fp8"
 linear_state_dtype = "fp32"
-ple_placement = "auto" # Device when it fits, with Disk fallback.
+ple_placement = "auto" # Unified memory: Device when it fits, with Disk fallback (explicit "host" is rejected).
 context_capacity = "auto"
 memory_headroom = "1GiB"
 prefill_chunk = 4096
@@ -18,8 +20,8 @@ cuda_graph = true
 
 [speculative]
 backend = "dflash2"
-draft_tokens = 15
-proposal_head = "full"
+draft_tokens = 7
+proposal_head = "optimized" # Uses the bundled Q4 draft head; set "full" to reuse the FP8 Main head.
 
 [vision]
 memory_budget = "1GiB"
@@ -28,3 +30,4 @@ memory_budget = "1GiB"
 host = "127.0.0.1" # Use 0.0.0.0 for LAN access.
 port = 8080
 model_id = "qwen4-35b-a3b"
+# api_key = "replace-with-your-key"

@@ -316,11 +316,13 @@ NINFER_VRAM_BUDGET_MIB=16384 ./build/rtx5090-release/apps/ninfer out/qwen3_6_35b
 
 Flash Next's conversion recipe needs approximately 63.3 GiB of Host Main-expert backing on this
 path, plus other runtime/system memory. Its NF4 PLE rows are read from the artifact on disk.
-On one Spark, experts are GPU resident and PLE remains disk-backed; on two Sparks, the PLE table is
-sharded across Device memory. Qwen4-35B-A3B keeps all Text, Vision, MTP, and proposal weights
-resident in RTX 5090 VRAM (~20.5 GiB total) without MoE expert offload, and places its 10.7 GiB NF4
-PLE table in Host RAM by default (`--ple-placement auto`, with `host` or `disk` overrides). These
-placements are selected by the model deployment.
+On one Spark, experts are GPU resident and PLE remains disk-backed for Flash Next; on two Sparks,
+the Flash Next PLE table is sharded across Device memory. Qwen4-35B-A3B keeps all Text, Vision, MTP,
+and proposal weights resident in Device memory without MoE expert offload on both RTX 5090 and a
+single Spark: with `--ple-placement auto`, RTX 5090 places the 10.7 GiB NF4 PLE table in Host RAM
+(with `host` or `disk` overrides), whereas single-Spark unified memory keeps PLE resident in Device
+memory with `disk` fallback and rejects explicit `host` placement. These placements are selected by
+the model deployment.
 
 The default prefill chunk is listed in [startup configuration](startup-configuration.md#model-and-execution).
 Use a positive multiple of 128 to choose it explicitly. The Host context-cache budget is separate

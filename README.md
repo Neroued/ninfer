@@ -14,7 +14,7 @@ resources required by that capacity; decode batches use the requests currently r
 |---|---|---|---|
 | Qwen3.6-27B / Qwen3.8-27B | Qwen3.5 Dense | RTX 5090 | MTP; DFlash2 for Qwen3.8-27B with companion weights |
 | Qwen3.6-35B-A3B | Qwen3.5 MoE | RTX 5090, resident or CPU expert offload | MTP or DFlash with companion weights |
-| Qwen4-35B-A3B | Qwen4 MoE | RTX 5090 (resident experts, Host RAM PLE) | MTP or DFlash2 |
+| Qwen4-35B-A3B | Qwen4 MoE | RTX 5090 (resident experts, Host RAM PLE); one Spark (resident weights and Device PLE) | MTP or DFlash2 |
 | Qwen3.8-Flash-Next | Qwen4 (legacy Qwen4Exp) | RTX 5090 with CPU expert offload; one or two Sparks | MTP |
 | GLM-5.3-Flash | GLM5Next | Two Sparks | MTP or DFlash2 with companion weights |
 | Inkling-2-Mini | Inkling2 | RTX 5090 | DSpark |

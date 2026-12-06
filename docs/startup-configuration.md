@@ -85,7 +85,7 @@ are not opened.
 | `engine.kv_dtype` | `--kv-dtype` | `bf16/int8/fp8/nvfp4/k8v4` / `bf16` | Runtime KV representation; GLM latent KV and Inkling2 full-attention KV support BF16 and FP8 |
 | `engine.swa_kv_dtype` | `--swa-kv-dtype` | `bf16/fp8` / `bf16` | Runtime sliding-window attention KV representation (Inkling2) |
 | `engine.linear_state_dtype` | `--linear-state-dtype` | `fp32/bf16` / `fp32` | Runtime linear-attention (GDN/KDA) recurrent state representation; conv history stays BF16 |
-| `engine.ple_placement` | `--ple-placement` | `auto/host/disk` / `auto` | Qwen4 PLE table placement: `auto` prefers Device when resident weights fit, then Host RAM, then Disk |
+| `engine.ple_placement` | `--ple-placement` | `auto/host/disk` / `auto` | Qwen4 PLE table placement: `auto` prefers Device when resident weights fit, then Host RAM on discrete-memory targets (RTX 5090), then Disk; unified-memory targets (DGX Spark) use Device or Disk and reject explicit `host` |
 | `engine.context_capacity` | `--context-capacity` | Positive bytes or `auto` / `auto` | Shared Device KV/State capacity per rank |
 | `engine.memory_headroom` | `--memory-headroom` | Nonnegative bytes / `512MiB` | Per-rank startup planning allowance; `0B` adds no headroom |
 | `engine.prefill_chunk` | `--prefill-chunk` | Positive multiple of 128 or `default` | Qwen4 (Qwen4-35B-A3B and Flash Next), GLM5Next, Inkling2 and CPU expert offload default to 4096; other paths to 1024; bounded by max context |

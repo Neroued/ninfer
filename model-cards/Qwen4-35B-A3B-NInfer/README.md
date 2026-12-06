@@ -14,6 +14,7 @@ tags:
 - mtp
 - blackwell
 - rtx-5090
+- dgx-spark
 - multimodal
 - conversational
 - cuda
@@ -96,12 +97,13 @@ A single-file native NInfer v3 artifact of
 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) with offline-calibrated Blackwell
 W4A4 NVFP4 routed MoE experts, row-scaled FP8 projections and Main output head, paged NF4 10M-row
 n-gram PLE table (automatically resident in Host RAM for **zero MoE expert CPU offload** on a single
-32 GiB RTX 5090), 27-layer Vision encoder, native 1-layer MTP (+ optional full-vocabulary Q4
-proposal head), and the integrated 5-layer causal sliding-window DFlash2 speculative draft model
+32 GiB RTX 5090, or directly resident in Device memory on a single DGX Spark), 27-layer Vision encoder,
+native 1-layer MTP (+ optional full-vocabulary Q4 proposal head), and the integrated 5-layer causal
+sliding-window DFlash2 speculative draft model
 from [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
 
 Use it with [NInfer](https://github.com/Neroued/ninfer) for CLI generation or OpenAI-/Anthropic-compatible
-HTTP serving on RTX 5090 (`sm_120a`). The native architecture is `Qwen4MoeForCausalLM`: a 40-layer
+HTTP serving on RTX 5090 (`sm_120a`) or a single DGX Spark (`sm_121a`). The native architecture is `Qwen4MoeForCausalLM`: a 40-layer
 hybrid Gated DeltaNet (30 layers) and Qwen Sparse Attention (10 layers, 2 KV heads × 256 dim with
 4×-compressed indexer keys) backbone with 4-stream gated residuals (HC), 256 routed experts
 (top-8, 3B active), and a 20B-parameter 10M-row n-gram PLE table. The artifact embeds the tokenizer,
@@ -130,7 +132,7 @@ File size, SHA-256, component geometry, and object inventory are recorded in
 |---|---|---|
 | Routed MoE experts (40 Main + 1 MTP banks, 82 tensors) | Calibrated `nvfp4` (`batched_block_scale_k16_m128x4_v1`) + offline activation divisors (`82` tensors) | `AllowA4` (123 uses) |
 | GDN/QSA/HC/shared-expert/MTP linear projections, token embedding, Main output head (336 tensors) | Row-scaled FP8 (`fp8_e4m3fn_row_bf16`, `row_scale_v1`) | `AllowA8` (520 uses) / `A16Only` (head/embed) |
-| 10M-row n-gram PLE table (128 paged shards, ~10.73 GiB) | Paged NF4 (`nf4_g16_e4m3fn`, `row_paged_g16_4k_v1`) | Host RAM lookup (`--ple-placement auto`) |
+| 10M-row n-gram PLE table (128 paged shards, ~10.73 GiB) | Paged NF4 (`nf4_g16_e4m3fn`, `row_paged_g16_4k_v1`) | Host RAM on RTX 5090, Device on DGX Spark (`--ple-placement auto`) |
 | 5-layer causal sliding-window DFlash2 (`W=2048`, `block=8`, ~410 MiB) | `q8_g32_fp16` attention/MLP projections (25 tensors) + BF16/FP32 conv/selector/norms | Shares Main embedding and FP8 Main head (`--proposal-head full`) |
 | 27-layer Vision encoder (~0.26 GiB) | Mixed `q4_g64_fp16` / `q5_g64_fp16` / `q6_g64_fp16` / `bf16` | Eager Vision encoding |
 | Optional full-vocabulary Q4 draft head (~0.25 GiB) | `q4_g64_fp16` (`row_split_k128_v1`) | `A16Only` (unloaded when `--proposal-head full`) |
@@ -173,6 +175,24 @@ Vision), and **20.22 GiB** (`DFlash2 K=7` + Vision), while the 10.73 GiB NF4 PLE
 RAM. On a 32 GiB RTX 5090 with `memory_headroom = "1GiB"`, this leaves **~7.3–8.7 GiB** for the
 automatic shared Device FP8 KV/State Context pool (~550K–820K estimated KV tokens). Native MTP3
 (`--spec mtp --draft-tokens 3 --proposal-head optimized`) is also bundled in the same file.
+
+## Run on DGX Spark
+
+The same artifact runs directly on a single DGX Spark (`sm_121a`) built with the `dgx-spark-release`
+preset:
+
+```bash
+cp examples/configs/spark-qwen4-35b-a3b.toml ninfer.local.toml
+# Set model.path to the downloaded qwen4_35b_a3b.ninfer file.
+./build/dgx-spark-release/apps/ninfer-serve --config ninfer.local.toml
+```
+
+[`spark-qwen4-35b-a3b.toml`](https://github.com/Neroued/ninfer/blob/master/examples/configs/spark-qwen4-35b-a3b.toml)
+enables Vision, FP8 KV, FP32 GDN linear state, causal DFlash2 (`--spec dflash2 --draft-tokens 7
+--proposal-head optimized`, with `--proposal-head full` and native MTP also supported), CUDA Graph
+decode, and `ple_placement = "auto"`. On Spark unified memory, `auto` keeps all model weights and
+the 10.73 GiB NF4 PLE table resident in Device memory (with `disk` fallback if constrained; explicit
+`host` placement is rejected).
 
 ## Features
 

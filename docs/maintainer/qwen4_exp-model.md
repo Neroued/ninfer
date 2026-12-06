@@ -44,7 +44,7 @@ Raw token 账本与模型前沿归 Session。具体恢复、共享和分配沿�
 | GDN / QSA / HC / Shared Expert / MTP 线性投影、Token Embedding、Main Head | 行缩放 FP8（`fp8_e4m3fn_row_bf16`），线性投影允许 A8 |
 | GDN `a/b` 控制投影、Router、Norms、卷积 tap | BF16 / FP32 保留精度 |
 | Vision（27 层 ViT） | Q4/Q5/Q6/Q8/BF16 混合精度（~0.26 GiB） |
-| PLE table（10M 行 × 2048 维，128 分片） | NF4（`row_paged_g16_4k_v1`，约 10.7 GiB 驻留 Host RAM） |
+| PLE table（10M 行 × 2048 维，128 分片） | NF4（`row_paged_g16_4k_v1`，约 10.7 GiB；RTX 5090 驻留 Host RAM，单机 Spark 驻留 Device） |
 | DFlash2 因果滑窗草稿模型（5 层，`sliding_window=2048`, `block_size=8`） | 注意力与 MLP 投影 `q8_g32_fp16`，卷积/selector/norm 保留 BF16/FP32（合计 ~410 MiB），共享 Main Embedding 与 FP8 Main Head |
 | Optimized MTP head | 额外生成完整词表 Q4 A16，Main FP8 head 保持不变 |
 
@@ -75,9 +75,8 @@ PLE 根据 raw token 的二、三元组 hash 查表，组合 lookup embedding，
 Lookup、投影和卷积有各自表示与历史合同，表的驻留位置不改变 Main 的消费语义。
 
 运行时支持三种表驻留方式（由 `--ple-placement auto|host|disk` 控制）：
-- **Device 路径**：双机 Spark 等显存充裕场景按分片驻留 Device，各 rank lookup 后合并精确 words。
-- **Host RAM 路径**：单卡 RTX 5090 运行 Qwen4-35B-A3B 时，`auto` 自动将约 10.7 GiB 的 NF4 PLE 表驻留
-  主机内存，使用低延迟 CPU/AVX 查表与固定槽位异步上传至 GPU，完全避免 MoE 专家卸载或磁盘随机读瓶颈。
+- **Device 路径**：单机 Spark 运行 Qwen4-35B-A3B 与双机 Spark 运行 Flash Next 等显存充裕场景按分片驻留 Device（多卡时各 rank lookup 后合并精确 words）。
+- **Host RAM 路径**：仅用于独立显存目标（RTX 5090）；运行 Qwen4-35B-A3B 时，`auto` 自动将约 10.7 GiB 的 NF4 PLE 表驻留主机内存，使用低延迟 CPU/AVX 查表与固定槽位异步上传至 GPU，完全避免 MoE 专家卸载或磁盘随机读瓶颈。统一内存目标（DGX Spark）只有 Device 与 Disk 两种语义，显式 `--ple-placement host` 在启动与规划阶段会被拒绝。
 - **Disk 路径**：单机 Spark 运行 Flash Next 或内存受限时，从 V3 NF4 表按行读取，使用有界行缓存和准备/上传槽。
 
 数据生产可与前序计算重叠；Main 抓图不按 Host/Disk/Device 来源任意切碎。
@@ -106,7 +105,8 @@ Op 的近似精度容限替代一致性要求。具体切片、expert 映射与�
 [ParallelPlan](../../src/models/qwen4/parallel/plan.cpp)维护。
 
 RTX 5090 运行 Qwen4-35B-A3B 时全部 Main/DFlash2（或 MTP）/Vision 权重（~20.0–20.5 GiB）直接常驻显存，仅 PLE 驻留 Host RAM；
-运行超大模型（Flash Next）时仍可通过[expert cache](expert-weight-cache.md)执行 Main experts 的 CPU/GPU 混合路径。
+单机 DGX Spark 运行 Qwen4-35B-A3B 时全部 Main/DFlash2（或 MTP）/Vision 与约 10.7 GiB NF4 PLE 权重均直接常驻 Device（统一内存受限时退回 Disk，不走 Host 路径）；
+RTX 5090 运行超大模型（Flash Next）时仍可通过[expert cache](expert-weight-cache.md)执行 Main experts 的 CPU/GPU 混合路径。
 Spark 使用 GPU 计算；Context 每 rank 持有本地 State/KV，普通 TP histories 构成完整共同恢复点。
 
 ## MTP、DFlash2、Vision 与 Graph
@@ -114,18 +114,18 @@ Spark 使用 GPU 计算；Context 每 rank 持有本地 State/KV，普通 TP his
 MTP 使用私有 HC/QSA/MoE 层，与 Main 共享 embedding，默认共享 Main head；optimized 时只改变
 其 draft head 绑定。Conditioning 为 Main 四流 residual，经全局 `4*H` RMSNorm 后进入 stem。
 
-单卡 Qwen4-35B-A3B 同时支持因果滑窗 **DFlash2**（5 层 `sliding_window=2048`、`conv_kernel_size=2`、
+单机 Qwen4-35B-A3B（RTX 5090 与单机 DGX Spark）同时支持因果滑窗 **DFlash2**（5 层 `sliding_window=2048`、`conv_kernel_size=2`、
 `selector_rank=256 / top_k=16`、`block_size=8`）：从指定 Main 层的 `attention_hc` 边界采集四流均值特征，
-经分组因果卷积与低秩 selector 融合注入草稿网络，并与 Main 共享词表 embedding 与输出 head（默认
-`--proposal-head full` 复用 FP8 Main head，亦支持 `optimized` Q4 head）。草稿滑窗 KV 随请求状态归属
-Context 池统一管理与迁移；Host PLE 在 DFlash2 verify 轮按块一次性准备并回传，避免逐 token 同步。
+经分组因果卷积与低秩 selector 融合注入草稿网络，并与 Main 共享词表 embedding 与输出 head（`--proposal-head full`
+复用 FP8 Main head，`--proposal-head optimized` 使用额外 Q4 完整词表草稿 head）。草稿滑窗 KV 随请求状态归属
+Context 池统一管理与迁移；RTX 5090 的 Host PLE 在 DFlash2 verify 轮按块一次性准备并回传，单机 Spark 则直接从 Device PLE 查表。
 稳定前沿、首步采用、自适应验证长度与真实 conditioning 的 history repair 见[Speculative 执行](speculative-decoding.md)。
 
 Vision 复用 Qwen tower 与 MRoPE 输入机制。编码 features 与 prefill 窗口按真实媒体 spans 交接，
 状态与前缀身份同时包含媒体和位置。资源机制见[Frontend](frontend.md)。
 
 Resident decode 捕获连续设备主体，QSA 按 `ContextBucket` 在扁平图内更新局部 kernel 参数切片（RTX 5090
-单机支持最高 256 槽位 bucket patch）。普通/MTP 的决定与最终状态采用保留各自依赖边界。Offload 保留 CPU
+与单机 DGX Spark 均支持最高 256 槽位 bucket patch）。普通/MTP 的决定与最终状态采用保留各自依赖边界。Offload 保留 CPU
 expert 所需交接，Prefill、Replay 与 Vision encoder 使用 eager。纯文本多请求 Prefill 在 eager 路径上沿
 GDN、因果卷积、Host/Device PLE（`ngram_embedding_lookup` / `ple_conv` / `ple_state_extract`）、
 QSA（`prepare_update` / `indexer` / `sparse_gqa`）与 MTP 历史补齐（`qsa_prepare_kv_update`）全链路执行原生 ragged 打包，

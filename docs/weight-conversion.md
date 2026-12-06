@@ -126,8 +126,8 @@ python3 -m tools.convert \
 with `AllowA4` for Blackwell W4A4 execution once offline activation calibration objects are attached;
 `qwen4_35b_a3b_a16` produces the same encoded weights with `A16Only` before calibration. Linear
 projections, shared experts, token embedding, and the Main output head use row-scaled FP8
-(`fp8_e4m3fn_row_bf16`); the 10M-row n-gram PLE table uses paged NF4 (`nf4_g16_e4m3fn`, ~10.7 GiB in
-Host RAM); `--proposal` adds an extra full-vocabulary Q4 A16 draft head without modifying the FP8
+(`fp8_e4m3fn_row_bf16`); the 10M-row n-gram PLE table uses paged NF4 (`nf4_g16_e4m3fn`, ~10.7 GiB,
+placed in Host RAM on RTX 5090 or Device memory on DGX Spark via `--ple-placement auto`); `--proposal` adds an extra full-vocabulary Q4 A16 draft head without modifying the FP8
 Main head. When `--dflash-model` and `dflash2` are included, the 5-layer causal sliding-window draft
 model is stored in mixed `q8_g32_fp16` (attention/MLP projections, ~410 MiB total) and BF16/FP32,
 sharing the Main token embedding and FP8 output head (`--spec dflash2 --draft-tokens 7

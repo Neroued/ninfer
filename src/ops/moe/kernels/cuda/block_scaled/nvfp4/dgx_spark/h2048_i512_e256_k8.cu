@@ -207,17 +207,21 @@ void project_a4(const CudaSwiGLUExperts& experts, const grouped::Storage& s, con
         contraction::launch<Gate, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, 1>(
             experts.bank.gate_up, {nullptr, gu}, {nullptr, dn}, {}, s, alpha, jobs, tokens, true,
             execution, selected, 1);
-        // Features=64 with RowWarps=2, TokenWarps=4 halves accumulators to 32 regs/thread ->
-        // 0 spills at 2 CTAs/SM (96 resident CTAs, 37.5% active warps) and 1 MiB L2 slice.
-        const auto down = [&]<bool RowMajor>() {
+        // For RowMajor prefill (tokens >= 2048), Step=256 issues 128B full-line TMA loads
+        // in only 2 K-steps while keeping the 1 MiB L2 routed_sum slice hot with zero spills.
+        if (tokens >= 2048) {
             using Down = contraction::Shape<H, I, K, ExpertProduct, true, false, 128, 64, 2, 2, 4,
-                                            true, 128, true, RowMajor, 2, false>;
-            contraction::launch<Down, CU_TENSOR_MAP_L2_PROMOTION_NONE, 2>(
+                                            true, 256, true, true, 1, false>;
+            contraction::launch<Down, CU_TENSOR_MAP_L2_PROMOTION_NONE, 1>(
                 experts.bank.down, {nullptr, dn}, {nullptr, dn}, {}, s, alpha, jobs, tokens, false,
                 execution, selected, 1);
-        };
-        if (tokens >= 2048) return down.template operator()<true>();
-        down.template operator()<false>();
+            return;
+        }
+        using Down = contraction::Shape<H, I, K, ExpertProduct, true, false, 128, 64, 2, 2, 4,
+                                        true, 128, true, false, 2, false>;
+        contraction::launch<Down, CU_TENSOR_MAP_L2_PROMOTION_NONE, 2>(
+            experts.bank.down, {nullptr, dn}, {nullptr, dn}, {}, s, alpha, jobs, tokens, false,
+            execution, selected, 1);
         return;
     } else {
         constexpr int token_warps      = Columns / 16 > 4 ? 4 : Columns / 16;

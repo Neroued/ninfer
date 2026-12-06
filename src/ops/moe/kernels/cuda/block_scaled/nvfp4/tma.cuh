@@ -198,11 +198,25 @@ __device__ void consume(Tile<S>& tile, const clamped::Groups& groups, const Job&
             }
         }
     }
+    constexpr bool pack_gather_scales = S::gather_input && (S::input_scale_stride % 16 == 0);
+    uint4 ax_pack[pack_gather_scales ? S::mmas_tokens : 1]{};
 #pragma unroll 1
     for (int kt = 0; kt < S::steps; ++kt) {
         const int step       = (S::persistent ? epoch * S::steps : 0) + kt;
         const int stage      = step % S::stages;
         const int scale_slot = (step / S::scale_pack_steps) % S::stages;
+        if constexpr (pack_gather_scales) {
+            if (column_begin < columns && (kt % S::scale_pack_steps == 0)) {
+#pragma unroll
+                for (int m = 0; m < S::mmas_tokens; ++m) {
+                    const int tok = my_tok[m];
+                    ax_pack[m]    = tok >= 0 ? common::load_vec<uint4>(
+                                                token_scales + tok * S::input_scale_stride +
+                                                (kt / S::scale_pack_steps) * 16)
+                                             : make_uint4(0, 0, 0, 0);
+                }
+            }
+        }
         common::cta_mbarrier_wait(&tile.full[stage], (step / S::stages) & 1);
         if (column_begin >= columns) {
             if (!lane) common::cta_mbarrier_arrive(&tile.empty[stage]);
@@ -217,7 +231,13 @@ __device__ void consume(Tile<S>& tile, const clamped::Groups& groups, const Job&
                 if (base >= columns) continue;
                 const auto* ptr = tile.input[stage] + swizzle<S>(base + a_row, half * 32 + a_byte);
                 common::ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3], common::smem_addr(ptr));
-                if constexpr (S::gather_input) {
+                if constexpr (pack_gather_scales) {
+                    const int slot = (kt % S::scale_pack_steps) * S::scale_step + half;
+                    ax[m]          = slot == 0 ? ax_pack[m].x
+                                     : slot == 1 ? ax_pack[m].y
+                                     : slot == 2 ? ax_pack[m].z
+                                                 : ax_pack[m].w;
+                } else if constexpr (S::gather_input) {
                     const int tok = my_tok[m];
                     ax[m] = tok >= 0 ? common::load_vec<unsigned>(
                                            token_scales + tok * S::input_scale_stride +

@@ -420,22 +420,22 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void qsa_shared_kv(
 
 #if NINFER_TARGET_SPARK
 struct Union8SparkShared {
-    static constexpr int rows = 32;
+    static constexpr int rows = 64;
 
     union {
         alignas(16) std::uint16_t kv[2 * rows * 256];
         unsigned short queries[8 * 8 * 256];
     };
 
-    float4 score[16][2][32];
+    float4 score[16][rows / 16][32];
     std::int64_t key_addr[2][rows / 4];
     std::int64_t value_addr[2][rows / 4];
     unsigned mask[2][rows / 4];
 };
 
-// Eight adjacent queries share one N=32 BF16 KV tile using two D-warps per query
-// (16 warps/CTA = 512 threads, ~48.3 KiB SMEM -> 1 CTA/SM, 16 active warps/SM, zero spills,
-// 2 barriers/tile double-buffered pipeline on GB10).
+// Eight adjacent queries share one N=64 BF16 KV tile using two D-warps per query
+// (16 warps/CTA = 512 threads, ~96.6 KiB SMEM -> 1 CTA/SM, zero spills, k-outer/n-inner
+// double-buffered ldmatrix/MMA pipeline with 2 barriers per 64-key tile on GB10).
 template <bool Vector, bool Ragged>
 __launch_bounds__(512, 1) __global__ void qsa_shared_kv_union8_spark(
     const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, int queries) {
@@ -452,15 +452,15 @@ __launch_bounds__(512, 1) __global__ void qsa_shared_kv_union8_spark(
     const auto first = a.begin + offset;
     const int packed =
         min(8, a.union_rows() ? a.tokens - offset % a.tokens : queries - offset);
-    const auto last     = a.packet_end(first, packed);
-    const int lane      = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int gid       = lane >> 2, lid = lane & 3;
-    const int q_local   = warp >> 1, slice = warp & 1;
-    const auto q        = first + q_local;
+    const auto last          = a.packet_end(first, packed);
+    const int lane           = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int gid            = lane >> 2, lid = lane & 3;
+    const int q_local        = warp >> 1, slice = warp & 1;
+    const auto q             = first + q_local;
     const unsigned live_mask = tile.live;
-    const bool live     = q < last && ((live_mask >> q_local) & 1u);
-    const int end       = count * 4;
-    const auto* blocks  = tile.blocks;
+    const bool live          = q < last && ((live_mask >> q_local) & 1u);
+    const int end            = count * 4;
+    const auto* blocks       = tile.blocks;
 
     sparse_gqa_prepare_query<KvCacheStorage::BFloat16, 16, 8, 8>(a, first, last, head,
                                                                  shared.queries, live_mask);
@@ -527,19 +527,31 @@ __launch_bounds__(512, 1) __global__ void qsa_shared_kv_union8_spark(
         stage.template operator()<false>(start, buf);
         common::cp_commit();
         if (start + N < high) fill_address(start + N, next_buf);
-        float score[2][4]{};
+        float score[4][4]{};
+        unsigned kf[2][4];
+        {
+            const int r = (lane & 7) + ((lane >> 3) & 1) * 8;
+            const int d = (slice * 8) * 16 + (lane >> 4) * 8;
+            common::ldmatrix_x4(
+                kf[0][0], kf[0][1], kf[0][2], kf[0][3],
+                common::smem_addr(shared.kv + r * 256 + common::swizzle_xor_64(r, d)));
+        }
 #pragma unroll
-        for (int n = 0; n < 2; ++n) {
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                unsigned kf[4];
-                const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
-                const int d = (slice * 8 + k) * 16 + (lane >> 4) * 8;
+        for (int step = 0; step < 32; ++step) {
+            const int k = step >> 2, n = step & 3;
+            const int cur = step & 1, nxt = cur ^ 1;
+            if (step + 1 < 32) {
+                const int nk = (step + 1) >> 2, nn = (step + 1) & 3;
+                const int r = nn * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int d = (slice * 8 + nk) * 16 + (lane >> 4) * 8;
                 common::ldmatrix_x4(
-                    kf[0], kf[1], kf[2], kf[3],
+                    kf[nxt][0], kf[nxt][1], kf[nxt][2], kf[nxt][3],
                     common::smem_addr(shared.kv + r * 256 + common::swizzle_xor_64(r, d)));
-                sparse_gqa_qk<KvCacheStorage::BFloat16>(score[n], kf, qf[k]);
             }
+            sparse_gqa_qk<KvCacheStorage::BFloat16>(score[n], kf[cur], qf[k]);
+        }
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
             common::store_vec(&shared.score[warp][n][lane],
                               make_float4(score[n][0], score[n][1], score[n][2], score[n][3]));
         }
@@ -550,7 +562,7 @@ __launch_bounds__(512, 1) __global__ void qsa_shared_kv_union8_spark(
             common::cp_commit();
         }
 #pragma unroll
-        for (int n = 0; n < 2; ++n) {
+        for (int n = 0; n < 4; ++n) {
             const float4 peer = common::load_vec<float4>(&shared.score[warp ^ 1][n][lane]);
             score[n][0] += peer.x;
             score[n][1] += peer.y;
@@ -564,24 +576,35 @@ __launch_bounds__(512, 1) __global__ void qsa_shared_kv_union8_spark(
             }
         }
         float alpha[2];
-        unsigned pf[2][2];
+        unsigned pf[4][2];
         compact_probabilities(score, state, alpha, pf, start, end - 1);
         const auto* vs = shared.kv + N * 256;
+        unsigned vf[2][4];
+        {
+            const int r = (lane & 7) + (lane >> 4) * 8;
+            const int d = (slice * 8) * 16 + ((lane >> 3) & 1) * 8;
+            common::ldmatrix_x4_t(
+                vf[0][0], vf[0][1], vf[0][2], vf[0][3],
+                common::smem_addr(vs + r * 256 + common::swizzle_xor_64(r, d)));
+        }
 #pragma unroll
-        for (int n = 0; n < 8; ++n) {
+        for (int n = 0; n < 8; ++n)
 #pragma unroll
             for (int j = 0; j < 4; ++j) acc[n][j] *= alpha[j % 2];
 #pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                unsigned vf[4];
-                const int r = k * 16 + (lane & 7) + (lane >> 4) * 8;
-                const int d = (slice * 8 + n) * 16 + ((lane >> 3) & 1) * 8;
+        for (int step = 0; step < 32; ++step) {
+            const int k = step >> 3, n = step & 7;
+            const int cur = step & 1, nxt = cur ^ 1;
+            if (step + 1 < 32) {
+                const int nk = (step + 1) >> 3, nn = (step + 1) & 7;
+                const int r = nk * 16 + (lane & 7) + (lane >> 4) * 8;
+                const int d = (slice * 8 + nn) * 16 + ((lane >> 3) & 1) * 8;
                 common::ldmatrix_x4_t(
-                    vf[0], vf[1], vf[2], vf[3],
+                    vf[nxt][0], vf[nxt][1], vf[nxt][2], vf[nxt][3],
                     common::smem_addr(vs + r * 256 + common::swizzle_xor_64(r, d)));
-                common::mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], vf[0], vf[1], vf[2],
-                                vf[3], pf[k][0], pf[k][1]);
             }
+            common::mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], vf[cur][0], vf[cur][1],
+                            vf[cur][2], vf[cur][3], pf[k][0], pf[k][1]);
         }
     }
     __syncthreads();
@@ -742,18 +765,30 @@ __launch_bounds__(256, 2) __global__ void qsa_shared_kv_sub4(
         common::cp_commit();
         if (start + N < high) fill_address(start + N, next_buf);
         float score[2][4]{};
+        unsigned kf[2][4];
+        {
+            const int r = (lane & 7) + ((lane >> 3) & 1) * 8;
+            const int d = (slice * 8) * 16 + (lane >> 4) * 8;
+            common::ldmatrix_x4(
+                kf[0][0], kf[0][1], kf[0][2], kf[0][3],
+                common::smem_addr(shared.kv + r * 256 + common::swizzle_xor_64(r, d)));
+        }
+#pragma unroll
+        for (int step = 0; step < 16; ++step) {
+            const int k = step >> 1, n = step & 1;
+            const int cur = step & 1, nxt = cur ^ 1;
+            if (step + 1 < 16) {
+                const int nk = (step + 1) >> 1, nn = (step + 1) & 1;
+                const int r = nn * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int d = (slice * 8 + nk) * 16 + (lane >> 4) * 8;
+                common::ldmatrix_x4(
+                    kf[nxt][0], kf[nxt][1], kf[nxt][2], kf[nxt][3],
+                    common::smem_addr(shared.kv + r * 256 + common::swizzle_xor_64(r, d)));
+            }
+            sparse_gqa_qk<KvCacheStorage::BFloat16>(score[n], kf[cur], qf[k]);
+        }
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                unsigned kf[4];
-                const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
-                const int d = (slice * 8 + k) * 16 + (lane >> 4) * 8;
-                common::ldmatrix_x4(
-                    kf[0], kf[1], kf[2], kf[3],
-                    common::smem_addr(shared.kv + r * 256 + common::swizzle_xor_64(r, d)));
-                sparse_gqa_qk<KvCacheStorage::BFloat16>(score[n], kf, qf[k]);
-            }
             common::store_vec(&shared.score[warp][n][lane],
                               make_float4(score[n][0], score[n][1], score[n][2], score[n][3]));
         }
@@ -781,21 +816,32 @@ __launch_bounds__(256, 2) __global__ void qsa_shared_kv_sub4(
         unsigned pf[2][2];
         compact_probabilities(score, state, alpha, pf, start, end - 1);
         const auto* vs = shared.kv + N * 256;
+        unsigned vf[2][4];
+        {
+            const int r = (lane & 7) + (lane >> 4) * 8;
+            const int d = (slice * 8) * 16 + ((lane >> 3) & 1) * 8;
+            common::ldmatrix_x4_t(
+                vf[0][0], vf[0][1], vf[0][2], vf[0][3],
+                common::smem_addr(vs + r * 256 + common::swizzle_xor_64(r, d)));
+        }
 #pragma unroll
-        for (int n = 0; n < 8; ++n) {
+        for (int n = 0; n < 8; ++n)
 #pragma unroll
             for (int j = 0; j < 4; ++j) acc[n][j] *= alpha[j % 2];
 #pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                unsigned vf[4];
-                const int r = k * 16 + (lane & 7) + (lane >> 4) * 8;
-                const int d = (slice * 8 + n) * 16 + ((lane >> 3) & 1) * 8;
+        for (int step = 0; step < 16; ++step) {
+            const int k = step >> 3, n = step & 7;
+            const int cur = step & 1, nxt = cur ^ 1;
+            if (step + 1 < 16) {
+                const int nk = (step + 1) >> 3, nn = (step + 1) & 7;
+                const int r = nk * 16 + (lane & 7) + (lane >> 4) * 8;
+                const int d = (slice * 8 + nn) * 16 + ((lane >> 3) & 1) * 8;
                 common::ldmatrix_x4_t(
-                    vf[0], vf[1], vf[2], vf[3],
+                    vf[nxt][0], vf[nxt][1], vf[nxt][2], vf[nxt][3],
                     common::smem_addr(vs + r * 256 + common::swizzle_xor_64(r, d)));
-                common::mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], vf[0], vf[1], vf[2],
-                                vf[3], pf[k][0], pf[k][1]);
             }
+            common::mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], vf[cur][0], vf[cur][1],
+                            vf[cur][2], vf[cur][3], pf[k][0], pf[k][1]);
         }
     }
     __syncthreads();

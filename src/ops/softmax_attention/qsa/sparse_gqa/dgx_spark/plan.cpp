@@ -60,15 +60,20 @@ SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int bat
             int((std::min(context_bucket_tokens(bucket), std::uint32_t(kMaxSelectedTokens)) + rows -
                  1) /
                 rows);
-        // More independent partitions lower latency for eight queries and for a short,
-        // native two-query prefix. Larger per-query partial sets increase merge traffic.
-        const bool extra   = queries == 8 || (queries == 2 && bucket == ContextBucket::K2 &&
+        // Balance CTAs to exact multiples of GB10's 48 SMs:
+        // T=1 (groups=2) uses 24 splits -> 48 CTAs (1.0 wave, 25% less merge traffic);
+        // T=8 (groups=16) uses 9 splits -> 144 CTAs (3.0 waves).
+        const bool extra     = queries == 8 || (queries == 2 && bucket == ContextBucket::K2 &&
                                             storage == KvCacheStorage::BFloat16);
-        const auto workers = 2 * std::int64_t(sms) + (extra ? 2 * std::int64_t(sms) / 3 : 0);
-        const int splits   = queries < direct
-                                 ? int(std::clamp<std::int64_t>((workers + groups - 1) / groups, 1,
-                                                                std::min(tiles, 32)))
-                                 : 1;
+        const auto workers   = queries == 1 && groups == 2 ? std::int64_t(sms)
+                               : queries == 8              ? 3 * std::int64_t(sms)
+                                                           : 2 * std::int64_t(sms) +
+                                                   (extra ? 2 * std::int64_t(sms) / 3 : 0);
+        const int max_splits = std::min(tiles, 32);
+        const int splits     = queries < direct
+                                   ? int(std::clamp<std::int64_t>((workers + groups - 1) / groups, 1,
+                                                                  max_splits))
+                                   : 1;
         auto plan          = SparseGqaPlan{rows, splits, SparseGqaInstance::Mma, splits > 1};
         plan.direct_single = true;
         plan.merge_node    = true;

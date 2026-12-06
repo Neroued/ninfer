@@ -419,6 +419,217 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void qsa_shared_kv(
 }
 
 #if NINFER_TARGET_SPARK
+struct Union8SparkShared {
+    static constexpr int rows = 32;
+
+    union {
+        alignas(16) std::uint16_t kv[2 * rows * 256];
+        unsigned short queries[8 * 8 * 256];
+    };
+
+    float4 score[16][2][32];
+    std::int64_t key_addr[2][rows / 4];
+    std::int64_t value_addr[2][rows / 4];
+    unsigned mask[2][rows / 4];
+};
+
+// Eight adjacent queries share one N=32 BF16 KV tile using two D-warps per query
+// (16 warps/CTA = 512 threads, ~48.3 KiB SMEM -> 1 CTA/SM, 16 active warps/SM, zero spills,
+// 2 barriers/tile double-buffered pipeline on GB10).
+template <bool Vector, bool Ragged>
+__launch_bounds__(512, 1) __global__ void qsa_shared_kv_union8_spark(
+    const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, int queries) {
+    using Shared    = Union8SparkShared;
+    constexpr int N = Shared::rows;
+    extern __shared__ __align__(16) unsigned char storage[];
+    auto& shared    = *reinterpret_cast<Shared*>(storage);
+    const int group = int(gridDim.x) - 1 - int(blockIdx.x), head = blockIdx.z;
+    const auto& tile = a.union_tiles[group];
+    const int count  = tile.count;
+    if (count < 0) return;
+
+    const int offset = a.union_start(group);
+    const auto first = a.begin + offset;
+    const int packed =
+        min(8, a.union_rows() ? a.tokens - offset % a.tokens : queries - offset);
+    const auto last     = a.packet_end(first, packed);
+    const int lane      = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int gid       = lane >> 2, lid = lane & 3;
+    const int q_local   = warp >> 1, slice = warp & 1;
+    const auto q        = first + q_local;
+    const unsigned live_mask = tile.live;
+    const bool live     = q < last && ((live_mask >> q_local) & 1u);
+    const int end       = count * 4;
+    const auto* blocks  = tile.blocks;
+
+    sparse_gqa_prepare_query<KvCacheStorage::BFloat16, 16, 8, 8>(a, first, last, head,
+                                                                 shared.queries, live_mask);
+    unsigned qf[8][2];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int r = q_local * 8 + (lane & 7);
+        const int d = (slice * 8 + k) * 16 + ((lane >> 3) & 1) * 8;
+        common::ldmatrix_x2(
+            qf[k][0], qf[k][1],
+            common::smem_addr(shared.queries + r * 256 + common::swizzle_xor_64(r, d)));
+    }
+    __syncthreads();
+
+    const auto fill_address = [&](int start, int buf) {
+        const int i = threadIdx.x;
+        if (i < N / 4 && start + 4 * i < end) {
+            const auto block    = blocks[start / 4 + i];
+            const int id        = block.id;
+            shared.mask[buf][i] = block.membership;
+            const auto page =
+                a.tables[std::int64_t(a.table_row(first)) * a.table_stride + id / 16];
+            const int row             = (id % 16) * 4;
+            shared.key_addr[buf][i]   = page + row * a.key.row + head * a.key.head;
+            shared.value_addr[buf][i] = page + row * a.value.row + head * a.value.head;
+        } else if (i < N / 4) {
+            shared.mask[buf][i] = 0;
+        }
+    };
+    const auto stage = [&]<bool Key>(int start, int buf) {
+        const auto plane  = Key ? a.key : a.value;
+        const auto* addrs = Key ? shared.key_addr[buf] : shared.value_addr[buf];
+        auto* dst_base    = shared.kv + (Key ? 0 : N * 256);
+#pragma unroll
+        for (int i = threadIdx.x; i < N * 32; i += 512) {
+            const int row = i / 32, d = (i % 32) * 8;
+            auto* dst = dst_base + row * 256 + common::swizzle_xor_64(row, d);
+            if (start + row >= end || !((shared.mask[buf][row / 4] >> ((row % 4) * 8)) & 0xffu))
+                common::store_vec(dst, make_int4(0, 0, 0, 0));
+            else {
+                const auto* src = plane.data + addrs[row / 4] + (row % 4) * plane.row;
+                sparse_gqa_copy_16<Vector, 512>(dst, src, 2 * d);
+            }
+        }
+    };
+
+    float acc[8][4]{};
+    OnlineSoftmaxRow state[2];
+    const int tiles = (end + N - 1) / N;
+    const int low   = int(blockIdx.y) * tiles / a.splits * N;
+    const int high  = min(end, (int(blockIdx.y) + 1) * tiles / a.splits * N);
+    if (low < high) {
+        const int buf = (low / N) & 1;
+        fill_address(low, buf);
+        __syncthreads();
+        stage.template operator()<true>(low, buf);
+        common::cp_commit();
+    }
+    for (int start = low; start < high; start += N) {
+        const int buf      = (start / N) & 1;
+        const int next_buf = buf ^ 1;
+        common::cp_wait<0>();
+        __syncthreads();
+        stage.template operator()<false>(start, buf);
+        common::cp_commit();
+        if (start + N < high) fill_address(start + N, next_buf);
+        float score[2][4]{};
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                unsigned kf[4];
+                const int r = n * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int d = (slice * 8 + k) * 16 + (lane >> 4) * 8;
+                common::ldmatrix_x4(
+                    kf[0], kf[1], kf[2], kf[3],
+                    common::smem_addr(shared.kv + r * 256 + common::swizzle_xor_64(r, d)));
+                sparse_gqa_qk<KvCacheStorage::BFloat16>(score[n], kf, qf[k]);
+            }
+            common::store_vec(&shared.score[warp][n][lane],
+                              make_float4(score[n][0], score[n][1], score[n][2], score[n][3]));
+        }
+        common::cp_wait<0>();
+        __syncthreads();
+        if (start + N < high) {
+            stage.template operator()<true>(start + N, next_buf);
+            common::cp_commit();
+        }
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const float4 peer = common::load_vec<float4>(&shared.score[warp ^ 1][n][lane]);
+            score[n][0] += peer.x;
+            score[n][1] += peer.y;
+            score[n][2] += peer.z;
+            score[n][3] += peer.w;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int r = n * 16 + gid + (j / 2) * 8;
+                if (!(shared.mask[buf][r / 4] & (1u << (8 * (r % 4) + q_local))))
+                    score[n][j] = -CUDART_INF_F;
+            }
+        }
+        float alpha[2];
+        unsigned pf[2][2];
+        compact_probabilities(score, state, alpha, pf, start, end - 1);
+        const auto* vs = shared.kv + N * 256;
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[n][j] *= alpha[j % 2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                unsigned vf[4];
+                const int r = k * 16 + (lane & 7) + (lane >> 4) * 8;
+                const int d = (slice * 8 + n) * 16 + ((lane >> 3) & 1) * 8;
+                common::ldmatrix_x4_t(
+                    vf[0], vf[1], vf[2], vf[3],
+                    common::smem_addr(vs + r * 256 + common::swizzle_xor_64(r, d)));
+                common::mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], vf[0], vf[1], vf[2],
+                                vf[3], pf[k][0], pf[k][1]);
+            }
+        }
+    }
+    __syncthreads();
+    if (a.numerator) {
+        if (!live) return;
+        for (int j = 0; j < 2; ++j) {
+            const auto row  = a.partial_row(q, blockIdx.y, head * 8 + lid * 2 + j);
+            const float sum = sparse_gqa_key_sum(state[j].sum);
+            if (slice == 0 && !gid) {
+                a.maximum[row] = state[j].maximum * (common::kLog2E / 16);
+                a.sum[row]     = sum;
+            }
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const float value = acc[n][j + h * 2];
+                    const float next  = __shfl_xor_sync(~0u, value, 4);
+                    if (!(gid & 1))
+                        common::store_vec(a.numerator + row * 256 + (slice * 8 + n) * 16 + h * 8 +
+                                              gid,
+                                          make_float2(value, next));
+                }
+            }
+        }
+        return;
+    }
+    if (q_local >= packed) return;
+    if (!live) {
+        for (int i = slice * 32 + lane; i < 8 * 128; i += 64)
+            reinterpret_cast<unsigned*>(a.out + (q * 16 + head * 8) * 256)[i] = 0;
+        return;
+    }
+    const float inv[2] = {__frcp_rn(sparse_gqa_key_sum(state[0].sum)),
+                          __frcp_rn(sparse_gqa_key_sum(state[1].sum))};
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float x = acc[n][j] * inv[j % 2];
+            const float y = __shfl_xor_sync(~0u, x, 4);
+            if (!(gid & 1))
+                sparse_gqa_store(a, q, head * 8 + lid * 2 + j % 2,
+                                 (slice * 8 + n) * 16 + gid + j / 2 * 8, x, y);
+        }
+    }
+}
+
 struct UnionSub4Shared {
     static constexpr int rows = 32;
 
@@ -672,14 +883,25 @@ void launch_block_union(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, i
         kernel<<<dim3(groups, a.splits, 2), warps * 32, shared, execution.stream()>>>(a, queries);
     };
     submit.template operator()<true>();
-    submit.template operator()<false>();
 #if NINFER_TARGET_SPARK
     if constexpr (Storage == KvCacheStorage::BFloat16) {
-        constexpr auto kernel = qsa_shared_kv_sub4<Vector, Ragged>;
-        constexpr int bytes   = sizeof(UnionSub4Shared);
-        const int shared      = common::prepare_shared<bytes, kernel, true>();
-        kernel<<<dim3(groups * 2, a.splits, 2), 256, shared, execution.stream()>>>(a, queries);
+        {
+            constexpr auto kernel = qsa_shared_kv_union8_spark<Vector, Ragged>;
+            constexpr int bytes   = sizeof(Union8SparkShared);
+            const int shared      = common::prepare_shared<bytes, kernel, true>();
+            kernel<<<dim3(groups, a.splits, 2), 512, shared, execution.stream()>>>(a, queries);
+        }
+        {
+            constexpr auto kernel = qsa_shared_kv_sub4<Vector, Ragged>;
+            constexpr int bytes   = sizeof(UnionSub4Shared);
+            const int shared      = common::prepare_shared<bytes, kernel, true>();
+            kernel<<<dim3(groups * 2, a.splits, 2), 256, shared, execution.stream()>>>(a, queries);
+        }
+    } else {
+        submit.template operator()<false>();
     }
+#else
+    submit.template operator()<false>();
 #endif
     launch_split_d_fallback<Storage, Vector>(a, queries, execution);
     if (a.numerator)

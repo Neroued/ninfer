@@ -111,8 +111,12 @@ void launch_score(Arguments args, IndexerWindowPlan plan, cudaStream_t stream) {
 template <class Arguments>
 void launch_finish(Arguments args, cudaStream_t stream) {
     const int slots = args.width * args.batch;
-    if (args.partitions <= 16)
-        launch_indexer_finish<6, 2>(args, stream);
+    if (args.partitions <= 4)
+        indexer_finish_kernel<kIndexerPartition, 8, 2, 4><<<slots, 256, 0, stream>>>(args);
+    else if (args.partitions <= 8)
+        indexer_merge_large<8><<<slots, 1024, 0, stream>>>(args);
+    else if (args.partitions <= 16)
+        indexer_merge_large<16><<<slots, 1024, 0, stream>>>(args);
     else if (args.partitions == 32)
         indexer_merge_large<32><<<slots, 1024, 0, stream>>>(args);
     else
@@ -177,10 +181,10 @@ void launch_window(Arguments args, IndexerPlan window_storage, IndexerWindowPlan
     }
     const auto partition = [&]<int Queries, bool BatchedLoop>() {
         if (plan.reverse_selection)
-            indexer_partition_kernel<kIndexerPartition, 6, 2, 4, Queries, true, BatchedLoop>
+            indexer_partition_kernel<kIndexerPartition, 8, 2, 3, Queries, true, BatchedLoop>
                 <<<plan.select_workers, 256, 0, stream>>>(args);
         else
-            indexer_partition_kernel<kIndexerPartition, 6, 2, 4, Queries, false, BatchedLoop>
+            indexer_partition_kernel<kIndexerPartition, 8, 2, 3, Queries, false, BatchedLoop>
                 <<<plan.select_workers, 256, 0, stream>>>(args);
     };
     const int slots = args.width * args.batch;

@@ -16,7 +16,7 @@ void launch_split_d(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, int q
         sizeof(SparseGqaSplitDStorage<Storage, tile.rows, tile.warps, load, false>);
     const int shared = common::prepare_shared<bytes, kernel, true>();
     kernel<<<dim3(queries * a.kv_heads, a.splits), tile.warps * 32, shared, execution.stream()>>>(
-        a, false);
+        a, true);
 }
 
 #define INSTANCE(Storage, Vector, Ragged)                                                          \

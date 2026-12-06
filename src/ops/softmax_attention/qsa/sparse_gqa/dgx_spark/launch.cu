@@ -67,8 +67,9 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
         if (selected.kernel == SparseGqaKernel::SplitD) {
             launch_split_d<Storage, Vector>(a, queries, execution);
             if (plan.partial || plan.merge_node)
-                sparse_gqa_merge_warp_kernel<Storage, 4>
-                    <<<plan.partial ? queries * 4 : 1, 128, 0, stream>>>(a);
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(plan.partial ? queries * 4 : 1), dim3(128), 0, stream},
+                    sparse_gqa_merge_warp_kernel<Storage, 4, true, false, Geometry, Ragged>, a));
             return;
         }
     }

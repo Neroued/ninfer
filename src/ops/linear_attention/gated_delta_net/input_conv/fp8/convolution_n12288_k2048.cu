@@ -1,9 +1,9 @@
-#include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/n12288_k2048.h"
+#include "ops/linear_attention/gated_delta_net/input_conv/fp8/n12288_k2048.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/kernels/output.cuh"
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 
-#include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/control_launch.h"
-#include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/conv_window.cuh"
+#include "ops/linear_attention/gated_delta_net/input_conv/fp8/control_launch.h"
+#include "ops/linear_attention/gated_delta_net/input_conv/fp8/conv_window.cuh"
 
 #include <stdexcept>
 
@@ -35,7 +35,6 @@ void launch_fused(const Tensor& x, const Weight& weight, const Tensor& conv_weig
 
 template <class Launch>
 void launch_window(int columns, Launch launch) {
-    static_assert(kLastFusedTokens == 6);
     switch (columns) {
     case 1:
         return launch.template operator()<1>();
@@ -49,6 +48,12 @@ void launch_window(int columns, Launch launch) {
         return launch.template operator()<5>();
     case 6:
         return launch.template operator()<6>();
+#if NINFER_TARGET_SPARK
+    case 7:
+        return launch.template operator()<7>();
+    case 8:
+        return launch.template operator()<8>();
+#endif
     default:
         throw std::logic_error("GDN FP8 fused window received an unplanned width");
     }

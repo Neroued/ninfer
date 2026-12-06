@@ -2,7 +2,7 @@
 
 #include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/cuda/mma.cuh"
-#include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/conv_control.cuh"
+#include "ops/linear_attention/gated_delta_net/input_conv/fp8/conv_control.cuh"
 
 namespace ninfer::ops::detail::gdn_fp8_n12288_k2048 {
 namespace window {

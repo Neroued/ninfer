@@ -9,14 +9,14 @@
 #include <climits>
 
 #include "core/platform.h"
-#if NINFER_TARGET_RTX5090
-#    include "ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh"
-#endif
+#include "ops/linear_attention/gated_delta_net/recurrence/chunked/chunk_recurrence.cuh"
+#include "ops/linear_attention/gated_delta_net/recurrence/plan.h"
 
 namespace ninfer::ops::detail::gated_delta_net::chunked {
 namespace {
 
-#if !NINFER_TARGET_RTX5090
+#if NINFER_TARGET_SPARK
+namespace staged {
 template <int DV>
 inline constexpr int kThreads = DV >= 32 ? 256 : 128;
 
@@ -90,18 +90,18 @@ load_stage(typename RecurrenceShared<DV>::Stage& stage, const RecurrenceOperands
         Packed ? packets.qk + chunk
                : qk_workspace + static_cast<std::int64_t>(qh) * chunks + chunk);
     auto* qk_dst = reinterpret_cast<uint4*>(&stage.qk);
-#pragma unroll
+#    pragma unroll
     for (int i = tid; i < sizeof(QkChunk) / 16; i += kThreads<DV>)
         common::cp_async<16, Cache::cg>(qk_dst + i, qk_src + i);
     const auto* ctrl_src = reinterpret_cast<const uint4*>(
         Packed ? packets.control + chunk
                : control_workspace + static_cast<std::int64_t>(head) * chunks + chunk);
     auto* ctrl_dst = reinterpret_cast<uint4*>(&stage.control);
-#pragma unroll
+#    pragma unroll
     for (int i = tid; i < sizeof(ControlChunk) / 16; i += kThreads<DV>)
         common::cp_async<16, Cache::cg>(ctrl_dst + i, ctrl_src + i);
     constexpr int vectors = kChunkSize * DV / 8;
-#pragma unroll
+#    pragma unroll
     for (int i = tid; i < vectors; i += kThreads<DV>) {
         const int row = i / (DV / 8), col = i % (DV / 8) * 8;
         const int token       = chunk * kChunkSize + row;
@@ -135,7 +135,7 @@ template <int DV>
 __device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* matrix,
                                              const float* delta, int n, int lane) {
     const int g = lane / 4, t = lane & 3;
-#pragma unroll
+#    pragma unroll
     for (int k = 0; k < kChunkSize; k += 8) {
         unsigned af[4];
         common::ldmatrix_x4(
@@ -171,11 +171,11 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
     const ControlChunk* __restrict__ control_workspace,
     const __grid_constant__ Metadata... metadata) {
     constexpr bool Packed = sizeof...(Metadata) != 0;
-    constexpr int kWarps = kThreads<DV> / 32;
-    constexpr int NT     = DV / 8;
-    constexpr int MW     = NT < kWarps ? kWarps / NT : 1;
-    constexpr int MPW    = (kStateDim / 16) / MW;
-    constexpr int NPW    = NT > kWarps ? NT / kWarps : 1;
+    constexpr int kWarps  = kThreads<DV> / 32;
+    constexpr int NT      = DV / 8;
+    constexpr int MW      = NT < kWarps ? kWarps / NT : 1;
+    constexpr int MPW     = (kStateDim / 16) / MW;
+    constexpr int NPW     = NT > kWarps ? NT / kWarps : 1;
     extern __shared__ __align__(256) unsigned char backing[];
     auto& sm      = *reinterpret_cast<RecurrenceShared<DV>*>(backing);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
@@ -228,21 +228,21 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
 
         // MMA accumulators describe S^T[key,value]. External state remains [value,key].
         float state[NPW][MPW][4];
-#pragma unroll
+#    pragma unroll
         for (int ni = 0; ni < NPW; ++ni) {
             const int n = n_start + ni * kWarps;
-#pragma unroll
+#    pragma unroll
             for (int mi = 0; mi < MPW; ++mi) {
                 const int key   = (m_start + mi * MW) * 16 + g;
                 const int value = value_start + n * 8 + t * 2;
                 state[ni][mi][0] =
                     common::load_state_scalar(state_in + source_base + value * kStateDim + key);
-                state[ni][mi][1] = common::load_state_scalar(
-                    state_in + source_base + (value + 1) * kStateDim + key);
-                state[ni][mi][2] = common::load_state_scalar(
-                    state_in + source_base + value * kStateDim + key + 8);
-                state[ni][mi][3] = common::load_state_scalar(
-                    state_in + source_base + (value + 1) * kStateDim + key + 8);
+                state[ni][mi][1] = common::load_state_scalar(state_in + source_base +
+                                                             (value + 1) * kStateDim + key);
+                state[ni][mi][2] =
+                    common::load_state_scalar(state_in + source_base + value * kStateDim + key + 8);
+                state[ni][mi][3] = common::load_state_scalar(state_in + source_base +
+                                                             (value + 1) * kStateDim + key + 8);
             }
         }
         load_stage<DV, Packed>(sm.stage[0], args, qk_workspace, control_workspace, head,
@@ -256,10 +256,10 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                 common::cp_wait<1>();
             else
                 common::cp_wait<0>();
-#pragma unroll
+#    pragma unroll
             for (int ni = 0; ni < NPW; ++ni) {
                 const int n = n_start + ni * kWarps;
-#pragma unroll
+#    pragma unroll
                 for (int mi = 0; mi < MPW; ++mi) {
                     const int key = (m_start + mi * MW) * 16 + g;
                     const int col = n * 8 + t * 2;
@@ -277,13 +277,13 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
 
             if constexpr (NT >= kWarps) {
                 float prediction[NPW][4]{};
-#pragma unroll
+#    pragma unroll
                 for (int k = 0; k < kStateDim; k += 16) {
                     unsigned ka0[4], ka1[4], qa[4];
                     load_vector_tf32_a(qk.k, k, lane, ka0);
                     load_vector_tf32_a(qk.k, k + 8, lane, ka1);
                     load_vector_bf16_a(qk.q, k, lane, qa);
-#pragma unroll
+#    pragma unroll
                     for (int ni = 0; ni < NPW; ++ni) {
                         const int n    = warp + ni * kWarps;
                         const float b0 = sm.snapshot[value_index<DV>(k + 2 * t, n * 8 + g)];
@@ -303,7 +303,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                                          common::pack_bf16x2(b0, b1), common::pack_bf16x2(b2, b3));
                     }
                 }
-#pragma unroll
+#    pragma unroll
                 for (int ni = 0; ni < NPW; ++ni) {
                     store_residual<DV>(sm.delta, stage.value, prediction[ni], p.prefix,
                                        warp + ni * kWarps, lane);
@@ -313,7 +313,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                     const bool query = warp >= NT;
                     const int n      = warp % NT;
                     if (query) {
-#pragma unroll
+#    pragma unroll
                         for (int k = 0; k < kStateDim; k += 16) {
                             unsigned af[4], b0, b1;
                             load_vector_bf16_a(qk.q, k, lane, af);
@@ -322,7 +322,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                                              history[0][3], af[0], af[1], af[2], af[3], b0, b1);
                         }
                     } else {
-#pragma unroll
+#    pragma unroll
                         for (int k = 0; k < kStateDim; k += 8) {
                             unsigned af[4];
                             load_vector_tf32_a(qk.k, k, lane, af);
@@ -340,7 +340,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             __syncthreads();
 
             // Each value tile reads only its own R columns, so R can become Delta in place.
-#pragma unroll
+#    pragma unroll
             for (int n = warp; n < NT; n += kWarps) {
                 float delta[4]{};
                 matrix_delta<DV>(delta, p.solve, sm.delta, n, lane);
@@ -354,7 +354,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             __syncthreads();
 
             if constexpr (NT >= kWarps) {
-#pragma unroll
+#    pragma unroll
                 for (int ni = 0; ni < NPW; ++ni) {
                     const int n = warp + ni * kWarps;
                     history[ni][0] *= p.prefix[g];
@@ -378,7 +378,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             // Convert Delta only for this MMA and reuse its fragment across all key tiles.
             // The output branch above consumes the original FP32 Delta through TF32 MMA.
             unsigned delta_b[NPW][2];
-#pragma unroll
+#    pragma unroll
             for (int ni = 0; ni < NPW; ++ni) {
                 const int col  = (n_start + ni * kWarps) * 8 + g;
                 delta_b[ni][0] = common::pack_bf16x2(
@@ -388,11 +388,11 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                     p.suffix[2 * t + 8] * sm.delta[value_index<DV>(2 * t + 8, col)],
                     p.suffix[2 * t + 9] * sm.delta[value_index<DV>(2 * t + 9, col)]);
             }
-#pragma unroll
+#    pragma unroll
             for (int mi = 0; mi < MPW; ++mi) {
                 const int key     = (m_start + mi * MW) * 16 + g;
                 const float decay = p.prefix[kChunkSize - 1];
-#pragma unroll
+#    pragma unroll
                 for (int ni = 0; ni < NPW; ++ni) {
                     state[ni][mi][0] *= decay;
                     state[ni][mi][1] *= decay;
@@ -401,7 +401,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                 }
                 unsigned af[4];
                 load_transposed_bf16_a(qk.k, key - g, lane, af);
-#pragma unroll
+#    pragma unroll
                 for (int ni = 0; ni < NPW; ++ni) {
                     common::mma_bf16(state[ni][mi][0], state[ni][mi][1], state[ni][mi][2],
                                      state[ni][mi][3], af[0], af[1], af[2], af[3], delta_b[ni][0],
@@ -414,10 +414,10 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                                        head, value_start, chunk + 2, tid, packets);
             }
         }
-#pragma unroll
+#    pragma unroll
         for (int ni = 0; ni < NPW; ++ni) {
             const int n = n_start + ni * kWarps;
-#pragma unroll
+#    pragma unroll
             for (int mi = 0; mi < MPW; ++mi) {
                 const int key   = (m_start + mi * MW) * 16 + g;
                 const int value = value_start + n * 8 + t * 2;
@@ -427,20 +427,21 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                     state_out + destination_base + (value + 1) * kStateDim + key, state[ni][mi][1]);
                 common::store_state_scalar(
                     state_out + destination_base + value * kStateDim + key + 8, state[ni][mi][2]);
-                common::store_state_scalar(
-                    state_out + destination_base + (value + 1) * kStateDim + key + 8,
-                    state[ni][mi][3]);
+                common::store_state_scalar(state_out + destination_base + (value + 1) * kStateDim +
+                                               key + 8,
+                                           state[ni][mi][3]);
             }
         }
         if constexpr (Packed) i += gridDim.y;
     } while (Packed && i < packed->chunked_segments);
 }
 
+} // namespace staged
 #endif
 
-template <int DV, class StateT, class... Metadata>
-void opt_in_shared_memory() {
-    constexpr int shared_bytes = sizeof(RecurrenceShared<DV>);
+template <int SharedBytes, int DV, bool Direct, class StateT, class... Metadata>
+void opt_in_shared_memory(const void* kernel) {
+    constexpr int shared_bytes = SharedBytes;
     if constexpr (shared_bytes > 48 * 1024) {
         static std::atomic<std::uint64_t> configured{0};
         int device;
@@ -449,39 +450,52 @@ void opt_in_shared_memory() {
         // for ordinals beyond the mask.
         const auto bit = device < 64 ? std::uint64_t{1} << device : 0;
         if ((configured.load(std::memory_order_acquire) & bit) == 0) {
-            // NVCC's host stub retains the const qualification on the argument pack.
-            CUDA_CHECK(cudaFuncSetAttribute(
-                reinterpret_cast<const void*>(chunk_recurrence_kernel<DV, StateT, Metadata...>),
-                cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            shared_bytes));
             if (bit) configured.fetch_or(bit, std::memory_order_release);
         }
     }
 }
 
+template <int DV, class StateT, class... Metadata>
+void launch_grid(dim3 grid, const RecurrenceOperands& args, const QkChunk* qk,
+                 const ControlChunk* control, cudaStream_t stream, const Metadata&... metadata) {
+#if NINFER_TARGET_SPARK
+    if (!uses_register_direct(args.qk_heads, args.value_heads)) {
+        constexpr int shared_bytes = sizeof(staged::RecurrenceShared<DV>);
+        opt_in_shared_memory<shared_bytes, DV, false, StateT, Metadata...>(
+            reinterpret_cast<const void*>(
+                staged::chunk_recurrence_kernel<DV, StateT, Metadata...>));
+        staged::chunk_recurrence_kernel<DV, StateT, Metadata...>
+            <<<grid, staged::kThreads<DV>, shared_bytes, stream>>>(args, qk, control, metadata...);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
+    constexpr int shared_bytes = sizeof(register_direct::RecurrenceShared<DV>);
+    opt_in_shared_memory<shared_bytes, DV, true, StateT, Metadata...>(reinterpret_cast<const void*>(
+        register_direct::chunk_recurrence_kernel<DV, StateT, Metadata...>));
+    register_direct::chunk_recurrence_kernel<DV, StateT, Metadata...>
+        <<<grid, register_direct::kThreads<DV>, shared_bytes, stream>>>(args, qk, control,
+                                                                        metadata...);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <int DV, class StateT>
 void launch_ragged(const RecurrenceOperands& args, const PackedChunks& packed, const QkChunk* qk,
                    const ControlChunk* control, cudaStream_t stream) {
-    constexpr int stripes      = kStateDim / DV;
-    constexpr int shared_bytes = sizeof(RecurrenceShared<DV>);
-    opt_in_shared_memory<DV, StateT, PackedChunks>();
+    constexpr int stripes  = kStateDim / DV;
     const int segment_grid = std::min(packed.chunked_segments, common::kCudaGridYLimit);
     const dim3 grid        = args.value_heads <= INT_MAX / stripes
                                  ? dim3(args.value_heads * stripes, segment_grid)
                                  : dim3(args.value_heads, segment_grid, stripes);
-    chunk_recurrence_kernel<DV, StateT, PackedChunks>
-        <<<grid, kThreads<DV>, shared_bytes, stream>>>(args, qk, control, packed);
-    CUDA_CHECK(cudaGetLastError());
+    launch_grid<DV, StateT>(grid, args, qk, control, stream, packed);
 }
 
 template <int DV, class StateT>
 void launch(const RecurrenceOperands& args, const QkChunk* qk, const ControlChunk* control,
             cudaStream_t stream) {
-    constexpr int shared_bytes = sizeof(RecurrenceShared<DV>);
-    opt_in_shared_memory<DV, StateT>();
-    chunk_recurrence_kernel<DV, StateT>
-        <<<args.value_heads*(kStateDim / DV), kThreads<DV>, shared_bytes, stream>>>(args, qk,
-                                                                                    control);
-    CUDA_CHECK(cudaGetLastError());
+    launch_grid<DV, StateT>(args.value_heads * (kStateDim / DV), args, qk, control, stream);
 }
 
 } // namespace

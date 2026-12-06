@@ -1,4 +1,3 @@
-#include "core/platform.h"
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 #include "core/weight.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/fp8/launch.h"
@@ -12,9 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
-#if NINFER_TARGET_RTX5090
-#    include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/n12288_k2048.h"
-#endif
+#include "ops/linear_attention/gated_delta_net/input_conv/fp8/n12288_k2048.h"
 
 namespace ninfer::ops::detail {
 using ConvGeometry = GdnConvGeometry<6144>;
@@ -104,12 +101,10 @@ void launch_fp8_gdn_snapshot_fused(const Tensor& x, const Weight& weight, const 
                                    const Tensor& valid_columns,
                                    const gdn_input::HistoryDestination& destination, Tensor& query,
                                    Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
-#if NINFER_TARGET_RTX5090
     if (weight.k == gdn_fp8_n12288_k2048::kInputRows)
         return gdn_fp8_n12288_k2048::launch_snapshot(x, weight, conv_weight, conv_states,
                                                      valid_columns, destination, query, key, value,
                                                      z, stream);
-#endif
     if (x.ne[2] != 1 || x.ne[1] <= 0 || x.ne[1] > 3) {
         throw std::invalid_argument("fp8 GDN snapshot fused: unsupported B/W");
     }
@@ -127,12 +122,10 @@ void launch_fp8_gdn_record_fused(const Tensor& x, const Weight& weight, const Te
                                  const ConstStateFieldView& conv_states,
                                  const Tensor& valid_columns, Tensor& conv_record, Tensor& query,
                                  Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
-#if NINFER_TARGET_RTX5090
     if (weight.k == gdn_fp8_n12288_k2048::kInputRows)
         return gdn_fp8_n12288_k2048::launch_record(x, weight, conv_weight, conv_states,
                                                    valid_columns, conv_record, query, key, value, z,
                                                    stream);
-#endif
     if (x.ne[2] != 1 || x.ne[1] < 2 || x.ne[1] > 3) {
         throw std::invalid_argument("fp8 GDN record fused: unsupported B/W");
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/platform.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/fp8/launch.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/plan.h"
 
@@ -9,9 +10,10 @@ inline constexpr int kInputRows       = 2048;
 inline constexpr int kProjectedRows   = 12288;
 inline constexpr int kValueRows       = 4096;
 inline constexpr int kChannels        = kProjectedRows - kValueRows;
-inline constexpr int kLastFusedTokens = 6;
+inline constexpr int kLastFusedTokens = NINFER_TARGET_SPARK ? 8 : 6;
 
 gdn_input::ConvPlan select_conv_plan(LinearPolicy policy, gdn_input::Batch batch);
+int early_a8_upper_bound();
 
 void launch_matrix(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                    cudaStream_t stream);

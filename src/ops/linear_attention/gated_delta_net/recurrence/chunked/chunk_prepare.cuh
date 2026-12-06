@@ -9,7 +9,7 @@
 #include "ops/linear_attention/gated_delta_net/recurrence/chunked/packed.cuh"
 
 namespace ninfer::ops::detail::gated_delta_net::chunked {
-namespace {
+namespace register_direct {
 // TF32 MMA A registers are ordered by lane, row half and even/odd inner
 // coordinate. Recurrence can load all four words for a lane in one transaction.
 __device__ constexpr int control_fragment_index(int row, int col) {
@@ -250,5 +250,5 @@ __global__ __launch_bounds__(256,
     }
 }
 
-} // namespace
+} // namespace register_direct
 } // namespace ninfer::ops::detail::gated_delta_net::chunked

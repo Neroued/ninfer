@@ -11,6 +11,7 @@ struct RecurrencePlan {
     chunked::WorkspaceLayout workspace;
 };
 
+bool uses_register_direct(int qk_heads, int value_heads);
 int first_chunked_tokens(int qk_heads, int value_heads);
 // A single eligible segment can still use the batched recurrent kernel.
 int first_solo_chunk_tokens(int qk_heads, int value_heads, int batch);

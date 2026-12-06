@@ -3,21 +3,46 @@
 #include "core/platform.h"
 
 namespace ninfer::ops::detail::gdn_control {
+namespace {
+template <int Columns, int Threads>
+void launch_tiled_gemv(const Inputs& in, GdnControlOutputs out, cudaStream_t stream) {
+    const int columns = in.x.ne[1];
+    const dim3 grid(64, (columns + Columns - 1) / Columns);
+    tiled_gemv_kernel<32, 2048, Columns, Threads><<<grid, Threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(in.x.data), static_cast<const __nv_bfloat16*>(in.a),
+        static_cast<const __nv_bfloat16*>(in.b), static_cast<const float*>(in.a_log.data),
+        static_cast<const float*>(in.dt_bias.data), static_cast<float*>(out.g.data),
+        static_cast<float*>(out.beta.data), columns);
+    CUDA_CHECK(cudaGetLastError());
+}
+} // namespace
+
 void launch_n64_k2048(const Inputs& in, GdnControlOutputs out, Plan plan, Scratch scratch,
                       CudaExecutionView e) {
-#if NINFER_TARGET_RTX5090
     if (plan.kernel == Kernel::TiledGemv) {
-        tiled_gemv_kernel<32, 2048, 1, 256><<<dim3(64, in.x.ne[1]), 256, 0, e.stream()>>>(
-            static_cast<const __nv_bfloat16*>(in.x.data), static_cast<const __nv_bfloat16*>(in.a),
-            static_cast<const __nv_bfloat16*>(in.b), static_cast<const float*>(in.a_log.data),
-            static_cast<const float*>(in.dt_bias.data), static_cast<float*>(out.g.data),
-            static_cast<float*>(out.beta.data), in.x.ne[1]);
-        CUDA_CHECK(cudaGetLastError());
+#if NINFER_TARGET_SPARK
+        if (plan.tile_cols == 2) return launch_tiled_gemv<2, 128>(in, out, e.stream());
+#endif
+        return launch_tiled_gemv<1, 256>(in, out, e.stream());
+    }
+    using Geometry = MmaGeometry<32, 2048, 64>;
+#if NINFER_TARGET_SPARK
+    if (plan.tile_cols == 32) {
+        if (!launch_mma<MmaGeometry<32, 2048, 32>, 16, 4>(in, out, scratch, e))
+            (void)launch_mma<Geometry, 1>(in, out, {}, e);
+        return;
+    }
+    if (plan.tile_cols == 128) {
+        using Wide = MmaGeometry<32, 2048, 128>;
+        if (plan.split_k == 1) {
+            (void)launch_mma<Wide, 1>(in, out, {}, e);
+        } else if (!launch_mma<Wide, 2>(in, out, scratch, e)) {
+            (void)launch_mma<Wide, 1>(in, out, {}, e);
+        }
         return;
     }
 #endif
-    using Geometry = MmaGeometry<32, 2048, 64>;
-    bool launched  = false;
+    bool launched = false;
     switch (plan.split_k) {
     case 16:
         launched = launch_mma<Geometry, 16>(in, out, scratch, e);

@@ -19,7 +19,13 @@ enum class ConvKernel {
     Nvfp4Window,
     Q8TmaBatch,
 };
-enum class ProjectedConvKernel { Sequential, TokenParallel, TokenParallel8, PairedTokenParallel };
+enum class ProjectedConvKernel {
+    Sequential,
+    TokenParallel,
+    TokenParallel8,
+    PairedTokenParallel,
+    TokenParallelSharded,
+};
 
 struct ProjectionPlan {
     Compute compute = Compute::A16;

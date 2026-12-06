@@ -7,6 +7,8 @@
 #include <limits>
 
 namespace ninfer::ops::detail::gated_delta_net {
+bool uses_register_direct(int, int) { return true; }
+
 int first_chunked_tokens(int qk_heads, int value_heads) {
     return qk_heads == 16 && value_heads == 32 ? 4 : 16;
 }

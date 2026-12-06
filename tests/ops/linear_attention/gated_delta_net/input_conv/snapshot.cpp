@@ -359,6 +359,140 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
         launch(x, conv, source, history.view(destination_offsets), conv_state, valid, snapshot_base,
                q, k, v, z_output, workspace, execution);
     };
+    const auto verify_launch = [&](const std::string& pass_label) -> int {
+        int pass_failures = 0;
+        if (ctrl) {
+            ctrl->x = activation;
+            pass_failures += gdn_control::verify_projection(
+                "update controls", *ctrl, gdn_control::projection_reference(*ctrl));
+        }
+        const std::vector<double> query_values = query.values();
+        const std::vector<double> key_values   = key.values();
+        const std::vector<double> value_values = value.values();
+        const std::vector<double> z_values     = z.values();
+        if (width == 1) history.copy_back();
+        const std::vector<std::uint16_t> state_after = state.bits();
+        std::vector<double> query_actual;
+        std::vector<double> query_expected;
+        std::vector<double> key_actual;
+        std::vector<double> key_expected;
+        std::vector<double> value_actual;
+        std::vector<double> value_expected;
+        std::vector<double> state_actual;
+        std::vector<double> state_expected;
+        std::vector<double> z_actual;
+        std::vector<double> z_expected;
+        const auto append = [](std::vector<double>& destination, std::vector<double> src) {
+            destination.insert(destination.end(), src.begin(), src.end());
+        };
+        for (std::int32_t batch_row = 0; batch_row < batch; ++batch_row) {
+            const std::int32_t valid_extent =
+                valid_columns.empty() ? width : valid_columns[static_cast<std::size_t>(batch_row)];
+            const std::size_t initial_base =
+                static_cast<std::size_t>(initial_slots[static_cast<std::size_t>(batch_row)]) *
+                slot_stride;
+            const std::span<const std::uint16_t> initial_state(state_before.data() + initial_base,
+                                                               slot_stride);
+            if (check_history_words) {
+                // Only the incoming column is newly rounded. Each of the first two
+                // history words comes verbatim from the prior history for this channel.
+                auto previous = initial_state;
+                for (int token = 0; token < valid_extent; ++token) {
+                    const std::size_t slot = snapshot_bases[batch_row] + token;
+                    const std::span<const std::uint16_t> next(
+                        state_after.data() + slot * slot_stride, slot_stride);
+                    if (!std::equal(previous.begin() + channels, previous.end(), next.begin())) {
+                        std::cerr << pass_label
+                                  << ": publication did not preserve shifted history words\n";
+                        ++pass_failures;
+                        break;
+                    }
+                    previous = next;
+                }
+            }
+            const SnapshotOracle oracle = snapshot_oracle(
+                value_rows, valid_extent, conv_weight, initial_state,
+                [&](std::int32_t row, std::int32_t column) {
+                    return project_qkv(row, batch_row * width + column, activation);
+                },
+                full_reference, qk_rows);
+            const std::int32_t sample_count = snapshot_sample_count(valid_extent, full_reference);
+            append(query_actual, gather_batch_rows(query_values, qk_rows, qk_rows, width, batch_row,
+                                                   valid_extent, sample_count));
+            append(query_expected, oracle.query);
+            append(key_actual, gather_batch_rows(key_values, qk_rows, qk_rows, width, batch_row,
+                                                 valid_extent, sample_count));
+            append(key_expected, oracle.key);
+            append(value_actual, gather_batch_rows(value_values, value_rows, value_rows, width,
+                                                   batch_row, valid_extent, sample_count));
+            append(value_expected, oracle.value);
+            append(state_actual, gather_state(state_after, channels, value_rows, valid_extent,
+                                              snapshot_bases[static_cast<std::size_t>(batch_row)],
+                                              full_reference, qk_rows));
+            append(state_expected, oracle.state);
+
+            std::vector<double> row_z_expected;
+            for (const std::int32_t row : sampled_rows(z_rows, sample_count)) {
+                for (std::int32_t column = 0; column < width; ++column) {
+                    row_z_expected.push_back(project_z(row, batch_row * width + column, activation));
+                }
+            }
+            append(z_actual, gather_batch_rows(z_values, z_rows, z_rows, width, batch_row, width,
+                                               sample_count));
+            append(z_expected, std::move(row_z_expected));
+        }
+        if (!query_expected.empty()) {
+            pass_failures += compare(pass_label + " query", query_actual, query_expected, criterion);
+            pass_failures += compare(pass_label + " key", key_actual, key_expected, criterion);
+            pass_failures += compare(pass_label + " value", value_actual, value_expected, criterion);
+            pass_failures += compare(pass_label + " state", state_actual, state_expected, criterion);
+        }
+        pass_failures += compare(pass_label + " z", z_actual, z_expected, criterion);
+        std::cout << pass_label << ": sampled FP64 reference over " << width << " columns x "
+                  << batch << " batch rows (" << aggregate_columns
+                  << " aggregate columns), compared "
+                  << (query_actual.size() + key_actual.size() + value_actual.size())
+                  << " output values + " << state_actual.size() << " state values, failures "
+                  << pass_failures << '\n';
+
+        pass_failures += query.verify_guards(pass_label + " query");
+        pass_failures += key.verify_guards(pass_label + " key");
+        pass_failures += value.verify_guards(pass_label + " value");
+        pass_failures += z.verify_guards(pass_label + " z");
+        pass_failures += history.verify_guards("snapshot history");
+        pass_failures += state.verify_guards(pass_label + " state");
+        pass_failures += query.verify_fully_written(pass_label + " query");
+        pass_failures += key.verify_fully_written(pass_label + " key");
+        pass_failures += value.verify_fully_written(pass_label + " value");
+        pass_failures += z.verify_fully_written(pass_label + " z");
+        pass_failures += verify_zero_tail(pass_label + " query", query, qk_rows, width, batch,
+                                          valid_columns);
+        pass_failures +=
+            verify_zero_tail(pass_label + " key", key, qk_rows, width, batch, valid_columns);
+        pass_failures += verify_zero_tail(pass_label + " value", value, value_rows, width, batch,
+                                          valid_columns);
+        pass_failures += verify_batched_state_effects(pass_label, state_before, state_after,
+                                                      channels, slots, width, batch, valid_columns,
+                                                      snapshot_bases);
+        pass_failures += verify_preserved(pass_label + " x", device_activation, activation_bits);
+        pass_failures +=
+            verify_preserved(pass_label + " conv weight", device_conv_weight, conv_weight_bits);
+        pass_failures +=
+            verify_preserved(pass_label + " initial slots", device_initial, initial_offsets);
+        pass_failures +=
+            verify_preserved(pass_label + " snapshot bases", device_snapshot_base, snapshot_bases);
+        if (!valid_columns.empty()) {
+            pass_failures +=
+                verify_preserved(pass_label + " valid columns", device_valid, valid_columns);
+        }
+        if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
+            std::cerr << pass_label << ": workspace query/execution high-water mismatch\n";
+            ++pass_failures;
+        }
+        return pass_failures;
+    };
+
+    int failures = 0;
     if (graph) {
         cudaStream_t stream;
         cudaGraph_t captured;
@@ -372,6 +506,7 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
         CUDA_CHECK(cudaGraphInstantiate(&executable, captured, nullptr, nullptr, 0));
         CUDA_CHECK(cudaGraphLaunch(executable, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        failures += verify_launch(std::string(label) + "/launch1");
         state.copy_from_bits(state_before);
         history.upload();
         if (!valid_columns.empty()) {
@@ -388,135 +523,11 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
         CUDA_CHECK(cudaGraphExecDestroy(executable));
         CUDA_CHECK(cudaGraphDestroy(captured));
         CUDA_CHECK(cudaStreamDestroy(stream));
+        failures += verify_launch(std::string(label));
     } else {
         invoke(cuda_environment().default_execution);
         cuda_synchronize();
-    }
-
-    int failures                           = 0;
-    if (ctrl) {
-        ctrl->x = activation;
-        failures += gdn_control::verify_projection("update controls", *ctrl,
-                                                   gdn_control::projection_reference(*ctrl));
-    }
-    const std::vector<double> query_values = query.values();
-    const std::vector<double> key_values   = key.values();
-    const std::vector<double> value_values = value.values();
-    const std::vector<double> z_values     = z.values();
-    if (width == 1) history.copy_back();
-    const std::vector<std::uint16_t> state_after = state.bits();
-    std::vector<double> query_actual;
-    std::vector<double> query_expected;
-    std::vector<double> key_actual;
-    std::vector<double> key_expected;
-    std::vector<double> value_actual;
-    std::vector<double> value_expected;
-    std::vector<double> state_actual;
-    std::vector<double> state_expected;
-    std::vector<double> z_actual;
-    std::vector<double> z_expected;
-    const auto append = [](std::vector<double>& destination, std::vector<double> source) {
-        destination.insert(destination.end(), source.begin(), source.end());
-    };
-    for (std::int32_t batch_row = 0; batch_row < batch; ++batch_row) {
-        const std::int32_t valid_extent =
-            valid_columns.empty() ? width : valid_columns[static_cast<std::size_t>(batch_row)];
-        const std::size_t initial_base =
-            static_cast<std::size_t>(initial_slots[static_cast<std::size_t>(batch_row)]) *
-            slot_stride;
-        const std::span<const std::uint16_t> initial_state(state_before.data() + initial_base,
-                                                           slot_stride);
-        if (check_history_words) {
-            // Only the incoming column is newly rounded. Each of the first two
-            // history words comes verbatim from the prior history for this channel.
-            auto previous = initial_state;
-            for (int token = 0; token < valid_extent; ++token) {
-                const std::size_t slot = snapshot_bases[batch_row] + token;
-                const std::span<const std::uint16_t> next(state_after.data() + slot * slot_stride,
-                                                          slot_stride);
-                if (!std::equal(previous.begin() + channels, previous.end(), next.begin())) {
-                    std::cerr << label << ": publication did not preserve shifted history words\n";
-                    ++failures;
-                    break;
-                }
-                previous = next;
-            }
-        }
-        const SnapshotOracle oracle = snapshot_oracle(
-            value_rows, valid_extent, conv_weight, initial_state,
-            [&](std::int32_t row, std::int32_t column) {
-                return project_qkv(row, batch_row * width + column, activation);
-            },
-            full_reference, qk_rows);
-        const std::int32_t sample_count = snapshot_sample_count(valid_extent, full_reference);
-        append(query_actual, gather_batch_rows(query_values, qk_rows, qk_rows, width, batch_row,
-                                               valid_extent, sample_count));
-        append(query_expected, oracle.query);
-        append(key_actual, gather_batch_rows(key_values, qk_rows, qk_rows, width, batch_row,
-                                             valid_extent, sample_count));
-        append(key_expected, oracle.key);
-        append(value_actual, gather_batch_rows(value_values, value_rows, value_rows, width,
-                                               batch_row, valid_extent, sample_count));
-        append(value_expected, oracle.value);
-        append(state_actual, gather_state(state_after, channels, value_rows, valid_extent,
-                                          snapshot_bases[static_cast<std::size_t>(batch_row)],
-                                          full_reference, qk_rows));
-        append(state_expected, oracle.state);
-
-        std::vector<double> row_z_expected;
-        for (const std::int32_t row : sampled_rows(z_rows, sample_count)) {
-            for (std::int32_t column = 0; column < width; ++column) {
-                row_z_expected.push_back(project_z(row, batch_row * width + column, activation));
-            }
-        }
-        append(z_actual,
-               gather_batch_rows(z_values, z_rows, z_rows, width, batch_row, width, sample_count));
-        append(z_expected, std::move(row_z_expected));
-    }
-    if (!query_expected.empty()) {
-        failures += compare(std::string(label) + " query", query_actual, query_expected, criterion);
-        failures += compare(std::string(label) + " key", key_actual, key_expected, criterion);
-        failures += compare(std::string(label) + " value", value_actual, value_expected, criterion);
-        failures += compare(std::string(label) + " state", state_actual, state_expected, criterion);
-    }
-    failures += compare(std::string(label) + " z", z_actual, z_expected, criterion);
-    std::cout << label << ": sampled FP64 reference over " << width << " columns x " << batch
-              << " batch rows (" << aggregate_columns << " aggregate columns), compared "
-              << (query_actual.size() + key_actual.size() + value_actual.size()) << " output values"
-              << " + " << state_actual.size() << " state values, failures " << failures << '\n';
-
-    failures += query.verify_guards(std::string(label) + " query");
-    failures += key.verify_guards(std::string(label) + " key");
-    failures += value.verify_guards(std::string(label) + " value");
-    failures += z.verify_guards(std::string(label) + " z");
-    failures += history.verify_guards("snapshot history");
-    failures += state.verify_guards(std::string(label) + " state");
-    failures += query.verify_fully_written(std::string(label) + " query");
-    failures += key.verify_fully_written(std::string(label) + " key");
-    failures += value.verify_fully_written(std::string(label) + " value");
-    failures += z.verify_fully_written(std::string(label) + " z");
-    failures += verify_zero_tail(std::string(label) + " query", query, qk_rows, width, batch,
-                                 valid_columns);
-    failures +=
-        verify_zero_tail(std::string(label) + " key", key, qk_rows, width, batch, valid_columns);
-    failures += verify_zero_tail(std::string(label) + " value", value, value_rows, width, batch,
-                                 valid_columns);
-    failures += verify_batched_state_effects(label, state_before, state_after, channels, slots,
-                                             width, batch, valid_columns, snapshot_bases);
-    failures += verify_preserved(std::string(label) + " x", device_activation, activation_bits);
-    failures +=
-        verify_preserved(std::string(label) + " conv weight", device_conv_weight, conv_weight_bits);
-    failures +=
-        verify_preserved(std::string(label) + " initial slots", device_initial, initial_offsets);
-    failures += verify_preserved(std::string(label) + " snapshot bases", device_snapshot_base,
-                                 snapshot_bases);
-    if (!valid_columns.empty()) {
-        failures +=
-            verify_preserved(std::string(label) + " valid columns", device_valid, valid_columns);
-    }
-    if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
-        std::cerr << label << ": workspace query/execution high-water mismatch\n";
-        ++failures;
+        failures += verify_launch(std::string(label));
     }
     return failures;
 }

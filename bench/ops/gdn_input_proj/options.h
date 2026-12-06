@@ -9,7 +9,9 @@ struct Options {
     measurement::Options timing;
     std::string op = "snapshot", format = "q8", policy = "a16";
     int n = 16384, k = 2560, query_rows = 2048, batch = 1;
+    std::vector<int> batches{1};
     std::vector<int> tokens{1}, valid;
+    bool control = false;
 };
 
 inline Options parse_options(int argc, char** argv) {
@@ -22,7 +24,7 @@ inline Options parse_options(int argc, char** argv) {
                          "  --op update|snapshot|record --format q4q5|q8|fp8|nvfp4\n"
                          "  --n N --k K --query-rows Q --policy a16|allow-a8|allow-a4\n"
                          "  --tokens T[,T...] or --sweep START:END[:STEP]\n"
-                         "  --batch B --valid-columns T[,T...]\n"
+                         "  --batch B[,B...] --valid-columns T[,T...] --control 0|1\n"
                          "Uses physical T and B. Defaults: Q8 "
                          "[16384,2560], T=1.\n";
             measurement::help();
@@ -42,7 +44,7 @@ inline Options parse_options(int argc, char** argv) {
         else if (flag == "--policy")
             o.policy = value;
         else if (flag == "--batch")
-            o.batch = measurement::integer(value);
+            o.batches = measurement::integers(value);
         else if (flag == "--tokens") {
             if (explicit_tokens) throw std::invalid_argument("specify one token extent or sweep");
             o.tokens        = measurement::integers(value);
@@ -53,11 +55,15 @@ inline Options parse_options(int argc, char** argv) {
             explicit_tokens = true;
         } else if (flag == "--valid-columns")
             o.valid = measurement::integers(value, 0);
+        else if (flag == "--control")
+            o.control = measurement::integer(value, 0, 1) != 0;
         else if (!measurement::parse(o.timing, flag, value))
             throw std::invalid_argument("unknown option: " + std::string(flag));
     }
     if (o.op != "update" && o.op != "snapshot" && o.op != "record")
         throw std::invalid_argument("unknown input Op");
+    if (o.control && (o.op == "snapshot" || o.k != 2048))
+        throw std::invalid_argument("control benchmark requires K=2048 and update or record");
     if (o.op == "update" &&
         std::any_of(o.tokens.begin(), o.tokens.end(), [](int t) { return t != 1; }))
         throw std::invalid_argument("update requires W=1");
@@ -65,7 +71,8 @@ inline Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("unknown activation policy");
     if (o.format == "q4q5" && o.policy != "a16")
         throw std::invalid_argument("paired Q4/Q5 weights use A16");
-    if (!o.valid.empty() && (o.tokens.size() != 1 || o.valid.size() != std::size_t(o.batch) ||
+    if (!o.valid.empty() && (o.tokens.size() != 1 || o.batches.size() != 1 ||
+                             o.valid.size() != std::size_t(o.batches.front()) ||
                              *std::max_element(o.valid.begin(), o.valid.end()) > o.tokens.front()))
         throw std::invalid_argument("valid columns must match exact T/B");
     if (o.format != "q4q5" && o.format != "q8" && o.format != "fp8" && o.format != "nvfp4")
@@ -74,8 +81,9 @@ inline Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("fixture requires N=2*Q+2*V with positive V");
     if (o.format == "q4q5" && (o.n != 16384 || o.query_rows != 2048))
         throw std::invalid_argument("paired fixture uses Q4 rows [0,4096), Q5 rows [4096,16384)");
-    for (const auto width : o.tokens)
-        if ((std::int64_t(width) + 1) * o.batch > std::numeric_limits<std::int32_t>::max())
+    const auto width = *std::max_element(o.tokens.begin(), o.tokens.end());
+    for (const auto batch : o.batches)
+        if ((std::int64_t(width) + 1) * batch > std::numeric_limits<std::int32_t>::max())
             throw std::invalid_argument("fixture history extent exceeds I32");
     return o;
 }

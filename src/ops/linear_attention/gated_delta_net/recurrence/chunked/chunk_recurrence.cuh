@@ -7,7 +7,7 @@
 #include "ops/linear_attention/gated_delta_net/recurrence/chunked/launch.h"
 
 namespace ninfer::ops::detail::gated_delta_net::chunked {
-namespace {
+namespace register_direct {
 template <int DV>
 inline constexpr int kThreads = (DV / 8 + 1) * 32;
 
@@ -56,7 +56,7 @@ __device__ void warp_product(float (&c)[4], const float (&v)[4], const float* ma
     }
 }
 
-constexpr int kStages = 4;
+constexpr int kStages = NINFER_TARGET_SPARK ? 3 : 4;
 
 template <int DV>
 struct RecurrenceShared {
@@ -281,5 +281,5 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
     } while (Packed && i < packed->chunked_segments);
 }
 
-} // namespace
+} // namespace register_direct
 } // namespace ninfer::ops::detail::gated_delta_net::chunked

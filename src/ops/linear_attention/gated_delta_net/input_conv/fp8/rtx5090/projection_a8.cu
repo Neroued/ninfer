@@ -1,4 +1,4 @@
-#include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/n12288_k2048.h"
+#include "ops/linear_attention/gated_delta_net/input_conv/fp8/n12288_k2048.h"
 #include "ops/linear/common/output.cuh"
 #include "ops/linear/kernels/fp8/fp8_instances.cuh"
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"

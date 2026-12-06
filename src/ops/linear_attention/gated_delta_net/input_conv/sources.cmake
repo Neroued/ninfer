@@ -32,6 +32,8 @@ target_sources(ninfer_ops_non_rdc PRIVATE
 include("${CMAKE_CURRENT_LIST_DIR}/${NINFER_TARGET}/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/q8/${NINFER_TARGET}/sources.cmake")
 
-if(NINFER_TARGET STREQUAL "rtx5090")
-  include("${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/sources.cmake")
-endif()
+# Whole-TU compilation keeps the FP8 window MMA register footprint low.
+target_sources(ninfer_ops_non_rdc PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/convolution_n12288_k2048.cu"
+)
+include("${CMAKE_CURRENT_LIST_DIR}/fp8/${NINFER_TARGET}/sources.cmake")

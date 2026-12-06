@@ -17,6 +17,7 @@ struct Options {
     int qk_heads = 16, value_heads = 48, batch = 1;
     DType state_dtype                  = DType::FP32;
     ragged::StateOffsetForm state_form = ragged::StateOffsetForm::Distinct;
+    std::vector<int> batches{1};
     std::vector<int> tokens{1024};
     std::vector<ragged::SegmentSpec> ragged_specs;
     bool breakdown      = false;
@@ -34,7 +35,7 @@ inline Options parse_options(int argc, char** argv) {
                 << "Gated DeltaNet recurrence benchmark\n"
                    "  --mode running|batch-update|chunked-raw|chunked-normalized|recurrent\n"
                    "  --tokens T[,T...] or --sweep START:END[:STEP] --qk-heads H "
-                   "--value-heads H --batch B\n"
+                   "--value-heads H --batch B[,B...]\n"
                    "  --qk-norm fused|composed (composed requires B=1)\n"
                    "  --state-dtype fp32|bf16 (default fp32)\n"
                    "  --breakdown (chunked stages)\n"
@@ -79,7 +80,7 @@ inline Options parse_options(int argc, char** argv) {
         else if (flag == "--value-heads")
             o.value_heads = measurement::integer(value);
         else if (flag == "--batch")
-            o.batch = measurement::integer(value);
+            o.batches = measurement::integers(value);
         else if (flag == "--ragged-segments")
             ragged_text = value;
         else if (flag == "--state-form") {
@@ -97,11 +98,12 @@ inline Options parse_options(int argc, char** argv) {
         } else if (!measurement::parse(o.timing, flag, value))
             throw std::invalid_argument("unknown option: " + std::string(flag));
     }
+    const bool single_request = o.batches.size() == 1 && o.batches.front() == 1;
     if (ragged_text) {
         if (explicit_tokens)
             throw std::invalid_argument(
                 "--ragged-segments is mutually exclusive with --tokens and --sweep");
-        if (o.mode != Mode::Running || o.breakdown || o.batch != 1)
+        if (o.mode != Mode::Running || o.breakdown || !single_request)
             throw std::invalid_argument(
                 "ragged segments require running mode, batch 1 and no breakdown");
         o.ragged_specs = ragged::parse_ragged_specs(*ragged_text);
@@ -112,11 +114,11 @@ inline Options parse_options(int argc, char** argv) {
         o.state_form = ragged::StateOffsetForm::Alias;
     if (o.mode == Mode::BatchUpdate && !explicit_tokens) o.tokens = {1};
     if (o.value_heads < o.qk_heads || o.value_heads % o.qk_heads ||
-        (o.mode != Mode::BatchUpdate && o.batch != 1))
+        (o.mode != Mode::BatchUpdate && !single_request))
         throw std::invalid_argument("invalid head/batch geometry");
     if (o.qk_norm != "fused" && o.qk_norm != "composed")
         throw std::invalid_argument("unknown normalization");
-    if (o.qk_norm == "composed" && (o.mode != Mode::BatchUpdate || o.batch != 1))
+    if (o.qk_norm == "composed" && (o.mode != Mode::BatchUpdate || !single_request))
         throw std::invalid_argument("composed normalization requires batch-update with B=1");
     if (o.breakdown && o.mode == Mode::BatchUpdate)
         throw std::invalid_argument("breakdown requires a prefill mode");

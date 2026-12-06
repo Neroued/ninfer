@@ -33,9 +33,12 @@ std::vector<RecordCase> cases(Profile p) {
         result.push_back({4, 2, {4, 0}, 1811U});
         result.push_back({8, 4, {8, 0, 7, 3}, 1812U, Policy::AllowA8});
         result.push_back({16, 8, {16, 13, 0, 9, 8, 5, 3, 1}, 1813U, Policy::AllowA8});
-        for (int t = 2; t <= 7; ++t)
+        for (int t = 2; t <= (NINFER_TARGET_SPARK ? 8 : 7); ++t)
             result.push_back({t, 1, {t - 1}, 1900U + t, Policy::AllowA8, true});
         result.push_back({3, 2, {3, 0}, 1941U, Policy::AllowA8, true});
+        result.push_back({2, 32, ragged(2, 32), 1942U, Policy::AllowA8, true});
+        result.push_back({16, 9, ragged(16, 9), 1943U, Policy::AllowA8, true});
+        if (NINFER_TARGET_SPARK) result.push_back({4, 16, ragged(4, 16), 1944U, Policy::A16Only});
         append_batch_cases(result, p);
         return result;
     }
@@ -111,9 +114,7 @@ int main(int argc, char** argv) {
     });
 #endif
     std::vector<Profile> selected_profiles(std::begin(profiles), std::end(profiles));
-#if NINFER_TARGET_RTX5090
     selected_profiles.push_back(fp8_n12288_k2048);
-#endif
 #if NINFER_TARGET_SPARK
     selected_profiles.push_back(local_profile);
 #endif

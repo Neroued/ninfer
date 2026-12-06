@@ -17,6 +17,7 @@ struct Options {
     std::string op = "fold", commits = "dense", valid = "dense";
     std::string row_metadata = "host";
     DType state_dtype        = DType::FP32;
+    std::vector<int> batches{1};
     std::vector<int> tokens{16};
     int batch = 1;
 };
@@ -30,7 +31,7 @@ inline Options parse_options(int argc, char** argv) {
             std::cout
                 << "GDN Replay benchmark\n"
                    "  --op fold|record --layers L --qk-heads Q --value-heads H --conv-channels C\n"
-                   "  --tokens T[,T...] or --sweep START:END[:STEP] --batch B\n"
+                   "  --tokens T[,T...] or --sweep START:END[:STEP] --batch B[,B...]\n"
                    "  --commits dense|one|mixed|N[,N...] --valid dense|mixed|N[,N...]\n"
                    "  --state-dtype fp32|bf16 (default fp32)\n"
                    "  --row-metadata host|device (fold only, default host)\n"
@@ -59,7 +60,7 @@ inline Options parse_options(int argc, char** argv) {
             o.tokens        = measurement::sweep(value);
             explicit_tokens = true;
         } else if (flag == "--batch")
-            o.batch = measurement::integer(value);
+            o.batches = measurement::integers(value);
         else if (flag == "--commits")
             o.commits = value;
         else if (flag == "--valid")

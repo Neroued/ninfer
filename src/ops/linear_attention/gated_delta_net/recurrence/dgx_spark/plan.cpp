@@ -37,6 +37,10 @@ int select_value_tile_by_waves(int value_heads, int longest, int segments, int t
 }
 } // namespace
 
+bool uses_register_direct(int qk_heads, int value_heads) {
+    return qk_heads == 16 && value_heads == 32;
+}
+
 int first_chunked_tokens(int qk_heads, int value_heads) {
     return qk_heads == 8 && value_heads == 24 ? 11 : 16;
 }
@@ -59,6 +63,10 @@ int select_ragged_value_tile(int qk_heads, int value_heads, int tokens, int segm
                              int total_chunks, int multiprocessor_count) {
     if (segments == 1) {
         if (qk_heads == 8 && value_heads == 24) return tokens <= 128 ? 32 : 64;
+        if (uses_register_direct(qk_heads, value_heads)) {
+            if (tokens <= 32) return 16;
+            return tokens < 2048 ? 32 : 64;
+        }
         if (value_heads == 32 || value_heads == 48) {
             if (tokens <= 128) return 16;
             return value_heads == 48 ? 64 : 32;

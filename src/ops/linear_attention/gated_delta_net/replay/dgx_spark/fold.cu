@@ -1,10 +1,13 @@
 #include "ops/linear_attention/gated_delta_net/replay/fold_io.cuh"
 
+#include <type_traits>
+
 namespace ninfer::ops::detail::gated_delta_net {
 namespace {
-constexpr int kFoldWarps = 8;
-constexpr int kFoldTiles = 4;
 constexpr int kFoldLanes = 8;
+
+template <int Tiles>
+inline constexpr int kFoldThreads = (kStateDim / Tiles) * kFoldLanes;
 
 template <bool Sequential, int TileRows>
 __device__ __forceinline__ void fold_subgroup(float4 (&state)[32 / kFoldLanes],
@@ -29,28 +32,25 @@ __device__ __forceinline__ void fold_subgroup(float4 (&state)[32 / kFoldLanes],
     }
 }
 
-template <class Geometry, class Rows, class StateT>
-__global__ __launch_bounds__(common::kWarpSize* kFoldWarps, 2) void subgroup_fold_kernel(
+template <int Tiles, class Geometry, class Rows, class StateT>
+__global__ __launch_bounds__(kFoldThreads<Tiles>, 2) void subgroup_fold_kernel(
     const __grid_constant__ FoldAccess<Geometry, Rows, StateT> access) {
-    constexpr int Threads  = common::kWarpSize * kFoldWarps;
-    constexpr int TileRows = kStateDim / kFoldTiles;
+    constexpr int TileRows = kStateDim / Tiles;
     constexpr int Vectors  = 32 / kFoldLanes;
-    static_assert(TileRows == Threads / kFoldLanes);
     const int tid = threadIdx.x, lane = tid % kFoldLanes, subgroup = tid / kFoldLanes;
-    const int head = blockIdx.x / kFoldTiles, tile = blockIdx.x % kFoldTiles;
+    const int head = blockIdx.x / Tiles, tile = blockIdx.x % Tiles;
     const int batch = blockIdx.y, layer = blockIdx.z;
     const int commit = fold_columns(access.rows, batch);
     if (commit == 0) return;
     const auto row = fold_row(access.rows, batch, commit);
     const auto column =
         (std::int64_t(layer) * access.record_capacity + access.record_begin + batch) * access.width;
-    auto* layer_state    = access.recurrent_layer0 + layer * access.recurrent_layer_stride;
-    const int offset     = (head * kStateDim + tile * TileRows + subgroup) * kStateDim;
-    const StateT* source = layer_state +
-                           row.source_offset / static_cast<std::int64_t>(sizeof(StateT)) + offset;
-    StateT* destination = layer_state +
-                          row.destination_offset / static_cast<std::int64_t>(sizeof(StateT)) +
-                          offset;
+    auto* layer_state = access.recurrent_layer0 + layer * access.recurrent_layer_stride;
+    const int offset  = (head * kStateDim + tile * TileRows + subgroup) * kStateDim;
+    const StateT* source =
+        layer_state + row.source_offset / static_cast<std::int64_t>(sizeof(StateT)) + offset;
+    StateT* destination =
+        layer_state + row.destination_offset / static_cast<std::int64_t>(sizeof(StateT)) + offset;
     __shared__ FoldWindow<TileRows> sm;
     // With at most 16 columns, one 16-byte copy per participating thread stages the tile.
     if (tid < commit * (TileRows / 4)) {
@@ -114,9 +114,11 @@ struct FoldLauncher {
     template <class Geometry, class Rows, class StateT>
     static void launch(const FoldAccess<Geometry, Rows, StateT>& access, int active_rows,
                        cudaStream_t stream) {
-        // Use four independently streamed tiles per head with ordinary vector state I/O.
-        const dim3 grid(Geometry::kValueHeads * kFoldTiles, active_rows, Geometry::kLayers);
-        subgroup_fold_kernel<<<grid, common::kWarpSize * kFoldWarps, 0, stream>>>(access);
+        // A wider stripe reduces repeated key and decay loads for the 32-head BF16 state.
+        constexpr int tiles =
+            Geometry::kValueHeads == 32 && std::is_same_v<StateT, __nv_bfloat16> ? 2 : 4;
+        const dim3 grid(Geometry::kValueHeads * tiles, active_rows, Geometry::kLayers);
+        subgroup_fold_kernel<tiles><<<grid, kFoldThreads<tiles>, 0, stream>>>(access);
     }
 };
 } // namespace

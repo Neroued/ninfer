@@ -22,13 +22,9 @@ struct alignas(256) ControlChunk {
     float solve[kChunkSize * kChunkSize];
     float mqk[kChunkSize * kChunkSize];
     float prefix[kChunkSize]; // exp(G_i)
-    float suffix[kChunkSize]; // exp(G_last-G_i), including the packet's key scale on RTX.
-#if NINFER_TARGET_RTX5090
+    float suffix[kChunkSize]; // exp(G_last-G_i), with a key scale in register-direct packets.
     float key_prefix[kChunkSize];   // exp(G_i) times the remaining key normalization factor.
     float query_prefix[kChunkSize]; // exp(G_i) times the remaining query normalization factor.
-#else
-    std::uint32_t padding[32];
-#endif
 };
 
 static_assert(kChunkSize == 16);

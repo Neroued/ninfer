@@ -4,6 +4,8 @@
 
 namespace ninfer::ops::detail {
 
+Q8Launch select_q8_spark_n2048_k10240(std::int32_t tokens);
+
 void launch_q8_n2048_k4096_bulk(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_n4096_k1024_bulk(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 

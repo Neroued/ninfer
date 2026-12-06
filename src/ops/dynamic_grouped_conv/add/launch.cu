@@ -1,5 +1,7 @@
 #include "ops/common/host/launch.h"
 #include "ops/dynamic_grouped_conv/add/launch.h"
+#include "ops/dynamic_grouped_conv/add/finish.cuh"
+#include "core/platform.h"
 #include "core/device.h"
 #include "ops/linear/kernels/q8/q8_schedule.cuh"
 #include "ops/linear/kernels/q8/q8_launch.h"
@@ -12,22 +14,6 @@
 
 namespace ninfer::ops::detail::dynamic_grouped_conv::add {
 namespace {
-
-template <int Hidden>
-__device__ __forceinline__ void finish_value(int row, int col, int width, float current,
-                                             float previous, const __nv_bfloat16* base,
-                                             const __nv_bfloat16* delta, __nv_bfloat16* residual) {
-    constexpr int groups = Hidden / kGroupWidth;
-    const auto index     = std::int64_t(col) * Hidden + row;
-    const auto di        = std::int64_t(col) * kTaps * groups + row / kGroupWidth;
-    float value = fmaf(__bfloat162float(base[2 * Hidden + row]) + __bfloat162float(delta[di]),
-                       current, __bfloat162float(residual[index]));
-    if (col % width != 0)
-        value =
-            fmaf(__bfloat162float(base[3 * Hidden + row]) + __bfloat162float(delta[di + groups]),
-                 previous, value);
-    residual[index] = __float2bfloat16_rn(value);
-}
 
 template <int InputRows, int TileColumns>
 constexpr auto select_tiled_schedule() {
@@ -112,17 +98,20 @@ void launch(Plan plan, const Tensor& x, const Weight& weight, const Tensor& base
     const int hidden  = residual.ne[0];
     const Tensor flat = x.view({x.ne[0], tokens});
     Tensor result     = projected.view({hidden, tokens});
-    switch (plan.projection) {
-    case Projection::TiledMma:
+    if (plan.projection == Projection::TiledMma)
         select_tiled_projection(x.ne[0], plan.tile_index)(flat, weight, result, stream);
-        break;
-    case Projection::MmaK128:
+    else
         launch_q8_a16_mma_r64x32_t64_k128_a1(flat, weight, result, stream);
-        break;
-    }
     if (hidden == 2048)
         launch_finish<2048>(projected, base, delta, residual, x.ne[1], tokens, stream);
     else
         launch_finish<5120>(projected, base, delta, residual, x.ne[1], tokens, stream);
 }
+#if NINFER_TARGET_SPARK
+void launch_h2048_finish(const Tensor& projected, const Tensor& base, const Tensor& delta,
+                         Tensor& residual, cudaStream_t stream) {
+    launch_finish<2048>(projected, base, delta, residual, projected.ne[1],
+                        projected.ne[1] * projected.ne[2], stream);
+}
+#endif
 } // namespace ninfer::ops::detail::dynamic_grouped_conv::add

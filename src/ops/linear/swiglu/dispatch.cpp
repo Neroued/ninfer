@@ -6,6 +6,9 @@
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
+#if NINFER_TARGET_SPARK
+LinearSwiGluLaunch select_q8_swiglu_spark_n12288_k2048(int tokens);
+#endif
 void validate_swiglu_geometry(QType type, int rows, int k, bool clamped) {
     if (type == QType::MXFP8) {
         (void)select_mxfp8_swiglu_route(rows, k, 1, LinearPolicy::A16Only);
@@ -48,7 +51,11 @@ void validate_swiglu_geometry(QType type, int rows, int k, bool clamped) {
 
 LinearSwiGluLaunch select_q8_linear_swiglu(int rows, int k, int tokens) {
     if (tokens > 0) {
+#if NINFER_TARGET_SPARK
+        if (rows == 12288 && k == 2048) return select_q8_swiglu_spark_n12288_k2048(tokens);
+#else
         if (rows == 12288 && k == 2048) return select_q8_swiglu_n12288_k2048(tokens);
+#endif
         if (rows == 34816 && k == 5120) return select_q8_swiglu_n34816_k5120(tokens);
     }
     throw std::invalid_argument("q8 linear_swiglu: unsupported shape or token extent");

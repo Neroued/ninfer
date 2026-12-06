@@ -4,7 +4,9 @@
 #include "core/buffer.h"
 
 #include "op_measurement.cuh"
+#include "quantized_weight.cuh"
 
+#include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 
 #include <array>
@@ -13,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -37,10 +40,15 @@ enum class Mode : std::uint8_t {
 
 struct Options {
     std::int32_t batch_size = 0;
+    int max_batch           = 8;
     int steps               = 0;
     int warmup              = 8;
     int repeat              = 50;
     std::size_t flush_bytes = kDefaultFlushBytes;
+    bool q8                 = false;
+    bool profile            = false;
+    std::optional<Mode> mode;
+    std::vector<int> positions;
 };
 
 Options parse_options(int argc, char** argv) {
@@ -54,6 +62,24 @@ Options parse_options(int argc, char** argv) {
             options.steps = measurement::integer(next("steps"), 0);
         } else if (!std::strcmp(argv[index], "--batch")) {
             options.batch_size = measurement::integer(next("batch"), 0);
+        } else if (!std::strcmp(argv[index], "--max-batch")) {
+            options.max_batch = measurement::integer(next("max batch"));
+        } else if (!std::strcmp(argv[index], "--q8")) {
+            options.q8 = true;
+        } else if (!std::strcmp(argv[index], "--profile")) {
+            options.profile = true;
+        } else if (!std::strcmp(argv[index], "--mode")) {
+            const std::string_view mode = next("mode");
+            if (mode == "greedy")
+                options.mode = Mode::Greedy;
+            else if (mode == "stochastic")
+                options.mode = Mode::Stochastic;
+            else if (mode == "mixed")
+                options.mode = Mode::Mixed;
+            else
+                throw std::invalid_argument("mode must be greedy, stochastic or mixed");
+        } else if (!std::strcmp(argv[index], "--positions")) {
+            options.positions = measurement::integers(next("positions"), 0, INT32_MAX - kMaxSteps);
         } else if (!std::strcmp(argv[index], "--warmup")) {
             options.warmup = measurement::integer(next("warmup"), 0);
         } else if (!std::strcmp(argv[index], "--repeat")) {
@@ -64,7 +90,8 @@ Options parse_options(int argc, char** argv) {
             options.flush_bytes = mib << 20;
         } else if (!std::strcmp(argv[index], "--help") || !std::strcmp(argv[index], "-h")) {
             std::printf("usage: %s [--steps 1..15] [--batch N] [--warmup N] [--repeat N] "
-                        "[--flush-mib N]\n",
+                        "[--max-batch N] [--q8] [--profile] [--mode greedy|stochastic|mixed] "
+                        "[--positions L,...] [--flush-mib N]\n",
                         argv[0]);
             std::exit(0);
         } else {
@@ -72,8 +99,16 @@ Options parse_options(int argc, char** argv) {
         }
     }
     if (options.steps < 0 || options.steps > 15) throw std::invalid_argument("invalid steps");
-    if (options.batch_size < 0 || std::int64_t(options.batch_size) * kMaxSteps > INT32_MAX)
+    if (options.batch_size < 0 ||
+        std::int64_t(options.batch_size ? options.batch_size : options.max_batch) * kMaxSteps >
+            INT32_MAX)
         throw std::invalid_argument("batch extent is not representable");
+    if (options.profile && (!options.steps || !options.batch_size || !options.mode))
+        throw std::invalid_argument("--profile requires --steps, --batch and --mode");
+    if (options.profile && options.positions.size() > 1)
+        throw std::invalid_argument("--profile accepts at most one logical position");
+    if (options.mode == Mode::Mixed && options.batch_size == 1)
+        throw std::invalid_argument("mixed mode requires at least two rows");
     if (options.warmup < 0 || options.repeat <= 0) {
         throw std::invalid_argument("warmup must be nonnegative and repeat positive");
     }
@@ -87,7 +122,8 @@ const char* mode_name(Mode mode) {
 }
 
 struct Fixture {
-    int kSteps, capacity;
+    int kSteps = 0;
+    int capacity;
     std::vector<std::int32_t> host_candidates;
     std::vector<float> host_unary;
     std::vector<std::int32_t> host_anchors, host_positions;
@@ -99,12 +135,8 @@ struct Fixture {
         make_bf16(static_cast<std::size_t>(kRank) * kMaxSteps * capacity, 101U);
     DeviceBuffer anchors{ninfer::bench::device_context().device(),
                          host_anchors.size() * sizeof(std::int32_t)};
-    DeviceBuffer predecessor_codebook{ninfer::bench::device_context().device(),
-                                      static_cast<std::size_t>(kRank) * kCodebookRows *
-                                          sizeof(std::uint16_t)};
-    DeviceBuffer successor_codebook{ninfer::bench::device_context().device(),
-                                    static_cast<std::size_t>(kRank) * kCodebookRows *
-                                        sizeof(std::uint16_t)};
+    DeviceBuffer predecessor_codebook, successor_codebook;
+    PackedQuantizedWeight predecessor_q8, successor_q8;
     DeviceBuffer base_positions{ninfer::bench::device_context().device(),
                                 host_positions.size() * sizeof(std::int32_t)};
     DeviceBuffer configs{ninfer::bench::device_context().device(),
@@ -114,16 +146,39 @@ struct Fixture {
     DeviceBuffer proposal_q{ninfer::bench::device_context().device(),
                             static_cast<std::size_t>(kCandidates) * kMaxSteps* capacity *
                                 sizeof(float)};
+    DeviceBuffer confidence = make_buffer(std::size_t(kMaxSteps) * capacity * sizeof(float));
+    DeviceBuffer live_rows  = make_buffer(std::size_t(capacity) * sizeof(std::int32_t));
 
-    Fixture(int steps, int rows)
-        : kSteps(steps), capacity(rows),
-          host_candidates(std::size_t(kCandidates) * kMaxSteps * rows),
+    Fixture(int rows, bool q8)
+        : capacity(rows), host_candidates(std::size_t(kCandidates) * kMaxSteps * rows),
           host_unary(host_candidates.size()), host_anchors(rows), host_positions(rows) {
+        if (q8) {
+            predecessor_q8 =
+                make_row_split_weight(QType::Q8_G32_FP16, kCodebookRows, kRank, kRank, 201U);
+            successor_q8 =
+                make_row_split_weight(QType::Q8_G32_FP16, kCodebookRows, kRank, kRank, 203U);
+        } else {
+            predecessor_codebook = make_bf16(std::size_t(kRank) * kCodebookRows, 201U, -.05F, .05F);
+            successor_codebook   = make_bf16(std::size_t(kRank) * kCodebookRows, 203U, -.05F, .05F);
+        }
+        const std::vector<std::int32_t> live(capacity, 1);
+        live_rows.copy_from_host(live.data(), live_rows.size());
         for (std::int32_t batch = 0; batch < capacity; ++batch) {
             host_anchors[static_cast<std::size_t>(batch)] =
                 (220000ULL + std::uint64_t(batch) * 131) % kTokenDomain;
-            host_positions[static_cast<std::size_t>(batch)] =
-                (4096ULL + std::uint64_t(batch) * 97) % 1048576;
+        }
+        anchors.copy_from_host(host_anchors.data(), anchors.size());
+    }
+
+    void set_position(int position) {
+        for (int batch = 0; batch < capacity; ++batch)
+            host_positions[batch] = position >= 0 ? position : (4096ULL + batch * 97ULL) % 1048576;
+        base_positions.copy_from_host(host_positions.data(), base_positions.size());
+    }
+
+    void set_steps(int steps) {
+        kSteps = steps;
+        for (std::int32_t batch = 0; batch < capacity; ++batch) {
             for (std::int32_t step = 0; step < kSteps; ++step) {
                 for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
                     const std::size_t offset =
@@ -136,12 +191,6 @@ struct Fixture {
         }
         candidate_ids.copy_from_host(host_candidates.data(), candidate_ids.size());
         unary_scores.copy_from_host(host_unary.data(), unary_scores.size());
-        anchors.copy_from_host(host_anchors.data(), anchors.size());
-        base_positions.copy_from_host(host_positions.data(), base_positions.size());
-        CUDA_CHECK(fixture::fill_values(static_cast<__nv_bfloat16*>(predecessor_codebook.data()),
-                                        predecessor_codebook.size() / 2, 201U, -.05F, .05F));
-        CUDA_CHECK(fixture::fill_values(static_cast<__nv_bfloat16*>(successor_codebook.data()),
-                                        successor_codebook.size() / 2, 203U, -.05F, .05F));
     }
 
     void set_mode(Mode mode, std::int32_t batch_size) {
@@ -157,21 +206,24 @@ struct Fixture {
     void tensors(std::int32_t batch_size, Tensor& ids, Tensor& unary, Tensor& hidden,
                  Tensor& anchor, Tensor& predecessor, Tensor& successor, Tensor& positions,
                  Tensor& draft, Tensor& q) {
-        ids         = Tensor(candidate_ids.span(), DType::I32, {kCandidates, kSteps, batch_size});
-        unary       = Tensor(unary_scores.span(), DType::FP32, {kCandidates, kSteps, batch_size});
-        hidden      = Tensor(projected_hidden.span(), DType::BF16, {kRank, kSteps, batch_size});
-        anchor      = Tensor(anchors.span(), DType::I32, {batch_size});
-        predecessor = Tensor(predecessor_codebook.span(), DType::BF16, {kRank, kCodebookRows});
-        successor   = Tensor(successor_codebook.span(), DType::BF16, {kRank, kCodebookRows});
-        positions   = Tensor(base_positions.span(), DType::I32, {batch_size});
-        draft       = Tensor(drafts.span(), DType::I32, {kSteps, batch_size});
-        q           = Tensor(proposal_q.span(), DType::FP32, {kCandidates, kSteps, batch_size});
+        ids    = Tensor(candidate_ids.span(), DType::I32, {kCandidates, kSteps, batch_size});
+        unary  = Tensor(unary_scores.span(), DType::FP32, {kCandidates, kSteps, batch_size});
+        hidden = Tensor(projected_hidden.span(), DType::BF16, {kRank, kSteps, batch_size});
+        anchor = Tensor(anchors.span(), DType::I32, {batch_size});
+        if (predecessor_codebook.data()) {
+            predecessor = Tensor(predecessor_codebook.span(), DType::BF16, {kRank, kCodebookRows});
+            successor   = Tensor(successor_codebook.span(), DType::BF16, {kRank, kCodebookRows});
+        }
+        positions = Tensor(base_positions.span(), DType::I32, {batch_size});
+        draft     = Tensor(drafts.span(), DType::I32, {kSteps, batch_size});
+        q         = Tensor(proposal_q.span(), DType::FP32, {kCandidates, kSteps, batch_size});
     }
 };
 
-void run(std::int32_t batch_size, Mode mode, const Options& options, Fixture& fixture,
+void run(std::int32_t batch_size, Mode mode, int position, const Options& options, Fixture& fixture,
          bench::L2FlushBuffer& flush, CudaExecutionView cuda) {
     fixture.set_mode(mode, batch_size);
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
     Tensor ids;
     Tensor unary;
     Tensor hidden;
@@ -191,16 +243,38 @@ void run(std::int32_t batch_size, Mode mode, const Options& options, Fixture& fi
     ninfer::DeviceBuffer workspace_storage(ninfer::bench::device_context().device(),
                                            std::max<std::size_t>(capacity, 1));
     MemoryArena workspace(workspace_storage.span());
+    Tensor confidence(fixture.confidence.span(), DType::FP32, {fixture.kSteps, batch_size});
+    Tensor live(fixture.live_rows.span(), DType::I32, {batch_size});
+    const auto launch = [&](CudaExecutionView cuda) {
+        if (options.q8)
+            ops::candidate_selector_path(ids, unary, hidden, anchor, fixture.predecessor_q8.weight,
+                                         fixture.successor_q8.weight, kTokenDomain, positions,
+                                         configs, draft, q, confidence, live, workspace, cuda);
+        else
+            ops::candidate_selector_path(ids, unary, hidden, anchor, predecessor, successor,
+                                         kTokenDomain, positions, configs, draft, q, {}, workspace,
+                                         cuda);
+    };
     TimedGraph graph;
-    graph.capture(cuda, [&](CudaExecutionView cuda) {
-        ops::candidate_selector_path(ids, unary, hidden, anchor, predecessor, successor,
-                                     kTokenDomain, positions, configs, draft, q, {}, workspace,
-                                     cuda);
-    });
+    if (options.profile) {
+        launch(cuda);
+        CUDA_CHECK(cudaStreamSynchronize(cuda.stream()));
+    }
+    graph.capture(cuda, launch);
+    if (options.profile) {
+        for (int i = 0; i < options.warmup; ++i) graph.launch(cuda);
+        flush_l2(flush, cuda);
+        CUDA_CHECK(cudaStreamSynchronize(cuda.stream()));
+        CUDA_CHECK(cudaProfilerStart());
+        graph.launch(cuda);
+        CUDA_CHECK(cudaStreamSynchronize(cuda.stream()));
+        CUDA_CHECK(cudaProfilerStop());
+        return;
+    }
     const auto timing = measure_cold_graph(graph, flush, cuda, options.warmup, options.repeat);
-    std::printf("%d,%d,%s,%.3f,%.3f,%.3f,%zu,%zu\n", fixture.kSteps, batch_size, mode_name(mode),
+    std::printf("%d,%d,%s,%.3f,%.3f,%.3f,%zu,%zu,%d\n", fixture.kSteps, batch_size, mode_name(mode),
                 timing.median_us, timing.min_us, timing.p95_us, graph.nodes(),
-                workspace.peak_used());
+                workspace.peak_used(), position);
 }
 
 } // namespace
@@ -221,20 +295,27 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaGetDevice(&device));
         cudaDeviceProp properties{};
         CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
-        std::printf("# gpu=%s public=candidate_selector_path geometry=C16_K1..15_R256 "
-                    "cache=cold flush_mib=%zu execution=graph\n",
-                    properties.name, options.flush_bytes >> 20);
-        std::printf("K,B,mode,median_us,min_us,p95_us,graph_nodes,workspace_bytes\n");
-        for (int steps = 1; steps <= 15; ++steps) {
-            if (options.steps && options.steps != steps) continue;
-            const auto maximum_batch = options.batch_size ? options.batch_size : 8;
-            Fixture fixture(steps, maximum_batch);
-            for (std::int32_t batch_size = options.batch_size ? options.batch_size : 1;
-                 batch_size <= maximum_batch; ++batch_size) {
-                if (options.batch_size != 0 && options.batch_size != batch_size) continue;
-                for (const Mode mode : std::array{Mode::Greedy, Mode::Stochastic, Mode::Mixed}) {
-                    if (mode == Mode::Mixed && batch_size == 1) continue;
-                    run(batch_size, mode, options, fixture, flush, cuda);
+        std::printf("# gpu=%s public=candidate_selector_path geometry=C16_K1..15_R256 format=%s "
+                    "confidence=%d live_rows=%d cache=cold flush_mib=%zu execution=graph\n",
+                    properties.name, options.q8 ? "q8" : "bf16", options.q8 ? 1 : 0,
+                    options.q8 ? 1 : 0, options.flush_bytes >> 20);
+        std::printf("K,B,mode,median_us,min_us,p95_us,graph_nodes,workspace_bytes,position\n");
+        const auto maximum_batch = options.batch_size ? options.batch_size : options.max_batch;
+        Fixture fixture(maximum_batch, options.q8);
+        const auto positions = options.positions.empty() ? std::vector{-1} : options.positions;
+        for (const int position : positions) {
+            fixture.set_position(position);
+            for (int steps = 1; steps <= kMaxSteps; ++steps) {
+                if (options.steps && options.steps != steps) continue;
+                fixture.set_steps(steps);
+                for (std::int32_t batch_size = options.batch_size ? options.batch_size : 1;
+                     batch_size <= maximum_batch; ++batch_size) {
+                    for (const Mode mode :
+                         std::array{Mode::Greedy, Mode::Stochastic, Mode::Mixed}) {
+                        if (options.mode && *options.mode != mode) continue;
+                        if (mode == Mode::Mixed && batch_size == 1) continue;
+                        run(batch_size, mode, position, options, fixture, flush, cuda);
+                    }
                 }
             }
         }

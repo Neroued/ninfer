@@ -10,7 +10,7 @@ using namespace ninfer::bench;
 namespace {
 struct Options {
     measurement::Options timing;
-    int hidden = 5120, width = 0, batch = 0;
+    int hidden = 5120, width = 0, batch = 0, max_batch = 8;
     float epsilon = 1.e-6F;
 };
 
@@ -19,7 +19,7 @@ Options parse(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view flag = argv[i];
         if (flag == "--help" || flag == "-h") {
-            std::cout << "Dynamic prepare: --hidden H --epsilon E --width W --batch B\n"
+            std::cout << "Dynamic prepare: --hidden H --epsilon E --width W --batch B --max-batch B\n"
                          "Omit width/batch to scan W2..16,B1..8. Defaults H5120, epsilon1e-6.\n";
             measurement::help();
             std::exit(0);
@@ -33,6 +33,8 @@ Options parse(int argc, char** argv) {
             o.width = measurement::integer(value);
         else if (flag == "--batch")
             o.batch = measurement::integer(value);
+        else if (flag == "--max-batch")
+            o.max_batch = measurement::integer(value);
         else if (!measurement::parse(o.timing, flag, value))
             throw std::invalid_argument("unknown dynamic prepare option");
     }
@@ -47,7 +49,7 @@ int main(int argc, char** argv) {
     try {
         const auto o        = parse(argc, argv);
         const int min_width = o.width ? o.width : 2, max_width = o.width ? o.width : 16;
-        const int min_batch = o.batch ? o.batch : 1, max_batch = o.batch ? o.batch : 8;
+        const int min_batch = o.batch ? o.batch : 1, max_batch = o.batch ? o.batch : o.max_batch;
         if (std::int64_t(max_width) * max_batch > INT_MAX)
             throw std::invalid_argument("too many columns");
         const int max_columns = max_width * max_batch;

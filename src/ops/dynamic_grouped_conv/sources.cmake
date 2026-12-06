@@ -7,6 +7,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/add/launch.cu")
 
 if(NINFER_TARGET STREQUAL "dgx_spark")
+  target_sources(ninfer_ops_non_rdc PRIVATE "${CMAKE_CURRENT_LIST_DIR}/add/dgx_spark/launch.cu")
   target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/prepare/dgx_spark/launch.cu")
   target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/finish/dgx_spark/launch.cu")
 else()

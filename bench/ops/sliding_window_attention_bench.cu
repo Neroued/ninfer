@@ -1,5 +1,4 @@
-// Public-Op benchmark for symmetric sliding-window Softmax Attention.
-// Each measured eager launch or graph-bundle entry calls public sliding_window_attention().
+// Public-Op benchmark for sliding-window Softmax Attention.
 
 #include "common/roofline.h"
 #include "ninfer/ops/sliding_window_attention.h"
@@ -46,9 +45,9 @@ struct Options {
     std::vector<std::int32_t> contexts{0, 128, 2048, 4095, 4096, 8192, 262144};
     std::vector<std::int32_t> batches{1};
     std::int32_t query_heads = 0;
-    std::int32_t kv_heads = 8;
+    std::int32_t kv_heads    = 0;
     workload::ContextQueryOptions workload;
-    std::int32_t window = 4096;
+    std::int32_t window = 0;
     Execution execution = Execution::Graph;
     CacheMode cache     = CacheMode::Cold;
     int warmup          = 5;
@@ -56,6 +55,7 @@ struct Options {
     int graph_calls     = 1;
     bool body_timer     = false;
     bool profile        = false;
+    bool causal         = false;
     std::string csv_out;
 };
 
@@ -63,6 +63,7 @@ struct Result {
     std::int32_t window;
     std::int32_t query_heads;
     std::int32_t kv_heads;
+    bool causal;
     std::string_view valid, lengths;
     std::int64_t live_columns;
     std::int32_t tokens;
@@ -86,7 +87,8 @@ struct Result {
         stderr,
         "error: %s\n"
         "usage: ninfer_sliding_window_attention_bench "
-        "[--query-heads 16|24|32] [--kv-heads 4|8] [--window 1024|2048|4096] [--tokens 1,...,16] "
+        "[--causal] [--query-heads 16|24|32] [--kv-heads 2|4|8] [--window 1024|2048|4096] "
+        "[--tokens 1,...,16] "
         "[--batches B,...] "
         "[--context 0,...,1048576] [--envelope-max N] "
         "[--bucket auto|2k|8k|16k|32k|64k|128k|256k|512k|1m] "
@@ -109,7 +111,9 @@ Options parse_options(int argc, char** argv) {
             if (++index == argc) { usage(flag); }
             return argv[index];
         };
-        if (argument == "--tokens") {
+        if (argument == "--causal") {
+            options.causal = true;
+        } else if (argument == "--tokens") {
             options.tokens = bench::measurement::integers(next("--tokens requires a value"), 1, 16);
         } else if (argument == "--batches" || argument == "--batch") {
             options.batches =
@@ -119,8 +123,9 @@ Options parse_options(int argc, char** argv) {
                 bench::measurement::integer(next("--query-heads requires a value"), 16, 32);
         } else if (argument == "--kv-heads") {
             options.kv_heads =
-                bench::measurement::integer(next("--kv-heads requires a value"), 4, 8);
-            if (options.kv_heads != 4 && options.kv_heads != 8) usage("--kv-heads expects 4 or 8");
+                bench::measurement::integer(next("--kv-heads requires a value"), 2, 8);
+            if (options.kv_heads != 2 && options.kv_heads != 4 && options.kv_heads != 8)
+                usage("--kv-heads expects 2, 4 or 8");
         } else if (argument == "--valid") {
             const std::string_view valid(next("--valid requires a value"));
             if (valid != "full" && valid != "half" && valid != "mixed" && valid != "zero")
@@ -201,7 +206,9 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.graph_calls > 1 && (options.execution != Execution::Graph || options.profile))
         usage("graph bundles require --execution graph and no --profile");
-    if (options.query_heads == 0) options.query_heads = options.kv_heads * 4;
+    if (options.kv_heads == 0) options.kv_heads = options.causal ? 2 : 8;
+    if (options.window == 0) options.window = options.causal ? 2048 : 4096;
+    if (options.query_heads == 0) options.query_heads = options.causal ? 16 : options.kv_heads * 4;
     return options;
 }
 
@@ -233,12 +240,13 @@ public:
     Case(std::int32_t window, std::int32_t tokens, std::int32_t batch, std::int32_t context,
          const Options& options)
         : geometry_{kHeadDim, options.query_heads, options.kv_heads}, window_(window),
-          block_(window == 1024), tokens_(tokens), batch_(batch),
-          workload_(
-              workload::generate_context_query_workload(context, tokens, batch, options.workload)),
+          block_(window == 1024 && !options.causal), causal_(options.causal), tokens_(tokens),
+          batch_(batch), workload_(workload::generate_context_query_workload(context, tokens, batch,
+                                                                             options.workload)),
           bucket_(options.workload.select_bucket(workload_.max_visible_tokens)),
-          workspace_bytes_((block_ ? ops::block_sliding_window_attention_workspace_capacity_bytes
-                                   : ops::sliding_window_attention_workspace_capacity_bytes)(
+          workspace_bytes_((causal_  ? ops::causal_sliding_window_attention_workspace_capacity_bytes
+                            : block_ ? ops::block_sliding_window_attention_workspace_capacity_bytes
+                                     : ops::sliding_window_attention_workspace_capacity_bytes)(
               geometry_, window, bucket_, batch, tokens, tokens)),
           q_(bench::make_bf16(
               static_cast<std::size_t>(kHeadDim) * geometry_.query_heads * tokens * batch, 101U)),
@@ -274,7 +282,8 @@ public:
                          {kHeadDim, geometry_.query_heads, tokens, batch}),
           context_view_(
               make_context_view(context_k_, context_v_, window, lane_tensor_, geometry_.kv_heads)) {
-        std::vector<std::int32_t> host_sequence(block_ ? batch : static_cast<std::size_t>(tokens) * batch);
+        std::vector<std::int32_t> host_sequence(block_ ? batch
+                                                       : static_cast<std::size_t>(tokens) * batch);
         const auto& valids  = workload_.valid_columns;
         const auto& lengths = workload_.lengths;
         std::vector<std::int64_t> host_lanes(static_cast<std::size_t>(batch));
@@ -296,11 +305,14 @@ public:
         CUDA_CHECK(cudaMemcpy(valid_.data(), valids.data(), valid_.size(), cudaMemcpyHostToDevice));
         CUDA_CHECK(
             cudaMemcpy(lane_.data(), host_lanes.data(), lane_.size(), cudaMemcpyHostToDevice));
+        // Metadata uploads use the default stream. The timed stream is nonblocking.
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
     }
 
     void launch(CudaExecutionView cuda) {
-        const auto attention =
-            block_ ? ops::block_sliding_window_attention : ops::sliding_window_attention;
+        const auto attention = causal_  ? ops::causal_sliding_window_attention
+                               : block_ ? ops::block_sliding_window_attention
+                                        : ops::sliding_window_attention;
         attention(q_tensor_, query_k_tensor_, query_v_tensor_, sequence_tensor_, valid_tensor_,
                   geometry_, static_cast<std::uint32_t>(window_), kScale, context_view_, bucket_,
                   workspace_, output_tensor_, cuda);
@@ -332,13 +344,14 @@ public:
             for (int t = 0; t < workload_.valid_columns[b]; ++t)
                 keys += std::min(workload_.lengths[b],
                                  block_ ? window_ : std::max(0, window_ - 1 - t)) +
-                        workload_.valid_columns[b];
+                        (causal_ ? t + 1 : workload_.valid_columns[b]);
         return 4. * 128 * geometry_.query_heads * keys;
     }
 private:
     ops::AttentionHeadGeometry geometry_;
     std::int32_t window_;
     bool block_;
+    bool causal_;
     std::int32_t tokens_;
     std::int32_t batch_;
     workload::ContextQueryWorkload workload_;
@@ -394,11 +407,12 @@ void report(const Result& result) {
     const double seconds = result.timing.median_us * 1.0e-6;
     const double gbps    = result.useful_bytes / seconds / 1.0e9;
     const double tflops  = result.useful_flops / seconds / 1.0e12;
-    std::printf("entry=sliding_window execution=%-5s cache=%-4s W=%d Hq=%d Hkv=%d T=%2d B=%d L=%6d "
+    std::printf("entry=%s execution=%-5s cache=%-4s W=%d Hq=%d Hkv=%d T=%2d B=%d L=%6d "
                 "bucket=%s lengths=%s valid=%s graph_nodes=%zu timer=%s "
                 "graph_calls=%d workspace=%8zu "
                 "median=%9.3f us min=%9.3f us p95=%9.3f us "
                 "useful=%8.1f GB/s ",
+                result.causal ? "causal_sliding_window" : "sliding_window",
                 execution_name(result.execution), cache_name(result.cache, result.graph_calls),
                 result.window, result.query_heads, result.kv_heads, result.tokens, result.batch,
                 result.context, ops::context_bucket_name(result.bucket).data(),
@@ -428,7 +442,8 @@ void write_csv(const Options& options, const std::vector<Result>& results) {
               "workspace_bytes,useful_bytes,useful_flops,median_us,min_us,p95_us,bucket,query_"
               "heads,timer_scope\n";
     for (const Result& result : results) {
-        output << "sliding_window," << execution_name(result.execution) << ','
+        output << (result.causal ? "causal_sliding_window," : "sliding_window,")
+               << execution_name(result.execution) << ','
                << cache_name(result.cache, result.graph_calls) << ',' << result.window << ','
                << result.kv_heads << ',' << result.valid << ',' << result.lengths << ','
                << result.live_columns << ',' << result.tokens << ',' << result.batch << ','
@@ -462,8 +477,9 @@ void profile(Case& data, const Options& options, bench::L2FlushBuffer& flush,
     }
 
     std::printf(
-        "PROFILE entry=sliding_window dispatch=public W=%d bucket=%s execution=%s cache=%s\n",
-        options.window, ops::context_bucket_name(data.bucket()).data(), execution_name(execution),
+        "PROFILE entry=%s dispatch=public W=%d bucket=%s execution=%s cache=%s\n",
+        options.causal ? "causal_sliding_window" : "sliding_window", options.window,
+        ops::context_bucket_name(data.bucket()).data(), execution_name(execution),
         cache_name(cache));
     std::fflush(stdout);
     CUDA_CHECK(cudaProfilerStart());
@@ -548,6 +564,7 @@ int main(int argc, char** argv) {
                                 options.window,
                                 options.query_heads,
                                 options.kv_heads,
+                                options.causal,
                                 options.workload.valid_name(),
                                 options.workload.length_name(),
                                 data.live_columns(),

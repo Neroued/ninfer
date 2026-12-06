@@ -60,9 +60,9 @@ void prepare_branch(const Tensor& residual, const Tensor& norm, float epsilon,
                     MemoryArena& arena, CudaExecutionView cuda) {
     auto scope       = arena.scope();
     const auto width = residual.ne[1], batch = residual.ne[2];
-    MemoryArena scratch(
-        arena.alloc_bytes(ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-            residual.ne[0], width, width, batch, batch)));
+    const auto bytes = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
+        residual.ne[0], width, width, batch, batch);
+    MemoryArena scratch(bytes ? arena.alloc_bytes(bytes) : MemorySpan{nullptr, 0, cuda.device()});
     ops::rmsnorm_dynamic_grouped_conv_prepare(
         residual, norm, epsilon, conv.base, conv.projection.weight, prepared, delta, scratch, cuda);
 }
@@ -72,9 +72,9 @@ void finish_branch(const Tensor& input, const Weight& projection, const DynamicC
                    CudaExecutionView cuda) {
     auto scope       = arena.scope();
     const auto width = residual.ne[1], batch = residual.ne[2];
-    MemoryArena scratch(
-        arena.alloc_bytes(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-            residual.ne[0], input.ne[0], width, width, batch, batch)));
+    const auto bytes = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+        residual.ne[0], input.ne[0], width, width, batch, batch);
+    MemoryArena scratch(bytes ? arena.alloc_bytes(bytes) : MemorySpan{nullptr, 0, cuda.device()});
     ops::linear_dynamic_grouped_conv_add(input, projection, conv.base, delta, residual, scratch,
                                          cuda);
 }

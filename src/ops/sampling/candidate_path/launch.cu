@@ -1,5 +1,6 @@
 #include "ops/sampling/candidate_path/launch.h"
 #include "core/device.h"
+#include "core/platform.h"
 #include "ops/common/cuda/pipeline.cuh"
 #include <math_constants.h>
 #include "ops/common/cuda/reduce.cuh"
@@ -7,6 +8,7 @@
 #include "ops/sampling/kernels/random.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <type_traits>
 
 namespace ninfer::ops::candidate_path_detail {
 using namespace common;
@@ -119,7 +121,7 @@ __device__ void clear_row(const DeviceArgs<Codebook>& a, int batch) {
 template <class Codebook>
 struct alignas(16) SelectorShared {
     typename Codebook::StagedSuccessors successors;
-    float product[kRank];
+    alignas(16) float product[kRank];
     float edge[kCandidates];
     int predecessor, base_position;
     float temperature;
@@ -193,9 +195,48 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
     return hits ? __ffs(hits) - 1 : 31 - __clz(positive);
 }
 
+#if NINFER_TARGET_SPARK
+template <bool WaitForPredecessor>
+__device__ void score_q8_row(const DeviceArgs<Q8Codebook>& a, std::int64_t column,
+                             SelectorShared<Q8Codebook>& shared, const int* ids,
+                             const float* unary) {
+    const int tid = threadIdx.x, candidate = tid >> 5, lane = tid & 31;
+    const auto token = std::int64_t(ids[candidate]);
+    // Each warp consumes one successor row directly in registers. Issue these loads
+    // before waiting for the predecessor of the current step.
+    const auto codes =
+        *reinterpret_cast<const uint2*>(a.codebook.successor + token * kRank + lane * 8);
+    const float scale =
+        __half2float(a.codebook.successor_scales[token * kCodebookGroups + lane / 4]);
+    if constexpr (WaitForPredecessor) __syncthreads();
+    if (tid < kRank)
+        shared.product[tid] = a.codebook.load_predecessor(shared.predecessor, tid) *
+                              __bfloat162float(a.hidden[column * kRank + tid]);
+    __syncthreads();
+
+    const auto* product = reinterpret_cast<const float4*>(shared.product) + lane * 2;
+    const float4 lo = product[0], hi = product[1];
+    const float values[]{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    float sum = 0.0f;
+#    pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const unsigned word = i < 4 ? codes.x : codes.y;
+        const auto code     = static_cast<std::int8_t>(word >> (8 * (i & 3)));
+        sum                 = fmaf(values[i], float(code) * scale, sum);
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) shared.edge[candidate] = unary[candidate] + sum;
+    __syncthreads();
+}
+#endif
+
 template <bool Gathered, int Warps, bool WaitForPredecessor = true, class Codebook>
 __device__ void score_row(const DeviceArgs<Codebook>& a, std::int64_t column,
                           SelectorShared<Codebook>& shared, const int* ids, const float* unary) {
+#if NINFER_TARGET_SPARK
+    if constexpr (!Gathered && Warps == kCandidates && std::is_same_v<Codebook, Q8Codebook>)
+        return score_q8_row<WaitForPredecessor>(a, column, shared, ids, unary);
+#endif
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
 #pragma unroll
     for (int c = warp; c < kCandidates; c += Warps) {

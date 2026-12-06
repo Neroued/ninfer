@@ -6,6 +6,9 @@
 #include <stdexcept>
 
 namespace ninfer::ops::detail::linear_split {
+#if NINFER_TARGET_SPARK
+extern const SplitShape kSparkQ8SplitN2560K2048;
+#endif
 namespace {
 bool matches_segments(const SplitShape& shape, auto rows) {
     if (!shape.segments.empty()) return std::ranges::equal(shape.segments, rows);
@@ -78,10 +81,12 @@ const SplitShape& select(ProjectionProfile weights, const auto& rows) {
     case QType::Q8_G32_FP16: {
         const std::array shapes{
 #if NINFER_TARGET_SPARK
-            &kQ8SplitN8192K2560,  &kQ8SplitN6144K2560,  &kQ8SplitN12288K4096,
+            &kQ8SplitN8192K2560,      &kQ8SplitN6144K2560,  &kQ8SplitN12288K4096,
+            &kSparkQ8SplitN2560K2048,
 #endif
-            &kQ8SplitN12288K2560, &kQ8SplitN16384K2560, &kQ8SplitN9216K2048,  &kQ8SplitN6144K2048,
-            &kQ8SplitN6144K5120,  &kQ8SplitN12288K2048, &kQ8SplitN2560K2048};
+            &kQ8SplitN12288K2560,     &kQ8SplitN16384K2560, &kQ8SplitN9216K2048,
+            &kQ8SplitN6144K2048,      &kQ8SplitN6144K5120,  &kQ8SplitN12288K2048,
+            &kQ8SplitN2560K2048};
         return match(shapes, weights, rows);
     }
     case QType::FP8_E4M3FN_ROW_BF16: {

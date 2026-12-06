@@ -24,24 +24,15 @@
 using namespace ninfer;
 
 namespace {
-constexpr ops::ContextKVMaterializeProfile kProfile{5120,   128,  8, 2048, QType::Q8_G32_FP16,
-                                                    1.e-6F, 1.e7F};
-
-
-constexpr int kLayers     = static_cast<int>(ops::kContextKVMaterializeLayers);
-constexpr int kParentRows = 6144;
-constexpr int kKeyRow     = 4096;
-constexpr int kValueRow   = 5120;
-constexpr int kHidden     = 5120;
-constexpr int kRows       = 1024;
-constexpr int kHeadDim    = 128;
-constexpr int kHeads      = 8;
-constexpr int kCapacity   = 2048;
-
+constexpr int kLayers       = static_cast<int>(ops::kContextKVMaterializeLayers);
+constexpr int kHeadDim      = 128;
+constexpr int kCapacity     = 2048;
+constexpr int kPackedTokens = 2 * kCapacity;
 
 enum class Execution : std::uint8_t { Eager, Graph };
 
 struct Options {
+    int hidden = 5120;
     std::vector<int> widths{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     std::string counts = "full";
     std::vector<int> batches{1, 2, 3, 4, 5, 6, 7, 8};
@@ -52,11 +43,12 @@ struct Options {
 };
 
 [[noreturn]] void usage(const char* program, const char* error) {
-    std::fprintf(stderr,
-                 "error: %s\nusage: %s [--widths W,...] [--batches B,...] [--counts "
-                 "full|one|ragged|zero] [--execution eager|graph] "
-                 "[--warmup N] [--repeat N] [--flush-mib N]\n",
-                 error, program);
+    std::fprintf(
+        stderr,
+        "error: %s\nusage: %s [--hidden 2048|5120] [--widths W,...] [--batches B,...] [--counts "
+        "full|one|ragged|zero] [--execution eager|graph] "
+        "[--warmup N] [--repeat N] [--flush-mib N]\n",
+        error, program);
     std::exit(2);
 }
 
@@ -95,8 +87,12 @@ Options parse_options(int argc, char** argv) {
         };
         if (argument == "--batches") {
             options.batches = parse_list(next(), INT32_MAX);
+        } else if (argument == "--hidden") {
+            options.hidden = parse_i32(next(), 2048, 5120, "--hidden");
+            if (options.hidden != 2048 && options.hidden != 5120)
+                usage(argv[0], "--hidden expects 2048 or 5120");
         } else if (argument == "--widths") {
-            options.widths = parse_list(next(), 2048);
+            options.widths = parse_list(next(), kPackedTokens);
         } else if (argument == "--counts") {
             options.counts = next();
             if (options.counts != "full" && options.counts != "one" && options.counts != "ragged" &&
@@ -123,10 +119,16 @@ Options parse_options(int argc, char** argv) {
             usage(argv[0], "unknown option");
         }
     }
+    for (const int width : options.widths)
+        if (width > kCapacity && (width != kPackedTokens || options.counts != "full" ||
+                                  options.batches != std::vector{1}))
+            usage(argv[0],
+                  "4096 tokens require full counts and use two packed 2048-token segments");
     return options;
 }
 
 struct Fixture {
+    ops::ContextKVMaterializeProfile profile;
     std::array<bench::PackedQuantizedWeight, kLayers> parents;
     std::array<DeviceBuffer, kLayers> norms;
     StateImageLayout state_layout;
@@ -142,6 +144,8 @@ struct Fixture {
     DeviceBuffer direct_workspace;
     MemoryArena direct_arena;
     ops::ContextKVMaterializeExecutionEnvelope envelope{};
+    std::array<int, 3> host_prefix{0, kCapacity, kPackedTokens};
+    DeviceBuffer packed_prefix, packed_lengths, packed_segments;
 
     static std::size_t maximum_columns(const Options& options) {
         std::size_t maximum = 0;
@@ -152,40 +156,60 @@ struct Fixture {
         return maximum;
     }
 
-    static std::size_t workspace_capacity(const Options& options) {
+    static std::size_t workspace_capacity(const Options& options,
+                                          const ops::ContextKVMaterializeProfile& profile) {
         std::size_t maximum = 0;
         for (int width : options.widths)
             for (int batch : options.batches)
                 if (width <= 16 || batch == 1)
-                    maximum =
-                        std::max(maximum, ops::context_kv_materialize_workspace_capacity_bytes(
-                                              kProfile, batch, width, width));
+                    maximum = std::max(maximum, capacity(profile, width, batch));
         return maximum;
     }
 
+    static std::size_t capacity(const ops::ContextKVMaterializeProfile& profile, int width,
+                                int batch) {
+        if (width == kPackedTokens)
+            return ops::context_kv_materialize_workspace_capacity_bytes(profile, width, width, 2,
+                                                                        2);
+        return ops::context_kv_materialize_workspace_capacity_bytes(profile, batch, width, width);
+    }
+
     explicit Fixture(const Options& options)
-        : context(bench::make_bf16(std::size_t(kHidden) * maximum_columns(options), 101U)),
-          lane_capacity(*std::max_element(options.batches.begin(), options.batches.end())),
+        : profile{options.hidden, kHeadDim,           options.hidden == 2048 ? 2 : 8,
+                  kCapacity,      QType::Q8_G32_FP16, 1.e-6F,
+                  1.e7F},
+          context(
+              bench::make_bf16(std::size_t(profile.hidden_size) * maximum_columns(options), 101U)),
+          lane_capacity(
+              std::max(maximum_columns(options) >= kPackedTokens ? 2 : 1,
+                       *std::max_element(options.batches.begin(), options.batches.end()))),
           positions(ninfer::bench::device_context().device(),
                     sizeof(std::int32_t) * maximum_columns(options)),
           counts(ninfer::bench::device_context().device(), sizeof(std::int32_t) * lane_capacity),
           offsets(ninfer::bench::device_context().device(), sizeof(std::int64_t) * lane_capacity),
-          direct_workspace(ninfer::bench::device_context().device(), workspace_capacity(options)),
+          direct_workspace(ninfer::bench::device_context().device(),
+                           workspace_capacity(options, profile)),
           direct_arena(direct_workspace.span()) {
         StateImageBuilder builder;
-        cache_layout = plan_cyclic_kv_cache(builder, kLayers, kCapacity, kHeads, kHeadDim);
+        cache_layout =
+            plan_cyclic_kv_cache(builder, kLayers, kCapacity, profile.kv_heads, kHeadDim);
         state_layout = builder.finish();
         state        = DeviceBuffer(ninfer::bench::device_context().device(),
                                     state_layout.image_bytes * lane_capacity);
         images.emplace(state.span(), state_layout);
+        const int rows        = profile.kv_heads * kHeadDim;
+        const int key_row     = profile.hidden_size == 2048 ? 2048 : 4096;
+        const int value_row   = key_row + rows;
+        const int parent_rows = profile.hidden_size == 2048 ? 2560 : 6144;
         for (int layer = 0; layer < kLayers; ++layer) {
-            parents[static_cast<std::size_t>(layer)] = bench::make_row_split_weight(
-                QType::Q8_G32_FP16, kParentRows, kHidden, kHidden, 501U + layer);
+            parents[static_cast<std::size_t>(layer)] =
+                bench::make_row_split_weight(QType::Q8_G32_FP16, parent_rows, profile.hidden_size,
+                                             profile.hidden_size, 501U + layer);
             norms[static_cast<std::size_t>(layer)] =
                 bench::make_bf16(kHeadDim, 103U + layer, .8F, 1.2F);
             layers[static_cast<std::size_t>(layer)] = {
-                bench::row_view(parents[static_cast<std::size_t>(layer)].weight, kKeyRow, kRows),
-                bench::row_view(parents[static_cast<std::size_t>(layer)].weight, kValueRow, kRows),
+                bench::row_view(parents[static_cast<std::size_t>(layer)].weight, key_row, rows),
+                bench::row_view(parents[static_cast<std::size_t>(layer)].weight, value_row, rows),
                 Tensor(norms[static_cast<std::size_t>(layer)].span(), DType::BF16, {kHeadDim}),
                 {},
             };
@@ -194,6 +218,20 @@ struct Fixture {
 
     void prepare(int width, int batch, const std::string& mode) {
         direct_arena.reset_peak();
+        if (width == kPackedTokens) {
+            width = kCapacity;
+            batch = 2;
+            const std::array lengths{kCapacity, kCapacity};
+            std::array<int, 2> host_lengths{};
+            std::vector<int> segments(kPackedTokens);
+            ops::populate_ragged_host_metadata(lengths, host_prefix, host_lengths, segments);
+            packed_prefix   = bench::make_buffer(sizeof(host_prefix));
+            packed_lengths  = bench::make_buffer(sizeof(host_lengths));
+            packed_segments = bench::make_buffer(segments.size() * sizeof(int));
+            packed_prefix.copy_from_host(host_prefix.data(), packed_prefix.size());
+            packed_lengths.copy_from_host(host_lengths.data(), packed_lengths.size());
+            packed_segments.copy_from_host(segments.data(), packed_segments.size());
+        }
         std::vector<int> host_positions(std::size_t(width) * batch), host_counts(batch);
         std::vector<std::int64_t> host_offsets(batch);
         for (int b = 0; b < batch; ++b) {
@@ -211,6 +249,7 @@ struct Fixture {
         positions.copy_from_host(host_positions.data(), host_positions.size() * 4);
         counts.copy_from_host(host_counts.data(), host_counts.size() * 4);
         offsets.copy_from_host(host_offsets.data(), host_offsets.size() * sizeof(std::int64_t));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
         const CyclicKVCacheView cache(*images, cache_layout);
         const Tensor table(offsets.span(), DType::I64, {batch});
         for (int layer = 0; layer < kLayers; ++layer)
@@ -218,10 +257,20 @@ struct Fixture {
     }
 
     void launch(int width, int batch, CudaExecutionView cuda) {
-        Tensor x(context.span(), DType::BF16, {kHidden, width, batch});
+        if (width == kPackedTokens) {
+            const ops::RaggedSequenceView ragged{
+                Tensor(packed_prefix.span(), DType::I32, {3}),
+                Tensor(packed_lengths.span(), DType::I32, {2}),
+                Tensor(packed_segments.span(), DType::I32, {width}), host_prefix};
+            ops::context_kv_materialize(
+                Tensor(context.span(), DType::BF16, {profile.hidden_size, width}), ragged,
+                Tensor(positions.span(), DType::I32, {width}), layers, profile, direct_arena, cuda);
+            return;
+        }
+        Tensor x(context.span(), DType::BF16, {profile.hidden_size, width, batch});
         Tensor pos(positions.span(), DType::I32, {width, batch});
         Tensor count(counts.span(), DType::I32, {batch});
-        ops::context_kv_materialize(x, pos, count, layers, kProfile, envelope, direct_arena, cuda);
+        ops::context_kv_materialize(x, pos, count, layers, profile, envelope, direct_arena, cuda);
     }
 };
 
@@ -257,15 +306,21 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
         Fixture fixture(options);
         bench::L2FlushBuffer flush(options.flush_bytes);
-        std::printf("# gpu=%s public=context_kv_materialize geometry=L5_K5120_N1024 cache=cold "
+        std::printf("# gpu=%s public=context_kv_materialize geometry=L5_K%d_N%d cache=cold "
                     "flush_mib=%zu execution=%s\n",
-                    properties.name, options.flush_bytes >> 20,
+                    properties.name, fixture.profile.hidden_size,
+                    fixture.profile.kv_heads * kHeadDim, options.flush_bytes >> 20,
                     options.execution == Execution::Graph ? "graph" : "eager");
-        std::printf("width,batch,columns,counts,min_count,max_count,median_us,min_us,p95_us,nodes,"
-                    "workspace_bytes,workspace_peak_bytes\n");
+        std::printf("layout,width,batch,columns,counts,min_count,max_count,median_us,min_us,p95_us,"
+                    "nodes,workspace_bytes,workspace_peak_bytes\n");
         for (const int width : options.widths)
             for (const int batch : options.batches) {
                 if (width > 16 && batch != 1) continue;
+                const bool packed     = width == kPackedTokens;
+                const char* layout    = packed ? "ragged" : "rectangular";
+                const int eff_width   = packed ? kCapacity : width;
+                const int eff_batch   = packed ? 2 : batch;
+                const std::size_t col = std::size_t(eff_width) * eff_batch;
                 fixture.prepare(width, batch, options.counts);
                 std::size_t nodes = 0;
                 if (fixture.envelope.max_count == 0) {
@@ -279,21 +334,18 @@ int main(int argc, char** argv) {
                     CUDA_CHECK(cudaGraphDestroy(empty));
                     if (nodes != 0 || fixture.direct_arena.peak_used() != 0)
                         throw std::runtime_error("zero-count materialization is not empty");
-                    std::printf("%d,%d,%zu,%s,0,0,nan,nan,nan,0,%zu,0\n", width, batch,
-                                std::size_t(width) * batch, options.counts.c_str(),
-                                ops::context_kv_materialize_workspace_capacity_bytes(
-                                    kProfile, batch, width, width));
+                    std::printf("%s,%d,%d,%zu,%s,0,0,nan,nan,nan,0,%zu,0\n", layout, eff_width,
+                                eff_batch, col, options.counts.c_str(),
+                                Fixture::capacity(fixture.profile, width, batch));
                     continue;
                 }
                 const auto timing = measure(
                     options, [&](CudaExecutionView cuda) { fixture.launch(width, batch, cuda); },
                     flush, cuda, &nodes);
-                std::printf("%d,%d,%zu,%s,%u,%u,%.3f,%.3f,%.3f,%zu,%zu,%zu\n", width, batch,
-                            std::size_t(width) * batch, options.counts.c_str(),
-                            fixture.envelope.min_count, fixture.envelope.max_count,
-                            timing.median_us, timing.min_us, timing.p95_us, nodes,
-                            ops::context_kv_materialize_workspace_capacity_bytes(kProfile, batch,
-                                                                                 width, width),
+                std::printf("%s,%d,%d,%zu,%s,%u,%u,%.3f,%.3f,%.3f,%zu,%zu,%zu\n", layout, eff_width,
+                            eff_batch, col, options.counts.c_str(), fixture.envelope.min_count,
+                            fixture.envelope.max_count, timing.median_us, timing.min_us,
+                            timing.p95_us, nodes, Fixture::capacity(fixture.profile, width, batch),
                             fixture.direct_arena.peak_used());
             }
         CUDA_CHECK(cudaStreamDestroy(stream));

@@ -100,11 +100,23 @@ constexpr std::array kQ8H5120{
 };
 
 constexpr std::array kQ8H2048{
+#if NINFER_TARGET_SPARK
+    grouped_route<2048, 2, 8>(24),
+    grouped_route<2048, 2, 16, 4>(80),
+    mma_route<2048, 2, 32, 32, 128, 2>(192),
+    mma_route<2048, 2, 128, 64, 128, 2>(384),
+    mma_route<2048, 2, 64, 64, 64, 2>(512),
+    mma_route<2048, 2, 64, 32, 128, 2>(768),
+    mma_route<2048, 2, 128, 128, 64, 2>(1024),
+    mma_route<2048, 2, 64, 64, 64, 2>(1792),
+    mma_route<2048, 2, 128, 128, 64, 2>(INT32_MAX),
+#else
     grouped_route<2048, 2, 8>(24),           grouped_route<2048, 2, 16>(32),
     grouped_route<2048, 2, 16, 4>(80),       mma_route<2048, 2, 32, 32, 128, 2>(192),
     mma_route<2048, 2, 64, 32, 128, 2>(256), mma_route<2048, 2, 64, 64, 64, 2>(512),
     mma_route<2048, 2, 64, 32, 128, 2>(768), mma_route<2048, 2, 128, 128, 64, 2>(1024),
     mma_route<2048, 2, 64, 64, 64, 2>(1792), mma_route<2048, 2, 128, 128, 64, 2>(INT32_MAX),
+#endif
 };
 
 } // namespace

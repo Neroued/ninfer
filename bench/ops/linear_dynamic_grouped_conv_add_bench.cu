@@ -23,14 +23,14 @@ using namespace ninfer::bench;
 
 namespace {
 
-constexpr std::int32_t kHidden           = 5120;
 constexpr std::int32_t kMaximumWidth     = 16;
-constexpr std::int32_t kGroups           = 320;
 constexpr std::int32_t kTaps             = 2;
 constexpr std::int32_t kSides            = 2;
 constexpr std::size_t kDefaultFlushBytes = 256ULL << 20;
 
 struct Options {
+    int hidden              = 5120;
+    int max_batch           = 8;
     int width               = 0;
     std::int32_t input_rows = 0;
     std::int32_t batch_size = 0;
@@ -54,6 +54,10 @@ Options parse_args(int argc, char** argv) {
             options.repeat = measurement::integer(next("repeat"));
         } else if (!std::strcmp(argv[index], "--k")) {
             options.input_rows = measurement::integer(next("K"), 0);
+        } else if (!std::strcmp(argv[index], "--hidden")) {
+            options.hidden = measurement::integer(next("H"));
+        } else if (!std::strcmp(argv[index], "--max-batch")) {
+            options.max_batch = measurement::integer(next("max batch"));
         } else if (!std::strcmp(argv[index], "--batch")) {
             options.batch_size = measurement::integer(next("batch"), 0);
         } else if (!std::strcmp(argv[index], "--flush-mib")) {
@@ -61,7 +65,7 @@ Options parse_args(int argc, char** argv) {
                 next("flush MiB"), 1, std::numeric_limits<std::size_t>::max() >> 20);
             options.flush_bytes = mib << 20;
         } else if (!std::strcmp(argv[index], "--help") || !std::strcmp(argv[index], "-h")) {
-            std::printf("usage: %s [--width 2..16] [--k 4096|17408] [--batch B] [--warmup N] "
+            std::printf("usage: %s [--hidden 2048|5120] [--width 2..16] [--k K] [--batch B] [--max-batch B] [--warmup N] "
                         "[--repeat N] "
                         "[--flush-mib N]\n",
                         argv[0]);
@@ -73,9 +77,6 @@ Options parse_args(int argc, char** argv) {
     if (options.warmup < 0 || options.repeat <= 0) {
         throw std::invalid_argument("warmup must be nonnegative and repeat positive");
     }
-    if (options.input_rows != 0 && options.input_rows != 4096 && options.input_rows != 17408) {
-        throw std::invalid_argument("K must be 4096 or 17408");
-    }
     if ((options.width && (options.width < 2 || options.width > 16)) || options.batch_size < 0) {
         throw std::invalid_argument("invalid width or batch");
     }
@@ -84,40 +85,41 @@ Options parse_args(int argc, char** argv) {
 
 void run_profile(std::int32_t input_rows, const Options& options, bench::L2FlushBuffer& flush,
                  CudaExecutionView cuda) {
+    const int hidden = options.hidden, groups = hidden / 16;
     const int min_width = options.width ? options.width : 2;
     const int max_width = options.width ? options.width : kMaximumWidth;
     const int min_batch = options.batch_size ? options.batch_size : 1;
-    const int max_batch = options.batch_size ? options.batch_size : 8;
+    const int max_batch = options.batch_size ? options.batch_size : options.max_batch;
     if (std::int64_t(max_width) * max_batch > INT_MAX)
         throw std::invalid_argument("too many columns");
     const int max_columns = max_width * max_batch;
+    const std::size_t capacity = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+        hidden, input_rows, min_width, max_width, min_batch, max_batch);
     DeviceBuffer input    = make_bf16(static_cast<std::size_t>(input_rows) * max_columns, 101U);
-    DeviceBuffer base     = make_bf16(static_cast<std::size_t>(kHidden) * kTaps * kSides, 103U);
-    DeviceBuffer delta = make_bf16(static_cast<std::size_t>(kGroups) * kTaps * max_columns, 105U);
-    DeviceBuffer residual = make_bf16(static_cast<std::size_t>(kHidden) * max_columns, 107U);
+    DeviceBuffer base     = make_bf16(static_cast<std::size_t>(hidden) * kTaps * kSides, 103U);
+    DeviceBuffer delta = make_bf16(static_cast<std::size_t>(groups) * kTaps * max_columns, 105U);
+    DeviceBuffer residual = make_bf16(static_cast<std::size_t>(hidden) * max_columns, 107U);
     SavedBuffer residual_initial(residual);
     const auto restore = [&](CudaExecutionView cuda) { residual_initial.restore(cuda); };
     PackedQuantizedWeight packed =
-        make_row_split_weight(QType::Q8_G32_FP16, kHidden, input_rows, input_rows, 501U);
-    const std::size_t capacity = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-        kHidden, input_rows, min_width, max_width, min_batch, max_batch);
+        make_row_split_weight(QType::Q8_G32_FP16, hidden, input_rows, input_rows, 501U);
     ninfer::DeviceBuffer workspace_storage(ninfer::bench::device_context().device(),
                                            std::max<std::size_t>(capacity, 256));
     MemoryArena workspace(workspace_storage.span());
-    Tensor base_kernel(base.span(), DType::BF16, {kHidden, kTaps, kSides});
+    Tensor base_kernel(base.span(), DType::BF16, {hidden, kTaps, kSides});
 
     for (int width = min_width; width <= max_width; ++width) {
         for (std::int32_t batch_size = min_batch; batch_size <= max_batch; ++batch_size) {
             const std::int32_t cols = width * batch_size;
             Tensor x(input.span(), DType::BF16, {input_rows, width, batch_size});
-            Tensor finish_delta(delta.span(), DType::BF16, {kGroups, kTaps, width, batch_size});
-            Tensor residual_view(residual.span(), DType::BF16, {kHidden, width, batch_size});
-            const double flops = 2.0 * static_cast<double>(kHidden) * input_rows * cols;
+            Tensor finish_delta(delta.span(), DType::BF16, {groups, kTaps, width, batch_size});
+            Tensor residual_view(residual.span(), DType::BF16, {hidden, width, batch_size});
+            const double flops = 2.0 * static_cast<double>(hidden) * input_rows * cols;
             const double bytes = static_cast<double>(packed.model_weight_bytes()) +
                                  2.0 * static_cast<double>(input_rows) * cols +
-                                 2.0 * static_cast<double>(kHidden) * kTaps * kSides +
-                                 2.0 * static_cast<double>(kGroups) * kTaps * cols +
-                                 4.0 * static_cast<double>(kHidden) * cols;
+                                 2.0 * static_cast<double>(hidden) * kTaps * kSides +
+                                 2.0 * static_cast<double>(groups) * kTaps * cols +
+                                 4.0 * static_cast<double>(hidden) * cols;
             const auto measure = [&](auto&& launch) {
                 TimedGraph graph;
                 workspace.reset();
@@ -155,10 +157,12 @@ int main(int argc, char** argv) {
         const auto cuda = ninfer::bench::device_context().execution_view(stream);
         std::printf("C,W,B,T,median_us,min_us,p95_us,effective_tflops,effective_gbs,"
                     "graph_nodes,workspace_bytes\n");
-        for (const std::int32_t input_rows : std::array<std::int32_t, 2>{4096, 17408}) {
-            if (options.input_rows != 0 && input_rows != options.input_rows) { continue; }
-            run_profile(input_rows, options, flush, cuda);
-        }
+        if (options.input_rows != 0)
+            run_profile(options.input_rows, options, flush, cuda);
+        else
+            for (const int input_rows :
+                 options.hidden == 2048 ? std::array{2048, 6144} : std::array{4096, 17408})
+                run_profile(input_rows, options, flush, cuda);
         CUDA_CHECK(cudaStreamDestroy(stream));
         return 0;
     } catch (const std::exception& error) {

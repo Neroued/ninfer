@@ -13,7 +13,7 @@ Plan select_plan(PrepareGeometry geometry, int width, int batch) {
     const int columns        = width * batch;
     const auto inverse_bytes = std::size_t(columns) * sizeof(float);
 #if NINFER_TARGET_SPARK
-    if (geometry.hidden == 4096) {
+    if (geometry.hidden == 4096 || geometry.hidden == 2048) {
         const auto bytes = std::size_t(geometry.hidden) * columns * sizeof(std::uint16_t);
         return {{}, 0, bytes + inverse_bytes, bytes, true};
     }

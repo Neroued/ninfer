@@ -1,4 +1,5 @@
 #include "ops/softmax_attention/sliding_window/plan.h"
+#include "core/platform.h"
 
 #include <algorithm>
 #include <limits>
@@ -72,13 +73,13 @@ select_causal_sliding_window_attention_plan(AttentionHeadGeometry geometry, std:
             "causal_sliding_window_attention: unsupported head/window profile");
     validate_extent(bucket, batch, tokens, "causal_sliding_window_attention");
 
-    // On SM120a, 16-key tiles shorten the work per split for thin query blocks.
+    // 16-key tiles shorten the work per split for thin query blocks.
     // At B=1, T=8 they also expose two query CTAs per KV head. The larger tile
     // reuses each K/V load across more query rows at higher batch and query widths.
     const bool narrow_keys =
         (tokens <= 2 && batch <= 16) || (tokens <= 4 && batch <= 8) || (tokens == 8 && batch == 1);
-    const int key_block    = narrow_keys ? 16 : 32;
-    const int reduce_warps = batch <= 2 || (batch <= 8 && tokens <= 4) ? 1 : 4;
+    int key_block    = narrow_keys ? 16 : 32;
+    int reduce_warps = batch <= 2 || (batch <= 8 && tokens <= 4) ? 1 : 4;
     int splits;
     if (batch == 1)
         splits = tokens <= 4 ? 48 : 32;
@@ -94,6 +95,16 @@ select_causal_sliding_window_attention_plan(AttentionHeadGeometry geometry, std:
         const int target = tokens <= 8 ? 128 : 64;
         splits           = std::max(2, 1 + (target - 1) / batch);
     }
+#if NINFER_TARGET_SPARK
+    // One query tile per KV head. Use one to two waves for thin/high-batch
+    // and medium-width blocks. Wider blocks retain more splits for a full ring.
+    if ((tokens <= 4 && batch > 16) || (tokens > 4 && tokens <= 8)) {
+        key_block             = 32;
+        reduce_warps          = batch <= 2 ? 1 : 4;
+        const int target_ctas = tokens <= 4 ? 96 : 48;
+        splits                = std::max(2, int(1 + (target_ctas - 1) / (2LL * batch)));
+    }
+#endif
     return {{geometry, tokens, reduce_warps, splits, std::numeric_limits<std::int32_t>::max(),
              static_cast<int>(window)},
             key_block};

@@ -10,13 +10,15 @@ compile_commands.json
 CMakeUserPresets.json
 .cache/
 
-# CUDA / profiling artifacts
+# Profiling and benchmark output
 *.nsys-rep
 *.ncu-rep
 *.qdrep
 *.sqlite
+profiles/
+/bench/**/*.csv
 
-# Python tooling
+# Python
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -24,7 +26,7 @@ __pycache__/
 venv/
 *.egg-info/
 
-# Weight artifacts (large; produced by offline tooling)
+# Weight artifacts
 *.qus
 *.bin
 *.safetensors
@@ -34,7 +36,7 @@ venv/
 /models/
 out/
 
-# Local workspace and transient runtime output
+# Local workspace and run output
 /.agent-tmp/
 /.local/
 /temp/
@@ -47,24 +49,14 @@ out/
 *.tmp
 /core
 /core.*
+/eval/runs/
+/eval/server-logs/
 
-# Measurement raw corpora & intermediates (large; produced by offline tooling).
-# The small final frequency stats under fixtures/ranking/ ARE tracked; the rest is ignored.
-tools/freq_corpus/fixtures/*
-!tools/freq_corpus/fixtures/ranking/
-
-# Editor / OS
+# Editor and local settings
 .vscode/
 .idea/
 *.swp
 .DS_Store
-profiles/
 .chatgpt/
-
-# Claude Code personal/local settings (may contain API tokens)
 .claude/settings.local.json
-
-# Local startup configuration; retain the reference and deployment examples.
 *.toml
-!/ninfer.example.toml
-!/examples/configs/*.toml

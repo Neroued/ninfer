@@ -1,0 +1,13 @@
+#pragma once
+
+#include <string_view>
+
+namespace ninfer {
+
+struct TargetTraits {
+  static constexpr std::string_view kTargetName = "@NINFER_TARGET@";
+  static constexpr bool kSharedPhysicalMemory = @NINFER_TRAIT_SHARED_PHYS_MEM@;
+  static constexpr bool kSupportsHostOffload = @NINFER_TRAIT_HOST_OFFLOAD@;
+};
+
+}  // namespace ninfer

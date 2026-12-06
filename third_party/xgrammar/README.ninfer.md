@@ -24,8 +24,8 @@ are rebuilt on deserialization and charged to the compiled grammar's cache budge
 General schema conjunction reduction and source diagnostics belong to NInfer's text adapter.
 Positional arrays preserve optional prefix positions and impossible-position length caps.
 Bounded numbers use decimal interval compilation and the product JSON serializer's binary64
-round-trip boundaries, with a separate exact int64 path. The numeric adapter shares the
-repository's nlohmann JSON dependency for this contract.
+round-trip boundaries, with a separate exact int64 path. The numeric adapter uses yyjson
+for this contract.
 Regex and schema patterns share character/escape normalization with explicit full/search matching;
 regex hexadecimal escapes consume exactly two digits. Product constraints reject unsupported
 escapes and anchor positions before grammar conversion.

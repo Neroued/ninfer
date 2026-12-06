@@ -3,7 +3,7 @@
 #include "grammar_builder.h"
 #include "grammar_functor.h"
 #include "json_schema_converter.h"
-#include <nlohmann/json.hpp>
+#include <yyjson.h>
 
 #include <algorithm>
 #include <bit>
@@ -356,7 +356,12 @@ DecimalNumber DecimalNumber::Exact(double value) {
 
 DecimalNumber DecimalNumber::Published(double value) {
   if (!std::isfinite(value)) throw std::invalid_argument("number must be finite");
-  return Parse(nlohmann::ordered_json(value).dump());
+  yyjson_mut_val number{};
+  yyjson_mut_set_real(&number, value);
+  char text[40];  // Minimum buffer size required by yyjson for a floating-point value.
+  const char* end = yyjson_mut_write_number(&number, text);
+  if (end == nullptr) throw std::logic_error("cannot serialize finite JSON number");
+  return Parse(std::string_view(text, end));
 }
 
 std::string DecimalNumber::Text() const {

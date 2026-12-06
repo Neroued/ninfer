@@ -40,4 +40,4 @@ target_include_directories(ninfer_xgrammar SYSTEM
 target_compile_definitions(ninfer_xgrammar PRIVATE
   XGRAMMAR_ENABLE_CPPTRACE=0
   XGRAMMAR_ENABLE_INTERNAL_CHECK=0)
-target_link_libraries(ninfer_xgrammar PRIVATE Threads::Threads ninfer::json)
+target_link_libraries(ninfer_xgrammar PRIVATE Threads::Threads ninfer_yyjson)

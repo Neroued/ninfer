@@ -1,0 +1,29 @@
+find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(HWLOC REQUIRED IMPORTED_TARGET hwloc>=2.5)
+pkg_check_modules(URING IMPORTED_TARGET liburing>=2.5)
+if(URING_FOUND)
+  set(NINFER_HAS_LIBURING 1)
+else()
+  set(NINFER_HAS_LIBURING 0)
+endif()
+
+add_library(ninfer_yyjson STATIC "${PROJECT_SOURCE_DIR}/third_party/yyjson/yyjson.c")
+target_include_directories(ninfer_yyjson PUBLIC "${PROJECT_SOURCE_DIR}/third_party/yyjson")
+
+add_library(ninfer::doctest INTERFACE IMPORTED GLOBAL)
+target_include_directories(ninfer::doctest SYSTEM INTERFACE
+  "${PROJECT_SOURCE_DIR}/third_party/doctest")
+
+add_library(ninfer::xxhash INTERFACE IMPORTED GLOBAL)
+target_include_directories(ninfer::xxhash SYSTEM INTERFACE
+  "${PROJECT_SOURCE_DIR}/third_party/xxhash")
+target_compile_definitions(ninfer::xxhash INTERFACE XXH_INLINE_ALL)
+
+add_library(ninfer::toml INTERFACE IMPORTED GLOBAL)
+target_include_directories(ninfer::toml SYSTEM INTERFACE
+  "${PROJECT_SOURCE_DIR}/third_party/tomlplusplus")
+
+add_subdirectory(third_party/spdlog EXCLUDE_FROM_ALL)
+add_custom_target(spdlog DEPENDS ninfer_third_party_spdlog)
+add_subdirectory(third_party/xgrammar EXCLUDE_FROM_ALL)

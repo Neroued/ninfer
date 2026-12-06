@@ -1,0 +1,73 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "cpu-only-debug",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "NINFER_TARGET": "cpu-only",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "cpu-only-release",
+      "inherits": "cpu-only-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "cpu-only-asan",
+      "inherits": "cpu-only-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "cpu-only-debug",
+      "configurePreset": "cpu-only-debug"
+    },
+    {
+      "name": "cpu-only-release",
+      "configurePreset": "cpu-only-release"
+    },
+    {
+      "name": "cpu-only-asan",
+      "configurePreset": "cpu-only-asan"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "cpu-only-debug",
+      "configurePreset": "cpu-only-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cpu-only-release",
+      "configurePreset": "cpu-only-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cpu-only-asan",
+      "configurePreset": "cpu-only-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

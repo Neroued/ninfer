@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/common/frontend/resources.h"
+#include "models/common/qwen/frontend/chat_protocol.h"
 
 #include <memory>
 #include <optional>
@@ -10,6 +11,8 @@ namespace ninfer::models::qwen {
 
 inline constexpr std::size_t kPreparedVisionPatchFeatures = 3ULL * 2ULL * 16ULL * 16ULL;
 inline constexpr std::uint64_t kRawPatchesPerVisionToken  = 4;
+// Each frame span contains at least one embedding token and its two control wrappers.
+inline constexpr std::uint32_t kMinimumMediaSpanTokens = 3;
 // Aggregate prompt capacity and one-item execution capacity are intentionally distinct. Multiple
 // media items are retained by one prepared prompt but pass through the Vision tower sequentially.
 inline constexpr std::uint64_t kMaximumPromptVisionTokens = 32'768;
@@ -46,6 +49,7 @@ struct FrontendResources {
     std::string_view preprocessor_config_json;
     std::string_view video_preprocessor_config_json;
     std::optional<frontend::ProcessorOptions> processor;
+    frontend::ChatProtocol protocol = frontend::ChatProtocol::Legacy;
 };
 
 struct MediaGeometry {
@@ -57,9 +61,14 @@ struct MediaGeometry {
 frontend::ProcessorOptions parse_processor_options(std::string_view image_json,
                                                    std::string_view video_json);
 
-void prepare_control_tokens(models::frontend::TextResources&);
+void prepare_control_tokens(models::frontend::TextResources&,
+                            frontend::ChatProtocol protocol = frontend::ChatProtocol::Legacy);
 
 void parse_resources(FrontendResources& resources, std::uint32_t embedding_rows,
                      std::optional<MediaGeometry> vision);
+
+void validate_tokenizer_config(std::string_view tokenizer_config_json);
+
+[[nodiscard]] ModelSamplingDefaults default_sampling_defaults(const FrontendResources& resources);
 
 } // namespace ninfer::models::qwen

@@ -169,15 +169,18 @@ SessionImpl::score_branches(std::span<const BranchScoreRow> rows, const Preparat
     check();
     // Use the same content/geometry/mRoPE proof as ordinary image prefix reuse. Retain
     // only compact identity metadata, never the encoded image or its patch payload.
-    if (!reuse_prefix ||
-        (branches &&
-         (branches->has_picture != bool(picture) ||
-          (picture && (branches->picture.size() != picture->token_ids.size() ||
-                       !branches->picture.matches(*picture, picture->token_ids.size()))))))
-        (void)release_branch_cache();
+    std::vector<context::MediaIdentityView> media;
+    context::InputIdentityView identity;
+    bool same_picture = !branches || !branches->picture;
+    if (picture) {
+        media        = prompt_media_identity(*picture);
+        identity     = prompt_identity(*picture, context::TokenView(picture->token_ids), media);
+        same_picture = branches && branches->picture &&
+                       branches->picture.frontier() == identity.size() &&
+                       prefixes.matches(branches->picture.id(), identity);
+    }
+    if (!reuse_prefix || !same_picture) (void)release_branch_cache();
     if (!branches) branches = std::make_unique<BranchCache>();
-    branches->has_picture = bool(picture);
-    if (picture) branches->picture.assign(*picture);
     std::shared_ptr<const qwen::VisionExecutionInput> visual;
     if (picture) {
         if (!vision_enabled || !plan.profile->config.vision || !plan.vision_max_features)
@@ -437,7 +440,16 @@ SessionImpl::score_branches(std::span<const BranchScoreRow> rows, const Preparat
                 for (auto* trunk : trunks) release(trunk);
                 begin = end;
             }
-            if (!root_tokens.empty()) {
+            if (picture && !root_tokens.empty() && !branches->picture) {
+                // Isolate overlay endpoints from generation's searchable prefix domains.
+                // If metadata is full, return the scores and retire the uncacheable root.
+                try {
+                    constexpr std::uint32_t decision_domain = UINT32_MAX;
+                    branches->picture                       = prefixes.prepare(
+                        decision_domain, identity, static_cast<std::uint32_t>(identity.size()));
+                } catch (const context::MetadataExhausted&) {}
+            }
+            if (!root_tokens.empty() && (!picture || branches->picture)) {
                 context::ContextTransaction transaction(directory);
                 text_kv_histories->deactivate(root->history.handle(), transaction);
                 settle_branch_context(transaction);

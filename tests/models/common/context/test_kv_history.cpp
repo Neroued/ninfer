@@ -5,9 +5,9 @@
 #include "models/common/context/physical_reclaim.h"
 #include "models/common/context/snapshot.h"
 #include "models/common/context/transfer.h"
-#include "models/common/qwen/recovery_store.h"
+#include "models/common/context/recovery_store.h"
 #include "models/qwen3_5/session/internal.h"
-#include "models/qwen4_exp/session/internal.h"
+#include "models/qwen4/session/internal.h"
 
 #include <array>
 #include <atomic>
@@ -803,17 +803,19 @@ void mixed_snapshot(DeviceContext& device) {
         std::array<std::int32_t, 3> tail_ids;
     };
 
-    using Snapshot = context::ContextSnapshot<Metadata, std::vector<std::int32_t>>;
+    context::MetadataBudget identity_budget(1 << 20);
+    context::PrefixStore identities(identity_budget);
+    const std::vector<ninfer::TokenId> input{0, 1, 2, 3, 4, 5, 6};
+    using Snapshot = context::ContextSnapshot<Metadata>;
     context::MetadataBudget checkpoint_budget(
         context::CheckpointStore<Snapshot>::metadata_bytes(3));
     context::CheckpointStore<Snapshot> checkpoints(3, checkpoint_budget);
     const auto point = checkpoints.reserve().value();
     std::vector<context::HistoryPrefix> prefixes;
     prefixes.push_back(f.histories->retain_prefix(owner.handle(), 7));
-    checkpoints.publish(point,
-                        Snapshot(states, {image, {7, raw_ids}}, std::move(prefixes),
-                                 std::make_shared<const std::vector<std::int32_t>>(
-                                     std::initializer_list<std::int32_t>{0, 1, 2, 3, 4, 5, 6})));
+    checkpoints.publish(point, Snapshot(states, {image, {7, raw_ids}}, std::move(prefixes),
+                                        identities.prepare(0, {.tokens = context::TokenView(input)},
+                                                           input.size())));
     const auto alias = checkpoints.reserve().value();
     checkpoints.publish(alias, checkpoints.at(point));
     auto lease = checkpoints.lease(point);
@@ -851,7 +853,8 @@ void mixed_snapshot(DeviceContext& device) {
                           cudaMemcpyDeviceToHost));
     expect(observed_ids == raw_ids && observed_state == state_values &&
                checkpoints.at(point).continuation().metadata.frontier == 7 &&
-               checkpoints.at(point).identity() == std::vector<std::int32_t>({0, 1, 2, 3, 4, 5, 6}),
+               identities.matches(checkpoints.at(point).input_prefix().id(),
+                                  {.tokens = context::TokenView(input)}),
            "snapshot restoration mismatched fixed state, indexer tail or identity");
     lease.reset();
     const auto epoch   = states.content_epoch(image);
@@ -880,13 +883,16 @@ void mixed_snapshot(DeviceContext& device) {
 template <bool four>
 void qwen_reclaim_facts(DeviceContext& device) {
     namespace q35  = models::qwen3_5;
-    namespace q4   = models::qwen4_exp;
+    namespace q4   = models::qwen4;
     namespace qwen = models::qwen;
     using Store    = std::conditional_t<four, q4::detail::Checkpoints, q35::detail::Checkpoints>;
+    using Snapshot = std::conditional_t<four, q4::detail::Snapshot, q35::detail::Snapshot>;
     Fixture f(device, 32, 4, {.planes = {{DType::BF16, 8, 2, 256}}}, 2);
     auto main_owner = f.create(200, 0, 0), backend_owner = f.create(64, 0, 1);
     auto& states = f.directory->states();
     std::vector<context::StateId> images;
+    context::MetadataBudget identity_budget(4 << 20);
+    context::PrefixStore identities(identity_budget);
     context::MetadataBudget checkpoint_budget(Store::metadata_bytes(32));
     Store store(32, checkpoint_budget);
     const auto add = [&](std::vector<TokenId> tokens, std::uint32_t domain = 0,
@@ -908,31 +914,27 @@ void qwen_reclaim_facts(DeviceContext& device) {
         for (unsigned axis = 0; axis < 3; ++axis)
             for (unsigned i = 0; i < frontier; ++i)
                 prompt.positions[axis * frontier + i] = i + position_offset;
+        context::InputIdentityView input{.tokens = context::TokenView(tokens),
+                                         .types  = prompt.token_types};
+        for (std::uint32_t axis = 0; axis < 3; ++axis)
+            input.positions[axis] =
+                std::span<const std::int32_t>(prompt.positions).subspan(axis * frontier, frontier);
+        auto identity     = identities.prepare(domain, input, frontier);
         const auto handle = *store.reserve();
         if constexpr (four) {
-            auto identity    = std::make_shared<q4::detail::Identity>();
-            identity->tokens = std::move(tokens);
-            identity->tag    = domain;
-            identity->positions.assign(prompt);
-            identity->digests.assign(prompt);
             store.publish(handle,
                           {q4::detail::Snapshot(
                                states, {*image, {.main_frontier = frontier, .mtp_frontier = 64}},
                                std::move(prefixes), std::move(identity)),
                            runtime::CheckpointRole::SharedPrefix});
         } else {
-            auto identity    = std::make_shared<q35::detail::PreparedCaptureBacking>();
-            identity->ledger = std::move(tokens);
-            identity->prefix_identity.assign(prompt);
-            identity->digests.assign(prompt);
             store.publish(handle, {q35::detail::Snapshot(states,
                                                          {*image,
                                                           {.execution_frontier = frontier,
                                                            .text_kv_valid      = frontier,
                                                            .backend_kv_valid   = 64}},
                                                          std::move(prefixes), std::move(identity)),
-                                   runtime::CheckpointRole::SharedPrefix,
-                                   {.identity_tag = domain}});
+                                   runtime::CheckpointRole::SharedPrefix});
         }
         return handle;
     };
@@ -953,7 +955,7 @@ void qwen_reclaim_facts(DeviceContext& device) {
     const std::array removed{root, left, right};
     const std::array kept{kept_left, kept_right};
     context::RecoveryIndex index(f.directory->metadata_budget());
-    index.synchronize(qwen::RecoveryStoreView{store});
+    index.synchronize(context::RecoveryStoreView{store, identities});
     auto evaluation = index.evaluate(kept);
     expect(evaluation.loss(removed) == 200 && !evaluation.prefix(domain, left) &&
                !evaluation.prefix(position, left),
@@ -1009,11 +1011,58 @@ void qwen_reclaim_facts(DeviceContext& device) {
            "external snapshot holders were lost or backend frontiers were replaced with Main");
     // Release the independent snapshot without retaining a replacement copy.
     { auto temporary = std::move(external); }
-    auto full = counts(release(facts()));
+    const auto full_set = release(facts());
+    auto full           = counts(full_set);
     expect(full == std::array<std::size_t, 4>{7, 4, 1, 5},
            "Native holder inventory double-counted aliases or omitted a pool");
+    const auto direct_full = context::checkpoint_release_set(store, *f.directory, pools, all);
+    expect(direct_full && *direct_full == full_set,
+           "direct checkpoint_release_set diverged from PhysicalReclaim on full set");
+    const auto direct_empty = context::checkpoint_release_set(store, *f.directory, pools, {});
+    expect(direct_empty && direct_empty->empty(),
+           "direct checkpoint_release_set did not return empty on empty input");
+    const std::array dup_subset{left, left, kept_left};
+    const auto subset_facts = context::PhysicalReclaim(store, *f.directory, pools, dup_subset, {});
+    auto subset_sel         = subset_facts.inventory->select();
+    auto subset_probe       = subset_sel.probe(dup_subset);
+    const auto direct_sub   = context::checkpoint_release_set(store, *f.directory, pools, dup_subset);
+    expect(direct_sub && *direct_sub == subset_sel.released(),
+           "direct checkpoint_release_set diverged from PhysicalReclaim on subset");
+    for (auto page : main_pages) {
+        expect(f.pages->has_rank(page, 0) && !f.pages->has_rank(page, 9),
+               "PageDirectory::has_rank did not match page parts");
+        const auto dev_rec = f.pages->record(page, context::ContextMemory::Device, 0);
+        const auto recs    = f.pages->records(page, context::ContextMemory::Device);
+        expect(dev_rec.has_value() == !recs.empty() && (!dev_rec || *dev_rec == recs.front()),
+               "PageDirectory::record diverged from PageDirectory::records");
+    }
+    const auto removed_dev = full_set.replicas(context::ContextMemory::Device);
+    const context::RecordReleaseLookup removed_lookup(removed_dev.records);
+    expect(store.at(left).snapshot.restore_requirements(*f.directory, removed_dev) ==
+               store.at(left).snapshot.restore_requirements(*f.directory, removed_lookup),
+           "restore_requirements diverged between ContextReleaseSet and RecordReleaseLookup");
+    std::vector<const Snapshot*> all_snaps;
+    for (auto h : all) all_snaps.push_back(&store.at(h).snapshot);
+    const auto batched_restores =
+        context::batch_restore_requirements(*f.directory, all_snaps, removed_lookup);
+    expect(batched_restores.size() == all.size(), "batch_restore_requirements size mismatch");
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        expect(batched_restores[i] ==
+                   store.at(all[i]).snapshot.restore_requirements(*f.directory, removed_dev),
+               "batch_restore_requirements diverged from per-snapshot restore_requirements");
+        for (const auto& prefix : store.at(all[i]).snapshot.prefixes()) {
+            const auto& histories = f.directory->pool(prefix.history().pool_id).histories();
+            expect(context::history_tail_requirements(histories, prefix) ==
+                       context::history_tail_requirements(
+                           histories,
+                           histories.binding_demand(&prefix, prefix.frontier(), prefix.frontier())),
+                   "history_tail_requirements(prefix) diverged from binding_demand");
+        }
+    }
     {
         auto lease = store.lease(root);
+        expect(!context::checkpoint_release_set(store, *f.directory, pools, all).has_value(),
+               "direct checkpoint_release_set accepted a leased checkpoint");
         expect(counts(release(facts()))[1] == 2 && counts(release(facts()))[2] == 0,
                "checkpoint reader did not veto its physical cohorts");
     }
@@ -1080,9 +1129,13 @@ void request_and_cache_usage(DeviceContext& device) {
     const auto image = states.reserve_destination().value();
     states.complete_initialization(image);
     states.freeze(image);
-    using Snapshot = context::ContextSnapshot<int, int>;
+    context::MetadataBudget identity_budget(1 << 20);
+    context::PrefixStore identities(identity_budget);
+    const std::vector<ninfer::TokenId> input{1};
+    using Snapshot = context::ContextSnapshot<int>;
     {
-        Snapshot checkpoint(states, {image, 0}, {cache}, std::make_shared<const int>(1));
+        Snapshot checkpoint(states, {image, 0}, {cache},
+                            identities.prepare(0, {.tokens = context::TokenView(input)}, 1));
         auto paused = checkpoint;
         paused.set_use(context::ContextUse::Request);
         check(ContextMemoryDomain::Device, 4, 0);

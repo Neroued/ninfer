@@ -147,6 +147,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=8192,
         help="per-request output budget for decode-saturation (default: 8192)",
     )
+    parser.add_argument(
+        "--saturation-messages",
+        type=Path,
+        default=None,
+        help="override messages JSON file used by decode-saturation",
+    )
     corpus.add_launch_arguments(parser)
     parser.add_argument(
         "--output", type=Path, required=True, help="benchmark output directory"
@@ -204,7 +210,9 @@ def build_points(
                             speculative_backend=backend,
                             draft_tokens=draft_tokens,
                             proposal_head=(
-                                args.proposal_head if draft_tokens else "full"
+                                "full"
+                                if (not draft_tokens or backend == "dspark")
+                                else args.proposal_head
                             ),
                             sampling_mode=args.sampling,
                             kv_dtype=args.kv_dtype,
@@ -361,6 +369,8 @@ def validate_server_start(
         "speculative_draft_window": point.draft_tokens,
         "proposal_head": point.proposal_head,
     }
+    if args.swa_kv_dtype is not None:
+        expected["swa_kv_cache"] = args.swa_kv_dtype
     actual = {name: engine.get(name) for name in expected}
     if actual != expected:
         raise corpus.CampaignError(
@@ -1307,6 +1317,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     validate_args(args)
     artifacts = corpus.parse_artifacts(args.artifact)
     fixtures = corpus.load_fixtures(args.thinking)
+    if args.saturation_messages is not None:
+        msg_path = args.saturation_messages.expanduser().resolve()
+        try:
+            custom_messages = json.loads(msg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise corpus.CampaignError(
+                f"failed to load --saturation-messages {msg_path}: {exc}"
+            ) from exc
+        if not isinstance(custom_messages, list) or not custom_messages:
+            raise corpus.CampaignError(
+                f"--saturation-messages must be a non-empty JSON list: {msg_path}"
+            )
+        fixtures[SATURATION_FIXTURE] = dataclasses.replace(
+            fixtures[SATURATION_FIXTURE],
+            name=msg_path.stem,
+            messages=custom_messages,
+        )
     points = build_points(artifacts, args)
     output_dir = args.output.expanduser().resolve()
 

@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -2869,7 +2870,10 @@ int test_assistant_content_cache_boundary() {
     return failures;
 }
 
+
 } // namespace
+
+int test_qwen4_frontend();
 
 int main() {
     const FrontendResources owned = resources();
@@ -2929,5 +2933,6 @@ int main() {
     failures += test_media_auto_threads_respect_affinity();
     failures += test_invalid_media_classification();
     failures += test_disabled_vision();
+    failures += test_qwen4_frontend();
     return failures == 0 ? 0 : 1;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/common/qwen/frontend/tool_contract.h"
+#include "models/common/qwen/frontend/chat_protocol.h"
 #include "models/common/frontend/output_session.h"
 
 #include <memory>
@@ -20,7 +21,8 @@ struct ParsedToolCallOutput {
 
 [[nodiscard]] ParsedToolCallOutput
 parse_qwen_tool_call_output(const std::string& text, std::size_t max_tool_name_length,
-                            const ToolCallOutputContract& contract);
+                            const ToolCallOutputContract& contract,
+                            ChatProtocol protocol = ChatProtocol::Legacy);
 
 // Consumes committed model text exactly once. A recognized tool header commits the interpretation;
 // subsequent model-format errors are request-local failures, never a retraction into ordinary text.
@@ -28,7 +30,8 @@ parse_qwen_tool_call_output(const std::string& text, std::size_t max_tool_name_l
 class ToolCallOutputDecoder final : public models::frontend::BodyDecoder {
 public:
     ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
-                          std::size_t max_tool_name_length, bool combined = false);
+                          std::size_t max_tool_name_length, bool combined = false,
+                          ChatProtocol protocol = ChatProtocol::Legacy);
     ~ToolCallOutputDecoder();
     ToolCallOutputDecoder(ToolCallOutputDecoder&&) noexcept;
     ToolCallOutputDecoder& operator=(ToolCallOutputDecoder&&) noexcept;

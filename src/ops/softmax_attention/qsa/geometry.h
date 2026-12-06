@@ -1,21 +1,58 @@
 #pragma once
+
 #include "core/platform.h"
 
+#include <array>
+#include <stdexcept>
+#include <utility>
+
 namespace ninfer::ops::detail::qsa {
-template <int KvHeads>
-struct HeadGeometry {
-    static_assert(KvHeads == 1 || KvHeads == 2 || KvHeads == 4);
-    static constexpr int query_heads = KvHeads == 1 ? 12 : 24;
-    static constexpr int ratio       = query_heads / KvHeads;
+
+struct HeadCounts {
+    int query, kv;
+    constexpr bool operator==(const HeadCounts&) const = default;
 };
 
-// Represented head geometries. Each Op admits only its implemented profiles.
-inline int registered_query_heads(int kv) {
-    if (kv == 1) return HeadGeometry<1>::query_heads;
-    if (kv == 2) return HeadGeometry<2>::query_heads;
+inline constexpr std::array kRegisteredHeadCounts{
+    HeadCounts{12, 1},
+    HeadCounts{24, 2},
 #if NINFER_TARGET_RTX5090
-    if (kv == 4) return HeadGeometry<4>::query_heads;
+    HeadCounts{24, 4},
+    HeadCounts{16, 2},
 #endif
-    return 0;
+};
+
+constexpr bool is_registered_head_geometry(HeadCounts heads) {
+    for (const auto registered : kRegisteredHeadCounts)
+        if (heads == registered) return true;
+    return false;
 }
+
+constexpr bool is_registered_kv_heads(int kv_heads) {
+    for (const auto registered : kRegisteredHeadCounts)
+        if (kv_heads == registered.kv) return true;
+    return false;
+}
+
+template <int QueryHeads, int KvHeads>
+struct HeadGeometry {
+    static_assert(QueryHeads > 0 && KvHeads > 0 && QueryHeads % KvHeads == 0);
+    static constexpr int query_heads = QueryHeads;
+    static constexpr int kv_heads    = KvHeads;
+    static constexpr int ratio       = QueryHeads / KvHeads;
+    static constexpr HeadCounts counts{QueryHeads, KvHeads};
+};
+
+template <class Launch>
+void dispatch_head_geometry(HeadCounts heads, const Launch& launch) {
+    const bool matched = [&]<std::size_t... I>(std::index_sequence<I...>) {
+        return ((heads == kRegisteredHeadCounts[I] &&
+                 (launch.template operator()<
+                      HeadGeometry<kRegisteredHeadCounts[I].query, kRegisteredHeadCounts[I].kv>>(),
+                  true)) ||
+                ...);
+    }(std::make_index_sequence<kRegisteredHeadCounts.size()>{});
+    if (!matched) throw std::invalid_argument("QSA: unsupported query/KV heads");
+}
+
 } // namespace ninfer::ops::detail::qsa

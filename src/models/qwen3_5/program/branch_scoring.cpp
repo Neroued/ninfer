@@ -118,12 +118,17 @@ void RankProgramImpl::initialize_branch(ComputeOperation& operation, const Branc
         arena = &b.work;
     }
     // Physical branch rows include masked columns; MoE planning uses only real tokens.
-    for (const auto& row : work.rows) inputs.active_tokens += row.tokens.size();
+    std::uint32_t visible = 1;
+    for (const auto& row : work.rows) {
+        const auto count = static_cast<std::uint32_t>(row.tokens.size());
+        inputs.active_tokens += count;
+        visible = std::max(visible, row.frontier + count);
+    }
     arena->reset();
     operation.text = std::make_unique<execution::TextRun>(
         execution::TextExecutionView{parameters, *arena, device.execution_view(), branches->cache,
                                      resources.state_images.linear(), resources.moe.get()},
-        std::move(inputs), update, ops::CausalAttentionExecutionEnvelope{1, capacity}, hidden);
+        std::move(inputs), update, ops::select_context_bucket(visible), hidden);
     operation.row_finished = operation.text->start();
 }
 

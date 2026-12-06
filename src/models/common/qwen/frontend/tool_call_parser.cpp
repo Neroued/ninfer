@@ -233,8 +233,8 @@ public:
     };
     using Codec = Contract::Encoding;
 
-    Impl(std::shared_ptr<const Contract> bound, std::size_t max_name)
-        : contract(std::move(bound)), max_name_length(max_name) {}
+    Impl(std::shared_ptr<const Contract> bound, std::size_t max_name, ChatProtocol protocol)
+        : contract(std::move(bound)), max_name_length(max_name), protocol(protocol) {}
 
     void content(std::string value) {
         const auto suppressed = std::min(prefix_bytes, value.size());
@@ -431,17 +431,19 @@ public:
         case State::Text: {
             const auto marker = input.find(kToolOpen);
             if (marker != std::string::npos) {
-                const auto before  = input.substr(0, marker);
-                const auto trimmed = rtrim_format_whitespace(before);
-                content(trimmed);
-                preamble = before.substr(trimmed.size());
+                const auto before = input.substr(0, marker);
+                auto visible = protocol == ChatProtocol::Legacy ? rtrim_format_whitespace(before)
+                                                                : std::string(before);
+                preamble     = before.substr(visible.size());
+                content(std::move(visible));
                 consume(marker);
                 diagnostic.marker_seen = true;
                 state                  = State::Header;
                 return true;
             }
             auto count = input.size() - suffix_prefix(input, kToolOpen);
-            while (count && is_format_whitespace(input[count - 1])) --count;
+            if (protocol == ChatProtocol::Legacy)
+                while (count && is_format_whitespace(input[count - 1])) --count;
             // Preserve split UTF-8 without blocking preceding complete codepoints.
             std::size_t complete = 0;
             while (complete < count) {
@@ -630,6 +632,7 @@ public:
 
     std::shared_ptr<const Contract> contract;
     std::size_t max_name_length;
+    ChatProtocol protocol;
     State state = State::Text;
     Codec codec = Codec::BufferedNormalize;
     std::string pending, preamble, parameter_name, buffered_value, value_tail;
@@ -649,8 +652,9 @@ public:
 };
 
 ToolCallOutputDecoder::ToolCallOutputDecoder(std::shared_ptr<const Contract> contract,
-                                             std::size_t max_tool_name_length, bool combined)
-    : impl_(std::make_unique<Impl>(std::move(contract), max_tool_name_length)) {
+                                             std::size_t max_tool_name_length, bool combined,
+                                             ChatProtocol protocol)
+    : impl_(std::make_unique<Impl>(std::move(contract), max_tool_name_length, protocol)) {
     impl_->combined = combined;
 }
 
@@ -715,8 +719,8 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
 }
 
 ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text, std::size_t max_name,
-                                                 const Contract& contract) {
-    ToolCallOutputDecoder decoder(std::make_shared<Contract>(contract), max_name);
+                                                 const Contract& contract, ChatProtocol protocol) {
+    ToolCallOutputDecoder decoder(std::make_shared<Contract>(contract), max_name, false, protocol);
     ParsedToolCallOutput result;
     const auto append = [&](const auto& events) {
         for (const auto& event : events)

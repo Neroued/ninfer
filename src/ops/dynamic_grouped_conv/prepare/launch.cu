@@ -31,6 +31,8 @@ __launch_bounds__(Tile<Rows, Columns>::threads, 1) __global__
     constexpr int threads         = Tile<Rows, Columns>::threads;
     constexpr int mmas            = Tile<Rows, Columns>::mmas;
     constexpr int tiles_per_split = Hidden / kBlockK / SplitK;
+    static_assert(CoefficientRows<Hidden> % Rows == 0);
+    static_assert(Hidden % (kBlockK * SplitK) == 0 && tiles_per_split >= kStages);
     __shared__ __align__(16) __nv_bfloat16 ws[kStages][Rows * kBlockK];
     __shared__ __align__(16) __nv_bfloat16 xs[kStages][Columns * kBlockK];
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, gid = lane / 4, lid = lane % 4;
@@ -223,7 +225,9 @@ void launch_profile(Plan plan, const NormSource& source, const Tensor& base,
 
 void launch(Plan plan, const NormSource& source, const Tensor& base, const Weight& projection,
             float* partials, Tensor& prepared, Tensor& finish, cudaStream_t stream) {
-    if (prepared.ne[0] == 4096)
+    if (prepared.ne[0] == 2048)
+        launch_profile<2048>(plan, source, base, projection, partials, prepared, finish, stream);
+    else if (prepared.ne[0] == 4096)
         launch_profile<4096>(plan, source, base, projection, partials, prepared, finish, stream);
     else
         launch_profile<5120>(plan, source, base, projection, partials, prepared, finish, stream);

@@ -58,7 +58,8 @@ Json template_context(std::string_view kwargs, const Json& special_tokens) {
 }
 
 Json parse_tool_history_arguments(std::string_view arguments, std::string_view name,
-                                  std::size_t message_index, std::size_t call_index) {
+                                  std::size_t message_index, std::size_t call_index,
+                                  bool allow_ordered_pairs) {
     if (arguments.empty()) return Json::object();
     const auto invalid = [&](std::string_view reason) {
         return std::invalid_argument("messages[" + std::to_string(message_index) + "].tool_calls[" +
@@ -73,8 +74,12 @@ Json parse_tool_history_arguments(std::string_view arguments, std::string_view n
     } catch (const Json::exception& error) {
         throw invalid("cannot be represented as JSON: " + std::string(error.what()));
     }
-    if (!value.is_object()) throw invalid("must contain a JSON object");
-    return value;
+    if (value.is_object()) return value;
+    if (allow_ordered_pairs && value.is_array() &&
+        std::ranges::all_of(value, [](const auto& item) { return item.is_object(); }))
+        return value;
+    throw invalid(allow_ordered_pairs ? "must contain an object or an array of objects"
+                                      : "must contain a JSON object");
 }
 
 void merge_template_option(Json& context, std::string_view key, const Json& value) {

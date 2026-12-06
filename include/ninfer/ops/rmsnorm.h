@@ -56,5 +56,4 @@ void silu_gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, 
  */
 void sigmoid_gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, float eps,
                            Tensor& out, CudaExecutionView execution);
-
 } // namespace ninfer::ops

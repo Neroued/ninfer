@@ -14,9 +14,9 @@ void require(bool condition, const char* reason) {
     if (!condition) throw std::invalid_argument(std::string(kOp) + ": " + reason);
 }
 
-void matrix(const Tensor& t, int rows, int columns) {
-    require(t.dtype == DType::BF16 && t.ne[0] == rows && t.ne[1] == columns && t.ne[2] == 1 &&
-                t.ne[3] == 1 && t.is_contiguous() && operand::aligned(t.data, 16),
+void matrix(const Tensor& t, int columns) {
+    require(t.dtype == DType::BF16 && t.ne[1] == columns && t.ne[2] == 1 && t.ne[3] == 1 &&
+                t.is_contiguous() && operand::aligned(t.data, 16),
             "invalid BF16 activation/output matrix");
 }
 
@@ -118,19 +118,19 @@ void validate_interval(std::int32_t first, std::int32_t last) {
 }
 
 void validate_operands(const Tensor& x, Weights weights, std::span<const Tensor> outputs,
-                       std::span<const int> segments, CudaExecutionView execution) {
+                       CudaExecutionView execution) {
     require(x.device == execution.device() && weights.first.device == execution.device() &&
                 (!weights.second || weights.second->device == execution.device()),
             "input and weights must belong to the execution device");
     validate_interval(x.ne[1], x.ne[1]);
-    matrix(x, weights.first.k, x.ne[1]);
+    require(x.ne[0] == weights.first.k, "invalid BF16 activation geometry");
+    matrix(x, x.ne[1]);
     validate_weight(weights.first);
     if (weights.second) validate_weight(*weights.second);
-    require(outputs.size() == segments.size(), "invalid output segment count");
     const auto input = operand::range(x.data, x.bytes(), kOp);
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         require(outputs[i].device == execution.device(), "output belongs to another device");
-        matrix(outputs[i], segments[i], x.ne[1]);
+        matrix(outputs[i], x.ne[1]);
         const auto out = operand::range(outputs[i].data, outputs[i].bytes(), kOp);
         operand::disjoint(out, input, kOp);
         disjoint_weights(out, weights);

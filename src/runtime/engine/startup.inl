@@ -2,6 +2,7 @@
 
 #include "runtime/engine/instance.h"
 #include "runtime/executor/local_executor.h"
+#include "runtime/executor/preparation.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/startup_memory.h"
 #include "artifact/reader.h"
@@ -21,12 +22,70 @@
 
 namespace ninfer::runtime::detail {
 
+inline bool preserves_context_capacity(const ContextCapacityResolution& narrow,
+                                       const ContextCapacityResolution& baseline) {
+    return keeps_context_capacity(narrow.device_bytes, baseline.device_bytes);
+}
+
+inline bool preserves_group_context_capacity(std::span<const ContextCapacityResolution> narrow,
+                                             std::span<const ContextCapacityResolution> baseline) {
+    return std::ranges::equal(narrow, baseline, preserves_context_capacity);
+}
+
+inline std::vector<ContextCapacityResolution>
+group_baseline_capacity_upper_bound(std::span<const RankPreparationReport> reports,
+                                    std::span<const RankMemoryBudget> budgets) {
+    std::vector<RankCapacityOffer> offers;
+    offers.reserve(reports.size());
+    std::optional<std::size_t> owner;
+    for (std::size_t rank = 0; rank < reports.size(); ++rank) {
+        const auto& report = reports[rank];
+        auto& offer       = offers.emplace_back(report.capacity);
+        offer.available_bytes += budgets[rank].graphs->rebuild_estimate_bytes;
+        if (report.control_owner) owner = rank;
+    }
+    const auto policy = ContextCapacityPolicy::automatic();
+    auto upper = resolve_group_context_capacity(policy, offers, owner);
+    if (!owner) return upper;
+
+    // Bound each rank independently. With the other non-owner ranks at their minimum,
+    // the metadata owner's rank order cannot understate a baseline rank's capacity.
+    auto minimum = offers;
+    for (std::size_t rank = 0; rank < offers.size(); ++rank) {
+        if (rank == *owner) continue;
+        auto& offer = minimum[rank];
+        offer.available_bytes = offer.plan.reservation_bytes(offer.plan.minimum_capacity());
+    }
+    for (std::size_t rank = 0; rank < offers.size(); ++rank) {
+        auto maximal = minimum;
+        maximal[rank] = offers[rank];
+        upper[rank] = resolve_group_context_capacity(policy, maximal, owner)[rank];
+    }
+    return upper;
+}
 
 template <class Plan>
 struct CalibratedPlan {
     Plan startup;
     GraphMemorySummary graph;
 };
+
+template <class Setup>
+auto replan(const Setup& setup, DeviceContext& device, const EngineOptions& options,
+            const typename Setup::ExecutionPlan& candidate, std::size_t offered,
+            std::size_t available_host) {
+    if constexpr (requires {
+                      setup.plan(device, options, candidate.placement, offered, available_host,
+                                 &candidate.preparation);
+                  })
+        return setup.plan(device, options, candidate.placement, offered, available_host,
+                          &candidate.preparation);
+    else if constexpr (requires { candidate.preparation.target_widths; })
+        return setup.plan(device, options, candidate.placement, offered, available_host,
+                          candidate.preparation.target_widths);
+    else
+        return setup.plan(device, options, candidate.placement, offered, available_host);
+}
 
 template <class Setup>
 std::optional<CalibratedPlan<typename Setup::ExecutionPlan>>
@@ -53,7 +112,7 @@ calibrate_plan(const Setup& setup, RankModelInstance<typename Setup::Types>& ins
         const auto available_host = budget.available_host(snapshot);
         if (graph_bytes > available) return std::nullopt;
         const auto offered = std::min(available - graph_bytes, maximum_runtime);
-        auto next = setup.plan(device, options, candidate.placement, offered, available_host);
+        auto next = replan(setup, device, options, candidate, offered, available_host);
         if (!next) return std::nullopt;
         const auto next_key = setup.graph_plan(probe_options, next->preparation);
         if (next_key == key) return CalibratedPlan{std::move(*next), graph};
@@ -65,8 +124,7 @@ calibrate_plan(const Setup& setup, RankModelInstance<typename Setup::Types>& ins
             auto high = offered;
             while (low < high) {
                 const auto middle = low + (high - low + 1) / 2;
-                auto trial =
-                    setup.plan(device, options, candidate.placement, middle, available_host);
+                auto trial = replan(setup, device, options, candidate, middle, available_host);
                 if (trial && setup.graph_plan(probe_options, trial->preparation) == key) {
                     low       = middle;
                     candidate = std::move(*trial);
@@ -147,9 +205,9 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
         const auto after_cleanup = device_memory_snapshot(device.device());
         const auto available     = budget.planning_available(after_cleanup);
         if (reserve > available) return std::nullopt;
-        auto candidate = setup.plan(device, options, startup.placement,
-                                    std::min(available - reserve, maximum_runtime),
-                                    budget.available_host(after_cleanup));
+        auto candidate = replan(setup, device, options, startup,
+                                std::min(available - reserve, maximum_runtime),
+                                budget.available_host(after_cleanup));
         if (!candidate) return std::nullopt;
         auto corrected = calibrate_plan(setup, instance, device, options, budget,
                                         std::move(*candidate), measured, maximum_runtime);
@@ -174,6 +232,68 @@ initialize_program(const Setup& setup, RankModelInstance<typename Setup::Types>&
                    const StartupMemoryBudget& budget, typename Setup::ExecutionPlan candidate) {
     std::vector<typename Setup::Calibration> measured;
     StartupPhaseScope phase(options.startup_observer, StartupPhase::TargetFinalize);
+    if constexpr (requires { setup.narrow_target_widths(options, candidate.placement); }) {
+        const auto widths = setup.narrow_target_widths(options, candidate.placement);
+        if (!widths.empty()) {
+            const auto calibrated_now = [&](auto plan) {
+                return calibrate_plan(setup, instance, device, options, budget, std::move(plan), measured);
+            };
+            const auto offer = [&] {
+                const auto snapshot = device_memory_snapshot(device.device());
+                return std::pair{budget.planning_available(snapshot), budget.available_host(snapshot)};
+            };
+            const auto [available, available_host] = offer();
+            std::optional<CalibratedPlan<typename Setup::ExecutionPlan>> narrow, baseline;
+            const auto calibrate_baseline = [&] {
+                const auto [offered, host] = offer();
+                auto plan = setup.plan(device, options, candidate.placement, offered, host);
+                return plan ? calibrated_now(std::move(*plan)) : decltype(baseline){};
+            };
+            try {
+                auto plan = setup.plan(device, options, candidate.placement, available, available_host,
+                                       widths);
+                if (plan) narrow = calibrated_now(std::move(*plan));
+            } catch (const DeviceAllocationError&) {
+            } catch (const ContextBudgetError&) {}
+            if (narrow) {
+                const auto [offered, host] = offer();
+                auto reference = setup.upper_context_bytes(device, options, narrow->startup, offered,
+                                                            host);
+                if (!keeps_context_capacity(narrow->startup.capacity.device_bytes, reference)) {
+                    baseline = calibrate_baseline();
+                    if (baseline) reference = baseline->startup.capacity.device_bytes;
+                    try {
+                        narrow = calibrated_now(std::move(narrow->startup));
+                    } catch (const DeviceAllocationError&) {
+                        narrow.reset();
+                    } catch (const ContextBudgetError&) {
+                        narrow.reset();
+                    }
+                }
+                if (narrow && keeps_context_capacity(narrow->startup.capacity.device_bytes, reference)) {
+                    try {
+                        auto trial = options;
+                        auto ready = prepare_program(setup, instance, prepared_session, memory, device,
+                                                     trial, budget, std::move(*narrow), measured);
+                        if (ready && keeps_context_capacity(ready->startup.capacity.device_bytes, reference)) {
+                            options = std::move(trial);
+                            phase.complete();
+                            return ready;
+                        }
+                    } catch (const DeviceAllocationError&) {
+                    } catch (const ContextBudgetError&) {}
+                    prepared_session.reset();
+                    instance.program.reset();
+                    device.synchronize();
+                }
+            }
+            if (!baseline) baseline = calibrate_baseline();
+            if (!baseline) return {};
+            phase.complete();
+            return prepare_program(setup, instance, prepared_session, memory, device, options,
+                                   budget, std::move(*baseline), measured);
+        }
+    }
     auto calibrated =
         calibrate_plan(setup, instance, device, options, budget, std::move(candidate), measured);
     if (!calibrated) return {};
@@ -215,7 +335,15 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
         const auto host_available = budget.available_host(snapshot);
         for (; selected < choices.size(); ++selected) {
             const auto& choice = choices[selected];
-            if (choice.device_bytes > available || choice.host_bytes > host_available) continue;
+            if (choice.device_bytes > available) continue;
+            if (choice.host_bytes > host_available) {
+                if constexpr (requires {
+                                  setup.check_host_weight_budget(options, choice.host_bytes,
+                                                                 host_available);
+                              })
+                    setup.check_host_weight_budget(options, choice.host_bytes, host_available);
+                continue;
+            }
             auto remaining = available - choice.device_bytes;
             if (snapshot.shared_physical_memory) {
                 if (choice.host_bytes > remaining) continue;
@@ -249,8 +377,15 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     summary.artifact_bytes_read = definition_stats.read_bytes;
     for (;;) {
         try {
-            auto model =
-                setup.materialize(device, choices[selected].placement, options.startup_observer);
+            auto model = [&] {
+                if constexpr (requires {
+                                  setup.materialize(device, *candidate, options.startup_observer);
+                              })
+                    return setup.materialize(device, *candidate, options.startup_observer);
+                else
+                    return setup.materialize(device, choices[selected].placement,
+                                             options.startup_observer);
+            }();
             device.synchronize();
             available_after_weights = device_memory_snapshot(device.device()).available_bytes();
             const auto& stats       = model->storage_stats();
@@ -303,6 +438,8 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     summary.host_object_count   = stats.host_object_count + definition_stats.host_object_count;
     summary.context_cost        = std::move(context_cost.summary);
     summary.cuda_sync_mode      = device.sync_mode();
+    if constexpr (requires { setup.describe_load(summary, *instance->model); })
+        setup.describe_load(summary, *instance->model);
     const auto& capacity        = memory.context_capacities.front();
     memory.rank_budgets.push_back(
         {.limit_bytes                       = memory.device_budget_bytes,

@@ -1,4 +1,6 @@
 #include "support.h"
+#include "../control/support.h"
+#include "ninfer/ops/gdn_input_conv.h"
 #include "ops/state_fixture.h"
 #include "core/weight.h"
 #include "cuda_fixture.h"
@@ -25,18 +27,7 @@ using namespace ninfer::test::input_projection;
 
 namespace {
 
-// The complete A16 Op includes BF16 output rounding, whose unit roundoff is 1/256.
-constexpr ReductionCriterion kGdnInputProjConvSnapshotA16Tolerance{3.15e-3, 4.0e-3, 1.0 / 256.0};
-// Q8 A16 includes BF16 weight reconstruction and, in the composed arithmetic
-// profile, BF16 projection storage before convolution. The FP64 oracle keeps
-// both intermediates ideal. Allow two BF16 unit roundoffs in L2 for the projection
-// and nonlinear output, with a finite gross cap; fused routes avoid the inner cast.
-constexpr ReductionCriterion kQ8GdnInputProjConvSnapshotA16Tolerance{2.0 / 256.0, 1.0 / 256.0,
-                                                                     2.0 / 256.0};
-constexpr ReductionCriterion kGdnInputProjConvSnapshotA4Tolerance{0.16, 4.0e-3, 0.16};
-constexpr ReductionCriterion kFp8GdnInputProjConvSnapshotA16Tolerance{1.0 / 256.0, 1.0 / 256.0,
-                                                                      2.0 / 256.0};
-constexpr ReductionCriterion kFp8GdnInputProjConvSnapshotA8Tolerance{0.04, 1.0 / 256.0, 0.06};
+using namespace ninfer::test::gdn_input_conv;
 
 constexpr std::int32_t kQueryRows = 2048;
 constexpr std::int32_t kKeyRows   = 2048;
@@ -288,7 +279,9 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
                      std::vector<std::int32_t> valid_columns, const std::vector<float>& conv_weight,
                      std::size_t workspace_bytes, const ReductionCriterion& criterion,
                      ProjectQkv&& project_qkv, ProjectZ&& project_z, Launch&& launch,
-                     int qk_rows = kQueryRows, bool graph = false, bool full_reference = false) {
+                     int qk_rows = kQueryRows, bool graph = false, bool full_reference = false,
+                     bool check_history_words = false, bool alias_last_snapshot = false,
+                     gdn_control::Fixture* ctrl = nullptr) {
     const std::int32_t channels          = qk_rows + qk_rows + value_rows;
     const std::int32_t aggregate_columns = width * batch;
     const std::int32_t slots             = aggregate_columns + batch;
@@ -304,7 +297,9 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
     for (std::int32_t batch_row = 0; batch_row < batch; ++batch_row) {
         snapshot_bases[static_cast<std::size_t>(batch_row)] = batch_row * width;
         initial_slots[static_cast<std::size_t>(batch_row)] =
-            batch_row == 0 ? 0 : aggregate_columns + batch_row;
+            alias_last_snapshot ? (batch_row + 1) * width - 1
+            : batch_row == 0    ? 0
+                                : aggregate_columns + batch_row;
         std::vector<float> initial(slot_stride);
         fill_uniform(initial, 1201U + static_cast<std::uint32_t>(batch_row), -0.05F, 0.05F);
         round_to_bf16(initial);
@@ -331,7 +326,7 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
     Tensor conv(device_conv_weight.span(), DType::BF16, {channels, 4});
     Tensor conv_state(state.span(), DType::BF16, {channels, 3, slots});
     RecordStateFixture history(conv_state, 2);
-    const bool source_aliases_snapshots = width == 4 && batch == 2;
+    const bool source_aliases_snapshots = (width == 4 && batch == 2) || alias_last_snapshot;
     auto initial_offsets                = history.record_offsets(initial_slots);
     if (source_aliases_snapshots)
         for (int row = 0; row < batch; ++row)
@@ -370,8 +365,9 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
         cudaGraphExec_t executable;
         cuda_synchronize();
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        const auto stream_execution = cuda_environment().context.execution_view(stream);
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-        invoke(cuda_environment().context.execution_view(stream));
+        invoke(stream_execution);
         CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
         CUDA_CHECK(cudaGraphInstantiate(&executable, captured, nullptr, nullptr, 0));
         CUDA_CHECK(cudaGraphLaunch(executable, stream));
@@ -398,6 +394,11 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
     }
 
     int failures                           = 0;
+    if (ctrl) {
+        ctrl->x = activation;
+        failures += gdn_control::verify_projection("update controls", *ctrl,
+                                                   gdn_control::projection_reference(*ctrl));
+    }
     const std::vector<double> query_values = query.values();
     const std::vector<double> key_values   = key.values();
     const std::vector<double> value_values = value.values();
@@ -425,6 +426,22 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
             slot_stride;
         const std::span<const std::uint16_t> initial_state(state_before.data() + initial_base,
                                                            slot_stride);
+        if (check_history_words) {
+            // Only the incoming column is newly rounded. Each of the first two
+            // history words comes verbatim from the prior history for this channel.
+            auto previous = initial_state;
+            for (int token = 0; token < valid_extent; ++token) {
+                const std::size_t slot = snapshot_bases[batch_row] + token;
+                const std::span<const std::uint16_t> next(state_after.data() + slot * slot_stride,
+                                                          slot_stride);
+                if (!std::equal(previous.begin() + channels, previous.end(), next.begin())) {
+                    std::cerr << label << ": publication did not preserve shifted history words\n";
+                    ++failures;
+                    break;
+                }
+                previous = next;
+            }
+        }
         const SnapshotOracle oracle = snapshot_oracle(
             value_rows, valid_extent, conv_weight, initial_state,
             [&](std::int32_t row, std::int32_t column) {
@@ -970,8 +987,9 @@ int run_fp8_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPol
 
 namespace ninfer::test::gdn_input_conv {
 int run_snapshot(Weights& weights, const SnapshotCase& c) {
-    const auto p      = weights.profile;
-    const int initial = c.initial < 0 ? c.width + 1 : c.initial;
+    const auto p                   = weights.profile;
+    const bool check_history_words = p.format == QType::FP8_E4M3FN_ROW_BF16 && p.hidden == 2048;
+    const int initial              = c.initial < 0 ? c.width + 1 : c.initial;
     if (!c.batch && p.qk_rows == 2048) {
         switch (p.format) {
         case QType::Q4_G64_FP16:
@@ -990,8 +1008,13 @@ int run_snapshot(Weights& weights, const SnapshotCase& c) {
     const int channels    = 2 * p.qk_rows + p.value_rows();
     const auto conv       = make_conv_weight(channels, c.conv_seed);
     const auto projection = weights.projection(c.policy);
-    const auto capacity   = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-        projection, c.batch ? c.batch : 1, c.width, c.width);
+    std::optional<gdn_control::Fixture> ctrl;
+    if (c.combined) ctrl.emplace(gdn_control::Profile{32, 2048}, gdn_control::Case{c.batch}, false);
+    const auto capacity = ctrl ? ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+                                     ops::projection_profile(projection),
+                                     ops::projection_profile(ctrl->weights.prepared), c.batch, 1, 1)
+                               : ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                                     projection, c.batch ? c.batch : 1, c.width, c.width);
     const auto criterion =
         p.format == QType::Q8_G32_FP16 ? kQ8GdnInputProjConvSnapshotA16Tolerance
         : p.format == QType::FP8_E4M3FN_ROW_BF16
@@ -1012,6 +1035,12 @@ int run_snapshot(Weights& weights, const SnapshotCase& c) {
         [&](const Tensor& x, const Tensor& conv, StateFieldView source, StateFieldView destination,
             Tensor& state, const Tensor& valid, const Tensor& bases, Tensor& q, Tensor& k,
             Tensor& v, Tensor& z, MemoryArena& arena, CudaExecutionView execution) {
+            if (ctrl)
+                return ops::gdn_input_proj_conv_control(x, projection, conv, source, destination,
+                                                        valid, {q, k, v, z},
+                                                        {ctrl->weights.prepared, ctrl->a_log_tensor,
+                                                         ctrl->dt_bias_tensor, ctrl->outputs},
+                                                        arena, execution);
             if (x.ne[1] == 1)
                 ops::gdn_input_proj_conv_update(x, projection, conv, source, destination, valid,
                                                 {q, k, v, z}, arena, execution);
@@ -1019,6 +1048,7 @@ int run_snapshot(Weights& weights, const SnapshotCase& c) {
                 ops::gdn_input_proj_conv_snapshot(x, projection, conv, {source, state, bases},
                                                   valid, {q, k, v, z}, arena, execution);
         },
-        p.qk_rows, c.graph, c.full_reference);
+        p.qk_rows, c.graph, c.full_reference, check_history_words, c.alias_last_snapshot,
+        ctrl ? &*ctrl : nullptr);
 }
 } // namespace ninfer::test::gdn_input_conv

@@ -10,6 +10,7 @@ namespace ninfer::ops::detail {
 void validate_route_profile(const RouteProfile& profile);
 void validate_expert_profile(const RoutedSwiGLUProfile& profile);
 void validate_shared_profile(const SwiGLUProfile& profile, int hidden);
+void validate_scaled_shared_profile(const SwiGLUProfile& shared, const RoutedSwiGLUProfile& routed);
 void validate_moe_profile(const MoeProfile& profile);
 void validate_interval(int first, int last);
 void validate_subset_kind(ExpertSubsetKind kind);

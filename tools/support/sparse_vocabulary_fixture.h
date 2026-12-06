@@ -1,6 +1,6 @@
 #pragma once
 #include "core/buffer.h"
-#include "ninfer/ops/vocabulary.h"
+#include "ninfer/ops/sampling.h"
 #include <algorithm>
 #include <bit>
 #include <climits>

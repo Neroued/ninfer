@@ -216,6 +216,10 @@ void check_layer(const StartupPatch& patch, EntryPoint entry, const std::filesys
         if (const auto& head = assignment(patch, Field::ProposalHead);
             head && std::get<std::string>(head->value) != "full")
             fail(Field::ProposalHead, "disabled speculative backend requires the full head");
+        if (const auto& policy = assignment(patch, Field::SpecLengthPolicy);
+            policy && !std::holds_alternative<DefaultValue>(policy->value))
+            fail(Field::SpecLengthPolicy,
+                 "disabled speculative backend requires default length policy");
     }
     if (entry != EntryPoint::Cli) return;
     if (assignment(patch, Field::Prompt) && assignment(patch, Field::Messages))
@@ -248,6 +252,7 @@ void merge_layer(StartupPatch& merged, StartupPatch layer, EntryPoint entry) {
         std::get<std::string>(backend->value) == "none") {
         assignment(merged, Field::DraftTokens)  = Assignment{std::uint64_t{0}, backend->source};
         assignment(merged, Field::ProposalHead) = Assignment{std::string("full"), backend->source};
+        assignment(merged, Field::SpecLengthPolicy) = Assignment{DefaultValue{}, backend->source};
     }
     if (entry == EntryPoint::Cli) {
         if (assignment(layer, Field::Prompt) || assignment(layer, Field::Messages)) {
@@ -380,6 +385,17 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::KvDtype:
             engine.kv_cache = kv_storage(string());
             break;
+        case Field::SwaKvDtype:
+            engine.swa_kv_cache = kv_storage(string());
+            break;
+        case Field::LinearStateDtype:
+            engine.linear_state_dtype = linear_state_dtype_from_option(string());
+            break;
+        case Field::PlePlacement:
+            engine.ple_placement = string() == "host"   ? PlePlacement::Host
+                                   : string() == "disk" ? PlePlacement::Disk
+                                                        : PlePlacement::Auto;
+            break;
         case Field::ContextCapacity:
             if (const auto* capacity = std::get_if<std::uint64_t>(&value)) {
                 engine.context_capacity = ContextCapacityPolicy::explicit_capacity(*capacity);
@@ -428,6 +444,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::ProposalHead:
             engine.speculative.proposal_head =
                 string() == "optimized" ? ProposalHead::Optimized : ProposalHead::Full;
+            break;
+        case Field::SpecLengthPolicy:
+            engine.speculative.length_policy = parse_speculative_length_policy(string());
             break;
         case Field::MediaCache:
             engine.media_cache_bytes = u64();
@@ -559,6 +578,10 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
     if (engine.artifact_path.empty())
         throw std::invalid_argument("model.path or a model artifact argument is required");
     if (applies_to(field_spec(Field::SpecBackend), entry)) {
+        if (engine.speculative.backend == SpeculativeBackend::DSpark &&
+            !assignment(merged, Field::DraftTokens)) {
+            engine.speculative.draft_tokens = 7;
+        }
         try {
             validate_speculative_cli_options(engine.speculative);
         } catch (const std::invalid_argument& error) {
@@ -588,7 +611,10 @@ LaunchOptions default_launch_options(EntryPoint entry) {
         options.engine.kv_cache = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
     }
     if (entry != EntryPoint::Serve) {
-        if (entry == EntryPoint::Cli) { options.engine.context_cache.enabled = false; }
+        if (entry == EntryPoint::Cli) {
+            options.engine.context_cache.enabled     = false;
+            options.engine.speculative.length_policy = SpeculativeLengthPolicy::Fixed;
+        }
         options.engine.context_cache.host_capacity_bytes = 0;
         options.generation.sampling.seed                 = 0;
     } else
@@ -644,7 +670,7 @@ std::string startup_usage_text(std::string_view executable, EntryPoint entry) {
                "diagnostics use stderr.\n";
     out << "\nCapacities: bytes or B/KiB/MiB/GiB; durations: milliseconds or ms/s.\n"
         << "Boolean options also accept --flag=true|false.\n"
-        << "Default prefill chunk: Qwen4Exp/CPU expert offload 4096, otherwise 1024.\n"
+        << "Default prefill chunk: Qwen4/GLM5Next/CPU expert offload 4096, otherwise 1024.\n"
         << "Context capacity defaults to auto; KV and State share each rank's Device budget.\n";
     if (applies_to(field_spec(Field::HostCapacity), entry))
         out << "Host context: CLI 0B; serve RTX 5090 8GiB + 8 StateImages, Spark 0B.\n";

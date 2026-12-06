@@ -13,8 +13,10 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -92,7 +94,7 @@ struct PhysicalReclaim {
                     !states.can_release_after_checkpoint_references(image.handle,
                                                                     image.holders.size()))
                     continue;
-                group.released.merge(directory.state_release(image.handle));
+                group.released.append(directory.state_release(image.handle));
             }
         }
 
@@ -190,19 +192,21 @@ struct PhysicalReclaim {
                     }
                 }
             }
+            std::vector<Group*> cohort_for_set(holder_sets.size(), nullptr);
+            for (std::size_t s = 0; s < holder_sets.size(); ++s) {
+                if (!permitted(holder_sets[s])) continue;
+                auto& group = cohorts[holder_sets[s]];
+                if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
+                cohort_for_set[s] = &group;
+            }
             for (std::uint32_t i = 0; i < owners.size(); ++i) {
                 const auto& entry = owners[i];
-                if (entry.holders == none || !permitted(holder_sets[entry.holders])) continue;
-                auto& group = cohorts[holder_sets[entry.holders]];
-                if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
+                if (entry.holders == none) continue;
+                auto* group = cohort_for_set[entry.holders];
+                if (!group) continue;
                 const bool released = i < releasable.size() && releasable[i];
-                group.pages[pool].push_back({entry.handle, entry.position, released});
-                if (released) {
-                    const auto facts = directory.page_release(entry.handle);
-                    group.released.records.insert(group.released.records.end(),
-                                                  facts.records.begin(), facts.records.end());
-                    group.released.pages.push_back(entry.handle);
-                }
+                group->pages[pool].push_back({entry.handle, entry.position, released});
+                if (released) directory.append_page_release(entry.handle, group->released);
             }
         }
         for (auto& [indices, group] : cohorts) {
@@ -217,5 +221,83 @@ struct PhysicalReclaim {
         }
     }
 };
+
+// Direct release proof for a specific checkpoint subset without building the full store inventory.
+template <class Store>
+std::optional<ContextReleaseSet> checkpoint_release_set(const Store& checkpoints,
+                                                        const ContextDirectory& directory,
+                                                        std::span<const ReclaimPool> pools,
+                                                        std::span<const CheckpointHandle> input) {
+    ContextReleaseSet result;
+    if (input.empty()) return result;
+
+    struct ImageOwners {
+        StateId image;
+        std::uint32_t references = 0;
+    };
+
+    std::unordered_map<std::uint32_t, ImageOwners> images;
+    images.reserve(input.size());
+    std::vector<std::vector<const HistoryPrefix*>> prefixes(pools.size());
+    std::unordered_set<std::uint32_t> seen;
+    seen.reserve(input.size());
+    for (const auto handle : input) {
+        if (!checkpoints.erasable(handle)) return std::nullopt;
+        if (!seen.insert(handle.index).second) continue;
+        result.catalog.push_back(checkpoints.retirement(handle));
+        const auto& snapshot = checkpoints.at(handle).snapshot;
+        const auto image     = snapshot.continuation().image;
+        auto [it, inserted]  = images.emplace(image.index, ImageOwners{image, 0});
+        ++it->second.references;
+        for (std::size_t pool = 0; pool < pools.size(); ++pool) {
+            if (!pools[pool].histories || pool >= snapshot.prefixes().size()) continue;
+            prefixes[pool].push_back(&snapshot.prefix(pool));
+        }
+    }
+
+    const auto& states = directory.states();
+    for (const auto& [_, entry] : images) {
+        if (entry.references == states.checkpoint_references(entry.image) &&
+            states.can_release_after_checkpoint_references(entry.image, entry.references))
+            result.append(directory.state_release(entry.image));
+    }
+
+    for (std::size_t pool = 0; pool < pools.size(); ++pool) {
+        if (!pools[pool].histories || prefixes[pool].empty()) continue;
+        const auto& histories = *pools[pool].histories;
+        const auto retired    = histories.released_histories(prefixes[pool]);
+        result.histories.insert(result.histories.end(), retired.begin(), retired.end());
+        for (const auto page : histories.released_pages(prefixes[pool]))
+            directory.append_page_release(page, result);
+    }
+
+    result.normalize();
+    return result;
+}
+
+inline std::vector<std::vector<CheckpointHandle>> release_groups(const PhysicalReclaim& facts) {
+    struct ReleaseCount {
+        std::uint32_t value = 0;
+        void merge(ReleaseCount other) noexcept { value += other.value; }
+        void subtract(ReleaseCount other) noexcept { value -= other.value; }
+    };
+
+    std::vector<ReleaseCount> counts;
+    counts.reserve(facts.inventory->objects().size());
+    for (const auto& object : facts.inventory->objects())
+        counts.push_back({object.released.empty() ? 0U : 1U});
+    auto selected = facts.inventory->select(std::span<const ReleaseCount>(counts));
+    std::vector<std::vector<CheckpointHandle>> result;
+    result.reserve(facts.groups.size());
+    for (const auto& group : facts.groups) {
+        if (!group.released.empty()) {
+            result.push_back(group.sources);
+            continue;
+        }
+        auto probe = selected.probe(group.sources);
+        if (selected.released().value != 0) result.push_back(group.sources);
+    }
+    return result;
+}
 
 } // namespace ninfer::models::context

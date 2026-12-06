@@ -122,6 +122,24 @@ void log_context_capacity(spdlog::logger& logger, const EngineDescription& descr
                      format_pretty_bytes(pool.block_bytes));
 }
 
+const char* resolved_ple_placement_name(ResolvedPlePlacement placement) {
+    switch (placement) {
+    case ResolvedPlePlacement::Host:
+        return "host";
+    case ResolvedPlePlacement::Disk:
+        return "disk";
+    case ResolvedPlePlacement::Device:
+        return "device";
+    }
+    throw std::logic_error("invalid resolved PLE placement");
+}
+
+void log_ple_placement(spdlog::logger& logger, const LoadSummary& load) {
+    if (!load.ple) return;
+    logger.info("PLE placement: {} ({})", resolved_ple_placement_name(load.ple->placement),
+                format_pretty_bytes(load.ple->table_bytes));
+}
+
 void log_resolved_configuration(spdlog::logger& logger, const EngineDescription& description) {
     logger.info("resolved       prefill chunk={}", description.prefill_chunk);
     log_context_capacity(logger, description);

@@ -1,12 +1,19 @@
 #include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
+#include "ops/common/host/operands.h"
+
+#include <algorithm>
 
 namespace ninfer::ops::detail::qsa {
 
+namespace {
+__global__ void prefix_graph_slot() {}
+} // namespace
+
 void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
                        const ConstPagedKVBatchLayerView& cache, const QsaBatchView& batch,
-                       const QsaBlockSelection& selected, SparseGqaPlan plan,
-                       const SparseGqaWorkspace& scratch, Tensor& out,
-                       CudaExecutionView execution) {
+                       const QsaBlockSelection& selected, ContextBucket bucket, SparseGqaPlan plan,
+                       const SparseGqaWorkspace& scratch, Tensor& out, CudaExecutionView execution,
+                       const Tensor* token_to_seq, std::int64_t window_begin, int window_queries) {
     const auto i32  = [](const Tensor& t) { return static_cast<const int*>(t.data); };
     const auto page = [](const ConstPagedPlaneView& t) {
         return SparseGqaPage{static_cast<const std::uint8_t*>(t.data()),
@@ -35,18 +42,41 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
                          plan.splits,
                          plan.key_rows,
                          0};
+    a.union_tiles      = static_cast<SparseGqaUnionTile*>(scratch.union_tiles.data);
     a.min_split_tiles  = plan.min_split_tiles;
     a.direct_single    = plan.direct_single;
-    const auto queries = std::int64_t(a.tokens) * a.batch;
-    // This slab only bounds grid.x (including the per-head merge); scratch/output indexing
-    // stays global and T is not a semantic launch limit.
-    constexpr int slab = 1 << 24;
-    for (a.begin = 0; a.begin < queries; a.begin += slab) {
-        const int n = int(std::min<std::int64_t>(slab, queries - a.begin));
-        const auto selected_launch =
-            select_sparse_gqa_launch(cache, plan, n, a.batch, execution.multiprocessor_count());
-        launch_sparse_gqa_instance(a, cache.storage, cache.num_kv_heads, plan, selected_launch, n,
-                                   execution);
+    const auto aligned = [](const ConstPagedPlaneView& t) {
+        return common::operand::aligned(t.data(), 16) && t.row_stride_bytes() % 16 == 0 &&
+               t.head_stride_bytes() % 16 == 0 && t.plane.tensor.region.alignment % 16 == 0;
+    };
+    const HeadCounts heads{int(query.ne[1]), cache.num_kv_heads};
+    const bool vector_cache  = aligned(cache.k_pages) && aligned(cache.v_pages);
+    const int slab           = sparse_gqa_slab(plan);
+    const std::int64_t count = token_to_seq ? window_queries : std::int64_t(a.tokens) * a.batch;
+    for (std::int64_t offset = 0; offset < count; offset += slab) {
+        a.begin         = window_begin + offset;
+        const int width = int(std::min<std::int64_t>(slab, count - offset));
+        if (token_to_seq)
+            launch_sparse_gqa_instance(RaggedSparseGqaArguments{a, i32(*token_to_seq), width},
+                                       cache.storage, heads, bucket, plan, width, vector_cache,
+                                       execution);
+        else
+            launch_sparse_gqa_instance(a, cache.storage, heads, bucket, plan, width, vector_cache,
+                                       execution);
+    }
+    if (plan.prefix_graph_slots && !token_to_seq) {
+        // Only captured rectangular prefixes need slots for patching to the three
+        // additional union stages. Eager K2 uses just its ordinary prefix plan.
+        cudaStreamCaptureStatus status;
+        CUDA_CHECK(cudaStreamIsCapturing(execution.stream(), &status));
+        if (status == cudaStreamCaptureStatusActive) {
+            const auto windows = (count + kSparseGqaUnionWindow - 1) / kSparseGqaUnionWindow;
+            const auto slabs   = (count + slab - 1) / slab;
+            const auto extra =
+                windows * (4 + int(plan.merge_node)) - slabs * (1 + int(plan.merge_node));
+            for (std::int64_t i = 0; i < extra; ++i)
+                prefix_graph_slot<<<1, 1, 0, execution.stream()>>>();
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

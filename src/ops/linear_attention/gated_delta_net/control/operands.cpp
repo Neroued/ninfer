@@ -123,6 +123,13 @@ void validate_control(const Tensor& a, const Tensor& b, const Tensor& a_log, con
     vector(dt_bias, DType::FP32, 48, a.ne[1] != 0);
 }
 
+common::operand::Range weight_storage(const Weight& weight) {
+    return common::operand::range(
+        weight.qdata,
+        common::operand::bytes(std::uint64_t(weight.n) * weight.k, dtype_size(DType::BF16), kOp),
+        kOp);
+}
+
 void validate_storage(const Weights* weights, std::span<const Tensor* const> tensors,
                       CudaExecutionView execution, MemorySpan scratch) {
     std::array<common::operand::Range, 11> ranges{};
@@ -131,13 +138,10 @@ void validate_storage(const Weights* weights, std::span<const Tensor* const> ten
         ranges[count++] = common::operand::range(pointer, bytes, kOp);
     };
     if (weights) {
-        const auto& first = *weights->first;
-        common::operand::device(first.device, execution.device(), kOp, "weight");
-        add(first.qdata, common::operand::bytes(std::uint64_t(first.n) * first.k, 2, kOp));
-        if (weights->second) {
-            const auto& second = *weights->second;
-            common::operand::device(second.device, execution.device(), kOp, "weight");
-            add(second.qdata, common::operand::bytes(std::uint64_t(second.n) * second.k, 2, kOp));
+        for (const auto* weight : {weights->first, weights->second}) {
+            if (!weight) continue;
+            common::operand::device(weight->device, execution.device(), kOp, "weight");
+            ranges[count++] = weight_storage(*weight);
         }
     }
     for (const Tensor* tensor : tensors) {

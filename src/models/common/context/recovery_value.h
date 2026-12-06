@@ -3,6 +3,8 @@
 #include "models/common/context/recovery.h"
 #include "models/common/context/directory.h"
 #include "runtime/contract/recovery.h"
+#include "models/common/context/prefix.h"
+#include "models/common/vision/window.h"
 
 namespace ninfer::models::context {
 
@@ -26,16 +28,45 @@ maintenance_work(const ContextAssessment& assessment) {
 inline std::vector<runtime::ContextTransferRequirement>
 demotion_work(const ContextDirectory& directory, const ContextReleaseSet& released,
               bool restore = false) {
-    auto unique = released;
+    if (released.records.empty()) return {};
+    ContextReleaseSet unique;
+    unique.records.reserve(released.records.size());
+    for (const auto& record : released.records)
+        if (record.domain.memory == ContextMemory::Device) unique.records.push_back(record);
+    if (unique.records.empty()) return {};
     unique.normalize();
+    const auto direction = restore ? runtime::ContextTransferDirection::HostToDevice
+                                   : runtime::ContextTransferDirection::DeviceToHost;
     std::vector<runtime::ContextTransferRequirement> result;
+    const auto add = [&](std::uint32_t rank, runtime::ContextTransferResource resource,
+                         std::size_t bytes, bool is_state) {
+        auto found = std::find_if(result.begin(), result.end(), [&](const auto& entry) {
+            return entry.rank == rank && entry.resource == resource;
+        });
+        if (found == result.end()) {
+            runtime::ContextTransferRequirement entry;
+            entry.resource  = resource;
+            entry.direction = direction;
+            entry.rank      = rank;
+            result.push_back(entry);
+            found = std::prev(result.end());
+        }
+        if (is_state)
+            ++found->image_count;
+        else
+            ++found->page_groups;
+        found->work.payload_bytes += bytes;
+        ++found->work.copy_operations;
+    };
     for (const auto& record : unique.records) {
-        if (record.domain.memory != ContextMemory::Device) continue;
         const auto rank = record.domain.rank;
-        runtime::ContextTransferRequirement work;
-        work.direction = restore ? runtime::ContextTransferDirection::HostToDevice
-                                 : runtime::ContextTransferDirection::DeviceToHost;
-        work.rank      = rank;
+        if (const auto page = directory.page_for_allocation(record.allocation)) {
+            const auto& pages = directory.pool(page->pool_id).pages();
+            if (restore || !pages.host_covers(*page, rank, pages.committed_columns(*page)))
+                add(rank, {runtime::KvPoolId{static_cast<std::uint16_t>(page->pool_id)}},
+                    pages.physical(*page, rank).bytes, false);
+            continue;
+        }
         if (const auto image = directory.states().image_for_allocation(record.allocation)) {
             const auto allocations = directory.states().allocations(*image);
             if (!restore &&
@@ -43,22 +74,7 @@ demotion_work(const ContextDirectory& directory, const ContextReleaseSet& releas
                     return copy.domain.rank == rank && copy.domain.memory == ContextMemory::Host;
                 }))
                 continue;
-            work.image_count = 1;
-            work.work        = {directory.states().device_binding(*image, rank).bytes, 1};
-            result.push_back(work);
-            continue;
-        }
-        for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
-            const auto& pages = directory.pool(pool).pages();
-            const auto page   = pages.page_for_allocation(record.allocation);
-            if (!page) continue;
-            if (restore || !pages.host_covers(*page, rank, pages.committed_columns(*page))) {
-                work.resource.pool = runtime::KvPoolId{pool};
-                work.page_groups   = 1;
-                work.work          = {pages.physical(*page, rank).bytes, 1};
-                result.push_back(work);
-            }
-            break;
+            add(rank, {}, directory.states().device_binding(*image, rank).bytes, true);
         }
     }
     return result;
@@ -93,17 +109,90 @@ host_write_work(const ContextDirectory& directory, const HostWriteRequirements& 
 inline std::vector<runtime::ContextTransferRequirement>
 pause_restore_work(const ContextDirectory& directory, StateId image,
                    std::span<const HistoryId> histories, const ContextReleaseSet& released) {
-    auto contents = directory.state_release(image);
+    const RecordReleaseLookup released_lookup(released.records);
+    if (released_lookup.empty()) return {};
+    ContextReleaseSet contents;
+    for (const auto& record : directory.state_release(image).records)
+        if (released_lookup.contains(record)) contents.records.push_back(record);
     for (std::uint16_t pool = 0; pool < histories.size(); ++pool) {
-        const auto& mapping = directory.pool(pool).histories();
-        for (std::uint32_t page = 0; page < mapping.mapped_pages(histories[pool]); ++page)
-            contents.merge(directory.page_release(mapping.logical_page(histories[pool], page)));
+        const auto& storage = directory.pool(pool);
+        const auto& mapping = storage.histories();
+        const auto& pages   = storage.pages();
+        for (std::uint32_t page = 0; page < mapping.mapped_pages(histories[pool]); ++page) {
+            const auto handle = mapping.logical_page(histories[pool], page);
+            for (const auto& part : pages.layout().parts) {
+                if (!pages.has_rank(handle, part.rank)) continue;
+                if (const auto record = pages.record(handle, ContextMemory::Device, part.rank);
+                    record && released_lookup.contains(*record))
+                    contents.records.push_back(*record);
+            }
+        }
     }
-    std::erase_if(contents.records, [&](const auto& record) {
-        return std::find(released.records.begin(), released.records.end(), record) ==
-               released.records.end();
-    });
     return demotion_work(directory, contents, true);
+}
+
+class RecoveryWork final : public runtime::RecoveryWork {
+public:
+    // Request targets borrow the geometry of their still-owned RequestPlan.
+    RecoveryWork(MetadataBudget& budget, std::uint32_t frontier,
+                 std::span<const MediaIdentityView> media, std::uint32_t chunk,
+                 std::uint32_t features)
+        : memory_(budget), frontier_(frontier), chunk_(chunk), features_(features), input_(media) {
+        memory_.acquire(sizeof(*this));
+    }
+
+    // Catalog descriptions retain compact reconstruction data, independently of prefix tokens.
+    RecoveryWork(MetadataBudget& budget, std::uint32_t frontier,
+                 std::shared_ptr<const ReplayMedia> media, std::uint32_t chunk,
+                 std::uint32_t features)
+        : memory_(budget), frontier_(frontier), chunk_(chunk), features_(features),
+          media_(std::move(media)) {
+        memory_.acquire(sizeof(*this));
+    }
+
+    [[nodiscard]] std::optional<std::uint32_t> text_chunk() const noexcept override {
+        if (!media_ && input_.empty()) return chunk_;
+        return std::nullopt;
+    }
+
+    runtime::PrefillWork rebuild(std::uint32_t begin) const override {
+        if (!media_)
+            return vision::recovery_work(
+                input_, [](const auto& source) -> const auto& { return *source.item; }, begin,
+                frontier_, chunk_, features_);
+        std::vector<const frontend::VisionItem*> items;
+        for (auto* media = media_.get(); media; media = media->previous().get()) {
+            const auto& item = media->item();
+            const auto last  = item.token_spans.back();
+            if (last.begin + last.count <= begin) break;
+            items.push_back(&item);
+        }
+        std::reverse(items.begin(), items.end());
+        return vision::recovery_work(
+            items, [](auto item) -> const auto& { return *item; }, begin, frontier_, chunk_,
+            features_);
+    }
+private:
+    MetadataAccount memory_;
+    std::uint32_t frontier_, chunk_, features_;
+    std::span<const MediaIdentityView> input_;
+    std::shared_ptr<const ReplayMedia> media_;
+};
+
+static_assert(sizeof(RecoveryWork) <= runtime::kRecoveryWorkMetadataLimit);
+
+inline std::shared_ptr<const runtime::RecoveryWork>
+recovery_work(MetadataBudget& budget, std::uint32_t frontier,
+              std::span<const MediaIdentityView> media, std::uint32_t chunk,
+              std::uint32_t features) {
+    return std::make_shared<RecoveryWork>(budget, frontier, media, chunk, features);
+}
+
+inline std::shared_ptr<const runtime::RecoveryWork>
+recovery_work(MetadataBudget& budget, const PrefixStore& store, PrefixId prefix,
+              std::uint32_t chunk, std::uint32_t features) {
+    return std::make_shared<RecoveryWork>(budget, store.frontier(prefix),
+                                          store.replay_media(prefix), chunk, features);
 }
 
 // Charge owned quote metadata for exactly as long as a decision or evaluation retains it.
@@ -134,19 +223,19 @@ inline std::size_t recovery_value_storage_bytes(std::size_t capacity, std::size_
     const auto records = std::max<std::size_t>(1, capacity) + concurrency;
     const auto native  = sizeof(RecoveryDescription) +
                         sizeof(runtime::RecoveryPoint<CheckpointHandle>) +
-                        runtime::kRecoveryIdentityMetadataLimit +
+                        runtime::kRecoveryWorkMetadataLimit +
                         placements * (sizeof(runtime::RecoveryRestore) +
                                       12 * ranks * sizeof(runtime::ContextTransferRequirement));
-    const auto priced = runtime::kRecoveryPricedDescriptorLimit +
-                        placements * sizeof(runtime::RecoveryRestoreCost) +
-                        runtime::kRecoveryIdentityMetadataLimit +
-                        2 * sizeof(runtime::RecoveryPoint<CheckpointHandle>) +
-                        2 * sizeof(CheckpointHandle);
+    const auto priced =
+        runtime::kRecoveryPricedDescriptorLimit +
+        placements * sizeof(runtime::RecoveryRestoreCost) + runtime::kRecoveryWorkMetadataLimit +
+        2 * sizeof(runtime::RecoveryPoint<CheckpointHandle>) + 2 * sizeof(CheckpointHandle);
     // Capture and execution may both wait per lane; admission/pause and synchronous price
     // views add a bounded overlap. Raw transfer inventories exist only during quotation.
     return records * (2 * concurrency + runtime::kRecoveryAuxiliaryViews) * priced +
            (2 * records + concurrency + 3) * native +
            (2 * records + 1) * runtime::kRecoveryEvaluationEntryLimit +
+           (2 * records + 1) * placements * runtime::kRecoveryEvaluationPlacementLimit +
            RecoveryIndex<runtime::RecoveryHandle>::metadata_bytes(2 * records);
 }
 
@@ -161,10 +250,9 @@ inline std::size_t recovery_value_metadata_bytes(std::size_t records, std::size_
 class RecoveryMetadata final : public MetadataCapacity {
 public:
     RecoveryMetadata(MetadataBudget& owner, std::size_t concurrency, std::size_t ranks = 1,
-                     std::size_t placements = 1, std::size_t identity_bytes = 0)
+                     std::size_t placements = 1)
         : budget_(recovery_value_storage_bytes(0, concurrency, ranks, placements), &owner),
-          identities_(identity_bytes, &owner), concurrency_(concurrency), ranks_(ranks),
-          placements_(placements) {}
+          concurrency_(concurrency), ranks_(ranks), placements_(placements) {}
 
     std::size_t metadata_requirement(std::size_t capacity) const override {
         const auto bytes = required(capacity);
@@ -179,14 +267,12 @@ public:
 
     MetadataBudget& budget() const { return budget_; }
 
-    MetadataBudget& identity_budget() const { return identities_; }
 private:
     std::size_t required(std::size_t capacity) const {
         return recovery_value_storage_bytes(capacity, concurrency_, ranks_, placements_);
     }
 
     mutable MetadataBudget budget_;
-    mutable MetadataBudget identities_;
     std::size_t concurrency_, ranks_, placements_;
 };
 

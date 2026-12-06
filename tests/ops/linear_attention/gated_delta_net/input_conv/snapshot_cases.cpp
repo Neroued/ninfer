@@ -67,7 +67,34 @@ std::vector<SnapshotCase> cases(Profile p) {
         append_batch_cases(result, p);
         return result;
     }
-    if (p.format == QType::Q4_G64_FP16) {
+    if (p.format == QType::FP8_E4M3FN_ROW_BF16 && p.hidden == 2048) {
+        for (const int t :
+             {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 25, 32, 33, 48, 49, 64, 65, 2048, 2049, 4096})
+            batch(t, 1, {}, 1731U + t);
+        for (const int t : {24, 25, 31, 32, 48, 49, 128, 129, 192, 193, 640, 641, 4096, 8192}) {
+            batch(t, 1, {}, 1771U + t, Policy::AllowA8);
+            result.back().alias_last_snapshot = t == 192;
+        }
+
+        for (const auto [width, policy] :
+             {std::pair{8, Policy::A16Only}, std::pair{32, Policy::AllowA8}}) {
+            batch(width, 1, {}, 1801U + width, policy);
+            result.back().alias_last_snapshot = true;
+            result.back().graph               = width == 8;
+        }
+        for (int b : {1, 2}) {
+            batch(1, b, std::vector<int>(b, 1), 1843U);
+            result.back().combined = true;
+            result.back().graph    = true;
+        }
+        batch(4, 2, {4, 2}, 1831U);
+        batch(8, 4, {8, 0, 7, 3}, 1832U, Policy::AllowA8);
+        result.back().graph = true;
+        std::vector<int> active(32, 1);
+        for (int row = 1; row < 32; row += 3) active[row] = 0;
+        batch(1, 32, std::move(active), 1833U, Policy::AllowA8);
+        result.back().graph = true;
+    } else if (p.format == QType::Q4_G64_FP16) {
         for (int t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 32, 33, 64})
             result.push_back(
                 {.width = t, .initial = t == 5 ? 0 : t + 1, .full_reference = t >= 7 && t <= 10});
@@ -262,6 +289,38 @@ int snapshot_capacity_contract() {
             }
         }
     }
+#if NINFER_TARGET_RTX5090
+    const auto check_intervals = [&](int first, int last, const auto& capacity) {
+        std::vector<std::size_t> exact(last + 1);
+        for (int i = first; i <= last; ++i) exact[i] = capacity(i, i);
+        const int stride = last <= 16 ? 1 : 193;
+        for (int begin = first; begin <= last; begin += stride) {
+            std::size_t peak = 0;
+            for (int end = begin; end <= last; ++end) {
+                peak = std::max(peak, exact[end]);
+                if (capacity(begin, end) != peak) {
+                    std::cerr << "FP8 [12288,2048] misses the interval high-water mark\n";
+                    ++failures;
+                    return;
+                }
+            }
+        }
+    };
+    for (const auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8}) {
+        const ops::ProjectionProfile profile{
+            {QType::FP8_E4M3FN_ROW_BF16, 12288, 2048, policy, QuantLayout::RowScale}, {}};
+        for (const int batch : {1, 2, 4, 8, 16, 32}) {
+            check_intervals(1, batch == 1 ? 4224 : 16, [&](int first, int last) {
+                return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(profile, batch,
+                                                                                  first, last);
+            });
+            check_intervals(2, 16, [&](int first, int last) {
+                return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(profile, batch,
+                                                                                first, last);
+            });
+        }
+    }
+#endif
     try {
         (void)ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(q8_capacity_weights,
                                                                          INT32_MAX, 2, 2);
@@ -276,6 +335,9 @@ int main(int argc, char** argv) {
     OpSuite suite;
     suite.add("gdn_input_snapshot/capacity", snapshot_capacity_contract);
     std::vector<Profile> selected_profiles(std::begin(profiles), std::end(profiles));
+#if NINFER_TARGET_RTX5090
+    selected_profiles.push_back(fp8_n12288_k2048);
+#endif
 #if NINFER_TARGET_SPARK
     selected_profiles.push_back(local_profile);
 #endif
@@ -287,6 +349,8 @@ int main(int argc, char** argv) {
                              std::to_string(profile.hidden) + "/t" + std::to_string(c.width) +
                              (c.batch ? "/batch" + std::to_string(c.batch) : "/single") + "/" +
                              policy_name(c.policy) + (c.graph ? "/graph" : "/eager");
+            if (c.combined) id += "/control";
+            if (c.alias_last_snapshot) id += "/last-slot-alias";
             if (std::find(c.valid.begin(), c.valid.end(), 0) != c.valid.end()) id += "/inactive";
             catalogue.push_back({id,
                                  {{"format", profile.name},

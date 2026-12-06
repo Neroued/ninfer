@@ -9,7 +9,7 @@ struct Geometry {
     void (*launch)(Form, Operands, CudaExecutionView);
 };
 
-constexpr Geometry kGeometries[]{{2560, launch_h2560}, {5120, launch_h5120}};
+constexpr Geometry kGeometries[]{{2048, launch_h2048}, {2560, launch_h2560}, {5120, launch_h5120}};
 
 const Geometry& geometry(int width) {
     for (const auto& entry : kGeometries)

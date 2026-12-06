@@ -25,6 +25,29 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
 
 } // namespace
 
+std::vector<context::MediaIdentityView>
+prompt_media_identity(const qwen::PreparedPromptData& prompt) {
+    std::vector<context::MediaIdentityView> media;
+    media.reserve(prompt.vision_items.size());
+    for (const auto& item : prompt.vision_items) media.push_back({&item});
+    return media;
+}
+
+context::InputIdentityView prompt_identity(const qwen::PreparedPromptData& prompt,
+                                           context::TokenView tokens,
+                                           std::span<const context::MediaIdentityView> media) {
+    context::InputIdentityView out{.tokens          = tokens,
+                                   .types           = prompt.token_types,
+                                   .generated_delta = prompt.rope_delta,
+                                   .media           = media};
+    for (int axis = 0; axis < 3; ++axis) out.positions[axis] = prompt.position_axis(axis);
+    return out;
+}
+
+context::InputIdentityView RequestBasePlanImpl::identity_view(context::TokenView tokens) const {
+    return prompt_identity(*prompt, tokens, media);
+}
+
 bool RequestBasePlanImpl::accepts_capture(std::uint32_t frontier) const noexcept {
     if (frontier == 0 || frontier > summary.prompt_tokens) { return false; }
     if (vision && !vision->can_checkpoint(frontier)) return false;
@@ -32,12 +55,10 @@ bool RequestBasePlanImpl::accepts_capture(std::uint32_t frontier) const noexcept
 }
 
 CaptureGroup RequestBasePlanImpl::capture_group(std::uint32_t frontier) const {
-    if (!capture_backing || !accepts_capture(frontier)) {
+    if (!accepts_capture(frontier)) {
         throw std::logic_error("capture identity requires a legal prompt frontier");
     }
-    return {.identity = capture_backing,
-            .key      = {prefix_digests.at(frontier), frontier, prefix_identity_tag},
-            .frontier = frontier};
+    return {.frontier = frontier};
 }
 
 RequestBasePlan SessionImpl::plan_request(qwen::PreparedPromptData&& prompt,
@@ -104,24 +125,21 @@ RequestBasePlan SessionImpl::plan_request(qwen::PreparedPromptData&& prompt,
                                                   plan.vision_max_features);
     }
 
-    base->prefix_digests.assign(prompt);
     base->prefix_identity_tag = static_cast<std::uint32_t>(speculative_backend) |
                                 (static_cast<std::uint32_t>(plan.proposal_head) << 8U) |
-                                (static_cast<std::uint32_t>(plan.kv_storage) << 16U);
+                                (static_cast<std::uint32_t>(plan.kv_storage) << 16U) |
+                                (static_cast<std::uint32_t>(plan.linear_state_dtype) << 24U);
     base->prompt = std::make_shared<const qwen::PreparedPromptData>(std::move(prompt));
+    base->media  = prompt_media_identity(*base->prompt);
+    base->query  = context::PrefixQuery(prefixes, base->prefix_identity_tag, base->identity_view());
     if (base->summary.publish_continuation) {
         const auto& prepared = *base->prompt;
-        auto backing         = std::make_shared<PreparedCaptureBacking>();
-        backing->digests     = base->prefix_digests;
-        backing->ledger      = prepared.token_ids;
-        backing->prefix_identity.assign(prepared);
-        base->capture_backing = std::move(backing);
-        const auto add        = [&](std::uint32_t frontier, runtime::CheckpointRole role,
+        const auto add       = [&](std::uint32_t frontier, runtime::CheckpointRole role,
                              SharedCandidateEvidence evidence = SharedCandidateEvidence::None) {
             if (!base->accepts_capture(frontier)) { return; }
             auto it =
                 std::find_if(base->capture_groups.begin(), base->capture_groups.end(),
-                                    [frontier](const auto& group) { return group.frontier == frontier; });
+                                   [frontier](const auto& group) { return group.frontier == frontier; });
             if (it == base->capture_groups.end()) {
                 base->capture_groups.push_back(base->capture_group(frontier));
                 it = std::prev(base->capture_groups.end());
@@ -162,12 +180,14 @@ UnitDemand SessionImpl::next_unit(const SequenceState& state, const RequestContr
     UnitDemand out{.kind = kind, .tokens = tokens};
     const auto f = state.continuation.metadata.execution_frontier;
     switch (kind) {
-    case ExecutionUnitKind::Prefill:
+    case ExecutionUnitKind::Prefill: {
         if (request.lifecycle != Lifecycle::Prefilling || !request.prefill)
             throw std::logic_error("prefill demand requires a prefill cursor");
-        out.main_frontier = window_end(state, request, request.prefill->cursor,
-                                       request.prefill->prompt_tokens, vision::Window{});
+        const auto prompt = request.prefill->prompt_tokens;
+        const auto limit  = tokens ? f + std::min(tokens, prompt - f) : prompt;
+        out.main_frontier = window_end(state, request, f, limit, vision::Window{});
         break;
+    }
     case ExecutionUnitKind::Replay:
         if (request.lifecycle != Lifecycle::Replaying)
             throw std::logic_error("request is not replaying");
@@ -175,12 +195,9 @@ UnitDemand SessionImpl::next_unit(const SequenceState& state, const RequestContr
                                        vision::Window{});
         break;
     case ExecutionUnitKind::Decode:
-        if (request.lifecycle != Lifecycle::Active || !tokens || f >= capacity)
-            throw std::logic_error("decode demand requires an active token and output budget");
-        out.main_frontier = f + 1 +
-                            (speculative_backend == SpeculativeBackend::None
-                                 ? 0
-                                 : std::min({tokens - 1, capacity - f - 1, draft_window}));
+        if (request.lifecycle != Lifecycle::Active || tokens != 1 || f >= capacity)
+            throw std::logic_error("decode requires one active anchor within context");
+        out.main_frontier = f + 1;
         break;
     case ExecutionUnitKind::Control:
         if (request.lifecycle != Lifecycle::Active || !tokens || tokens > capacity - f)
@@ -237,7 +254,10 @@ ResourceReservation SessionImpl::reserve_units(std::span<const ExecutionUnit> un
             need.demand.main_frontier == state.continuation.metadata.execution_frontier &&
             state.continuation.metadata.execution_frontier < request.base->summary.prompt_tokens)
             return {.status = runtime::UnitReservationStatus::ExecutionUnavailable};
-        if (request.permit) {
+        if (request.permit && unit.kind == ExecutionUnitKind::Prefill &&
+            request.permit->kind != unit.kind)
+            throw std::logic_error("an existing execution permit cannot change its operation");
+        if (request.permit && unit.kind != ExecutionUnitKind::Prefill) {
             const auto& permit = *request.permit;
             if (permit.kind != unit.kind || permit.tokens != unit.tokens)
                 throw std::logic_error("an existing execution permit cannot change its operation");
@@ -256,7 +276,7 @@ ResourceReservation SessionImpl::reserve_units(std::span<const ExecutionUnit> un
         if (need.demand.main_frontier > need.coverage.main_frontier ||
             need.demand.backend_frontier > need.coverage.backend_frontier)
             throw std::logic_error("execution exceeds the retained recovery capacity");
-        if (request.permit) continue;
+        if (request.permit && unit.kind != ExecutionUnitKind::Prefill) continue;
         const auto main = text_kv_histories->write_pages(state.kv->text.handle(),
                                                          state.continuation.metadata.text_kv_valid,
                                                          need.coverage.main_frontier);
@@ -274,7 +294,7 @@ ResourceReservation SessionImpl::reserve_units(std::span<const ExecutionUnit> un
     ContextDemand bundle;
     for (auto& need : needs) {
         const auto lane = need.lane;
-        if (requests[lane].permit) continue;
+        if (requests[lane].permit && !need.add_main && !need.add_backend) continue;
         const auto& state = active_sequence(lane);
         need.main_id =
             bundle.add_growth(*text_kv_histories, state.kv->text.handle(), need.add_main);
@@ -289,7 +309,7 @@ ResourceReservation SessionImpl::reserve_units(std::span<const ExecutionUnit> un
     try {
         for (auto& need : needs) {
             const auto lane = need.lane;
-            if (requests[lane].permit) { continue; }
+            if (requests[lane].permit && !need.add_main && !need.add_backend) continue;
             auto& state = active_sequence(lane);
             need.added  = true;
             auto main   = reserved.reservation->take(need.main_id);
@@ -300,7 +320,6 @@ ResourceReservation SessionImpl::reserve_units(std::span<const ExecutionUnit> un
                 backend_kv_histories->prepare_growth(state.kv->backend->handle(), backend);
                 backend_kv_histories->adopt_growth(state.kv->backend->handle(), std::move(backend));
             }
-            requests[lane].permit = need.demand;
         }
     } catch (...) {
         for (const auto& need : needs) {
@@ -311,10 +330,12 @@ ResourceReservation SessionImpl::reserve_units(std::span<const ExecutionUnit> un
             if (state.kv->backend) {
                 backend_kv_histories->shrink_growth(state.kv->backend->handle(), need.old_backend);
             }
-            requests[lane].permit.reset();
         }
         throw;
     }
+    for (const auto& need : needs)
+        if (!requests[need.lane].permit || need.demand.kind == ExecutionUnitKind::Prefill)
+            requests[need.lane].permit = need.demand;
     return {.status = runtime::UnitReservationStatus::Granted};
 }
 

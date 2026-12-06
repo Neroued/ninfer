@@ -14,10 +14,12 @@ resources required by that capacity; decode batches use the requests currently r
 |---|---|---|---|
 | Qwen3.6-27B / Qwen3.8-27B | Qwen3.5 Dense | RTX 5090 | MTP; DFlash2 for Qwen3.8-27B with companion weights |
 | Qwen3.6-35B-A3B | Qwen3.5 MoE | RTX 5090, resident or CPU expert offload | MTP or DFlash with companion weights |
-| Qwen3.8-Flash-Next | Qwen4Exp | RTX 5090 with CPU expert offload; one or two Sparks | MTP |
+| Qwen4-35B-A3B | Qwen4 MoE | RTX 5090 (resident experts, Host RAM PLE) | MTP or DFlash2 |
+| Qwen3.8-Flash-Next | Qwen4 (legacy Qwen4Exp) | RTX 5090 with CPU expert offload; one or two Sparks | MTP |
 | GLM-5.3-Flash | GLM5Next | Two Sparks | MTP or DFlash2 with companion weights |
+| Inkling-2-Mini | Inkling2 | RTX 5090 | DSpark |
 
-All rows support text, Vision, tools, constrained output, and offline perplexity scoring.
+All rows support text, Vision (image-only on Inkling-2-Mini), tools, constrained output, and offline perplexity scoring.
 Vision and speculative decoding require the corresponding components in the artifact and must be
 enabled at startup. Scoring loads Text only. CPU expert offload applies to the RTX 5090 target;
 Spark execution keeps selected weights on the GPU. Flash Next offload also needs substantial system
@@ -26,7 +28,7 @@ RAM for expert weights; see the [CLI guide](docs/cli.md#cpu-expert-offload).
 Dual-Spark Flash Next uses TP2, optionally with EP2. GLM uses TP2 plus attention DP2, optionally
 with EP2. The [deployment guide](docs/startup-configuration.md#distributed-deployment) explains
 these settings and worker startup. [Example configurations](examples/configs/) cover the common
-deployments, including Vision, FP8 KV, MTP3 and the optimized draft head.
+deployments, including Vision, FP8 KV, speculative decoding, and the optimized draft head.
 
 ## Build
 
@@ -78,10 +80,18 @@ and component resources. These official downloads are available:
 | Qwen3.6-35B-A3B | `groupwise-int` | `qwen3_6_35b_a3b.ninfer` | [Qwen3.6-35B-A3B](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) |
 | Qwen3.8-Flash-Next | Mixed NVFP4/Q8/NF4 | `qwen3_8_flash_next.ninfer` + 3 parts | [Qwen3.8-Flash-Next](https://huggingface.co/neroued/Qwen3.8-Flash-Next-NInfer) |
 | GLM-5.3-Flash | Mixed NVFP4/Q8 | `glm5_3_flash.ninfer` + 5 parts | [GLM-5.3-Flash](https://huggingface.co/neroued/GLM-5.3-Flash-NInfer) |
+| Inkling-2-Mini | Native NVFP4_MUL/MXFP8 | `inkling2_mini.ninfer` | [Inkling-2-Mini](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) |
+| Qwen4-35B-A3B | Calibrated NVFP4/FP8/NF4 PLE | `qwen4_35b_a3b.ninfer` | [Qwen4-35B-A3B](https://huggingface.co/neroued/Qwen4-35B-A3B-NInfer) |
 
 ```bash
+hf download neroued/Qwen4-35B-A3B-NInfer \
+  qwen4_35b_a3b.ninfer --local-dir models
+
 hf download neroued/Qwen3.8-27B-nvfp4-NInfer \
   qwen3_8_27b_nvfp4.ninfer --local-dir models
+
+hf download neroued/Inkling-2-Mini-NInfer \
+  inkling2_mini.ninfer --local-dir models
 ```
 
 Download Flash Next or GLM with all their storage parts:
@@ -182,8 +192,8 @@ MTP3 single-request phase means, in tok/s:
 
 | Deployment | 7,680-token prefill | 260,096-token prefill | Structured decode |
 |---|---:|---:|---:|
-| Single Spark | 3,192.2 | 2,950.0 | 66.8 |
-| Dual Spark, TP2 | 4,251.6 | 3,873.6 | 107.2 |
+| Single Spark | 3,219.2 | 2,975.0 | 66.8 |
+| Dual Spark, TP2 | 4,783.1 | 4,303.8 | 107.2 |
 
 The [full report](docs/performance/qwen3.8-flash-next.md) includes decode step latency, MTP0/MTP3
 context profiles, scenario statistics, and the 75-request corpus at C=1/2/4/8.
@@ -223,6 +233,31 @@ linked from each model below.
 | [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `groupwise-int` | 3,331.9 tok/s | 2,139.4 tok/s | 214.7 tok/s |
 | [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `nvfp4` | 12,819.1 tok/s | 4,016.4 tok/s | 231.7 tok/s |
 
+#### Qwen4-35B-A3B (DFlash2 K=7)
+
+[Measured December 5, 2026](docs/performance/qwen4-35b-a3b.md): calibrated W4A4 NVFP4 routed MoE
+experts, row-scaled FP8 projections/head, Host RAM NF4 PLE (zero MoE offload), FP8 KV, adaptive
+DFlash2 `K=7` (full FP8 head), CUDA Graphs, and a 4,096-token prefill chunk. Structured JSONL decode
+saturation (`8,192`-token budget) scales from **1,288.6 tok/s at C=1** to **9,197.5 tok/s at C=32**
+(79.3%–92.1% acceptance, 7.14× scaling, `24.54 ms/step` at C=32), while C++ copy-edit saturation
+scales from **860.3 tok/s at C=1** to **6,210.5 tok/s at C=32** (7.22× scaling). Single-request Long
+NIAH prefill reaches **45,728.4 tok/s** at 7,691 tokens and **34,914.5 tok/s** at 260,107 tokens
+(**7.48 s** TTFT), with DFlash2 decode reaching **518.1–1,210.1 tok/s** (1.62×–3.66× over MTP0). On
+the 75-request fixed corpus, serving throughput scales from **661.5 tok/s at C=1** (859.0 tok/s
+Code, 993.7 tok/s Structured) to **1,993.6 tok/s at C=8** (2.97× makespan speedup).
+
+#### Inkling-2-Mini (DSpark K=7)
+
+[Measured November 27, 2026](docs/performance/inkling2-mini.md): calibrated native NVFP4_MUL /
+MXFP8 experts, FP8 full-attention KV, BF16 SWA KV, DSpark `K=7` (adaptive, full head), CUDA
+Graphs, and a 4,096-token prefill chunk. Copy-edit decode saturation (`8,192`-token budget) scales
+from **568.8 tok/s at C=1** to **4,360.8 tok/s at C=16** (94.1%–94.6% acceptance, 7.67× scaling),
+with a supplementary `--swa-kv-dtype fp8` C=32 wave sustaining **6,439.6 tok/s** across 28 active
+streams (peak 1s **6,804.0 tok/s**). Single-request Long NIAH prefill reaches **27,526.6 tok/s**
+at 8,142 tokens and **10,945.2 tok/s** at 275,395 tokens, while DSpark `K=7` decode reaches
+**388.5–286.4 tok/s** (2.00×–2.36× over MTP0). On the 75-request fixed corpus, serving throughput
+scales from **352.0 tok/s at C=1** to **1,224.5 tok/s at C=8** (3.16× makespan speedup).
+
 ## Evaluation
 
 The 27B/35B capability scores below were measured through NInfer's OpenAI-compatible serving route with thinking
@@ -257,6 +292,38 @@ These are mean sample accuracies, not pass@k. The card records the generation se
 the truncated/unparsed samples in the totals. Vision scores retain the original campaign's decoder
 and scoring behavior.
 
+[Inkling-2-Mini](model-cards/Inkling-2-Mini-NInfer/README.md#evaluation) was evaluated on one RTX
+5090 with FP8 full-attention KV, BF16 SWA KV, CUDA Graphs and EvalScope 1.10.0 (0-shot, rule
+scoring, one sample per question):
+
+| Benchmark | Metric | Score | Scored / slice | Configuration |
+|---|---|---:|---:|---|
+| IFBench | Prompt-level strict (loose) | 71.33% (76.00%) | 300 / 300 | DSpark K=7, C=8, 131K ctx, `xhigh` |
+| GPQA-Diamond | Accuracy | 87.88% | 174 / 198 | DSpark K=7, C=8, 196K ctx, `high` |
+| MMMU-Pro, standard 10 options | Accuracy | 75.66% | 1,309 / 1,730 | Vision + DSpark K=7, C=8, 163K ctx, `high` |
+| OpenAI MRCR, 8-needle 262K–524K | Overall MRCR score | 51.52% | 99 / 99 | MTP0, C=1, 589K ctx, `high` |
+
+The [Inkling-2-Mini model card](model-cards/Inkling-2-Mini-NInfer/README.md#evaluation) records
+all generation parameters, budgets, and retained context-truncated or unparsed samples.
+
+[Qwen4-35B-A3B](model-cards/Qwen4-35B-A3B-NInfer/README.md#evaluation) was evaluated on one RTX 5090
+with FP8 KV, FP32 linear state, Host RAM NF4 PLE, adaptive DFlash2 `K=7` (`--proposal-head full`),
+CUDA Graphs, official Qwen4 Thinking sampling (`T=1.0`, `top_p=0.95`, `top_k=20`, default
+`reasoning_effort="high"`), and EvalScope 1.10.0 (0-shot, rule scoring):
+
+| Benchmark | Metric | Score | Correct / scored | Repeats | Configuration |
+|---|---|---:|---:|---:|---|
+| GPQA-Diamond | Mean sample accuracy | 87.12% | 690 / 792 | 4 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
+| AIME 2026 | Mean sample accuracy | 94.44% | 85 / 90 | 3 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
+| AIME 2025 | Mean sample accuracy | 96.67% | 87 / 90 | 3 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
+| MMMU-Pro, standard 10 options | Accuracy | 76.30% | 1,320 / 1,730 | 1 | Vision + DFlash2 K=7, C=24, 163K ctx, 98K budget |
+| IFBench | Prompt-level strict (loose) | 45.67% (54.33%) | 137 / 300 | 1 | DFlash2 K=7, C=16, 262K ctx, 131K budget |
+
+All 3,002 scored samples completed with zero failures and zero truncations (1 MMMU-Pro sample was
+unparsed and remains in the reported total). See the
+[Qwen4-35B-A3B model card](model-cards/Qwen4-35B-A3B-NInfer/README.md#evaluation) for full
+provenance and diagnostics.
+
 ## Docker
 
 The included Dockerfile builds the RTX 5090 CLI and server. It requires the NVIDIA Container Toolkit
@@ -283,7 +350,7 @@ docker run --rm --gpus '"device=0"' --publish 8080:8080 \
 
 NInfer is licensed under the [Apache License 2.0](LICENSE).
 
-The 27B and 35B-A3B artifact sources use Apache-2.0, as recorded in their model cards.
+The 27B, 35B-A3B, Qwen4-35B-A3B and Inkling-2-Mini artifact sources use Apache-2.0, as recorded in their model cards.
 Flash Next combines the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE)
 source with [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)
 weights. GLM's source weights use [MIT](https://huggingface.co/zai-org/GLM-5.3-Flash/blob/main/LICENSE).

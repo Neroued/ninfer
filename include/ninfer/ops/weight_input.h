@@ -66,6 +66,10 @@ struct WeightInput {
     ActivationCalibrationView calibration;
 };
 
+// Whether concatenating the logical rows forms one contiguous native parent region.
+// This describes physical grouping, not the calling Op's format or geometry support.
+[[nodiscard]] bool linear_rows_are_contiguous(std::span<const WeightInput> rows);
+
 [[nodiscard]] LinearProfile describe_linear_weight(std::span<const WeightInput> rows);
 [[nodiscard]] ProjectionProfile describe_projection_weights(std::span<const WeightInput> rows);
 

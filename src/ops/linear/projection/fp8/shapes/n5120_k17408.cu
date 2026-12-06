@@ -50,7 +50,7 @@ void launch_a8(const Tensor& x, const Weight& weight, Tensor& out, Fp8A8Workspac
 
 bool uses_a8(std::int32_t, std::int32_t max_tokens) { return max_tokens >= 17; }
 
-std::size_t partial_capacity_bytes(std::int32_t max_tokens) {
+std::size_t partial_capacity_bytes(std::int32_t, std::int32_t max_tokens) {
     if (max_tokens > 384) return Bulk::kPartialBytes;
     if (max_tokens > 256) return Wide::kPartialBytes;
     if (max_tokens > 128) return Mid::kPartialBytes;

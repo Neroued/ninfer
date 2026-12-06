@@ -25,7 +25,7 @@ inline const char* name(GateSignal signal) {
 }
 
 struct GateFixture {
-    int tokens, batch, capacity;
+    int tokens, batch, capacity, H, D;
     Words projected, residual, norm_key, norm_query, norm_conv, gated, records;
     Tensor key, value;
     std::vector<int> valid, offsets;
@@ -36,8 +36,9 @@ struct GateFixture {
         return layout == GateLayout::OddStride ? 1 : layout == GateLayout::PairAligned ? 2 : 0;
     }
 
-    static std::array<std::int64_t, 4> projection_strides(int t, int b, GateLayout layout) {
-        constexpr int width = D + H;
+    static std::array<std::int64_t, 4> projection_strides(int t, int b, GateLayout layout,
+                                                          int features) {
+        const int width = (C + 1) * features;
         if (layout == GateLayout::OddStride)
             return {1, width + 3, std::int64_t(width + 3) * t + 5, 1};
         if (layout == GateLayout::Interleaved)
@@ -47,22 +48,23 @@ struct GateFixture {
         return {};
     }
 
-    static std::array<std::int64_t, 4> record_strides(int r, int b, GateLayout layout) {
+    static std::array<std::int64_t, 4> record_strides(int r, int b, GateLayout layout, int D) {
         if (layout == GateLayout::PairAligned || layout == GateLayout::PaddedColumns)
             return {1, D + 2, std::int64_t(D + 2) * r + 2, 1};
         return column_strides(r, b,
                               layout == GateLayout::OddStride     ? 1
                               : layout == GateLayout::Interleaved ? 2
-                                                                  : 0);
+                                                                  : 0,
+                              D);
     }
 
-    GateFixture(int t, int b, GateLayout layout = GateLayout::Packed)
-        : tokens(t), batch(b), capacity(t + 5),
-          projected({D + H, t, b}, leading_words(layout), projection_strides(t, b, layout)),
+    GateFixture(int t, int b, GateLayout layout = GateLayout::Packed, int features = ple::H)
+        : tokens(t), batch(b), capacity(t + 5), H(features), D(features * C),
+          projected({D + H, t, b}, leading_words(layout), projection_strides(t, b, layout, H)),
           residual({H, C, t, b}), norm_key({H, C}, leading_words(layout)),
           norm_query({H, C}, leading_words(layout)), norm_conv({H, C}, leading_words(layout)),
           gated({H, C, t, b}),
-          records({D, capacity, b}, leading_words(layout), record_strides(capacity, b, layout)),
+          records({D, capacity, b}, leading_words(layout), record_strides(capacity, b, layout, D)),
           valid(b), offsets(b), d_valid(cuda_environment().context.device(), b * 4),
           d_offsets(cuda_environment().context.device(), b * 4) {
         key     = Tensor(projected.tensor.data, projected.tensor.device, DType::BF16, {H, C, t, b});
@@ -153,6 +155,28 @@ struct GateFixture {
                       gated.tensor, execution);
     }
 
+    double reference_gate(int b, int t, int s) const {
+        double kk = 0, qq = 0;
+        for (int d = 0; d < H; ++d) {
+            const double k = bf16_to_f32(projected.host[index(key, d, s, t, b)]);
+            const double q = ple::value(residual, d, s, t, b);
+            kk += k * k;
+            qq += q * q;
+        }
+        const double ik = 1. / std::sqrt(kk / H + eps), iq = 1. / std::sqrt(qq / H + eps);
+        double dot = 0;
+        for (int d = 0; d < H; ++d) {
+            const double k = bf16_to_f32(projected.host[index(key, d, s, t, b)]) * ik *
+                             (1. + ple::value(norm_key, d, s));
+            const double q =
+                ple::value(residual, d, s, t, b) * iq * (1. + ple::value(norm_query, d, s));
+            dot += k * q;
+        }
+        const double score = dot / std::sqrt(double(H));
+        const double sign  = double(score > 0) - double(score < 0);
+        return 1. / (1. + std::exp(-sign * std::sqrt(std::max(std::abs(score), 1e-6))));
+    }
+
     int verify(const std::string& label) const {
         const auto u = gated.download(), n = records.download();
         auto untouched = records.host;
@@ -167,28 +191,8 @@ struct GateFixture {
                             if (u[base + d] != 0) ++failures;
                         continue;
                     }
-                    double kk = 0, qq = 0;
-                    for (int d = 0; d < H; ++d) {
-                        const double k = bf16_to_f32(projected.host[index(key, d, s, t, b)]);
-                        const double q = ple::value(residual, d, s, t, b);
-                        kk += k * k;
-                        qq += q * q;
-                    }
-                    const double ik = 1. / std::sqrt(kk / H + eps),
-                                 iq = 1. / std::sqrt(qq / H + eps);
-                    double dot      = 0;
-                    for (int d = 0; d < H; ++d) {
-                        const double k = bf16_to_f32(projected.host[index(key, d, s, t, b)]) * ik *
-                                         (1. + ple::value(norm_key, d, s));
-                        const double q = ple::value(residual, d, s, t, b) * iq *
-                                         (1. + ple::value(norm_query, d, s));
-                        dot += k * q;
-                    }
-                    const double score = dot / std::sqrt(double(H));
-                    const double sign  = double(score > 0) - double(score < 0);
-                    const double gate =
-                        1. / (1. + std::exp(-sign * std::sqrt(std::max(std::abs(score), 1e-6))));
-                    double uu = 0;
+                    const double gate = reference_gate(b, t, s);
+                    double uu         = 0;
                     for (int d = 0; d < H; ++d) {
                         got_u[base + d] = bf16_to_f32(u[base + d]);
                         ref_u[base + d] = gate * bf16_to_f32(projected.host[index(value, d, t, b)]);

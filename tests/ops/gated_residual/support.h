@@ -49,11 +49,14 @@ struct Reference {
     std::vector<std::uint16_t> residual_words;
 };
 
+std::uint16_t rounded_word(double);
+void add_combine_mix_cases(OpSuite& suite);
 Reference reference(const Fixture& fixture);
 std::vector<double> grouped_norm(std::span<const double> input, std::span<const float> weight,
                                  int columns, float epsilon, int width = kWidth);
 int verify(const Fixture& fixture, const std::string& label, bool exact_residual);
 void add_norm_cases(OpSuite& suite);
+void add_stream_mean_cases(OpSuite& suite);
 void add_bf16_mix_cases(OpSuite& suite);
 void add_fp8_mix_cases(OpSuite& suite);
 int validate(Form form, CudaExecutionView execution, int width = kWidth);

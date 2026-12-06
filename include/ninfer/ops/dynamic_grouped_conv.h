@@ -13,7 +13,7 @@ namespace ninfer::ops {
 
 /**
  * Returns the transient capacity required by rmsnorm_dynamic_grouped_conv_prepare for every
- * width/batch pair for hidden in the inclusive intervals. Width endpoints lie in [2,16];
+ * width/batch pair in the inclusive intervals for the given hidden size. Widths lie in [2,16];
  * batch endpoints are positive. Capacity covers every shape-selected route in the requested domain.
  */
 [[nodiscard]] std::size_t rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
@@ -23,7 +23,8 @@ namespace ninfer::ops {
 /**
  * Offset-free RMSNorm, dynamic coefficient projection and grouped two-tap convolution.
  *
- *   W=2..16, group width 16, G=H/16, sides=2, taps=2. For h=16*g+j:
+ *   H in {2048,4096,5120}, W=2..16, group width 16, G=H/16, sides=2, taps=2.
+ *   For h=16*g+j:
  *
  *     inv[i,b] = rsqrt(sum_h residual[h,i,b]^2 / H + eps)
  *     n[h,i,b] = residual[h,i,b] * inv[i,b] * norm_weight[h]
@@ -58,17 +59,18 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
 
 /**
  * Returns the transient capacity required by linear_dynamic_grouped_conv_add for every width/batch
- * pair in the inclusive intervals. input_rows is 4096 or 17408, widths lie in [2,16],
- * and batch endpoints are positive. Capacity follows every shape-selected production route.
+ * pair in the inclusive intervals for the given (hidden, input_rows) pair. Widths lie in [2,16]
+ * and batch endpoints are positive.
  */
 [[nodiscard]] std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-    std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
+    std::int32_t hidden, std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
     std::int32_t min_batch_size, std::int32_t max_batch_size);
 
 /**
  * Projection followed by grouped two-tap convolution and residual addition.
  *
- *   H=5120, W=2..16, group width 16, G=320. Let C be 4096 or 17408 and h=16*g+j:
+ *   H=2048 with C in {2048,6144}, or H=5120 with C in {4096,17408}.
+ *   W=2..16, group width 16, G=H/16. For h=16*g+j:
  *
  *     z[h,i,b] = sum_c projection_weight[h,c] * x[c,i,b]
  *

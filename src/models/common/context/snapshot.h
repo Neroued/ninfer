@@ -4,6 +4,7 @@
 #include "models/common/context/directory/state.h"
 #include "models/common/context/directory.h"
 #include "models/common/context/work.h"
+#include "models/common/context/prefix.h"
 
 #include <algorithm>
 #include <memory>
@@ -25,13 +26,12 @@ std::uint32_t retired_state_references(const Store& checkpoints, StateId image,
     return result;
 }
 
-// A complete immutable recovery point. Metadata and identity are native types; the common
-// owner only retains the exact StateImage and the supplied logical KV prefixes.
-template <class Metadata, class Identity>
+// One coherent native continuation, its physical history prefixes and exact input endpoint.
+template <class Metadata>
 class ContextSnapshot {
 public:
     ContextSnapshot(StateDirectory& states, Continuation<Metadata> continuation,
-                    std::vector<HistoryPrefix> prefixes, std::shared_ptr<const Identity> identity)
+                    std::vector<HistoryPrefix> prefixes, PrefixRef identity)
         : states_(&states), continuation_(std::move(continuation)), prefixes_(std::move(prefixes)),
           identity_(std::move(identity)) {
         if (!identity_) throw std::invalid_argument("snapshot has no input identity");
@@ -81,11 +81,7 @@ public:
         return continuation_;
     }
 
-    [[nodiscard]] const Identity& identity() const noexcept { return *identity_; }
-
-    [[nodiscard]] const std::shared_ptr<const Identity>& identity_owner() const noexcept {
-        return identity_;
-    }
+    [[nodiscard]] const PrefixRef& input_prefix() const noexcept { return identity_; }
 
     [[nodiscard]] const HistoryPrefix& prefix(std::size_t index) const {
         return prefixes_.at(index);
@@ -105,16 +101,14 @@ public:
     }
 
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
-    restore_requirements(const ContextDirectory& directory,
-                         const ContextReleaseSet& removed_device = {}) const {
+    state_restore_requirements(const RecordReleaseLookup& removed_device) const {
         std::vector<runtime::ContextTransferRequirement> result;
         const auto state_records = states_->allocations(continuation_.image);
         for (const auto rank : states_->ranks(states_->variant(continuation_.image))) {
             if (std::any_of(state_records.begin(), state_records.end(), [&](const auto& record) {
                     return record.domain.rank == rank &&
                            record.domain.memory == ContextMemory::Device &&
-                           std::find(removed_device.records.begin(), removed_device.records.end(),
-                                     record) == removed_device.records.end();
+                           !removed_device.contains(record);
                 }))
                 continue;
             const auto source =
@@ -130,44 +124,35 @@ public:
             requirement.rank = rank;
             result.push_back(requirement);
         }
+        return result;
+    }
+
+    [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
+    restore_requirements(const ContextDirectory& directory,
+                         const RecordReleaseLookup& removed_device) const {
+        auto result = state_restore_requirements(removed_device);
         for (const auto& prefix : prefixes_) {
-            const auto pool     = prefix.history().pool_id;
-            const auto& storage = directory.pool(pool);
-            for (const auto& part : storage.pages().layout().parts) {
-                std::uint32_t missing = 0;
-                TransferWork work;
-                for (std::uint32_t i = 0; i < kv_pages_for_frontier(prefix.frontier()); ++i) {
-                    const auto page  = storage.histories().logical_page(prefix.history(), i);
-                    const auto ranks = storage.pages().ranks(page);
-                    if (std::find(ranks.begin(), ranks.end(), part.rank) == ranks.end()) continue;
-                    const auto columns = std::min<std::uint32_t>(
-                        kPagedKVPageSize, prefix.frontier() - i * kPagedKVPageSize);
-                    const bool resident = storage.pages().device_covers(page, part.rank, columns);
-                    bool removed        = false;
-                    if (resident && !removed_device.records.empty())
-                        for (const auto& record :
-                             storage.pages().records(page, ContextMemory::Device))
-                            removed |= record.domain.rank == part.rank &&
-                                       std::find(removed_device.records.begin(),
-                                                 removed_device.records.end(),
-                                                 record) != removed_device.records.end();
-                    if (resident && !removed) continue;
-                    const auto source = resident ? storage.pages().physical(page, part.rank)
-                                                 : storage.pages().host_binding(page, part.rank);
-                    work.payload_bytes += source.bytes;
-                    ++work.copy_operations;
-                    ++missing;
-                }
-                if (missing) {
-                    auto requirement = kv_transfer_requirement(
-                        {runtime::KvPoolId{static_cast<std::uint16_t>(pool)}},
-                        runtime::ContextTransferDirection::HostToDevice, missing, work);
-                    requirement.rank = part.rank;
-                    result.push_back(requirement);
-                }
+            const auto pool = prefix.history().pool_id;
+            const HistoryPrefix* ptr = &prefix;
+            const auto missing       = directory.pool(pool).histories().missing_device_parts(
+                std::span(&ptr, 1), removed_device);
+            const runtime::ContextTransferResource resource{
+                runtime::KvPoolId{static_cast<std::uint16_t>(pool)}};
+            for (const auto& part : missing.front()) {
+                auto requirement = kv_transfer_requirement(
+                    resource, runtime::ContextTransferDirection::HostToDevice, part.missing_pages,
+                    part.work);
+                requirement.rank = part.rank;
+                result.push_back(requirement);
             }
         }
         return result;
+    }
+
+    [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
+    restore_requirements(const ContextDirectory& directory,
+                         const ContextReleaseSet& removed_device = {}) const {
+        return restore_requirements(directory, RecordReleaseLookup(removed_device.records));
     }
 
     // Resuming computation can require a private tail even when every saved byte is resident.
@@ -184,9 +169,7 @@ public:
             for (const auto* snapshot : retired)
                 retired_prefixes.push_back(&snapshot->prefix(pool));
             const auto& histories = directory.pool(prefix.history().pool_id).histories();
-            auto copies           = history_tail_requirements(
-                histories, histories.binding_demand(&prefix, prefix.frontier(), prefix.frontier(),
-                                                              retired_prefixes));
+            auto copies           = history_tail_requirements(histories, prefix, retired_prefixes);
             result.insert(result.end(), copies.begin(), copies.end());
         }
         return result;
@@ -212,9 +195,48 @@ private:
     StateDirectory* states_;
     Continuation<Metadata> continuation_;
     std::vector<HistoryPrefix> prefixes_;
-    std::shared_ptr<const Identity> identity_;
+    PrefixRef identity_;
     ContextUse use_       = ContextUse::Cache;
     ContextMemory memory_ = ContextMemory::Device;
 };
+
+template <class Metadata>
+[[nodiscard]] std::vector<std::vector<runtime::ContextTransferRequirement>>
+batch_restore_requirements(const ContextDirectory& directory,
+                           const std::vector<const ContextSnapshot<Metadata>*>& snapshots,
+                           const RecordReleaseLookup& removed_device) {
+    std::vector<std::vector<runtime::ContextTransferRequirement>> results;
+    results.reserve(snapshots.size());
+    for (const auto* snapshot : snapshots)
+        results.push_back(snapshot->state_restore_requirements(removed_device));
+
+    std::vector<std::vector<const HistoryPrefix*>> pool_prefixes(directory.pool_count());
+    std::vector<std::vector<std::size_t>> pool_owners(directory.pool_count());
+    for (std::size_t idx = 0; idx < snapshots.size(); ++idx) {
+        for (const auto& prefix : snapshots[idx]->prefixes()) {
+            const auto pool = prefix.history().pool_id;
+            pool_prefixes.at(pool).push_back(&prefix);
+            pool_owners.at(pool).push_back(idx);
+        }
+    }
+    for (std::uint32_t pool = 0; pool < directory.pool_count(); ++pool) {
+        if (pool_prefixes[pool].empty()) continue;
+        const auto missing = directory.pool(pool).histories().missing_device_parts(
+            pool_prefixes[pool], removed_device);
+        const runtime::ContextTransferResource resource{
+            runtime::KvPoolId{static_cast<std::uint16_t>(pool)}};
+        for (std::size_t i = 0; i < missing.size(); ++i) {
+            auto& out = results[pool_owners[pool][i]];
+            for (const auto& part : missing[i]) {
+                auto requirement = kv_transfer_requirement(
+                    resource, runtime::ContextTransferDirection::HostToDevice, part.missing_pages,
+                    part.work);
+                requirement.rank = part.rank;
+                out.push_back(requirement);
+            }
+        }
+    }
+    return results;
+}
 
 } // namespace ninfer::models::context

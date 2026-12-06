@@ -89,7 +89,9 @@ struct ContextReleaseSet {
     std::vector<HistoryId> histories;
     std::vector<MetadataRelease> catalog;
     [[nodiscard]] ContextReleaseSet replicas(ContextMemory) const;
+    void clear() noexcept;
     void normalize();
+    void append(const ContextReleaseSet&);
     void merge(const ContextReleaseSet&);
     void subtract(const ContextReleaseSet&);
     bool operator==(const ContextReleaseSet&) const;
@@ -140,6 +142,11 @@ private:
     friend class ContextDirectory;
 };
 
+struct OptionalAdmissionWork {
+    std::size_t physical_classes = 0;
+    MetadataReclaim metadata;
+};
+
 struct ContextReserveResult {
     ContextAssessment assessment;
     std::optional<ContextReservation> reservation;
@@ -152,6 +159,7 @@ struct HostWriteRequirements {
     std::vector<std::uint32_t> kv_pages;
     std::uint32_t state_variant = 0;
     [[nodiscard]] bool empty() const noexcept;
+    bool operator==(const HostWriteRequirements&) const = default;
 };
 
 class KVPoolDirectory {
@@ -205,9 +213,27 @@ public:
 
     [[nodiscard]] std::size_t pool_count() const noexcept { return pools_.size(); }
 
+    [[nodiscard]] std::uint64_t residency_revision() const noexcept {
+        std::uint64_t rev = states_.residency_revision();
+        for (const auto& p : pools_)
+            rev += p->pages().residency_revision() + p->histories().residency_revision();
+        return rev;
+    }
+
+    [[nodiscard]] bool has_host_context() const noexcept {
+        for (const auto& rank : spec_.ranks)
+            if (rank.host_bytes != 0) return true;
+        return false;
+    }
+
     [[nodiscard]] ContextAssessment assess(const ContextDemand&,
                                            const ContextReleaseSet& = {}) const;
+    [[nodiscard]] std::optional<ContextDemand> watermark_demand(const ContextAssessment&,
+                                                                std::uint32_t active_lanes) const;
+    [[nodiscard]] bool device_needs_proactive_demote() const noexcept;
     [[nodiscard]] ContextReserveResult reserve(const ContextDemand&);
+    [[nodiscard]] std::optional<ContextReservation>
+    try_reserve_optional(const ContextDemand&, OptionalAdmissionWork* work = nullptr);
     [[nodiscard]] std::size_t released_bytes(const ContextReleaseSet&) const;
     [[nodiscard]] std::vector<std::uint64_t> release_limits(const ContextAssessment&) const;
     [[nodiscard]] runtime::ContextReleaseMeasure release_measure(const ContextReleaseSet&,
@@ -216,6 +242,13 @@ public:
                                                    const ContextAssessment&) const;
     [[nodiscard]] ContextReleaseSet state_release(StateId) const;
     [[nodiscard]] ContextReleaseSet page_release(PageId) const;
+    void append_page_release(PageId, ContextReleaseSet&) const;
+    void append_page_device_records(PageId, std::vector<RecordRelease>&) const;
+
+    [[nodiscard]] std::optional<PageId>
+    page_for_allocation(AllocationId allocation) const noexcept {
+        return page_allocations_.find(allocation);
+    }
     [[nodiscard]] ContextDemand host_demand(const HostWriteRequirements&) const;
     [[nodiscard]] std::size_t host_write_bytes(const HostWriteRequirements&) const;
     [[nodiscard]] ContextAssessment plan_host(const HostWriteRequirements&,
@@ -237,6 +270,11 @@ public:
     [[nodiscard]] ContextUsage usage() const;
 
 private:
+    ContextAssessment assess_impl(const ContextDemand&, const ContextReleaseSet&,
+                                  OptionalAdmissionWork*,
+                                  ProtectedMetadataSegments* = nullptr) const;
+    std::optional<ContextReservation> reserve_assessed(const ContextDemand&,
+                                                       OptionalAdmissionWork* = nullptr);
     [[nodiscard]] std::vector<RecordDemand> record_demand(const ContextDemand&) const;
     ContextDirectorySpec spec_;
     std::size_t core_metadata_budget_ = 0;

@@ -53,13 +53,13 @@ union alignas(16) Fp8MmaReusableStorage {
     Fp8MmaReductionStorage<TileColumns, kBlockK> reduction;
 };
 
-template <int TileColumns, int kBlockK = 128>
+template <int kHidden, int TileColumns, int kBlockK>
 __global__
 __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_linear_topk_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ weight_codes,
     const __nv_bfloat16* __restrict__ row_scales, std::int32_t valid_rows, std::int32_t first_row,
     std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, std::int32_t columns) {
-    constexpr int kKTiles       = kLinearTopKHidden / kBlockK;
+    constexpr int kKTiles       = kHidden / kBlockK;
     constexpr int kBlockRows    = 64;
     constexpr int kSortItems    = 2;
     constexpr int kWarps        = MmaSchedule<TileColumns, kBlockK>::kWarps;
@@ -69,13 +69,14 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_l
     constexpr int kWarpColumns  = kBlockColumns / kColumnWarps;
     constexpr int kTokenMmas    = kWarpColumns / 8;
     static_assert(TileColumns % 8 == 0 && TileColumns <= 128);
+    static_assert(kHidden % kBlockK == 0);
     extern __shared__ __align__(16) unsigned char shared_bytes[];
     auto& reusable = *reinterpret_cast<Fp8MmaReusableStorage<TileColumns, kBlockK>*>(shared_bytes);
     const int producer     = columns > 128 ? int(blockIdx.y) : int(blockIdx.x);
     const int column_tile  = columns > 128 ? int(blockIdx.x) : int(blockIdx.y);
     const int column_begin = column_tile * TileColumns;
     const int live_columns = min(TileColumns, columns - column_begin);
-    hidden += static_cast<std::int64_t>(column_begin) * kLinearTopKHidden;
+    hidden += static_cast<std::int64_t>(column_begin) * kHidden;
 
     auto& mainloop = reusable.mainloop;
 
@@ -108,9 +109,8 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_l
                     &mainloop.activations[column][common::swizzle_xor_64(column, k8 * 8)];
                 if (column < live_columns) {
                     common::cp_async<16, Cache::ca>(
-                        destination, hidden +
-                                         static_cast<std::int64_t>(column) * kLinearTopKHidden +
-                                         k_begin + k8 * 8);
+                        destination,
+                        hidden + static_cast<std::int64_t>(column) * kHidden + k_begin + k8 * 8);
                 } else {
                     common::cp_async_zfill<16, Cache::ca>(destination, hidden + k_begin + k8 * 8,
                                                           0);
@@ -126,8 +126,7 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_l
                 const int chunk     = item - local_row * (kBlockK / 16);
                 common::cp_async<16, Cache::cg>(
                     &mainloop.codes[local_row][chunk * 16],
-                    weight_codes +
-                        static_cast<std::int64_t>(row_begin + local_row) * kLinearTopKHidden +
+                    weight_codes + static_cast<std::int64_t>(row_begin + local_row) * kHidden +
                         k_begin + chunk * 16);
             }
         };
@@ -265,6 +264,28 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_l
         }
     }
     __syncthreads();
+}
+
+template <int kHidden, int TileColumns, int kBlockK>
+void launch_fp8_topk_mma(const Tensor& hidden, const Weight& head, const Tensor*,
+                         const LinearTopKWorkspace& workspace, cudaStream_t stream) {
+    const int valid_rows = std::clamp(kLinearTopKFullValidRows - workspace.row_begin, 0, head.n);
+    constexpr int shared_bytes = sizeof(Fp8MmaReusableStorage<TileColumns, kBlockK>);
+    if constexpr (shared_bytes > 48 * 1024) {
+        CUDA_CHECK(cudaFuncSetAttribute(fp8_mma_linear_topk_kernel<kHidden, TileColumns, kBlockK>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+    }
+    const int column_tiles = common::div_up(hidden.ne[1], TileColumns);
+    const dim3 grid        = hidden.ne[1] > 128 ? dim3(column_tiles, workspace.producer_groups)
+                                                : dim3(workspace.producer_groups, column_tiles);
+    fp8_mma_linear_topk_kernel<kHidden, TileColumns, kBlockK>
+        <<<grid, MmaSchedule<TileColumns, kBlockK>::kThreads, shared_bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(hidden.data),
+            static_cast<const std::uint8_t*>(head.qdata),
+            static_cast<const __nv_bfloat16*>(head.scales), valid_rows, workspace.row_begin,
+            static_cast<std::uint64_t*>(workspace.partial_keys.data), workspace.producer_groups,
+            hidden.ne[1]);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace

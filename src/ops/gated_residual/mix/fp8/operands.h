@@ -1,38 +1,19 @@
 #pragma once
-#include "ninfer/ops/gated_residual.h"
+
 #include "core/layout.h"
+#include "ops/gated_residual/operands.h"
+#include "ninfer/ops/gated_residual.h"
+#include "ops/common/host/operands.h"
 #include "ops/linear/kernels/fp8/fp8_a8_plan.h"
+
 #include <cuda_bf16.h>
+#include <span>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
-inline constexpr int kWidth = 5120, kRank = 640, kStreams = 4, kTotal = kWidth * kStreams;
-
 struct Weights {
     const SingleProjectionWeight& down;
     const SingleProjectionWeight& up;
     const Weight* injection;
-};
-
-inline constexpr int kDownVectorColumns = 4, kDownPartitions = 16;
-inline constexpr int kSmallColumns = 32, kUpGroup = 128;
-
-enum class DownSchedule { SplitVector, Vector, A8Segmented, A8Thin, A8Medium, A8Wide };
-
-enum class UpSchedule { Thin, Medium, WideRows, WideTokens };
-enum class UpEncoding { None, Row, Group };
-int up_token_tile(UpSchedule);
-
-struct Plan {
-    DownSchedule down;
-    UpEncoding up_encoding;
-    UpSchedule up;
-    int down_columns;
-
-    bool down_a8() const { return down >= DownSchedule::A8Segmented; }
-
-    bool up_a8() const { return up_encoding != UpEncoding::None; }
-
-    bool grouped_up() const { return up_encoding == UpEncoding::Group; }
 };
 
 struct Scratch {
@@ -45,8 +26,30 @@ struct Layout {
     std::size_t bytes;
 };
 
-Plan plan(LinearPolicy down, LinearPolicy up, int columns);
-Layout layout(int columns, Plan plan, bool injection);
-void launch(Weights weights, const Tensor& z, Tensor& output, Tensor* injection, Scratch scratch,
-            Plan plan, CudaExecutionView execution);
+struct Workspace {
+    MemoryArena& arena;
+    std::span<const common::operand::Range> operands;
+
+    MemorySpan reserve(std::size_t bytes) const;
+    Scratch allocate(Layout layout) const;
+};
+
+struct FusedImplementation;
+
+struct Implementation {
+    int width, rank;
+    std::size_t (*capacity)(LinearPolicy down, LinearPolicy up, bool injection, int first,
+                            int last);
+    void (*launch)(Weights, const Tensor&, Tensor&, Tensor*, Workspace, CudaExecutionView);
+    const FusedImplementation* fused = nullptr;
+};
+
+struct FusedImplementation {
+    std::size_t (*capacity)(LinearPolicy, LinearPolicy, bool, int, int);
+    void (*launch)(Weights, hc::Operands, Tensor&, Tensor*, MemorySpan, CudaExecutionView);
+};
+
+void validate_mix(Weights, const Tensor&, MemoryArena&, Tensor&, Tensor*, CudaExecutionView,
+                  common::operand::Range scratch, common::operand::Range updated);
+const Implementation& implementation(LinearProfile down, LinearProfile up);
 } // namespace ninfer::ops::detail::hc::mix::fp8

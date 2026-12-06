@@ -1,7 +1,7 @@
 #include "models/glm5next/program/frame.h"
 
 #include "models/common/vocabulary.h"
-#include "models/glm5next/execution/profile.h"
+#include "models/glm5next/execution/workspace.h"
 #include "ninfer/ops/sampling.h"
 
 #include <algorithm>
@@ -40,12 +40,14 @@ void control_layout(LayoutBuilder& b, FrameLayout& out, PhysicalBatchShape shape
                                       global.live_rows.region.offset,
                                   256};
     if (out.speculative) out.speculative->extents = rows();
-    if (out.dflash) out.dflash->valid_columns = rows();
+    if (out.dflash) {
+        out.dflash->valid_columns = rows();
+        out.dflash->proposal_rows = rows();
+    }
     if (out.mtp) {
         auto& m = *out.mtp;
         m.draft_steps.resize(width - 1);
         for (auto& step : m.draft_steps) step = metadata(global_rows);
-        m.skip_first = rows();
     }
     if (out.sampling)
         out.sampling =
@@ -76,8 +78,9 @@ void control_layout(LayoutBuilder& b, FrameLayout& out, PhysicalBatchShape shape
     out.ingress = {global.anchors.region.offset, ingress_end - global.anchors.region.offset, 256};
     global.accepted_columns = rows();
     global.count_columns    = rows();
-    local.accepted_columns  = locals();
-    local.active_columns    = locals();
+    if (out.mtp) out.mtp->skip_first = rows();
+    local.accepted_columns = locals();
+    local.active_columns   = locals();
     if (out.speculative) out.speculative->last_columns = rows();
     const auto commit_end = b.finish(256);
     out.commit_ingress    = {global.accepted_columns.region.offset,
@@ -97,10 +100,11 @@ void draft_ids(FrameLayout& out, int rows) {
 }
 } // namespace
 
-void reshape_frame_controls(FrameLayout& out, PhysicalBatchShape shape, std::uint32_t width) {
+void reshape_frame_controls(FrameLayout& out, PhysicalBatchShape shape) {
+    const auto width    = std::uint32_t(out.pending_hidden.shape[1]);
     const auto capacity = std::uint32_t(out.pending_hidden.shape[2]);
     if (!shape.rows || !shape.attention_rows || shape.rows > capacity ||
-        shape.attention_rows > capacity || width != std::uint32_t(out.pending_hidden.shape[1]))
+        shape.attention_rows > shape.rows)
         throw std::invalid_argument("GLM frame controls exceed their physical capacity");
     LayoutBuilder b;
     if (out.ingress.offset) (void)b.add(out.ingress.offset, 1, "frame prefix");
@@ -116,6 +120,13 @@ void reshape_frame_controls(FrameLayout& out, PhysicalBatchShape shape, std::uin
                                             256, "generated tokens");
         out.output_counts =
             output.add_tensor(DType::I32, {dimension(shape.rows)}, 256, "generated token counts");
+        if (out.speculative) {
+            const auto rows = dimension(shape.rows), steps = dimension(width - 1);
+            out.top1_probabilities =
+                output.add_tensor(DType::FP32, {rows}, 256, "target top-1 probabilities");
+            out.draft_confidences =
+                output.add_tensor(DType::FP32, {rows * steps}, 256, "draft confidences");
+        }
         out.result_egress = {begin, output.finish() - begin, 256};
         if (out.speculative)
             out.speculative->drafts = output.add_tensor(
@@ -132,9 +143,10 @@ void reshape_frame_controls(FrameLayout& out, PhysicalBatchShape shape, std::uin
 
 FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
                        const ExecutionShape& s) {
-    const auto& c   = p.config.text;
-    const int batch = dimension(s.max_concurrency),
-              width = dimension(std::uint64_t(s.draft_tokens) + 1);
+    const auto& c       = p.config.text;
+    const auto sequence = execution::sequence_parallel_policy(p.local.size);
+    const int batch     = dimension(s.max_concurrency),
+              width     = dimension(std::uint64_t(s.draft_tokens) + 1);
     const int columns =
         dimension(std::max<std::uint64_t>(s.prefill_chunk, std::uint64_t(batch) * width));
     const int hidden = dimension(c.hidden), index = dimension(c.mla.index_dim);
@@ -163,17 +175,40 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
     };
     out.main = metadata(columns, true);
     local_batch(out.main, columns, local.main_tables);
+    if (s.purpose == EnginePurpose::Generation) {
+        auto& packed      = out.packed_prefill.emplace();
+        const int chunk   = dimension(s.prefill_chunk);
+        const auto ragged = [&] {
+            return RaggedLayout{tensor(DType::I32, {batch + 1}, "ragged prefix lengths"), rows(),
+                                tensor(DType::I32, {chunk}, "ragged token segments")};
+        };
+        const auto offsets    = [&] { return tensor(DType::I64, {batch}, "packed State offsets"); };
+        packed.global         = ragged();
+        packed.local          = ragged();
+        packed.source_offsets = offsets();
+        packed.destination_offsets = offsets();
+        packed.local_tables        = rows();
+        packed.sampled_offsets     = offsets();
+        if (p.mtp)
+            packed.mtp =
+                PackedMtpLayout{ragged(), rows(), rows(), rows(), rows(), offsets(), offsets()};
+        if (p.draft)
+            packed.dflash = PackedDFlashLayout{
+                ragged(), tensor(DType::I32, {chunk}, "DFlash source indices"),
+                tensor(DType::I32, {chunk}, "DFlash local rank indices")};
+    }
     if (p.vision) out.visual_indices = tensor(DType::I32, {columns}, "visual embedding indices");
     const auto host_end = b.finish(256);
     out.host_ingress    = {out.ingress.offset, host_end - out.ingress.offset, 256};
     if (out.speculative)
         out.speculative->verify_ids = tensor(DType::I32, {width * batch}, "verify IDs");
     if (out.dflash) {
-        auto& d    = *out.dflash;
-        d.features = tensor(
-            DType::BF16,
-            {dimension(std::uint64_t(c.hidden) * p.config.draft->target_layer_ids.size()), columns},
-            "Main draft conditioning");
+        auto& d = *out.dflash;
+        d.features =
+            tensor(DType::BF16,
+                   {dimension(std::uint64_t(c.hidden) * p.config.draft->target_layer_ids.size()),
+                    std::max(sequence.local_capacity(dimension(s.prefill_chunk)), batch * width)},
+                   "Main draft conditioning");
         d.window_count       = tensor(DType::I32, {1}, "draft retained window");
         d.ids                = tensor(DType::I32, {width, batch}, "masked block IDs");
         d.positions          = tensor(DType::I32, {width, batch}, "masked block positions");
@@ -188,7 +223,8 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
     }
     local.selection_rows = tensor(DType::I32, {columns}, "local selection identity");
     out.prefill_hidden =
-        tensor(DType::BF16, {hidden, dimension(s.prefill_chunk)}, "prefill hidden");
+        tensor(DType::BF16, {hidden, sequence.partition(dimension(s.prefill_chunk), 0).padded},
+               "prefill hidden");
     out.pending_hidden = tensor(DType::BF16, {hidden, width, batch}, "pending Main hidden");
     out.main_records = ops::plan_kpool_raw_records(b, index, width, batch, dimension(c.mla_layers));
     if (out.speculative) {
@@ -198,17 +234,11 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
                                         dimension(3ULL * heads * d), heads, heads, d, d});
     }
     if (out.mtp) {
-        auto& m = *out.mtp;
-        m.proposal_sampling =
-            tensor(DType::I32, {sizeof(ops::SamplingConfig) / sizeof(std::int32_t), batch},
-                   "proposal sampling");
+        auto& m            = *out.mtp;
         m.previous_hidden  = tensor(DType::BF16, {hidden, batch}, "previous Main hidden");
         m.conditioning     = tensor(DType::BF16, {hidden, columns}, "MTP true conditioning");
         m.recursive_hidden = tensor(DType::BF16, {hidden, batch, 2}, "MTP recursive hidden");
-        if (p.local.size == 1) {
-            m.target_tokens = tensor(DType::I32, {width, batch}, "target tokens");
-        }
-        m.selection = ops::plan_kpool_block_selection(b, batch);
+        m.selection        = ops::plan_kpool_block_selection(b, batch);
         for (auto& offsets : m.tail_offsets)
             offsets = tensor(DType::I64, {batch}, "frame tail offsets");
         const int tail = ops::kKpoolPoolSize - 1, slots = dimension(m.tail_offsets.size());
@@ -226,8 +256,9 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
         const auto& end      = out.grammar_masks->region;
         out.sampling_ingress = {begin, end.offset + end.bytes - begin, 256};
         if (p.local.size > 1) {
-            constexpr int n = DistributedVocabulary::candidates;
-            out.candidates  = tensor(DType::I64, {n, width, batch}, "local vocabulary candidates");
+            const int n =
+                out.speculative ? Vocabulary::candidates_with_lse : Vocabulary::candidates;
+            out.candidates = tensor(DType::I64, {n, width, batch}, "local vocabulary candidates");
             out.gathered_candidates = tensor(DType::I64, {n, width, batch, dimension(p.local.size)},
                                              "gathered vocabulary candidates");
         }
@@ -235,6 +266,11 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
         out.output_counts = rows();
         const auto first  = out.sampled_ids->region.offset;
         auto last         = out.output_counts->region;
+        if (out.speculative) {
+            out.top1_probabilities = tensor(DType::FP32, {batch}, "target top-1 probabilities");
+            out.draft_confidences = tensor(DType::FP32, {batch * (width - 1)}, "draft confidences");
+            last                  = out.draft_confidences->region;
+        }
         out.result_egress = {first, last.offset + last.bytes - first, 256};
         if (out.speculative) {
             out.speculative->drafts = out.mtp

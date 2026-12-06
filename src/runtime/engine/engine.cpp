@@ -182,14 +182,17 @@ public:
     using Qwen35         = runtime::InferenceInstance<models::qwen3_5::RuntimeTypes>;
     using GenerationCore = runtime::EngineCore<Qwen35>;
     using ScoringCore    = runtime::CausalScoreCore<Qwen35>;
-    using Qwen4          = runtime::InferenceInstance<models::qwen4_exp::RuntimeTypes>;
+    using Qwen4          = runtime::InferenceInstance<models::qwen4::RuntimeTypes>;
     using Glm            = runtime::InferenceInstance<models::glm5next::RuntimeTypes>;
+    using Inkling        = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
     using Core =
         std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                      std::unique_ptr<runtime::EngineCore<Qwen4>>,
                      std::unique_ptr<runtime::CausalScoreCore<Qwen4>>,
                      std::unique_ptr<runtime::EngineCore<Glm>>,
-                     std::unique_ptr<runtime::CausalScoreCore<Glm>>>;
+                     std::unique_ptr<runtime::CausalScoreCore<Glm>>,
+                     std::unique_ptr<runtime::EngineCore<Inkling>>,
+                     std::unique_ptr<runtime::CausalScoreCore<Inkling>>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))) {
@@ -204,19 +207,21 @@ public:
             },
             active);
         initialize_description();
-        StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
         std::visit(
             [&](auto& instance) {
                 using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
                 if (options.purpose == EnginePurpose::CausalScoring) {
+                    StartupPhaseScope phase(options.startup_observer, StartupPhase::EngineFinalize);
                     core = std::make_unique<runtime::CausalScoreCore<Instance>>(*instance);
+                    phase.complete();
                 } else {
-                    core = std::make_unique<runtime::EngineCore<Instance>>(
+                    auto generation = std::make_unique<runtime::EngineCore<Instance>>(
                         *instance, options, std::move(constructed.context_cost));
+                    startup.speculative = generation->take_speculative_startup();
+                    core                = std::move(generation);
                 }
             },
             active);
-        finalize_phase.complete();
     }
 
     ~Impl() noexcept { core.emplace<std::monostate>(); }
@@ -250,8 +255,10 @@ private:
         description.model_name      = startup.load.model_name;
         description.max_context     = options.max_context;
         description.max_concurrency = options.max_concurrency;
-        description.prefill_chunk   = options.prefill_chunk;
-        description.kv_cache        = options.kv_cache;
+        description.prefill_chunk      = options.prefill_chunk;
+        description.kv_cache           = options.kv_cache;
+        description.swa_kv_cache       = options.swa_kv_cache;
+        description.linear_state_dtype = options.linear_state_dtype;
         std::visit(
             [&](const auto& instance) {
                 description.context_token_capacity_estimate =

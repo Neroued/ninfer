@@ -25,10 +25,15 @@ using Fp8N34816K5120             = Fp8Geometry<34816, 5120>;
 using Fp8N248320K5120            = Fp8Geometry<248320, 5120>;
 using Fp8N5120K6144              = Fp8Geometry<5120, 6144>;
 using Fp8N5120K17408             = Fp8Geometry<5120, 17408>;
+using Fp8Activation256Geometry   = Fp8ActivationGeometry<256>;
+using Fp8Activation512Geometry   = Fp8ActivationGeometry<512>;
+using Fp8Activation2048Geometry  = Fp8ActivationGeometry<2048>;
+using Fp8Activation4096Geometry  = Fp8ActivationGeometry<4096>;
 using Fp8Activation5120Geometry  = Fp8ActivationGeometry<5120>;
-using Fp8Activation20480Geometry = Fp8ActivationGeometry<20480>;
 using Fp8Activation6144Geometry  = Fp8ActivationGeometry<6144>;
+using Fp8Activation8192Geometry  = Fp8ActivationGeometry<8192>;
 using Fp8Activation17408Geometry = Fp8ActivationGeometry<17408>;
+using Fp8Activation20480Geometry = Fp8ActivationGeometry<20480>;
 
 enum class Fp8GeometryId : std::uint8_t {
     N14336K5120,

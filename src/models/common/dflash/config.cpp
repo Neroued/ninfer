@@ -60,7 +60,7 @@ Config parse_config(const artifact::Component& component, TargetGeometry target,
                      "num_key_value_heads", "head_dim", "num_hidden_layers",
                      "max_position_embeddings", "rms_norm_eps", "rope_parameters", "layer_types",
                      "dflash_config"},
-                    {"sliding_window"}, "draft config");
+                    {"sliding_window", "is_causal"}, "draft config");
     if (architecture(value) != (dflash2 ? "DFlash2DraftModel" : "DFlashDraftModel") ||
         value.at("model_type") != "qwen3") {
         throw ArtifactError("draft architecture/model_type mismatch");
@@ -91,6 +91,12 @@ Config parse_config(const artifact::Component& component, TargetGeometry target,
     }
     if (sliding || value.contains("sliding_window")) {
         out.sliding_window = dimension(value, "sliding_window");
+    }
+    if (value.contains("is_causal")) {
+        if (!value.at("is_causal").is_boolean()) {
+            throw ArtifactError("draft is_causal must be boolean");
+        }
+        out.is_causal = value.at("is_causal").get<bool>();
     }
     const auto& config = value.at("dflash_config");
     if (dflash2) {

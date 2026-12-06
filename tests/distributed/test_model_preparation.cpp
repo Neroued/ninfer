@@ -1,5 +1,5 @@
-#include "models/qwen4_exp/parallel/codec.h"
-#include "models/qwen4_exp/startup.h"
+#include "models/qwen4/parallel/codec.h"
+#include "models/qwen4/startup.h"
 #include "product/config/options.h"
 #include "runtime/executor/distributed_executor.h"
 #include "runtime/executor/preparation.h"
@@ -9,7 +9,7 @@
 
 namespace {
 using namespace ninfer;
-namespace q4   = models::qwen4_exp;
+namespace q4   = models::qwen4;
 namespace rt   = runtime;
 namespace wire = distributed::wire;
 using Executor = rt::DistributedExecutor<q4::ExecutionTypes, q4::ExecutionCodec>;

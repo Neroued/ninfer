@@ -35,13 +35,15 @@ std::uint32_t SessionImpl::unit_end(const Sequence& s, ExecutionUnitKind kind,
                                     std::uint32_t tokens) const {
     const auto frontier = s.continuation.metadata.main_frontier;
     switch (kind) {
-    case ExecutionUnitKind::Prefill:
-        return window_end(s, frontier, s.request->summary.prompt_tokens);
+    case ExecutionUnitKind::Prefill: {
+        const auto prompt = s.request->summary.prompt_tokens;
+        const auto limit  = tokens ? frontier + std::min(tokens, prompt - frontier) : prompt;
+        return window_end(s, frontier, limit);
+    }
     case ExecutionUnitKind::Replay:
         return window_end(s, frontier, s.replay_target);
     case ExecutionUnitKind::Decode:
-        return frontier + std::min({shape.draft_tokens + 1, std::max(tokens, 1U),
-                                    shape.max_context - frontier});
+        return frontier + (frontier < shape.max_context ? 1U : 0U);
     case ExecutionUnitKind::Control:
         return std::min(shape.max_context, frontier + tokens);
     }
@@ -86,9 +88,9 @@ WorkRow SessionImpl::work_row(const Sequence& s, std::uint32_t tokens) const {
     row.sampling          = s.request->sampling;
     row.sampling_position = m.main_frontier;
     const auto start      = m.main_frontier;
-    if (start > s.identity.tokens.size() || tokens > s.identity.tokens.size() - start)
+    if (start > s.ledger.size() || tokens > s.ledger.size() - start)
         throw std::logic_error("execution input exceeds committed identity");
-    row.ids.assign(s.identity.tokens.begin() + start, s.identity.tokens.begin() + start + tokens);
+    s.ledger.copy(start, start + tokens, row.ids);
     return row;
 }
 

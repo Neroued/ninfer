@@ -1,7 +1,12 @@
+#include "core/platform.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/fp8/launch.h"
 #include "ops/linear/common/output.cuh"
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 #include "ops/linear/kernels/fp8/fp8_instances.cuh"
+
+#if NINFER_TARGET_RTX5090
+#    include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/n12288_k2048.h"
+#endif
 
 namespace ninfer::ops::detail {
 namespace {
@@ -40,12 +45,21 @@ Plan select_projection(int columns) {
 }
 } // namespace
 
-std::size_t fp8_gdn_input_partial_capacity_bytes(std::int32_t max_tokens) {
+std::size_t fp8_gdn_input_partial_capacity_bytes(std::int32_t input_rows, std::int32_t max_tokens) {
+#if NINFER_TARGET_RTX5090
+    if (input_rows == gdn_fp8_n12288_k2048::kInputRows) return 0;
+#else
+    (void)input_rows;
+#endif
     return select_projection(max_tokens).partial_bytes;
 }
 
 void launch_fp8_gdn_input_a8(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                              Fp8A8Workspace workspace, cudaStream_t stream) {
+#if NINFER_TARGET_RTX5090
+    if (weight.k == gdn_fp8_n12288_k2048::kInputRows)
+        return gdn_fp8_n12288_k2048::launch_a8(x, weight, qkv, z, workspace, stream);
+#endif
     const auto plan = select_projection(x.ne[1]);
     launch_fp8_a8_quantize(x, weight, workspace, stream);
     const Output output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)};

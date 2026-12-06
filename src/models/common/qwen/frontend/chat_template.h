@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/common/frontend/chat_template.h"
+#include "models/common/qwen/frontend/chat_protocol.h"
 #include "models/common/qwen/frontend/prepared_prompt.h"
 #include <ninfer/types.h>
 
@@ -111,6 +112,8 @@ struct RenderedChat {
     std::string text;
     std::string continuation_content;
     std::vector<text::ByteSpan> literal_spans;
+    // Qwen4's encoder independently tokenizes each protocol segment.
+    std::vector<std::size_t> segment_boundaries;
     bool starts_in_reasoning = false;
     std::vector<MediaPlaceholderByteSpec> media_placeholders;
     std::vector<MediaTokenRunByteSpec> media_token_runs;
@@ -127,16 +130,21 @@ class CompiledChatTemplate {
 public:
     [[nodiscard]] static CompiledChatTemplate
     resolve(std::string_view source, std::string source_name = "chat_template.jinja",
-            nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object());
+            nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object(),
+            ChatProtocol protocol                 = ChatProtocol::Legacy);
     [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
 
-    explicit CompiledChatTemplate(models::frontend::ChatTemplate compiled)
-        : compiled_(std::move(compiled)) {}
+    void validate_protocol() const;
+
+    explicit CompiledChatTemplate(models::frontend::ChatTemplate compiled,
+                                  ChatProtocol protocol = ChatProtocol::Legacy)
+        : compiled_(std::move(compiled)), protocol_(protocol) {}
 
 private:
     models::frontend::ChatTemplate compiled_;
+    ChatProtocol protocol_;
 };
 
 } // namespace ninfer::models::qwen::frontend

@@ -179,9 +179,14 @@ struct ContextPool::Impl {
     std::size_t record_limit;
     std::uint64_t revision          = 1;
     std::uint64_t next_reservation  = 1;
-    std::size_t occupied_bytes      = 0;
-    std::size_t peak_occupied_bytes = 0;
+    std::size_t occupied_bytes              = 0;
+    std::size_t peak_occupied_bytes         = 0;
+    std::size_t block_vector_metadata_bytes = 0;
     std::unique_ptr<Plan> maintenance;
+
+    static std::size_t block_vec_bytes(const Block& block) noexcept {
+        return (block.slots.capacity() + block.free.capacity()) * sizeof(std::uint32_t);
+    }
 
     Impl(std::uint32_t id, std::size_t bytes, std::span<const RecordSpec> specs)
         : pool_id(id), capacity(bytes), geometry(describe_context_pool(specs)),
@@ -311,6 +316,7 @@ struct ContextPool::Impl {
 
     void rebuild_indexes() noexcept {
         free_blocks.clear();
+        block_vector_metadata_bytes = 0;
         for (auto& c : classes) {
             c.available.clear();
             c.free_records = 0;
@@ -318,6 +324,7 @@ struct ContextPool::Impl {
         }
         for (std::uint32_t i = 0; i < blocks.size(); ++i) {
             auto& block      = blocks[i];
+            block_vector_metadata_bytes += block_vec_bytes(block);
             block.heap_index = absent;
             if (block.record_class == absent) {
                 free_blocks.push_back(i);
@@ -367,8 +374,11 @@ struct ContextPool::Impl {
     void erase_entry(std::uint32_t index) noexcept {
         const auto e        = entry(index);
         auto& block         = blocks[e.block];
+        const auto prev_vec = block_vec_bytes(block);
         block.slots[e.slot] = absent;
         block.free.push_back(e.slot);
+        block_vector_metadata_bytes =
+            block_vector_metadata_bytes - prev_vec + block_vec_bytes(block);
         ++classes[e.record_class].free_records;
         occupied_bytes -= geometry.classes[e.record_class].stride;
         if (block.occupied() == 0) {
@@ -418,13 +428,15 @@ struct ContextPool::Impl {
         recycle_entry(index);
     }
 
-    PoolAssessment direct_assessment(std::span<const std::size_t> counts) const {
+    PoolAssessment direct_assessment(std::span<const std::size_t> counts,
+                                     std::size_t* examined = nullptr) const {
         PoolAssessment result{PoolAvailability::Ready, revision};
         if (maintenance) {
             result.status = PoolAvailability::MaintenanceInProgress;
             return result;
         }
         std::size_t needed = 0;
+        if (examined) *examined += counts.size();
         for (std::size_t i = 0; i < counts.size(); ++i) {
             const auto additional =
                 counts[i] > classes[i].free_records ? counts[i] - classes[i].free_records : 0;
@@ -797,10 +809,8 @@ ContextPoolOccupancy ContextPool::usage() const {
                             p.segments.capacity() * sizeof(p.segments.front()) +
                             p.segments.size() * segment_records * sizeof(Impl::Entry);
     result.metadata_bytes += p.geometry.classes.capacity() * sizeof(RecordClassGeometry) +
-                             p.geometry.spec_classes.capacity() * sizeof(RecordClassId);
-    for (const auto& block : p.blocks)
-        result.metadata_bytes +=
-            (block.slots.capacity() + block.free.capacity()) * sizeof(std::uint32_t);
+                             p.geometry.spec_classes.capacity() * sizeof(RecordClassId) +
+                             p.block_vector_metadata_bytes;
     result.classes.reserve(p.classes.size());
     for (std::size_t i = 0; i < p.classes.size(); ++i) {
         const auto& c        = p.classes[i];
@@ -869,19 +879,47 @@ PoolAssessment ContextPool::assess(std::span<const RecordRequest> demand,
     return result;
 }
 
+PoolAssessment ContextPool::assess_immediate(std::span<const RecordRequest> demand,
+                                             std::size_t& examined_classes) const {
+    return impl_->direct_assessment(count_requests(demand, impl_->classes.size()),
+                                    &examined_classes);
+}
+
 PoolReserveResult ContextPool::reserve(std::span<const RecordRequest> demand) {
+    return reserve_impl(demand, nullptr);
+}
+
+PoolReserveResult ContextPool::reserve_immediate(std::span<const RecordRequest> demand,
+                                                 std::size_t& examined_classes) {
+    return reserve_impl(demand, &examined_classes);
+}
+
+PoolReserveResult ContextPool::reserve_impl(std::span<const RecordRequest> demand,
+                                            std::size_t* immediate_classes) {
     auto& p           = *impl_;
     const auto counts = count_requests(demand, p.classes.size());
-    auto assessment   = p.direct_assessment(counts);
+    auto assessment   = p.direct_assessment(counts, immediate_classes);
+    if (immediate_classes && assessment.status != PoolAvailability::Ready)
+        return {assessment, std::nullopt};
     std::unique_ptr<Impl::Plan> plan;
     if (assessment.status == PoolAvailability::MaintenanceInProgress)
         return {assessment, std::nullopt};
     if (assessment.status != PoolAvailability::Ready) {
-        plan       = std::make_unique<Impl::Plan>(p.plan(counts, {}));
-        assessment = plan->assessment;
+        if (const auto projected = p.projected_assessment(counts, {});
+            projected && projected->status == PoolAvailability::InsufficientCapacity) {
+            assessment = *projected;
+        } else {
+            plan       = std::make_unique<Impl::Plan>(p.plan(counts, {}));
+            assessment = plan->assessment;
+        }
         if (!assessment.feasible()) {
             plan.reset();
             if (assessment.status == PoolAvailability::InsufficientCapacity &&
+                std::any_of(p.classes.begin(), p.classes.end(),
+                            [](const auto& c) {
+                                return c.records[static_cast<std::size_t>(
+                                           Impl::State::PendingRetirement)] != 0;
+                            }) &&
                 p.plan(counts, {}, true).assessment.feasible())
                 assessment.status = PoolAvailability::WaitingForRetirement;
             return {assessment, std::nullopt};
@@ -916,6 +954,9 @@ PoolReserveResult ContextPool::reserve(std::span<const RecordRequest> demand) {
             auto& c = p.classes[block.block.record_class];
             c.free_records += block.block.free.size();
             ++c.blocks;
+            p.block_vector_metadata_bytes = p.block_vector_metadata_bytes -
+                                            Impl::block_vec_bytes(p.blocks[block.index]) +
+                                            Impl::block_vec_bytes(block.block);
             p.blocks[block.index] = std::move(block.block);
             p.update_available(block.index);
         }

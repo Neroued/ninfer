@@ -42,20 +42,20 @@ __global__ void gemv_kernel(const __nv_bfloat16* x, const __nv_bfloat16* a_weigh
     }
 }
 
-template <int Cols, int Threads>
+template <int Heads, int Hidden, int Cols, int Threads>
 __global__ void
 tiled_gemv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
                   const __nv_bfloat16* __restrict__ b_weight, const float* __restrict__ A_log,
                   const float* __restrict__ dt_bias, float* __restrict__ g,
                   float* __restrict__ beta, int t) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int logical_row = blockIdx.x, row = logical_row % 48;
-    const bool is_b  = logical_row >= 48;
+    const int logical_row = blockIdx.x, row = logical_row % Heads;
+    const bool is_b  = logical_row >= Heads;
     const int token0 = blockIdx.y * Cols, ncols = min(Cols, t - token0);
-    const auto* w   = (is_b ? b_weight : a_weight) + std::int64_t(row) * 2560;
+    const auto* w   = (is_b ? b_weight : a_weight) + std::int64_t(row) * Hidden;
     float acc[Cols] = {};
     __shared__ float warp_sums[Cols][Threads / 32];
-    for (int vec = tid; vec < 2560 / 8; vec += Threads) {
+    for (int vec = tid; vec < Hidden / 8; vec += Threads) {
         const uint4 wv     = common::load_vec<uint4>(w + vec * 8);
         const float2 wf[4] = {
             common::bf16x2_bits_to_float2(wv.x), common::bf16x2_bits_to_float2(wv.y),
@@ -64,7 +64,7 @@ tiled_gemv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __re
         for (int c = 0; c < Cols; ++c) {
             if (c < ncols) {
                 const uint4 xv =
-                    common::load_vec<uint4>(x + std::int64_t(token0 + c) * 2560 + vec * 8);
+                    common::load_vec<uint4>(x + std::int64_t(token0 + c) * Hidden + vec * 8);
                 const float2 xf[4] = {
                     common::bf16x2_bits_to_float2(xv.x), common::bf16x2_bits_to_float2(xv.y),
                     common::bf16x2_bits_to_float2(xv.z), common::bf16x2_bits_to_float2(xv.w)};
@@ -89,7 +89,7 @@ tiled_gemv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __re
                 const float sum =
                     common::warp_reduce_sum(lane < Threads / 32 ? warp_sums[c][lane] : 0.0F);
                 if (lane == 0) {
-                    const std::int64_t out = std::int64_t(token0 + c) * 48 + row;
+                    const std::int64_t out = std::int64_t(token0 + c) * Heads + row;
                     if (is_b)
                         beta[out] = common::sigmoid(sum);
                     else

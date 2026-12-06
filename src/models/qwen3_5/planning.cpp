@@ -125,22 +125,34 @@ SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
 
 SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProfile> profile,
                                       DeviceContext& device, const EngineOptions& options,
-                                      std::shared_ptr<const moe::Plan> moe) {
-    auto impl =
-        detail::make_sequence_planner_impl(std::move(profile), device, options, std::move(moe));
-    auto spec                    = context_spec(*impl->minimum);
+                                      std::shared_ptr<const moe::Plan> moe,
+                                      std::span<const std::uint32_t> target_widths) {
+    auto impl = detail::make_sequence_planner_impl(std::move(profile), device, options,
+                                                   std::move(moe), target_widths);
+    auto spec = context_spec(*impl->minimum);
     impl->capacity_plan.metadata = context::ContextDirectory::metadata_plan(spec);
     auto& metadata               = impl->capacity_plan.metadata;
     const auto checkpoints =
         std::size_t(spec.state.logical_capacity) + 2ULL * options.max_concurrency;
     const auto recovery_concurrency = impl->minimum->causal_scoring ? 0U : options.max_concurrency;
+    const bool vision               = impl->minimum->profile->options.vision;
+    const context::PrefixMetadataLayout prefix_layout{
+        vision, vision ? qwen::kMinimumMediaSpanTokens : 0, qwen::kMinimumMediaSpanTokens};
     metadata.fixed_bytes +=
         TokenCountBuilder::capacity_bytes(
             impl->minimum->causal_scoring ? 0 : impl->minimum->profile->public_tokens) +
         detail::Checkpoints::metadata_bytes(checkpoints) +
         context::RecoveryIndex<>::metadata_bytes(checkpoints) +
         context::recovery_value_metadata_bytes(checkpoints, recovery_concurrency) +
-        detail::PreparedCaptureBacking::cache_bytes(options.max_context, recovery_concurrency);
+        context::PrefixStore::metadata_bytes(
+            std::size_t(impl->minimum->prefill_chunk + context::PrefixStore::block_tokens) *
+                recovery_concurrency,
+            checkpoints + 2 * recovery_concurrency, prefix_layout);
+    if (vision)
+        metadata.fixed_bytes +=
+            ((std::size_t(options.max_context) + prefix_layout.span_stride - 1) /
+             prefix_layout.span_stride) *
+            recovery_concurrency * (sizeof(models::frontend::TokenSpan) + sizeof(double));
     const auto geometry    = describe_context_pool(impl->capacity_plan.records);
     const auto state_class = geometry.spec_classes.front().index;
     metadata.bytes_per_record[state_class] +=
@@ -148,6 +160,16 @@ SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProf
         context::RecoveryIndex<>::metadata_bytes(1) - context::RecoveryIndex<>::metadata_bytes(0) +
         context::recovery_value_metadata_bytes(1, recovery_concurrency) -
         context::recovery_value_metadata_bytes(0, recovery_concurrency);
+    const auto main_class = geometry.spec_classes.at(spec.state.layouts.size()).index;
+    const auto prefix_page_cost =
+        context::PrefixStore::metadata_bytes(kPagedKVPageSize, 0, prefix_layout) -
+        context::PrefixStore::metadata_bytes(0, 0, prefix_layout);
+    metadata.bytes_per_record[main_class] += prefix_page_cost;
+    metadata.fixed_bytes += (spec.ranks.front().host_bytes / geometry.block_bytes) *
+                            geometry.classes[main_class].records_per_block * prefix_page_cost;
+    metadata.bytes_per_record[state_class] +=
+        context::PrefixStore::metadata_bytes(0, 1, prefix_layout) -
+        context::PrefixStore::metadata_bytes(0, 0, prefix_layout);
     for (const auto& pool : spec.pools)
         metadata.bytes_per_record[state_class] +=
             context::HistoryDirectory::metadata_bytes(1, 0, pool.page_capacity) -
@@ -159,15 +181,24 @@ SessionPlan plan_session(const SequencePlan& sequence) {
     if (!sequence.impl_) throw std::invalid_argument("sequence plan is empty");
     const auto& source = *sequence.impl_;
     SessionPlan out;
-    out.batch_execution     = source.batch_execution;
+    out.batch_execution          = source.batch_execution;
+    out.decode_routes            = source.decode_routes;
+    out.split_proposal_narrowing = bool(source.moe);
+    out.decode_path         = source.batch_execution->graph_rows().empty() ? ExecutionPath::Eager
+                              : source.moe                                 ? ExecutionPath::Mixed
+                                                                           : ExecutionPath::Graph;
     out.profile             = source.profile;
     out.capacity            = source.capacity;
     out.max_concurrency     = source.max_concurrency;
     out.prefill_chunk       = source.prefill_chunk;
     out.draft_window        = source.draft_window;
     out.speculative_backend = source.speculative_backend;
+    out.length_policy            = source.length_policy;
+    if (source.moe && !source.moe->description().layers.empty())
+        out.hybrid_max_tokens = source.moe->description().layers.front().hybrid_max_tokens;
     out.context_cache       = source.context_cache;
     out.kv_storage          = source.kv_storage;
+    out.linear_state_dtype  = source.linear_state_dtype;
     out.proposal_head       = source.proposal_head;
     out.causal_scoring      = source.causal_scoring;
     out.branch_batch_capacity =

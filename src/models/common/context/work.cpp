@@ -244,4 +244,26 @@ history_tail_requirements(const HistoryDirectory& histories, const HistoryBindin
     return result;
 }
 
+std::vector<runtime::ContextTransferRequirement>
+history_tail_requirements(const HistoryDirectory& histories, const HistoryPrefix& prefix,
+                          std::span<const HistoryPrefix* const> retired) {
+    std::vector<runtime::ContextTransferRequirement> result;
+    if (!histories.requires_tail_copy(prefix, prefix.frontier(), retired)) return result;
+    const auto& pages = histories.pages();
+    const auto& parts = pages.layout().parts;
+    for (const auto rank : histories.placement(prefix.history())) {
+        const auto part = std::find_if(parts.begin(), parts.end(), [rank](const auto& value) {
+            return value.rank == rank;
+        });
+        if (part == parts.end()) throw std::logic_error("KV binding names a foreign rank");
+        auto copy = kv_transfer_requirement(
+            {runtime::KvPoolId{static_cast<std::uint16_t>(pages.pool_id())}},
+            runtime::ContextTransferDirection::DeviceToDevice, 1,
+            {std::uint64_t(part->record.bytes), 1});
+        copy.rank = rank;
+        result.push_back(copy);
+    }
+    return result;
+}
+
 } // namespace ninfer::models::context

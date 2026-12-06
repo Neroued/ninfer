@@ -40,7 +40,7 @@ std::size_t PageAllocationIndex::extent(const Domain& domain,
                         [&](const auto& part) { return part.rank == domain.id.rank; }))
             count += request.count;
     }
-    return domain.pool->allocation_extent(count);
+    return count ? domain.pool->allocation_extent(count) : 0;
 }
 
 std::size_t
@@ -157,6 +157,7 @@ void PageDirectory::ReadLease::reset() noexcept {
         }
     }
     refresh_usage(page);
+    ++store->residency_revision_;
     store->retire_unowned(page_);
 }
 
@@ -172,6 +173,7 @@ PageDirectory::ReadLease PageDirectory::pin_binding(PageId handle, std::uint32_t
         ++local.device->readers;
     else
         ++local.host->readers;
+    ++residency_revision_;
     return ReadLease(*this, handle, rank, memory,
                      device ? local.device->columns : local.host->columns, ContextUse::Cache);
 }
@@ -192,6 +194,7 @@ PageDirectory::ReadLease PageDirectory::read_device(PageId handle, std::uint32_t
     ++local.device->readers;
     if (use == ContextUse::Request) ++local.device->request_readers;
     refresh_usage(page);
+    ++residency_revision_;
     return ReadLease(*this, handle, rank, ContextMemory::Device, coverage, use);
 }
 
@@ -204,6 +207,7 @@ PageDirectory::ReadLease PageDirectory::read_host(PageId handle, std::uint32_t r
     ++local.host->readers;
     ++local.host->request_readers;
     refresh_usage(page);
+    ++residency_revision_;
     return ReadLease(*this, handle, rank, ContextMemory::Host, coverage);
 }
 
@@ -217,6 +221,7 @@ PageDirectory::ReadLease PageDirectory::read_device_prefix(PageId handle, std::u
     ++local.device->readers;
     ++local.device->request_readers;
     refresh_usage(page);
+    ++residency_revision_;
     return ReadLease(*this, handle, rank, ContextMemory::Device, coverage);
 }
 
@@ -230,6 +235,7 @@ PageDirectory::Restore::~Restore() {
     if (local.restoring != destination_ || local.device) std::terminate();
     local.restoring = nullptr;
     store_->allocation_pages_->erase(destination_->record.allocation());
+    ++store_->residency_revision_;
 }
 
 PageDirectory::Restore::Restore(Restore&& other) noexcept
@@ -245,6 +251,7 @@ void PageDirectory::Restore::publish() {
         throw std::logic_error("KV source changed before restore publication");
     local.device = std::exchange(local.restoring, nullptr);
     refresh_usage(page);
+    ++store_->residency_revision_;
     destination_ = nullptr;
     store_       = nullptr;
     source_.reset();
@@ -259,6 +266,7 @@ PageDirectory::Backup::~Backup() {
     if (local.backing_up != destination_) std::terminate();
     local.backing_up = nullptr;
     store_->allocation_pages_->erase(destination_->record.allocation());
+    ++store_->residency_revision_;
 }
 
 PageDirectory::Backup::Backup(Backup&& other) noexcept
@@ -276,6 +284,7 @@ void PageDirectory::Backup::publish() {
     if (local.host) store_->allocation_pages_->erase(local.host->record.allocation());
     local.host = std::exchange(local.backing_up, nullptr);
     refresh_usage(page);
+    ++store_->residency_revision_;
     destination_ = nullptr;
     store_       = nullptr;
     source_.reset();
@@ -297,20 +306,23 @@ std::uint32_t PageDirectory::capacity() const noexcept { return pages_.limit(); 
 std::uint32_t PageDirectory::occupied() const noexcept { return occupied_; }
 
 std::size_t PageDirectory::metadata_bytes(std::uint32_t logical, std::uint32_t ranks) {
-    return sizeof(PageDirectory) +
-           std::size_t(logical) * (sizeof(Page) + sizeof(std::uint32_t) + ranks * sizeof(Part));
+    return sizeof(PageDirectory) + std::size_t(logical) * descriptor_bytes(ranks) +
+           ((std::size_t(logical) + 255) / 256) * ReclaimableSlots<Page>::segment_entry_bytes();
 }
 
-std::size_t PageDirectory::metadata_requirement(std::uint32_t count,
-                                                std::uint32_t part_count) const {
+std::size_t PageDirectory::descriptor_bytes(std::uint32_t ranks) {
+    return sizeof(Page) + sizeof(std::uint32_t) + ranks * sizeof(Part);
+}
+
+std::size_t PageDirectory::metadata_requirement(std::uint32_t count, std::uint32_t part_count,
+                                                ProtectedMetadataSegments* pins) const {
     if (!count) return 0;
     if (count > available_descriptors())
         throw std::runtime_error("Logical KV page metadata exhausted");
     const auto needed =
         std::uint64_t(initialized_) + (count > free_count_ ? count - free_count_ : 0);
-    const auto target = count > free_count_
-                            ? std::min<std::uint64_t>(pages_.limit(), (needed + 255) / 256 * 256)
-                            : pages_.size();
+    const auto target = std::max<std::uint64_t>(pages_.size(),
+        std::min<std::uint64_t>(pages_.limit(), (needed + 255) / 256 * 256));
     const auto free_bytes =
         target > free_.capacity() ? (target - free_.capacity()) * sizeof(std::uint32_t) : 0;
     std::size_t payload      = pages_.growth_bytes(needed);
@@ -319,6 +331,7 @@ std::size_t PageDirectory::metadata_requirement(std::uint32_t count,
     const auto free_after = free_count_ + target - initialized_;
     for (auto i = free_after - count; i < free_after; ++i) {
         const auto index = i < free_count_ ? free_[i] : initialized_ + i - free_count_;
+        pages_.protect(index, pins);
         if (index < pages_.size() && !pages_.is_allocated(index) &&
             std::find(holes.begin(), holes.end(), index / 256) == holes.end()) {
             holes.push_back(index / 256);
@@ -326,7 +339,10 @@ std::size_t PageDirectory::metadata_requirement(std::uint32_t count,
         }
         const bool allocated = pages_.is_allocated(index);
         const auto parts     = allocated ? pages_[index].parts.capacity() : 0;
-        if (parts < part_count) payload += (part_count - parts) * sizeof(Part);
+        if (parts < part_count) {
+            payload += (part_count - parts) * sizeof(Part);
+            reallocation = std::max(reallocation, parts * sizeof(Part));
+        }
     }
     return free_bytes + payload + reallocation;
 }
@@ -356,6 +372,7 @@ MetadataReservation PageDirectory::reserve_descriptors(std::uint32_t count, std:
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto index = free_[--free_count_];
         if (pages_[index].occupied || pages_[index].reserved) std::terminate();
+        pages_.occupy(index);
         pages_[index].reserved = true;
         ids.push_back(index);
     }
@@ -371,6 +388,7 @@ void PageDirectory::release_metadata(std::span<const std::uint32_t> ids) noexcep
             continue;
         }
         if (!pages_[index].reserved || pages_[index].occupied) std::terminate();
+        pages_.vacate(index);
         pages_[index].reserved = false;
         --reserved_;
         free_[free_count_++] = index;
@@ -378,41 +396,23 @@ void PageDirectory::release_metadata(std::span<const std::uint32_t> ids) noexcep
 }
 
 std::size_t PageDirectory::reclaimable_metadata(std::span<const PageId> released) const {
-    std::size_t bytes = 0;
-    for (std::uint32_t first = 0; first < pages_.size(); first += 256) {
-        if (!pages_.is_allocated(first)) continue;
-        const auto end      = first + std::min(256U, pages_.size() - first);
-        std::size_t segment = 0;
-        for (auto i = first; i < end; ++i) {
-            const auto& page = pages_[i];
-            if (page.reserved ||
-                (page.occupied &&
-                 std::find(released.begin(), released.end(),
-                           PageId{pool_id_, i, page.generation}) == released.end())) {
-                segment = 0;
-                break;
-            }
-            segment += sizeof(Page) + page.parts.capacity() * sizeof(Part);
-        }
-        bytes += segment;
-    }
-    return bytes;
+    std::vector<std::uint32_t> slots;
+    slots.reserve(released.size());
+    for (const auto id : released)
+        if (valid(id) && !pages_[id.index].reserved) slots.push_back(id.index);
+    return pages_.reclaimable_bytes(std::move(slots), [](const auto& object) {
+        return object.parts.capacity() * sizeof(Part);
+    });
 }
 
-void PageDirectory::reclaim_metadata() noexcept {
-    for (std::uint32_t first = 0; first < pages_.size(); first += 256) {
-        if (!pages_.is_allocated(first)) continue;
-        const auto end = std::min<std::uint64_t>(pages_.size(), std::uint64_t(first) + 256);
-        bool empty     = true;
-        for (auto index = first; index < end; ++index)
-            empty &= !pages_[index].occupied && !pages_[index].reserved;
-        if (!empty) continue;
-        for (auto index = first; index < end; ++index) {
-            metadata_.release(pages_[index].parts.capacity() * sizeof(Part));
-        }
-        pages_.release_segment(first);
-    }
+MetadataReclaim
+PageDirectory::return_empty_segments(std::size_t needed,
+                                     const ProtectedMetadataSegments* keep) noexcept {
+    return pages_.reclaim(
+        needed, keep, [&](Page& page) { metadata_.release(page.parts.capacity() * sizeof(Part)); });
 }
+
+void PageDirectory::reclaim_metadata() noexcept { return_empty_segments(SIZE_MAX); }
 
 void PageDirectory::configure_histories(std::uint32_t rows, std::uint32_t page_capacity,
                                         std::uint32_t histories) {
@@ -572,6 +572,7 @@ PageId PageDirectory::create(RecordReservation& reservation, std::span<const std
     page.generation = next_generation_++;
     page.references = 1;
     if (++page.content_epoch == 0) ++page.content_epoch;
+    ++residency_revision_;
     return handle;
 }
 
@@ -629,6 +630,7 @@ void PageDirectory::publish_transfer_destination(PageId handle) noexcept {
     page.references         = 1;
     page.destination_pinned = false;
     refresh_usage(page);
+    ++residency_revision_;
 }
 
 void PageDirectory::abort_transfer_destination(PageId handle,
@@ -671,6 +673,12 @@ std::vector<std::uint32_t> PageDirectory::ranks(PageId handle) const {
     return result;
 }
 
+bool PageDirectory::has_rank(PageId handle, std::uint32_t rank) const {
+    const auto& parts = require(handle).parts;
+    return std::any_of(parts.begin(), parts.end(),
+                       [rank](const Part& local) { return local.rank == rank; });
+}
+
 ContextRecordBinding PageDirectory::physical(PageId handle, std::uint32_t rank) const {
     const auto& local = part(require(handle), rank);
     if (!local.device) throw std::logic_error("KV page has no Device replica on this rank");
@@ -697,11 +705,36 @@ ContextRecordBinding PageDirectory::host_binding(PageId handle, std::uint32_t ra
 
 std::vector<RecordRelease> PageDirectory::records(PageId handle, ContextMemory memory) const {
     std::vector<RecordRelease> result;
+    append_records(handle, memory, result);
+    return result;
+}
+
+void PageDirectory::append_records(PageId handle, ContextMemory memory,
+                                   std::vector<RecordRelease>& out) const {
     for (const auto& local : require(handle).parts) {
         const auto& record = memory == ContextMemory::Device ? local.device : local.host;
-        if (record) result.push_back({record->record.domain(), record->record.allocation()});
+        if (record) out.push_back({record->record.domain(), record->record.allocation()});
     }
-    return result;
+}
+
+void PageDirectory::append_all_records(PageId handle, std::vector<RecordRelease>& out) const {
+    for (const auto& local : require(handle).parts) {
+        if (local.device)
+            out.push_back({local.device->record.domain(), local.device->record.allocation()});
+        if (local.host)
+            out.push_back({local.host->record.domain(), local.host->record.allocation()});
+    }
+}
+
+std::optional<RecordRelease> PageDirectory::record(PageId handle, ContextMemory memory,
+                                                   std::uint32_t rank) const {
+    for (const auto& local : require(handle).parts) {
+        if (local.rank != rank) continue;
+        const auto* replica = memory == ContextMemory::Device ? local.device : local.host;
+        if (!replica) return std::nullopt;
+        return RecordRelease{replica->record.domain(), replica->record.allocation()};
+    }
+    return std::nullopt;
 }
 
 bool PageDirectory::device_resident(PageId handle) const {
@@ -786,6 +819,7 @@ std::uint32_t PageDirectory::required_references_above(PageId handle, std::uint3
 void PageDirectory::update_required(PageId handle, std::uint32_t before, std::uint32_t after) {
     auto& page            = require(handle);
     page.required_columns = update_coverage(page.required, before, after);
+    ++residency_revision_;
 }
 
 void PageDirectory::update_protection(PageId handle, std::uint32_t before, std::uint32_t after) {
@@ -793,6 +827,7 @@ void PageDirectory::update_protection(PageId handle, std::uint32_t before, std::
     if (after > page.committed_columns)
         throw std::logic_error("KV prefix exceeds committed content");
     page.protected_columns = update_coverage(page.protections, before, after);
+    ++residency_revision_;
 }
 
 bool PageDirectory::can_write(PageId handle, std::uint64_t writer, std::uint32_t begin,
@@ -819,6 +854,7 @@ void PageDirectory::prepare_write(PageId handle, std::uint64_t writer, std::uint
     }
     page.writer_identity = writer;
     refresh_usage(page);
+    ++residency_revision_;
 }
 
 void PageDirectory::release_writer(PageId handle, std::uint64_t writer) {
@@ -826,6 +862,7 @@ void PageDirectory::release_writer(PageId handle, std::uint64_t writer) {
     if (page.writer_identity == writer) {
         page.writer_identity = 0;
         refresh_usage(page);
+        ++residency_revision_;
     }
 }
 
@@ -836,6 +873,7 @@ void PageDirectory::commit_coverage(PageId handle, std::uint32_t columns) {
         throw std::invalid_argument("KV committed coverage is not monotonic");
     page.committed_columns = columns;
     for (auto& local : page.parts) local.device->columns = columns;
+    ++residency_revision_;
 }
 
 PageDirectory::Restore PageDirectory::reserve_device_replica(PageId handle, std::uint32_t rank,
@@ -893,6 +931,7 @@ bool PageDirectory::drop_device_replica(PageId handle, std::uint32_t rank) noexc
     auto& local = part(pages_[handle.index], rank);
     allocation_pages_->erase(local.device->record.allocation());
     local.device = nullptr;
+    ++residency_revision_;
     return true;
 }
 
@@ -905,6 +944,7 @@ bool PageDirectory::drop_device_replica(PageId handle) noexcept {
         if (local.device) allocation_pages_->erase(local.device->record.allocation());
         local.device = nullptr;
     }
+    ++residency_revision_;
     return true;
 }
 
@@ -924,6 +964,7 @@ bool PageDirectory::drop_host_replica(PageId handle, std::uint32_t rank) noexcep
     auto& local = part(pages_[handle.index], rank);
     allocation_pages_->erase(local.host->record.allocation());
     local.host = nullptr;
+    ++residency_revision_;
     retire_unowned(handle);
     return true;
 }
@@ -975,6 +1016,7 @@ void PageDirectory::pin_source(PageId handle) {
         ++replica.request_readers;
     }
     refresh_usage(page);
+    ++residency_revision_;
 }
 
 void PageDirectory::unpin_source(PageId handle) {
@@ -990,6 +1032,7 @@ void PageDirectory::unpin_source(PageId handle) {
         --replica.request_readers;
     }
     refresh_usage(page);
+    ++residency_revision_;
     retire_unowned(handle);
 }
 
@@ -1026,18 +1069,21 @@ void PageDirectory::retain_active_reference(PageId handle) {
     if (page.active_references >= page.references)
         throw std::logic_error("KV active reference is not retainable");
     if (++page.active_references == 1) refresh_usage(page);
+    ++residency_revision_;
 }
 
 void PageDirectory::release_active_reference(PageId handle) {
     auto& page = require(handle);
     if (!page.active_references) throw std::logic_error("KV page has no active reference");
     if (--page.active_references == 0) refresh_usage(page);
+    ++residency_revision_;
 }
 
 void PageDirectory::retain_reference(PageId handle) {
     auto& page = require(handle);
     if (page.references == UINT32_MAX) throw std::overflow_error("KV reference count overflow");
     ++page.references;
+    ++residency_revision_;
 }
 
 bool PageDirectory::can_release_reference(PageId handle) const noexcept {
@@ -1049,6 +1095,7 @@ bool PageDirectory::can_release_reference(PageId handle) const noexcept {
 bool PageDirectory::release_reference(PageId handle) noexcept {
     if (!can_release_reference(handle)) return false;
     --pages_[handle.index].references;
+    ++residency_revision_;
     retire_unowned(handle);
     return true;
 }
@@ -1077,6 +1124,7 @@ void PageDirectory::release_descriptor(PageId handle, RecordReservation* reserva
     page.parts         = std::move(parts);
     page.content_epoch = epoch;
     --occupied_;
+    ++residency_revision_;
     if (retiring_metadata) {
         page.reserved = true;
         ++reserved_;
@@ -1087,6 +1135,7 @@ void PageDirectory::release_descriptor(PageId handle, RecordReservation* reserva
             reservation->restore_metadata(*this, handle.index);
         } catch (...) { std::terminate(); }
     } else {
+        pages_.vacate(handle.index);
         free_[free_count_++] = handle.index;
     }
 }

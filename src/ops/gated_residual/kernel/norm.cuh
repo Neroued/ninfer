@@ -1,5 +1,6 @@
 #pragma once
 #include "ops/gated_residual/kernel/combine.cuh"
+#include "ops/gated_residual/kernel/norm_word.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/cuda/memory.cuh"
 
@@ -41,23 +42,23 @@ __launch_bounds__(Block) __global__ void norm_kernel(Operands o, std::int64_t fi
     __syncthreads();
 #pragma unroll
     for (int v = 0; v < kValues; ++v) {
-        const int d  = threadIdx.x + v * Block;
-        const auto x = __bfloat1622float2(values[v]);
-        const auto w = __bfloat1622float2(weights[v]);
+        const int d = threadIdx.x + v * Block;
         if constexpr (Kind != Form::GroupedNorm) residual[base + d] = values[v];
-        normalized[base + d] =
-            __floats2bfloat162_rn(x.x * inverse * (1.0f + w.x), x.y * inverse * (1.0f + w.y));
+        normalized[base + d] = normalize_pair(values[v], weights[v], inverse);
     }
 }
 
-// One CTA owns a complete stream/column. Vector slots stay in registers across
+// A stream/column belongs to one CTA. Vector slots stay in registers across
 // reduction; tail slots contribute zero and never touch another row.
-template <int Width, Form Kind, int Block, bool StreamingInput>
-__launch_bounds__(Block) __global__ void norm_vector_kernel(Operands o, std::int64_t first) {
+template <int Width, Form Kind, int Block, bool StreamingInput, int Rows = 1>
+__launch_bounds__(Block* Rows) __global__ void norm_vector_kernel(Operands o, std::int64_t first) {
     constexpr int kVectors = Width / 8, kWarps = Block / common::kWarpSize;
     constexpr int kSlots = (kVectors + Block - 1) / Block;
     static_assert(Width % 8 == 0 && Block % common::kWarpSize == 0);
-    const auto row = first + blockIdx.x, m = row / kStreams;
+    static_assert(Block * Rows <= 1024);
+    const int local_row = Rows == 1 ? 0 : threadIdx.x / Block;
+    const int tid       = Rows == 1 ? threadIdx.x : threadIdx.x % Block;
+    const auto row = first + std::int64_t(blockIdx.x) * Rows + local_row, m = row / kStreams;
     const int s = int(row % kStreams);
     const auto* input =
         static_cast<const uint4*>(o.input) + (Kind == Form::ExpandNorm ? m : row) * kVectors;
@@ -65,7 +66,7 @@ __launch_bounds__(Block) __global__ void norm_vector_kernel(Operands o, std::int
     float sum = 0;
 #pragma unroll
     for (int v = 0; v < kSlots; ++v) {
-        const int d = threadIdx.x + v * Block;
+        const int d = tid + v * Block;
         if (d < kVectors) {
             const uint4 bits = StreamingInput ? common::streaming_load(input + d) : input[d];
             auto value       = common::load_vec<common::Bf16x8Pack>(&bits);
@@ -85,29 +86,32 @@ __launch_bounds__(Block) __global__ void norm_vector_kernel(Operands o, std::int
             }
         }
     }
-    __shared__ float sums[kWarps], inverse;
-    sum = common::warp_reduce_sum(sum);
-    if ((threadIdx.x & (common::kWarpSize - 1)) == 0) sums[threadIdx.x / common::kWarpSize] = sum;
-    __syncthreads();
-    if (threadIdx.x < common::kWarpSize) {
-        sum = threadIdx.x < kWarps ? sums[threadIdx.x] : 0.F;
+    float inverse;
+    if constexpr (kWarps == 1) {
+        inverse = rsqrtf(common::warp_sum(sum) * (1.F / Width) + o.epsilon);
+    } else {
+        __shared__ float sums[Rows][kWarps], inverses[Rows];
+        const int warp = tid / common::kWarpSize, lane = tid % common::kWarpSize;
         sum = common::warp_reduce_sum(sum);
-        if (threadIdx.x == 0) inverse = rsqrtf(sum * (1.F / Width) + o.epsilon);
+        if (lane == 0) sums[local_row][warp] = sum;
+        __syncthreads();
+        if (warp == 0) {
+            sum = common::warp_reduce_sum(lane < kWarps ? sums[local_row][lane] : 0.F);
+            if (lane == 0) inverses[local_row] = rsqrtf(sum * (1.F / Width) + o.epsilon);
+        }
+        __syncthreads();
+        inverse = inverses[local_row];
     }
-    __syncthreads();
 #pragma unroll
     for (int v = 0; v < kSlots; ++v) {
-        const int d = threadIdx.x + v * Block;
+        const int d = tid + v * Block;
         if (d < kVectors) {
             const auto weight_bits = static_cast<const uint4*>(o.weight)[s * kVectors + d];
             const auto weight      = common::load_vec<common::Bf16x8Pack>(&weight_bits);
             common::Bf16x8Pack normalized;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const auto x = __bfloat1622float2(values[v].pair[i]);
-                const auto w = __bfloat1622float2(weight.pair[i]);
-                normalized.pair[i] =
-                    __floats2bfloat162_rn(x.x * inverse * (1.F + w.x), x.y * inverse * (1.F + w.y));
+                normalized.pair[i] = normalize_pair(values[v].pair[i], weight.pair[i], inverse);
             }
             if constexpr (Kind != Form::GroupedNorm)
                 static_cast<uint4*>(o.residual)[row * kVectors + d] =

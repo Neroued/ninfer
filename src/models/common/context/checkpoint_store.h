@@ -193,14 +193,18 @@ public:
     }
 
     [[nodiscard]] std::optional<CheckpointHandle> reserve() {
-        for (std::uint32_t i = 0; i < size(); ++i) {
-            if (!slots_->is_allocated(i)) continue;
+        for (std::uint32_t i = free_hint_; i < size(); ++i) {
+            if (!slots_->is_allocated(i)) {
+                i = (i / 256 + 1) * 256 - 1;
+                continue;
+            }
             auto& candidate = slot(i);
             if (!candidate.value && !candidate.reserved) {
                 const auto extent = metadata_extent();
                 if (index_ && index_->metadata_requirement(extent) > budget_->available())
                     return {};
                 if (index_) index_->reserve_metadata(extent);
+                free_hint_ = i + 1;
                 return reserve_slot(i);
             }
         }
@@ -217,6 +221,7 @@ public:
             return std::nullopt;
         if (index_) index_->reserve_metadata(target);
         slots_->ensure(index);
+        free_hint_ = std::min(free_hint_, index + 1);
         return reserve_slot(index);
     }
 
@@ -231,6 +236,7 @@ public:
         if (slot.generation != h.generation || slot.value || slot.pins) std::terminate();
         slot.reserved = false;
         reclaim_segment(h.index);
+        if (slots_->is_allocated(h.index)) free_hint_ = std::min(free_hint_, h.index);
     }
 
     void publish(CheckpointHandle h, Record record) {
@@ -271,22 +277,47 @@ public:
 
     [[nodiscard]] std::size_t
     released_metadata(std::span<const MetadataRelease> releases) const override {
+        if (releases.empty() || !size()) return 0;
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> local;
+        local.reserve(releases.size());
+        for (const auto& r : releases) {
+            if (r.catalog == this && r.index < size() && slots_->is_allocated(r.index))
+                local.emplace_back(r.index, r.generation);
+        }
+        if (local.empty()) return 0;
+        std::sort(local.begin(), local.end());
+        local.erase(std::unique(local.begin(), local.end()), local.end());
         std::size_t bytes = 0;
-        for (std::uint32_t first = 0; first < size(); first += 256) {
-            if (!slots_->is_allocated(first)) continue;
-            const auto end = std::min<std::size_t>(size(), std::size_t(first) + 256);
-            bool empty     = true;
+        for (std::size_t pos = 0; pos < local.size();) {
+            const auto first = local[pos].first / 256 * 256;
+            const auto end   = std::min<std::size_t>(size(), std::size_t(first) + 256);
+            auto seg_end     = pos;
+            while (seg_end < local.size() && local[seg_end].first < end) ++seg_end;
+            bool empty = true;
+            auto cur   = pos;
             for (auto i = first; i < end; ++i) {
+                while (cur < seg_end && local[cur].first < i) ++cur;
                 const auto& value = slot(i);
-                if (value.reserved || value.pins ||
-                    (value.value &&
-                     std::find(releases.begin(), releases.end(),
-                               MetadataRelease{this, i, value.generation}) == releases.end())) {
+                if (value.reserved || value.pins) {
                     empty = false;
                     break;
                 }
+                if (value.value) {
+                    bool matched = false;
+                    for (auto k = cur; k < seg_end && local[k].first == i; ++k) {
+                        if (local[k].second == value.generation) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) {
+                        empty = false;
+                        break;
+                    }
+                }
             }
             if (empty) bytes += (end - first) * sizeof(Slot);
+            pos = seg_end;
         }
         return bytes;
     }
@@ -296,12 +327,14 @@ public:
         auto& slot = this->slot(h.index);
         slot.value.reset();
         reclaim_segment(h.index);
+        if (slots_->is_allocated(h.index)) free_hint_ = std::min(free_hint_, h.index);
         ++revision_;
         return true;
     }
 
     void clear() noexcept {
         ++revision_;
+        free_hint_ = 0;
         for (std::uint32_t first = 0; first < size(); first += 256) {
             if (!slots_->is_allocated(first)) continue;
             const auto end = std::min<std::size_t>(size(), std::size_t(first) + 256);
@@ -348,5 +381,6 @@ private:
     MetadataCapacity* index_       = nullptr;
     std::uint64_t next_generation_ = 0;
     std::uint64_t revision_        = 1;
+    std::uint32_t free_hint_       = 0;
 };
 } // namespace ninfer::models::context

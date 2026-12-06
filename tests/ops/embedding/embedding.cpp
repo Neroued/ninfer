@@ -294,8 +294,8 @@ private:
                   std::vector<std::uint8_t>(static_cast<std::size_t>(groups_) * 16),
                   std::vector<std::uint8_t>(static_cast<std::size_t>(groups_) * 2)};
         for (std::int32_t group = 0; group < groups_; ++group) {
-            const std::uint16_t scale =
-                f32_to_f16(0.0013f + 0.00037f * static_cast<float>((id + group * 3) % 11));
+            const float magnitude = 0.0013f + 0.00037f * static_cast<float>((id + group * 3) % 11);
+            const std::uint16_t scale = f32_to_f16((group & 1) ? -magnitude : magnitude);
             store_u16_le(row.scales, static_cast<std::size_t>(group) * 2, scale);
             for (std::int32_t lane = 0; lane < kQ6Group; ++lane) {
                 int code = ((id % 61 + group * 17 + lane * 11) & 63) - 32;
@@ -412,15 +412,16 @@ private:
         Q8Row row{id, std::vector<std::uint8_t>(d_),
                   std::vector<std::uint8_t>(static_cast<std::size_t>(groups_) * 2)};
         for (std::int32_t group = 0; group < groups_; ++group) {
-            const std::uint16_t scale =
-                id == kDFlash2MaskToken && group == 0 ? std::uint16_t{0x3c04}
-                : id == kDFlash2MaskToken && group == 1
-                    ? std::uint16_t{1}
-                    : f32_to_f16(0.00091f + 0.00023f * static_cast<float>((id + group * 5) % 13));
+            const float magnitude = 0.00091f + 0.00023f * static_cast<float>((id + group * 5) % 13);
+            const std::uint16_t scale = id == kDFlash2MaskToken && group == 0
+                                            ? std::uint16_t{0x3c04}
+                                        : id == kDFlash2MaskToken && group == 1
+                                            ? std::uint16_t{0x8001}
+                                            : f32_to_f16((group & 1) ? -magnitude : magnitude);
             store_u16_le(row.scales, static_cast<std::size_t>(group) * 2, scale);
             for (std::int32_t lane = 0; lane < kQ8Group; ++lane) {
-                int code = ((id % 251 + group * 29 + lane * 17) % 255) - 127;
-                if (lane == 0) code = -127;
+                int code = ((id % 251 + group * 29 + lane * 17) & 255) - 128;
+                if (lane == 0) code = -128;
                 if (lane == 1) code = 127;
                 if (lane == 2) code = 0;
                 if (lane == 3) code = -1;
@@ -452,8 +453,8 @@ struct Fp8Row {
 
 class Fp8Table {
 public:
-    Fp8Table()
-        : code_plane_bytes_(static_cast<std::size_t>(kVocab) * kFp8D),
+    explicit Fp8Table(int width = kFp8D)
+        : width_(width), code_plane_bytes_(static_cast<std::size_t>(kVocab) * width),
           scale_offset_(align_up(code_plane_bytes_, 256)),
           payload_(scale_offset_ + static_cast<std::size_t>(kVocab) * 2) {
         for (const std::int32_t row : dflash2_fixture_ids()) {
@@ -474,15 +475,15 @@ public:
         result.qhigh            = nullptr;
         result.scales           = base + scale_offset_;
         result.high_plane_bytes = 0;
-        result.group_size       = kFp8D;
-        result.group            = kFp8D;
+        result.group_size       = width_;
+        result.group            = width_;
         result.ndim             = 2;
         result.shape[0]         = kVocab;
-        result.shape[1]         = kFp8D;
+        result.shape[1]         = width_;
         result.padded_shape[0]  = kVocab;
-        result.padded_shape[1]  = kFp8D;
+        result.padded_shape[1]  = width_;
         result.n                = kVocab;
-        result.k                = kFp8D;
+        result.k                = width_;
         result.scale_ne[0]      = kVocab;
         result.scale_nb[0]      = 2;
         result.scale_nb[1]      = static_cast<std::int64_t>(kVocab) * 2;
@@ -492,13 +493,13 @@ public:
     }
 
     std::vector<double> oracle(const std::vector<std::int32_t>& ids) const {
-        std::vector<double> result(static_cast<std::size_t>(kFp8D) * ids.size());
+        std::vector<double> result(static_cast<std::size_t>(width_) * ids.size());
         for (std::size_t t = 0; t < ids.size(); ++t) {
             const Fp8Row* row = find(ids[t]);
             if (row == nullptr) throw std::out_of_range("FP8 oracle row was not materialized");
             const double scale = static_cast<double>(bf16_to_f32(row->scale));
-            for (std::int32_t d = 0; d < kFp8D; ++d) {
-                result[t * static_cast<std::size_t>(kFp8D) + d] =
+            for (std::int32_t d = 0; d < width_; ++d) {
+                result[t * static_cast<std::size_t>(width_) + d] =
                     decode_e4m3fn(row->codes[static_cast<std::size_t>(d)]) * scale;
             }
         }
@@ -509,7 +510,8 @@ public:
         int failures = payload_.verify_guards(label);
         for (const Fp8Row& row : rows_) {
             std::vector<std::uint8_t> got(row.codes.size());
-            payload_.copy_to_host(got.data(), got.size(), static_cast<std::size_t>(row.id) * kFp8D);
+            payload_.copy_to_host(got.data(), got.size(),
+                                  static_cast<std::size_t>(row.id) * width_);
             failures += verify_exact(label, got, row.codes);
             std::uint8_t scale_bytes[2]{};
             payload_.copy_to_host(scale_bytes, sizeof(scale_bytes),
@@ -532,20 +534,20 @@ private:
     }
 
     void add_row(std::int32_t id) {
-        Fp8Row row{id, std::vector<std::uint8_t>(kFp8D),
+        Fp8Row row{id, std::vector<std::uint8_t>(width_),
                    id == 0    ? std::uint16_t{0}
                    : id == 1  ? std::uint16_t{1}
                    : id == 42 ? std::uint16_t{0x0080}
                    : id == kDFlash2MaskToken
                        ? f32_to_bf16(1.15625f)
                        : f32_to_bf16(0.0017f + 0.00031f * static_cast<float>(id % 13))};
-        for (std::int32_t d = 0; d < kFp8D; ++d) {
+        for (std::int32_t d = 0; d < width_; ++d) {
             auto code = static_cast<std::uint8_t>(d + id * 37);
             if ((code & 0x7fu) == 0x7fu) --code;
             row.codes[d] = id == 0 ? 0 : code;
         }
         payload_.copy_from_host(row.codes.data(), row.codes.size(),
-                                static_cast<std::size_t>(id) * kFp8D);
+                                static_cast<std::size_t>(id) * width_);
         const std::uint8_t scale_bytes[]{static_cast<std::uint8_t>(row.scale),
                                          static_cast<std::uint8_t>(row.scale >> 8)};
         payload_.copy_from_host(scale_bytes, sizeof(scale_bytes),
@@ -553,6 +555,7 @@ private:
         rows_.push_back(std::move(row));
     }
 
+    int width_;
     std::size_t code_plane_bytes_;
     std::size_t scale_offset_;
     GuardedDeviceBuffer payload_;
@@ -796,6 +799,43 @@ void add_embedding_cases(ninfer::test::OpSuite& suite) {
                                  [] { return Q8Table(kQ8TextD); });
     add_quantized_cases<Fp8Table>(suite, "fp8", kFp8D, false, text_cases(4),
                                   [] { return Fp8Table{}; });
+    add_quantized_cases<Fp8Table>(
+        suite, "fp8", 2048, false,
+        {{1}, {4}, {8, true}, {9}, {16}, {65, true}, {256}, {1024, true}, {3, true, 4}, {4096}},
+        [] { return Fp8Table{2048}; });
+    suite.add("embedding/fp8/d2048/empty",
+              [] {
+                  Fp8Table table{2048};
+                  GuardedDeviceBuffer ids(sizeof(std::int32_t)), output(2048 * 2);
+                  const std::int32_t row = 0;
+                  ids.copy_from_host(&row, sizeof(row));
+                  output.fill(0x7d);
+                  Tensor input(ids.span(), DType::I32, {1});
+                  Tensor result(output.span(), DType::BF16, {2048, 1});
+                  input.ne[0] = result.ne[1] = 0;
+                  const auto cuda            = ninfer::test::cuda_environment().default_execution;
+                  ops::embedding(input, table.weight(), result, cuda);
+                  cuda_synchronize(cuda.stream());
+                  const std::vector<std::uint16_t> sentinel(2048, 0x7d7d);
+                  return verify_exact("FP8 d2048 empty",
+                                      guarded_to_host<std::uint16_t>(output, 2048), sentinel) +
+                         output.verify_guards("FP8 d2048 empty");
+              },
+              {{"format", "fp8"}});
+    suite.add("embedding/fp8/d2048/invalid_alignment",
+              [] {
+                  Fp8Table table{2048};
+                  GuardedDeviceBuffer ids(sizeof(std::int32_t)), output(2048 * 2 + 2);
+                  Tensor input(ids.span(), DType::I32, {1});
+                  Tensor unaligned(output.span().subspan(2), DType::BF16, {2048, 1});
+                  const auto cuda = ninfer::test::cuda_environment().default_execution;
+                  try {
+                      ops::embedding(input, table.weight(), unaligned, cuda);
+                      std::cerr << "embedding FP8 accepted two-byte alignment\n";
+                  } catch (const std::invalid_argument&) { return 0; }
+                  return 1;
+              },
+              {{"format", "fp8"}});
     suite.add("embedding/fp8/scale_contract",
               [] {
                   Fp8Table table;

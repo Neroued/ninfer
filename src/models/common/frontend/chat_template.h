@@ -23,7 +23,8 @@ nlohmann::ordered_json template_context(std::string_view kwargs,
 nlohmann::ordered_json parse_tool_history_arguments(std::string_view arguments,
                                                     std::string_view name,
                                                     std::size_t message_index,
-                                                    std::size_t call_index);
+                                                    std::size_t call_index,
+                                                    bool allow_ordered_pairs = false);
 void merge_template_option(nlohmann::ordered_json& context, std::string_view key,
                            const nlohmann::ordered_json& value);
 std::optional<text::ByteSpan> unique_output_region(const text::TemplateOutput& rendered,

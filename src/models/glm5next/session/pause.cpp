@@ -60,12 +60,12 @@ std::vector<PauseOption> Session::pause_options(SequenceHandle h) const {
     ContextReleaseSet released = std::move(preparation_release);
     if (states.can_release(image) ||
         (abort_writer && !states.checkpoint_references(image) && states.source_pins(image) == 1))
-        released.merge(p.directory.state_release(image));
+        released.append(p.directory.state_release(image));
     for (std::uint32_t pool = 0; pool < p.pool_count(); ++pool) {
         const auto& histories = p.directory.pool(pool).histories();
         const auto history    = s.histories[pool].handle();
         for (const auto page : histories.released_pages(history))
-            released.merge(p.directory.page_release(page));
+            released.append(p.directory.page_release(page));
         const auto retired = histories.released_histories(history);
         released.histories.insert(released.histories.end(), retired.begin(), retired.end());
     }
@@ -209,8 +209,12 @@ void SessionImpl::prepare_pause_resources(context::ContextReservation& targets) 
             throw std::logic_error("prepared pause lost its checkpoint reservation");
         checkpoints.at(*pause.paused->snapshot).snapshot.set_use(context::ContextUse::Request);
     }
+    sequence.prefix = {};
     resident_sequences.erase(sequence.id);
     pause.paused->sequence = std::move(sequences[pause.lane]);
+    pause.paused->query =
+        context::PrefixQuery(prefixes, sequence.request->domain,
+                             sequence.request->identity_view(sequence.ledger.view()));
     if (pause.action.kind == runtime::PauseKind::Relocate) {
         const auto& snapshot = checkpoints.at(*pause.paused->snapshot).snapshot;
         const auto from      = snapshot.continuation().metadata.placement.value;

@@ -713,6 +713,24 @@ int test_reasoning_and_extensions() {
     failures += check(api_error([&] { (void)parse(body); }).code == "conflicting_template_option",
                       "conflicting thinking aliases rejected");
     body                         = base_request();
+    body["chat_template_kwargs"] = Json{{"reasoning_effort", "off"}};
+    failures += check(semantics(parse(body).generation).reasoning_effort ==
+                          ninfer::ReasoningEffort::None,
+                      "Qwen4 chat_template_kwargs reasoning_effort=off maps to none");
+    body["reasoning_effort"] = "none";
+    failures += check(semantics(parse(body).generation).reasoning_effort ==
+                          ninfer::ReasoningEffort::None,
+                      "top-level reasoning_effort=none agrees with template reasoning_effort=off");
+    body["reasoning_effort"] = "high";
+    failures +=
+        check(api_error([&] { (void)semantics(parse(body).generation); }).code ==
+                  "conflicting_template_option",
+              "top-level reasoning_effort=high conflicts with template reasoning_effort=off");
+    body                     = base_request();
+    body["reasoning_effort"] = "off";
+    failures += check(api_error([&] { (void)parse(body); }).param == "reasoning_effort",
+                      "top-level OpenAI reasoning_effort keeps strict protocol vocabulary");
+    body                         = base_request();
     body["chat_template_kwargs"] = Json{{"future", 1}};
     failures +=
         check(Json::parse(parse(body).generation.chat_template_kwargs_json).at("future") == 1,

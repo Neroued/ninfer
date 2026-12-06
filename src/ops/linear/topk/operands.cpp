@@ -25,10 +25,10 @@ void require_matrix(const Tensor& tensor, DType dtype, std::int32_t rows, std::i
     }
 }
 
-void validate_io(const Tensor& hidden, const Tensor& candidate_ids,
+void validate_io(const Tensor& hidden, int input_rows, const Tensor& candidate_ids,
                  const Tensor& candidate_scores) {
-    if (hidden.dtype != DType::BF16 || hidden.ne[0] != detail::kLinearTopKHidden ||
-        hidden.ne[1] <= 0 || hidden.ne[2] != 1 || hidden.ne[3] != 1 || !hidden.is_contiguous() ||
+    if (hidden.dtype != DType::BF16 || hidden.ne[0] != input_rows || hidden.ne[1] <= 0 ||
+        hidden.ne[2] != 1 || hidden.ne[3] != 1 || !hidden.is_contiguous() ||
         !common::operand::aligned(hidden.data, 16)) {
         throw std::invalid_argument("linear_topk: invalid hidden");
     }
@@ -49,27 +49,25 @@ void validate_io(const Tensor& hidden, const Tensor& candidate_ids,
 }
 
 void require_q8(const Weight& head) {
-    const bool common =
-        head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit &&
-        head.scale_dtype == DType::FP16 && head.group_size == 32 && head.group == 32 &&
-        head.ndim == 2 && head.n == detail::kLinearTopKFullRows &&
-        head.k == detail::kLinearTopKHidden && head.shape[0] == head.n && head.shape[1] == head.k &&
-        head.padded_shape[0] == head.n && head.padded_shape[1] == head.k && head.qhigh == nullptr &&
-        head.high_plane_bytes == 0 && common::operand::aligned(head.qdata, 16) &&
-        common::operand::aligned(head.scales, 16);
+    const bool common = head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit &&
+                        head.scale_dtype == DType::FP16 && head.group_size == 32 &&
+                        head.group == 32 && head.ndim == 2 && head.shape[0] == head.n &&
+                        head.shape[1] == head.k && head.padded_shape[0] == head.n &&
+                        head.padded_shape[1] == head.k && head.qhigh == nullptr &&
+                        head.high_plane_bytes == 0 && common::operand::aligned(head.qdata, 16) &&
+                        common::operand::aligned(head.scales, 16);
     if (!common) { throw std::invalid_argument("linear_topk: invalid Q8 full head"); }
 }
 
 void require_q4(const Weight& head) {
-    const bool common =
-        head.qtype == QType::Q4_G64_FP16 && head.layout == QuantLayout::RowSplit &&
-        head.scale_dtype == DType::FP16 && head.group_size == 64 && head.group == 64 &&
-        head.ndim == 2 && head.n == detail::kLinearTopKMappedRows &&
-        head.k == detail::kLinearTopKHidden && head.shape[0] == head.n && head.shape[1] == head.k &&
-        head.padded_shape[0] == head.n && head.padded_shape[1] == head.k && head.qhigh == nullptr &&
-        head.high_plane_bytes == 0 && common::operand::aligned(head.qdata, 16) &&
-        common::operand::aligned(head.scales, 16);
-    if (!common) { throw std::invalid_argument("linear_topk: invalid Q4 optimized head"); }
+    const bool common = head.qtype == QType::Q4_G64_FP16 && head.layout == QuantLayout::RowSplit &&
+                        head.scale_dtype == DType::FP16 && head.group_size == 64 &&
+                        head.group == 64 && head.ndim == 2 && head.shape[0] == head.n &&
+                        head.shape[1] == head.k && head.padded_shape[0] == head.n &&
+                        head.padded_shape[1] == head.k && head.qhigh == nullptr &&
+                        head.high_plane_bytes == 0 && common::operand::aligned(head.qdata, 16) &&
+                        common::operand::aligned(head.scales, 16);
+    if (!common) { throw std::invalid_argument("linear_topk: invalid Q4 head"); }
 }
 
 void require_no_weight_overlap(const Weight& head, const Tensor& hidden,
@@ -91,7 +89,6 @@ void require_no_weight_overlap(const Weight& head, const Tensor& hidden,
                             &scratch.partial_keys,
                             &scratch.group_keys,
                             &scratch.secondary_keys,
-                            &scratch.group_done,
                             id_map,
                             &accumulated};
     for (const Tensor* tensor : tensors) {
@@ -109,7 +106,7 @@ void require_scratch_nonoverlap(const Tensor& hidden, const Tensor& candidate_id
                                 const Tensor& accumulated) {
     const Tensor* live[]{&hidden, &candidate_ids, &candidate_scores, id_map};
     const Tensor* work[]{&scratch.partial_keys, &scratch.group_keys, &scratch.secondary_keys,
-                         &scratch.group_done, &accumulated};
+                         &accumulated};
     for (const Tensor* lhs : live) {
         if (lhs == nullptr) { continue; }
         for (const Tensor* rhs : work) {
@@ -122,8 +119,9 @@ void require_scratch_nonoverlap(const Tensor& hidden, const Tensor& candidate_id
 
 } // namespace
 
-void validate_topk_io(const Tensor& hidden, const Tensor& ids, const Tensor& scores) {
-    validate_io(hidden, ids, scores);
+void validate_topk_io(const Tensor& hidden, int input_rows, const Tensor& ids,
+                      const Tensor& scores) {
+    validate_io(hidden, input_rows, ids, scores);
 }
 
 void validate_topk_head(const Weight& head, LinearTopKProfile profile, const Tensor* id_map) {
@@ -132,11 +130,13 @@ void validate_topk_head(const Weight& head, LinearTopKProfile profile, const Ten
         require_q8(head);
         break;
     case LinearTopKProfile::Fp8Full:
+    case LinearTopKProfile::Fp8Full2048:
         (void)common::validate_fp8_weight(head, "linear_topk");
         break;
     case LinearTopKProfile::Q4Mapped:
+    case LinearTopKProfile::Q4Full2048:
         require_q4(head);
-        require_matrix(*id_map, DType::I32, kLinearTopKMappedRows, 1, "row_to_global_ids", 4);
+        if (id_map) require_matrix(*id_map, DType::I32, head.n, 1, "row_to_global_ids", 4);
         break;
     }
 }

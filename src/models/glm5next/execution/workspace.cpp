@@ -1,4 +1,6 @@
 #include "models/glm5next/execution/workspace.h"
+#include "models/common/vocabulary.h"
+#include "core/platform.h"
 #include "models/glm5next/execution/dflash.h"
 #include "ninfer/ops/linear_pair.h"
 
@@ -10,13 +12,16 @@
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/softmax_attention.h"
-#include "ninfer/ops/speculative_accept.h"
 #include "ninfer/ops/target_logprobs.h"
-#include "ninfer/ops/vocabulary.h"
 
 #include <algorithm>
 
 namespace ninfer::models::glm5next::execution {
+SequenceParallelPolicy sequence_parallel_policy(std::uint32_t ranks) {
+    return NINFER_TARGET_SPARK && ranks == 2 ? SequenceParallelPolicy{2, 256}
+                                             : SequenceParallelPolicy{};
+}
+
 namespace {
 std::size_t linear(const ops::LinearProfile& p, int first, int last) {
     return ops::linear_workspace_capacity_bytes(p.qtype, p.n, p.k, p.policy, first, last);
@@ -31,6 +36,7 @@ void mla(WorkspaceLayoutBuilder& a, const ModelProfile& p, const MlaProfile& m,
          const ExecutionShape& s, int first, int last, int local, int sm_count, bool record,
          bool frozen) {
     const auto storage = latent_storage(s.kv_storage);
+    const auto buckets = ops::ContextBucketRange::through(s.max_context);
     for (int mode = 0; mode < (frozen ? 2 : 1); ++mode) {
         auto scope        = a.scope();
         const bool reuse  = mode != 0;
@@ -49,18 +55,30 @@ void mla(WorkspaceLayoutBuilder& a, const ModelProfile& p, const MlaProfile& m,
         else {
             scratch(a, ops::linear_split_workspace_capacity_bytes(m.query_index, m.query_rows,
                                                                   minimum, columns));
-            scratch(a, ops::kpool_indexer_workspace_capacity_bytes(m.indexer, s.index_format,
-                                                                   {s.max_context}, local, first,
-                                                                   last, sm_count));
+            scratch(a, ops::kpool_indexer_workspace_capacity_bytes(
+                           m.indexer, s.index_format, buckets, local, first, last, sm_count));
         }
-        scratch(a, ops::kpool_sparse_mla_workspace_capacity_bytes(
-                       m.attention, storage, {s.max_context}, local, first, last, sm_count));
+        scratch(a, ops::kpool_sparse_mla_workspace_capacity_bytes(m.attention, storage, buckets,
+                                                                  local, first, last, sm_count));
         scratch(a, linear(m.output, minimum, columns));
     }
 }
 
+std::size_t attention_workspace(const ModelProfile&, const ExecutionShape&, int first, int last,
+                                int batch, int sm_count, bool record, bool mtp);
+std::size_t prefill_attention_workspace(const ModelProfile&, const ExecutionShape&, int first,
+                                        int last, int sm_count);
+
 std::size_t body(const ModelProfile& p, const ExecutionShape& s, int first, int last, int batch,
                  int sm_count, bool prefill, bool mtp, std::size_t attention_bytes) {
+    const auto policy = sequence_parallel_policy(p.local.size);
+    if (prefill && !mtp && policy.minimum_columns && first < policy.minimum_columns &&
+        last >= policy.minimum_columns)
+        return std::max(
+            body(p, s, first, policy.minimum_columns - 1, batch, sm_count, prefill, mtp,
+                 prefill_attention_workspace(p, s, first, policy.minimum_columns - 1, sm_count)),
+            body(p, s, policy.minimum_columns, last, batch, sm_count, prefill, mtp,
+                 prefill_attention_workspace(p, s, policy.minimum_columns, last, sm_count)));
     WorkspaceLayoutBuilder a;
     const int minimum = dimension(std::uint64_t(first) * batch);
     const int columns = dimension(std::uint64_t(last) * batch);
@@ -78,24 +96,24 @@ std::size_t body(const ModelProfile& p, const ExecutionShape& s, int first, int 
                        p.mtp->moe.math, p.mtp->moe.subset, minimum, columns));
         return a.peak_bytes();
     }
-    (void)workspace::roots(a, p.config.text, columns);
+    const auto partition =
+        prefill ? policy.partition(columns, p.local.rank) : TokenPartition(columns);
+    const int local_minimum =
+        partition.split() ? policy.partition(minimum, p.local.rank).count : minimum;
+    (void)workspace::roots(a, p.config.text, partition);
     if (!prefill && p.local.size > 1)
         (void)workspace::attention(a, dimension(p.config.text.hidden), columns, p.local.size);
-    {
-        auto scope = a.scope();
-        (void)a.alloc(DType::BF16, {dimension(p.config.text.hidden), columns});
-        scratch(a, ops::mhc_expand_pre_workspace_capacity_bytes(p.text.mhc, sm_count, minimum,
-                                                                columns));
-    }
-    scratch(a, ops::mhc_pre_workspace_capacity_bytes(p.text.mhc, sm_count, minimum, columns));
-    scratch(a, ops::mhc_post_pre_workspace_capacity_bytes(p.text.mhc, sm_count, minimum, columns));
-    scratch(a, ops::mhc_post_mean_norm_workspace_capacity_bytes(p.text.mhc, sm_count, minimum,
-                                                                columns));
+    scratch(a, ops::mhc_expand_pre_workspace_capacity_bytes(p.text.mhc, sm_count, local_minimum,
+                                                            partition.count));
+    scratch(a, ops::mhc_post_pre_workspace_capacity_bytes(p.text.mhc, sm_count, local_minimum,
+                                                          partition.count));
+    scratch(a, ops::mhc_post_mean_norm_workspace_capacity_bytes(p.text.mhc, sm_count, local_minimum,
+                                                                partition.count));
     for (const auto& layer : p.text.layers) {
         if (const auto* k = std::get_if<KdaProfile>(&layer.mixer)) {
             auto scope         = a.scope();
             const bool records = !prefill && last > 1;
-            (void)workspace::kda(a, p, columns, records);
+            (void)workspace::kda(a, p, columns);
             scratch(a, records ? ops::kda_input_proj_conv_record_workspace_capacity_bytes(
                                      k->qkv, batch, first, last)
                                : ops::kda_input_proj_conv_update_workspace_capacity_bytes(
@@ -108,6 +126,14 @@ std::size_t body(const ModelProfile& p, const ExecutionShape& s, int first, int 
                 scratch(a, ops::kimi_delta_attention_workspace_capacity_bytes(
                                dimension(p.local.kda_heads.size), dimension(p.local.kda_heads.size),
                                first, last));
+            if (prefill && s.purpose == EnginePurpose::Generation) {
+                const int segments = dimension(s.max_concurrency);
+                const int heads    = dimension(p.local.kda_heads.size);
+                scratch(a, ops::kda_input_proj_conv_update_ragged_workspace_capacity_bytes(
+                               k->qkv, 1, last, 1, segments));
+                scratch(a, ops::kimi_delta_attention_ragged_workspace_capacity_bytes(
+                               heads, heads, 1, last, 1, segments));
+            }
             scratch(a, linear(k->output, minimum, columns));
         }
         if (const auto* d = std::get_if<DenseProfile>(&layer.ffn))
@@ -160,6 +186,34 @@ std::size_t history_attention_workspace(const ModelProfile& p, const ExecutionSh
         profile, latent_storage(s.kv_storage), s.index_format, batch, first, last, sm_count);
 }
 
+std::size_t prefill_attention_workspace(const ModelProfile& p, const ExecutionShape& s, int first,
+                                        int last, int sm_count) {
+    const auto rectangular = attention_workspace(p, s, first, last, 1, sm_count, false, false);
+    if (s.purpose != EnginePurpose::Generation) return rectangular;
+    const auto storage = latent_storage(s.kv_storage);
+    const auto buckets = ops::ContextBucketRange::through(s.max_context);
+    const int segments = dimension(s.max_concurrency);
+    WorkspaceLayoutBuilder a;
+    for (const auto& layer : p.text.layers) {
+        const auto* m = std::get_if<MlaProfile>(&layer.mixer);
+        if (!m) continue;
+        auto scope = a.scope();
+        (void)workspace::mla(a, p.config.text, last, false);
+        const auto& profile =
+            m->prepare.at(static_cast<std::size_t>(ops::KpoolMlaPrepareProjection::Full));
+        scratch(a, ops::kpool_mla_prepare_update_ragged_workspace_capacity_bytes(
+                       profile, storage, s.index_format, 1, last, 1, segments, sm_count));
+        scratch(a,
+                ops::linear_split_workspace_capacity_bytes(m->query_index, m->query_rows, 1, last));
+        scratch(a, ops::kpool_indexer_ragged_workspace_capacity_bytes(
+                       m->indexer, s.index_format, buckets, 1, last, 1, segments, sm_count));
+        scratch(a, ops::kpool_sparse_mla_ragged_workspace_capacity_bytes(
+                       m->attention, storage, buckets, 1, last, 1, segments, sm_count));
+        scratch(a, linear(m->output, 1, last));
+    }
+    return std::max(rectangular, a.peak_bytes());
+}
+
 } // namespace
 
 WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int sm_count,
@@ -167,7 +221,7 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int
     WorkspacePlan out;
     const int chunk                = dimension(s.prefill_chunk);
     out.prefill                    = body(p, s, 1, chunk, 1, sm_count, true, false,
-                                          attention_workspace(p, s, 1, chunk, 1, sm_count, false, false));
+                                          prefill_attention_workspace(p, s, 1, chunk, sm_count));
     std::size_t ordinary_attention = 0, verify_attention = 0, draft_attention = 0,
                 history_attention = 0;
     // Local attention geometry is independent of the global roots. Accumulate its
@@ -199,10 +253,16 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int
                 out.history, history(p, s, 1, dimension(s.draft_tokens), batch, history_attention));
         }
     }
-    if (p.mtp)
-        out.history = std::max(
-            out.history, history(p, s, 1, chunk, 1,
-                                 history_attention_workspace(p, s, 1, chunk, 1, sm_count), true));
+    if (p.mtp) {
+        const auto& profile = p.mtp->attention.prepare.at(
+            static_cast<std::size_t>(ops::KpoolMlaPrepareProjection::History));
+        const auto packed = ops::kpool_mla_prepare_update_ragged_workspace_capacity_bytes(
+            profile, latent_storage(s.kv_storage), s.index_format, 1, chunk, 1,
+            dimension(s.max_concurrency), sm_count);
+        const auto sequence = history_attention_workspace(p, s, 1, chunk, 1, sm_count);
+        out.history =
+            std::max(out.history, history(p, s, 1, chunk, 1, std::max(sequence, packed), true));
+    }
     const int columns = s.purpose == EnginePurpose::CausalScoring
                             ? dimension(std::min(s.prefill_chunk, 1024U))
                             : dimension(std::uint64_t(s.max_concurrency) * (s.draft_tokens + 1ULL));
@@ -210,16 +270,24 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const ExecutionShape& s, int
     if (p.mtp)
         out.finish = std::max(out.finish, linear(p.mtp->head, 1, dimension(s.max_concurrency)));
     if (s.purpose == EnginePurpose::Generation) {
+        const bool distributed = p.local.size > 1;
+        const int vocab        = dimension(p.local.vocabulary.size);
+        if (s.draft_tokens) {
+            out.finish = std::max(
+                out.finish,
+                Vocabulary::workspace_bytes(vocab, s.max_concurrency, Vocabulary::candidates,
+                                            ops::CandidateFormat::KeysWithLse, distributed));
+            if (p.mtp)
+                out.finish = std::max(
+                    out.finish,
+                    Vocabulary::workspace_bytes(vocab, s.max_concurrency,
+                                                Vocabulary::greedy_candidates,
+                                                ops::CandidateFormat::KeysWithLse, distributed));
+        }
         out.finish =
             std::max(out.finish,
-                     ops::sampling_workspace_capacity_bytes(p.public_tokens, 1, s.max_concurrency));
-        if (p.local.size > 1)
-            out.finish = std::max(out.finish, ops::vocabulary_candidates_workspace_capacity_bytes(
-                                                  p.local.vocabulary.size, columns, 20));
-        if (p.mtp)
-            out.finish =
-                std::max(out.finish, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                                         p.public_tokens, 1, s.draft_tokens, 1, s.max_concurrency));
+                     Vocabulary::workspace_bytes(vocab, columns, Vocabulary::candidates,
+                                                 ops::CandidateFormat::Keys, distributed));
     } else {
         WorkspaceLayoutBuilder a;
         (void)a.alloc(DType::BF16, {dimension(p.local.vocabulary.size), columns});

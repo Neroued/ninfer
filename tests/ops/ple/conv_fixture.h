@@ -13,7 +13,7 @@ inline constexpr PointwiseCriterion conv_criterion{2e-6, 4e-3};
 inline constexpr ReductionCriterion norm_criterion{4e-3, 2e-6, 4e-3};
 
 struct ConvFixture {
-    int tokens, batch, capacity, slots;
+    int tokens, batch, capacity, slots, H, D;
     Words residual, gated, kernel, norm, history, records, updated, normalized;
     std::vector<int> valid, source, offset;
     DeviceBuffer d_valid;
@@ -22,11 +22,12 @@ struct ConvFixture {
     Tensor y;
     bool inplace;
 
-    ConvFixture(int t, int b, int layout = 0, bool in_place = false)
-        : tokens(t), batch(b), capacity(t + 5), slots(b + 3), residual({H, C, t, b}),
-          gated({H, C, t, b}), kernel({D, 4}, layout == 1), norm({H, C}, layout == 1),
-          history({D, 9, slots}, layout == 1, history_strides(slots, layout)),
-          records({D, capacity, b}, layout == 1, column_strides(capacity, b, layout)),
+    ConvFixture(int t, int b, int layout = 0, bool in_place = false, int features = ple::H)
+        : tokens(t), batch(b), capacity(t + 5), slots(b + 3), H(features), D(C * features),
+          residual({H, C, t, b}), gated({H, C, t, b}), kernel({D, 4}, layout == 1),
+          norm({H, C}, layout == 1),
+          history({D, 9, slots}, layout == 1, history_strides(slots, layout, D)),
+          records({D, capacity, b}, layout == 1, column_strides(capacity, b, layout, D)),
           updated({H, C, t, b}), normalized({H, C, t, b}), valid(b), source(b), offset(b),
           d_valid(ninfer::test::cuda_environment().context.device(), b * 4),
           d_source(ninfer::test::cuda_environment().context.device(), b * 8),
@@ -94,8 +95,12 @@ struct ConvFixture {
                               state_view(), record_view(), y, execution);
     }
 
-    int verify(bool with_norm, const std::string& label) const {
-        const auto words = from_device<std::uint16_t>(y.data, std::size_t(D) * tokens * batch);
+    int verify_values(bool with_norm, const std::string& label,
+                      const std::vector<std::uint16_t>* observed      = nullptr,
+                      const std::vector<std::uint16_t>* observed_norm = nullptr) const {
+        const auto words =
+            observed ? *observed
+                     : from_device<std::uint16_t>(y.data, std::size_t(D) * tokens * batch);
         std::vector<double> got(words.size()), reference(words.size());
         int failures = 0;
         for (int b = 0; b < batch; ++b)
@@ -130,7 +135,9 @@ struct ConvFixture {
                             reference[base + d] =
                                 t < valid[b] ? got[base + d] * inv * (1. + value(norm, d, s)) : 0.;
                     }
-            const auto z = from_device<std::uint16_t>(normalized.tensor.data, words.size());
+            const auto z = observed_norm
+                               ? *observed_norm
+                               : from_device<std::uint16_t>(normalized.tensor.data, words.size());
             for (std::size_t i = 0; i < z.size(); ++i) {
                 got[i]      = bf16_to_f32(z[i]);
                 const int b = i / (std::size_t(tokens) * D), t = i / D % tokens;
@@ -138,6 +145,13 @@ struct ConvFixture {
             }
             failures += verify_reduction(label + " norm(actual Y)", got, reference, norm_criterion);
         }
+        return failures;
+    }
+
+    int verify(bool with_norm, const std::string& label,
+               const std::vector<std::uint16_t>* observed      = nullptr,
+               const std::vector<std::uint16_t>* observed_norm = nullptr) const {
+        int failures = verify_values(with_norm, label, observed, observed_norm);
         for (const Words* w : {&gated, &kernel, &norm, &history, &records})
             failures += w->preserved(label.c_str());
         if (!inplace) failures += residual.preserved(label.c_str());

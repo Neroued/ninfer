@@ -6,15 +6,17 @@
 #include <limits>
 
 namespace ninfer::ops::detail::hc {
-template <int Width, Form Kind, int Block = 256, int LoadValues = 2, bool Streaming = false>
+template <int Width, Form Kind, int Block = 256, int LoadValues = 2, bool Streaming = false,
+          int PackedRows = 1>
 void launch_norm_rows(Operands o, CudaExecutionView e) {
     static_assert(LoadValues == 2 || LoadValues == 8);
-    const std::int64_t rows = std::int64_t(o.columns) * kStreams;
-    for (std::int64_t first = 0; first < rows;) {
-        const auto count = std::min(rows - first, std::int64_t(std::numeric_limits<int>::max()));
+    static_assert(kStreams % PackedRows == 0 && (PackedRows == 1 || LoadValues == 8));
+    const std::int64_t blocks = std::int64_t(o.columns) * (kStreams / PackedRows);
+    for (std::int64_t first = 0; first < blocks;) {
+        const auto count = std::min(blocks - first, std::int64_t(std::numeric_limits<int>::max()));
         if constexpr (LoadValues == 8)
-            norm_vector_kernel<Width, Kind, Block, Streaming>
-                <<<unsigned(count), Block, 0, e.stream()>>>(o, first);
+            norm_vector_kernel<Width, Kind, Block, Streaming, PackedRows>
+                <<<unsigned(count), Block * PackedRows, 0, e.stream()>>>(o, first * PackedRows);
         else
             norm_kernel<Width, Kind, Block><<<unsigned(count), Block, 0, e.stream()>>>(o, first);
         CUDA_CHECK(cudaGetLastError());

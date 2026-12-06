@@ -1,9 +1,14 @@
 #include "ops/suite.h"
+#include "ops/float_codec.h"
+#include "ninfer/ops/gated_rmsnorm_linear.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "cuda_fixture.h"
+#include "core/arena.h"
 #include "core/buffer.h"
 #include "core/device.h"
 #include "core/decode_graph.h"
+#include "core/platform.h"
+#include "core/weight.h"
 #include "ops/normalization/support.h"
 
 #include <array>
@@ -104,6 +109,125 @@ std::vector<double> gated_rmsnorm_oracle(const std::vector<float>& input,
         }
     }
     return output;
+}
+
+int gated_linear_fp8_case(Gate kind, int n, int heads, int tokens, ops::LinearPolicy policy,
+                          bool tiny_gain = false, bool graph = false) {
+    const int k = heads * 128;
+    const GatedShape shape{128, heads, tokens};
+    std::vector<float> x(shape.elements()), z(x.size()), w(shape.d);
+    fill_uniform(x, 313 + tokens, -2.F, 2.F);
+    fill_uniform(z, 317 + tokens, -3.F, 3.F);
+    fill_uniform(w, 331, -1.F, 1.F);
+    if (tiny_gain)
+        for (float& gain : w) gain = std::ldexp(gain, -122);
+    std::fill_n(x.begin(), k, 0.F); // all-zero token 0 edge case
+    round_to_bf16(x);
+    round_to_bf16(z);
+    round_to_bf16(w);
+
+    // Deterministic FP8 row-scaled weight [N, K].
+    std::vector<std::uint8_t> w_codes(std::size_t(n) * k);
+    std::vector<float> w_scales(n);
+    std::vector<std::uint16_t> w_scales_bf16(n);
+    fill_uniform(w_scales, 401, 0.05F, 0.35F);
+    if (tiny_gain)
+        for (float& s : w_scales) s = std::ldexp(s, 120);
+    round_to_bf16(w_scales);
+    for (int row = 0; row < n; ++row) {
+        w_scales_bf16[row] = f32_to_bf16(w_scales[row]);
+        for (int col = 0; col < k; ++col) {
+            const float v = float(((row * 31 + col * 17) % 19) - 9) * 0.25F;
+            w_codes[std::size_t(row) * k + col] = float_codec::encode_e4m3fn_rne_satfinite(v);
+        }
+    }
+
+    auto dx = make_input(x, 0), dz = make_input(z, 0), dw = make_input(w, 0);
+    auto xt = shape.tensor(dx.memory).view({128, heads, tokens});
+    auto zt = shape.tensor(dz.memory).view({128, heads, tokens});
+    Tensor wt(dw.memory, DType::BF16, {128});
+    auto dev                     = cuda_environment().context.device();
+    const std::size_t code_bytes = w_codes.size();
+    const std::size_t scale_off  = (code_bytes + 255) & ~std::size_t(255);
+    const std::size_t scale_bytes = w_scales_bf16.size() * 2;
+    const std::size_t total_bytes = scale_off + scale_bytes;
+    DeviceBuffer d_weight(dev, total_bytes);
+    CUDA_CHECK(cudaMemcpy(d_weight.data(), w_codes.data(), code_bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(static_cast<std::uint8_t*>(d_weight.data()) + scale_off,
+                          w_scales_bf16.data(), scale_bytes, cudaMemcpyHostToDevice));
+    Weight weight{};
+    weight.device          = dev;
+    weight.payload         = d_weight.data();
+    weight.payload_bytes   = total_bytes;
+    weight.qtype           = QType::FP8_E4M3FN_ROW_BF16;
+    weight.group_size      = static_cast<std::uint32_t>(k);
+    weight.ndim            = 2;
+    weight.shape[0]        = n;
+    weight.shape[1]        = k;
+    weight.padded_shape[0] = n;
+    weight.padded_shape[1] = k;
+    weight.qdata           = d_weight.data();
+    weight.scales          = static_cast<const std::uint8_t*>(d_weight.data()) + scale_off;
+    weight.n               = n;
+    weight.k               = k;
+    weight.group           = k;
+    weight.layout          = QuantLayout::RowScale;
+    weight.scale_dtype     = DType::BF16;
+    weight.scale_ne[0]     = n;
+    weight.scale_nb[0]     = 2;
+    weight.scale_nb[1]     = std::int64_t(n) * 2;
+    weight.scale_nb[2]     = std::int64_t(n) * 2;
+    weight.scale_nb[3]     = std::int64_t(n) * 2;
+
+    const auto cap = ops::gated_rmsnorm_linear_workspace_capacity_bytes(
+        QType::FP8_E4M3FN_ROW_BF16, n, k, 128, policy, 1, tokens);
+    DeviceBuffer ws_buf(dev, std::max<std::size_t>(256, cap));
+    MemoryArena arena(ws_buf.span());
+    GuardedDeviceBuffer out_buf(std::size_t(n) * tokens * sizeof(std::uint16_t));
+    Tensor out(out_buf.span(), DType::BF16, {n, tokens});
+    auto e              = cuda_environment().context.execution_view();
+    const auto gate_arg = kind == Gate::Silu ? ops::GatedRmsNormGate::SiLU
+                                             : ops::GatedRmsNormGate::Sigmoid;
+    const auto launch   = [&] {
+        ops::gated_rmsnorm_linear(xt, wt, zt, kEps, gate_arg, weight, out, policy, arena, e);
+    };
+    out_buf.fill(0xff);
+    if (graph) {
+        DecodeGraphDefinition def;
+        DecodeGraphExecutable exec;
+        def.capture(e.stream(), launch);
+        exec.instantiate(def);
+        exec.launch(e.stream());
+    } else {
+        launch();
+    }
+    cuda_synchronize(e.stream());
+
+    const auto norm_ref = gated_rmsnorm_oracle(x, w, z, shape, kEps, kind);
+    std::vector<double> ref(std::size_t(n) * tokens, 0.0);
+    for (int t = 0; t < tokens; ++t) {
+        const double* nt = norm_ref.data() + std::size_t(t) * k;
+        for (int row = 0; row < n; ++row) {
+            double acc = 0.0;
+            const std::uint8_t* wc = w_codes.data() + std::size_t(row) * k;
+            for (int col = 0; col < k; ++col)
+                acc += static_cast<double>(float_codec::decode_e4m3fn(wc[col])) * nt[col];
+            ref[std::size_t(t) * n + row] = acc * static_cast<double>(w_scales[row]);
+        }
+    }
+    const auto actual = from_device_bf16(out.data, ref.size());
+    const ReductionCriterion crit =
+        policy == ops::LinearPolicy::A16Only
+            ? ReductionCriterion{/*relative_l2*/ 1.2e-2, /*gross_absolute*/ 5.0e-3,
+                                 /*gross_relative_to_max_reference*/ 2.5e-2}
+            : ReductionCriterion{/*relative_l2*/ 3.5e-2, /*gross_absolute*/ 2.0e-2,
+                                 /*gross_relative_to_max_reference*/ 8.5e-2};
+    const std::string label = std::string("gated_rmsnorm_linear/") + gate_name(kind) + "/n" +
+                              std::to_string(n) + "_h" + std::to_string(heads) + "_t" +
+                              std::to_string(tokens);
+    int failures = verify_reduction(label.c_str(), actual, ref, crit);
+    failures += out_buf.verify_guards("gated_rmsnorm_linear out");
+    return failures;
 }
 
 int run_case(CudaExecutionView execution, Gate kind, const char* description, const Case& c) {
@@ -305,6 +429,30 @@ void add_gated_rmsnorm_cases(ninfer::test::OpSuite& suite) {
         add(Gate::Sigmoid, ("D128/H24 pattern" + std::to_string(int(pattern))).c_str(),
             {{128, 24, 6, 8}, 7000U, 4.F, false, true, pattern});
     for (Gate kind : {Gate::Silu, Gate::Sigmoid}) {
+#if NINFER_TARGET_RTX5090
+        for (int tokens : {1, 24, 25, 64})
+            suite.add(std::string("gated_rmsnorm_linear/") + gate_name(kind) + "/fp8_n2048_h32/t" +
+                          std::to_string(tokens),
+                      [=] {
+                          return gated_linear_fp8_case(kind, 2048, 32, tokens,
+                                                       ops::LinearPolicy::AllowA8, false,
+                                                       tokens == 25);
+                      });
+        suite.add(std::string("gated_rmsnorm_linear/") + gate_name(kind) + "/fp8_n2048_h32/a16",
+                  [=] {
+                      return gated_linear_fp8_case(kind, 2048, 32, 32, ops::LinearPolicy::A16Only);
+                  });
+        suite.add(std::string("gated_rmsnorm_linear/") + gate_name(kind) +
+                      "/fp8_n2048_h32/subnormal",
+                  [=] {
+                      return gated_linear_fp8_case(kind, 2048, 32, 32, ops::LinearPolicy::AllowA8,
+                                                   true);
+                  });
+#endif
+        suite.add(std::string("gated_rmsnorm_linear/") + gate_name(kind) + "/fp8_n5120_h48/t32",
+                  [=] {
+                      return gated_linear_fp8_case(kind, 5120, 48, 32, ops::LinearPolicy::AllowA8);
+                  });
         add(kind, "single column", {{128, 48}, 1401U});
         for (int columns :
              {2, 4, 7, 8, 9, 16, 48, 55, 56, 57, 58, 64, 96, 127, 128, 129, 512, 1024, 2048})

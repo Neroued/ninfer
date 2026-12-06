@@ -3,8 +3,48 @@
 #include "ninfer/ops/collective.h"
 
 #include <limits>
+#include <algorithm>
 
 namespace ninfer::models {
+
+TokenPartition::TokenPartition(std::int32_t n, std::uint32_t size, std::uint32_t index)
+    : columns(n), ranks(size), rank(index) {
+    if (n < 1 || !size || index >= size) throw std::invalid_argument("invalid token partition");
+    const auto width = (std::uint64_t(n) + size - 1) / size;
+    const auto total = width * size;
+    if (total > std::numeric_limits<std::int32_t>::max())
+        throw std::overflow_error("token partition exceeds tensor extent");
+    segment = static_cast<std::int32_t>(width);
+    padded  = static_cast<std::int32_t>(total);
+    begin   = static_cast<std::int32_t>(index * width);
+    count   = std::clamp(n - begin, 0, segment);
+}
+
+Tensor TokenPartition::local(const Tensor& value, int axis) const {
+    return count ? value.slice(axis, begin, count) : Tensor{};
+}
+
+Tensor TokenPartition::exchange(const Tensor& value, int axis) const {
+    return value.slice(axis, begin, segment);
+}
+
+void TokenPartition::clear_padding(const Tensor& value, int axis, CudaExecutionView cuda) const {
+    if (columns == padded) return;
+    auto tail = value.slice(axis, columns, padded - columns);
+    if (!tail.is_contiguous() || tail.device != cuda.device())
+        throw std::invalid_argument("token padding requires contiguous device columns");
+    CUDA_CHECK(cudaMemsetAsync(tail.data, 0, tail.bytes(), cuda.stream()));
+}
+
+TokenPartition SequenceParallelPolicy::partition(std::int32_t columns, std::uint32_t rank) const {
+    return minimum_columns && columns >= minimum_columns ? TokenPartition(columns, ranks, rank)
+                                                         : TokenPartition(columns);
+}
+
+std::int32_t SequenceParallelPolicy::local_capacity(std::int32_t maximum) const {
+    if (!minimum_columns || maximum < minimum_columns) return TokenPartition(maximum).columns;
+    return std::max(minimum_columns - 1, partition(maximum, 0).segment);
+}
 
 ParallelExecution::ParallelExecution(ParallelBinding binding) : binding_(binding) {
     if (!binding.group) throw std::invalid_argument("parallel execution has no group");
@@ -26,6 +66,15 @@ void ParallelExecution::sum(Tensor& value, CudaExecutionView cuda) {
 #endif
 }
 
+void ParallelExecution::sum_scatter(const Tensor& source, Tensor& destination,
+                                    CudaExecutionView cuda) {
+#if NINFER_ENABLE_DISTRIBUTED
+    ops::reduce_scatter(source, destination, distributed::Reduction::Sum, *binding_.group, cuda);
+#else
+    throw std::logic_error("distributed execution was not built");
+#endif
+}
+
 void ParallelExecution::merge_unique(Tensor& value, CudaExecutionView cuda) {
     const auto bytes = value.bytes();
     if (!value.is_contiguous() || bytes % sizeof(std::uint32_t) ||
@@ -36,24 +85,22 @@ void ParallelExecution::merge_unique(Tensor& value, CudaExecutionView cuda) {
     sum(words, cuda);
 }
 
-void ParallelExecution::maximum(Tensor& value, CudaExecutionView cuda) {
-    if (value.dtype != DType::I64 && value.dtype != DType::U64)
-        throw std::invalid_argument("vocabulary maximum requires 64-bit packed candidates");
-    auto keys  = value;
-    keys.dtype = DType::U64;
-#if NINFER_ENABLE_DISTRIBUTED
-    ops::all_reduce(keys, keys, distributed::Reduction::Max, *binding_.group, cuda);
-#else
-    throw std::logic_error("distributed execution was not built");
-#endif
-}
-
 void ParallelExecution::gather(const Tensor& source, Tensor& destination, CudaExecutionView cuda) {
 #if NINFER_ENABLE_DISTRIBUTED
     ops::all_gather(source, destination, *binding_.group, cuda);
 #else
     throw std::logic_error("distributed execution was not built");
 #endif
+}
+
+void ParallelExecution::gather_unsigned_words(const Tensor& source, Tensor& destination,
+                                              CudaExecutionView cuda) {
+    if (source.dtype != DType::I64 || destination.dtype != DType::I64)
+        throw std::invalid_argument("packed vocabulary records require I64 storage");
+    auto local    = source;
+    auto gathered = destination;
+    local.dtype = gathered.dtype = DType::U64;
+    gather(local, gathered, cuda);
 }
 
 void ParallelExecution::broadcast(Tensor& value, CudaExecutionView cuda) {
@@ -74,6 +121,22 @@ void ParallelExecution::exchange(std::span<const distributed::PeerTransfer> tran
     binding_.group->exchange(transfers, execution);
 #else
     throw std::logic_error("distributed execution was not built");
+#endif
+}
+
+bool ParallelExecution::supports_graph_gating() const noexcept {
+#if NINFER_ENABLE_DISTRIBUTED
+    return binding_.group->supports_graph_gating();
+#else
+    return true;
+#endif
+}
+
+CommunicationGraphWork ParallelExecution::captured_work() const {
+#if NINFER_ENABLE_DISTRIBUTED
+    return binding_.group->captured_work();
+#else
+    throw std::logic_error("no distributed graph capture");
 #endif
 }
 

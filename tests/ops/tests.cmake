@@ -3,6 +3,15 @@ ninfer_test_includes(ninfer_op_test_support)
 ninfer_op_oracle_options(ninfer_op_test_support)
 target_link_libraries(ninfer_op_test_support PUBLIC ninfer_cpu CUDA::cudart)
 
+ninfer_add_test(ninfer_context_bucket_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/context_bucket.cpp")
+target_include_directories(ninfer_context_bucket_test PRIVATE ${PROJECT_SOURCE_DIR}/bench/ops)
+set_tests_properties(ninfer_context_bucket_test PROPERTIES LABELS "ops")
+
+ninfer_add_test(ninfer_graph_patch_check_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/graph_patch_check.cu"
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_graph_patch_check_test PROPERTIES LABELS "ops" SKIP_RETURN_CODE 77)
+
 include("${CMAKE_CURRENT_LIST_DIR}/elementwise/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/embedding/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/indexing/tests.cmake")
@@ -15,7 +24,10 @@ include("${CMAKE_CURRENT_LIST_DIR}/linear/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/quant/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/dynamic_grouped_conv/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gated_residual/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/loop_message/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/mhc/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/block_attn_res/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/short_conv/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_attention/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/kv_cache/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/tests.cmake")

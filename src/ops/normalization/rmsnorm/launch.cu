@@ -110,27 +110,26 @@ void launch_instance(const Tensor& x, const Tensor& weight, const Tensor* gate, 
             return;
         }
         break;
+    case Instance::D2048Vector:
+    case Instance::D8192Vector:
     case Instance::D20480Block512:
-#if NINFER_TARGET_RTX5090
-        if constexpr (!is_gated<Kind>) {
-            rmsnorm_vector_cta_kernel<Kind, 20480, 512, 4, SaveInverse>
-                <<<static_cast<unsigned>(rows), 512, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(x.data),
-                    static_cast<const __nv_bfloat16*>(weight.data),
-                    static_cast<__nv_bfloat16*>(out.data), eps, saved);
-            return;
-        }
-#endif
-        break;
     case Instance::D20480Block1024:
 #if NINFER_TARGET_RTX5090
         if constexpr (!is_gated<Kind>) {
-            rmsnorm_vector_cta_kernel<Kind, 20480, 1024, 2, SaveInverse>
-                <<<static_cast<unsigned>(rows), 1024, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(x.data),
-                    static_cast<const __nv_bfloat16*>(weight.data),
-                    static_cast<__nv_bfloat16*>(out.data), eps, saved);
-            return;
+            const auto vector_cta = [&]<int D, int Block, int Words>() {
+                rmsnorm_vector_cta_kernel<Kind, D, Block, Words, SaveInverse>
+                    <<<static_cast<unsigned>(rows), Block, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(x.data),
+                        static_cast<const __nv_bfloat16*>(weight.data),
+                        static_cast<__nv_bfloat16*>(out.data), eps, saved);
+            };
+            if (instance == Instance::D2048Vector)
+                return vector_cta.template operator()<2048, 256, 4>();
+            if (instance == Instance::D8192Vector)
+                return vector_cta.template operator()<8192, 512, 4>();
+            if (instance == Instance::D20480Block512)
+                return vector_cta.template operator()<20480, 512, 4>();
+            return vector_cta.template operator()<20480, 1024, 2>();
         }
 #endif
         break;

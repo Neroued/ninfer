@@ -5,7 +5,10 @@ import pytest
 import torch
 
 from tools.artifact.formats import NF4_CODEBOOK_WORDS
-from tools.convert.quantization.stored_scale import quantize_stored_scale
+from tools.convert.quantization.stored_scale import (
+    quantize_nvfp4_bank,
+    quantize_stored_scale,
+)
 
 
 def _oracle(group, nf4, divisor):
@@ -103,6 +106,44 @@ def test_cuda_encoding_preserves_groups_across_chunk_boundaries():
     ]
     assert torch.equal(whole.codes, torch.cat([p.codes for p in pieces]))
     assert torch.equal(whole.scales, torch.cat([p.scales for p in pieces]))
+
+
+@pytest.mark.parametrize("device", ("cpu", "cuda"))
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="positive-infinity"),
+        pytest.param(-float("inf"), id="negative-infinity"),
+        pytest.param(2.0**-149, id="divisor-overflow"),
+    ],
+)
+def test_nvfp4_bank_rejects_invalid_source_or_divisor(invalid, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    values = torch.ones((2, 3, 16), dtype=torch.float32)
+    values[1].fill_(invalid)
+    with pytest.raises(
+        ValueError, match="nonfinite NVFP4 source or invalid FP32 matrix divisor"
+    ):
+        quantize_nvfp4_bank(values, device=device)
+
+
+@pytest.mark.parametrize("device", ("cpu", "cuda"))
+@pytest.mark.parametrize("rows", (3, 17))
+def test_nvfp4_bank_handles_partial_blocks_without_crossing_matrices(rows, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    matrix = torch.arange(rows * 16, dtype=torch.float32).reshape(rows, 16) - 13
+    values = torch.stack((matrix, -matrix * 0.125, torch.zeros_like(matrix)))
+    words, divisors = quantize_nvfp4_bank(values, device=device)
+    for i, expert in enumerate(values):
+        maximum = expert.abs().max().item()
+        divisor = struct.pack("<f", 2688.0 / maximum if maximum else 1.0)
+        expected = quantize_stored_scale(expert, "nvfp4", divisor, device=device)
+        assert struct.pack("<f", divisors[i].item()) == divisor
+        assert torch.equal(words.codes[i], expected.codes)
+        assert torch.equal(words.scales[i], expected.scales)
 
 
 @pytest.mark.parametrize(

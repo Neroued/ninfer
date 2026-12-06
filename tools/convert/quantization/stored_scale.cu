@@ -85,18 +85,22 @@ __device__ float incumbent_upper_bound(double error) {
     return isfinite(rounded) ? __int_as_float(__float_as_int(rounded) + 1) : rounded;
 }
 
-template <bool NF4>
+template <bool NF4, bool Batched = false>
 __global__ void encode(const float* values, unsigned char* codes, unsigned char* scales,
-                       int64_t groups, double divisor) {
-    const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+                       int64_t matrix_elements, unsigned blocks_per_matrix, double divisor,
+                       const float* matrix_divisors) {
+    const unsigned matrix = Batched ? blockIdx.x / blocks_per_matrix : 0;
+    const unsigned block  = Batched ? blockIdx.x % blocks_per_matrix : blockIdx.x;
+    const int64_t local   = int64_t(block) * blockDim.x + threadIdx.x;
+    if (local >= matrix_elements) return;
+    const int64_t index = matrix * matrix_elements + local;
     const int64_t group = index / 16;
-    if (group >= groups) return;
-    const int lane = threadIdx.x & 15;
+    const int lane      = threadIdx.x & 15;
     // Every G16 group takes its own zero/pruning branches. Synchronize only
     // its sixteen lanes, even when the other half warp evaluates another scale.
     const unsigned mask = 0xffffu << (threadIdx.x & 16);
-    const double x      = double(values[index]) * divisor;
-    double maximum      = fabs(x);
+    const double x = double(values[index]) * (Batched ? double(matrix_divisors[matrix]) : divisor);
+    double maximum = fabs(x);
 #pragma unroll
     for (int offset = 8; offset; offset /= 2)
         maximum = fmax(maximum, __shfl_xor_sync(mask, maximum, offset, 16));
@@ -140,10 +144,16 @@ __global__ void encode(const float* values, unsigned char* codes, unsigned char*
 } // namespace
 
 void launch_stored_scale(const float* values, unsigned char* codes, unsigned char* scales,
-                         int64_t elements, double divisor, bool nf4, cudaStream_t stream) {
-    const auto blocks = (elements + 255) / 256;
-    if (nf4)
-        encode<true><<<blocks, 256, 0, stream>>>(values, codes, scales, elements / 16, divisor);
+                         int64_t matrix_elements, int64_t matrices, double divisor,
+                         const float* matrix_divisors, bool nf4, cudaStream_t stream) {
+    const unsigned blocks = (matrix_elements + 255) / 256;
+    if (matrix_divisors)
+        encode<false, true><<<blocks * matrices, 256, 0, stream>>>(
+            values, codes, scales, matrix_elements, blocks, divisor, matrix_divisors);
+    else if (nf4)
+        encode<true><<<blocks, 256, 0, stream>>>(values, codes, scales, matrix_elements, blocks,
+                                                 divisor, nullptr);
     else
-        encode<false><<<blocks, 256, 0, stream>>>(values, codes, scales, elements / 16, divisor);
+        encode<false><<<blocks, 256, 0, stream>>>(values, codes, scales, matrix_elements, blocks,
+                                                  divisor, nullptr);
 }

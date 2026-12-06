@@ -1,5 +1,8 @@
 #pragma once
 
+#include "models/common/speculative/calibration.h"
+#include "models/common/speculative/controller.h"
+
 #include "models/common/context/recovery_value.h"
 
 #include "models/common/context/checkpoint_store.h"
@@ -32,7 +35,6 @@ namespace detail {
 struct RequestBasePlanImpl;
 struct ResumeStateImpl;
 struct DemotionPlan;
-struct ReleasePlan;
 struct ReclaimPlan;
 class SessionImpl;
 } // namespace detail
@@ -54,12 +56,7 @@ private:
 
 [[nodiscard]] PreparedSession prepare_session(std::shared_ptr<const ModelDefinition>, SessionPlan);
 
-struct PrefixShortlistKey {
-    std::array<std::uint64_t, 2> digests{};
-    std::uint32_t frontier                                                   = 0;
-    std::uint32_t identity_tag                                               = 0;
-    friend auto operator<=>(PrefixShortlistKey, PrefixShortlistKey) noexcept = default;
-};
+using PrefixKey = runtime::PrefixKey;
 
 class RequestBasePlan {
 public:
@@ -72,8 +69,7 @@ public:
 
     [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
     [[nodiscard]] const models::frontend::PreparedContextCache& context_cache() const noexcept;
-    [[nodiscard]] std::optional<PrefixShortlistKey>
-    prefix_shortlist_key(std::uint32_t frontier) const noexcept;
+    [[nodiscard]] std::optional<PrefixKey> prefix_key(std::uint32_t frontier) const;
 
 private:
     explicit RequestBasePlan(std::shared_ptr<const detail::RequestBasePlanImpl> impl) noexcept;
@@ -95,7 +91,7 @@ struct CheckpointMetadata {
 };
 
 struct CheckpointSummary {
-    PrefixShortlistKey key;
+    PrefixKey key;
     std::uint32_t frontier       = 0;
     runtime::CheckpointRole role = runtime::CheckpointRole::Continuation;
     bool leased                  = false;
@@ -155,8 +151,6 @@ struct ContextDemotion {
 
 struct ContextRelease {
     std::vector<CheckpointHandle> sources;
-    ContextReleaseSet released;
-    std::shared_ptr<const detail::ReleasePlan> impl;
 };
 
 // Read-only facts for one synchronous evaluation. Discard before any Session mutation or yield.
@@ -193,7 +187,7 @@ enum class ExecutionUnitKind : std::uint8_t { Prefill, Replay, Decode, Control, 
 struct ExecutionUnit {
     SequenceHandle sequence;
     ExecutionUnitKind kind = ExecutionUnitKind::Decode;
-    // Decode: remaining output budget. Control: exact forced span. Other kinds: zero.
+    // Decode: one anchor. Control: exact forced span. Other kinds: zero.
     std::uint32_t tokens = 0;
 };
 
@@ -213,6 +207,10 @@ public:
 
     [[nodiscard]] std::uint32_t row_stride() const noexcept { return stride_; }
 
+    [[nodiscard]] bool row_sampled(std::size_t row) const {
+        return sampled_.empty() ? counts_.at(row) > 0 : sampled_.at(row);
+    }
+
     [[nodiscard]] bool constraint_failed(std::size_t row) const { return failed_.at(row); }
 
     [[nodiscard]] const ExecutionSample& execution_sample() const noexcept { return execution_; }
@@ -224,19 +222,22 @@ private:
     std::vector<SequenceHandle> members_;
     std::vector<TokenId> tokens_;
     std::vector<std::int32_t> counts_;
-    std::vector<std::uint8_t> failed_;
+    std::vector<std::uint8_t> failed_, sampled_;
     std::uint32_t stride_ = 1;
     ExecutionSample execution_;
     friend class detail::SessionImpl;
 };
 
-struct PrefillProgress {
+struct PrefillRowProgress {
     runtime::BeginSummary summary;
     std::uint32_t processed_prompt_tokens = 0;
     bool complete                         = false;
+    bool capture_ready                    = false;
+};
 
+struct PrefillProgress {
+    std::vector<PrefillRowProgress> rows;
     std::optional<PendingBatch> pending;
-    bool capture_ready = false;
 };
 
 struct CommitRowResult {
@@ -341,7 +342,9 @@ public:
     recovery_target(const RequestBasePlan&, std::uint32_t, runtime::PlacementId,
                     runtime::CaptureStorage = runtime::CaptureStorage::Device) const;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
-    demotion_work(const ContextDemotion&, std::span<const CheckpointHandle> victims = {}) const;
+    demotion_work(const ContextDemotion&, const ContextReleaseSet& host_released = {}) const;
+    [[nodiscard]] runtime::PrefillBudgetPolicy prefill_budget_policy() const noexcept;
+    [[nodiscard]] runtime::PrefillCandidateInfo prefill_candidate(SequenceHandle) const;
     [[nodiscard]] std::optional<SequenceHandle> prefill_continuation() const;
     void yield_prefill(SequenceHandle);
 
@@ -383,7 +386,13 @@ public:
                                                    const ResumeState*   = nullptr,
                                                    ExecutionUnitKind    = ExecutionUnitKind::Decode,
                                                    std::uint32_t tokens = 1) const;
-    [[nodiscard]] PrefixShortlistKey checkpoint_key(CheckpointHandle, std::uint32_t frontier) const;
+    [[nodiscard]] runtime::PrefixId checkpoint_prefix(CheckpointHandle) const;
+    [[nodiscard]] std::vector<runtime::PrefixId> matching_prefixes(const RequestBasePlan&) const;
+    [[nodiscard]] std::vector<runtime::PrefixRelation>
+        recovery_relations(std::span<const runtime::PrefixId>) const;
+    [[nodiscard]] bool recovery_precedes(runtime::PrefixId, std::uint32_t, runtime::PrefixId,
+                                         std::uint32_t) const;
+    [[nodiscard]] PrefixKey checkpoint_key(CheckpointHandle) const;
     [[nodiscard]] CheckpointSummary checkpoint_summary(CheckpointHandle checkpoint) const;
     [[nodiscard]] CheckpointMetadata checkpoint_metadata(CheckpointHandle checkpoint) const;
     [[nodiscard]] bool checkpoint_matches(CheckpointHandle checkpoint,
@@ -396,6 +405,12 @@ public:
     evaluate_recovery(std::span<const CheckpointHandle> advertised) const;
     [[nodiscard]] std::size_t checkpoint_extent() const noexcept;
     [[nodiscard]] std::uint64_t checkpoint_catalog_revision() const noexcept;
+    [[nodiscard]] std::uint64_t residency_revision() const noexcept;
+    [[nodiscard]] bool has_host_context() const noexcept;
+    [[nodiscard]] bool checkpoint_state_on_device(CheckpointHandle) const noexcept;
+    [[nodiscard]] std::optional<ContextDemand> watermark_demand(const ContextAssessment&,
+                                                                std::uint32_t active_lanes) const;
+    [[nodiscard]] bool device_needs_proactive_demote() const noexcept;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
         checkpoint_restore_requirements(CheckpointHandle) const;
     [[nodiscard]] bool valid_checkpoint(CheckpointHandle checkpoint) const noexcept;
@@ -461,12 +476,32 @@ public:
     [[nodiscard]] bool execution_pending(SequenceHandle sequence) const noexcept;
     // A resumed binding retains its complete recovery capacity until committed new progress.
     [[nodiscard]] bool recovery_pending(SequenceHandle sequence) const noexcept;
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_prefill(std::span<const SequenceHandle> members,
+                  std::span<const runtime::PrefillGrant> grants);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_prefill(SequenceHandle,
                                                                         bool constrained = false);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_replay(SequenceHandle);
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_decode(std::span<const SequenceHandle>, std::span<const runtime::RoundBudget>,
                  std::span<const std::uint8_t> constrained = {});
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_decode_probe(std::span<const SequenceHandle>, const speculative::RoundRoute&,
+                       std::span<const std::uint32_t> verify_drafts,
+                       std::span<const std::uint8_t> constrained = {},
+                       bool record_online_cost                   = false);
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_decode_extents(std::span<const SequenceHandle>,
+                         std::span<const std::uint32_t> verify_drafts,
+                         std::span<const std::uint8_t> constrained = {});
+    [[nodiscard]] speculative::CostModelSummary speculative_cost_summary() const noexcept;
+    [[nodiscard]] std::vector<std::uint32_t> decode_target_widths() const;
+    [[nodiscard]] speculative::CalibrationConstraints calibration_constraints() const;
+    [[nodiscard]] std::optional<speculative::CostQuery>
+        decode_cost_query(runtime::ExecutionTicket) const noexcept;
+    void fit_speculative_cost_model(std::span<const speculative::TimedCostAnchor>,
+                                    double elapsed_ms);
+    [[nodiscard]] std::uint32_t decode_frontier(SequenceHandle) const;
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_control(std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t stride);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_score(qwen::PreparedPrompt&&,
@@ -481,6 +516,9 @@ public:
     void fail_all_cleanup() noexcept;
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
 private:
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_decode_round(std::span<const SequenceHandle>, speculative::DecodeRoundRequest,
+                       std::span<const std::uint8_t> constrained);
     std::unique_ptr<detail::SessionImpl> impl_;
 };
 

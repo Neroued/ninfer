@@ -31,6 +31,7 @@ void StateDirectory::ReadLease::reset() noexcept {
     auto& image = store->require(image_);
     if (!image.source_pins || image.content_epoch != epoch_) std::terminate();
     --image.source_pins;
+    ++store->residency_revision_;
     if (use_ == ContextUse::Request) store->release_request_reference(image_, memory_);
     store->retire_released_owner(image_);
 }
@@ -54,6 +55,7 @@ StateDirectory::ReadLease StateDirectory::read(StateId handle, ContextMemory mem
         object.source_pins == std::numeric_limits<std::uint32_t>::max())
         throw std::logic_error("StateImage is not readable as an immutable replica");
     ++object.source_pins;
+    ++residency_revision_;
     if (use == ContextUse::Request) retain_request_reference(handle, memory);
     return ReadLease(*this, handle, object.content_epoch, memory, use);
 }
@@ -214,7 +216,7 @@ std::size_t StateDirectory::metadata_bytes(const StateDirectorySpec& spec) {
     }
     const auto object   = object_metadata_bytes(parts);
     const auto segments = (static_cast<std::size_t>(spec.logical_capacity) + 255) / 256;
-    fixed += segments * sizeof(std::unique_ptr<Object[]>);
+    fixed += segments * ReclaimableSlots<Object>::segment_entry_bytes();
     if (spec.logical_capacity > (SIZE_MAX - fixed) / object) {
         throw std::overflow_error("StateDirectory metadata overflows size_t");
     }
@@ -229,7 +231,8 @@ std::uint32_t StateDirectory::available_descriptors() const noexcept {
     return capacity() - occupied();
 }
 
-std::size_t StateDirectory::metadata_requirement(std::uint32_t count) const {
+std::size_t StateDirectory::metadata_requirement(std::uint32_t count,
+                                                 ProtectedMetadataSegments* pins) const {
     if (count > available_descriptors()) return SIZE_MAX;
     std::uint32_t highwater = initialized_objects_;
     std::size_t bytes = 0, reallocation = 0;
@@ -249,6 +252,7 @@ std::size_t StateDirectory::metadata_requirement(std::uint32_t count) const {
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto index =
             i < added ? highwater - 1 - i : free_objects_[free_object_count_ - 1 - (i - added)];
+        objects_.protect(index, pins);
         const bool present = objects_.is_allocated(index);
         if (!present && index < objects_.size()) {
             const auto segment = index / 256;
@@ -294,6 +298,7 @@ MetadataReservation StateDirectory::reserve_descriptors(std::uint32_t count) {
     ids.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto index  = free_objects_[--free_object_count_];
+        objects_.occupy(index);
         auto& object      = objects_[index];
         object.role       = StateRole::ReservedDestination;
         object.generation = 0;
@@ -308,54 +313,31 @@ void StateDirectory::release_metadata(std::span<const std::uint32_t> ids) noexce
         auto& object = objects_[index];
         if (object.role != StateRole::ReservedDestination || object.generation != 0)
             std::terminate();
+        objects_.vacate(index);
         object.role                         = StateRole::Free;
         free_objects_[free_object_count_++] = index;
     }
 }
 
 std::size_t StateDirectory::reclaimable_metadata(std::span<const StateId> released) const {
-    std::size_t bytes = 0;
-    for (std::uint32_t first = 0; first < objects_.size(); first += 256) {
-        if (!objects_.is_allocated(first)) continue;
-        const auto end      = first + std::min(256U, objects_.size() - first);
-        std::size_t segment = 0;
-        for (auto i = first; i < end; ++i) {
-            const auto& object = objects_[i];
-            if (object.role != StateRole::Free &&
-                std::find(released.begin(), released.end(), StateId{i, object.generation}) ==
-                    released.end()) {
-                segment = 0;
-                break;
-            }
-            segment += sizeof(Object) + object.parts.capacity() * sizeof(Object::Part);
-        }
-        bytes += segment;
-    }
-    return bytes;
+    std::vector<std::uint32_t> slots;
+    slots.reserve(released.size());
+    for (const auto id : released)
+        if (valid(id)) slots.push_back(id.index);
+    return objects_.reclaimable_bytes(std::move(slots), [](const auto& object) {
+        return object.parts.capacity() * sizeof(Object::Part);
+    });
 }
 
-std::size_t StateDirectory::reclaim_metadata() {
-    const auto before = allocated_metadata_bytes();
-    for (std::uint32_t first = 0; first < objects_.size(); first += 256) {
-        if (!objects_.is_allocated(first)) continue;
-        const auto end = first + std::min<std::uint32_t>(256, objects_.size() - first);
-        bool empty     = true;
-        for (auto index = first; index < end; ++index) {
-            if (objects_[index].role != StateRole::Free) {
-                empty = false;
-                break;
-            }
-        }
-        if (!empty) continue;
-        std::size_t parts = 0;
-        for (auto index = first; index < end; ++index) {
-            parts += objects_[index].parts.capacity() * sizeof(Object::Part);
-        }
-        metadata_account_.release(parts);
-        objects_.release_segment(first);
-    }
-    return before - allocated_metadata_bytes();
+MetadataReclaim
+StateDirectory::return_empty_segments(std::size_t needed,
+                                      const ProtectedMetadataSegments* keep) noexcept {
+    return objects_.reclaim(needed, keep, [&](Object& object) {
+        metadata_account_.release(object.parts.capacity() * sizeof(Object::Part));
+    });
 }
+
+std::size_t StateDirectory::reclaim_metadata() { return return_empty_segments(SIZE_MAX).bytes; }
 
 std::size_t StateDirectory::image_bytes(std::uint32_t rank, std::uint32_t variant) const {
     const auto& parts = layout_spec(variant).parts;
@@ -442,6 +424,7 @@ void StateDirectory::complete_initialization(StateId handle) {
     if (object.content_epoch == 0) { object.content_epoch = next_epoch(); }
     object.role = StateRole::ActiveMutable;
     refresh_usage(object);
+    ++residency_revision_;
 }
 
 void StateDirectory::complete_conversion(const ReadLease& source, StateId destination) {
@@ -456,6 +439,7 @@ void StateDirectory::complete_conversion(const ReadLease& source, StateId destin
         throw std::logic_error("State conversion has no exclusive destination or current source");
     to.content_epoch = source.epoch_;
     to.role          = StateRole::ActiveMutable;
+    ++residency_revision_;
 }
 
 bool StateDirectory::valid(StateId handle) const noexcept {
@@ -547,6 +531,7 @@ void StateDirectory::retain_checkpoint_reference(StateId handle) {
     }
     ++object.checkpoint_references;
     object.release_pending = false;
+    ++residency_revision_;
 }
 
 bool StateDirectory::can_release_checkpoint_owner(StateId handle) const noexcept {
@@ -566,6 +551,7 @@ bool StateDirectory::release_checkpoint_owner(StateId handle) noexcept {
         }
         retire_released_owner(handle);
     }
+    ++residency_revision_;
     return true;
 }
 
@@ -619,6 +605,7 @@ void StateDirectory::make_mutable(StateId handle) {
     for (auto& part : object.parts) part.host.reset();
     object.role = StateRole::ActiveMutable;
     refresh_usage(object);
+    ++residency_revision_;
 }
 
 void StateDirectory::consume_checkpoint(StateId handle) {
@@ -633,6 +620,7 @@ void StateDirectory::consume_checkpoint(StateId handle) {
     for (auto& part : object.parts) part.host.reset();
     object.role = StateRole::ActiveMutable;
     refresh_usage(object);
+    ++residency_revision_;
 }
 
 bool StateDirectory::can_recover_exclusively(StateId image, std::uint32_t retired_checkpoints,
@@ -661,6 +649,7 @@ bool StateDirectory::drop_device_replica(StateId handle) noexcept {
         return false;
     for (auto& part : object.parts) part.device.reset();
     --device_images_;
+    ++residency_revision_;
     return true;
 }
 
@@ -673,6 +662,7 @@ bool StateDirectory::drop_host_replica(StateId handle) noexcept {
         return false;
     for (auto& part : object.parts) part.host.reset();
     --host_images_;
+    ++residency_revision_;
     return true;
 }
 
@@ -693,6 +683,7 @@ void StateDirectory::split_device_replica_identity(StateId source, StateId desti
     }
     to.content_epoch = from.content_epoch;
     refresh_usage(to);
+    ++residency_revision_;
 }
 
 void StateDirectory::freeze(StateId handle) {
@@ -703,6 +694,7 @@ void StateDirectory::freeze(StateId handle) {
     }
     object.role = StateRole::CheckpointImmutable;
     refresh_usage(object);
+    ++residency_revision_;
 }
 
 StateSelectors StateDirectory::begin_write(StateId source, StateId destination,
@@ -724,6 +716,7 @@ StateSelectors StateDirectory::begin_write(StateId source, StateId destination,
     destination_object.role               = StateRole::Writing;
     destination_object.write_source       = source;
     destination_object.content_epoch      = source_object.content_epoch;
+    ++residency_revision_;
     return result;
 }
 
@@ -746,6 +739,7 @@ void StateDirectory::complete_write(StateId source, StateId destination) {
     destination_object.write_source       = {};
     destination_object.role               = StateRole::ActiveMutable;
     destination_object.content_epoch      = next_epoch();
+    ++residency_revision_;
     retire_released_owner(source);
 }
 
@@ -761,6 +755,7 @@ void StateDirectory::abort_write(StateId source, StateId destination) {
     destination_object.write_source       = {};
     destination_object.role               = StateRole::ReservedDestination;
     destination_object.content_epoch      = 0;
+    ++residency_revision_;
     retire_released_owner(source);
 }
 
@@ -817,6 +812,7 @@ StateDirectory::reserve_device_to_host(StateId source, RecordReservation reserve
     ++host_images_;
     object.transfer_id        = id;
     object.destination_pinned = true;
+    ++residency_revision_;
     return transfer;
 }
 
@@ -854,6 +850,7 @@ StateDirectory::reserve_host_to_device(StateId source, StateId destination,
     to.transfer_id        = id;
     to.destination_pinned = true;
     to.content_epoch      = from.content_epoch;
+    ++residency_revision_;
     return transfer;
 }
 
@@ -886,6 +883,7 @@ void StateDirectory::publish_transfer(Transfer& transfer, bool keep_source_repli
     destination.destination_pinned = false;
     destination.transfer_id        = 0;
     refresh_usage(destination);
+    ++residency_revision_;
     consume(transfer);
     transfer.source_.reset();
 }
@@ -902,6 +900,7 @@ void StateDirectory::abort_transfer(Transfer& transfer) noexcept {
     destination.transfer_id        = 0;
     if (transfer.source_.image() != transfer.destination_) destination.content_epoch = 0;
     refresh_usage(destination);
+    ++residency_revision_;
     consume(transfer);
     transfer.source_.reset();
 }
@@ -919,7 +918,9 @@ bool StateDirectory::release(StateId handle) noexcept {
     object.content_epoch   = 0;
     object.release_pending = false;
 
+    objects_.vacate(handle.index);
     free_objects_[free_object_count_++] = handle.index;
+    ++residency_revision_;
     return true;
 }
 
@@ -989,6 +990,7 @@ std::optional<StateId> StateDirectory::allocate(std::uint32_t index, StateRole r
     if (!records.empty()) ++device_images_;
     for (auto& record : records)
         part(object, record.domain().rank).device.emplace(std::move(record));
+    ++residency_revision_;
     return StateId{index, object.generation};
 }
 
@@ -1014,6 +1016,7 @@ StateDirectory::ReadLease StateDirectory::pin_binding(StateId image) {
         throw std::overflow_error("State binding pin count exhausted");
     }
     ++object.source_pins;
+    ++residency_revision_;
     return ReadLease(*this, image, object.content_epoch, ContextMemory::Device, ContextUse::Cache);
 }
 

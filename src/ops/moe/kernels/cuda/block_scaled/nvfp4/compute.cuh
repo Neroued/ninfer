@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/launch.h"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/resolve.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/output.cuh"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/reduce.cuh"
@@ -60,21 +61,6 @@ __device__ __forceinline__ int swizzle(int row, int byte) {
     // A 64-byte row stride already toggles the high bank bit.
     constexpr int shift = (S::k_step / 128) & 1;
     return byte ^ (((row >> shift) & (shift ? 3 : 7)) << 4);
-}
-
-struct Matrix {
-    const std::uint8_t* codes;
-    const std::uint8_t* scales;
-    float divisor;
-};
-
-__device__ __forceinline__ Matrix resolve(const ExpertMatrixDeviceView& matrix, int expert) {
-    const auto offset = matrix.offsets ? matrix.offsets[expert] : 0;
-    return {reinterpret_cast<const std::uint8_t*>(matrix.codes) +
-                (matrix.offsets ? offset : expert * matrix.code_stride),
-            reinterpret_cast<const std::uint8_t*>(matrix.scales) +
-                (matrix.offsets ? offset : expert * matrix.scale_stride),
-            matrix.matrix_scales[expert * matrix.matrix_scale_stride]};
 }
 
 template <class S, bool Gate>
@@ -480,80 +466,122 @@ __device__ __forceinline__ void expand_group(Matrix weight, int row, int group, 
     }
 }
 
-template <int Intermediate = kIntermediate>
-__global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids,
-                            ExpertSubsetKind kind, const int* mask, float* activation) {
-    const int assignment = blockIdx.y, expert = ids[assignment];
-    if (!expert_in_subset(kind, mask, expert)) { return; }
-    const auto weight = resolve(bank, expert);
-    const int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    const auto* input = x + std::int64_t(assignment / kTopK) * kHidden;
-    float gate = 0, up = 0;
-#pragma unroll
-    for (int group = lane; group < kHidden / 16; group += 32) {
-        float g[16], u[16];
-        expand_group(weight, row, group, kHidden, g);
-        expand_group(weight, row + Intermediate, group, kHidden, u);
-        const auto x0           = load_vec<uint4>(input + group * 16);
-        const auto x1           = load_vec<uint4>(input + group * 16 + 8);
-        const unsigned words[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-#pragma unroll
-        for (int pair = 0; pair < 8; ++pair) {
-            const float2 v = bf16x2_bits_to_float2(words[pair]);
-            gate           = fmaf(g[pair * 2], v.x, gate);
-            gate           = fmaf(g[pair * 2 + 1], v.y, gate);
-            up             = fmaf(u[pair * 2], v.x, up);
-            up             = fmaf(u[pair * 2 + 1], v.y, up);
-        }
-    }
-    gate = warp_reduce_sum(gate) / weight.divisor;
-    up   = warp_reduce_sum(up) / weight.divisor;
-    if (!lane) { activation[std::int64_t(assignment) * Intermediate + row] = silu(gate) * up; }
+template <int Intermediate>
+__device__ __forceinline__ int vector_product_row(int row) {
+    // Across a down warp, each lane gets one K16 group via four coalesced FP32 vectors.
+    return (row / 16 + (row % 16 / 4) * (Intermediate / 16)) * 4 + row % 4;
 }
 
-template <int Intermediate, int Rows, int Warps = kTopK, class Output>
-__global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank, const int* ids,
-                            const float* coefficients, ExpertSubsetKind kind, const int* mask,
-                            Output output) {
-    __shared__ float values[Warps][Rows];
-    const int token = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    float total[Rows] = {};
-    // Share route slots across a small warp set before the CTA reduction.
-    for (int route = warp; route < kTopK; route += Warps) {
-        const int assignment = token * kTopK + route, expert = ids[assignment];
-        float sum[Rows] = {};
-        if (expert_in_subset(kind, mask, expert)) {
-            const auto weight = resolve(bank, expert);
-            for (int group = lane; group < Intermediate / 16; group += 32) {
-                float x[16];
+template <int Intermediate = kIntermediate, int Hidden = kHidden, int TopK = kTopK,
+          bool Mapped = false, bool InterleavedProduct = false, bool Persistent = false>
+__global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids,
+                            ExpertSubsetKind kind, const int* mask, float* activation,
+                            const int* selected = nullptr, int vector_route = 0,
+                            int assignments = 0) {
+    if (selected && *selected != vector_route) return;
+    const int end = Persistent ? assignments : blockIdx.y + 1;
+    for (int assignment = blockIdx.y; assignment < end; assignment += gridDim.y) {
+        const int expert = ids[assignment];
+        if (!expert_in_subset(kind, mask, expert)) continue;
+        const auto weight = resolve<Mapped>(bank, expert);
+        const int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+        const int feature = InterleavedProduct ? vector_product_row<Intermediate>(row) : row;
+        if (!weight.codes) {
+            if (!lane) activation[std::int64_t(assignment) * Intermediate + feature] = 0;
+            continue;
+        }
+        const auto* input = x + std::int64_t(assignment / TopK) * Hidden;
+        float gate = 0, up = 0;
 #pragma unroll
-                for (int i = 0; i < 16; ++i)
-                    x[i] = activation[std::int64_t(assignment) * Intermediate + group * 16 + i];
+        for (int group = lane; group < Hidden / 16; group += 32) {
+            float g[16], u[16];
+            expand_group(weight, row, group, Hidden, g);
+            expand_group(weight, row + Intermediate, group, Hidden, u);
+            const auto x0           = load_vec<uint4>(input + group * 16);
+            const auto x1           = load_vec<uint4>(input + group * 16 + 8);
+            const unsigned words[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
 #pragma unroll
-                for (int r = 0; r < Rows; ++r) {
-                    float w[16];
-                    expand_group(weight, blockIdx.x * Rows + r, group, Intermediate, w);
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) sum[r] = fmaf(x[i], w[i], sum[r]);
-                }
+            for (int pair = 0; pair < 8; ++pair) {
+                const float2 v = bf16x2_bits_to_float2(words[pair]);
+                gate           = fmaf(g[pair * 2], v.x, gate);
+                gate           = fmaf(g[pair * 2 + 1], v.y, gate);
+                up             = fmaf(u[pair * 2], v.x, up);
+                up             = fmaf(u[pair * 2 + 1], v.y, up);
             }
-#pragma unroll
-            for (int r = 0; r < Rows; ++r)
-                total[r] += warp_reduce_sum(sum[r]) * (coefficients[assignment] / weight.divisor);
+        }
+        gate = warp_reduce_sum(gate) / weight.divisor;
+        up   = warp_reduce_sum(up) / weight.divisor;
+        if (!lane) {
+            activation[std::int64_t(assignment) * Intermediate + feature] = silu(gate) * up;
         }
     }
-    if (!lane) {
+}
+
+template <int Intermediate, int Rows, int Warps = kTopK, int Hidden = kHidden, int TopK = kTopK,
+          bool InterleavedProduct = false, bool Persistent = false, bool Mapped = false,
+          class Output>
+__global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank, const int* ids,
+                            const float* coefficients, ExpertSubsetKind kind, const int* mask,
+                            Output output, const int* selected = nullptr, int vector_route = 0,
+                            int tokens = 0) {
+    if (selected && *selected != vector_route) return;
+    __shared__ float values[Warps][Rows];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int end = Persistent ? tokens : blockIdx.y + 1;
+    for (int token = blockIdx.y; token < end; token += gridDim.y) {
+        float total[Rows] = {};
+        // Share route slots across a small warp set before the CTA reduction.
+        for (int route = warp; route < TopK; route += Warps) {
+            const int assignment = token * TopK + route, expert = ids[assignment];
+            float sum[Rows] = {};
+            if (expert_in_subset(kind, mask, expert)) {
+                const auto weight = resolve<Mapped>(bank, expert);
+                if (!weight.codes) continue;
+                for (int group = lane; group < Intermediate / 16; group += 32) {
+                    float x[16];
+                    const auto* product = activation + std::int64_t(assignment) * Intermediate;
+                    if constexpr (InterleavedProduct) {
 #pragma unroll
-        for (int r = 0; r < Rows; ++r) values[warp][r] = total[r];
-    }
-    __syncthreads();
-    if (threadIdx.x < Rows) {
-        float result = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const auto v = load_vec<float4>(
+                                product + vector_product_row<Intermediate>(group * 16 + i * 4));
+                            x[i * 4]     = v.x;
+                            x[i * 4 + 1] = v.y;
+                            x[i * 4 + 2] = v.z;
+                            x[i * 4 + 3] = v.w;
+                        }
+                    } else {
 #pragma unroll
-        for (int j = 0; j < Warps; ++j) result += values[j][threadIdx.x];
-        const int i     = token * kHidden + blockIdx.x * Rows + threadIdx.x;
-        const bool live = output.is_live(token);
-        output.store(i, output.initial(i, live) + result, live);
+                        for (int i = 0; i < 16; ++i) x[i] = product[group * 16 + i];
+                    }
+#pragma unroll
+                    for (int r = 0; r < Rows; ++r) {
+                        float w[16];
+                        expand_group(weight, blockIdx.x * Rows + r, group, Intermediate, w);
+#pragma unroll
+                        for (int i = 0; i < 16; ++i) sum[r] = fmaf(x[i], w[i], sum[r]);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < Rows; ++r)
+                    total[r] +=
+                        warp_reduce_sum(sum[r]) * (coefficients[assignment] / weight.divisor);
+            }
+        }
+        if (!lane) {
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) values[warp][r] = total[r];
+        }
+        __syncthreads();
+        if (threadIdx.x < Rows) {
+            float result = 0;
+#pragma unroll
+            for (int j = 0; j < Warps; ++j) result += values[j][threadIdx.x];
+            const int i     = token * Hidden + blockIdx.x * Rows + threadIdx.x;
+            const bool live = output.is_live(token);
+            output.store(i, output.initial(i, live) + result, live);
+        }
+        if constexpr (Persistent) __syncthreads();
     }
 }
 

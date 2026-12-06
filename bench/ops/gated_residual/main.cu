@@ -1,6 +1,6 @@
 #include "fixture.cuh"
 #include "mix/bf16_fixture.cuh"
-#include "mix/fp8_fixture.cuh"
+#include "mix/combine_fixture.cuh"
 #include "common/gpu_activity.cuh"
 #include "common/roofline.h"
 
@@ -8,15 +8,16 @@ using namespace ninfer;
 using namespace ninfer::bench;
 
 namespace {
-std::size_t mix_weight_bytes(hc::Op op, bool fp8 = false) {
+std::size_t mix_weight_bytes(hc::Op op, bool fp8, int width, int rank) {
+    const auto total = std::size_t(width) * hc::kStreams;
     if (fp8)
-        return std::size_t(2) * 640 * 20480 + 2 * (640 + 20480) +
-               (op == hc::Op::BlockMix ? std::size_t(4) * 20480 * 2 : 0);
-    const int down_rows = hc::kRank + (op == hc::Op::BlockMix ? hc::kStreams : 0);
+        return 2 * rank * total + 2 * (rank + total) +
+               (op != hc::Op::FinalMix ? hc::kStreams * total * 2 : 0);
+    const int down_rows = hc::kRank + (op != hc::Op::FinalMix ? hc::kStreams : 0);
     return std::size_t(hc::kWidth) * hc::kStreams * (down_rows + hc::kRank) * 2;
 }
 
-std::size_t logical_bytes(hc::Op op, int columns, int width, bool fp8_mix) {
+std::size_t logical_bytes(hc::Op op, int columns, int width, int rank, bool fp8_mix) {
     const auto block     = std::size_t(width) * columns * 2;
     const auto residual  = block * hc::kStreams;
     const auto weight    = std::size_t(width) * hc::kStreams * 2;
@@ -36,12 +37,18 @@ std::size_t logical_bytes(hc::Op op, int columns, int width, bool fp8_mix) {
         return 4 * residual + block + injection + weight;
     case hc::Op::AddThenNorm:
         return 4 * residual + block + weight;
+    case hc::Op::CombineMix:
+        return mix_weight_bytes(op, fp8_mix, width, rank) + 2 * residual + 2 * block +
+               2 * injection + weight;
+    case hc::Op::CombineThenMix:
+        return mix_weight_bytes(op, fp8_mix, width, rank) + 4 * residual + 2 * block +
+               2 * injection + weight;
     case hc::Op::BlockMix:
     case hc::Op::FinalMix:
         // Public operand traffic is a lower bound: private staging, repeated reads and
         // cache/writeback traffic depend on the selected implementation.
-        return mix_weight_bytes(op, fp8_mix) + residual + block +
-               (op == hc::Op::BlockMix ? injection : 0);
+        return mix_weight_bytes(op, fp8_mix, width, rank) + residual + block +
+               (op != hc::Op::FinalMix ? injection : 0);
     }
     throw std::logic_error("unknown HC Op");
 }
@@ -75,28 +82,32 @@ int main(int argc, char** argv) {
                         hc::mixes(options.op) && options.fp8_mix
                             ? (options.policy == ops::LinearPolicy::AllowA8 ? "allow_a8" : "a16")
                             : "none";
-                    row.n = f.width;
-                    row.k = hc::mixes(options.op) ? (options.fp8_mix ? 640 : hc::kRank) : 0;
+                    row.n               = f.width;
+                    row.k               = hc::mixes(options.op) ? options.rank : 0;
                     row.value_heads     = hc::kStreams;
                     row.tokens          = tokens;
                     row.batch           = options.batch;
                     row.workspace_bytes = f.workspace_capacity();
                     row.workspace_peak  = f.workspace_peak();
-                    auto extra          = std::string(options.in_place ? "inplace," : "disjoint,") +
+                    auto extra          = std::string(options.in_place ? "inplace,"
+                                                      : options.restore_disjoint ? "disjoint-restored,"
+                                                                                 : "disjoint,") +
                                  std::to_string(options.condition_us);
-                    const int m      = hc::columns(tokens, options.batch);
-                    const auto bytes = logical_bytes(options.op, m, f.width, options.fp8_mix);
+                    const int m = hc::columns(tokens, options.batch);
+                    const auto bytes =
+                        logical_bytes(options.op, m, f.width, options.rank, options.fp8_mix);
                     extra += ',' + std::to_string(bytes) + ',' +
                              format_metric(bytes / (result.gpu.median_us * 1000.0), 3, "") + ',' +
                              format_metric(bytes / (kRoofline.memory_gbs * 1000.0), 3, "");
                     if (hc::mixes(options.op)) {
-                        const auto weights = mix_weight_bytes(options.op, options.fp8_mix);
+                        const auto weights =
+                            mix_weight_bytes(options.op, options.fp8_mix, f.width, options.rank);
                         // Two FLOPs per represented matrix element and column, including injection.
                         const double flops =
                             (options.fp8_mix
-                                 ? double(std::size_t(4) * 640 * 20480 +
-                                          (options.op == hc::Op::BlockMix ? std::size_t(8) * 20480
-                                                                          : 0))
+                                 ? double(std::size_t(f.width) * hc::kStreams *
+                                          (4 * options.rank +
+                                           (options.op != hc::Op::FinalMix ? 2 * hc::kStreams : 0)))
                                  : double(weights)) *
                             m;
                         extra += ',' + std::to_string(weights) + ',' +
@@ -109,10 +120,15 @@ int main(int argc, char** argv) {
                 }
         };
         if (hc::mixes(options.op) && options.fp8_mix) {
-            const hc::Fp8MixWeights weights(options.op, options.policy);
+            const hc::Fp8MixWeights weights(options);
             for (int tokens : options.tokens) {
-                hc::Fp8MixFixture f(options, tokens, weights);
-                measure(tokens, f);
+                if (hc::combines_mix(options.op)) {
+                    hc::CombineMixFixture f(options, tokens, weights);
+                    measure(tokens, f);
+                } else {
+                    hc::Fp8MixFixture f(options, tokens, weights);
+                    measure(tokens, f);
+                }
             }
         } else if (hc::mixes(options.op)) {
             const hc::Bf16MixWeights weights(options.op);

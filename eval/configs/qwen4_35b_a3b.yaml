@@ -1,0 +1,189 @@
+schema_version: 1
+
+targets:
+  qwen4_text_c16:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:18080/v1
+    model: qwen4-35b-a3b
+    max_concurrency: 16
+    request:
+      timeout_seconds: 86400
+      retries: 2
+      retry_interval_seconds: 10
+
+  qwen4_vision_c24:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:18080/v1
+    model: qwen4-35b-a3b
+    max_concurrency: 24
+    request:
+      timeout_seconds: 86400
+      retries: 2
+      retry_interval_seconds: 10
+
+  qwen4_long_c1:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:18080/v1
+    model: qwen4-35b-a3b
+    max_concurrency: 1
+    request:
+      timeout_seconds: 86400
+      retries: 2
+      retry_interval_seconds: 10
+
+suites:
+  # Daily-config high-concurrency quick check:
+  # --vision --vision-memory-budget 1GiB --kv-dtype fp8 --linear-state-dtype fp32
+  # --ple-placement auto --max-context 262144 --context-capacity auto --memory-headroom 1GiB
+  # --prefill-chunk 4096 --cuda-graph --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --max-concurrency 16 --max-pending-requests 16 --pending-timeout 86400s
+  gpqa_quick:
+    jobs:
+      - id: gpqa_diamond_quick
+        backend: evalscope
+        dataset: gpqa_diamond
+        target: qwen4_text_c16
+        repeats: 1
+        generation: &official_thinking_seeded
+          temperature: 1.0
+          top_p: 0.95
+          top_k: 20
+          presence_penalty: 0.0
+          frequency_penalty: 0.0
+          max_tokens: 131072
+          seed: 42
+          extra_body:
+            min_p: 0.0
+        backend_args: &backend
+          seed: 42
+          few_shot_num: 0
+          judge_strategy: rule
+          dataset_hub: modelscope
+
+  # Stage A (text reasoning + instruction):
+  # --no-vision --kv-dtype fp8 --linear-state-dtype fp32 --ple-placement auto
+  # --max-context 262144 --context-capacity auto --memory-headroom 1GiB
+  # --prefill-chunk 4096 --cuda-graph --thinking-budget 131072
+  # --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --max-concurrency 16 --max-pending-requests 16 --pending-timeout 86400s
+  text_full:
+    jobs:
+      - id: gpqa_diamond
+        backend: evalscope
+        dataset: gpqa_diamond
+        target: qwen4_text_c16
+        repeats: 4
+        generation: &official_thinking_independent
+          temperature: 1.0
+          top_p: 0.95
+          top_k: 20
+          presence_penalty: 0.0
+          frequency_penalty: 0.0
+          max_tokens: 163840
+          # Omit API seed so repeated samples draw independently.
+          extra_body:
+            min_p: 0.0
+        backend_args: *backend
+
+      - id: aime26
+        backend: evalscope
+        dataset: aime26
+        target: qwen4_text_c16
+        repeats: 3
+        generation: *official_thinking_independent
+        backend_args: *backend
+
+      - id: aime25
+        backend: evalscope
+        dataset: aime25
+        target: qwen4_text_c16
+        repeats: 3
+        generation: *official_thinking_independent
+        backend_args: *backend
+
+      - id: ifbench
+        backend: evalscope
+        dataset: ifbench
+        target: qwen4_text_c16
+        repeats: 1
+        generation:
+          <<: *official_thinking_seeded
+          max_tokens: 163840
+        backend_args: *backend
+
+  # Stage B (multimodal vision):
+  # --vision --vision-memory-budget 1GiB --kv-dtype fp8 --linear-state-dtype fp32
+  # --ple-placement auto --max-context 163840 --context-capacity auto --memory-headroom 1GiB
+  # --prefill-chunk 4096 --cuda-graph --no-prefix-reuse --host-cache-capacity 0
+  # --thinking-budget 98304 --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --max-concurrency 24 --max-pending-requests 24 --pending-timeout 86400s
+  mmmu_pro:
+    jobs:
+      - &mmmu_pro_job
+        id: mmmu_pro
+        backend: evalscope
+        dataset: mmmu_pro
+        target: qwen4_vision_c24
+        repeats: 1
+        generation: &official_vision
+          <<: *official_thinking_seeded
+          max_tokens: 131072
+        backend_args:
+          <<: *backend
+          dataset_args:
+            extra_params:
+              dataset_format: standard (10 options)
+
+  multimodal_full:
+    jobs:
+      - *mmmu_pro_job
+
+      - id: erqa
+        backend: evalscope
+        dataset: erqa
+        target: qwen4_vision_c24
+        repeats: 1
+        generation: *official_vision
+        backend_args: *backend
+
+      - id: real_world_qa
+        backend: evalscope
+        dataset: real_world_qa
+        target: qwen4_vision_c24
+        repeats: 1
+        generation: *official_vision
+        backend_args: *backend
+
+  # Stage C (long-context 262K-524K):
+  # --no-vision --kv-dtype fp8 --linear-state-dtype fp32 --ple-placement auto
+  # --max-context 589824 --context-capacity auto --memory-headroom 1GiB
+  # --prefill-chunk 4096 --cuda-graph --no-prefix-reuse --thinking-budget 49152
+  # --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --max-concurrency 1 --max-pending-requests 4 --pending-timeout 86400s
+  long_context:
+    jobs:
+      - id: openai_mrcr
+        backend: evalscope
+        dataset: openai_mrcr
+        target: qwen4_long_c1
+        repeats: 1
+        generation:
+          <<: *official_thinking_seeded
+          max_tokens: 65536
+        backend_args:
+          <<: *backend
+          dataset_args:
+            extra_params:
+              needle_count: [8]
+              min_context_size: 262144
+              max_context_size: 524288
+
+runtime:
+  max_parallel_jobs: 1
+  runs_dir: .agent-tmp/qwen4-eval/runs
+  progress:
+    enabled: true
+    refresh_seconds: 2
+    heartbeat_seconds: 60
+  samples:
+    retention: all

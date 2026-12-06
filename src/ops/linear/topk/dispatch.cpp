@@ -6,18 +6,20 @@
 namespace ninfer::ops::detail {
 LinearTopKProfile select_linear_topk_profile(QType qtype, std::int32_t head_rows,
                                              std::int32_t input_rows) {
-    if (input_rows != kLinearTopKHidden) {
-        throw std::invalid_argument("linear_topk: unsupported head profile");
+    if (input_rows == kLinearTopKHidden) {
+        if (head_rows == kLinearTopKFullRows && qtype == QType::Q8_G32_FP16)
+            return LinearTopKProfile::Q8Full;
+        if (head_rows == kLinearTopKFullRows && qtype == QType::FP8_E4M3FN_ROW_BF16)
+            return LinearTopKProfile::Fp8Full;
+        if (head_rows == kLinearTopKMappedRows && qtype == QType::Q4_G64_FP16)
+            return LinearTopKProfile::Q4Mapped;
     }
-    if (head_rows == kLinearTopKFullRows && qtype == QType::Q8_G32_FP16) {
-        return LinearTopKProfile::Q8Full;
+#if NINFER_TARGET_RTX5090
+    if (input_rows == 2048 && head_rows == kLinearTopKFullRows) {
+        if (qtype == QType::FP8_E4M3FN_ROW_BF16) return LinearTopKProfile::Fp8Full2048;
+        if (qtype == QType::Q4_G64_FP16) return LinearTopKProfile::Q4Full2048;
     }
-    if (head_rows == kLinearTopKFullRows && qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        return LinearTopKProfile::Fp8Full;
-    }
-    if (head_rows == kLinearTopKMappedRows && qtype == QType::Q4_G64_FP16) {
-        return LinearTopKProfile::Q4Mapped;
-    }
+#endif
     throw std::invalid_argument("linear_topk: unsupported head profile");
 }
 
@@ -32,27 +34,43 @@ int linear_topk_large_threshold(LinearTopKProfile profile) {
 LinearTopKPlan select_linear_topk(LinearTopKProfile profile, int columns) {
     if (columns < 1 || columns > kLinearTopKMaxChunkColumns)
         throw std::invalid_argument("linear_topk: invalid internal chunk size");
-    if (columns > 128) {
-        if (profile == LinearTopKProfile::Q8Full) return select_topk_q8_n248320_k5120_large();
-        if (profile == LinearTopKProfile::Q4Mapped) return select_topk_q4_n131072_k5120_large();
-#if !NINFER_TARGET_SPARK
-        return select_topk_fp8_n248320_k5120_large();
-#else
-        auto plan       = select_topk_fp8_n248320_k5120_mma(columns);
-        plan.row_window = 8192;
-        return plan;
-#endif
-    }
     switch (profile) {
     case LinearTopKProfile::Q8Full:
         if (columns <= 24) return {select_topk_q8_n248320_k5120_sliced(columns), 128};
+        if (columns > 128) return select_topk_q8_n248320_k5120_large();
         return select_topk_q8_n248320_k5120_mma(columns);
     case LinearTopKProfile::Fp8Full:
         if (columns <= 24) return {select_topk_fp8_n248320_k5120_sliced(columns), 128};
+        if (columns > 128) {
+#if !NINFER_TARGET_SPARK
+            return select_topk_fp8_n248320_k5120_large();
+#else
+            auto plan       = select_topk_fp8_n248320_k5120_mma(columns);
+            plan.row_window = 8192;
+            return plan;
+#endif
+        }
         return select_topk_fp8_n248320_k5120_mma(columns);
     case LinearTopKProfile::Q4Mapped:
         if (columns <= 16) return {select_topk_q4_n131072_k5120_sliced(columns), 16};
+        if (columns > 128) return select_topk_q4_n131072_k5120_large();
         return select_topk_q4_n131072_k5120_mma(columns);
+#if NINFER_TARGET_RTX5090
+    case LinearTopKProfile::Fp8Full2048:
+        if (columns <= 24)
+            return {select_topk_fp8_n248320_k2048_sliced(columns), kLinearTopKGroupedRows};
+        if (columns > 128) return select_topk_fp8_n248320_k2048_large();
+        return select_topk_fp8_n248320_k2048_mma(columns);
+    case LinearTopKProfile::Q4Full2048:
+        if (columns <= 16)
+            return {select_topk_q4_n248320_k2048_sliced(columns), kLinearTopKDirectRows};
+        if (columns > 128) return select_topk_q4_n248320_k2048_large();
+        return select_topk_q4_n248320_k2048_mma(columns);
+#else
+    case LinearTopKProfile::Fp8Full2048:
+    case LinearTopKProfile::Q4Full2048:
+        break;
+#endif
     }
     throw std::logic_error("linear_topk: unknown profile");
 }

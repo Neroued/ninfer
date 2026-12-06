@@ -40,8 +40,10 @@ auto contract(const Json& schema, bool strict, ninfer::ToolChoice choice = {}) {
 
 bool accepts(ninfer::text::GrammarCompiler& compiler,
              const frontend::ToolCallOutputContract& contract, std::string_view value,
-             const std::optional<ninfer::OutputConstraint>& body = std::nullopt) {
-    auto matcher = frontend::compile_tool_grammar(compiler, contract, {}, {}, body);
+             const std::optional<ninfer::OutputConstraint>& body = std::nullopt,
+             frontend::ChatProtocol protocol                     = frontend::ChatProtocol::Legacy,
+             std::string_view close                              = {}) {
+    auto matcher = frontend::compile_tool_grammar(compiler, contract, close, {}, body, protocol);
     std::vector<std::uint32_t> words(matcher->mask_words());
     for (unsigned char c : value) {
         if (matcher->masks({}, words) || !(words[c / 32] & (1u << (c % 32)))) return false;
@@ -373,9 +375,32 @@ void name_transactions() {
     require(allows(words(*json), eos), "literal markup in JSON activated parameter uniqueness");
 }
 
+void qwen4_tool_contracts(ninfer::text::GrammarCompiler& compiled) {
+    using frontend::ChatProtocol;
+    const auto bound  = contract(schema({{"type", "integer"}}), true);
+    const auto first  = call("7");
+    const auto second = call("8");
+    for (std::string_view delimiter : {"", "\n"}) {
+        const auto calls = first + std::string(delimiter) + second;
+        require(accepts(compiled, *bound, "</think>" + calls, {}, ChatProtocol::Qwen4, "</think>"),
+                "Qwen4 grammar rejected tight empty thinking and adjacent calls");
+        require(accepts(compiled, *bound, "abc</think>content" + calls, {}, ChatProtocol::Qwen4,
+                        "</think>"),
+                "Qwen4 grammar rejected tight content before the first call");
+    }
+    require(!accepts(compiled, *bound, first + second),
+            "legacy grammar started accepting adjacent calls");
+    ninfer::ToolChoice one;
+    one.parallel      = false;
+    const auto single = contract(schema({{"type", "integer"}}), true, one);
+    require(!accepts(compiled, *single, first + second, {}, ChatProtocol::Qwen4),
+            "Qwen4 grammar ignored the parallel-tool policy");
+}
+
 void run() {
     name_transactions();
     auto compiled = compiler();
+    qwen4_tool_contracts(compiled);
     basic_contracts(compiled);
     parameter_names(compiled);
     selected_contracts(compiled);

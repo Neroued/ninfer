@@ -20,11 +20,12 @@ struct Fixture {
                                                                  op == Op::AddThenNorm ? 1.F : 0.F,
                                                                  op == Op::AddThenNorm ? 1.F : 2.F)
                                                       : DeviceBuffer{}),
-          backup(in_place ? make_zeros(input.size()) : DeviceBuffer{}),
+          backup((in_place || options.restore_disjoint) ? make_zeros(input.size())
+                                                        : DeviceBuffer{}),
           residual(op != Op::GroupedNorm && !in_place
                        ? make_zeros(std::size_t(width) * kStreams * m * sizeof(__nv_bfloat16))
                        : DeviceBuffer{}),
-          normalized(op != Op::Combine
+          normalized(op != Op::Combine && op != Op::CombineMix
                          ? make_zeros(std::size_t(width) * kStreams * m * sizeof(__nv_bfloat16))
                          : DeviceBuffer{}) {
         h = op == Op::ExpandNorm ? Tensor(input.span(), DType::BF16, {width, m})
@@ -36,16 +37,15 @@ struct Fixture {
             r = Tensor(in_place ? input.span() : residual.span(), DType::BF16,
                        {width, kStreams, m});
         if (normalized.size()) z = Tensor(normalized.span(), DType::BF16, {width, kStreams, m});
-        if (in_place)
+        if (backup.size())
             CUDA_CHECK(
                 cudaMemcpy(backup.data(), input.data(), input.size(), cudaMemcpyDeviceToDevice));
     }
 
     void restore(CudaExecutionView cuda) {
         const auto stream = cuda.stream();
-        if (in_place)
-            CUDA_CHECK(cudaMemcpyAsync(input.data(), backup.data(),
-                                       std::size_t(width) * kStreams * m * sizeof(__nv_bfloat16),
+        if (backup.size())
+            CUDA_CHECK(cudaMemcpyAsync(input.data(), backup.data(), input.size(),
                                        cudaMemcpyDeviceToDevice, stream));
     }
 
@@ -75,6 +75,8 @@ struct Fixture {
             ops::hc_combine(h, b, j, r, e);
             ops::hc_grouped_rmsnorm(r, w, kEpsilon, z, e);
             break;
+        case Op::CombineMix:
+        case Op::CombineThenMix:
         case Op::BlockMix:
         case Op::FinalMix:
             throw std::logic_error("Mix requires its projection fixture");

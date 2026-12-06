@@ -343,6 +343,42 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
     run_fp8_a16(suite);
     run_fp8_a8(suite);
 #if NINFER_TARGET_RTX5090
+    constexpr auto fp8    = QType::FP8_E4M3FN_ROW_BF16;
+    using Policy          = ops::LinearPolicy;
+    const auto add_narrow = [&](int k, std::initializer_list<int> a16,
+                                std::initializer_list<int> a8, int max_tokens, int a4_tokens,
+                                int graph_tokens) {
+        std::vector<Invocation> calls{{1, CallForm::A16Convenience},
+                                      {a4_tokens, CallForm::Policy, Policy::AllowA4, true}};
+        for (int t : a16) calls.push_back({t});
+        for (int t : a8) calls.push_back({t, CallForm::Policy, Policy::AllowA8, t == graph_tokens});
+        add_shape(suite, fp8, ActivationRecipe::Hashed, make_fp8_weight,
+                  {2048, k, 883U, Comparison::Sampled, true, calls, ActivationPattern::Dense,
+                   nullptr, nullptr, nullptr, 0, 256});
+        add_workspace_cases(suite, fp8, 2048, k, max_tokens);
+    };
+    add_narrow(2048, {16, 32, 64, 80, 104, 320, 448, 640, 896, 4096, 8192, 16384},
+               {48, 49, 64, 96, 128, 320, 448, 640, 1408, 2560, 6144, 8192, 16384}, 16384, 65, 96);
+    add_narrow(4096, {16, 32, 40, 48, 64, 80, 104, 112, 128, 192, 320, 448, 640, 896, 4096},
+               {40, 41, 64, 96, 128, 192, 320, 640, 1792, 2560, 4096}, 4096, 41, 41);
+
+    std::vector<Invocation> vocabulary{
+        {1, CallForm::A16Convenience},
+        {4}, {8}, {9},
+        {17, CallForm::Policy, Policy::AllowA8, true},
+        {48, CallForm::Policy, Policy::AllowA8},
+        {128, CallForm::Policy, Policy::AllowA8},
+        {161, CallForm::Policy, Policy::AllowA8, true},
+        {288, CallForm::Policy, Policy::AllowA4},
+        {8192, CallForm::Policy, Policy::AllowA8},
+    };
+    for (int t :
+         {16, 32, 33, 64, 65, 96, 97, 128, 129, 160, 192, 193, 224, 225, 256, 257, 289, 4096})
+        vocabulary.push_back({t, CallForm::Policy, Policy::A16Only, t == 224 || t == 289});
+    add_shape(suite, fp8, ActivationRecipe::Hashed, make_fp8_weight,
+              {248320, 2048, 887U, Comparison::Sampled, false, vocabulary});
+    add_workspace_cases(suite, fp8, 248320, 2048, 8192);
+
     const std::vector<Invocation> a16{
         {1, CallForm::A16Convenience}, {2}, {16}, {24}, {32}, {64}, {128}, {2048}};
     add_shape(suite, QType::FP8_E4M3FN_ROW_BF16, ActivationRecipe::TokenBlocks, make_fp8_weight,

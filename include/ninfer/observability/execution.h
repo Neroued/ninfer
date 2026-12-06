@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -16,11 +17,21 @@ enum class ExecutionPath : std::uint8_t { Eager, Graph, Mixed };
 
 enum class ExecutionStage : std::uint8_t { Submitted, Decision, ResultReady, Retiring, Discarding };
 
+struct SpeculativeExecutionGeometry {
+    std::uint32_t physical_rows = 0, owner_rows = 0, verify_width = 0;
+    std::uint32_t mtp_steps = 0, head_columns = 0;
+    std::uint64_t valid_target_tokens = 0;
+    ExecutionPath path                = ExecutionPath::Eager;
+    std::optional<std::uint32_t> graph_entry;
+    std::vector<std::uint64_t> owner_target_tokens;
+};
+
 struct ExecutionWork {
-    ExecutionKind kind                = ExecutionKind::Context;
-    std::uint32_t rows                = 0;
-    std::uint64_t input_tokens        = 0;
-    std::uint64_t scheduled_positions = 0;
+    ExecutionKind kind                                              = ExecutionKind::Context;
+    std::uint32_t rows                                              = 0;
+    std::uint64_t input_tokens                                      = 0;
+    std::uint64_t scheduled_positions                               = 0;
+    std::shared_ptr<const SpeculativeExecutionGeometry> speculative = {};
 };
 
 struct ExecutionProgress {
@@ -219,6 +230,7 @@ enum class SpeculativeBackend : std::uint8_t {
     Mtp,
     DFlash,
     DFlash2,
+    DSpark,
 };
 
 // Request-stage wall timings retained for end-to-end latency/rate reporting. Prefill/decode are
@@ -325,14 +337,20 @@ struct GenerationFirstOutputTiming {
 };
 
 struct SpeculativeStats {
-    SpeculativeBackend backend           = SpeculativeBackend::None;
-    bool enabled                         = false;
-    std::uint32_t draft_window           = 0;
-    std::uint64_t rounds                 = 0;
+    SpeculativeBackend backend = SpeculativeBackend::None;
+    bool enabled               = false;
+    std::uint32_t draft_window = 0;
+    // Each decode row-step counts as a round, bypass, or fallback.
+    std::uint64_t rounds = 0;
+    // Candidates generated before target verification narrowing.
+    std::uint64_t proposed_tokens        = 0;
     std::uint64_t drafted_tokens         = 0;
     std::uint64_t accepted_tokens        = 0;
     std::uint64_t committed_draft_tokens = 0;
-    std::uint64_t fallback_steps         = 0;
+    // Zero verified drafts despite a positive draft grant.
+    std::uint64_t bypass_steps = 0;
+    // Zero verified drafts because no drafts were granted.
+    std::uint64_t fallback_steps = 0;
     std::vector<std::uint64_t> attempted_per_position;
     std::vector<std::uint64_t> accepted_per_position;
 };

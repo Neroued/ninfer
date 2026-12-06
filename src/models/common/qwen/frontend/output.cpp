@@ -6,22 +6,18 @@
 #include <stdexcept>
 
 namespace ninfer::models::qwen::frontend {
-namespace {
-constexpr std::string_view kThinkClose = "</think>";
-
-
-} // namespace
-
 OutputResources::OutputResources(const models::frontend::TextResources& resources,
-                                 std::size_t cache_bytes)
-    : text(resources, cache_bytes) {
+                                 std::size_t cache_bytes, ChatProtocol protocol)
+    : protocol(protocol), text(resources, cache_bytes) {
     const auto& control = resources.control_tokens;
     if (!control || control->empty())
         throw std::invalid_argument("thinking control tokens have not been prepared");
-    normal = std::make_shared<const models::frontend::ReasoningFormat>(std::string(kThinkClose),
-                                                                       control, true);
     constrained = std::make_shared<const models::frontend::ReasoningFormat>(
-        std::string(kCanonicalReasoningCloseSerialization), control, false);
+        std::string(reasoning_close(protocol)), control, false);
+    normal = protocol == ChatProtocol::Qwen4
+                 ? constrained
+                 : std::make_shared<const models::frontend::ReasoningFormat>(
+                       std::string(kThinkClose), control, true);
 }
 
 models::frontend::OutputSession create_output_session(
@@ -61,7 +57,7 @@ models::frontend::OutputSession create_output_session(
                                "one output language");
         }
         try {
-            const auto close = prompt.starts_in_reasoning ? kCanonicalReasoningCloseSerialization
+            const auto close = prompt.starts_in_reasoning ? reasoning_close(resources.protocol)
                                                           : std::string_view{};
             if (tool_constraint) {
                 for (const auto& tool : tool_contract->tools) {
@@ -75,7 +71,8 @@ models::frontend::OutputSession create_output_session(
                                                tool.name);
                 }
                 matcher = compile_tool_grammar(resources.text.grammars(), *tool_contract, close,
-                                               prompt.continuation_content, constraint);
+                                               prompt.continuation_content, constraint,
+                                               resources.protocol);
             } else {
                 matcher = resources.text.grammars().compile(*constraint, close,
                                                             prompt.continuation_content);
@@ -91,8 +88,8 @@ models::frontend::OutputSession create_output_session(
         output.preserve_special_tokens = true;
     std::unique_ptr<models::frontend::BodyDecoder> decoder;
     if (!output.raw) {
-        auto tools = std::make_unique<ToolCallOutputDecoder>(std::move(tool_contract),
-                                                             output.tool_name_max_length, combined);
+        auto tools = std::make_unique<ToolCallOutputDecoder>(
+            std::move(tool_contract), output.tool_name_max_length, combined, resources.protocol);
         if (!prompt.continuation_content.empty())
             tools->initialize_continuation(prompt.continuation_content);
         decoder = std::move(tools);

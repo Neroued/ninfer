@@ -1,11 +1,15 @@
 #pragma once
 
+#include "ninfer/ops/ragged.h"
+
+#include "core/arena.h"
 #include "core/device.h"
 #include "core/tensor.h"
 #include "core/record_view.h"
 
 #include <array>
 #include <span>
+#include <variant>
 
 namespace ninfer::ops {
 
@@ -25,18 +29,20 @@ struct Nf4EmbeddingShard {
 };
 
 /**
- * Concatenate sixteen exact NF4 row lookups into BF16 embedding [2560,T,B].
+ * Concatenate sixteen exact NF4 row lookups into BF16 embedding [H,T,B].
  * For each live (t,b), x=token_ids[t,b], p is the preceding ID and o the ID before p;
  * IDs before t=0 come from before.token_ids[b][:]. If p==eos, replace o by eos.
  * All products/XOR use U64 wrap. Let u=x*m[0] XOR p*m[1], extended by XOR o*m[2] for heads
  * 8..15. Head h selects offsets[h] + positive_mod(signed_I64_bits(u), vocab_sizes[h]).
- * Each head contributes 160 features, in head order. A row absent from shards contributes
- * exact +0 words. Shards are a Host descriptor list of up to 128 disjoint, sorted global row
- * ranges; they may cover only part of the table. Each positive vocabulary and its offset fit
- * the U32 row domain. eos and the consumed token IDs are nonnegative I32.
+ * Each head contributes W=128 or W=160 features in head order, giving H=16*W. A row absent
+ * from all shards contributes exact +0 words. Shards are a Host descriptor list of up to 128
+ * disjoint, sorted global row ranges; they may cover only part of the table. Each positive
+ * vocabulary and its offset fit the U32 row domain. eos and the consumed token IDs are nonnegative
+ * I32.
  *
- * Shard pages retain RowPagedG16_4K encoding: 45 rows per 4096-byte page, each row holding
- * 80 low-even NF4 code bytes followed by ten nonnegative E4M3 scale bytes (0..126).
+ * Shard pages retain RowPagedG16_4K encoding. Each row holds W/2 low-even NF4 code bytes
+ * followed by W/16 nonnegative E4M3 scale bytes (0..126). Each 4096-byte page holds
+ * floor(4096/(9*W/16)) whole rows, with padding after the last row.
  * decode supplies the exact BF16 words for that shard, as prepared by make_nf4_bf16_lut().
  * The Op indexes these supplied words without floating-point arithmetic, preserving signed
  * zero. Exclusive row ownership permits combining partial outputs as packed I32/U32 words;
@@ -46,13 +52,13 @@ struct Nf4EmbeddingShard {
  * non-overlapping, naturally aligned outer stride. before.token_ids selects dense I32 [2]
  * records with contiguous Device I64 [B] byte offsets. valid_columns is Device I32 [B].
  * For n=valid_columns[b], 0<=n<=T; live rows select valid, naturally aligned records. Output is
- * contiguous, 16-byte-aligned BF16 [2560,T,B]. Columns t>=n are exact +0 and read no token IDs or
- * tail. All storage belongs to execution.device(); pages cover ceil(rows/45)*4096 bytes and decode
- * is naturally aligned. Output overlaps no addressed input, page span or decode table. Inputs are
- * preserved. No state, frontier or count is changed. No workspace, hidden allocation or Host
- * readback is required. CUDA Graph replay consumes current Device IDs, tails and metadata;
- * descriptor and hash values are captured by value, and their referenced storage outlives every
- * consumer.
+ * contiguous, 16-byte-aligned BF16 [H,T,B]. Columns t>=n are exact +0 and read no token IDs or
+ * tail. All storage belongs to execution.device(). The page span must cover all shard rows in
+ * whole pages and decode is naturally aligned. Output overlaps no addressed input, page span or
+ * decode table. Inputs are preserved. No state, frontier or count is changed. No workspace, hidden
+ * allocation or Host readback is required. CUDA Graph replay consumes current Device IDs, tails and
+ * metadata; descriptor and hash values are captured by value, and their referenced storage outlives
+ * every consumer.
  */
 void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
@@ -62,7 +68,7 @@ void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns
 /**
  * Shared PLE domain and view conventions:
  *
- * H=2560 features per stream, C=4 streams, D=H*C=10240 channels. Channel c=d+H*s
+ * H=2048 or 2560 features per stream, C=4 streams, and D=H*C channels. Channel c=d+H*s
  * identifies feature d of stream s. B is positive; T (physical columns per batch row), R
  * (record columns) are positive. Every positive T representable by the views and available
  * storage is supported. Matching axes agree across operands.
@@ -91,7 +97,8 @@ void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns
  * interpreted from the stored weights without an additional public BF16 cast of 1+w.
  *
  * Workspace / execution:
- * The entries require no caller-owned global workspace and allocate no hidden Device storage. They
+ * Only the combined gate/convolution entry borrows caller-owned global workspace. The entries
+ * allocate no hidden Device storage. They
  * submit to execution.stream(), with execution.multiprocessor_count() positive. They support CUDA
  * Graph capture/replay; Device metadata is consumed at execution time. Multiple ordered kernels are
  * permitted. The caller supplies ready inputs, writable output ranges and storage lifetimes through
@@ -214,6 +221,40 @@ void ple_conv_add_norm(const Tensor& residual, const Tensor& gated_value, const 
                        float next_hc_epsilon, Tensor& updated_residual, Tensor& normalized,
                        CudaExecutionView execution);
 
+struct PleConvStateUpdate {
+    PleConvStateView after;
+    Tensor live_rows; // Optional I32 [B], as in ple_state_extract.
+};
+
+struct PleConvNormOutput {
+    Tensor weight; // BF16 [H,C], unit-offset gain.
+    float epsilon;
+    Tensor normalized;
+};
+
+/**
+ * Compose ple_gate and ple_conv_add, optionally applying the next stream norm.
+ * U, N and updated_residual retain their BF16 representation boundaries. A record
+ * destination receives N at the gate's record offsets. A state destination extracts
+ * the trailing nine columns after valid_columns[b], with the alias and live-row rules
+ * of ple_state_extract. An inactive state row must have zero valid columns.
+ * Empty live_rows selects all rows, including a live zero-length prefix.
+ * updated_residual may exactly alias residual. Other output regions must be mutually
+ * disjoint and disjoint from addressed inputs, except for permitted in-place history.
+ * The shared PLE tensor and execution rules apply. Supply a 256-byte-aligned workspace
+ * of the queried capacity. max_tokens and max_batch cover all smaller positive extents.
+ * A state destination consumes the entire live prefix. Scratch is borrowed on the
+ * execution stream and must be disjoint from all operands.
+ */
+[[nodiscard]] std::size_t ple_gate_conv_add_workspace_capacity_bytes(int features, int max_tokens,
+                                                                       int max_batch, bool update_history);
+void ple_gate_conv_add(const PleProjectionView& projected, const Tensor& residual,
+                       const PleGateParameters& parameters, const Tensor& kernel,
+                       const PleBatchView& batch, const ConstPleConvStateView& before,
+                       const std::variant<PleConvRecordWindowView, PleConvStateUpdate>& destination,
+                       Tensor& updated_residual, const PleConvNormOutput* norm,
+                       MemoryArena& workspace, CudaExecutionView execution);
+
 /**
  * Extract the trailing nine columns after an accepted prefix.
  *
@@ -243,5 +284,26 @@ void ple_conv_add_norm(const Tensor& residual, const Tensor& gated_value, const 
 void ple_state_extract(const ConstPleConvStateView& before, const PleConvRecordReadView& records,
                        const Tensor& accepted_columns, PleConvStateView after,
                        const Tensor& live_rows, CudaExecutionView execution);
+
+
+// Packed PLE forms reset history at segment boundaries and use no workspace. Each segment
+// selects one token tail or convolution history. x-like tensors keep their feature axes
+// with a flat N-column token axis. Extraction publishes the complete segment's final history.
+void ngram_embedding_lookup(const Tensor& token_ids, const RaggedSequenceView& ragged,
+                            const NgramTokenTailView& before, const NgramHashParameters& hash,
+                            std::int32_t eos, std::span<const Nf4EmbeddingShard> shards,
+                            Tensor& embedding, CudaExecutionView execution);
+void ple_conv_add(const Tensor& residual, const Tensor& gated_value, const Tensor& kernel,
+                  const RaggedSequenceView& ragged, const ConstPleConvStateView& before,
+                  const Tensor& current_values, Tensor& updated_residual,
+                  CudaExecutionView execution);
+void ple_conv_add_norm(const Tensor& residual, const Tensor& gated_value, const Tensor& kernel,
+                       const RaggedSequenceView& ragged, const ConstPleConvStateView& before,
+                       const Tensor& current_values, const Tensor& next_hc_norm_weight,
+                       float next_hc_epsilon, Tensor& updated_residual, Tensor& normalized,
+                       CudaExecutionView execution);
+void ple_state_extract(const ConstPleConvStateView& before, const Tensor& record_values,
+                       const RaggedSequenceView& ragged, PleConvStateView after,
+                       CudaExecutionView execution);
 
 } // namespace ninfer::ops

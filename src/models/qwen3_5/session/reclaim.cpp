@@ -1,11 +1,13 @@
 #include "models/qwen3_5/session/internal.h"
-#include "models/common/qwen/recovery_value.h"
+#include "models/common/vision/window.h"
 
 #include "models/common/context/physical_reclaim.h"
+#include "models/common/context/recovery_store.h"
 
 #include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ninfer::models::qwen3_5::detail {
@@ -57,12 +59,6 @@ struct ReclaimPlan {
     PhysicalFacts facts;
 };
 
-struct ReleasePlan {
-    std::shared_ptr<const ReclaimPlan> evaluation;
-    std::vector<CheckpointHandle> sources;
-    ContextReleaseSet released;
-};
-
 std::uint32_t SessionImpl::checkpoint_recovery_frontier(CheckpointHandle retained,
                                                         const RequestBasePlan& base,
                                                         std::uint32_t target) const {
@@ -74,51 +70,44 @@ std::uint32_t SessionImpl::checkpoint_recovery_frontier(CheckpointHandle retaine
 
 std::optional<ContextReleaseSet>
 SessionImpl::checkpoint_release_set(std::span<const CheckpointHandle> handles) const {
+    ContextReleaseSet result;
+    if (handles.empty()) return result;
+
     struct ImageOwners {
         context::StateId image;
         std::uint32_t references = 0;
     };
 
-    std::vector<ImageOwners> images;
+    std::unordered_map<std::uint32_t, ImageOwners> images;
+    images.reserve(handles.size());
     std::vector<const context::HistoryPrefix*> main, backend;
     std::unordered_set<std::uint32_t> seen;
+    seen.reserve(handles.size());
     for (const auto handle : handles) {
         if (!can_release_checkpoint(handle)) return {};
         if (!seen.insert(handle.index).second) continue;
-        const auto& record = checkpoint(handle);
-        const auto image   = record.continuation().image;
-        const auto found   = std::find_if(images.begin(), images.end(),
-                                          [&](const auto& entry) { return entry.image == image; });
-        if (found == images.end())
-            images.push_back({image, 1});
-        else
-            ++found->references;
+        result.catalog.push_back(checkpoints.retirement(handle));
+        const auto& record  = checkpoint(handle);
+        const auto image    = record.continuation().image;
+        auto [it, inserted] = images.emplace(image.index, ImageOwners{image, 0});
+        ++it->second.references;
         main.push_back(&record.text_prefix());
         if (const auto* prefix = record.backend_prefix()) backend.push_back(prefix);
     }
-    ContextReleaseSet result;
-    for (const auto handle : handles)
-        if (std::none_of(result.catalog.begin(), result.catalog.end(),
-                         [&](const auto& item) { return item == checkpoints.retirement(handle); }))
-            result.catalog.push_back(checkpoints.retirement(handle));
     result.histories = text_kv_histories->released_histories(main);
     if (backend_kv_histories) {
         const auto retired = backend_kv_histories->released_histories(backend);
         result.histories.insert(result.histories.end(), retired.begin(), retired.end());
     }
-    const auto append = [&](ContextReleaseSet records) { result.merge(records); };
-    for (const auto& image : images)
+    for (const auto& [_, image] : images)
         if (image.references == state_store->checkpoint_references(image.image) &&
             state_store->can_release_after_checkpoint_references(image.image, image.references))
-            append(directory.state_release(image.image));
-    const auto append_page = [&](context::PageId page) {
-        const auto facts = directory.page_release(page);
-        result.records.insert(result.records.end(), facts.records.begin(), facts.records.end());
-        result.pages.push_back(page);
-    };
-    for (const auto page : text_kv_histories->released_pages(main)) append_page(page);
+            result.append(directory.state_release(image.image));
+    for (const auto page : text_kv_histories->released_pages(main))
+        directory.append_page_release(page, result);
     if (backend_kv_histories)
-        for (const auto page : backend_kv_histories->released_pages(backend)) append_page(page);
+        for (const auto page : backend_kv_histories->released_pages(backend))
+            directory.append_page_release(page, result);
     result.normalize();
     return result;
 }
@@ -127,7 +116,7 @@ namespace {
 
 void append_demotions(const SessionImpl& session, const PhysicalFacts::Group& group,
                       std::span<const CheckpointHandle> excluded, const ContextDemand& demand,
-                      std::vector<ContextDemotion>& output) {
+                      std::vector<ContextDemotion>& output, bool skip_kv_d2h = false) {
     const auto make_plan = [&] {
         auto plan     = std::make_shared<DemotionPlan>();
         plan->owner   = &session;
@@ -164,14 +153,25 @@ void append_demotions(const SessionImpl& session, const PhysicalFacts::Group& gr
             const bool host = pages.host_replica_current(page);
             selected.push_back({page, entry.position, pages.content_epoch(page),
                                 pages.committed_columns(page), host});
-            const auto records =
-                session.directory.page_release(page).replicas(context::ContextMemory::Device);
-            candidate.released.records.insert(candidate.released.records.end(),
-                                              records.records.begin(), records.records.end());
-            record_ends.push_back(candidate.released.records.size());
-            if (!host) candidate.host_bytes += pages.layout().parts.front().record.bytes;
         }
         if (!selected.empty()) {
+            std::stable_sort(selected.begin(), selected.end(), [](const auto& a, const auto& b) {
+                return a.host_covers_prefix && !b.host_covers_prefix;
+            });
+            std::size_t zero_copy = 0;
+            while (zero_copy < selected.size() && selected[zero_copy].host_covers_prefix)
+                ++zero_copy;
+            if (zero_copy > 0)
+                selected.resize(zero_copy);
+            else if (skip_kv_d2h)
+                continue;
+            for (const auto& item : selected) {
+                session.directory.append_page_device_records(item.handle,
+                                                             candidate.released.records);
+                record_ends.push_back(candidate.released.records.size());
+                if (!item.host_covers_prefix)
+                    candidate.host_bytes += pages.layout().parts.front().record.bytes;
+            }
             if (session.directory.assess(demand, candidate.released).feasible()) {
                 std::size_t low = 1, high = selected.size();
                 while (low < high) {
@@ -198,19 +198,6 @@ void append_demotions(const SessionImpl& session, const PhysicalFacts::Group& gr
     }
 }
 
-std::optional<ContextRelease>
-quote_release(const std::shared_ptr<ReclaimPlan>& evaluation,
-              std::span<const CheckpointHandle> sources,
-              context::ReleaseInventory<ContextReleaseSet>::Selection<>& selection) {
-    auto probe = selection.probe(sources);
-    if (selection.released().empty()) return {};
-    auto plan        = std::make_shared<ReleasePlan>();
-    plan->evaluation = evaluation;
-    plan->sources.assign(sources.begin(), sources.end());
-    plan->released = selection.released();
-    return ContextRelease{plan->sources, plan->released, std::move(plan)};
-}
-
 } // namespace
 
 ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> allowed,
@@ -220,13 +207,47 @@ ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> a
     result.impl_     = std::make_shared<ReclaimPlan>(*this, allowed, excluded, demand);
     result.inventory = result.impl_->facts.inventory;
     if (has_context_operation()) return result;
+    for (auto& sources : context::release_groups(result.impl_->facts))
+        result.releases.push_back({std::move(sources)});
     const bool demote = host_context_enabled &&
                         (demand.empty() || demand.uses_memory(context::ContextMemory::Device));
-    auto selection = result.inventory->select();
-    for (const auto& group : result.impl_->facts.groups) {
-        if (demote) append_demotions(*this, group, excluded, demand, result.demotions);
-        if (auto quote = quote_release(result.impl_, group.sources, selection))
-            result.releases.push_back(std::move(*quote));
+    if (demote) {
+        bool skip_kv_d2h = false;
+        if (!demand.empty()) {
+            ContextDemand state_only, kv_only;
+            for (const auto& item : demand.items) {
+                if (const auto* st = std::get_if<context::StateDemand>(&item)) {
+                    if (st->memory == context::ContextMemory::Device && st->count > 0)
+                        state_only.items.push_back(item);
+                } else if (const auto* hd = std::get_if<context::HistoryDemand>(&item)) {
+                    for (const auto& rd : hd->records) {
+                        if (rd.memory == context::ContextMemory::Device && rd.count > 0) {
+                            kv_only.items.push_back(item);
+                            break;
+                        }
+                    }
+                }
+            }
+            const bool needs_state =
+                !state_only.empty() && !directory.assess(state_only).feasible();
+            const bool needs_kv = !kv_only.empty() && !directory.assess(kv_only).feasible();
+            if (needs_state && !needs_kv) {
+                const auto& states = *state_store;
+                for (const auto& group : result.impl_->facts.groups) {
+                    for (const auto image : group.states) {
+                        if (states.role(image) == context::StateRole::CheckpointImmutable &&
+                            states.can_release_after_checkpoint_references(
+                                image, states.checkpoint_references(image))) {
+                            skip_kv_d2h = true;
+                            break;
+                        }
+                    }
+                    if (skip_kv_d2h) break;
+                }
+            }
+        }
+        for (const auto& group : result.impl_->facts.groups)
+            append_demotions(*this, group, excluded, demand, result.demotions, skip_kv_d2h);
     }
     return result;
 }
@@ -238,10 +259,8 @@ SessionImpl::plan_releases(std::span<const CheckpointHandle> allowed,
     auto evaluation = std::make_shared<ReclaimPlan>(*this, allowed, excluded, demand);
     context::ReleasePlan<ContextRelease, ContextReleaseSet> result{{}, evaluation->facts.inventory};
     if (has_context_operation()) return result;
-    auto selection = result.inventory->select();
-    for (const auto& group : evaluation->facts.groups)
-        if (auto quote = quote_release(evaluation, group.sources, selection))
-            result.releases.push_back(std::move(*quote));
+    for (auto& sources : context::release_groups(evaluation->facts))
+        result.releases.push_back({std::move(sources)});
     return result;
 }
 
@@ -300,50 +319,86 @@ runtime::ContextStart SessionImpl::start_demote(const ContextDemotion& quote,
         return runtime::ContextStart::Stale;
     const auto& plan = *quote.impl;
     if (quote.sources != plan.allowed) return runtime::ContextStart::Stale;
-    for (const auto source : plan.allowed)
+    std::vector<std::uint8_t> allowed_mask(checkpoints.size(), 0);
+    for (const auto source : plan.allowed) {
         if (!can_release_checkpoint(source) ||
             std::find(plan.excluded.begin(), plan.excluded.end(), source) != plan.excluded.end())
             return runtime::ContextStart::Stale;
-    const auto facts = physical_facts(*this, plan.allowed, plan.excluded);
-    std::unordered_set<std::uint32_t> states;
-    std::array<std::unordered_set<std::uint32_t>, 2> eligible_pages;
-    for (const auto& group : facts.groups) {
-        for (const auto state : group.states) states.insert(state.index);
-        for (std::uint32_t pool = 0; pool < directory.pool_count(); ++pool)
-            for (const auto& page : group.pages[pool])
-                eligible_pages[pool].insert(page.handle.index);
+        allowed_mask[source.index] = 1;
     }
     ContextReleaseSet actual;
     std::size_t host_bytes = 0;
-    for (const auto& expected : plan.states) {
-        if (!state_store->valid(expected.handle) || !states.contains(expected.handle.index) ||
-            state_store->role(expected.handle) != context::StateRole::CheckpointImmutable ||
-            !state_store->device_resident(expected.handle) ||
-            state_store->content_epoch(expected.handle) != expected.content_epoch ||
-            state_store->host_resident(expected.handle) != expected.host_resident ||
-            !state_store->can_release_after_checkpoint_references(
-                expected.handle, state_store->checkpoint_references(expected.handle)))
-            return runtime::ContextStart::Stale;
-        actual.merge(
-            directory.state_release(expected.handle).replicas(context::ContextMemory::Device));
-        host_bytes += expected.host_resident ? 0 : state_store->image_bytes();
+    if (!plan.states.empty()) {
+        std::unordered_set<std::uint32_t> allowed_states, disallowed_states;
+        for (std::uint32_t i = 0; i < checkpoints.size(); ++i) {
+            const auto& slot = checkpoints[i];
+            if (!slot.value) continue;
+            const auto img = slot.value->continuation().image.index;
+            if (allowed_mask[i])
+                allowed_states.insert(img);
+            else
+                disallowed_states.insert(img);
+        }
+        for (const auto& expected : plan.states) {
+            if (!state_store->valid(expected.handle) ||
+                !allowed_states.contains(expected.handle.index) ||
+                disallowed_states.contains(expected.handle.index) ||
+                state_store->role(expected.handle) != context::StateRole::CheckpointImmutable ||
+                !state_store->device_resident(expected.handle) ||
+                state_store->content_epoch(expected.handle) != expected.content_epoch ||
+                state_store->host_resident(expected.handle) != expected.host_resident ||
+                !state_store->can_release_after_checkpoint_references(
+                    expected.handle, state_store->checkpoint_references(expected.handle)))
+                return runtime::ContextStart::Stale;
+            actual.merge(
+                directory.state_release(expected.handle).replicas(context::ContextMemory::Device));
+            host_bytes += expected.host_resident ? 0 : state_store->image_bytes();
+        }
     }
     for (std::uint32_t pool = 0; pool < directory.pool_count(); ++pool) {
-        const auto& pages = directory.pool(pool).pages();
+        if (plan.pages[pool].empty()) continue;
+        const auto& pages     = directory.pool(pool).pages();
+        const auto& histories = directory.pool(pool).histories();
+
+        struct HistBounds {
+            context::HistoryId handle;
+            std::uint32_t max_allowed    = 0;
+            std::uint32_t max_disallowed = 0;
+        };
+
+        std::unordered_map<std::uint32_t, HistBounds> hbounds;
+        for (std::uint32_t i = 0; i < checkpoints.size(); ++i) {
+            const auto& slot = checkpoints[i];
+            if (!slot.value || pool >= slot.value->snapshot.prefixes().size()) continue;
+            const auto& prefix = slot.value->snapshot.prefix(pool);
+            const auto h       = prefix.history();
+            const auto npages  = context::kv_pages_for_frontier(prefix.frontier());
+            auto& entry        = hbounds[h.index];
+            entry.handle       = h;
+            if (allowed_mask[i])
+                entry.max_allowed = std::max(entry.max_allowed, npages);
+            else
+                entry.max_disallowed = std::max(entry.max_disallowed, npages);
+        }
         for (const auto& expected : plan.pages[pool]) {
-            if (!pages.valid(expected.handle) ||
-                !eligible_pages[pool].contains(expected.handle.index) ||
-                !pages.device_resident(expected.handle) ||
+            if (!pages.valid(expected.handle) || !pages.device_resident(expected.handle) ||
                 pages.active_history_references(expected.handle) ||
                 pages.source_pins(expected.handle) || !pages.can_pin_source(expected.handle) ||
                 pages.content_epoch(expected.handle) != expected.content_epoch ||
                 pages.committed_columns(expected.handle) != expected.committed_columns ||
                 pages.host_replica_current(expected.handle) != expected.host_covers_prefix)
                 return runtime::ContextStart::Stale;
-            const auto records =
-                directory.page_release(expected.handle).replicas(context::ContextMemory::Device);
-            actual.records.insert(actual.records.end(), records.records.begin(),
-                                  records.records.end());
+            bool found_allowed = false;
+            for (const auto& [_, hb] : hbounds) {
+                if (hb.max_disallowed > expected.position &&
+                    histories.logical_page(hb.handle, expected.position) == expected.handle)
+                    return runtime::ContextStart::Stale;
+                if (!found_allowed && hb.max_allowed > expected.position &&
+                    histories.logical_page(hb.handle, expected.position) == expected.handle)
+                    found_allowed = true;
+            }
+            if (!found_allowed) return runtime::ContextStart::Stale;
+            directory.append_page_device_records(expected.handle, actual.records);
             if (!expected.host_covers_prefix)
                 host_bytes += pages.layout().parts.front().record.bytes;
         }
@@ -450,29 +505,51 @@ std::vector<Session::RecoveryPoint>
 Session::recovery_points(const ContextReleaseSet& removed_device,
                          std::span<const CheckpointHandle> selected) const {
     const auto& p = *impl_;
+    const context::RecordReleaseLookup removed(removed_device.records);
+    std::vector<CheckpointHandle> handles;
+    std::vector<const detail::Snapshot*> snapshots;
+    if (selected.empty()) {
+        for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
+            const auto handle = p.checkpoints.handle(i);
+            if (!p.checkpoints.valid(handle)) continue;
+            handles.push_back(handle);
+            snapshots.push_back(&p.checkpoints.at(handle).snapshot);
+        }
+    } else {
+        handles.reserve(selected.size());
+        for (const auto handle : selected) {
+            if (!p.checkpoints.valid(handle)) continue;
+            if (selected.size() > 1 &&
+                std::find(handles.begin(), handles.end(), handle) != handles.end())
+                continue;
+            handles.push_back(handle);
+        }
+        if (handles.size() > 1)
+            std::sort(handles.begin(), handles.end(),
+                      [](auto a, auto b) { return a.index < b.index; });
+        snapshots.reserve(handles.size());
+        for (const auto handle : handles) snapshots.push_back(&p.checkpoints.at(handle).snapshot);
+    }
+    auto restores = context::batch_restore_requirements(p.directory, snapshots, removed);
     std::vector<RecoveryPoint> result;
-    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
-        const auto handle = p.checkpoints.handle(i);
-        if (!p.checkpoints.valid(handle)) continue;
-        if (!selected.empty() &&
-            std::find(selected.begin(), selected.end(), handle) == selected.end())
-            continue;
+    result.reserve(handles.size());
+    for (std::size_t idx = 0; idx < handles.size(); ++idx) {
+        const auto handle  = handles[idx];
         const auto& record = p.checkpoints.at(handle);
         runtime::RecoveryDescription value;
         value.restores.reserve(1);
-        value.identity = record.recovery_identity_cache.lock();
-        if (!value.identity) {
-            value.identity = std::shared_ptr<qwen::RecoveryIdentity>(new qwen::RecoveryIdentity(
-                recovery_budget(), &p, record.snapshot.identity_owner(), record.recovery_identity(),
-                p.prefill_chunk, p.plan.vision_max_features));
-            record.recovery_identity_cache = value.identity;
+        value.prefix   = record.snapshot.input_prefix().id();
+        value.frontier = record.frontier();
+        value.work     = record.recovery_work_cache.lock();
+        if (!value.work) {
+            value.work = context::recovery_work(recovery_budget(), p.prefixes, value.prefix,
+                                                p.prefill_chunk, p.plan.vision_max_features);
+            record.recovery_work_cache = value.work;
         }
-        auto transfers = record.snapshot.restore_requirements(p.directory, removed_device);
+        auto transfers           = std::move(restores[idx]);
         const auto state_records = p.state_store->allocations(record.continuation().image);
         const bool device = std::any_of(state_records.begin(), state_records.end(), [&](auto r) {
-            return r.domain.memory == context::ContextMemory::Device &&
-                   std::find(removed_device.records.begin(), removed_device.records.end(), r) ==
-                       removed_device.records.end();
+            return r.domain.memory == context::ContextMemory::Device && !removed.contains(r);
         });
         if (device && is_masked_draft_backend(p.speculative_backend))
             transfers.push_back(context::state_transfer_requirement(
@@ -489,16 +566,13 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
 std::shared_ptr<const runtime::RecoveryDescription>
 Session::recovery_target(const RequestBasePlan& base, std::uint32_t f, runtime::PlacementId target,
                          runtime::CaptureStorage storage) const {
-    if (target.value || !base.impl_ || !base.impl_->capture_backing || !f ||
-        f > base.summary().prompt_tokens)
+    if (target.value || !base.impl_ || !f || f > base.summary().prompt_tokens)
         throw std::invalid_argument("invalid Qwen recovery target");
-    const auto& backing = base.impl_->capture_backing;
     runtime::RecoveryDescription value;
-    value.identity = std::make_shared<qwen::RecoveryIdentity>(
-        recovery_budget(), impl_.get(), backing,
-        qwen::RecoveryIdentityView{f, base.impl_->prefix_identity_tag, backing->ledger,
-                                   backing->prefix_identity, backing->digests, backing.get()},
-        impl_->prefill_chunk, impl_->plan.vision_max_features);
+    value.frontier = f;
+    value.prefix   = base.impl_->query.endpoint(f);
+    value.work     = context::recovery_work(recovery_budget(), f, base.impl_->media,
+                                            impl_->prefill_chunk, impl_->plan.vision_max_features);
     value.restores.push_back({target, {}});
     if (storage == runtime::CaptureStorage::Host)
         value.restores.back().transfers.push_back(context::state_transfer_requirement(
@@ -522,25 +596,27 @@ runtime::PauseCostQuote Session::pause_cost(SequenceHandle h, const PauseOption&
                           ? control.replay_target
                           : s.continuation.metadata.execution_frontier;
     const auto work = [&](std::uint32_t begin) {
-        return qwen::recovery_work(s.prefix_identity.vision_items(), begin, end, p.prefill_chunk,
-                                   p.plan.vision_max_features);
+        return models::vision::recovery_work(
+            control.base->prompt->vision_items,
+            [](const auto& item) -> const auto& { return item; }, begin, end, p.prefill_chunk,
+            p.plan.vision_max_features);
     };
     runtime::PauseCostQuote quote;
     const auto released = p.checkpoint_release_set(victims);
     if (!released) throw std::invalid_argument("invalid pause victims");
     quote.work = context::maintenance_work(p.directory.assess(option.demand, *released));
     if (option.action.kind == runtime::PauseKind::ReleaseAndReplay) {
+        context::PrefixQuery query(p.prefixes, control.base->prefix_identity_tag,
+                                   control.base->identity_view(s.ledger.view()));
         quote.recovery.push_back({work(0), {}});
-        const qwen::RecoveryIdentityView target{end,
-                                                control.base->prefix_identity_tag,
-                                                s.ledger,
-                                                s.prefix_identity,
-                                                s.prefix_digests,
-                                                nullptr};
         for (auto source : sources) {
             if (!p.valid_checkpoint(source)) continue;
             const auto& c = p.checkpoint(source);
-            if (!qwen::recovery_prefix_matches(c.recovery_identity(), target)) continue;
+            if (c.frontier() > end ||
+                p.prefixes.domain(c.snapshot.input_prefix().id()) !=
+                    control.base->prefix_identity_tag ||
+                !query.matches(c.snapshot.input_prefix().id()))
+                continue;
             const auto points   = recovery_points({}, {&source, 1});
             const auto& restore = points.front().description->restores.front();
             auto transfers      = restore.transfers;
@@ -563,10 +639,10 @@ runtime::PauseCostQuote Session::pause_cost(SequenceHandle h, const PauseOption&
                                                           histories, option.released);
         }
         const auto state_records = p.state_store->allocations(s.continuation.image);
+        const context::RecordReleaseLookup option_released(option.released.records);
         const bool device = std::any_of(state_records.begin(), state_records.end(), [&](auto r) {
             return r.domain.memory == context::ContextMemory::Device &&
-                   std::find(option.released.records.begin(), option.released.records.end(), r) ==
-                       option.released.records.end();
+                   !option_released.contains(r);
         });
         if (device && is_masked_draft_backend(p.speculative_backend) &&
             !p.state_store->can_recover_exclusively(
@@ -606,15 +682,12 @@ Session::maintenance_work(const ContextAssessment& assessment) const {
 }
 
 std::vector<runtime::ContextTransferRequirement>
-Session::demotion_work(const ContextDemotion& plan,
-                       std::span<const CheckpointHandle> victims) const {
+Session::demotion_work(const ContextDemotion& plan, const ContextReleaseSet& host_released) const {
     if (!plan.impl || plan.impl->owner != impl_.get())
         throw std::invalid_argument("demotion quote belongs to another session");
-    auto work           = context::demotion_work(impl_->directory, plan.released);
-    const auto released = impl_->checkpoint_release_set(victims);
-    if (!released) throw std::invalid_argument("invalid demotion victims");
+    auto work  = context::demotion_work(impl_->directory, plan.released);
     auto moves = context::maintenance_work(
-        impl_->directory.assess(host_demand(demotion_host_requirements(plan)), *released));
+        impl_->directory.assess(host_demand(demotion_host_requirements(plan)), host_released));
     work.insert(work.end(), moves.begin(), moves.end());
     return work;
 }

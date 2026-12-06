@@ -44,6 +44,8 @@ struct DecodedTokenView {
 struct TokenizerResources {
     std::string_view tokenizer_json;
     std::string_view tokenizer_config_json;
+    // Preserve added-token encoding while exposing model framing to byte decoders.
+    std::span<const std::string_view> visible_added_tokens = {};
 };
 
 struct BpeMergeRule {
@@ -57,7 +59,7 @@ struct BpeMergeEntry {
     int result        = -1;
 };
 
-enum class BpeSplit : std::uint8_t { LetterMarkDigit1, LetterDigit3 };
+enum class BpeSplit : std::uint8_t { LetterMarkDigit1, LetterDigit3, O200k };
 
 struct BpePipeline {
     bool normalize_nfc = false;

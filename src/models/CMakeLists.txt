@@ -4,6 +4,8 @@ add_library(ninfer_model_loading STATIC
   common/frontend/resources.cpp
   glm5next/frontend/resources.cpp
   glm5next/frontend/processor_config.cpp
+  inkling2/frontend/resources.cpp
+  inkling2/frontend/processor_config.cpp
   common/bindings.cpp
   common/dflash/config.cpp
   common/dflash/weights.cpp
@@ -12,8 +14,10 @@ add_library(ninfer_model_loading STATIC
   common/vision/resources.cpp
   common/weights.cpp
   common/moe/weights.cpp
-  qwen4_exp/ple/parameters.cpp
-  qwen4_exp/ple/disk/table.cpp)
+  qwen4/ple/parameters.cpp
+  qwen4/ple/placement.cpp
+  qwen4/ple/disk/table.cpp
+  qwen4/ple/host/table.cpp)
 ninfer_internal_includes(ninfer_model_loading)
 target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops ninfer_deployment)
 
@@ -31,6 +35,15 @@ add_library(ninfer_model_control STATIC
   glm5next/frontend/tool_decoder.cpp
   glm5next/frontend/tool_grammar.cpp
   glm5next/prefix_identity.cpp
+  inkling2/frontend/chat_template.cpp
+  inkling2/frontend/prompt_layout.cpp
+  inkling2/frontend/frontend.cpp
+  inkling2/frontend/output.cpp
+  inkling2/frontend/tool_contract.cpp
+  inkling2/frontend/block_decoder.cpp
+  inkling2/frontend/tool_grammar.cpp
+  inkling2/frontend/processor.cpp
+  inkling2/prefix_identity.cpp
   common/frontend/output_resources.cpp
   common/frontend/output_session.cpp
   common/frontend/tools.cpp
@@ -44,7 +57,14 @@ add_library(ninfer_model_control STATIC
   common/context/directory/state.cpp
   common/context/directory/pages.cpp
   common/context/directory/history.cpp
-  common/context/work.cpp)
+  common/context/prefix.cpp
+  common/context/request_ledger.cpp
+  common/context/work.cpp
+  common/speculative/calibration.cpp
+  common/speculative/controller.cpp
+  common/speculative/cost_model.cpp
+  common/speculative/growth.cpp
+  common/speculative/round_plan.cpp)
 ninfer_internal_includes(ninfer_model_control)
 target_link_libraries(ninfer_model_control
   PUBLIC ninfer_model_loading ninfer_runtime_support
@@ -63,6 +83,9 @@ endif()
 # Rank-owned storage, mathematical execution and graph preparation.
 add_library(ninfer_model_execution STATIC
   common/graph.cpp
+  common/graph/patch_site.cpp
+  common/graph/target_body.cpp
+  common/graph/suite.cpp
   common/graph_preparation.cpp
   common/vocabulary.cpp
   common/vision/execution.cpp
@@ -71,10 +94,11 @@ add_library(ninfer_model_execution STATIC
   common/context/transfer.cpp
   common/moe/execution.cpp
   common/moe/schedule.cpp
-  qwen4_exp/ple/hash.cpp
-  qwen4_exp/ple/upload.cpp
-  qwen4_exp/ple/disk/row_reader.cpp
-  qwen4_exp/ple/disk/prepare.cpp)
+  qwen4/ple/hash.cpp
+  qwen4/ple/upload.cpp
+  qwen4/ple/disk/row_reader.cpp
+  qwen4/ple/host/row_decoder.cpp
+  qwen4/ple/prepare.cpp)
 ninfer_internal_includes(ninfer_model_execution)
 target_link_libraries(ninfer_model_execution
   PUBLIC ninfer_model_loading ninfer_model_control ninfer_ops ninfer_runtime_support)
@@ -90,14 +114,17 @@ if(NINFER_TARGET STREQUAL "rtx5090")
 endif()
 
 include(qwen3_5/loading_sources.cmake)
-include(qwen4_exp/loading_sources.cmake)
+include(qwen4/loading_sources.cmake)
 include(glm5next/loading_sources.cmake)
+include(inkling2/loading_sources.cmake)
 include(common/qwen/sources.cmake)
 include(qwen3_5/execution_sources.cmake)
-include(qwen4_exp/execution_sources.cmake)
+include(qwen4/execution_sources.cmake)
 include(glm5next/execution_sources.cmake)
+include(inkling2/execution_sources.cmake)
 include(qwen3_5/program_sources.cmake)
 include(qwen3_5/session_sources.cmake)
-include(qwen4_exp/session_sources.cmake)
+include(qwen4/session_sources.cmake)
 
 include(glm5next/session_sources.cmake)
+include(inkling2/session_sources.cmake)

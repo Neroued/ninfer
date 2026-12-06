@@ -32,4 +32,8 @@ struct Nf4Bf16Lut {
 void decode_nf4_row(std::span<const std::byte> encoded, const Nf4Bf16Lut& lut,
                     std::span<std::uint16_t> output);
 
+// Caller has validated row geometry and all scale bytes before publishing immutable storage.
+void decode_nf4_row_validated(std::span<const std::byte> encoded, const Nf4Bf16Lut& lut,
+                              std::span<std::uint16_t> output);
+
 } // namespace ninfer

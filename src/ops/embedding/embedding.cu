@@ -148,9 +148,8 @@ void require_q8_metadata(const Weight& table, const Tensor& out) {
 }
 
 void require_fp8_metadata(const Weight& table, const Tensor& out) {
-    constexpr std::int32_t kVocabulary = 248320;
-    constexpr std::int32_t kHidden     = 5120;
-    if (table.n != kVocabulary || table.k != kHidden || out.ne[0] != kHidden) {
+    if (table.n != kernels::kEmbedGatherFp8Vocab || table.k != out.ne[0] ||
+        (table.k != kernels::kEmbedGatherFp8D && table.k != kernels::kEmbedGatherFp8D2048)) {
         throw std::invalid_argument("embedding: unsupported FP8 table shape");
     }
     if ((reinterpret_cast<std::uintptr_t>(out.data) &
@@ -304,7 +303,27 @@ void launch_fp8(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_
         static_cast<const __nv_bfloat16*>(table.scales), static_cast<__nv_bfloat16*>(out.data));
 }
 
+template <int Blocks, bool VectorStores>
+void launch_fp8_d2048(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
+    constexpr int threads     = kernels::kFp8D2048Threads<Blocks>;
+    constexpr auto max_tokens = std::numeric_limits<int>::max() / Blocks;
+    for (std::int64_t start = 0; start < ids.ne[0]; start += max_tokens) {
+        const auto count = static_cast<int>(std::min<std::int64_t>(max_tokens, ids.ne[0] - start));
+        kernels::embed_gather_fp8_d2048_kernel<Blocks, VectorStores>
+            <<<count * Blocks, threads, 0, stream>>>(
+                static_cast<const std::int32_t*>(ids.data) + start,
+                static_cast<const uint4*>(table.qdata),
+                static_cast<const __nv_bfloat16*>(table.scales),
+                static_cast<__nv_bfloat16*>(out.data) + start * kernels::kEmbedGatherFp8D2048);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 EmbeddingLaunch select_fp8(const Tensor& out) {
+    if (out.ne[0] == kernels::kEmbedGatherFp8D2048) {
+        if (!common::operand::aligned(out.data, 16)) return launch_fp8_d2048<1, false>;
+        return out.ne[1] <= 8 ? launch_fp8_d2048<2, true> : launch_fp8_d2048<1, true>;
+    }
     return out.ne[1] <= 176 ? launch_fp8<10> : launch_fp8<5>;
 }
 

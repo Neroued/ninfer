@@ -1,6 +1,7 @@
 #include "models/glm5next/program/planning.h"
 
 #include "core/platform.h"
+#include "models/glm5next/work.h"
 #include "models/glm5next/session/planning.h"
 
 #include <algorithm>
@@ -36,7 +37,10 @@ ExecutionShape shape(const execution::ModelProfile& p, const EngineOptions& o,
             o.purpose,
             o.context_cache.enabled,
             o.observability.gpu_timing,
-            o.speculative.backend};
+            o.speculative.backend,
+            false,
+            o.speculative.length_policy,
+            o.linear_state_dtype};
 }
 
 context::ContextDirectorySpec schema(const ExecutionPlan& p, std::size_t capacity, bool global) {
@@ -105,8 +109,9 @@ ExecutionPlan plan_execution(std::shared_ptr<const execution::ModelProfile> prof
     if (out.batches->resident_capacity() != out.shape.max_concurrency ||
         out.batches->attention_owners() != out.profile->local.size)
         throw std::invalid_argument("GLM batch plan differs from its execution resources");
+    out.decode_routes             = make_decode_routes(out.shape, *out.batches);
     out.use_cuda_graph = !out.batches->graph_rows().empty();
-    out.state          = plan_state(*out.profile);
+    out.state          = plan_state(*out.profile, out.shape.linear_state_dtype);
     out.workspace =
         execution::plan_workspace(*out.profile, out.shape, sm_count, o.vision_memory_budget_bytes);
     const auto& c = out.profile->config.text;
@@ -165,7 +170,7 @@ runtime::ContextCapacityPlan describe_execution_capacity(const ExecutionPlan& p)
     for (std::uint32_t owner = 0; owner < size; ++owner)
         if (owner != rank)
             reference_records.push_back({geometry.spec_classes[owner], state_copies});
-    out.reference = {p.shape.max_context, size, geometry.required_bytes(reference_records)};
+    out.reference = {p.shape.max_context, size, std::move(reference_records)};
     out.working_sets.push_back(std::move(maximum));
     const auto concurrent   = p.shape.max_concurrency;
     const auto short_tokens = std::min<std::uint64_t>(
@@ -185,7 +190,7 @@ runtime::ContextCapacityPlan describe_execution_capacity(const ExecutionPlan& p)
         description, geometry, rank,
         p.shape.purpose == EnginePurpose::Generation ? p.profile->public_tokens : 0,
         p.shape.purpose == EnginePurpose::Generation ? p.shape.max_concurrency : 0,
-        p.shape.max_context);
+        p.shape.max_context, p.shape.prefill_chunk, p.workspace.vision.has_value());
     return out;
 }
 

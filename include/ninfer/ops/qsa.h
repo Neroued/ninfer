@@ -1,8 +1,11 @@
 #pragma once
 
+#include "ninfer/ops/ragged.h"
+
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
+#include "ninfer/ops/context_bucket.h"
 
 #include <cuda_runtime.h>
 #include <array>
@@ -40,6 +43,18 @@ struct QsaBatchView {
     Tensor positions;     // I32 [T,B], original-token ordinals.
     Tensor valid_columns; // I32 [B].
     Tensor table_rows;    // I32 [B].
+};
+
+// Flat ordinal positions are consecutive within each segment.
+struct QsaRaggedBatchView {
+    RaggedSequenceView ragged;
+    Tensor positions;  // Device I32 [N].
+    Tensor table_rows; // Device I32 [S].
+
+    QsaRaggedBatchView() = default;
+
+    QsaRaggedBatchView(RaggedSequenceView ragged, Tensor positions, Tensor table_rows)
+        : ragged(ragged), positions(positions), table_rows(table_rows) {}
 };
 
 struct QsaProjectionView {
@@ -100,16 +115,20 @@ struct QsaBlockSelection {
     Tensor block_counts; // Device I32 [T,B].
 };
 
-struct QsaIndexerExecutionEnvelope {
-    std::uint32_t max_visible_tokens = 0; // Fixed capture capacity, in original tokens.
-};
-
-/** Capacity over every positive T in [min_tokens,max_tokens], with fixed B and envelope.
- * Includes only Op-local scratch, measured from a 256-byte-aligned workspace cursor.
+/** Capacity over every bucket in `buckets` and every positive T in [min_tokens, max_tokens],
+ * with fixed B. Includes only Op-local scratch from a 256-byte-aligned workspace cursor.
  */
-[[nodiscard]] std::size_t
-qsa_indexer_workspace_capacity_bytes(std::int32_t min_tokens, std::int32_t max_tokens,
-                                     std::int32_t batch_size, QsaIndexerExecutionEnvelope envelope);
+[[nodiscard]] std::size_t qsa_indexer_workspace_capacity_bytes(ContextBucketRange buckets,
+                                                               std::int32_t batch_size,
+                                                               std::int32_t min_tokens,
+                                                               std::int32_t max_tokens);
+
+/** Equality identifies identical captured launch parameters and scratch layout at fixed
+ * operands, cache alignment, batch_size, tokens, and device SM count across ContextBuckets.
+ */
+[[nodiscard]] OpGraphProfile qsa_indexer_graph_profile(ContextBucket bucket,
+                                                       std::int32_t batch_size, std::int32_t tokens,
+                                                       std::int32_t sm_count);
 
 /**
  * Op: qsa_indexer
@@ -129,10 +148,11 @@ qsa_indexer_workspace_capacity_bytes(std::int32_t min_tokens, std::int32_t max_t
  * I64 byte offsets from their record arena.
  * Positions are contiguous I32 [T,B]; valid_columns and table_rows are Device I32 [B].
  * Each row has 0<=n<=T; live positions are consecutive nonnegative original-token ordinals.
- * Every live p+1 is <= envelope.max_visible_tokens <=262144, within the table capacity.
- * Envelope zero permits only inert queries. Live scoring operands and scores are
- * finite. Ranking approximates the formula from represented inputs; there is no semantic
- * intermediate score-storage rounding boundary.
+ * Buckets K2 through K256 are supported. For every live (t,b), positions[t,b] + 1 is at most
+ * min<std::int64_t>(context_bucket_tokens(bucket), table.ne[0] * 64), where table is page_offsets.
+ * Kernels never index page_offsets beyond the live positions[t,b] / 64. Live scoring operands
+ * and scores are finite. Ranking approximates the formula from represented inputs; there is no
+ * semantic intermediate score-storage rounding boundary.
  * Device counts, positions, selectors and readable live pages are caller guarantees.
  *
  * Effects / output:
@@ -145,30 +165,33 @@ qsa_indexer_workspace_capacity_bytes(std::int32_t min_tokens, std::int32_t max_t
  *
  * Workspace / execution:
  * Scratch comes from the caller's arena and is reused across bounded query windows, without
- * hidden allocation. Fixed T/B, views and device facts keep node count/order compatible across
- * envelope updates; the bound selects launch/workspace configuration.
+ * hidden allocation. At fixed T, B, views and device, capture is a linear chain of 3 * windows
+ * kernel nodes across K2 through K256, where windows depends only on T, B and the target.
+ * The chain supports cudaGraphExecKernelNodeSetParams and cudaGraphExecUpdate across buckets.
  * Actual per-query lengths, mixed batch contexts and all-select/inert cases are handled inside
  * the same kernels, including Graph replay. Metadata is not read back by the Host. Downstream
  * consumers read only count ids; same-stream ordering supplies the dependency.
  */
 void qsa_indexer(const Tensor& index_query, const ConstQsaIndexCacheView& cache,
-                 const QsaBatchView& batch, QsaIndexerExecutionEnvelope envelope,
-                 MemoryArena& workspace, QsaBlockSelection& out, CudaExecutionView execution);
+                 const QsaBatchView& batch, ContextBucket bucket, MemoryArena& workspace,
+                 QsaBlockSelection& out, CudaExecutionView execution);
 
-struct QsaSparseGqaExecutionEnvelope {
-    // Host-known upper bound on p+1 over live queries. Zero permits only inert queries.
-    // This resource promise does not assert that a selection is full.
-    std::uint32_t max_visible_tokens = 262144;
-};
-
-/** Capacity over every positive T in [min_tokens,max_tokens], with fixed storage, query/KV heads, B
- * and envelope. Includes only Op-local scratch, measured from a 256-byte-aligned workspace cursor.
- * multiprocessor_count is the positive physical SM count used by execution.
+/** Capacity over every positive T in [min_tokens,max_tokens] and every bucket in the inclusive
+ * range K2 through M1, with fixed storage, query/KV heads, B and physical SM count.
+ * Includes only Op-local scratch, measured from a 256-byte-aligned workspace cursor.
  */
-[[nodiscard]] std::size_t qsa_sparse_gqa_workspace_capacity_bytes(
-    KvCacheStorage storage, std::int32_t query_heads, std::int32_t kv_heads,
-    std::int32_t min_tokens, std::int32_t max_tokens, std::int32_t batch_size,
-    QsaSparseGqaExecutionEnvelope envelope, std::int32_t multiprocessor_count);
+[[nodiscard]] std::size_t
+qsa_sparse_gqa_workspace_capacity_bytes(KvCacheStorage storage, std::int32_t query_heads,
+                                        std::int32_t kv_heads, ContextBucketRange buckets,
+                                        std::int32_t batch_size, std::int32_t min_tokens,
+                                        std::int32_t max_tokens, std::int32_t sm_count);
+
+// Equality guarantees identical captured kernels, launch parameters and scratch layout at
+// fixed operands and workspace, for both vector-aligned and naturally aligned cache views.
+[[nodiscard]] OpGraphProfile
+qsa_sparse_gqa_graph_profile(KvCacheStorage storage, std::int32_t query_heads,
+                             std::int32_t kv_heads, ContextBucket bucket, std::int32_t batch_size,
+                             std::int32_t tokens, std::int32_t sm_count);
 
 /**
  * Op: qsa_sparse_gqa
@@ -194,9 +217,10 @@ struct QsaSparseGqaExecutionEnvelope {
  * probabilities are not quantized to low-bit operands. The A16 numerical policy applies to the
  * complete attention and gate; intermediate arithmetic remains private. Decoded KV tiles stay on
  * chip; there is no expanded global cache. Tables contain contiguous I64 arena-relative record
- * offsets. Positions are contiguous I32 [T,B]; valid_columns/table_rows are contiguous Device I32
- * [B]. Each row has 0<=n<=T, with consecutive nonnegative live positions satisfying
- * p+1<=envelope.max_visible_tokens<=262144, covered by its table. Selection is contiguous I32
+ * offsets with at least one page column. Positions are contiguous I32 [T,B]; valid_columns/
+ * table_rows are contiguous Device I32 [B]. Each row has 0<=n<=T, with consecutive nonnegative
+ * live positions satisfying p+1<=min(context_bucket_tokens(bucket), page_columns*64).
+ * Supported buckets are K2 through M1. Selection is contiguous I32
  * [512,T,B] and [T,B]; each live c lies in [0,min(512,C)], with distinct ids in [0,C). Id order is
  * unspecified; the set need not be an Indexer's actual TopK. Device metadata and readable selected
  * pages are caller guarantees. Live mathematical operands/results are finite. Cache storage
@@ -209,17 +233,17 @@ struct QsaSparseGqaExecutionEnvelope {
  * unselected cache values are not read. Output and used workspace do not overlap inputs or
  * each other; read-only views may share storage. Selected-record alias relationships are caller
  * guarantees. Scratch is caller-owned, without hidden Device
- * allocation. Fixed T/B, storage, views and device facts keep node count/order compatible across
- * envelope updates. The Host bound selects launch/workspace configuration without reading Device
- * metadata. Within a captured bound, per-query lengths, selections and mixed/all-select/inert
- * cases remain Device inputs during replay. Each query attends at most 512*4+3 tokens.
+ * allocation. At fixed T/B, storage, views and device, the captured kernel chain has the same
+ * node count across buckets and supports per-node patching and whole-graph updates. The bucket
+ * selects launch/workspace configuration. Per-query lengths and selections remain Device inputs
+ * during replay. Each query attends at most 512*4+3 tokens.
  * Same-stream ordering consumes Prepare/Indexer output directly; readiness/lifetime belong to the
  * caller.
  */
 void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
                     const ConstPagedKVBatchLayerView& cache, const QsaBatchView& batch,
-                    const QsaBlockSelection& selected, QsaSparseGqaExecutionEnvelope envelope,
-                    MemoryArena& workspace, Tensor& out, CudaExecutionView execution);
+                    const QsaBlockSelection& selected, ContextBucket bucket, MemoryArena& workspace,
+                    Tensor& out, CudaExecutionView execution);
 
 /**
  * Op: qsa_prepare
@@ -274,7 +298,7 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
  * Cache planes are dense within each record; tables have contiguous I64 record offsets and a
  * non-overlapping row stride. Both caches share the record arena and page-offset table. R is
  * positive. Every row has 0<=n<=T and 0<=offset<=offset+n<=R; R may be smaller than T. Live
- * positions are consecutive, nonnegative ordinals below 262144. before corresponds to F. RoPE
+ * positions are consecutive, nonnegative ordinals below 1048576. before corresponds to F. RoPE
  * coordinates are independent nonnegative I32 values. Epsilon/theta are positive finite floats;
  * live projection/norm values are finite. The caller provides valid live record/page mappings and
  * disjoint writes across rows. Host validation does not read Device metadata.
@@ -374,5 +398,60 @@ void qsa_prepare_kv(const QsaKvProjectionView& projected, const QsaKvPreparePara
 void qsa_tail_extract(const ConstQsaTailStateView& before, const QsaRawRecordReadView& records,
                       const Tensor& accepted_columns, QsaTailStateView after,
                       const Tensor& live_rows, CudaExecutionView execution);
+
+
+// Rectangular update accepts every valid column. It writes the same query and cache
+// results as prepare and the same canonical state as tail_extract with accepted=valid_columns.
+// A zero-length row copies before to after without reading a position or table selector.
+// An optional I32 [B] live_rows mask has the tail_extract semantics. Inactive rows have
+// zero valid columns, need no state offsets, and preserve their destinations.
+// No record buffer or global workspace is required.
+void qsa_prepare_update(const QsaProjectionView& projected, const QsaPrepareParameters& parameters,
+                        const QsaBatchView& batch, const Tensor& rope_positions,
+                        const ConstQsaTailStateView& before, QsaCacheView cache,
+                        QsaTailStateView after, Tensor& query, Tensor& index_query,
+                        CudaExecutionView execution, const Tensor& live_rows = {});
+void qsa_prepare_kv_update(const QsaKvProjectionView& projected,
+                           const QsaKvPrepareParameters& parameters, const QsaBatchView& batch,
+                           const Tensor& rope_positions, const ConstQsaTailStateView& before,
+                           QsaCacheView cache, QsaTailStateView after, CudaExecutionView execution,
+                           const Tensor& live_rows = {});
+
+// Packed prepare publishes a new tail for each segment and writes the same cache planes as
+// qsa_prepare. Projections and outputs use a flat N-token axis, and rope_positions is I32
+// [N,A], A=1 or 3, with contiguous tokens and non-overlapping axes.
+void qsa_prepare_update(const QsaProjectionView& projected, const QsaPrepareParameters& parameters,
+                        const QsaRaggedBatchView& batch, const Tensor& rope_positions,
+                        const ConstQsaTailStateView& before, QsaCacheView cache,
+                        QsaTailStateView after, Tensor& query, Tensor& index_query,
+                        MemoryArena& workspace, CudaExecutionView execution);
+void qsa_prepare_kv_update(const QsaKvProjectionView& projected,
+                           const QsaKvPrepareParameters& parameters,
+                           const QsaRaggedBatchView& batch, const Tensor& rope_positions,
+                           const ConstQsaTailStateView& before, QsaCacheView cache,
+                           QsaTailStateView after, MemoryArena& workspace,
+                           CudaExecutionView execution);
+void qsa_indexer(const Tensor& index_query, const ConstQsaIndexCacheView& cache,
+                 const QsaRaggedBatchView& batch, ContextBucket bucket, MemoryArena& workspace,
+                 QsaBlockSelection& out, CudaExecutionView execution);
+void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
+                    const ConstPagedKVBatchLayerView& cache, const QsaRaggedBatchView& batch,
+                    const QsaBlockSelection& selected, ContextBucket bucket, MemoryArena& workspace,
+                    Tensor& out, CudaExecutionView execution);
+
+[[nodiscard]] std::size_t qsa_prepare_update_ragged_workspace_capacity_bytes(int min_tokens,
+                                                                             int max_tokens,
+                                                                             int min_segments,
+                                                                             int max_segments);
+[[nodiscard]] std::size_t qsa_prepare_kv_update_ragged_workspace_capacity_bytes(int min_tokens,
+                                                                                int max_tokens,
+                                                                                int min_segments,
+                                                                                int max_segments);
+[[nodiscard]] std::size_t
+qsa_indexer_ragged_workspace_capacity_bytes(ContextBucketRange buckets, int min_tokens,
+                                            int max_tokens, int min_segments, int max_segments);
+[[nodiscard]] std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(
+    KvCacheStorage storage, int query_heads, int kv_heads, ContextBucketRange buckets,
+    int min_tokens, int max_tokens, int min_segments, int max_segments, int sm_count);
 
 } // namespace ninfer::ops

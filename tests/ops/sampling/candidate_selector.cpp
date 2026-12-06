@@ -381,7 +381,7 @@ struct Fixture {
         }
         if (!stable) throw std::runtime_error("could not construct stable selector fixture");
         if (ties) {
-            std::fill(unary_scores.begin(), unary_scores.end(), 0.0F);
+            std::fill(unary_scores.begin(), unary_scores.end(), 0x1p120f);
             std::fill(projected_hidden.begin(), projected_hidden.end(), 0);
             for (std::size_t first = 0; first < candidate_ids.size(); first += kCandidates)
                 std::reverse(candidate_ids.begin() + first,
@@ -425,7 +425,7 @@ struct Fixture {
         if (ties || dependent) {
             configs.resize(kMaxBatch);
             for (int b = 0; b < kMaxBatch; ++b) {
-                configs[b].temperature = !dependent && (b % 2 == 0) ? 0.75F : 0.0F;
+                configs[b].temperature = ties && (b % 2 == 0) ? 1e-6f : 0.0F;
                 configs[b].seed        = 1234 + b;
             }
         } else
@@ -473,6 +473,7 @@ struct Fixture {
             const std::size_t q_count     = draft_count * kCandidates;
             GuardedDeviceBuffer draft_device(draft_count * sizeof(std::int32_t));
             GuardedDeviceBuffer q_device(q_count * sizeof(float));
+            GuardedDeviceBuffer confidence_device(draft_count * sizeof(float));
             draft_device.fill(0xff);
             q_device.fill(0xff);
             Tensor ids(candidate_device.span(), DType::I32, {kCandidates, steps, batch_size});
@@ -484,17 +485,49 @@ struct Fixture {
                              {batch_size});
             Tensor drafts(draft_device.span(), DType::I32, {steps, batch_size});
             Tensor q(q_device.span(), DType::FP32, {kCandidates, steps, batch_size});
+            Tensor confidence(confidence_device.span(), DType::FP32, {steps, batch_size});
             const auto capacity = ops::candidate_selector_path_workspace_capacity_bytes(
                 ops::CandidateSelectorInput::Candidates, steps, steps, batch_size, batch_size);
             GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
             MemoryArena workspace(scratch.span());
-            const auto launch = [&](CudaExecutionView cuda) {
-                ops::candidate_selector_path(
-                    ids, unary, hidden, anchor, predecessor, successor, kTokenDomain, positions,
-                    static_cast<const ops::SamplingConfig*>(config_device.data()), drafts, q, {},
-                    workspace, cuda);
+            const auto launch = [&](CudaExecutionView cuda, bool with_confidence) {
+                const auto* cfg = static_cast<const ops::SamplingConfig*>(config_device.data());
+                if (with_confidence)
+                    ops::candidate_selector_path(ids, unary, hidden, anchor, predecessor, successor,
+                                                 kTokenDomain, positions, cfg, drafts, q,
+                                                 confidence, {}, workspace, cuda);
+                else
+                    ops::candidate_selector_path(ids, unary, hidden, anchor, predecessor, successor,
+                                                 kTokenDomain, positions, cfg, drafts, q, {},
+                                                 workspace, cuda);
             };
-            launch(ninfer::test::cuda_environment().default_execution);
+            const auto verify_confidence = [&](const auto& sampling, const auto& realized) {
+                std::vector<double> reference;
+                for (int b = 0; b < batch_size; ++b) {
+                    int predecessor  = 0;
+                    const double tau = sampling[b].temperature > 0 ? sampling[b].temperature : 1.0;
+                    for (int step = 0; step < steps; ++step) {
+                        const auto edges =
+                            lattice.begin() + lattice_offset(b, step, predecessor, 0);
+                        const double max = *std::max_element(edges, edges + kCandidates);
+                        double mass      = 0.0;
+                        for (int c = 0; c < kCandidates; ++c)
+                            mass += std::exp((edges[c] - max) / tau);
+                        reference.push_back(1.0 / mass);
+                        const auto first = candidate_ids.begin() + candidate_offset(b, step, 0);
+                        const auto found =
+                            std::find(first, first + kCandidates, realized[b * steps + step]);
+                        if (found == first + kCandidates) return 1;
+                        predecessor = found - first;
+                    }
+                }
+                const auto result = from_device<float>(confidence_device.data(), draft_count);
+                return verify_pointwise("separate selector conditional confidence",
+                                        std::vector<double>(result.begin(), result.end()),
+                                        reference, kProbabilityCriterion);
+            };
+            const auto eager = ninfer::test::cuda_environment().default_execution;
+            launch(eager, false);
             cuda_synchronize();
 
             const std::string label = "candidate_selector_path K=" + std::to_string(steps) +
@@ -505,6 +538,8 @@ struct Fixture {
                              std::vector<std::int32_t>(expected.drafts.begin(),
                                                        expected.drafts.begin() + draft_count));
             const std::vector<float> actual_q = from_device<float>(q_device.data(), q_count);
+            const auto actual_drafts          = from_device<int>(draft_device.data(), draft_count);
+            const auto q_bits = from_device<std::uint32_t>(q_device.data(), q_count);
             std::vector<double> actual_q_double(actual_q.begin(), actual_q.end());
             failures +=
                 verify_pointwise(label + " proposal_q", actual_q_double,
@@ -514,6 +549,15 @@ struct Fixture {
                                      from_device<int>(draft_device.data(), draft_count), actual_q);
             failures += draft_device.verify_guards(label + " drafts");
             failures += q_device.verify_guards(label + " proposal_q");
+            launch(eager, true);
+            cuda_synchronize();
+            failures +=
+                verify_exact((label + " confidence drafts").c_str(),
+                             from_device<int>(draft_device.data(), draft_count), actual_drafts);
+            failures += verify_exact((label + " confidence preserves q bits").c_str(),
+                                     from_device<std::uint32_t>(q_device.data(), q_count), q_bits);
+            failures += verify_confidence(configs, actual_drafts);
+            failures += confidence_device.verify_guards(label + " confidence");
             failures += scratch.verify_guards(label + " workspace");
             if (workspace.used() != 0 || workspace.peak_used() != capacity) {
                 std::cerr << label << " workspace scope/peak\n";
@@ -528,7 +572,7 @@ struct Fixture {
                 {
                     DecodeGraphDefinition definition;
                     DecodeGraphExecutable executable;
-                    definition.capture(stream, [&] { launch(stream_execution); });
+                    definition.capture(stream, [&] { launch(stream_execution, true); });
                     executable.instantiate(definition);
                     executable.launch(stream);
                     executable.launch(stream);
@@ -563,6 +607,7 @@ struct Fixture {
                         failures +=
                             verify_draws("selector graph updated q", batch_size, candidate_ids,
                                          next_configs, next_positions, next_drafts, next_q);
+                        failures += verify_confidence(next_configs, next_drafts);
                         cuda_check(cudaMemcpyAsync(positions.data, base_positions.data(),
                                                    base_positions.size() * sizeof(int),
                                                    cudaMemcpyHostToDevice, stream),
@@ -580,8 +625,10 @@ struct Fixture {
                                          from_device<int>(draft_device.data(), draft_count),
                                          std::vector<int>(expected.drafts.begin(),
                                                           expected.drafts.begin() + draft_count));
-                failures += verify_exact((label + " graph q").c_str(),
-                                         from_device<float>(q_device.data(), q_count), actual_q);
+                failures +=
+                    verify_exact((label + " graph q").c_str(),
+                                 from_device<std::uint32_t>(q_device.data(), q_count), q_bits);
+                failures += verify_confidence(configs, actual_drafts);
                 failures += scratch.verify_guards(label + " graph workspace");
             }
         }
@@ -645,12 +692,116 @@ struct Fixture {
     }
 };
 
+int weight_contracts() {
+    constexpr int steps = 7, batch = 1, rows = 64, domain = rows - 4;
+    const auto e        = cuda_environment().context.execution_view();
+    const auto device   = e.device();
+    const auto capacity = ops::candidate_selector_path_workspace_capacity_bytes(
+        ops::CandidateSelectorInput::Candidates, steps, steps, batch, batch);
+    DeviceBuffer pred_codes(device, rows * 256 + capacity),
+        succ_codes(device, rows * 512 + capacity),
+        pred_scales(device, std::max<std::size_t>(rows * 256, rows * 16 + capacity)),
+        succ_scales(device, rows * 16 + capacity), scratch(device, capacity);
+    const auto make_q8 = [&](const DeviceBuffer& codes, const DeviceBuffer& scales) {
+        Weight weight;
+        weight.device   = device;
+        weight.qtype    = QType::Q8_G32_FP16;
+        weight.layout   = QuantLayout::RowSplit;
+        weight.ndim     = 2;
+        weight.shape[0] = weight.padded_shape[0] = weight.n = rows;
+        weight.shape[1] = weight.padded_shape[1] = weight.k = 256;
+        weight.group_size = weight.group = 32;
+        weight.scale_dtype               = DType::FP16;
+        weight.qdata                     = codes.data();
+        weight.scales                    = scales.data();
+        return weight;
+    };
+    const auto pred = make_q8(pred_codes, pred_scales), succ = make_q8(succ_codes, succ_scales);
+    DeviceBuffer ids_storage(device, 16 * steps * 4), unary_storage(device, 16 * steps * 4),
+        hidden_storage(device, 256 * steps * 2), anchor_storage(device, 4),
+        positions_storage(device, 4), config_storage(device, sizeof(ops::SamplingConfig)),
+        drafts_storage(device, steps * 4), q_storage(device, 16 * steps * 4),
+        confidence_storage(device, steps * 4), validity_storage(device, 4);
+    validity_storage.fill(0);
+    const Tensor ids(ids_storage.span(), DType::I32, {16, steps, batch}),
+        unary(unary_storage.span(), DType::FP32, {16, steps, batch}),
+        hidden(hidden_storage.span(), DType::BF16, {256, steps, batch}),
+        anchors(anchor_storage.span(), DType::I32, {batch}),
+        positions(positions_storage.span(), DType::I32, {batch}),
+        valid(validity_storage.span(), DType::I32, {batch}),
+        q(q_storage.span(), DType::FP32, {16, steps, batch});
+    Tensor drafts(drafts_storage.span(), DType::I32, {steps, batch}),
+        confidence(confidence_storage.span(), DType::FP32, {steps, batch});
+    const auto* configs = static_cast<const ops::SamplingConfig*>(config_storage.data());
+    MemoryArena arena(scratch.span());
+    int failures        = 0;
+    const auto rejected = [&](const char* name, const Weight& p, const Weight& s, int tokens,
+                              Tensor output, MemoryArena& workspace) {
+        try {
+            ops::candidate_selector_path(ids, unary, hidden, anchors, p, s, tokens, positions,
+                                         configs, drafts, output, confidence, valid, workspace, e);
+            std::cerr << "accepted invalid Weight selector input: " << name << '\n';
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+        failures += workspace.used() != 0;
+    };
+    const auto bad_successor = [&](const char* name, auto mutate) {
+        auto weight = succ;
+        mutate(weight);
+        rejected(name, pred, weight, domain, q, arena);
+    };
+    bad_successor("different qtype", [](Weight& w) {
+        w.qtype  = QType::BF16;
+        w.layout = QuantLayout::Contiguous;
+        w.scales = nullptr;
+        w.group = w.group_size = 0;
+    });
+    bad_successor("unsupported qtype", [](Weight& w) { w.qtype = QType::FP32; });
+    bad_successor("transposed shape", [](Weight& w) { std::swap(w.shape[0], w.shape[1]); });
+    bad_successor("wrong rank", [](Weight& w) { w.ndim = 3; });
+    bad_successor("padded row", [](Weight& w) { w.padded_shape[1] += 32; });
+    bad_successor("different row count", [](Weight& w) {
+        --w.n;
+        --w.shape[0];
+        --w.padded_shape[0];
+    });
+    bad_successor("wrong layout", [](Weight& w) { w.layout = QuantLayout::Contiguous; });
+    bad_successor("wrong group", [](Weight& w) { w.group = 64; });
+    bad_successor("wrong group size", [](Weight& w) { w.group_size = 64; });
+    bad_successor("wrong scale dtype", [](Weight& w) { w.scale_dtype = DType::BF16; });
+    bad_successor("unexpected high plane", [](Weight& w) { w.qhigh = w.qdata; });
+    bad_successor("missing scales", [](Weight& w) { w.scales = nullptr; });
+    bad_successor("unaligned data",
+                  [](Weight& w) { w.qdata = static_cast<const std::byte*>(w.qdata) + 8; });
+    bad_successor("unaligned scales",
+                  [](Weight& w) { w.scales = static_cast<const std::byte*>(w.scales) + 2; });
+    bad_successor("wrong device", [](Weight& w) { w.device = Device::cpu(); });
+    bad_successor("same code plane", [&](Weight& w) { w.qdata = pred.qdata; });
+    bad_successor("same scale plane", [&](Weight& w) { w.scales = pred.scales; });
+    bad_successor("code plane aliases other scales", [&](Weight& w) { w.qdata = pred.scales; });
+    bad_successor("code plane aliases own scales", [](Weight& w) { w.scales = w.qdata; });
+    for (int tokens : {0, -1, rows + 1}) rejected("invalid domain", pred, succ, tokens, q, arena);
+
+    const auto reject_plane_overlap = [&](DeviceBuffer& plane, std::size_t plane_bytes) {
+        const Tensor aliased(plane.span().subspan(plane_bytes - 16), DType::FP32,
+                             {16, steps, batch});
+        rejected("proposal q aliases codebook tail", pred, succ, domain, aliased, arena);
+        MemoryArena aliased_workspace(plane.span().subspan(plane_bytes - 256, capacity));
+        rejected("workspace aliases codebook tail", pred, succ, domain, q, aliased_workspace);
+    };
+    for (auto* plane : {&pred_codes, &succ_codes}) reject_plane_overlap(*plane, rows * 256);
+    for (auto* plane : {&pred_scales, &succ_scales}) reject_plane_overlap(*plane, rows * 16);
+    cuda_synchronize(e.stream());
+    return failures;
+}
+
 } // namespace
 
 void add_gathered_selector_cases(ninfer::test::OpSuite& suite);
 
 void add_candidate_selector_cases(ninfer::test::OpSuite& suite) {
     add_gathered_selector_cases(suite);
+    suite.add("selector/weight/contracts", weight_contracts, {{"suite", "selector"}});
     for (int steps = 1; steps <= 15; ++steps)
         suite.add("candidate_selector/k" + std::to_string(steps),
                   [=] { return Fixture(steps).run(); },

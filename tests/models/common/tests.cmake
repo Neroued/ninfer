@@ -2,8 +2,13 @@ ninfer_add_test(ninfer_batch_execution_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_batch.cpp"
   LIBRARIES ninfer_model_control)
 
+ninfer_add_test(ninfer_sequence_parallel_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sequence_parallel.cpp"
+  LIBRARIES ninfer_model_execution)
+
 ninfer_add_test(ninfer_qwen_frontend_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/qwen/test_frontend.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/qwen/test_qwen4_frontend.cpp"
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_control ninfer_core ninfer::json)
 
@@ -36,6 +41,10 @@ ninfer_add_test(ninfer_recovery_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/context/test_recovery.cpp"
   LIBRARIES ninfer_model_control)
 
+ninfer_add_test(ninfer_prefix_store_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/context/test_prefix.cpp"
+  LIBRARIES ninfer_model_control)
+
 ninfer_add_test(ninfer_context_conversion_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/context/test_conversion.cpp"
   LIBRARIES ninfer_model_control)
@@ -55,3 +64,18 @@ ninfer_add_test(ninfer_vision_window_test
 ninfer_add_test(ninfer_token_input_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_token_input.cpp"
   LIBRARIES ninfer_model_control)
+
+ninfer_add_test(ninfer_speculative_round_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_round_plan.cpp"
+  LIBRARIES ninfer_model_control)
+ninfer_add_test(ninfer_speculative_controller_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_controller.cpp"
+  LIBRARIES ninfer_model_control)
+ninfer_add_test(ninfer_optional_context_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/context/test_optional.cpp"
+  LIBRARIES ninfer_model_control)
+
+ninfer_add_test(ninfer_decode_graph_suite_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decode_graph_suite.cu"
+  LIBRARIES ninfer_model_execution ninfer_core)
+set_tests_properties(ninfer_decode_graph_suite_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")

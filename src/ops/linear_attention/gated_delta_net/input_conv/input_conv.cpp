@@ -77,18 +77,12 @@ void gdn_input_proj_conv_update(const Tensor& x, const ProjectionWeights& weight
     if (workspace.device() != execution.device()) {
         throw std::invalid_argument("GDN input: workspace belongs to another device");
     }
-    if (x.ne[1] != 1) {
-        throw std::invalid_argument("GDN input update requires one token per row");
-    }
     const auto operands = input::describe_weights(weights);
     input::validate_weights(operands);
     const auto batch = input::validate_convolution(x, operands, conv_weight, source, valid, out,
                                                    input::Publication::Update, Tensor{});
-    common::operand::state_field(destination, DType::BF16, {operands.geometry.channels(), 3}, 16,
-                                 "GDN input", "destination", execution.device());
-    if (destination.field.layers != 1 || destination.records.byte_offsets.ne[0] != batch.rows) {
-        throw std::invalid_argument("GDN input: destination row count differs from batch");
-    }
+    input::validate_update_destination(destination, operands.geometry.channels(), batch,
+                                       execution.device());
     const auto plan = input::select_conv_plan(operands, batch);
     const input::HistoryDestination publication{
         destination.records.storage.data,

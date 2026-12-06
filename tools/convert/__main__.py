@@ -17,8 +17,9 @@ from .methods import SOURCE_CACHE_BYTES
 from .pipeline import convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
 from .glm5next import build_model as build_glm5next
+from .inkling2 import build_model as build_inkling2
 from .qwen3_5 import build_model as build_qwen3_5
-from .qwen4_exp import build_model as build_qwen4_exp
+from .qwen4 import build_model as build_qwen4
 from .recipe import Recipe
 from .sources.safetensors import SafetensorsSource
 
@@ -126,7 +127,7 @@ def main(argv=None):
     parser.add_argument(
         "--components",
         default="text",
-        help="comma-separated text,vision,mtp,dflash,dflash2",
+        help="comma-separated text,vision,mtp,dflash,dflash2,dspark",
     )
     parser.add_argument(
         "--resource",
@@ -134,6 +135,9 @@ def main(argv=None):
         default=[],
         metavar="ROLE=PATH",
         help="override a final frontend resource",
+    )
+    parser.add_argument(
+        "--chat-template", type=Path, help="override chat_template.jinja"
     )
     parser.add_argument(
         "--proposal",
@@ -174,22 +178,44 @@ def main(argv=None):
     if "base" in paths:
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
+    if args.chat_template is not None:
+        if "chat_template.jinja" in overrides:
+            parser.error("provide only one chat_template.jinja override")
+        overrides["chat_template.jinja"] = args.chat_template
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
         sources = SourceInputs(base, paths, stack)
         companions = {
             key: sources[key] for key in ("dflash", "dflash2") if key in components
         }
+        if "dspark" in components:
+            if "dspark" in paths:
+                companions["dspark"] = sources["dspark"]
+            else:
+                mtp_path = base.root / "mtp.safetensors"
+                if not mtp_path.is_file():
+                    raise ValueError(
+                        f"selected dspark requires {mtp_path} or --source dspark=PATH"
+                    )
+                companions["dspark"] = stack.enter_context(SafetensorsSource(mtp_path))
         architectures = base.config.get("architectures", [])
         adapters = {
             "Glm5NextForCausalLM": build_glm5next,
             "Glm5NextForConditionalGeneration": build_glm5next,
+            "Inkling2ForCausalLM": build_inkling2,
+            "Inkling2ForConditionalGeneration": build_inkling2,
+            "Inkling2LoopForCausalLM": build_inkling2,
+            "Inkling2LoopForConditionalGeneration": build_inkling2,
             "Qwen3_5ForCausalLM": build_qwen3_5,
             "Qwen3_5ForConditionalGeneration": build_qwen3_5,
             "Qwen3_5MoeForCausalLM": build_qwen3_5,
             "Qwen3_5MoeForConditionalGeneration": build_qwen3_5,
-            "Qwen4ExpForCausalLM": build_qwen4_exp,
-            "Qwen4ExpForConditionalGeneration": build_qwen4_exp,
+            "Qwen4ForCausalLM": build_qwen4,
+            "Qwen4ForConditionalGeneration": build_qwen4,
+            "Qwen4MoeForCausalLM": build_qwen4,
+            "Qwen4MoeForConditionalGeneration": build_qwen4,
+            "Qwen4ExpForCausalLM": build_qwen4,
+            "Qwen4ExpForConditionalGeneration": build_qwen4,
         }
         if len(architectures) != 1 or architectures[0] not in adapters:
             raise ValueError(f"unsupported source architectures: {architectures!r}")
@@ -202,7 +228,7 @@ def main(argv=None):
         )
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)
-        if args.proposal:
+        if args.proposal and "proposal" not in model.components["text"]:
             add_official_proposal(
                 recipe,
                 ranking=args.ranking,

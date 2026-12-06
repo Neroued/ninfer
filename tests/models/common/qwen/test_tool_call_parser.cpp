@@ -668,6 +668,27 @@ int test_free_tool_continuation() {
     return failures;
 }
 
+int test_qwen4_adjacent_calls() {
+    using namespace tool_decoder_test;
+    const auto contract = contract_from_definitions(
+        {tool_definition("first", Json::object()), tool_definition("second", Json::object())});
+    int failures = 0;
+    for (std::string_view delimiter : {"", "\n"}) {
+        const std::string before = "Answer with space ";
+        const auto bytes         = before + tool_call("first", {{"number", "12"}}) +
+                           std::string(delimiter) + tool_call("second", {{"quoted", "ok"}});
+        fi::ToolCallOutputDecoder decoder(contract, 64, false, fi::ChatProtocol::Qwen4);
+        std::string content;
+        for (const char& byte : bytes) content += feed(decoder, std::string_view(&byte, 1));
+        const auto result = finish(decoder);
+        failures += check(content + result.content == before && completed(result.tool_calls) == 2 &&
+                              result.tool_calls[0].arguments_json == R"({"number":12})" &&
+                              result.tool_calls[1].arguments_json == R"({"quoted":"ok"})",
+                          "Qwen4 incremental decoder lost content or adjacent calls");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -692,6 +713,7 @@ int main() {
     failures += test_incremental_valid_and_boolean();
     failures += test_incremental_fallback_preserves_bytes();
     failures += test_incremental_embedded_parameter_markup();
+    failures += test_qwen4_adjacent_calls();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

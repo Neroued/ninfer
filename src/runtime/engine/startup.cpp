@@ -2,12 +2,13 @@
 #include "runtime/engine/startup.inl"
 #include "models/qwen3_5/startup.h"
 #include "models/qwen3_5/measurement.h"
-#include "models/qwen4_exp/startup.h"
+#include "models/qwen4/startup.h"
 #include "models/glm5next/startup.h"
+#include "models/inkling2/startup.h"
 #include "runtime/engine/prepared_startup.inl"
 #if NINFER_ENABLE_DISTRIBUTED
 #    include "runtime/engine/distributed_startup.inl"
-#    include "models/qwen4_exp/parallel/startup.h"
+#    include "models/qwen4/parallel/startup.h"
 #    include "models/glm5next/parallel/startup.h"
 #endif
 
@@ -105,16 +106,23 @@ ConstructedModel construct_model(EngineOptions& options) {
             detail::build_prepared_local_model<models::glm5next::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
     }
-    case models::Architecture::Qwen4Exp: {
+    case models::Architecture::Inkling2: {
+        auto built =
+            detail::build_prepared_local_model<models::inkling2::Startup>(reader, options, start);
+        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+    }
+    case models::Architecture::Qwen4: {
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {
-            auto built = detail::build_distributed_model<models::qwen4_exp::ParallelStartup>(
+            if (options.ple_placement != PlePlacement::Auto)
+                throw std::invalid_argument("distributed Qwen4 requires Auto PLE placement");
+            auto built = detail::build_distributed_model<models::qwen4::ParallelStartup>(
                 reader, options, start);
             return {std::move(built.instance), std::move(built.load),
                     std::move(built.context_cost)};
         }
 #endif
-        auto built = detail::build_local_model<models::qwen4_exp::Startup>(reader, options, start);
+        auto built = detail::build_local_model<models::qwen4::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
     }
     case models::Architecture::Qwen3_5:

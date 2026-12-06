@@ -56,6 +56,48 @@ std::size_t largest(std::size_t low, std::size_t high, Predicate fits) {
     return low;
 }
 
+std::uint64_t token_capacity(const ContextCapacityReference& reference,
+                             const ContextPoolGeometry& geometry, std::size_t capacity) {
+    const auto usable = capacity / geometry.block_bytes * geometry.block_bytes;
+    // The aligned payload gives an upper bound on complete groups. Only the allocator
+    // decides how many blocks the combined demand actually occupies.
+    std::size_t payload = 0;
+    for (const auto& record : reference.records)
+        payload =
+            checked_add(payload, checked_mul(geometry.classes.at(record.record_class.index).stride,
+                                             record.count));
+    if (!payload || !reference.tokens_per_request || !reference.request_count)
+        throw std::invalid_argument("Context capacity estimate requires a nonempty reference");
+
+    std::vector<RecordRequest> demand;
+    demand.reserve(reference.records.size());
+    const auto packed = [&](std::size_t groups) {
+        demand.clear();
+        for (const auto& record : reference.records) {
+            auto count = checked_mul(groups, record.count);
+            while (count > UINT32_MAX) {
+                demand.push_back({record.record_class, UINT32_MAX});
+                count -= UINT32_MAX;
+            }
+            demand.push_back({record.record_class, static_cast<std::uint32_t>(count)});
+        }
+        return geometry.required_bytes(demand);
+    };
+    const auto groups =
+        largest(0, usable / payload, [&](std::size_t count) { return packed(count) <= usable; });
+    const auto used             = packed(groups);
+    using Wide                  = unsigned __int128;
+    const Wide tokens_per_group = Wide(reference.tokens_per_request) * reference.request_count;
+    Wide tokens                 = groups * tokens_per_group;
+    if (usable > used) {
+        // Interpolate between adjacent packed workloads. At zero groups this retains the
+        // fractional estimate for a rank that fits its startup sets but not a balanced group.
+        const auto next = packed(groups + 1);
+        tokens += tokens_per_group * (usable - used) / (next - used);
+    }
+    return static_cast<std::uint64_t>(std::min<Wide>(tokens, UINT64_MAX));
+}
+
 void validate_policy(const ContextCapacityPolicy& policy) {
     switch (policy.mode) {
     case ContextCapacityMode::Automatic:
@@ -91,13 +133,13 @@ struct CapacityOwner {
     for (const auto& set : plan.working_sets) {
         const auto required = geometry.required_bytes(set.records);
         if (required > available)
-            throw std::invalid_argument("Context rank " + std::to_string(rank) +
-                                        " cannot hold startup working set '" + set.name +
-                                        "': requires " + std::to_string(required) +
-                                        " backing bytes, available " + std::to_string(available));
+            throw ContextBudgetError("Context rank " + std::to_string(rank) +
+                                     " cannot hold startup working set '" + set.name +
+                                     "': requires " + std::to_string(required) +
+                                     " backing bytes, available " + std::to_string(available));
     }
-    throw std::invalid_argument("Context rank " + std::to_string(rank) +
-                                " capacity and directory metadata exceed the memory budget");
+    throw ContextBudgetError("Context rank " + std::to_string(rank) +
+                             " capacity and directory metadata exceed the memory budget");
 }
 
 } // namespace
@@ -142,16 +184,16 @@ resolve_group_context_capacity(const ContextCapacityPolicy& policy,
             insufficient(rank, offer.plan, geometry, std::min(selected, usable));
         if (!offer.shared_physical_memory &&
             offer.plan.fixed_host_bytes > offer.available_host_bytes)
-            throw std::invalid_argument("Context rank " + std::to_string(rank) +
-                                        " fixed Host resources exceed available RAM");
+            throw ContextBudgetError("Context rank " + std::to_string(rank) +
+                                     " fixed Host resources exceed available RAM");
         owners.push_back({offer, std::move(geometry), minimum, usable, selected});
         metadata_total = checked_add(metadata_total, owners.back().metadata(selected));
     }
     if (control_memory_owner) {
         const auto& control = owners[*control_memory_owner];
         if (metadata_total > control.metadata_capacity(control.selected))
-            throw std::invalid_argument("Context rank " + std::to_string(*control_memory_owner) +
-                                        " directory metadata exceeds its available memory");
+            throw ContextBudgetError("Context rank " + std::to_string(*control_memory_owner) +
+                                     " directory metadata exceeds its available memory");
     }
 
     if (policy.mode == ContextCapacityMode::Automatic) {
@@ -192,7 +234,12 @@ resolve_group_context_capacity(const ContextCapacityPolicy& policy,
     std::vector<ContextCapacityResolution> result;
     result.reserve(owners.size());
     for (std::size_t rank = 0; rank < owners.size(); ++rank) {
-        const auto& owner        = owners[rank];
+        const auto& owner     = owners[rank];
+        const auto& reference = owner.offer.plan.reference;
+        if (reference.tokens_per_request != offers.front().plan.reference.tokens_per_request ||
+            reference.request_count != offers.front().plan.reference.request_count)
+            throw std::invalid_argument(
+                "Context capacity estimate requires matching model references");
         const auto runtime_bytes = checked_add(owner.offer.plan.fixed_device_bytes, owner.selected);
         const auto control_bytes = control_memory_owner == rank ? metadata_total : 0;
         const auto device_control = owner.offer.shared_physical_memory ? control_bytes : 0;
@@ -208,7 +255,7 @@ resolve_group_context_capacity(const ContextCapacityPolicy& policy,
             .planned_slack_bytes   = owner.offer.available_bytes - runtime_bytes - device_control,
             .metadata_budget_bytes = owner.metadata(owner.selected),
             .control_reservation_bytes = control_bytes,
-            .reference                 = owner.offer.plan.reference,
+            .token_capacity_estimate   = token_capacity(reference, owner.geometry, owner.selected),
         });
     }
     return result;
@@ -218,21 +265,9 @@ std::uint64_t
 estimate_context_token_capacity(std::span<const ContextCapacityResolution> capacities) {
     if (capacities.empty())
         throw std::invalid_argument("Context capacity estimate requires rank capacities");
-    const auto& reference = capacities.front().reference;
-    std::uint64_t tokens  = UINT64_MAX;
-    for (const auto& capacity : capacities) {
-        const auto& local = capacity.reference;
-        if (!capacity.block_bytes || !local.device_bytes || !local.tokens_per_request ||
-            !local.request_count || local.tokens_per_request != reference.tokens_per_request ||
-            local.request_count != reference.request_count)
-            throw std::invalid_argument(
-                "Context capacity estimate requires matching model references");
-        const auto usable   = capacity.device_bytes / capacity.block_bytes * capacity.block_bytes;
-        const auto estimate = static_cast<unsigned __int128>(usable) * local.request_count *
-                              local.tokens_per_request / local.device_bytes;
-        if (estimate < tokens) tokens = static_cast<std::uint64_t>(estimate);
-    }
-    return tokens;
+    return std::ranges::min_element(capacities, {},
+                                    &ContextCapacityResolution::token_capacity_estimate)
+        ->token_capacity_estimate;
 }
 
 ContextCapacityResolution

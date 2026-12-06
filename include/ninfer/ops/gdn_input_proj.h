@@ -44,8 +44,9 @@ void gdn_input_proj_conv_update(const Tensor& x, const ProjectionWeights& weight
  * Logical shapes / supported domain:
  *   H=input rows, Q=query/key rows (2048 unless stated), V=value/z rows, C=2*Q+V.
  *   Single Q8-G32/FP16 weights use [12288,2048] (V=4096), [16384,2560] (V=6144), or
- *   on DGX Spark [8192,2560] (Q=1024,V=3072). FP8 row-scale and NVFP4 block-scale
- *   weights use [16384,5120] (V=6144). Paired Q4-G64/FP16 [4096,5120] and Q5-G64/FP16
+ *   on DGX Spark [8192,2560] (Q=1024,V=3072). FP8 row-scale weights use [12288,2048]
+ *   (V=4096, RTX 5090) or [16384,5120] (V=6144), and NVFP4 block-scale weights use
+ *   [16384,5120] (V=6144). Paired Q4-G64/FP16 [4096,5120] and Q5-G64/FP16
  *   [12288,5120] use V=6144. The logical row order is [q,k,v,z]. Q8 and paired weights
  *   use A16. Single-parent LinearPolicy permits A8 for FP8 or A4 for NVFP4.
  *
@@ -95,12 +96,12 @@ gdn_input_proj_conv_snapshot_workspace_capacity_bytes(const ProjectionProfile& w
  * Supported weights, tensor layouts, valid prefixes and output effects match snapshot above;
  * the record domain is B>=1, T=2..16, T*B fitting I32. conv_record is contiguous,
  * 16-byte-aligned BF16 [C,T,B].
- * Only its valid prefix is defined. It receives each newest projected history column.
- *
- * Query/key/value/z and valid record columns are bit-identical to snapshot from the same
- * initial history, represented inputs, physical T/B and activation permission. Records equal
- * the newest column of each corresponding snapshot. Source history is never modified.
- * The record's BF16 publication does not require rounding private convolution intermediates.
+ * Projection, four-tap causal depthwise convolution and SiLU approximate the mathematical
+ * computation specified above from the read-only source history and represented inputs.
+ * Only its valid prefix is defined. It receives each newest BF16 projected history column.
+ * Invalid query/key/value suffixes are exact BF16 +0.
+ * A zero-length row reads no history or selectors. The record's BF16 publication does not
+ * require rounding private convolution intermediates.
  *
  * All tensor operands are disjoint from one another, the weight parents and call-local scratch.
  * Materialized computation may write projection directly to conv_record. Workspace queries

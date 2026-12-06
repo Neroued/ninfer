@@ -1,6 +1,8 @@
 #include "core/buffer.h"
+#include "core/cyclic_kv_cache.h"
 #include "core/device.h"
 #include "core/linear_attention_state.h"
+#include "core/paged_kv_storage.h"
 
 #include <cuda_runtime.h>
 
@@ -19,15 +21,17 @@ struct PlannedState {
 
 PlannedState plan_state(std::uint32_t layers, std::int32_t conv_channels, std::int32_t conv_width,
                         std::int32_t value_heads, std::int32_t value_head_dim,
-                        std::int32_t key_head_dim, ninfer::DType conv_dtype = ninfer::DType::BF16) {
+                        std::int32_t key_head_dim, ninfer::DType conv_dtype = ninfer::DType::BF16,
+                        ninfer::DType recurrent_dtype = ninfer::DType::FP32) {
     ninfer::StateImageBuilder images;
-    auto layout = ninfer::plan_linear_attention_state(images, {.layers         = layers,
-                                                               .conv_channels  = conv_channels,
-                                                               .conv_width     = conv_width,
-                                                               .value_heads    = value_heads,
-                                                               .value_head_dim = value_head_dim,
-                                                               .key_head_dim   = key_head_dim,
-                                                               .conv_dtype     = conv_dtype});
+    auto layout = ninfer::plan_linear_attention_state(images, {.layers          = layers,
+                                                               .conv_channels   = conv_channels,
+                                                               .conv_width      = conv_width,
+                                                               .value_heads     = value_heads,
+                                                               .value_head_dim  = value_head_dim,
+                                                               .key_head_dim    = key_head_dim,
+                                                               .conv_dtype      = conv_dtype,
+                                                               .recurrent_dtype = recurrent_dtype});
     return {std::move(layout), images.finish()};
 }
 
@@ -191,6 +195,220 @@ int scattered_records(ninfer::DeviceContext& device) {
     failures += check_shape(fp32_state.recurrent_tensor(0, 0), {4, 3, 2, 1}, "FP32 recurrent");
     return failures;
 }
+
+int bf16_recurrent_case(ninfer::DeviceContext& device) {
+    int failures = 0;
+    if (std::string_view(ninfer::linear_state_dtype_name(ninfer::LinearStateDType::Float32)) !=
+            "fp32" ||
+        std::string_view(ninfer::linear_state_dtype_name(ninfer::LinearStateDType::BFloat16)) !=
+            "bf16" ||
+        ninfer::linear_state_dtype_from_option("fp32") != ninfer::LinearStateDType::Float32 ||
+        ninfer::linear_state_dtype_from_option("bf16") != ninfer::LinearStateDType::BFloat16 ||
+        ninfer::to_dtype(ninfer::LinearStateDType::Float32) != ninfer::DType::FP32 ||
+        ninfer::to_dtype(ninfer::LinearStateDType::BFloat16) != ninfer::DType::BF16) {
+        failures += fail("linear state dtype helpers mismatch");
+    }
+    bool rejected = false;
+    try {
+        (void)ninfer::linear_state_dtype_from_option("fp16");
+    } catch (const std::exception&) { rejected = true; }
+    if (!rejected) failures += fail("invalid linear state dtype option was accepted");
+
+    rejected = false;
+    try {
+        (void)plan_state(2, 128, 3, 4, 128, 128, ninfer::DType::BF16, ninfer::DType::FP16);
+    } catch (const std::exception&) { rejected = true; }
+    if (!rejected) failures += fail("FP16 recurrent state dtype was accepted");
+
+    auto fp32 = plan_state(3, 1024, 3, 8, 128, 128, ninfer::DType::BF16, ninfer::DType::FP32);
+    auto bf16 = plan_state(3, 1024, 3, 8, 128, 128, ninfer::DType::BF16, ninfer::DType::BF16);
+
+    ninfer::DeviceBuffer fp32_backing(device.device(), fp32.images.image_bytes);
+    ninfer::StateImageStorage fp32_images(fp32_backing.span(), fp32.images);
+    ninfer::LinearAttentionStateView fp32_state(fp32_images, fp32.layout);
+
+    ninfer::DeviceBuffer backing(device.device(), 2 * bf16.images.image_bytes);
+    ninfer::StateImageStorage images(backing.span(), bf16.images);
+    ninfer::LinearAttentionStateView state(images, bf16.layout);
+
+    const auto fp32_all = fp32_state.all_layers_view();
+    const auto bf16_all = state.all_layers_view();
+    failures += expect_size(bf16_all.recurrent.field.tensor.region.bytes,
+                            fp32_all.recurrent.field.tensor.region.bytes / 2,
+                            "bf16 recurrent layer bytes");
+    failures += expect_size(bf16_all.conv.field.tensor.region.bytes,
+                            fp32_all.conv.field.tensor.region.bytes, "conv layer bytes unchanged");
+    if (bf16_all.recurrent.field.layer_stride % 256 != 0)
+        failures += fail("bf16 recurrent layer stride not 256-byte aligned");
+    if (bf16_all.spec.recurrent_dtype != ninfer::DType::BF16)
+        failures += fail("all_layers_view lost BF16 recurrent_dtype");
+    const std::int64_t dst_offset = static_cast<std::int64_t>(bf16.images.image_bytes);
+    images.clear(0, device.execution_view());
+    images.clear(dst_offset, device.execution_view());
+    for (std::uint32_t layer = 0; layer < 3; ++layer) {
+        const auto rec = state.recurrent_tensor(layer, 0);
+        if (rec.dtype != ninfer::DType::BF16) failures += fail("expected BF16 recurrent tensor");
+        failures += expect_size(rec.bytes(), 128ULL * 128 * 8 * 2, "bf16 recurrent tensor bytes");
+        CUDA_CHECK(cudaMemsetAsync(rec.data, int(0x31 + layer), rec.bytes(), device.stream()));
+    }
+    images.copy(0, dst_offset, device.execution_view());
+    device.synchronize();
+    for (std::uint32_t layer = 0; layer < 3; ++layer) {
+        failures += expect_device_byte(state.recurrent_tensor(layer, dst_offset),
+                                       static_cast<unsigned char>(0x31 + layer),
+                                       "copied bf16 recurrent");
+    }
+    return failures;
+}
+
+int kv_cache_fp8_d128_case(ninfer::DeviceContext& device) {
+    int failures = 0;
+
+    // 1) Paged KV storage layout: D=128 Fp8E4m3fnGroup128Ue8m0 allowed, others (e.g. INT8 D=128) rejected.
+    const auto paged_fp8 =
+        ninfer::paged_kv_storage_layout(ninfer::KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, 128);
+    if (paged_fp8.head_dim != 128 || paged_fp8.key.data_dtype != ninfer::DType::FP8_E4M3FN ||
+        paged_fp8.key.data_leading_extent != 128 || paged_fp8.key.scale_dtype != ninfer::DType::U8 ||
+        paged_fp8.key.scale_leading_extent != 1 ||
+        paged_fp8.value.data_dtype != ninfer::DType::FP8_E4M3FN ||
+        paged_fp8.value.data_leading_extent != 128 ||
+        paged_fp8.value.scale_dtype != ninfer::DType::U8 ||
+        paged_fp8.value.scale_leading_extent != 1 || paged_fp8.planes_per_layer() != 4 ||
+        paged_fp8.physical_bytes_per_token_head() != 258) {
+        failures += fail("paged D128 FP8 layout mismatch");
+    }
+    bool rejected = false;
+    try {
+        (void)ninfer::paged_kv_storage_layout(ninfer::KvCacheStorage::Int8Group64, 128);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected) failures += fail("paged D128 INT8 should be rejected");
+
+    // 2) Cyclic KV storage: BF16 default + FP8 (capacity=1024, Hkv=8, D=128) + invalid rejections.
+    ninfer::StateImageBuilder bf16_builder;
+    const auto bf16_layout = ninfer::plan_cyclic_kv_cache(bf16_builder, 2, 1024, 8, 128);
+    const auto bf16_image  = bf16_builder.finish();
+    if (bf16_layout.storage != ninfer::KvCacheStorage::BFloat16 || bf16_layout.has_scales()) {
+        failures += fail("default cyclic KV layout must be BFloat16 without scales");
+    }
+    ninfer::DeviceBuffer bf16_buf(device.device(), bf16_image.image_bytes);
+    ninfer::StateImageStorage bf16_store(bf16_buf.span(), bf16_image);
+    ninfer::CyclicKVCacheView bf16_view(bf16_store, bf16_layout);
+    if (bf16_view.storage() != ninfer::KvCacheStorage::BFloat16 || bf16_view.capacity() != 1024) {
+        failures += fail("BF16 cyclic view metadata mismatch");
+    }
+
+    ninfer::StateImageBuilder fp8_builder;
+    const auto fp8_layout = ninfer::plan_cyclic_kv_cache(
+        fp8_builder, 2, 1024, 8, 128, ninfer::KvCacheStorage::Fp8E4m3fnGroup128Ue8m0);
+    const auto fp8_image = fp8_builder.finish();
+    if (fp8_layout.storage != ninfer::KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
+        !fp8_layout.has_scales() || fp8_layout.padded_capacity != 1024) {
+        failures += fail("FP8 cyclic KV layout metadata mismatch");
+    }
+    ninfer::DeviceBuffer fp8_buf(device.device(), 2 * fp8_image.image_bytes);
+    ninfer::StateImageStorage fp8_store(fp8_buf.span(), fp8_image);
+    ninfer::CyclicKVCacheView fp8_view(fp8_store, fp8_layout);
+    if (fp8_view.storage() != ninfer::KvCacheStorage::Fp8E4m3fnGroup128Ue8m0) {
+        failures += fail("FP8 cyclic view storage mismatch");
+    }
+    const std::int64_t dst_off = static_cast<std::int64_t>(fp8_image.image_bytes);
+    fp8_store.clear(0, device.execution_view());
+    fp8_store.clear(dst_off, device.execution_view());
+    CUDA_CHECK(cudaMemsetAsync(fp8_store.tensor(fp8_layout.k, 0, 1).data, 0x2a,
+                               fp8_store.tensor(fp8_layout.k, 0, 1).bytes(), device.stream()));
+    CUDA_CHECK(cudaMemsetAsync(fp8_store.tensor(fp8_layout.v, 0, 1).data, 0x3b,
+                               fp8_store.tensor(fp8_layout.v, 0, 1).bytes(), device.stream()));
+    CUDA_CHECK(cudaMemsetAsync(fp8_store.tensor(fp8_layout.k_scales, 0, 1).data, 0x7f,
+                               fp8_store.tensor(fp8_layout.k_scales, 0, 1).bytes(),
+                               device.stream()));
+    CUDA_CHECK(cudaMemsetAsync(fp8_store.tensor(fp8_layout.v_scales, 0, 1).data, 0x80,
+                               fp8_store.tensor(fp8_layout.v_scales, 0, 1).bytes(),
+                               device.stream()));
+    fp8_store.copy_group(fp8_layout.group, 0, dst_off, device.execution_view());
+    device.synchronize();
+    failures += expect_device_byte(fp8_store.tensor(fp8_layout.k, dst_off, 1), 0x2a, "fp8 cyclic k");
+    failures += expect_device_byte(fp8_store.tensor(fp8_layout.v, dst_off, 1), 0x3b, "fp8 cyclic v");
+    failures += expect_device_byte(fp8_store.tensor(fp8_layout.k_scales, dst_off, 1), 0x7f,
+                                   "fp8 cyclic k_scales");
+    failures += expect_device_byte(fp8_store.tensor(fp8_layout.v_scales, dst_off, 1), 0x80,
+                                   "fp8 cyclic v_scales");
+
+    ninfer::DeviceBuffer offsets_buf(device.device(), sizeof(std::int64_t));
+    ninfer::Tensor offsets(offsets_buf.span(), ninfer::DType::I64, {1});
+    const auto layer_view = fp8_view.layer_view(1, offsets);
+    const ninfer::ConstCyclicKVCacheLayerView const_view(layer_view);
+    if (const_view.device() != device.device() ||
+        const_view.storage != ninfer::KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
+        const_view.k.field.tensor.dtype != ninfer::DType::FP8_E4M3FN ||
+        const_view.v.field.tensor.dtype != ninfer::DType::FP8_E4M3FN ||
+        const_view.k_scales.field.tensor.dtype != ninfer::DType::U8 ||
+        const_view.v_scales.field.tensor.dtype != ninfer::DType::U8 ||
+        const_view.k_scales.records.byte_offsets.data != offsets.data ||
+        const_view.v_scales.records.byte_offsets.data != offsets.data) {
+        failures += fail("FP8 cyclic layer_view binding mismatch");
+    }
+
+    rejected = false;
+    try {
+        ninfer::StateImageBuilder bad;
+        (void)ninfer::plan_cyclic_kv_cache(bad, 1, 1024, 8, 64,
+                                           ninfer::KvCacheStorage::Fp8E4m3fnGroup128Ue8m0);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected) failures += fail("FP8 cyclic KV with head_dim=64 should be rejected");
+
+    rejected = false;
+    try {
+        ninfer::StateImageBuilder bad;
+        (void)ninfer::plan_cyclic_kv_cache(bad, 1, 1024, 8, 384,
+                                           ninfer::KvCacheStorage::Fp8E4m3fnGroup128Ue8m0);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected) failures += fail("FP8 cyclic KV with head_dim=384 should match paged rejection");
+
+    {
+        ninfer::StateImageBuilder d256_builder;
+        const auto d256_layout = ninfer::plan_cyclic_kv_cache(
+            d256_builder, 1, 1024, 8, 256, ninfer::KvCacheStorage::Fp8E4m3fnGroup128Ue8m0);
+        const auto d256_image = d256_builder.finish();
+        if (d256_image.fields[d256_layout.k_scales.index].tensor.shape[0] != 2 ||
+            d256_image.fields[d256_layout.v_scales.index].tensor.shape[0] != 2) {
+            failures += fail("FP8 cyclic KV head_dim=256 scale extent mismatch");
+        }
+    }
+
+    rejected = false;
+    try {
+        ninfer::StateImageBuilder bad;
+        (void)ninfer::plan_cyclic_kv_cache(bad, 1, 1024, 8, 128,
+                                           ninfer::KvCacheStorage::Nvfp4Group16);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected) failures += fail("NVFP4 cyclic KV should be rejected");
+
+    rejected = false;
+    try {
+        auto bad_bf16    = bf16_view.layer_view(0, offsets);
+        bad_bf16.k_scales = layer_view.k_scales;
+        (void)bad_bf16.device();
+    } catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected) failures += fail("BF16 cyclic KV carrying scale fields should be rejected");
+
+    rejected = false;
+    try {
+        auto bad_fp8     = layer_view;
+        bad_fp8.k_scales = {};
+        (void)bad_fp8.device();
+    } catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected) failures += fail("FP8 cyclic KV missing scale fields should be rejected");
+
+    rejected = false;
+    try {
+        auto bad_storage    = layer_view;
+        bad_storage.storage = ninfer::KvCacheStorage::Int8Group64;
+        (void)bad_storage.device();
+    } catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected) failures += fail("Unsupported cyclic KV storage enum should be rejected");
+
+    return failures;
+}
 } // namespace
 
 int main() {
@@ -201,8 +419,9 @@ int main() {
             return 77;
         CUDA_CHECK(error);
         ninfer::DeviceContext device(0);
-        const auto failures =
-            mixed_image_case(device) + recurrent_image_case(device) + scattered_records(device);
+        const auto failures = mixed_image_case(device) + recurrent_image_case(device) +
+                              scattered_records(device) + bf16_recurrent_case(device) +
+                              kv_cache_fp8_d128_case(device);
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

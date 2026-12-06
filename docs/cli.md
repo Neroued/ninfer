@@ -94,7 +94,7 @@ printf '%s\n' '{"type":"object","properties":{"answer":{"type":"integer"}},"requ
 ```
 
 GBNF supports recursive rules, Unicode character classes and repetition. All constraint modes work with
-ordinary decoding, MTP, DFlash and DFlash2. Thinking may precede the constrained answer; an output
+ordinary decoding, MTP, DFlash, DFlash2 and DSpark. Thinking may precede the constrained answer; an output
 limit or cancellation can leave it incomplete. JSON modes can accompany tools supplied in messages:
 the answer is either JSON or a tool-call sequence. GBNF, choice and regex require no active tools.
 Constraints reject custom stops and `--raw-output`. JSON permits whitespace and emits declared
@@ -104,25 +104,29 @@ to it automatically. See the [supported schema subset](../src/text/json_schema.c
 ## Thinking and sampling
 
 Omitted thinking, effort and history-preservation settings use the selected template's defaults.
-The maintained templates and GLM frontend have these behaviors:
+The maintained templates and model frontends have these behaviors:
 
 | Model/template | Thinking | Reasoning effort |
 |---|---|---|
 | Qwen3.6 Dense/MoE | On by default; can be disabled | No effort-specific prompt in the maintained template |
 | Qwen3.8-27B | On by default; can be disabled | `low`, `medium`, `xhigh` (default) |
 | Qwen3.8-Flash-Next | On by default; can be disabled | `low`, `medium`, `xhigh` (default); `minimal` maps to low, `high`/`max` to xhigh |
+| Qwen4-35B-A3B | On by default; can be disabled | `off`, `low`, `high` (default), `xhigh`; `none` maps to `off`, `minimal` to `low`, `medium` to `high`, `max` to `xhigh` |
 | GLM-5.3-Flash | Always enabled | `low`, `high`, `max`; default comes from the artifact template |
+| Inkling-2-Mini | On by default; can be disabled | `none` (0.0), `minimal` (0.1), `low` (0.2), `medium` (0.7), `high` (0.9, default), `xhigh`/`max` (0.99); HTTP kwargs also accept numeric `[0.0, 0.99]` |
 
-For Qwen, `--no-thinking` or `--reasoning-effort none` disables thinking. GLM rejects that choice.
+For Qwen and Inkling-2-Mini, `--no-thinking` or `--reasoning-effort none` disables thinking. GLM rejects that choice.
 `--temperature 0` selects greedy sampling independently of thinking. `--preserve-thinking` keeps
 closed-turn reasoning when the template supports it; the GLM frontend maps this to `clear_thinking=false`.
-Qwen3.8 maintained templates retain it by default; Qwen3.6 omits it by default.
+Qwen3.8 maintained templates and Inkling-2-Mini retain it by default; Qwen3.6 omits it by default.
 A custom `--chat-template` can change template defaults.
 
 `--thinking-budget N` caps accepted model-origin thinking tokens. At the boundary, a natural thinking
 close, stop, cancellation or total output/context limit takes precedence. Otherwise the Engine
 commits the model's closing suffix and continues generation. Qwen uses its early-close guidance
-plus `</think>`; GLM uses `</think>` without the Qwen guidance. The budget cannot be paired with an
+plus `</think>`; GLM uses `</think>` without the Qwen guidance; Inkling-2-Mini closes the thinking
+block with `<|end_message|><|message_model|><|content_text|>` (or
+`<|end_message|><|message_model|>` when a tool call is required). The budget cannot be paired with an
 explicitly disabled CLI thinking mode.
 
 `--max-tokens` counts every committed generated token, including internally inserted control tokens.
@@ -189,7 +193,8 @@ current directory:
 
 Supported roles are `system`, `developer`, `user`, `assistant`, and `tool`.
 The model frontend formats these roles while preserving message order. Qwen maintains system/developer
-positions; GLM renders developer turns as system turns at the same positions.
+positions; GLM and Inkling-2-Mini render developer turns as system turns at the same positions.
+Inkling-2-Mini supports image media only (in user and tool messages) and rejects video inputs.
 
 Message content may be a string or an ordered array containing:
 
@@ -214,7 +219,8 @@ Select a backend at startup; its weights must be present in the artifact:
 |---|---|---|
 | `mtp` | All supported models with MTP weights | 1..5 |
 | `dflash` | Qwen3.6-35B-A3B with DFlash companion weights | 1..15 |
-| `dflash2` | Qwen3.8-27B or GLM-5.3-Flash with DFlash2 companion weights | 1..15 |
+| `dflash2` | Qwen4-35B-A3B, Qwen3.8-27B, or GLM-5.3-Flash with DFlash2 companion weights | 1..15 |
+| `dspark` | Inkling-2-Mini with DSpark weights | 1..7 (default 7) |
 
 ```bash
 ./build/rtx5090-release/apps/ninfer models/qwen3_6_35b_a3b.ninfer \
@@ -224,13 +230,24 @@ Select a backend at startup; its weights must be present in the artifact:
 
 `--proposal-head full` uses the artifact's full head in its stored representation;
 `optimized` selects additional conversion-time weights.
-Qwen3.5-family optimized heads use a selected vocabulary. Flash Next and GLM use an additional
-full-vocabulary Q4 A16 head, keeping the main head unchanged. The artifact must contain the selected
+Qwen3.5-family optimized heads use a selected vocabulary. Qwen4 (Qwen4-35B-A3B and Flash Next)
+and GLM use an additional full-vocabulary Q4 A16 head, keeping the main head unchanged. Inkling-2-Mini DSpark uses
+`--proposal-head full`. The artifact must contain the selected
 head. Only one backend is active per Engine; `--spec none` disables speculation.
+
+`--spec-length-policy default|adaptive|fixed` selects how the draft window is used. The CLI
+defaults to `fixed` to skip startup calibration for a single request. Pass
+`--spec-length-policy adaptive` for long or mixed-entropy generations to let the Engine
+shorten or bypass verification within the configured window. `ninfer-serve` defaults to `adaptive`.
 
 All supported backends can follow multimodal prefill with `--vision`. They accelerate generated-text
 decode; Vision encoding and prefill remain eager. `--no-cuda-graph` selects eager decode.
 Draft count is a workload choice: more proposals add compute and help only when enough are accepted.
+
+The speculative summary includes the length policy, bypass steps (a draft grant was available),
+and fallback steps (no draft grant). It prints `proposed tokens` when narrowing leaves fewer
+`drafted tokens` for verification. `tokens / step` is one plus accepted drafts per decode step,
+including bypass and fallback. `acceptance length` is one plus accepted drafts per verification round.
 
 ## Common options
 
@@ -255,12 +272,17 @@ and rendered prompt mode. The current official models use:
 | Qwen3.8-27B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 | Qwen3.6-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `1.5` |
 | Qwen3.6-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
+| Qwen4-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
+| Qwen4-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 
-Frequency penalty is `0` in these Qwen3.5-family presets. Task-specific profiles such as Qwen's
-precise-coding profile use explicit sampling overrides.
+Frequency penalty is `0` in these Qwen3.5 and Qwen4 presets. Qwen4 reads its thinking preset from
+the artifact's `generation_config.json` and automatically switches to the non-thinking preset when
+thinking is disabled (`--no-thinking` or `--reasoning-effort none`). Task-specific profiles such as
+Qwen's precise-coding profile use explicit sampling overrides.
 
-Flash Next and GLM read their sampling defaults from the artifact's `generation_config.json`.
-Explicit sampling flags override these values; GLM retains its thinking-only prompt mode.
+Flash Next (legacy Qwen4 protocol), GLM and Inkling-2-Mini read their sampling defaults from the
+artifact's `generation_config.json`. Explicit sampling flags override these values; GLM retains its
+thinking-only prompt mode.
 
 Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions. Use
 `--raw-output` to expose the frontend's raw output stream and `--print-token-ids` to include
@@ -295,7 +317,10 @@ NINFER_VRAM_BUDGET_MIB=16384 ./build/rtx5090-release/apps/ninfer out/qwen3_6_35b
 Flash Next's conversion recipe needs approximately 63.3 GiB of Host Main-expert backing on this
 path, plus other runtime/system memory. Its NF4 PLE rows are read from the artifact on disk.
 On one Spark, experts are GPU resident and PLE remains disk-backed; on two Sparks, the PLE table is
-sharded across Device memory. These placements are selected by the model deployment.
+sharded across Device memory. Qwen4-35B-A3B keeps all Text, Vision, MTP, and proposal weights
+resident in RTX 5090 VRAM (~20.5 GiB total) without MoE expert offload, and places its 10.7 GiB NF4
+PLE table in Host RAM by default (`--ple-placement auto`, with `host` or `disk` overrides). These
+placements are selected by the model deployment.
 
 The default prefill chunk is listed in [startup configuration](startup-configuration.md#model-and-execution).
 Use a positive multiple of 128 to choose it explicitly. The Host context-cache budget is separate

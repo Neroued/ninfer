@@ -4,7 +4,7 @@
 #include "core/nvtx.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/workspace.h"
-#include "ninfer/ops/argmax.h"
+#include "models/common/vocabulary.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/linear_split.h"
 #include "ninfer/ops/linear_pair.h"
@@ -18,6 +18,7 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
@@ -46,7 +47,8 @@ const MtpParameters& require_mtp(const Parameters& parameters) {
     return *parameters.mtp;
 }
 
-std::int32_t validate_inputs(MtpExecutionView state, const MtpInputs& inputs) {
+std::int32_t validate_inputs(MtpExecutionView state, const MtpInputs& inputs,
+                             const ops::RaggedSequenceView* ragged = nullptr) {
     const auto& config = state.parameters.profile->config.text;
     const auto width   = inputs.ids.ne[0];
     const auto batch   = inputs.ids.ne[1];
@@ -60,8 +62,11 @@ std::int32_t validate_inputs(MtpExecutionView state, const MtpInputs& inputs) {
     require_tensor(inputs.conditioning, DType::BF16, {hidden, width, batch}, device,
                    "conditioning");
     require_tensor(inputs.cache_positions, DType::I32, {width, batch}, device, "cache positions");
-    require_tensor(inputs.valid_columns, DType::I32, {batch}, device, "valid columns");
-    require_tensor(inputs.kv_table_rows, DType::I32, {batch}, device, "KV table rows");
+    if (ragged && (batch != 1 || width != ragged->total_tokens() || !ragged->num_seqs()))
+        throw std::invalid_argument("MTP: invalid packed history geometry");
+    const auto rows = ragged ? ragged->num_seqs() : batch;
+    require_tensor(inputs.valid_columns, DType::I32, {rows}, device, "valid columns");
+    require_tensor(inputs.kv_table_rows, DType::I32, {rows}, device, "KV table rows");
     const auto axes = inputs.rope_positions.ne[1];
     if (axes != 1 && axes != 3) {
         throw std::invalid_argument("MTP: RoPE positions require one or three axes");
@@ -99,6 +104,28 @@ workspace::MtpStemRoots mtp_stem(MtpExecutionView state, const MtpInputs& inputs
     ops::rmsnorm(roots.residual, parameters.input_norm, config.rms_norm_eps, true,
                  roots.attention_hidden, state.execution);
     return roots;
+}
+
+CausalAttentionReadout
+mtp_attention_readout(MtpExecutionView state, const MtpInputs& inputs,
+                      const workspace::MtpAttentionProjectionRoots& projection,
+                      const workspace::MtpAttentionResultRoots& result) {
+    const auto& attention = *state.parameters.profile->config.text.attention;
+    const auto width = inputs.ids.ne[0], batch = inputs.ids.ne[1];
+    const auto head_dim = dimension(attention.head_dim);
+    const auto heads    = dimension(attention.num_attention_heads);
+    const auto kv_heads = dimension(attention.num_key_value_heads);
+    return {result.normalized_query.view({head_dim, heads, width, batch}),
+            result.normalized_key.view({head_dim, kv_heads, width, batch}),
+            projection.value.view({head_dim, kv_heads, width, batch}),
+            inputs.cache_positions,
+            inputs.valid_columns,
+            inputs.kv_table_rows,
+            result.attention.view({head_dim, heads, width, batch}),
+            state.cache,
+            {head_dim, heads, kv_heads},
+            static_cast<float>(1.0 / std::sqrt(double(attention.head_dim))),
+            {}};
 }
 
 } // namespace
@@ -169,8 +196,8 @@ void mtp_kv_projection(const Tensor& hidden, const MtpProjectionParameters& para
     mtp_projection(hidden, parameters, config, query, gate, key, value, workspace, execution);
 }
 
-void mtp_forward(MtpExecutionView state, const MtpInputs& inputs,
-                 ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden) {
+void mtp_forward(MtpExecutionView state, const MtpInputs& inputs, ops::ContextBucket bucket,
+                 Tensor& hidden, const CausalAttentionSubmit& submit) {
     const auto& parameters = require_mtp(state.parameters);
     const auto& config     = state.parameters.profile->config.text;
     const auto columns     = validate_inputs(state, inputs);
@@ -183,10 +210,7 @@ void mtp_forward(MtpExecutionView state, const MtpInputs& inputs,
     auto scope            = state.workspace.scope();
     auto stem             = mtp_stem(state, inputs, columns);
     const auto& attention = *config.attention;
-    const ops::AttentionHeadGeometry geometry{dimension(attention.head_dim),
-                                              dimension(attention.num_attention_heads),
-                                              dimension(attention.num_key_value_heads)};
-    auto projection = workspace::mtp_attention_projection(state.workspace, config, columns);
+    auto projection       = workspace::mtp_attention_projection(state.workspace, config, columns);
     mtp_projection(stem.attention_hidden, parameters.projection, attention, projection.query,
                    projection.gate, projection.key, projection.value, state.workspace,
                    state.execution);
@@ -206,14 +230,11 @@ void mtp_forward(MtpExecutionView state, const MtpInputs& inputs,
     text_rope(inputs.rope_positions, *config.rope_parameters, normalized_query, normalized_key,
               state.execution);
 
-    Tensor attention_output = result.attention.view({head_dim, heads, width, batch});
-    ops::causal_softmax_attention(
-        normalized_query.view({head_dim, heads, width, batch}),
-        normalized_key.view({head_dim, kv_heads, width, batch}),
-        projection.value.view({head_dim, kv_heads, width, batch}), inputs.cache_positions,
-        inputs.valid_columns, inputs.kv_table_rows, geometry,
-        static_cast<float>(1.0 / std::sqrt(static_cast<double>(attention.head_dim))), state.cache,
-        envelope, state.workspace, attention_output, state.execution);
+    auto readout = mtp_attention_readout(state, inputs, projection, result);
+    if (submit)
+        readout.submit(state.workspace, state.execution, submit);
+    else
+        readout.execute(bucket, state.workspace, state.execution);
     Tensor gated_attention = result.attention;
     ops::sigmoid_mul(projection.gate, gated_attention, state.execution);
 
@@ -240,20 +261,28 @@ void mtp_forward(MtpExecutionView state, const MtpInputs& inputs,
                  state.execution);
 }
 
-void mtp_history(MtpExecutionView state, const MtpInputs& inputs,
-                 ops::KVCacheAppendPrefixExecutionEnvelope envelope) {
+void bind_mtp_attention_readout(MtpExecutionView state, const MtpInputs& inputs,
+                                const CausalAttentionSubmit& submit) {
+    const auto& config = state.parameters.profile->config.text;
+    const auto columns = validate_inputs(state, inputs);
+    auto scope         = state.workspace.scope();
+    (void)workspace::mtp_stem(state.workspace, config, columns, inputs.input_embeddings == nullptr);
+    const auto projection = workspace::mtp_attention_projection(state.workspace, config, columns);
+    const auto result     = workspace::mtp_attention_results(state.workspace, config, columns);
+    auto readout          = mtp_attention_readout(state, inputs, projection, result);
+    readout.submit(state.workspace, state.execution, submit);
+}
+
+namespace {
+
+std::pair<Tensor, Tensor> project_history(MtpExecutionView state, const MtpInputs& inputs,
+                                          int columns) {
     const auto& parameters = require_mtp(state.parameters);
     const auto& config     = state.parameters.profile->config.text;
-    const auto columns     = validate_inputs(state, inputs);
     const auto& attention  = *config.attention;
     const auto head_dim    = dimension(attention.head_dim);
     const auto kv_heads    = dimension(attention.num_key_value_heads);
-    const auto width       = inputs.ids.ne[0];
-    const auto batch       = inputs.ids.ne[1];
-    nvtx::ScopedRange range(nvtx::Name::PrefillMtpChunk, nvtx::Category::Mtp,
-                            static_cast<std::uint64_t>(columns));
-    auto scope   = state.workspace.scope();
-    auto stem    = mtp_stem(state, inputs, columns);
+    auto stem              = mtp_stem(state, inputs, columns);
     Tensor key   = state.workspace.alloc(DType::BF16, {dimension(attention.key_width()), columns});
     Tensor value = state.workspace.alloc(DType::BF16, {dimension(attention.key_width()), columns});
     mtp_kv_projection(stem.attention_hidden, parameters.projection, attention, key, value,
@@ -262,13 +291,38 @@ void mtp_history(MtpExecutionView state, const MtpInputs& inputs,
     ops::rmsnorm(key.view({head_dim, kv_heads, columns}), parameters.key_norm, config.rms_norm_eps,
                  true, normalized_key, state.execution);
     text_rope(inputs.rope_positions, *config.rope_parameters, normalized_key, state.execution);
-    ops::kv_cache_append_prefix(normalized_key.view({head_dim, kv_heads, width, batch}),
-                                value.view({head_dim, kv_heads, width, batch}),
+    return {normalized_key, value.view({head_dim, kv_heads, columns})};
+}
+
+} // namespace
+
+void mtp_history(MtpExecutionView state, const MtpInputs& inputs,
+                 ops::KVCacheAppendPrefixExecutionEnvelope envelope) {
+    const auto columns = validate_inputs(state, inputs);
+    const auto width = inputs.ids.ne[0], batch = inputs.ids.ne[1];
+    nvtx::ScopedRange range(nvtx::Name::PrefillMtpChunk, nvtx::Category::Mtp,
+                            static_cast<std::uint64_t>(columns));
+    auto scope              = state.workspace.scope();
+    const auto [key, value] = project_history(state, inputs, columns);
+    ops::kv_cache_append_prefix(key.view({key.ne[0], key.ne[1], width, batch}),
+                                value.view({value.ne[0], value.ne[1], width, batch}),
                                 inputs.cache_positions, inputs.valid_columns, inputs.kv_table_rows,
                                 envelope, state.cache, state.execution);
 }
 
-void mtp_propose(MtpExecutionView state, const Tensor& hidden, Tensor& full_logits, Tensor& ids) {
+void mtp_history(MtpExecutionView state, const MtpInputs& inputs,
+                 const ops::RaggedSequenceView& ragged) {
+    const auto columns = validate_inputs(state, inputs, &ragged);
+    nvtx::ScopedRange range(nvtx::Name::PrefillMtpChunk, nvtx::Category::Mtp,
+                            static_cast<std::uint64_t>(columns));
+    auto scope              = state.workspace.scope();
+    const auto [key, value] = project_history(state, inputs, columns);
+    ops::kv_cache_append(key, value, ragged, inputs.cache_positions.view({columns}),
+                         inputs.kv_table_rows, state.cache, state.execution);
+}
+
+void mtp_propose(MtpExecutionView state, const Tensor& hidden, Tensor& full_logits, Tensor& ids,
+                 Tensor& confidences) {
     const auto& parameters = require_mtp(state.parameters);
     const auto& config     = state.parameters.profile->config.text;
     const auto columns     = hidden.ne[1];
@@ -285,8 +339,9 @@ void mtp_propose(MtpExecutionView state, const Tensor& hidden, Tensor& full_logi
                        state.execution.device(), "proposal logits");
         ops::linear(hidden, parameters.output_head.weight, full_logits,
                     parameters.output_head.policy, state.workspace, state.execution);
-        ops::argmax(full_logits, ids, dimension(state.parameters.profile->public_tokens),
-                    state.execution);
+        Vocabulary{0, state.parameters.profile->public_tokens, state.workspace, state.execution}
+            .propose_greedy(full_logits.view({full_logits.ne[0], 1, columns}), {}, ids,
+                            confidences);
         return;
     case ProposalHead::Optimized: {
         if (!state.parameters.proposal) {
@@ -297,9 +352,9 @@ void mtp_propose(MtpExecutionView state, const Tensor& hidden, Tensor& full_logi
         Tensor logits        = state.workspace.alloc(DType::BF16, {rows, columns});
         ops::linear(hidden, proposal.head.weight, logits, proposal.head.policy, state.workspace,
                     state.execution);
-        ops::argmax(logits, ids,
-                    proposal.token_ids ? rows : dimension(state.parameters.profile->public_tokens),
-                    state.execution);
+        Vocabulary{0, proposal.token_ids ? proposal.rows : state.parameters.profile->public_tokens,
+                   state.workspace, state.execution}
+            .propose_greedy(logits.view({rows, 1, columns}), {}, ids, confidences);
         if (proposal.token_ids) {
             ops::remap_ids_inplace(ids, static_cast<const std::int32_t*>(proposal.token_ids->data),
                                    rows, state.execution);

@@ -29,7 +29,7 @@ std::vector<Case> projection_cases(Profile p) {
     else if (p.input_rows == 5120)
         boundaries(outputs, {1, 8, 16, 64, 128, 1024, 2048, 4096});
     else
-        boundaries(outputs, {127, 1024, 2048, 4096});
+        boundaries(outputs, {1, 6, 16, 127, 1024, 2048, 4096});
     outputs.push_back({8192});
     unique(outputs);
     // The paired representation is independently checked at every production route. Related

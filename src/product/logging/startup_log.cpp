@@ -1,4 +1,5 @@
 #include "product/logging/startup_log.h"
+#include "product/logging/configuration.h"
 
 #include "core/startup.h"
 #include "product/logging/logging.h"
@@ -80,6 +81,9 @@ PhasePresentation phase_presentation(StartupPhase phase) noexcept {
                 false};
     case StartupPhase::RuntimeRelease:
         return {"releasing runtime", "runtime released", PhaseVisibility::Debug, false, false};
+    case StartupPhase::SpeculativeCalibration:
+        return {"calibrating speculative execution", "speculative execution calibrated",
+                PhaseVisibility::Info, true, false};
     case StartupPhase::EngineFinalize:
         return {"finalizing engine", "engine finalized", PhaseVisibility::Debug, false, false};
     }
@@ -347,6 +351,7 @@ void StartupLogRenderer::engine_ready(const LoadSummary& load) {
     impl_->logger->info("engine ready | {} | total {} | weights {} | CUDA sync {}",
                         format_pretty_text(load.model_name), format_pretty_duration(total_seconds),
                         format_pretty_bytes(load.host_to_device_bytes), load.cuda_sync_mode);
+    log_ple_placement(*impl_->logger, load);
     impl_->logger->debug(
         "load detail | architecture {} | artifact read {} | H2D {} | staging peak {} | device "
         "objects {} | host objects {}",

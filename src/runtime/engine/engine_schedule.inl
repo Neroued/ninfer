@@ -34,7 +34,8 @@ void EngineCore<Instance>::reserve_active_capture(const std::shared_ptr<Request>
 }
 
 template <class Instance>
-bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Request>& request) {
+bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Request>& request,
+                                                    bool allow_reclaim) {
     auto& decision = capture_decisions_[request->lane->value];
     if (decision && decision->sequence != *request->sequence) { decision.reset(); }
     while (const auto capture = instance_.session->prepare_capture(*request->sequence)) {
@@ -64,13 +65,79 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                 continue;
             }
         }
-        // Native zero-copy capture with available storage needs no catalog evaluation.
-        if (capture->reserved && !decision && !resources_.action_cost(cost.work)) return true;
+        // Available storage needs no full-catalog ledger: verify exact payback against
+        // only matching prefix ancestors in O(depth).
+        if (capture->reserved && !decision) {
+            if (resources_.affords_reserved_capture(*instance_.session, *request->base_plan,
+                                                    capture->frontier, cost))
+                return true;
+            instance_.session->skip_capture(*request->sequence);
+            continue;
+        }
+        if (!capture->reserved && !allow_reclaim) {
+            // A piggyback capture can use an in-place reservation without starting
+            // maintenance or transfers to acquire one.
+            instance_.session->skip_capture(*request->sequence);
+            decision.reset();
+            continue;
+        }
         const auto admission = resources_.capture_admission(
             *instance_.session, request->continuation_owner, *request->base_plan, capture->frontier,
             instance_.session->capture_is_input(*request->sequence) ? CheckpointRole::InputReplay
                                                                     : CheckpointRole::SharedPrefix,
             instance_.session->placement(*request->sequence), &cost);
+        // Cold optional capture fast gate when Device & Host are full: preserve waiting()
+        // first, and never trigger Host eviction, sync D2H preservation, maintenance, or
+        // full-catalog reclaim for an unseen cold optional write.
+        const bool cold_capture = !admission.demand.reused() &&
+                                  !has_shared_candidate_evidence(
+                                      capture->evidence, SharedCandidateEvidence::ExplicitBoundary);
+        if (!capture->reserved && !decision && cold_capture) {
+            if (capture->assessment.waiting() || instance_.session->has_context_operation())
+                return false;
+            if (!capture->assessment.impossible() && !capture->assessment.requires_maintenance()) {
+                const auto victims =
+                    resources_.cold_capture_candidates(*instance_.session, admission, 4);
+                bool reserved_fast = false;
+                for (const auto victim : victims) {
+                    const bool is_own_replacement =
+                        admission.replacement && victim == *admission.replacement;
+                    const std::array<Checkpoint, 1> excluded_self{victim};
+                    const auto check_excluded = is_own_replacement
+                                                    ? std::span<const Checkpoint>(excluded_self)
+                                                    : std::span<const Checkpoint>{};
+                    if (!resources_.affords_reserved_capture(*instance_.session,
+                                                             *request->base_plan, capture->frontier,
+                                                             cost, check_excluded))
+                        continue;
+                    if (!is_own_replacement) {
+                        const auto victim_frontier =
+                            instance_.session->checkpoint_metadata(victim).frontier;
+                        const auto min_upgrade =
+                            victim_frontier + std::max<std::uint32_t>(256U, victim_frontier / 2U);
+                        if (capture->frontier < min_upgrade) continue;
+                        auto temp_cursor = resources_.begin_reclaim(*instance_.session, admission);
+                        typename ResourceManagement::Evaluation fast_eval{.cursor = &temp_cursor};
+                        if (!resources_.quote_capture(*instance_.session, cost, temp_cursor,
+                                                      {&victim, 1}, &fast_eval))
+                            continue;
+                    }
+                    const auto retry = instance_.session->prepare_capture(
+                        *request->sequence, {&victim, 1}, CaptureStorage::Device);
+                    if (retry && !retry->retired_points.empty()) {
+                        resources_.forget_retired(*instance_.session, retry->retired_points);
+                        request_admission_check();
+                    }
+                    if (retry && retry->reserved) {
+                        reserved_fast = true;
+                        break;
+                    }
+                }
+                if (reserved_fast) continue;
+            }
+            instance_.session->skip_capture(*request->sequence);
+            continue;
+        }
         if (!decision || decision->frontier != capture->frontier) {
             decision.emplace(
                 CaptureDecision{*request->sequence,
@@ -79,9 +146,10 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                                 {}});
         }
         decision->reclaim.admission = admission;
+        typename ResourceManagement::Evaluation eval{.cursor = &decision->reclaim};
         if (capture->reserved) {
             decision->pending =
-                resources_.quote_capture(*instance_.session, cost, decision->reclaim);
+                resources_.quote_capture(*instance_.session, cost, decision->reclaim, {}, &eval);
             if (decision->pending) return true;
             instance_.session->skip_capture(*request->sequence);
             decision.reset();
@@ -93,21 +161,24 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                 *request->sequence, capture->frontier, CaptureStorage::Host);
             decision->reclaim.admission->target         = host_cost.retained;
             decision->reclaim.admission->pending_action = resources_.action_cost(host_cost.work);
-            if (resources_.quote_capture(*instance_.session, host_cost, decision->reclaim)) {
-                if (!instance_.session->can_place_host(capture->host))
-                    (void)instance_.session->release_redundant_host({}, request->sequence);
+            if (resources_.quote_capture(*instance_.session, host_cost, decision->reclaim, {},
+                                         &eval)) {
+                if (!instance_.session->can_place_host(capture->host) &&
+                    instance_.session->release_redundant_host({}, request->sequence))
+                    eval.reset(&decision->reclaim);
                 if (const auto victims = resources_.host_victims(
                         *instance_.session, capture->host, std::nullopt, {}, {},
-                        decision->reclaim.admission, &decision->reclaim);
+                        decision->reclaim.admission, &decision->reclaim, {}, &eval);
                     victims && resources_.quote_capture(*instance_.session, host_cost,
-                                                        decision->reclaim, *victims)) {
-                    auto quote =
-                        resources_.quote_release(*instance_.session, *victims, decision->reclaim);
+                                                        decision->reclaim, *victims, &eval)) {
+                    auto quote       = resources_.quote_release(*instance_.session, *victims,
+                                                                decision->reclaim, &eval);
                     const auto retry = instance_.session->prepare_capture(
                         *request->sequence, *victims, CaptureStorage::Host);
                     if (retry && !retry->retired_points.empty()) {
                         resources_.adopt_release(*instance_.session, retry->retired_points,
                                                  decision->reclaim, std::move(quote));
+                        eval.reset(&decision->reclaim);
                         request_admission_check();
                     }
                     if (retry && retry->reserved) continue;
@@ -115,7 +186,7 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
             }
             decision->reclaim.admission = admission;
             const auto preserved        = resources_.preserve_capture(
-                *instance_.session, capture->assessment, decision->reclaim);
+                *instance_.session, capture->assessment, decision->reclaim, &eval);
             if (preserved == ReclaimProgress::Transferring ||
                 preserved == ReclaimProgress::Deferred)
                 return false;
@@ -123,8 +194,8 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
                 continue;
         }
         if (capture->assessment.requires_maintenance()) {
-            const auto progress =
-                resources_.maintain(*instance_.session, capture->assessment, decision->reclaim);
+            const auto progress = resources_.maintain(*instance_.session, capture->assessment,
+                                                      decision->reclaim, &eval);
             if (progress == ReclaimProgress::Transferring || progress == ReclaimProgress::Deferred)
                 return false;
             if (progress == ReclaimProgress::Changed || progress == ReclaimProgress::Retry)
@@ -132,10 +203,11 @@ bool EngineCore<Instance>::prepare_semantic_capture(const std::shared_ptr<Reques
         }
         if (capture->assessment.waiting()) return false;
         if (const auto victims = resources_.capture_victims(*instance_.session, capture->assessment,
-                                                            decision->reclaim);
-            victims &&
-            resources_.quote_capture(*instance_.session, cost, decision->reclaim, *victims)) {
-            auto quote = resources_.quote_release(*instance_.session, *victims, decision->reclaim);
+                                                            decision->reclaim, &eval);
+            victims && resources_.quote_capture(*instance_.session, cost, decision->reclaim,
+                                                *victims, &eval)) {
+            auto quote =
+                resources_.quote_release(*instance_.session, *victims, decision->reclaim, &eval);
             const auto retry = instance_.session->prepare_capture(*request->sequence, *victims,
                                                                   CaptureStorage::Device);
             if (retry && !retry->retired_points.empty()) {
@@ -319,9 +391,14 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
         request_admission_check();
         return ReclaimProgress::Changed;
     }
+    std::uint32_t active_lanes = 0;
+    for (const auto& slot : slots_)
+        if (slot && slot->sequence) ++active_lanes;
     const auto progress =
-        cursor ? resources_.reclaim(*instance_.session, assessment, excluded, *cursor)
-               : resources_.reclaim(*instance_.session, assessment, excluded);
+        cursor ? resources_.reclaim(*instance_.session, assessment, excluded, *cursor,
+                                    std::max<std::uint32_t>(1, active_lanes))
+               : resources_.reclaim(*instance_.session, assessment, excluded,
+                                    std::max<std::uint32_t>(1, active_lanes));
     if (progress != ReclaimProgress::Blocked) {
         if (progress == ReclaimProgress::Changed) { request_admission_check(); }
         return progress;
@@ -339,9 +416,11 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
     }
     const auto releases =
         instance_.session->plan_releases(paused_sources, excluded, assessment.demand);
+    auto selection = releases.inventory->select();
     for (const auto& release : releases.releases) {
-        if (instance_.session->useful_release_bytes(release.released, assessment) == 0 &&
-            !instance_.session->releases_metadata(release.released, assessment)) {
+        auto probe = selection.probe(release.sources);
+        if (instance_.session->useful_release_bytes(selection.released(), assessment) == 0 &&
+            !instance_.session->releases_metadata(selection.released(), assessment)) {
             continue;
         }
         bool changed = false;
@@ -406,6 +485,8 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
         struct Candidate {
             std::size_t index;
             std::vector<Checkpoint> victims;
+            PauseCostQuote native_quote;
+            std::optional<typename ResourceManagement::ReclaimActionQuote> receipt;
             std::uint64_t cost;
         };
 
@@ -440,21 +521,30 @@ bool EngineCore<Instance>::pause_resident(std::uint32_t lane, PauseGoal goal,
                 if (!candidate) continue;
                 victims = std::move(*candidate);
             }
-            const auto quote =
+            auto quote =
                 instance_.session->pause_cost(*request->sequence, option, sources, victims);
-            const auto cost =
-                resources_.pause_cost(*instance_.session, quote, option, victims, reclaim);
-            if (!best || cost < best->cost) best = Candidate{i, std::move(victims), cost};
+            std::optional<typename ResourceManagement::ReclaimActionQuote> receipt;
+            std::uint64_t cost = 0;
+            if (reclaim && (!victims.empty() || option.host_write)) {
+                receipt = resources_.quote_pause_action(*instance_.session, quote, option, victims,
+                                                        *reclaim);
+                cost    = resources_.pause_cost_from_receipt(quote, *receipt, *reclaim);
+            } else {
+                cost = resources_.pause_cost(*instance_.session, quote, option, victims, reclaim);
+            }
+            if (!best || cost < best->cost)
+                best = Candidate{i, std::move(victims), std::move(quote), std::move(receipt), cost};
         }
         if (!best) return false;
         const auto& option  = options[best->index];
         const auto& victims = best->victims;
-        const auto native_quote =
-            instance_.session->pause_cost(*request->sequence, option, sources, victims);
         const auto receipt =
-            reclaim ? std::optional{resources_.quote_pause_action(*instance_.session, native_quote,
-                                                                  option, victims, *reclaim)}
-                    : std::nullopt;
+            (reclaim && best->receipt && reclaim->ledger &&
+             best->receipt->revision == reclaim->ledger->revision)
+                ? best->receipt
+                : (reclaim ? std::optional{resources_.quote_pause_action(
+                                 *instance_.session, best->native_quote, option, victims, *reclaim)}
+                           : std::nullopt);
         if (!instance_.session->prepare_pause(*request->sequence, option.action, victims)) {
             unavailable.push_back(option.action);
             // Native may discard unused preparation on a failed attempt. Reprice the
@@ -914,43 +1004,45 @@ EngineCore<Instance>::execution_unit(const Request& request) const {
                                         : UnitKind::Prefill,
             request.is_control_ready()
                 ? static_cast<std::uint32_t>(request.output.pending_control_tokens().size())
-            : request.is_decode_ready()
-                ? (request.recovery_pending
-                       ? 1U
-                       : request.output.model_token_budget_remaining(request.budget->remaining()))
-                : 0U};
+            : request.is_decode_ready() ? 1U
+                                        : 0U};
 }
 
 template <class Instance>
-std::optional<std::uint32_t>
-EngineCore<Instance>::next_prefill(std::span<const std::shared_ptr<Request>> candidates) const {
-    const auto preferred = instance_.session->prefill_continuation();
-    if (preferred)
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            const auto& request = candidates[lane];
-            if (request && request->sequence == preferred && !request->capture_pending &&
-                (request->is_prefilling() || request->is_replaying()))
-                return lane;
-        }
-    return scheduler_.next_prefill(candidates, max_concurrency_);
+[[nodiscard]] bool EngineCore<Instance>::resident_runnable(std::uint32_t lane) const {
+    const auto& request = slots_[lane];
+    return request && request->sequence && request->residency && !request->capture_pending &&
+           !request->cancelled.load(std::memory_order_acquire) &&
+           !instance_.session->context_blocks(*request->sequence) &&
+           !instance_.session->execution_pending(*request->sequence) &&
+           (request->is_control_ready() || request->is_decode_ready() || request->is_prefilling() ||
+            request->is_replaying());
 }
 
 template <class Instance>
 typename EngineCore<Instance>::ResidentReservation
-EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane) {
-    const auto request = slots_[lane];
-    if (!request || !request->sequence || request->capture_pending ||
-        request->cancelled.load(std::memory_order_acquire) ||
-        instance_.session->context_blocks(*request->sequence) ||
-        instance_.session->execution_pending(*request->sequence) ||
-        !(request->is_control_ready() || request->is_decode_ready() || request->is_prefilling() ||
-          request->is_replaying()))
-        return ResidentReservation::Unavailable;
-
-    const auto unit = execution_unit(*request);
-    auto& decision  = execution_decisions_[lane];
+EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit unit,
+                                            bool allow_reclaim) {
+    if (!resident_runnable(lane)) return ResidentReservation::Unavailable;
+    const auto& request = slots_[lane];
+    auto& permit        = reserved_units_[lane];
+    if ((unit.kind == UnitKind::Prefill || unit.kind == UnitKind::Replay) && unit_runnable(lane) &&
+        permit->unit.tokens >= unit.tokens)
+        return ResidentReservation::Ready;
+    if (!allow_reclaim) {
+        if (!instance_.session->reserve_units({&unit, 1})) return ResidentReservation::Unavailable;
+        permit = UnitPermit{unit, *request->residency};
+        execution_decisions_[lane].reset();
+        return ResidentReservation::Ready;
+    }
+    const bool non_owner =
+        scheduler_.progress_owner() && scheduler_.progress_owner() != request->id;
+    const ReclaimRights rights{
+        non_owner ? ReclaimPurpose::OptionalWrite : ReclaimPurpose::Execution, request->id};
+    auto& decision = execution_decisions_[lane];
     if (decision && (decision->unit.sequence != unit.sequence || decision->unit.kind != unit.kind ||
-                     decision->unit.tokens != unit.tokens))
+                     decision->unit.tokens != unit.tokens ||
+                     decision->reclaim.rights.purpose != rights.purpose))
         decision.reset();
     for (;;) {
         const auto result = instance_.session->reserve_units({&unit, 1});
@@ -962,20 +1054,20 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane) {
         if (result.status == UnitReservationStatus::ExecutionUnavailable ||
             instance_.session->has_context_operation())
             return ResidentReservation::Unavailable;
-        // Only the turn owner may change capacity ownership under pressure.
-        if (scheduler_.progress_owner() && scheduler_.progress_owner() != request->id) {
+        if (!decision)
+            decision.emplace(ExecutionDecision{
+                unit, resources_.begin_reclaim(*instance_.session, std::nullopt, rights)});
+        const auto reclaimed = reclaim(result.assessment, false, {}, &decision->reclaim);
+        if (reclaimed == ReclaimProgress::Transferring) return ResidentReservation::Pending;
+        if (reclaimed == ReclaimProgress::Deferred)
+            return non_owner ? ResidentReservation::Unavailable : ResidentReservation::Pending;
+        if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry) continue;
+        // Only the turn owner may preempt residents or revoke paused snapshots under pressure.
+        if (non_owner) {
+            decision.reset();
             scheduler_.require_progress(request->id);
             return ResidentReservation::Unavailable;
         }
-        if (!decision)
-            decision.emplace(ExecutionDecision{
-                unit,
-                resources_.begin_reclaim(*instance_.session, std::nullopt,
-                                         ReclaimRights{ReclaimPurpose::Execution, request->id})});
-        const auto reclaimed = reclaim(result.assessment, false, {}, &decision->reclaim);
-        if (reclaimed == ReclaimProgress::Transferring || reclaimed == ReclaimProgress::Deferred)
-            return ResidentReservation::Pending;
-        if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry) continue;
         if (request->recovery_pending)
             throw std::logic_error("protected recovery exceeded its Native reservation");
         scheduler_.require_progress(request->id);
@@ -987,80 +1079,197 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane) {
 }
 
 template <class Instance>
-void EngineCore<Instance>::reserve_resident_units(ReservationScope scope) {
-    std::fill(reserved_units_.begin(), reserved_units_.end(), std::nullopt);
+void EngineCore<Instance>::build_prefill_membership(const PrefillBudgetPolicy& policy,
+                                                    std::optional<SequenceHandle> primary,
+                                                    std::optional<std::uint32_t> primary_cap) {
+    scheduler_.build_prefill_membership(
+        slots_, policy, primary ? primary : instance_.session->prefill_continuation(),
+        [&](std::uint32_t lane) { return !prefill_excluded_[lane] && resident_runnable(lane); },
+        [&](SequenceHandle sequence) {
+            auto info = instance_.session->prefill_candidate(sequence);
+            if (sequence == primary && primary_cap)
+                info.unit_max_tokens = std::min(info.unit_max_tokens, *primary_cap);
+            return info;
+        },
+        prefill_membership_);
+}
+
+template <class Instance>
+void EngineCore<Instance>::release_unused_prefill_units(std::optional<std::uint32_t> primary) {
+    for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+        auto& permit = reserved_units_[lane];
+        if (!permit ||
+            (permit->unit.kind != UnitKind::Prefill && permit->unit.kind != UnitKind::Replay))
+            continue;
+        const auto& request = slots_[lane];
+        if (!request || request->sequence != permit->unit.sequence ||
+            request->residency != permit->residency) {
+            permit.reset();
+        } else if (lane != primary &&
+                   !instance_.session->context_blocks(*request->sequence) &&
+                   !instance_.session->execution_pending(*request->sequence)) {
+            instance_.session->release_units({&*request->sequence, 1});
+            permit.reset();
+        }
+    }
+}
+
+template <class Instance>
+void EngineCore<Instance>::reserve_resident_units() {
     const auto owner = scheduler_.progress_owner();
     std::optional<std::uint32_t> priority;
+    auto& candidates = reservation_candidates_;
+    candidates.clear();
     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+        auto& permit = reserved_units_[lane];
+        if (permit && permit->unit.kind != UnitKind::Prefill &&
+            permit->unit.kind != UnitKind::Replay)
+            permit.reset();
         const auto& request = slots_[lane];
-        if (request && request->sequence && request->id == owner) priority = lane;
+        if (!request || !request->sequence) continue;
+        if (request->id == owner) priority = lane;
+        if (request->is_control_ready() || request->is_decode_ready()) candidates.push_back(lane);
     }
     // Capacity released for a suspended owner cannot be borrowed by resident growth.
     if (owner && !priority) return;
-    const auto priority_prefill =
-        priority && (slots_[*priority]->is_prefilling() || slots_[*priority]->is_replaying())
-            ? priority
-            : std::nullopt;
-    if (priority_prefill) {
+    if (priority && (slots_[*priority]->is_prefilling() || slots_[*priority]->is_replaying())) {
         const auto continuation = instance_.session->prefill_continuation();
         if (continuation && slots_[*priority]->sequence != continuation)
             instance_.session->yield_prefill(*continuation);
     }
-    const auto prefill = priority_prefill ? priority_prefill : next_prefill(slots_);
-    auto& candidates   = reservation_candidates_;
-    candidates.clear();
-    for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-        const auto& request = slots_[lane];
-        if (!request) continue;
-        if (prefill == lane || (scope == ReservationScope::Round &&
-                                (request->is_control_ready() || request->is_decode_ready())))
-            candidates.push_back(lane);
-    }
+
+    const auto policy = instance_.session->prefill_budget_policy();
+    std::fill(prefill_excluded_.begin(), prefill_excluded_.end(), 0);
+    build_prefill_membership(policy);
+    const auto& selected = prefill_membership_;
+    const auto primary   = selected.empty() ? std::nullopt : std::optional(selected.lanes.front());
+    if (primary) candidates.push_back(*primary);
+    release_unused_prefill_units(primary);
     std::sort(candidates.begin(), candidates.end(), [&](auto a, auto b) {
         if (a == b) return false;
         if (priority == a || priority == b) return priority == a;
         return slots_[a]->id < slots_[b]->id;
     });
-    const auto primary_count = candidates.size();
-    if (prefill) scheduler_.append_prefill_candidates(slots_, candidates, *prefill);
-    // Necessary Control/Decode capacity precedes optional capture reservations.
-    for (std::size_t i = 0; i < primary_count; ++i) {
-        const auto lane   = candidates[i];
-        const auto result = reserve_resident_unit(lane);
-        if (result == ResidentReservation::Pending ||
-            (priority == lane && result != ResidentReservation::Ready))
-            return;
+    bool allow_reclaim = true;
+    for (const auto lane : candidates) {
+        if (!owner && scheduler_.progress_owner()) return;
+        auto unit = execution_unit(*slots_[lane]);
+        if (lane == primary) unit.tokens = selected.grants.front().max_tokens;
+        const auto result = reserve_resident_unit(lane, unit, allow_reclaim);
+        if (result == ResidentReservation::Pending) {
+            if (owner || scheduler_.progress_owner() || priority == lane) return;
+            // Do not stall other ready decode/control lanes behind one lane's background
+            // context transfer; permit remaining lanes that fit without reclaim.
+            allow_reclaim = false;
+            if (lane == primary) prefill_excluded_[lane] = true;
+            continue;
+        }
+        if (priority == lane && result != ResidentReservation::Ready) return;
+        if (lane == primary && result == ResidentReservation::Unavailable)
+            prefill_excluded_[lane] = true;
     }
-    const auto prepare_prefill = [&](std::uint32_t lane) {
-        if (!reserved_units_[lane]) return false;
-        if (prepare_semantic_capture(slots_[lane])) return true;
-        reserved_units_[lane].reset();
-        return false;
-    };
-    if (prefill && prepare_prefill(*prefill)) return;
-    if (priority_prefill) return;
-    // A reserved unit is not a selected Prefill until its capture preparation is ready.
-    for (std::size_t i = primary_count; i < candidates.size(); ++i) {
-        const auto lane   = candidates[i];
-        const auto result = reserve_resident_unit(lane);
-        if (result == ResidentReservation::Pending) return;
-        if (result == ResidentReservation::Ready && prepare_prefill(lane)) return;
+    if (!allow_reclaim || !primary || !prefill_excluded_[*primary] ||
+        (!owner && scheduler_.progress_owner()))
+        return;
+    // Protect the first available fallback before fresh admissions.
+    while (true) {
+        build_prefill_membership(policy);
+        if (selected.empty()) return;
+        const auto lane   = selected.lanes.front();
+        const auto kind   = selected.is_replay ? UnitKind::Replay : UnitKind::Prefill;
+        const auto result = reserve_resident_unit(
+            lane, {selected.sequences.front(), kind, selected.grants.front().max_tokens});
+        if (result != ResidentReservation::Unavailable) return;
+        prefill_excluded_[lane] = true;
     }
 }
 
 template <class Instance>
 [[nodiscard]] bool EngineCore<Instance>::unit_runnable(std::uint32_t lane) const {
+    const auto& permit = reserved_units_[lane];
+    if (!permit || !resident_runnable(lane)) return false;
     const auto& request = slots_[lane];
-    const auto& permit  = reserved_units_[lane];
-    if (!permit || !request || !request->sequence || !request->residency ||
-        request->model_state == EngineRequestState::Pausing ||
-        request->cancelled.load(std::memory_order_acquire) ||
-        instance_.session->context_blocks(*request->sequence) ||
-        instance_.session->execution_pending(*request->sequence))
-        return false;
     const auto current = execution_unit(*request);
     return permit->residency == *request->residency && permit->unit.sequence == current.sequence &&
-           permit->unit.kind == current.kind && permit->unit.tokens == current.tokens;
+           permit->unit.kind == current.kind &&
+           (current.kind == UnitKind::Prefill || permit->unit.tokens == current.tokens);
+}
+
+template <class Instance>
+[[nodiscard]] bool EngineCore<Instance>::schedule_prefill() {
+    const auto policy = instance_.session->prefill_budget_policy();
+    auto& selected    = prefill_membership_;
+    std::fill(prefill_excluded_.begin(), prefill_excluded_.end(), 0);
+    build_prefill_membership(policy);
+    if (selected.empty()) {
+        prefill_coalesce_waits_ = 0;
+        last_coalesced_request_ = 0;
+        release_unused_prefill_units();
+        return false;
+    }
+    if (policy.max_sequences_per_step > 1 && !scheduler_.progress_owner() && materializing_ &&
+        !materializing_->resumed && materializing_->source.source.transfers.empty() &&
+        !selected.is_replay && selected.size() < policy.max_sequences_per_step) {
+        std::uint64_t tokens = 0;
+        for (const auto& grant : selected.grants) tokens += grant.max_tokens;
+        if (tokens < policy.max_tokens_global) {
+            const auto id = materializing_->request->id;
+            if (id == last_coalesced_request_) return false;
+            if (prefill_coalesce_waits_ < max_concurrency_) {
+                last_coalesced_request_ = id;
+                ++prefill_coalesce_waits_;
+                return false;
+            }
+        }
+    }
+
+    while (!selected.empty()) {
+        const auto lane     = selected.lanes.front();
+        const auto sequence = selected.sequences.front();
+        const auto kind     = selected.is_replay ? UnitKind::Replay : UnitKind::Prefill;
+        release_unused_prefill_units(lane);
+        const auto result =
+            reserve_resident_unit(lane, {sequence, kind, selected.grants.front().max_tokens});
+        if (result == ResidentReservation::Pending) return false;
+        if (result == ResidentReservation::Ready && prepare_semantic_capture(slots_[lane])) {
+            if (selected.is_replay) return start_prefill(selected);
+
+            // A reserved capture boundary can shorten the primary window. Reuse its full
+            // token budget immediately, with the primary kept first and within its permit.
+            build_prefill_membership(policy, sequence, reserved_units_[lane]->unit.tokens);
+            if (selected.empty() || selected.lanes.front() != lane) {
+                prefill_excluded_[lane] = true;
+                continue;
+            }
+            std::size_t accepted = 1;
+            for (std::size_t row = 1; row < selected.size(); ++row) {
+                const auto other  = selected.lanes[row];
+                const auto member = selected.sequences[row];
+                auto grant        = selected.grants[row];
+                if (reserve_resident_unit(other, {member, UnitKind::Prefill, grant.max_tokens},
+                                          false) != ResidentReservation::Ready)
+                    continue;
+                (void)prepare_semantic_capture(slots_[other], false);
+                grant.max_tokens = std::min(
+                    grant.max_tokens, instance_.session->prefill_candidate(member).unit_max_tokens);
+                selected.lanes[accepted]     = other;
+                selected.sequences[accepted] = member;
+                selected.grants[accepted++]  = grant;
+            }
+            selected.lanes.resize(accepted);
+            selected.sequences.resize(accepted);
+            selected.grants.resize(accepted);
+            for (std::size_t row = 0; row < selected.size(); ++row)
+                selected.grants[row].constrained =
+                    slots_[selected.lanes[row]]->output.constrained();
+            return start_prefill(selected);
+        }
+        if (instance_.session->has_context_operation()) return false;
+        prefill_excluded_[lane] = true;
+        build_prefill_membership(policy);
+    }
+    release_unused_prefill_units();
+    return false;
 }
 
 template <class Instance>
@@ -1068,6 +1277,8 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
     std::fill(control_executed_.begin(), control_executed_.end(), 0);
     CompletionScope completions(*this);
     (void)expire_pending_requests();
+    (void)settle_terminal_requests(boundary);
+    cancel_active_requests(snapshot_cancellations(), boundary);
     if (!instance_.session->has_context_operation()) {
         for (const auto& request : slots_) {
             if (request && request->capture_pending &&
@@ -1077,8 +1288,6 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
             }
         }
     }
-    (void)settle_terminal_requests(boundary);
-    cancel_active_requests(snapshot_cancellations(), boundary);
     if (!instance_.session->has_context_operation()) {
         std::vector<std::shared_ptr<Request>> cancelled;
         std::erase_if(paused_, [&](const auto& request) {
@@ -1106,6 +1315,7 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
         for (const auto& request : slots_)
             if (request && request->sequence)
                 instance_.session->release_units({&*request->sequence, 1});
+        std::fill(reserved_units_.begin(), reserved_units_.end(), std::nullopt);
         admission_decision_.reset();
         request_admission_check();
     }
@@ -1119,8 +1329,16 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
             ++admission_generation_;
             scheduler_.begin_admission_scan();
         }
-        if (admission_decision_ || scheduler_.admission_scan_pending()) {
-            (void)try_admit_one(false);
+        for (std::uint32_t attempts = 0;
+             attempts < max_concurrency_ && !instance_.session->has_context_operation();
+             ++attempts) {
+            if (scheduler_.progress_owner() || context_owner_) break;
+            if (!admission_decision_ && !scheduler_.admission_scan_pending()) break;
+            const bool changed = try_admit_one(false);
+            if (instance_.session->has_context_operation()) (void)poll_execution(boundary);
+            if (instance_.session->has_context_operation()) break;
+            if (!changed) break;
+            reserve_resident_units();
         }
     }
     if (instance_.session->has_context_operation()) {
@@ -1169,19 +1387,8 @@ template <class Instance>
                 (void)poll_execution(boundary);
                 finish_engine_phase(boundary, EngineHostPhase::Boundary);
             }
-            reserve_resident_units(ReservationScope::Prefill);
-            auto& eligible = candidate_slots_;
-            eligible       = slots_;
-            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                if (!unit_runnable(lane)) eligible[lane].reset();
-            }
-            const auto lane = next_prefill(eligible);
-            eligible.clear();
-            if (lane) {
-                set_host_work_class(HostWorkClass::Prefill);
-                if (!start_prefill(*lane)) return submitted;
-                submitted = true;
-            }
+            set_host_work_class(HostWorkClass::Prefill);
+            if (schedule_prefill()) submitted = true;
             cycle_step_ = CycleStep::Complete;
             break;
         }
@@ -1191,6 +1398,34 @@ template <class Instance>
             break;
         case CycleStep::Boundary:
             break;
+        }
+    }
+    if constexpr (requires(const typename Instance::Session& s) {
+                      s.device_needs_proactive_demote();
+                  }) {
+        if (submitted && compute_ && !instance_.session->has_context_operation() &&
+            !scheduler_.progress_owner() && paused_.empty() && !context_owner_ && !materializing_ &&
+            !admission_decision_ && instance_.session->device_needs_proactive_demote()) {
+            bool busy = false;
+            for (const auto& req : slots_) {
+                if (req && (req->capture_pending || req->terminal_reason || req->terminal_error ||
+                            req->cancelled.load(std::memory_order_acquire))) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) {
+                std::lock_guard lock(queue_mutex_);
+                busy = !pending_.empty();
+            }
+            if (!busy) {
+                const auto previous_work = active_exposure_set();
+                set_host_work_class(HostWorkClass::Control);
+                auto boundary = begin_host_phase();
+                (void)resources_.try_proactive_demote(*instance_.session);
+                finish_engine_phase(boundary, EngineHostPhase::Boundary);
+                if (previous_work) restore_host_work_class(*previous_work);
+            }
         }
     }
     return submitted;
@@ -1286,7 +1521,8 @@ void EngineCore<Instance>::worker_loop() noexcept {
             const auto revision = schedule_revision_.load(std::memory_order_acquire);
             if (revision != published_revision_) publish_runtime_stats();
             const bool schedule = progressed || revision != scheduled_revision ||
-                                  !execution_outstanding() || Clock::now() >= pending_deadline_;
+                                  !execution_outstanding() || Clock::now() >= pending_deadline_ ||
+                                  (prefill_coalesce_waits_ && !materializing_);
             if (cycle_step_ == CycleStep::Boundary && !compute_pending() && schedule) {
                 scheduled_revision = revision;
                 set_host_work_class(HostWorkClass::Control);

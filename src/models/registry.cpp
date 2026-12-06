@@ -19,8 +19,17 @@ Architecture resolve_architecture(const artifact::Directory& directory) {
 Architecture resolve_architecture(std::string_view architecture, std::string_view model_type) {
     if (architecture == "Glm5NextForCausalLM" && model_type == "glm5next_text")
         return Architecture::Glm5Next;
-    if (architecture == "Qwen4ExpForCausalLM" && model_type == "qwen4_exp_text") {
-        return Architecture::Qwen4Exp;
+    if (architecture == "Inkling2ForCausalLM" && model_type == "inkling2_text")
+        return Architecture::Inkling2;
+    auto family = architecture;
+    if (family.ends_with("ForCausalLM") || family.ends_with("ForConditionalGeneration")) {
+        family    = family.substr(0, family.rfind("For"));
+        auto type = model_type;
+        if (type.ends_with("_text")) type.remove_suffix(5);
+        if ((family == "Qwen4" && type == "qwen4") ||
+            (family == "Qwen4Moe" && type == "qwen4_moe") ||
+            (family == "Qwen4Exp" && type == "qwen4_exp"))
+            return Architecture::Qwen4;
     }
     if (architecture == "Qwen3_5ForCausalLM" && model_type == "qwen3_5_text") {
         return Architecture::Qwen3_5;
@@ -36,8 +45,10 @@ std::string_view architecture_name(Architecture architecture) noexcept {
     switch (architecture) {
     case Architecture::Glm5Next:
         return "Glm5NextForCausalLM";
-    case Architecture::Qwen4Exp:
-        return "Qwen4ExpForCausalLM";
+    case Architecture::Inkling2:
+        return "Inkling2ForCausalLM";
+    case Architecture::Qwen4:
+        return "Qwen4ForCausalLM";
     case Architecture::Qwen3_5:
         return "Qwen3_5ForCausalLM";
     case Architecture::Qwen3_5Moe:

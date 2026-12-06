@@ -307,6 +307,8 @@ void add_rmsnorm_cases(ninfer::test::OpSuite& suite) {
     add_inverse({2048, 1, 3}, false);
     add_inverse({5120, 1, 7}, false);
     add_inverse({4096, 1, 289}, false, true);
+    add_inverse({8192, 1, 3}, true);
+    add_inverse({2048, 1, 17}, false);
     add_inverse({20480, 1, 3}, true);
     add_inverse({20480, 1, 171}, false);
     add_inverse({131, 1, 2}, true, false, 0, 0.F);
@@ -408,6 +410,11 @@ void add_rmsnorm_cases(ninfer::test::OpSuite& suite) {
     add("rmsnorm plain10240", {10240, 1, 3}, false, 2203U);
     // Whole-vector MTP residual normalization; both public gain conventions share
     // the same width. Keep shape/stress coverage compact instead of sweeping T.
+    for (bool offset : {false, true}) {
+        add("whole8192", {8192, 1, 7}, offset, 2381U, 4.F, false, true, 0, true);
+        add("whole8192 unaligned", {8192, 1, 3}, offset, 2382U, 4.F, true, false, 0, true);
+        add("whole2048", {2048, 1, 33}, offset, 2383U, 4.F, false, true);
+    }
     add("whole20480 offset", {20480, 1, 1}, true, 2401U, 4.F, false, false, 0, true);
     add("whole20480 offset graph W/B", {20480, 1, 8}, true, 2402U, 4.F, 4, true, 4, true);
     add("whole20480 offset rows171", {20480, 1, 171}, true, 2403U, 4.F, false, true, 0, true);

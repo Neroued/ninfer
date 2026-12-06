@@ -46,6 +46,12 @@ int validate(Form form, CudaExecutionView e, int width) {
         t->ne[3] = 2;
         failed += rejects("rank", [&] { f.invoke(e); });
         *t = saved;
+        if (t != &f.tw && t != used.front()) {
+            const int column_axis = (t == &f.tb || t == &f.tj) ? 1 : 2;
+            --t->ne[column_axis];
+            failed += rejects("operand column count", [&] { f.invoke(e); });
+            *t = saved;
+        }
     }
     Tensor& activation          = form == Form::ExpandNorm ? f.tb : f.th;
     const auto saved_activation = activation;

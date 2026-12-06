@@ -12,11 +12,15 @@ ninfer_add_test(ninfer_placement_policy_test
 
 ninfer_add_test(ninfer_resource_manager_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_resource_manager.cpp"
-  LIBRARIES ninfer_runtime_support)
+  LIBRARIES ninfer_runtime_support ninfer_model_control)
 
 ninfer_add_test(ninfer_context_capacity_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_context_capacity.cpp"
   LIBRARIES ninfer_runtime_support)
+if(NINFER_ENABLE_DISTRIBUTED)
+  target_compile_definitions(ninfer_context_capacity_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
+  target_link_libraries(ninfer_context_capacity_test PRIVATE ninfer_runtime_distributed)
+endif()
 
 ninfer_add_test(ninfer_sampling_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sampling_defaults.cpp"

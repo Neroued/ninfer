@@ -1,6 +1,7 @@
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/dense/plain/softmax_attention.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/causal_softmax_attention.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/ragged_dispatch.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/bf16/launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/bf16/plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/fp8/launch.cu"
@@ -31,3 +32,5 @@ target_sources(ninfer_ops_non_rdc PRIVATE
 
 include("${CMAKE_CURRENT_LIST_DIR}/qsa/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/kpool_mla/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/relative/prepare/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/relative/attention/sources.cmake")

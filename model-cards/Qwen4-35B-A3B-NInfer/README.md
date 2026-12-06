@@ -1,0 +1,276 @@
+---
+library_name: ninfer
+pipeline_tag: image-text-to-text
+inference: false
+license: apache-2.0
+base_model: Qwen/Qwen4-35B-A3B
+base_model_relation: quantized
+tags:
+- ninfer
+- qwen4
+- nvfp4
+- fp8
+- dflash2
+- mtp
+- blackwell
+- rtx-5090
+- multimodal
+- conversational
+- cuda
+model-index:
+- name: Qwen4-35B-A3B-NInfer
+  results:
+  - task:
+      type: text-generation
+      name: Text Generation
+    dataset:
+      name: GPQA-Diamond
+      type: gpqa_diamond
+    metrics:
+    - type: accuracy
+      value: 87.12
+      name: Mean sample accuracy (4 repeats, 0-shot, rule)
+    source:
+      url: https://github.com/Neroued/ninfer/blob/master/model-cards/Qwen4-35B-A3B-NInfer/evaluation.json
+      name: NInfer / EvalScope 1.10.0
+  - task:
+      type: text-generation
+      name: Text Generation
+    dataset:
+      name: AIME 2026
+      type: aime26
+    metrics:
+    - type: accuracy
+      value: 94.44
+      name: Mean sample accuracy (3 repeats, 0-shot, rule)
+    source:
+      url: https://github.com/Neroued/ninfer/blob/master/model-cards/Qwen4-35B-A3B-NInfer/evaluation.json
+      name: NInfer / EvalScope 1.10.0
+  - task:
+      type: text-generation
+      name: Text Generation
+    dataset:
+      name: AIME 2025
+      type: aime25
+    metrics:
+    - type: accuracy
+      value: 96.67
+      name: Mean sample accuracy (3 repeats, 0-shot, rule)
+    source:
+      url: https://github.com/Neroued/ninfer/blob/master/model-cards/Qwen4-35B-A3B-NInfer/evaluation.json
+      name: NInfer / EvalScope 1.10.0
+  - task:
+      type: text-generation
+      name: Text Generation
+    dataset:
+      name: IFBench
+      type: ifbench
+    metrics:
+    - type: prompt_level_strict
+      value: 45.67
+      name: Prompt-level strict accuracy (0-shot, rule)
+    - type: prompt_level_loose
+      value: 54.33
+      name: Prompt-level loose accuracy (0-shot, rule)
+    source:
+      url: https://github.com/Neroued/ninfer/blob/master/model-cards/Qwen4-35B-A3B-NInfer/evaluation.json
+      name: NInfer / EvalScope 1.10.0
+  - task:
+      type: image-text-to-text
+      name: Image Text to Text
+    dataset:
+      name: MMMU-Pro (standard, 10 options)
+      type: mmmu_pro
+    metrics:
+    - type: accuracy
+      value: 76.3
+      name: Accuracy (0-shot, rule)
+    source:
+      url: https://github.com/Neroued/ninfer/blob/master/model-cards/Qwen4-35B-A3B-NInfer/evaluation.json
+      name: NInfer / EvalScope 1.10.0
+---
+
+# Qwen4-35B-A3B for NInfer
+
+A single-file native NInfer v3 artifact of
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) with offline-calibrated Blackwell
+W4A4 NVFP4 routed MoE experts, row-scaled FP8 projections and Main output head, paged NF4 10M-row
+n-gram PLE table (automatically resident in Host RAM for **zero MoE expert CPU offload** on a single
+32 GiB RTX 5090), 27-layer Vision encoder, native 1-layer MTP (+ optional full-vocabulary Q4
+proposal head), and the integrated 5-layer causal sliding-window DFlash2 speculative draft model
+from [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
+
+Use it with [NInfer](https://github.com/Neroued/ninfer) for CLI generation or OpenAI-/Anthropic-compatible
+HTTP serving on RTX 5090 (`sm_120a`). The native architecture is `Qwen4MoeForCausalLM`: a 40-layer
+hybrid Gated DeltaNet (30 layers) and Qwen Sparse Attention (10 layers, 2 KV heads × 256 dim with
+4×-compressed indexer keys) backbone with 4-stream gated residuals (HC), 256 routed experts
+(top-8, 3B active), and a 20B-parameter 10M-row n-gram PLE table. The artifact embeds the tokenizer,
+chat template (`qwen4.jinja`), generation config, PLE hash controls, and image/video processor
+configs. `.ninfer` files are consumed directly by NInfer.
+
+## Download
+
+```bash
+hf download neroued/Qwen4-35B-A3B-NInfer \
+  qwen4_35b_a3b.ninfer --local-dir models
+```
+
+The artifact is a single **31.86 GiB** (`34,205,682,944` bytes) v3 file:
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+File size, SHA-256, component geometry, and object inventory are recorded in
+[artifact-manifest.json](artifact-manifest.json) and [SHA256SUMS](SHA256SUMS).
+
+## Representation
+
+| Weights | Stored representation | Execution policy |
+|---|---|---|
+| Routed MoE experts (40 Main + 1 MTP banks, 82 tensors) | Calibrated `nvfp4` (`batched_block_scale_k16_m128x4_v1`) + offline activation divisors (`82` tensors) | `AllowA4` (123 uses) |
+| GDN/QSA/HC/shared-expert/MTP linear projections, token embedding, Main output head (336 tensors) | Row-scaled FP8 (`fp8_e4m3fn_row_bf16`, `row_scale_v1`) | `AllowA8` (520 uses) / `A16Only` (head/embed) |
+| 10M-row n-gram PLE table (128 paged shards, ~10.73 GiB) | Paged NF4 (`nf4_g16_e4m3fn`, `row_paged_g16_4k_v1`) | Host RAM lookup (`--ple-placement auto`) |
+| 5-layer causal sliding-window DFlash2 (`W=2048`, `block=8`, ~410 MiB) | `q8_g32_fp16` attention/MLP projections (25 tensors) + BF16/FP32 conv/selector/norms | Shares Main embedding and FP8 Main head (`--proposal-head full`) |
+| 27-layer Vision encoder (~0.26 GiB) | Mixed `q4_g64_fp16` / `q5_g64_fp16` / `q6_g64_fp16` / `bf16` | Eager Vision encoding |
+| Optional full-vocabulary Q4 draft head (~0.25 GiB) | `q4_g64_fp16` (`row_split_k128_v1`) | `A16Only` (unloaded when `--proposal-head full`) |
+| Norms, routers, GDN controls, conv taps, calibration divisors | BF16 (613 tensors) / FP32 (142 tensors) (`contiguous_le_v1`) | Retained precision |
+
+Offline W4A4 activation calibration observed 272 mixed text, chat, and vision samples (`870,979`
+tokens per layer across Main and MTP) and improved held-out text NLL by `-0.0075` relative to
+`A16Only`.
+
+## Run on RTX 5090
+
+Build NInfer from source using its
+[build instructions](https://github.com/Neroued/ninfer#build) with the `rtx5090-release` preset.
+From the NInfer repository root:
+
+```bash
+cp examples/configs/rtx5090-qwen4-35b-a3b.toml ninfer.local.toml
+# Set model.path to the downloaded qwen4_35b_a3b.ninfer file.
+./build/rtx5090-release/apps/ninfer-serve --config ninfer.local.toml
+```
+
+[`rtx5090-qwen4-35b-a3b.toml`](https://github.com/Neroued/ninfer/blob/master/examples/configs/rtx5090-qwen4-35b-a3b.toml)
+enables Vision (`1 GiB` window budget), FP8 KV (`--kv-dtype fp8`), FP32 GDN linear state, automatic
+Host RAM PLE (`ple_placement = "auto"`), causal DFlash2 speculative decoding (`--spec dflash2
+--draft-tokens 7 --proposal-head full`), CUDA Graph decode, a 4,096-token prefill chunk,
+`memory_headroom = "1GiB"`, `max_context = 262144`, `max_concurrency = 8`, and public model alias
+`qwen4-35b-a3b`.
+
+For a single CLI request:
+
+```bash
+./build/rtx5090-release/apps/ninfer models/qwen4_35b_a3b.ninfer \
+  --prompt "Explain hybrid linear and sparse attention briefly." \
+  --max-context 16384 --max-tokens 2048 \
+  --kv-dtype fp8 --spec dflash2 --draft-tokens 7 --proposal-head full
+```
+
+Resident device weights are **19.56 GiB** (`MTP0`, no Vision), **19.96 GiB** (`DFlash2 K=7`, no
+Vision), and **20.22 GiB** (`DFlash2 K=7` + Vision), while the 10.73 GiB NF4 PLE table stays in Host
+RAM. On a 32 GiB RTX 5090 with `memory_headroom = "1GiB"`, this leaves **~7.3–8.7 GiB** for the
+automatic shared Device FP8 KV/State Context pool (~550K–820K estimated KV tokens). Native MTP3
+(`--spec mtp --draft-tokens 3 --proposal-head optimized`) is also bundled in the same file.
+
+## Features
+
+- Text, image, and video prompts (27-layer ViT + MRoPE), streaming, tool calls, and constrained
+  output (GBNF, regex, choice, JSON object/schema).
+- Native causal sliding-window DFlash2 (`1..15` draft tokens, recommended `7`, adaptive length,
+  `--proposal-head full`) and native 1-layer MTP (`1..5` draft tokens, `--proposal-head optimized|full`).
+- CUDA Graph decode, exact text/multimodal prefix reuse, Host context cache spillover, and
+  configurable resident-request capacity.
+- Official Qwen4 thinking (`T=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0`) and
+  non-thinking (`T=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5`) sampling presets
+  switch automatically based on `enable_thinking` / `reasoning_effort` (`off`/`none`/`low`/`high`/`xhigh`,
+  default `high`, `preserve_thinking=true`).
+- CLI, OpenAI Chat Completions / Responses, Anthropic Messages, and offline perplexity scoring
+  through the same Engine.
+
+The context limit is per request (up to 1,048,576 positions in model config). Actual shared
+KV/State capacity is reported at startup and depends on the selected KV dtype and enabled
+components. NInfer returns tool calls to the client; it does not execute them.
+
+## Performance
+
+Measured on December 5, 2026 on one NVIDIA GeForce RTX 5090 (SM 12.0, 32 GiB, CUDA 13.4, NInfer
+revision `2e8058461`) with FP8 KV, Host RAM NF4 PLE (zero MoE offload), adaptive DFlash2 `K=7`
+(full FP8 head), CUDA Graphs, 4,096-token prefill chunk, and Vision/prefix reuse disabled.
+
+Structured JSONL decode saturation (`150`-token prompt, `8,192`-token output budget, thinking
+disabled, 0 preemptions):
+
+| Concurrency | C=1 | C=2 | C=4 | C=8 | C=16 | C=32 |
+|---|---:|---:|---:|---:|---:|---:|
+| Steady decode (tok/s) | 1,288.6 | 1,826.2 | 2,754.3 | 4,476.3 | 6,689.5 | 9,197.5 |
+| Full-batch step (ms) | 5.72 | 7.47 | 9.61 | 12.37 | 16.66 | 24.54 |
+| DFlash2 acceptance | 92.1% | 84.7% | 79.3% | 85.4% | 85.1% | 87.1% |
+
+On verbatim C++ refactoring (`copy_edit_cpp_4k`, `3,823`-token prompt, `4,096`-token budget), steady
+decode scales from **860.3 tok/s at C=1** to **6,210.5 tok/s at C=32** (7.22× scaling, `24.92 ms`
+step, 55.5%–56.9% acceptance).
+
+Single-request Long NIAH context profile (mean across 5 seeds, `128`-token output budget):
+
+| Prompt tokens | DFlash2 K=7 prefill (tok/s) | Server TTFT (s) | DFlash2 K=7 decode (tok/s) | MTP0 decode (tok/s) | Speedup vs MTP0 |
+|---:|---:|---:|---:|---:|---:|
+| 7,691 | 45,728.4 | 0.17 | 568.2 | 338.8 | 1.68× |
+| 64,523 | 39,643.9 | 1.64 | 1,210.1 | 330.4 | 3.66× |
+| 130,059 | 37,651.6 | 3.47 | 750.7 | 326.6 | 2.30× |
+| 260,107 | 34,914.5 | 7.48 | 518.1 | 320.8 | 1.62× |
+
+On the 75-request fixed serving corpus (`131,072` context limit), DFlash2 `K=7` reaches **661.5
+tok/s at C=1** (859.0 tok/s Code, 993.7 tok/s Structured) and **1,993.6 tok/s at C=8** (2.97×
+makespan speedup, 0 repetitive-suffix detections across all 466 published requests). See the
+[complete serving report](https://github.com/Neroued/ninfer/blob/master/docs/performance/qwen4-35b-a3b.md)
+for per-scenario breakdowns, completion outcomes, charts, and reproduction commands.
+
+## Evaluation
+
+Recorded on **2026-12-05** through NInfer's public OpenAI Chat Completions service on one **RTX 5090**
+(`build/rtx5090-release/apps/ninfer-serve` @ `2e8058461`) with EvalScope 1.10.0 (0-shot, rule-based
+scoring, official Qwen4 Thinking sampling `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0,
+presence_penalty=0.0`, template default `reasoning_effort="high"`), FP8 KV, FP32 linear state, Host
+RAM NF4 PLE, adaptive **DFlash2 `K=7`** (`--proposal-head full`), CUDA Graphs, and a 4,096-token
+prefill chunk.
+
+| Benchmark | Primary metric | Score | Correct / scored | Repeats | Configuration |
+|---|---|---:|---:|---:|---|
+| GPQA-Diamond | Mean sample accuracy | **87.12%** | 690 / 792 | 4 | DFlash2 K=7, `C=16`, `262K` ctx, `131K` thinking budget |
+| AIME 2026 | Mean sample accuracy | **94.44%** | 85 / 90 | 3 | DFlash2 K=7, `C=16`, `262K` ctx, `131K` thinking budget |
+| AIME 2025 | Mean sample accuracy | **96.67%** | 87 / 90 | 3 | DFlash2 K=7, `C=16`, `262K` ctx, `131K` thinking budget |
+| MMMU-Pro (`standard, 10 options`) | Accuracy | **76.30%** | 1,320 / 1,730 | 1 | Vision + DFlash2 K=7, `C=24`, `163K` ctx, `98K` thinking budget |
+| IFBench | Prompt-level strict (loose) | **45.67%** (54.33%) | 137 / 300 (163 / 300) | 1 | DFlash2 K=7, `C=16`, `262K` ctx, `131K` thinking budget |
+
+Additional IFBench metrics: instruction-level strict **49.33%**, instruction-level loose **57.17%**.
+
+All 3,002 scored samples across the five benchmarks completed with **zero request failures and zero
+truncations**. Original EvalScope scorer outputs are retained without dropping unparsed samples:
+
+- **GPQA-Diamond / AIME 2026 / AIME 2025**: multi-repeat benchmarks omitted the API seed so repeated
+  draws are independent (`max_tokens=163840`, `--thinking-budget 131072`). Reported scores are mean
+  sample accuracies (not pass@k), with `0` truncated and `0` unparsed samples across all 972 draws.
+  GPQA-Diamond (`87.12%`) aligns with the upstream BF16 reference (`86.9%`).
+- **MMMU-Pro**: evaluated with `--vision --vision-memory-budget 1GiB`, `max_tokens=131072`,
+  `--thinking-budget 98304`, and `seed=42`. Zero samples truncated; one response out of 1,730 was
+  unparsed and remains in the reported `76.30%` total.
+- **IFBench**: evaluated at the model's template default `reasoning_effort="high"` (`max_tokens=163840`,
+  `seed=42`) with zero truncations or empty answers.
+
+[evaluation.json](evaluation.json) preserves the exact run IDs, timestamps, revisions, server
+options, generation parameters, token totals, and diagnostics. A reproducible EvalScope config is
+maintained in [`eval/configs/qwen4_35b_a3b.yaml`](https://github.com/Neroued/ninfer/blob/master/eval/configs/qwen4_35b_a3b.yaml).
+
+## Sources and license
+
+- Base checkpoint and frontend resources:
+  [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+  (revision `849378c8db0d4537b7c6731738147378729d8920`, Apache-2.0).
+- DFlash2 speculative draft model:
+  [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+  (revision `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`).
+- Conversion and runtime: [NInfer](https://github.com/Neroued/ninfer) (Apache-2.0).
+
+The base Qwen4-35B-A3B weights and NInfer are licensed under the [Apache License 2.0](LICENSE).

@@ -14,7 +14,7 @@ void execute(const Tensor& x, split::Weights weights, std::span<const Tensor> ou
          weights.second ? std::optional{linear_profile({*weights.second, weights.second_policy})}
                         : std::nullopt},
         outputs);
-    split::validate_operands(x, weights, outputs, shape.segments, execution);
+    split::validate_operands(x, weights, outputs, execution);
     const auto bytes = shape.capacity ? shape.capacity(weights.policy, x.ne[1], x.ne[1]) : 0;
     if (!bytes) {
         shape.launch(x, weights, outputs, nullptr, execution.stream());

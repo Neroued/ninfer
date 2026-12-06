@@ -1,9 +1,11 @@
 #include "models/glm5next/parallel/preparation.h"
 #include "models/glm5next/program/resources.h"
+#include "models/glm5next/work.h"
 #include "core/platform.h"
 
 #include <algorithm>
 #include <iostream>
+#include <map>
 
 namespace {
 using namespace ninfer;
@@ -18,7 +20,8 @@ void require(bool value, const char* message) {
 // contract qualified by Op tests and the real startup check.
 glm::ExecutionPlan storage_plan(unsigned rank, bool mtp, KvCacheStorage storage,
                                 KvCacheVectorFormat index_format, bool dflash = false,
-                                unsigned concurrency = 3) {
+                                unsigned concurrency = 3,
+                                LinearStateDType linear_state_dtype = LinearStateDType::Float32) {
     auto profile           = std::make_shared<glm::execution::ModelProfile>();
     auto& c                = profile->config.text;
     c.hidden               = 4096;
@@ -46,14 +49,15 @@ glm::ExecutionPlan storage_plan(unsigned rank, bool mtp, KvCacheStorage storage,
     p.shape   = {
         129,  concurrency, 128, mtp ? 3U : 0U, storage, index_format, EnginePurpose::Generation,
         true, false};
-    p.shape.speculative = mtp ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
+    p.shape.speculative        = mtp ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
+    p.shape.linear_state_dtype = linear_state_dtype;
     if (dflash) {
         p.shape.speculative  = SpeculativeBackend::DFlash2;
         p.shape.draft_tokens = 7;
     }
     p.batches = std::make_shared<const models::BatchExecutionPlan>(
         models::make_batch_execution_spec(concurrency, 2, true));
-    p.state = glm::plan_state(*p.profile);
+    p.state = glm::plan_state(*p.profile, linear_state_dtype);
     LayoutBuilder b;
     p.main =
         glm::plan_cache(b, c.mla, 11, 129, concurrency, glm::latent_storage(storage), index_format);
@@ -76,9 +80,10 @@ struct Fixture {
     std::vector<glm::RankResourceDescription> descriptions;
 
     explicit Fixture(bool mtp, KvCacheStorage storage = KvCacheStorage::BFloat16,
-                     KvCacheVectorFormat index_format = KvCacheVectorFormat::BFloat16)
-        : plans{storage_plan(0, mtp, storage, index_format),
-                storage_plan(1, mtp, storage, index_format)} {
+                     KvCacheVectorFormat index_format    = KvCacheVectorFormat::BFloat16,
+                     LinearStateDType linear_state_dtype = LinearStateDType::Float32)
+        : plans{storage_plan(0, mtp, storage, index_format, false, 3, linear_state_dtype),
+                storage_plan(1, mtp, storage, index_format, false, 3, linear_state_dtype)} {
         parallel.ranks.resize(2);
         parallel.ranks[1].rank = 1;
         const std::array offers{
@@ -109,25 +114,40 @@ struct Fixture {
 };
 
 void host() {
-    for (const bool mtp : {false, true})
-        for (const auto storage :
-             {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4m3fnGroup128Ue8m0})
-            for (const auto index_format :
-                 {KvCacheVectorFormat::BFloat16, KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0}) {
-                Fixture f(mtp, storage, index_format);
-                const auto& p              = f.plans[0];
-                const auto recurrent_bytes = 34ULL * 32 * 128 * 128 * 4;
-                const auto conv_bytes      = 34ULL * 3 * 32 * 128 * 3 * 2;
-                const auto tails           = (11ULL + mtp) * 128 * 3 * 2 * 2;
-                require(p.state.common.image_bytes == recurrent_bytes + conv_bytes + 4096 * 2 &&
-                            p.state.owner.image_bytes == p.state.common.image_bytes + tails,
-                        "GLM State does not contain the required KDA/hidden/owner-tail payload");
-                for (const auto& plan : f.plans) {
-                    const auto& reference = plan.capacity.reference;
-                    require(reference.tokens_per_request == 129 && reference.request_count == 2 &&
-                                reference.device_bytes == (5ULL + mtp) * p.state.owner.image_bytes,
-                            "ADP capacity reference omitted remote-owner State or local KV");
-                }
+    for (const auto linear_state_dtype :
+         {LinearStateDType::Float32, LinearStateDType::BFloat16})
+        for (const bool mtp : {false, true})
+            for (const auto storage :
+                 {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4m3fnGroup128Ue8m0})
+                for (const auto index_format :
+                     {KvCacheVectorFormat::BFloat16, KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0}) {
+                    Fixture f(mtp, storage, index_format, linear_state_dtype);
+                    const auto& p = f.plans[0];
+                    const std::size_t state_elem =
+                        linear_state_dtype == LinearStateDType::BFloat16 ? 2ULL : 4ULL;
+                    const auto recurrent_bytes = 34ULL * 32 * 128 * 128 * state_elem;
+                    const auto conv_bytes      = 34ULL * 3 * 32 * 128 * 3 * 2;
+                    const auto tails           = (11ULL + mtp) * 128 * 3 * 2 * 2;
+                    require(p.state.kda.spec.recurrent_dtype == to_dtype(linear_state_dtype) &&
+                                p.state.common.image_bytes ==
+                                    recurrent_bytes + conv_bytes + 4096 * 2 &&
+                                p.state.owner.image_bytes == p.state.common.image_bytes + tails,
+                            "GLM State does not contain the required KDA/hidden/owner-tail payload");
+                    for (const auto& plan : f.plans) {
+                        const auto capacity = glm::describe_execution_capacity(plan);
+                        const auto geometry = describe_context_pool(capacity.records);
+                        std::map<std::size_t, unsigned> counts;
+                        for (const auto& record : capacity.reference.records)
+                            counts[geometry.classes.at(record.record_class.index).spec.bytes] +=
+                                record.count;
+                        std::map<std::size_t, unsigned> expected{
+                            {plan.state.owner.image_bytes, 2}, {plan.state.common.image_bytes, 2},
+                            {plan.main.cache.page.page_bytes, 4}};
+                        if (plan.mtp) expected[plan.mtp->cache.page.page_bytes] += 4;
+                        require(capacity.reference.tokens_per_request == 129 &&
+                                    capacity.reference.request_count == 2 && counts == expected,
+                                "ADP reference lost owner State, remote KDA State, or local KV");
+                    }
                 const auto latent_bytes = storage == KvCacheStorage::BFloat16 ? 1024ULL : 516ULL;
                 const auto index_bytes =
                     index_format == KvCacheVectorFormat::BFloat16 ? 256ULL : 129ULL;
@@ -190,6 +210,16 @@ void dflash_storage() {
     std::array placement{glm::describe_state(plans[0].state), glm::describe_state(plans[1].state)};
     constexpr std::size_t cyclic_bytes = 5ULL * 2048 * 4 * 128 * 4;
     for (const auto& plan : plans) {
+        auto selected                  = plan.shape;
+        selected.narrow_dflash_targets = true;
+        const auto baseline            = glm::make_decode_routes(plan.shape, *plan.batches);
+        const auto narrow              = glm::make_decode_routes(selected, *plan.batches);
+        for (const auto shape : plan.batches->graph_shapes()) {
+            require(baseline->select_route(shape, selected.speculative, 1).width == 8 &&
+                        narrow->select_route(shape, selected.speculative, 1).width == 4 &&
+                        narrow->select_route(shape, selected.speculative, 4).width == 8,
+                    "GLM target catalog disagrees with the resolved execution shape");
+        }
         require(plan.state.common.image_bytes == ordinary.state.common.image_bytes + cyclic_bytes &&
                     plan.state.owner.image_bytes == ordinary.state.owner.image_bytes + cyclic_bytes,
                 "DFlash history was not included in both State placement variants");
@@ -221,7 +251,7 @@ void capacity_views() {
     const auto records         = view.main_records;
     const auto backing         = view.host_ingress;
     const auto initial_ingress = view.ingress.bytes;
-    glm::reshape_frame_controls(view, {20, 6}, p.shape.draft_tokens + 1);
+    glm::reshape_frame_controls(view, {20, 6});
     require(view.rows.live_rows.shape[0] == 20 && view.decode.valid_columns.shape[0] == 20 &&
                 view.attention.live_rows.shape[0] == 6 && view.attention.from_gather.shape[0] == 20,
             "physical frame confused global and attention capacities");
@@ -231,7 +261,7 @@ void capacity_views() {
     const auto sampling = view.sampling->region;
     const auto extents  = view.speculative->extents.region;
     const auto output   = view.result_egress;
-    glm::reshape_frame_controls(view, {20, 20}, p.shape.draft_tokens + 1);
+    glm::reshape_frame_controls(view, {20, 20});
     require(view.sampling->region == sampling && view.speculative->extents.region == extents &&
                 view.result_egress == output,
             "attention geometry changed global decision addresses");
@@ -247,6 +277,26 @@ void capacity_views() {
     require(small.ne[2] == 6 && small.nb[3] == raw.nb[3] &&
                 small.nb[3] == 128ULL * 4 * 256 * sizeof(std::uint16_t),
             "small local Kpool record view changed allocated layer stride");
+}
+
+void sequence_capacity() {
+    auto p = storage_plan(0, false, KvCacheStorage::BFloat16, KvCacheVectorFormat::BFloat16, true);
+    const auto policy = glm::execution::sequence_parallel_policy(p.profile->local.size);
+    for (unsigned chunk : {255U, 256U, 257U, 4097U}) {
+        p.shape.prefill_chunk = chunk;
+        LayoutBuilder layout;
+        const auto frame = glm::plan_frame(layout, *p.profile, p.shape);
+        for (unsigned tokens = 1; tokens <= chunk; ++tokens)
+            for (unsigned rank = 0; rank < p.profile->local.size; ++rank) {
+                const auto columns = policy.partition(tokens, rank);
+                require(frame.prefill_hidden.shape[1] >= columns.padded &&
+                            frame.dflash->features.shape[1] >= columns.count,
+                        "prefill frame omitted an odd tail or a replicated threshold shape");
+            }
+        require(frame.dflash->features.shape[1] >=
+                    int(p.shape.max_concurrency * (p.shape.draft_tokens + 1)),
+                "local prefill taps reduced the full decode feature capacity");
+    }
 }
 
 void gpu() {
@@ -285,7 +335,7 @@ void gpu() {
     CUDA_CHECK(cudaMemcpy(tails.data(), tail.raw_keys.records.byte_offsets.data, sizeof(tails),
                           cudaMemcpyDeviceToHost));
     const auto bytes = r.plan.frame.mtp->tail_keys.shape[0] * 3ULL * sizeof(std::uint16_t);
-    require(tails[0] == 6 * bytes && tails[1] == 7 * bytes && r.kda_fold.has_value(),
+    require(tails[0] == 6 * bytes && tails[1] == 7 * bytes && r.replay(2).records.spec.width == 2,
             "MTP tail slots overlap or KDA fold was not prepared");
     r.synchronize();
 }
@@ -298,6 +348,7 @@ int main(int argc, char** argv) {
             host();
             dflash_storage();
             capacity_views();
+            sequence_capacity();
         } else {
             require(std::string_view(argv[1]) == "--gpu", "invalid resource test mode");
             int count = 0;

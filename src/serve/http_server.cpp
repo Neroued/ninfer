@@ -1,4 +1,5 @@
 #include "serve/http_server.h"
+#include "serve/systemone_transport.h"
 
 #include "serve/anthropic_messages.h"
 #include "serve/http_transport.h"
@@ -29,7 +30,7 @@ void write_exception(httplib::Response& res, const std::exception& ex) {
 bool is_anthropic_path(std::string_view path) { return path.starts_with("/v1/messages"); }
 
 bool is_openai_path(std::string_view path) {
-    return path.starts_with("/v1/") && !is_anthropic_path(path);
+    return path == "/decision" || (path.starts_with("/v1/") && !is_anthropic_path(path));
 }
 
 void ensure_http_request_id(const httplib::Request& request, httplib::Response& response) {
@@ -145,7 +146,11 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const product::Ser
         error.type    = "invalid_request_error";
         error.code    = "request_too_large";
         error.message = "request body exceeds the configured payload limit of " +
-                        std::to_string(options.max_request_bytes) + " bytes";
+                        std::to_string(request.path == "/v1/systemone" &&
+                                               (options.max_request_bytes == 0 ||
+                                                options.max_request_bytes > kSystemOneMaxBodyBytes)
+                                           ? kSystemOneMaxBodyBytes : options.max_request_bytes) +
+                        " bytes";
     } else if (response.status == 404 && request.path.rfind("/v1/messages", 0) == 0) {
         error.status  = 404;
         error.code    = "not_found";
@@ -198,15 +203,12 @@ HttpServer::HttpServer(product::ServeOptions options, std::shared_ptr<spdlog::lo
       request_jsonl_(observations_.instance_id(), options_.launch.logging.request_jsonl.string(),
                      options_.launch.engine.artifact_path.string(), std::move(logger)) {
     request_jsonl_.write_startup_config(options_);
-    const std::size_t queued_requests =
-        static_cast<std::size_t>(options_.launch.engine.max_concurrency) +
-        options_.launch.engine.max_pending_requests;
-    const std::size_t worker_count = queued_requests + 1 + MonitorEvents::kMaxSubscribers;
-    server_.new_task_queue         = [queued_requests, worker_count] {
-        return make_http_task_queue(worker_count, queued_requests).release();
+    server_.new_task_queue = [this] {
+        return make_http_task_queue(options_, MonitorEvents::kMaxSubscribers).release();
     };
     server_.set_socket_options(configure_http_server_socket);
     server_.set_payload_max_length(options_.max_request_bytes);
+    server_.set_payload_max_length_for_path("/v1/systemone", kSystemOneMaxBodyBytes);
     register_routes();
 }
 
@@ -356,7 +358,7 @@ void HttpServer::register_routes() {
     server_.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         ensure_http_request_id(req, res);
         if (options_.api_key.empty() || req.path == "/health" || req.method == "OPTIONS") {
-            return httplib::Server::HandlerResponse::Unhandled;
+            return systemone_content_coding(req.path, req, res);
         }
         // Accept both the OpenAI-style bearer token and the Anthropic-style
         // x-api-key header so OpenAI clients and Claude Code (ANTHROPIC_API_KEY
@@ -378,7 +380,7 @@ void HttpServer::register_routes() {
             }
             return httplib::Server::HandlerResponse::Handled;
         }
-        return httplib::Server::HandlerResponse::Unhandled;
+        return systemone_content_coding(req.path, req, res);
     });
 
     server_.set_exception_handler(
@@ -451,6 +453,17 @@ void HttpServer::register_routes() {
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_chat_completions(req, res);
                  });
+    if (options_.launch.engine.enable_decisions) {
+        server_.Post("/v1/decision", [this](const httplib::Request& req, httplib::Response& res) {
+            handle_decision(req, res);
+        });
+        server_.Post("/decision", [this](const httplib::Request& req, httplib::Response& res) {
+            handle_decision(req, res);
+        });
+        server_.Post("/v1/systemone", [this](const httplib::Request& req, httplib::Response& res) {
+            handle_systemone(req, res);
+        });
+    }
     server_.Post("/v1/responses", [this](const httplib::Request& req, httplib::Response& res) {
         handle_responses(req, res);
     });

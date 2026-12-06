@@ -2222,6 +2222,7 @@ public:
   Server &set_idle_interval(const std::chrono::duration<Rep, Period> &duration);
 
   Server &set_payload_max_length(size_t length);
+  Server &set_payload_max_length_for_path(std::string path, size_t length);
 
   Server &set_static_file_compression(bool on);
   Server &set_static_file_compression_min_length(size_t length);
@@ -2297,6 +2298,7 @@ protected:
   time_t idle_interval_sec_ = CPPHTTPLIB_IDLE_INTERVAL_SECOND;
   time_t idle_interval_usec_ = CPPHTTPLIB_IDLE_INTERVAL_USECOND;
   size_t payload_max_length_ = CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
+  std::map<std::string, size_t> path_payload_limits_;
   bool static_file_compression_ = false;
   size_t static_file_compression_min_length_ =
       CPPHTTPLIB_STATIC_FILE_COMPRESSION_MIN_LENGTH;
@@ -7840,6 +7842,7 @@ inline bool zstd_decompressor::decompress(const char *data, size_t data_length,
 // unknown coding, and its payload would be handed back still compressed.
 inline bool is_zlib_encoding(const std::string &encoding) {
   return case_ignore::equal(encoding, "gzip") ||
+         case_ignore::equal(encoding, "x-gzip") ||
          case_ignore::equal(encoding, "deflate");
 }
 
@@ -12992,6 +12995,12 @@ inline Server &Server::set_payload_max_length(size_t length) {
   return *this;
 }
 
+inline Server &Server::set_payload_max_length_for_path(std::string path,
+                                                      size_t length) {
+  path_payload_limits_[std::move(path)] = length;
+  return *this;
+}
+
 inline Server &Server::set_static_file_compression(bool on) {
   static_file_compression_ = on;
   return *this;
@@ -13350,6 +13359,10 @@ inline bool Server::read_content_with_content_receiver(
 inline bool Server::read_content_core(
     Stream &strm, Request &req, Response &res, ContentReceiver receiver,
     FormDataHeader multipart_header, ContentReceiver multipart_receiver) const {
+  const auto route = path_payload_limits_.find(req.path);
+  const auto limit = route == path_payload_limits_.end() ? payload_max_length_
+                     : payload_max_length_ == 0 ? route->second
+                     : (std::min)(payload_max_length_, route->second);
   detail::FormDataParser multipart_form_data_parser;
   ContentReceiverWithProgress out;
 
@@ -13379,8 +13392,8 @@ inline bool Server::read_content_core(
 #if !defined(CPPHTTPLIB_SSL_ENABLED)
   if (!req.has_header("Content-Length") &&
       !detail::is_chunked_transfer_encoding(req.headers)) {
-    if (!detail::is_connection_persistent(req) && payload_max_length_ > 0 &&
-        payload_max_length_ < (std::numeric_limits<size_t>::max)()) {
+    if (!detail::is_connection_persistent(req) && limit > 0 &&
+        limit < (std::numeric_limits<size_t>::max)()) {
       auto has_data = strm.is_readable();
       if (!has_data) {
         auto s = strm.socket();
@@ -13393,7 +13406,7 @@ inline bool Server::read_content_core(
         // length-framed and chunked paths below, so payload_max_length_ is
         // enforced on the decompressed size here too instead of only on the
         // compressed wire bytes.
-        return detail::read_content(strm, req, payload_max_length_, res.status,
+        return detail::read_content(strm, req, limit, res.status,
                                     nullptr, out, true);
       }
     }
@@ -13406,7 +13419,7 @@ inline bool Server::read_content_core(
   }
 #endif
 
-  if (!detail::read_content(strm, req, payload_max_length_, res.status, nullptr,
+  if (!detail::read_content(strm, req, limit, res.status, nullptr,
                             out, true)) {
     return false;
   }

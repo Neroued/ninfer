@@ -10,6 +10,8 @@ RUN apt-get update \
         libavformat-dev \
         libavutil-dev \
         libcurl4-openssl-dev \
+        libzstd-dev \
+        zlib1g-dev \
         libhwloc-dev \
         libjpeg-dev \
         libswscale-dev \
@@ -41,6 +43,8 @@ RUN apt-get update \
         libavformat60 \
         libavutil58 \
         libcurl4t64 \
+        libzstd1 \
+        zlib1g \
         libhwloc15 \
         libjpeg-turbo8 \
         libswscale7 \

@@ -1,4 +1,3 @@
-#include "core/pdl.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_i512_e256_k8.h"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_decode.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/h2048_activation.cuh"
@@ -60,7 +59,6 @@ template <int Warps>
 __global__ __launch_bounds__(Warps * 32, 3) void decode_vector_gate(
     const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids, ExpertSubsetKind subset,
     const int* mask, __nv_bfloat16* product) {
-    if (threadIdx.x == 0) pdl::trigger_dependents();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int task = blockIdx.x * Warps + warp; task < K * I; task += gridDim.x * Warps) {
         const int route = task / I, row = task % I;

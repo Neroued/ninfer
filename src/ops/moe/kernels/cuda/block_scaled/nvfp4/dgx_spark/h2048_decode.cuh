@@ -1,6 +1,5 @@
 #pragma once
 
-#include "core/pdl.cuh"
 #include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_i512_e256_k8.h"
@@ -29,17 +28,16 @@ __global__ __launch_bounds__((K + !std::is_same_v<Shared, NoShared>)*32, 3) void
     const auto* x = product + (route % K) * I + group * 16;
     uint4 x0{}, x1{}, x2{}, x3{};
     float coefficient = 0;
-    uint4 sx0{}, sx1{};
-    if constexpr (has_shared) {
-        if (route == K) shared.load_input(0, sx0, sx1);
-    }
-    pdl::wait_for_dependencies();
     if (weight.codes) {
         x0          = common::load_vec<uint4>(x);
         x1          = common::load_vec<uint4>(x + 8);
         x2          = common::load_vec<uint4>(x + 16);
         x3          = common::load_vec<uint4>(x + 24);
         coefficient = coefficients[route] / weight.divisor;
+    }
+    uint4 sx0{}, sx1{};
+    if constexpr (has_shared) {
+        if (route == K) shared.load_input(0, sx0, sx1);
     }
     for (int tile = blockIdx.x; tile < H / Rows; tile += gridDim.x) {
         const int first_row = tile * Rows;
@@ -89,9 +87,9 @@ void launch_down(const __nv_bfloat16* product, const ExpertMatrixDeviceView& ban
     const int sms             = execution.multiprocessor_count();
     // Persistent wave matched to 3 CTAs/SM keeps all 48 SMs balanced with ~3% max tail.
     const int grid = std::min(H / rows, 3 * sms);
-    CUDA_CHECK(pdl::launch_dependent({dim3(grid), dim3((K + has_shared) * 32), 0, execution.stream()},
-                                     vector_down<rows, Output, Shared>, product, bank, ids,
-                                     coefficients, subset, mask, output, shared));
+    vector_down<rows, Output, Shared><<<grid, (K + has_shared) * 32, 0, execution.stream()>>>(
+        product, bank, ids, coefficients, subset, mask, output, shared);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048::decode

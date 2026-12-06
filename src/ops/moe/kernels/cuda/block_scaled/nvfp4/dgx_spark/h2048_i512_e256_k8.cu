@@ -1,3 +1,4 @@
+#include "core/pdl.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_i512_e256_k8.h"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_decode.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/h2048_activation.cuh"
@@ -6,6 +7,7 @@
 #include "ops/moe/kernels/cuda/block_scaled/clamped/nvfp4/a16.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/grouping.cuh"
 #include "ops/moe/kernels/cuda/output.cuh"
+#include <cuda_fp8.h>
 
 namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
 namespace {
@@ -58,6 +60,7 @@ template <int Warps>
 __global__ __launch_bounds__(Warps * 32, 3) void decode_vector_gate(
     const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids, ExpertSubsetKind subset,
     const int* mask, __nv_bfloat16* product) {
+    if (threadIdx.x == 0) pdl::trigger_dependents();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int task = blockIdx.x * Warps + warp; task < K * I; task += gridDim.x * Warps) {
         const int route = task / I, row = task % I;
@@ -109,16 +112,57 @@ __global__ void scan_routes(grouped::Groups g, const int* histograms, int tiles,
     publish(g, count, columns, selected);
 }
 
-// Quantize each token once into a compact L2-resident buffer (tokens * H * 9/16)
-// and clear the FP32 accumulator in the same sweep.
+// Quantize each token once into a compact L2-resident NVFP4 buffer (tokens * H * 9/16),
+// optionally also producing row-wise FP8 E4M3 activations for the shared expert in the
+// same sweep, and clear routed_sum with streaming stores to avoid polluting L2.
 __global__ void quantize_input(const __nv_bfloat16* x, grouped::Storage e, float divisor,
-                               const int* selected) {
+                               const int* selected, std::uint8_t* fp8_codes, float* fp8_scales) {
     const int token = blockIdx.x, group = threadIdx.x;
-    auto* sums = reinterpret_cast<float4*>(e.routed_sum + token * H);
+    auto* sums = reinterpret_cast<float4*>(e.routed_sum + std::int64_t(token) * H);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) sums[group + i * (H / 16)] = {};
+    for (int i = 0; i < 4; ++i) {
+        auto* dst = sums + group + i * (H / 16);
+        asm volatile("st.global.cs.v4.b32 [%0], {0,0,0,0};" ::"l"(dst) : "memory");
+    }
+    const __nv_bfloat16* src = x + std::int64_t(token) * H + group * 16;
+    if (fp8_codes) {
+        const auto lo = common::load_vec<uint4>(src);
+        const auto hi = common::load_vec<uint4>(src + 8);
+        const unsigned words[8]{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        float2 vals[8];
+        float maximum = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            vals[i] = common::bf16x2_bits_to_float2(words[i]);
+            maximum = fmaxf(maximum, fmaxf(fabsf(vals[i].x), fabsf(vals[i].y)));
+        }
+        maximum = common::warp_max(maximum);
+        __shared__ float warp_maxima[4];
+        __shared__ float token_inv;
+        const int warp = group >> 5, lane = group & 31;
+        if (lane == 0) warp_maxima[warp] = maximum;
+        __syncthreads();
+        if (warp == 0) {
+            float m = lane < 4 ? warp_maxima[lane] : 0.0F;
+            m       = common::warp_max(m);
+            if (lane == 0) {
+                const float scale = m > 0.0F ? m / 448.0F : 0.0F;
+                fp8_scales[token] = scale;
+                token_inv         = scale > 0.0F ? 1.0F / scale : 0.0F;
+            }
+        }
+        __syncthreads();
+        const float inv = token_inv;
+        alignas(16) std::uint16_t packed[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            packed[i] = __nv_cvt_float2_to_fp8x2(make_float2(vals[i].x * inv, vals[i].y * inv),
+                                                 __NV_SATFINITE, __NV_E4M3);
+        common::store_vec(fp8_codes + std::int64_t(token) * H + group * 16,
+                          common::load_vec<uint4>(packed));
+    }
     if (selected && !*selected) return;
-    const auto q    = common::quantize_nvfp4_k16(x + token * H + group * 16, divisor);
+    const auto q    = common::quantize_nvfp4_k16(src, divisor);
     const int index = token * (H / 16) + group;
     common::store_vec(e.input_codes + index * 8, make_uint2(q.codes_lo, q.codes_hi));
     static_cast<std::uint8_t*>(e.input_scales)[index] = q.scale;
@@ -194,7 +238,8 @@ void project_a4(const CudaSwiGLUExperts& experts, const grouped::Storage& s, con
 }
 
 void launch_grouped(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
-                    ExpertSubset subset, const Storage& s, CudaExecutionView execution) {
+                    ExpertSubset subset, const ScaledSwiGLUTerm* deferred_shared, const Storage& s,
+                    CudaExecutionView execution) {
     const int tokens = x.ne[1], assignments = tokens * K;
     const int columns = job_columns(tokens), jobs = assignments / columns + E;
     const auto* ids   = static_cast<const int*>(routes.ids.data);
@@ -204,6 +249,8 @@ void launch_grouped(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
     const auto& e     = s.experts;
     const bool a4     = e.input_codes && contraction::affine(experts.bank.gate_up, H, 2 * I) &&
                     contraction::affine(experts.bank.down, I, H);
+    const bool fuse_shared_fp8 =
+        a4 && deferred_shared && shared_a8(tokens, deferred_shared->weights.gate_up.policy);
     auto* selected = a4 ? s.a4_selected : nullptr;
     if (tokens <= kSingleBlock) {
         block_scaled::group_small<E, K, kSingleBlock, false><<<1, E, 0, stream>>>(
@@ -218,8 +265,13 @@ void launch_grouped(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
     }
     if (a4) {
         const float gu = experts.activation_calibration.gate_up.scalar_divisor();
-        quantize_input<<<tokens, H / 16, 0, stream>>>(static_cast<const __nv_bfloat16*>(x.data), e,
-                                                      gu, selected);
+        quantize_input<<<tokens, H / 16, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), e, gu, selected,
+            fuse_shared_fp8 ? s.shared_quantized.codes : nullptr,
+            fuse_shared_fp8 ? s.shared_quantized.scales : nullptr);
+        // Consume L2-hot shared FP8 codes before routed expert weights stream through L2.
+        if (deferred_shared)
+            launch_shared_gate(x, *deferred_shared, s, execution, fuse_shared_fp8);
         if (columns == 16)
             project_a4<16>(experts, e, alpha, jobs, tokens, execution, selected);
         else if (columns == 32)
@@ -228,9 +280,12 @@ void launch_grouped(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
             project_a4<64>(experts, e, alpha, jobs, tokens, execution, selected);
         else
             project_a4<128>(experts, e, alpha, jobs, tokens, execution, selected);
-    } else if (tokens > kSingleBlock) {
-        CUDA_CHECK(
-            cudaMemsetAsync(e.routed_sum, 0, std::size_t(tokens) * H * sizeof(float), stream));
+    } else {
+        if (deferred_shared) launch_shared_gate(x, *deferred_shared, s, execution, false);
+        if (tokens > kSingleBlock) {
+            CUDA_CHECK(
+                cudaMemsetAsync(e.routed_sum, 0, std::size_t(tokens) * H * sizeof(float), stream));
+        }
     }
     // The grouping scan selects the precision on the device. Both launches
     // check the same flag before touching their aliased product storage.
@@ -267,7 +322,9 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
                                                                     tokens);
         CUDA_CHECK(cudaGetLastError());
     };
-    if (shared && !shared_prepared) launch_shared_gate(x, *shared, s, execution);
+    const bool defer_shared =
+        shared && !shared_prepared && subset.kind != ExpertSubsetKind::None && tokens != kDecode;
+    if (shared && !shared_prepared && !defer_shared) launch_shared_gate(x, *shared, s, execution);
     if (subset.kind != ExpertSubsetKind::None) {
         if (tokens == kDecode) {
             constexpr int warps  = 8;
@@ -291,7 +348,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
             }
             return;
         }
-        launch_grouped(x, experts, routes, subset, s, execution);
+        launch_grouped(x, experts, routes, subset, defer_shared ? shared : nullptr, s, execution);
     }
     if (shared) {
         launch_shared_down(x, *shared, mode, destination, s, validity, execution);

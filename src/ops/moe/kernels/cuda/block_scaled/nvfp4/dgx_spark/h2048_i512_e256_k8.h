@@ -96,7 +96,8 @@ void launch(const Tensor&, const SwiGLUProfile&, const CudaSwiGLUExperts&, const
             ExpertSubset, const ScaledSwiGLUTerm*, MoeEpilogue, Tensor&, const Storage&,
             TokenValidity, CudaExecutionView, bool shared_prepared = false);
 
-void launch_shared_gate(const Tensor&, const ScaledSwiGLUTerm&, const Storage&, CudaExecutionView);
+void launch_shared_gate(const Tensor&, const ScaledSwiGLUTerm&, const Storage&, CudaExecutionView,
+                        bool input_prequantized = false);
 void launch_shared_down(const Tensor&, const ScaledSwiGLUTerm&, MoeEpilogue, Tensor&,
                         const Storage&, TokenValidity, CudaExecutionView);
 void launch_decode_down(const ExpertMatrixDeviceView&, const ExpertRoutes&, ExpertSubset,

@@ -39,8 +39,13 @@ struct SharedOutput {
         if (live) {
             const float weight = beta[token];
             const auto combine = [&](int offset, float4 initial) {
-                const auto local =
-                    routed ? common::load_vec<float4>(routed + index + offset) : float4{};
+                float4 local{};
+                if (routed) {
+                    const uint4 bits =
+                        common::streaming_load(reinterpret_cast<const uint4*>(routed + index + offset));
+                    local = make_float4(__uint_as_float(bits.x), __uint_as_float(bits.y),
+                                        __uint_as_float(bits.z), __uint_as_float(bits.w));
+                }
                 const auto part = common::load_vec<float4>(values + offset);
                 return make_float4(fmaf(weight, part.x, initial.x + local.x),
                                    fmaf(weight, part.y, initial.y + local.y),

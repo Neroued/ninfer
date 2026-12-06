@@ -10,13 +10,15 @@
 namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
 namespace {
 constexpr int H = Shape::hidden, I = Shape::intermediate;
-using Simt   = Fp8A16SimtSchedule<4, 2, 16, 4, 4, Fp8SimtActivationAccess::TokenPacked,
-                                  Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 2>;
-using Sliced = Fp8SlicedInstance<32, 4, 1>;
+using Simt     = Fp8A16SimtSchedule<4, 2, 16, 4, 4, Fp8SimtActivationAccess::TokenPacked,
+                                    Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 2>;
+using Sliced8  = Fp8SlicedInstance<8, 4, 2>;
+using Sliced16 = Fp8SlicedInstance<16, 4, 2>;
+using Sliced   = Fp8SlicedInstance<32, 4, 1>;
 using A16    = Fp8A16MmaSchedule<64, 64, 64, 32, 16, 2, 2>;
 using A8Small = Fp8A8TmaMmaSchedule<64, 64, 128, 2, 2, 2, 2>;
-using A8Med   = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>;
-using A8Large = Fp8A8TmaMmaSchedule<128, 128, 128, 4, 4, 2, 1>;
+using A8Med   = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2, Fp8MmaRaster::Grouped, 8>;
+using A8Large = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 3, 1, Fp8MmaRaster::Grouped, 8>;
 
 __device__ __forceinline__ float dot8(uint4 x, uint4 w, float sum) {
     const unsigned xs[] = {x.x, x.y, x.z, x.w}, ws[] = {w.x, w.y, w.z, w.w};
@@ -161,12 +163,12 @@ void launch_decode_down(const ExpertMatrixDeviceView& bank, const ExpertRoutes& 
 }
 
 void launch_shared_gate(const Tensor& x, const ScaledSwiGLUTerm& term, const Storage& s,
-                        CudaExecutionView execution) {
+                        CudaExecutionView execution, bool input_prequantized) {
     const auto& w     = term.weights.gate_up;
     const auto stream = execution.stream();
     const LinearBf16Output out{static_cast<__nv_bfloat16*>(s.shared_product.data), I};
     if (shared_a8(x.ne[1], w.policy)) {
-        launch_fp8_a8_quantize(x, w.weight, s.shared_quantized, stream);
+        if (!input_prequantized) launch_fp8_a8_quantize(x, w.weight, s.shared_quantized, stream);
         const auto p = fp8_a8_operands(w.weight, s.shared_quantized, x.ne[1]);
         const auto run = [&]<class Sched> {
             using S = Fp8ScheduleInstance<Sched, H>;
@@ -181,9 +183,17 @@ void launch_shared_gate(const Tensor& x, const ScaledSwiGLUTerm& term, const Sto
             run.template operator()<A8Large>();
     } else {
         const auto p = fp8_a16_operands(x, w.weight);
-        if (p.tokens <= 8) {
+        if (p.tokens <= 1) {
             using S = Fp8ScheduleInstance<Simt, H>;
             launch_fp8_a16_simt<S>(p, out, SwiGluPairEpilogue{}, stream, SwiGluBranchRows<1, I>{});
+        } else if (p.tokens <= 8) {
+            using S = Fp8ScheduleInstance<Sliced8, H>;
+            launch_fp8_a16_sliced_k_mma<S>(p, out, SwiGluPairEpilogue{}, stream,
+                                           SwiGluRowMajorMmaRows<S>{});
+        } else if (p.tokens <= 16) {
+            using S = Fp8ScheduleInstance<Sliced16, H>;
+            launch_fp8_a16_sliced_k_mma<S>(p, out, SwiGluPairEpilogue{}, stream,
+                                           SwiGluRowMajorMmaRows<S>{});
         } else if (p.tokens <= 64) {
             using S = Fp8ScheduleInstance<Sliced, H>;
             launch_fp8_a16_sliced_k_mma<S>(p, out, SwiGluPairEpilogue{}, stream,
@@ -219,9 +229,15 @@ void launch_shared_down(const Tensor& x, const ScaledSwiGLUTerm& term, MoeEpilog
                 }
             } else {
                 const auto p = fp8_a16_operands(s.shared_product, w.weight);
-                if (p.tokens <= 8) {
+                if (p.tokens <= 1) {
                     using S = Fp8ScheduleInstance<Simt, I>;
                     launch_fp8_a16_simt<S>(p, out, LinearIdentityEpilogue{}, stream);
+                } else if (p.tokens <= 8) {
+                    using S = Fp8ScheduleInstance<Sliced8, I>;
+                    launch_fp8_a16_sliced_k_mma<S>(p, out, LinearIdentityEpilogue{}, stream);
+                } else if (p.tokens <= 16) {
+                    using S = Fp8ScheduleInstance<Sliced16, I>;
+                    launch_fp8_a16_sliced_k_mma<S>(p, out, LinearIdentityEpilogue{}, stream);
                 } else if (p.tokens <= 64) {
                     using S = Fp8ScheduleInstance<Sliced, I>;
                     launch_fp8_a16_sliced_k_mma<S>(p, out, LinearIdentityEpilogue{}, stream);

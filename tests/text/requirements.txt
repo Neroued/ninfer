@@ -1,2 +1,0 @@
-# Independent JSON Schema validation for the native constraint compiler.
-jsonschema>=4.23,<5

@@ -389,7 +389,16 @@ int main() {
         invalid         = body;
         invalid["mode"] = "greedy";
         rejects([&] { (void)parse_systemone_request(invalid); }, "no incomplete distribution mode");
-        for (const auto& criteria : {Json::array({"one"}), Json::array(), Json::object()}) {
+        invalid = body;
+        invalid["questions"]["score_private_id"]["criteria"] = Json::array({"only"});
+        const auto singleton = parse_systemone_request(invalid);
+        const auto only = format_systemone_response(
+            singleton, scored(singleton, {{.6, .3, .1}, {.1, .9}, {1.0}}), "local")
+            .at("answers").at("score_private_id");
+        expect(only.at("score") == 0 && only.at("confidence") == 1 &&
+                   only.at("probabilities").at("0") == 1 && only.at("legend").at("0") == "only",
+               "singleton score is certain at level zero");
+        for (const auto& criteria : {Json::array(), Json::object()}) {
             invalid                                              = body;
             invalid["questions"]["score_private_id"]["criteria"] = criteria;
             rejects([&] { (void)parse_systemone_request(invalid); }, "invalid score rubric");

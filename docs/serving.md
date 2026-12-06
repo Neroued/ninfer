@@ -185,9 +185,11 @@ See [example request](../examples/decision/systemone.json).
 |---|---|---|
 | `noul` | Optional true/false descriptions | `noul = P(true)`, no confidence field |
 | `choice` | 1–255 named options | Argmax choice, full probabilities, confidence |
-| `score` | 2–10 ordered levels | Unrounded probability-weighted level, legend, probabilities, confidence |
+| `score` | 1–10 ordered levels | Unrounded probability-weighted level, legend, probabilities, confidence |
 
 State, optional instructions and descriptions accept string/object/array/null entries.
+SystemOne accepts a single gzip (also x-gzip), zstd or deflate content coding. The smaller of
+32 MiB and the configured HTTP body limit applies to both transmitted and decoded bytes.
 An array is one state, not a request batch. Requests allow 1–32 questions and 1 MiB combined
 serialized state/rubrics; IDs and labels must be nonempty and at most 4096 bytes.
 Invalid shapes return 422; malformed JSON and runtime errors use NInfer's existing errors.

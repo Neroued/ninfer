@@ -36,7 +36,7 @@ Build natively on Linux: x86-64 / `sm_120a` for RTX 5090, AArch64 / `sm_121a` fo
 Dependencies are a CUDA toolkit supporting the target, CMake 3.28+, a C++20 host compiler,
 Ninja, `pkg-config`, libjpeg development headers, FFmpeg development libraries
 (`libavformat`, `libavcodec`, `libavutil`, `libswscale`), `hwloc >= 2.5`, `liburing >= 2.5`,
-and `libcurl >= 7.85`. CUDA 13.4 is the development toolkit; CMake checks the requested architecture.
+`libcurl >= 7.85`, zlib and `libzstd >= 1.4`. CUDA 13.4 is the development toolkit; CMake checks the requested architecture.
 
 ```bash
 git clone https://github.com/Neroued/ninfer.git

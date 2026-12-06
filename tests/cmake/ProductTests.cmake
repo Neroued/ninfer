@@ -45,6 +45,10 @@ add_test(NAME ninfer_decision_smoke_test
 add_test(NAME ninfer_decision_live_client_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_decision_live.py")
 
+ninfer_add_test(ninfer_systemone_transport_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_systemone_transport.cpp"
+  LIBRARIES ninfer::httplib Threads::Threads)
+
 ninfer_add_test(ninfer_systemone_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_systemone.cpp"
   LIBRARIES ninfer_systemone)

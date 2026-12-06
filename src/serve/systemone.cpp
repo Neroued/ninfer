@@ -125,8 +125,8 @@ SystemOneRequest parse_systemone_request(const Json& body) {
             spec = {{"type", "boolean"}};
             kind = SystemOneType::Noul;
         } else if (type == "score") {
-            require(criteria.is_array() && criteria.size() >= 2 && criteria.size() <= 10,
-                    where + ".criteria must contain 2-10 ordered levels");
+            require(criteria.is_array() && !criteria.empty() && criteria.size() <= 10,
+                    where + ".criteria must contain 1-10 ordered levels");
             for (const auto& description : criteria) {
                 entry(description, where + ".criteria level");
             }

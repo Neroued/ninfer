@@ -3,10 +3,10 @@
   "schema_version": 2,
   "artifact": {
     "filename": "qwen4_35b_a3b.ninfer",
-    "bytes": 34205682944,
-    "sha256": "e9a56be3a40a0976a3cb1a6fe9d9bffcd8da44afcf72d96daeed51f5e1854d85",
+    "bytes": 34205684228,
+    "sha256": "7bc003cc38e087cd948caba1e297236577c14c076fbd853503aee3589530c072",
     "container_version": 3,
-    "artifact_id": "43b22931feef47d8a8ad5ea9fd6f37fb",
+    "artifact_id": "1bcc999731c04126abdb2a35cdb2d7d6",
     "architecture": "Qwen4MoeForCausalLM",
     "name": "Qwen4-35B-A3B",
     "components": [
@@ -19,7 +19,7 @@
   "source": {
     "base": {
       "repo_id": "Qwen/Qwen4-35B-A3B",
-      "revision": "849378c8db0d4537b7c6731738147378729d8920",
+      "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
       "license": "Apache-2.0"
     },
     "dflash2": {
@@ -47,8 +47,8 @@
   },
   "runtime": {
     "repository": "https://github.com/Neroued/ninfer",
-    "cuda_architecture": "sm_120a",
-    "ple_placement": "auto (Host RAM on 32 GiB RTX 5090)",
+    "cuda_architecture": "sm_120a / sm_121a",
+    "ple_placement": "auto (Host RAM on 32 GiB RTX 5090; Device on DGX Spark)",
     "dflash2_draft_tokens": {
       "recommended": 7,
       "minimum": 1,
@@ -97,8 +97,8 @@
       "tensor": 34190128616,
       "resource": 13325645,
       "object": 34203454261,
-      "payload_span": 34204011776,
-      "alignment": 557515
+      "payload_span": 34204013060,
+      "alignment": 558799
     }
   }
 }

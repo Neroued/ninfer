@@ -117,7 +117,7 @@ hf download neroued/Qwen4-35B-A3B-NInfer \
   qwen4_35b_a3b.ninfer --local-dir models
 ```
 
-The artifact is a single **31.86 GiB** (`34,205,682,944` bytes) v3 file:
+The artifact is a single **31.86 GiB** (`34,205,684,228` bytes) v3 file:
 
 ```bash
 sha256sum -c SHA256SUMS
@@ -326,7 +326,8 @@ maintained in [`eval/configs/qwen4_35b_a3b.yaml`](https://github.com/Neroued/nin
 
 - Base checkpoint and frontend resources:
   [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
-  (revision `849378c8db0d4537b7c6731738147378729d8920`, Apache-2.0).
+  (revision `e45bb9529f2e6c3f4c2c91984926a3e1619f296d`, Apache-2.0; includes the 2026-12-07 MTP
+  weight update with Main and Vision weights unchanged).
 - DFlash2 speculative draft model:
   [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
   (revision `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`).

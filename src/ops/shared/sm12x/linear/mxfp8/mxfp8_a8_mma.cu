@@ -14,6 +14,8 @@ bool dispatch_mxfp8_a8_mma(std::uint32_t id, const Mxfp8LaunchArgs& a) {
         return true;
     };
     switch (id) {
+    case kMxfp8A8Mma_32x8_K128:
+        return go.template operator()<NativeFp8MmaSchedule<32, 8, 128, 16, 8, 2>>();
     case kMxfp8A8Mma_32x32_K128:
         return go.template operator()<NativeFp8MmaSchedule<32, 32, 128, 16, 16, 2>>();
     case kMxfp8A8Mma_64x64_K128:

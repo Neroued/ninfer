@@ -51,6 +51,10 @@ bool dispatch_nvfp4_a16_mma(std::uint32_t id, const Nvfp4LaunchArgs& a) {
             Nvfp4MmaFragmentPipeline::PingPong, true, 0, true>>();
     case kNvfp4A16Mma_32x64_K128:
         return go.template operator()<Nvfp4A16MmaSchedule<32, 64, 128, 16, 16, 1, 3>>();
+    case kNvfp4A16Mma_64x24_K128_RegW:
+        return go.template operator()<Nvfp4A16MmaSchedule<
+            64, 24, 128, 16, 24, 2, 2, Cache::cg, Cache::cg,
+            Nvfp4MmaFragmentPipeline::PingPong, true, 0, true>>();
     case kNvfp4A16Mma_64x32_K128_RegW:
         return go.template operator()<Nvfp4A16MmaSchedule<
             64, 32, 128, 16, 32, 2, 2, Cache::cg, Cache::cg,

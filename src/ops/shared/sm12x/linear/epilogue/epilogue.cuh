@@ -161,6 +161,106 @@ store_mma_fragment_scalar(const Output& output, const Epilogue& epilogue, int ro
     }
 }
 
+
+// Unified m16n8 fragment store: branchless coalesced 32-bit warp-shuffle pairs when compile-time
+// FullRows guarantees complete 16-row interior even-stride contiguous tiles (ZERO register bloat!),
+// clean scalar path on partial/odd/split/residual tiles.
+template <bool TokenWindow = false, bool FullRows = false, bool Streaming = false, class Output,
+          class Epilogue>
+__device__ __forceinline__ void
+dispatch_store_mma_fragment(const Output& output, const Epilogue& epilogue, int row, int token,
+                            float4 v, int rows, int tokens, int first_token = 0) {
+    if constexpr (FullRows && std::is_same_v<Output, ContiguousBf16Output> &&
+                  !Epilogue::kHasResidual) {
+        store_mma_fragment_warp_bf16<Streaming, TokenWindow>(output, epilogue, row, token, v, rows,
+                                                             tokens, first_token);
+    } else {
+        store_mma_fragment_scalar<FullRows, false, TokenWindow>(output, epilogue, row, token, v,
+                                                                rows, tokens, first_token);
+    }
+}
+
+// Explicit zero-SMEM CTA warp-store adapter for [kMmaRows][kMmaTokens][4] MMA/TMA schedules
+// whose launchers enforce rows % kBlockRows == 0 (complete 16-row aligned tiles).
+template <class BaseEpilogue, bool Streaming = false>
+struct CtaWarpStoreAdapter : BaseEpilogue {
+    __host__ __device__ explicit CtaWarpStoreAdapter(const BaseEpilogue& base) : BaseEpilogue(base) {}
+
+    template <class Output>
+    __device__ __forceinline__ void store_fragment(const Output& output, int row, int token,
+                                                   float4 v, int rows, int tokens) const {
+        dispatch_store_mma_fragment<false, true, Streaming>(
+            output, static_cast<const BaseEpilogue&>(*this), row, token, v, rows, tokens, 0);
+    }
+
+    template <class Schedule, bool TokenWindow, class Output>
+    __device__ __forceinline__ void
+    finish_impl(const Output& output,
+                float (&accum)[Schedule::kMmaRows][Schedule::kMmaTokens][4], int row_begin,
+                int token_begin, int rows, int tokens, int first_token) const {
+        static_assert(Schedule::kBlockRows % 16 == 0, "CtaWarpStoreAdapter requires 16-row tiles");
+        constexpr int kProd = []() constexpr {
+            if constexpr (requires { Schedule::kProducerThreads; }) {
+                return Schedule::kProducerThreads;
+            } else {
+                return 0;
+            }
+        }();
+        const int tid = static_cast<int>(threadIdx.x) - kProd;
+        if (tid < 0) { return; }
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        constexpr int kWt = []() constexpr {
+            if constexpr (requires { Schedule::kWarpGridTokens; }) {
+                return Schedule::kWarpGridTokens;
+            } else {
+                return Schedule::kWarpsTokens;
+            }
+        }();
+        const int wm = warp / kWt;
+        const int wn = warp % kWt;
+#pragma unroll
+        for (int mi = 0; mi < Schedule::kMmaRows; ++mi) {
+            const int row = row_begin + wm * Schedule::kWarpRows + mi * 16 + (lane >> 2);
+#pragma unroll
+            for (int ni = 0; ni < Schedule::kMmaTokens; ++ni) {
+                const int token =
+                    token_begin + wn * Schedule::kWarpTokens + ni * 8 + 2 * (lane & 3);
+                const float* a = accum[mi][ni];
+                dispatch_store_mma_fragment<TokenWindow, true, Streaming>(
+                    output, static_cast<const BaseEpilogue&>(*this), row, token,
+                    make_float4(a[0], a[1], a[2], a[3]), rows, tokens, first_token);
+            }
+        }
+    }
+
+    template <class Schedule, bool Full, class Output>
+    __device__ __forceinline__ void
+    finish_tile(const Output& output, unsigned char*,
+                float (&accum)[Schedule::kMmaRows][Schedule::kMmaTokens][4], int row_begin,
+                int token_begin, int rows, int tokens) const {
+        finish_impl<Schedule, false>(output, accum, row_begin, token_begin, rows, tokens, 0);
+    }
+
+    template <class Schedule, bool Full, class Output>
+    __device__ __forceinline__ void
+    finish_token_window(const Output& output, unsigned char*,
+                        float (&accum)[Schedule::kMmaRows][Schedule::kMmaTokens][4], int row_begin,
+                        int token_begin, int rows, int tokens, int first_token) const {
+        finish_impl<Schedule, true>(output, accum, row_begin, token_begin, rows, tokens,
+                                    first_token);
+    }
+};
+
+template <class BaseEpilogue>
+CtaWarpStoreAdapter(const BaseEpilogue&) -> CtaWarpStoreAdapter<BaseEpilogue, false>;
+
+template <bool Streaming = false, class BaseEpilogue>
+__host__ inline CtaWarpStoreAdapter<BaseEpilogue, Streaming>
+make_cta_warp_store(const BaseEpilogue& ep) {
+    return CtaWarpStoreAdapter<BaseEpilogue, Streaming>{ep};
+}
+
 // Collective SMEM-transposed 16-byte vectorized TMA epilogue.
 // Reuses retired TMA SMEM staging area; adds bias / residual in FP32 before single BF16 round.
 // Supports ContiguousBf16Output (full uint4 vector store) AND SplitBf16Output (auto-resolves

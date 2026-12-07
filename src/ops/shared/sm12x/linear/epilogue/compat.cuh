@@ -98,22 +98,8 @@ __device__ __forceinline__ void linear_finish_mma_fragment(const Output& output,
         static_assert(FullRows, "row-tail MMA requires scalar epilogue");
         epilogue.store_fragment(output, row, token, value, rows, tokens);
     } else {
-        if (FullTokens || token < tokens) {
-            if (FullRows || row < rows) {
-                output.store(row, token, epilogue.apply(row, token, value.x));
-            }
-            if (FullRows || row + 8 < rows) {
-                output.store(row + 8, token, epilogue.apply(row + 8, token, value.z));
-            }
-        }
-        if (FullTokens || token + 1 < tokens) {
-            if (FullRows || row < rows) {
-                output.store(row, token + 1, epilogue.apply(row, token + 1, value.y));
-            }
-            if (FullRows || row + 8 < rows) {
-                output.store(row + 8, token + 1, epilogue.apply(row + 8, token + 1, value.w));
-            }
-        }
+        dispatch_store_mma_fragment<false, FullRows, false>(output, epilogue, row, token, value,
+                                                            rows, tokens, 0);
     }
 }
 

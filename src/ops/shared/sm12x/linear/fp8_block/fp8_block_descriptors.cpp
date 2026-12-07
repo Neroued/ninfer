@@ -48,11 +48,11 @@ constexpr std::array kDefaultFp8BlockDescriptors = std::to_array<KernelDescripto
     mk(kFp8BlockSimt_T4_W8, "fp8_block_simt_t4_w8", KernelArchetype::Simt, 8, 4, 512, 1, 1, 0, 1, 128, 2, 4, 0.90, 0.05, 0.6),
     // A16 Sliced-K MMA (T=1..32)
     mk(kFp8BlockSliced_8x2_KW16,    "fp8_block_sliced_8x2_kw16",   KernelArchetype::SlicedKMma, 8,  2,  2048, 16, 2, 32768, 1, 128, 1,  8,  0.91, 0.50, 0.7),
-    mk(kFp8BlockSliced_8x8_KW8_256, "fp8_block_sliced_8x8_kw8_256",KernelArchetype::SlicedKMma, 8,  8,  2048, 8,  1, 49152, 1, 256, 4,  16, 0.92, 0.58, 0.7),
-    mk(kFp8BlockSliced_16x8_KW4,    "fp8_block_sliced_16x8_kw4",   KernelArchetype::SlicedKMma, 16, 8,  512,  4,  2, 24576, 1, 128, 4,  32, 0.92, 0.62, 0.8),
-    mk(kFp8BlockSliced_16x8_KW8,    "fp8_block_sliced_16x8_kw8",   KernelArchetype::SlicedKMma, 16, 8,  1024, 8,  1, 36864, 1, 128, 4,  32, 0.92, 0.64, 0.8),
-    mk(kFp8BlockSliced_16x16_KW4,   "fp8_block_sliced_16x16_kw4",  KernelArchetype::SlicedKMma, 16, 16, 512,  4,  2, 32768, 1, 128, 8,  32, 0.92, 0.68, 0.8),
-    mk(kFp8BlockSliced_32x16_KW4,   "fp8_block_sliced_32x16_kw4",  KernelArchetype::SlicedKMma, 32, 16, 512,  4,  1, 32768, 1, 128, 8,  48, 0.92, 0.70, 0.8),
+    mk(kFp8BlockSliced_8x8_KW8_256, "fp8_block_sliced_8x8_kw8_256",KernelArchetype::SlicedKMma, 8,  8,  2048, 8,  1, 49152, 1, 256, 4, 256, 0.92, 0.58, 0.7),
+    mk(kFp8BlockSliced_16x8_KW4,    "fp8_block_sliced_16x8_kw4",   KernelArchetype::SlicedKMma, 16, 8,  512,  4,  2, 24576, 1, 128, 2, 256, 0.92, 0.62, 0.8),
+    mk(kFp8BlockSliced_16x8_KW8,    "fp8_block_sliced_16x8_kw8",   KernelArchetype::SlicedKMma, 16, 8,  1024, 8,  1, 36864, 1, 128, 2, 256, 0.92, 0.64, 0.8),
+    mk(kFp8BlockSliced_16x16_KW4,   "fp8_block_sliced_16x16_kw4",  KernelArchetype::SlicedKMma, 16, 16, 512,  4,  2, 32768, 1, 128, 8, 256, 0.92, 0.68, 0.8),
+    mk(kFp8BlockSliced_32x16_KW4,   "fp8_block_sliced_32x16_kw4",  KernelArchetype::SlicedKMma, 32, 16, 512,  4,  1, 32768, 1, 128, 8, 256, 0.92, 0.70, 0.8),
     // A16 MMA (universal fallback K % 128 == 0)
     mk(kFp8BlockMma_16x16_K128,  "fp8_block_mma_16x16_k128",  KernelArchetype::CpAsyncMma, 16,  16, 128, 1, 2, 16384, 1, 128, 1,  64,    0.88, 0.66, 0.9),
     mk(kFp8BlockMma_16x32_K128,  "fp8_block_mma_16x32_k128",  KernelArchetype::CpAsyncMma, 16,  32, 128, 1, 2, 24576, 1, 128, 8,  96,    0.89, 0.72, 1.0),

@@ -52,9 +52,9 @@ constexpr std::array kDefaultQ8Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ8Simt_R8_T4_W1, "q8_simt_r8_t4_w1", KernelArchetype::Simt, 8, 4, 1024, 1, 1, 17408, 1, 8, 2, 8,  0.90, 0.05, 0.6),
     mk(kQ8Simt_R8_T8_W1, "q8_simt_r8_t8_w1", KernelArchetype::Simt, 8, 8, 1024, 1, 1, 17408, 1, 8, 4, 16, 0.89, 0.07, 0.6),
     // Sliced-K & Grouped Sliced-K MMA (T=2..48)
-    mk(kQ8Sliced_T8_KW4,   "q8_sliced_t8_kw4",    KernelArchetype::SlicedKMma, 16, 8,  256,  4,  1, 16384, 1, 8, 2,  16, 0.91, 0.55, 0.7),
-    mk(kQ8Sliced_T8_KW8,   "q8_sliced_t8_kw8",    KernelArchetype::SlicedKMma, 16, 8,  512,  8,  1, 32768, 1, 8, 2,  16, 0.92, 0.58, 0.7),
-    mk(kQ8Sliced_T8_KW16,  "q8_sliced_t8_kw16",   KernelArchetype::SlicedKMma, 16, 8,  1024, 16, 1, 32768, 1, 8, 2,  16, 0.92, 0.58, 0.7),
+    mk(kQ8Sliced_T8_KW4,   "q8_sliced_t8_kw4",    KernelArchetype::SlicedKMma, 16, 8,  256,  4,  1, 16384, 1, 8, 1,  16, 0.91, 0.55, 0.7),
+    mk(kQ8Sliced_T8_KW8,   "q8_sliced_t8_kw8",    KernelArchetype::SlicedKMma, 16, 8,  512,  8,  1, 32768, 1, 8, 1,  16, 0.92, 0.58, 0.7),
+    mk(kQ8Sliced_T8_KW16,  "q8_sliced_t8_kw16",   KernelArchetype::SlicedKMma, 16, 8,  1024, 16, 1, 32768, 1, 8, 1,  16, 0.92, 0.58, 0.7),
     mk(kQ8Sliced_T16_KW4,  "q8_sliced_t16_kw4",   KernelArchetype::SlicedKMma, 16, 16, 256,  4,  1, 24576, 1, 8, 5,  32, 0.92, 0.64, 0.8),
     mk(kQ8Sliced_T16_KW8,  "q8_sliced_t16_kw8",   KernelArchetype::SlicedKMma, 16, 16, 512,  8,  1, 49152, 1, 8, 5,  32, 0.93, 0.66, 0.8),
     mk(kQ8Sliced_T24_KW4,  "q8_sliced_t24_kw4",   KernelArchetype::SlicedKMma, 16, 24, 256,  4,  1, 16384, 1, 8, 9,  48, 0.92, 0.68, 0.8),
@@ -90,6 +90,9 @@ constexpr std::array kDefaultQ8Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ8TmaK32_128x128_R8_Bias,  "q8_tma_k32_128x128_r8_bias", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 64, kMaxT, 0.94, 0.94, 1.0),
     mk(kQ8TmaK32_128x128_R16_Bias, "q8_tma_k32_128x128_r16_bias",KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 64, kMaxT, 0.94, 0.94, 1.0),
     mk(kQ8TmaK32Pref_128x128_R8,   "q8_tma_k32_pref_128x128_r8", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 50176, 128, 128, 64, kMaxT, 0.95, 0.95, 1.0),
+    mk(kQ8TmaPref_32x64_K64,       "q8_tma_pref_32x64_k64",     KernelArchetype::TmaMma, 32,  64,  64, 1, 4, 49152, 32,  256, 24,  kMaxT, 0.94, 0.88, 1.0),
+    mk(kQ8TmaPref_64x96_K64_G2,    "q8_tma_pref_64x96_k64_g2",  KernelArchetype::TmaMma, 64,  96,  64, 1, 1, 65536, 64,  256, 48,  kMaxT, 0.95, 0.91, 1.0),
+    mk(kQ8TmaPref_64x128_K64,      "q8_tma_pref_64x128_k64",    KernelArchetype::TmaMma, 64,  128, 64, 1, 2, 65536, 64,  256, 64,  kMaxT, 0.95, 0.93, 1.0),
     mk(kQ8TmaPref_64x128_K64_G2,   "q8_tma_pref_64x128_k64_g2",  KernelArchetype::TmaMma, 64,  128, 64, 1, 2, 50176, 64,  256, 64, kMaxT, 0.94, 0.91, 1.0),
 });
 

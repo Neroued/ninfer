@@ -342,16 +342,10 @@ void q4_a16_mma_kernel(
 #pragma unroll
         for (int ni = 0; ni < NT; ++ni) {
             const int token0 = col0 + warp_col * WN + ni * 8 + 2 * mma_col;
-            const auto store = [&](int row, int token, float value) {
-                if ((kFull || row < rows) && (FullTokens || token < cols)) {
-                    const int global_token = token_begin + token;
-                    output.store(row, global_token, epilogue.apply(row, global_token, value));
-                }
-            };
-            store(row0, token0, accum[mi][ni][0]);
-            store(row0, token0 + 1, accum[mi][ni][1]);
-            store(row0 + 8, token0, accum[mi][ni][2]);
-            store(row0 + 8, token0 + 1, accum[mi][ni][3]);
+            dispatch_store_mma_fragment<false, kFull, false>(
+                output, epilogue, row0, token_begin + token0,
+                make_float4(accum[mi][ni][0], accum[mi][ni][1], accum[mi][ni][2], accum[mi][ni][3]),
+                rows, token_begin + cols, 0);
         }
     }
 }

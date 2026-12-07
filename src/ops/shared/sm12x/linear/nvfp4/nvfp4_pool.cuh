@@ -138,7 +138,8 @@ enum Nvfp4KernelId : std::uint32_t {
     // A16 MMA (T=1..inf, universal K % 64 == 0 fallback + RegisterWeights=true NVFP4_MUL large-T!)
     kNvfp4A16Mma_32x32_K64         = 2031,
     kNvfp4A16Mma_32x32_K128_RegW   = 2032,
-    kNvfp4A16Mma_32x64_K128        = 2033,
+    kNvfp4A16Mma_32x64_K128        = 2033,    kNvfp4A16Mma_64x24_K128_RegW = 2056,
+
     kNvfp4A16Mma_64x32_K128_RegW   = 2038,
     kNvfp4A16Mma_64x64_K64         = 2034,
     kNvfp4A16Mma_64x64_K128_RegW   = 2035,

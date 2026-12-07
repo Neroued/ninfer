@@ -82,10 +82,10 @@ SM12X_HD constexpr int bf16_tma_epilogue_bytes() {
     return ((Spec.tile.m + 63) / 64 * 64) * Spec.tile.n * 2;
 }
 
-template <GemmKernelSpec Spec>
+template <GemmKernelSpec Spec, bool DirectWarpStore = false>
 SM12X_HD constexpr int bf16_tma_scratch_bytes() {
     constexpr int tb = bf16_tma_tensor_bytes<Spec>();
-    constexpr int eb = bf16_tma_epilogue_bytes<Spec>();
+    constexpr int eb = DirectWarpStore ? 0 : bf16_tma_epilogue_bytes<Spec>();
     return ((tb > eb ? tb : eb) + 127) / 128 * 128;
 }
 
@@ -98,9 +98,9 @@ SM12X_HD constexpr int bf16_tma_barrier_bytes() {
     }
 }
 
-template <GemmKernelSpec Spec>
+template <GemmKernelSpec Spec, bool DirectWarpStore = false>
 SM12X_HD constexpr int bf16_tma_total_smem_bytes() {
-    return bf16_tma_scratch_bytes<Spec>() + bf16_tma_barrier_bytes<Spec>();
+    return bf16_tma_scratch_bytes<Spec, DirectWarpStore>() + bf16_tma_barrier_bytes<Spec>();
 }
 
 template <GemmKernelSpec Spec>
@@ -124,37 +124,110 @@ bf16_tma_compute_stage(const __nv_bfloat16* as, const __nv_bfloat16* bs,
     const int b_rin  = lane & 7;
     const int b_koff = ((lane >> 3) & 1) << 3;
 
-    unsigned a_frag[2][kMmaM][4];
-    unsigned b_frag[2][kMmaN][2];
-
-    auto load_step = [&](int ks, int buf) {
+    auto load_frags = [&](int ks, unsigned (&af)[kMmaM][4], unsigned (&bf)[kMmaN][2]) {
 #pragma unroll
         for (int mi = 0; mi < kMmaM; ++mi) {
             const int lr  = wm * WM + mi * 16 + a_roff;
             const int col = ks * 16 + a_coff;
-            common::ldmatrix_x4(a_frag[buf][mi][0], a_frag[buf][mi][1], a_frag[buf][mi][2],
-                                a_frag[buf][mi][3],
+            common::ldmatrix_x4(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
                                 common::smem_addr(as + lr * BK + bf16_tma128_col<BK>(lr, col)));
         }
 #pragma unroll
         for (int ni = 0; ni < kMmaN; ++ni) {
             const int lt  = wn * WN + ni * 8 + b_rin;
             const int col = ks * 16 + b_koff;
-            common::ldmatrix_x2(b_frag[buf][ni][0], b_frag[buf][ni][1],
+            common::ldmatrix_x2(bf[ni][0], bf[ni][1],
                                 common::smem_addr(bs + lt * BK + bf16_tma128_col<BK>(lt, col)));
         }
     };
 
-    load_step(0, 0);
+    // Stream larger fragment on 128-acc warp tiles (256x128, 128x256): uses only 12-20 frag regs
+    // so 9-warp CTAs fit strictly inside SM12x's 168-reg hardware ceiling with ZERO stack spill!
+    if constexpr (kMmaM * kMmaN >= 32) {
+        if constexpr (kMmaM >= kMmaN) {
+            unsigned b_frag[kMmaN][2];
+#pragma unroll 1
+            for (int ks = 0; ks < kKSteps; ++ks) {
 #pragma unroll
-    for (int ks = 0; ks < kKSteps; ++ks) {
-        const int cur = ks & 1;
-        if (ks + 1 < kKSteps) { load_step(ks + 1, cur ^ 1); }
+                for (int ni = 0; ni < kMmaN; ++ni) {
+                    const int lt  = wn * WN + ni * 8 + b_rin;
+                    const int col = ks * 16 + b_koff;
+                    common::ldmatrix_x2(b_frag[ni][0], b_frag[ni][1],
+                                        common::smem_addr(bs + lt * BK + bf16_tma128_col<BK>(lt, col)));
+                }
 #pragma unroll
-        for (int mi = 0; mi < kMmaM; ++mi) {
+                for (int mi = 0; mi < kMmaM; ++mi) {
+                    unsigned af[4];
+                    const int lr  = wm * WM + mi * 16 + a_roff;
+                    const int col = ks * 16 + a_coff;
+                    common::ldmatrix_x4(af[0], af[1], af[2], af[3],
+                                        common::smem_addr(as + lr * BK + bf16_tma128_col<BK>(lr, col)));
 #pragma unroll
-            for (int ni = 0; ni < kMmaN; ++ni) {
-                common::mma_bf16(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3], a_frag[cur][mi][0], a_frag[cur][mi][1], a_frag[cur][mi][2], a_frag[cur][mi][3], b_frag[cur][ni][0], b_frag[cur][ni][1]);
+                    for (int ni = 0; ni < kMmaN; ++ni) {
+                        common::mma_bf16(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                                         af[0], af[1], af[2], af[3], b_frag[ni][0], b_frag[ni][1]);
+                    }
+                }
+            }
+        } else {
+            unsigned a_frag[kMmaM][4];
+#pragma unroll 1
+            for (int ks = 0; ks < kKSteps; ++ks) {
+#pragma unroll
+                for (int mi = 0; mi < kMmaM; ++mi) {
+                    const int lr  = wm * WM + mi * 16 + a_roff;
+                    const int col = ks * 16 + a_coff;
+                    common::ldmatrix_x4(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                                        common::smem_addr(as + lr * BK + bf16_tma128_col<BK>(lr, col)));
+                }
+#pragma unroll
+                for (int ni = 0; ni < kMmaN; ++ni) {
+                    unsigned bf[2];
+                    const int lt  = wn * WN + ni * 8 + b_rin;
+                    const int col = ks * 16 + b_koff;
+                    common::ldmatrix_x2(bf[0], bf[1],
+                                        common::smem_addr(bs + lt * BK + bf16_tma128_col<BK>(lt, col)));
+#pragma unroll
+                    for (int mi = 0; mi < kMmaM; ++mi) {
+                        common::mma_bf16(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                                         a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                                         bf[0], bf[1]);
+                    }
+                }
+            }
+        }
+    } else if constexpr (kMmaM * kMmaN >= 16) {
+        unsigned a_frag[kMmaM][4];
+        unsigned b_frag[kMmaN][2];
+#pragma unroll
+        for (int ks = 0; ks < kKSteps; ++ks) {
+            load_frags(ks, a_frag, b_frag);
+#pragma unroll
+            for (int mi = 0; mi < kMmaM; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < kMmaN; ++ni) {
+                    common::mma_bf16(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                                     a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                                     b_frag[ni][0], b_frag[ni][1]);
+                }
+            }
+        }
+    } else {
+        unsigned a_frag[2][kMmaM][4];
+        unsigned b_frag[2][kMmaN][2];
+        load_frags(0, a_frag[0], b_frag[0]);
+#pragma unroll
+        for (int ks = 0; ks < kKSteps; ++ks) {
+            const int cur = ks & 1;
+            if (ks + 1 < kKSteps) { load_frags(ks + 1, a_frag[cur ^ 1], b_frag[cur ^ 1]); }
+#pragma unroll
+            for (int mi = 0; mi < kMmaM; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < kMmaN; ++ni) {
+                    common::mma_bf16(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3],
+                                     a_frag[cur][mi][0], a_frag[cur][mi][1], a_frag[cur][mi][2],
+                                     a_frag[cur][mi][3], b_frag[cur][ni][0], b_frag[cur][ni][1]);
+                }
             }
         }
     }
@@ -176,14 +249,16 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
     constexpr int kProdThreads    = Spec.producer_warps() * 32;
     constexpr int kConsumerWarps  = Spec.consumer_warps();
     constexpr bool kIsPersistent  = (Spec.archetype == common::KernelArchetype::PersistentTmaMma);
+    constexpr bool kUseDirectWarpStore =
+        std::is_same_v<Output, ContiguousBf16Output> && !PredicatedRows;
     static_assert(kProdThreads == 32);
-    static_assert(bf16_tma_total_smem_bytes<Spec>() <= 99 * 1024);
+    static_assert(bf16_tma_total_smem_bytes<Spec, kUseDirectWarpStore>() <= 99 * 1024);
 
     extern __shared__ __align__(128) unsigned char storage[];
     auto* a_smem = reinterpret_cast<__nv_bfloat16*>(storage);
     auto* b_smem = a_smem + S * BM * BK;
-    auto* full =
-        reinterpret_cast<std::uint64_t*>(storage + bf16_tma_scratch_bytes<Spec>());
+    auto* full = reinterpret_cast<std::uint64_t*>(
+        storage + bf16_tma_scratch_bytes<Spec, kUseDirectWarpStore>());
     auto* empty = full + S;
 
     if (threadIdx.x == 0) {
@@ -199,6 +274,107 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
     const int tid  = static_cast<int>(threadIdx.x) - kProdThreads;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+
+    if constexpr (!kIsPersistent && kUseDirectWarpStore && !IsSplitK) {
+        const TileWork tw = decode_tile_work(sched, static_cast<int>(blockIdx.x));
+        if (!tw.valid) { return; }
+        const int row0      = tw.tile_m * BM;
+        const int first_tok = tw.tile_n * BN;
+        const int tok0      = (ShiftTail && tokens >= BN) ? min(first_tok, tokens - BN) : first_tok;
+        const int k_begin   = tw.k_tile_begin;
+        const int k_count   = tw.k_tile_end - tw.k_tile_begin;
+        const int phase =
+            (sched.k_phase_stride > 0 && k_count > 1)
+                ? static_cast<int>((static_cast<std::int64_t>(tw.tile_m) * sched.k_phase_stride) %
+                                   k_count)
+                : 0;
+        if (static_cast<int>(threadIdx.x) < kProdThreads) {
+            if (threadIdx.x == 0) {
+                int i        = 0;
+                unsigned par = 0U;
+                for (; i + S <= k_count; i += S) {
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        common::cta_mbarrier_wait(empty + s, 1U ^ par);
+                        common::cta_mbarrier_arrive_expect_tx(full + s, (BM + BN) * BK * 2);
+                        int oi = (i + s) + phase;
+                        if (oi >= k_count) { oi -= k_count; }
+                        const int k_sector = (k_begin + oi) * (BK / 64);
+                        issue_bf16_tma<PredicatedK>(a_smem + s * BM * BK, &desc.weight, k_sector,
+                                                    row0, full + s);
+                        issue_bf16_tma<PredicatedK>(b_smem + s * BN * BK, &desc.activation,
+                                                    k_sector, tok0, full + s);
+                    }
+                    par ^= 1U;
+                }
+                for (int s = 0; i < k_count; ++i, ++s) {
+                    common::cta_mbarrier_wait(empty + s, 1U ^ par);
+                    common::cta_mbarrier_arrive_expect_tx(full + s, (BM + BN) * BK * 2);
+                    int oi = i + phase;
+                    if (oi >= k_count) { oi -= k_count; }
+                    const int k_sector = (k_begin + oi) * (BK / 64);
+                    issue_bf16_tma<PredicatedK>(a_smem + s * BM * BK, &desc.weight, k_sector, row0,
+                                                full + s);
+                    issue_bf16_tma<PredicatedK>(b_smem + s * BN * BK, &desc.activation, k_sector,
+                                                tok0, full + s);
+                }
+            }
+            return;
+        }
+        float acc[Spec.mma_m()][Spec.mma_n()][4] = {};
+        if constexpr ((Spec.mma_m() * Spec.mma_n() >= 32) && (S == 2)) {
+#pragma unroll 1
+            for (int i = 0; i < k_count; ++i) {
+                const int s = i & 1;
+                common::cta_mbarrier_wait(full + s, (i >> 1) & 1U);
+                bf16_tma_compute_stage<Spec>(a_smem + s * BM * BK, b_smem + s * BN * BK, acc, warp,
+                                             lane);
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                __syncwarp();
+                if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
+            }
+        } else {
+            int i        = 0;
+            unsigned par = 0U;
+            for (; i + S <= k_count; i += S) {
+#pragma unroll
+                for (int s = 0; s < S; ++s) {
+                    common::cta_mbarrier_wait(full + s, par);
+                    bf16_tma_compute_stage<Spec>(a_smem + s * BM * BK, b_smem + s * BN * BK, acc,
+                                                 warp, lane);
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    __syncwarp();
+                    if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
+                }
+                par ^= 1U;
+            }
+            for (int s = 0; i < k_count; ++i, ++s) {
+                common::cta_mbarrier_wait(full + s, par);
+                bf16_tma_compute_stage<Spec>(a_smem + s * BM * BK, b_smem + s * BN * BK, acc, warp,
+                                             lane);
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                __syncwarp();
+                if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
+            }
+        }
+        const int wm  = warp / Spec.warps_n();
+        const int wn  = warp - wm * Spec.warps_n();
+        const int gid = lane >> 2;
+        const int lid = lane & 3;
+#pragma unroll
+        for (int mi = 0; mi < Spec.mma_m(); ++mi) {
+            const int gr = row0 + wm * Spec.warp.m + mi * 16 + gid;
+#pragma unroll
+            for (int ni = 0; ni < Spec.mma_n(); ++ni) {
+                const int gt = tok0 + wn * Spec.warp.n + ni * 8 + 2 * lid;
+                store_mma_fragment_warp_bf16<false, ShiftTail>(
+                    output, epilogue, gr, gt,
+                    make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]),
+                    rows, tokens, first_tok);
+            }
+        }
+        return;
+    }
 
     // Monotonic iteration counter keeps mbarrier phases valid across multiple tiles in Persistent mode!
     int global_iter = 0;
@@ -221,9 +397,6 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
                 : 0;
 
         float acc[Spec.mma_m()][Spec.mma_n()][4] = {};
-
-        constexpr bool kUseDirectWarpStore =
-            std::is_same_v<Output, ContiguousBf16Output> && !PredicatedRows;
 
         if (static_cast<int>(threadIdx.x) < kProdThreads) {
             if (threadIdx.x == 0) {
@@ -277,7 +450,19 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
                 return;
             }
         } else {
-            if constexpr (!kIsPersistent) {
+            if constexpr (!kIsPersistent && (Spec.mma_m() * Spec.mma_n() >= 32) && (S == 2)) {
+                // Non-unrolled power-of-2 stage loop for 128-acc tiles: zero div/mod AND zero register bloat!
+#pragma unroll 1
+                for (int i = 0; i < k_count; ++i) {
+                    const int s = i & 1;
+                    common::cta_mbarrier_wait(full + s, (i >> 1) & 1U);
+                    bf16_tma_compute_stage<Spec>(a_smem + s * BM * BK, b_smem + s * BN * BK, acc,
+                                                 warp, lane);
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    __syncwarp();
+                    if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
+                }
+            } else if constexpr (!kIsPersistent) {
                 // Compile-time S-unrolled consumer loop: matches StaticK SASS with zero runtime mod/div!
                 int i = 0;
                 unsigned par = 0U;
@@ -619,7 +804,6 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
                                 const RuntimeTileSchedule& sched, std::int32_t m, std::int32_t k,
                                 std::int32_t n, int sm_count, cudaStream_t stream) {
     constexpr int BK     = Spec.tile.k;
-    constexpr int kSmem  = bf16_tma_total_smem_bytes<Spec>();
     const bool pred_rows = (m % Spec.tile.m) != 0;
     const bool pred_k    = (k % BK) != 0;
     const bool full_toks = (n % Spec.tile.n) == 0;
@@ -640,13 +824,22 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
             make_bf16_tma_map<BK, PK>(x, n, k, Spec.tile.n),
         };
         if constexpr (Spec.tma_pipe == TmaPipeMode::RegisterB) {
+            constexpr int kSmem = bf16_tma_total_smem_bytes<Spec, false>();
             constexpr auto kernel =
                 bf16_tma_regb_kernel<Spec, FT, PR, PK, ST, Output, Epilogue>;
             common::prepare_shared<kSmem, kernel, true>();
             kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched, m,
                                                    n);
         } else {
-            if (sched.split_k_mode == common::SplitKMode::None) {
+            constexpr bool kDirect = std::is_same_v<Output, ContiguousBf16Output> && !PR;
+            constexpr int kSmem    = bf16_tma_total_smem_bytes<Spec, kDirect>();
+            if constexpr (Spec.split_k == common::SplitKCapability::None) {
+                constexpr auto kernel =
+                    bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, false, Output, Epilogue>;
+                common::prepare_shared<kSmem, kernel, true>();
+                kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched,
+                                                       m, n);
+            } else if (sched.split_k_mode == common::SplitKMode::None) {
                 constexpr auto kernel =
                     bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, false, Output, Epilogue>;
                 common::prepare_shared<kSmem, kernel, true>();

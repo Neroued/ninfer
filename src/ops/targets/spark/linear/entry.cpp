@@ -15,6 +15,7 @@
 #include "ops/shared/sm12x/linear/core/pool_registry.h"
 #include "ops/shared/sm12x/linear/core/sm12x_dispatch.h"
 #include "hw_profile.h"
+#include "pools.h"
 #include "route_tables.h"
 
 namespace ninfer::ops {
@@ -23,15 +24,15 @@ namespace {
 const sm12x::TargetLinearConfig& target_config() noexcept {
     static const sm12x::TargetLinearConfig kCfg{
         .hw              = target_linear::kHardwareProfile,
-        .bf16_pool       = sm12x::bf16::default_bf16_descriptors(),
-        .nvfp4_pool      = sm12x::nvfp4::default_nvfp4_descriptors(),
-        .q8_pool         = sm12x::q8::default_q8_descriptors(),
-        .fp8_row_pool    = sm12x::fp8_row::default_fp8_row_descriptors(),
-        .q4_pool         = sm12x::q4::default_q4_descriptors(),
-        .q5_pool         = sm12x::q5::default_q5_descriptors(),
-        .q6_pool         = sm12x::q6::default_q6_descriptors(),
-        .mxfp8_pool      = sm12x::mxfp8::default_mxfp8_descriptors(),
-        .fp8_block_pool  = sm12x::fp8_block::default_fp8_block_descriptors(),
+        .bf16_pool       = target_linear::calibrated_pool<1>(sm12x::bf16::default_bf16_descriptors()),
+        .nvfp4_pool      = target_linear::calibrated_pool<2>(sm12x::nvfp4::default_nvfp4_descriptors()),
+        .q8_pool         = target_linear::calibrated_pool<3>(sm12x::q8::default_q8_descriptors()),
+        .fp8_row_pool    = target_linear::calibrated_pool<4>(sm12x::fp8_row::default_fp8_row_descriptors()),
+        .q4_pool         = target_linear::calibrated_pool<5>(sm12x::q4::default_q4_descriptors()),
+        .q5_pool         = target_linear::calibrated_pool<6>(sm12x::q5::default_q5_descriptors()),
+        .q6_pool         = target_linear::calibrated_pool<7>(sm12x::q6::default_q6_descriptors()),
+        .mxfp8_pool      = target_linear::calibrated_pool<8>(sm12x::mxfp8::default_mxfp8_descriptors()),
+        .fp8_block_pool  = target_linear::calibrated_pool<9>(sm12x::fp8_block::default_fp8_block_descriptors()),
         .tier2_routes    = target_linear::tier2_routes(),
     };
     return kCfg;

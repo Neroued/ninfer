@@ -64,6 +64,9 @@ enum Q8KernelId : std::uint32_t {
     kQ8TmaK32_128x128_R16_Bias = 3063,
     kQ8TmaK32Pref_128x128_R8   = 3064,
     kQ8TmaPref_64x128_K64_G2   = 3065,
+    kQ8TmaPref_32x64_K64       = 3066,
+    kQ8TmaPref_64x96_K64_G2    = 3067,
+    kQ8TmaPref_64x128_K64      = 3068,
 };
 
 struct Q8LaunchArgs {

@@ -20,7 +20,25 @@
 namespace ninfer::models::qwen3_5::detail {
 
 class SessionImpl;
+
+struct BranchPoint {
+    context::HistoryOwner history;
+    context::StateId state;
+    std::uint32_t frontier = 0;
+};
+
+struct BranchCache {
+    std::vector<TokenId> prefix;
+    std::unique_ptr<BranchPoint> root;
+    context::PrefixRef picture;
+};
 struct PendingContext;
+
+[[nodiscard]] std::vector<context::MediaIdentityView>
+prompt_media_identity(const qwen::PreparedPromptData&);
+[[nodiscard]] context::InputIdentityView
+prompt_identity(const qwen::PreparedPromptData&, context::TokenView,
+                std::span<const context::MediaIdentityView>);
 
 struct CaptureGroup {
     std::uint32_t frontier = 0;
@@ -294,6 +312,16 @@ struct PendingContext {
 
 class SessionImpl {
 public:
+    [[nodiscard]] bool branch_scoring_available() const noexcept;
+    [[nodiscard]] BranchScoreResult score_branches(std::span<const BranchScoreRow>,
+                                                   const PreparationControl&, bool,
+                                                   std::shared_ptr<const qwen::PreparedPromptData>);
+    void release_branch_visual();
+    [[nodiscard]] bool release_branch_cache();
+    void release_branch_point(std::unique_ptr<BranchPoint>&);
+    void settle_branch_context(context::ContextTransaction&);
+    [[nodiscard]] BranchResult run_branch_work(BranchWork);
+    [[nodiscard]] Result wait_branch_work(runtime::ExecutionTicket, bool context);
     explicit SessionImpl(SessionPlan);
     std::uint64_t next_lane_mark();
     ~SessionImpl();
@@ -424,6 +452,7 @@ public:
 
     context::ContextDirectory directory;
     context::PrefixStore prefixes{directory.metadata_budget()};
+    std::unique_ptr<BranchCache> branches;
     context::StateDirectory* state_store;
     context::HistoryDirectory* text_kv_histories;
     context::HistoryDirectory* backend_kv_histories;

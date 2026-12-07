@@ -25,16 +25,27 @@ void validate_sampling(const ResolvedSamplingParameters& sampling) {
 
 } // namespace
 
-context::InputIdentityView RequestBasePlanImpl::identity_view(context::TokenView tokens) const {
+std::vector<context::MediaIdentityView>
+prompt_media_identity(const qwen::PreparedPromptData& prompt) {
+    std::vector<context::MediaIdentityView> media;
+    media.reserve(prompt.vision_items.size());
+    for (const auto& item : prompt.vision_items) media.push_back({&item});
+    return media;
+}
+
+context::InputIdentityView prompt_identity(const qwen::PreparedPromptData& prompt,
+                                           context::TokenView tokens,
+                                           std::span<const context::MediaIdentityView> media) {
     context::InputIdentityView out{.tokens          = tokens,
-                                   .types           = prompt->token_types,
-                                   .generated_delta = prompt->rope_delta,
+                                   .types           = prompt.token_types,
+                                   .generated_delta = prompt.rope_delta,
                                    .media           = media};
-    const auto count = prompt->token_ids.size();
-    for (std::size_t axis = 0; axis < 3; ++axis)
-        out.positions[axis] =
-            std::span<const std::int32_t>(prompt->positions).subspan(axis * count, count);
+    for (int axis = 0; axis < 3; ++axis) out.positions[axis] = prompt.position_axis(axis);
     return out;
+}
+
+context::InputIdentityView RequestBasePlanImpl::identity_view(context::TokenView tokens) const {
+    return prompt_identity(*prompt, tokens, media);
 }
 
 bool RequestBasePlanImpl::accepts_capture(std::uint32_t frontier) const noexcept {
@@ -119,8 +130,8 @@ RequestBasePlan SessionImpl::plan_request(qwen::PreparedPromptData&& prompt,
                                 (static_cast<std::uint32_t>(plan.kv_storage) << 16U) |
                                 (static_cast<std::uint32_t>(plan.linear_state_dtype) << 24U);
     base->prompt = std::make_shared<const qwen::PreparedPromptData>(std::move(prompt));
-    for (const auto& item : base->prompt->vision_items) base->media.push_back({&item});
-    base->query = context::PrefixQuery(prefixes, base->prefix_identity_tag, base->identity_view());
+    base->media  = prompt_media_identity(*base->prompt);
+    base->query  = context::PrefixQuery(prefixes, base->prefix_identity_tag, base->identity_view());
     if (base->summary.publish_continuation) {
         const auto& prepared = *base->prompt;
         const auto add       = [&](std::uint32_t frontier, runtime::CheckpointRole role,

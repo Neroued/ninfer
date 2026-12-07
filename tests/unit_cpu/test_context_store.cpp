@@ -3,881 +3,834 @@
 #include <doctest.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <stdexcept>
-#include <unordered_map>
+#include <numeric>
+#include <random>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 namespace {
-using ninfer::Hash128;
-using ninfer::TokenId;
+
 using namespace ninfer::context;
+using ninfer::TokenId;
 
-CompiledContextSchema make_pure_kv_schema(std::uint32_t block_tokens = 16) {
+constexpr std::size_t kKiB = 1024ULL;
+constexpr std::size_t kMiB = 1024ULL * 1024ULL;
+
+std::vector<TokenId> make_tokens(std::uint32_t count, TokenId base = 100) {
+    std::vector<TokenId> toks(count);
+    for (std::uint32_t i = 0; i < count; ++i) toks[i] = base + static_cast<TokenId>(i);
+    return toks;
+}
+
+CompiledContextSchema make_hybrid_schema(std::uint32_t block_tokens = 16,
+                                         std::size_t kv_bytes       = 256 * kKiB,
+                                         std::size_t state_bytes    = 4 * kMiB) {
     ContextSchema s;
-    s.streams = {
-        {"kv_data", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, block_tokens, 1, 256ULL * 1024, 256},
-        {"kv_scale", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, block_tokens, 1, 16ULL * 1024, 256},
-    };
+    s.model_id     = "hybrid_test";
+    s.paged_tracks = {{"main_kv", TrackResidency::DeviceResident, block_tokens, 0, 256, {},
+                       kv_bytes}};
+    s.state_image  = StateImageSpec{"state", StatePersistence::Durable, 0, 256, {}, state_bytes};
     return compile_schema(s);
 }
 
-CompiledContextSchema make_hybrid_schema(std::uint32_t block_tokens = 16) {
-    ContextSchema s;
-    s.streams = {
-        {"kv_data", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, block_tokens, 1, 256ULL * 1024, 256},
-        {"recurrent", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::DurableCheckpoint, 0, 2, 512ULL * 1024, 256},
-        {"conv_tail", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::ExactBoundedReplay, 0, 1, 64ULL * 1024, 256, 32},
-        {"warm_hint", StreamKind::WarmHint, Residency::MustResident, Persistence::Discardable, 0, 1,
-         256ULL * 1024, 256},
+void check_capacity_invariant(const TierCapacity& tc) {
+    CHECK(tc.live_bytes == tc.pinned_bytes + tc.evictable_bytes + tc.quarantined_bytes);
+}
+
+TEST_CASE("Incremental compute_next_prefix_key matches batch compute_prefix_keys with unsorted mm_tags") {
+    const auto schema = make_hybrid_schema(16);
+    const auto toks   = make_tokens(64, 10);
+    const std::vector<MultimodalTag> tags{
+        {2, ninfer::Hash128{0xBB, 0x22}},
+        {0, ninfer::Hash128{0xAA, 0x11}},
+        {2, ninfer::Hash128{0xCC, 0x33}},
     };
-    return compile_schema(s);
-}
 
-std::vector<TokenId> make_tokens(std::uint32_t count, std::int32_t base = 100) {
-    std::vector<TokenId> out(count);
-    for (std::uint32_t i = 0; i < count; ++i) out[i] = base + static_cast<TokenId>(i);
-    return out;
-}
+    const auto batch =
+        compute_prefix_keys(42, schema.kv_abi_fingerprint, schema.block_tokens, toks, tags);
+    REQUIRE(batch.size() == 4);
 
-void check_capacity_invariants(const ContextStore& store) {
-    const auto cap        = store.capacity();
-    const auto check_tier = [](const TierCapacity& t) {
-        if (t.usable_bytes == 0) return;
-        CHECK(t.free_chunk_bytes + t.allocated_slab_bytes == t.usable_bytes);
-        CHECK(t.live_bytes == t.pinned_bytes + t.evictable_bytes);
-        CHECK(t.avail_bytes == t.free_chunk_bytes + t.slab_free_bytes + t.evictable_bytes);
-        CHECK(t.live_bytes + t.retiring_bytes + t.quarantined_bytes + t.slab_free_bytes <=
-              t.allocated_slab_bytes);
-    };
-    check_tier(cap.device);
-    check_tier(cap.host);
-}
+    PrefixKey cur{};
+    for (std::uint32_t b = 0; b < 4; ++b) {
+        const auto blk = std::span<const TokenId>(toks.data() + b * 16, 16);
+        cur = compute_next_prefix_key(cur, b, blk, tags, 42, schema.kv_abi_fingerprint);
+        CHECK(cur == batch[b]);
+    }
 
-TEST_CASE("Prefix keys enforce namespace_id, multimodal tags, and CP length-independent rotation") {
-    const auto schema = make_pure_kv_schema(16);
+    // Namespace isolation & CP length-independent block rotation.
+    const auto other_ns =
+        compute_prefix_keys(99, schema.kv_abi_fingerprint, schema.block_tokens, toks, tags);
+    CHECK(other_ns[0] != batch[0]);
+
     ContextStoreConfig cfg;
-    cfg.device_arena_bytes     = 8ULL * kChunkBytes;
-    cfg.shared_physical_memory = false;
-    cfg.cp_rank                = 1;
-    cfg.cp_size                = 4;
+    cfg.device_arena_bytes = 32 * kMiB;
+    cfg.cp_size            = 4;
+    cfg.cp_rank            = 1;
     ContextStore store(schema, cfg);
-
-    // CP rotation depends solely on logical block index, not sequence length.
     for (std::uint32_t b = 0; b < 12; ++b) { CHECK(store.owns_block(b) == ((b % 4) == 1)); }
 
-    const auto tokens   = make_tokens(6 * 16);
-    const auto keys_ns0 = store.compute_prefix_keys(0, tokens);
-    const auto keys_ns1 = store.compute_prefix_keys(42, tokens);
-    REQUIRE(keys_ns0.size() == 6);
-    REQUIRE(keys_ns1.size() == 6);
-    CHECK(keys_ns0[0] != keys_ns1[0]);
-
-    // Multimodal tag on block 2 leaves blocks 0..1 identical and diverges from block 2 onward.
-    const std::array<MultimodalTag, 1> mm{{{2, Hash128{0x1234, 0x5678}}}};
-    const auto keys_mm = store.compute_prefix_keys(0, tokens, mm);
-    CHECK(keys_mm[0] == keys_ns0[0]);
-    CHECK(keys_mm[1] == keys_ns0[1]);
-    CHECK(keys_mm[2] != keys_ns0[2]);
-    CHECK(keys_mm[3] != keys_ns0[3]);
-
-    // Publish all 6 blocks on cp_rank=1: only blocks 1 and 5 consume physical Device bytes.
     const auto seq = store.create_sequence();
-    REQUIRE(store.attach_prefix(seq, store.match_prefix(keys_ns0)).has_value());
-    for (std::uint32_t b = 0; b < 6; ++b) {
-        const auto blk = store.allocate_tail_block(seq);
-        REQUIRE(blk.has_value());
-        CHECK(blk->total_bytes() ==
-              (store.owns_block(b) ? schema.device_paged_bytes_per_block : 0));
-        const auto pub = store.publish_full_block(seq, b, keys_ns0[b]);
-        CHECK_FALSE(pub.deduplicated);
-    }
-    CHECK(store.capacity().device.live_bytes == 2 * schema.device_paged_bytes_per_block);
-
-    // Matching the full 6-block prefix succeeds even on non-owning blocks.
-    store.release_sequence(seq);
-    const auto match = store.match_prefix(keys_ns0);
-    CHECK(match.matched_blocks == 6);
-    CHECK(match.raw_kv_blocks == 6);
-    check_capacity_invariants(store);
-}
-
-TEST_CASE("Hybrid model truncates prefix match to last checkpoint and evicts in 3-tier LRU order") {
-    const auto schema = make_hybrid_schema(16);
-    ContextStoreConfig cfg;
-    cfg.device_arena_bytes     = 16ULL * kChunkBytes;
-    cfg.shared_physical_memory = false;
-    ContextStore store(schema, cfg);
-
-    const auto tokens = make_tokens(4 * 16);
-    const auto keys   = store.compute_prefix_keys(0, tokens);
-    REQUIRE(keys.size() == 4);
-
-    const auto seq = store.create_sequence();
-    REQUIRE(store.attach_prefix(seq, {}, /*allocate_warm_hint=*/true).has_value());
-    REQUIRE(store.active_warm_hint(seq) != nullptr);
-
-    std::vector<NodeId> node_ids;
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
     for (std::uint32_t b = 0; b < 4; ++b) {
-        REQUIRE(store.allocate_tail_block(seq).has_value());
-        const auto pub = store.publish_full_block(seq, b, keys[b]);
-        node_ids.push_back(pub.node_id);
-        if (b == 1) {
-            // copy_mode=true returns TransferCopy descriptors for durable + replayable slots.
-            const auto copies = store.publish_state_checkpoint(seq, pub.node_id, true);
-            REQUIRE(copies.has_value());
-            CHECK(copies->size() == 3); // 2 recurrent groups + 1 conv_tail
-        } else if (b == 3) {
-            // copy_mode=false hands off active state zero-copy and replaces active slot.
-            const auto* old_active = store.active_state(seq);
-            REQUIRE(old_active != nullptr);
-            const auto old_off = old_active->slots[0].byte_offset;
-            const auto copies  = store.publish_state_checkpoint(seq, pub.node_id, false);
-            REQUIRE(copies.has_value());
-            CHECK(copies->empty());
-            CHECK(store.node_checkpoint(pub.node_id, StorageTier::Device)->slots[0].byte_offset ==
-                  old_off);
-            CHECK(store.active_state(seq)->slots[0].byte_offset != old_off);
-            CHECK(store.attach_warm_hint_to_node(seq, pub.node_id));
-        }
+        auto s = store.allocate_tail_block(seq, 0, &patch);
+        REQUIRE(s.has_value());
+        CHECK(s->valid() == store.owns_block(b));
+        (void)store.publish_full_block(seq, b, batch[b], {}, &patch);
     }
+    // Only block 1 (1 % 4 == 1) allocated a physical Device page -> exactly 1 page write!
+    CHECK(patch.device_page_writes.size() == 1);
+    CHECK(patch.device_page_writes[0].logical_page == 1);
     store.release_sequence(seq);
-    check_capacity_invariants(store);
+    check_capacity_invariant(store.capacity().device);
+}
 
-    // Full match hits block 3's checkpoint.
-    auto match = store.match_prefix(keys);
-    CHECK(match.raw_kv_blocks == 4);
-    CHECK(match.matched_blocks == 4);
-    CHECK(match.checkpoint_node == node_ids[3]);
-    CHECK(match.exact_replay_tokens == 32);
+TEST_CASE("Single active state slot supports in-place steps, zero-copy CoW checkpoints, Overlap=1, and fork detection") {
+    const auto schema = make_hybrid_schema(16, 256 * kKiB, 4 * kMiB);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes        = 32 * kMiB;
+    cfg.fork_checkpoint_threshold = 2;
+    ContextStore store(schema, cfg);
 
-    // Priority 1 eviction: WarmHint drops first, checkpoints and KV stay intact.
-    const std::size_t freed_hint = store.evict_to_free(StorageTier::Device, 1);
-    CHECK(freed_hint == schema.warm_hint_bytes_per_state);
-    CHECK(store.node_warm_hint(node_ids[3]) == nullptr);
-    CHECK(store.node_checkpoint(node_ids[1], StorageTier::Device) != nullptr);
-    CHECK(store.node_checkpoint(node_ids[3], StorageTier::Device) != nullptr);
+    const auto toks = make_tokens(48, 1);
+    const auto keys = store.compute_prefix_keys(0, toks);
+    REQUIRE(keys.size() == 3);
 
-    // Priority 2 eviction: decoupled StateCheckpoint LRU can evict an internal node's checkpoint
-    // while leaving its child KV blocks completely intact!
-    const std::size_t freed_ckpt1 = store.evict_to_free(StorageTier::Device, 1);
-    CHECK(freed_ckpt1 == schema.device_fixed_bytes_per_state);
-    // Notice release_sequence touched leaf-to-root (3, 2, 1, 0), so node 3 became older than node 1
-    // in Checkpoint LRU and evicted first!
-    CHECK(store.node_checkpoint(node_ids[3], StorageTier::Device) == nullptr);
-    CHECK(store.node_checkpoint(node_ids[1], StorageTier::Device) != nullptr);
-    // KV chain still has all 4 blocks, so match_prefix MUST truncate to node 1 (2 blocks)!
-    match = store.match_prefix(keys);
-    CHECK(match.raw_kv_blocks == 4);
+    // Sequence 1 cold start -> allocates 1 state slot + ClearState op.
+    const auto s1 = store.create_sequence();
+    ContextStepPatch patch;
+    const auto att1 = store.attach_prefix(s1, {}, &patch);
+    REQUIRE(att1.has_value());
+    CHECK(att1->table_row != kInvalidIndex);
+    REQUIRE(patch.record_ops.size() == 1);
+    CHECK(patch.record_ops[0].kind == RecordOp::Kind::ClearState);
+    const std::uint64_t initial_state_off = store.active_state(s1)->byte_offset;
+
+    // Step 1: in-place update (src == dst == initial_state_off), allocates 2 KV blocks.
+    patch.clear();
+    const std::uint32_t target2[1] = {2};
+    REQUIRE(store.prepare_step(s1, target2, /*checkpoint_this_step=*/false, patch));
+    REQUIRE(patch.state_bindings.size() == 1);
+    CHECK(patch.state_bindings[0].src_byte_offset == initial_state_off);
+    CHECK(patch.state_bindings[0].dst_byte_offset == initial_state_off);
+    CHECK(patch.device_page_writes.size() == 2);
+    CHECK(store.capacity().device.state.live_slots == 1);
+
+    // Overlap Depth=1: launch second step BEFORE committing first step (still 1x state slot!).
+    patch.clear();
+    const std::uint32_t target3[1] = {3};
+    REQUIRE(store.prepare_step(s1, target3, /*checkpoint_this_step=*/false, patch));
+    REQUIRE(patch.state_bindings.size() == 1);
+    CHECK(patch.state_bindings[0].src_byte_offset == initial_state_off);
+    CHECK(patch.state_bindings[0].dst_byte_offset == initial_state_off);
+    CHECK(patch.device_page_writes.size() == 1); // Incremental delta only: block 2!
+    CHECK(store.capacity().device.state.live_slots == 1);
+    store.commit_step(s1);
+    store.commit_step(s1);
+
+    // Publish blocks 0, 1, 2 and zero-copy checkpoint block 1!
+    const auto p0 = store.publish_full_block(s1, 0, keys[0]);
+    const auto p1 = store.publish_full_block(s1, 1, keys[1]);
+    (void)store.publish_full_block(s1, 2, keys[2]);
+    CHECK(store.publish_state_checkpoint(s1, p1.node_id));
+    // Zero-copy handoff: checkpoint offset == initial_state_off, still only 1 state slot total!
+    REQUIRE(store.node_checkpoint(p1.node_id, StorageTier::Device).has_value());
+    CHECK(store.node_checkpoint(p1.node_id, StorageTier::Device)->byte_offset == initial_state_off);
+    CHECK(store.capacity().device.state.live_slots == 1);
+
+    // Sequence 1 continues -> prepare_step MUST auto-CoW (src == checkpoint, dst == new slot)!
+    patch.clear();
+    const std::uint32_t target4[1] = {4};
+    REQUIRE(store.prepare_step(s1, target4, false, patch));
+    REQUIRE(patch.state_bindings.size() == 1);
+    CHECK(patch.state_bindings[0].src_byte_offset == initial_state_off);
+    CHECK(patch.state_bindings[0].dst_byte_offset != initial_state_off);
+    store.commit_step(s1);
+    store.release_sequence(s1);
+
+    // Sequence 2 matches prefix [0, 1, 2] -> truncated to block 1 (deepest checkpoint!).
+    auto toks2 = toks;
+    toks2[32]  = 9999; // Diverges at block 2!
+    const auto keys2 = store.compute_prefix_keys(0, toks2);
+    const auto match = store.match_prefix(keys2);
+    CHECK(match.raw_kv_blocks == 2);
     CHECK(match.matched_blocks == 2);
-    CHECK(match.checkpoint_node == node_ids[1]);
+    REQUIRE(match.checkpoint_node.has_value());
+    CHECK(*match.checkpoint_node == p1.node_id);
 
-    // Evicting the remaining checkpoint leaves 4 KV blocks with zero checkpoints -> 0 usable
-    // prefix!
-    const std::size_t freed_ckpt2 = store.evict_to_free(StorageTier::Device, 1);
-    CHECK(freed_ckpt2 == schema.device_fixed_bytes_per_state);
-    match = store.match_prefix(keys);
-    CHECK(match.raw_kv_blocks == 4);
-    CHECK(match.matched_blocks == 0);
-    CHECK_FALSE(match.checkpoint_node.has_value());
+    const auto s2 = store.create_sequence();
+    patch.clear();
+    const auto att2 = store.attach_prefix(s2, match, &patch);
+    REQUIRE(att2.has_value());
+    // Borrows checkpoint zero-copy until first prepare_step!
+    CHECK(store.active_state(s2)->byte_offset == initial_state_off);
+    CHECK(patch.device_page_writes.size() == 2);
 
-    // Priority 3 eviction: PagedHistory evicts strictly leaf-to-root (3 -> 2 -> 1 -> 0).
-    for (int b = 3; b >= 0; --b) {
-        CHECK(store.node_block(node_ids[b], StorageTier::Device) != nullptr);
-        const std::size_t f = store.evict_to_free(StorageTier::Device, 1);
-        CHECK(f == schema.device_paged_bytes_per_block);
-        CHECK(store.node_block(node_ids[b], StorageTier::Device) == nullptr);
+    // Branching at block 2 sets wants_checkpoint on parent p1!
+    (void)store.allocate_tail_block(s2, 0, &patch);
+    const auto pub_branch = store.publish_full_block(s2, 2, keys2[2]);
+    CHECK(pub_branch.wants_checkpoint);
+    CHECK(store.node_wants_checkpoint(p1.node_id));
+
+    (void)p0;
+    store.release_sequence(s2);
+    check_capacity_invariant(store.capacity().device);
+}
+
+TEST_CASE("Paged SWA releases expired prefix window while Full KV stays live and enforces trailing window on match") {
+    ContextSchema s;
+    s.model_id = "paged_swa_test";
+    s.paged_tracks = {
+        {"full_kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 256 * kKiB},
+        {"swa_kv", TrackResidency::DeviceResident, 16, 2, 256, {}, 512 * kKiB}, // W_b = 2 blocks
+    };
+    const auto schema = compile_schema(s);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 32 * kMiB;
+    ContextStore store(schema, cfg);
+
+    // can_admit caps windowed track demand at sliding_window_blocks (2), NOT 100!
+    AdmissionDemand dem;
+    dem.total_sequence_blocks = 100;
+    CHECK(store.can_admit(dem));
+
+    const auto toks = make_tokens(64, 100); // 4 blocks
+    const auto keys = store.compute_prefix_keys(0, toks);
+
+    const auto seq = store.create_sequence();
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
+    const std::uint32_t target4[2] = {4, 4};
+    REQUIRE(store.prepare_step(seq, target4, false, patch));
+    store.commit_step(seq);
+
+    std::vector<NodeId> nids;
+    for (std::uint32_t b = 0; b < 4; ++b) {
+        nids.push_back(store.publish_full_block(seq, b, keys[b]).node_id);
     }
-    CHECK(store.node_count() == 0);
-    CHECK(store.capacity().device.free_chunk_bytes == store.capacity().device.usable_bytes);
+
+    // Sequence reaches frontier=64 tokens (4 blocks) -> blocks [0, 1] are outside W_b=2 window!
+    const std::size_t unbound = store.release_prefix_window(seq, /*track_id=*/1, 64);
+    CHECK(unbound == 2);
+    // While Full KV on blocks 0, 1 is STILL pinned, expired SWA on blocks 0, 1 is now evictable!
+    const auto cap_before = store.capacity().device;
+    CHECK(cap_before.tracks[0].evictable_pages == 0);
+    CHECK(cap_before.tracks[1].evictable_pages == 2);
+    check_capacity_invariant(cap_before);
+
+    // Evict expired SWA blocks 0 & 1 while sequence is STILL actively running!
+    const std::size_t freed = store.evict_to_free(StorageTier::Device, 1024 * kKiB);
+    CHECK(freed == 2 * 512 * kKiB);
+    CHECK(store.node_block(nids[0], 0, StorageTier::Device).has_value());  // Full KV intact!
+    CHECK_FALSE(store.node_block(nids[0], 1, StorageTier::Device).has_value()); // SWA freed!
+    CHECK(store.node_block(nids[2], 1, StorageTier::Device).has_value());  // Trailing window intact!
+    CHECK(store.node_block(nids[3], 1, StorageTier::Device).has_value());
+
+    // A new request matching all 4 blocks STILL gets a 100% hit because trailing SWA [2, 3] is intact!
+    const auto m_full = store.match_prefix(keys);
+    CHECK(m_full.matched_blocks == 4);
+
+    // A request diverging at block 2 (only sharing [0, 1]) gets 0 hit because SWA [0, 1] was evicted!
+    auto toks_short = make_tokens(32, 100);
+    const auto m_short = store.match_prefix(store.compute_prefix_keys(0, toks_short));
+    CHECK(m_short.raw_kv_blocks == 2);
+    CHECK(m_short.matched_blocks == 0);
+
+    store.release_sequence(seq);
+    check_capacity_invariant(store.capacity().device);
 }
 
-TEST_CASE("Active sequences handle dedup, ActiveDoubleSlot, truncation, and Recompute retirement") {
-    const auto schema = make_hybrid_schema(16);
+TEST_CASE("MiniMax-M4 HostDirect track consumes 0B Device HBM and emits HostPageTableWrites") {
+    ContextSchema s;
+    s.model_id = "minimax_m4_live";
+    s.paged_tracks = {
+        {"local_win", TrackResidency::DeviceResident, 16, 2, 256, {}, 256 * kKiB},
+        {"summary_idx", TrackResidency::DeviceResident, 16, 0, 256, {}, 4 * kKiB},
+        {"cold_host_kv", TrackResidency::HostDirect, 16, 0, 256, {}, 256 * kKiB},
+    };
+    const auto schema = compile_schema(s);
     ContextStoreConfig cfg;
-    cfg.device_arena_bytes     = 16ULL * kChunkBytes;
-    cfg.shared_physical_memory = false;
+    cfg.device_arena_bytes = 8 * kMiB;
+    cfg.host_arena_bytes   = 32 * kMiB;
     ContextStore store(schema, cfg);
 
-    const auto tokens = make_tokens(3 * 16);
-    const auto keys   = store.compute_prefix_keys(0, tokens);
+    const auto toks = make_tokens(64, 500);
+    const auto keys = store.compute_prefix_keys(0, toks);
 
-    // Create two concurrent sequences computing the same block 0; seq2 uses ActiveDoubleSlot.
-    const auto seq1 = store.create_sequence(/*active_double_state_slot=*/false);
-    const auto seq2 = store.create_sequence(/*active_double_state_slot=*/true);
-    REQUIRE(store.attach_prefix(seq1, {}).has_value());
-    REQUIRE(store.attach_prefix(seq2, {}).has_value());
+    const auto seq = store.create_sequence();
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
+    const std::uint32_t target4[3] = {4, 4, 4};
+    REQUIRE(store.prepare_step(seq, target4, false, patch));
+    store.commit_step(seq);
 
-    REQUIRE(store.active_state(seq1) != nullptr);
-    CHECK(store.previous_state(seq1) == nullptr);
-    REQUIRE(store.active_state(seq2) != nullptr);
-    REQUIRE(store.previous_state(seq2) != nullptr);
-    const auto s2_off0 = store.active_state(seq2)->slots[0].byte_offset;
-    const auto s2_off1 = store.previous_state(seq2)->slots[0].byte_offset;
-    CHECK(s2_off0 != s2_off1);
-    store.swap_active_state_slot(seq2);
-    CHECK(store.active_state(seq2)->slots[0].byte_offset == s2_off1);
-    CHECK(store.previous_state(seq2)->slots[0].byte_offset == s2_off0);
+    // Device page writes = 4 (local_win) + 4 (summary_idx) = 8; Host page writes = 4 (cold_host_kv)!
+    CHECK(patch.device_page_writes.size() == 8);
+    CHECK(patch.host_page_writes.size() == 4);
 
-    // Both allocate and publish block 0 with identical key -> seq2 deduplicates & retires its tail.
-    REQUIRE(store.allocate_tail_block(seq1).has_value());
-    REQUIRE(store.allocate_tail_block(seq2).has_value());
-    const auto pub1 = store.publish_full_block(seq1, 0, keys[0]);
-    CHECK_FALSE(pub1.deduplicated);
-    const auto pub2 =
-        store.publish_full_block(seq2, 0, keys[0], RetirementFence{.compute_epoch = 4});
-    CHECK(pub2.deduplicated);
-    CHECK(pub2.node_id == pub1.node_id);
-    CHECK(store.capacity().device.retiring_bytes == schema.device_paged_bytes_per_block);
+    const auto cap = store.capacity();
+    CHECK(cap.device.tracks[2].live_pages == 0);
+    CHECK(cap.device.tracks[2].allocated_slab_bytes == 0);
+    CHECK(cap.host.tracks[2].live_pages == 4);
+    check_capacity_invariant(cap.device);
+    check_capacity_invariant(cap.host);
 
-    // Speculative rollback: allocate 2 unpublished tail blocks on seq2, then truncate back to 1
-    // total.
-    REQUIRE(store.allocate_tail_block(seq2).has_value());
-    REQUIRE(store.allocate_tail_block(seq2).has_value());
-    CHECK(store.sequence_total_blocks(seq2) == 3);
-    CHECK_THROWS_AS((void)store.truncate_sequence(seq2, 0), std::invalid_argument);
-    CHECK(store.truncate_sequence(seq2, 1, RetirementFence{.compute_epoch = 5}) == 2);
-    CHECK(store.sequence_total_blocks(seq2) == 1);
-
-    // Recompute preemption releases seq2's 2x state slots under fence (5, 2, 1).
-    store.release_sequence(seq2, RetirementFence{5, 2, 1});
-    store.release_sequence(seq1, RetirementFence{6, 2, 1});
-    CHECK(store.sequence_count() == 0);
-    check_capacity_invariants(store);
-
-    // Partial epoch advancement does NOT release fence {5,2,1} or {6,2,1}; block 0 dedup {4,0,0}
-    // frees.
-    CHECK(store.advance_completed_epochs(CompletedEpochs{5, 2, 0}) > 0);
-    CHECK(store.capacity().device.retiring_bytes > 0);
-
-    // Advancing all three axes drains every retired slot.
-    CHECK(store.advance_completed_epochs(CompletedEpochs{6, 2, 1}) > 0);
-    CHECK(store.capacity().device.retiring_bytes == 0);
-    CHECK_THROWS_AS((void)store.advance_completed_epochs(CompletedEpochs{5, 2, 1}),
-                    std::invalid_argument);
-
-    // Evict node 0 and verify 100% arena recovery.
-    store.evict_to_free(StorageTier::Device, std::numeric_limits<std::size_t>::max(),
-                        RetirementFence{6, 2, 1});
-    CHECK(store.node_count() == 0);
-    CHECK(store.capacity().device.free_chunk_bytes == store.capacity().device.usable_bytes);
-}
-
-TEST_CASE("Remote reader leases and peer quarantine block eviction until confirmed disconnect") {
-    const auto schema = make_pure_kv_schema(16);
-    ContextStoreConfig cfg;
-    cfg.device_arena_bytes     = 8ULL * kChunkBytes;
-    cfg.shared_physical_memory = false;
-    ContextStore store(schema, cfg);
-
-    const auto keys = store.compute_prefix_keys(0, make_tokens(2 * 16));
-    const auto seq  = store.create_sequence();
-    REQUIRE(store.attach_prefix(seq, {}).has_value());
-    REQUIRE(store.allocate_tail_block(seq).has_value());
-    const auto n0 = store.publish_full_block(seq, 0, keys[0]).node_id;
-    REQUIRE(store.allocate_tail_block(seq).has_value());
-    const auto n1 = store.publish_full_block(seq, 1, keys[1]).node_id;
+    for (std::uint32_t b = 0; b < 4; ++b) (void)store.publish_full_block(seq, b, keys[b]);
     store.release_sequence(seq);
 
-    const PeerId peer{101, 1};
-    const std::array<NodeId, 2> leased{n0, n1};
-    const auto lease = store.acquire_remote_reader(peer, StorageTier::Device, leased);
-    CHECK(store.capacity().device.evictable_bytes == 0);
-    CHECK(store.evict_to_free(StorageTier::Device, 1024 * 1024) == 0);
+    // Even with allow_host_hit=false for DeviceResident demotions, HostDirect matches natively on Host!
+    const auto m = store.match_prefix(keys, /*allow_host_hit=*/false);
+    CHECK(m.matched_blocks == 4);
+    CHECK(m.host_only_blocks == 0);
+}
 
-    // Peer disconnects unexpectedly -> quarantine locks leaf bytes in quarantined_bytes.
-    CHECK(store.quarantine_peer(peer) == 1);
-    CHECK_THROWS_AS(store.release_remote_reader(lease), std::logic_error);
-    CHECK(store.capacity().device.quarantined_bytes == schema.device_paged_bytes_per_block);
-    CHECK(store.evict_to_free(StorageTier::Device, 1024 * 1024) == 0);
-    check_capacity_invariants(store);
+TEST_CASE("ExactBoundedReplay returns 0 replay tokens on miss or Device checkpoint hit") {
+    ContextSchema s;
+    s.model_id     = "ds_v41_replay";
+    s.paged_tracks = {{"csa2_kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 256 * kKiB}};
+    s.state_image =
+        StateImageSpec{"dec_swa", StatePersistence::ExactBoundedReplay, 128, 256, {}, 2 * kMiB};
+    const auto schema = compile_schema(s);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 16 * kMiB;
+    ContextStore store(schema, cfg);
 
-    // Transfer layer confirms peer disconnect -> release quarantine with fence {10, 0, 3}.
-    CHECK(store.release_quarantined_peer(peer, RetirementFence{10, 0, 3}) == 1);
+    const auto toks = make_tokens(48, 700);
+    const auto keys = store.compute_prefix_keys(0, toks);
+
+    // Cache miss -> exact_replay_tokens MUST be 0!
+    const auto miss = store.match_prefix(keys);
+    CHECK(miss.matched_blocks == 0);
+    CHECK(miss.exact_replay_tokens == 0);
+
+    // Publish 3 KV blocks WITHOUT state checkpoint -> hit returns exact_replay_tokens = min(48, 128) = 48.
+    const auto seq = store.create_sequence();
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
+    const std::uint32_t t3[1] = {3};
+    REQUIRE(store.prepare_step(seq, t3, false, patch));
+    store.commit_step(seq);
+    NodeId last_nid = kInvalidId;
+    for (std::uint32_t b = 0; b < 3; ++b) { last_nid = store.publish_full_block(seq, b, keys[b]).node_id; }
+
+    const auto hit_replay = store.match_prefix(keys);
+    CHECK(hit_replay.matched_blocks == 3);
+    CHECK(hit_replay.exact_replay_tokens == 48);
+
+    // Now publish Device checkpoint on last_nid -> exact_replay_tokens drops to 0!
+    CHECK(store.publish_state_checkpoint(seq, last_nid));
+    const auto hit_ckpt = store.match_prefix(keys);
+    CHECK(hit_ckpt.matched_blocks == 3);
+    CHECK(hit_ckpt.exact_replay_tokens == 0);
+    REQUIRE(hit_ckpt.checkpoint_node.has_value());
+
+    store.release_sequence(seq);
+}
+
+TEST_CASE("3-level waterline retraction relocates active KV tail slabs safely while respecting RDMA reader pins") {
+    // Small 16 MiB arena (8 chunks): KV slab = 2 MiB (4 slots of 512 KiB), State = 4 MiB (2 chunks).
+    ContextSchema s;
+    s.model_id     = "waterline_test";
+    s.paged_tracks = {{"kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 512 * kKiB}};
+    s.state_image  = StateImageSpec{"st", StatePersistence::Durable, 0, 256, {}, 4 * kMiB};
+    const auto schema = compile_schema(s, 8 * kMiB);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 16 * kMiB; // 8 chunks
+    ContextStore store(schema, cfg);
+
+    // Fill 6 chunks (0..5) with 24 KV pages across 2 sequences -> waterline_gap = 2 chunks (4 MiB).
+    const auto s_low  = store.create_sequence();
+    const auto s_high = store.create_sequence();
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(s_low, {}, &patch).has_value());  // State at chunks [6..7]
+    for (int i = 0; i < 16; ++i) REQUIRE(store.allocate_tail_block(s_low, 0, &patch).has_value());
+    for (int i = 0; i < 8; ++i) REQUIRE(store.allocate_tail_block(s_high, 0, &patch).has_value());
+    CHECK(store.capacity().device.waterline_gap_bytes == 0);
+
+    // Free s_low's first 12 pages (chunks 0..2 become free!), while s_high's active pages remain
+    // pinned on high-address slabs (chunks 4..5) blocking a second 4 MiB StateImage!
+    const auto keys_low = store.compute_prefix_keys(0, make_tokens(16 * 16, 1));
+    for (std::uint32_t b = 0; b < 16; ++b) (void)store.publish_full_block(s_low, b, keys_low[b]);
+    store.release_sequence(s_low);
+    // Evict s_low's cold KV (chunks 0..3 freed) while s_high's active tail stays at chunks 4..5!
+    (void)store.evict_to_free(StorageTier::Device, 16 * kMiB);
+    CHECK(store.capacity().device.waterline_gap_bytes < 6 * kMiB);
+
+    // Trigger waterline retraction: Level 3 relocates s_high's active pages from chunks 4..5 down to 0..1!
+    patch.clear();
+    const std::size_t reclaimed =
+        store.retract_waterline(StorageTier::Device, 8 * kMiB, patch, RetirementFence{1, 0, 0});
+    CHECK(!patch.record_ops.empty());
+    CHECK(patch.record_ops[0].kind == RecordOp::Kind::RelocatePage);
+    CHECK(patch.device_page_writes.size() == patch.record_ops.size());
+
+    // Advance compute epoch -> old tail slabs return to ChunkArena, opening huge contiguous gap!
+    (void)store.advance_completed_epochs(CompletedEpochs{1, 0, 0});
+    CHECK(store.capacity().device.waterline_gap_bytes >= 8 * kMiB);
+    (void)reclaimed;
+
+    // Now test RDMA remote reader protection: publish s_high block 0 and pin with remote reader.
+    const auto keys_hi = store.compute_prefix_keys(0, make_tokens(16, 900));
+    const auto pub_hi  = store.publish_full_block(s_high, 0, keys_hi[0]);
+    const auto lease   = store.acquire_remote_reader(PeerId{7, 1}, StorageTier::Device,
+                                                   std::span(&pub_hi.node_id, 1));
+    const auto before_off = store.node_block(pub_hi.node_id, 0, StorageTier::Device)->byte_offset;
+
+    patch.clear();
+    (void)store.retract_waterline(StorageTier::Device, 16 * kMiB, patch);
+    // Remote-pinned block MUST NOT be moved!
+    CHECK(store.node_block(pub_hi.node_id, 0, StorageTier::Device)->byte_offset == before_off);
+
+    store.release_remote_reader(lease);
+    store.release_sequence(s_high);
+    (void)store.advance_completed_epochs(CompletedEpochs{10, 0, 0});
+    check_capacity_invariant(store.capacity().device);
+}
+
+TEST_CASE("Host demotion keeps KV and State checkpoints decoupled, and non-leaf quarantine accounts cleanly") {
+    const auto schema = make_hybrid_schema(16, 256 * kKiB, 4 * kMiB);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 32 * kMiB;
+    cfg.host_arena_bytes   = 32 * kMiB;
+    ContextStore store(schema, cfg);
+
+    const auto toks = make_tokens(32, 300);
+    const auto keys = store.compute_prefix_keys(0, toks);
+
+    const auto seq = store.create_sequence();
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
+    const std::uint32_t t2[1] = {2};
+    REQUIRE(store.prepare_step(seq, t2, false, patch));
+    store.commit_step(seq);
+
+    const auto p0 = store.publish_full_block(seq, 0, keys[0]);
+    const auto p1 = store.publish_full_block(seq, 1, keys[1]);
+    CHECK(store.publish_state_checkpoint(seq, p1.node_id));
+    store.release_sequence(seq);
+
+    // 1. Demoting KV block on p1 with drop_device=true MUST PRESERVE p1's Device checkpoint!
+    const auto dem = store.begin_demote_to_host(p1.node_id, MigrationTarget::PagedBlock);
+    REQUIRE(dem.has_value());
+    store.complete_demote_to_host(dem->id, {}, /*drop_device=*/true);
+    CHECK_FALSE(store.node_block(p1.node_id, 0, StorageTier::Device).has_value());
+    CHECK(store.node_block(p1.node_id, 0, StorageTier::Host).has_value());
+    CHECK(store.node_checkpoint(p1.node_id, StorageTier::Device).has_value()); // NOT destroyed!
+
+    // Check PrefixDelta emitted DemoteToHost.
+    const auto deltas = store.poll_prefix_deltas(0);
+    bool saw_demote   = false;
+    for (const auto& d : deltas.deltas) {
+        if (d.kind == PrefixDeltaKind::DemoteToHost) saw_demote = true;
+    }
+    CHECK(saw_demote);
+
+    // 2. Promote KV block back to Device cleanly.
+    const auto prom = store.begin_promote_to_device(p1.node_id, MigrationTarget::PagedBlock);
+    REQUIRE(prom.has_value());
+    store.complete_promote_to_device(prom->id);
+    CHECK(store.node_block(p1.node_id, 0, StorageTier::Device).has_value());
+
+    // 3. Quarantine NON-LEAF node p0 (has child p1) -> MUST count in quarantined_bytes, NOT pinned_bytes!
+    const auto lid = store.acquire_remote_reader(PeerId{99, 1}, StorageTier::Device,
+                                                 std::span(&p0.node_id, 1));
+    (void)lid;
+    CHECK(store.quarantine_peer(PeerId{99, 1}) == 1);
+    const auto cap_q = store.capacity().device;
+    CHECK(cap_q.quarantined_bytes == 256 * kKiB);
+    CHECK(cap_q.tracks[0].quarantined_pages == 1);
+    check_capacity_invariant(cap_q);
+
+    CHECK(store.release_quarantined_peer(PeerId{99, 1}) == 1);
     CHECK(store.capacity().device.quarantined_bytes == 0);
-    CHECK(store.capacity().device.evictable_bytes == 2 * schema.device_paged_bytes_per_block);
-
-    // Evicting immediately MUST honor the node's retirement fence {10, 0, 3}.
-    CHECK(store.evict_to_free(StorageTier::Device, std::numeric_limits<std::size_t>::max()) ==
-          2 * schema.device_paged_bytes_per_block);
-    CHECK(store.capacity().device.retiring_bytes == 2 * schema.device_paged_bytes_per_block);
-
-    CHECK(store.advance_completed_epochs(CompletedEpochs{10, 0, 2}) == 0);
-    CHECK(store.advance_completed_epochs(CompletedEpochs{10, 0, 3}) > 0);
-    CHECK(store.capacity().device.retiring_bytes == 0);
-    CHECK(store.capacity().device.free_chunk_bytes == store.capacity().device.usable_bytes);
+    check_capacity_invariant(store.capacity().device);
 }
 
-TEST_CASE("Host migrations, abort rollback, unified memory budget, and PrefixDeltaRing") {
-    const auto schema = make_hybrid_schema(16);
-
-    // 1. Unified memory reserves host_cpu_reserve_bytes and disables duplicate Host arena.
-    {
-        ContextStoreConfig unified;
-        unified.device_arena_bytes     = 10ULL * kChunkBytes;
-        unified.host_arena_bytes       = 16ULL * kChunkBytes;
-        unified.shared_physical_memory = true;
-        unified.host_cpu_reserve_bytes = 2ULL * kChunkBytes;
-        ContextStore store(schema, unified);
-        const auto cap = store.capacity();
-        CHECK(cap.shared_physical_memory);
-        CHECK(cap.cpu_reserved_bytes == 2ULL * kChunkBytes);
-        CHECK(cap.device.usable_bytes == 8ULL * kChunkBytes);
-        CHECK(cap.host.usable_bytes == 0);
-    }
-
-    // 2. Discrete GPU + Host tier migrations + PrefixDeltaRing overflow.
+TEST_CASE("Multi-track Main + MTP KV supports independent frontiers and per-track speculative truncation") {
+    ContextSchema s;
+    s.model_id = "qwen4_mtp_tracks";
+    s.paged_tracks = {
+        {"main_kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 256 * kKiB},
+        {"mtp_kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 64 * kKiB},
+    };
+    const auto schema = compile_schema(s);
     ContextStoreConfig cfg;
-    cfg.device_arena_bytes     = 12ULL * kChunkBytes;
-    cfg.host_arena_bytes       = 12ULL * kChunkBytes;
-    cfg.shared_physical_memory = false;
-    cfg.delta_ring_capacity    = 4;
+    cfg.device_arena_bytes = 16 * kMiB;
     ContextStore store(schema, cfg);
 
-    const auto keys = store.compute_prefix_keys(0, make_tokens(2 * 16));
-    const auto seq  = store.create_sequence();
-    REQUIRE(store.attach_prefix(seq, {}).has_value());
-    REQUIRE(store.allocate_tail_block(seq).has_value());
-    (void)store.publish_full_block(seq, 0, keys[0]);
-    REQUIRE(store.allocate_tail_block(seq).has_value());
-    const auto n1 = store.publish_full_block(seq, 1, keys[1]).node_id;
-    REQUIRE(store.publish_state_checkpoint(seq, n1, true).has_value());
+    const auto seq = store.create_sequence();
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
+
+    // Main has 3 blocks, MTP lags at 2 blocks (e.g., mtp_frontier = main_frontier - 1).
+    const std::uint32_t t_init[2] = {3, 2};
+    REQUIRE(store.prepare_step(seq, t_init, false, patch));
+    store.commit_step(seq);
+    CHECK(store.sequence_total_blocks(seq, 0) == 3);
+    CHECK(store.sequence_total_blocks(seq, 1) == 2);
+
+    // Speculative draft overshoots MTP to 4 blocks, then rejects -> truncate MTP to 2, Main stays 3!
+    const std::uint32_t t_draft[2] = {3, 4};
+    REQUIRE(store.prepare_step(seq, t_draft, false, patch));
+    store.commit_step(seq);
+    CHECK(store.sequence_total_blocks(seq, 1) == 4);
+
+    const std::uint32_t t_keep[2] = {3, 2};
+    CHECK(store.truncate_sequence(seq, t_keep) == 2);
+    CHECK(store.sequence_total_blocks(seq, 0) == 3);
+    CHECK(store.sequence_total_blocks(seq, 1) == 2);
+
     store.release_sequence(seq);
-
-    // Abort demote leaves zero leaked Host slots.
-    const auto abort_plan = store.begin_demote_to_host(n1, MigrationTarget::PagedBlock);
-    REQUIRE(abort_plan.has_value());
-    CHECK(abort_plan->copies.size() == 1);
-    store.abort_demote_to_host(abort_plan->id);
-    CHECK(store.capacity().host.live_bytes == 0);
-    CHECK(store.capacity().host.free_chunk_bytes == store.capacity().host.usable_bytes);
-
-    // Complete demote of block n1 and checkpoint n1 (dropping Device copies).
-    const auto demote_blk = store.begin_demote_to_host(n1, MigrationTarget::PagedBlock);
-    REQUIRE(demote_blk.has_value());
-    store.complete_demote_to_host(demote_blk->id, RetirementFence{}, /*drop_device=*/true);
-
-    // Notice: n1 was dropped from Device while checkpoint on n1 was dropped along with leaf!
-    // Re-publish n1 on Device to test demoting checkpoint BEFORE dropping leaf block.
-    const auto seq_re = store.create_sequence();
-    const auto m_dev  = store.match_prefix(keys, /*allow_host_hit=*/false);
-    CHECK(m_dev.matched_blocks == 0); // No checkpoint left on Device yet
-    REQUIRE(store.attach_prefix(seq_re, m_dev).has_value());
-    REQUIRE(store.allocate_tail_block(seq_re).has_value());
-    CHECK(store.publish_full_block(seq_re, 0, keys[0]).deduplicated);
-    REQUIRE(store.allocate_tail_block(seq_re).has_value());
-    const auto pub_n1 = store.publish_full_block(seq_re, 1, keys[1]);
-    CHECK_FALSE(pub_n1.deduplicated); // Attached Device copy onto existing Host-only node!
-    CHECK(pub_n1.node_id == n1);
-    REQUIRE(store.publish_state_checkpoint(seq_re, n1, true).has_value());
-    store.release_sequence(seq_re);
-
-    // Demote checkpoint of n1 to Host (dropping Device checkpoint).
-    const auto demote_ckpt = store.begin_demote_to_host(n1, MigrationTarget::StateCheckpoint);
-    REQUIRE(demote_ckpt.has_value());
-    // conv_tail is ExactBoundedReplay, so only the 2 DurableCheckpoint recurrent groups copy to
-    // Host.
-    CHECK(demote_ckpt->copies.size() == 2);
-    store.complete_demote_to_host(demote_ckpt->id, RetirementFence{}, /*drop_device=*/true);
-
-    // Match with allow_host_hit=true finds the Host checkpoint!
-    const auto m_host = store.match_prefix(keys, /*allow_host_hit=*/true);
-    CHECK(m_host.matched_blocks == 2);
-    CHECK(m_host.checkpoint_node == n1);
-    CHECK(m_host.checkpoint_tier == StorageTier::Host);
-
-    // Promote checkpoint back to Device (after testing abort first).
-    const auto abort_prom = store.begin_promote_to_device(n1, MigrationTarget::StateCheckpoint);
-    REQUIRE(abort_prom.has_value());
-    store.abort_promote_to_device(abort_prom->id);
-    CHECK(store.node_checkpoint(n1, StorageTier::Device) == nullptr);
-
-    const auto prom_ckpt = store.begin_promote_to_device(n1, MigrationTarget::StateCheckpoint);
-    REQUIRE(prom_ckpt.has_value());
-    store.complete_promote_to_device(prom_ckpt->id);
-    CHECK(store.node_checkpoint(n1, StorageTier::Device) != nullptr);
-
-    // PrefixDeltaRing capacity is 4 and we emitted > 4 events -> polling from 0 overflows cleanly.
-    const auto overflow_poll = store.poll_prefix_deltas(0);
-    CHECK(overflow_poll.overflowed);
-    const auto latest_seq = overflow_poll.next_seq_no;
-    CHECK(latest_seq > 4);
-    const auto recent_poll = store.poll_prefix_deltas(latest_seq - 2);
-    CHECK_FALSE(recent_poll.overflowed);
-    CHECK(recent_poll.deltas.size() == 2);
-    CHECK(store.snapshot_prefix_keys(StorageTier::Device).size() == 2);
-    CHECK(store.snapshot_prefix_keys(StorageTier::Host).size() == 1);
-    check_capacity_invariants(store);
+    check_capacity_invariant(store.capacity().device);
 }
 
-TEST_CASE(
-    "1,000,000-step deterministic ownership fuzz test verifies 0 UAF, 0 overlap, and 0 leak") {
-    // Every record size is a multiple of 256 KiB inside 16 MiB arenas (64 units per tier),
-    // allowing an O(1) independent shadow ledger to verify EVERY physical byte interval!
-    static constexpr std::size_t kUnitBytes = 256ULL * 1024;
-    static constexpr std::size_t kUnits     = 64; // 16 MiB
-
-    ContextSchema raw;
-    raw.streams = {
-        {"kv", StreamKind::PagedHistory, Residency::MustResident, Persistence::DurableCheckpoint,
-         16, 1, kUnitBytes, 256},
-        {"state", StreamKind::FixedSlot, Residency::MustResident, Persistence::DurableCheckpoint, 0,
-         2, 2 * kUnitBytes, 256},
-        {"hint", StreamKind::WarmHint, Residency::MustResident, Persistence::Discardable, 0, 1,
-         kUnitBytes, 256},
+TEST_CASE("Randomized 8000-step hybrid fuzz preserves exact accounting, SWA, HostDirect, waterline, migrations, and zero-leak drain") {
+    ContextSchema s;
+    s.model_id = "hybrid_fuzz_full";
+    s.paged_tracks = {
+        {"full_kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 128 * kKiB},
+        {"swa_kv",  TrackResidency::DeviceResident, 16, 3, 256, {},  64 * kKiB},
+        {"host_kv", TrackResidency::HostDirect,     16, 0, 256, {},  64 * kKiB},
     };
-    const auto schema = compile_schema(raw);
+    s.state_image = StateImageSpec{"state", StatePersistence::Durable, 0, 256, {}, 2 * kMiB};
+    const auto schema = compile_schema(s);
 
     ContextStoreConfig cfg;
-    cfg.device_arena_bytes     = kUnits * kUnitBytes;
-    cfg.host_arena_bytes       = kUnits * kUnitBytes;
-    cfg.shared_physical_memory = false;
-    cfg.delta_ring_capacity    = 256;
+    cfg.device_arena_bytes        = 24 * kMiB;
+    cfg.host_arena_bytes          = 32 * kMiB;
+    cfg.max_active_seqs           = 16;
+    cfg.waterline_cushion_bytes   = 2 * kMiB;
+    cfg.fork_checkpoint_threshold = 2;
     ContextStore store(schema, cfg);
 
-    // Independent shadow physical-byte ledger: tracks which units are live and the minimum epoch
-    // before any unit may be reallocated.
-    struct ShadowLedger {
-        std::array<std::array<std::uint64_t, kUnits>, 2> active_owner{};
-        std::array<std::array<RetirementFence, kUnits>, 2> min_reuse_fence{};
-
-        static std::size_t tidx(StorageTier t) noexcept { return t == StorageTier::Device ? 0 : 1; }
-
-        void claim(StorageTier tier, const std::vector<SlotRef>& slots, std::uint64_t owner_tag,
-                   CompletedEpochs now) {
-            const auto t = tidx(tier);
-            for (const auto& s : slots) {
-                if (!s.valid()) continue;
-                REQUIRE((s.byte_offset % kUnitBytes) == 0);
-                REQUIRE((s.bytes % kUnitBytes) == 0);
-                const std::size_t u0    = s.byte_offset / kUnitBytes;
-                const std::size_t count = s.bytes / kUnitBytes;
-                REQUIRE(u0 + count <= kUnits);
-                for (std::size_t u = u0; u < u0 + count; ++u) {
-                    // Zero double-allocation AND zero GPU/RDMA Use-After-Free!
-                    REQUIRE(active_owner[t][u] == 0);
-                    REQUIRE(now.satisfies(min_reuse_fence[t][u]));
-                    active_owner[t][u] = owner_tag;
-                }
+    // Pre-generate a branching vocabulary of prefix chains so sequences collide, fork, and diverge.
+    std::mt19937_64 rng(0xC0FFEE2026ULL);
+    constexpr std::uint32_t kNumChains  = 12;
+    constexpr std::uint32_t kChainBlks  = 10;
+    std::vector<std::vector<PrefixKey>> chains(kNumChains);
+    for (std::uint32_t c = 0; c < kNumChains; ++c) {
+        std::vector<TokenId> toks(kChainBlks * 16);
+        for (std::uint32_t b = 0; b < kChainBlks; ++b) {
+            // Share early prefixes across groups of chains to trigger frequent forks & dedup.
+            const std::uint32_t group = (b < 2) ? (c / 4) : (b < 5 ? (c / 2) : c);
+            for (std::uint32_t j = 0; j < 16; ++j) {
+                toks[b * 16 + j] = static_cast<TokenId>(1000 + group * 97 + b * 19 + j);
             }
         }
-
-        void release(StorageTier tier, const std::vector<SlotRef>& slots, RetirementFence fence) {
-            const auto t = tidx(tier);
-            for (const auto& s : slots) {
-                if (!s.valid()) continue;
-                const std::size_t u0    = s.byte_offset / kUnitBytes;
-                const std::size_t count = s.bytes / kUnitBytes;
-                for (std::size_t u = u0; u < u0 + count; ++u) {
-                    REQUIRE(active_owner[t][u] != 0);
-                    active_owner[t][u] = 0;
-                    auto& f            = min_reuse_fence[t][u];
-                    f.compute_epoch    = std::max(f.compute_epoch, fence.compute_epoch);
-                    f.pipeline_epoch   = std::max(f.pipeline_epoch, fence.pipeline_epoch);
-                    f.transfer_epoch   = std::max(f.transfer_epoch, fence.transfer_epoch);
-                }
-            }
-        }
-    } shadow;
-
-    // Fast deterministic xorshift64* PRNG.
-    std::uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
-    const auto next_u64     = [&]() noexcept {
-        rng_state ^= rng_state >> 12;
-        rng_state ^= rng_state << 25;
-        rng_state ^= rng_state >> 27;
-        return rng_state * 0x2545F4914F6CDD1DULL;
-    };
-
-    // Precompute 16 token sequences (each 8 blocks = 128 tokens) with shared prefixes to force
-    // realistic branching, deduplication, and checkpoint hits.
-    std::vector<std::vector<PrefixKey>> key_pool;
-    for (int i = 0; i < 16; ++i) {
-        std::vector<TokenId> toks(8 * 16);
-        for (int b = 0; b < 8; ++b) {
-            const TokenId branch = (b < 2) ? (i & 1) : ((b < 4) ? (i & 3) : i);
-            for (int t = 0; t < 16; ++t) toks[b * 16 + t] = branch * 1000 + b * 32 + t;
-        }
-        key_pool.push_back(store.compute_prefix_keys(0, toks));
+        chains[c] = store.compute_prefix_keys(c % 2, toks);
     }
 
-    struct TrackedSeq {
-        SequenceId id         = kInvalidId;
-        std::size_t prompt_id = 0;
-        bool double_slot      = false;
-        std::vector<std::vector<SlotRef>> tail_slots;
-        std::array<std::vector<SlotRef>, 2> state_slots;
-        std::vector<SlotRef> warm_hint_slots;
+    struct ActiveSeq {
+        SequenceId id          = kInvalidId;
+        TableRow row           = kInvalidIndex;
+        std::uint32_t chain    = 0;
+        std::uint32_t published = 0;
+        std::vector<NodeId> published_nodes;
     };
-
-    struct TrackedMig {
-        MigrationId id         = kInvalidId;
-        NodeId node_id         = kInvalidId;
-        MigrationTarget target = MigrationTarget::PagedBlock;
-        bool demote            = true;
-        StorageTier dst_tier   = StorageTier::Host;
-        std::vector<SlotRef> dst_slots;
-    };
-
-    struct TrackedLease {
+    struct LiveLease {
         ReaderLeaseId id = kInvalidId;
         PeerId peer{};
         StorageTier tier = StorageTier::Device;
-        bool quarantined = false;
+    };
+    struct LiveMig {
+        MigrationId id = kInvalidId;
+        bool is_demote = true;
     };
 
-    std::vector<TrackedSeq> active_seqs;
-    std::vector<TrackedMig> active_migs;
-    std::vector<TrackedLease> active_leases;
-    std::unordered_map<NodeId, std::vector<SlotRef>> tracked_dev_blk;
-    std::unordered_map<NodeId, std::vector<SlotRef>> tracked_host_blk;
-    std::unordered_map<NodeId, std::vector<SlotRef>> tracked_dev_ckpt;
-    std::unordered_map<NodeId, std::vector<SlotRef>> tracked_host_ckpt;
-    std::unordered_map<NodeId, std::vector<SlotRef>> tracked_dev_hint;
+    std::vector<ActiveSeq> seqs;
+    std::vector<LiveLease> leases;
+    std::vector<LiveMig> migrations;
+    std::vector<PeerId> quarantined_peers;
     std::vector<NodeId> known_nodes;
     std::unordered_set<NodeId> known_node_set;
 
-    const auto remember_node = [&](NodeId nid) {
-        if (known_node_set.insert(nid).second) known_nodes.push_back(nid);
+    auto record_node = [&](NodeId id) {
+        if (id != kInvalidId && known_node_set.insert(id).second) {
+            known_nodes.push_back(id);
+        }
     };
 
-    CompletedEpochs completed{};
-    std::uint64_t next_owner_tag = 1;
-    std::uint64_t c_epoch = 1, p_epoch = 1, t_epoch = 1;
-
-    const auto next_fence = [&]() {
-        const std::uint64_t r = next_u64();
-        if (r & 1) ++c_epoch;
-        if (r & 2) ++p_epoch;
-        if (r & 4) ++t_epoch;
-        return RetirementFence{c_epoch, p_epoch, t_epoch};
+    CompletedEpochs done{0, 0, 0};
+    auto next_fence = [&]() -> RetirementFence {
+        return RetirementFence{done.compute_epoch + 1, done.pipeline_epoch + 1,
+                               done.transfer_epoch + 1};
     };
 
-    // Sync shadow ledger after an eviction call by diffing which tracked node slots disappeared.
-    const auto sync_evicted = [&](RetirementFence fence) {
-        auto prune_map = [&](StorageTier tier, auto& map, auto getter) {
-            for (auto it = map.begin(); it != map.end();) {
-                if (getter(it->first) == nullptr) {
-                    shadow.release(tier, it->second, fence);
-                    it = map.erase(it);
-                } else {
-                    ++it;
-                }
+    auto verify_invariants = [&]() {
+        const auto cap = store.capacity();
+        REQUIRE(cap.device.live_bytes ==
+                cap.device.pinned_bytes + cap.device.evictable_bytes + cap.device.quarantined_bytes);
+        REQUIRE(cap.host.live_bytes ==
+                cap.host.pinned_bytes + cap.host.evictable_bytes + cap.host.quarantined_bytes);
+        REQUIRE(cap.device.live_bytes <= cap.device.total_bytes);
+        REQUIRE(cap.host.live_bytes <= cap.host.total_bytes);
+        REQUIRE(store.sequence_count() == seqs.size());
+
+        // Every active sequence must have a unique valid TableRow.
+        std::uint32_t row_mask = 0;
+        for (const auto& sq : seqs) {
+            REQUIRE(sq.row < cfg.max_active_seqs);
+            const std::uint32_t bit = 1U << sq.row;
+            REQUIRE((row_mask & bit) == 0);
+            row_mask |= bit;
+        }
+    };
+
+    auto validate_patch = [&](const ContextStepPatch& patch) {
+        for (const auto& w : patch.device_page_writes) {
+            REQUIRE(w.table_row < cfg.max_active_seqs);
+            REQUIRE(w.track_id < 2);
+            if (w.offset.valid()) {
+                REQUIRE(w.offset.bytes() < cfg.device_arena_bytes);
+                REQUIRE((w.offset.bytes() % 256) == 0);
             }
-        };
-        prune_map(StorageTier::Device, tracked_dev_hint,
-                  [&](NodeId nid) { return store.node_warm_hint(nid); });
-        prune_map(StorageTier::Device, tracked_dev_ckpt,
-                  [&](NodeId nid) { return store.node_checkpoint(nid, StorageTier::Device); });
-        prune_map(StorageTier::Device, tracked_dev_blk,
-                  [&](NodeId nid) { return store.node_block(nid, StorageTier::Device); });
-        prune_map(StorageTier::Host, tracked_host_ckpt,
-                  [&](NodeId nid) { return store.node_checkpoint(nid, StorageTier::Host); });
-        prune_map(StorageTier::Host, tracked_host_blk,
-                  [&](NodeId nid) { return store.node_block(nid, StorageTier::Host); });
+        }
+        for (const auto& w : patch.host_page_writes) {
+            REQUIRE(w.table_row < cfg.max_active_seqs);
+            REQUIRE(w.track_id == 2);
+            if (w.host_byte_offset != kInvalidByteOffset) {
+                REQUIRE(w.host_byte_offset < cfg.host_arena_bytes);
+                REQUIRE((w.host_byte_offset % 256) == 0);
+            }
+        }
+        for (const auto& op : patch.record_ops) {
+            const std::size_t src_limit =
+                (op.src_tier == StorageTier::Host) ? cfg.host_arena_bytes : cfg.device_arena_bytes;
+            const std::size_t dst_limit =
+                (op.dst_tier == StorageTier::Host) ? cfg.host_arena_bytes : cfg.device_arena_bytes;
+            REQUIRE(op.dst_byte_offset + op.bytes <= dst_limit);
+            if (op.kind != RecordOp::Kind::ClearState) {
+                REQUIRE(op.src_byte_offset + op.bytes <= src_limit);
+            }
+        }
     };
 
-    constexpr std::uint32_t kSteps = 1'000'000;
-    for (std::uint32_t step = 0; step < kSteps; ++step) {
-        const std::uint32_t op = static_cast<std::uint32_t>(next_u64() % 100);
+    for (std::uint32_t iter = 0; iter < 8000; ++iter) {
+        const std::uint32_t action = static_cast<std::uint32_t>(rng() % 100);
 
-        if (op < 16 && active_seqs.size() < 6) {
-            // Create sequence + match + attach.
-            const std::size_t pid = next_u64() % key_pool.size();
-            const bool dbl        = (next_u64() & 1) != 0;
-            const bool want_hint  = (next_u64() & 3) == 0;
-            const auto match      = store.match_prefix(key_pool[pid], /*allow_host_hit=*/true);
-            const auto sid        = store.create_sequence(dbl);
-            if (auto attached = store.attach_prefix(sid, match, want_hint)) {
-                TrackedSeq ts;
-                ts.id          = sid;
-                ts.prompt_id   = pid;
-                ts.double_slot = dbl;
-                if (const auto* s0 = store.active_state(sid)) {
-                    ts.state_slots[0] = s0->slots;
-                    shadow.claim(StorageTier::Device, s0->slots, next_owner_tag++, completed);
-                }
-                if (const auto* s1 = store.previous_state(sid)) {
-                    ts.state_slots[1] = s1->slots;
-                    shadow.claim(StorageTier::Device, s1->slots, next_owner_tag++, completed);
-                }
-                if (const auto* wh = store.active_warm_hint(sid)) {
-                    ts.warm_hint_slots = wh->slots;
-                    shadow.claim(StorageTier::Device, wh->slots, next_owner_tag++, completed);
-                }
-                active_seqs.push_back(std::move(ts));
+        if (action < 18 && seqs.size() < 12) {
+            // Create + match + attach a new sequence.
+            const std::uint32_t c = static_cast<std::uint32_t>(rng() % kNumChains);
+            const std::uint32_t prompt_blks = 1 + static_cast<std::uint32_t>(rng() % kChainBlks);
+            const auto match = store.match_prefix(
+                std::span<const PrefixKey>(chains[c].data(), prompt_blks), (rng() % 2) == 0);
+            const auto seq_id = store.create_sequence();
+            ContextStepPatch patch;
+            if (const auto att = store.attach_prefix(seq_id, match, &patch)) {
+                validate_patch(patch);
+                ActiveSeq as;
+                as.id              = seq_id;
+                as.row             = att->table_row;
+                as.chain           = c;
+                as.published       = match.matched_blocks;
+                as.published_nodes = match.node_ids;
+                seqs.push_back(std::move(as));
             } else {
-                store.release_sequence(sid);
+                store.release_sequence(seq_id, next_fence());
             }
-        } else if (op < 34 && !active_seqs.empty()) {
-            // Allocate tail block or publish oldest tail block.
-            auto& ts         = active_seqs[next_u64() % active_seqs.size()];
-            const auto total = store.sequence_total_blocks(ts.id);
-            const auto pub_n = store.sequence_published_blocks(ts.id);
-            if (!ts.tail_slots.empty() && ((next_u64() & 1) || total >= 8)) {
-                const auto f = next_fence();
-                const auto res =
-                    store.publish_full_block(ts.id, pub_n, key_pool[ts.prompt_id][pub_n], f);
-                auto moved = std::move(ts.tail_slots.front());
-                ts.tail_slots.erase(ts.tail_slots.begin());
-                remember_node(res.node_id);
-                if (res.deduplicated) {
-                    shadow.release(StorageTier::Device, moved, f);
-                } else {
-                    tracked_dev_blk[res.node_id] = std::move(moved);
+        } else if (action < 44 && !seqs.empty()) {
+            // Prepare step + commit + optional publish full block / checkpoint / SWA release.
+            auto& sq = seqs[rng() % seqs.size()];
+            const std::uint32_t cur0 = store.sequence_total_blocks(sq.id, 0);
+            const std::uint32_t cur1 = store.sequence_total_blocks(sq.id, 1);
+            const std::uint32_t cur2 = store.sequence_total_blocks(sq.id, 2);
+            const std::uint32_t add  = (rng() % 3 == 0) ? 2U : 1U;
+            const std::uint32_t target = std::min<std::uint32_t>(
+                kChainBlks, std::max({cur0, cur1, cur2}) + add);
+            const std::uint32_t targets[3] = {target, target, target};
+            const bool want_ckpt           = (rng() % 4 == 0);
+
+            ContextStepPatch patch;
+            if (store.prepare_step(sq.id, targets, want_ckpt, patch, next_fence())) {
+                validate_patch(patch);
+                store.commit_step(sq.id, next_fence());
+
+                // Publish newly completed blocks up to target.
+                while (sq.published < target && sq.published < kChainBlks) {
+                    const std::uint32_t b = sq.published;
+                    ContextStepPatch pub_patch;
+                    const auto pub = store.publish_full_block(
+                        sq.id, b, chains[sq.chain][b], next_fence(), &pub_patch);
+                    validate_patch(pub_patch);
+                    if (pub.node_id == kInvalidId) break;
+                    record_node(pub.node_id);
+                    sq.published_nodes.push_back(pub.node_id);
+                    ++sq.published;
+
+                    if (pub.wants_checkpoint || (rng() % 3 == 0)) {
+                        (void)store.publish_state_checkpoint(sq.id, pub.node_id, next_fence());
+                    }
+                    // Release expired SWA prefix window on track 1 as frontier advances.
+                    (void)store.release_prefix_window(sq.id, 1, sq.published * 16, next_fence());
                 }
-                // Optionally publish state checkpoint on this newly published block.
-                if ((next_u64() & 3) == 0 &&
-                    store.node_checkpoint(res.node_id, StorageTier::Device) == nullptr) {
-                    const bool copy_mode = (next_u64() & 1) != 0;
-                    if (auto cp = store.publish_state_checkpoint(ts.id, res.node_id, copy_mode)) {
-                        const auto* ck = store.node_checkpoint(res.node_id, StorageTier::Device);
-                        REQUIRE(ck != nullptr);
-                        if (copy_mode) {
-                            shadow.claim(StorageTier::Device, ck->slots, next_owner_tag++,
-                                         completed);
-                            tracked_dev_ckpt[res.node_id] = ck->slots;
-                        } else {
-                            // Zero-copy handoff: old active slot moved to node; new active claimed.
-                            const auto* new_act = store.active_state(ts.id);
-                            REQUIRE(new_act != nullptr);
-                            const auto idx =
-                                (ts.state_slots[0] == ck->slots) ? std::size_t{0} : std::size_t{1};
-                            tracked_dev_ckpt[res.node_id] = std::move(ts.state_slots[idx]);
-                            ts.state_slots[idx]           = new_act->slots;
-                            shadow.claim(StorageTier::Device, new_act->slots, next_owner_tag++,
-                                         completed);
-                        }
+            }
+        } else if (action < 52 && !seqs.empty()) {
+            // Speculative tail truncation.
+            auto& sq = seqs[rng() % seqs.size()];
+            const std::uint32_t cur0 = store.sequence_total_blocks(sq.id, 0);
+            if (cur0 > sq.published) {
+                (void)store.truncate_sequence(sq.id, sq.published, next_fence());
+            }
+        } else if (action < 62 && !seqs.empty()) {
+            // Release a sequence with delayed retirement fence.
+            const std::size_t idx = rng() % seqs.size();
+            store.release_sequence(seqs[idx].id, next_fence());
+            seqs.erase(seqs.begin() + static_cast<std::ptrdiff_t>(idx));
+        } else if (action < 72 && !known_nodes.empty()) {
+            // Remote PD reader lease acquire / release / quarantine / unquarantine.
+            const std::uint32_t sub = static_cast<std::uint32_t>(rng() % 4);
+            if (sub == 0 && leases.size() < 8) {
+                const NodeId nid = known_nodes[rng() % known_nodes.size()];
+                const auto tier = (rng() % 2 == 0) ? StorageTier::Device : StorageTier::Host;
+                const bool live_on_tier =
+                    store.node_block(nid, 0, tier).has_value() ||
+                    store.node_block(nid, 1, tier).has_value() ||
+                    store.node_block(nid, 2, tier).has_value() ||
+                    store.node_checkpoint(nid, tier).has_value();
+                if (live_on_tier) {
+                    const PeerId peer{1 + (rng() % 4), 1};
+                    const auto lid = store.acquire_remote_reader(peer, tier, std::span(&nid, 1));
+                    if (lid != kInvalidId) {
+                        leases.push_back({lid, peer, tier});
                     }
                 }
-            } else if (total < 8) {
-                if (auto blk = store.allocate_tail_block(ts.id)) {
-                    shadow.claim(StorageTier::Device, blk->slots, next_owner_tag++, completed);
-                    ts.tail_slots.push_back(std::move(blk->slots));
+            } else if (sub == 1 && !leases.empty()) {
+                const std::size_t idx = rng() % leases.size();
+                store.release_remote_reader(leases[idx].id, next_fence());
+                leases.erase(leases.begin() + static_cast<std::ptrdiff_t>(idx));
+            } else if (sub == 2 && !leases.empty()) {
+                const PeerId p = leases[rng() % leases.size()].peer;
+                if (store.quarantine_peer(p) > 0) {
+                    quarantined_peers.push_back(p);
                 }
+                leases.erase(std::remove_if(leases.begin(), leases.end(),
+                                            [&](const LiveLease& l) { return l.peer == p; }),
+                             leases.end());
+            } else if (sub == 3 && !quarantined_peers.empty()) {
+                const std::size_t idx = rng() % quarantined_peers.size();
+                (void)store.release_quarantined_peer(quarantined_peers[idx], next_fence());
+                quarantined_peers.erase(quarantined_peers.begin() +
+                                        static_cast<std::ptrdiff_t>(idx));
             }
-        } else if (op < 44 && !active_seqs.empty()) {
-            // Speculative truncate or double-slot swap or warm-hint attach.
-            auto& ts       = active_seqs[next_u64() % active_seqs.size()];
-            const auto sub = next_u64() % 3;
-            if (sub == 0 && ts.double_slot) {
-                store.swap_active_state_slot(ts.id);
-            } else if (sub == 1 && !ts.tail_slots.empty()) {
-                const auto f       = next_fence();
-                const auto pub     = store.sequence_published_blocks(ts.id);
-                const auto dropped = store.truncate_sequence(ts.id, pub, f);
-                REQUIRE(dropped == ts.tail_slots.size());
-                for (auto& s : ts.tail_slots) shadow.release(StorageTier::Device, s, f);
-                ts.tail_slots.clear();
-            } else if (sub == 2 && !ts.warm_hint_slots.empty() && !known_nodes.empty()) {
-                const NodeId nid = known_nodes[next_u64() % known_nodes.size()];
-                if (store.node_block(nid, StorageTier::Device) != nullptr) {
-                    const auto f = next_fence();
-                    if (const auto it = tracked_dev_hint.find(nid); it != tracked_dev_hint.end()) {
-                        shadow.release(StorageTier::Device, it->second, f);
-                        tracked_dev_hint.erase(it);
-                    }
-                    if (store.attach_warm_hint_to_node(ts.id, nid, f)) {
-                        tracked_dev_hint[nid] = std::move(ts.warm_hint_slots);
-                        ts.warm_hint_slots.clear();
-                    }
+        } else if (action < 84 && !known_nodes.empty()) {
+            // Async Host <-> Device demotion / promotion.
+            const std::uint32_t sub = static_cast<std::uint32_t>(rng() % 3);
+            if (sub == 0 && migrations.size() < 6) {
+                const NodeId nid = known_nodes[rng() % known_nodes.size()];
+                const auto target =
+                    (rng() % 2 == 0) ? MigrationTarget::PagedBlock : MigrationTarget::StateCheckpoint;
+                if (const auto plan = store.begin_demote_to_host(nid, target)) {
+                    migrations.push_back({plan->id, true});
                 }
-            }
-        } else if (op < 56 && !active_seqs.empty()) {
-            // Release sequence (completion or Recompute preemption).
-            const std::size_t idx = next_u64() % active_seqs.size();
-            auto ts               = std::move(active_seqs[idx]);
-            active_seqs[idx]      = std::move(active_seqs.back());
-            active_seqs.pop_back();
-            const auto f = next_fence();
-            store.release_sequence(ts.id, f);
-            for (auto& s : ts.tail_slots) shadow.release(StorageTier::Device, s, f);
-            for (auto& s : ts.state_slots) {
-                if (!s.empty()) shadow.release(StorageTier::Device, s, f);
-            }
-            if (!ts.warm_hint_slots.empty()) {
-                shadow.release(StorageTier::Device, ts.warm_hint_slots, f);
-            }
-        } else if (op < 70) {
-            // Evict on Device or Host.
-            const StorageTier tier = (next_u64() & 1) ? StorageTier::Device : StorageTier::Host;
-            const auto f           = next_fence();
-            const std::size_t goal = (1 + (next_u64() % 4)) * kUnitBytes;
-            (void)store.evict_to_free(tier, goal, f);
-            sync_evicted(f);
-        } else if (op < 82) {
-            // Remote PD reader lease acquire / release / quarantine / release_quarantined.
-            const auto sub = next_u64() % 4;
-            if (sub == 0 && active_leases.size() < 6 && !known_nodes.empty()) {
-                const StorageTier tier = (next_u64() & 1) ? StorageTier::Device : StorageTier::Host;
-                const NodeId nid       = known_nodes[next_u64() % known_nodes.size()];
-                if (store.node_block(nid, tier) != nullptr) {
-                    const PeerId peer{1 + (next_u64() % 3), 1};
-                    const std::array<NodeId, 1> arr{nid};
-                    const auto lid = store.acquire_remote_reader(peer, tier, arr);
-                    active_leases.push_back(TrackedLease{lid, peer, tier, false});
+            } else if (sub == 1 && migrations.size() < 6) {
+                const NodeId nid = known_nodes[rng() % known_nodes.size()];
+                const auto target =
+                    (rng() % 2 == 0) ? MigrationTarget::PagedBlock : MigrationTarget::StateCheckpoint;
+                if (const auto plan = store.begin_promote_to_device(nid, target)) {
+                    migrations.push_back({plan->id, false});
                 }
-            } else if (sub == 1 && !active_leases.empty()) {
-                const std::size_t idx = next_u64() % active_leases.size();
-                if (!active_leases[idx].quarantined) {
-                    const auto lid     = active_leases[idx].id;
-                    active_leases[idx] = active_leases.back();
-                    active_leases.pop_back();
-                    store.release_remote_reader(lid, next_fence());
-                }
-            } else if (sub == 2) {
-                const PeerId peer{1 + (next_u64() % 3), 1};
-                if (store.quarantine_peer(peer) > 0) {
-                    for (auto& l : active_leases) {
-                        if (l.peer == peer) l.quarantined = true;
-                    }
-                }
-            } else {
-                const PeerId peer{1 + (next_u64() % 3), 1};
-                if (store.release_quarantined_peer(peer, next_fence()) > 0) {
-                    std::erase_if(active_leases, [&](const TrackedLease& l) {
-                        return l.peer == peer && l.quarantined;
-                    });
-                }
-            }
-        } else if (op < 92) {
-            // Host migrations: begin / complete / abort.
-            if (active_migs.size() < 4 && !known_nodes.empty() && (next_u64() & 1)) {
-                const NodeId nid  = known_nodes[next_u64() % known_nodes.size()];
-                const bool demote = (next_u64() & 1) != 0;
-                const auto target = (next_u64() & 1) ? MigrationTarget::PagedBlock
-                                                     : MigrationTarget::StateCheckpoint;
-                if (store.node_block(nid, StorageTier::Device) != nullptr ||
-                    store.node_block(nid, StorageTier::Host) != nullptr) {
-                    auto plan = demote ? store.begin_demote_to_host(nid, target)
-                                       : store.begin_promote_to_device(nid, target);
-                    if (plan) {
-                        const StorageTier dst_tier =
-                            demote ? StorageTier::Host : StorageTier::Device;
-                        std::vector<SlotRef> dst_slots;
-                        dst_slots.reserve(plan->copies.size());
-                        for (const auto& c : plan->copies) {
-                            dst_slots.push_back(SlotRef{c.stream_id, 0, c.group_index, c.dst_offset,
-                                                        schema.streams[c.stream_id].stride_bytes});
-                        }
-                        shadow.claim(dst_tier, dst_slots, next_owner_tag++, completed);
-                        active_migs.push_back(TrackedMig{plan->id, nid, target, demote, dst_tier,
-                                                         std::move(dst_slots)});
-                    }
-                }
-            } else if (!active_migs.empty()) {
-                const std::size_t idx = next_u64() % active_migs.size();
-                auto m                = std::move(active_migs[idx]);
-                active_migs[idx]      = std::move(active_migs.back());
-                active_migs.pop_back();
-                const bool do_abort = (next_u64() % 5) == 0;
-                if (do_abort) {
-                    if (m.demote)
+            } else if (!migrations.empty()) {
+                const std::size_t idx = rng() % migrations.size();
+                const auto m          = migrations[idx];
+                migrations.erase(migrations.begin() + static_cast<std::ptrdiff_t>(idx));
+                if (m.is_demote) {
+                    if (rng() % 4 == 0) {
                         store.abort_demote_to_host(m.id);
-                    else
-                        store.abort_promote_to_device(m.id);
-                    shadow.release(m.dst_tier, m.dst_slots, RetirementFence{});
-                } else {
-                    const auto f = next_fence();
-                    if (m.demote) {
-                        const bool drop_dev = (next_u64() & 1) != 0;
-                        store.complete_demote_to_host(m.id, f, drop_dev);
-                        if (m.target == MigrationTarget::PagedBlock)
-                            tracked_host_blk[m.node_id] = std::move(m.dst_slots);
-                        else
-                            tracked_host_ckpt[m.node_id] = std::move(m.dst_slots);
-                        sync_evicted(f);
                     } else {
-                        store.complete_promote_to_device(m.id, f);
-                        if (m.target == MigrationTarget::PagedBlock)
-                            tracked_dev_blk[m.node_id] = std::move(m.dst_slots);
-                        else
-                            tracked_dev_ckpt[m.node_id] = std::move(m.dst_slots);
+                        store.complete_demote_to_host(m.id, next_fence(), (rng() % 2) == 0);
+                    }
+                } else {
+                    if (rng() % 4 == 0) {
+                        store.abort_promote_to_device(m.id);
+                    } else {
+                        store.complete_promote_to_device(m.id, next_fence());
                     }
                 }
+            }
+        } else if (action < 92) {
+            // Explicit eviction or 3-level waterline retraction.
+            if (rng() % 2 == 0) {
+                const auto tier = (rng() % 2 == 0) ? StorageTier::Device : StorageTier::Host;
+                (void)store.evict_to_free(tier, 2 * kMiB, {}, next_fence());
+            } else {
+                ContextStepPatch patch;
+                (void)store.retract_waterline(StorageTier::Device, 4 * kMiB, patch, next_fence());
+                validate_patch(patch);
             }
         } else {
-            // Advance local completed epochs (sometimes one axis at a time, sometimes all).
-            const auto mode = next_u64() % 4;
-            if (mode == 0)
-                completed.compute_epoch = c_epoch;
-            else if (mode == 1)
-                completed.pipeline_epoch = p_epoch;
-            else if (mode == 2)
-                completed.transfer_epoch = t_epoch;
-            else
-                completed = CompletedEpochs{c_epoch, p_epoch, t_epoch};
-            (void)store.advance_completed_epochs(completed);
+            // Advance GPU/RDMA epochs to drain delayed retirements.
+            ++done.compute_epoch;
+            ++done.pipeline_epoch;
+            ++done.transfer_epoch;
+            (void)store.advance_completed_epochs(done);
         }
 
-        if ((step % 20'000) == 0) { check_capacity_invariants(store); }
+        verify_invariants();
     }
 
-    // Drain everything cleanly and assert 0-byte leak across Device and Host!
-    for (auto& m : active_migs) {
-        if (m.demote)
+    // Full clean drain: abort/finish all outstanding state, advance epochs, evict everything,
+    // and prove ZERO leaked bytes, ZERO pinned drift, and ZERO dangling Radix nodes!
+    for (const auto& m : migrations) {
+        if (m.is_demote) {
             store.abort_demote_to_host(m.id);
-        else
+        } else {
             store.abort_promote_to_device(m.id);
-        shadow.release(m.dst_tier, m.dst_slots, RetirementFence{});
-    }
-    active_migs.clear();
-
-    const auto final_fence = next_fence();
-    for (auto& ts : active_seqs) {
-        store.release_sequence(ts.id, final_fence);
-        for (auto& s : ts.tail_slots) shadow.release(StorageTier::Device, s, final_fence);
-        for (auto& s : ts.state_slots) {
-            if (!s.empty()) shadow.release(StorageTier::Device, s, final_fence);
-        }
-        if (!ts.warm_hint_slots.empty()) {
-            shadow.release(StorageTier::Device, ts.warm_hint_slots, final_fence);
         }
     }
-    active_seqs.clear();
+    migrations.clear();
 
-    for (auto& l : active_leases) {
-        if (!l.quarantined) store.release_remote_reader(l.id, final_fence);
+    for (const auto& sq : seqs) {
+        store.release_sequence(sq.id, next_fence());
     }
-    for (std::uint64_t p = 1; p <= 3; ++p) {
-        (void)store.release_quarantined_peer(PeerId{p, 1}, final_fence);
+    seqs.clear();
+
+    for (const auto& l : leases) {
+        store.release_remote_reader(l.id, next_fence());
     }
-    active_leases.clear();
+    leases.clear();
 
-    (void)store.evict_to_free(StorageTier::Device, std::numeric_limits<std::size_t>::max(),
-                              final_fence);
-    (void)store.evict_to_free(StorageTier::Host, std::numeric_limits<std::size_t>::max(),
-                              final_fence);
-    sync_evicted(final_fence);
+    for (const auto& p : quarantined_peers) {
+        (void)store.release_quarantined_peer(p, next_fence());
+    }
+    quarantined_peers.clear();
 
-    completed = CompletedEpochs{c_epoch + 1, p_epoch + 1, t_epoch + 1};
-    (void)store.advance_completed_epochs(completed);
+    done.compute_epoch += 10;
+    done.pipeline_epoch += 10;
+    done.transfer_epoch += 10;
+    (void)store.advance_completed_epochs(done);
 
+    const auto cap_idle = store.capacity();
+    CHECK(cap_idle.device.pinned_bytes == 0);
+    CHECK(cap_idle.device.quarantined_bytes == 0);
+    CHECK(cap_idle.device.retiring_bytes == 0);
+    CHECK(cap_idle.host.pinned_bytes == 0);
+    CHECK(cap_idle.host.quarantined_bytes == 0);
+    CHECK(cap_idle.host.retiring_bytes == 0);
+    check_capacity_invariant(cap_idle.device);
+    check_capacity_invariant(cap_idle.host);
+
+    (void)store.evict_to_free(StorageTier::Device, cfg.device_arena_bytes);
+    (void)store.evict_to_free(StorageTier::Host, cfg.host_arena_bytes);
+    done.compute_epoch += 10;
+    done.pipeline_epoch += 10;
+    done.transfer_epoch += 10;
+    (void)store.advance_completed_epochs(done);
+
+    const auto cap_empty = store.capacity();
+    CHECK(cap_empty.device.live_bytes == 0);
+    CHECK(cap_empty.device.pinned_bytes == 0);
+    CHECK(cap_empty.device.evictable_bytes == 0);
+    CHECK(cap_empty.device.quarantined_bytes == 0);
+    CHECK(cap_empty.device.retiring_bytes == 0);
+    CHECK(cap_empty.host.live_bytes == 0);
+    CHECK(cap_empty.host.pinned_bytes == 0);
+    CHECK(cap_empty.host.evictable_bytes == 0);
+    CHECK(cap_empty.host.quarantined_bytes == 0);
+    CHECK(cap_empty.host.retiring_bytes == 0);
     CHECK(store.node_count() == 0);
     CHECK(store.sequence_count() == 0);
-    const auto cap = store.capacity();
-    CHECK(cap.device.free_chunk_bytes == cap.device.usable_bytes);
-    CHECK(cap.device.live_bytes == 0);
-    CHECK(cap.device.retiring_bytes == 0);
-    CHECK(cap.device.quarantined_bytes == 0);
-    CHECK(cap.host.free_chunk_bytes == cap.host.usable_bytes);
-    CHECK(cap.host.live_bytes == 0);
-    CHECK(cap.host.retiring_bytes == 0);
-    CHECK(cap.host.quarantined_bytes == 0);
-
-    for (std::size_t t = 0; t < 2; ++t) {
-        for (std::size_t u = 0; u < kUnits; ++u) { CHECK(shadow.active_owner[t][u] == 0); }
-    }
 }
 
 } // namespace

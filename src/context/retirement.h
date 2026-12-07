@@ -2,74 +2,52 @@
 
 #include "ninfer/context/types.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <map>
 #include <vector>
 
-namespace ninfer::context::detail {
+namespace ninfer::context {
 
-[[nodiscard]] constexpr RetirementFence merge_fence(RetirementFence a, RetirementFence b) noexcept {
-    return {
-        a.compute_epoch > b.compute_epoch ? a.compute_epoch : b.compute_epoch,
-        a.pipeline_epoch > b.pipeline_epoch ? a.pipeline_epoch : b.pipeline_epoch,
-        a.transfer_epoch > b.transfer_epoch ? a.transfer_epoch : b.transfer_epoch,
-    };
-}
-
-class RetirementTracker {
-public:
-    using ReleaseFn = std::function<void(StorageTier, SlotRef)>;
-
-    explicit RetirementTracker(ReleaseFn release_fn);
-
-    void defer(StorageTier tier, std::vector<SlotRef> slots, RetirementFence fence);
-    std::size_t advance(CompletedEpochs completed);
-
-    void quarantine(PeerId peer, StorageTier tier, std::vector<SlotRef> slots);
-    std::size_t release_quarantined_peer(PeerId peer, RetirementFence fence);
-
-    [[nodiscard]] CompletedEpochs completed() const noexcept { return completed_; }
-
-    [[nodiscard]] std::size_t retiring_bytes(StorageTier tier) const noexcept {
-        return retiring_bytes_[tier_index(tier)];
-    }
-
-    [[nodiscard]] std::size_t quarantined_bytes(StorageTier tier) const noexcept {
-        return quarantined_bytes_[tier_index(tier)];
-    }
-
-    [[nodiscard]] std::size_t pending_entry_count() const noexcept { return pending_.size(); }
-
-private:
-    struct PendingEntry {
-        StorageTier tier = StorageTier::Device;
-        std::vector<SlotRef> slots;
-        RetirementFence fence;
-        std::size_t bytes = 0;
-    };
-
-    struct QuarantinedEntry {
-        StorageTier tier = StorageTier::Device;
-        std::vector<SlotRef> slots;
-        std::size_t bytes = 0;
-    };
-
-    static constexpr std::size_t tier_index(StorageTier tier) noexcept {
-        return tier == StorageTier::Device ? 0 : 1;
-    }
-
-    static std::size_t sum_bytes(const std::vector<SlotRef>& slots) noexcept;
-    void release_slots(StorageTier tier, const std::vector<SlotRef>& slots);
-
-    ReleaseFn release_fn_;
-    CompletedEpochs completed_{};
-    std::vector<PendingEntry> pending_;
-    std::map<PeerId, std::vector<QuarantinedEntry>> quarantined_;
-    std::array<std::size_t, 2> retiring_bytes_{0, 0};
-    std::array<std::size_t, 2> quarantined_bytes_{0, 0};
+struct RetiringSlot {
+    SlotRef slot;
+    RetirementFence fence{};
 };
 
-} // namespace ninfer::context::detail
+// Delayed slot retirement queue gated by local (compute, pipeline, transfer) flight epochs.
+// Tracks retiring bytes and per-track/state counts in O(1).
+class RetirementQueue {
+public:
+    explicit RetirementQueue(std::uint32_t track_count);
+
+    void enqueue(SlotRef slot, RetirementFence fence);
+
+    // Drains all slots whose fence is satisfied by completed epochs into `ready_out`.
+    std::size_t drain_ready(CompletedEpochs completed, std::vector<SlotRef>& ready_out);
+
+    [[nodiscard]] std::size_t pending_count() const noexcept { return pending_.size(); }
+    [[nodiscard]] std::size_t pending_bytes(StorageTier tier) const noexcept {
+        return tier_bytes_[tier_idx(tier)];
+    }
+    [[nodiscard]] std::size_t pending_track_slots(StorageTier tier,
+                                                  std::uint32_t track_id) const noexcept {
+        const auto& v = track_slots_[tier_idx(tier)];
+        return track_id < v.size() ? v[track_id] : 0;
+    }
+    [[nodiscard]] std::size_t pending_state_slots(StorageTier tier) const noexcept {
+        return state_slots_[tier_idx(tier)];
+    }
+
+private:
+    static constexpr std::size_t tier_idx(StorageTier t) noexcept {
+        return t == StorageTier::Device ? 0U : 1U;
+    }
+
+    void account(const SlotRef& slot, std::ptrdiff_t delta) noexcept;
+
+    std::vector<RetiringSlot> pending_;
+    std::size_t tier_bytes_[2]{0, 0};
+    std::vector<std::size_t> track_slots_[2];
+    std::size_t state_slots_[2]{0, 0};
+};
+
+} // namespace ninfer::context

@@ -198,30 +198,27 @@ TEST_CASE("TopologyRemapCompiler precompiles PP4->EP8, TP2->TP4, and CP4->CP1 tr
         d_cfg.stage_layers = {{0, 36}};
 
         ContextSchema p_raw;
-        p_raw.streams = {
-            {"mla_kv", StreamKind::PagedHistory, Residency::MustResident,
-             Persistence::DurableCheckpoint, 64, 1, 9ULL * 64 * 576, 256},
-            {"kda_state", StreamKind::FixedSlot, Residency::MustResident,
-             Persistence::DurableCheckpoint, 0, 1, 9ULL * 1024 * 1024, 256},
-            {"dflash_hint", StreamKind::WarmHint, Residency::MustResident, Persistence::Discardable,
-             0, 1, 1024 * 1024, 256},
-        };
+        p_raw.model_id     = "glm5next";
+        p_raw.paged_tracks = {{"mla_kv", TrackResidency::DeviceResident, 64, 0, 256, {},
+                               9ULL * 64 * 576}};
+        p_raw.state_image  = StateImageSpec{"kda_state", StatePersistence::Durable, 0, 256, {},
+                                            9ULL * 1024 * 1024};
+
         ContextSchema d_raw;
-        d_raw.streams = {
-            {"mla_kv", StreamKind::PagedHistory, Residency::MustResident,
-             Persistence::DurableCheckpoint, 64, 1, 36ULL * 64 * 576, 256},
-            {"kda_state", StreamKind::FixedSlot, Residency::MustResident,
-             Persistence::DurableCheckpoint, 0, 4, 9ULL * 1024 * 1024, 256},
-            {"dflash_hint", StreamKind::WarmHint, Residency::MustResident, Persistence::Discardable,
-             0, 1, 1024 * 1024, 256},
-        };
+        d_raw.model_id     = "glm5next";
+        d_raw.paged_tracks = {{"mla_kv", TrackResidency::DeviceResident, 64, 0, 256, {},
+                               36ULL * 64 * 576}};
+        d_raw.state_image  = StateImageSpec{"kda_state", StatePersistence::Durable, 0, 256, {},
+                                            36ULL * 1024 * 1024};
 
         EndpointContextDesc src{build_topology(p_cfg),
                                 compile_schema(p_raw),
-                                {{0, 0, 36, 1, false}, {1, 0, 36, 1, false}, {2, 0, 0, 1, false}}};
+                                {{0, 0, 36, 1, false}},
+                                TrackPlacementDesc{kStateTrackId, 0, 36, 1, false}};
         EndpointContextDesc dst{build_topology(d_cfg),
                                 compile_schema(d_raw),
-                                {{0, 0, 36, 1, false}, {1, 0, 36, 1, false}, {2, 0, 0, 1, false}}};
+                                {{0, 0, 36, 1, false}},
+                                TrackPlacementDesc{kStateTrackId, 0, 36, 1, false}};
 
         const auto remap = compile_topology_remap(src, dst);
         CHECK(remap.block_tokens() == 64);
@@ -237,13 +234,15 @@ TEST_CASE("TopologyRemapCompiler precompiles PP4->EP8, TP2->TP4, and CP4->CP1 tr
             CHECK(kv_slices[s].dst_offset == s * 9ULL * 64 * 576);
         }
 
-        // Fixed state maps 1-to-1 from src PP stage s (group 0) to dst group s; WarmHint skipped!
+        // Contiguous StateImage maps 1-to-1 from src PP stage s into dst offset s * 9 MiB!
         const auto st_slices = remap.fixed_slices(5);
         REQUIRE(st_slices.size() == 4);
         for (std::uint32_t s = 0; s < 4; ++s) {
             CHECK(st_slices[s].src_rank == s);
-            CHECK(st_slices[s].src_group == 0);
-            CHECK(st_slices[s].dst_group == s);
+            CHECK(st_slices[s].src_track == kStateTrackId);
+            CHECK(st_slices[s].dst_track == kStateTrackId);
+            CHECK(st_slices[s].src_offset == 0);
+            CHECK(st_slices[s].dst_offset == s * 9ULL * 1024 * 1024);
             CHECK(st_slices[s].bytes == 9ULL * 1024 * 1024);
         }
     }
@@ -259,14 +258,16 @@ TEST_CASE("TopologyRemapCompiler precompiles PP4->EP8, TP2->TP4, and CP4->CP1 tr
 
         // 4 layers, 8 global KV heads, 16 KiB per (layer, head).
         ContextSchema p_raw;
-        p_raw.streams = {{"kv", StreamKind::PagedHistory, Residency::MustResident,
-                          Persistence::DurableCheckpoint, 64, 1, 4ULL * 4 * 16384, 256}};
+        p_raw.paged_tracks = {{"kv", TrackResidency::DeviceResident, 64, 0, 256, {},
+                               4ULL * 4 * 16384}};
         ContextSchema d_raw;
-        d_raw.streams = {{"kv", StreamKind::PagedHistory, Residency::MustResident,
-                          Persistence::DurableCheckpoint, 64, 1, 4ULL * 2 * 16384, 256}};
+        d_raw.paged_tracks = {{"kv", TrackResidency::DeviceResident, 64, 0, 256, {},
+                               4ULL * 2 * 16384}};
 
-        EndpointContextDesc src{build_topology(p_cfg), compile_schema(p_raw), {{0, 0, 4, 8, true}}};
-        EndpointContextDesc dst{build_topology(d_cfg), compile_schema(d_raw), {{0, 0, 4, 8, true}}};
+        EndpointContextDesc src{build_topology(p_cfg), compile_schema(p_raw), {{0, 0, 4, 8, true}},
+                                std::nullopt};
+        EndpointContextDesc dst{build_topology(d_cfg), compile_schema(d_raw), {{0, 0, 4, 8, true}},
+                                std::nullopt};
 
         const auto remap = compile_topology_remap(src, dst);
         CHECK(remap.paged_cp_period() == 4);
@@ -324,26 +325,23 @@ TEST_CASE("TopologyRemapCompiler skips ExactBoundedReplay and rejects ABI mismat
     const auto topo = build_topology(cfg);
 
     ContextSchema src_raw;
-    src_raw.streams = {
-        {"kv", StreamKind::PagedHistory, Residency::MustResident, Persistence::DurableCheckpoint,
-         64, 1, 4096, 256},
-        {"swa", StreamKind::FixedSlot, Residency::MustResident, Persistence::ExactBoundedReplay, 0,
-         1, 8192, 256, 128},
-    };
+    src_raw.paged_tracks = {{"kv", TrackResidency::DeviceResident, 64, 0, 256, {}, 4096}};
+    src_raw.state_image  = StateImageSpec{"swa", StatePersistence::ExactBoundedReplay, 128, 256, {},
+                                          8192};
     ContextSchema dst_raw = src_raw;
 
-    EndpointContextDesc src{
-        topo, compile_schema(src_raw), {{0, 0, 1, 1, false}, {1, 0, 1, 1, false}}};
-    EndpointContextDesc dst{
-        topo, compile_schema(dst_raw), {{0, 0, 1, 1, false}, {1, 0, 1, 1, false}}};
+    EndpointContextDesc src{topo, compile_schema(src_raw), {{0, 0, 1, 1, false}},
+                            TrackPlacementDesc{kStateTrackId, 0, 1, 1, false}};
+    EndpointContextDesc dst{topo, compile_schema(dst_raw), {{0, 0, 1, 1, false}},
+                            TrackPlacementDesc{kStateTrackId, 0, 1, 1, false}};
 
     const auto plan = compile_topology_remap(src, dst);
     CHECK(plan.paged_slices(0, 0).size() == 1);
     CHECK(plan.fixed_slices(0).empty());
 
-    dst_raw.streams[0].block_tokens = 128;
-    EndpointContextDesc bad_dst{
-        topo, compile_schema(dst_raw), {{0, 0, 1, 1, false}, {1, 0, 1, 1, false}}};
+    dst_raw.paged_tracks[0].block_tokens = 128;
+    EndpointContextDesc bad_dst{topo, compile_schema(dst_raw), {{0, 0, 1, 1, false}},
+                                TrackPlacementDesc{kStateTrackId, 0, 1, 1, false}};
     CHECK_THROWS_AS((void)compile_topology_remap(src, bad_dst), std::invalid_argument);
 }
 
@@ -369,7 +367,7 @@ TEST_CASE("coalesce_transfer_runs merges contiguous 1D and constant-stride 2D pa
     // 1. Strictly contiguous 1D copies merge into 1 single contiguous run.
     std::vector<TransferCopy> contig;
     for (std::uint32_t i = 0; i < 16; ++i) {
-        contig.push_back(TransferCopy{StorageTier::Device, StorageTier::Device, 0, 0, i * 4096ULL,
+        contig.push_back(TransferCopy{StorageTier::Device, StorageTier::Device, 0, i * 4096ULL,
                                       8192ULL + i * 4096ULL, 4096ULL});
     }
     const auto merged_1d = coalesce_transfer_runs(contig);
@@ -383,7 +381,7 @@ TEST_CASE("coalesce_transfer_runs merges contiguous 1D and constant-stride 2D pa
     std::vector<TransferCopy> strided;
     strided.reserve(16384);
     for (std::uint32_t i = 0; i < 16384; ++i) {
-        strided.push_back(TransferCopy{StorageTier::Device, StorageTier::Device, 0, 0, i * 65536ULL,
+        strided.push_back(TransferCopy{StorageTier::Device, StorageTier::Device, 0, i * 65536ULL,
                                        i * 131072ULL, 32768ULL});
     }
     const auto merged_2d = coalesce_transfer_runs(strided);
@@ -557,26 +555,28 @@ TEST_CASE("TopologyRemapCompiler handles interleaved hybrid PP layers, multi-pla
 
         // 2 planes (K, V), 2 local layers per src PP stage, 1 local head per src TP rank, 4096 B/unit
         ContextSchema p_raw;
-        p_raw.streams = {{"full_kv", StreamKind::PagedHistory, Residency::MustResident,
-                          Persistence::DurableCheckpoint, 64, 1, 2ULL * 2 * 1 * 4096, 64}};
+        p_raw.paged_tracks = {{"full_kv", TrackResidency::DeviceResident, 64, 0, 256, {},
+                               2ULL * 2 * 1 * 4096}};
         // dst has 4 local layers, 2 planes, 1 replicated head per dst TP rank, 4096 B/unit
         ContextSchema d_raw;
-        d_raw.streams = {{"full_kv", StreamKind::PagedHistory, Residency::MustResident,
-                          Persistence::DurableCheckpoint, 64, 1, 4ULL * 2 * 1 * 4096, 64}};
+        d_raw.paged_tracks = {{"full_kv", TrackResidency::DeviceResident, 64, 0, 256, {},
+                               4ULL * 2 * 1 * 4096}};
 
-        StreamPlacementDesc src_pl;
-        src_pl.stream_id       = 0;
+        TrackPlacementDesc src_pl;
+        src_pl.track_id        = 0;
         src_pl.global_kv_heads = 2;
         src_pl.tp_sharded      = true;
         src_pl.logical_layers  = {3, 7, 11, 15};
-        src_pl.plane_layout    = StreamPlaneLayout::PlaneMajor;
+        src_pl.plane_layout    = RecordPlaneLayout::PlaneMajor;
         src_pl.plane_count     = 2;
 
-        StreamPlacementDesc dst_pl = src_pl;
-        dst_pl.plane_layout        = StreamPlaneLayout::LayerPlaneHead;
+        TrackPlacementDesc dst_pl = src_pl;
+        dst_pl.plane_layout       = RecordPlaneLayout::LayerPlaneHead;
 
-        EndpointContextDesc src{build_topology(p_cfg), compile_schema(p_raw), {src_pl}};
-        EndpointContextDesc dst{build_topology(d_cfg), compile_schema(d_raw), {dst_pl}};
+        EndpointContextDesc src{build_topology(p_cfg), compile_schema(p_raw), {src_pl},
+                                std::nullopt};
+        EndpointContextDesc dst{build_topology(d_cfg), compile_schema(d_raw), {dst_pl},
+                                std::nullopt};
 
         const auto remap = compile_topology_remap(src, dst);
         // dst_rank=2 and dst_rank=3 BOTH replicate kv head 1 (owned by src tp=1: rank 1 on PP0, rank 3 on PP1)
@@ -597,9 +597,9 @@ TEST_CASE("TopologyRemapCompiler handles interleaved hybrid PP layers, multi-pla
     {
         // Negative src stride (src decreases as dst increases) MUST NOT coalesce into negative stride.
         std::vector<TransferCopy> neg = {
-            {StorageTier::Device, StorageTier::Device, 0, 0, 8192, 0, 4096},
-            {StorageTier::Device, StorageTier::Device, 0, 0, 4096, 4096, 4096},
-            {StorageTier::Device, StorageTier::Device, 0, 0, 0, 8192, 4096},
+            {StorageTier::Device, StorageTier::Device, 0, 8192, 0, 4096},
+            {StorageTier::Device, StorageTier::Device, 0, 4096, 4096, 4096},
+            {StorageTier::Device, StorageTier::Device, 0, 0, 8192, 4096},
         };
         const auto neg_runs = coalesce_transfer_runs(neg);
         CHECK(neg_runs.size() == 3);
@@ -611,8 +611,8 @@ TEST_CASE("TopologyRemapCompiler handles interleaved hybrid PP layers, multi-pla
 
         // Overlapping src broadcast (same src_offset=0 -> multiple dst offsets): src_stride would be 0 < row_bytes!
         std::vector<TransferCopy> bcast = {
-            {StorageTier::Device, StorageTier::Device, 0, 0, 0, 0, 4096},
-            {StorageTier::Device, StorageTier::Device, 0, 0, 0, 4096, 4096},
+            {StorageTier::Device, StorageTier::Device, 0, 0, 0, 4096},
+            {StorageTier::Device, StorageTier::Device, 0, 0, 4096, 4096},
         };
         const auto bcast_runs = coalesce_transfer_runs(bcast);
         CHECK(bcast_runs.size() == 2);
@@ -623,7 +623,7 @@ TEST_CASE("TopologyRemapCompiler handles interleaved hybrid PP layers, multi-pla
         for (std::uint32_t g = 0; g < 4; ++g) {
             for (std::uint32_t b = 0; b < 3; ++b) {
                 two_pass.push_back(TransferCopy{
-                    StorageTier::Device, StorageTier::Device, 0, 0,
+                    StorageTier::Device, StorageTier::Device, 0,
                     g * 65536ULL + b * 4096ULL,
                     g * 65536ULL + b * 4096ULL,
                     4096ULL,

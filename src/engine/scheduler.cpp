@@ -61,7 +61,7 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
         w.token_offset      = s.computed_tokens;
         w.token_count       = 1;
         w.sample            = true;
-        w.active_state_slot = s.active_state_slot;
+        w.table_row = s.table_row;
         w.has_grammar_mask  = s.has_grammar;
         if (offer.speculative_enabled && s.draft_budget > 0) {
             w.draft_budget = s.draft_budget;
@@ -90,7 +90,7 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
             w.token_offset      = s.computed_tokens;
             w.token_count       = chunk;
             w.sample            = (s.computed_tokens + chunk >= s.total_tokens);
-            w.active_state_slot = s.active_state_slot;
+            w.table_row = s.table_row;
             w.has_grammar_mask  = s.has_grammar && w.sample;
             cmd.work.push_back(std::move(w));
             budget -= chunk;
@@ -144,7 +144,7 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
         w.token_offset      = s.computed_tokens;
         w.token_count       = chunk;
         w.sample            = (s.computed_tokens + chunk >= s.total_tokens);
-        w.active_state_slot = s.active_state_slot;
+        w.table_row = s.table_row;
         w.has_grammar_mask  = s.has_grammar && w.sample;
         cmd.work.push_back(std::move(w));
         budget -= chunk;

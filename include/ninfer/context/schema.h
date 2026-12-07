@@ -1,86 +1,152 @@
 #pragma once
 
 #include "ninfer/context/types.h"
-#include "ninfer/hash.h"
+#include "ninfer/types.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace ninfer::context {
 
-enum class StreamKind : std::uint8_t {
-    PagedHistory,
-    FixedSlot,
-    WarmHint,
-};
-
-enum class Residency : std::uint8_t {
-    MustResident,
-    SparseDemand,
-};
-
-enum class Persistence : std::uint8_t {
-    DurableCheckpoint,
-    ExactBoundedReplay,
-    Discardable,
-};
-
-struct StateStreamSpec {
+// One storage plane packed inline inside a PagedTrack physical page (256B aligned).
+struct PlaneDesc {
     std::string name;
-    StreamKind kind                      = StreamKind::PagedHistory;
-    Residency residency                  = Residency::MustResident;
-    Persistence persistence              = Persistence::DurableCheckpoint;
-    std::uint32_t block_tokens           = 64;
-    std::uint32_t slot_groups            = 1;
-    std::size_t record_bytes             = 0;
+    DType dtype                  = DType::BF16;
+    KvQuantFormat quant          = KvQuantFormat::None;
+    std::uint32_t leading_extent = 0;
+    std::uint32_t head_extent    = 1;
+    std::uint32_t tokens_per_row = 1;
+    std::uint32_t layers         = 1;
+    std::size_t alignment        = 256;
+    // Optional explicit byte size (overrides geometric derivation when > 0).
+    std::size_t explicit_bytes   = 0;
+};
+
+// One compound paged KV track (e.g. Main KV, MTP KV, Paged SWA, HostDirect cold KV, Summary Index).
+// All planes of a track share ONE physical page record and ONE page table entry.
+struct PagedTrackSpec {
+    std::string name;
+    TrackResidency residency            = TrackResidency::DeviceResident;
+    std::uint32_t block_tokens          = 64;
+    std::uint32_t sliding_window_blocks = 0; // 0 = full history; > 0 = Paged SWA window in blocks
+    std::size_t alignment               = 256;
+    std::vector<PlaneDesc> planes{};
+    // Convenience size when planes is omitted (still requires positive bytes).
+    std::size_t explicit_record_bytes   = 0;
+};
+
+// One field packed inside the single contiguous per-sequence StateImage.
+struct StateFieldDesc {
+    std::string name;
+    DType dtype                 = DType::FP32;
+    std::uint32_t layers        = 1;
+    std::size_t per_layer_bytes = 0;
+    std::size_t alignment       = 256;
+};
+
+// Single contiguous per-sequence fixed/recurrent StateImage (GDN/KDA/Conv/tail/short-window SWA).
+struct StateImageSpec {
+    std::string name;
+    StatePersistence persistence         = StatePersistence::Durable;
+    std::uint32_t exact_receptive_tokens = 0; // Required when persistence == ExactBoundedReplay
     std::size_t alignment                = 256;
-    std::uint32_t exact_receptive_tokens = 0;
+    std::vector<StateFieldDesc> fields{};
+    std::size_t explicit_image_bytes     = 0;
+};
+
+// Many-to-one logical layer -> (paged track, plane group) mapping (e.g. CSA2 Full/Reindex/Reuse).
+struct LogicalLayerBinding {
+    std::uint32_t logical_layer     = 0;
+    std::uint32_t track_id          = 0;
+    std::uint32_t plane_group_index = 0;
+
+    friend constexpr bool operator==(LogicalLayerBinding, LogicalLayerBinding) noexcept = default;
 };
 
 struct ContextSchema {
-    std::vector<StateStreamSpec> streams;
-    // Optional many-to-one mapping from logical model layers to physical stream indices.
-    std::vector<std::uint32_t> logical_layer_to_stream;
+    std::string model_id;
+    std::uint32_t kv_abi_tag = 0;
+    std::vector<PagedTrackSpec> paged_tracks;
+    std::optional<StateImageSpec> state_image;
+    std::vector<LogicalLayerBinding> layer_bindings;
 };
 
-struct CompiledStreamLayout {
-    std::uint32_t stream_id = 0;
-    StateStreamSpec spec;
-    std::size_t stride_bytes           = 0;
-    std::uint32_t slab_chunks          = 0;
-    std::size_t slab_bytes             = 0;
-    std::uint32_t slots_per_slab       = 0;
-    double internal_waste_ratio        = 0.0;
-    std::uint32_t category_slot_offset = 0;
+struct CompiledPlaneLayout {
+    PlaneDesc spec;
+    std::size_t offset_bytes       = 0;
+    std::size_t bytes              = 0;
+    std::size_t layer_stride_bytes = 0;
+};
+
+struct CompiledPagedTrackLayout {
+    std::uint32_t track_id = 0;
+    PagedTrackSpec spec;
+    std::vector<CompiledPlaneLayout> planes;
+    std::size_t record_bytes     = 0;
+    std::size_t stride_bytes     = 0;
+    std::uint32_t slab_chunks    = 0;
+    std::size_t slab_bytes       = 0;
+    std::uint32_t slots_per_slab = 0;
+    double internal_waste_ratio  = 0.0;
+};
+
+struct CompiledStateFieldLayout {
+    StateFieldDesc spec;
+    std::size_t offset_bytes       = 0;
+    std::size_t layer_stride_bytes = 0;
+    std::size_t total_bytes        = 0;
+};
+
+struct CompiledStateImageLayout {
+    StateImageSpec spec;
+    std::vector<CompiledStateFieldLayout> fields;
+    std::size_t image_bytes     = 0;
+    std::size_t stride_bytes    = 0;
+    std::uint32_t slab_chunks   = 0;
+    std::size_t slab_bytes      = 0;
+    double internal_waste_ratio = 0.0;
 };
 
 struct CompiledContextSchema {
-    std::vector<CompiledStreamLayout> streams;
-    std::vector<std::uint32_t> logical_layer_to_stream;
-    std::vector<std::uint32_t> paged_stream_ids;
-    std::vector<std::uint32_t> fixed_stream_ids;
-    std::vector<std::uint32_t> warm_hint_stream_ids;
+    std::string model_id;
+    std::uint32_t kv_abi_tag   = 0;
+    std::uint32_t block_tokens = 0;
+    std::vector<CompiledPagedTrackLayout> paged_tracks;
+    std::optional<CompiledStateImageLayout> state_image;
+    std::vector<LogicalLayerBinding> layer_bindings;
 
-    std::uint32_t block_tokens            = 0;
-    std::uint32_t paged_total_slots       = 0;
-    std::uint32_t fixed_total_slots       = 0;
-    std::uint32_t warm_hint_total_slots   = 0;
-    bool has_durable_fixed_state          = false;
-    bool has_sparse_demand_paged          = false;
-    std::uint32_t max_exact_replay_tokens = 0;
+    std::size_t device_full_bytes_per_block     = 0;
+    std::size_t device_windowed_bytes_per_block = 0;
+    std::size_t device_paged_bytes_per_block    = 0; // full + windowed
+    std::size_t host_direct_bytes_per_block     = 0;
+    std::size_t host_paged_bytes_per_block      = 0; // all paged tracks on Host
+    std::size_t device_state_bytes              = 0;
+    std::size_t host_state_bytes                = 0;
 
-    std::size_t device_paged_bytes_per_block = 0;
-    std::size_t host_paged_bytes_per_block   = 0;
-    std::size_t device_fixed_bytes_per_state = 0;
-    std::size_t host_fixed_bytes_per_state   = 0;
-    std::size_t warm_hint_bytes_per_state    = 0;
+    bool has_durable_state            = false;
+    bool has_host_direct_tracks       = false;
+    bool has_windowed_tracks          = false;
+    std::uint32_t exact_replay_tokens = 0;
     Hash128 kv_abi_fingerprint{};
 
-    [[nodiscard]] std::uint32_t slot_index(std::uint32_t stream_id, std::uint32_t group = 0) const;
+    [[nodiscard]] bool has_state_image() const noexcept { return state_image.has_value(); }
+
+    [[nodiscard]] std::uint32_t track_count() const noexcept {
+        return static_cast<std::uint32_t>(paged_tracks.size());
+    }
 };
 
-[[nodiscard]] CompiledContextSchema compile_schema(const ContextSchema& schema);
+// Computes adaptive max preferred slab chunks (4..16) scaled by arena capacity so small GPUs
+// avoid oversized slabs while large HBM GPUs pack non-power-of-2 compound pages at < 1% waste.
+[[nodiscard]] std::uint32_t max_slab_chunks_for_arena(std::size_t arena_bytes) noexcept;
+
+// Validates and compiles a ContextSchema into deterministic compound layouts, slab choices,
+// and a strict ABI fingerprint covering dtypes, quant formats, shapes, and layer bindings.
+[[nodiscard]] CompiledContextSchema
+compile_schema(const ContextSchema& schema,
+               std::size_t reference_arena_bytes = std::size_t{32} << 30);
 
 } // namespace ninfer::context

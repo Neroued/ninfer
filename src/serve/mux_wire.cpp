@@ -473,7 +473,7 @@ std::vector<std::byte> encode_mux_prefix_deltas(const MuxPrefixDeltaBatch& m) {
     w.u8(m.overflowed ? 1U : 0U);
     w.u32(static_cast<std::uint32_t>(m.deltas.size()));
     for (const auto& d : m.deltas) {
-        w.u8(static_cast<std::uint8_t>(d.op));
+        w.u8(static_cast<std::uint8_t>(d.kind));
         w.u8(static_cast<std::uint8_t>(d.tier));
         w.h128(d.key);
         w.u64(d.seq_no);
@@ -490,7 +490,7 @@ MuxPrefixDeltaBatch decode_mux_prefix_deltas(std::span<const std::byte> data) {
     m.deltas.reserve(n);
     for (std::uint32_t i = 0; i < n; ++i) {
         context::PrefixDelta d;
-        d.op     = static_cast<context::PrefixDeltaOp>(r.u8());
+        d.kind     = static_cast<context::PrefixDeltaKind>(r.u8());
         d.tier   = static_cast<context::StorageTier>(r.u8());
         d.key    = r.h128();
         d.seq_no = r.u64();

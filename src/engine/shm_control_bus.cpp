@@ -1303,7 +1303,10 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             w.u32(sw.token_offset);
             w.u32(sw.token_count);
             w.u32(sw.draft_budget);
-            w.u32(sw.active_state_slot);
+            w.u32(sw.table_row);
+            w.u64(sw.src_state_offset);
+            w.u64(sw.dst_state_offset);
+            w.u8(sw.zero_init_state ? 1U : 0U);
             w.u8(sw.sample ? 1U : 0U);
             w.u8(sw.use_gpu_prev_token ? 1U : 0U);
             w.u8(sw.has_grammar_mask ? 1U : 0U);
@@ -1376,7 +1379,10 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
             sw.token_offset                = r.u32();
             sw.token_count                 = r.u32();
             sw.draft_budget                = r.u32();
-            sw.active_state_slot           = r.u32();
+            sw.table_row                   = r.u32();
+            sw.src_state_offset            = r.u64();
+            sw.dst_state_offset            = r.u64();
+            sw.zero_init_state             = r.u8() != 0;
             sw.sample                      = r.u8() != 0;
             sw.use_gpu_prev_token          = r.u8() != 0;
             sw.has_grammar_mask            = r.u8() != 0;

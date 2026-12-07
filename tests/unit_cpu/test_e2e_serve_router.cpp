@@ -111,8 +111,8 @@ serve::ServingConfig make_serve_cfg(const std::string& id, std::uint64_t num_id,
     cfg.engine.model_spec.eos_token_ids = {256};
 
     context::ContextSchema raw;
-    raw.streams = {{"kv", context::StreamKind::PagedHistory, context::Residency::MustResident,
-                    context::Persistence::DurableCheckpoint, 16, 1, 65536, 256}};
+    raw.model_id     = "e2e_model";
+    raw.paged_tracks = {{"kv", context::TrackResidency::DeviceResident, 16, 0, 256, {}, 65536}};
     cfg.engine.model_spec.context_schema         = context::compile_schema(raw);
     cfg.engine.context_config.device_arena_bytes = 32ULL * 1024 * 1024;
     return cfg;

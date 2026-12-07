@@ -92,9 +92,12 @@ struct SequenceStepWork {
     SequenceWorkKind kind           = SequenceWorkKind::Prefill;
     std::uint32_t token_offset      = 0; // Start position in prompt/sequence
     std::uint32_t token_count       = 0; // Tokens processed in this step
-    std::uint32_t draft_budget      = 0; // Speculative drafts proposed (0 for ordinary)
-    std::uint32_t active_state_slot = 0; // 0 or 1 for Overlap Depth=1 double slot
-    bool sample                     = true;
+    std::uint32_t draft_budget    = 0; // Speculative drafts proposed (0 for ordinary)
+    context::TableRow table_row   = context::kInvalidIndex;
+    std::uint64_t src_state_offset = context::kInvalidByteOffset;
+    std::uint64_t dst_state_offset = context::kInvalidByteOffset;
+    bool zero_init_state          = false;
+    bool sample                   = true;
     bool use_gpu_prev_token         = false;
     bool has_grammar_mask           = false;
     SamplingConfig sampling{};
@@ -137,6 +140,7 @@ struct StepCommand {
     std::uint64_t eplb_epoch   = 0;
     std::uint64_t weight_epoch = 0;
     std::vector<SequenceStepWork> work;
+    context::ContextStepPatch context_patch{};
 };
 
 // Synchronized collective step payload for one ExecutionDomain (1..M coupled replicas).

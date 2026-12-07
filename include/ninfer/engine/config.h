@@ -62,7 +62,6 @@ struct EngineConfig {
     SchedulerPolicy scheduler{};
     std::uint64_t stall_timeout_ns           = 30'000'000'000ULL;
     bool enable_prefix_cache                 = true;
-    bool enable_warm_hint                    = false;
     std::uint32_t checkpoint_interval_blocks = 1;
 };
 

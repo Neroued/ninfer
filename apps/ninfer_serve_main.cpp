@@ -143,9 +143,9 @@ int main(int argc, char** argv) {
     }
 
     ninfer::context::ContextSchema raw;
-    raw.streams = {{"kv", ninfer::context::StreamKind::PagedHistory,
-                    ninfer::context::Residency::MustResident,
-                    ninfer::context::Persistence::DurableCheckpoint, 16, 1, 65536, 256}};
+    raw.model_id     = cfg.model_id;
+    raw.paged_tracks = {{"kv", ninfer::context::TrackResidency::DeviceResident, 16, 0, 256, {},
+                         65536}};
     cfg.engine.topology                          = ninfer::model::build_topology({});
     cfg.engine.model_spec.context_schema         = ninfer::context::compile_schema(raw);
     cfg.engine.model_spec.vocab_size             = 257;

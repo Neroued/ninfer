@@ -11,51 +11,53 @@
 
 namespace ninfer::model {
 
-// Storage axis ordering for multi-plane streams (e.g., separate K/V planes or [Q][K][V] conv).
-enum class StreamPlaneLayout : std::uint8_t {
-    Interleaved,    // [layer, head, unit_bytes] (single logical plane or interleaved inside unit)
+// Storage axis ordering for multi-plane records (e.g., separate K/V planes or [Q][K][V] conv).
+enum class RecordPlaneLayout : std::uint8_t {
+    Interleaved,    // [layer, head, unit_bytes]
     PlaneMajor,     // [plane, layer, head, unit_bytes]
     LayerPlaneHead, // [layer, plane, head, unit_bytes]
 };
 
-// Describes how one CompiledContextSchema stream maps onto logical layers, planes, and TP heads.
+// Describes how one PagedTrack or StateImage maps onto logical layers, planes, and TP heads.
 // Used by TopologyRemapCompiler to precompile zero-overhead PD transfer slices across
 // heterogeneous topologies (e.g., PP4 Prefill -> EP8 Decode, TP2 -> TP4, CP4 -> CP1, GQA fan-out).
-struct StreamPlacementDesc {
-    std::uint32_t stream_id           = 0;
+struct TrackPlacementDesc {
+    std::uint32_t track_id            = 0; // kStateTrackId for StateImage
     std::uint32_t logical_layer_begin = 0;
-    std::uint32_t logical_layer_end   = 0; // Exclusive; 0..0 for model-wide metadata streams
-    std::uint32_t global_kv_heads     = 1; // 1 for MLA / head-replicated streams
+    std::uint32_t logical_layer_end   = 0; // Exclusive; 0..0 for model-wide metadata
+    std::uint32_t global_kv_heads     = 1; // 1 for MLA / head-replicated records
     bool tp_sharded                   = false;
     // Optional explicit sorted logical layer ids for interleaved hybrid models (overrides begin/end).
     std::vector<std::uint32_t> logical_layers{};
-    StreamPlaneLayout plane_layout = StreamPlaneLayout::Interleaved;
+    RecordPlaneLayout plane_layout = RecordPlaneLayout::Interleaved;
     std::uint32_t plane_count      = 1;
 };
 
 struct EndpointContextDesc {
     ExecutionTopology topology;
     context::CompiledContextSchema schema;
-    // Must match schema.streams.size() and be ordered by stream_id.
-    std::vector<StreamPlacementDesc> placements;
+    // Ordered by track_id (must match schema.paged_tracks.size()).
+    std::vector<TrackPlacementDesc> track_placements;
+    // Required when schema.state_image is present.
+    std::optional<TrackPlacementDesc> state_placement;
 };
 
 struct RemapCompileOptions {
-    std::uint32_t src_replica_id                 = 0;
-    std::optional<std::uint32_t> dst_replica_id  = std::nullopt; // nullopt = compile all dst ranks
-    std::uint32_t fixed_src_cp_rank              = 0;
+    std::uint32_t src_replica_id                = 0;
+    std::optional<std::uint32_t> dst_replica_id = std::nullopt; // nullopt = compile all dst ranks
+    std::uint32_t fixed_src_cp_rank             = 0;
 };
 
 struct RemapSlice {
-    RankId src_rank          = 0;
-    RankId dst_rank          = 0;
-    std::uint32_t src_stream = 0;
-    std::uint32_t dst_stream = 0;
-    std::uint32_t src_group  = 0;
-    std::uint32_t dst_group  = 0;
-    std::uint64_t src_offset = 0; // Byte offset relative to source slot base
-    std::uint64_t dst_offset = 0; // Byte offset relative to destination slot base
-    std::size_t bytes        = 0;
+    RankId src_rank               = 0;
+    RankId dst_rank               = 0;
+    context::StorageTier src_tier = context::StorageTier::Device;
+    context::StorageTier dst_tier = context::StorageTier::Device;
+    std::uint32_t src_track       = 0; // kStateTrackId for StateImage
+    std::uint32_t dst_track       = 0;
+    std::uint64_t src_offset      = 0; // Byte offset relative to source record base
+    std::uint64_t dst_offset      = 0; // Byte offset relative to destination record base
+    std::size_t bytes             = 0;
 
     friend constexpr bool operator==(RemapSlice, RemapSlice) noexcept = default;
 };
@@ -74,7 +76,7 @@ public:
     [[nodiscard]] std::span<const RemapSlice> paged_slices(RankId dst_rank,
                                                            std::uint32_t logical_block_index) const;
 
-    // O(1) lookup of precompiled durable FixedSlot slices for one destination rank.
+    // O(1) lookup of precompiled durable StateImage slices for one destination rank.
     [[nodiscard]] std::span<const RemapSlice> fixed_slices(RankId dst_rank) const;
 
 private:
@@ -92,7 +94,7 @@ private:
 
 // Startup-time precompiler for heterogeneous PD topologies.
 // Validates block_tokens, logical layer coverage, plane layout, head divisibility/replication,
-// and skips WarmHint / ExactBoundedReplay streams. Throws std::invalid_argument on mismatch.
+// maps HostDirect tracks Host->Host, and skips ExactBoundedReplay StateImages.
 [[nodiscard]] TopologyRemapPlan compile_topology_remap(const EndpointContextDesc& src,
                                                        const EndpointContextDesc& dst,
                                                        RemapCompileOptions options = {});
@@ -101,14 +103,13 @@ private:
 struct CoalescedTransferRun {
     context::StorageTier src_tier = context::StorageTier::Device;
     context::StorageTier dst_tier = context::StorageTier::Device;
-    std::uint32_t stream_id       = 0;
-    std::uint32_t group_index     = 0;
+    std::uint32_t track_id        = 0; // kStateTrackId for StateImage
     std::uint64_t src_offset      = 0;
     std::uint64_t dst_offset      = 0;
     std::size_t row_bytes         = 0;
     std::int64_t src_stride       = 0;
     std::int64_t dst_stride       = 0;
-    std::uint32_t count           = 1;
+    std::uint32_t count           = 0;
 
     [[nodiscard]] constexpr std::size_t total_bytes() const noexcept { return row_bytes * count; }
 

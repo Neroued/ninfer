@@ -39,22 +39,20 @@ CompiledContextSchema make_hybrid_schema(std::uint32_t block_tokens = 16,
                                          std::size_t kv_block_bytes = 65536,
                                          std::size_t state_bytes    = 65536) {
     ContextSchema raw;
-    raw.streams = {
-        {"mla_kv", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, block_tokens, 1, kv_block_bytes, 256},
-        {"rec_state", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::DurableCheckpoint, 0, 1, state_bytes, 256},
-    };
+    raw.model_id     = "engine_hybrid";
+    raw.paged_tracks = {{"mla_kv", TrackResidency::DeviceResident, block_tokens, 0, 256, {},
+                         kv_block_bytes}};
+    raw.state_image  = StateImageSpec{"rec_state", StatePersistence::Durable, 0, 256, {},
+                                      state_bytes};
     return compile_schema(raw);
 }
 
 CompiledContextSchema make_kv_only_schema(std::uint32_t block_tokens = 16,
                                           std::size_t kv_block_bytes = 262144) {
     ContextSchema raw;
-    raw.streams = {
-        {"kv", StreamKind::PagedHistory, Residency::MustResident, Persistence::DurableCheckpoint,
-         block_tokens, 1, kv_block_bytes, 256},
-    };
+    raw.model_id     = "engine_kv";
+    raw.paged_tracks = {{"kv", TrackResidency::DeviceResident, block_tokens, 0, 256, {},
+                         kv_block_bytes}};
     return compile_schema(raw);
 }
 
@@ -375,7 +373,8 @@ TEST_CASE(
 
     std::unordered_map<RequestId, std::vector<TokenId>> emitted;
     std::unordered_map<RequestId, FinishReason> finished;
-    bool saw_slot_1 = false;
+    bool saw_valid_binding = false;
+    bool saw_page_patch    = false;
 
     std::uint64_t t = 1'000'000ULL;
     for (int i = 0; i < 60 && finished.size() < 2; ++i, t += 1'000'000ULL) {
@@ -387,8 +386,11 @@ TEST_CASE(
         }
         for (const auto& env : backend.submitted_envelopes) {
             for (const auto& cmd : env.replica_commands) {
+                if (!cmd.context_patch.device_page_writes.empty()) saw_page_patch = true;
                 for (const auto& w : cmd.work) {
-                    if (w.active_state_slot == 1) saw_slot_1 = true;
+                    if (w.table_row != kInvalidIndex && w.dst_state_offset != kInvalidByteOffset) {
+                        saw_valid_binding = true;
+                    }
                 }
             }
         }
@@ -397,7 +399,8 @@ TEST_CASE(
     // Drain any still-in-flight discarded optimistic step so retirement fences release cleanly.
     for (int i = 0; i < 6 && !engine.is_drained(); ++i, t += 1'000'000ULL) { (void)engine.tick(t); }
 
-    CHECK(saw_slot_1);
+    CHECK(saw_valid_binding);
+    CHECK(saw_page_patch);
     CHECK(engine.stats().optimistic_rollbacks >= 1);
     CHECK(finished[id_a] == FinishReason::Eos);
     CHECK(emitted[id_a] == std::vector<TokenId>{42});
@@ -703,9 +706,9 @@ TEST_CASE("EngineCore triggers Recompute preemption under tight VRAM and recover
     const auto m    = store.match_prefix(keys, false);
     if (!m.node_ids.empty()) {
         const NodeId protected_node = m.node_ids.front();
-        (void)store.evict_to_free(StorageTier::Device, 10ULL * 1024 * 1024, {},
+        (void)store.evict_to_free(StorageTier::Device, 10ULL * 1024 * 1024,
                                   std::span(&protected_node, 1));
-        CHECK(store.node_block(protected_node, StorageTier::Device) != nullptr);
+        CHECK(store.node_block(protected_node, 0, StorageTier::Device).has_value());
     }
 }
 
@@ -817,7 +820,7 @@ TEST_CASE(
     ContextStore store(schema, scfg);
 
     // Publish one cold node so we can demote it and lease it.
-    const auto seq = store.create_sequence(false);
+    const auto seq = store.create_sequence();
     REQUIRE(store.allocate_tail_block(seq).has_value());
     const auto keys = store.compute_prefix_keys(0, std::vector<TokenId>(16, 77));
     const auto pub  = store.publish_full_block(seq, 0, keys[0]);
@@ -926,8 +929,8 @@ TEST_CASE(
     REQUIRE(bg.poll_event(ev));
     CHECK(ev.kind == BgEventKind::TransferCompleted);
     store.complete_demote_to_host(ev.migration_id, {}, /*drop_device=*/true);
-    CHECK(store.node_block(pub.node_id, StorageTier::Host) != nullptr);
-    CHECK(store.node_block(pub.node_id, StorageTier::Device) == nullptr);
+    CHECK(store.node_block(pub.node_id, 0, StorageTier::Host).has_value());
+    CHECK_FALSE(store.node_block(pub.node_id, 0, StorageTier::Device).has_value());
 }
 
 TEST_CASE("EngineCore tick latency stays well under 0.5 ms/step at 64 concurrency") {

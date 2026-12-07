@@ -403,10 +403,20 @@ void ShardedPrefixIndex::clear_present(std::uint32_t slot_id, Hash128 key,
 }
 
 void ShardedPrefixIndex::apply_delta(std::uint32_t slot_id, const context::PrefixDelta& delta) {
-    if (delta.op == context::PrefixDeltaOp::Added) {
+    switch (delta.kind) {
+    case context::PrefixDeltaKind::Add:
         set_present(slot_id, delta.key, delta.tier);
-    } else {
+        break;
+    case context::PrefixDeltaKind::Remove:
         clear_present(slot_id, delta.key, delta.tier);
+        break;
+    case context::PrefixDeltaKind::PromoteToDevice:
+        set_present(slot_id, delta.key, context::StorageTier::Device);
+        break;
+    case context::PrefixDeltaKind::DemoteToHost:
+        clear_present(slot_id, delta.key, context::StorageTier::Device);
+        set_present(slot_id, delta.key, context::StorageTier::Host);
+        break;
     }
 }
 

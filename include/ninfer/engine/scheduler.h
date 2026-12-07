@@ -28,7 +28,7 @@ struct SchedulableSeq {
     std::uint32_t total_tokens      = 0;
     std::uint32_t max_output_tokens = 0;
     std::uint32_t generated_tokens  = 0;
-    std::uint32_t active_state_slot = 0;
+    context::TableRow table_row     = context::kInvalidIndex;
     std::uint32_t draft_budget      = 0;
     bool high_priority_recovery     = false;
     bool has_grammar                = false;

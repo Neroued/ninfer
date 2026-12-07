@@ -54,47 +54,7 @@ model::SamplingConfig to_sampling_config(const protocol::SamplingParams& p) {
 }
 
 // Pure stateless prefix key hash matching ContextStore::compute_prefix_keys bit-for-bit.
-std::vector<Hash128> compute_prefix_keys_stateless(std::uint64_t namespace_id,
-                                                   Hash128 kv_abi_fingerprint,
-                                                   std::uint32_t block_tokens,
-                                                   std::span<const TokenId> tokens,
-                                                   std::span<const context::MultimodalTag> mm_tags) {
-    if (block_tokens == 0 || tokens.size() < block_tokens) return {};
-    const std::size_t num_blocks = tokens.size() / block_tokens;
-    std::vector<Hash128> keys;
-    keys.reserve(num_blocks);
 
-    auto hash_u64 = [](Hasher128& h, std::uint64_t v) noexcept {
-        h.update(std::as_bytes(std::span(&v, 1)));
-    };
-    auto hash_h128 = [&](Hasher128& h, Hash128 v) noexcept {
-        hash_u64(h, v.lo);
-        hash_u64(h, v.hi);
-    };
-
-    Hasher128 hasher(namespace_id);
-    hash_u64(hasher, namespace_id);
-    hash_h128(hasher, kv_abi_fingerprint);
-    hash_u64(hasher, block_tokens);
-    Hash128 chain = hasher.finish();
-
-    for (std::size_t b = 0; b < num_blocks; ++b) {
-        hasher.reset(namespace_id);
-        hash_h128(hasher, chain);
-        hash_u64(hasher, b);
-        const auto block_toks = tokens.subspan(b * block_tokens, block_tokens);
-        hasher.update(std::as_bytes(block_toks));
-        for (const auto& tag : mm_tags) {
-            if (tag.block_index == b) {
-                hash_u64(hasher, 0x4d4d544147ULL);
-                hash_h128(hasher, tag.mm_hash);
-            }
-        }
-        chain = hasher.finish();
-        keys.push_back(chain);
-    }
-    return keys;
-}
 
 struct SessionStreamKey {
     std::uint64_t session_id = 0;
@@ -1220,7 +1180,7 @@ struct RouterRuntime::Impl {
             kv_abi     = learned_kv_abi;
             block_toks = learned_block_tokens;
         }
-        const auto prefix_keys = compute_prefix_keys_stateless(
+        const auto prefix_keys = ninfer::context::compute_prefix_keys(
             prepared.namespace_id, kv_abi, block_toks, prepared.token_ids, prepared.mm_tags);
 
         std::vector<Hash128> mm_hashes;

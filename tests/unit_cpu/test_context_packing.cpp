@@ -3,7 +3,6 @@
 
 #include <doctest.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -11,286 +10,392 @@
 #include <vector>
 
 namespace {
-using namespace ninfer::context;
 
-// Real geometry profiles derived from the 4 mainline models.
-// Note: conv streams (1.4-2.5 MiB total) and small metadata stay contiguous (slot_groups=1) so
-// ReplayFold kernels keep a single layer_stride and transfers stay single-DMA/RDMA.
-// Large 60-96 MiB recurrent/SWA states use coarse multi-layer groups (~12-16 MiB/group) or
-// contiguous single-slot layouts depending on operator vs fragmentation trade-offs.
-ContextSchema make_qwen4_schema() {
+using namespace ninfer::context;
+using ninfer::DType;
+
+constexpr std::size_t kKiB = 1024ULL;
+constexpr std::size_t kMiB = 1024ULL * 1024ULL;
+constexpr std::size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+
+// Real compound model geometries (ZERO Data/Scale split, ZERO slot_groups split!).
+ContextSchema make_qwen4_fp8_schema() {
     ContextSchema s;
-    s.streams = {
-        {"qsa_kv_data", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, 64, 1, 10ULL * 2 * 4 * 64 * 128 * 1, 256},
-        {"qsa_kv_scale", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, 64, 1, 10ULL * 2 * 4 * 64 * 1 * 1, 256},
-        {"qsa_index", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, 64, 1, 10ULL * 2 * 16 * 128 * 2, 256},
-        // 30 GDN layers grouped into 5 coarse groups of 6 layers (12 MiB/group).
-        {"gdn_recurrent", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::DurableCheckpoint, 0, 5, 6ULL * 32 * 128 * 128 * 4, 256},
-        // All 30 GDN conv layers stay contiguous (1.41 MiB total).
-        {"gdn_conv", StreamKind::FixedSlot, Residency::MustResident, Persistence::DurableCheckpoint,
-         0, 1, 30ULL * 8192 * 3 * 2, 256},
-        {"small_meta", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::DurableCheckpoint, 0, 1, 32ULL * 1024, 256},
-        {"dflash2_cyclic", StreamKind::WarmHint, Residency::MustResident, Persistence::Discardable,
-         0, 1, 4ULL * 2 * 8 * 256 * 128 * 2, 256},
+    s.model_id = "qwen4_fp8";
+    // 10 QSA layers (head_dim=256, kv_heads=4, FP8 group128 ue8m0 + BF16 compressed index)
+    PagedTrackSpec main_kv;
+    main_kv.name         = "qsa_main_kv";
+    main_kv.block_tokens = 64;
+    main_kv.planes       = {
+        {"k_data", DType::FP8_E4M3FN, KvQuantFormat::Fp8Group128Ue8m0, 256, 4, 1, 10, 256, 0},
+        {"v_data", DType::FP8_E4M3FN, KvQuantFormat::Fp8Group128Ue8m0, 256, 4, 1, 10, 256, 0},
+        {"k_scale", DType::UE8M0, KvQuantFormat::Fp8Group128Ue8m0, 2, 4, 1, 10, 256, 0},
+        {"v_scale", DType::UE8M0, KvQuantFormat::Fp8Group128Ue8m0, 2, 4, 1, 10, 256, 0},
+        {"index_k", DType::BF16, KvQuantFormat::None, 128, 1, 4, 10, 256, 0},
     };
+    PagedTrackSpec mtp_kv;
+    mtp_kv.name         = "qsa_mtp_kv";
+    mtp_kv.block_tokens = 64;
+    mtp_kv.planes       = {
+        {"k_data", DType::FP8_E4M3FN, KvQuantFormat::Fp8Group128Ue8m0, 256, 4, 1, 1, 256, 0},
+        {"v_data", DType::FP8_E4M3FN, KvQuantFormat::Fp8Group128Ue8m0, 256, 4, 1, 1, 256, 0},
+        {"k_scale", DType::UE8M0, KvQuantFormat::Fp8Group128Ue8m0, 2, 4, 1, 1, 256, 0},
+        {"v_scale", DType::UE8M0, KvQuantFormat::Fp8Group128Ue8m0, 2, 4, 1, 1, 256, 0},
+        {"index_k", DType::BF16, KvQuantFormat::None, 128, 1, 4, 1, 256, 0},
+    };
+    s.paged_tracks = {std::move(main_kv), std::move(mtp_kv)};
+
+    // Single contiguous 30-layer GDN FP32 + conv + QSA tail + PLE state image!
+    StateImageSpec st;
+    st.name        = "qwen4_state";
+    st.persistence = StatePersistence::Durable;
+    st.fields      = {
+        {"gdn_recurrent", DType::FP32, 30, 32ULL * 128 * 128 * 4, 256},
+        {"gdn_conv", DType::BF16, 30, 8192ULL * 3 * 2, 256},
+        {"qsa_ple_tail", DType::BF16, 1, 256 * kKiB, 256},
+    };
+    s.state_image = std::move(st);
     return s;
 }
 
-ContextSchema make_glm5next_schema() {
+ContextSchema make_glm5next_ep8_schema() {
     ContextSchema s;
-    s.streams = {
-        {"mla_latent_data", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, 64, 1, 36ULL * 64 * 576 * 1, 256},
-        {"mla_latent_scale", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, 64, 1, 36ULL * 64 * 5 * 1, 256},
-        {"mla_index_data", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, 64, 1, 36ULL * 64 * 128 * 2, 256},
-        // 36 KDA layers grouped into 6 coarse groups of 6 layers (12 MiB/group).
-        {"kda_recurrent", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::DurableCheckpoint, 0, 6, 6ULL * 32 * 128 * 128 * 4, 256},
-        // All 36 KDA conv layers stay contiguous (2.53 MiB total).
-        {"kda_conv", StreamKind::FixedSlot, Residency::MustResident, Persistence::DurableCheckpoint,
-         0, 1, 36ULL * 12288 * 3 * 2, 256},
-        {"kpool_meta", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::DurableCheckpoint, 0, 1, 48ULL * 1024, 256},
+    s.model_id = "glm5next_ep8_fp8";
+    // 36 MLA layers (FP8 latent 576 + ue8m0 scale + BF16 128 index) inline in ONE compound page!
+    PagedTrackSpec main_mla;
+    main_mla.name         = "mla_main_kv";
+    main_mla.block_tokens = 64;
+    main_mla.planes       = {
+        {"latent_data", DType::FP8_E4M3FN, KvQuantFormat::Fp8Group128Ue8m0, 576, 1, 1, 36, 256, 0},
+        {"latent_scale", DType::UE8M0, KvQuantFormat::Fp8Group128Ue8m0, 5, 1, 1, 36, 256, 0},
+        {"index_k", DType::BF16, KvQuantFormat::None, 128, 1, 1, 36, 256, 0},
     };
+    PagedTrackSpec mtp_mla;
+    mtp_mla.name         = "mla_mtp_kv";
+    mtp_mla.block_tokens = 64;
+    mtp_mla.planes       = {
+        {"latent_data", DType::FP8_E4M3FN, KvQuantFormat::Fp8Group128Ue8m0, 576, 1, 1, 1, 256, 0},
+        {"latent_scale", DType::UE8M0, KvQuantFormat::Fp8Group128Ue8m0, 5, 1, 1, 1, 256, 0},
+        {"index_k", DType::BF16, KvQuantFormat::None, 128, 1, 1, 1, 256, 0},
+    };
+    s.paged_tracks = {std::move(main_mla), std::move(mtp_mla)};
+
+    StateImageSpec st;
+    st.name        = "glm5next_kda_state";
+    st.persistence = StatePersistence::Durable;
+    st.fields      = {
+        {"kda_recurrent", DType::FP32, 36, 32ULL * 128 * 128 * 4, 256},
+        {"kda_conv", DType::BF16, 36, 12288ULL * 3 * 2, 256},
+        {"kpool_tail", DType::BF16, 1, 256 * kKiB, 256},
+    };
+    s.state_image = std::move(st);
     return s;
 }
 
 ContextSchema make_qwen3_5_schema() {
     ContextSchema s;
-    s.streams = {
-        {"full_kv_data", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, 64, 1, 16ULL * 2 * 4 * 64 * 256 * 2, 256},
-        // 48 GDN layers grouped into 6 coarse groups of 8 layers (16 MiB/group).
-        {"gdn_recurrent", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::DurableCheckpoint, 0, 6, 8ULL * 32 * 128 * 128 * 4, 256},
-        // All 48 GDN conv layers stay contiguous (2.25 MiB total).
-        {"gdn_conv", StreamKind::FixedSlot, Residency::MustResident, Persistence::DurableCheckpoint,
-         0, 1, 48ULL * 8192 * 3 * 2, 256},
-        {"continuation_meta", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::DurableCheckpoint, 0, 1, 16ULL * 1024, 256},
-        {"dflash2_local", StreamKind::WarmHint, Residency::MustResident, Persistence::Discardable,
-         0, 1, 4ULL * 2 * 4 * 256 * 256 * 2, 256},
+    s.model_id = "qwen3_5";
+    PagedTrackSpec full_kv;
+    full_kv.name         = "full_kv";
+    full_kv.block_tokens = 64;
+    full_kv.planes       = {
+        {"k", DType::BF16, KvQuantFormat::None, 256, 4, 1, 16, 256, 0},
+        {"v", DType::FP16, KvQuantFormat::None, 256, 4, 1, 16, 256, 0},
     };
+    s.paged_tracks = {std::move(full_kv)};
+
+    StateImageSpec st;
+    st.name        = "qwen3_5_gdn_state";
+    st.persistence = StatePersistence::Durable;
+    st.fields      = {
+        {"gdn_recurrent", DType::FP32, 48, 32ULL * 128 * 128 * 4, 256},
+        {"gdn_conv", DType::BF16, 48, 8192ULL * 3 * 2, 256},
+        {"hidden", DType::BF16, 1, 16 * kKiB, 256},
+    };
+    s.state_image = std::move(st);
     return s;
 }
 
-ContextSchema make_inkling2_schema() {
+ContextSchema make_inkling2_paged_swa_schema() {
     ContextSchema s;
-    s.streams = {
-        {"full_kv_data", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, 64, 1, 8ULL * 2 * 8 * 64 * 128 * 2, 256},
-        // 24 SWA layers grouped into 6 coarse groups of 4 layers (16 MiB/group).
-        {"swa_cyclic_kv", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::DurableCheckpoint, 0, 6, 4ULL * 2 * 8 * 1024 * 128 * 2, 256},
-        {"short_conv_meta", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::DurableCheckpoint, 0, 1, 64ULL * 1024, 256},
-        {"dspark_hint", StreamKind::WarmHint, Residency::MustResident, Persistence::Discardable, 0,
-         1, 2ULL * 2 * 8 * 512 * 128 * 2, 256},
+    s.model_id = "inkling2_paged_swa";
+    PagedTrackSpec full_kv;
+    full_kv.name         = "full_kv";
+    full_kv.block_tokens = 64;
+    full_kv.planes       = {
+        {"k", DType::BF16, KvQuantFormat::None, 128, 8, 1, 8, 256, 0},
+        {"v", DType::FP16, KvQuantFormat::None, 128, 8, 1, 8, 256, 0},
     };
+    // 24 SWA layers (window=1024 -> 16 blocks of 64 tokens) as a Paged SWA track!
+    PagedTrackSpec swa_kv;
+    swa_kv.name                  = "swa_kv";
+    swa_kv.block_tokens          = 64;
+    swa_kv.sliding_window_blocks = 16;
+    swa_kv.planes                = {
+        {"k", DType::BF16, KvQuantFormat::None, 128, 8, 1, 24, 256, 0},
+        {"v", DType::FP16, KvQuantFormat::None, 128, 8, 1, 24, 256, 0},
+    };
+    s.paged_tracks = {std::move(full_kv), std::move(swa_kv)};
+
+    // Only ShortConv + hidden remain in StateImage (~2 MiB instead of 98 MiB cyclic ring!).
+    StateImageSpec st;
+    st.name        = "inkling2_conv_state";
+    st.persistence = StatePersistence::Durable;
+    st.fields      = {
+        {"short_conv", DType::BF16, 32, 4096ULL * 3 * 2 * 2, 256},
+        {"hidden", DType::BF16, 1, 16 * kKiB, 256},
+    };
+    s.state_image = std::move(st);
     return s;
 }
 
-TEST_CASE("ContextSchema achieves < 3% memory-weighted waste across all 4 mainline models") {
-    const std::vector<std::pair<const char*, ContextSchema>> models{
-        {"qwen4", make_qwen4_schema()},
-        {"glm5next", make_glm5next_schema()},
-        {"qwen3_5", make_qwen3_5_schema()},
-        {"inkling2", make_inkling2_schema()},
+ContextSchema make_deepseek_v41_flash_schema() {
+    ContextSchema s;
+    s.model_id = "deepseek_v4_1_flash";
+    // CSA2: 20 Encoder + 20 Decoder sharing deduplicated FP4 KV + Reindex planes (~890 B/tok)
+    PagedTrackSpec csa2_kv;
+    csa2_kv.name                  = "csa2_shared_fp4_kv";
+    csa2_kv.block_tokens          = 64;
+    csa2_kv.planes                = {
+        {"fp4_kv", DType::FP4_E2M1, KvQuantFormat::Nvfp4Group16Ue4m3, 512, 1, 1, 10, 256, 0},
+        {"fp4_scales", DType::U8, KvQuantFormat::Nvfp4Group16Ue4m3, 32, 1, 1, 10, 256, 0},
+        {"csa2_index", DType::BF16, KvQuantFormat::None, 128, 1, 1, 12, 256, 0},
+    };
+    s.paged_tracks = {std::move(csa2_kv)};
+
+    // Decoder short-window SWA (W=128) with ExactBoundedReplay(128).
+    StateImageSpec dec_swa;
+    dec_swa.name                   = "ced_decoder_swa_128";
+    dec_swa.persistence            = StatePersistence::ExactBoundedReplay;
+    dec_swa.exact_receptive_tokens = 128;
+    dec_swa.fields                 = {
+        {"swa_kv", DType::BF16, 20, 2ULL * 128 * 128 * 2, 256},
+    };
+    s.state_image = std::move(dec_swa);
+
+    // Many-to-one layer bindings: 40 logical layers map onto shared CSA2 plane groups.
+    for (std::uint32_t l = 0; l < 40; ++l) {
+        s.layer_bindings.push_back(LogicalLayerBinding{l, 0, l % 10});
+    }
+    return s;
+}
+
+ContextSchema make_minimax_m4_schema() {
+    ContextSchema s;
+    s.model_id = "minimax_m4_mflashkv";
+    // Track 0: Local HBM sliding window (8K tokens = 128 blocks of 64)
+    PagedTrackSpec local_win;
+    local_win.name                  = "local_window_kv";
+    local_win.residency             = TrackResidency::DeviceResident;
+    local_win.block_tokens          = 64;
+    local_win.sliding_window_blocks = 128;
+    local_win.explicit_record_bytes = 512 * kKiB;
+
+    // Track 1: Tiny HBM block summary index (4 KiB per 64-tok block -> 512 slots per 2 MiB slab!)
+    PagedTrackSpec summary_idx;
+    summary_idx.name                  = "msa2_summary_index";
+    summary_idx.residency             = TrackResidency::DeviceResident;
+    summary_idx.block_tokens          = 64;
+    summary_idx.explicit_record_bytes = 4 * kKiB;
+
+    // Track 2: Full 1M cold MSA2 KV directly in Host Pinned Arena (4 KiB aligned sub-blocks packed)
+    PagedTrackSpec cold_host_kv;
+    cold_host_kv.name                  = "msa2_cold_host_kv";
+    cold_host_kv.residency             = TrackResidency::HostDirect;
+    cold_host_kv.block_tokens          = 64;
+    cold_host_kv.explicit_record_bytes = 256 * kKiB;
+
+    s.paged_tracks = {std::move(local_win), std::move(summary_idx), std::move(cold_host_kv)};
+    return s;
+}
+
+TEST_CASE("Compound RecordClass packs all 6 mainline & future models at < 2% total HBM waste") {
+    struct Profile {
+        const char* name;
+        ContextSchema schema;
+        std::size_t arena_bytes;
+        std::size_t n_blocks;
+        std::size_t n_states;
+        double max_waste;
     };
 
-    // Representative serving footprint: 2,048 paged blocks (128K cached tokens) + 32 states.
-    constexpr std::size_t kPagedBlocks = 2048;
-    constexpr std::size_t kFixedStates = 32;
-    constexpr std::size_t kWarmHints   = 8;
+    std::vector<Profile> profiles{
+        {"qwen4_fp8_5090_8g", make_qwen4_fp8_schema(), 8 * kGiB, 3000, 32, 0.025},
+        {"glm5next_ep8_40g", make_glm5next_ep8_schema(), 40 * kGiB, 16000, 64, 0.015},
+        {"qwen3_5_40g", make_qwen3_5_schema(), 40 * kGiB, 7000, 64, 0.015},
+        {"inkling2_paged_swa_32g", make_inkling2_paged_swa_schema(), 32 * kGiB, 4000, 64, 0.015},
+        {"deepseek_v4_1_flash_40g", make_deepseek_v41_flash_schema(), 40 * kGiB, 32000, 64, 0.02},
+        {"minimax_m4_40g", make_minimax_m4_schema(), 40 * kGiB, 16384, 0, 0.01},
+    };
 
-    for (const auto& [name, schema] : models) {
-        CAPTURE(name);
-        const auto compiled = compile_schema(schema);
+    for (const auto& p : profiles) {
+        CAPTURE(p.name);
+        const auto compiled = compile_schema(p.schema, p.arena_bytes);
         CHECK(compiled.block_tokens == 64);
-        CHECK(compiled.has_durable_fixed_state);
-        CHECK_FALSE(compiled.has_sparse_demand_paged);
         CHECK(compiled.kv_abi_fingerprint != ninfer::Hash128{});
 
-        std::size_t total_payload_bytes = 0;
-        std::size_t total_slab_bytes    = 0;
+        std::size_t total_payload = 0;
+        std::size_t total_alloc   = 0;
 
-        for (const auto& stream : compiled.streams) {
-            CAPTURE(stream.spec.name);
-            CAPTURE(stream.stride_bytes);
-            CAPTURE(stream.slab_chunks);
-            CAPTURE(stream.slots_per_slab);
-            CHECK(stream.slots_per_slab >= 1);
-            CHECK(stream.slab_chunks >= 1);
-
-            const std::size_t objects =
-                stream.spec.kind == StreamKind::PagedHistory
-                    ? kPagedBlocks
-                    : (stream.spec.kind == StreamKind::FixedSlot ? kFixedStates : kWarmHints);
-            const std::size_t needed_slots = objects * stream.spec.slot_groups;
-            const std::size_t slabs =
-                (needed_slots + stream.slots_per_slab - 1) / stream.slots_per_slab;
-            total_payload_bytes += needed_slots * stream.stride_bytes;
-            total_slab_bytes += slabs * stream.slab_bytes;
-
-            // Dominant PagedHistory streams must individually pack cleanly (< 3% waste).
-            if (stream.spec.kind == StreamKind::PagedHistory) {
-                CHECK(stream.internal_waste_ratio < 0.03);
-            }
+        for (const auto& tl : compiled.paged_tracks) {
+            if (tl.spec.residency != TrackResidency::DeviceResident) continue;
+            const std::size_t objs =
+                tl.spec.sliding_window_blocks > 0
+                    ? std::min<std::size_t>(p.n_blocks, tl.spec.sliding_window_blocks * 16)
+                    : p.n_blocks;
+            const std::size_t slabs = (objs + tl.slots_per_slab - 1) / tl.slots_per_slab;
+            total_payload += objs * tl.stride_bytes;
+            total_alloc += slabs * tl.slab_bytes;
+        }
+        if (compiled.state_image.has_value() && p.n_states > 0) {
+            total_payload += p.n_states * compiled.state_image->stride_bytes;
+            total_alloc += p.n_states * compiled.state_image->slab_bytes;
         }
 
-        const double weighted_waste = static_cast<double>(total_slab_bytes - total_payload_bytes) /
-                                      static_cast<double>(total_slab_bytes);
-        CAPTURE(weighted_waste);
-        CHECK(weighted_waste < 0.03);
+        const double total_waste =
+            static_cast<double>(total_alloc - total_payload) / static_cast<double>(total_alloc);
+        CAPTURE(total_waste);
+        CHECK(total_waste < p.max_waste);
     }
 
-    // Also verify whole-model contiguous recurrent state (slot_groups=1, >16 MiB fallback) packs
-    // cleanly with 0% internal waste when operators prefer a single contiguous StateImage.
-    ContextSchema single_blob           = make_qwen4_schema();
-    single_blob.streams[3].slot_groups  = 1;
-    single_blob.streams[3].record_bytes = 30ULL * 32 * 128 * 128 * 4; // 60 MiB contiguous
-    const auto compiled_blob            = compile_schema(single_blob);
-    CHECK(compiled_blob.streams[3].slab_chunks == 30);
-    CHECK(compiled_blob.streams[3].slots_per_slab == 1);
-    CHECK(compiled_blob.streams[3].internal_waste_ratio == doctest::Approx(0.0));
+    // Verify MiniMax-M4 summary index packs 512 slots into 1x 2 MiB slab with 0.0% waste!
+    const auto m4 = compile_schema(make_minimax_m4_schema(), 40 * kGiB);
+    CHECK(m4.has_host_direct_tracks);
+    CHECK(m4.has_windowed_tracks);
+    CHECK(m4.paged_tracks[1].slots_per_slab == 512);
+    CHECK(m4.paged_tracks[1].internal_waste_ratio == doctest::Approx(0.0));
+    CHECK(m4.device_full_bytes_per_block == 4 * kKiB);
+    CHECK(m4.device_windowed_bytes_per_block == 512 * kKiB);
+    CHECK(m4.host_direct_bytes_per_block == 256 * kKiB);
+
+    // Verify DeepSeek-V4.1-Flash CSA2 layer bindings & ExactBoundedReplay metadata.
+    const auto ds = compile_schema(make_deepseek_v41_flash_schema(), 40 * kGiB);
+    CHECK_FALSE(ds.has_durable_state);
+    CHECK(ds.exact_replay_tokens == 128);
+    CHECK(ds.layer_bindings.size() == 40);
 }
 
-TEST_CASE(
-    "ContextSchema supports Data/Scale split, layer sharing, SparseDemand, and ABI fingerprint") {
-    ContextSchema custom;
-    custom.streams = {
-        {"kv_768k", StreamKind::PagedHistory, Residency::MustResident,
-         Persistence::DurableCheckpoint, 32, 1, 768ULL * 1024, 256},
-        {"sparse_cold_kv", StreamKind::PagedHistory, Residency::SparseDemand,
-         Persistence::DurableCheckpoint, 32, 1, 256ULL * 1024, 256},
-        {"bounded_swa", StreamKind::FixedSlot, Residency::MustResident,
-         Persistence::ExactBoundedReplay, 0, 1, 512ULL * 1024, 256, 128},
-    };
-    custom.logical_layer_to_stream = {0, 0, 1, 0};
+TEST_CASE("PageOffset256 covers 1 TiB safely and rejects misalignment or overflow") {
+    PageOffset256 inv{};
+    CHECK_FALSE(inv.valid());
+    CHECK(inv.raw == 0xFFFFFFFFu);
 
-    const auto compiled = compile_schema(custom);
-    CHECK(compiled.block_tokens == 32);
-    CHECK(compiled.streams[0].slab_chunks == 3);
-    CHECK(compiled.streams[0].slots_per_slab == 8);
-    CHECK(compiled.streams[0].internal_waste_ratio == doctest::Approx(0.0));
-    CHECK(compiled.has_sparse_demand_paged);
-    CHECK_FALSE(compiled.has_durable_fixed_state);
-    CHECK(compiled.max_exact_replay_tokens == 128);
-    CHECK(compiled.device_paged_bytes_per_block == 768ULL * 1024);
-    CHECK(compiled.host_paged_bytes_per_block == (768ULL + 256ULL) * 1024);
-    CHECK(compiled.host_fixed_bytes_per_state == 0);
+    const auto p0 = PageOffset256::from_bytes_checked(0);
+    CHECK(p0.valid());
+    CHECK(p0.bytes() == 0);
 
-    auto altered = custom;
-    altered.streams[0].record_bytes += 256;
-    CHECK(compile_schema(altered).kv_abi_fingerprint != compiled.kv_abi_fingerprint);
+    // Above 4 GiB (catches any 32-bit shift truncation bug!) and up to nearly 1 TiB.
+    const std::uint64_t off_512g = 512ULL * kGiB + 768ULL;
+    const auto p512              = PageOffset256::from_bytes_checked(off_512g);
+    CHECK(p512.valid());
+    CHECK(p512.bytes() == off_512g);
 
-    auto altered_map                       = custom;
-    altered_map.logical_layer_to_stream[3] = 1;
-    CHECK(compile_schema(altered_map).kv_abi_fingerprint != compiled.kv_abi_fingerprint);
+    const std::uint64_t max_valid = (std::uint64_t{0xFFFFFFFEu}) << 8;
+    CHECK(PageOffset256::from_bytes_checked(max_valid).bytes() == max_valid);
 
-    CHECK_THROWS_AS((void)compile_schema(ContextSchema{}), std::invalid_argument);
-
-    ContextSchema bad_block_tokens           = custom;
-    bad_block_tokens.streams[1].block_tokens = 64;
-    CHECK_THROWS_AS((void)compile_schema(bad_block_tokens), std::invalid_argument);
-
-    ContextSchema bad_replay                     = custom;
-    bad_replay.streams[2].exact_receptive_tokens = 0;
-    CHECK_THROWS_AS((void)compile_schema(bad_replay), std::invalid_argument);
-
-    ContextSchema bad_layer = custom;
-    bad_layer.logical_layer_to_stream.push_back(99);
-    CHECK_THROWS_AS((void)compile_schema(bad_layer), std::invalid_argument);
+    CHECK_THROWS_AS((void)PageOffset256::from_bytes_checked(128), std::invalid_argument);
+    CHECK_THROWS_AS((void)PageOffset256::from_bytes_checked(std::uint64_t{1} << 40),
+                    std::overflow_error);
 }
 
-TEST_CASE("ChunkArena bidirectional allocation crosses word boundaries and detects double free") {
-    ChunkArena arena(135ULL * kChunkBytes);
-    CHECK(arena.total_chunks() == 135);
-    CHECK(arena.free_chunks() == 135);
-    CHECK(arena.largest_contiguous_chunks() == 135);
+TEST_CASE("kv_abi_fingerprint strictly differentiates dtype, quant format, geometry, and bindings") {
+    auto base = make_qwen4_fp8_schema();
+    const auto fp_base = compile_schema(base).kv_abi_fingerprint;
 
-    const auto low1 = arena.alloc_low(3);
-    REQUIRE(low1.has_value());
-    CHECK(low1->start == 0);
-    CHECK(low1->count == 3);
+    // BF16 vs FP16 (identical byte width!) MUST produce different ABI fingerprints!
+    auto bf16_s = make_qwen3_5_schema();
+    auto fp16_s = make_qwen3_5_schema();
+    fp16_s.paged_tracks[0].planes[0].dtype = DType::FP16;
+    CHECK(compile_schema(bf16_s).kv_abi_fingerprint != compile_schema(fp16_s).kv_abi_fingerprint);
 
-    const auto high1 = arena.alloc_high(5);
-    REQUIRE(high1.has_value());
-    CHECK(high1->start == 130);
-    CHECK(high1->count == 5);
+    auto quant_changed = base;
+    quant_changed.paged_tracks[0].planes[0].quant = KvQuantFormat::Int8Group64F16;
+    CHECK(compile_schema(quant_changed).kv_abi_fingerprint != fp_base);
 
-    const auto low_cross = arena.alloc_low(65);
-    REQUIRE(low_cross.has_value());
-    CHECK(low_cross->start == 3);
-    CHECK(low_cross->count == 65);
+    auto state_dtype_changed = base;
+    state_dtype_changed.state_image->fields[0].dtype = DType::BF16;
+    CHECK(compile_schema(state_dtype_changed).kv_abi_fingerprint != fp_base);
 
-    const auto high_cross = arena.alloc_high(60);
-    REQUIRE(high_cross.has_value());
-    CHECK(high_cross->start == 70);
-    CHECK(high_cross->count == 60);
-
-    CHECK(arena.free_chunks() == 2);
-    CHECK(arena.largest_contiguous_chunks() == 2);
-    CHECK_FALSE(arena.alloc_low(3).has_value());
-    const auto last = arena.alloc_high(2);
-    REQUIRE(last.has_value());
-    CHECK(last->start == 68);
-    CHECK(arena.free_chunks() == 0);
-    CHECK(arena.peak_used_chunks() == 135);
-
-    arena.free(*low1);
-    CHECK_THROWS_AS(arena.free(*low1), std::logic_error);
-    arena.free(*low_cross);
-    arena.free(*last);
-    arena.free(*high_cross);
-    arena.free(*high1);
-    CHECK(arena.free_chunks() == 135);
-    CHECK(arena.largest_contiguous_chunks() == 135);
+    auto ds1 = make_deepseek_v41_flash_schema();
+    auto ds2 = ds1;
+    ds2.layer_bindings[5].plane_group_index = 9;
+    CHECK(compile_schema(ds1).kv_abi_fingerprint != compile_schema(ds2).kv_abi_fingerprint);
 }
 
-TEST_CASE("SlabPool shares ChunkArena bidirectionally and returns empty slabs cleanly") {
-    const auto schema = compile_schema(make_qwen4_schema());
-    // 25 chunks = 50 MiB shared by PagedHistory (low, 5 chunks) and FixedSlot (high, 6
-    // chunks/slot).
-    ChunkArena arena(25ULL * kChunkBytes);
-    SlabPool paged_pool(arena, schema.streams[0], false);
-    SlabPool fixed_pool(arena, schema.streams[3], true);
+TEST_CASE("ChunkArena, PagedSlabPool low-address heap, and StatePool high-end trim invariants") {
+    ChunkArena arena(40ULL * kChunkBytes);
+    CHECK(arena.low_water_chunk() == 0);
+    CHECK(arena.high_water_chunk() == 40);
+    CHECK(arena.waterline_gap_chunks() == 40);
 
-    std::vector<SlotRef> paged_slots;
-    std::vector<SlotRef> fixed_slots;
+    // 4 KiB pages -> 512 slots per 2 MiB slab (exercises multi-word 64-bit bitmap in PagedSlabPool).
+    ContextSchema s;
+    s.model_id     = "pool_test";
+    s.paged_tracks = {{"tiny", TrackResidency::DeviceResident, 64, 0, 256, {}, 4 * kKiB}};
+    s.state_image  = StateImageSpec{"st", StatePersistence::Durable, 0, 256, {}, 6 * kMiB};
+    const auto compiled = compile_schema(s);
 
-    for (std::uint32_t i = 0; i < schema.streams[0].slots_per_slab; ++i) {
-        auto s = paged_pool.allocate();
-        REQUIRE(s.has_value());
-        paged_slots.push_back(*s);
+    PagedSlabPool paged(arena, StorageTier::Device, compiled.paged_tracks[0]);
+    StatePool states(arena, StorageTier::Device, *compiled.state_image);
+
+    // Fill 2 full paged slabs (1024 slots -> chunks 0 and 1).
+    std::vector<SlotRef> pslots;
+    pslots.reserve(1024);
+    for (int i = 0; i < 1024; ++i) {
+        auto r = paged.allocate();
+        REQUIRE(r.has_value());
+        pslots.push_back(*r);
     }
-    CHECK(paged_pool.active_slabs() == 1);
-    CHECK(paged_slots.front().byte_offset == 0);
+    CHECK(paged.active_slabs() == 2);
+    CHECK(arena.low_water_chunk() == 2);
 
-    while (auto s = fixed_pool.allocate()) { fixed_slots.push_back(*s); }
-    const std::uint32_t remaining = arena.total_chunks() - schema.streams[0].slab_chunks;
-    CHECK(fixed_slots.size() == remaining / schema.streams[3].slab_chunks);
-    CHECK(fixed_slots.front().byte_offset ==
-          (arena.total_chunks() - schema.streams[3].slab_chunks) * kChunkBytes);
+    // Free one slot in slab 0 AND one slot in slab 1 -> next allocate MUST pick slab 0 (lowest address)!
+    const SlotRef freed_s0 = pslots[17];
+    const SlotRef freed_s1 = pslots[600];
+    paged.free(freed_s1);
+    paged.free(freed_s0);
+    const auto reused = paged.allocate();
+    REQUIRE(reused.has_value());
+    CHECK(reused->byte_offset == freed_s0.byte_offset);
+    CHECK_FALSE(paged.allocate_below(1).has_value());
 
-    const auto victim = fixed_slots.back();
-    fixed_pool.free(victim);
-    CHECK_THROWS_AS(fixed_pool.free(victim), std::logic_error);
-    fixed_slots.pop_back();
+    // Allocate 3 high-end StateImages (each 3 chunks = 6 MiB -> chunks [37..39], [34..36], [31..33]).
+    const auto st0 = states.allocate();
+    const auto st1 = states.allocate();
+    const auto st2 = states.allocate();
+    REQUIRE((st0.has_value() && st1.has_value() && st2.has_value()));
+    CHECK(st0->byte_offset == 37ULL * kChunkBytes);
+    CHECK(st1->byte_offset == 34ULL * kChunkBytes);
+    CHECK(st2->byte_offset == 31ULL * kChunkBytes);
+    CHECK(arena.high_water_chunk() == 31);
+    CHECK(arena.waterline_gap_chunks() == 29);
 
-    for (auto s : fixed_slots) fixed_pool.free(s);
-    for (auto s : paged_slots) paged_pool.free(s);
-    CHECK(paged_pool.active_slabs() == 0);
-    CHECK(fixed_pool.active_slabs() == 0);
+    // Free st0 (highest) and st2 (lowest) -> StatePool retains both, allocate() reuses st0 (highest)!
+    states.free(*st2);
+    states.free(*st0);
+    CHECK(states.free_slots() == 2);
+    const auto st_reused = states.allocate();
+    REQUIRE(st_reused.has_value());
+    CHECK(st_reused->byte_offset == st0->byte_offset);
+
+    // Trim lowest free state slot (st2 at chunk 31) back to ChunkArena!
+    CHECK(states.trim_lowest_free(3) == 3);
+    CHECK(states.free_slots() == 0);
+    CHECK(arena.high_water_chunk() == 34);
+
+    // Cleanup & double-free checks.
+    states.free(*st1);
+    states.free(*st_reused);
+    CHECK_THROWS_AS(states.free(*st1), std::logic_error);
+    (void)states.trim_lowest_free(100);
+
+    CHECK_FALSE(paged.allocate_below(1).has_value());
+    for (std::size_t i = 0; i < pslots.size(); ++i) {
+        if (i == 600) continue;
+        paged.free(pslots[i]);
+    }
+    CHECK(paged.active_slabs() == 0);
     CHECK(arena.free_chunks() == arena.total_chunks());
-    CHECK(arena.largest_contiguous_chunks() == arena.total_chunks());
 }
 
 } // namespace

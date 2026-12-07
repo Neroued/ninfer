@@ -50,6 +50,11 @@ std::uint64_t read_u64_le(const std::byte* src) noexcept {
            (static_cast<std::uint64_t>(read_u32_le(src + 4)) << 32);
 }
 
+std::uint64_t next_session_id() noexcept {
+    static std::atomic<std::uint64_t> g_next_session_id{1};
+    return g_next_session_id.fetch_add(1, std::memory_order_relaxed);
+}
+
 std::uint64_t steady_now_us() noexcept {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
@@ -89,6 +94,7 @@ struct MuxSessionCore : std::enable_shared_from_this<MuxSessionCore> {
     asio::steady_timer hb_timer;
     MuxSessionConfig cfg;
 
+    std::uint64_t id = next_session_id();
     std::atomic<bool> alive{true};
     bool is_client = true;
     std::atomic<std::uint32_t> next_stream_id{1};
@@ -362,6 +368,8 @@ void MuxSession::set_callbacks(FrameCallback on_frame, ClosedCallback on_closed)
 }
 
 void MuxSession::start() { impl_->core->start(); }
+
+std::uint64_t MuxSession::session_id() const noexcept { return impl_->core->id; }
 
 std::uint32_t MuxSession::allocate_stream_id() noexcept {
     auto& core = *impl_->core;
@@ -639,6 +647,8 @@ struct MuxPool::Impl : std::enable_shared_from_this<MuxPool::Impl> {
     std::atomic<bool> closed{false};
     std::atomic<bool> all_closed_notified{false};
     MuxSession::FrameCallback on_frame;
+    MuxPool::SessionFrameCallback on_session_frame;
+    MuxPool::SessionClosedCallback on_session_closed;
     MuxSession::ClosedCallback on_all_closed;
     std::thread reconnect_thread;
     std::condition_variable reconnect_cv;
@@ -659,19 +669,27 @@ struct MuxPool::Impl : std::enable_shared_from_this<MuxPool::Impl> {
 
     void attach_callbacks(const std::shared_ptr<MuxSession>& sess, std::size_t slot_idx) {
         std::weak_ptr<Impl> weak_impl = weak_from_this();
+        const std::uint64_t sid       = sess->session_id();
         MuxSession::FrameCallback fcb;
         {
             std::lock_guard lk(mu);
-            fcb = on_frame;
+            if (on_session_frame) {
+                auto sfcb = on_session_frame;
+                fcb       = [sfcb = std::move(sfcb), sid](MuxFrame f) { sfcb(sid, std::move(f)); };
+            } else {
+                fcb = on_frame;
+            }
         }
-        sess->set_callbacks(std::move(fcb), [weak_impl, slot_idx](std::string reason) {
+        sess->set_callbacks(std::move(fcb), [weak_impl, slot_idx, sid](std::string reason) {
             (void)slot_idx;
             auto imp = weak_impl.lock();
             if (!imp || imp->closed.load(std::memory_order_acquire)) return;
             std::size_t alive = 0;
+            MuxPool::SessionClosedCallback scb;
             MuxSession::ClosedCallback cb;
             {
                 std::lock_guard lk(imp->mu);
+                scb = imp->on_session_closed;
                 for (const auto& s : imp->sessions) {
                     if (s && s->alive()) ++alive;
                 }
@@ -680,6 +698,7 @@ struct MuxPool::Impl : std::enable_shared_from_this<MuxPool::Impl> {
                     cb = imp->on_all_closed;
                 }
             }
+            if (scb) scb(sid, reason);
             if (cb) cb(std::move(reason));
             if (imp->auto_reconnect && !imp->closed.load(std::memory_order_acquire)) {
                 imp->reconnect_needed.store(true, std::memory_order_release);
@@ -748,12 +767,24 @@ MuxPool::MuxPool(MuxClient& client, std::string host, std::uint16_t port,
 MuxPool::~MuxPool() { close_all(); }
 
 void MuxPool::start(MuxSession::FrameCallback on_frame, MuxSession::ClosedCallback on_all_closed) {
+    start_with_session(
+        [cb = std::move(on_frame)](std::uint64_t, MuxFrame f) {
+            if (cb) cb(std::move(f));
+        },
+        std::move(on_all_closed), {});
+}
+
+void MuxPool::start_with_session(SessionFrameCallback on_frame,
+                                 MuxSession::ClosedCallback on_all_closed,
+                                 SessionClosedCallback on_session_closed) {
     std::vector<std::shared_ptr<MuxSession>> created;
     created.reserve(impl_->count);
     {
         std::lock_guard lk(impl_->mu);
-        impl_->on_frame      = std::move(on_frame);
-        impl_->on_all_closed = std::move(on_all_closed);
+        impl_->on_frame          = nullptr;
+        impl_->on_session_frame  = std::move(on_frame);
+        impl_->on_session_closed = std::move(on_session_closed);
+        impl_->on_all_closed     = std::move(on_all_closed);
     }
 
     try {
@@ -807,7 +838,8 @@ void MuxPool::close_all() {
     std::vector<std::shared_ptr<MuxSession>> to_close;
     {
         std::lock_guard lk(impl_->mu);
-        impl_->on_all_closed = nullptr;
+        impl_->on_all_closed     = nullptr;
+        impl_->on_session_closed = nullptr;
         to_close.swap(impl_->sessions);
     }
     for (auto& s : to_close) {

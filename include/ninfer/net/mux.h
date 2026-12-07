@@ -22,6 +22,7 @@ enum class MuxTag : std::uint8_t {
     DrainNotice         = 5,
     DisconnectPeer      = 6,
     ReleaseLease        = 7,
+    PrefixDelta         = 8,
     PrefillRequest      = 16,
     PrefillManifest     = 17,
     DecodeImportRequest = 18,
@@ -86,6 +87,7 @@ public:
     void set_callbacks(FrameCallback on_frame, ClosedCallback on_closed);
     void start();
 
+    [[nodiscard]] std::uint64_t session_id() const noexcept;
     [[nodiscard]] std::uint32_t allocate_stream_id() noexcept;
 
     bool send_frame(MuxFrame frame);
@@ -131,7 +133,13 @@ public:
     MuxPool(const MuxPool&)            = delete;
     MuxPool& operator=(const MuxPool&) = delete;
 
+    using SessionFrameCallback  = std::function<void(std::uint64_t session_id, MuxFrame)>;
+    using SessionClosedCallback = std::function<void(std::uint64_t session_id, std::string reason)>;
+
     void start(MuxSession::FrameCallback on_frame, MuxSession::ClosedCallback on_all_closed);
+    void start_with_session(SessionFrameCallback on_frame,
+                            MuxSession::ClosedCallback on_all_closed,
+                            SessionClosedCallback on_session_closed = {});
     [[nodiscard]] std::shared_ptr<MuxSession> pick_session() noexcept;
     [[nodiscard]] std::size_t alive_sessions() const noexcept;
     void close_all();

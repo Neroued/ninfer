@@ -29,6 +29,7 @@ struct EngineRuntime::Impl {
         RoleSwitch,
         Refit,
         IssueExportLease,
+        ExportPrefixLeaseAsync,
         ReleaseExportLease,
         PeerDisconnected,
         PeerQuarantineReclaimed,
@@ -51,6 +52,9 @@ struct EngineRuntime::Impl {
         context::RetirementFence fence{};
         std::vector<context::NodeId> node_ids;
         std::vector<context::TransferCopy> copies;
+        std::vector<TokenId> tokens;
+        std::vector<context::MultimodalTag> mm_tags;
+        std::function<void(ExportedPrefixLease)> export_cb;
         std::shared_ptr<std::promise<void>> void_promise;
         std::shared_ptr<std::promise<std::uint64_t>> u64_promise;
         std::shared_ptr<std::promise<std::optional<RequestStatusView>>> status_promise;
@@ -65,6 +69,8 @@ struct EngineRuntime::Impl {
     EngineCore core;
     PdCoordinator pd;
     AsyncBackgroundPlane bg;
+    context::CompiledContextSchema cached_schema;
+    std::uint32_t cached_replica_count = 1;
 
     std::atomic<std::uint64_t> next_req_id{1};
     std::atomic<std::uint64_t> next_bg_job_id{1};
@@ -77,6 +83,8 @@ struct EngineRuntime::Impl {
 
     mutable std::mutex cb_mu;
     DeltaEventCallback event_cb;
+    PdImportedCallback pd_imported_cb;
+    PrefixDeltaCallback prefix_delta_cb;
 
     mutable std::mutex snap_mu;
     EngineRuntimeSnapshot latest_snapshot{};
@@ -84,15 +92,22 @@ struct EngineRuntime::Impl {
     // RT-exclusive state (zero mutex needed).
     std::unordered_map<model::RequestId, RequestSpec> pending_pd_imports;
     std::optional<PendingRefit> active_refit;
-    std::uint64_t last_pd_maint_ns = 0;
+    std::uint64_t last_pd_maint_ns       = 0;
+    std::uint64_t export_leases_released = 0;
+    std::vector<std::uint64_t> last_prefix_delta_seq;
 
     std::thread rt_thread;
 
     Impl(EngineRuntimeConfig cfg, model::ExecutionBackend& backend,
          text::GrammarCompiler* grammar_compiler, TransferSubmitter* pd_submitter,
          StepObserver* observer)
-        : config(std::move(cfg)), core(config.engine, backend, grammar_compiler, observer),
-          pd(pd_submitter, config.pd), bg(config.pacer, pd_submitter) {
+        : config(std::move(cfg)),
+          core(config.engine, backend, grammar_compiler, observer),
+          pd(pd_submitter, config.pd),
+          bg(config.pacer, pd_submitter),
+          cached_schema(core.context_store(0).schema()),
+          cached_replica_count(core.replica_count()),
+          last_prefix_delta_seq(core.replica_count(), 0) {
         publish_snapshot(steady_now_ns());
     }
 
@@ -106,16 +121,17 @@ struct EngineRuntime::Impl {
 
     void publish_snapshot(std::uint64_t now_ns) {
         EngineRuntimeSnapshot snap;
-        snap.running      = running_flag.load(std::memory_order_acquire);
-        snap.healthy      = core.healthy();
-        snap.paused       = active_refit.has_value();
-        snap.drained      = core.is_drained();
-        snap.role         = core.serving_role();
-        snap.pending_role = core.pending_role_switch();
-        snap.engine_stats = core.stats();
-        snap.kv_pressure  = core.kv_pressure();
-        snap.pd_stats     = pd.stats();
-        snap.snapshot_ns  = now_ns;
+        snap.running                = running_flag.load(std::memory_order_acquire);
+        snap.healthy                = core.healthy();
+        snap.paused                 = active_refit.has_value();
+        snap.drained                = core.is_drained();
+        snap.role                   = core.serving_role();
+        snap.pending_role           = core.pending_role_switch();
+        snap.engine_stats           = core.stats();
+        snap.kv_pressure            = core.kv_pressure();
+        snap.pd_stats               = pd.stats();
+        snap.export_leases_released = export_leases_released;
+        snap.snapshot_ns            = now_ns;
         std::lock_guard lk(snap_mu);
         latest_snapshot = snap;
     }
@@ -131,10 +147,49 @@ struct EngineRuntime::Impl {
             try {
                 cb(std::move(evs));
             } catch (const std::exception& ex) {
-                ninfer::log::error("engine_runtime", std::string("event callback threw: ") + ex.what());
+                ninfer::log::error("engine_runtime",
+                                   std::string("event callback threw: ") + ex.what());
             } catch (...) {
                 ninfer::log::error("engine_runtime", "event callback threw unknown exception");
             }
+        }
+    }
+
+    void emit_pd_imported(model::RequestId rid) {
+        PdImportedCallback cb;
+        {
+            std::lock_guard lk(cb_mu);
+            cb = pd_imported_cb;
+        }
+        if (cb) {
+            try {
+                cb(rid);
+            } catch (...) {}
+        }
+    }
+
+    void poll_and_emit_prefix_deltas() {
+        PrefixDeltaCallback cb;
+        {
+            std::lock_guard lk(cb_mu);
+            cb = prefix_delta_cb;
+        }
+        if (!cb) return;
+
+        std::vector<context::PrefixDelta> batch;
+        bool overflowed = false;
+        for (std::uint32_t i = 0; i < core.replica_count(); ++i) {
+            auto res = core.context_store(i).poll_prefix_deltas(last_prefix_delta_seq[i]);
+            if (res.overflowed) overflowed = true;
+            if (!res.deltas.empty()) {
+                last_prefix_delta_seq[i] = res.next_seq_no;
+                batch.insert(batch.end(), res.deltas.begin(), res.deltas.end());
+            }
+        }
+        if (!batch.empty() || overflowed) {
+            try {
+                cb(std::move(batch), overflowed);
+            } catch (...) {}
         }
     }
 
@@ -188,11 +243,47 @@ struct EngineRuntime::Impl {
                 }
                 break;
 
+            case CmdKind::ExportPrefixLeaseAsync: {
+                ExportedPrefixLease res{};
+                try {
+                    // Find the local replica holding the longest published prefix for this request.
+                    std::uint32_t best_r = 0;
+                    context::PrefixMatch best_m{};
+                    const std::uint64_t effective_ns =
+                        cmd.u64_arg ^ (core.stats().weight_epoch * 0x9E3779B97F4A7C15ULL);
+                    for (std::uint32_t r = 0; r < core.replica_count(); ++r) {
+                        auto& st        = core.context_store(r);
+                        const auto keys = st.compute_prefix_keys(effective_ns, cmd.tokens, cmd.mm_tags);
+                        if (keys.empty()) continue;
+                        auto m = st.match_prefix(keys, false);
+                        if (m.node_ids.size() > best_m.node_ids.size()) {
+                            best_m = std::move(m);
+                            best_r = r;
+                        }
+                    }
+                    res.replica_idx = best_r;
+                    if (!best_m.node_ids.empty()) {
+                        res.lease_id = pd.issue_export_lease(core.context_store(best_r), cmd.peer,
+                                                             best_m.node_ids, now_ns, cmd.ttl_ns,
+                                                             best_r);
+                        res.node_ids = std::move(best_m.node_ids);
+                    }
+                } catch (...) {}
+                if (cmd.export_cb) {
+                    try {
+                        cmd.export_cb(std::move(res));
+                    } catch (...) {}
+                }
+                break;
+            }
+
             case CmdKind::ReleaseExportLease: {
                 const auto ridx = pd.export_lease_replica(cmd.u64_arg);
                 if (ridx.has_value() && *ridx < core.replica_count()) {
-                    (void)pd.release_export_lease(core.context_store(*ridx), cmd.u64_arg,
-                                                  cmd.fence);
+                    if (pd.release_export_lease(core.context_store(*ridx), cmd.u64_arg,
+                                                cmd.fence)) {
+                        ++export_leases_released;
+                    }
                 }
                 break;
             }
@@ -213,7 +304,8 @@ struct EngineRuntime::Impl {
             case CmdKind::StartPdImport:
                 try {
                     const model::RequestId rid = cmd.spec.request_id;
-                    (void)pd.start_import(rid, cmd.peer, cmd.u64_arg, std::move(cmd.copies), now_ns);
+                    (void)pd.start_import(rid, cmd.peer, cmd.u64_arg, std::move(cmd.copies),
+                                          now_ns);
                     pending_pd_imports.emplace(rid, std::move(cmd.spec));
                 } catch (const std::exception& ex) {
                     RequestDeltaEvent ev;
@@ -238,7 +330,6 @@ struct EngineRuntime::Impl {
                         job.copies       = std::move(plan->copies);
                         for (const auto& c : job.copies) job.total_bytes += c.bytes;
                         if (!bg.enqueue(std::move(job))) {
-                            // Ring full: finish immediately without dropping Device copy.
                             store.complete_demote_to_host(plan->id, {}, /*drop_device=*/false);
                         }
                     }
@@ -296,7 +387,7 @@ struct EngineRuntime::Impl {
                 progressed = true;
             }
 
-            // PD AfterImport progression and periodic lease expiration (RT-exclusive!).
+            // PD AfterImport progression and failure propagation (RT-exclusive).
             pd.tick_imports(now_ns);
             for (model::RequestId rid : pd.poll_imported_requests()) {
                 const auto it = pending_pd_imports.find(rid);
@@ -304,6 +395,7 @@ struct EngineRuntime::Impl {
                     RequestSpec spec      = std::move(it->second);
                     spec.imported_from_pd = true;
                     pending_pd_imports.erase(it);
+                    emit_pd_imported(rid);
                     try {
                         (void)core.submit(std::move(spec));
                     } catch (const std::exception& ex) {
@@ -317,22 +409,25 @@ struct EngineRuntime::Impl {
                     progressed = true;
                 }
             }
-            for (const auto& failed : pd.poll_failed_imports()) {
-                if (pending_pd_imports.erase(failed.request_id) > 0) {
+            for (const auto& fail : pd.poll_failed_imports()) {
+                const auto it = pending_pd_imports.find(fail.request_id);
+                if (it != pending_pd_imports.end()) {
+                    pending_pd_imports.erase(it);
                     RequestDeltaEvent ev;
-                    ev.request_id    = failed.request_id;
+                    ev.request_id    = fail.request_id;
                     ev.finished      = true;
                     ev.finish_reason = FinishReason::Error;
-                    ev.error         = failed.reason;
+                    ev.error         = fail.reason;
                     emit_events({std::move(ev)});
                     progressed = true;
                 }
             }
 
             const std::uint64_t maint_ns = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(config.pd_maintenance_interval)
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    config.pd_maintenance_interval)
                     .count());
-            if (now_ns >= last_pd_maint_ns + maint_ns) {
+            if (now_ns - last_pd_maint_ns >= maint_ns) {
                 last_pd_maint_ns = now_ns;
                 for (std::uint32_t i = 0; i < core.replica_count(); ++i) {
                     (void)pd.expire_export_leases(core.context_store(i), now_ns, {}, i);
@@ -340,23 +435,21 @@ struct EngineRuntime::Impl {
             }
 
             if (core.tick(now_ns)) progressed = true;
-
             auto evs = core.poll_events();
             if (!evs.empty()) {
-                progressed = true;
                 emit_events(std::move(evs));
+                progressed = true;
             }
-
+            if (progressed) poll_and_emit_prefix_deltas();
             publish_snapshot(now_ns);
 
-            if (!progressed) {
+            if (!progressed && !stop_flag.load(std::memory_order_acquire)) {
                 std::unique_lock lk(cmd_mu);
                 cmd_cv.wait_for(lk, config.idle_wait, [this]() {
                     return stop_flag.load(std::memory_order_acquire) || !cmd_queue.empty();
                 });
             }
         }
-        running_flag.store(false, std::memory_order_release);
         publish_snapshot(steady_now_ns());
     }
 };
@@ -374,15 +467,25 @@ void EngineRuntime::set_event_callback(DeltaEventCallback cb) {
     impl_->event_cb = std::move(cb);
 }
 
+void EngineRuntime::set_pd_imported_callback(PdImportedCallback cb) {
+    std::lock_guard lk(impl_->cb_mu);
+    impl_->pd_imported_cb = std::move(cb);
+}
+
+void EngineRuntime::set_prefix_delta_callback(PrefixDeltaCallback cb) {
+    std::lock_guard lk(impl_->cb_mu);
+    impl_->prefix_delta_cb = std::move(cb);
+}
+
 void EngineRuntime::start() {
-    if (impl_->rt_thread.joinable()) return;
+    if (impl_->running_flag.exchange(true, std::memory_order_acq_rel)) return;
     impl_->stop_flag.store(false, std::memory_order_release);
-    impl_->running_flag.store(true, std::memory_order_release);
     impl_->bg.start();
     impl_->rt_thread = std::thread([this]() { impl_->rt_loop(); });
 }
 
 void EngineRuntime::stop() {
+    if (!impl_) return;
     impl_->stop_flag.store(true, std::memory_order_release);
     impl_->cmd_cv.notify_all();
     if (impl_->rt_thread.joinable()) impl_->rt_thread.join();
@@ -452,6 +555,22 @@ EngineRuntime::issue_export_lease(std::uint32_t replica_idx, context::PeerId dec
     return fut;
 }
 
+void EngineRuntime::export_prefix_lease_async(std::uint64_t namespace_id,
+                                              std::vector<TokenId> tokens,
+                                              std::vector<context::MultimodalTag> mm_tags,
+                                              context::PeerId decode_peer, std::uint64_t ttl_ns,
+                                              std::function<void(ExportedPrefixLease)> on_done) {
+    Impl::Command cmd;
+    cmd.kind      = Impl::CmdKind::ExportPrefixLeaseAsync;
+    cmd.u64_arg   = namespace_id;
+    cmd.tokens    = std::move(tokens);
+    cmd.mm_tags   = std::move(mm_tags);
+    cmd.peer      = decode_peer;
+    cmd.ttl_ns    = ttl_ns;
+    cmd.export_cb = std::move(on_done);
+    impl_->push_cmd(std::move(cmd));
+}
+
 void EngineRuntime::release_export_lease(std::uint64_t lease_id, context::RetirementFence fence) {
     Impl::Command cmd;
     cmd.kind    = Impl::CmdKind::ReleaseExportLease;
@@ -508,6 +627,12 @@ EngineRuntimeSnapshot EngineRuntime::snapshot() const {
     std::lock_guard lk(impl_->snap_mu);
     return impl_->latest_snapshot;
 }
+
+const context::CompiledContextSchema& EngineRuntime::context_schema() const noexcept {
+    return impl_->cached_schema;
+}
+
+std::uint32_t EngineRuntime::replica_count() const noexcept { return impl_->cached_replica_count; }
 
 std::optional<RequestStatusView> EngineRuntime::request_status(model::RequestId id) const {
     if (!running()) return impl_->core.request_status(id);

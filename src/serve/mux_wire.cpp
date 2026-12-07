@@ -22,10 +22,19 @@ public:
         u32(static_cast<std::uint32_t>(v & 0xFFFFFFFFULL));
         u32(static_cast<std::uint32_t>(v >> 32));
     }
+    void f32(float v) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        u32(bits);
+    }
     void f64(double v) {
         std::uint64_t bits = 0;
         std::memcpy(&bits, &v, sizeof(bits));
         u64(bits);
+    }
+    void h128(Hash128 h) {
+        u64(h.lo);
+        u64(h.hi);
     }
     void str(std::string_view s) {
         u32(static_cast<std::uint32_t>(s.size()));
@@ -37,6 +46,41 @@ public:
     void tokens(std::span<const TokenId> toks) {
         u32(static_cast<std::uint32_t>(toks.size()));
         for (TokenId t : toks) i32(t);
+    }
+    void u64_vec(std::span<const std::uint64_t> vals) {
+        u32(static_cast<std::uint32_t>(vals.size()));
+        for (std::uint64_t v : vals) u64(v);
+    }
+    void mm_tags(std::span<const context::MultimodalTag> tags) {
+        u32(static_cast<std::uint32_t>(tags.size()));
+        for (const auto& t : tags) {
+            u32(t.block_index);
+            h128(t.mm_hash);
+        }
+    }
+    void sampling(const model::SamplingConfig& s) {
+        f32(s.temperature);
+        i32(s.top_k);
+        f32(s.top_p);
+        f32(s.min_p);
+        f32(s.presence_penalty);
+        f32(s.frequency_penalty);
+        f32(s.repetition_penalty);
+        u64(s.seed);
+        u32(s.sampling_position);
+        tokens(s.stop_token_ids);
+        u8(s.ignore_eos ? 1U : 0U);
+        u32(s.min_tokens);
+        u8(s.return_logprobs ? 1U : 0U);
+        u32(s.top_logprobs);
+    }
+    void constraint(const std::optional<OutputConstraint>& c) {
+        u8(c.has_value() ? 1U : 0U);
+        if (!c.has_value()) return;
+        u8(static_cast<std::uint8_t>(c->kind));
+        str(c->source);
+        u32(static_cast<std::uint32_t>(c->choices.size()));
+        for (const auto& ch : c->choices) str(ch);
     }
     std::vector<std::byte> take() { return std::move(buf_); }
 
@@ -67,11 +111,22 @@ public:
         const std::uint64_t hi = u32();
         return lo | (hi << 32);
     }
+    float f32() {
+        const std::uint32_t bits = u32();
+        float v                  = 0.0f;
+        std::memcpy(&v, &bits, sizeof(v));
+        return v;
+    }
     double f64() {
         const std::uint64_t bits = u64();
         double v                 = 0.0;
         std::memcpy(&v, &bits, sizeof(v));
         return v;
+    }
+    Hash128 h128() {
+        const std::uint64_t lo = u64();
+        const std::uint64_t hi = u64();
+        return Hash128{lo, hi};
     }
     std::string str() {
         const std::uint32_t n = u32();
@@ -83,16 +138,74 @@ public:
     }
     std::vector<TokenId> tokens() {
         const std::uint32_t n = u32();
-        require(static_cast<std::size_t>(n) * 4);
+        require_array(n, 4);
         std::vector<TokenId> out;
         out.reserve(n);
         for (std::uint32_t i = 0; i < n; ++i) out.push_back(i32());
         return out;
     }
+    std::vector<std::uint64_t> u64_vec() {
+        const std::uint32_t n = u32();
+        require_array(n, 8);
+        std::vector<std::uint64_t> out;
+        out.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) out.push_back(u64());
+        return out;
+    }
+    std::vector<context::MultimodalTag> mm_tags() {
+        const std::uint32_t n = u32();
+        require_array(n, 20);
+        std::vector<context::MultimodalTag> out;
+        out.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const std::uint32_t bi = u32();
+            const Hash128 mh       = h128();
+            out.push_back(context::MultimodalTag{bi, mh});
+        }
+        return out;
+    }
+    model::SamplingConfig sampling() {
+        model::SamplingConfig s;
+        s.temperature        = f32();
+        s.top_k              = i32();
+        s.top_p              = f32();
+        s.min_p              = f32();
+        s.presence_penalty   = f32();
+        s.frequency_penalty  = f32();
+        s.repetition_penalty = f32();
+        s.seed = u64();
+        s.sampling_position = u32();
+        s.stop_token_ids    = tokens();
+        s.ignore_eos        = u8() != 0;
+        s.min_tokens        = u32();
+        s.return_logprobs   = u8() != 0;
+        s.top_logprobs      = u32();
+        return s;
+    }
+    std::optional<OutputConstraint> constraint() {
+        if (u8() == 0) return std::nullopt;
+        OutputConstraint c;
+        c.kind   = static_cast<OutputConstraintKind>(u8());
+        c.source = str();
+        const std::uint32_t nc = u32();
+        require_array(nc, 4);
+        c.choices.reserve(nc);
+        for (std::uint32_t i = 0; i < nc; ++i) c.choices.push_back(str());
+        return c;
+    }
+
+    void require_array(std::size_t count, std::size_t elem_bytes) const {
+        const std::size_t rem = data_.size() - pos_;
+        if (elem_bytes == 0 || count > rem / elem_bytes) {
+            throw std::runtime_error("truncated or oversized mux wire array");
+        }
+    }
 
 private:
     void require(std::size_t n) const {
-        if (pos_ + n > data_.size()) throw std::runtime_error("truncated mux wire payload");
+        if (n > data_.size() - pos_) {
+            throw std::runtime_error("truncated mux wire payload");
+        }
     }
     std::span<const std::byte> data_;
     std::size_t pos_ = 0;
@@ -106,16 +219,32 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     w.u64(m.namespace_id);
     w.u32(m.max_output_tokens);
     w.str(m.traceparent);
+    w.sampling(m.sampling);
+    w.constraint(m.constraint);
+    w.mm_tags(m.mm_tags);
+    w.str(m.reasoning_close);
+    w.str(m.continuation);
+    w.u64(m.lora_id);
+    w.u64(m.decode_instance_id);
+    w.u64(m.decode_epoch);
     return w.take();
 }
 
 MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
     BinReader r(data);
     MuxPrefillRequest m;
-    m.tokens            = r.tokens();
-    m.namespace_id      = r.u64();
-    m.max_output_tokens = r.u32();
-    m.traceparent       = r.str();
+    m.tokens             = r.tokens();
+    m.namespace_id       = r.u64();
+    m.max_output_tokens  = r.u32();
+    m.traceparent        = r.str();
+    m.sampling           = r.sampling();
+    m.constraint         = r.constraint();
+    m.mm_tags            = r.mm_tags();
+    m.reasoning_close    = r.str();
+    m.continuation       = r.str();
+    m.lora_id            = r.u64();
+    m.decode_instance_id = r.u64();
+    m.decode_epoch       = r.u64();
     return m;
 }
 
@@ -125,8 +254,7 @@ std::vector<std::byte> encode_mux_prefill_manifest(const MuxPrefillManifest& m) 
     w.u64(m.expires_in_ms);
     w.u64(m.prefill_instance_id);
     w.u64(m.prefill_epoch);
-    w.u32(static_cast<std::uint32_t>(m.exported_node_ids.size()));
-    for (std::uint64_t nid : m.exported_node_ids) w.u64(nid);
+    w.u64_vec(m.exported_node_ids);
     w.u8(m.first_token.has_value() ? 1U : 0U);
     if (m.first_token.has_value()) w.i32(*m.first_token);
     w.f64(m.prefill_ms);
@@ -140,9 +268,7 @@ MuxPrefillManifest decode_mux_prefill_manifest(std::span<const std::byte> data) 
     m.expires_in_ms       = r.u64();
     m.prefill_instance_id = r.u64();
     m.prefill_epoch       = r.u64();
-    const std::uint32_t n = r.u32();
-    m.exported_node_ids.reserve(n);
-    for (std::uint32_t i = 0; i < n; ++i) m.exported_node_ids.push_back(r.u64());
+    m.exported_node_ids   = r.u64_vec();
     if (r.u8() != 0) m.first_token = r.i32();
     m.prefill_ms = r.f64();
     return m;
@@ -153,10 +279,18 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     w.u64(m.prefill_instance_id);
     w.u64(m.prefill_epoch);
     w.u64(m.export_lease_id);
+    w.u64(m.namespace_id);
     w.tokens(m.prompt_tokens);
     w.u32(m.max_output_tokens);
     w.str(m.traceparent);
     w.u8(m.is_unified_direct ? 1U : 0U);
+    w.sampling(m.sampling);
+    w.constraint(m.constraint);
+    w.mm_tags(m.mm_tags);
+    w.str(m.reasoning_close);
+    w.str(m.continuation);
+    w.u64_vec(m.exported_node_ids);
+    w.u64(m.lora_id);
     return w.take();
 }
 
@@ -166,10 +300,18 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
     m.prefill_instance_id = r.u64();
     m.prefill_epoch       = r.u64();
     m.export_lease_id     = r.u64();
+    m.namespace_id        = r.u64();
     m.prompt_tokens       = r.tokens();
     m.max_output_tokens   = r.u32();
     m.traceparent         = r.str();
     m.is_unified_direct   = r.u8() != 0;
+    m.sampling            = r.sampling();
+    m.constraint          = r.constraint();
+    m.mm_tags             = r.mm_tags();
+    m.reasoning_close     = r.str();
+    m.continuation        = r.str();
+    m.exported_node_ids   = r.u64_vec();
+    m.lora_id             = r.u64();
     return m;
 }
 
@@ -239,6 +381,132 @@ std::vector<std::byte> encode_mux_release_lease(const MuxReleaseLease& m) {
 MuxReleaseLease decode_mux_release_lease(std::span<const std::byte> data) {
     BinReader r(data);
     return MuxReleaseLease{r.u64()};
+}
+
+std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
+    BinWriter w;
+    w.str(m.instance_id);
+    w.u64(m.numeric_instance_id);
+    w.u64(m.incarnation_epoch);
+    w.u8(static_cast<std::uint8_t>(m.role));
+    w.str(m.model_id);
+    w.h128(m.kv_abi_fingerprint);
+    w.u32(m.locality.node_id);
+    w.u32(m.locality.domain_id);
+    w.u32(m.locality.clique_id);
+    w.u32(m.locality.numa_node);
+    w.u32(m.coupled_ep_domain_id);
+    w.u32(m.block_tokens);
+    return w.take();
+}
+
+MuxHello decode_mux_hello(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxHello m;
+    m.instance_id          = r.str();
+    m.numeric_instance_id  = r.u64();
+    m.incarnation_epoch    = r.u64();
+    m.role                 = static_cast<ServingRole>(r.u8());
+    m.model_id             = r.str();
+    m.kv_abi_fingerprint   = r.h128();
+    m.locality.node_id     = r.u32();
+    m.locality.domain_id   = r.u32();
+    m.locality.clique_id   = r.u32();
+    m.locality.numa_node   = r.u32();
+    m.coupled_ep_domain_id = r.u32();
+    m.block_tokens         = r.u32();
+    return m;
+}
+
+std::vector<std::byte> encode_mux_telemetry(const MuxTelemetryDelta& m) {
+    const auto& t = m.telemetry;
+    BinWriter w;
+    w.u8(t.healthy ? 1U : 0U);
+    w.u8(t.draining ? 1U : 0U);
+    w.u32(t.active_requests);
+    w.u32(t.max_prefill_concurrency);
+    w.u64(t.queued_prefill_tokens);
+    w.u32(t.importing_count);
+    w.u32(t.max_concurrent_imports);
+    w.u64(t.importing_bytes);
+    w.u32(t.active_export_leases);
+    w.u32(t.max_export_leases);
+    w.u64(t.device_avail_bytes);
+    w.u64(t.host_avail_bytes);
+    w.u64(t.device_evictable_bytes);
+    w.f64(t.peak_kv_utilization);
+    w.f64(t.decode_step_ms);
+    w.u8(t.supports_sparse_demand ? 1U : 0U);
+    return w.take();
+}
+
+MuxTelemetryDelta decode_mux_telemetry(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxTelemetryDelta m;
+    auto& t                   = m.telemetry;
+    t.healthy                 = r.u8() != 0;
+    t.draining                = r.u8() != 0;
+    t.active_requests         = r.u32();
+    t.max_prefill_concurrency = r.u32();
+    t.queued_prefill_tokens   = r.u64();
+    t.importing_count         = r.u32();
+    t.max_concurrent_imports  = r.u32();
+    t.importing_bytes         = static_cast<std::size_t>(r.u64());
+    t.active_export_leases    = r.u32();
+    t.max_export_leases       = r.u32();
+    t.device_avail_bytes      = static_cast<std::size_t>(r.u64());
+    t.host_avail_bytes        = static_cast<std::size_t>(r.u64());
+    t.device_evictable_bytes  = static_cast<std::size_t>(r.u64());
+    t.peak_kv_utilization     = r.f64();
+    t.decode_step_ms          = r.f64();
+    t.supports_sparse_demand  = r.u8() != 0;
+    return m;
+}
+
+std::vector<std::byte> encode_mux_prefix_deltas(const MuxPrefixDeltaBatch& m) {
+    BinWriter w;
+    w.u8(m.overflowed ? 1U : 0U);
+    w.u32(static_cast<std::uint32_t>(m.deltas.size()));
+    for (const auto& d : m.deltas) {
+        w.u8(static_cast<std::uint8_t>(d.op));
+        w.u8(static_cast<std::uint8_t>(d.tier));
+        w.h128(d.key);
+        w.u64(d.seq_no);
+    }
+    return w.take();
+}
+
+MuxPrefixDeltaBatch decode_mux_prefix_deltas(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxPrefixDeltaBatch m;
+    m.overflowed          = r.u8() != 0;
+    const std::uint32_t n = r.u32();
+    r.require_array(n, 26);
+    m.deltas.reserve(n);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        context::PrefixDelta d;
+        d.op     = static_cast<context::PrefixDeltaOp>(r.u8());
+        d.tier   = static_cast<context::StorageTier>(r.u8());
+        d.key    = r.h128();
+        d.seq_no = r.u64();
+        m.deltas.push_back(d);
+    }
+    return m;
+}
+
+std::vector<std::byte> encode_mux_drain_notice(const MuxDrainNotice& m) {
+    BinWriter w;
+    w.u8(m.draining ? 1U : 0U);
+    w.str(m.reason);
+    return w.take();
+}
+
+MuxDrainNotice decode_mux_drain_notice(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxDrainNotice m;
+    m.draining = r.u8() != 0;
+    m.reason   = r.str();
+    return m;
 }
 
 } // namespace ninfer::serve

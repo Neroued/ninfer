@@ -24,16 +24,20 @@ struct RouterServerConfig {
     std::size_t frontend_queue_capacity     = 1024;
     std::uint32_t mux_connections_per_peer  = 2;
     std::uint32_t upstream_timeout_ms       = 5000;
+    std::uint32_t inter_token_timeout_ms    = 0; // 0 => inherit upstream_timeout_ms
+    std::uint32_t stream_write_timeout_ms   = 10000;
     std::uint32_t mux_heartbeat_interval_ms = 500;
     std::uint32_t mux_heartbeat_timeout_ms  = 2000;
+    std::uint32_t default_block_tokens      = 16;
     net::HttpServerConfig http{};
     router::ReplicaRouterConfig routing{};
 };
 
 // 100% pure-CPU cluster orchestrator (ninfer-router, zero GPU, zero src/media/):
-// - Terminates external OpenAI Chat/Completions/Responses & Anthropic Messages.
-// - Prepares tokens / PrefixKeys / mm_hash on isolated CPU Frontend pool.
-// - Routes via shared ReplicaRouter and drives DirectUnified or PD AfterImport over 12B MuxPool.
+// - Terminates external OpenAI Chat/Completions/Responses & Anthropic Messages asynchronously.
+// - Prepares tokens / PrefixKeys / mm_hash on isolated CPU Frontend pool without blocking on I/O.
+// - Routes via lock-free ReplicaRouter and drives DirectUnified or PD AfterImport over 12B MuxPool
+//   keyed by (session_id, stream_id) with offloaded non-blocking client delivery.
 class RouterRuntime {
 public:
     RouterRuntime(RouterServerConfig config, std::unique_ptr<frontend::TextFrontend> frontend);
@@ -50,6 +54,9 @@ public:
     // Registers and connects a worker instance over persistent 12B MuxPool.
     void register_worker(router::DiscoveredEndpoint ep, router::ReplicaTelemetry initial = {});
     bool remove_worker(std::string_view instance_id);
+
+    // Subscribes to a DiscoveryProvider and dynamically reconciles registered workers.
+    void attach_discovery(std::shared_ptr<router::DiscoveryProvider> provider);
 
     void set_ha_role(RouterHaRole role) noexcept;
     [[nodiscard]] RouterHaRole ha_role() const noexcept;

@@ -18,15 +18,19 @@ struct ServingConfig {
     std::uint64_t numeric_instance_id     = 1;
     std::uint64_t incarnation_epoch       = 1;
     std::string model_id                  = "default-model";
+    Locality locality{};
+    std::uint32_t coupled_ep_domain_id    = 0;
     std::uint32_t frontend_threads        = 2;
     std::size_t frontend_queue_capacity   = 1024;
     std::uint32_t stream_write_timeout_ms = 10000;
+    std::uint32_t telemetry_interval_ms   = 200;
     net::HttpServerConfig http{};
     engine::EngineConfig engine{};
 };
 
 // Complete single-binary inference server (ninfer-serve):
-// - Serves OpenAI Chat/Completions/Responses & Anthropic Messages directly over L4 EngineCore (0-hop).
+// - Serves OpenAI Chat/Completions/Responses & Anthropic Messages asynchronously over unified
+//   L4 EngineRuntime (0-hop, frontend_pool never blocks on generation).
 // - Simultaneously accepts same-port Upgrade: ninfer-mux connections from ninfer-router for
 //   PrefillOnly, DecodeOnly (strict AfterImport), and Unified cluster worker roles.
 class ServingRuntime {

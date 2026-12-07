@@ -1,5 +1,10 @@
 #pragma once
 
+#include "ninfer/context/store.h"
+#include "ninfer/hash.h"
+#include "ninfer/model/contract.h"
+#include "ninfer/router/replica_router.h"
+#include "ninfer/text/constraint.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -16,6 +21,14 @@ struct MuxPrefillRequest {
     std::uint64_t namespace_id      = 0;
     std::uint32_t max_output_tokens = 1;
     std::string traceparent;
+    model::SamplingConfig sampling{};
+    std::optional<OutputConstraint> constraint{};
+    std::vector<context::MultimodalTag> mm_tags{};
+    std::string reasoning_close;
+    std::string continuation;
+    std::uint64_t lora_id            = 0;
+    std::uint64_t decode_instance_id = 0;
+    std::uint64_t decode_epoch       = 1;
 };
 
 struct MuxPrefillManifest {
@@ -32,10 +45,18 @@ struct MuxDecodeRequest {
     std::uint64_t prefill_instance_id = 0;
     std::uint64_t prefill_epoch       = 0;
     std::uint64_t export_lease_id     = 0;
+    std::uint64_t namespace_id        = 0;
     std::vector<TokenId> prompt_tokens{};
     std::uint32_t max_output_tokens = 128;
     std::string traceparent;
     bool is_unified_direct = false;
+    model::SamplingConfig sampling{};
+    std::optional<OutputConstraint> constraint{};
+    std::vector<context::MultimodalTag> mm_tags{};
+    std::string reasoning_close;
+    std::string continuation;
+    std::vector<std::uint64_t> exported_node_ids{};
+    std::uint64_t lora_id = 0;
 };
 
 struct MuxTokenChunk {
@@ -63,6 +84,32 @@ struct MuxReleaseLease {
     std::uint64_t export_lease_id = 0;
 };
 
+struct MuxHello {
+    std::string instance_id;
+    std::uint64_t numeric_instance_id = 0;
+    std::uint64_t incarnation_epoch   = 1;
+    ServingRole role                  = ServingRole::Unified;
+    std::string model_id;
+    Hash128 kv_abi_fingerprint{};
+    Locality locality{};
+    std::uint32_t coupled_ep_domain_id = 0;
+    std::uint32_t block_tokens         = 16;
+};
+
+struct MuxTelemetryDelta {
+    router::ReplicaTelemetry telemetry{};
+};
+
+struct MuxPrefixDeltaBatch {
+    std::vector<context::PrefixDelta> deltas{};
+    bool overflowed = false;
+};
+
+struct MuxDrainNotice {
+    bool draining = true;
+    std::string reason;
+};
+
 [[nodiscard]] std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m);
 [[nodiscard]] MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data);
 
@@ -86,5 +133,17 @@ struct MuxReleaseLease {
 
 [[nodiscard]] std::vector<std::byte> encode_mux_release_lease(const MuxReleaseLease& m);
 [[nodiscard]] MuxReleaseLease decode_mux_release_lease(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_hello(const MuxHello& m);
+[[nodiscard]] MuxHello decode_mux_hello(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_telemetry(const MuxTelemetryDelta& m);
+[[nodiscard]] MuxTelemetryDelta decode_mux_telemetry(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_prefix_deltas(const MuxPrefixDeltaBatch& m);
+[[nodiscard]] MuxPrefixDeltaBatch decode_mux_prefix_deltas(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_drain_notice(const MuxDrainNotice& m);
+[[nodiscard]] MuxDrainNotice decode_mux_drain_notice(std::span<const std::byte> data);
 
 } // namespace ninfer::serve

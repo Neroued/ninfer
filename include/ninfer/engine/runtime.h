@@ -24,25 +24,34 @@ struct EngineRuntimeConfig {
 
 // Lock-free / snapshot-published health and telemetry state for /ready and /metrics.
 struct EngineRuntimeSnapshot {
-    bool running             = false;
-    bool healthy             = true;
-    bool paused              = false;
-    bool drained             = true;
-    ServingRole role         = ServingRole::Unified;
+    bool running                         = false;
+    bool healthy                         = true;
+    bool paused                          = false;
+    bool drained                         = true;
+    ServingRole role                     = ServingRole::Unified;
     std::optional<ServingRole> pending_role{};
     EngineStats engine_stats{};
     KvPressureSummary kv_pressure{};
     PdStats pd_stats{};
-    std::uint64_t snapshot_ns = 0;
+    std::uint64_t export_leases_released = 0;
+    std::uint64_t snapshot_ns            = 0;
 };
 
-using DeltaEventCallback = std::function<void(std::vector<RequestDeltaEvent>)>;
+struct ExportedPrefixLease {
+    std::uint64_t lease_id    = 0;
+    std::uint32_t replica_idx = 0;
+    std::vector<context::NodeId> node_ids;
+};
+
+using DeltaEventCallback  = std::function<void(std::vector<RequestDeltaEvent>)>;
+using PdImportedCallback  = std::function<void(model::RequestId)>;
+using PrefixDeltaCallback = std::function<void(std::vector<context::PrefixDelta>, bool overflowed)>;
 
 // Single authoritative thread-safe EngineRuntime:
 // - RT thread EXCLUSIVELY owns EngineCore, ContextStore(s), and PdCoordinator metadata (0 races).
 // - AsyncBackgroundPlane executes pure-value TransferCopy I/O off the RT thread.
 // - Command ingress uses mutex + condition_variable exact wakeup (zero blind sleep on arrival).
-// - /ready and /metrics read lock-free published EngineRuntimeSnapshot.
+// - /ready and /metrics read published EngineRuntimeSnapshot.
 class EngineRuntime {
 public:
     EngineRuntime(EngineRuntimeConfig config, model::ExecutionBackend& backend,
@@ -56,6 +65,8 @@ public:
 
     // Must be called before start() (or safely swaps callback under internal lock).
     void set_event_callback(DeltaEventCallback cb);
+    void set_pd_imported_callback(PdImportedCallback cb);
+    void set_prefix_delta_callback(PrefixDeltaCallback cb);
 
     void start();
     void stop();
@@ -72,6 +83,13 @@ public:
     [[nodiscard]] std::future<std::uint64_t>
     issue_export_lease(std::uint32_t replica_idx, context::PeerId decode_peer,
                        std::vector<context::NodeId> node_ids, std::uint64_t ttl_ns = 0);
+
+    // Non-blocking prefix match + export lease issuance across all local replicas.
+    void export_prefix_lease_async(std::uint64_t namespace_id, std::vector<TokenId> tokens,
+                                   std::vector<context::MultimodalTag> mm_tags,
+                                   context::PeerId decode_peer, std::uint64_t ttl_ns,
+                                   std::function<void(ExportedPrefixLease)> on_done);
+
     void release_export_lease(std::uint64_t lease_id, context::RetirementFence fence = {});
     void on_peer_disconnected(context::PeerId peer);
     void on_peer_quarantine_reclaimed(context::PeerId peer, context::RetirementFence fence = {});
@@ -86,6 +104,10 @@ public:
 
     // Zero-contention published snapshot for /ready, /metrics, and telemetry heartbeats.
     [[nodiscard]] EngineRuntimeSnapshot snapshot() const;
+
+    // Immutable metadata accessors (safe from any thread).
+    [[nodiscard]] const context::CompiledContextSchema& context_schema() const noexcept;
+    [[nodiscard]] std::uint32_t replica_count() const noexcept;
 
     // Thread-safe synchronous status query (executes on RT thread if running).
     [[nodiscard]] std::optional<RequestStatusView> request_status(model::RequestId id) const;

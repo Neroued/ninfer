@@ -173,4 +173,108 @@ TEST_CASE("ReplicaRouter joint cost honors Locality, importing_bytes queueing, w
     (void)p0;
 }
 
+TEST_CASE("ReplicaRouter scales beyond 256 slots (512+ instances), enforces strict contiguous prefix scoring, evictable KV, and lock-free concurrent routing") {
+    ReplicaRouterConfig cfg;
+    cfg.max_slots = 1024;
+    ReplicaRouter router(cfg);
+
+    ReplicaTelemetry base_tel;
+    base_tel.device_avail_bytes = 2ULL * 1024 * 1024 * 1024;
+    base_tel.decode_step_ms     = 8.0;
+
+    // 1. Register 520 instances (> 256 old hard cap!).
+    for (std::uint32_t i = 0; i < 260; ++i) {
+        (void)router.register_instance(
+            DiscoveredEndpoint{"p-" + std::to_string(i), 1, "127.0.0.1",
+                               static_cast<std::uint16_t>(10000 + i), ServingRole::PrefillOnly,
+                               "scale-m", {}, {i / 8, i / 8, 0, 0}, 0, ""},
+            base_tel);
+        (void)router.register_instance(
+            DiscoveredEndpoint{"d-" + std::to_string(i), 1, "127.0.0.1",
+                               static_cast<std::uint16_t>(20000 + i), ServingRole::DecodeOnly,
+                               "scale-m", {}, {i / 8, i / 8, 0, 0}, 0, ""},
+            base_tel);
+    }
+    const auto high_slot = router.slot_of("p-259");
+    REQUIRE(high_slot.has_value());
+    CHECK(*high_slot >= 256U);
+
+    // 2. Strict contiguous prefix scoring: slot 510 has block0+block1; slot 512 has ONLY block1!
+    const Hash128 b0{10, 100};
+    const Hash128 b1{20, 200};
+    const std::array<Hash128, 2> pkeys{b0, b1};
+    const auto p255_slot = *router.slot_of("p-255");
+    const auto p259_slot = *router.slot_of("p-259");
+    router.prefix_index().set_present(p255_slot, b0, StorageTier::Device);
+    router.prefix_index().set_present(p255_slot, b1, StorageTier::Device);
+    router.prefix_index().set_present(p259_slot, b1, StorageTier::Device); // Missing b0!
+
+    std::vector<std::uint32_t> dev(600, 0), host(600, 0);
+    router.prefix_index().score_prefix_keys(pkeys, dev, host);
+    CHECK(dev[p255_slot] == 2);
+    CHECK(dev[p259_slot] == 0); // Gap at block 0 zeroes subsequent block hits!
+
+    RouteRequest req;
+    req.model_id           = "scale-m";
+    req.prompt_tokens      = 128;
+    req.block_tokens       = 64;
+    req.bytes_per_kv_block = 1024 * 1024;
+    req.estimated_kv_bytes = 2ULL * 1024 * 1024;
+    req.prefix_keys        = pkeys;
+    const auto dec = router.route(req);
+    CHECK(dec.mode == RouteMode::DisaggregatedPd);
+    CHECK(dec.prefill_instance_id == "p-255");
+    CHECK(dec.prefill_cached_blocks == 2);
+
+    // 3. Concurrent lock-free readers + reservation churn + remove_instance (TSan torture!).
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int iter = 0; iter < 40; ++iter) {
+                const auto d = router.route(req);
+                if (d.mode == RouteMode::DisaggregatedPd) {
+                    router.reserve_prefill(d.prefill_slot, 64, b1);
+                    router.reserve_decode(d.decode_slot, 1024 * 1024, 1024 * 1024);
+                    router.observe_transfer(d.prefill_slot, d.decode_slot, 1024 * 1024, 1.0 + t);
+                    router.finish_decode_import(d.decode_slot, 1024 * 1024);
+                    router.release_decode(d.decode_slot, 1024 * 1024);
+                    router.release_prefill(d.prefill_slot, 64, b1);
+                }
+            }
+        });
+    }
+    CHECK(router.remove_instance("p-259"));
+    for (auto& th : workers) th.join();
+    CHECK_FALSE(router.slot_of("p-259").has_value());
+
+    // 4. device_evictable_bytes counts toward feasible KV & Prefill KV capacity gate rejects 0-KV Prefill.
+    ReplicaRouter r2;
+    ReplicaTelemetry zero_kv;
+    zero_kv.device_avail_bytes = 0;
+    zero_kv.device_evictable_bytes = 0;
+    (void)r2.register_instance(
+        DiscoveredEndpoint{"p-zero", 1, "127.0.0.1", 31000, ServingRole::PrefillOnly, "kv-m", {}, {}, 0, ""},
+        zero_kv);
+    ReplicaTelemetry evict_d;
+    evict_d.device_avail_bytes     = 100ULL * 1024 * 1024;
+    evict_d.device_evictable_bytes = 600ULL * 1024 * 1024; // Total usable 700 MiB!
+    (void)r2.register_instance(
+        DiscoveredEndpoint{"d-evict", 1, "127.0.0.1", 31001, ServingRole::DecodeOnly, "kv-m", {}, {}, 0, ""},
+        evict_d);
+
+    RouteRequest kv_req;
+    kv_req.model_id           = "kv-m";
+    kv_req.prompt_tokens      = 512;
+    kv_req.estimated_kv_bytes = 500ULL * 1024 * 1024;
+    // Prefill has 0 usable KV -> rejected!
+    CHECK(r2.route(kv_req).mode == RouteMode::Rejected);
+
+    // Give Prefill evictable KV -> now both Prefill and Decode pass via device_evictable_bytes!
+    zero_kv.device_evictable_bytes = 600ULL * 1024 * 1024;
+    r2.update_telemetry("p-zero", zero_kv);
+    const auto kv_dec = r2.route(kv_req);
+    CHECK(kv_dec.mode == RouteMode::DisaggregatedPd);
+    CHECK(kv_dec.decode_instance_id == "d-evict");
+}
+
 } // namespace

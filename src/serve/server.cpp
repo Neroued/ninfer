@@ -1,10 +1,13 @@
 #include "ninfer/serve/server.h"
 
+#include "ninfer/core/log.h"
 #include "ninfer/core/task_pool.h"
+#include "ninfer/engine/runtime.h"
 #include "ninfer/error.h"
 #include "ninfer/json/json.h"
 #include "ninfer/net/mux.h"
 #include "ninfer/protocol/codec.h"
+#include "ninfer/protocol/sse_emitter.h"
 #include "ninfer/serve/mux_wire.h"
 
 #include <algorithm>
@@ -19,15 +22,15 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace ninfer::serve {
 namespace {
 
 std::uint64_t steady_now_ns() noexcept {
-    return static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
 }
 
 std::string finish_reason_str(engine::FinishReason r) {
@@ -41,6 +44,35 @@ std::string finish_reason_str(engine::FinishReason r) {
     }
     return "stop";
 }
+
+model::SamplingConfig to_sampling_config(const protocol::SamplingParams& p) {
+    model::SamplingConfig s;
+    s.temperature        = p.temperature;
+    s.top_k              = p.top_k;
+    s.top_p              = p.top_p;
+    s.min_p              = p.min_p;
+    s.presence_penalty   = p.presence_penalty;
+    s.frequency_penalty  = p.frequency_penalty;
+    s.repetition_penalty = p.repetition_penalty;
+    s.seed               = p.seed.has_value() ? static_cast<std::uint64_t>(*p.seed) : 0ULL;
+    s.ignore_eos         = p.ignore_eos;
+    s.min_tokens         = p.min_tokens;
+    s.return_logprobs    = p.return_logprobs;
+    s.top_logprobs       = p.top_logprobs;
+    return s;
+}
+
+struct MuxStreamKey {
+    std::uint64_t session_id = 0;
+    std::uint32_t stream_id  = 0;
+    bool operator==(const MuxStreamKey&) const noexcept = default;
+};
+
+struct MuxStreamKeyHash {
+    std::size_t operator()(const MuxStreamKey& k) const noexcept {
+        return static_cast<std::size_t>((k.session_id * 0x9E3779B97F4A7C15ULL) ^ k.stream_id);
+    }
+};
 
 // Default CPU loopback TransferSubmitter (Stage II binds real DMA / IXLink / RDMA).
 class LoopbackTransferSubmitter final : public engine::TransferSubmitter {
@@ -69,48 +101,84 @@ private:
 } // namespace
 
 struct ServingRuntime::Impl {
-    struct EngineSubmission {
-        engine::RequestSpec spec;
-        std::function<void(const engine::RequestDeltaEvent&)> on_delta;
-    };
-
-    struct PendingImportSpec {
-        std::shared_ptr<net::MuxSession> sess;
-        std::uint64_t sess_key = 0;
-        std::uint32_t sid      = 0;
-        context::PeerId prefill_peer{};
-        std::uint64_t export_lease_id = 0;
-        EngineSubmission sub;
-    };
-
-    struct PendingEngineCmd {
-        enum class Kind : std::uint8_t {
-            Submit,
-            Cancel,
-            SwitchRole,
-            Refit,
-            ReleaseExportLease,
-            DisconnectPeer,
-            StartImport,
-        };
-        Kind kind               = Kind::Submit;
+    // Direct HTTP session driven strictly on delivery_thread (zero blocking of frontend/RT threads).
+    struct DirectRequestSession {
         model::RequestId req_id = 0;
-        EngineSubmission sub;
-        PendingImportSpec import_spec;
-        ninfer::ServingRole role = ninfer::ServingRole::Unified;
-        std::uint64_t epoch      = 0;
-        std::uint64_t lease_id   = 0;
-        context::PeerId peer{};
-        PendingEngineCmd() = default;
-        PendingEngineCmd(PendingEngineCmd&&) noexcept = default;
-        PendingEngineCmd& operator=(PendingEngineCmd&&) noexcept = default;
+        protocol::CanonicalRequest creq;
+        std::string resp_id;
+        std::int64_t created_ts      = 0;
+        std::uint32_t prompt_tokens  = 0;
+        std::uint32_t completion_toks = 0;
+        std::shared_ptr<net::ResponseStream> stream;
+        std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
+        protocol::SseStreamEmitter emitter;
+        std::vector<net::HttpHeader> thdrs;
+        std::deque<std::string> pending_writes;
+        std::size_t pending_bytes          = 0;
+        std::uint64_t backpressure_since_ns = 0;
+        bool headers_written               = false;
+        bool finish_pending                = false;
+        bool engine_done                   = false;
+
+        DirectRequestSession(model::RequestId id, protocol::CanonicalRequest req, std::string rid,
+                             std::int64_t ts, std::uint32_t pt,
+                             std::shared_ptr<net::ResponseStream> st,
+                             std::unique_ptr<frontend::StreamingOutputDecoder> dec,
+                             std::vector<net::HttpHeader> hdrs)
+            : req_id(id),
+              creq(std::move(req)),
+              resp_id(std::move(rid)),
+              created_ts(ts),
+              prompt_tokens(pt),
+              stream(std::move(st)),
+              decoder(std::move(dec)),
+              emitter(creq.api, resp_id, creq.model, created_ts, creq.include_usage),
+              thdrs(std::move(hdrs)) {}
+    };
+
+    // Mux worker request session driven strictly on delivery_thread.
+    struct MuxRequestSession {
+        enum class Mode : std::uint8_t { Prefill, Decode, Unified };
+        Mode mode               = Mode::Unified;
+        model::RequestId req_id = 0;
+        std::uint64_t sess_id   = 0;
+        std::uint32_t stream_id = 0;
+        std::shared_ptr<net::MuxSession> sess;
+        std::uint64_t namespace_id = 0;
+        std::vector<TokenId> prompt_tokens;
+        std::vector<context::MultimodalTag> mm_tags;
+        context::PeerId decode_peer{};
+        std::chrono::steady_clock::time_point started_at;
+        std::optional<TokenId> first_token{};
+        std::uint32_t completion_toks = 0;
+    };
+
+    struct DeliveryItem {
+        enum class Kind : std::uint8_t {
+            RegisterDirect,
+            RegisterMux,
+            EngineDeltas,
+            PdImported,
+            Writable,
+            ClientCancel,
+            MuxSessionClosed,
+            PrefixDeltas,
+            BroadcastDrain,
+        };
+        Kind kind               = Kind::Writable;
+        model::RequestId req_id = 0;
+        std::uint64_t sess_id   = 0;
+        std::shared_ptr<DirectRequestSession> direct_sess;
+        std::shared_ptr<MuxRequestSession> mux_sess;
+        std::vector<engine::RequestDeltaEvent> deltas;
+        std::vector<context::PrefixDelta> prefix_deltas;
+        bool prefix_overflowed = false;
     };
 
     ServingConfig config;
-    engine::EngineCore engine;
-    std::unique_ptr<frontend::TextFrontend> frontend;
     std::unique_ptr<LoopbackTransferSubmitter> default_transfer;
-    engine::PdCoordinator pd;
+    engine::EngineRuntime engine_rt;
+    std::unique_ptr<frontend::TextFrontend> frontend;
     protocol::InMemoryResponseStore response_store;
     TaskPool frontend_pool;
     std::unique_ptr<net::HttpServer> http;
@@ -118,44 +186,74 @@ struct ServingRuntime::Impl {
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> draining{false};
     std::atomic<std::uint64_t> next_req_id{1};
+    std::atomic<std::uint64_t> next_resp_id{1};
     std::atomic<std::uint64_t> requests_total{0};
     std::atomic<std::uint64_t> requests_active{0};
     std::atomic<std::uint64_t> tokens_generated{0};
     std::atomic<std::uint64_t> disconnect_rx{0};
-    std::atomic<std::uint64_t> leases_released{0};
-    std::thread engine_thread;
 
-    // Cross-thread snapshot cache refreshed strictly by engine_thread.
-    mutable std::mutex stats_mu;
-    engine::EngineStats cached_engine_stats{};
-    engine::PdStats cached_pd_stats{};
-    double cached_peak_kv_util = 0.0;
+    mutable std::mutex trace_mu;
     std::string last_traceparent;
 
-    std::mutex cmd_mu;
-    std::deque<PendingEngineCmd> cmd_queue;
-    std::unordered_map<model::RequestId, std::function<void(const engine::RequestDeltaEvent&)>>
-        active_callbacks;
-    std::unordered_map<model::RequestId, PendingImportSpec> pending_imports;
+    // Connected router Mux sessions (guarded by mux_mu).
+    mutable std::mutex mux_mu;
+    std::unordered_map<std::uint64_t, std::shared_ptr<net::MuxSession>> mux_sessions;
+    std::unordered_map<MuxStreamKey, model::RequestId, MuxStreamKeyHash> mux_stream_to_req;
 
-    std::mutex mux_mu;
-    std::vector<std::shared_ptr<net::MuxSession>> mux_sessions;
-    std::unordered_map<std::uint64_t, model::RequestId> mux_stream_to_req;
+    // Delivery queue & dedicated delivery thread (strict single-owner of Direct & Mux sessions!).
+    std::mutex delivery_mu;
+    std::condition_variable delivery_cv;
+    std::deque<DeliveryItem> delivery_queue;
+    std::thread delivery_thread;
+
+    // Owned exclusively by delivery_thread!
+    std::unordered_map<model::RequestId, std::shared_ptr<DirectRequestSession>> direct_sessions;
+    std::unordered_map<model::RequestId, std::shared_ptr<MuxRequestSession>> mux_requests;
+    std::uint64_t last_telemetry_push_ns = 0;
+
+    static engine::EngineRuntimeConfig make_rt_config(const ServingConfig& cfg) {
+        engine::EngineRuntimeConfig rc;
+        rc.engine    = cfg.engine;
+        rc.idle_wait = std::chrono::microseconds{200};
+        return rc;
+    }
 
     Impl(ServingConfig cfg, model::ExecutionBackend& backend,
          std::unique_ptr<frontend::TextFrontend> fe, text::GrammarCompiler* gc,
          engine::TransferSubmitter* transfer)
         : config(std::move(cfg)),
-          engine(config.engine, backend, gc),
-          frontend(std::move(fe)),
           default_transfer(transfer ? nullptr : std::make_unique<LoopbackTransferSubmitter>()),
-          pd(transfer ? transfer : default_transfer.get()),
+          engine_rt(make_rt_config(config), backend, gc,
+                    transfer ? transfer : default_transfer.get()),
+          frontend(std::move(fe)),
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
                                         std::max<std::size_t>(16, config.frontend_queue_capacity),
-                                        {}, {}}) {
-        cached_engine_stats = engine.stats();
-        cached_pd_stats     = pd.stats();
-        http                = std::make_unique<net::HttpServer>(
+                                        {},
+                                        {}}) {
+        engine_rt.set_event_callback([this](std::vector<engine::RequestDeltaEvent> evs) {
+            if (evs.empty()) return;
+            DeliveryItem item;
+            item.kind   = DeliveryItem::Kind::EngineDeltas;
+            item.deltas = std::move(evs);
+            push_delivery(std::move(item));
+        });
+        engine_rt.set_pd_imported_callback([this](model::RequestId rid) {
+            DeliveryItem item;
+            item.kind   = DeliveryItem::Kind::PdImported;
+            item.req_id = rid;
+            push_delivery(std::move(item));
+        });
+        engine_rt.set_prefix_delta_callback(
+            [this](std::vector<context::PrefixDelta> deltas, bool overflowed) {
+                if (deltas.empty() && !overflowed) return;
+                DeliveryItem item;
+                item.kind              = DeliveryItem::Kind::PrefixDeltas;
+                item.prefix_deltas     = std::move(deltas);
+                item.prefix_overflowed = overflowed;
+                push_delivery(std::move(item));
+            });
+
+        http = std::make_unique<net::HttpServer>(
             config.http,
             [this](net::HttpRequest req, std::shared_ptr<net::ResponseStream> stream) {
                 handle_http(std::move(req), std::move(stream));
@@ -163,147 +261,420 @@ struct ServingRuntime::Impl {
             [this](std::shared_ptr<net::MuxSession> sess) { handle_mux_upgrade(std::move(sess)); });
     }
 
-    void enqueue_cmd(PendingEngineCmd cmd) {
-        std::lock_guard lk(cmd_mu);
-        cmd_queue.push_back(std::move(cmd));
-    }
-
-    model::RequestId submit_async(engine::RequestSpec spec,
-                                  std::function<void(const engine::RequestDeltaEvent&)> on_delta) {
-        const model::RequestId id = next_req_id.fetch_add(1, std::memory_order_relaxed);
-        spec.request_id           = id;
-        PendingEngineCmd cmd;
-        cmd.kind         = PendingEngineCmd::Kind::Submit;
-        cmd.req_id       = id;
-        cmd.sub.spec     = std::move(spec);
-        cmd.sub.on_delta = std::move(on_delta);
-        enqueue_cmd(std::move(cmd));
-        return id;
-    }
-
-    void cancel_async(model::RequestId id) {
-        std::lock_guard lk(cmd_mu);
-        auto& cmd  = cmd_queue.emplace_back();
-        cmd.kind   = PendingEngineCmd::Kind::Cancel;
-        cmd.req_id = id;
-    }
-
-    void submit_on_engine_thread(model::RequestId id, EngineSubmission sub) {
-        try {
-            active_callbacks[id] = std::move(sub.on_delta);
-            (void)engine.submit(std::move(sub.spec));
-        } catch (const std::exception& e) {
-            auto cb = std::move(active_callbacks[id]);
-            active_callbacks.erase(id);
-            if (cb) {
-                engine::RequestDeltaEvent err;
-                err.request_id    = id;
-                err.finished      = true;
-                err.finish_reason = engine::FinishReason::Error;
-                err.error         = e.what();
-                cb(err);
-            }
+    void push_delivery(DeliveryItem item) {
+        {
+            std::lock_guard lk(delivery_mu);
+            delivery_queue.push_back(std::move(item));
         }
+        delivery_cv.notify_one();
     }
-
-    void refresh_cached_stats() {
-        const auto es = engine.stats();
-        const auto ps = pd.stats();
-        const auto kv = engine.kv_pressure();
-        std::lock_guard lk(stats_mu);
-        cached_engine_stats = es;
-        cached_pd_stats     = ps;
-        cached_peak_kv_util = kv.peak_utilization;
-    }
-
-    void engine_loop() {
-        while (!stop_flag.load(std::memory_order_acquire)) {
-            std::deque<PendingEngineCmd> batch;
-            {
-                std::lock_guard lk(cmd_mu);
-                batch.swap(cmd_queue);
-            }
-            const std::uint64_t now = steady_now_ns();
-            for (auto& cmd : batch) {
-                switch (cmd.kind) {
-                case PendingEngineCmd::Kind::Submit:
-                    submit_on_engine_thread(cmd.req_id, std::move(cmd.sub));
-                    break;
-                case PendingEngineCmd::Kind::Cancel:
-                    pending_imports.erase(cmd.req_id);
-                    (void)engine.cancel(cmd.req_id);
-                    break;
-                case PendingEngineCmd::Kind::SwitchRole:
-                    engine.request_role_switch(cmd.role);
-                    break;
-                case PendingEngineCmd::Kind::Refit:
-                    engine.pause_drain();
-                    while (!engine.is_drained() && !stop_flag.load(std::memory_order_acquire)) {
-                        (void)engine.tick(steady_now_ns());
-                    }
-                    if (engine.is_drained()) {
-                        engine.refit_weights(cmd.epoch);
-                        engine.resume();
-                    }
-                    break;
-                case PendingEngineCmd::Kind::ReleaseExportLease:
-                    if (pd.release_export_lease(engine.context_store(0), cmd.lease_id)) {
-                        leases_released.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    break;
-                case PendingEngineCmd::Kind::DisconnectPeer:
-                    (void)pd.on_peer_disconnected(engine.context_store(0), cmd.peer);
-                    break;
-                case PendingEngineCmd::Kind::StartImport: {
-                    auto spec       = std::move(cmd.import_spec);
-                    const auto rid  = cmd.req_id;
-                    (void)pd.start_import(rid, spec.prefill_peer, spec.export_lease_id, {}, now);
-                    pending_imports.emplace(rid, std::move(spec));
-                    break;
-                }
-                }
-            }
-
-            // Strict AfterImport progression on single engine_thread (zero PdCoordinator data race).
-            pd.tick_imports(now);
-            for (model::RequestId imported_rid : pd.poll_imported_requests()) {
-                auto it = pending_imports.find(imported_rid);
-                if (it == pending_imports.end()) continue;
-                auto spec = std::move(it->second);
-                pending_imports.erase(it);
-                if (spec.sess) {
-                    (void)spec.sess->send_frame(spec.sid, net::MuxTag::Imported, {});
-                }
-                submit_on_engine_thread(imported_rid, std::move(spec.sub));
-            }
-
-            const bool progressed = engine.tick(now);
-            (void)pd.expire_export_leases(engine.context_store(0), now);
-
-            for (const auto& ev : engine.poll_events()) {
-                tokens_generated.fetch_add(ev.new_tokens.size(), std::memory_order_relaxed);
-                auto it = active_callbacks.find(ev.request_id);
-                if (it != active_callbacks.end()) {
-                    auto cb = it->second;
-                    if (ev.finished) active_callbacks.erase(it);
-                    if (cb) cb(ev);
-                }
-            }
-
-            refresh_cached_stats();
-
-            if (!progressed && batch.empty()) {
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
-            }
-        }
-    }
-
-    // ---------- External HTTP/1.1 handling ----------
 
     static std::vector<net::HttpHeader> trace_headers(const net::HttpRequest& req) {
         (void)req;
         return {};
     }
+
+    router::ReplicaTelemetry build_telemetry_from_snapshot(const engine::EngineRuntimeSnapshot& snap) const {
+        router::ReplicaTelemetry tel;
+        tel.healthy                 = snap.healthy && !draining.load(std::memory_order_acquire);
+        tel.draining                = draining.load(std::memory_order_acquire);
+        tel.active_requests         = static_cast<std::uint32_t>(requests_active.load(std::memory_order_relaxed));
+        tel.active_export_leases    = static_cast<std::uint32_t>(snap.pd_stats.active_export_leases);
+        tel.device_avail_bytes      = snap.kv_pressure.total_avail_bytes;
+        tel.device_evictable_bytes  = snap.kv_pressure.total_evictable_bytes;
+        tel.peak_kv_utilization     = snap.kv_pressure.peak_utilization;
+        tel.decode_step_ms          = 5.0;
+        return tel;
+    }
+
+    MuxHello build_hello() const {
+        MuxHello h;
+        h.instance_id          = config.instance_id;
+        h.numeric_instance_id  = config.numeric_instance_id;
+        h.incarnation_epoch    = config.incarnation_epoch;
+        h.role                 = engine_rt.snapshot().role;
+        h.model_id             = config.model_id;
+        h.kv_abi_fingerprint   = engine_rt.context_schema().kv_abi_fingerprint;
+        h.locality             = config.locality;
+        h.coupled_ep_domain_id = config.coupled_ep_domain_id;
+        h.block_tokens         = engine_rt.context_schema().block_tokens;
+        return h;
+    }
+
+    void broadcast_mux_control(net::MuxTag tag, std::span<const std::byte> payload) {
+        std::vector<std::shared_ptr<net::MuxSession>> targets;
+        {
+            std::lock_guard lk(mux_mu);
+            targets.reserve(mux_sessions.size());
+            for (const auto& [id, s] : mux_sessions) {
+                (void)id;
+                if (s && s->alive()) targets.push_back(s);
+            }
+        }
+        for (auto& s : targets) {
+            (void)s->send_frame(0, tag, payload);
+        }
+    }
+
+    // ---------- Delivery Thread (non-blocking HTTP SSE + Mux egress) ----------
+
+    void finish_direct_session(model::RequestId rid) {
+        if (direct_sessions.erase(rid) > 0) {
+            requests_active.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+
+    void flush_direct_session(const std::shared_ptr<DirectRequestSession>& sess,
+                              std::uint64_t now_ns) {
+        if (sess->stream->is_cancelled()) {
+            sess->pending_writes.clear();
+            sess->pending_bytes = 0;
+            if (!sess->engine_done) engine_rt.cancel(sess->req_id);
+            finish_direct_session(sess->req_id);
+            return;
+        }
+        while (!sess->pending_writes.empty()) {
+            std::string chunk = sess->pending_writes.front();
+            const auto st     = sess->stream->try_write_chunk(std::move(chunk));
+            if (st == net::WriteStatus::Ok) {
+                sess->pending_bytes -= sess->pending_writes.front().size();
+                sess->pending_writes.pop_front();
+                sess->backpressure_since_ns = 0;
+            } else if (st == net::WriteStatus::Backpressured) {
+                if (sess->backpressure_since_ns == 0) sess->backpressure_since_ns = now_ns;
+                return;
+            } else {
+                // Closed
+                sess->pending_writes.clear();
+                sess->pending_bytes = 0;
+                if (!sess->engine_done) engine_rt.cancel(sess->req_id);
+                finish_direct_session(sess->req_id);
+                return;
+            }
+        }
+        if (sess->finish_pending && sess->pending_writes.empty()) {
+            sess->stream->finish();
+            finish_direct_session(sess->req_id);
+        }
+    }
+
+    void enqueue_sse_bytes(const std::shared_ptr<DirectRequestSession>& sess, std::string data) {
+        if (data.empty()) return;
+        sess->pending_bytes += data.size();
+        sess->pending_writes.push_back(std::move(data));
+    }
+
+    void handle_direct_delta(const std::shared_ptr<DirectRequestSession>& sess,
+                             const engine::RequestDeltaEvent& ev, std::uint64_t now_ns) {
+        if (sess->stream->is_cancelled()) {
+            if (!ev.finished) engine_rt.cancel(sess->req_id);
+            finish_direct_session(sess->req_id);
+            return;
+        }
+
+        if (!ev.new_tokens.empty()) {
+            sess->completion_toks += static_cast<std::uint32_t>(ev.new_tokens.size());
+            const auto deltas = sess->decoder->feed_tokens(ev.new_tokens);
+            if (sess->creq.stream) {
+                if (!sess->headers_written) {
+                    sess->headers_written = true;
+                    sess->stream->write_headers(200, "text/event-stream", sess->thdrs);
+                    std::string start_buf;
+                    sess->emitter.emit_start(start_buf, sess->prompt_tokens);
+                    enqueue_sse_bytes(sess, std::move(start_buf));
+                }
+                for (const auto& d : deltas) {
+                    std::string chunk;
+                    sess->emitter.emit_delta(chunk, d);
+                    enqueue_sse_bytes(sess, std::move(chunk));
+                }
+                flush_direct_session(sess, now_ns);
+                if (direct_sessions.find(sess->req_id) == direct_sessions.end()) return;
+            }
+            if (sess->decoder->stopped_by_stop_string() && !ev.finished) {
+                engine_rt.cancel(sess->req_id);
+            }
+        }
+
+        if (!ev.finished) return;
+        sess->engine_done = true;
+
+        // Error finish MUST return HTTP 500 (never 200)!
+        if (ev.finish_reason == engine::FinishReason::Error) {
+            if (!sess->headers_written) {
+                sess->stream->send_response(net::HttpResponse{
+                    500, "application/json", sess->thdrs,
+                    protocol::encode_error_json(500, "engine_error",
+                                                ev.error.empty() ? "engine execution error"
+                                                                 : ev.error)});
+            } else {
+                sess->stream->abort();
+            }
+            finish_direct_session(sess->req_id);
+            return;
+        }
+
+        const auto tail = sess->decoder->finish();
+        if (sess->creq.stream && !sess->stream->is_cancelled()) {
+            if (!sess->headers_written) {
+                sess->headers_written = true;
+                sess->stream->write_headers(200, "text/event-stream", sess->thdrs);
+                std::string start_buf;
+                sess->emitter.emit_start(start_buf, sess->prompt_tokens);
+                enqueue_sse_bytes(sess, std::move(start_buf));
+            }
+            for (const auto& d : tail) {
+                std::string chunk;
+                sess->emitter.emit_delta(chunk, d);
+                enqueue_sse_bytes(sess, std::move(chunk));
+            }
+        }
+
+        protocol::CanonicalCompletion comp;
+        comp.response_id   = sess->resp_id;
+        comp.model         = sess->creq.model;
+        comp.created_ts    = sess->created_ts;
+        comp.content       = sess->decoder->accumulated_content();
+        comp.reasoning     = sess->decoder->accumulated_reasoning();
+        comp.tool_calls    = sess->decoder->completed_tool_calls();
+        comp.finish_reason = sess->decoder->stopped_by_stop_string()
+                                 ? "stop"
+                                 : finish_reason_str(ev.finish_reason);
+        if (sess->decoder->stopped_by_stop_string()) {
+            comp.stop_sequence = sess->decoder->matched_stop_string();
+        }
+        comp.usage = {sess->prompt_tokens, sess->completion_toks, 0, 0};
+
+        if (sess->creq.api == protocol::ApiFormat::OpenAiResponses && sess->creq.store_response) {
+            protocol::StoredResponseRecord rec;
+            rec.response_id          = sess->resp_id;
+            rec.model                = sess->creq.model;
+            rec.compact_json_utf8    = protocol::encode_openai_responses_response(comp);
+            rec.conversation_history = sess->creq.messages;
+            rec.conversation_history.push_back(
+                protocol::ChatMessage{"assistant", comp.content, {}, {}, {}, comp.tool_calls});
+            response_store.put(std::move(rec));
+        }
+
+        if (sess->creq.stream) {
+            std::string fin_buf;
+            sess->emitter.emit_finish(fin_buf, comp);
+            enqueue_sse_bytes(sess, std::move(fin_buf));
+            sess->finish_pending = true;
+            flush_direct_session(sess, now_ns);
+            return;
+        }
+
+        sess->stream->send_response(net::HttpResponse{
+            200, "application/json", sess->thdrs,
+            protocol::encode_completion_response(sess->creq.api, comp)});
+        finish_direct_session(sess->req_id);
+    }
+
+    void erase_mux_tracking(const MuxRequestSession& ms) {
+        std::lock_guard lk(mux_mu);
+        mux_stream_to_req.erase(MuxStreamKey{ms.sess_id, ms.stream_id});
+    }
+
+    void handle_mux_delta(const std::shared_ptr<MuxRequestSession>& ms,
+                          const engine::RequestDeltaEvent& ev) {
+        if (ms->mode == MuxRequestSession::Mode::Prefill) {
+            if (!ev.new_tokens.empty() && !ms->first_token.has_value()) {
+                ms->first_token = ev.new_tokens.front();
+            }
+            if (!ev.finished) return;
+            erase_mux_tracking(*ms);
+            mux_requests.erase(ms->req_id);
+
+            if (ev.finish_reason == engine::FinishReason::Error) {
+                (void)ms->sess->send_frame(
+                    ms->stream_id, net::MuxTag::Error,
+                    encode_mux_error(MuxErrorPayload{500, "prefill_error", ev.error}),
+                    net::kMuxFlagEndStream | net::kMuxFlagError);
+                return;
+            }
+            if (ev.finish_reason == engine::FinishReason::Cancelled) {
+                return;
+            }
+
+            // Issue L3 ExportLease asynchronously on RT thread across real local replica(s).
+            const context::PeerId target_decode_peer =
+                ms->decode_peer.instance_id != 0
+                    ? ms->decode_peer
+                    : context::PeerId{config.numeric_instance_id + 1000, 1};
+            engine_rt.export_prefix_lease_async(
+                ms->namespace_id, ms->prompt_tokens, ms->mm_tags, target_decode_peer,
+                30'000'000'000ULL,
+                [this, sess = ms->sess, sid = ms->stream_id, t0 = ms->started_at,
+                 ft = ms->first_token](engine::ExportedPrefixLease lease) {
+                    MuxPrefillManifest mf;
+                    mf.export_lease_id     = lease.lease_id;
+                    mf.expires_in_ms       = 30000;
+                    mf.prefill_instance_id = config.numeric_instance_id;
+                    mf.prefill_epoch       = config.incarnation_epoch;
+                    mf.exported_node_ids   = std::move(lease.node_ids);
+                    mf.first_token         = ft;
+                    mf.prefill_ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+                    (void)sess->send_frame(sid, net::MuxTag::PrefillManifest,
+                                           encode_mux_prefill_manifest(mf),
+                                           net::kMuxFlagEndStream);
+                });
+            return;
+        }
+
+        // Decode or Unified mode over Mux.
+        if (!ev.new_tokens.empty()) {
+            ms->completion_toks += static_cast<std::uint32_t>(ev.new_tokens.size());
+            (void)ms->sess->send_frame(ms->stream_id, net::MuxTag::TokenChunk,
+                                       encode_mux_token_chunk(MuxTokenChunk{ev.new_tokens}));
+        }
+        if (!ev.finished) return;
+        erase_mux_tracking(*ms);
+        mux_requests.erase(ms->req_id);
+
+        if (ev.finish_reason == engine::FinishReason::Error) {
+            (void)ms->sess->send_frame(
+                ms->stream_id, net::MuxTag::Error,
+                encode_mux_error(MuxErrorPayload{500, "decode_error", ev.error}),
+                net::kMuxFlagEndStream | net::kMuxFlagError);
+        } else {
+            (void)ms->sess->send_frame(
+                ms->stream_id, net::MuxTag::StreamEnd,
+                encode_mux_stream_end(MuxStreamEnd{
+                    finish_reason_str(ev.finish_reason),
+                    static_cast<std::uint32_t>(ms->prompt_tokens.size()), ms->completion_toks}),
+                net::kMuxFlagEndStream);
+        }
+    }
+
+    void delivery_loop() {
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            std::deque<DeliveryItem> batch;
+            {
+                std::unique_lock lk(delivery_mu);
+                delivery_cv.wait_for(lk, std::chrono::milliseconds(20), [this]() {
+                    return stop_flag.load(std::memory_order_acquire) || !delivery_queue.empty();
+                });
+                batch.swap(delivery_queue);
+            }
+            if (stop_flag.load(std::memory_order_acquire)) break;
+
+            const std::uint64_t now_ns = steady_now_ns();
+            for (auto& item : batch) {
+                switch (item.kind) {
+                case DeliveryItem::Kind::RegisterDirect:
+                    if (item.direct_sess) {
+                        direct_sessions.emplace(item.req_id, std::move(item.direct_sess));
+                    }
+                    break;
+                case DeliveryItem::Kind::RegisterMux:
+                    if (item.mux_sess) {
+                        mux_requests.emplace(item.req_id, std::move(item.mux_sess));
+                    }
+                    break;
+                case DeliveryItem::Kind::EngineDeltas:
+                    for (const auto& ev : item.deltas) {
+                        tokens_generated.fetch_add(ev.new_tokens.size(), std::memory_order_relaxed);
+                        if (auto dit = direct_sessions.find(ev.request_id);
+                            dit != direct_sessions.end()) {
+                            auto sess = dit->second;
+                            handle_direct_delta(sess, ev, now_ns);
+                        } else if (auto mit = mux_requests.find(ev.request_id);
+                                   mit != mux_requests.end()) {
+                            auto ms = mit->second;
+                            handle_mux_delta(ms, ev);
+                        }
+                    }
+                    break;
+                case DeliveryItem::Kind::PdImported:
+                    if (auto mit = mux_requests.find(item.req_id); mit != mux_requests.end()) {
+                        (void)mit->second->sess->send_frame(mit->second->stream_id,
+                                                            net::MuxTag::Imported, {});
+                    }
+                    break;
+                case DeliveryItem::Kind::Writable:
+                    if (auto dit = direct_sessions.find(item.req_id);
+                        dit != direct_sessions.end()) {
+                        auto sess = dit->second;
+                        flush_direct_session(sess, now_ns);
+                    }
+                    break;
+                case DeliveryItem::Kind::ClientCancel:
+                    if (auto dit = direct_sessions.find(item.req_id);
+                        dit != direct_sessions.end()) {
+                        finish_direct_session(item.req_id);
+                    }
+                    break;
+                case DeliveryItem::Kind::MuxSessionClosed: {
+                    std::vector<model::RequestId> orphan_ids;
+                    for (const auto& [rid, ms] : mux_requests) {
+                        if (ms->sess_id == item.sess_id) orphan_ids.push_back(rid);
+                    }
+                    for (model::RequestId rid : orphan_ids) {
+                        engine_rt.cancel(rid);
+                        mux_requests.erase(rid);
+                    }
+                    break;
+                }
+                case DeliveryItem::Kind::PrefixDeltas: {
+                    const auto wire = encode_mux_prefix_deltas(
+                        MuxPrefixDeltaBatch{std::move(item.prefix_deltas), item.prefix_overflowed});
+                    broadcast_mux_control(net::MuxTag::PrefixDelta, wire);
+                    break;
+                }
+                case DeliveryItem::Kind::BroadcastDrain: {
+                    const auto wire = encode_mux_drain_notice(MuxDrainNotice{true, "draining"});
+                    broadcast_mux_control(net::MuxTag::DrainNotice, wire);
+                    break;
+                }
+                }
+            }
+
+            // Sweep backpressured direct streaming sessions for slow-client write timeouts.
+            const std::uint64_t write_to_ns =
+                static_cast<std::uint64_t>(config.stream_write_timeout_ms) * 1'000'000ULL;
+            std::vector<model::RequestId> timed_out;
+            for (const auto& [rid, sess] : direct_sessions) {
+                if (sess->backpressure_since_ns != 0 && write_to_ns > 0 &&
+                    now_ns > sess->backpressure_since_ns &&
+                    (now_ns - sess->backpressure_since_ns) >= write_to_ns) {
+                    timed_out.push_back(rid);
+                }
+            }
+            for (model::RequestId rid : timed_out) {
+                if (auto it = direct_sessions.find(rid); it != direct_sessions.end()) {
+                    auto sess = it->second;
+                    if (!sess->engine_done) engine_rt.cancel(rid);
+                    sess->stream->abort();
+                    finish_direct_session(rid);
+                }
+            }
+
+            // Periodic TelemetryDelta push to connected routers.
+            const std::uint64_t tel_iv_ns =
+                static_cast<std::uint64_t>(std::max(50U, config.telemetry_interval_ms)) *
+                1'000'000ULL;
+            if (now_ns - last_telemetry_push_ns >= tel_iv_ns) {
+                last_telemetry_push_ns = now_ns;
+                bool has_mux = false;
+                {
+                    std::lock_guard lk(mux_mu);
+                    has_mux = !mux_sessions.empty();
+                }
+                if (has_mux) {
+                    const auto snap = engine_rt.snapshot();
+                    const auto wire =
+                        encode_mux_telemetry(MuxTelemetryDelta{build_telemetry_from_snapshot(snap)});
+                    broadcast_mux_control(net::MuxTag::TelemetryDelta, wire);
+                }
+            }
+        }
+    }
+
+    // ---------- External HTTP/1.1 handling ----------
 
     void handle_http(net::HttpRequest req, std::shared_ptr<net::ResponseStream> stream) {
         if (req.method == "GET" && req.path == "/health") {
@@ -312,12 +683,8 @@ struct ServingRuntime::Impl {
             return;
         }
         if (req.method == "GET" && req.path == "/ready") {
-            bool is_healthy = true;
-            {
-                std::lock_guard lk(stats_mu);
-                is_healthy = cached_engine_stats.healthy;
-            }
-            const bool is_ready = is_healthy && !draining.load(std::memory_order_acquire);
+            const auto snap     = engine_rt.snapshot();
+            const bool is_ready = snap.healthy && !draining.load(std::memory_order_acquire);
             stream->send_response(net::HttpResponse{
                 is_ready ? 200 : 503, "application/json", trace_headers(req),
                 is_ready ? R"({"ready":true})" : R"({"ready":false})"});
@@ -330,15 +697,13 @@ struct ServingRuntime::Impl {
             return;
         }
         if (req.method == "GET" && req.path == "/metrics") {
+            const auto esnap = engine_rt.snapshot();
             protocol::PrometheusMetricsSnapshot snap;
             snap.requests_total         = requests_total.load(std::memory_order_relaxed);
             snap.requests_active        = requests_active.load(std::memory_order_relaxed);
             snap.tokens_generated_total = tokens_generated.load(std::memory_order_relaxed);
-            {
-                std::lock_guard lk(stats_mu);
-                snap.preemptions_total   = cached_engine_stats.preemptions;
-                snap.peak_kv_utilization = cached_peak_kv_util;
-            }
+            snap.preemptions_total      = esnap.engine_stats.preemptions;
+            snap.peak_kv_utilization    = esnap.kv_pressure.peak_utilization;
             stream->send_response(net::HttpResponse{
                 200, "text/plain; version=0.0.4", trace_headers(req),
                 protocol::render_prometheus_metrics(snap)});
@@ -347,26 +712,22 @@ struct ServingRuntime::Impl {
         if (req.method == "POST" && req.path == "/admin/drain") {
             draining.store(true, std::memory_order_release);
             http->begin_drain();
+            DeliveryItem item;
+            item.kind = DeliveryItem::Kind::BroadcastDrain;
+            push_delivery(std::move(item));
             stream->send_response(net::HttpResponse{
                 200, "application/json", trace_headers(req), R"({"draining":true})"});
             return;
         }
         if (req.method == "POST" && req.path == "/admin/refit") {
-            std::uint64_t new_epoch = 1;
-            {
-                std::lock_guard lk(stats_mu);
-                new_epoch = cached_engine_stats.weight_epoch + 1;
-            }
+            std::uint64_t new_epoch = engine_rt.snapshot().engine_stats.weight_epoch + 1;
             try {
                 if (!req.body.empty()) {
                     const auto doc = json::Doc::parse(req.body);
                     if (const auto ep = doc.root().find("epoch").try_u64()) new_epoch = *ep;
                 }
             } catch (...) {}
-            PendingEngineCmd cmd;
-            cmd.kind  = PendingEngineCmd::Kind::Refit;
-            cmd.epoch = new_epoch;
-            enqueue_cmd(std::move(cmd));
+            (void)engine_rt.request_refit(new_epoch);
             stream->send_response(net::HttpResponse{
                 200, "application/json", trace_headers(req), R"({"refit_queued":true})"});
             return;
@@ -403,10 +764,10 @@ struct ServingRuntime::Impl {
                     protocol::encode_error_json(503, "draining", "server is draining")});
                 return;
             }
-            // Offload JSON parsing + Jinja + Tokenization strictly onto the isolated CPU Frontend Pool!
+            // Frontend pool ONLY does JSON parse + Jinja + tokenization, then returns IMMEDIATELY!
             auto req_ptr       = std::make_shared<net::HttpRequest>(std::move(req));
             TaskPool::Task tsk = [this, req_ptr, stream]() {
-                execute_direct_generation(std::move(*req_ptr), stream);
+                prepare_and_submit_direct(std::move(*req_ptr), stream);
             };
             if (frontend_pool.try_enqueue(tsk) != EnqueueResult::Accepted) {
                 stream->send_response(net::HttpResponse{
@@ -421,7 +782,7 @@ struct ServingRuntime::Impl {
             protocol::encode_error_json(404, "not_found", "unknown endpoint")});
     }
 
-    void execute_direct_generation(net::HttpRequest http_req,
+    void prepare_and_submit_direct(net::HttpRequest http_req,
                                    std::shared_ptr<net::ResponseStream> stream) {
         const auto thdrs = trace_headers(http_req);
         protocol::CanonicalRequest creq;
@@ -443,232 +804,117 @@ struct ServingRuntime::Impl {
         }
 
         if (creq.model.empty()) creq.model = config.model_id;
-        auto prepared = frontend->prepare_prompt(creq);
-        auto decoder  = frontend->create_output_decoder(creq);
+        frontend::PreparedPrompt prepared;
+        std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
+        try {
+            prepared = frontend->prepare_prompt(creq);
+            decoder  = frontend->create_output_decoder(creq);
+        } catch (const std::exception& e) {
+            stream->send_response(net::HttpResponse{
+                400, "application/json", thdrs,
+                protocol::encode_error_json(400, "invalid_request_error", e.what())});
+            return;
+        }
+
+        if (stream->is_cancelled()) return;
 
         requests_total.fetch_add(1, std::memory_order_relaxed);
         requests_active.fetch_add(1, std::memory_order_relaxed);
 
-        const std::string resp_id = "resp_" + std::to_string(next_req_id.load());
-        const std::int64_t now_ts = static_cast<std::int64_t>(std::time(nullptr));
-
-        struct GenState {
-            std::mutex mu;
-            std::condition_variable cv;
-            bool done                       = false;
-            std::string finish_reason       = "stop";
-            std::string error;
-            std::uint32_t completion_tokens = 0;
-            std::string scratch;
-        };
-        auto gs = std::make_shared<GenState>();
-
-        if (creq.stream) {
-            stream->write_headers(200, "text/event-stream", thdrs);
-            if (creq.api == protocol::ApiFormat::OpenAiResponses) {
-                gs->scratch.clear();
-                protocol::append_openai_responses_sse_created(gs->scratch, resp_id, creq.model,
-                                                              now_ts);
-                (void)stream->write_chunk_blocking(
-                    gs->scratch, std::chrono::milliseconds(config.stream_write_timeout_ms));
-            } else if (creq.api == protocol::ApiFormat::AnthropicMessages) {
-                gs->scratch.clear();
-                protocol::append_anthropic_sse_start(
-                    gs->scratch, resp_id, creq.model,
-                    static_cast<std::uint32_t>(prepared.token_ids.size()));
-                (void)stream->write_chunk_blocking(
-                    gs->scratch, std::chrono::milliseconds(config.stream_write_timeout_ms));
-            }
-        }
+        const model::RequestId eng_id = next_req_id.fetch_add(1, std::memory_order_relaxed);
+        const std::string resp_id =
+            (creq.api == protocol::ApiFormat::OpenAiResponses ? "resp_" : "chatcmpl-") +
+            std::to_string(next_resp_id.fetch_add(1, std::memory_order_relaxed));
+        const std::int64_t now_ts    = static_cast<std::int64_t>(std::time(nullptr));
+        const std::uint32_t prompt_n = static_cast<std::uint32_t>(prepared.token_ids.size());
 
         engine::RequestSpec rspec;
+        rspec.request_id        = eng_id;
         rspec.namespace_id      = prepared.namespace_id;
-        rspec.prompt_tokens     = prepared.token_ids;
-        rspec.mm_tags           = prepared.mm_tags;
+        rspec.prompt_tokens     = std::move(prepared.token_ids);
+        rspec.mm_tags           = std::move(prepared.mm_tags);
         rspec.max_output_tokens = creq.sampling.max_tokens;
-        rspec.constraint        = prepared.constraint;
-        rspec.reasoning_close   = prepared.reasoning_close;
-        rspec.continuation      = prepared.continuation;
+        rspec.sampling          = to_sampling_config(creq.sampling);
+        rspec.constraint        = std::move(prepared.constraint);
+        rspec.reasoning_close   = std::move(prepared.reasoning_close);
+        rspec.continuation      = std::move(prepared.continuation);
         rspec.arrival_ns        = steady_now_ns();
 
-        auto dec_shared               = std::shared_ptr<frontend::StreamingOutputDecoder>(std::move(decoder));
-        const model::RequestId eng_id = submit_async(
-            std::move(rspec), [this, gs, creq, resp_id, now_ts, stream, dec_shared](
-                                  const engine::RequestDeltaEvent& ev) {
-                std::lock_guard lk(gs->mu);
-                if (gs->done) return;
+        auto sess = std::make_shared<DirectRequestSession>(
+            eng_id, std::move(creq), resp_id, now_ts, prompt_n, stream, std::move(decoder), thdrs);
 
-                if (!ev.new_tokens.empty()) {
-                    gs->completion_tokens += static_cast<std::uint32_t>(ev.new_tokens.size());
-                    const auto deltas = dec_shared->feed_tokens(ev.new_tokens);
-                    if (creq.stream && !stream->is_cancelled()) {
-                        for (const auto& d : deltas) {
-                            gs->scratch.clear();
-                            if (creq.api == protocol::ApiFormat::OpenAiChat) {
-                                protocol::append_openai_chat_sse_chunk(gs->scratch, resp_id,
-                                                                       creq.model, now_ts, d);
-                            } else if (creq.api == protocol::ApiFormat::OpenAiCompletions) {
-                                protocol::append_openai_completions_sse_chunk(
-                                    gs->scratch, resp_id, creq.model, now_ts, d);
-                            } else if (creq.api == protocol::ApiFormat::OpenAiResponses) {
-                                protocol::append_openai_responses_sse_delta(gs->scratch, resp_id, d);
-                            } else {
-                                if (!d.reasoning_delta.empty()) {
-                                    protocol::append_anthropic_sse_thinking_delta(
-                                        gs->scratch, 0, d.reasoning_delta);
-                                }
-                                if (!d.content_delta.empty()) {
-                                    protocol::append_anthropic_sse_text_delta(gs->scratch, 0,
-                                                                              d.content_delta);
-                                }
-                            }
-                            if (!gs->scratch.empty()) {
-                                (void)stream->write_chunk_blocking(
-                                    gs->scratch,
-                                    std::chrono::milliseconds(config.stream_write_timeout_ms));
-                            }
-                        }
-                    }
-                    if (dec_shared->stopped_by_stop_string()) {
-                        cancel_async(ev.request_id);
-                    }
-                }
+        // Register session on delivery_thread BEFORE submitting to EngineRuntime!
+        DeliveryItem reg;
+        reg.kind        = DeliveryItem::Kind::RegisterDirect;
+        reg.req_id      = eng_id;
+        reg.direct_sess = std::move(sess);
+        push_delivery(std::move(reg));
 
-                if (ev.finished) {
-                    const auto tail = dec_shared->finish();
-                    if (creq.stream && !stream->is_cancelled()) {
-                        for (const auto& d : tail) {
-                            gs->scratch.clear();
-                            if (creq.api == protocol::ApiFormat::OpenAiChat) {
-                                protocol::append_openai_chat_sse_chunk(gs->scratch, resp_id,
-                                                                       creq.model, now_ts, d);
-                            } else if (creq.api == protocol::ApiFormat::OpenAiCompletions) {
-                                protocol::append_openai_completions_sse_chunk(
-                                    gs->scratch, resp_id, creq.model, now_ts, d);
-                            } else if (creq.api == protocol::ApiFormat::OpenAiResponses) {
-                                protocol::append_openai_responses_sse_delta(gs->scratch, resp_id, d);
-                            } else if (!d.content_delta.empty()) {
-                                protocol::append_anthropic_sse_text_delta(gs->scratch, 0,
-                                                                          d.content_delta);
-                            }
-                            if (!gs->scratch.empty()) {
-                                (void)stream->write_chunk_blocking(
-                                    gs->scratch,
-                                    std::chrono::milliseconds(config.stream_write_timeout_ms));
-                            }
-                        }
-                    }
-                    gs->finish_reason = dec_shared->stopped_by_stop_string()
-                                            ? "stop"
-                                            : finish_reason_str(ev.finish_reason);
-                    gs->error = ev.error;
-                    gs->done  = true;
-                    gs->cv.notify_all();
-                }
-            });
+        stream->set_on_cancel([this, eng_id]() {
+            engine_rt.cancel(eng_id);
+            DeliveryItem c;
+            c.kind   = DeliveryItem::Kind::ClientCancel;
+            c.req_id = eng_id;
+            push_delivery(std::move(c));
+        });
+        stream->set_on_writable([this, eng_id]() {
+            DeliveryItem w;
+            w.kind   = DeliveryItem::Kind::Writable;
+            w.req_id = eng_id;
+            push_delivery(std::move(w));
+        });
 
-        stream->set_on_cancel([this, eng_id]() { cancel_async(eng_id); });
-
-        {
-            std::unique_lock lk(gs->mu);
-            while (!gs->done && !stop_flag.load(std::memory_order_acquire)) {
-                (void)gs->cv.wait_for(lk, std::chrono::milliseconds(20));
-            }
-        }
-
-        requests_active.fetch_sub(1, std::memory_order_relaxed);
-        if (stop_flag.load(std::memory_order_acquire) && !gs->done) return;
-
-        protocol::CanonicalCompletion comp;
-        comp.response_id   = resp_id;
-        comp.model         = creq.model;
-        comp.created_ts    = now_ts;
-        comp.content       = dec_shared->accumulated_content();
-        comp.reasoning     = dec_shared->accumulated_reasoning();
-        comp.tool_calls    = dec_shared->completed_tool_calls();
-        comp.finish_reason = gs->finish_reason;
-        comp.usage = {static_cast<std::uint32_t>(prepared.token_ids.size()), gs->completion_tokens,
-                      0, 0};
-
-        if (creq.api == protocol::ApiFormat::OpenAiResponses && creq.store_response) {
-            protocol::StoredResponseRecord rec;
-            rec.response_id          = resp_id;
-            rec.model                = creq.model;
-            rec.compact_json_utf8    = protocol::encode_openai_responses_response(comp);
-            rec.conversation_history = creq.messages;
-            rec.conversation_history.push_back(
-                protocol::ChatMessage{"assistant", comp.content, {}, {}, {}, comp.tool_calls});
-            response_store.put(std::move(rec));
-        }
-
-        if (creq.stream) {
-            if (!stream->is_cancelled()) {
-                gs->scratch.clear();
-                if (creq.api == protocol::ApiFormat::OpenAiChat) {
-                    protocol::CanonicalStreamDelta fin;
-                    fin.finish_reason = comp.finish_reason;
-                    if (creq.include_usage) fin.usage = comp.usage;
-                    protocol::append_openai_chat_sse_chunk(gs->scratch, resp_id, creq.model, now_ts,
-                                                           fin);
-                    protocol::append_openai_sse_done(gs->scratch);
-                } else if (creq.api == protocol::ApiFormat::OpenAiCompletions) {
-                    protocol::CanonicalStreamDelta fin;
-                    fin.finish_reason = comp.finish_reason;
-                    if (creq.include_usage) fin.usage = comp.usage;
-                    protocol::append_openai_completions_sse_chunk(gs->scratch, resp_id, creq.model,
-                                                                  now_ts, fin);
-                    protocol::append_openai_sse_done(gs->scratch);
-                } else if (creq.api == protocol::ApiFormat::OpenAiResponses) {
-                    protocol::append_openai_responses_sse_completed(gs->scratch, comp);
-                } else {
-                    protocol::append_anthropic_sse_stop(gs->scratch, "end_turn",
-                                                        comp.usage.completion_tokens);
-                }
-                (void)stream->write_chunk_blocking(
-                    gs->scratch, std::chrono::milliseconds(config.stream_write_timeout_ms));
-                stream->finish();
-            }
-            return;
-        }
-
-        std::string body;
-        if (creq.api == protocol::ApiFormat::OpenAiChat) {
-            body = protocol::encode_openai_chat_response(comp);
-        } else if (creq.api == protocol::ApiFormat::OpenAiCompletions) {
-            body = protocol::encode_openai_completions_response(comp);
-        } else if (creq.api == protocol::ApiFormat::OpenAiResponses) {
-            body = protocol::encode_openai_responses_response(comp);
-        } else {
-            body = protocol::encode_anthropic_messages_response(comp);
-        }
-        stream->send_response(net::HttpResponse{200, "application/json", thdrs, std::move(body)});
+        (void)engine_rt.submit(std::move(rspec));
     }
 
     // ---------- Internal Same-Port Mux Worker handling ----------
 
     void handle_mux_upgrade(std::shared_ptr<net::MuxSession> sess) {
-        const std::uint64_t sess_key = reinterpret_cast<std::uintptr_t>(sess.get());
+        const std::uint64_t sid = sess->session_id();
         {
             std::lock_guard lk(mux_mu);
-            mux_sessions.push_back(sess);
+            mux_sessions[sid] = sess;
         }
 
         std::weak_ptr<net::MuxSession> weak_sess = sess;
         sess->set_callbacks(
-            [this, weak_sess, sess_key](net::MuxFrame frame) {
+            [this, weak_sess, sid](net::MuxFrame frame) {
                 auto s = weak_sess.lock();
                 if (!s) return;
-                handle_mux_frame(std::move(s), sess_key, std::move(frame));
+                handle_mux_frame(std::move(s), sid, std::move(frame));
             },
-            [](std::string) {});
+            [this, sid](std::string) {
+                std::vector<model::RequestId> to_cancel;
+                {
+                    std::lock_guard lk(mux_mu);
+                    mux_sessions.erase(sid);
+                    for (auto it = mux_stream_to_req.begin(); it != mux_stream_to_req.end();) {
+                        if (it->first.session_id == sid) {
+                            to_cancel.push_back(it->second);
+                            it = mux_stream_to_req.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                for (model::RequestId rid : to_cancel) engine_rt.cancel(rid);
+                DeliveryItem item;
+                item.kind    = DeliveryItem::Kind::MuxSessionClosed;
+                item.sess_id = sid;
+                push_delivery(std::move(item));
+            });
+
         sess->start();
+
+        // Immediately advertise worker identity & initial telemetry over Mux!
+        (void)sess->send_frame(0, net::MuxTag::Hello, encode_mux_hello(build_hello()));
+        const auto snap = engine_rt.snapshot();
+        (void)sess->send_frame(
+            0, net::MuxTag::TelemetryDelta,
+            encode_mux_telemetry(MuxTelemetryDelta{build_telemetry_from_snapshot(snap)}));
     }
 
-    static std::uint64_t mux_key(std::uint64_t sess_key, std::uint32_t stream_id) noexcept {
-        return (sess_key << 24) ^ stream_id;
-    }
-
-    void handle_mux_frame(std::shared_ptr<net::MuxSession> sess, std::uint64_t sess_key,
+    void handle_mux_frame(std::shared_ptr<net::MuxSession> sess, std::uint64_t sess_id,
                           net::MuxFrame frame) {
         const std::uint32_t sid = frame.header.stream_id;
 
@@ -676,10 +922,7 @@ struct ServingRuntime::Impl {
             try {
                 const auto dp = decode_mux_disconnect(frame.payload);
                 disconnect_rx.fetch_add(1, std::memory_order_relaxed);
-                PendingEngineCmd cmd;
-                cmd.kind = PendingEngineCmd::Kind::DisconnectPeer;
-                cmd.peer = context::PeerId{dp.instance_id, dp.incarnation_epoch};
-                enqueue_cmd(std::move(cmd));
+                engine_rt.on_peer_disconnected(context::PeerId{dp.instance_id, dp.incarnation_epoch});
             } catch (...) {}
             return;
         }
@@ -687,10 +930,7 @@ struct ServingRuntime::Impl {
         if (frame.header.tag == net::MuxTag::ReleaseLease) {
             try {
                 const auto rl = decode_mux_release_lease(frame.payload);
-                PendingEngineCmd cmd;
-                cmd.kind     = PendingEngineCmd::Kind::ReleaseExportLease;
-                cmd.lease_id = rl.export_lease_id;
-                enqueue_cmd(std::move(cmd));
+                engine_rt.release_export_lease(rl.export_lease_id);
             } catch (...) {}
             return;
         }
@@ -699,10 +939,10 @@ struct ServingRuntime::Impl {
             model::RequestId req_id = 0;
             {
                 std::lock_guard lk(mux_mu);
-                const auto it = mux_stream_to_req.find(mux_key(sess_key, sid));
+                const auto it = mux_stream_to_req.find(MuxStreamKey{sess_id, sid});
                 if (it != mux_stream_to_req.end()) req_id = it->second;
             }
-            if (req_id != 0) cancel_async(req_id);
+            if (req_id != 0) engine_rt.cancel(req_id);
             return;
         }
 
@@ -718,66 +958,47 @@ struct ServingRuntime::Impl {
                 return;
             }
             if (!preq.traceparent.empty()) {
-                std::lock_guard lk(stats_mu);
+                std::lock_guard lk(trace_mu);
                 last_traceparent = preq.traceparent;
             }
 
-            const auto t0 = std::chrono::steady_clock::now();
+            const model::RequestId req_id = next_req_id.fetch_add(1, std::memory_order_relaxed);
+            auto ms                       = std::make_shared<MuxRequestSession>();
+            ms->mode                      = MuxRequestSession::Mode::Prefill;
+            ms->req_id                    = req_id;
+            ms->sess_id                   = sess_id;
+            ms->stream_id                 = sid;
+            ms->sess                      = sess;
+            ms->namespace_id              = preq.namespace_id;
+            ms->prompt_tokens             = preq.tokens;
+            ms->mm_tags                   = preq.mm_tags;
+            ms->decode_peer               = context::PeerId{preq.decode_instance_id, preq.decode_epoch};
+            ms->started_at                = std::chrono::steady_clock::now();
+
+            {
+                std::lock_guard lk(mux_mu);
+                mux_stream_to_req[MuxStreamKey{sess_id, sid}] = req_id;
+            }
+
+            DeliveryItem reg;
+            reg.kind     = DeliveryItem::Kind::RegisterMux;
+            reg.req_id   = req_id;
+            reg.mux_sess = std::move(ms);
+            push_delivery(std::move(reg));
+
             engine::RequestSpec rspec;
+            rspec.request_id        = req_id;
             rspec.namespace_id      = preq.namespace_id;
-            rspec.prompt_tokens     = preq.tokens;
+            rspec.prompt_tokens     = std::move(preq.tokens);
+            rspec.mm_tags           = std::move(preq.mm_tags);
             rspec.max_output_tokens = preq.max_output_tokens;
+            rspec.sampling          = std::move(preq.sampling);
+            rspec.constraint        = std::move(preq.constraint);
+            rspec.reasoning_close   = std::move(preq.reasoning_close);
+            rspec.continuation      = std::move(preq.continuation);
+            rspec.lora_id           = preq.lora_id;
             rspec.arrival_ns        = steady_now_ns();
-
-            auto first_tok                = std::make_shared<std::optional<TokenId>>();
-            const model::RequestId req_id = submit_async(
-                std::move(rspec),
-                [this, sess, sess_key, sid, t0, first_tok, tokens = preq.tokens,
-                 ns = preq.namespace_id](const engine::RequestDeltaEvent& ev) {
-                    if (!ev.new_tokens.empty() && !first_tok->has_value()) {
-                        *first_tok = ev.new_tokens.front();
-                    }
-                    if (!ev.finished) return;
-                    {
-                        std::lock_guard lk(mux_mu);
-                        mux_stream_to_req.erase(mux_key(sess_key, sid));
-                    }
-                    if (ev.finish_reason == engine::FinishReason::Error) {
-                        (void)sess->send_frame(
-                            sid, net::MuxTag::Error,
-                            encode_mux_error(MuxErrorPayload{500, "prefill_error", ev.error}),
-                            net::kMuxFlagEndStream | net::kMuxFlagError);
-                        return;
-                    }
-                    // Issue real L3 export lease for any published blocks (runs on engine_thread!).
-                    auto& store            = engine.context_store(0);
-                    const auto keys        = store.compute_prefix_keys(ns, tokens);
-                    const auto m           = keys.empty() ? context::PrefixMatch{}
-                                                          : store.match_prefix(keys, false);
-                    std::uint64_t lease_id = 0;
-                    if (!m.node_ids.empty()) {
-                        lease_id = pd.issue_export_lease(
-                            store, context::PeerId{config.numeric_instance_id + 1000, 1},
-                            m.node_ids, steady_now_ns(), 30'000'000'000ULL);
-                    }
-                    MuxPrefillManifest mf;
-                    mf.export_lease_id     = lease_id;
-                    mf.expires_in_ms       = 30000;
-                    mf.prefill_instance_id = config.numeric_instance_id;
-                    mf.prefill_epoch       = config.incarnation_epoch;
-                    mf.exported_node_ids   = m.node_ids;
-                    mf.first_token         = *first_tok;
-                    mf.prefill_ms =
-                        std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t0)
-                            .count();
-                    (void)sess->send_frame(sid, net::MuxTag::PrefillManifest,
-                                           encode_mux_prefill_manifest(mf),
-                                           net::kMuxFlagEndStream);
-                });
-
-            std::lock_guard lk(mux_mu);
-            mux_stream_to_req[mux_key(sess_key, sid)] = req_id;
+            (void)engine_rt.submit(std::move(rspec));
             return;
         }
 
@@ -794,74 +1015,55 @@ struct ServingRuntime::Impl {
                 return;
             }
             if (!dreq.traceparent.empty()) {
-                std::lock_guard lk(stats_mu);
+                std::lock_guard lk(trace_mu);
                 last_traceparent = dreq.traceparent;
             }
 
             const model::RequestId req_id = next_req_id.fetch_add(1, std::memory_order_relaxed);
-            engine::RequestSpec rspec;
-            rspec.request_id        = req_id;
-            rspec.prompt_tokens     = dreq.prompt_tokens;
-            rspec.max_output_tokens = dreq.max_output_tokens;
-            rspec.imported_from_pd  = !dreq.is_unified_direct;
-            rspec.arrival_ns        = steady_now_ns();
-
-            const auto tok_count         = std::make_shared<std::uint32_t>(0);
-            const std::uint32_t prompt_n = static_cast<std::uint32_t>(dreq.prompt_tokens.size());
-
-            auto on_delta = [this, sess, sess_key, sid, tok_count, prompt_n](
-                                const engine::RequestDeltaEvent& ev) {
-                if (!ev.new_tokens.empty()) {
-                    *tok_count += static_cast<std::uint32_t>(ev.new_tokens.size());
-                    (void)sess->send_frame(sid, net::MuxTag::TokenChunk,
-                                           encode_mux_token_chunk(MuxTokenChunk{ev.new_tokens}));
-                }
-                if (ev.finished) {
-                    {
-                        std::lock_guard lk(mux_mu);
-                        mux_stream_to_req.erase(mux_key(sess_key, sid));
-                    }
-                    if (ev.finish_reason == engine::FinishReason::Error) {
-                        (void)sess->send_frame(
-                            sid, net::MuxTag::Error,
-                            encode_mux_error(MuxErrorPayload{500, "decode_error", ev.error}),
-                            net::kMuxFlagEndStream | net::kMuxFlagError);
-                    } else {
-                        (void)sess->send_frame(
-                            sid, net::MuxTag::StreamEnd,
-                            encode_mux_stream_end(MuxStreamEnd{
-                                finish_reason_str(ev.finish_reason), prompt_n, *tok_count}),
-                            net::kMuxFlagEndStream);
-                    }
-                }
-            };
+            auto ms                       = std::make_shared<MuxRequestSession>();
+            ms->mode = dreq.is_unified_direct ? MuxRequestSession::Mode::Unified
+                                              : MuxRequestSession::Mode::Decode;
+            ms->req_id        = req_id;
+            ms->sess_id       = sess_id;
+            ms->stream_id     = sid;
+            ms->sess          = sess;
+            ms->namespace_id  = dreq.namespace_id;
+            ms->prompt_tokens = dreq.prompt_tokens;
+            ms->started_at    = std::chrono::steady_clock::now();
 
             {
                 std::lock_guard lk(mux_mu);
-                mux_stream_to_req[mux_key(sess_key, sid)] = req_id;
+                mux_stream_to_req[MuxStreamKey{sess_id, sid}] = req_id;
             }
 
+            DeliveryItem reg;
+            reg.kind     = DeliveryItem::Kind::RegisterMux;
+            reg.req_id   = req_id;
+            reg.mux_sess = std::move(ms);
+            push_delivery(std::move(reg));
+
+            engine::RequestSpec rspec;
+            rspec.request_id        = req_id;
+            rspec.namespace_id      = dreq.namespace_id;
+            rspec.prompt_tokens     = std::move(dreq.prompt_tokens);
+            rspec.mm_tags           = std::move(dreq.mm_tags);
+            rspec.max_output_tokens = dreq.max_output_tokens;
+            rspec.sampling          = std::move(dreq.sampling);
+            rspec.constraint        = std::move(dreq.constraint);
+            rspec.reasoning_close   = std::move(dreq.reasoning_close);
+            rspec.continuation      = std::move(dreq.continuation);
+            rspec.lora_id           = dreq.lora_id;
+            rspec.imported_from_pd  = !dreq.is_unified_direct;
+            rspec.pd_imported_nodes = std::move(dreq.exported_node_ids);
+            rspec.arrival_ns        = steady_now_ns();
+
             if (!dreq.is_unified_direct) {
-                // Strict AfterImport dispatched onto single engine_thread (zero PdCoordinator race).
-                PendingEngineCmd cmd;
-                cmd.kind                        = PendingEngineCmd::Kind::StartImport;
-                cmd.req_id                      = req_id;
-                cmd.import_spec.sess            = sess;
-                cmd.import_spec.sess_key        = sess_key;
-                cmd.import_spec.sid             = sid;
-                cmd.import_spec.prefill_peer    = context::PeerId{dreq.prefill_instance_id,
-                                                                  dreq.prefill_epoch};
-                cmd.import_spec.export_lease_id = dreq.export_lease_id;
-                cmd.import_spec.sub.spec        = std::move(rspec);
-                cmd.import_spec.sub.on_delta    = std::move(on_delta);
-                enqueue_cmd(std::move(cmd));
+                (void)engine_rt.start_pd_import(
+                    std::move(rspec),
+                    context::PeerId{dreq.prefill_instance_id, dreq.prefill_epoch},
+                    dreq.export_lease_id, {});
             } else {
-                PendingEngineCmd cmd;
-                cmd.kind         = PendingEngineCmd::Kind::Submit;
-                cmd.req_id       = req_id;
-                cmd.sub.spec     = std::move(rspec);
-                cmd.sub.on_delta = std::move(on_delta);
-                enqueue_cmd(std::move(cmd));
+                (void)engine_rt.submit(std::move(rspec));
             }
         }
     }
@@ -878,13 +1080,17 @@ ServingRuntime::~ServingRuntime() { stop(); }
 
 void ServingRuntime::start() {
     impl_->stop_flag.store(false, std::memory_order_release);
-    impl_->engine_thread = std::thread([this]() { impl_->engine_loop(); });
+    impl_->delivery_thread = std::thread([this]() { impl_->delivery_loop(); });
+    impl_->engine_rt.start();
     impl_->http->start();
 }
 
 void ServingRuntime::begin_drain() {
     impl_->draining.store(true, std::memory_order_release);
     impl_->http->begin_drain();
+    Impl::DeliveryItem item;
+    item.kind = Impl::DeliveryItem::Kind::BroadcastDrain;
+    impl_->push_delivery(std::move(item));
 }
 
 bool ServingRuntime::wait_drained(std::chrono::milliseconds timeout) {
@@ -894,24 +1100,33 @@ bool ServingRuntime::wait_drained(std::chrono::milliseconds timeout) {
 void ServingRuntime::stop() {
     if (!impl_) return;
     impl_->draining.store(true, std::memory_order_release);
-    impl_->stop_flag.store(true, std::memory_order_release);
     if (impl_->http) impl_->http->stop();
     impl_->frontend_pool.shutdown();
     {
-        std::lock_guard lk(impl_->mux_mu);
-        for (auto& s : impl_->mux_sessions) {
-            if (s) s->close();
+        std::vector<std::shared_ptr<net::MuxSession>> to_close;
+        {
+            std::lock_guard lk(impl_->mux_mu);
+            for (auto& [id, s] : impl_->mux_sessions) {
+                (void)id;
+                if (s) to_close.push_back(std::move(s));
+            }
+            impl_->mux_sessions.clear();
+            impl_->mux_stream_to_req.clear();
         }
-        impl_->mux_sessions.clear();
+        for (auto& s : to_close) s->close();
     }
-    if (impl_->engine_thread.joinable()) impl_->engine_thread.join();
+    impl_->engine_rt.stop();
+    impl_->stop_flag.store(true, std::memory_order_release);
+    impl_->delivery_cv.notify_all();
+    if (impl_->delivery_thread.joinable()) impl_->delivery_thread.join();
+    impl_->direct_sessions.clear();
+    impl_->mux_requests.clear();
 }
 
 std::uint16_t ServingRuntime::port() const noexcept { return impl_->http->port(); }
 
 bool ServingRuntime::ready() const noexcept {
-    std::lock_guard lk(impl_->stats_mu);
-    return impl_->cached_engine_stats.healthy &&
+    return impl_->engine_rt.snapshot().healthy &&
            !impl_->draining.load(std::memory_order_acquire);
 }
 
@@ -920,22 +1135,20 @@ std::uint64_t ServingRuntime::disconnect_notifications_received() const noexcept
 }
 
 std::uint64_t ServingRuntime::export_leases_released() const noexcept {
-    return impl_->leases_released.load(std::memory_order_acquire);
+    return impl_->engine_rt.snapshot().export_leases_released;
 }
 
 std::string ServingRuntime::last_mux_traceparent() const {
-    std::lock_guard lk(impl_->stats_mu);
+    std::lock_guard lk(impl_->trace_mu);
     return impl_->last_traceparent;
 }
 
 engine::PdStats ServingRuntime::pd_stats() const noexcept {
-    std::lock_guard lk(impl_->stats_mu);
-    return impl_->cached_pd_stats;
+    return impl_->engine_rt.snapshot().pd_stats;
 }
 
 engine::EngineStats ServingRuntime::engine_stats() const noexcept {
-    std::lock_guard lk(impl_->stats_mu);
-    return impl_->cached_engine_stats;
+    return impl_->engine_rt.snapshot().engine_stats;
 }
 
 } // namespace ninfer::serve

@@ -65,7 +65,7 @@ PdCoordinator::export_lease_replica(std::uint64_t lease_id) const noexcept {
 bool PdCoordinator::release_export_lease(context::ContextStore& store, std::uint64_t lease_id,
                                          context::RetirementFence fence) {
     const auto it = export_leases_.find(lease_id);
-    if (it == export_leases_.end()) return false;
+    if (it == export_leases_.end() || it->second.quarantined) return false;
     store.release_remote_reader(it->second.reader_id, fence);
     export_leases_.erase(it);
     if (stats_.active_export_leases > 0) --stats_.active_export_leases;

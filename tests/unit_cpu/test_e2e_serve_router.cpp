@@ -1,7 +1,9 @@
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/json/json.h"
 #include "ninfer/serve/router_server.h"
+#include "ninfer/serve/mux_wire.h"
 #include "ninfer/serve/server.h"
+#include "ninfer/text/tokenizer.h"
 
 #include <arpa/inet.h>
 #include <doctest.h>
@@ -434,8 +436,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     router.register_worker(ep_d, healthy_tel);
     CHECK(http_call(router.port(), "GET", "/ready").status == 200);
 
-    // Give Mux Upgrade handshake a brief moment to complete cleanly.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(wait_until([&]() { return router.ready(); }));
 
     // Send a prompt > 16 tokens so Prefill publishes full Radix blocks & issues a real L3 ExportLease!
     const std::string tp = "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01";
@@ -668,5 +669,457 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
 
         router.stop();
         worker.stop();
+    }
+}
+
+
+namespace {
+
+// Deterministic backend that extracts a unique request tag "[TAG=xxx]" from the prompt tokens and
+// echoes "ECHO:xxx" one byte per step, proving zero cross-stream corruption across MuxPool!
+class PromptEchoCpuBackend final : public model::ExecutionBackend {
+public:
+    explicit PromptEchoCpuBackend(std::uint32_t step_delay_ms = 0)
+        : step_delay_ms_(step_delay_ms) {}
+
+    void submit_envelope(const model::CollectiveEnvelope& env) override {
+        std::lock_guard lk(mu_);
+        pending_.push_back(env);
+    }
+
+    std::vector<model::StepOutcome> poll_outcomes(std::uint64_t now_ns) override {
+        if (step_delay_ms_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(step_delay_ms_));
+        }
+        std::vector<model::CollectiveEnvelope> batch;
+        {
+            std::lock_guard lk(mu_);
+            batch.swap(pending_);
+        }
+        std::vector<model::StepOutcome> out;
+        for (const auto& env : batch) {
+            for (const auto& cmd : env.replica_commands) {
+                model::StepOutcome so;
+                so.step_id                        = cmd.step_id;
+                so.flight_slot                    = cmd.flight_slot;
+                so.replica_id                     = cmd.replica_id;
+                so.completed_ns                   = now_ns;
+                so.completed_epochs.compute_epoch = cmd.step_id;
+                for (const auto& w : cmd.work) {
+                    if (w.kind == model::SequenceWorkKind::Prefill) {
+                        std::string prompt;
+                        prompt.reserve(w.input_tokens.size());
+                        for (TokenId t : w.input_tokens) {
+                            if (t >= 0 && t < 256) prompt.push_back(static_cast<char>(t));
+                        }
+                        const auto p0 = prompt.find("[TAG=");
+                        const auto p1 = p0 != std::string::npos ? prompt.find(']', p0) : std::string::npos;
+                        if (p0 != std::string::npos && p1 != std::string::npos) {
+                            replies_[w.request_id] = "ECHO:" + prompt.substr(p0 + 5, p1 - (p0 + 5));
+                        } else {
+                            replies_[w.request_id] = "ECHO:default";
+                        }
+                        cursors_[w.request_id] = 0;
+                    }
+                    if (cmd.mode == model::StepMode::Decode) {
+                        model::SequenceStepOutput o;
+                        o.request_id = w.request_id;
+                        o.seq_id     = w.seq_id;
+                        const std::string& rep = replies_[w.request_id];
+                        std::size_t& pos       = cursors_[w.request_id];
+                        if (pos < rep.size()) {
+                            o.generated_tokens.push_back(
+                                static_cast<TokenId>(static_cast<unsigned char>(rep[pos++])));
+                        } else {
+                            o.generated_tokens.push_back(256);
+                            o.hit_eos = true;
+                        }
+                        so.outputs.push_back(std::move(o));
+                    }
+                }
+                out.push_back(std::move(so));
+            }
+        }
+        return out;
+    }
+
+private:
+    std::uint32_t step_delay_ms_ = 0;
+    std::mutex mu_;
+    std::vector<model::CollectiveEnvelope> pending_;
+    std::unordered_map<model::RequestId, std::string> replies_;
+    std::unordered_map<model::RequestId, std::size_t> cursors_;
+};
+
+// Generates a valid minimal ByteLevel BPE tokenizer JSON covering all 256 byte values.
+std::string make_byte_bpe_tokenizer_json() {
+    // Standard ByteLevel bijection for 0..255
+    std::vector<int> bs;
+    for (int b = 33; b <= 126; ++b) bs.push_back(b);
+    for (int b = 161; b <= 172; ++b) bs.push_back(b);
+    for (int b = 174; b <= 255; ++b) bs.push_back(b);
+    std::vector<int> cs = bs;
+    int n               = 0;
+    for (int b = 0; b < 256; ++b) {
+        if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
+            bs.push_back(b);
+            cs.push_back(256 + n);
+            ++n;
+        }
+    }
+    auto cp_to_utf8 = [](int cp) {
+        std::string s;
+        if (cp < 0x80) {
+            s.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+        return s;
+    };
+
+    std::string out;
+    json::Writer w(out);
+    w.begin_obj();
+    w.key("version");
+    w.val_str("1.0");
+    w.key("added_tokens");
+    w.begin_arr();
+    w.end_arr();
+    w.key("normalizer");
+    w.val_null();
+    w.key("pre_tokenizer");
+    w.begin_obj();
+    w.key("type");
+    w.val_str("Sequence");
+    w.key("pretokenizers");
+    w.begin_arr();
+    for (const char* rx : {"\\p{N}{1,3}", "[\\p{Han}]", "\\S+"}) {
+        w.begin_obj();
+        w.key("type");
+        w.val_str("Split");
+        w.key("pattern");
+        w.begin_obj();
+        w.key("Regex");
+        w.val_str(rx);
+        w.end_obj();
+        w.key("behavior");
+        w.val_str("Isolated");
+        w.key("invert");
+        w.val_bool(false);
+        w.end_obj();
+    }
+    w.begin_obj();
+    w.key("type");
+    w.val_str("ByteLevel");
+    w.key("add_prefix_space");
+    w.val_bool(false);
+    w.key("use_regex");
+    w.val_bool(false);
+    w.end_obj();
+    w.end_arr();
+    w.end_obj();
+    w.key("decoder");
+    w.begin_obj();
+    w.key("type");
+    w.val_str("ByteLevel");
+    w.end_obj();
+    w.key("model");
+    w.begin_obj();
+    w.key("type");
+    w.val_str("BPE");
+    w.key("vocab");
+    w.begin_obj();
+    for (std::size_t i = 0; i < bs.size(); ++i) {
+        const std::string sym = cp_to_utf8(cs[i]);
+        w.key(sym);
+        w.val_i64(bs[i]);
+    }
+    w.key("<|im_end|>");
+    w.val_i64(256);
+    w.end_obj();
+    w.key("merges");
+    w.begin_arr();
+    w.end_arr();
+    w.end_obj();
+    w.end_obj();
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("E2E Stress: 16 concurrent streams (frontend_threads=2), 4-conn MuxPool zero corruption, and slow-reader isolation") {
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id = "qwen3-stress";
+
+    PromptEchoCpuBackend worker_be(/*step_delay_ms=*/2);
+    auto scfg             = make_serve_cfg("u-stress", 70, ninfer::ServingRole::Unified, "qwen3-stress");
+    scfg.frontend_threads = 2;
+    scfg.http.io_threads  = 2;
+    serve::ServingRuntime worker(scfg, worker_be, frontend::make_qwen_text_frontend(fcfg));
+    worker.start();
+
+    router_service::RouterServerConfig rcfg;
+    rcfg.model_id                 = "qwen3-stress";
+    rcfg.frontend_threads         = 2; // Strictly 2 frontend threads serving 24 concurrent streams!
+    rcfg.http.bind_host           = "127.0.0.1";
+    rcfg.http.port                = 0;
+    rcfg.http.io_threads          = 2;
+    rcfg.mux_connections_per_peer = 4; // 4 parallel Mux connections with overlapping stream_ids!
+    rcfg.upstream_timeout_ms      = 8000;
+    rcfg.stream_write_timeout_ms  = 2000;
+
+    router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+    router.start();
+
+    router::DiscoveredEndpoint ep;
+    ep.instance_id = "u-stress";
+    ep.host        = "127.0.0.1";
+    ep.port        = worker.port();
+    ep.role        = ninfer::ServingRole::Unified;
+    ep.model_id    = "qwen3-stress";
+    router::ReplicaTelemetry tel;
+    tel.healthy            = true;
+    tel.device_avail_bytes = 256ULL * 1024 * 1024;
+    tel.decode_step_ms     = 5.0;
+    router.register_worker(ep, tel);
+    REQUIRE(wait_until([&]() { return router.ready(); }));
+
+    // 1. 24 concurrent SSE streaming requests across 4-conn MuxPool with only 2 frontend threads!
+    constexpr int kConc = 24;
+    std::vector<std::thread> clients;
+    std::vector<std::string> contents(kConc);
+    std::vector<int> statuses(kConc, 0);
+    std::vector<std::uint8_t> saw_done(kConc, 0);
+
+    for (int i = 0; i < kConc; ++i) {
+        clients.emplace_back([&, i]() {
+            const std::string tag = "REQ_" + std::to_string(i);
+            const std::string body =
+                R"({"model":"qwen3-stress","stream":true,"messages":[{"role":"user","content":"[TAG=)" +
+                tag + R"(]"}],"max_tokens":32})";
+            const auto r = http_call(router.port(), "POST", "/v1/chat/completions", body);
+            statuses[i]  = r.status;
+            if (r.status == 200) {
+                const auto acc = parse_openai_chat_sse(r.body);
+                contents[i]    = acc.content;
+                saw_done[i]    = acc.saw_done ? 1U : 0U;
+            }
+        });
+    }
+    for (auto& t : clients) t.join();
+    for (int i = 0; i < kConc; ++i) {
+        CHECK(statuses[i] == 200);
+        CHECK(saw_done[i] == 1U);
+        CHECK(contents[i] == "ECHO:REQ_" + std::to_string(i));
+    }
+
+    // 2. 16 concurrent SSE streaming requests directly against ServingRuntime (frontend_threads=2).
+    {
+        std::vector<std::thread> direct_clients;
+        std::atomic<int> ok_cnt{0};
+        for (int i = 0; i < 16; ++i) {
+            direct_clients.emplace_back([&, i]() {
+                const std::string tag = "DIR_" + std::to_string(i);
+                const auto r = http_call(
+                    worker.port(), "POST", "/v1/chat/completions",
+                    R"({"model":"qwen3-stress","stream":true,"messages":[{"role":"user","content":"[TAG=)" +
+                        tag + R"(]"}],"max_tokens":32})");
+                if (r.status == 200) {
+                    const auto acc = parse_openai_chat_sse(r.body);
+                    if (acc.saw_done && acc.content == "ECHO:" + tag) ok_cnt.fetch_add(1);
+                }
+            });
+        }
+        for (auto& t : direct_clients) t.join();
+        CHECK(ok_cnt.load() == 16);
+    }
+
+    // 3. Slow-reader isolation: stalled TCP reader MUST NOT delay 8 concurrent fast clients!
+    {
+        const int slow_fd = connect_tcp(router.port());
+        const int rcvbuf  = 4096;
+        (void)::setsockopt(slow_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        const std::string sbdy =
+            R"({"model":"qwen3-stress","stream":true,"messages":[{"role":"user","content":"[TAG=SLOW]"}],"max_tokens":32})";
+        const std::string sreq =
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+            std::to_string(sbdy.size()) + "\r\n\r\n" + sbdy;
+        write_all(slow_fd, sreq);
+        // Deliberately DO NOT read from slow_fd while 8 fast clients complete!
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::thread> fast_clients;
+        std::atomic<int> fast_ok{0};
+        for (int i = 0; i < 8; ++i) {
+            fast_clients.emplace_back([&, i]() {
+                const std::string tag = "FAST_" + std::to_string(i);
+                const auto r = http_call(
+                    router.port(), "POST", "/v1/chat/completions",
+                    R"({"model":"qwen3-stress","stream":true,"messages":[{"role":"user","content":"[TAG=)" +
+                        tag + R"(]"}],"max_tokens":32})");
+                if (r.status == 200) {
+                    const auto acc = parse_openai_chat_sse(r.body);
+                    if (acc.saw_done && acc.content == "ECHO:" + tag) fast_ok.fetch_add(1);
+                }
+            });
+        }
+        for (auto& t : fast_clients) t.join();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+        ::close(slow_fd);
+        CHECK(fast_ok.load() == 8);
+        CHECK(elapsed_ms < 2500); // Fast clients never stalled behind slow reader!
+    }
+
+    router.stop();
+    worker.stop();
+}
+
+TEST_CASE("E2E: Real ByteLevel BPE UTF-8 CJK/emoji streaming, HTTP 400/500, real PeerId DisconnectPeer quarantine, PrefixDelta cache affinity, DiscoveryProvider, and mux_wire bounds") {
+    // 1. mux_wire bounds check rejects truncated/bogus 1 GiB length without OOM or UB.
+    {
+        std::vector<std::byte> bad(8, std::byte{0});
+        // Bogus token vector length = 0x40000000 (1B elements) in an 8-byte buffer!
+        bad[3] = std::byte{0x40};
+        CHECK_THROWS((void)serve::decode_mux_prefill_req(bad));
+        CHECK_THROWS((void)serve::decode_mux_token_chunk(bad));
+        CHECK_THROWS((void)serve::decode_mux_prefix_deltas(bad));
+    }
+
+    // 2. Real ByteLevel BPE tokenizer streaming multi-byte UTF-8 CJK + emoji + invalid 400 + engine error 500!
+    {
+        const auto tok = std::make_shared<text::Tokenizer>(
+            text::Tokenizer({make_byte_bpe_tokenizer_json(), "{}"}));
+        frontend::TextFrontendConfig fcfg;
+        fcfg.model_id      = "qwen-bpe";
+        fcfg.tokenizer     = tok;
+        fcfg.eos_token_ids = {256};
+
+        const std::string utf8_text = "浣犲ソ涓栫晫馃殌鏋舵瀯娴嬭瘯!";
+        ScriptedCpuBackend utf8_be(utf8_text);
+        serve::ServingRuntime srv(
+            make_serve_cfg("u-bpe", 80, ninfer::ServingRole::Unified, "qwen-bpe"), utf8_be,
+            frontend::make_qwen_text_frontend(fcfg));
+        srv.start();
+
+        const auto r = http_call(
+            srv.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen-bpe","stream":true,"messages":[{"role":"user","content":"娴嬭瘯涓枃"}],"max_tokens":64})");
+        REQUIRE(r.status == 200);
+        const auto acc = parse_openai_chat_sse(r.body);
+        CHECK(acc.content == utf8_text);
+        CHECK(acc.saw_done);
+
+        // Invalid request (negative temperature / malformed JSON) MUST return HTTP 400!
+        const auto bad_r = http_call(
+            srv.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen-bpe","temperature":-2.0,"messages":[{"role":"user","content":"x"}]})");
+        CHECK(bad_r.status == 400);
+        srv.stop();
+
+        // FinishReason::Error MUST return HTTP 500 (never 200)!
+        PromptEchoCpuBackend err_be;
+        auto ecfg = make_serve_cfg("u-err", 81, ninfer::ServingRole::Unified, "qwen-err");
+        ecfg.engine.model_spec.max_context_tokens = 16; // Prompt exceeds max_context_tokens -> EngineCore FinishReason::Error!
+        frontend::TextFrontendConfig efcfg;
+        efcfg.model_id = "qwen-err";
+        serve::ServingRuntime err_srv(ecfg, err_be, frontend::make_qwen_text_frontend(efcfg));
+        err_srv.start();
+        const auto err_r = http_call(
+            err_srv.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen-err","messages":[{"role":"user","content":"this prompt is definitely longer than sixteen context tokens"}],"max_tokens":8})");
+        CHECK(err_r.status == 500);
+        err_srv.stop();
+    }
+
+    // 3. Real PeerId DisconnectPeer -> quarantined_peers >= 1 + PrefixDelta cache affinity + DiscoveryProvider!
+    {
+        frontend::TextFrontendConfig fcfg;
+        fcfg.model_id = "qwen3-pd-ctrl";
+
+        ScriptedCpuBackend p0_be("X");
+        ScriptedCpuBackend p1_be("X");
+        // Decode stalls on import so Prefill holds an active ExportLease for Decode's REAL PeerId when Decode crashes!
+        class HoldImportSubmitter final : public engine::TransferSubmitter {
+        public:
+            bool submit_copies(std::uint64_t, std::span<const context::TransferCopy>) override {
+                return true; // Never completes -> Decode stays in WaitingImport while Prefill holds ExportLease!
+            }
+            std::vector<std::uint64_t> poll_completed() override { return {}; }
+            bool request_release_export_lease(context::PeerId, std::uint64_t) override { return true; }
+        };
+        HoldImportSubmitter hold_import;
+        ScriptedCpuBackend d_be("D-ans");
+
+        serve::ServingRuntime p0_worker(
+            make_serve_cfg("p-ctrl-0", 101, ninfer::ServingRole::PrefillOnly, "qwen3-pd-ctrl"),
+            p0_be, frontend::make_qwen_text_frontend(fcfg));
+        auto d_worker = std::make_unique<serve::ServingRuntime>(
+            make_serve_cfg("d-ctrl-0", 202, ninfer::ServingRole::DecodeOnly, "qwen3-pd-ctrl"),
+            d_be, frontend::make_qwen_text_frontend(fcfg), nullptr, &hold_import);
+        p0_worker.start();
+        d_worker->start();
+
+        router_service::RouterServerConfig rcfg;
+        rcfg.model_id                 = "qwen3-pd-ctrl";
+        rcfg.http.bind_host           = "127.0.0.1";
+        rcfg.http.port                = 0;
+        rcfg.http.io_threads          = 1;
+        rcfg.mux_connections_per_peer = 1;
+        rcfg.upstream_timeout_ms      = 3000;
+
+        router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+        router.start();
+
+        // Attach via StaticDiscoveryProvider (verifying DiscoveryProvider seam end-to-end!).
+        router::DiscoveredEndpoint ep_p0;
+        ep_p0.instance_id       = "p-ctrl-0";
+        ep_p0.incarnation_epoch = 1;
+        ep_p0.host              = "127.0.0.1";
+        ep_p0.port              = p0_worker.port();
+        ep_p0.role              = ninfer::ServingRole::PrefillOnly;
+        ep_p0.model_id          = "qwen3-pd-ctrl";
+
+        router::DiscoveredEndpoint ep_d0;
+        ep_d0.instance_id       = "d-ctrl-0";
+        ep_d0.incarnation_epoch = 1;
+        ep_d0.host              = "127.0.0.1";
+        ep_d0.port              = d_worker->port();
+        ep_d0.role              = ninfer::ServingRole::DecodeOnly;
+        ep_d0.model_id          = "qwen3-pd-ctrl";
+
+        auto disc = std::make_shared<router::StaticDiscoveryProvider>(
+            std::vector<router::DiscoveredEndpoint>{ep_p0, ep_d0});
+        router.attach_discovery(disc);
+        REQUIRE(wait_until([&]() { return router.ready(); }));
+        // Wait until Hello control frame completes so Router knows real numeric_instance_id=202!
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        // Send a >16-token prompt so Prefill publishes Radix blocks, pushes PrefixDelta to Router,
+        // AND issues a real L3 ExportLease pinned to Decode's real PeerId {202, 1}!
+        RawHttpResp pd_crash_resp;
+        std::thread req_thr([&]() {
+            pd_crash_resp = http_call(
+                router.port(), "POST", "/v1/chat/completions",
+                R"({"model":"qwen3-pd-ctrl","messages":[{"role":"user","content":"Shared long system prefix for PD cache affinity and quarantine verification across workers."}],"max_tokens":16})");
+        });
+
+        // Wait until Prefill holds an active ExportLease AND Router received PrefixDelta into its ShardedPrefixIndex!
+        CHECK(wait_until([&]() { return p0_worker.pd_stats().active_export_leases >= 1; }));
+        CHECK(wait_until([&]() { return router.replica_router().prefix_index().total_entries() >= 1; }));
+
+        // Now crash Decode worker mid-import! Router broadcasts DisconnectPeer{202, 1} to Prefill ->
+        // Prefill quarantines real PeerId {202, 1}!
+        d_worker->stop();
+        d_worker.reset();
+        req_thr.join();
+
+        CHECK(pd_crash_resp.status == 502);
+        CHECK(wait_until([&]() { return p0_worker.pd_stats().quarantined_peers >= 1; }));
+
+        router.stop();
+        p0_worker.stop();
     }
 }

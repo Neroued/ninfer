@@ -95,6 +95,8 @@ enum Mxfp8KernelId : std::uint32_t {
     kMxfp8A16Mma_64x64_K128    = 5035,
     kMxfp8A16Mma_64x128_K128   = 5036,
     // A8 MMA (MXFP8 Tensor Core, K % 128 == 0)
+    kMxfp8A8Mma_32x8_K128    = 5040,
+
     kMxfp8A8Mma_32x32_K128     = 5041,
     kMxfp8A8Mma_64x64_K128     = 5042,
     kMxfp8A8Mma_64x128_K128    = 5043,

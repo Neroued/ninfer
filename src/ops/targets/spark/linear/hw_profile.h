@@ -10,6 +10,8 @@ inline constexpr common::TargetHardwareProfile kHardwareProfile{
     .l2_bytes             = 24ULL << 20,
     .smem_per_sm_bytes    = 99ULL << 10,
     .hbm_bw_gbps          = 257.42,
+    .l2_bw_gbps           = 1800.0,
+    .bw_sat_fraction      = 0.42,
     .bf16_tflops          = 125.89,
     .fp8_tflops           = 249.75,
     .mxfp8_tflops         = 249.52,

@@ -54,6 +54,8 @@ struct TargetHardwareProfile {
     std::size_t l2_bytes          = 16ULL << 20;
     std::size_t smem_per_sm_bytes = 99ULL << 10;
     double hbm_bw_gbps            = 1000.0;
+    double l2_bw_gbps             = 4000.0;
+    double bw_sat_fraction        = 0.35;
     double bf16_tflops            = 100.0;
     double fp8_tflops             = 200.0;
     double mxfp8_tflops           = 200.0;
@@ -90,11 +92,14 @@ struct KernelDescriptor {
     std::int32_t smem_bytes        = 0;
     std::int32_t align_m           = 1;
     std::int32_t align_k           = 1;
+    std::int32_t max_k             = std::numeric_limits<std::int32_t>::max();
     std::int32_t min_tokens        = 1;
     std::int32_t max_tokens        = std::numeric_limits<std::int32_t>::max();
     double bw_efficiency           = 0.80;
     double mma_efficiency          = 0.70;
     double fixed_us                = 1.0;
+    double occ_overlap_alpha       = 0.55;
+    bool internal_tail_split_k     = false;
 };
 
 struct ProblemDesc {
@@ -214,6 +219,7 @@ struct RouteDecision {
     if (p.n < d.min_tokens || p.n > d.max_tokens) { return best; }
     if (d.align_m > 1 && (p.m % d.align_m) != 0) { return best; }
     if (d.align_k > 1 && (p.k % d.align_k) != 0) { return best; }
+    if (p.k > d.max_k) { return best; }
     if (d.act_path != ActivationPath::A16 && !p.prequantized && !p.has_workspace) { return best; }
 
     const std::int32_t tiles_m    = div_up(p.m, d.bm);
@@ -243,18 +249,19 @@ struct RouteDecision {
     // - Under TokenFast / GroupedRows, concurrent CTAs share the SAME weight row-tile across N-tiles,
     //   so W is only re-read from DRAM if a single group's weight tiles exceed L2, OR if tiles_n > wave_slots!
     const double row_tile_bytes = static_cast<double>(d.bm) * static_cast<double>(p.k) * bw_elem;
-    const double tok_tile_bytes = static_cast<double>(d.bn) * static_cast<double>(p.k) * ax_elem;
     double w_read_mult = 1.0;
     double x_read_mult = 1.0;
     if (raster.order == RasterOrder::TokenFast || raster.order == RasterOrder::GroupedRows) {
+        const double sm_f     = static_cast<double>(std::max(1, hw.sm_count));
         const double g_rows   = (raster.order == RasterOrder::GroupedRows)
                                     ? static_cast<double>(raster.group_size)
-                                    : std::max(1.0, static_cast<double>(wave_slots) /
-                                                        std::max(1.0, static_cast<double>(tiles_n)));
-        const double grp_w    = g_rows * row_tile_bytes;
-        const double w_spill  = std::clamp((grp_w + tok_tile_bytes * std::min<double>(tiles_n, wave_slots) - 0.70 * l2_f) /
+                                    : std::max(1.0, sm_f / std::max(1.0, static_cast<double>(tiles_n)));
+        const double active_w = (raster.order == RasterOrder::GroupedRows)
+                                    ? (g_rows * row_tile_bytes)
+                                    : row_tile_bytes;
+        const double w_spill  = std::clamp((active_w + std::min(x_bytes, 0.25 * l2_f) - 0.75 * l2_f) /
                                                (0.50 * l2_f), 0.0, 1.0);
-        const double n_waves_per_row = std::max(1.0, static_cast<double>(tiles_n) / static_cast<double>(wave_slots));
+        const double n_waves_per_row = std::max(1.0, static_cast<double>(tiles_n) / sm_f);
         // Slight L2 bandwidth overhead per extra N-tile pass (0.04) + real DRAM re-read only on L2 spill!
         w_read_mult = 1.0 + (n_waves_per_row - 1.0) * 0.65 +
                       static_cast<double>(tiles_n - 1) * (0.03 + 0.60 * w_spill);
@@ -274,37 +281,23 @@ struct RouteDecision {
     const double padded_k = static_cast<double>(k_tiles) * d.bk;
     const double flops    = 2.0 * padded_m * padded_n * padded_k;
     const double peak_tf  = peak_tflops_for_path(hw, p.qtype, d.act_path);
-    const double base_comp_us =
-        (d.archetype == KernelArchetype::Gemv || d.archetype == KernelArchetype::Simt)
-            ? (flops / (hw.bf16_tflops * 0.25 * 1e6))
-            : (flops / (peak_tf * std::max(0.05, d.mma_efficiency) * 1e6));
+    const double base_comp_us = flops / (peak_tf * std::max(0.002, d.mma_efficiency) * 1e6);
 
     auto score_variant = [&](const SplitKPlan& sk) {
         double active_blocks = static_cast<double>(base_tiles);
-        double waves         = 1.0;
         double extra_mem_us  = 0.0;
         double reduce_us     = 0.0;
 
-        if (sk.mode == SplitKMode::None) {
-            waves = std::ceil(active_blocks / static_cast<double>(wave_slots));
-        } else if (sk.mode == SplitKMode::Uniform) {
+        if (sk.mode == SplitKMode::Uniform) {
             active_blocks = static_cast<double>(base_tiles) * sk.splits;
-            waves         = std::ceil(active_blocks / static_cast<double>(wave_slots));
             const double partial_bytes =
                 static_cast<double>(p.m) * static_cast<double>(p.n) * sk.splits * 4.0;
             extra_mem_us = partial_bytes / (hw.hbm_bw_gbps * 1e3 * hw.reduce_bw_efficiency);
             reduce_us    = hw.launch_overhead_us +
                         (partial_bytes + y_bytes) / (hw.hbm_bw_gbps * 1e3 * hw.reduce_bw_efficiency);
         } else if (sk.mode == SplitKMode::TailWave) {
-            const double full_waves =
-                static_cast<double>(sk.full_tiles) / static_cast<double>(wave_slots);
             const double avg_parts =
                 static_cast<double>(sk.split_ctas) / static_cast<double>(sk.tail_tiles);
-            const double total_eff_waves = full_waves + (1.0 / avg_parts);
-            const double ideal_waves =
-                static_cast<double>(base_tiles) / static_cast<double>(wave_slots);
-            waves         = total_eff_waves;
-            active_blocks = ideal_waves * static_cast<double>(wave_slots);
             const double tail_elems    = static_cast<double>(sk.tail_tiles) * d.bm * d.bn;
             const double partial_bytes = tail_elems * avg_parts * 4.0;
             extra_mem_us = partial_bytes / (hw.hbm_bw_gbps * 1e3 * hw.reduce_bw_efficiency);
@@ -313,21 +306,59 @@ struct RouteDecision {
                             (hw.hbm_bw_gbps * 1e3 * hw.reduce_bw_efficiency);
         }
 
-        const double wave_factor =
-            (d.archetype == KernelArchetype::PersistentTmaMma && sk.mode == SplitKMode::None)
-                ? (1.0 + 0.35 * ((waves * wave_slots - active_blocks) / std::max(1.0, active_blocks)))
-                : ((waves * static_cast<double>(wave_slots)) / std::max(1.0, active_blocks));
+        // Exact SM Resident-Wave physics (R concurrent CTAs/SM with overlap alpha)
+        const std::int32_t sm_i      = std::max<std::int32_t>(1, hw.sm_count);
+        const double sm_f            = static_cast<double>(sm_i);
+        const std::int32_t active_i  = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::llround(active_blocks)));
+        const std::int32_t res_r     = std::clamp(occ, 1, 8);
+        const std::int32_t res_slots = sm_i * res_r;
+        const std::int32_t full_rw   = active_i / res_slots;
+        const std::int32_t rem_rw    = active_i - full_rw * res_slots;
+        const double alpha           = std::clamp(d.occ_overlap_alpha, 0.10, 0.98);
+        const double w_full          = 1.0 + alpha * static_cast<double>(res_r - 1);
+        const double w_rem           = (rem_rw == 0)
+                                           ? 0.0
+                                           : (1.0 + alpha * static_cast<double>(div_up(rem_rw, sm_i) - 1));
+        const double eff_waves       = static_cast<double>(full_rw) * w_full + w_rem;
+        const double ideal_waves     = static_cast<double>(active_i) * (w_full / static_cast<double>(res_slots));
+        const double raw_res_wave    = eff_waves / std::max(1e-9, ideal_waves);
+
+        double comp_wave_factor = raw_res_wave;
+        if ((d.archetype == KernelArchetype::PersistentTmaMma || d.internal_tail_split_k) &&
+            sk.mode == SplitKMode::None) {
+            comp_wave_factor = 1.0 + 0.20 * (raw_res_wave - 1.0);
+        } else if (sk.mode == SplitKMode::TailWave) {
+            comp_wave_factor = 1.0 + 0.15 * (raw_res_wave - 1.0);
+        }
+
+        const std::int32_t full_mw = active_i / sm_i;
+        const std::int32_t tail_mb = active_i - full_mw * sm_i;
+        const double bw_sat        = std::max(1.0, sm_f * hw.bw_sat_fraction);
+        const double tail_eff      = (tail_mb > 0)
+                                         ? std::clamp(std::pow(static_cast<double>(tail_mb) / bw_sat, 0.55), 0.18, 1.0)
+                                         : 1.0;
+        const double mem_wave_factor =
+            (sk.mode == SplitKMode::TailWave || d.internal_tail_split_k)
+                ? 1.03
+                : ((static_cast<double>(full_mw) * sm_f + static_cast<double>(tail_mb) / tail_eff) /
+                   static_cast<double>(active_i));
 
         const double split_eff =
             (sk.mode == SplitKMode::Uniform) ? (1.0 + 0.04 * (sk.splits - 1)) : 1.0;
 
-        const double mem_bytes = w_bytes * w_read_mult + x_bytes * x_read_mult + y_bytes;
+        const double hbm_bytes = w_bytes * w_read_mult + x_bytes * x_read_mult + y_bytes;
+        const double l2_traffic =
+            w_bytes * static_cast<double>(tiles_n) + x_bytes * static_cast<double>(tiles_m) + y_bytes;
+        const double eff_bw = std::max(0.05, d.bw_efficiency);
+        const double hbm_us = hbm_bytes / (hw.hbm_bw_gbps * 1e3 * eff_bw);
+        const double l2_us  = l2_traffic / (hw.l2_bw_gbps * 1e3 * eff_bw);
         const double mem_us =
-            (mem_bytes / (hw.hbm_bw_gbps * 1e3 * std::max(0.05, d.bw_efficiency))) + extra_mem_us;
-        const double comp_us = base_comp_us * split_eff;
+            (std::max(hbm_us, l2_us) + 0.12 * std::min(hbm_us, l2_us)) * mem_wave_factor +
+            extra_mem_us;
+        const double comp_us = base_comp_us * split_eff * comp_wave_factor;
 
         const double body_us =
-            (std::max(mem_us, comp_us) + 0.12 * std::min(mem_us, comp_us)) * wave_factor;
+            std::max(mem_us, comp_us) + 0.15 * std::min(mem_us, comp_us);
         const double total_us = body_us + reduce_us + quant_us + d.fixed_us + hw.launch_overhead_us;
 
         if (!best.eligible || total_us < best.est_us) {

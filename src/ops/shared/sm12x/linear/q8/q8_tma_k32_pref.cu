@@ -7,13 +7,13 @@ bool dispatch_q8_tma_k32_pref(std::uint32_t id, const Q8LaunchArgs& a) {
     const Q8LinearOperands ops{a.x, a.codes, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go_k32 = [&]<class S>() {
         with_q8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q8_a16_tma_k32<S>(ops, out, ep, a.stream);
+            launch_q8_a16_tma_k32<S>(ops, out, CtaWarpStoreAdapter{ep}, a.stream);
         });
         return true;
     };
     auto go_pref = [&]<class S>() {
         with_q8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q8_a16_tma_prefetch<S>(ops, out, ep, a.stream);
+            launch_q8_a16_tma_prefetch<S>(ops, out, CtaWarpStoreAdapter{ep}, a.stream);
         });
         return true;
     };
@@ -28,6 +28,12 @@ bool dispatch_q8_tma_k32_pref(std::uint32_t id, const Q8LaunchArgs& a) {
         return go_k32.template operator()<Q8A16TmaK32PrefetchSchedule<8, 0, true, 4, 1, 4>>();
     case kQ8TmaPref_64x128_K64_G2:
         return go_pref.template operator()<Q8A16TmaPrefetchSchedule<64, 128, 64, 16, 2, 0, 2, 8, 4>>();
+    case kQ8TmaPref_32x64_K64:
+        return go_pref.template operator()<Q8A16TmaPrefetchSchedule<32, 64, 32, 16, 4, 0>>();
+    case kQ8TmaPref_64x96_K64_G2:
+        return go_pref.template operator()<Q8A16TmaPrefetchSchedule<64, 96, 64, 24, 1, 0, 2>>();
+    case kQ8TmaPref_64x128_K64:
+        return go_pref.template operator()<Q8A16TmaPrefetchSchedule<64, 128, 64, 16, 2, 0>>();
     default: return false;
     }
 }

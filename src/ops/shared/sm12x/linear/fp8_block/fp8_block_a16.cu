@@ -6,6 +6,11 @@ namespace ninfer::ops::sm12x::fp8_block {
 
 using namespace ninfer::ops::sm12x::fp8_native;
 
+template <class S>
+struct RegisterWeights : S {
+    static constexpr bool kRegisterWeights = true;
+};
+
 bool dispatch_fp8_block_a16(std::uint32_t id, const Fp8BlockLaunchArgs& a) {
     const Fp8BlockA16Operands<> ops{a.x, a.codes, a.scales, a.m, a.k, a.n};
     auto go_simt = [&]<class S>() {
@@ -22,7 +27,7 @@ bool dispatch_fp8_block_a16(std::uint32_t id, const Fp8BlockLaunchArgs& a) {
     };
     auto go_mma = [&]<class S>() {
         with_fp8_block_output_epilogue(a, [&](auto out, auto ep) {
-            launch_native_fp8_a16_mma<S>(ops, out, ep, a.stream);
+            launch_native_fp8_a16_mma<RegisterWeights<S>>(ops, out, ep, a.stream);
         });
         return true;
     };

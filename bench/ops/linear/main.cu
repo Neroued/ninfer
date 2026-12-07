@@ -102,7 +102,9 @@ TimingStats measure_op(const DeviceContext& dev, bool use_graph, bool cold_cache
 
     auto flush_l2 = [&]() {
         if (!cold_cache || !flush_buf || flush_bytes < 64) { return; }
-        // Read-only eviction over buf[1..vecs] with single 16B sink at buf[0]: zero dirty L2 working set!
+        // Match V1 L2FlushBuffer::evict: synchronize, reset persisting L2 lines, then read-only evict.
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaCtxResetPersistingL2Cache());
         const auto* vec_base = reinterpret_cast<const uint4*>(flush_buf) + 1;
         auto* sink           = reinterpret_cast<uint4*>(flush_buf);
         const std::size_t vecs = (flush_bytes / sizeof(uint4)) - 1;
@@ -287,6 +289,7 @@ int main(int argc, char** argv) {
         else if (arg == "--repeat" || arg == "--iters") repeat = std::stoi(next());
         else if (arg == "--flush-mib") flush_mib = std::stoull(next());
         else if (arg == "--csv-out") csv_out = next();
+        else if (arg == "--dump-candidates") cand_csv_out = next();
         else if (arg == "-h" || arg == "--help") {
             std::printf(
                 "Usage: ninfer_bench_linear --qtype BF16|Q4|Q5|Q6|Q8|FP8|NVFP4|NVFP4_MUL|MXFP8|FP8_BLOCK_FP32\n"
@@ -343,6 +346,19 @@ int main(int argc, char** argv) {
     if (cold_cache) { CUDA_CHECK(cudaMemset(d_flush.data(), 0x5a, d_flush.size())); }
     CUDA_CHECK(cudaDeviceSynchronize());
     auto* flush_ptr = cold_cache ? reinterpret_cast<std::uint64_t*>(d_flush.data()) : nullptr;
+
+    // Wake GPU out of idle P-state (e.g., GB10 208 MHz P8 -> P0 boost) before timed measurements.
+    if (flush_ptr && flush_bytes >= 64) {
+        const auto wake_stream = dev.compute_view().stream();
+        const auto* vec_base   = reinterpret_cast<const uint4*>(flush_ptr) + 1;
+        auto* sink             = reinterpret_cast<uint4*>(flush_ptr);
+        const std::size_t vecs = (flush_bytes / sizeof(uint4)) - 1;
+        const int wake_iters   = (dev.multiprocessor_count() <= 64) ? 160 : 80;
+        for (int wi = 0; wi < wake_iters; ++wi) {
+            l2_flush_read_kernel<<<1024, 256, 0, wake_stream>>>(vec_base, vecs, sink);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(wake_stream));
+    }
 
     std::size_t ws_cap = linear_workspace_capacity_bytes(
         qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias, has_residual);

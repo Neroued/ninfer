@@ -75,7 +75,7 @@ constexpr std::array kDefaultFp8RowDescriptors = std::to_array<KernelDescriptor>
     mk(kFp8RowA8Mma_T64_R128_K128,  "fp8_row_a8_mma_t64_r128_k128", KernelArchetype::CpAsyncMma, ActivationPath::A8, 128, 64,  128, 1, 1, 49152, 128, 256, 33, kMaxT, 0.90, 0.78, 1.1),
     mk(kFp8RowA8Mma_T128_R128_K128, "fp8_row_a8_mma_t128_r128_k128",KernelArchetype::CpAsyncMma, ActivationPath::A8, 128, 128, 128, 1, 1, 65536, 128, 256, 65, kMaxT, 0.91, 0.84, 1.1),
     // A8 TMA MMA (FP8 Tensor Core)
-    mk(kFp8RowA8Tma_T32_R64_K128,     "fp8_row_a8_tma_t32_r64_k128",    KernelArchetype::TmaMma, ActivationPath::A8, 64,  32,  128, 1, 2, 36864, 64,  128, 17, kMaxT, 0.91, 0.74, 1.2),
+    mk(kFp8RowA8Tma_T32_R64_K128,     "fp8_row_a8_tma_t32_r64_k128",    KernelArchetype::TmaMma, ActivationPath::A8, 64,  32,  128, 1, 2, 36864, 64,  128, 16, kMaxT, 0.91, 0.74, 1.2),
     mk(kFp8RowA8Tma_T64_R128_K128_S2, "fp8_row_a8_tma_t64_r128_k128_s2",KernelArchetype::TmaMma, ActivationPath::A8, 128, 64,  128, 1, 1, 49152, 128, 128, 33, kMaxT, 0.92, 0.84, 1.2),
     mk(kFp8RowA8Tma_T64_R128_K128_S3, "fp8_row_a8_tma_t64_r128_k128_s3",KernelArchetype::TmaMma, ActivationPath::A8, 128, 64,  128, 1, 1, 73728, 128, 128, 33, kMaxT, 0.93, 0.86, 1.2),
     mk(kFp8RowA8Tma_T64_R256_K128,    "fp8_row_a8_tma_t64_r256_k128",   KernelArchetype::TmaMma, ActivationPath::A8, 256, 64,  128, 1, 1, 81920, 256, 128, 33, kMaxT, 0.93, 0.88, 1.2),
@@ -85,11 +85,11 @@ constexpr std::array kDefaultFp8RowDescriptors = std::to_array<KernelDescriptor>
     mk(kFp8RowA8Tma_T192_R128_K128,   "fp8_row_a8_tma_t192_r128_k128",  KernelArchetype::TmaMma, ActivationPath::A8, 128, 192, 128, 1, 1, 81920, 128, 128, 97, kMaxT, 0.94, 0.93, 1.3),
     mk(kFp8RowA8Tma_T256_R128_K128,   "fp8_row_a8_tma_t256_r128_k128",  KernelArchetype::TmaMma, ActivationPath::A8, 128, 256, 128, 1, 1, 98304, 128, 128, 129, kMaxT, 0.94, 0.94, 1.3),
     // A8 TMA Tail-Wave Split-K (runtime sm_count!)
-    mk(kFp8RowA8Tma_T64_R128_SK,  "fp8_row_a8_tma_t64_r128_sk",  KernelArchetype::TmaMma, ActivationPath::A8, 128, 64,  128, 1, 1, 73728, 128, 256, 33,  kMaxT, 0.92, 0.87, 1.8),
-    mk(kFp8RowA8Tma_T128_R128_SK, "fp8_row_a8_tma_t128_r128_sk", KernelArchetype::TmaMma, ActivationPath::A8, 128, 128, 128, 1, 1, 98304, 128, 256, 65,  kMaxT, 0.93, 0.92, 1.9),
-    mk(kFp8RowA8Tma_T128_R256_SK, "fp8_row_a8_tma_t128_r256_sk", KernelArchetype::TmaMma, ActivationPath::A8, 256, 128, 128, 1, 1, 98304, 256, 256, 65,  kMaxT, 0.93, 0.93, 2.0),
-    mk(kFp8RowA8Tma_T192_R128_SK, "fp8_row_a8_tma_t192_r128_sk", KernelArchetype::TmaMma, ActivationPath::A8, 128, 192, 128, 1, 1, 81920, 128, 256, 97,  kMaxT, 0.93, 0.93, 2.0),
-    mk(kFp8RowA8Tma_T256_R128_SK, "fp8_row_a8_tma_t256_r128_sk", KernelArchetype::TmaMma, ActivationPath::A8, 128, 256, 128, 1, 1, 98304, 128, 256, 129, kMaxT, 0.93, 0.94, 2.0),
+    []() constexpr { auto d = mk(kFp8RowA8Tma_T64_R128_SK,  "fp8_row_a8_tma_t64_r128_sk",  KernelArchetype::TmaMma, ActivationPath::A8, 128, 64,  128, 1, 1, 73728, 128, 256, 33,  kMaxT, 0.92, 0.87, 1.8); d.internal_tail_split_k = true; return d; }(),
+    []() constexpr { auto d = mk(kFp8RowA8Tma_T128_R128_SK, "fp8_row_a8_tma_t128_r128_sk", KernelArchetype::TmaMma, ActivationPath::A8, 128, 128, 128, 1, 1, 98304, 128, 256, 65,  kMaxT, 0.93, 0.92, 1.9); d.internal_tail_split_k = true; return d; }(),
+    []() constexpr { auto d = mk(kFp8RowA8Tma_T128_R256_SK, "fp8_row_a8_tma_t128_r256_sk", KernelArchetype::TmaMma, ActivationPath::A8, 256, 128, 128, 1, 1, 98304, 256, 256, 65,  kMaxT, 0.93, 0.93, 2.0); d.internal_tail_split_k = true; return d; }(),
+    []() constexpr { auto d = mk(kFp8RowA8Tma_T192_R128_SK, "fp8_row_a8_tma_t192_r128_sk", KernelArchetype::TmaMma, ActivationPath::A8, 128, 192, 128, 1, 1, 81920, 128, 256, 97,  kMaxT, 0.93, 0.93, 2.0); d.internal_tail_split_k = true; return d; }(),
+    []() constexpr { auto d = mk(kFp8RowA8Tma_T256_R128_SK, "fp8_row_a8_tma_t256_r128_sk", KernelArchetype::TmaMma, ActivationPath::A8, 128, 256, 128, 1, 1, 98304, 128, 256, 129, kMaxT, 0.93, 0.94, 2.0); d.internal_tail_split_k = true; return d; }(),
 });
 
 } // namespace

@@ -6,7 +6,7 @@ bool dispatch_q4_tma(std::uint32_t id, const Q4LaunchArgs& a) {
     const Q4LinearOperands ops{a.x, a.codes, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go = [&]<class S>() {
         with_q4_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q4_a16_tma_prefetch<S>(ops, out, ep, a.stream);
+            launch_q4_a16_tma_prefetch<S>(ops, out, CtaWarpStoreAdapter{ep}, a.stream);
         });
         return true;
     };

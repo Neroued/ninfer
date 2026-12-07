@@ -201,10 +201,11 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
             asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" : : : "memory");
         }
         if (threadIdx.x == 0) {
+            int stage                 = 0;
+            std::uint32_t empty_phase = 1U;
+            int scale_slot            = 0;
 #pragma unroll 1
             for (int k_tile = 0; k_tile < kKTiles; ++k_tile) {
-                const int stage                 = k_tile % Schedule::kStages;
-                const std::uint32_t empty_phase = 1U ^ ((k_tile / Schedule::kStages) & 1U);
                 common::cta_mbarrier_wait(&shared.empty[stage], empty_phase);
                 constexpr std::uint32_t kScaleBytes =
                     Schedule::kBlockTokens * Schedule::kScaleWordsPerRow * 4;
@@ -236,7 +237,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                     const int kScaleTilesPerPlane = K / 256;
                     const int scale_tile =
                         (token_begin / Schedule::kBlockTokens) * kScaleTilesPerPlane + k_tile / 2;
-                    common::tma_load_2d(tensors.a_scale4[(k_tile / 2) % Schedule::kScaleSlots],
+                    common::tma_load_2d(tensors.a_scale4[scale_slot],
                                         &descriptors.a_scales, 0, scale_tile * 16,
                                         &shared.full[stage]);
                 }
@@ -248,6 +249,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                         32;
                     common::tma_load_2d(tensors.b_scales[stage][branch], &descriptors.b_scales, 0,
                                         scale_row, &shared.full[stage]);
+                }
+                if (++stage == Schedule::kStages) {
+                    stage = 0;
+                    empty_phase ^= 1U;
+                }
+                if ((k_tile & 1) != 0) {
+                    if (++scale_slot == Schedule::kScaleSlots) { scale_slot = 0; }
                 }
             }
         }
@@ -273,10 +281,11 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
     const int sfb_row       = lane >> 2;
 
     float accumulators[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
+    int stage                = 0;
+    std::uint32_t full_phase = 0U;
+    int scale_slot           = 0;
 #pragma unroll 1
     for (int k_tile = 0; k_tile < kKTiles; ++k_tile) {
-        const int stage                = k_tile % Schedule::kStages;
-        const std::uint32_t full_phase = (k_tile / Schedule::kStages) & 1U;
         common::cta_mbarrier_wait(&shared.full[stage], full_phase);
 
 #pragma unroll
@@ -299,7 +308,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                                     common::smem_addr(address));
                 const int scale_row = warp_m * Schedule::kWarpTokens + mma_m * 16 + sfa_row;
                 a_scales[mma_m] =
-                    tensors.a_scale4[(k_tile / 2) % Schedule::kScaleSlots]
+                    tensors.a_scale4[scale_slot]
                                     [scale_row * Schedule::kScaleWordsPerRow +
                                      (k_tile & 1) * Schedule::kK64PerStage + local_k64];
             }
@@ -337,6 +346,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
             }
         }
         if (lane == 0) { common::cta_mbarrier_arrive(&shared.empty[stage]); }
+        if (++stage == Schedule::kStages) {
+            stage = 0;
+            full_phase ^= 1U;
+        }
+        if ((k_tile & 1) != 0) {
+            if (++scale_slot == Schedule::kScaleSlots) { scale_slot = 0; }
+        }
     }
 
     // The epilogue reuses the tensor pipeline's shared-memory storage. All consumer

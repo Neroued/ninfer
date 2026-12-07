@@ -5,9 +5,10 @@ add_executable(ninfer_unit_cpu_test
   test_core_cpu_io.cpp
   test_text_jinja.cpp
   test_text_grammar.cpp
-  test_text_tokenizer.cpp)
+  test_text_tokenizer.cpp
+  test_context_packing.cpp)
 target_link_libraries(ninfer_unit_cpu_test PRIVATE
-  ninfer_base ninfer_io ninfer_text ninfer_jinja ninfer_grammar
+  ninfer_base ninfer_io ninfer_text ninfer_jinja ninfer_grammar ninfer_context
   ninfer::doctest ninfer_xgrammar ninfer_llama_jinja)
 target_compile_definitions(ninfer_unit_cpu_test PRIVATE
   NINFER_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")

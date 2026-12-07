@@ -28,3 +28,23 @@ add_subdirectory(third_party/spdlog EXCLUDE_FROM_ALL)
 add_custom_target(spdlog DEPENDS ninfer_third_party_spdlog)
 add_subdirectory(third_party/xgrammar EXCLUDE_FROM_ALL)
 add_subdirectory(third_party/llama-jinja EXCLUDE_FROM_ALL)
+
+add_library(ninfer_third_party_llhttp STATIC
+  "${PROJECT_SOURCE_DIR}/third_party/llhttp/llhttp.c"
+  "${PROJECT_SOURCE_DIR}/third_party/llhttp/api.c"
+  "${PROJECT_SOURCE_DIR}/third_party/llhttp/http.c"
+)
+target_include_directories(ninfer_third_party_llhttp SYSTEM PUBLIC
+  "${PROJECT_SOURCE_DIR}/third_party/llhttp"
+)
+
+add_library(ninfer::asio INTERFACE IMPORTED GLOBAL)
+target_include_directories(ninfer::asio SYSTEM INTERFACE
+  "${PROJECT_SOURCE_DIR}/third_party/asio/include"
+)
+target_compile_definitions(ninfer::asio INTERFACE
+  ASIO_STANDALONE
+  ASIO_SEPARATE_COMPILATION
+  ASIO_NO_DEPRECATED
+  ASIO_DISABLE_IO_URING
+)

@@ -1,0 +1,252 @@
+#pragma once
+
+#include "ninfer/model/topology.h"
+#include "ninfer/types.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer {
+class ExecutionView;
+} // namespace ninfer
+
+namespace ninfer::comm {
+
+enum class Reduction : std::uint8_t { Sum, Max };
+
+enum class Collective : std::uint8_t {
+    AllReduce,
+    Broadcast,
+    AllGather,
+    ReduceScatter,
+    AllToAll,
+};
+
+enum class CommunicationPolicy : std::uint8_t {
+    Auto,
+    NativeOnly,
+    NcclOnly,
+    Noop,
+};
+
+struct CollectiveCall {
+    Collective operation = Collective::AllReduce;
+    DType dtype          = DType::BF16;
+    std::size_t count    = 0;
+    Reduction reduction  = Reduction::Sum;
+    std::uint32_t root   = 0;
+
+    friend bool operator==(const CollectiveCall&, const CollectiveCall&) = default;
+};
+
+struct CollectiveRequirement {
+    Collective operation  = Collective::AllReduce;
+    DType dtype           = DType::BF16;
+    std::size_t min_count = 0;
+    std::size_t max_count = 0;
+    std::size_t step      = 1;
+    Reduction reduction   = Reduction::Sum;
+    std::uint32_t root    = 0;
+
+    friend bool operator==(const CollectiveRequirement&, const CollectiveRequirement&) = default;
+
+    [[nodiscard]] bool contains(const CollectiveCall& call) const noexcept {
+        if (call.operation != operation || call.dtype != dtype || call.reduction != reduction ||
+            call.root != root) {
+            return false;
+        }
+        if (call.count < min_count || call.count > max_count) { return false; }
+        return step <= 1 || ((call.count - min_count) % step) == 0;
+    }
+};
+
+struct PeerRequirement {
+    std::uint32_t peer        = 0;
+    std::size_t send_bytes    = 0;
+    std::size_t receive_bytes = 0;
+
+    friend bool operator==(const PeerRequirement&, const PeerRequirement&) = default;
+};
+
+struct PeerTransfer {
+    std::uint32_t peer = 0;
+    ConstMemorySpan send;
+    MemorySpan receive;
+};
+
+// First-class device-driven variable-length All-to-All declaration (MoE dispatch/combine).
+struct VariableAllToAllRequirement {
+    std::size_t max_peer_send_bytes    = 0;
+    std::size_t max_peer_receive_bytes = 0;
+
+    friend bool operator==(const VariableAllToAllRequirement&,
+                           const VariableAllToAllRequirement&) = default;
+};
+
+// Graph-capturable device-driven variable-length All-to-All descriptor.
+// Per peer p:
+//   send source: send_base + (send_offsets_dev ? send_offsets_dev[p] : p * send_peer_stride)
+//   send length: send_bytes_dev[p] bytes
+//   recv dest:   recv_base + (recv_offsets_dev ? recv_offsets_dev[p] : p * recv_peer_stride)
+//   recv length: written to recv_bytes_dev[p] bytes
+struct DeviceVarlenAllToAll {
+    const void* send_base                 = nullptr;
+    void* recv_base                       = nullptr;
+    std::size_t send_peer_stride          = 0;
+    std::size_t recv_peer_stride          = 0;
+    const std::uint64_t* send_offsets_dev = nullptr;
+    const std::uint64_t* recv_offsets_dev = nullptr;
+    const std::uint64_t* send_bytes_dev   = nullptr;
+    std::uint64_t* recv_bytes_dev         = nullptr;
+    std::size_t max_peer_send_bytes       = 0;
+    std::size_t max_peer_receive_bytes    = 0;
+};
+
+struct SymmetricWindowHandle {
+    std::uint64_t id = 0;
+    MemorySpan local_span;
+
+    [[nodiscard]] explicit operator bool() const noexcept { return id != 0; }
+    friend bool operator==(const SymmetricWindowHandle& a, const SymmetricWindowHandle& b) noexcept {
+        return a.id == b.id && a.local_span.data == b.local_span.data &&
+               a.local_span.bytes == b.local_span.bytes && a.local_span.kind == b.local_span.kind &&
+               a.local_span.device_id == b.local_span.device_id;
+    }
+};
+
+struct CommExecutionHint {
+    std::uint64_t epoch = 0;
+    bool graph_captured = false;
+    bool allow_pdl      = false;
+};
+
+struct GroupRequirements {
+    model::GroupId group = 0;
+    std::vector<CollectiveRequirement> collectives;
+    std::vector<PeerRequirement> peers;
+    std::optional<VariableAllToAllRequirement> variable_all_to_all;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return collectives.empty() && peers.empty() &&
+               (!variable_all_to_all || (!variable_all_to_all->max_peer_send_bytes &&
+                                         !variable_all_to_all->max_peer_receive_bytes));
+    }
+};
+
+void merge_group_requirements(std::vector<GroupRequirements>& target, GroupRequirements req);
+
+// Abstract L1 collective/P2P group implemented by noop, NCCL, IXCCL, native RDMA, or supernode plugins.
+class CollectiveGroup {
+public:
+    virtual ~CollectiveGroup() = default;
+
+    [[nodiscard]] virtual std::string_view backend_name() const noexcept          = 0;
+    [[nodiscard]] virtual model::GroupId group_id() const noexcept                = 0;
+    [[nodiscard]] virtual std::uint32_t rank() const noexcept                     = 0;
+    [[nodiscard]] virtual std::uint32_t size() const noexcept                     = 0;
+    [[nodiscard]] virtual StreamDomain stream_domain() const noexcept             = 0;
+    [[nodiscard]] virtual Locality locality() const noexcept                      = 0;
+    [[nodiscard]] virtual model::GroupFabricProfile fabric_profile() const noexcept = 0;
+    [[nodiscard]] virtual bool supports_graph_gating() const noexcept             = 0;
+    [[nodiscard]] virtual bool supports_variable_all_to_all() const noexcept { return false; }
+
+    [[nodiscard]] virtual SymmetricWindowHandle register_window(MemorySpan local_span) = 0;
+    virtual void unregister_window(SymmetricWindowHandle handle) noexcept              = 0;
+
+    virtual void enqueue(const CollectiveCall& call, ConstMemorySpan source, MemorySpan destination,
+                         const ExecutionView* exec, CommExecutionHint hint = {}) = 0;
+    virtual void exchange(std::span<const PeerTransfer> transfers, const ExecutionView* exec,
+                          CommExecutionHint hint = {})                           = 0;
+    virtual void variable_all_to_all(const DeviceVarlenAllToAll& desc, const ExecutionView* exec,
+                                     CommExecutionHint hint = {})                = 0;
+};
+
+// RAII owner for CollectiveGroup::register_window.
+class ScopedSymmetricWindow {
+public:
+    ScopedSymmetricWindow() noexcept = default;
+    ScopedSymmetricWindow(CollectiveGroup& group, MemorySpan local_span)
+        : group_(&group), handle_(group.register_window(local_span)) {}
+    ~ScopedSymmetricWindow() noexcept { reset(); }
+
+    ScopedSymmetricWindow(const ScopedSymmetricWindow&)            = delete;
+    ScopedSymmetricWindow& operator=(const ScopedSymmetricWindow&) = delete;
+    ScopedSymmetricWindow(ScopedSymmetricWindow&& other) noexcept
+        : group_(other.group_), handle_(other.handle_) {
+        other.group_  = nullptr;
+        other.handle_ = {};
+    }
+    ScopedSymmetricWindow& operator=(ScopedSymmetricWindow&& other) noexcept {
+        if (this != &other) {
+            reset();
+            group_        = other.group_;
+            handle_       = other.handle_;
+            other.group_  = nullptr;
+            other.handle_ = {};
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (group_ && handle_) { group_->unregister_window(handle_); }
+        group_  = nullptr;
+        handle_ = {};
+    }
+
+    [[nodiscard]] SymmetricWindowHandle handle() const noexcept { return handle_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(handle_); }
+
+private:
+    CollectiveGroup* group_       = nullptr;
+    SymmetricWindowHandle handle_{};
+};
+
+struct CommGroupCreateParams {
+    model::GroupDescription description;
+    std::uint32_t local_group_rank        = 0;
+    Locality locality{};
+    const GroupRequirements* requirements = nullptr;
+    CommunicationPolicy policy            = CommunicationPolicy::Auto;
+};
+
+class CommBackendPlugin {
+public:
+    virtual ~CommBackendPlugin() = default;
+
+    [[nodiscard]] virtual std::string_view name() const noexcept                   = 0;
+    [[nodiscard]] virtual int priority(const CommGroupCreateParams& params) const noexcept = 0;
+    [[nodiscard]] virtual bool supports(const CommGroupCreateParams& params) const noexcept = 0;
+    [[nodiscard]] virtual std::unique_ptr<CollectiveGroup>
+    create_group(const CommGroupCreateParams& params) const = 0;
+};
+
+class CommBackendRegistry {
+public:
+    CommBackendRegistry();
+    ~CommBackendRegistry();
+
+    [[nodiscard]] static CommBackendRegistry& instance();
+
+    void register_plugin(std::shared_ptr<CommBackendPlugin> plugin);
+    [[nodiscard]] std::shared_ptr<CommBackendPlugin> find(std::string_view name) const;
+    [[nodiscard]] std::shared_ptr<CommBackendPlugin>
+    select(const CommGroupCreateParams& params) const;
+    [[nodiscard]] std::vector<std::string> list_names() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Built-in single-rank (world_size == 1) CollectiveGroup: zero-overhead no-op in-place
+// or direct local copy when out-of-place.
+[[nodiscard]] std::unique_ptr<CollectiveGroup>
+make_noop_collective_group(const model::GroupDescription& description, Locality locality = {});
+
+} // namespace ninfer::comm

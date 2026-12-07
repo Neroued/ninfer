@@ -69,3 +69,8 @@ ninfer_add_unit_test(test_artifact_cpu
   SOURCES test_artifact_cpu.cpp
   LIBS ninfer_base ninfer_io ninfer_weight_meta ninfer_model_contract ninfer_artifact
 )
+
+ninfer_add_unit_test(test_comm_registries
+  SOURCES test_comm_registries.cpp
+  LIBS ninfer_base ninfer_context ninfer_weight_meta ninfer_model_contract ninfer_comm
+)

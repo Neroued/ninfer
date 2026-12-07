@@ -1,0 +1,178 @@
+#include <doctest.h>
+
+#include "ninfer/comm/collective.h"
+#include "ninfer/comm/transfer.h"
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/transfer.h"
+#include "ninfer/engine/background.h"
+#include "ninfer/engine/local_transfer_submitter.h"
+#include "ninfer/hash.h"
+
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+namespace {
+
+__global__ void fill_pattern_kernel(std::uint32_t* ptr, std::uint32_t count, std::uint32_t seed) {
+    const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < count) { ptr[idx] = seed ^ (idx * 2654435761u); }
+}
+
+} // namespace
+
+TEST_CASE("NoopCollectiveGroup executes real GPU async copy when out-of-place") {
+    ninfer::DeviceContext ctx(0);
+    auto exec = ctx.compute_view();
+
+    ninfer::model::GroupDescription desc;
+    desc.id      = 1;
+    desc.members = {0};
+    auto group   = ninfer::comm::make_noop_collective_group(desc);
+
+    constexpr std::size_t kCount = 256;
+    ninfer::DeviceBuffer src(0, kCount * sizeof(std::uint32_t));
+    ninfer::DeviceBuffer dst(0, kCount * sizeof(std::uint32_t));
+    dst.fill(0);
+    fill_pattern_kernel<<<4, 64, 0, ctx.stream()>>>(reinterpret_cast<std::uint32_t*>(src.data()),
+                                                    static_cast<std::uint32_t>(kCount), 0x12345678u);
+
+    ninfer::comm::CollectiveCall call{ninfer::comm::Collective::AllReduce, ninfer::DType::U32,
+                                      kCount, ninfer::comm::Reduction::Sum, 0};
+    group->enqueue(call, src.span(), dst.span(), &exec);
+    ctx.synchronize();
+
+    std::vector<std::uint32_t> a(kCount), b(kCount);
+    src.copy_to_host(a.data(), kCount * sizeof(std::uint32_t));
+    dst.copy_to_host(b.data(), kCount * sizeof(std::uint32_t));
+    CHECK(a == b);
+}
+
+TEST_CASE("LocalCopyTransferSubmitter async DemoteD2H and PromoteH2D with HostTransferPacer") {
+    ninfer::DeviceContext ctx(0);
+
+    // Allocate 8 MiB Device ArenaBacking and 4 MiB HostPinned ArenaBacking.
+    constexpr std::size_t kPageBytes = std::size_t{512} * 1024; // 512 KiB per page
+    ninfer::ArenaBacking dev_arena(ninfer::MemoryKind::Device, 0, std::size_t{8} * 1024 * 1024);
+    ninfer::ArenaBacking host_arena(ninfer::MemoryKind::HostPinned, -1,
+                                    std::size_t{4} * 1024 * 1024);
+    dev_arena.zero_fill();
+    host_arena.zero_fill();
+
+    // Populate 6 distinct 512 KiB pages on GPU (3 MiB total).
+    const std::uint32_t words_per_page = static_cast<std::uint32_t>(kPageBytes / sizeof(std::uint32_t));
+    for (std::uint32_t p = 0; p < 6; ++p) {
+        auto* page_ptr = reinterpret_cast<std::uint32_t*>(dev_arena.data() + p * kPageBytes);
+        fill_pattern_kernel<<<(words_per_page + 255) / 256, 256, 0, ctx.stream()>>>(
+            page_ptr, words_per_page, 0xa5000000u + p * 17u);
+    }
+    ctx.synchronize();
+
+    // Reference hashes from GPU initial pages.
+    std::vector<ninfer::Hash128> ref_hashes(6);
+    std::vector<std::byte> tmp(kPageBytes);
+    for (std::uint32_t p = 0; p < 6; ++p) {
+        ninfer::copy_bytes(ninfer::MemorySpan{tmp.data(), kPageBytes, ninfer::MemoryKind::Cpu, -1},
+                           dev_arena.span().subspan(p * kPageBytes, kPageBytes),
+                           ctx.transfer_view());
+        ref_hashes[p] = ninfer::hash128(tmp);
+    }
+
+    // Wire LocalDmaTransferEngine -> LocalCopyTransferSubmitter -> Stage I AsyncBackgroundPlane.
+    ninfer::comm::LocalDmaTransferEngine dma(ctx, dev_arena.span(), host_arena.span(), 64);
+    ninfer::engine::LocalCopyTransferSubmitter submitter(dma);
+
+    ninfer::engine::HostTransferPacerConfig pacer_cfg;
+    pacer_cfg.enabled             = true;
+    pacer_cfg.max_bytes_per_tick  = std::size_t{1} * 1024 * 1024; // 1 MiB per tick (2 pages)
+    pacer_cfg.max_in_flight_bytes = std::size_t{2} * 1024 * 1024; // 2 MiB max in-flight
+
+    ninfer::engine::AsyncBackgroundPlane bg(pacer_cfg, &submitter, 64);
+
+    // 1. Simulate L2 ExpertCache busy: HostTransferPacer must yield!
+    bg.pacer().set_l2_offload_busy(true);
+    for (std::uint32_t p = 0; p < 6; ++p) {
+        ninfer::engine::BgTransferJob job;
+        job.kind         = ninfer::engine::BgJobKind::DemoteCopy;
+        job.job_id       = 100 + p;
+        job.migration_id = p + 1;
+        job.total_bytes  = kPageBytes;
+        job.copies.push_back(ninfer::context::TransferCopy{
+            ninfer::context::StorageTier::Device, ninfer::context::StorageTier::Host, 0,
+            p * kPageBytes, p * kPageBytes, kPageBytes});
+        REQUIRE(bg.enqueue(std::move(job)));
+    }
+    (void)bg.pump_once(1);
+    CHECK(bg.pacer().yielded_count() >= 1);
+    CHECK(dma.completed_jobs() == 0);
+
+    // 2. Release L2 busy flag and pump until all 6 DemoteD2H jobs complete under pacing.
+    bg.pacer().set_l2_offload_busy(false);
+    std::vector<std::uint64_t> demoted_ids;
+    for (int tick = 0; tick < 200 && demoted_ids.size() < 6; ++tick) {
+        (void)bg.pump_once(static_cast<std::uint64_t>(tick + 2));
+        ninfer::engine::BgEvent ev{};
+        while (bg.poll_event(ev)) {
+            if (ev.kind == ninfer::engine::BgEventKind::TransferCompleted) {
+                CHECK(ev.ok);
+                CHECK(ev.bytes_moved == kPageBytes);
+                demoted_ids.push_back(ev.job_id);
+            }
+        }
+        if (demoted_ids.size() < 6) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    REQUIRE(demoted_ids.size() == 6);
+    CHECK(bg.pacer().throttled_count() >= 1);
+    CHECK(bg.pacer().in_flight_bytes() == 0);
+
+    // Verify HostPinned Arena holds exact bit-for-bit bytes of all 6 pages.
+    for (std::uint32_t p = 0; p < 6; ++p) {
+        const auto h = ninfer::hash128({host_arena.data() + p * kPageBytes, kPageBytes});
+        CHECK(h == ref_hashes[p]);
+    }
+
+    // 3. PromoteH2D pages 0..3 back to Device Arena upper region [4 MiB .. 6 MiB).
+    constexpr std::uint64_t kUpperBase = std::size_t{4} * 1024 * 1024;
+    for (std::uint32_t p = 0; p < 4; ++p) {
+        ninfer::engine::BgTransferJob job;
+        job.kind         = ninfer::engine::BgJobKind::PromoteCopy;
+        job.job_id       = 200 + p;
+        job.migration_id = 100 + p;
+        job.total_bytes  = kPageBytes;
+        job.copies.push_back(ninfer::context::TransferCopy{
+            ninfer::context::StorageTier::Host, ninfer::context::StorageTier::Device, 0,
+            p * kPageBytes, kUpperBase + p * kPageBytes, kPageBytes});
+        REQUIRE(bg.enqueue(std::move(job)));
+    }
+    std::vector<std::uint64_t> promoted_ids;
+    for (int tick = 0; tick < 200 && promoted_ids.size() < 4; ++tick) {
+        (void)bg.pump_once(static_cast<std::uint64_t>(1000 + tick));
+        ninfer::engine::BgEvent ev{};
+        while (bg.poll_event(ev)) {
+            if (ev.kind == ninfer::engine::BgEventKind::TransferCompleted) {
+                CHECK(ev.ok);
+                promoted_ids.push_back(ev.job_id);
+            }
+        }
+        if (promoted_ids.size() < 4) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    REQUIRE(promoted_ids.size() == 4);
+    CHECK(dma.completed_jobs() == 10);
+    CHECK(dma.completed_bytes() == 10 * kPageBytes);
+    CHECK(dma.in_flight_count() == 0);
+
+    // Read back promoted Device pages and verify exact bit-for-bit equality!
+    for (std::uint32_t p = 0; p < 4; ++p) {
+        ninfer::copy_bytes(ninfer::MemorySpan{tmp.data(), kPageBytes, ninfer::MemoryKind::Cpu, -1},
+                           dev_arena.span().subspan(kUpperBase + p * kPageBytes, kPageBytes),
+                           ctx.transfer_view());
+        CHECK(ninfer::hash128(tmp) == ref_hashes[p]);
+    }
+}

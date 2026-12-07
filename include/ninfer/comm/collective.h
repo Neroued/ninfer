@@ -123,7 +123,6 @@ struct SymmetricWindowHandle {
 struct CommExecutionHint {
     std::uint64_t epoch = 0;
     bool graph_captured = false;
-    bool allow_pdl      = false;
 };
 
 struct GroupRequirements {
@@ -153,8 +152,6 @@ public:
     [[nodiscard]] virtual StreamDomain stream_domain() const noexcept             = 0;
     [[nodiscard]] virtual Locality locality() const noexcept                      = 0;
     [[nodiscard]] virtual model::GroupFabricProfile fabric_profile() const noexcept = 0;
-    [[nodiscard]] virtual bool supports_graph_gating() const noexcept             = 0;
-    [[nodiscard]] virtual bool supports_variable_all_to_all() const noexcept { return false; }
 
     [[nodiscard]] virtual SymmetricWindowHandle register_window(MemorySpan local_span) = 0;
     virtual void unregister_window(SymmetricWindowHandle handle) noexcept              = 0;
@@ -219,9 +216,9 @@ class CommBackendPlugin {
 public:
     virtual ~CommBackendPlugin() = default;
 
-    [[nodiscard]] virtual std::string_view name() const noexcept                   = 0;
+    [[nodiscard]] virtual std::string_view name() const noexcept                           = 0;
+    // Returns < 0 when this plugin is not applicable for params.
     [[nodiscard]] virtual int priority(const CommGroupCreateParams& params) const noexcept = 0;
-    [[nodiscard]] virtual bool supports(const CommGroupCreateParams& params) const noexcept = 0;
     [[nodiscard]] virtual std::unique_ptr<CollectiveGroup>
     create_group(const CommGroupCreateParams& params) const = 0;
 };

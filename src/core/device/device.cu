@@ -128,13 +128,11 @@ DeviceContext::DeviceContext(std::int32_t device_id)
     properties_.multiprocessor_count     = raw_props_.multiProcessorCount;
     properties_.warp_size                = raw_props_.warpSize;
     properties_.total_global_mem         = raw_props_.totalGlobalMem;
-    properties_.cooperative_launch       = raw_props_.cooperativeLaunch != 0;
-#if defined(NINFER_TARGET_IVCORE30)
-    properties_.supports_pdl = true;
+#if defined(NINFER_TARGET_SPARK)
+    properties_.shared_physical_memory = true;
 #else
-    properties_.supports_pdl = (raw_props_.major >= 9);
+    properties_.shared_physical_memory = false;
 #endif
-    properties_.shared_physical_memory = TargetTraits::kSharedPhysicalMemory;
 
     int least = 0, greatest = 0;
     if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess) {

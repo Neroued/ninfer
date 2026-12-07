@@ -7,29 +7,29 @@
 namespace ninfer::engine {
 
 FlightMode select_flight_mode(std::uint32_t pp_size, bool speculative_enabled,
-                              bool /*decode_overlap_supported*/) noexcept {
+                              bool /*enable_decode_overlap*/) noexcept {
     if (pp_size > 1) return FlightMode::PipelineMicroBatch;
     if (speculative_enabled) return FlightMode::SpeculativeFourStage;
     return FlightMode::OverlapDepth1;
 }
 
 std::uint32_t max_flights_for_mode(FlightMode mode, std::uint32_t pp_size,
-                                   bool decode_overlap_supported) noexcept {
+                                   bool enable_decode_overlap) noexcept {
     switch (mode) {
     case FlightMode::PipelineMicroBatch:
         return pp_size + 2; // P + 2 dual-frontier pipeline
     case FlightMode::SpeculativeFourStage:
         return 1; // Variable-length 4-stage transaction
     case FlightMode::OverlapDepth1:
-        return decode_overlap_supported ? 2U : 1U;
+        return enable_decode_overlap ? 2U : 1U;
     }
     return 1;
 }
 
 FlightWindow::FlightWindow(std::uint32_t pp_size, bool speculative_enabled,
-                           bool decode_overlap_supported) noexcept
-    : mode_(select_flight_mode(pp_size, speculative_enabled, decode_overlap_supported)),
-      max_flights_(max_flights_for_mode(mode_, pp_size, decode_overlap_supported)) {}
+                           bool enable_decode_overlap) noexcept
+    : mode_(select_flight_mode(pp_size, speculative_enabled, enable_decode_overlap)),
+      max_flights_(max_flights_for_mode(mode_, pp_size, enable_decode_overlap)) {}
 
 std::uint32_t FlightWindow::allocate_slot() const {
     for (std::uint32_t slot = 0; slot < max_flights_; ++slot) {

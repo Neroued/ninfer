@@ -26,10 +26,10 @@ enum class SpeculativeStage : std::uint8_t {
 };
 
 [[nodiscard]] FlightMode select_flight_mode(std::uint32_t pp_size, bool speculative_enabled,
-                                            bool decode_overlap_supported) noexcept;
+                                            bool enable_decode_overlap) noexcept;
 
 [[nodiscard]] std::uint32_t max_flights_for_mode(FlightMode mode, std::uint32_t pp_size,
-                                                 bool decode_overlap_supported) noexcept;
+                                                 bool enable_decode_overlap) noexcept;
 
 struct InFlightStep {
     model::StepId step_id      = 0;
@@ -48,7 +48,7 @@ struct InFlightStep {
 class FlightWindow {
 public:
     FlightWindow(std::uint32_t pp_size, bool speculative_enabled,
-                 bool decode_overlap_supported) noexcept;
+                 bool enable_decode_overlap) noexcept;
 
     [[nodiscard]] FlightMode mode() const noexcept { return mode_; }
 

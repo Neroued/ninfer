@@ -93,8 +93,7 @@ class MoeBackend {
 public:
     virtual ~MoeBackend() = default;
 
-    [[nodiscard]] virtual std::string_view name() const noexcept                   = 0;
-    [[nodiscard]] virtual bool supports_graph_capture() const noexcept             = 0;
+    [[nodiscard]] virtual std::string_view name() const noexcept                         = 0;
     [[nodiscard]] virtual std::size_t workspace_bytes(const MoeTopologySpec& spec) const = 0;
 
     virtual void prepare(const MoeTopologySpec& spec) = 0;
@@ -111,9 +110,9 @@ class MoeBackendPlugin {
 public:
     virtual ~MoeBackendPlugin() = default;
 
-    [[nodiscard]] virtual std::string_view name() const noexcept                   = 0;
-    [[nodiscard]] virtual int priority(const MoeTopologySpec& spec) const noexcept = 0;
-    [[nodiscard]] virtual bool supports(const MoeTopologySpec& spec) const noexcept = 0;
+    [[nodiscard]] virtual std::string_view name() const noexcept                                = 0;
+    // Returns < 0 when this plugin is not applicable for spec.
+    [[nodiscard]] virtual int priority(const MoeTopologySpec& spec) const noexcept              = 0;
     [[nodiscard]] virtual std::unique_ptr<MoeBackend> create(const MoeTopologySpec& spec) const = 0;
 };
 

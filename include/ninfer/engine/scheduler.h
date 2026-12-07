@@ -53,7 +53,7 @@ struct ReplicaOffer {
     bool can_accept_prefill         = true;
     bool can_accept_decode          = true;
     bool speculative_enabled        = false;
-    bool decode_overlap_supported   = true;
+    bool decode_overlap_enabled     = true;
     bool has_constrained_decode     = false;
     std::uint32_t prefill_budget    = 0;
     std::vector<SchedulableSeq> decode_candidates{};
@@ -75,8 +75,9 @@ public:
 
     [[nodiscard]] ReplicaOffer
     build_offer(std::uint32_t replica_id, std::uint32_t free_flight_slots, ServingRole role,
-                bool prefill_frozen, std::span<const SchedulableSeq> active_seqs,
-                const model::ModelSpec& model_spec, std::uint64_t now_ns) const;
+                bool prefill_frozen, bool enable_decode_overlap,
+                std::span<const SchedulableSeq> active_seqs, const model::ModelSpec& model_spec,
+                std::uint64_t now_ns) const;
 
     [[nodiscard]] static std::uint32_t
     select_graph_bucket(std::uint32_t rows, std::span<const std::uint32_t> buckets) noexcept;

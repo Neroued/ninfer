@@ -140,7 +140,7 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
             cmd.graph_bucket_rows = bucket;
         }
     }
-    if (!any_spec && any_grammar && offer.decode_overlap_supported) {
+    if (!any_spec && any_grammar && offer.decode_overlap_enabled) {
         cmd.split_head_decision = true;
     }
     return cmd;
@@ -236,17 +236,18 @@ std::uint32_t StepScheduler::select_graph_bucket(std::uint32_t rows,
 
 ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t free_flight_slots,
                                         ServingRole role, bool prefill_frozen,
+                                        bool enable_decode_overlap,
                                         std::span<const SchedulableSeq> active_seqs,
                                         const model::ModelSpec& model_spec,
                                         std::uint64_t now_ns) const {
     ReplicaOffer offer;
-    offer.replica_id          = replica_id;
-    offer.free_flight_slots   = free_flight_slots;
-    offer.can_accept_decode   = (role != ServingRole::PrefillOnly);
-    offer.speculative_enabled = policy_.speculative.enabled &&
-                                policy_.speculative.max_draft_tokens > 0 &&
-                                model_spec.max_draft_tokens > 0;
-    offer.decode_overlap_supported = model_spec.decode_overlap_supported;
+    offer.replica_id             = replica_id;
+    offer.free_flight_slots      = free_flight_slots;
+    offer.can_accept_decode      = (role != ServingRole::PrefillOnly);
+    offer.speculative_enabled    = policy_.speculative.enabled &&
+                                   policy_.speculative.max_draft_tokens > 0 &&
+                                   model_spec.max_draft_tokens > 0;
+    offer.decode_overlap_enabled = enable_decode_overlap;
 
     for (const auto& s : active_seqs) {
         if (s.needs_prefill()) {

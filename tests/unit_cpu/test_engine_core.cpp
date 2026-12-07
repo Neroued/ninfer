@@ -344,7 +344,7 @@ TEST_CASE(
     cfg.model_spec.context_schema             = schema;
     cfg.model_spec.vocab_size                 = 512;
     cfg.model_spec.eos_token_ids              = {kByteEos};
-    cfg.model_spec.decode_overlap_supported   = true;
+    cfg.enable_decode_overlap   = true;
     cfg.model_spec.graph_buckets              = {1, 2, 4, 8};
     cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
     cfg.scheduler.max_prefill_tokens_per_step = 256;
@@ -422,7 +422,7 @@ TEST_CASE("EngineCore marks split_head_decision with real GrammarSession on cons
     cfg.model_spec.context_schema           = schema;
     cfg.model_spec.vocab_size               = 257;
     cfg.model_spec.eos_token_ids            = {kByteEos};
-    cfg.model_spec.decode_overlap_supported = true;
+    cfg.enable_decode_overlap = true;
     cfg.context_config.device_arena_bytes   = 16ULL * 1024 * 1024;
 
     MockExecutionBackend backend;
@@ -562,7 +562,7 @@ TEST_CASE("EngineCore coupled DP8xEP8 runs hybrid steps, ZeroSource, CollectiveG
     cfg.model_spec.vocab_size                 = 512;
     cfg.model_spec.eos_token_ids              = {kByteEos};
     cfg.model_spec.graph_buckets              = {1, 2, 4, 8};
-    cfg.model_spec.decode_overlap_supported   = false;
+    cfg.enable_decode_overlap   = false;
     cfg.context_config.device_arena_bytes     = 16ULL * 1024 * 1024;
     cfg.scheduler.allow_coupled_hybrid_steps  = true;
     cfg.scheduler.domain_hybrid_prefill_cap   = 64;
@@ -650,7 +650,7 @@ TEST_CASE("EngineCore triggers Recompute preemption under tight VRAM and recover
     cfg.model_spec.context_schema           = schema;
     cfg.model_spec.vocab_size               = 512;
     cfg.model_spec.eos_token_ids            = {kByteEos};
-    cfg.model_spec.decode_overlap_supported = false;
+    cfg.enable_decode_overlap = false;
     cfg.context_config.device_arena_bytes   = 4ULL * 1024 * 1024;
     cfg.enable_prefix_cache                 = true;
 
@@ -719,7 +719,7 @@ TEST_CASE("EngineCore supports hot ServingRole switch, pause/refit/resume, and S
     cfg.model_spec.context_schema           = schema;
     cfg.model_spec.vocab_size               = 512;
     cfg.model_spec.eos_token_ids            = {kByteEos};
-    cfg.model_spec.decode_overlap_supported = false;
+    cfg.enable_decode_overlap = false;
     cfg.context_config.device_arena_bytes   = 16ULL * 1024 * 1024;
     cfg.initial_role                        = ServingRole::PrefillOnly;
     cfg.stall_timeout_ns                    = 5'000'000ULL; // 5 ms
@@ -944,7 +944,7 @@ TEST_CASE("EngineCore tick latency stays well under 0.5 ms/step at 64 concurrenc
     cfg.model_spec.vocab_size               = 512;
     cfg.model_spec.eos_token_ids            = {kByteEos};
     cfg.model_spec.graph_buckets            = {1, 8, 16, 32, 64};
-    cfg.model_spec.decode_overlap_supported = false;
+    cfg.enable_decode_overlap = false;
     cfg.context_config.device_arena_bytes   = 128ULL * 1024 * 1024;
     cfg.scheduler.max_batch_size            = 64;
 
@@ -994,7 +994,7 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         cfg.model_spec.vocab_size               = 512;
         cfg.model_spec.eos_token_ids            = {kByteEos};
         cfg.model_spec.max_context_tokens       = 64;
-        cfg.model_spec.decode_overlap_supported = false;
+        cfg.enable_decode_overlap = false;
         cfg.context_config.device_arena_bytes   = 4ULL * 1024 * 1024;
         cfg.scheduler.batch_shape               = BatchShapePolicy::MixedPacked;
         cfg.scheduler.max_prefill_tokens_per_step = 16;
@@ -1098,7 +1098,7 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         cfg.model_spec.context_schema           = schema;
         cfg.model_spec.vocab_size               = 512;
         cfg.model_spec.eos_token_ids            = {kByteEos};
-        cfg.model_spec.decode_overlap_supported = true;
+        cfg.enable_decode_overlap = true;
         cfg.context_config.device_arena_bytes   = 4ULL * 1024 * 1024;
 
         MockExecutionBackend backend;
@@ -1150,7 +1150,7 @@ TEST_CASE("EngineRuntime provides thread-safe concurrent submit, cancel, snapsho
     rcfg.engine.model_spec.context_schema           = schema;
     rcfg.engine.model_spec.vocab_size               = 512;
     rcfg.engine.model_spec.eos_token_ids            = {kByteEos};
-    rcfg.engine.model_spec.decode_overlap_supported = false;
+    rcfg.engine.enable_decode_overlap = false;
     rcfg.engine.context_config.device_arena_bytes   = 8ULL * 1024 * 1024;
     rcfg.idle_wait                                  = std::chrono::microseconds(500);
 
@@ -1255,7 +1255,7 @@ TEST_CASE("Decode token_offset starts at exact prompt_len (0-based KV frontier) 
     cfg.model_spec.context_schema           = schema;
     cfg.model_spec.vocab_size               = 512;
     cfg.model_spec.eos_token_ids            = {kByteEos};
-    cfg.model_spec.decode_overlap_supported = false;
+    cfg.enable_decode_overlap = false;
     cfg.context_config.device_arena_bytes   = 8ULL * 1024 * 1024;
     EngineCore engine(cfg, backend);
 
@@ -1392,7 +1392,7 @@ TEST_CASE("Tight hybrid StateImage arena uses ZeroSource maintenance and preempt
     ecfg.model_spec.eos_token_ids              = {kByteEos};
     ecfg.model_spec.max_context_tokens         = 48 * 16;
     ecfg.model_spec.max_batch_size             = 32;
-    ecfg.model_spec.decode_overlap_supported   = true;
+    ecfg.enable_decode_overlap   = true;
     ecfg.context_config.device_arena_bytes     = std::size_t{32} * 1024 * 1024;
     ecfg.context_config.host_arena_bytes       = std::size_t{32} * 1024 * 1024;
     ecfg.context_config.max_active_seqs        = 32;
@@ -1495,7 +1495,7 @@ TEST_CASE("Single request exceeding StateImage CoW capacity fails cleanly instea
     ecfg.model_spec.eos_token_ids              = {kByteEos};
     ecfg.model_spec.max_context_tokens         = 64;
     ecfg.model_spec.max_batch_size             = 4;
-    ecfg.model_spec.decode_overlap_supported   = false;
+    ecfg.enable_decode_overlap   = false;
     ecfg.context_config.device_arena_bytes     = std::size_t{4} * 1024 * 1024;
     ecfg.context_config.host_arena_bytes       = std::size_t{4} * 1024 * 1024;
     ecfg.context_config.max_active_seqs        = 4;

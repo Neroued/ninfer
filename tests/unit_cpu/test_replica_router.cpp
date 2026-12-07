@@ -89,9 +89,8 @@ TEST_CASE("ReplicaRouter enforces single-instance feasible KV gate (rejects sum-
     const auto dec = router.route(req);
     CHECK(dec.mode == RouteMode::Rejected);
 
-    // Enable SparseDemand with 2 GiB Host on d1 -> now d1 is individually feasible!
-    d_tel.supports_sparse_demand = true;
-    d_tel.host_avail_bytes       = 2ULL * 1024 * 1024 * 1024;
+    // Provide 2 GiB HostDirect KV capacity on d1 -> now d1 is individually feasible!
+    d_tel.host_avail_bytes = 2ULL * 1024 * 1024 * 1024;
     router.update_telemetry("d1", d_tel);
 
     const auto dec2 = router.route(req);

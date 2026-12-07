@@ -141,10 +141,6 @@ public:
     [[nodiscard]] MemoryKind memory_kind() const noexcept { return memory_kind_; }
     [[nodiscard]] std::int32_t device_id() const noexcept { return device_id_; }
     [[nodiscard]] ArenaBackingKind backing_kind() const noexcept { return backing_kind_; }
-    [[nodiscard]] bool ipc_exportable() const noexcept {
-        return memory_kind_ == MemoryKind::Device &&
-               backing_kind_ == ArenaBackingKind::DirectMalloc && bytes_ > 0;
-    }
     [[nodiscard]] MemorySpan span() noexcept { return {data_, bytes_, memory_kind_, device_id_}; }
     [[nodiscard]] ConstMemorySpan span() const noexcept {
         return {data_, bytes_, memory_kind_, device_id_};

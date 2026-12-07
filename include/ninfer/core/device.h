@@ -1,6 +1,5 @@
 #pragma once
 
-#include "ninfer/target_traits.h"
 #include "ninfer/types.h"
 
 #include <cuda_runtime.h>
@@ -31,7 +30,7 @@ struct DeviceMemorySnapshot {
     std::size_t total_bytes            = 0;
     std::size_t system_available_bytes = 0;
     std::size_t system_total_bytes     = 0;
-    bool shared_physical_memory        = TargetTraits::kSharedPhysicalMemory;
+    bool shared_physical_memory        = false;
 
     [[nodiscard]] std::size_t available_bytes() const noexcept {
         if (!shared_physical_memory) { return cuda_free_bytes; }
@@ -66,9 +65,7 @@ struct DeviceProperties {
     int multiprocessor_count     = 0;
     int warp_size                = 32;
     std::size_t total_global_mem = 0;
-    bool cooperative_launch      = false;
-    bool supports_pdl            = false;
-    bool shared_physical_memory  = TargetTraits::kSharedPhysicalMemory;
+    bool shared_physical_memory  = false;
 };
 
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line);

@@ -30,3 +30,9 @@ ninfer_add_gpu_test(test_comm_local_transfer
   SOURCES test_comm_local_transfer.cu
   LIBS ninfer_device ninfer_comm ninfer_engine
 )
+
+ninfer_add_gpu_test(test_rung0_e2e
+  SOURCES test_rung0_e2e.cu
+  LIBS ninfer_device ninfer_comm ninfer_engine ninfer_frontends ninfer_serve
+  TIMEOUT 180
+)

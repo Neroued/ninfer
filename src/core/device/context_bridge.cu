@@ -1,0 +1,491 @@
+#include "ninfer/core/context_bridge.h"
+#include "ninfer/core/nvtx.h"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <utility>
+
+namespace ninfer {
+namespace {
+
+__global__ void fill_u32_kernel(std::uint32_t* dst, std::size_t count, std::uint32_t value) {
+    const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = idx; i < count; i += stride) {
+        dst[i] = value;
+    }
+}
+
+__global__ void zero_bytes_kernel(std::byte* dst, std::size_t bytes) {
+    const std::size_t idx    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+
+    // Fast 4-byte vectorized zero when aligned, scalar fallback for tail/unaligned bytes.
+    const auto addr = reinterpret_cast<std::uintptr_t>(dst);
+    if ((addr & 3u) == 0 && bytes >= 4) {
+        const std::size_t words = bytes / 4;
+        auto* wptr              = reinterpret_cast<std::uint32_t*>(dst);
+        for (std::size_t i = idx; i < words; i += stride) {
+            wptr[i] = 0u;
+        }
+        const std::size_t tail_start = words * 4;
+        for (std::size_t i = tail_start + idx; i < bytes; i += stride) {
+            dst[i] = std::byte{0};
+        }
+        return;
+    }
+    for (std::size_t i = idx; i < bytes; i += stride) {
+        dst[i] = std::byte{0};
+    }
+}
+
+__global__ void scatter_page_table_kernel(const DevicePageScatterEntry* entries,
+                                          std::uint32_t count) {
+    const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < count) {
+        const auto entry                      = entries[idx];
+        entry.page_table_base[entry.flat_index] = entry.raw_offset;
+    }
+}
+
+MemorySpan resolve_arena_span(context::StorageTier tier, std::uint64_t offset, std::size_t bytes,
+                              const ArenaBacking& device_arena, const ArenaBacking* host_arena) {
+    if (tier == context::StorageTier::Device) {
+        return const_cast<ArenaBacking&>(device_arena).span().subspan(
+            static_cast<std::size_t>(offset), bytes);
+    }
+    if (host_arena == nullptr) {
+        throw std::invalid_argument("ContextPatchApplier requires Host ArenaBacking for Host op");
+    }
+    return const_cast<ArenaBacking*>(host_arena)->span().subspan(
+        static_cast<std::size_t>(offset), bytes);
+}
+
+} // namespace
+
+void initialize_fixed_aux_page_tables(FixedAuxPool& aux_pool, ExecutionView stream) {
+    const auto& plan = aux_pool.plan();
+    DeviceScope scope(stream.device_id());
+    for (std::uint32_t t = 0; t < plan.device_page_tables.size(); ++t) {
+        if (!aux_pool.has_device_page_table(t)) { continue; }
+        auto span               = aux_pool.device_page_table_span(t);
+        const std::size_t count = span.bytes / sizeof(std::uint32_t);
+        if (count == 0) { continue; }
+        const unsigned threads = 256;
+        const unsigned blocks  = static_cast<unsigned>(
+            std::min<std::size_t>((count + threads - 1) / threads, 1024));
+        fill_u32_kernel<<<blocks, threads, 0, stream.stream()>>>(
+            reinterpret_cast<std::uint32_t*>(span.data), count,
+            context::PageOffset256::kInvalidRaw);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    for (std::uint32_t t = 0; t < plan.host_page_tables.size(); ++t) {
+        if (!aux_pool.has_host_page_table(t)) { continue; }
+        auto table = aux_pool.host_page_table(t);
+        std::fill(table.begin(), table.end(), context::kInvalidByteOffset);
+    }
+}
+
+void zero_device_bytes_kernel_async(MemorySpan destination, ExecutionView stream) {
+    validate_memory_span(destination);
+    if (!is_device_memory(destination.kind) || destination.device_id != stream.device_id()) {
+        throw std::invalid_argument(
+            "zero_device_bytes_kernel_async requires Device memory on stream device");
+    }
+    if (destination.bytes == 0) { return; }
+    DeviceScope scope(stream.device_id());
+    const unsigned threads = 256;
+    const std::size_t work = (destination.bytes + 3) / 4;
+    const unsigned blocks =
+        static_cast<unsigned>(std::min<std::size_t>((work + threads - 1) / threads, 1024));
+    zero_bytes_kernel<<<blocks, threads, 0, stream.stream()>>>(destination.data, destination.bytes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+ContextPatchApplier::FlightStaging::FlightStaging(std::int32_t device_id, std::size_t scatter_cap,
+                                                  std::size_t relocate_cap)
+    : host_scatter(scatter_cap * sizeof(DevicePageScatterEntry)),
+      device_scatter(device_id, scatter_cap * sizeof(DevicePageScatterEntry)),
+      relocate_batch(device_id, relocate_cap),
+      scatter_capacity(scatter_cap) {}
+
+ContextPatchApplier::ContextPatchApplier(const DeviceContext& device_ctx,
+                                         std::uint32_t max_flight_slots,
+                                         std::size_t scatter_capacity_per_slot,
+                                         std::size_t relocate_batch_capacity)
+    : device_id_(device_ctx.device_id()) {
+    if (max_flight_slots == 0 || scatter_capacity_per_slot == 0 || relocate_batch_capacity == 0) {
+        throw std::invalid_argument("ContextPatchApplier requires positive slot and staging sizes");
+    }
+    slots_.reserve(max_flight_slots);
+    for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
+        slots_.emplace_back(device_id_, scatter_capacity_per_slot, relocate_batch_capacity);
+    }
+}
+
+ContextPatchApplier::~ContextPatchApplier() = default;
+
+void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uint32_t flight_slot,
+                                ExecutionView compute_stream, const ArenaBacking& device_arena,
+                                const ArenaBacking* host_arena, FixedAuxPool& aux_pool,
+                                std::size_t state_image_bytes,
+                                std::vector<ResolvedStateBinding>& out_state_bindings) {
+    nvtx::ScopedRange range(nvtx::Name::ContextPatchApply, nvtx::Category::Runtime);
+    if (flight_slot >= slots_.size()) {
+        throw std::out_of_range("ContextPatchApplier flight_slot exceeds configured slots");
+    }
+    if (compute_stream.device_id() != device_id_) {
+        throw std::invalid_argument("ContextPatchApplier compute_stream device mismatch");
+    }
+
+    auto& slot = slots_[flight_slot];
+    ++stats_.patches_applied;
+
+    // 1. Execute record_ops in exact sequential order on compute_stream.
+    //    Consecutive non-overlapping RelocatePage ops are batched via CopyBatch; any address
+    //    overlap or non-RelocatePage op flushes the batch first to preserve strict stream ordering.
+    auto flush_relocate_batch = [&]() {
+        if (slot.relocate_batch.size() > 0) {
+            slot.relocate_batch.submit(compute_stream);
+            slot.relocate_batch.clear();
+            slot.batch_ranges.clear();
+        }
+    };
+    auto ranges_overlap = [&](std::uintptr_t begin, std::uintptr_t end) noexcept -> bool {
+        for (const auto& [b, e] : slot.batch_ranges) {
+            if (begin < e && b < end) return true;
+        }
+        return false;
+    };
+
+    slot.relocate_batch.clear();
+    slot.batch_ranges.clear();
+    for (const auto& op : patch.record_ops) {
+        if (op.bytes == 0) { continue; }
+        if (op.kind == context::RecordOp::Kind::RelocatePage) {
+            auto src_span = resolve_arena_span(op.src_tier, op.src_byte_offset, op.bytes,
+                                               device_arena, host_arena);
+            auto dst_span = resolve_arena_span(op.dst_tier, op.dst_byte_offset, op.bytes,
+                                               device_arena, host_arena);
+            if (!is_device_memory(src_span.kind) && !is_device_memory(dst_span.kind)) {
+                flush_relocate_batch();
+                copy_bytes(dst_span, src_span);
+            } else {
+                const auto src_b = reinterpret_cast<std::uintptr_t>(src_span.data);
+                const auto src_e = src_b + src_span.bytes;
+                const auto dst_b = reinterpret_cast<std::uintptr_t>(dst_span.data);
+                const auto dst_e = dst_b + dst_span.bytes;
+                if (ranges_overlap(src_b, src_e) || ranges_overlap(dst_b, dst_e)) {
+                    flush_relocate_batch();
+                }
+                if (!slot.relocate_batch.try_append(dst_span, src_span)) {
+                    flush_relocate_batch();
+                    if (!slot.relocate_batch.try_append(dst_span, src_span)) {
+                        copy_bytes_async(dst_span, src_span, compute_stream);
+                    } else {
+                        slot.batch_ranges.emplace_back(src_b, src_e);
+                        slot.batch_ranges.emplace_back(dst_b, dst_e);
+                    }
+                } else {
+                    slot.batch_ranges.emplace_back(src_b, src_e);
+                    slot.batch_ranges.emplace_back(dst_b, dst_e);
+                }
+            }
+            ++stats_.relocate_ops;
+        } else if (op.kind == context::RecordOp::Kind::PromoteH2D) {
+            flush_relocate_batch();
+            auto src_span = resolve_arena_span(op.src_tier, op.src_byte_offset, op.bytes,
+                                               device_arena, host_arena);
+            auto dst_span = resolve_arena_span(op.dst_tier, op.dst_byte_offset, op.bytes,
+                                               device_arena, host_arena);
+            if (is_device_memory(src_span.kind) || is_device_memory(dst_span.kind)) {
+                copy_bytes_async(dst_span, src_span, compute_stream);
+            } else {
+                copy_bytes(dst_span, src_span);
+            }
+            ++stats_.promote_ops;
+        } else if (op.kind == context::RecordOp::Kind::ClearState) {
+            flush_relocate_batch();
+            auto dst_span = resolve_arena_span(op.dst_tier, op.dst_byte_offset, op.bytes,
+                                               device_arena, host_arena);
+            if (is_device_memory(dst_span.kind)) {
+                zero_device_bytes_kernel_async(dst_span, compute_stream);
+            } else {
+                std::memset(dst_span.data, 0, dst_span.bytes);
+            }
+            ++stats_.clear_state_ops;
+        } else if (op.kind == context::RecordOp::Kind::CopyState) {
+            flush_relocate_batch();
+            auto src_span = resolve_arena_span(op.src_tier, op.src_byte_offset, op.bytes,
+                                               device_arena, host_arena);
+            auto dst_span = resolve_arena_span(op.dst_tier, op.dst_byte_offset, op.bytes,
+                                               device_arena, host_arena);
+            if (is_device_memory(src_span.kind) || is_device_memory(dst_span.kind)) {
+                copy_bytes_async(dst_span, src_span, compute_stream);
+            } else {
+                copy_bytes(dst_span, src_span);
+            }
+            ++stats_.copy_state_ops;
+        }
+    }
+    flush_relocate_batch();
+
+    // 2. Batched DevicePageTable scatter with deterministic last-write-wins coalescing on CPU
+    //    so parallel GPU threads NEVER race writing two offsets to the same table slot.
+    if (!patch.device_page_writes.empty()) {
+        const std::size_t raw_count = patch.device_page_writes.size();
+        if (raw_count > slot.scatter_capacity) {
+            // Cold-path growth (never hit when pre-sized for max_batch * max_new_pages).
+            slot.scatter_capacity = raw_count;
+            slot.host_scatter     = PinnedHostBuffer(raw_count * sizeof(DevicePageScatterEntry));
+            slot.device_scatter   = DeviceBuffer(device_id_, raw_count * sizeof(DevicePageScatterEntry));
+        }
+        auto* host_entries            = reinterpret_cast<DevicePageScatterEntry*>(slot.host_scatter.data());
+        const std::uint32_t row_pages = aux_pool.max_logical_pages();
+        dedup_index_.clear();
+        std::size_t unique_count = 0;
+        for (const auto& w : patch.device_page_writes) {
+            auto tbl_span = aux_pool.device_page_table_span(w.track_id);
+            if (w.table_row >= aux_pool.max_active_seqs() || w.logical_page >= row_pages) {
+                throw std::out_of_range("DevicePageTable write out of bounds");
+            }
+            const std::uint32_t flat_idx = w.table_row * row_pages + w.logical_page;
+            const std::uint64_t key =
+                (static_cast<std::uint64_t>(w.track_id) << 32) | static_cast<std::uint64_t>(flat_idx);
+            const DevicePageScatterEntry entry{
+                reinterpret_cast<std::uint32_t*>(tbl_span.data),
+                flat_idx,
+                w.offset.raw,
+            };
+            auto [it, inserted] = dedup_index_.emplace(key, unique_count);
+            if (inserted) {
+                host_entries[unique_count++] = entry;
+            } else {
+                host_entries[it->second] = entry;
+            }
+        }
+        const std::size_t scatter_bytes = unique_count * sizeof(DevicePageScatterEntry);
+        copy_bytes_async(slot.device_scatter.span().subspan(0, scatter_bytes),
+                         slot.host_scatter.span().subspan(0, scatter_bytes), compute_stream);
+        DeviceScope scope(device_id_);
+        const unsigned threads = 256;
+        const unsigned blocks =
+            static_cast<unsigned>((unique_count + threads - 1) / threads);
+        scatter_page_table_kernel<<<blocks, threads, 0, compute_stream.stream()>>>(
+            reinterpret_cast<const DevicePageScatterEntry*>(slot.device_scatter.data()),
+            static_cast<std::uint32_t>(unique_count));
+        CUDA_CHECK(cudaGetLastError());
+        stats_.device_page_writes += raw_count;
+    }
+
+    // 3. HostDirect page table writes (CPU-side table).
+    for (const auto& hw : patch.host_page_writes) {
+        auto row_span = aux_pool.host_page_table_row(hw.track_id, hw.table_row);
+        if (hw.logical_page >= row_span.size()) {
+            throw std::out_of_range("HostPageTable write out of bounds");
+        }
+        row_span[hw.logical_page] = hw.host_byte_offset;
+        ++stats_.host_page_writes;
+    }
+
+    // 5. Resolve StateBindings into direct GPU pointers.
+    out_state_bindings.clear();
+    out_state_bindings.reserve(patch.state_bindings.size());
+    for (const auto& sb : patch.state_bindings) {
+        ResolvedStateBinding resolved;
+        resolved.seq_id        = sb.seq_id;
+        resolved.table_row     = sb.table_row;
+        resolved.state_bytes   = state_image_bytes;
+        resolved.zero_init_src = sb.zero_init_src;
+        if (sb.src_byte_offset != context::kInvalidByteOffset && state_image_bytes > 0) {
+            resolved.src_ptr = device_arena.data() + sb.src_byte_offset;
+        }
+        if (sb.dst_byte_offset != context::kInvalidByteOffset && state_image_bytes > 0) {
+            resolved.dst_ptr = const_cast<ArenaBacking&>(device_arena).data() + sb.dst_byte_offset;
+        }
+        out_state_bindings.push_back(resolved);
+    }
+}
+
+GpuExecutionBackend::FlightState::FlightState(const DeviceContext& ctx, std::size_t output_bytes)
+    : tokens_event(ctx), retire_event(ctx), output_staging(output_bytes) {}
+
+GpuExecutionBackend::GpuExecutionBackend(DeviceContext& device_ctx,
+                                         const ArenaBacking& device_arena,
+                                         const ArenaBacking* host_arena, FixedAuxPool& aux_pool,
+                                         WorkspaceArena& workspace, GpuStepExecutor& executor,
+                                         GpuExecutionBackendConfig config)
+    : device_ctx_(device_ctx),
+      device_arena_(device_arena),
+      host_arena_(host_arena),
+      aux_pool_(aux_pool),
+      workspace_(workspace),
+      executor_(executor),
+      config_(config),
+      patch_applier_(device_ctx, config.max_flight_slots, config.scatter_capacity_per_slot) {
+    if (config_.max_flight_slots == 0 || config_.output_staging_bytes == 0) {
+        throw std::invalid_argument("GpuExecutionBackend requires positive flight slots and staging");
+    }
+    flights_.reserve(config_.max_flight_slots);
+    for (std::uint32_t i = 0; i < config_.max_flight_slots; ++i) {
+        flights_.emplace_back(device_ctx_, config_.output_staging_bytes);
+    }
+}
+
+GpuExecutionBackend::~GpuExecutionBackend() {
+    for (auto& f : flights_) {
+        if (f.active) {
+            try {
+                f.retire_event.synchronize();
+            } catch (...) {}
+        }
+    }
+}
+
+void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envelope) {
+    if (envelope.replica_commands.size() != 1) {
+        throw std::invalid_argument(
+            "Single-GPU GpuExecutionBackend expects exactly 1 replica_command per envelope");
+    }
+    const auto& cmd = envelope.replica_commands[0];
+    if (cmd.flight_slot >= flights_.size()) {
+        throw std::out_of_range("StepCommand flight_slot exceeds GpuExecutionBackend capacity");
+    }
+    auto& flight = flights_[cmd.flight_slot];
+    if (flight.active) {
+        throw std::logic_error("StepCommand reuses an in-flight slot before device retirement");
+    }
+
+    flight.command          = cmd;
+    flight.submit_seq       = next_submit_seq_++;
+    flight.active           = true;
+    flight.tokens_emitted   = false;
+    flight.retired_emitted  = false;
+    flight.decision_emitted = false;
+    flight.is_empty_step =
+        (cmd.mode == model::StepMode::Idle || cmd.mode == model::StepMode::ZeroSource ||
+         cmd.work.empty());
+    ++stats_.envelopes_submitted;
+
+    const auto compute_view = device_ctx_.compute_view();
+
+    // Always apply context_patch (even on ZeroSource if waterline RelocatePage is present).
+    patch_applier_.apply(cmd.context_patch, cmd.flight_slot, compute_view, device_arena_,
+                         host_arena_, aux_pool_, config_.state_image_bytes,
+                         flight.resolved_states);
+
+    if (flight.is_empty_step) {
+        if (cmd.mode == model::StepMode::ZeroSource) { ++stats_.zero_source_steps; }
+        flight.tokens_event.record(compute_view);
+        flight.retire_event.record(compute_view);
+        return;
+    }
+
+    auto ws_scope = workspace_.scope();
+    GpuStepContext step_ctx{
+        flight.command,
+        cmd.flight_slot,
+        compute_view,
+        device_arena_,
+        host_arena_,
+        aux_pool_,
+        workspace_,
+        flight.resolved_states,
+        flight.output_staging.span(),
+        &flight.tokens_event,
+    };
+    const bool recorded_early = executor_.execute_step(step_ctx);
+    if (!recorded_early) { flight.tokens_event.record(compute_view); }
+    flight.retire_event.record(compute_view);
+}
+
+std::vector<model::DecisionNeeded> GpuExecutionBackend::poll_decisions(std::uint64_t now_ns) {
+    std::vector<model::DecisionNeeded> out;
+    for (auto& flight : flights_) {
+        if (!flight.active || flight.is_empty_step || flight.decision_emitted) { continue; }
+        if (auto dec = executor_.poll_decision(flight.command, now_ns)) {
+            flight.decision_emitted = true;
+            out.push_back(std::move(*dec));
+        }
+    }
+    return out;
+}
+
+void GpuExecutionBackend::submit_decisions(const model::DecisionBatch& batch) {
+    executor_.on_decision_batch(batch, device_ctx_.compute_view());
+}
+
+std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t now_ns) {
+    // Poll active flights in strict submission order so compute_epoch advances monotonically.
+    std::vector<std::size_t> active_indices;
+    active_indices.reserve(flights_.size());
+    for (std::size_t i = 0; i < flights_.size(); ++i) {
+        if (flights_[i].active) { active_indices.push_back(i); }
+    }
+    std::sort(active_indices.begin(), active_indices.end(), [&](std::size_t a, std::size_t b) {
+        return flights_[a].submit_seq < flights_[b].submit_seq;
+    });
+
+    std::vector<model::StepOutcome> outcomes;
+    for (std::size_t idx : active_indices) {
+        auto& flight = flights_[idx];
+
+        // Stage 1: tokens_ready (host-visible output_staging ready for SSE & Overlap=1 next launch).
+        if (!flight.tokens_emitted) {
+            if (!flight.tokens_event.ready()) { continue; }
+            model::StepOutcome tok_out;
+            tok_out.step_id        = flight.command.step_id;
+            tok_out.flight_slot    = flight.command.flight_slot;
+            tok_out.replica_id     = flight.command.replica_id;
+            tok_out.completed_ns   = now_ns;
+            tok_out.tokens_ready   = true;
+            tok_out.device_retired = false;
+            if (!flight.is_empty_step) {
+                tok_out.outputs =
+                    executor_.decode_outputs(flight.command, flight.output_staging.span());
+            }
+            flight.tokens_emitted = true;
+            ++stats_.token_outcomes_sent;
+            outcomes.push_back(std::move(tok_out));
+        }
+
+        // Stage 2: device_retired (safe for L3 ContextStore to reclaim retired pages/slabs).
+        if (flight.tokens_emitted && !flight.retired_emitted) {
+            if (!flight.retire_event.ready()) { continue; }
+            last_retired_compute_epoch_ =
+                std::max(last_retired_compute_epoch_, flight.command.step_id);
+            model::StepOutcome ret_out;
+            ret_out.step_id                        = flight.command.step_id;
+            ret_out.flight_slot                    = flight.command.flight_slot;
+            ret_out.replica_id                     = flight.command.replica_id;
+            ret_out.completed_ns                   = now_ns;
+            ret_out.tokens_ready                   = false;
+            ret_out.device_retired                 = true;
+            ret_out.completed_epochs.compute_epoch = last_retired_compute_epoch_;
+            flight.retired_emitted                 = true;
+            flight.active                          = false;
+            ++stats_.retire_outcomes_sent;
+            outcomes.push_back(std::move(ret_out));
+        }
+    }
+    return outcomes;
+}
+
+void GpuExecutionBackend::on_refit_weights(std::uint64_t new_weight_epoch) {
+    ++stats_.refit_calls;
+    executor_.on_refit_weights(new_weight_epoch);
+}
+
+void GpuExecutionBackend::on_eplb_update(
+    std::uint64_t new_eplb_epoch, std::span<const std::vector<std::uint32_t>> expert_to_ranks) {
+    ++stats_.eplb_updates;
+    executor_.on_eplb_update(new_eplb_epoch, expert_to_ranks);
+}
+
+void GpuExecutionBackend::on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) {
+    ++stats_.sequences_released;
+    executor_.on_release_sequence(replica_id, seq_id);
+}
+
+} // namespace ninfer

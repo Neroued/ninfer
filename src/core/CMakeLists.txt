@@ -40,9 +40,10 @@ if(NINFER_HAS_GPU)
     device/transfer.cu
     device/decode_graph.cpp
     device/decode_graph.cu
-    device/expert_cache.cpp)
+    device/expert_cache.cpp
+    device/context_bridge.cu)
   target_link_libraries(ninfer_device
-    PUBLIC ninfer_weight_meta CUDA::cudart)
+    PUBLIC ninfer_weight_meta ninfer_model_contract CUDA::cudart)
   ninfer_cuda_library(ninfer_device)
   ninfer_apply_target_private_defines(ninfer_device)
   ninfer_apply_warnings(ninfer_device)

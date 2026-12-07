@@ -27,3 +27,4 @@ target_include_directories(ninfer::toml SYSTEM INTERFACE
 add_subdirectory(third_party/spdlog EXCLUDE_FROM_ALL)
 add_custom_target(spdlog DEPENDS ninfer_third_party_spdlog)
 add_subdirectory(third_party/xgrammar EXCLUDE_FROM_ALL)
+add_subdirectory(third_party/llama-jinja EXCLUDE_FROM_ALL)

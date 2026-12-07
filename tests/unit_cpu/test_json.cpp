@@ -185,6 +185,13 @@ TEST_CASE("Writer appends nested JSON and escapes ASCII controls and UTF-8") {
         R"(prefix{"x\u0000y":[null,true,-9223372036854775808,18446744073709551615,-0.0,"é😀",{"escaped":"\u00e9\ud83d\ude00\u0000\"\\\n\u001f"},[1,2]]})");
     const auto doc = Doc::parse(std::string_view(output).substr(6));
     CHECK(doc.root().at("x\0y"sv).at(6).at("escaped").as_string() == "é😀\0\"\\\n\x1f"sv);
+
+    std::string del_utf8;
+    Writer(del_utf8).val_str("a\x7f"sv, false);
+    CHECK(del_utf8 == "\"a\x7f\""sv);
+    std::string del_ascii;
+    Writer(del_ascii).val_str("a\x7f"sv, true);
+    CHECK(del_ascii == R"("a\u007f")");
 }
 
 TEST_CASE("Finite decimal formatting round-trips and agrees with the published decimal contract") {

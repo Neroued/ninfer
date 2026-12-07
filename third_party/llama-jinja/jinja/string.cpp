@@ -1,6 +1,6 @@
 #include "string.h"
 #include "unicode.h"
-#include "text/unicode.h"
+#include "ninfer/text/unicode.h"
 #include <algorithm>
 #include <stdexcept>
 

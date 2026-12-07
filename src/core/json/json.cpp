@@ -533,7 +533,7 @@ void append_string(std::string& out, std::string_view text, bool ascii) {
             }
             continue;
         }
-        if (ch < 0x20 || ch == '"' || ch == '\\') {
+        if (ch < 0x20 || (ascii && ch == 0x7f) || ch == '"' || ch == '\\') {
             out.append(text.substr(start, pos - start));
             switch (ch) {
             case '"':

@@ -94,6 +94,11 @@ public:
     [[nodiscard]] View<Value, false> array() const;
     [[nodiscard]] View<Value, true> object() const;
 
+    // Tests whether both views refer to the same node in a document.
+    [[nodiscard]] bool same_node(Value other) const noexcept {
+        return valid() && value_ == other.value_;
+    }
+
     // Raw values compare by spelling. Numeric values compare by their exact represented value.
     [[nodiscard]] static bool equals(Value a, Value b) noexcept;
     [[nodiscard]] std::string dump(DumpOptions opts = {}) const;

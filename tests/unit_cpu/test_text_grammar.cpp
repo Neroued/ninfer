@@ -1,0 +1,227 @@
+#include "ninfer/text/grammar.h"
+#include "ninfer/text/json_number_check.h"
+#include "ninfer/text/json_schema.h"
+#include "ninfer/text/schema_composition.h"
+
+#include <doctest.h>
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+using ninfer::ConstraintCacheAccess;
+using ninfer::ConstraintOutputBranch;
+using ninfer::OutputConstraint;
+using ninfer::RequestError;
+using ninfer::RequestErrorKind;
+using namespace ninfer::text;
+
+constexpr int byte_eos = 256;
+
+GrammarCompiler byte_compiler(std::size_t bytes = 4 * 1024 * 1024) {
+    std::vector<std::string> vocabulary;
+    for (int i = 0; i < byte_eos; ++i) vocabulary.emplace_back(1, static_cast<char>(i));
+    vocabulary.emplace_back();
+    return {std::move(vocabulary), {byte_eos}, bytes};
+}
+
+bool accepts(GrammarCompiler& compiler, const OutputConstraint& constraint, std::string_view text) {
+    auto session = compiler.compile(constraint, {}, {});
+    std::vector<std::uint32_t> words(session->mask_words());
+    const auto allows = [&](int token) {
+        return session->masks({}, words) == 0 && (words[token / 32] & (1u << (token % 32)));
+    };
+    for (unsigned char byte : text) {
+        if (!allows(byte)) return false;
+        session->accept(byte);
+        session->confirm();
+    }
+    return allows(byte_eos);
+}
+
+TEST_CASE("JSON Schema validates dialects, local pointers and number spellings") {
+    struct Invalid {
+        std::string_view source;
+        RequestErrorKind kind;
+        std::string_view pointer;
+    };
+
+    using Kind = RequestErrorKind;
+    constexpr Invalid cases[]{
+        {"{", Kind::InvalidJsonSchema, ""},
+        {R"({"type":["array","array"]})", Kind::InvalidJsonSchema, "/type"},
+        {R"({"properties":{"a/~":{"pattern": 3}}})", Kind::InvalidJsonSchema,
+         "/properties/a~1~0/pattern"},
+        {R"({"$ref":"#/$defs/a~1b"})", Kind::InvalidJsonSchema, "/$ref"},
+        {R"({"$ref":"#/const","const":{"type":"number"}})", Kind::UnsupportedJsonSchema, "/$ref"},
+        {R"({"type":"number","minimum":0.10000000000000001})", Kind::UnsupportedJsonSchema,
+         "/minimum"},
+        {R"({"type":"number","maximum":1e-400})", Kind::UnsupportedJsonSchema, "/maximum"},
+        {R"({"type":"number","minimum":0.1,"minimum":0.10000000000000001})",
+         Kind::UnsupportedJsonSchema, "/minimum"},
+        {R"({"const":{"a/~":[0,0.10000000000000001]}})", Kind::UnsupportedJsonSchema,
+         "/const/a~1~0/1"},
+        {R"({"enum":[{"a":{"b":1e-400}}]})", Kind::UnsupportedJsonSchema, "/enum/0/a/b"},
+        {R"({"const":2.6980186865462268e-58})", Kind::UnsupportedJsonSchema, "/const"},
+        {"false", Kind::UnsatisfiableJsonSchema, ""},
+    };
+    for (const auto& item : cases) {
+        CAPTURE(item.source);
+        try {
+            (void)prepare_json_schema(item.source);
+            FAIL("schema was accepted");
+        } catch (const RequestError& error) {
+            CHECK(error.kind() == item.kind);
+            CHECK(error.pointer() == item.pointer);
+        }
+    }
+    for (
+        const char* source :
+        {"true", R"({"const":2.6980186865462267e-58})",
+         R"({"type":"number","minimum":0.10000000000000001,"minimum":0.1})",
+         R"({"default":{"x":1e-400},"type":"number","minimum":0.1})",
+         R"({"const":{"x":{"n":1e-400},"x":{"n":1}}})",
+         R"({"$defs":{"a/b":{"type":"integer"}},"$ref":"#/$defs/a~1b"})",
+         R"({"$schema":"http://json-schema.org/draft-07/schema#","type":"array","items":[{"type":"integer"}],"additionalItems":false})",
+         R"({"type":"array","prefixItems":[{"type":"integer"}],"items":false})"}) {
+        CAPTURE(source);
+        CHECK_NOTHROW((void)prepare_json_schema(source));
+    }
+    const auto normalized = ninfer::json::Doc::parse(
+        prepare_json_schema(R"({"const":{"first":1,"second":2,"first":3}})"));
+    CHECK(normalized.root().at("const").dump() == R"({"first":3,"second":2})");
+    const auto parsed = parse_json_numbers(
+        R"({"schema":{"minimum":1e-400},"schema":{"maximum":1e-400},"payload":0.10000000000000001})");
+    CHECK(inexact_schema_number(parsed, "/schema") == "/schema/maximum");
+    CHECK_FALSE(inexact_schema_number(parsed).has_value());
+    CHECK_FALSE(inexact_schema_number(parsed, "/missing").has_value());
+}
+
+TEST_CASE("Grammar constraints match their public languages") {
+    struct Language {
+        OutputConstraint constraint;
+        std::vector<std::string_view> accepted, rejected;
+    };
+
+    const std::vector<Language> languages{
+        {OutputConstraint::regex("a[0-9]+|北京"), {"a0", "a123", "北京"}, {"a", "a-1", "x北京"}},
+        {OutputConstraint::choice({"yes", "你", "yes"}), {"yes", "你"}, {"", "y", "yes!"}},
+        {OutputConstraint::json_object(),
+         {"{}\n", " \t{\"x\":[1,true,null]}"},
+         {"[]", "{}{}", "{\"x\":1,}", "{\"x\":t rue}"}},
+        {OutputConstraint::grammar(R"(root ::= "AB" | "AC")"), {"AB", "AC"}, {"A", "AD", "ABA"}},
+        {OutputConstraint::json_schema(
+             R"({"type":"number","allOf":[{"minimum":0},{"exclusiveMinimum":0,"maximum":1}]})"),
+         {"0.5", "1"},
+         {"0", "-1", "1.5"}},
+        {OutputConstraint::json_schema(
+             R"({"type":"integer","oneOf":[{"enum":[1,2]},{"const":3}]})"),
+         {"1", "2", "3"},
+         {"0", "4", "\"1\""}},
+        {OutputConstraint::json_schema(R"({"type":"string","anyOf":[{"const":"ok"},{"const":2}]})"),
+         {"\"ok\""},
+         {"2", "\"no\""}},
+        {OutputConstraint::json_schema(
+             R"({"allOf":[{"const":[1000000000000000100]},{"enum":[[1.0000000000000001e18]]}]})"),
+         {"[1000000000000000100]"},
+         {"[1000000000000000128]"}},
+        {OutputConstraint::json_schema(
+             R"({"$defs":{"node":{"type":"object","properties":{"next":{"anyOf":[{"type":"null"},{"$ref":"#/$defs/node"}]}},"required":["next"],"additionalProperties":false}},"$ref":"#/$defs/node"})"),
+         {"{\"next\":{\"next\":null}}"},
+         {"{\"next\":true}", "{}"}},
+    };
+    auto compiler = byte_compiler();
+    for (const auto& item : languages) {
+        CAPTURE(item.constraint.source);
+        for (auto text : item.accepted) {
+            CAPTURE(text);
+            CHECK(accepts(compiler, item.constraint, text));
+        }
+        for (auto text : item.rejected) {
+            CAPTURE(text);
+            CHECK_FALSE(accepts(compiler, item.constraint, text));
+        }
+    }
+
+    const std::array invalid{
+        std::pair{OutputConstraint::regex("["), RequestErrorKind::InvalidRegex},
+        std::pair{OutputConstraint::choice({}), RequestErrorKind::InvalidChoice},
+        std::pair{OutputConstraint::grammar("missing ::= \"x\""), RequestErrorKind::InvalidGrammar},
+        std::pair{OutputConstraint::json_schema(R"({"$ref":"#"})"),
+                  RequestErrorKind::UnsatisfiableJsonSchema},
+        std::pair{
+            OutputConstraint::json_schema(
+                R"({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"$ref":"#/$defs/a"})"),
+            RequestErrorKind::UnsatisfiableJsonSchema},
+        std::pair{OutputConstraint::json_schema(R"({"type":"unknown"})"),
+                  RequestErrorKind::InvalidJsonSchema},
+        std::pair{
+            OutputConstraint::json_schema(
+                R"({"allOf":[{"const":1000000000000000128},{"const":1.0000000000000001e18}]})"),
+            RequestErrorKind::UnsatisfiableJsonSchema},
+    };
+    for (const auto& [constraint, kind] : invalid) {
+        CAPTURE(constraint.source);
+        try {
+            (void)compiler.compile(constraint, {}, {});
+            FAIL("constraint was accepted");
+        } catch (const RequestError& error) { CHECK(error.kind() == kind); }
+    }
+}
+
+TEST_CASE("Grammar cache and speculative sessions expose committed state") {
+    const auto constraint = OutputConstraint::choice({"ab", "ac"});
+    const std::vector<std::string> vocab{"a", "b", "c", "d", ""};
+    GrammarCompiler compiler(vocab, {4}, 1024 * 1024);
+    auto session = compiler.compile(constraint, {}, {});
+    CHECK(session->observation().cache == ConstraintCacheAccess::Built);
+    CHECK(compiler.compile(OutputConstraint::choice({"ac", "ab", "ab"}), {}, {})
+              ->observation()
+              .cache == ConstraintCacheAccess::Hit);
+
+    GrammarCompiler bounded(vocab, {4}, 1);
+    auto retained = bounded.compile(constraint, {}, {});
+    CHECK(retained->observation().cache == ConstraintCacheAccess::Built);
+    auto replacement = bounded.compile(OutputConstraint::choice({"d"}), {}, {});
+    CHECK(replacement->observation().cache == ConstraintCacheAccess::Built);
+    CHECK(bounded.compile(constraint, {}, {})->observation().cache == ConstraintCacheAccess::Built);
+    std::array<std::uint32_t, 1> retained_mask{};
+    CHECK(retained->masks({}, retained_mask) == 0);
+    CHECK(retained_mask[0] == 1u);
+
+    session->observe(true, 0.25);
+    REQUIRE(session->mask_words() == 1);
+    const std::array<std::int32_t, 2> draft{0, 1};
+    std::array<std::uint32_t, 3> looks{};
+    CHECK(session->masks(draft, looks) == 0);
+    const std::array<std::uint32_t, 3> expected{1u, (1u << 1) | (1u << 2), 1u << 4};
+    CHECK(looks == expected);
+    CHECK_FALSE(session->observation().complete);
+
+    std::array<std::uint32_t, 1> mask{};
+    session->accept(draft);
+    session->discard();
+    CHECK(session->masks({}, mask) == 0);
+    CHECK(mask[0] == expected[0]);
+    session->accept(draft);
+    session->confirm();
+    CHECK(session->masks({}, mask) == 0);
+    CHECK(mask[0] == expected.back());
+    session->uploaded(sizeof(looks));
+    const auto complete = session->observation();
+    CHECK(complete.branch == ConstraintOutputBranch::Undecided);
+    CHECK(complete.complete);
+    CHECK_FALSE(complete.terminated);
+    CHECK(complete.timings_collected);
+    CHECK(complete.prepare_seconds == 0.25);
+    CHECK(complete.mask_positions == 5);
+    CHECK(complete.mask_upload_bytes == sizeof(looks));
+
+    session->accept(4);
+    session->confirm();
+    CHECK(session->observation().terminated);
+}
+} // namespace

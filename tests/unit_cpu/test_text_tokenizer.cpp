@@ -1,0 +1,235 @@
+#include "ninfer/json/json.h"
+#include "ninfer/text/tokenizer.h"
+
+#include <doctest.h>
+
+#include <array>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+using ninfer::json::Doc;
+using ninfer::json::Val;
+using ninfer::text::ByteSpan;
+using ninfer::text::EncodeOptions;
+using ninfer::text::Tokenizer;
+
+// qwen byte alphabet, vocabulary IDs and merge order for the selected golden inputs.
+constexpr std::string_view qwen_asset = R"asset(
+{"normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split",
+"pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
+"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,
+"use_regex":false}]},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,
+"use_regex":false},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,
+"use_regex":false},"added_tokens":[{"id":248044,"content":"<|endoftext|>","single_word":false,"lstrip":false,
+"rstrip":false,"normalized":false,"special":true}],"model":{"type":"BPE","dropout":null,"unk_token":null,
+"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":false,
+"vocab":{"!":0,"\"":1,"#":2,"$":3,"%":4,"&":5,"'":6,"(":7,")":8,"*":9,"+":10,",":11,"-":12,".":13,
+"/":14,"0":15,"1":16,"2":17,"3":18,"4":19,"5":20,"6":21,"7":22,"8":23,"9":24,":":25,";":26,"<":27,
+"=":28,">":29,"?":30,"@":31,"A":32,"B":33,"C":34,"D":35,"E":36,"F":37,"G":38,"H":39,"I":40,"J":41,
+"K":42,"L":43,"M":44,"N":45,"O":46,"P":47,"Q":48,"R":49,"S":50,"T":51,"U":52,"V":53,"W":54,"X":55,
+"Y":56,"Z":57,"[":58,"\\":59,"]":60,"^":61,"_":62,"`":63,"a":64,"b":65,"c":66,"d":67,"e":68,"f":69,
+"g":70,"h":71,"i":72,"j":73,"k":74,"l":75,"m":76,"n":77,"o":78,"p":79,"q":80,"r":81,"s":82,"t":83,
+"u":84,"v":85,"w":86,"x":87,"y":88,"z":89,"{":90,"|":91,"}":92,"~":93,"¡":94,"¢":95,"£":96,"¤":97,
+"¥":98,"¦":99,"§":100,"¨":101,"©":102,"ª":103,"«":104,"¬":105,"®":106,"¯":107,"°":108,"±":109,"²":110,
+"³":111,"´":112,"µ":113,"¶":114,"·":115,"¸":116,"¹":117,"º":118,"»":119,"¼":120,"½":121,"¾":122,"¿":123,
+"À":124,"Á":125,"Â":126,"Ã":127,"Ä":128,"Å":129,"Æ":130,"Ç":131,"È":132,"É":133,"Ê":134,"Ë":135,"Ì":136,
+"Í":137,"Î":138,"Ï":139,"Ð":140,"Ñ":141,"Ò":142,"Ó":143,"Ô":144,"Õ":145,"Ö":146,"×":147,"Ø":148,"Ù":149,
+"Ú":150,"Û":151,"Ü":152,"Ý":153,"Þ":154,"ß":155,"à":156,"á":157,"â":158,"ã":159,"ä":160,"å":161,"æ":162,
+"ç":163,"è":164,"é":165,"ê":166,"ë":167,"ì":168,"í":169,"î":170,"ï":171,"ð":172,"ñ":173,"ò":174,"ó":175,
+"ô":176,"õ":177,"ö":178,"÷":179,"ø":180,"ù":181,"ú":182,"û":183,"ü":184,"ý":185,"þ":186,"ÿ":187,"Ā":188,
+"ā":189,"Ă":190,"ă":191,"Ą":192,"ą":193,"Ć":194,"ć":195,"Ĉ":196,"ĉ":197,"Ċ":198,"ċ":199,"Č":200,"č":201,
+"Ď":202,"ď":203,"Đ":204,"đ":205,"Ē":206,"ē":207,"Ĕ":208,"ĕ":209,"Ė":210,"ė":211,"Ę":212,"ę":213,"Ě":214,
+"ě":215,"Ĝ":216,"ĝ":217,"Ğ":218,"ğ":219,"Ġ":220,"ġ":221,"Ģ":222,"ģ":223,"Ĥ":224,"ĥ":225,"Ħ":226,"ħ":227,
+"Ĩ":228,"ĩ":229,"Ī":230,"ī":231,"Ĭ":232,"ĭ":233,"Į":234,"į":235,"İ":236,"ı":237,"Ĳ":238,"ĳ":239,"Ĵ":240,
+"ĵ":241,"Ķ":242,"ķ":243,"ĸ":244,"Ĺ":245,"ĺ":246,"Ļ":247,"ļ":248,"Ľ":249,"ľ":250,"Ŀ":251,"ŀ":252,"Ł":253,
+"ł":254,"Ń":255,"in":258,"en":268,"or":269,"ar":277,"Ġw":288,"Ġo":296,"el":300,"nd":302,"ex":325,
+"Ġ<":361,"ab":365,"lo":379,"end":400,"ext":419,"Ġor":466,"ld":497,"ord":526,"ell":598,"ll":636,"ary":640,
+"te":647,"ft":703,"ry":856,"Ã©":933,"of":1020,"wo":1090,"text":1272,"orld":1337,"He":1465,"ï¼":1486,
+"Ġworld":1814,"ina":2141,"xt":2180,"rl":2304,"do":2887,"inary":3180,"na":3267,"ï¼Į":3709,"Ġwor":3963,
+"ello":4638,"ordin":5798,"Ġord":5824,"ï¼ģ":6115,"rd":6295,"di":8317,"endo":8426,"bc":8635,"Hello":9419,
+"abc":13290,"inar":13367,"oft":13713,"world":14194,"Ġordinary":18541,"ordinary":20388,"Ġwo":22996,
+"Hel":31628,"tex":32241,"ķĮ":45799,"Ġordin":47021,"wor":48037,"nar":49916,"fte":61182,"din":70337,
+"Hell":77526,"Ġ<|":79790,"ndo":86144,"ä¸":95724,"ä½":95735,"å¥":95785,"å¥½":95887,"ä½ł":95933,"çķ":96064,
+"ä¸ĸ":96278,"çķĮ":96418,"ä¸ĸçķĮ":96748,"ä½łå¥½":109266,"ordi":184744},"merges":[["i","n"],["e","n"],
+["o","r"],["a","r"],["Ġ","w"],["Ġ","o"],["e","l"],["n","d"],["e","x"],["Ġ","<"],["a","b"],["l","o"],
+["en","d"],["ex","t"],["Ġ","or"],["l","d"],["or","d"],["el","l"],["l","l"],["ar","y"],["t","e"],["f",
+"t"],["r","y"],["Ã","©"],["o","f"],["w","o"],["t","ext"],["or","ld"],["H","e"],["ï","¼"],["Ġw","orld"],
+["in","a"],["x","t"],["r","l"],["d","o"],["in","ary"],["n","a"],["ï¼","Į"],["Ġw","or"],["el","lo"],
+["ord","in"],["Ġor","d"],["ï¼","ģ"],["r","d"],["d","i"],["end","o"],["b","c"],["H","ello"],["ab",
+"c"],["in","ar"],["o","ft"],["w","orld"],["Ġord","inary"],["ord","inary"],["Ġw","o"],["H","el"],["t",
+"ex"],["ķ","Į"],["Ġord","in"],["w","or"],["n","ar"],["f","te"],["d","in"],["H","ell"],["Ġ<","|"],
+["nd","o"],["ä","¸"],["ä","½"],["å","¥"],["å¥","½"],["ä½","ł"],["ç","ķ"],["ä¸","ĸ"],["ç","ķĮ"],["ä¸ĸ",
+"çķĮ"],["ä½ł","å¥½"],["ord","i"]]}}
+)asset";
+
+constexpr std::string_view qwen_config = R"asset(
+{"added_tokens_decoder":{"248044":{"content":"<|endoftext|>","lstrip":false,"normalized":false,"rstrip":false,
+"single_word":false,"special":true}}}
+)asset";
+
+// glm byte alphabet, vocabulary IDs and merge order for the selected golden inputs.
+constexpr std::string_view glm_asset = R"asset(
+{"normalizer":null,"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
+"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,
+"use_regex":false}]},"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
+"post_processor":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true},
+"added_tokens":[{"id":154820,"content":"<|endoftext|>","single_word":false,"lstrip":false,"rstrip":false,
+"normalized":false,"special":true}],"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,
+"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":true,"vocab":{"!":0,
+"\"":1,"#":2,"$":3,"%":4,"&":5,"'":6,"(":7,")":8,"*":9,"+":10,",":11,"-":12,".":13,"/":14,"0":15,
+"1":16,"2":17,"3":18,"4":19,"5":20,"6":21,"7":22,"8":23,"9":24,":":25,";":26,"<":27,"=":28,">":29,
+"?":30,"@":31,"A":32,"B":33,"C":34,"D":35,"E":36,"F":37,"G":38,"H":39,"I":40,"J":41,"K":42,"L":43,
+"M":44,"N":45,"O":46,"P":47,"Q":48,"R":49,"S":50,"T":51,"U":52,"V":53,"W":54,"X":55,"Y":56,"Z":57,
+"[":58,"\\":59,"]":60,"^":61,"_":62,"`":63,"a":64,"b":65,"c":66,"d":67,"e":68,"f":69,"g":70,"h":71,
+"i":72,"j":73,"k":74,"l":75,"m":76,"n":77,"o":78,"p":79,"q":80,"r":81,"s":82,"t":83,"u":84,"v":85,
+"w":86,"x":87,"y":88,"z":89,"{":90,"|":91,"}":92,"~":93,"¡":94,"¢":95,"£":96,"¤":97,"¥":98,"¦":99,
+"§":100,"¨":101,"©":102,"ª":103,"«":104,"¬":105,"®":106,"¯":107,"°":108,"±":109,"²":110,"³":111,"´":112,
+"µ":113,"¶":114,"·":115,"¸":116,"¹":117,"º":118,"»":119,"¼":120,"½":121,"¾":122,"¿":123,"À":124,"Á":125,
+"Â":126,"Ã":127,"Ä":128,"Å":129,"Æ":130,"Ç":131,"È":132,"É":133,"Ê":134,"Ë":135,"Ì":136,"Í":137,"Î":138,
+"Ï":139,"Ð":140,"Ñ":141,"Ò":142,"Ó":143,"Ô":144,"Õ":145,"Ö":146,"×":147,"Ø":148,"Ù":149,"Ú":150,"Û":151,
+"Ü":152,"Ý":153,"Þ":154,"ß":155,"à":156,"á":157,"â":158,"ã":159,"ä":160,"å":161,"æ":162,"ç":163,"è":164,
+"é":165,"ê":166,"ë":167,"ì":168,"í":169,"î":170,"ï":171,"ð":172,"ñ":173,"ò":174,"ó":175,"ô":176,"õ":177,
+"ö":178,"÷":179,"ø":180,"ù":181,"ú":182,"û":183,"ü":184,"ý":185,"þ":186,"ÿ":187,"Ā":188,"ā":189,"Ă":190,
+"ă":191,"Ą":192,"ą":193,"Ć":194,"ć":195,"Ĉ":196,"ĉ":197,"Ċ":198,"ċ":199,"Č":200,"č":201,"Ď":202,"ď":203,
+"Đ":204,"đ":205,"Ē":206,"ē":207,"Ĕ":208,"ĕ":209,"Ė":210,"ė":211,"Ę":212,"ę":213,"Ě":214,"ě":215,"Ĝ":216,
+"ĝ":217,"Ğ":218,"ğ":219,"Ġ":220,"ġ":221,"Ģ":222,"ģ":223,"Ĥ":224,"ĥ":225,"Ħ":226,"ħ":227,"Ĩ":228,"ĩ":229,
+"Ī":230,"ī":231,"Ĭ":232,"ĭ":233,"Į":234,"į":235,"İ":236,"ı":237,"Ĳ":238,"ĳ":239,"Ĵ":240,"ĵ":241,"Ķ":242,
+"ķ":243,"ĸ":244,"Ĺ":245,"ĺ":246,"Ļ":247,"ļ":248,"Ľ":249,"ľ":250,"Ŀ":251,"ŀ":252,"Ł":253,"ł":254,"Ń":255,
+"in":258,"en":268,"or":269,"ar":277,"Ġw":289,"Ġo":297,"el":301,"nd":303,"ex":327,"Ġ<":366,"ab":370,
+"lo":385,"end":408,"ext":427,"Ġor":476,"ld":507,"ord":539,"ell":613,"ll":654,"ary":658,"te":665,"ft":723,
+"ry":884,"Ã©":963,"of":1055,"wo":1126,"text":1318,"orld":1385,"He":1519,"ï¼":1540,"Ġworld":1879,"ina":2210,
+"xt":2252,"rl":2381,"do":2982,"inary":3287,"na":3376,"ä¸":3490,"ï¼Į":3837,"Ġwor":4099,"ello":4791,
+"ordin":5986,"Ġord":6013,"ï¼ģ":6313,"rd":6498,"ä½":8518,"di":8578,"endo":8690,"bc":8901,"Hello":9703,
+"abc":13674,"inar":13753,"oft":14109,"world":14605,"Ġordinary":19083,"ordinary":20984,"Ġwo":23672,
+"å¥":27006,"Hel":32561,"tex":33184,"çķ":38887,"ķĮ":47086,"Ġordin":48338,"wor":49392,"nar":51317,"Ìģ":53481,
+"fte":62869,"din":72251,"Hell":79647,"Ġ<|":81959,"ndo":88474,"å¥½":98384,"ä½ł":98406,"ä¸ĸ":98647,
+"çķĮ":98736,"12":98886,"ä¸ĸçķĮ":99011,"23":99619,"45":100461,"34":101135,"56":101917,"67":102952,
+"123":108714,"ä½łå¥½":109377,"ordi":141409},"merges":[["i","n"],["e","n"],["o","r"],["a","r"],["Ġ",
+"w"],["Ġ","o"],["e","l"],["n","d"],["e","x"],["Ġ","<"],["a","b"],["l","o"],["e","nd"],["en","d"],
+["e","xt"],["ex","t"],["Ġ","or"],["Ġo","r"],["l","d"],["o","rd"],["or","d"],["e","ll"],["el","l"],
+["l","l"],["a","ry"],["ar","y"],["t","e"],["f","t"],["r","y"],["Ã","©"],["o","f"],["w","o"],["t",
+"ext"],["te","xt"],["tex","t"],["or","ld"],["H","e"],["ï","¼"],["Ġ","world"],["Ġw","orld"],["Ġwor",
+"ld"],["i","na"],["in","a"],["x","t"],["r","l"],["d","o"],["in","ary"],["ina","ry"],["inar","y"],
+["n","a"],["ä","¸"],["ï¼","Į"],["Ġ","wor"],["Ġw","or"],["Ġwo","r"],["el","lo"],["ell","o"],["or",
+"din"],["ord","in"],["ordi","n"],["Ġ","ord"],["Ġo","rd"],["Ġor","d"],["ï¼","ģ"],["r","d"],["ä","½"],
+["d","i"],["e","ndo"],["en","do"],["end","o"],["b","c"],["H","ello"],["Hel","lo"],["Hell","o"],["a",
+"bc"],["ab","c"],["i","nar"],["in","ar"],["ina","r"],["o","ft"],["of","t"],["w","orld"],["wor","ld"],
+["Ġ","ordinary"],["Ġord","inary"],["Ġordin","ary"],["ord","inary"],["ordin","ary"],["Ġ","wo"],["Ġw",
+"o"],["å","¥"],["H","el"],["He","l"],["t","ex"],["te","x"],["ç","ķ"],["ķ","Į"],["Ġ","ordin"],["Ġor",
+"din"],["Ġord","in"],["w","or"],["wo","r"],["n","ar"],["na","r"],["Ì","ģ"],["f","te"],["ft","e"],
+["d","in"],["di","n"],["H","ell"],["He","ll"],["Hel","l"],["Ġ<","|"],["n","do"],["nd","o"],["å¥",
+"½"],["ä½","ł"],["ä¸","ĸ"],["ç","ķĮ"],["çķ","Į"],["1","2"],["ä¸ĸ","çķĮ"],["2","3"],["4","5"],["3",
+"4"],["5","6"],["6","7"],["1","23"],["12","3"],["ä½ł","å¥½"],["or","di"],["ord","i"]]}}
+)asset";
+
+constexpr std::string_view glm_config = R"asset(
+{"added_tokens_decoder":{}}
+)asset";
+
+std::string read_fixture(std::string_view name) {
+    std::ifstream file(std::filesystem::path(NINFER_TEST_FIXTURES_DIR) / name, std::ios::binary);
+    if (!file)
+        throw std::runtime_error("cannot read tokenizer golden fixture " + std::string(name));
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
+template <class Integer>
+std::vector<Integer> integers(Val array) {
+    std::vector<Integer> result;
+    if (array)
+        for (auto value : array.array()) result.push_back(static_cast<Integer>(value.as_u64()));
+    return result;
+}
+
+bool selected_golden(Val input) {
+    constexpr std::array<std::string_view, 10> texts{
+        "",
+        "Hello, world!",
+        "abc",
+        "1234567",
+        "e\u0301x",
+        "\u00e9",
+        std::string_view("x\0y", 3),
+        "\u4f60\u597d\uff0c\u4e16\u754c\uff01Hello, world!",
+        "\U0010ffff",
+        "<|endoftext|>",
+    };
+    const auto text = input.at("text").as_string();
+    for (auto candidate : texts)
+        if (text == candidate) return true;
+    return input.contains("literal_spans");
+}
+
+TEST_CASE("Qwen and GLM tokenizer contracts match checked-in golden rows") {
+    struct Fixture {
+        std::string_view filename;
+        std::string_view asset;
+        std::string_view config;
+    };
+
+    constexpr Fixture fixtures[]{
+        {"qwen-tokenizer.json", qwen_asset, qwen_config},
+        {"glm5next-tokenizer.json", glm_asset, glm_config},
+    };
+    for (const auto& fixture : fixtures) {
+        CAPTURE(fixture.filename);
+        const auto doc = Doc::parse(read_fixture(fixture.filename));
+        const Tokenizer tokenizer({fixture.asset, fixture.config});
+        std::size_t cases = 0;
+        for (auto row : doc.root().at("cases").array()) {
+            auto input = row.at("input");
+            if (!selected_golden(input)) continue;
+            ++cases;
+            const auto text     = input.at("text").as_string();
+            const auto offsets  = integers<std::size_t>(input.find("boundaries"));
+            const auto expected = row.at("expected");
+            CAPTURE(text);
+            CAPTURE(cases);
+            std::vector<ByteSpan> literal;
+            if (const auto spans = input.find("literal_spans"))
+                for (auto span : spans.array())
+                    literal.push_back({span.at(0).as_u64(), span.at(1).as_u64()});
+            EncodeOptions options{.parse_added_tokens =
+                                      input.find("parse_added_tokens").try_bool().value_or(true)};
+            const auto actual = tokenizer.encode_with_boundaries(text, offsets, options, literal);
+            const auto ids    = integers<int>(expected.at("ids"));
+            CHECK(actual.input_ids == ids);
+            if (literal.empty()) CHECK(tokenizer.encode(text, options) == ids);
+            CHECK(tokenizer.decode(actual.input_ids) == expected.at("decoded").as_string());
+            CHECK(tokenizer.decode(actual.input_ids,
+                                   {.skip_special_tokens = true, .stop_token_ids = {}}) ==
+                  expected.at("skip_special").as_string());
+            REQUIRE(actual.boundaries.size() == expected.at("boundaries").size());
+            std::size_t i = 0;
+            for (auto value : expected.at("boundaries").array()) {
+                const auto& boundary = actual.boundaries[i++];
+                CHECK(boundary.exact_frontier == value.at("exact").try_u64());
+                CHECK(boundary.stable_frontier == value.at("stable").as_u64());
+            }
+            const auto limited = expected.at("limited").array();
+            const auto limits  = integers<std::size_t>(input.find("limits"));
+            REQUIRE(limited.size() == limits.size());
+            i = 0;
+            for (auto ids : limited) {
+                options.max_tokens = limits[i++];
+                CHECK(tokenizer.encode_with_boundaries(text, {}, options, literal).input_ids ==
+                      integers<int>(ids));
+            }
+        }
+        CHECK(cases >= 20);
+        for (const auto bytes : {std::string_view("\x80"), std::string_view("\xc3")}) {
+            CHECK_THROWS_AS(tokenizer.encode(bytes), std::invalid_argument);
+        }
+        const std::array invalid_byte_token{222};
+        CHECK(tokenizer.decode_token_bytes(invalid_byte_token.front()) == std::string_view("\x80"));
+        CHECK_THROWS_AS(tokenizer.decode(invalid_byte_token), std::invalid_argument);
+    }
+}
+} // namespace

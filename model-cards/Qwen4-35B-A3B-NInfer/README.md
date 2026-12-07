@@ -191,15 +191,17 @@ cp examples/configs/spark-qwen4-35b-a3b.toml ninfer.local.toml
 enables Vision, FP8 KV, FP32 GDN linear state, causal DFlash2 (`--spec dflash2 --draft-tokens 7
 --proposal-head optimized`, with `--proposal-head full` and native MTP also supported), CUDA Graph
 decode, and `ple_placement = "auto"`. On Spark unified memory, `auto` keeps all model weights and
-the 10.73 GiB NF4 PLE table resident in Device memory (with `disk` fallback if constrained; explicit
-`host` placement is rejected).
+the 10.9 GiB Device NF4 PLE table resident in Device memory (**30.5 GiB** `MTP0` / **31.1 GiB**
+`DFlash2 K=7` with the Q4 proposal head, leaving **~80 GiB** for the automatic shared Device FP8
+KV/State Context pool, ~5.5M–7.8M estimated KV tokens; `disk` fallback is available if constrained,
+while explicit `host` placement is rejected).
 
 ## Features
 
 - Text, image, and video prompts (27-layer ViT + MRoPE), streaming, tool calls, and constrained
   output (GBNF, regex, choice, JSON object/schema).
 - Native causal sliding-window DFlash2 (`1..15` draft tokens, recommended `7`, adaptive length,
-  `--proposal-head full`) and native 1-layer MTP (`1..5` draft tokens, `--proposal-head optimized|full`).
+  `--proposal-head full|optimized`) and native 1-layer MTP (`1..5` draft tokens, `--proposal-head optimized|full`).
 - CUDA Graph decode, exact text/multimodal prefix reuse, Host context cache spillover, and
   configurable resident-request capacity.
 - Official Qwen4 thinking (`T=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0`) and
@@ -215,9 +217,15 @@ components. NInfer returns tool calls to the client; it does not execute them.
 
 ## Performance
 
+Both deployments below use FP8 KV, FP32 linear state, CUDA Graphs, a 4,096-token prefill chunk,
+adaptive DFlash2 `K=7`, and Vision/prefix reuse disabled. See the
+[complete serving report](https://github.com/Neroued/ninfer/blob/master/docs/performance/qwen4-35b-a3b.md)
+for per-scenario breakdowns, step latencies, completion outcomes, charts, and reproduction commands.
+
+### RTX 5090
+
 Measured on December 5, 2026 on one NVIDIA GeForce RTX 5090 (SM 12.0, 32 GiB, CUDA 13.4, NInfer
-revision `2e8058461`) with FP8 KV, Host RAM NF4 PLE (zero MoE offload), adaptive DFlash2 `K=7`
-(full FP8 head), CUDA Graphs, 4,096-token prefill chunk, and Vision/prefix reuse disabled.
+revision `2e8058461`) with Host RAM NF4 PLE (zero MoE offload) and `--proposal-head full` (FP8 head).
 
 Structured JSONL decode saturation (`150`-token prompt, `8,192`-token output budget, thinking
 disabled, 0 preemptions):
@@ -243,9 +251,40 @@ Single-request Long NIAH context profile (mean across 5 seeds, `128`-token outpu
 
 On the 75-request fixed serving corpus (`131,072` context limit), DFlash2 `K=7` reaches **661.5
 tok/s at C=1** (859.0 tok/s Code, 993.7 tok/s Structured) and **1,993.6 tok/s at C=8** (2.97×
-makespan speedup, 0 repetitive-suffix detections across all 466 published requests). See the
-[complete serving report](https://github.com/Neroued/ninfer/blob/master/docs/performance/qwen4-35b-a3b.md)
-for per-scenario breakdowns, completion outcomes, charts, and reproduction commands.
+makespan speedup, 0 repetitive-suffix detections across all 466 published requests).
+
+### Single DGX Spark
+
+Measured on December 7, 2026 on one NVIDIA DGX Spark (GB10, SM 12.1, 128 GiB unified memory,
+CUDA 13.4, NInfer revision `c64a4600f`) with Device NF4 PLE and `--proposal-head optimized`
+(full-vocabulary Q4 head).
+
+Structured JSONL decode saturation (`150`-token prompt, `8,192`-token output budget, thinking
+disabled, 0 preemptions):
+
+| Concurrency | C=1 | C=2 | C=4 | C=8 | C=16 | C=32 |
+|---|---:|---:|---:|---:|---:|---:|
+| Steady decode (tok/s) | 251.3 | 361.1 | 536.6 | 771.3 | 1,217.9 | 1,672.1 |
+| Full-batch step (ms) | 28.19 | 37.39 | 51.84 | 69.48 | 92.20 | 133.75 |
+| DFlash2 acceptance | 86.9% | 82.4% | 85.3% | 80.1% | 86.1% | 85.4% |
+
+On verbatim C++ refactoring (`copy_edit_cpp_4k`, `3,823`-token prompt, `4,096`-token budget), steady
+decode scales from **168.2 tok/s at C=1** to **1,096.7 tok/s at C=32** (6.52× scaling, `141.15 ms`
+step, 54.9%–58.0% acceptance).
+
+Single-request Long NIAH context profile (mean across 5 seeds, `128`-token output budget):
+
+| Prompt tokens | DFlash2 K=7 prefill (tok/s) | Server TTFT (s) | DFlash2 K=7 decode (tok/s) | MTP0 decode (tok/s) | Speedup vs MTP0 |
+|---:|---:|---:|---:|---:|---:|
+| 7,691 | 8,573.8 | 1.03 | 92.0 | 68.7 | 1.34× |
+| 64,523 | 7,885.3 | 8.32 | 156.6 | 64.9 | 2.41× |
+| 130,059 | 7,562.6 | 17.22 | 180.2 | 61.5 | 2.93× |
+| 260,107 | 7,009.8 | 37.14 | 91.1 | 55.5 | 1.64× |
+
+On the 75-request fixed serving corpus (`131,072` context limit), DFlash2 `K=7` reaches **143.5
+tok/s at C=1** (177.0 tok/s Code, 205.0 tok/s Structured) and **343.8 tok/s at C=8** (2.21×
+makespan speedup, 2.40× decode throughput, 0 repetitive-suffix detections across all 466 published
+requests).
 
 ## Evaluation
 

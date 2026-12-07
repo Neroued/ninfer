@@ -13,14 +13,17 @@ Each cell links to its results. C is configured request concurrency; K is the nu
 
 ### DGX Spark
 
-| Model / deployment | Context profile | Single-request speculative decode | Corpus makespan | MTP3 decode saturation |
+| Model / deployment | Context profile | Single-request speculative decode | Corpus makespan | Decode saturation |
 |---|---|---|---|---|
-| Qwen3.8-Flash-Next / one Spark | [MTP0/MTP3, 8K–256K](performance/qwen3.8-flash-next.md#context-profile) | [MTP3](performance/qwen3.8-flash-next.md#single-request-speculative-decode) | [C=1, 2, 4, 8](performance/qwen3.8-flash-next.md#corpus-makespan) | [C=1, 2, 4, 8, 16](performance/qwen3.8-flash-next.md#decode-saturation) |
-| Qwen3.8-Flash-Next / two Sparks, TP2 | [MTP0/MTP3, 8K–256K](performance/qwen3.8-flash-next.md#context-profile) | [MTP3](performance/qwen3.8-flash-next.md#single-request-speculative-decode) | [C=1, 2, 4, 8](performance/qwen3.8-flash-next.md#corpus-makespan) | [C=1, 2, 4, 8, 16, 32](performance/qwen3.8-flash-next.md#decode-saturation) |
+| Qwen4-35B-A3B / one Spark | [MTP0/DFlash2 K=7, 8K–256K](performance/qwen4-35b-a3b.md#context-profile) | [DFlash2 K=7](performance/qwen4-35b-a3b.md#single-request-speculative-decode) | [DFlash2 K=7 C=1, 2, 4, 8](performance/qwen4-35b-a3b.md#corpus-makespan) | [DFlash2 K=7 C=1..32](performance/qwen4-35b-a3b.md#decode-saturation) |
+| Qwen3.8-Flash-Next / one Spark | [MTP0/MTP3, 8K–256K](performance/qwen3.8-flash-next.md#context-profile) | [MTP3](performance/qwen3.8-flash-next.md#single-request-speculative-decode) | [MTP3 C=1, 2, 4, 8](performance/qwen3.8-flash-next.md#corpus-makespan) | [MTP3 C=1, 2, 4, 8, 16](performance/qwen3.8-flash-next.md#decode-saturation) |
+| Qwen3.8-Flash-Next / two Sparks, TP2 | [MTP0/MTP3, 8K–256K](performance/qwen3.8-flash-next.md#context-profile) | [MTP3](performance/qwen3.8-flash-next.md#single-request-speculative-decode) | [MTP3 C=1, 2, 4, 8](performance/qwen3.8-flash-next.md#corpus-makespan) | [MTP3 C=1, 2, 4, 8, 16, 32](performance/qwen3.8-flash-next.md#decode-saturation) |
 
-Both deployments use the mixed-precision NVFP4-expert artifact, FP8 group-128 KV, and a 4,096-token
-prefill chunk. Dual Spark uses expert TP and Native communication. C=1 corpus runs also supply the
-single-request scenario tables.
+Single-Spark Qwen4-35B-A3B uses the calibrated `nvfp4 + fp8` artifact with Device NF4 PLE, FP8 KV,
+a 4,096-token prefill chunk, and adaptive DFlash2 K=7 (`--proposal-head optimized`). Both
+Qwen3.8-Flash-Next deployments use the mixed-precision NVFP4-expert artifact, FP8 group-128 KV, and
+a 4,096-token prefill chunk (dual Spark uses expert TP and Native communication). C=1 corpus runs
+also supply the single-request scenario tables.
 
 ### RTX 5090
 

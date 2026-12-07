@@ -176,7 +176,23 @@ The [performance index](docs/performance.md) links to recorded RTX 5090 and DGX 
 their configurations, and [measurement rules](docs/performance/methodology.md). The tables below
 are excerpts from the model result pages.
 
-### DGX Spark: Qwen3.8-Flash-Next
+### DGX Spark
+
+#### Qwen4-35B-A3B (Single Spark, DFlash2 K=7)
+
+[Measured December 7, 2026](docs/performance/qwen4-35b-a3b.md): calibrated W4A4 NVFP4 routed MoE
+experts, row-scaled FP8 projections/head, Device NF4 PLE (all weights resident in unified memory),
+FP8 KV, adaptive DFlash2 `K=7` (optimized Q4 head), CUDA Graphs, and a 4,096-token prefill chunk.
+Structured JSONL decode saturation (`8,192`-token budget) scales from **251.3 tok/s at C=1** to
+**1,672.1 tok/s at C=32** (80.1%–86.9% acceptance, 6.65× scaling, `133.75 ms/step` at C=32), while
+C++ copy-edit saturation scales from **168.2 tok/s at C=1** to **1,096.7 tok/s at C=32** (6.52×
+scaling). Single-request Long NIAH prefill reaches **8,573.8 tok/s** at 7,691 tokens and
+**7,009.8 tok/s** at 260,107 tokens (**37.14 s** TTFT), with DFlash2 decode reaching
+**91.1–180.2 tok/s** (1.34×–2.93× over MTP0). On the 75-request fixed corpus, serving throughput
+scales from **143.5 tok/s at C=1** (177.0 tok/s Code, 205.0 tok/s Structured) to **343.8 tok/s at
+C=8** (2.21× makespan speedup, 2.40× decode throughput).
+
+#### Qwen3.8-Flash-Next (MTP3)
 
 [Measured November 15–16, 2026](docs/performance/qwen3.8-flash-next.md): NVFP4 experts, FP8 KV,
 MTP3 with optimized head, CUDA Graphs, and a 4,096-token prefill chunk. Dual Spark uses TP2,

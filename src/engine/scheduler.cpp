@@ -55,18 +55,38 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
         model::SequenceStepWork w;
         w.request_id        = s.request_id;
         w.seq_id            = s.seq_id;
-        w.kind              = (offer.speculative_enabled && s.draft_budget > 0)
-                                  ? model::SequenceWorkKind::SpecVerify
-                                  : model::SequenceWorkKind::Decode;
-        w.token_offset      = s.computed_tokens;
-        w.token_count       = 1;
-        w.sample            = true;
-        w.table_row = s.table_row;
-        w.has_grammar_mask  = s.has_grammar;
-        if (offer.speculative_enabled && s.draft_budget > 0) {
-            w.draft_budget = s.draft_budget;
+        std::uint32_t eff_draft = offer.speculative_enabled ? s.draft_budget : 0U;
+        if (eff_draft > 0) {
+            if (s.max_output_tokens > 0) {
+                const std::uint32_t rem_out =
+                    s.max_output_tokens > s.generated_tokens
+                        ? (s.max_output_tokens - s.generated_tokens)
+                        : 0U;
+                eff_draft = rem_out > 1U ? std::min(eff_draft, rem_out - 1U) : 0U;
+            }
+            if (model_spec.max_context_tokens > 0) {
+                const std::uint32_t rem_ctx =
+                    model_spec.max_context_tokens > s.computed_tokens
+                        ? (model_spec.max_context_tokens - s.computed_tokens)
+                        : 0U;
+                eff_draft = rem_ctx > 1U ? std::min(eff_draft, rem_ctx - 1U) : 0U;
+            }
+            if (s.has_grammar) {
+                // GrammarSession::kMaxLookahead == 32 (1 base + up to 31 drafts).
+                eff_draft = std::min<std::uint32_t>(eff_draft, 31U);
+            }
+        }
+        w.kind             = eff_draft > 0 ? model::SequenceWorkKind::SpecVerify
+                                           : model::SequenceWorkKind::Decode;
+        w.token_offset     = s.computed_tokens;
+        w.token_count      = 1;
+        w.sample           = true;
+        w.table_row        = s.table_row;
+        w.has_grammar_mask = s.has_grammar;
+        if (eff_draft > 0) {
+            w.draft_budget = eff_draft;
             any_spec       = true;
-            max_draft      = std::max(max_draft, s.draft_budget);
+            max_draft      = std::max(max_draft, eff_draft);
         }
         if (s.has_grammar) any_grammar = true;
         cmd.work.push_back(std::move(w));
@@ -78,20 +98,31 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
     // MixedPacked: pack remaining token budget with prefill chunks if non-speculative & allowed.
     if (!any_spec && policy.batch_shape == BatchShapePolicy::MixedPacked &&
         offer.can_accept_prefill && !offer.prefill_candidates.empty()) {
-        std::uint32_t budget = offer.prefill_budget > limit ? offer.prefill_budget - limit : 0;
+        const std::uint32_t cap =
+            (force_eager && policy.domain_hybrid_prefill_cap > 0)
+                ? std::min(offer.prefill_budget, policy.domain_hybrid_prefill_cap)
+                : offer.prefill_budget;
+        std::uint32_t budget = cap > limit ? cap - limit : 0;
         for (const auto& s : offer.prefill_candidates) {
             if (budget == 0 || cmd.work.size() >= max_batch) break;
             const std::uint32_t chunk = std::min(budget, s.remaining_prefill());
             if (chunk == 0) continue;
             model::SequenceStepWork w;
-            w.request_id        = s.request_id;
-            w.seq_id            = s.seq_id;
-            w.kind              = model::SequenceWorkKind::Prefill;
-            w.token_offset      = s.computed_tokens;
-            w.token_count       = chunk;
-            w.sample            = (s.computed_tokens + chunk >= s.total_tokens);
-            w.table_row = s.table_row;
-            w.has_grammar_mask  = s.has_grammar && w.sample;
+            w.request_id = s.request_id;
+            w.seq_id     = s.seq_id;
+            w.kind       = model::SequenceWorkKind::Prefill;
+            if (s.replay_tokens > 0) {
+                w.token_offset =
+                    s.computed_tokens >= s.replay_tokens ? (s.computed_tokens - s.replay_tokens) : 0;
+                w.token_count = chunk;
+                w.sample      = false;
+            } else {
+                w.token_offset = s.computed_tokens;
+                w.token_count  = chunk;
+                w.sample       = (s.computed_tokens + chunk >= s.total_tokens);
+            }
+            w.table_row        = s.table_row;
+            w.has_grammar_mask = s.has_grammar && w.sample;
             cmd.work.push_back(std::move(w));
             budget -= chunk;
         }
@@ -138,14 +169,21 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
         const std::uint32_t chunk = std::min(budget, s.remaining_prefill());
         if (chunk == 0) continue;
         model::SequenceStepWork w;
-        w.request_id        = s.request_id;
-        w.seq_id            = s.seq_id;
-        w.kind              = model::SequenceWorkKind::Prefill;
-        w.token_offset      = s.computed_tokens;
-        w.token_count       = chunk;
-        w.sample            = (s.computed_tokens + chunk >= s.total_tokens);
-        w.table_row = s.table_row;
-        w.has_grammar_mask  = s.has_grammar && w.sample;
+        w.request_id = s.request_id;
+        w.seq_id     = s.seq_id;
+        w.kind       = model::SequenceWorkKind::Prefill;
+        if (s.replay_tokens > 0) {
+            w.token_offset =
+                s.computed_tokens >= s.replay_tokens ? (s.computed_tokens - s.replay_tokens) : 0;
+            w.token_count = chunk;
+            w.sample      = false;
+        } else {
+            w.token_offset = s.computed_tokens;
+            w.token_count  = chunk;
+            w.sample       = (s.computed_tokens + chunk >= s.total_tokens);
+        }
+        w.table_row        = s.table_row;
+        w.has_grammar_mask = s.has_grammar && w.sample;
         cmd.work.push_back(std::move(w));
         budget -= chunk;
     }
@@ -204,7 +242,6 @@ ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t 
     ReplicaOffer offer;
     offer.replica_id          = replica_id;
     offer.free_flight_slots   = free_flight_slots;
-    offer.can_accept_prefill  = (role != ServingRole::DecodeOnly) && !prefill_frozen;
     offer.can_accept_decode   = (role != ServingRole::PrefillOnly);
     offer.speculative_enabled = policy_.speculative.enabled &&
                                 policy_.speculative.max_draft_tokens > 0 &&
@@ -219,6 +256,10 @@ ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t 
             if (s.has_grammar) offer.has_constrained_decode = true;
         }
     }
+    // On DecodeOnly, admission only admits PD-imported sequences; allow their partial tail
+    // (< block_tokens) or ExactBoundedReplay suffix to complete rather than deadlocking!
+    offer.can_accept_prefill =
+        !prefill_frozen && (role != ServingRole::DecodeOnly || !offer.prefill_candidates.empty());
 
     // Order prefill candidates by recovery priority + OrderPolicy.
     std::ranges::sort(offer.prefill_candidates,
@@ -345,9 +386,15 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
             choices[i] = Choice::Zero;
             continue;
         }
+        if (replica_prefill_wait_steps_.size() < offers.size()) {
+            replica_prefill_wait_steps_.resize(offers.size(), 0);
+        }
+        const bool rep_force_prefill =
+            force_prefill || (policy.max_prefill_wait_steps > 0 &&
+                              replica_prefill_wait_steps_[i] >= policy.max_prefill_wait_steps);
         if (policy.allow_coupled_hybrid_steps) {
             if (can_d && can_p) {
-                choices[i] = (force_prefill && !force_decode) ? Choice::Prefill : Choice::Decode;
+                choices[i] = (rep_force_prefill && !force_decode) ? Choice::Prefill : Choice::Decode;
             } else if (can_d) {
                 choices[i] = Choice::Decode;
             } else {
@@ -405,19 +452,31 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     const std::uint32_t prefill_cap =
         env.is_hybrid_step ? policy.domain_hybrid_prefill_cap : policy.max_prefill_tokens_per_step;
 
+    bool any_packed_prefill = false;
     for (std::size_t i = 0; i < offers.size(); ++i) {
         if (choices[i] == Choice::Decode) {
+            const bool will_pack =
+                !offers[i].speculative_enabled &&
+                policy.batch_shape == BatchShapePolicy::MixedPacked &&
+                offers[i].can_accept_prefill && !offers[i].prefill_candidates.empty();
             built[i] = build_decode_command(step_id, flight_slot, offers[i], model_spec, policy,
-                                            eplb_epoch, weight_epoch, aligned_bucket, force_eager);
+                                            eplb_epoch, weight_epoch, aligned_bucket,
+                                            force_eager || will_pack);
             collective_verify_width = std::max(collective_verify_width, built[i]->verify_width);
+            for (const auto& w : built[i]->work) {
+                if (w.kind == model::SequenceWorkKind::Prefill) any_packed_prefill = true;
+            }
         } else if (choices[i] == Choice::Prefill) {
             built[i] = build_prefill_command(step_id, flight_slot, offers[i], prefill_cap, model_spec, policy,
                                              eplb_epoch, weight_epoch);
         }
     }
 
-    // Compute domain-wide collective geometry so all coupled replicas (including ZeroSource)
-    // agree on token counts, verify_width, and graph eligibility (prevents collective deadlock).
+    if (any_packed_prefill) {
+        env.is_hybrid_step = true;
+        force_eager        = true;
+    }
+
     std::uint32_t domain_max_tokens = 0;
     bool any_speculative_replica    = false;
     bool all_decode_same_width      = true;
@@ -427,17 +486,23 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
         if (cmd_opt->mode == model::StepMode::Prefill) {
             for (const auto& w : cmd_opt->work) tokens += w.token_count;
         } else {
-            const std::uint32_t rows = cmd_opt->use_graph
-                                           ? cmd_opt->graph_bucket_rows
-                                           : static_cast<std::uint32_t>(cmd_opt->work.size());
-            tokens                   = rows * cmd_opt->verify_width;
             if (cmd_opt->mode == model::StepMode::SpeculativeVerify) any_speculative_replica = true;
             if (cmd_opt->verify_width != collective_verify_width) all_decode_same_width = false;
+            const std::uint32_t eff_w =
+                (cmd_opt->mode == model::StepMode::SpeculativeVerify) ? collective_verify_width : 1U;
+            std::uint32_t seq_tokens = 0;
+            for (const auto& w : cmd_opt->work) {
+                seq_tokens += (w.kind == model::SequenceWorkKind::Prefill) ? w.token_count : eff_w;
+            }
+            const std::uint32_t rows = (cmd_opt->use_graph && !force_eager)
+                                           ? (cmd_opt->graph_bucket_rows * eff_w)
+                                           : seq_tokens;
+            tokens = rows;
         }
         domain_max_tokens = std::max(domain_max_tokens, tokens);
     }
 
-    const bool domain_is_decode = (decode_replicas > 0 && prefill_replicas == 0);
+    const bool domain_is_decode = (decode_replicas > 0 && prefill_replicas == 0 && !any_packed_prefill);
     const bool graph_geometry_safe =
         domain_is_decode && !force_eager && aligned_bucket > 0 && all_decode_same_width &&
         (!any_speculative_replica || domain_max_tokens == aligned_bucket * collective_verify_width);
@@ -464,21 +529,35 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
         env.replica_commands.push_back(std::move(cmd));
     }
 
-    // Update fairness counters.
-    if (prefill_replicas > 0 && decode_replicas == 0) {
-        ++consecutive_prefill_steps_;
-        prefill_wait_steps_ = 0;
-    } else if (prefill_replicas > 0 && decode_replicas > 0) {
-        consecutive_prefill_steps_ = 0;
-        prefill_wait_steps_        = 0;
-    } else {
-        consecutive_prefill_steps_ = 0;
-        if (any_prefill) {
-            ++prefill_wait_steps_;
+    // Update fairness counters per replica so unrelated prefill on replica B never resets A!
+    if (replica_prefill_wait_steps_.size() < offers.size()) {
+        replica_prefill_wait_steps_.resize(offers.size(), 0);
+    }
+    std::uint32_t max_rep_wait = 0;
+    for (std::size_t i = 0; i < offers.size(); ++i) {
+        bool had_p = (choices[i] == Choice::Prefill);
+        if (!had_p && i < env.replica_commands.size()) {
+            for (const auto& w : env.replica_commands[i].work) {
+                if (w.kind == model::SequenceWorkKind::Prefill) {
+                    had_p = true;
+                    break;
+                }
+            }
+        }
+        const bool wanted_p = offers[i].can_accept_prefill && !offers[i].prefill_candidates.empty();
+        if (had_p || !wanted_p) {
+            replica_prefill_wait_steps_[i] = 0;
         } else {
-            prefill_wait_steps_ = 0;
+            ++replica_prefill_wait_steps_[i];
+            max_rep_wait = std::max(max_rep_wait, replica_prefill_wait_steps_[i]);
         }
     }
+    if (prefill_replicas > 0 && decode_replicas == 0) {
+        ++consecutive_prefill_steps_;
+    } else {
+        consecutive_prefill_steps_ = 0;
+    }
+    prefill_wait_steps_ = max_rep_wait;
 
     return env;
 }

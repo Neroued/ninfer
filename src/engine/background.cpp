@@ -13,11 +13,17 @@ bool HostTransferPacer::try_acquire(std::size_t bytes) noexcept {
         ++yielded_count_;
         return false;
     }
-    if (bytes > remaining_tick_bytes_ || in_flight_bytes_ + bytes > config_.max_in_flight_bytes) {
+    // R5: Allow an oversized single transfer (e.g., 64-96 MiB StateImage > 4 MiB tick budget)
+    // whenever idle with fresh tick budget so large checkpoints never deadlock permanently!
+    const bool oversized_allowed = (in_flight_bytes_ == 0 && remaining_tick_bytes_ > 0 &&
+                                    (bytes > config_.max_bytes_per_tick ||
+                                     bytes > config_.max_in_flight_bytes));
+    if (!oversized_allowed &&
+        (bytes > remaining_tick_bytes_ || in_flight_bytes_ + bytes > config_.max_in_flight_bytes)) {
         ++throttled_count_;
         return false;
     }
-    remaining_tick_bytes_ -= bytes;
+    remaining_tick_bytes_ = (bytes >= remaining_tick_bytes_) ? 0 : (remaining_tick_bytes_ - bytes);
     in_flight_bytes_ += bytes;
     return true;
 }
@@ -41,15 +47,21 @@ std::uint64_t PdCoordinator::issue_export_lease(context::ContextStore& store,
                                                 std::uint32_t replica_idx) {
     const context::ReaderLeaseId reader_id =
         store.acquire_remote_reader(decode_peer, context::StorageTier::Device, node_ids);
+    context::ReaderLeaseId host_reader_id = context::kInvalidId;
+    if (store.schema().has_host_direct_tracks) {
+        host_reader_id =
+            store.acquire_remote_reader(decode_peer, context::StorageTier::Host, node_ids);
+    }
     const std::uint64_t lease_id      = next_export_lease_id_++;
     const std::uint64_t effective_ttl = ttl_ns > 0 ? ttl_ns : config_.default_lease_ttl_ns;
 
     ExportLease lease;
-    lease.lease_id      = lease_id;
-    lease.replica_idx   = replica_idx;
-    lease.reader_id     = reader_id;
-    lease.peer          = decode_peer;
-    lease.expires_at_ns = now_ns + effective_ttl;
+    lease.lease_id       = lease_id;
+    lease.replica_idx    = replica_idx;
+    lease.reader_id      = reader_id;
+    lease.host_reader_id = host_reader_id;
+    lease.peer           = decode_peer;
+    lease.expires_at_ns  = now_ns + effective_ttl;
     export_leases_.emplace(lease_id, lease);
     ++stats_.active_export_leases;
     return lease_id;
@@ -67,6 +79,9 @@ bool PdCoordinator::release_export_lease(context::ContextStore& store, std::uint
     const auto it = export_leases_.find(lease_id);
     if (it == export_leases_.end() || it->second.quarantined) return false;
     store.release_remote_reader(it->second.reader_id, fence);
+    if (it->second.host_reader_id != context::kInvalidId) {
+        store.release_remote_reader(it->second.host_reader_id, fence);
+    }
     export_leases_.erase(it);
     if (stats_.active_export_leases > 0) --stats_.active_export_leases;
     return true;
@@ -75,18 +90,25 @@ bool PdCoordinator::release_export_lease(context::ContextStore& store, std::uint
 std::size_t PdCoordinator::expire_export_leases(context::ContextStore& store, std::uint64_t now_ns,
                                                 context::RetirementFence fence,
                                                 std::optional<std::uint32_t> replica_filter) {
+    (void)fence;
     std::vector<std::uint64_t> expired;
     for (const auto& [id, lease] : export_leases_) {
         if (replica_filter.has_value() && lease.replica_idx != *replica_filter) continue;
         if (!lease.quarantined && now_ns >= lease.expires_at_ns) { expired.push_back(id); }
     }
+    // R6: Lease expiry alone cannot prove remote RDMA stopped; quarantine peer until teardown!
     for (std::uint64_t id : expired) {
         const auto it = export_leases_.find(id);
-        if (it == export_leases_.end()) continue;
-        store.release_remote_reader(it->second.reader_id, fence);
-        export_leases_.erase(it);
-        if (stats_.active_export_leases > 0) --stats_.active_export_leases;
+        if (it == export_leases_.end() || it->second.quarantined) continue;
+        const context::PeerId peer = it->second.peer;
+        (void)store.quarantine_peer(peer);
+        for (auto& [lid, lrec] : export_leases_) {
+            (void)lid;
+            if (replica_filter.has_value() && lrec.replica_idx != *replica_filter) continue;
+            if (lrec.peer == peer && !lrec.quarantined) { lrec.quarantined = true; }
+        }
         ++stats_.expired_export_leases;
+        ++stats_.quarantined_peers;
     }
     return expired.size();
 }
@@ -144,7 +166,7 @@ std::uint64_t PdCoordinator::start_import(model::RequestId req_id, context::Peer
     if (!submitter_) {
         throw std::logic_error("PdCoordinator::start_import requires a TransferSubmitter");
     }
-    const std::uint64_t import_id = next_import_id_++;
+    const std::uint64_t import_id = (next_import_id_++) | kPdTransferIdBit;
     if (!submitter_->submit_copies(import_id, copies)) {
         throw std::runtime_error("PdCoordinator::start_import TransferSubmitter rejected copies");
     }
@@ -162,22 +184,27 @@ std::uint64_t PdCoordinator::start_import(model::RequestId req_id, context::Peer
     return import_id;
 }
 
-void PdCoordinator::tick_imports(std::uint64_t now_ns) {
+void PdCoordinator::on_transfer_completed(std::uint64_t done_id, std::uint64_t now_ns) {
+    const auto it = imports_.find(done_id);
+    if (it == imports_.end()) return;
+    auto& rec = it->second;
+    if (rec.phase != PdImportPhase::Transferring) return;
+    rec.phase              = PdImportPhase::Imported;
+    rec.release_started_ns = now_ns;
+    rec.next_retry_ns      = now_ns;
+    if (!rec.ready_notified) {
+        rec.ready_notified = true;
+        newly_imported_.push_back(rec.request_id);
+        ++stats_.imports_ready;
+    }
+}
+
+void PdCoordinator::tick_imports(std::uint64_t now_ns, bool poll_submitter) {
     if (!submitter_) return;
 
-    // 1. Complete finished data transfers -> AfterImport ready!
-    for (std::uint64_t done_id : submitter_->poll_completed()) {
-        const auto it = imports_.find(done_id);
-        if (it == imports_.end()) continue;
-        auto& rec = it->second;
-        if (rec.phase != PdImportPhase::Transferring) continue;
-        rec.phase              = PdImportPhase::Imported;
-        rec.release_started_ns = now_ns;
-        rec.next_retry_ns      = now_ns;
-        if (!rec.ready_notified) {
-            rec.ready_notified = true;
-            newly_imported_.push_back(rec.request_id);
-            ++stats_.imports_ready;
+    if (poll_submitter) {
+        for (std::uint64_t done_id : submitter_->poll_completed()) {
+            on_transfer_completed(done_id, now_ns);
         }
     }
 
@@ -269,23 +296,48 @@ bool AsyncBackgroundPlane::enqueue(BgTransferJob job) { return rt_to_bg_.try_pus
 
 bool AsyncBackgroundPlane::poll_event(BgEvent& out) { return bg_to_rt_.try_pop(out); }
 
+void AsyncBackgroundPlane::push_event(BgEvent ev) {
+    if (ev.kind == BgEventKind::TransferDeferred) {
+        if (pending_events_.empty()) { (void)bg_to_rt_.try_push(ev); }
+        return;
+    }
+    if (pending_events_.empty() && bg_to_rt_.try_push(ev)) return;
+    pending_events_.push_back(ev);
+}
+
+void AsyncBackgroundPlane::flush_pending_events() {
+    while (!pending_events_.empty()) {
+        if (!bg_to_rt_.try_push(pending_events_.front())) break;
+        pending_events_.pop_front();
+    }
+}
+
+void AsyncBackgroundPlane::on_transfer_completed(std::uint64_t done_id) {
+    const auto it = in_flight_io_.find(done_id);
+    if (it == in_flight_io_.end()) return;
+    const auto job = std::move(it->second);
+    in_flight_io_.erase(it);
+    pacer_.on_complete(job.total_bytes);
+    push_event(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id, job.replica_idx,
+                       job.migration_id, job.node_id, job.total_bytes, true});
+}
+
 bool AsyncBackgroundPlane::try_execute_job(const BgTransferJob& job) {
     std::size_t bytes = job.total_bytes;
     if (bytes == 0) {
         for (const auto& c : job.copies) bytes += c.bytes;
     }
     if (!pacer_.try_acquire(bytes)) {
-        (void)bg_to_rt_.try_push(BgEvent{BgEventKind::TransferDeferred, job.kind, job.job_id,
-                                         job.replica_idx, job.migration_id, job.node_id, 0, true});
+        push_event(BgEvent{BgEventKind::TransferDeferred, job.kind, job.job_id, job.replica_idx,
+                           job.migration_id, job.node_id, 0, true});
         return false;
     }
 
     if (io_submitter_ != nullptr) {
         if (!io_submitter_->submit_copies(job.job_id, job.copies)) {
             pacer_.on_complete(bytes);
-            (void)bg_to_rt_.try_push(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id,
-                                             job.replica_idx, job.migration_id, job.node_id, 0,
-                                             false});
+            push_event(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id,
+                               job.replica_idx, job.migration_id, job.node_id, 0, false});
             return true;
         }
         auto copy        = job;
@@ -294,29 +346,22 @@ bool AsyncBackgroundPlane::try_execute_job(const BgTransferJob& job) {
         return true;
     }
 
-    // Pure CPU/zero-copy simulation path: completes immediately after pacer reservation.
     pacer_.on_complete(bytes);
-    (void)bg_to_rt_.try_push(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id,
-                                     job.replica_idx, job.migration_id, job.node_id, bytes, true});
+    push_event(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id, job.replica_idx,
+                       job.migration_id, job.node_id, bytes, true});
     return true;
 }
 
-std::size_t AsyncBackgroundPlane::pump_once(std::uint64_t /*now_ns*/) {
+std::size_t AsyncBackgroundPlane::pump_once(std::uint64_t /*now_ns*/, bool poll_submitter) {
     pacer_.refill_tick();
+    flush_pending_events();
     std::size_t processed = 0;
 
-    // 1. Poll completed async I/O transfers.
-    if (io_submitter_ != nullptr && !in_flight_io_.empty()) {
+    if (poll_submitter && io_submitter_ != nullptr && !in_flight_io_.empty()) {
         for (std::uint64_t done_id : io_submitter_->poll_completed()) {
-            const auto it = in_flight_io_.find(done_id);
-            if (it == in_flight_io_.end()) continue;
-            const auto& job = it->second;
-            pacer_.on_complete(job.total_bytes);
-            (void)bg_to_rt_.try_push(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id,
-                                             job.replica_idx, job.migration_id, job.node_id,
-                                             job.total_bytes, true});
-            in_flight_io_.erase(it);
-            ++processed;
+            const std::size_t before = in_flight_io_.size();
+            on_transfer_completed(done_id);
+            if (in_flight_io_.size() < before) ++processed;
         }
     }
 

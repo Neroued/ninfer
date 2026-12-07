@@ -198,13 +198,17 @@ bool ring_try_write(std::byte* base, std::size_t cap, std::atomic<std::uint64_t>
     std::size_t pad        = 0;
 
     if (off + rec_size > cap) {
-        // Need wrap sentinel at tail of ring.
+        // Need wrap sentinel at tail of ring. Always publish the wrap sentinel once pad fits
+        // so the reader can advance past tail padding even when the ring is otherwise empty!
         pad = cap - off;
-        if ((w - r) + pad + rec_size > cap) return false;
+        if ((w - r) + pad > cap) return false;
         const std::uint32_t sentinel = kWrapSentinel;
         std::memcpy(base + off, &sentinel, sizeof(sentinel));
         w += pad;
+        w_pos.store(w, std::memory_order_seq_cst);
         off = 0;
+        r   = r_pos.load(std::memory_order_acquire);
+        if ((w - r) + rec_size > cap) return false;
     } else if ((w - r) + rec_size > cap) {
         return false;
     }
@@ -1330,7 +1334,61 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             for (TokenId t : sw.draft_tokens) w.i32(t);
             w.u32(static_cast<std::uint32_t>(sw.grammar_mask.size()));
             for (std::uint32_t m : sw.grammar_mask) w.u32(m);
+            w.u32(static_cast<std::uint32_t>(sw.sampling.stop_token_ids.size()));
+            for (TokenId st : sw.sampling.stop_token_ids) w.i32(st);
+            w.u32(static_cast<std::uint32_t>(sw.multimodal_slices.size()));
+            for (const auto& mm : sw.multimodal_slices) {
+                w.u64(mm.media_handle);
+                w.u32(mm.token_position);
+                w.u32(mm.token_count);
+                w.u32(mm.grid_t);
+                w.u32(mm.grid_h);
+                w.u32(mm.grid_w);
+            }
+            w.u8(sw.mrope.enabled ? 1U : 0U);
+            w.i32(sw.mrope.t_delta);
+            w.i32(sw.mrope.h_delta);
+            w.i32(sw.mrope.w_delta);
+            w.u32(static_cast<std::uint32_t>(sw.ple_token_ids.size()));
+            for (TokenId pt : sw.ple_token_ids) w.i32(pt);
         }
+        const auto write_patch = [&](const context::ContextStepPatch& cp) {
+            w.u32(static_cast<std::uint32_t>(cp.device_page_writes.size()));
+            for (const auto& pw : cp.device_page_writes) {
+                w.u32(pw.track_id);
+                w.u32(pw.table_row);
+                w.u32(pw.logical_page);
+                w.u32(pw.offset.raw);
+            }
+            w.u32(static_cast<std::uint32_t>(cp.host_page_writes.size()));
+            for (const auto& hw : cp.host_page_writes) {
+                w.u32(hw.track_id);
+                w.u32(hw.table_row);
+                w.u32(hw.logical_page);
+                w.u64(hw.host_byte_offset);
+            }
+            w.u32(static_cast<std::uint32_t>(cp.state_bindings.size()));
+            for (const auto& sb : cp.state_bindings) {
+                w.u64(sb.seq_id);
+                w.u32(sb.table_row);
+                w.u64(sb.src_byte_offset);
+                w.u64(sb.dst_byte_offset);
+                w.u8(sb.zero_init_src ? 1U : 0U);
+            }
+            w.u32(static_cast<std::uint32_t>(cp.record_ops.size()));
+            for (const auto& op : cp.record_ops) {
+                w.u8(static_cast<std::uint8_t>(op.kind));
+                w.u8(static_cast<std::uint8_t>(op.src_tier));
+                w.u8(static_cast<std::uint8_t>(op.dst_tier));
+                w.u32(op.track_id);
+                w.u64(op.src_byte_offset);
+                w.u64(op.dst_byte_offset);
+                w.u64(static_cast<std::uint64_t>(op.bytes));
+            }
+        };
+        write_patch(cmd.context_patch);
+        w.u32(static_cast<std::uint32_t>(cmd.cp_context_patches.size()));
+        for (const auto& ccp : cmd.cp_context_patches) write_patch(ccp);
     }
     return std::move(w.buf);
 }
@@ -1412,8 +1470,79 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
             r.require(static_cast<std::size_t>(nmask) * 4U);
             sw.grammar_mask.resize(nmask);
             for (std::uint32_t k = 0; k < nmask; ++k) sw.grammar_mask[k] = r.u32();
+            const std::uint32_t nstop = r.u32();
+            r.require(static_cast<std::size_t>(nstop) * 4U);
+            sw.sampling.stop_token_ids.resize(nstop);
+            for (std::uint32_t k = 0; k < nstop; ++k) sw.sampling.stop_token_ids[k] = r.i32();
+            const std::uint32_t nmm = r.u32();
+            r.require(static_cast<std::size_t>(nmm) * 28U);
+            sw.multimodal_slices.resize(nmm);
+            for (std::uint32_t k = 0; k < nmm; ++k) {
+                auto& mm          = sw.multimodal_slices[k];
+                mm.media_handle   = r.u64();
+                mm.token_position = r.u32();
+                mm.token_count    = r.u32();
+                mm.grid_t         = r.u32();
+                mm.grid_h         = r.u32();
+                mm.grid_w         = r.u32();
+            }
+            sw.mrope.enabled = r.u8() != 0;
+            sw.mrope.t_delta = r.i32();
+            sw.mrope.h_delta = r.i32();
+            sw.mrope.w_delta = r.i32();
+            const std::uint32_t nple = r.u32();
+            r.require(static_cast<std::size_t>(nple) * 4U);
+            sw.ple_token_ids.resize(nple);
+            for (std::uint32_t k = 0; k < nple; ++k) sw.ple_token_ids[k] = r.i32();
             cmd.work.push_back(std::move(sw));
         }
+        const auto read_patch = [&](context::ContextStepPatch& cp) {
+            const std::uint32_t ndpw = r.u32();
+            r.require(static_cast<std::size_t>(ndpw) * 16U);
+            cp.device_page_writes.resize(ndpw);
+            for (std::uint32_t k = 0; k < ndpw; ++k) {
+                cp.device_page_writes[k].track_id     = r.u32();
+                cp.device_page_writes[k].table_row    = r.u32();
+                cp.device_page_writes[k].logical_page = r.u32();
+                cp.device_page_writes[k].offset.raw   = r.u32();
+            }
+            const std::uint32_t nhpw = r.u32();
+            r.require(static_cast<std::size_t>(nhpw) * 20U);
+            cp.host_page_writes.resize(nhpw);
+            for (std::uint32_t k = 0; k < nhpw; ++k) {
+                cp.host_page_writes[k].track_id         = r.u32();
+                cp.host_page_writes[k].table_row        = r.u32();
+                cp.host_page_writes[k].logical_page     = r.u32();
+                cp.host_page_writes[k].host_byte_offset = r.u64();
+            }
+            const std::uint32_t nsb = r.u32();
+            r.require(static_cast<std::size_t>(nsb) * 29U);
+            cp.state_bindings.resize(nsb);
+            for (std::uint32_t k = 0; k < nsb; ++k) {
+                cp.state_bindings[k].seq_id          = r.u64();
+                cp.state_bindings[k].table_row       = r.u32();
+                cp.state_bindings[k].src_byte_offset = r.u64();
+                cp.state_bindings[k].dst_byte_offset = r.u64();
+                cp.state_bindings[k].zero_init_src   = r.u8() != 0;
+            }
+            const std::uint32_t nop = r.u32();
+            r.require(static_cast<std::size_t>(nop) * 31U);
+            cp.record_ops.resize(nop);
+            for (std::uint32_t k = 0; k < nop; ++k) {
+                cp.record_ops[k].kind            = static_cast<context::RecordOp::Kind>(r.u8());
+                cp.record_ops[k].src_tier        = static_cast<context::StorageTier>(r.u8());
+                cp.record_ops[k].dst_tier        = static_cast<context::StorageTier>(r.u8());
+                cp.record_ops[k].track_id        = r.u32();
+                cp.record_ops[k].src_byte_offset = r.u64();
+                cp.record_ops[k].dst_byte_offset = r.u64();
+                cp.record_ops[k].bytes           = static_cast<std::size_t>(r.u64());
+            }
+        };
+        read_patch(cmd.context_patch);
+        const std::uint32_t nccp = r.u32();
+        r.require(static_cast<std::size_t>(nccp) * 16U);
+        cmd.cp_context_patches.resize(nccp);
+        for (std::uint32_t k = 0; k < nccp; ++k) read_patch(cmd.cp_context_patches[k]);
         env.replica_commands.push_back(std::move(cmd));
     }
     return env;
@@ -1441,8 +1570,15 @@ std::vector<std::byte> encode_step_outcome(const model::StepOutcome& outcome) {
         w.u8(so.hit_eos ? 1U : 0U);
         w.u8(so.sampled_logprob.has_value() ? 1U : 0U);
         if (so.sampled_logprob) w.f32(*so.sampled_logprob);
+        w.u8(so.target_top1_prob.has_value() ? 1U : 0U);
+        if (so.target_top1_prob) w.f32(*so.target_top1_prob);
         w.u32(static_cast<std::uint32_t>(so.generated_tokens.size()));
         for (TokenId t : so.generated_tokens) w.i32(t);
+        w.u32(static_cast<std::uint32_t>(so.top_logprobs.size()));
+        for (const auto& [tid, lp] : so.top_logprobs) {
+            w.i32(tid);
+            w.f32(lp);
+        }
     }
     return std::move(w.buf);
 }
@@ -1474,10 +1610,19 @@ model::StepOutcome decode_step_outcome(std::span<const std::byte> bytes) {
         so.accepted_drafts = r.u32();
         so.hit_eos         = r.u8() != 0;
         if (r.u8() != 0) so.sampled_logprob = r.f32();
+        if (r.u8() != 0) so.target_top1_prob = r.f32();
         const std::uint32_t ntok = r.u32();
         r.require(static_cast<std::size_t>(ntok) * 4U);
         so.generated_tokens.resize(ntok);
         for (std::uint32_t k = 0; k < ntok; ++k) so.generated_tokens[k] = r.i32();
+        const std::uint32_t ntlp = r.u32();
+        r.require(static_cast<std::size_t>(ntlp) * 8U);
+        so.top_logprobs.resize(ntlp);
+        for (std::uint32_t k = 0; k < ntlp; ++k) {
+            const TokenId tid  = r.i32();
+            const float lp     = r.f32();
+            so.top_logprobs[k] = {tid, lp};
+        }
         out.outputs.push_back(std::move(so));
     }
     return out;

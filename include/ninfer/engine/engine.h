@@ -53,9 +53,13 @@ public:
     [[nodiscard]] EngineStats stats() const noexcept;
     [[nodiscard]] KvPressureSummary kv_pressure() const;
     [[nodiscard]] FlightMode flight_mode() const noexcept;
+    [[nodiscard]] bool has_in_flight() const noexcept;
     [[nodiscard]] std::uint32_t replica_count() const noexcept;
-    [[nodiscard]] const context::ContextStore& context_store(std::uint32_t local_replica_idx) const;
-    [[nodiscard]] context::ContextStore& context_store(std::uint32_t local_replica_idx);
+    [[nodiscard]] std::uint32_t cp_size() const noexcept;
+    [[nodiscard]] const context::ContextStore&
+    context_store(std::uint32_t local_replica_idx, std::uint32_t cp_rank = 0) const;
+    [[nodiscard]] context::ContextStore&
+    context_store(std::uint32_t local_replica_idx, std::uint32_t cp_rank = 0);
 
 private:
     struct Impl;

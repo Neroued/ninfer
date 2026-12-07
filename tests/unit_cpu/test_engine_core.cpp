@@ -300,8 +300,7 @@ private:
 
         const auto it = scripted_tokens.find(w.request_id);
         if (it != scripted_tokens.end()) {
-            const std::uint32_t plen = scripted_prompt_len[w.request_id];
-            const std::size_t idx    = w.token_offset >= plen ? (w.token_offset - plen) : 0;
+            const std::size_t idx = w.sampling.sampling_position;
             if (idx < it->second.size()) {
                 const TokenId tok = it->second[idx];
                 so.generated_tokens.push_back(tok);
@@ -847,13 +846,16 @@ TEST_CASE(
     CHECK(pd.stats().active_export_leases == 0);
     (void)lease1;
 
-    // Prefill export lease TTL expiry.
+    // Prefill export lease TTL expiry transitions peer to Quarantined until reclaimed (R6)!
     const PeerId decode_peer2{102, 1};
     (void)pd.issue_export_lease(store, decode_peer2, std::span(&pub.node_id, 1), 1'000'000ULL,
                                 5'000'000ULL);
     CHECK(pd.expire_export_leases(store, 4'000'000ULL) == 0);
     CHECK(pd.expire_export_leases(store, 7'000'000ULL) == 1);
     CHECK(pd.stats().expired_export_leases == 1);
+    CHECK(store.capacity().device.quarantined_bytes > 0);
+    (void)pd.on_peer_quarantine_reclaimed(store, decode_peer2);
+    CHECK(store.capacity().device.quarantined_bytes == 0);
 
     // Decode AfterImport + capped exponential-backoff retry (2 transient failures -> 3rd succeeds).
     submitter.release_failures_remaining = 2;
@@ -1208,6 +1210,176 @@ TEST_CASE("EngineRuntime provides thread-safe concurrent submit, cancel, snapsho
     CHECK(snap.engine_stats.weight_epoch == 5);
     runtime.stop();
     CHECK_FALSE(runtime.running());
+}
+
+
+TEST_CASE("Decode token_offset starts at exact prompt_len (0-based KV frontier) after Prefill first token") {
+    auto schema = make_kv_only_schema(16, 65536);
+
+    struct PrefillFirstTokenBackend final : ExecutionBackend {
+        std::vector<CollectiveEnvelope> submitted;
+        std::deque<CollectiveEnvelope> pending;
+
+        void submit_envelope(const CollectiveEnvelope& env) override {
+            submitted.push_back(env);
+            pending.push_back(env);
+        }
+        std::vector<StepOutcome> poll_outcomes(std::uint64_t now_ns) override {
+            std::vector<StepOutcome> out;
+            while (!pending.empty()) {
+                auto env = std::move(pending.front());
+                pending.pop_front();
+                for (const auto& cmd : env.replica_commands) {
+                    StepOutcome so;
+                    so.step_id                        = cmd.step_id;
+                    so.flight_slot                    = cmd.flight_slot;
+                    so.replica_id                     = cmd.replica_id;
+                    so.completed_ns                   = now_ns;
+                    so.completed_epochs.compute_epoch = cmd.step_id;
+                    for (const auto& w : cmd.work) {
+                        SequenceStepOutput s;
+                        s.request_id       = w.request_id;
+                        s.seq_id           = w.seq_id;
+                        s.generated_tokens = {static_cast<TokenId>(100 + w.sampling.sampling_position)};
+                        so.outputs.push_back(std::move(s));
+                    }
+                    out.push_back(std::move(so));
+                }
+            }
+            return out;
+        }
+    } backend;
+
+    EngineConfig cfg;
+    cfg.topology                            = build_topology(ParallelConfig{});
+    cfg.model_spec.context_schema           = schema;
+    cfg.model_spec.vocab_size               = 512;
+    cfg.model_spec.eos_token_ids            = {kByteEos};
+    cfg.model_spec.decode_overlap_supported = false;
+    cfg.context_config.device_arena_bytes   = 8ULL * 1024 * 1024;
+    EngineCore engine(cfg, backend);
+
+    RequestSpec spec;
+    spec.prompt_tokens     = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    spec.max_output_tokens = 3;
+    (void)engine.submit(spec);
+
+    for (int i = 0; i < 10; ++i) { (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1000); }
+
+    REQUIRE(backend.submitted.size() >= 3);
+    CHECK(backend.submitted[0].replica_commands[0].work[0].token_offset == 0);
+    CHECK(backend.submitted[1].replica_commands[0].work[0].token_offset == 10);
+    CHECK(backend.submitted[2].replica_commands[0].work[0].token_offset == 11);
+}
+
+TEST_CASE("Overlap=1 rollback restores StateImage and CP>1 populates per-CP patches") {
+    const auto schema = make_hybrid_schema(16, 65536, 65536);
+
+    ContextStoreConfig scfg;
+    scfg.device_arena_bytes = 16ULL * 1024 * 1024;
+    ContextStore store(schema, scfg);
+
+    const auto seq = store.create_sequence();
+    ContextStepPatch init_p;
+    REQUIRE(store.attach_prefix(seq, {}, &init_p).has_value());
+    REQUIRE(store.allocate_tail_block(seq, 0, &init_p).has_value());
+    const std::uint32_t tb[1] = {1};
+
+    ContextStepPatch p1;
+    REQUIRE(store.prepare_step(seq, tb, false, p1, {}, 1, false));
+    REQUIRE(p1.state_bindings.size() == 1);
+    const std::uint64_t slot_after_step1 = p1.state_bindings[0].dst_byte_offset;
+    store.commit_step(seq, {}, 1);
+
+    ContextStepPatch p2;
+    REQUIRE(store.prepare_step(seq, tb, false, p2, {}, 2, true));
+    REQUIRE(p2.state_bindings.size() == 1);
+    CHECK(p2.state_bindings[0].src_byte_offset == slot_after_step1);
+    CHECK(p2.state_bindings[0].dst_byte_offset != slot_after_step1);
+
+    CHECK(store.rollback_step(seq, {}, 2));
+    ContextStepPatch p3;
+    REQUIRE(store.prepare_step(seq, tb, false, p3, {}, 3, false));
+    REQUIRE(p3.state_bindings.size() == 1);
+    CHECK(p3.state_bindings[0].src_byte_offset == slot_after_step1);
+    store.commit_step(seq, {}, 3);
+    store.release_sequence(seq);
+
+    ParallelConfig pcfg;
+    pcfg.cp_size = 2;
+    EngineConfig ecfg;
+    ecfg.topology                          = build_topology(pcfg);
+    ecfg.model_spec.context_schema         = make_kv_only_schema(16, 65536);
+    ecfg.model_spec.vocab_size             = 512;
+    ecfg.model_spec.eos_token_ids          = {kByteEos};
+    ecfg.context_config.device_arena_bytes = 8ULL * 1024 * 1024;
+    MockExecutionBackend backend;
+    EngineCore engine(ecfg, backend);
+    CHECK(engine.cp_size() == 2);
+
+    RequestSpec req;
+    req.prompt_tokens     = std::vector<TokenId>(32, 7);
+    req.max_output_tokens = 2;
+    (void)engine.submit(req);
+    (void)engine.tick(1000);
+    REQUIRE(!backend.submitted_envelopes.empty());
+    const auto& cmd0 = backend.submitted_envelopes[0].replica_commands[0];
+    REQUIRE(cmd0.cp_context_patches.size() == 2);
+    CHECK(!cmd0.cp_context_patches[0].device_page_writes.empty());
+    CHECK(!cmd0.cp_context_patches[1].device_page_writes.empty());
+}
+
+TEST_CASE("Pacer oversized transfer, buffered BG events, and clean stop settling") {
+    HostTransferPacerConfig pcfg;
+    pcfg.enabled             = true;
+    pcfg.max_bytes_per_tick  = 4ULL * 1024 * 1024;
+    pcfg.max_in_flight_bytes = 8ULL * 1024 * 1024;
+    HostTransferPacer pacer(pcfg);
+    pacer.refill_tick();
+    CHECK(pacer.try_acquire(64ULL * 1024 * 1024));
+    CHECK_FALSE(pacer.try_acquire(64ULL * 1024));
+    pacer.on_complete(64ULL * 1024 * 1024);
+    pacer.refill_tick();
+    CHECK(pacer.try_acquire(64ULL * 1024));
+
+    HostTransferPacerConfig nocap;
+    nocap.enabled = false;
+    AsyncBackgroundPlane bg(nocap, nullptr, 4);
+    for (std::uint64_t i = 1; i <= 10; ++i) {
+        BgTransferJob j;
+        j.kind         = BgJobKind::DemoteCopy;
+        j.job_id       = i;
+        j.migration_id = i;
+        j.total_bytes  = 4096;
+        if (!bg.enqueue(j)) {
+            (void)bg.pump_once(i * 1000);
+            REQUIRE(bg.enqueue(j));
+        }
+        (void)bg.pump_once(i * 1000 + 500);
+    }
+    std::vector<std::uint64_t> got;
+    for (int round = 0; round < 10 && got.size() < 10; ++round) {
+        BgEvent ev{};
+        while (bg.poll_event(ev)) {
+            if (ev.kind == BgEventKind::TransferCompleted) got.push_back(ev.job_id);
+        }
+        (void)bg.pump_once(100'000ULL + static_cast<std::uint64_t>(round));
+    }
+    CHECK(got.size() == 10);
+
+    EngineRuntimeConfig rt_cfg;
+    rt_cfg.engine.topology                          = build_topology(ParallelConfig{});
+    rt_cfg.engine.model_spec.context_schema         = make_kv_only_schema(16, 65536);
+    rt_cfg.engine.model_spec.vocab_size             = 512;
+    rt_cfg.engine.model_spec.eos_token_ids          = {kByteEos};
+    rt_cfg.engine.context_config.device_arena_bytes = 8ULL * 1024 * 1024;
+    MockExecutionBackend backend;
+    EngineRuntime rt(rt_cfg, backend);
+    rt.start();
+    rt.stop();
+    CHECK_FALSE(rt.request_status(999).has_value());
+    auto rf = rt.request_refit(2);
+    CHECK_THROWS_AS(rf.get(), std::runtime_error);
 }
 
 } // namespace

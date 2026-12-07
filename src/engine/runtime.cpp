@@ -23,6 +23,70 @@ std::uint64_t steady_now_ns() noexcept {
 
 } // namespace
 
+// Thread-safe single completion dispatcher splitting a shared TransferSubmitter cleanly between
+// PdCoordinator (kPdTransferIdBit set) and AsyncBackgroundPlane (R2: zero completion stealing!).
+class TransferDispatchMux {
+public:
+    explicit TransferDispatchMux(TransferSubmitter* inner) noexcept : inner_(inner) {}
+
+    class View final : public TransferSubmitter {
+    public:
+        View(TransferDispatchMux& mux, bool is_pd) noexcept : mux_(mux), is_pd_(is_pd) {}
+
+        bool submit_copies(std::uint64_t transfer_id,
+                           std::span<const context::TransferCopy> copies) override {
+            return mux_.submit_copies(transfer_id, copies);
+        }
+
+        std::vector<std::uint64_t> poll_completed() override {
+            return mux_.poll_for(is_pd_);
+        }
+
+        bool request_release_export_lease(context::PeerId prefill_peer,
+                                          std::uint64_t export_lease_id) override {
+            return mux_.request_release_export_lease(prefill_peer, export_lease_id);
+        }
+
+    private:
+        TransferDispatchMux& mux_;
+        bool is_pd_ = false;
+    };
+
+    bool submit_copies(std::uint64_t id, std::span<const context::TransferCopy> copies) {
+        if (!inner_) return false;
+        std::lock_guard lk(mu_);
+        return inner_->submit_copies(id, copies);
+    }
+
+    std::vector<std::uint64_t> poll_for(bool is_pd) {
+        if (!inner_) return {};
+        std::lock_guard lk(mu_);
+        for (std::uint64_t done_id : inner_->poll_completed()) {
+            if ((done_id & PdCoordinator::kPdTransferIdBit) != 0) {
+                pd_done_.push_back(done_id);
+            } else {
+                bg_done_.push_back(done_id);
+            }
+        }
+        auto& q = is_pd ? pd_done_ : bg_done_;
+        std::vector<std::uint64_t> out;
+        out.swap(q);
+        return out;
+    }
+
+    bool request_release_export_lease(context::PeerId peer, std::uint64_t lease_id) {
+        if (!inner_) return false;
+        std::lock_guard lk(mu_);
+        return inner_->request_release_export_lease(peer, lease_id);
+    }
+
+private:
+    TransferSubmitter* inner_ = nullptr;
+    std::mutex mu_;
+    std::vector<std::uint64_t> pd_done_;
+    std::vector<std::uint64_t> bg_done_;
+};
+
 struct EngineRuntime::Impl {
     enum class CmdKind : std::uint8_t {
         Submit,
@@ -66,7 +130,19 @@ struct EngineRuntime::Impl {
         std::shared_ptr<std::promise<void>> promise;
     };
 
+    struct PendingPdImport {
+        RequestSpec spec;
+        std::uint32_t replica_idx     = 0;
+        context::SequenceId dst_seq   = context::kInvalidId;
+        std::uint32_t reserved_blocks = 0;
+        std::size_t transferred_bytes = 0;
+    };
+
     EngineRuntimeConfig config;
+    text::GrammarCompiler* grammar_compiler = nullptr;
+    std::unique_ptr<TransferDispatchMux> dispatch_mux;
+    std::unique_ptr<TransferDispatchMux::View> pd_submitter_view;
+    std::unique_ptr<TransferDispatchMux::View> bg_submitter_view;
     EngineCore core;
     PdCoordinator pd;
     AsyncBackgroundPlane bg;
@@ -80,6 +156,7 @@ struct EngineRuntime::Impl {
 
     mutable std::mutex cmd_mu;
     std::condition_variable cmd_cv;
+    bool ingress_closed = false;
     std::vector<Command> cmd_queue;
     std::vector<Command> cmd_drain_buf;
 
@@ -92,7 +169,8 @@ struct EngineRuntime::Impl {
     EngineRuntimeSnapshot latest_snapshot{};
 
     // RT-exclusive state (zero mutex needed).
-    FlatMap<model::RequestId, RequestSpec> pending_pd_imports;
+    FlatMap<model::RequestId, PendingPdImport> pending_pd_imports;
+    std::deque<PendingRefit> pending_refits;
     std::optional<PendingRefit> active_refit;
     std::uint64_t last_pd_maint_ns       = 0;
     std::uint64_t export_leases_released = 0;
@@ -100,25 +178,49 @@ struct EngineRuntime::Impl {
 
     std::thread rt_thread;
 
-    Impl(EngineRuntimeConfig cfg, model::ExecutionBackend& backend,
-         text::GrammarCompiler* grammar_compiler, TransferSubmitter* pd_submitter,
-         StepObserver* observer)
+    Impl(EngineRuntimeConfig cfg, model::ExecutionBackend& backend, text::GrammarCompiler* gc,
+         TransferSubmitter* pd_submitter, StepObserver* observer)
         : config(std::move(cfg)),
-          core(config.engine, backend, grammar_compiler, observer),
-          pd(pd_submitter, config.pd),
-          bg(config.pacer, pd_submitter),
+          grammar_compiler(gc),
+          dispatch_mux(pd_submitter ? std::make_unique<TransferDispatchMux>(pd_submitter) : nullptr),
+          pd_submitter_view(dispatch_mux ? std::make_unique<TransferDispatchMux::View>(*dispatch_mux, true)
+                                         : nullptr),
+          bg_submitter_view(dispatch_mux ? std::make_unique<TransferDispatchMux::View>(*dispatch_mux, false)
+                                         : nullptr),
+          core(config.engine, backend, gc, observer),
+          pd(pd_submitter_view.get(), config.pd),
+          bg(config.pacer, bg_submitter_view.get()),
           cached_schema(core.context_store(0).schema()),
           cached_replica_count(core.replica_count()),
           last_prefix_delta_seq(core.replica_count(), 0) {
         publish_snapshot(steady_now_ns());
     }
 
-    void push_cmd(Command cmd) {
+    void settle_rejected_cmd(Command& cmd) {
+        if (cmd.status_promise) { cmd.status_promise->set_value(std::nullopt); }
+        if (cmd.void_promise) {
+            cmd.void_promise->set_exception(
+                std::make_exception_ptr(std::runtime_error("EngineRuntime stopped")));
+        }
+        if (cmd.u64_promise) { cmd.u64_promise->set_value(0); }
+        if (cmd.export_cb) {
+            try {
+                cmd.export_cb(ExportedPrefixLease{});
+            } catch (...) {}
+        }
+    }
+
+    bool push_cmd(Command cmd) {
         {
             std::lock_guard lk(cmd_mu);
+            if (ingress_closed) {
+                settle_rejected_cmd(cmd);
+                return false;
+            }
             cmd_queue.push_back(std::move(cmd));
         }
         cmd_cv.notify_one();
+        return true;
     }
 
     void publish_snapshot(std::uint64_t now_ns) {
@@ -182,8 +284,10 @@ struct EngineRuntime::Impl {
         bool overflowed = false;
         for (std::uint32_t i = 0; i < core.replica_count(); ++i) {
             auto res = core.context_store(i).poll_prefix_deltas(last_prefix_delta_seq[i]);
-            if (res.overflowed) overflowed = true;
-            if (!res.deltas.empty()) {
+            if (res.overflowed) {
+                overflowed               = true;
+                last_prefix_delta_seq[i] = res.next_seq_no;
+            } else if (!res.deltas.empty()) {
                 last_prefix_delta_seq[i] = res.next_seq_no;
                 batch.insert(batch.end(), res.deltas.begin(), res.deltas.end());
             }
@@ -218,10 +322,24 @@ struct EngineRuntime::Impl {
                 }
                 break;
 
-            case CmdKind::Cancel:
+            case CmdKind::Cancel: {
                 (void)core.cancel(cmd.req_id);
-                pending_pd_imports.erase(cmd.req_id);
+                const auto pit = pending_pd_imports.find(cmd.req_id);
+                if (pit != pending_pd_imports.end()) {
+                    if (pit->second.dst_seq != context::kInvalidId &&
+                        pit->second.replica_idx < core.replica_count()) {
+                        core.context_store(pit->second.replica_idx)
+                            .release_sequence(pit->second.dst_seq);
+                    }
+                    pending_pd_imports.erase(pit);
+                    RequestDeltaEvent ev;
+                    ev.request_id    = cmd.req_id;
+                    ev.finished      = true;
+                    ev.finish_reason = FinishReason::Cancelled;
+                    emit_events({std::move(ev)});
+                }
                 break;
+            }
 
             case CmdKind::RoleSwitch:
                 core.request_role_switch(cmd.role);
@@ -229,7 +347,11 @@ struct EngineRuntime::Impl {
 
             case CmdKind::Refit:
                 core.pause_drain();
-                active_refit = PendingRefit{cmd.u64_arg, std::move(cmd.void_promise)};
+                if (!active_refit.has_value()) {
+                    active_refit = PendingRefit{cmd.u64_arg, std::move(cmd.void_promise)};
+                } else {
+                    pending_refits.push_back(PendingRefit{cmd.u64_arg, std::move(cmd.void_promise)});
+                }
                 break;
 
             case CmdKind::IssueExportLease:
@@ -251,8 +373,8 @@ struct EngineRuntime::Impl {
                     // Find the local replica holding the longest published prefix for this request.
                     std::uint32_t best_r = 0;
                     context::PrefixMatch best_m{};
-                    const std::uint64_t effective_ns =
-                        cmd.u64_arg ^ (core.stats().weight_epoch * 0x9E3779B97F4A7C15ULL);
+                    const std::uint64_t effective_ns = context::derive_prefix_namespace(
+                        cmd.u64_arg, core.stats().weight_epoch, 0);
                     for (std::uint32_t r = 0; r < core.replica_count(); ++r) {
                         auto& st        = core.context_store(r);
                         const auto keys = st.compute_prefix_keys(effective_ns, cmd.tokens, cmd.mm_tags);
@@ -306,9 +428,61 @@ struct EngineRuntime::Impl {
             case CmdKind::StartPdImport:
                 try {
                     const model::RequestId rid = cmd.spec.request_id;
-                    (void)pd.start_import(rid, cmd.peer, cmd.u64_arg, std::move(cmd.copies),
-                                          now_ns);
-                    pending_pd_imports.emplace(rid, std::move(cmd.spec));
+                    const std::uint32_t ridx =
+                        cmd.replica_idx < core.replica_count() ? cmd.replica_idx : 0U;
+                    auto& store    = core.context_store(ridx);
+                    const auto& sc = store.schema();
+                    PendingPdImport rec;
+                    rec.spec        = std::move(cmd.spec);
+                    rec.replica_idx = ridx;
+
+                    std::vector<context::TransferCopy> copies = std::move(cmd.copies);
+                    const std::uint32_t n_blocks =
+                        static_cast<std::uint32_t>(rec.spec.pd_imported_nodes.size());
+                    if (copies.empty() && n_blocks > 0 && sc.block_tokens > 0 &&
+                        sc.track_count() > 0) {
+                        const auto dst_seq = store.create_sequence();
+                        bool ok            = true;
+                        for (std::uint32_t b = 0; b < n_blocks && ok; ++b) {
+                            for (std::uint32_t t = 0; t < sc.track_count(); ++t) {
+                                auto slot = store.allocate_tail_block(dst_seq, t);
+                                if (!slot.has_value()) {
+                                    (void)store.evict_to_free(
+                                        sc.paged_tracks[t].spec.residency ==
+                                                context::TrackResidency::HostDirect
+                                            ? context::StorageTier::Host
+                                            : context::StorageTier::Device,
+                                        context::kChunkBytes * 2);
+                                    slot = store.allocate_tail_block(dst_seq, t);
+                                }
+                                if (!slot.has_value()) {
+                                    ok = false;
+                                    break;
+                                }
+                                if (slot->valid()) {
+                                    copies.push_back(context::TransferCopy{
+                                        slot->tier,
+                                        slot->tier,
+                                        t,
+                                        0,
+                                        slot->byte_offset,
+                                        slot->bytes,
+                                    });
+                                }
+                            }
+                        }
+                        if (!ok) {
+                            store.release_sequence(dst_seq);
+                            throw std::runtime_error(
+                                "Decode worker lacks KV capacity for PD import destination");
+                        }
+                        rec.dst_seq         = dst_seq;
+                        rec.reserved_blocks = n_blocks;
+                    }
+                    for (const auto& c : copies) rec.transferred_bytes += c.bytes;
+
+                    (void)pd.start_import(rid, cmd.peer, cmd.u64_arg, std::move(copies), now_ns);
+                    pending_pd_imports.emplace(rid, std::move(rec));
                 } catch (const std::exception& ex) {
                     RequestDeltaEvent ev;
                     ev.request_id    = cmd.req_id;
@@ -332,7 +506,7 @@ struct EngineRuntime::Impl {
                         job.copies       = std::move(plan->copies);
                         for (const auto& c : job.copies) job.total_bytes += c.bytes;
                         if (!bg.enqueue(std::move(job))) {
-                            store.complete_demote_to_host(plan->id, {}, /*drop_device=*/false);
+                            store.abort_demote_to_host(plan->id);
                         }
                     }
                 }
@@ -358,9 +532,17 @@ struct EngineRuntime::Impl {
             if (ev.replica_idx >= core.replica_count()) continue;
             auto& store = core.context_store(ev.replica_idx);
             if (ev.job_kind == BgJobKind::DemoteCopy) {
-                store.complete_demote_to_host(ev.migration_id, {}, /*drop_device=*/ev.ok);
+                if (ev.ok) {
+                    store.complete_demote_to_host(ev.migration_id, {}, /*drop_device=*/true);
+                } else {
+                    store.abort_demote_to_host(ev.migration_id);
+                }
             } else if (ev.job_kind == BgJobKind::PromoteCopy) {
-                store.complete_promote_to_device(ev.migration_id);
+                if (ev.ok) {
+                    store.complete_promote_to_device(ev.migration_id);
+                } else {
+                    store.abort_promote_to_device(ev.migration_id);
+                }
             }
         }
         return any;
@@ -372,19 +554,24 @@ struct EngineRuntime::Impl {
             bool progressed            = process_commands(now_ns);
             if (process_bg_completions()) progressed = true;
 
-            // Complete active weight refit once drained.
+            // Complete active weight refit once drained, then advance queued refits.
             if (active_refit.has_value() && core.is_drained()) {
                 auto refit = std::move(*active_refit);
                 active_refit.reset();
                 try {
                     core.refit_weights(refit.epoch);
-                    core.resume();
+                    if (pending_refits.empty()) core.resume();
                     publish_snapshot(now_ns);
                     if (refit.promise) refit.promise->set_value();
                 } catch (...) {
-                    core.resume();
+                    if (pending_refits.empty()) core.resume();
                     publish_snapshot(now_ns);
                     if (refit.promise) refit.promise->set_exception(std::current_exception());
+                }
+                if (!pending_refits.empty()) {
+                    active_refit = std::move(pending_refits.front());
+                    pending_refits.pop_front();
+                    core.pause_drain();
                 }
                 progressed = true;
             }
@@ -394,12 +581,35 @@ struct EngineRuntime::Impl {
             for (model::RequestId rid : pd.poll_imported_requests()) {
                 const auto it = pending_pd_imports.find(rid);
                 if (it != pending_pd_imports.end()) {
-                    RequestSpec spec      = std::move(it->second);
-                    spec.imported_from_pd = true;
+                    PendingPdImport rec = std::move(it->second);
                     pending_pd_imports.erase(it);
-                    emit_pd_imported(rid);
+                    rec.spec.imported_from_pd = true;
+
+                    if (rec.dst_seq != context::kInvalidId &&
+                        rec.replica_idx < core.replica_count()) {
+                        auto& store            = core.context_store(rec.replica_idx);
+                        const std::uint32_t bt = store.schema().block_tokens;
+                        const std::uint64_t ns = context::derive_prefix_namespace(
+                            rec.spec.namespace_id, core.stats().weight_epoch, rec.spec.lora_id);
+                        const auto keys =
+                            store.compute_prefix_keys(ns, rec.spec.prompt_tokens, rec.spec.mm_tags);
+                        const std::uint32_t pub_n =
+                            std::min<std::uint32_t>(rec.reserved_blocks,
+                                                    static_cast<std::uint32_t>(keys.size()));
+                        for (std::uint32_t b = 0; b < pub_n; ++b) {
+                            (void)store.publish_full_block(rec.dst_seq, b, keys[b]);
+                        }
+                        store.release_sequence(rec.dst_seq);
+                        rec.spec.pd_imported_tokens = std::min<std::uint32_t>(
+                            static_cast<std::uint32_t>(rec.spec.prompt_tokens.size()), pub_n * bt);
+                    } else if (rec.transferred_bytes > 0) {
+                        rec.spec.pd_imported_tokens =
+                            static_cast<std::uint32_t>(rec.spec.prompt_tokens.size());
+                    }
+
                     try {
-                        (void)core.submit(std::move(spec));
+                        (void)core.submit(std::move(rec.spec));
+                        emit_pd_imported(rid);
                     } catch (const std::exception& ex) {
                         RequestDeltaEvent ev;
                         ev.request_id    = rid;
@@ -414,6 +624,11 @@ struct EngineRuntime::Impl {
             for (const auto& fail : pd.poll_failed_imports()) {
                 const auto it = pending_pd_imports.find(fail.request_id);
                 if (it != pending_pd_imports.end()) {
+                    if (it->second.dst_seq != context::kInvalidId &&
+                        it->second.replica_idx < core.replica_count()) {
+                        core.context_store(it->second.replica_idx)
+                            .release_sequence(it->second.dst_seq);
+                    }
                     pending_pd_imports.erase(it);
                     RequestDeltaEvent ev;
                     ev.request_id    = fail.request_id;
@@ -446,12 +661,44 @@ struct EngineRuntime::Impl {
             publish_snapshot(now_ns);
 
             if (!progressed && !stop_flag.load(std::memory_order_acquire)) {
+                const auto wait_dur =
+                    core.has_in_flight()
+                        ? std::min(config.idle_wait, std::chrono::microseconds(100))
+                        : config.idle_wait;
                 std::unique_lock lk(cmd_mu);
-                cmd_cv.wait_for(lk, config.idle_wait, [this]() {
+                cmd_cv.wait_for(lk, wait_dur, [this]() {
                     return stop_flag.load(std::memory_order_acquire) || !cmd_queue.empty();
                 });
             }
         }
+
+        // R7: Atomically close ingress & settle all queued promises on shutdown!
+        std::vector<Command> leftover;
+        {
+            std::lock_guard lk(cmd_mu);
+            ingress_closed = true;
+            leftover.swap(cmd_queue);
+        }
+        for (auto& c : leftover) settle_rejected_cmd(c);
+        if (active_refit.has_value() && active_refit->promise) {
+            active_refit->promise->set_exception(
+                std::make_exception_ptr(std::runtime_error("EngineRuntime stopped")));
+            active_refit.reset();
+        }
+        while (!pending_refits.empty()) {
+            if (pending_refits.front().promise) {
+                pending_refits.front().promise->set_exception(
+                    std::make_exception_ptr(std::runtime_error("EngineRuntime stopped")));
+            }
+            pending_refits.pop_front();
+        }
+        for (auto& [rid, rec] : pending_pd_imports) {
+            (void)rid;
+            if (rec.dst_seq != context::kInvalidId && rec.replica_idx < core.replica_count()) {
+                core.context_store(rec.replica_idx).release_sequence(rec.dst_seq);
+            }
+        }
+        pending_pd_imports.clear();
         publish_snapshot(steady_now_ns());
     }
 };
@@ -481,6 +728,10 @@ void EngineRuntime::set_prefix_delta_callback(PrefixDeltaCallback cb) {
 
 void EngineRuntime::start() {
     if (impl_->running_flag.exchange(true, std::memory_order_acq_rel)) return;
+    {
+        std::lock_guard lk(impl_->cmd_mu);
+        impl_->ingress_closed = false;
+    }
     impl_->stop_flag.store(false, std::memory_order_release);
     impl_->bg.start();
     impl_->rt_thread = std::thread([this]() { impl_->rt_loop(); });
@@ -500,6 +751,10 @@ bool EngineRuntime::running() const noexcept {
 }
 
 model::RequestId EngineRuntime::submit(RequestSpec spec) {
+    // A09: Pre-compile cold OutputConstraint off the RT thread on caller/frontend pool!
+    if (spec.constraint.has_value() && impl_->grammar_compiler != nullptr) {
+        (void)impl_->grammar_compiler->compile(*spec.constraint, spec.reasoning_close, spec.continuation);
+    }
     if (spec.request_id == 0) {
         spec.request_id = impl_->next_req_id.fetch_add(1, std::memory_order_relaxed);
     } else {

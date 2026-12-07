@@ -32,12 +32,17 @@ struct SchedulableSeq {
     std::uint32_t draft_budget      = 0;
     bool high_priority_recovery     = false;
     bool has_grammar                = false;
+    // Explicit decode-readiness separated from physical 0-based KV frontier (computed_tokens).
+    bool is_decode_ready            = false;
+    // Non-zero when ExactBoundedReplay must reconstruct state over [computed - replay, computed).
+    std::uint32_t replay_tokens     = 0;
 
     [[nodiscard]] constexpr bool needs_prefill() const noexcept {
-        return computed_tokens < total_tokens;
+        return !is_decode_ready && (computed_tokens < total_tokens || replay_tokens > 0);
     }
 
     [[nodiscard]] constexpr std::uint32_t remaining_prefill() const noexcept {
+        if (replay_tokens > 0) return replay_tokens;
         return total_tokens > computed_tokens ? total_tokens - computed_tokens : 0;
     }
 };
@@ -99,6 +104,7 @@ public:
 private:
     std::uint32_t consecutive_prefill_steps_ = 0;
     std::uint32_t prefill_wait_steps_        = 0;
+    std::vector<std::uint32_t> replica_prefill_wait_steps_{};
 };
 
 } // namespace ninfer::engine

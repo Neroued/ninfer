@@ -78,8 +78,13 @@ struct RequestSpec {
     std::string continuation{};
     std::optional<std::uint32_t> target_replica_id{};
     std::uint64_t arrival_ns = 0;
-    bool imported_from_pd    = false;
+    bool imported_from_pd               = false;
     std::vector<context::NodeId> pd_imported_nodes{};
+    // Verified KV token frontier covered by completed destination PD import (0 = recompute all).
+    std::uint32_t pd_imported_tokens    = 0;
+    // First token sampled by Prefill (kept outside prompt_len so D computes its KV at prompt_len
+    // and preserves exact prompt/completion usage, EOS, and max_tokens=1 semantics).
+    std::optional<TokenId> pd_first_token{};
 };
 
 enum class RequestPhase : std::uint8_t {

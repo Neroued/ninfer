@@ -141,6 +141,8 @@ struct StepCommand {
     std::uint64_t weight_epoch = 0;
     std::vector<SequenceStepWork> work;
     context::ContextStepPatch context_patch{};
+    // Per-CP-rank ContextStepPatch when cp_size > 1 (empty for cp_size == 1; index 0 mirrors context_patch).
+    std::vector<context::ContextStepPatch> cp_context_patches{};
 };
 
 // Synchronized collective step payload for one ExecutionDomain (1..M coupled replicas).

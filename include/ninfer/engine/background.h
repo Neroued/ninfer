@@ -148,7 +148,10 @@ public:
                                              std::uint64_t remote_export_lease_id,
                                              std::vector<context::TransferCopy> copies,
                                              std::uint64_t now_ns);
-    void tick_imports(std::uint64_t now_ns);
+    static constexpr std::uint64_t kPdTransferIdBit = (std::uint64_t{1} << 63U);
+
+    void on_transfer_completed(std::uint64_t transfer_id, std::uint64_t now_ns);
+    void tick_imports(std::uint64_t now_ns, bool poll_submitter = true);
     [[nodiscard]] std::vector<model::RequestId> poll_imported_requests();
     [[nodiscard]] std::vector<PdFailedImport> poll_failed_imports();
     [[nodiscard]] std::optional<PdImportPhase> import_phase(std::uint64_t import_id) const noexcept;
@@ -158,9 +161,10 @@ private:
     static constexpr std::size_t kMaxImportHistory = 4096;
 
     struct ExportLease {
-        std::uint64_t lease_id           = 0;
-        std::uint32_t replica_idx        = 0;
-        context::ReaderLeaseId reader_id = context::kInvalidId;
+        std::uint64_t lease_id                = 0;
+        std::uint32_t replica_idx             = 0;
+        context::ReaderLeaseId reader_id      = context::kInvalidId;
+        context::ReaderLeaseId host_reader_id = context::kInvalidId;
         context::PeerId peer{};
         std::uint64_t expires_at_ns = 0;
         bool quarantined            = false;
@@ -242,7 +246,8 @@ public:
     [[nodiscard]] bool poll_event(BgEvent& out);
 
     // Deterministic single pump for CPU unit tests (zero threads / zero sleep).
-    std::size_t pump_once(std::uint64_t now_ns);
+    void on_transfer_completed(std::uint64_t job_id);
+    std::size_t pump_once(std::uint64_t now_ns, bool poll_submitter = true);
 
     void start();
     void stop();
@@ -257,7 +262,11 @@ private:
     TransferSubmitter* io_submitter_ = nullptr;
     SpscRing<BgTransferJob> rt_to_bg_;
     SpscRing<BgEvent> bg_to_rt_;
+    void push_event(BgEvent ev);
+    void flush_pending_events();
+
     std::deque<BgTransferJob> deferred_jobs_;
+    std::deque<BgEvent> pending_events_;
     std::unordered_map<std::uint64_t, BgTransferJob> in_flight_io_;
     std::atomic<bool> stop_{false};
     std::thread worker_;

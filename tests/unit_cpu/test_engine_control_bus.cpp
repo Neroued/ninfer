@@ -490,4 +490,122 @@ TEST_CASE("MuxRemoteControlTransport async ProxyRelay handles slow steps without
     node_server.stop();
 }
 
+
+TEST_CASE("ControlBus wire codec round-trips full ContextStepPatch, CP patches, and rich SequenceStepWork/Output") {
+    using namespace ninfer;
+    using namespace ninfer::model;
+    CollectiveEnvelope env;
+    env.step_id        = 77;
+    env.flight_slot    = 1;
+    env.is_hybrid_step = true;
+
+    StepCommand cmd;
+    cmd.step_id           = 77;
+    cmd.flight_slot       = 1;
+    cmd.replica_id        = 2;
+    cmd.mode              = StepMode::Prefill;
+    cmd.is_decode_step    = false;
+    cmd.verify_width      = 3;
+    cmd.eplb_epoch        = 4;
+    cmd.weight_epoch      = 9;
+
+    SequenceStepWork w;
+    w.request_id              = 501;
+    w.seq_id                  = 12;
+    w.kind                    = SequenceWorkKind::Prefill;
+    w.token_offset            = 16;
+    w.token_count             = 4;
+    w.input_tokens            = {11, 22, 33, 44};
+    w.ple_token_ids           = {11, 22, 33, 44};
+    w.sampling.temperature    = 0.7f;
+    w.sampling.stop_token_ids = {2, 999};
+    w.multimodal_slices.push_back(decltype(w.multimodal_slices)::value_type{88, 16, 4, 1, 2, 2});
+    w.mrope.enabled = true;
+    w.mrope.t_delta = 1;
+    w.mrope.h_delta = 2;
+    w.mrope.w_delta = 3;
+    cmd.work.push_back(std::move(w));
+
+    cmd.context_patch.device_page_writes.push_back(
+        context::PageTableWrite{0, 3, 1, context::PageOffset256{512}});
+    cmd.context_patch.host_page_writes.push_back(context::HostPageTableWrite{1, 3, 2, 1024ULL * 256});
+    cmd.context_patch.state_bindings.push_back(context::StateBinding{12, 3, 4096, 8192, true});
+    cmd.context_patch.record_ops.push_back(context::RecordOp{
+        context::RecordOp::Kind::RelocatePage, context::StorageTier::Device,
+        context::StorageTier::Device, 0, 2048, 4096, 65536});
+
+    cmd.cp_context_patches.resize(2);
+    cmd.cp_context_patches[0] = cmd.context_patch;
+    cmd.cp_context_patches[1].device_page_writes.push_back(
+        context::PageTableWrite{0, 3, 1, context::PageOffset256{768}});
+    env.replica_commands.push_back(std::move(cmd));
+
+    const auto wire    = encode_collective_envelope(env);
+    const auto decoded = decode_collective_envelope(wire);
+    REQUIRE(decoded.replica_commands.size() == 1);
+    const auto& dcmd = decoded.replica_commands[0];
+    REQUIRE(dcmd.work.size() == 1);
+    CHECK(dcmd.work[0].sampling.stop_token_ids == std::vector<TokenId>{2, 999});
+    CHECK(dcmd.work[0].ple_token_ids == std::vector<TokenId>{11, 22, 33, 44});
+    REQUIRE(dcmd.work[0].multimodal_slices.size() == 1);
+    CHECK(dcmd.work[0].multimodal_slices[0].media_handle == 88);
+    CHECK(dcmd.work[0].mrope.enabled);
+    CHECK(dcmd.work[0].mrope.w_delta == 3);
+
+    REQUIRE(dcmd.context_patch.device_page_writes.size() == 1);
+    CHECK(dcmd.context_patch.device_page_writes[0].offset.raw == 512);
+    REQUIRE(dcmd.context_patch.host_page_writes.size() == 1);
+    CHECK(dcmd.context_patch.host_page_writes[0].host_byte_offset == 1024ULL * 256);
+    REQUIRE(dcmd.context_patch.state_bindings.size() == 1);
+    CHECK(dcmd.context_patch.state_bindings[0].dst_byte_offset == 8192);
+    CHECK(dcmd.context_patch.state_bindings[0].zero_init_src);
+    REQUIRE(dcmd.context_patch.record_ops.size() == 1);
+    CHECK(dcmd.context_patch.record_ops[0].kind == context::RecordOp::Kind::RelocatePage);
+    REQUIRE(dcmd.cp_context_patches.size() == 2);
+    REQUIRE(dcmd.cp_context_patches[1].device_page_writes.size() == 1);
+    CHECK(dcmd.cp_context_patches[1].device_page_writes[0].offset.raw == 768);
+
+    StepOutcome out;
+    out.step_id    = 77;
+    out.replica_id = 2;
+    SequenceStepOutput so;
+    so.request_id       = 501;
+    so.seq_id           = 12;
+    so.generated_tokens = {42};
+    so.target_top1_prob = 0.875f;
+    so.top_logprobs.push_back(std::pair<TokenId, float>{42, -0.1335f});
+    out.outputs.push_back(std::move(so));
+
+    const auto out_wire = encode_step_outcome(out);
+    const auto out_dec  = decode_step_outcome(out_wire);
+    REQUIRE(out_dec.outputs.size() == 1);
+    CHECK(out_dec.outputs[0].target_top1_prob == doctest::Approx(0.875f));
+    REQUIRE(out_dec.outputs[0].top_logprobs.size() == 1);
+    CHECK(out_dec.outputs[0].top_logprobs[0].first == 42);
+}
+
+TEST_CASE("ShmControlBus empty-ring wrap record never deadlocks") {
+    ShmControlConfig cfg;
+    cfg.rank_count          = 1;
+    cfg.ring_capacity_bytes = 512;
+    cfg.max_broadcast_bytes = 256;
+    cfg.broadcast_slots     = 4;
+
+    ShmControlBus bus(cfg);
+    ShmControlWorker worker(bus.take_worker_fds(0));
+
+    for (std::uint64_t seq = 1; seq <= 40; ++seq) {
+        const std::vector<std::byte> delta(180, static_cast<std::byte>(seq & 0xFFU));
+        const std::vector<RankDelta> ds{{0, delta}};
+        bus.broadcast_step(seq, to_bytes("wrap_shared"), ds);
+        auto msg = worker.wait_broadcast(500);
+        REQUIRE(msg.has_value());
+        CHECK(msg->step_seq == seq);
+        CHECK(msg->rank_delta.size() == 180);
+        worker.send_ack(seq, 0);
+        auto acks = bus.wait_acks(seq, 1, 500);
+        REQUIRE(acks.size() == 1);
+    }
+}
+
 } // namespace

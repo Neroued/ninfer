@@ -106,11 +106,11 @@ struct ReplicaTelemetry {
     std::uint32_t active_export_leases    = 0;
     std::uint32_t max_export_leases       = 64;
     std::size_t device_avail_bytes        = 0;
+    // Available HostDirect KV capacity (0 when the model has no HostDirect tracks).
     std::size_t host_avail_bytes          = 0;
     std::size_t device_evictable_bytes    = 0;
     double peak_kv_utilization            = 0.0;
     double decode_step_ms                 = 0.0;
-    bool supports_sparse_demand           = false;
 };
 
 struct ReplicaSnapshotEntry {

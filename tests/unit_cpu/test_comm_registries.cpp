@@ -12,7 +12,6 @@ namespace {
 class DummyMoeBackend final : public ninfer::comm::MoeBackend {
 public:
     [[nodiscard]] std::string_view name() const noexcept override { return "dummy_ep144"; }
-    [[nodiscard]] bool supports_graph_capture() const noexcept override { return true; }
     [[nodiscard]] std::size_t
     workspace_bytes(const ninfer::comm::MoeTopologySpec& spec) const override {
         return static_cast<std::size_t>(spec.max_tokens_per_step) * spec.hidden_size * 2;
@@ -37,10 +36,8 @@ class DummyMoePlugin final : public ninfer::comm::MoeBackendPlugin {
 public:
     [[nodiscard]] std::string_view name() const noexcept override { return "dummy_ep144"; }
     [[nodiscard]] int priority(const ninfer::comm::MoeTopologySpec& spec) const noexcept override {
+        if (spec.num_global_experts == 0) { return -1; }
         return spec.ep_size > 1 ? 50 : 10;
-    }
-    [[nodiscard]] bool supports(const ninfer::comm::MoeTopologySpec& spec) const noexcept override {
-        return spec.num_global_experts > 0;
     }
     [[nodiscard]] std::unique_ptr<ninfer::comm::MoeBackend>
     create(const ninfer::comm::MoeTopologySpec&) const override {
@@ -64,8 +61,7 @@ TEST_CASE("CommBackendRegistry built-in noop single-rank collective group") {
     auto group = plugin->create_group(params);
     CHECK(group->size() == 1);
     CHECK(group->rank() == 0);
-    CHECK(group->supports_graph_gating());
-    CHECK(group->supports_variable_all_to_all());
+    group->variable_all_to_all(ninfer::comm::DeviceVarlenAllToAll{}, nullptr);
 
     std::vector<float> src{1.0f, 2.0f, 3.0f, 4.0f};
     std::vector<float> dst(4, 0.0f);

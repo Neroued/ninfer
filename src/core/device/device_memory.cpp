@@ -28,7 +28,11 @@ DeviceMemorySnapshot device_memory_snapshot(std::int32_t device_id) {
     DeviceMemorySnapshot snapshot;
     CUDA_CHECK(cudaMemGetInfo(&snapshot.cuda_free_bytes, &snapshot.total_bytes));
     read_system_memory(snapshot);
-    snapshot.shared_physical_memory = TargetTraits::kSharedPhysicalMemory;
+#if defined(NINFER_TARGET_SPARK)
+    snapshot.shared_physical_memory = true;
+#else
+    snapshot.shared_physical_memory = false;
+#endif
     return snapshot;
 }
 

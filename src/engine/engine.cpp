@@ -236,7 +236,7 @@ struct EngineCore::Impl {
                         config.scheduler.speculative.enabled &&
                             config.scheduler.speculative.max_draft_tokens > 0 &&
                             config.model_spec.max_draft_tokens > 0,
-                        config.model_spec.decode_overlap_supported),
+                        config.enable_decode_overlap),
           watchdog(config.stall_timeout_ns), role(config.initial_role) {
         if (config.topology.domains.empty()) {
             config.topology = model::build_topology(model::ParallelConfig{});
@@ -1752,8 +1752,8 @@ struct EngineCore::Impl {
             }
 
             offers.push_back(scheduler.build_offer(rep.replica_id, free_slots, role,
-                                                   is_overlap_second, candidates, config.model_spec,
-                                                   now_ns));
+                                                   is_overlap_second, config.enable_decode_overlap,
+                                                   candidates, config.model_spec, now_ns));
         }
 
         const model::StepId base_step_id = next_step_id;
@@ -2025,12 +2025,16 @@ KvPressureSummary EngineCore::kv_pressure() const {
     KvPressureSummary out{};
     bool first = true;
     for (const auto& rep : impl_->replicas) {
-        const auto cap = rep.store->capacity().device;
+        const auto tiered = rep.store->capacity();
+        const auto& cap   = tiered.device;
         out.total_usable_bytes += cap.usable_bytes;
         out.total_live_bytes += cap.live_bytes;
         out.total_avail_bytes += cap.avail_bytes;
         out.total_evictable_bytes += cap.evictable_bytes;
         out.total_retiring_bytes += cap.retiring_bytes;
+        if (rep.store->schema().has_host_direct_tracks) {
+            out.total_host_direct_avail_bytes += tiered.host.avail_bytes;
+        }
 
         const double used_ratio =
             cap.usable_bytes > 0

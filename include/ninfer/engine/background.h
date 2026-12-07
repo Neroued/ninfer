@@ -3,7 +3,6 @@
 #include "ninfer/context/store.h"
 #include "ninfer/core/ring_buffer.h"
 #include "ninfer/model/contract.h"
-#include "ninfer/target_traits.h"
 
 #include <atomic>
 #include <cstddef>
@@ -21,7 +20,7 @@ namespace ninfer::engine {
 using ninfer::SpscRing;
 
 struct HostTransferPacerConfig {
-    bool enabled                    = TargetTraits::kSupportsHostOffload;
+    bool enabled                    = false;
     std::size_t max_bytes_per_tick  = std::size_t{4} * 1024 * 1024;
     std::size_t max_in_flight_bytes = std::size_t{16} * 1024 * 1024;
 };

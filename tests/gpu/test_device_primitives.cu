@@ -58,7 +58,6 @@ TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
     CHECK(ctx.multiprocessor_count() > 0);
     CHECK(ctx.total_vram() > 0);
     CHECK(ctx.properties().warp_size == 32);
-    CHECK(ctx.properties().supports_pdl == (ctx.properties().compute_capability_major >= 9));
 
     // Compute and Transfer created eagerly; Pipeline and Comm created lazily.
     CHECK(ctx.has_stream(ninfer::StreamDomain::Compute));
@@ -129,13 +128,13 @@ TEST_CASE("Buffers, ArenaBacking, and Transfer CopyBatch coalescing and overlap 
     CHECK(reg.view().device_id == 0);
 
     ninfer::ArenaBacking dev_arena(ninfer::MemoryKind::Device, 0, std::size_t{4} * 1024 * 1024);
-    CHECK(dev_arena.ipc_exportable());
+    CHECK(dev_arena.backing_kind() == ninfer::ArenaBackingKind::DirectMalloc);
     CHECK(dev_arena.span().kind == ninfer::MemoryKind::Device);
     CHECK(dev_arena.span().device_id == 0);
     dev_arena.zero_fill();
 
     ninfer::ArenaBacking host_arena(ninfer::MemoryKind::HostPinned, -1, std::size_t{1} * 1024 * 1024);
-    CHECK_FALSE(host_arena.ipc_exportable());
+    CHECK(host_arena.backing_kind() == ninfer::ArenaBackingKind::DirectMalloc);
     CHECK(host_arena.span().kind == ninfer::MemoryKind::HostPinned);
     host_arena.zero_fill();
 
@@ -264,7 +263,7 @@ TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, a
     }
 
     // 3. Cooperative kernel toggle inside DecodeGraphSection (GB10 protection path).
-    if (ctx.properties().cooperative_launch) {
+    {
         dev_a.fill(0);
         ninfer::DecodeGraphSection coop_section;
         ninfer::DecodeGraphDefinition def;
@@ -297,7 +296,7 @@ TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, a
     }
 
     // 4. CUDA 13 PDL programmatic edge capture + DecodeGraphKernelSlice + KernelPatch hot update.
-    if (ctx.properties().supports_pdl) {
+    {
         dev_a.fill(0);
         dev_b.fill(0);
         auto* a_ptr = reinterpret_cast<std::uint32_t*>(dev_a.data());

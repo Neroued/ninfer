@@ -186,7 +186,7 @@ struct MemoryBudgetInputs {
     std::size_t zone2_workspace_bytes     = 0;
     std::size_t zone2_fixed_aux_bytes     = 0;
     std::size_t safety_margin_bytes       = std::size_t{256} << 20; // 256 MiB default safety headroom
-    bool shared_physical_memory           = TargetTraits::kSharedPhysicalMemory;
+    bool shared_physical_memory           = false;
     std::size_t shared_os_cpu_reserve     = std::size_t{8} << 30;   // Applied only when shared_physical_memory==true
     std::size_t max_zone3_device_bytes    = 0; // 0 = take all remaining 2 MiB-aligned chunks
 };

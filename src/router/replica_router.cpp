@@ -1179,7 +1179,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         const auto rs = load_res(d.slot_id);
         const std::size_t raw_usable =
             d.telemetry.device_avail_bytes + d.telemetry.device_evictable_bytes +
-            (d.telemetry.supports_sparse_demand ? d.telemetry.host_avail_bytes : 0);
+            d.telemetry.host_avail_bytes;
         const std::size_t scaled =
             static_cast<std::size_t>(static_cast<double>(raw_usable) * budget_scale);
         const std::size_t avail =
@@ -1203,7 +1203,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         if (req.estimated_kv_bytes > 0) {
             const std::size_t raw_usable =
                 p.telemetry.device_avail_bytes + p.telemetry.device_evictable_bytes +
-                (p.telemetry.supports_sparse_demand ? p.telemetry.host_avail_bytes : 0);
+                p.telemetry.host_avail_bytes;
             const std::size_t scaled =
                 static_cast<std::size_t>(static_cast<double>(raw_usable) * budget_scale);
             std::size_t need_kv = req.estimated_kv_bytes;

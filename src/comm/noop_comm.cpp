@@ -31,9 +31,6 @@ public:
     [[nodiscard]] model::GroupFabricProfile fabric_profile() const noexcept override {
         return description_.fabric;
     }
-    [[nodiscard]] bool supports_graph_gating() const noexcept override { return true; }
-    [[nodiscard]] bool supports_variable_all_to_all() const noexcept override { return true; }
-
     [[nodiscard]] SymmetricWindowHandle register_window(MemorySpan local_span) override {
         validate_memory_span(local_span);
         const auto id = next_window_id_.fetch_add(1, std::memory_order_relaxed);

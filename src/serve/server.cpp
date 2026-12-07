@@ -299,7 +299,7 @@ struct ServingRuntime::Impl {
                 ? (snap.kv_pressure.total_avail_bytes - evictable)
                 : 0;
         tel.device_evictable_bytes = evictable;
-        tel.supports_sparse_demand = engine_rt.context_schema().has_host_direct_tracks;
+        tel.host_avail_bytes       = snap.kv_pressure.total_host_direct_avail_bytes;
         tel.peak_kv_utilization    = snap.kv_pressure.peak_utilization;
         {
             std::lock_guard lk(step_ewma_mu);

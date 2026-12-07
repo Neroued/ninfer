@@ -52,12 +52,8 @@ public:
     [[nodiscard]] std::string_view name() const noexcept override { return "noop"; }
 
     [[nodiscard]] int priority(const CommGroupCreateParams& params) const noexcept override {
-        if (params.policy == CommunicationPolicy::Noop) { return 1000; }
-        return params.description.members.size() <= 1 ? 100 : -1;
-    }
-
-    [[nodiscard]] bool supports(const CommGroupCreateParams& params) const noexcept override {
-        return params.description.members.size() <= 1;
+        if (params.description.members.size() > 1) { return -1; }
+        return params.policy == CommunicationPolicy::Noop ? 1000 : 100;
     }
 
     [[nodiscard]] std::unique_ptr<CollectiveGroup>
@@ -114,7 +110,6 @@ CommBackendRegistry::select(const CommGroupCreateParams& params) const {
     std::shared_ptr<CommBackendPlugin> best;
     int best_prio = -1;
     for (const auto& p : impl_->plugins) {
-        if (!p->supports(params)) { continue; }
         const int prio = p->priority(params);
         if (prio >= 0 && (!best || prio > best_prio)) {
             best      = p;
@@ -173,7 +168,6 @@ std::shared_ptr<MoeBackendPlugin> MoeBackendRegistry::select(const MoeTopologySp
     std::shared_ptr<MoeBackendPlugin> best;
     int best_prio = -1;
     for (const auto& p : impl_->plugins) {
-        if (!p->supports(spec)) { continue; }
         const int prio = p->priority(spec);
         if (prio >= 0 && (!best || prio > best_prio)) {
             best      = p;

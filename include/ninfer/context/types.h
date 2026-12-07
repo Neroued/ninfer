@@ -2,7 +2,6 @@
 
 #include "ninfer/core/small_vector.h"
 #include "ninfer/hash.h"
-#include "ninfer/target_traits.h"
 #include "ninfer/types.h"
 
 #include <compare>
@@ -301,7 +300,7 @@ struct PrefixDelta {
 struct ContextStoreConfig {
     std::size_t device_arena_bytes          = 0;
     std::size_t host_arena_bytes            = 0;
-    bool shared_physical_memory             = TargetTraits::kSharedPhysicalMemory;
+    bool shared_physical_memory             = false;
     std::size_t cpu_budget_bytes            = 0; // Deducted from unified Device Arena when shared
     std::uint32_t max_active_seqs           = 1024;
     std::uint32_t cp_rank                   = 0;

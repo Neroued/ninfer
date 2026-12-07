@@ -446,7 +446,6 @@ std::vector<std::byte> encode_mux_telemetry(const MuxTelemetryDelta& m) {
     w.u64(t.device_evictable_bytes);
     w.f64(t.peak_kv_utilization);
     w.f64(t.decode_step_ms);
-    w.u8(t.supports_sparse_demand ? 1U : 0U);
     return w.take();
 }
 
@@ -469,7 +468,6 @@ MuxTelemetryDelta decode_mux_telemetry(std::span<const std::byte> data) {
     t.device_evictable_bytes  = static_cast<std::size_t>(r.u64());
     t.peak_kv_utilization     = r.f64();
     t.decode_step_ms          = r.f64();
-    t.supports_sparse_demand  = r.u8() != 0;
     return m;
 }
 

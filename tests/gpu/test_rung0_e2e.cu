@@ -600,7 +600,7 @@ TEST_CASE("Rung 0 E2E: 32 concurrent HTTP/1.1 SSE requests, Prefix Cache + CoW, 
     scfg.engine.model_spec.eos_token_ids       = {kEosToken};
     scfg.engine.model_spec.max_context_tokens  = kMaxPages * kBlockTokens;
     scfg.engine.model_spec.max_batch_size      = kMaxSeqs;
-    scfg.engine.model_spec.decode_overlap_supported = true;
+    scfg.engine.enable_decode_overlap = true;
     scfg.engine.model_spec.graph_buckets       = {1, 2, 4, 8, 16, 32, 64};
     scfg.engine.context_config.device_arena_bytes = h.device_arena.size();
     scfg.engine.context_config.host_arena_bytes   = h.host_arena.size();
@@ -742,7 +742,7 @@ TEST_CASE("Rung 0 Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/PromoteH
     rcfg.engine.model_spec.eos_token_ids              = {kEosToken};
     rcfg.engine.model_spec.max_context_tokens         = kMaxPages * kBlockTokens;
     rcfg.engine.model_spec.max_batch_size             = kMaxSeqs;
-    rcfg.engine.model_spec.decode_overlap_supported   = true;
+    rcfg.engine.enable_decode_overlap   = true;
     rcfg.engine.model_spec.graph_buckets              = {1, 2, 4, 8, 16, 32};
     rcfg.engine.context_config.device_arena_bytes     = kDevArenaBytes;
     rcfg.engine.context_config.host_arena_bytes       = kHostBytes;

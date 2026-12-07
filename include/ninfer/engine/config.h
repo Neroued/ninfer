@@ -62,6 +62,7 @@ struct EngineConfig {
     SchedulerPolicy scheduler{};
     std::uint64_t stall_timeout_ns           = 30'000'000'000ULL;
     bool enable_prefix_cache                 = true;
+    bool enable_decode_overlap               = true;
     std::uint32_t checkpoint_interval_blocks = 1;
 };
 
@@ -134,8 +135,9 @@ struct KvPressureSummary {
     std::size_t total_usable_bytes      = 0;
     std::size_t total_live_bytes        = 0;
     std::size_t total_avail_bytes       = 0;
-    std::size_t total_evictable_bytes   = 0;
-    std::size_t total_retiring_bytes    = 0;
+    std::size_t total_evictable_bytes         = 0;
+    std::size_t total_retiring_bytes          = 0;
+    std::size_t total_host_direct_avail_bytes = 0;
 };
 
 struct EngineStats {

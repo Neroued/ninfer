@@ -24,6 +24,6 @@ cmake --build --preset cpu-only-debug
 ctest --preset cpu-only-debug
 ```
 
-构建输出位于 `build/cpu-only-debug/`。另有 `cpu-only-release` 和 `cpu-only-asan` 预设。CTest 已注册纯 CPU 单元测试套件 `unit_cpu`，覆盖 `ninfer_base`、`ninfer_io`、`ninfer_text`、`ninfer_jinja` 和 `ninfer_grammar`。推理和路由程序尚未接入构建。
+构建输出位于 `build/cpu-only-debug/`。另有 `cpu-only-release` 和 `cpu-only-asan` 预设。CTest 已注册纯 CPU 单元测试套件 `unit_cpu`，覆盖 `ninfer_base`、`ninfer_io`、`ninfer_text`、`ninfer_jinja`、`ninfer_grammar` 和 `ninfer_context`。推理和路由程序尚未接入构建。
 
 项目采用 [Apache License 2.0](LICENSE)。

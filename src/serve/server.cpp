@@ -97,7 +97,7 @@ struct ServingRuntime::Impl {
         model::RequestId req_id = 0;
         EngineSubmission sub;
         PendingImportSpec import_spec;
-        engine::ServingRole role = engine::ServingRole::Unified;
+        ninfer::ServingRole role = ninfer::ServingRole::Unified;
         std::uint64_t epoch      = 0;
         std::uint64_t lease_id   = 0;
         context::PeerId peer{};

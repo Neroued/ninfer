@@ -13,8 +13,6 @@
 
 namespace ninfer::engine {
 
-using ninfer::ServingRole;
-
 enum class OrderPolicy : std::uint8_t {
     Fcfs,
     SrptAging,

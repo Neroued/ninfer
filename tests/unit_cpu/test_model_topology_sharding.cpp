@@ -136,7 +136,7 @@ TEST_CASE("ShardingRule plans all 7 rules with exact-once coverage and Omitted s
                        .stage_role       = StageRole::Layer,
                        .layer_idx        = 2,
                        .num_experts      = 4,
-                       .expert_placement = {0, 0, 0, 1}}}); // EPLB hot-expert skew
+                       .expert_replicas = {{0}, {0}, {0}, {1}}}}); // EPLB hot-expert skew
     params.push_back({5,
                       "lm_head.weight",
                       {1024, 2048},

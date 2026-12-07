@@ -29,7 +29,6 @@ namespace {
 
 inline constexpr std::uint32_t kRingMagic    = 0x4E53484DU; // "NSHM"
 inline constexpr std::uint32_t kSlabMagic    = 0x4E534C42U; // "NSLB"
-inline constexpr std::uint32_t kShmVersion   = 1U;
 inline constexpr std::uint32_t kWrapSentinel = 0xFFFFFFFFU;
 inline constexpr std::uint32_t kClosedLeader = 1U << 0;
 inline constexpr std::uint32_t kClosedWorker = 1U << 1;
@@ -60,7 +59,6 @@ std::size_t round_up_pow2(std::size_t n) noexcept {
 
 struct alignas(64) ShmRingHeader {
     std::uint32_t magic    = kRingMagic;
-    std::uint32_t version  = kShmVersion;
     std::uint64_t capacity = 0;
     std::atomic<std::uint32_t> closed_flags{0};
 
@@ -97,7 +95,6 @@ static_assert(sizeof(AckRecordHeader) == 16);
 
 struct alignas(64) BroadcastSlabHeader {
     std::uint32_t magic               = kSlabMagic;
-    std::uint32_t version             = kShmVersion;
     std::uint32_t slot_count          = 0;
     std::uint32_t max_broadcast_bytes = 0;
     std::uint64_t slot_stride         = 0;
@@ -1200,7 +1197,6 @@ bool HierarchicalControlBus::peer_alive(std::uint32_t rank) const noexcept {
 namespace {
 
 constexpr std::uint32_t kCtrlWireMagic   = 0x4E43544CU; // "NCTL"
-constexpr std::uint32_t kCtrlWireVersion = 1U;
 
 struct WireWriter {
     std::vector<std::byte> buf;
@@ -1275,7 +1271,6 @@ struct WireReader {
 std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelope& env) {
     WireWriter w;
     w.u32(kCtrlWireMagic);
-    w.u32(kCtrlWireVersion);
     w.u64(env.step_id);
     w.u32(env.flight_slot);
     w.u8(env.is_hybrid_step ? 1U : 0U);
@@ -1339,7 +1334,7 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
 
 model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> bytes) {
     WireReader r{bytes, 0};
-    if (r.u32() != kCtrlWireMagic || r.u32() != kCtrlWireVersion) {
+    if (r.u32() != kCtrlWireMagic) {
         throw std::runtime_error("decode_collective_envelope invalid header");
     }
     model::CollectiveEnvelope env;
@@ -1421,7 +1416,6 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
 std::vector<std::byte> encode_step_outcome(const model::StepOutcome& outcome) {
     WireWriter w;
     w.u32(kCtrlWireMagic);
-    w.u32(kCtrlWireVersion);
     w.u64(outcome.step_id);
     w.u32(outcome.flight_slot);
     w.u32(outcome.replica_id);
@@ -1449,7 +1443,7 @@ std::vector<std::byte> encode_step_outcome(const model::StepOutcome& outcome) {
 
 model::StepOutcome decode_step_outcome(std::span<const std::byte> bytes) {
     WireReader r{bytes, 0};
-    if (r.u32() != kCtrlWireMagic || r.u32() != kCtrlWireVersion) {
+    if (r.u32() != kCtrlWireMagic) {
         throw std::runtime_error("decode_step_outcome invalid header");
     }
     model::StepOutcome out;

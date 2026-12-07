@@ -92,7 +92,7 @@ private:
 };
 
 serve::ServingConfig make_serve_cfg(const std::string& id, std::uint64_t num_id,
-                                    engine::ServingRole role,
+                                    ninfer::ServingRole role,
                                     const std::string& model_id = "qwen3-test") {
     serve::ServingConfig cfg;
     cfg.instance_id             = id;
@@ -283,7 +283,7 @@ TEST_CASE("E2E: ninfer-serve direct 0-hop OpenAI Chat/Responses, Anthropic Messa
     auto fe       = frontend::make_qwen_text_frontend(fcfg);
 
     serve::ServingRuntime server(
-        make_serve_cfg("serve-direct", 1, engine::ServingRole::Unified), backend, std::move(fe));
+        make_serve_cfg("serve-direct", 1, ninfer::ServingRole::Unified), backend, std::move(fe));
     server.start();
     const std::uint16_t port = server.port();
     REQUIRE(port > 0);
@@ -385,10 +385,10 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     fcfg.model_id = "qwen3-pd";
 
     serve::ServingRuntime prefill_worker(
-        make_serve_cfg("prefill-0", 10, engine::ServingRole::PrefillOnly, "qwen3-pd"),
+        make_serve_cfg("prefill-0", 10, ninfer::ServingRole::PrefillOnly, "qwen3-pd"),
         prefill_backend, frontend::make_qwen_text_frontend(fcfg));
     serve::ServingRuntime decode_worker(
-        make_serve_cfg("decode-0", 20, engine::ServingRole::DecodeOnly, "qwen3-pd"),
+        make_serve_cfg("decode-0", 20, ninfer::ServingRole::DecodeOnly, "qwen3-pd"),
         decode_backend, frontend::make_qwen_text_frontend(fcfg));
     prefill_worker.start();
     decode_worker.start();
@@ -412,7 +412,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     ep_p.incarnation_epoch = 1;
     ep_p.host              = "127.0.0.1";
     ep_p.port              = prefill_worker.port();
-    ep_p.role              = engine::ServingRole::PrefillOnly;
+    ep_p.role              = ninfer::ServingRole::PrefillOnly;
     ep_p.model_id          = "qwen3-pd";
     ep_p.locality          = Locality{0, 1, 1, 0};
 
@@ -421,7 +421,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     ep_d.incarnation_epoch = 1;
     ep_d.host              = "127.0.0.1";
     ep_d.port              = decode_worker.port();
-    ep_d.role              = engine::ServingRole::DecodeOnly;
+    ep_d.role              = ninfer::ServingRole::DecodeOnly;
     ep_d.model_id          = "qwen3-pd";
     ep_d.locality          = Locality{0, 1, 1, 0};
 
@@ -471,7 +471,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     // Add a low-ITL Unified worker so short request takes DirectUnified bypass!
     ScriptedCpuBackend unified_backend("Unified-fast-path!");
     serve::ServingRuntime unified_worker(
-        make_serve_cfg("unified-0", 30, engine::ServingRole::Unified, "qwen3-pd"),
+        make_serve_cfg("unified-0", 30, ninfer::ServingRole::Unified, "qwen3-pd"),
         unified_backend, frontend::make_qwen_text_frontend(fcfg));
     unified_worker.start();
 
@@ -479,7 +479,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     ep_u.instance_id = "unified-0";
     ep_u.host        = "127.0.0.1";
     ep_u.port        = unified_worker.port();
-    ep_u.role        = engine::ServingRole::Unified;
+    ep_u.role        = ninfer::ServingRole::Unified;
     ep_u.model_id    = "qwen3-pd";
     router.register_worker(ep_u, healthy_tel);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -504,7 +504,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
     {
         ScriptedCpuBackend slow_decode(std::string(40, 'A'), /*step_delay_ms=*/8);
         serve::ServingRuntime worker(
-            make_serve_cfg("u-cancel", 40, engine::ServingRole::Unified, "qwen3-fault"),
+            make_serve_cfg("u-cancel", 40, ninfer::ServingRole::Unified, "qwen3-fault"),
             slow_decode, frontend::make_qwen_text_frontend(fcfg));
         worker.start();
 
@@ -523,7 +523,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
         ep.instance_id = "u-cancel";
         ep.host        = "127.0.0.1";
         ep.port        = worker.port();
-        ep.role        = engine::ServingRole::Unified;
+        ep.role        = ninfer::ServingRole::Unified;
         ep.model_id    = "qwen3-fault";
         router::ReplicaTelemetry tel;
         tel.healthy            = true;
@@ -565,10 +565,10 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
         ScriptedCpuBackend decode_be("D");
 
         auto prefill_worker = std::make_unique<serve::ServingRuntime>(
-            make_serve_cfg("p-crash", 50, engine::ServingRole::PrefillOnly, "qwen3-fault"),
+            make_serve_cfg("p-crash", 50, ninfer::ServingRole::PrefillOnly, "qwen3-fault"),
             stalled_prefill, frontend::make_qwen_text_frontend(fcfg));
         serve::ServingRuntime decode_worker(
-            make_serve_cfg("d-survive", 51, engine::ServingRole::DecodeOnly, "qwen3-fault"),
+            make_serve_cfg("d-survive", 51, ninfer::ServingRole::DecodeOnly, "qwen3-fault"),
             decode_be, frontend::make_qwen_text_frontend(fcfg));
         prefill_worker->start();
         decode_worker.start();
@@ -594,7 +594,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
         ep_p.incarnation_epoch = 3;
         ep_p.host              = "127.0.0.1";
         ep_p.port              = prefill_worker->port();
-        ep_p.role              = engine::ServingRole::PrefillOnly;
+        ep_p.role              = ninfer::ServingRole::PrefillOnly;
         ep_p.model_id          = "qwen3-fault";
 
         router::DiscoveredEndpoint ep_d;
@@ -602,7 +602,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
         ep_d.incarnation_epoch = 1;
         ep_d.host              = "127.0.0.1";
         ep_d.port              = decode_worker.port();
-        ep_d.role              = engine::ServingRole::DecodeOnly;
+        ep_d.role              = ninfer::ServingRole::DecodeOnly;
         ep_d.model_id          = "qwen3-fault";
 
         router.register_worker(ep_p, tel);
@@ -633,7 +633,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
     {
         ScriptedCpuBackend stalled_backend("Never", 0, /*stall_forever=*/true);
         serve::ServingRuntime worker(
-            make_serve_cfg("u-timeout", 60, engine::ServingRole::Unified, "qwen3-fault"),
+            make_serve_cfg("u-timeout", 60, ninfer::ServingRole::Unified, "qwen3-fault"),
             stalled_backend, frontend::make_qwen_text_frontend(fcfg));
         worker.start();
 
@@ -652,7 +652,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
         ep.instance_id = "u-timeout";
         ep.host        = "127.0.0.1";
         ep.port        = worker.port();
-        ep.role        = engine::ServingRole::Unified;
+        ep.role        = ninfer::ServingRole::Unified;
         ep.model_id    = "qwen3-fault";
         router::ReplicaTelemetry tel;
         tel.healthy            = true;

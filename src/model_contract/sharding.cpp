@@ -298,12 +298,6 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
             throw std::invalid_argument("ExpertSharded global_shape[0] != num_experts: " +
                                         param.name);
         }
-        if (!rule.expert_placement.empty() && !rule.expert_replicas.empty()) {
-            throw std::invalid_argument(
-                "ExpertSharded cannot specify both expert_placement and expert_replicas: " +
-                param.name);
-        }
-
         const auto ep = id.ep;
         out.ownership = WeightOwnership::Expert;
 
@@ -331,18 +325,6 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
                     }
                     if (ep_rank == ep.rank) out.expert_ids.push_back(e);
                 }
-            }
-        } else if (!rule.expert_placement.empty()) {
-            if (rule.expert_placement.size() != rule.num_experts) {
-                throw std::invalid_argument("ExpertSharded placement length != num_experts: " +
-                                            param.name);
-            }
-            for (std::uint32_t e = 0; e < rule.num_experts; ++e) {
-                if (rule.expert_placement[e] >= ep.size) {
-                    throw std::invalid_argument("ExpertSharded placement rank out of range: " +
-                                                param.name);
-                }
-                if (rule.expert_placement[e] == ep.rank) out.expert_ids.push_back(e);
             }
         } else {
             if ((rule.num_experts % ep.size) != 0 && !rule.allow_uneven_tail) {

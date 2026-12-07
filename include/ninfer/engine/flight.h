@@ -76,16 +76,9 @@ public:
     // Must be used as the minimum retirement fence whenever releasing/truncating GPU state.
     [[nodiscard]] model::StepId highest_in_flight_step(std::uint32_t replica_id) const noexcept;
 
-    // Marks all optimistic in-flight steps containing replica_id for discard on completion.
-    [[nodiscard]] std::pair<model::StepId, std::uint32_t>
-    mark_optimistic_discard_for_replica(std::uint32_t replica_id) noexcept;
-
     // Marks all optimistic in-flight steps across the entire domain for discard on completion.
     [[nodiscard]] std::pair<model::StepId, std::uint32_t>
     mark_optimistic_discard_for_domain() noexcept;
-
-    // Promotes the oldest optimistic flight on replica_id to authoritative.
-    void promote_oldest_optimistic(std::uint32_t replica_id) noexcept;
 
     // Promotes the oldest optimistic flight in the domain to authoritative once ALL peers succeed.
     void promote_oldest_optimistic_domain() noexcept;

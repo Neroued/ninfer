@@ -21,6 +21,7 @@ using ninfer::OutputConstraint;
 using ninfer::TokenId;
 using namespace ninfer::context;
 using namespace ninfer::model;
+using ninfer::ServingRole;
 using namespace ninfer::engine;
 using namespace ninfer::text;
 

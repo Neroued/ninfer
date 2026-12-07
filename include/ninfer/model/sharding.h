@@ -98,9 +98,8 @@ struct ShardingRule {
     std::uint32_t slice_dim       = 0;
     // For MixedSegmentSharded: per-segment rules concatenated along slice_dim (0 or 1).
     std::vector<SegmentSpec> mixed_segments{};
-    // For ExpertSharded: total experts, optional 1-to-1 placement, or EPLB 1-to-many replicas.
+    // For ExpertSharded: total experts and optional EPLB placement (expert -> 1..N ep_ranks).
     std::uint32_t num_experts = 0;
-    std::vector<std::uint32_t> expert_placement{};
     std::vector<std::vector<std::uint32_t>> expert_replicas{};
     // For 2D EP x TP expert sharding (applied to expert tensor dims [1..], e.g. Row/Col/FusedRow).
     ShardingKind expert_inner_kind = ShardingKind::Replicated;

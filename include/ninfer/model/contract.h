@@ -73,15 +73,6 @@ struct MRopeDelta {
     friend constexpr bool operator==(MRopeDelta, MRopeDelta) noexcept = default;
 };
 
-// Opaque handle slot reserved for future ContextStore execution-binding alignment.
-struct ContextBindingSlot {
-    std::uint64_t binding_token = 0;
-    std::uint32_t slot_index    = 0;
-    std::uint32_t flags         = 0;
-
-    friend constexpr bool operator==(ContextBindingSlot, ContextBindingSlot) noexcept = default;
-};
-
 struct ModelSpec {
     context::CompiledContextSchema context_schema;
     std::uint32_t vocab_size = 0;
@@ -113,7 +104,6 @@ struct SequenceStepWork {
     std::vector<MultimodalSliceRef> multimodal_slices;
     MRopeDelta mrope{};
     std::vector<TokenId> ple_token_ids; // Optional per-layer-embedding token ids
-    ContextBindingSlot context_binding{};
 };
 
 // Collective geometry agreed across all ranks in a coupled domain to prevent graph deadlock.

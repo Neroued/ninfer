@@ -69,26 +69,6 @@ model::StepId FlightWindow::highest_in_flight_step(std::uint32_t replica_id) con
     return highest;
 }
 
-std::pair<model::StepId, std::uint32_t>
-FlightWindow::mark_optimistic_discard_for_replica(std::uint32_t replica_id) noexcept {
-    model::StepId highest = 0;
-    std::uint32_t count   = 0;
-    for (auto& f : flights_) {
-        if (!f.optimistic) continue;
-        const bool touches_replica =
-            std::ranges::any_of(f.envelope.replica_commands, [&](const model::StepCommand& cmd) {
-                return cmd.replica_id == replica_id;
-            });
-        if (!touches_replica) continue;
-        highest = std::max(highest, f.step_id);
-        if (!f.discard_on_complete) {
-            f.discard_on_complete = true;
-            ++count;
-        }
-    }
-    return {highest, count};
-}
-
 std::pair<model::StepId, std::uint32_t> FlightWindow::mark_optimistic_discard_for_domain() noexcept {
     model::StepId highest = 0;
     std::uint32_t count   = 0;
@@ -101,20 +81,6 @@ std::pair<model::StepId, std::uint32_t> FlightWindow::mark_optimistic_discard_fo
         }
     }
     return {highest, count};
-}
-
-void FlightWindow::promote_oldest_optimistic(std::uint32_t replica_id) noexcept {
-    for (auto& f : flights_) {
-        if (!f.optimistic || f.discard_on_complete) continue;
-        const bool touches_replica =
-            std::ranges::any_of(f.envelope.replica_commands, [&](const model::StepCommand& cmd) {
-                return cmd.replica_id == replica_id;
-            });
-        if (touches_replica) {
-            f.optimistic = false;
-            return;
-        }
-    }
 }
 
 void FlightWindow::promote_oldest_optimistic_domain() noexcept {

@@ -96,22 +96,32 @@ bool dispatch_nvfp4_a16_small(std::uint32_t id, const Nvfp4LaunchArgs& a) {
                                  Nvfp4SimtBlockOrder::RowsContiguous, 2>, 4>();
 
     case kNvfp4A16Sliced_T8_KW16:
-        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<16, 8, 1>>();
+        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<
+            16, 8, 1, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, 2>>();
     case kNvfp4A16Sliced_T8_KW8:
-        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<8, 8, 2>>();
+        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<
+            8, 8, 2, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, 2>>();
     case kNvfp4A16Sliced_T8_KW8_Vec:
         return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<
-            8, 8, 2, Cache::ca, Cache::cg, Nvfp4ActivationStage::ActiveOnly, 2, true>>();
+            8, 8, 2, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, 2, true>>();
     case kNvfp4A16Sliced_T16_KW16:
-        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<16, 16, 1>>();
+        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<
+            16, 16, 1, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, 2>>();
     case kNvfp4A16Sliced_T16_KW8:
-        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<8, 16, 2>>();
+        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<
+            8, 16, 2, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, 2>>();
+    case kNvfp4A16Sliced_T16_KW4:
+        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<
+            4, 16, 2, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, 2>>();
     case kNvfp4A16Sliced_T32_KW8:
-        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<8, 32, 1>>();
+        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<
+            8, 32, 1, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, 2>>();
     case kNvfp4A16Sliced_T32_KW4:
-        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<4, 32, 2>>();
+        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<
+            4, 32, 2, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, 2>>();
     case kNvfp4A16Sliced_T64_KW2:
-        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<2, 64, 2>>();
+        return go_sliced.template operator()<Nvfp4A16SlicedKMmaSchedule<
+            2, 64, 2, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, 2>>();
     default: return false;
     }
 }

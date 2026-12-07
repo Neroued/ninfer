@@ -52,6 +52,7 @@ inline constexpr auto kDefaultBf16Descriptors = std::to_array<common::KernelDesc
     make_kernel_descriptor(kBf16Tma_128x128_K64, "bf16_tma_128x128_k64", kSpecTma_128x128_K64, 98432, 1, 8,   64, kMaxT, 0.93, 0.95, 1.2),
     make_kernel_descriptor(kBf16Tma_256x128_K64, "bf16_tma_256x128_k64", kSpecTma_256x128_K64, 98432, 1, 8,  96, kMaxT, 0.95, 0.95, 1.2),
     make_kernel_descriptor(kBf16Tma_128x256_K64, "bf16_tma_128x256_k64", kSpecTma_128x256_K64, 98432, 1, 8, 128, kMaxT, 0.95, 0.95, 1.2),
+    make_kernel_descriptor(kBf16Tma_192x128_K64, "bf16_tma_192x128_k64", kSpecTma_192x128_K64, 82048, 1, 8,   96, kMaxT, 0.95, 0.93, 1.2),
     // TMA Register-B All-Compute (ZERO SPILL!)
     make_kernel_descriptor(kBf16TmaRegB_64x64_K64,   "bf16_tma_regb_64x64_k64",   kSpecTmaRegB_64x64_K64,   24704, 1, 8, 16, kMaxT, 0.91, 0.86, 1.0),
     make_kernel_descriptor(kBf16TmaRegB_64x128_K64,  "bf16_tma_regb_64x128_k64",  kSpecTmaRegB_64x128_K64,  32896, 1, 8, 48, kMaxT, 0.92, 0.91, 1.0),

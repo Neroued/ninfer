@@ -168,10 +168,17 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q4_a16_tm
     const int part_groups = k / (BK * Group);
     const int part_tiles  = part_groups * Group;
 
-    // Rotate complete quantization groups while pairing codes, scales, and X.
+    // Rotate complete quantization groups while pairing codes, scales, and X (zero inner-loop %).
     const int phase_group = (bx * Cfg::kPhaseStride) % part_groups;
-    const auto k_index    = [&](int tile) { return (tile + phase_group * Group) % part_tiles; };
-    const auto code_index = [&](int group) { return (group + phase_group) % part_groups; };
+    const int phase_tile  = phase_group * Group;
+    const auto k_index    = [&](int tile) {
+        const int idx = tile + phase_tile;
+        return idx >= part_tiles ? idx - part_tiles : idx;
+    };
+    const auto code_index = [&](int group) {
+        const int idx = group + phase_group;
+        return idx >= part_groups ? idx - part_groups : idx;
+    };
     float acc[MT][NT][4];
 #pragma unroll
     for (int mi = 0; mi < MT; ++mi) {

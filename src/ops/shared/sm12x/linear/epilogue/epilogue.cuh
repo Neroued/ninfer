@@ -80,15 +80,19 @@ __device__ __forceinline__ void finish_scalar_row(const Output& output, const Ep
 
 // Fast warp-shuffle 32-bit BF16 pair store for m16n8 MMA fragments (zero extra SMEM).
 // Works for IdentityEpilogue & BiasEpilogue on ContiguousBf16Output when rows are full.
-template <bool Streaming = false, bool TokenWindow = false, class Epilogue>
+template <bool Streaming = false, bool TokenWindow = false, bool CheckRowBounds = false,
+          class Epilogue>
 __device__ __forceinline__ void
 store_mma_fragment_warp_bf16(const ContiguousBf16Output& output, const Epilogue& epilogue,
                              int row, int token, float4 v, int rows, int tokens,
                              int first_token = 0) {
     if constexpr (!Epilogue::kHasResidual) {
         if constexpr (Epilogue::kHasBias) {
-            const float b0 = __bfloat162float(epilogue.bias[row]);
-            const float b8 = __bfloat162float(epilogue.bias[row + 8]);
+            const float b0 =
+                (!CheckRowBounds || row < rows) ? __bfloat162float(epilogue.bias[row]) : 0.0F;
+            const float b8 = (!CheckRowBounds || row + 8 < rows)
+                                 ? __bfloat162float(epilogue.bias[row + 8])
+                                 : 0.0F;
             v.x += b0;
             v.y += b0;
             v.z += b8;
@@ -113,7 +117,8 @@ store_mma_fragment_warp_bf16(const ContiguousBf16Output& output, const Epilogue&
         const unsigned od   = ((o0 >> shift) & 0xffffU) | (((o1 >> shift) & 0xffffU) << 16);
         const int rr        = rb + 2 * static_cast<int>(lane & 7U);
         const int tt        = tb + 2 * static_cast<int>(lane >> 3);
-        if (tt < tokens && (!TokenWindow || tt >= first_token)) {
+        if ((!CheckRowBounds || rr + 1 < rows) && tt < tokens &&
+            (!TokenWindow || tt >= first_token)) {
             if constexpr (Streaming) {
                 asm volatile("st.global.cs.u32 [%0], %1;" ::"l"(output.at(rr, tt)), "r"(ev)
                              : "memory");
@@ -121,7 +126,8 @@ store_mma_fragment_warp_bf16(const ContiguousBf16Output& output, const Epilogue&
                 common::store_vec(output.at(rr, tt), ev);
             }
         }
-        if (tt + 1 < tokens && (!TokenWindow || tt + 1 >= first_token)) {
+        if ((!CheckRowBounds || rr + 1 < rows) && tt + 1 < tokens &&
+            (!TokenWindow || tt + 1 >= first_token)) {
             if constexpr (Streaming) {
                 asm volatile("st.global.cs.u32 [%0], %1;" ::"l"(output.at(rr, tt + 1)), "r"(od)
                              : "memory");
@@ -259,6 +265,32 @@ template <bool Streaming = false, class BaseEpilogue>
 __host__ inline CtaWarpStoreAdapter<BaseEpilogue, Streaming>
 make_cta_warp_store(const BaseEpilogue& ep) {
     return CtaWarpStoreAdapter<BaseEpilogue, Streaming>{ep};
+}
+
+// Fragment-only warp-store adapter (no finish_tile -> safe for warp-specialized kernels where
+// the producer warp already exited before native_fp8_finish!). Requires rows % 16 == 0.
+template <class BaseEpilogue, bool Streaming = false, bool CheckRowBounds = true>
+struct WarpFragmentStoreAdapter : BaseEpilogue {
+    __host__ __device__ explicit WarpFragmentStoreAdapter(const BaseEpilogue& base)
+        : BaseEpilogue(base) {}
+
+    template <class Output>
+    __device__ __forceinline__ void store_fragment(const Output& output, int row, int token,
+                                                   float4 v, int rows, int tokens) const {
+        if constexpr (std::is_same_v<Output, ContiguousBf16Output> && !BaseEpilogue::kHasResidual) {
+            store_mma_fragment_warp_bf16<Streaming, false, CheckRowBounds>(
+                output, static_cast<const BaseEpilogue&>(*this), row, token, v, rows, tokens, 0);
+        } else {
+            store_mma_fragment_scalar<false, false, false>(
+                output, static_cast<const BaseEpilogue&>(*this), row, token, v, rows, tokens, 0);
+        }
+    }
+};
+
+template <bool Streaming = false, bool CheckRowBounds = true, class BaseEpilogue>
+__host__ inline WarpFragmentStoreAdapter<BaseEpilogue, Streaming, CheckRowBounds>
+make_warp_fragment_store(const BaseEpilogue& ep) {
+    return WarpFragmentStoreAdapter<BaseEpilogue, Streaming, CheckRowBounds>{ep};
 }
 
 // Collective SMEM-transposed 16-byte vectorized TMA epilogue.

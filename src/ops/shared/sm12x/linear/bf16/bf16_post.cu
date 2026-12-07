@@ -139,6 +139,86 @@ __global__ void candidates_topk_from_bf16_kernel(
     }
 }
 
+// 2-stage parallel register-cached Top-K for large vocabularies (e.g. N=248320):
+// Stage 1: grid=(chunks, tokens), block=256, each chunk owns <=2048 rows (<=8 keys/thread in regs).
+// Reads logits from global memory ONCE, then extracts top-k per chunk purely in registers.
+__global__ void candidates_topk_stage1_bf16_kernel(
+    const __nv_bfloat16* __restrict__ logits, std::int64_t* __restrict__ partials,
+    std::int32_t rows, std::int32_t tokens, std::int32_t k, std::int32_t chunks,
+    std::int32_t token_begin, std::int32_t token_domain,
+    const std::int32_t* __restrict__ row_to_global_ids) {
+    const int chunk = static_cast<int>(blockIdx.x);
+    const int t     = static_cast<int>(blockIdx.y);
+    if (chunk >= chunks || t >= tokens) { return; }
+
+    const __nv_bfloat16* col = logits + static_cast<std::int64_t>(t) * rows;
+    const int r_begin        = chunk * 2048;
+    const int r_end          = min(rows, r_begin + 2048);
+
+    unsigned long long my_keys[8];
+    int cnt = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = r_begin + i * 256 + static_cast<int>(threadIdx.x);
+        if (r < r_end) {
+            const std::int32_t gid = row_to_global_ids ? row_to_global_ids[r] : (token_begin + r);
+            if ((!row_to_global_ids && gid >= token_domain) || gid == INT_MAX) { continue; }
+            my_keys[cnt++] = static_cast<unsigned long long>(
+                common::score_id_order_key(__bfloat162float(col[r]), gid));
+        }
+    }
+
+    __shared__ unsigned long long s_keys[32];
+    __shared__ unsigned long long s_prev;
+    std::int64_t* dst =
+        partials + (static_cast<std::int64_t>(t) * chunks + chunk) * k;
+
+    for (int rank = 0; rank < k; ++rank) {
+        const unsigned long long bound = (rank == 0) ? ~0ULL : s_prev;
+        unsigned long long best        = 0ULL;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i < cnt) {
+                const unsigned long long key = my_keys[i];
+                if ((rank == 0 || key < bound) && key > best) { best = key; }
+            }
+        }
+        const unsigned long long win = common::block_reduce_max_key(best, s_keys);
+        if (threadIdx.x == 0) {
+            s_prev    = win;
+            dst[rank] = static_cast<std::int64_t>(win);
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void candidates_topk_stage2_merge_kernel(
+    const std::int64_t* __restrict__ partials, std::int64_t* __restrict__ out_keys,
+    std::int32_t total_partials, std::int32_t tokens, std::int32_t k) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= tokens) { return; }
+    const std::int64_t* src = partials + static_cast<std::int64_t>(t) * total_partials;
+
+    __shared__ unsigned long long s_keys[32];
+    __shared__ unsigned long long s_prev;
+
+    for (int rank = 0; rank < k; ++rank) {
+        const unsigned long long bound = (rank == 0) ? ~0ULL : s_prev;
+        unsigned long long best        = 0ULL;
+        for (int i = static_cast<int>(threadIdx.x); i < total_partials;
+             i += static_cast<int>(blockDim.x)) {
+            const unsigned long long key = static_cast<unsigned long long>(src[i]);
+            if (key != 0ULL && (rank == 0 || key < bound) && key > best) { best = key; }
+        }
+        const unsigned long long win = common::block_reduce_max_key(best, s_keys);
+        if (threadIdx.x == 0) {
+            s_prev = win;
+            out_keys[static_cast<std::int64_t>(t) * k + rank] = static_cast<std::int64_t>(win);
+        }
+        __syncthreads();
+    }
+}
+
 
 } // namespace
 } // namespace ninfer::ops::sm12x
@@ -157,7 +237,8 @@ void launch_bf16_swiglu_post(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
 }
 
 void launch_bf16_candidates_post(const __nv_bfloat16* logits, std::int64_t* out_keys,
-                                 std::int32_t rows, std::int32_t tokens, const CandidateSpec& spec,
+                                 std::int64_t* stage1_partials, std::int32_t rows,
+                                 std::int32_t tokens, const CandidateSpec& spec,
                                  cudaStream_t stream) {
     const std::int32_t domain =
         spec.token_domain == 0 ? (spec.token_begin + rows) : spec.token_domain;
@@ -169,6 +250,15 @@ void launch_bf16_candidates_post(const __nv_bfloat16* logits, std::int64_t* out_
         candidates_top1_lse_from_bf16_kernel<<<grid, 512, 0, stream>>>(
             logits, out_keys, rows, tokens, spec.token_begin, domain, id_map,
             spec.kind == CandidateKind::Top1WithLse);
+    } else if (stage1_partials && rows > 4096) {
+        const std::int32_t chunks = (rows + 2047) / 2048;
+        const dim3 g1(static_cast<unsigned>(chunks), static_cast<unsigned>(tokens));
+        candidates_topk_stage1_bf16_kernel<<<g1, 256, 0, stream>>>(
+            logits, stage1_partials, rows, tokens, spec.k, chunks, spec.token_begin, domain,
+            id_map);
+        CUDA_CHECK(cudaGetLastError());
+        candidates_topk_stage2_merge_kernel<<<grid, 512, 0, stream>>>(
+            stage1_partials, out_keys, chunks * spec.k, tokens, spec.k);
     } else {
         candidates_topk_from_bf16_kernel<<<grid, 512, 0, stream>>>(
             logits, out_keys, rows, tokens, spec.k, spec.token_begin, domain, id_map);

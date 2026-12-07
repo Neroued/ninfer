@@ -132,6 +132,7 @@ enum Nvfp4KernelId : std::uint32_t {
     kNvfp4A16Sliced_T8_KW8_Vec     = 2028, // VectorCodes=true
     kNvfp4A16Sliced_T16_KW16       = 2023,
     kNvfp4A16Sliced_T16_KW8        = 2024,
+    kNvfp4A16Sliced_T16_KW4        = 2029,
     kNvfp4A16Sliced_T32_KW8        = 2025,
     kNvfp4A16Sliced_T32_KW4        = 2026,
     kNvfp4A16Sliced_T64_KW2        = 2027,

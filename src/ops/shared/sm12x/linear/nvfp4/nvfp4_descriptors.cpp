@@ -59,6 +59,7 @@ constexpr std::array kDefaultNvfp4Descriptors = std::to_array<KernelDescriptor>(
     mk(kNvfp4A16Sliced_T8_KW8_Vec,"nvfp4_a16_sliced_t8_kw8_vec",KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 8,  512,  8,  2, 32768, 128, 512,  2, 128, 0.92, 0.56, 0.7),
     mk(kNvfp4A16Sliced_T16_KW16,  "nvfp4_a16_sliced_t16_kw16",  KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 16, 1024, 16, 1, 65536, 128, 1024, 5, 128, 0.91, 0.62, 0.8),
     mk(kNvfp4A16Sliced_T16_KW8,   "nvfp4_a16_sliced_t16_kw8",   KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 16, 512,  8,  2, 40960, 128, 512,  5, 128, 0.92, 0.62, 0.8),
+    mk(kNvfp4A16Sliced_T16_KW4,        "nvfp4_a16_sliced_t16_kw4",       KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 16, 256,  4, 2, 20992, 16, 256,  4, 64,  0.94, 0.36, 0.7),
     mk(kNvfp4A16Sliced_T32_KW8,   "nvfp4_a16_sliced_t32_kw8",   KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 32, 512,  8,  1, 65536, 128, 512,  17, 128, 0.91, 0.68, 0.9),
     mk(kNvfp4A16Sliced_T32_KW4,   "nvfp4_a16_sliced_t32_kw4",   KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 32, 256,  4,  2, 32768, 128, 256,  17, 128, 0.91, 0.68, 0.9),
     mk(kNvfp4A16Sliced_T64_KW2,   "nvfp4_a16_sliced_t64_kw2",   KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 64, 128,  2,  2, 32768, 128, 128,  33, 128, 0.90, 0.72, 1.0),

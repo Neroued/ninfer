@@ -17,6 +17,7 @@ CMakeUserPresets.json
 *.sqlite
 profiles/
 /bench/**/*.csv
+!/bench/ops/linear/suites/*.csv
 
 # Python
 __pycache__/

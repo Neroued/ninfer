@@ -55,6 +55,7 @@ inline constexpr std::array kCalibrations = std::to_array<KernelCalibration>({
     {1050U, 1.3000, 1.2220, 2.000, 1, 0.500}, // BF16 bf16_tma_128x128_k64
     {1051U, 1.0650, 1.2640, 3.900, 1, 0.500}, // BF16 bf16_tma_256x128_k64
     {1052U, 1.2850, 1.1988, 5.600, 1, 0.500}, // BF16 bf16_tma_128x256_k64
+    {1054U, 0.9000, 0.8500, 3.000, 1, 0.500}, // BF16 bf16_tma_192x128_k64
     {1053U, 1.1300, 1.3000, 0.500, 1, 0.500}, // BF16 bf16_tma_64x64_k64_s2
     {1061U, 0.9850, 1.3000, 1.000, 1, 0.500}, // BF16 bf16_tma_regb_64x64_k64
     {1062U, 1.0550, 1.1904, 0.300, 1, 0.500}, // BF16 bf16_tma_regb_64x128_k64
@@ -81,6 +82,7 @@ inline constexpr std::array kCalibrations = std::to_array<KernelCalibration>({
     {2026U, 0.9500, 0.6238, 0.500, 4, 0.420}, // NVFP4 nvfp4_a16_sliced_t32_kw4
     {2027U, 0.9700, 0.7358, 0.400, 4, 0.140}, // NVFP4 nvfp4_a16_sliced_t64_kw2
     {2028U, 1.1850, 0.2890, 0.400, 1, 0.500}, // NVFP4 nvfp4_a16_sliced_t8_kw8_vec
+    {2029U, 0.9500, 0.1400, 2.000, 2, 0.700}, // NVFP4 nvfp4_a16_sliced_t16_kw4
     {2031U, 1.3000, 0.5832, 9.200, 4, 0.120}, // NVFP4 nvfp4_a16_mma_32x32_k64
     {2032U, 0.8550, 1.0282, 0.400, 4, 0.250}, // NVFP4 nvfp4_a16_mma_32x32_k128_rw
     {2033U, 0.8550, 0.8500, 4.200, 3, 0.250}, // NVFP4 nvfp4_a16_mma_32x64_k128
@@ -129,7 +131,7 @@ inline constexpr std::array kCalibrations = std::to_array<KernelCalibration>({
     {3031U, 0.9700, 0.6007, 1.000, 2, 0.120}, // Q8 q8_sliced_t48_kw4
     {3032U, 1.1550, 0.3900, 1.000, 4, 0.120}, // Q8 q8_grouped_t16_kw2
     {3033U, 1.2250, 0.5912, 0.900, 3, 0.120}, // Q8 q8_grouped_t32_kw2
-    {3040U, 1.1176, 0.6283, 2.600, 4, 0.120}, // Q8 q8_mma_fallback_pred
+    {3040U, 0.4000, 0.2500, 12.000, 2, 0.500}, // Q8 q8_mma_fallback_pred
     {3041U, 1.0024, 0.8296, 0.400, 4, 0.190}, // Q8 q8_mma_32x32_k128
     {3042U, 0.9200, 0.9739, 2.100, 4, 0.210}, // Q8 q8_mma_32x64_k64
     {3043U, 1.2700, 0.9455, 0.600, 3, 0.290}, // Q8 q8_mma_48x64_k64
@@ -235,6 +237,7 @@ inline constexpr std::array kCalibrations = std::to_array<KernelCalibration>({
     {5062U, 1.2700, 1.0681, 0.000, 1, 0.500}, // MXFP8 mxfp8_a8_tma_128x192_k128
     {5063U, 1.0340, 1.1200, 0.800, 1, 0.500}, // MXFP8 mxfp8_a8_tma_192x128_k128_rg2
     {5064U, 1.1750, 1.1200, 0.800, 1, 0.500}, // MXFP8 mxfp8_a8_tma_192x128_k128_rg8
+    {5065U, 0.9000, 0.6500, 1.500, 1, 0.500}, // MXFP8 mxfp8_a8_tma_192x128_k128_rg4
     {6001U, 1.1485, 0.1579, 1.000, 3, 0.120}, // FP8_BLOCK_FP32 fp8_block_simt_t1_w8
     {6002U, 1.1690, 1.1865, 1.100, 1, 0.500}, // FP8_BLOCK_FP32 fp8_block_simt_t2_w4
     {6003U, 1.1124, 1.3000, 0.600, 1, 0.500}, // FP8_BLOCK_FP32 fp8_block_simt_t2_w8

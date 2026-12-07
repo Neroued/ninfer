@@ -9,7 +9,11 @@ bool dispatch_mxfp8_a8_tma(std::uint32_t id, const Mxfp8LaunchArgs& a) {
         }
         const Mxfp8A8Operands ops{a.a8_ws.codes, a.a8_ws.scales, a.codes, a.scales, a.m, a.k, a.n};
         with_mxfp8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_mxfp8_a8_tma<S>(ops, out, ep, a.stream);
+            if ((a.m & 15) == 0) {
+                launch_mxfp8_a8_tma<S>(ops, out, make_warp_fragment_store<true, true>(ep), a.stream);
+            } else {
+                launch_mxfp8_a8_tma<S>(ops, out, ep, a.stream);
+            }
         });
         return true;
     };
@@ -42,6 +46,8 @@ bool dispatch_mxfp8_a8_tma(std::uint32_t id, const Mxfp8LaunchArgs& a) {
         return go.template operator()<Mxfp8A8TmaSchedule<192, 128, 128, 48, 64, 2, 1, 2, true, 1>>();
     case kMxfp8A8Tma_192x128_K128_RG8:
         return go.template operator()<Mxfp8A8TmaSchedule<192, 128, 128, 48, 64, 2, 1, 8, true, 1>>();
+    case kMxfp8A8Tma_192x128_K128_RG4:
+        return go.template operator()<Mxfp8A8TmaSchedule<192, 128, 128, 48, 64, 2, 1, 4, true, 1>>();
     default: return false;
     }
 }

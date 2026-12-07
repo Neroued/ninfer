@@ -8,6 +8,7 @@
 namespace ninfer {
 
 enum class RequestErrorKind : std::uint8_t {
+    InvalidRequest,
     ConflictingPromptOptions,
     UnsupportedPromptContinuation,
     UnsupportedOutputCombination,

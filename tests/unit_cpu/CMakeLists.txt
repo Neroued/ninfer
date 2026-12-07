@@ -11,9 +11,10 @@ add_executable(ninfer_unit_cpu_test
   test_model_topology_sharding.cpp
   test_engine_core.cpp
   test_engine_control_bus.cpp
-  test_net_http_mux.cpp)
+  test_net_http_mux.cpp
+  test_protocol.cpp)
 target_link_libraries(ninfer_unit_cpu_test PRIVATE
-  ninfer_base ninfer_io ninfer_text ninfer_jinja ninfer_grammar ninfer_context ninfer_model_contract ninfer_engine ninfer_net
+  ninfer_base ninfer_io ninfer_text ninfer_jinja ninfer_grammar ninfer_context ninfer_model_contract ninfer_engine ninfer_net ninfer_protocol
   ninfer::doctest ninfer_xgrammar ninfer_llama_jinja)
 target_compile_definitions(ninfer_unit_cpu_test PRIVATE
   NINFER_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")

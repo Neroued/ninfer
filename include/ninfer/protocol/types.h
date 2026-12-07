@@ -1,0 +1,146 @@
+#pragma once
+
+#include "ninfer/text/constraint.h"
+#include "ninfer/types.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::protocol {
+
+enum class ApiFormat : std::uint8_t {
+    OpenAiChat,
+    OpenAiCompletions,
+    OpenAiResponses,
+    AnthropicMessages,
+};
+
+struct MediaRef {
+    std::string kind; // "image", "video", "audio"
+    std::string uri;  // URL or data: URI (hashed only in pure-CPU frontends; never decoded)
+};
+
+struct ToolCallRecord {
+    std::string id;
+    std::string name;
+    std::string arguments_json;
+};
+
+struct ChatMessage {
+    std::string role;
+    std::string content;
+    std::vector<MediaRef> media{};
+    std::string tool_call_id;
+    std::string name;
+    std::vector<ToolCallRecord> tool_calls{};
+};
+
+struct ToolDefinition {
+    std::string name;
+    std::string description;
+    std::string parameters_json;
+};
+
+struct SamplingParams {
+    float temperature        = 0.0f;
+    float top_p              = 1.0f;
+    std::uint32_t max_tokens = 256;
+    std::optional<std::int64_t> seed{};
+    std::vector<std::string> stop_strings{};
+};
+
+struct CanonicalRequest {
+    ApiFormat api = ApiFormat::OpenAiChat;
+    std::string model;
+    std::string request_id;
+    bool stream          = false;
+    bool include_usage   = false;
+    bool enable_thinking = false;
+    bool store_response  = true;
+    std::vector<ChatMessage> messages{};
+    std::string raw_prompt;
+    std::vector<TokenId> raw_prompt_tokens{};
+    std::vector<ToolDefinition> tools{};
+    std::string tool_choice;
+    std::optional<OutputConstraint> constraint{};
+    SamplingParams sampling{};
+    std::optional<std::string> previous_response_id{};
+};
+
+struct UsageStats {
+    std::uint32_t prompt_tokens     = 0;
+    std::uint32_t completion_tokens = 0;
+    std::uint32_t reasoning_tokens  = 0;
+    std::uint32_t cached_tokens     = 0;
+};
+
+struct ToolCallDelta {
+    std::uint32_t index = 0;
+    std::string id;
+    std::string name;
+    std::string arguments_delta;
+    bool is_start = false;
+    bool is_end   = false;
+};
+
+struct CanonicalStreamDelta {
+    std::string content_delta;
+    std::string reasoning_delta;
+    std::optional<ToolCallDelta> tool_delta{};
+    std::optional<std::string> finish_reason{};
+    std::optional<UsageStats> usage{};
+};
+
+struct CanonicalCompletion {
+    std::string response_id;
+    std::string model;
+    std::int64_t created_ts = 0;
+    std::string content;
+    std::string reasoning;
+    std::vector<ToolCallRecord> tool_calls{};
+    std::string finish_reason = "stop";
+    UsageStats usage{};
+};
+
+// Compact UTF-8 byte record stored for OpenAI /v1/responses state (3-5x smaller than DOM trees).
+struct StoredResponseRecord {
+    std::string response_id;
+    std::string model;
+    std::string compact_json_utf8;
+    std::vector<ChatMessage> conversation_history{};
+};
+
+// Pluggable response persistence seam (default InMemoryResponseStore; Redis/SQLite drops in later).
+class ResponseStateStore {
+public:
+    virtual ~ResponseStateStore() = default;
+
+    virtual void put(StoredResponseRecord record)                                            = 0;
+    [[nodiscard]] virtual std::optional<StoredResponseRecord> get(std::string_view id) const = 0;
+    virtual bool erase(std::string_view id)                                                  = 0;
+    [[nodiscard]] virtual std::size_t size() const noexcept                                  = 0;
+};
+
+class InMemoryResponseStore final : public ResponseStateStore {
+public:
+    explicit InMemoryResponseStore(std::size_t max_entries = 4096,
+                                   std::size_t max_bytes   = std::size_t{64} * 1024 * 1024);
+    ~InMemoryResponseStore() override;
+
+    void put(StoredResponseRecord record) override;
+    [[nodiscard]] std::optional<StoredResponseRecord> get(std::string_view id) const override;
+    bool erase(std::string_view id) override;
+    [[nodiscard]] std::size_t size() const noexcept override;
+    [[nodiscard]] std::size_t approx_bytes() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ninfer::protocol

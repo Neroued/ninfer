@@ -116,6 +116,7 @@ enum Mxfp8KernelId : std::uint32_t {
     kMxfp8A8Tma_128x192_K128   = 5062,
     kMxfp8A8Tma_192x128_K128_RG2 = 5063,
     kMxfp8A8Tma_192x128_K128_RG8 = 5064,
+    kMxfp8A8Tma_192x128_K128_RG4 = 5065,
 };
 
 struct Mxfp8LaunchArgs {

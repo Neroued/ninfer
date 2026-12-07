@@ -163,9 +163,21 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, LinearOpKind 
                                     bool has_workspace) {
     const auto pool = pool_for_qtype(cfg, qtype, layout);
 
+    common::ProblemDesc prob{
+        .qtype         = qtype,
+        .m             = m,
+        .n             = n,
+        .k             = k,
+        .policy        = policy,
+        .prequantized  = prequantized,
+        .has_workspace = has_workspace,
+        .allow_split_k = has_workspace,
+    };
+
     if (!tuning::is_tier3_only()) {
         if (const auto* t2 = lookup_tier2_route(cfg.tier2_routes, op, qtype, policy, m, k, n)) {
-            if (const auto* desc = find_descriptor(pool, t2->kernel_id)) {
+            if (const auto* desc = find_descriptor(pool, t2->kernel_id);
+                desc && common::evaluate_kernel_cost(cfg.hw, *desc, prob).eligible) {
                 common::RouteDecision dec{};
                 dec.found        = true;
                 dec.kernel_index = static_cast<std::size_t>(desc - pool.data());
@@ -185,17 +197,6 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, LinearOpKind 
             }
         }
     }
-
-    common::ProblemDesc prob{
-        .qtype         = qtype,
-        .m             = m,
-        .n             = n,
-        .k             = k,
-        .policy        = policy,
-        .prequantized  = prequantized,
-        .has_workspace = has_workspace,
-        .allow_split_k = has_workspace,
-    };
     const auto dec = common::select_best_generic_kernel(cfg.hw, pool, prob);
     if (!dec.found) {
         throw std::invalid_argument("linear: no eligible kernel in pool for requested geometry");
@@ -1056,7 +1057,13 @@ std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cf
                                                             min_tokens, max_tokens, has_bias, false);
     const std::size_t logits = common::align_up<256>(
         static_cast<std::size_t>(n) * static_cast<std::size_t>(max_tokens) * 2ULL);
-    return lin_ws + logits;
+    std::size_t topk_ws = 0;
+    if (spec.kind == CandidateKind::TopK && n > 4096) {
+        const std::size_t chunks = static_cast<std::size_t>((n + 2047) / 2048);
+        topk_ws = common::align_up<256>(chunks * static_cast<std::size_t>(spec.k) *
+                                        static_cast<std::size_t>(max_tokens) * sizeof(std::int64_t));
+    }
+    return logits + std::max(lin_ws, topk_ws);
 }
 
 void sm12x_linear_candidates(const TargetLinearConfig& cfg, const Tensor& x, const Weight& w,
@@ -1070,9 +1077,16 @@ void sm12x_linear_candidates(const TargetLinearConfig& cfg, const Tensor& x, con
     Tensor logits_tmp    = workspace.alloc_tensor(DType::BF16, {w.n, t}, 256);
     LinearEpilogue ep{.bias = bias, .residual = nullptr};
     sm12x_linear(cfg, x, w, logits_tmp, policy, workspace, exec, ep);
+    std::int64_t* partials = nullptr;
+    if (spec.kind == CandidateKind::TopK && w.n > 4096) {
+        const std::size_t chunks = static_cast<std::size_t>((w.n + 2047) / 2048);
+        const std::size_t pbytes = chunks * static_cast<std::size_t>(spec.k) *
+                                   static_cast<std::size_t>(t) * sizeof(std::int64_t);
+        partials = reinterpret_cast<std::int64_t*>(workspace.alloc_bytes(pbytes, 256).data);
+    }
     bf16::launch_bf16_candidates_post(static_cast<const __nv_bfloat16*>(logits_tmp.data),
-                                      static_cast<std::int64_t*>(out_keys.data), w.n, t, spec,
-                                      exec.stream());
+                                      static_cast<std::int64_t*>(out_keys.data), partials, w.n, t,
+                                      spec, exec.stream());
 }
 
 void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const ActivationPacket& x,
@@ -1087,9 +1101,16 @@ void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const Activat
     Tensor logits_tmp    = workspace.alloc_tensor(DType::BF16, {w.n, t}, 256);
     LinearEpilogue ep{.bias = bias, .residual = nullptr};
     sm12x_linear_packet(cfg, x, w, logits_tmp, policy, workspace, exec, ep);
+    std::int64_t* partials = nullptr;
+    if (spec.kind == CandidateKind::TopK && w.n > 4096) {
+        const std::size_t chunks = static_cast<std::size_t>((w.n + 2047) / 2048);
+        const std::size_t pbytes = chunks * static_cast<std::size_t>(spec.k) *
+                                   static_cast<std::size_t>(t) * sizeof(std::int64_t);
+        partials = reinterpret_cast<std::int64_t*>(workspace.alloc_bytes(pbytes, 256).data);
+    }
     bf16::launch_bf16_candidates_post(static_cast<const __nv_bfloat16*>(logits_tmp.data),
-                                      static_cast<std::int64_t*>(out_keys.data), w.n, t, spec,
-                                      exec.stream());
+                                      static_cast<std::int64_t*>(out_keys.data), partials, w.n, t,
+                                      spec, exec.stream());
 }
 
 std::unique_ptr<artifact::WeightStoragePreparer> sm12x_make_weight_preparer() {
@@ -1114,7 +1135,7 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
         .has_workspace = true,
         .allow_split_k = true,
     };
-    const auto heur = common::select_best_generic_kernel(cfg.hw, pool, prob);
+    const auto heur = resolve_route(cfg, LinearOpKind::Linear, qtype, layout, n, tokens, k, eff_pol, false, true);
 
     std::vector<tuning::PoolCandidateInfo> out;
     out.reserve(pool.size());

@@ -59,6 +59,7 @@ enum Bf16KernelId : std::uint32_t {
     kBf16Tma_128x128_K64    = 1050, // WM=64, WN=32, S=3, ZERO SPILL!
     kBf16Tma_256x128_K64    = 1051, // WM=128, WN=32, S=2, ZERO SPILL (98 TFLOP/s on Spark)!
     kBf16Tma_128x256_K64    = 1052, // WM=64, WN=64, S=2, ZERO SPILL (large-T wide winner)!
+    kBf16Tma_192x128_K64    = 1054, // WM=64, WN=32 (12 compute warps), S=2, ZERO SPILL!
     // TMA Register-B All-Compute (high occupancy, ZERO SPILL!)
     kBf16TmaRegB_64x64_K64   = 1061,
     kBf16TmaRegB_64x128_K64  = 1062,
@@ -290,6 +291,12 @@ inline constexpr GemmKernelSpec kSpecTma_128x256_K64{
     .tile = {.m = 128, .n = 256, .k = 64}, .warp = {.m = 64, .n = 64, .k_warps = 1},
     .pipe = {.stages = 2, .min_blocks = 1},
 };
+inline constexpr GemmKernelSpec kSpecTma_192x128_K64{
+    .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::None,
+    .tma_pipe = TmaPipeMode::WarpSpecialized,
+    .tile = {.m = 192, .n = 128, .k = 64}, .warp = {.m = 64, .n = 32, .k_warps = 1},
+    .pipe = {.stages = 2, .min_blocks = 1},
+};
 
 inline constexpr GemmKernelSpec kSpecTmaRegB_64x64_K64{
     .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
@@ -360,7 +367,8 @@ void launch_bf16_swiglu_post(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
                              std::int32_t half_n, std::int32_t tokens, float clamp_limit,
                              cudaStream_t stream);
 void launch_bf16_candidates_post(const __nv_bfloat16* logits, std::int64_t* out_keys,
-                                 std::int32_t rows, std::int32_t tokens, const CandidateSpec& spec,
+                                 std::int64_t* stage1_partials, std::int32_t rows,
+                                 std::int32_t tokens, const CandidateSpec& spec,
                                  cudaStream_t stream);
 
 [[nodiscard]] std::span<const common::KernelDescriptor> default_bf16_descriptors() noexcept;

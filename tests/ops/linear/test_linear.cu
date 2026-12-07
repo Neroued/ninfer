@@ -1223,3 +1223,60 @@ TEST_CASE("Q4_G64_FP16, Q5_G64_FP16, Q6_G64_FP16 independent engines: EVERY pool
         CUDA_CHECK(cudaGraphDestroy(graph));
     }
 }
+
+TEST_CASE("linear_candidates 2-stage parallel TopK (N=8192 > 4096, K=16 and K=64)") {
+    DeviceContext dev(0);
+    auto exec = dev.execution_view();
+    const int n = 8192, k = 128;
+    auto wb = make_test_weight(dev, QType::BF16, n, k, 0x9911ULL, 0.1F, /*host_mirror=*/true);
+    for (int t : {1, 3}) {
+        auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x9922ULL + t);
+        DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
+        CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        Tensor x_t(d_x.span(), DType::BF16, {k, t});
+
+        // Compute exact BF16-rounded logits reference via linear() + host sort
+        auto lin_ws_bytes = linear_workspace_capacity_bytes(
+            QType::BF16, QuantLayout::Contiguous, n, k, ActivationPolicy::A16Only, 1, t);
+        DeviceBuffer d_lws(dev.device_id(), std::max<std::size_t>(lin_ws_bytes, 4096));
+        WorkspaceArena lws(d_lws.span());
+        DeviceBuffer d_logits(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
+        Tensor logits_t(d_logits.span(), DType::BF16, {n, t});
+        linear(x_t, wb.weight, logits_t, ActivationPolicy::A16Only, lws, exec);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        std::vector<__nv_bfloat16> h_logits(static_cast<std::size_t>(n) * t);
+        CUDA_CHECK(cudaMemcpy(h_logits.data(), d_logits.data(), h_logits.size() * 2,
+                              cudaMemcpyDeviceToHost));
+
+        for (int topk : {16, 64}) {
+            CandidateSpec spec{.kind = CandidateKind::TopK, .k = topk};
+            auto ws_bytes = linear_candidates_workspace_capacity_bytes(
+                QType::BF16, QuantLayout::Contiguous, n, k, spec, ActivationPolicy::A16Only, 1, t);
+            DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_bytes, 4096));
+            WorkspaceArena ws(d_ws.span());
+            DeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(topk) * t * sizeof(std::int64_t));
+            Tensor out_t(d_out.span(), DType::I64, {topk, t});
+            linear_candidates(x_t, wb.weight, out_t, spec, ActivationPolicy::A16Only, ws, exec);
+            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            std::vector<std::int64_t> h_out(static_cast<std::size_t>(topk) * t);
+            CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.data(), h_out.size() * sizeof(std::int64_t),
+                                  cudaMemcpyDeviceToHost));
+            for (int ti = 0; ti < t; ++ti) {
+                std::vector<std::uint64_t> ref;
+                ref.reserve(static_cast<std::size_t>(n));
+                for (int r = 0; r < n; ++r) {
+                    const float v = __bfloat162float(h_logits[static_cast<std::size_t>(ti) * n + r]);
+                    std::uint32_t bits = 0;
+                    std::memcpy(&bits, &v, sizeof(bits));
+                    const std::uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+                    ref.push_back((static_cast<std::uint64_t>(ord) << 32) | (0xffffffffu - static_cast<std::uint32_t>(r)));
+                }
+                std::partial_sort(ref.begin(), ref.begin() + topk, ref.end(), std::greater<>{});
+                for (int r = 0; r < topk; ++r) {
+                    CHECK(static_cast<std::uint64_t>(h_out[static_cast<std::size_t>(ti) * topk + r]) == ref[r]);
+                }
+            }
+        }
+    }
+}

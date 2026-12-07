@@ -256,37 +256,28 @@ __device__ __forceinline__ float q4_gemv_dot_byte_sync(Q4GemvTileStorage<Schedul
                                 common::Q4RowSplitStorage::kScaleBytesPerGroup);
         }
 
-        const auto* tile_codes = reinterpret_cast<const std::uint8_t*>(shared_codes);
-#pragma unroll 1
-        for (int local_group = 0; local_group < active_groups; local_group += 2) {
-            const std::uint16_t scale_bits0 = static_cast<std::uint16_t>(
+        const auto* tile_codes       = reinterpret_cast<const std::uint8_t*>(shared_codes);
+        const auto* activation_pairs = reinterpret_cast<const __nv_bfloat162*>(activation);
+        auto step_group = [&](int local_group, float& acc) {
+            const std::uint16_t scale_bits = static_cast<std::uint16_t>(
                 __shfl_sync(common::kFullWarpMask, lane_scale_bits, local_group));
-            const std::uint16_t scale_bits1 = static_cast<std::uint16_t>(
-                __shfl_sync(common::kFullWarpMask, lane_scale_bits, local_group + 1));
-            const float scale0 = __half2float(__ushort_as_half(scale_bits0));
-            const float scale1 = __half2float(__ushort_as_half(scale_bits1));
-
-            const std::uint8_t packed0 =
+            const float scale = __half2float(__ushort_as_half(scale_bits));
+            const std::uint8_t packed =
                 tile_codes[local_group * common::Q4RowSplitStorage::kCodeBytesPerGroup + lane];
-            const std::uint8_t packed1 =
-                tile_codes[(local_group + 1) * common::Q4RowSplitStorage::kCodeBytesPerGroup +
-                           lane];
-            const int q00 = (static_cast<int>(packed0 & 0x0fu) ^ 0x08) - 0x08;
-            const int q01 = (static_cast<int>(packed0 >> 4) ^ 0x08) - 0x08;
-            const int q10 = (static_cast<int>(packed1 & 0x0fu) ^ 0x08) - 0x08;
-            const int q11 = (static_cast<int>(packed1 >> 4) ^ 0x08) - 0x08;
-
-            const int k_begin0 =
+            const int q0      = (static_cast<int>(packed & 0x0fu) ^ 0x08) - 0x08;
+            const int q1      = (static_cast<int>(packed >> 4) ^ 0x08) - 0x08;
+            const int k_begin =
                 (tile_group_begin + local_group) * common::Q4RowSplitStorage::kGroupK + lane * 2;
-            const int k_begin1           = k_begin0 + common::Q4RowSplitStorage::kGroupK;
-            const auto* activation_pairs = reinterpret_cast<const __nv_bfloat162*>(activation);
-            const float2 x0              = __bfloat1622float2(activation_pairs[k_begin0 >> 1]);
-            const float2 x1              = __bfloat1622float2(activation_pairs[k_begin1 >> 1]);
-
-            accumulator0 = fmaf(static_cast<float>(q00) * scale0, x0.x, accumulator0);
-            accumulator0 = fmaf(static_cast<float>(q01) * scale0, x0.y, accumulator0);
-            accumulator1 = fmaf(static_cast<float>(q10) * scale1, x1.x, accumulator1);
-            accumulator1 = fmaf(static_cast<float>(q11) * scale1, x1.y, accumulator1);
+            const float2 x_pair = __bfloat1622float2(activation_pairs[k_begin >> 1]);
+            acc = fmaf(static_cast<float>(q0) * scale, x_pair.x, acc);
+            acc = fmaf(static_cast<float>(q1) * scale, x_pair.y, acc);
+        };
+#pragma unroll
+        for (int local_group = 0; local_group < Schedule::kGroupsPerWarpTile; local_group += 2) {
+            if (local_group < active_groups) {
+                step_group(local_group, accumulator0);
+                step_group(local_group + 1, accumulator1);
+            }
         }
         __syncwarp();
     }

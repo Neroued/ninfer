@@ -86,6 +86,7 @@ constexpr std::array kDefaultMxfp8Descriptors = std::to_array<KernelDescriptor>(
     mk(kMxfp8A8Tma_128x192_K128,    "mxfp8_a8_tma_128x192_k128",   KernelArchetype::TmaMma, ActivationPath::A8, 128, 192, 128, 1, 1, 90112, 1, 128, 97, kMaxT, 0.94, 0.93, 1.3),
     mk(kMxfp8A8Tma_192x128_K128_RG2,"mxfp8_a8_tma_192x128_k128_rg2",KernelArchetype::TmaMma, ActivationPath::A8, 192, 128, 128, 1, 1, 90112, 1, 128, 65, kMaxT, 0.94, 0.94, 1.3),
     mk(kMxfp8A8Tma_192x128_K128_RG8,"mxfp8_a8_tma_192x128_k128_rg8",KernelArchetype::TmaMma, ActivationPath::A8, 192, 128, 128, 1, 1, 90112, 1, 128, 65, kMaxT, 0.94, 0.94, 1.3),
+    mk(kMxfp8A8Tma_192x128_K128_RG4,"mxfp8_a8_tma_192x128_k128_rg4",KernelArchetype::TmaMma, ActivationPath::A8, 192, 128, 128, 1, 1, 90112, 1, 128, 65, kMaxT, 0.94, 0.95, 1.3),
 });
 
 } // namespace

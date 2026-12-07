@@ -690,12 +690,15 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
     float acc[kMmaM][kMmaN][4] = {};
     if (k_count > 0) {
         issue_a(0, k_begin);
+        if (k_count > 1) { issue_a(1, k_begin + 1); }
         issue_b(k_begin);
     }
 
+#pragma unroll 1
     for (int i = 0; i < k_count; ++i) {
         const int stage = i & 1;
-        // Wait for current B tile and load ALL its K-steps into registers!
+        // Wait for current A and B tiles; A(i+1) is already in flight in the alternate stage.
+        common::cta_mbarrier_wait(a_ready + stage, (i >> 1) & 1U);
         common::cta_mbarrier_wait(b_ready, i & 1U);
         unsigned b_regs[kKSteps][kMmaN][2];
 #pragma unroll
@@ -709,16 +712,13 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
                     common::smem_addr(b_smem + lt * BK + bf16_tma128_col<BK>(lt, col)));
             }
         }
+        // Retire every generic-proxy B read before its next async-proxy write.
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncthreads();
 
-        // Immediately overlap next A and next B TMA transfers while we compute current K tile!
-        if (i + 1 < k_count) {
-            issue_a(stage ^ 1, k_begin + i + 1);
-            issue_b(k_begin + i + 1);
-        }
+        // Overlap B(i+1) TMA with the full MMA body for K-tile i.
+        if (i + 1 < k_count) { issue_b(k_begin + i + 1); }
 
-        common::cta_mbarrier_wait(a_ready + stage, (i >> 1) & 1U);
         const auto* as = a_smem + stage * BM * BK;
 #pragma unroll
         for (int ks = 0; ks < kKSteps; ++ks) {
@@ -735,8 +735,10 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
                 }
             }
         }
+        // Retire every generic-proxy A[stage] read before prefetching A(i+2) into this stage.
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncthreads();
+        if (i + 2 < k_count) { issue_a(stage, k_begin + i + 2); }
     }
 
     if (tw.is_split_partial) {

@@ -266,6 +266,11 @@ int main(int argc, char** argv) {
     std::size_t flush_mib = 256;
     std::string csv_out;
     std::string cand_csv_out;
+    std::string op_mode = "linear"; // linear | split | swiglu | candidates
+    std::vector<std::int32_t> segments;
+    std::int32_t topk   = 16;
+    float clamp_limit   = 0.0F;
+    int packet_fanout   = 0; // 0 = off; >=2 = compare raw N*linear vs 1 ActivationPacket + N*linear
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -290,6 +295,11 @@ int main(int argc, char** argv) {
         else if (arg == "--flush-mib") flush_mib = std::stoull(next());
         else if (arg == "--csv-out") csv_out = next();
         else if (arg == "--dump-candidates") cand_csv_out = next();
+        else if (arg == "--op") op_mode = next();
+        else if (arg == "--segments") segments = parse_tokens(next());
+        else if (arg == "--topk") topk = std::stoi(next());
+        else if (arg == "--clamp") clamp_limit = std::stof(next());
+        else if (arg == "--packet-fanout") packet_fanout = std::stoi(next());
         else if (arg == "-h" || arg == "--help") {
             std::printf(
                 "Usage: ninfer_bench_linear --qtype BF16|Q4|Q5|Q6|Q8|FP8|NVFP4|NVFP4_MUL|MXFP8|FP8_BLOCK_FP32\n"
@@ -387,6 +397,145 @@ int main(int argc, char** argv) {
                 "oracle_us", "H/Or%", "heur_kernel / oracle_kernel");
 
     Tensor bias_t(d_bias.span(), DType::BF16, {n});
+
+    if (packet_fanout >= 2) {
+        std::vector<decltype(wb)> weights;
+        weights.reserve(static_cast<std::size_t>(packet_fanout));
+        std::vector<DeviceBuffer> outs;
+        outs.reserve(static_cast<std::size_t>(packet_fanout));
+        std::vector<ActivationConsumerDesc> consumers;
+        consumers.reserve(static_cast<std::size_t>(packet_fanout));
+        for (int fi = 0; fi < packet_fanout; ++fi) {
+            weights.push_back(make_test_weight(dev, qtype, n, k, 9000ULL + fi, 0.05F, false));
+            outs.emplace_back(dev.device_id(), static_cast<std::size_t>(n) * max_t * 2ULL);
+            consumers.push_back(ActivationConsumerDesc{
+                .weight_qtype = qtype, .weight_layout = weights.back().weight.layout,
+                .policy = policy, .k = k, .activation_scale = weights.back().weight.input_scale});
+        }
+        const auto pkt_plan = plan_activation_packet(consumers, min_t, max_t, true);
+        DeviceBuffer d_pkt(dev.device_id(), std::max<std::size_t>(pkt_plan.packet_bytes, 4096));
+        const std::size_t pws_cap = std::max<std::size_t>(
+            std::max(ws_cap, pkt_plan.prepare_scratch_bytes) + 4096ULL, 64ULL << 20);
+        DeviceBuffer d_pws(dev.device_id(), pws_cap);
+        WorkspaceArena pws(d_pws.span());
+
+        std::printf("# PACKET_FANOUT=%d qtype=%s N=%d K=%d packet_bytes=%zu\n",
+                    packet_fanout, qtype_name(qtype), n, k, pkt_plan.packet_bytes);
+        std::printf("%-6s %11s %11s %9s\n", "T", "raw_us", "packet_us", "speedup");
+        for (std::int32_t t : tokens) {
+            Tensor x_t(d_x.span().subspan(0, static_cast<std::size_t>(k) * t * 2ULL), DType::BF16,
+                       {k, t});
+            std::vector<Tensor> out_ts;
+            for (int fi = 0; fi < packet_fanout; ++fi) {
+                out_ts.push_back(Tensor(
+                    outs[fi].span().subspan(0, static_cast<std::size_t>(n) * t * 2ULL),
+                    DType::BF16, {n, t}));
+            }
+            LinearEpilogue ep{};
+            auto raw_st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                     flush_ptr, [&]() {
+                                         for (int fi = 0; fi < packet_fanout; ++fi) {
+                                             pws.reset();
+                                             linear(x_t, weights[fi].weight, out_ts[fi], policy,
+                                                    pws, exec, ep);
+                                         }
+                                     });
+            auto pkt_st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                     flush_ptr, [&]() {
+                                         ActivationPacket pkt{};
+                                         pkt.opaque_storage = d_pkt.span();
+                                         pws.reset();
+                                         prepare_activation_packet(x_t, pkt_plan, pkt, pws, exec);
+                                         for (int fi = 0; fi < packet_fanout; ++fi) {
+                                             pws.reset();
+                                             linear(pkt, weights[fi].weight, out_ts[fi], policy,
+                                                    pws, exec, ep);
+                                         }
+                                     });
+            std::printf("%-6d %11.3f %11.3f %8.3fx\n", t, raw_st.median_us, pkt_st.median_us,
+                        raw_st.median_us / pkt_st.median_us);
+        }
+        return 0;
+    }
+
+    if (op_mode != "linear") {
+        std::size_t derived_ws = ws_cap;
+        if (op_mode == "split") {
+            if (segments.empty()) { segments = {n / 2, n - n / 2}; }
+            derived_ws = linear_split_workspace_capacity_bytes(
+                qtype, wb.weight.layout, segments, k, policy, min_t, max_t, has_bias);
+        } else if (op_mode == "swiglu") {
+            derived_ws = linear_swiglu_workspace_capacity_bytes(
+                qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias);
+        } else if (op_mode == "candidates") {
+            CandidateSpec spec{.kind = CandidateKind::TopK, .k = topk};
+            derived_ws = linear_candidates_workspace_capacity_bytes(
+                qtype, wb.weight.layout, n, k, spec, policy, min_t, max_t, has_bias);
+        } else {
+            throw std::invalid_argument("unknown --op: " + op_mode);
+        }
+        DeviceBuffer d_dws(dev.device_id(), std::max<std::size_t>(derived_ws, 4096));
+        WorkspaceArena dws(d_dws.span());
+        DeviceBuffer d_keys(dev.device_id(),
+                            static_cast<std::size_t>(std::max<std::int32_t>(topk, 2)) * max_t *
+                                sizeof(std::int64_t));
+        std::vector<DeviceBuffer> seg_bufs;
+        if (op_mode == "split") {
+            for (std::int32_t sr : segments) {
+                seg_bufs.emplace_back(dev.device_id(), static_cast<std::size_t>(sr) * max_t * 2ULL);
+            }
+        }
+        std::printf("# OP=%s qtype=%s N=%d K=%d bias=%d clamp=%.2f topk=%d\n", op_mode.c_str(),
+                    qtype_name(qtype), n, k, has_bias ? 1 : 0, clamp_limit, topk);
+        std::printf("%-6s %10s %10s %10s\n", "T", "median_us", "min_us", "p95_us");
+        for (std::int32_t t : tokens) {
+            Tensor x_t(d_x.span().subspan(0, static_cast<std::size_t>(k) * t * 2ULL), DType::BF16,
+                       {k, t});
+            const Tensor* bptr = has_bias ? &bias_t : nullptr;
+            TimingStats st{};
+            if (op_mode == "split") {
+                std::vector<SplitOutputSlice> slices;
+                for (std::size_t si = 0; si < segments.size(); ++si) {
+                    Tensor st_t(seg_bufs[si].span().subspan(
+                                    0, static_cast<std::size_t>(segments[si]) * t * 2ULL),
+                                DType::BF16, {segments[si], t});
+                    slices.push_back(SplitOutputSlice{st_t, 0, segments[si]});
+                }
+                st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes, flush_ptr,
+                                [&]() {
+                                    dws.reset();
+                                    linear_split(x_t, wb.weight, slices, policy, dws, exec, bptr);
+                                });
+            } else if (op_mode == "swiglu") {
+                Tensor out_t(d_out.span().subspan(0, static_cast<std::size_t>(n / 2) * t * 2ULL),
+                             DType::BF16, {n / 2, t});
+                st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes, flush_ptr,
+                                [&]() {
+                                    dws.reset();
+                                    linear_swiglu(x_t, wb.weight, out_t, policy, dws, exec, bptr,
+                                                  clamp_limit);
+                                });
+            } else {
+                CandidateSpec spec{.kind = CandidateKind::TopK, .k = topk};
+                Tensor keys_t(d_keys.span().subspan(
+                                  0, static_cast<std::size_t>(topk) * t * sizeof(std::int64_t)),
+                              DType::I64, {topk, t});
+                st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes, flush_ptr,
+                                [&]() {
+                                    dws.reset();
+                                    linear_candidates(x_t, wb.weight, keys_t, spec, policy, dws,
+                                                      exec, bptr);
+                                });
+            }
+            std::printf("%-6d %10.3f %10.3f %10.3f\n", t, st.median_us, st.min_us, st.p95_us);
+            if (csv.is_open()) {
+                csv << qtype_name(qtype) << "," << n << "," << k << "," << t << "," << st.median_us
+                    << "," << st.min_us << "," << st.p95_us << ",0,0,-1," << st.median_us
+                    << ",-," << op_mode << ",100\n";
+            }
+        }
+        return 0;
+    }
 
     for (std::int32_t t : tokens) {
         Tensor x_t(d_x.span().subspan(0, static_cast<std::size_t>(k) * t * 2ULL), DType::BF16,

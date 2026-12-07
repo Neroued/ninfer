@@ -50,13 +50,17 @@ struct TargetLinearConfig {
 lookup_tier2_route(std::span<const Tier2RouteEntry> routes, LinearOpKind op, QType qtype,
                    ActivationPolicy policy, std::int32_t m, std::int32_t k,
                    std::int32_t tokens) noexcept {
+    const Tier2RouteEntry* fallback = nullptr;
     for (const auto& r : routes) {
-        if (r.op == op && r.qtype == qtype && r.policy == policy && r.m == m && r.k == k &&
+        if (r.qtype == qtype && r.policy == policy && r.m == m && r.k == k &&
             tokens >= r.min_tokens && tokens <= r.max_tokens) {
-            return &r;
+            if (r.op == op) { return &r; }
+            if (op == LinearOpKind::Split && r.op == LinearOpKind::Linear && !fallback) {
+                fallback = &r;
+            }
         }
     }
-    return nullptr;
+    return fallback;
 }
 
 } // namespace ninfer::ops::sm12x

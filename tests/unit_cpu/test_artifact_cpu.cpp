@@ -1,0 +1,242 @@
+#include <doctest.h>
+
+#include "ninfer/artifact/backing.h"
+#include "ninfer/artifact/binder.h"
+#include "ninfer/artifact/materializer.h"
+#include "ninfer/artifact/reader.h"
+#include "ninfer/artifact/sharding_adapter.h"
+#include "ninfer/artifact/views.h"
+#include "ninfer/hash.h"
+#include "ninfer/model/sharding.h"
+#include "ninfer/model/topology.h"
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+void write_u64_le(std::byte* dst, std::uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) {
+        dst[i] = static_cast<std::byte>((v >> (8 * i)) & 0xffu);
+    }
+}
+
+struct SyntheticArtifact {
+    std::filesystem::path dir;
+    std::filesystem::path entry;
+    std::vector<std::uint16_t> w_dense;   // [8, 16] BF16
+    std::vector<std::uint16_t> w_experts; // [4, 4, 16] BF16
+    std::vector<std::byte> w_ix30;        // [2, 32, 512] FP4_E2M1_G256_FP32 Ix30KMajorPack32
+    std::vector<std::byte> res_bytes;
+
+    SyntheticArtifact() {
+        dir = std::filesystem::temp_directory_path() /
+              ("ninfer_artifact_test_" + std::to_string(static_cast<long>(::getpid())));
+        std::filesystem::create_directories(dir);
+        entry = dir / "model.ninfer";
+
+        w_dense.resize(8 * 16);
+        for (std::size_t i = 0; i < w_dense.size(); ++i) {
+            w_dense[i] = static_cast<std::uint16_t>(0x3f80u + (i & 0x7fu));
+        }
+        w_experts.resize(4 * 4 * 16);
+        for (std::size_t i = 0; i < w_experts.size(); ++i) {
+            w_experts[i] = static_cast<std::uint16_t>(0x4000u + (i & 0x1ffu));
+        }
+
+        const std::array<std::uint64_t, 3> ix30_shape{2, 32, 512};
+        const auto ix30_geom = ninfer::weight_geometry(ninfer::QType::FP4_E2M1_G256_FP32,
+                                                       ninfer::QuantLayout::Ix30KMajorPack32,
+                                                       ix30_shape);
+        w_ix30.resize(static_cast<std::size_t>(ix30_geom.bytes));
+        for (std::size_t i = 0; i < w_ix30.size(); ++i) {
+            w_ix30[i] = static_cast<std::byte>((i * 29u + 7u) & 0xffu);
+        }
+
+        res_bytes = {std::byte{'H'}, std::byte{'E'}, std::byte{'L'}, std::byte{'L'},
+                     std::byte{'O'}};
+
+        const std::uint64_t off0 = 0;
+        const std::uint64_t sz0  = w_dense.size() * sizeof(std::uint16_t);
+        const std::uint64_t off1 = ninfer::artifact::align_up(off0 + sz0, 256, "off1");
+        const std::uint64_t sz1  = w_experts.size() * sizeof(std::uint16_t);
+        const std::uint64_t off2 = ninfer::artifact::align_up(off1 + sz1, 256, "off2");
+        const std::uint64_t sz2  = w_ix30.size();
+        const std::uint64_t off3 = ninfer::artifact::align_up(off2 + sz2, 256, "off3");
+        const std::uint64_t sz3  = res_bytes.size();
+        const std::uint64_t payload_total = ninfer::artifact::align_up(off3 + sz3, 4096, "total");
+
+        std::string json = "{";
+        json += R"("files":[{"path":null,"payload_bytes":)" + std::to_string(payload_total) + "}],";
+        json += R"("objects":[)";
+        json += R"({"id":"w/dense","kind":"tensor","shape":[8,16],"format":"bf16","layout":"contiguous_le_v1","offset":)" +
+                std::to_string(off0) + R"(,"bytes":)" + std::to_string(sz0) + "},";
+        json += R"({"id":"w/experts","kind":"tensor","shape":[4,4,16],"format":"bf16","layout":"contiguous_le_v1","offset":)" +
+                std::to_string(off1) + R"(,"bytes":)" + std::to_string(sz1) + "},";
+        json += R"({"id":"w/ix30","kind":"tensor","shape":[2,32,512],"format":"fp4_e2m1_g256_fp32","layout":"ix30_kmajor_pack32_v1","offset":)" +
+                std::to_string(off2) + R"(,"bytes":)" + std::to_string(sz2) + "},";
+        json += R"({"id":"res/tok","kind":"resource","encoding":"raw_bytes_v1","offset":)" +
+                std::to_string(off3) + R"(,"bytes":)" + std::to_string(sz3) + "}";
+        json += "],";
+        json += R"("components":{"text":{"config":{"arch":"synthetic","hidden":16},"resources":{"tokenizer":"res/tok"}}},)";
+        json += R"("bindings":{"dense":{"object":"w/dense"},"experts":{"object":"w/experts"},"ix30_experts":{"object":"w/ix30"}},)";
+        json += R"("uses":[],)";
+        json += R"("metadata":{"name":"synthetic-test"})";
+        json += "}";
+
+        std::array<std::byte, 32> header{};
+        std::copy(ninfer::artifact::kEntryMagic.begin(), ninfer::artifact::kEntryMagic.end(),
+                  header.begin());
+        write_u64_le(header.data() + 8, json.size());
+        for (std::size_t i = 0; i < 16; ++i) {
+            header[16 + i] = static_cast<std::byte>(0xa0u + i);
+        }
+
+        const auto payload_start =
+            ninfer::artifact::align_up(32 + json.size(), ninfer::artifact::kPayloadAlignment, "ps");
+        std::vector<std::byte> file_buf(static_cast<std::size_t>(payload_start + payload_total),
+                                        std::byte{0});
+        std::memcpy(file_buf.data(), header.data(), header.size());
+        std::memcpy(file_buf.data() + 32, json.data(), json.size());
+        std::memcpy(file_buf.data() + payload_start + off0, w_dense.data(), sz0);
+        std::memcpy(file_buf.data() + payload_start + off1, w_experts.data(), sz1);
+        std::memcpy(file_buf.data() + payload_start + off2, w_ix30.data(), sz2);
+        std::memcpy(file_buf.data() + payload_start + off3, res_bytes.data(), sz3);
+
+        std::ofstream ofs(entry, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(file_buf.data()),
+                  static_cast<std::streamsize>(file_buf.size()));
+    }
+
+    ~SyntheticArtifact() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+} // namespace
+
+TEST_CASE("Artifact v3 JSON duplicate rejection and Reader/Binder/Materializer CPU roundtrip") {
+    CHECK_THROWS_AS((void)ninfer::artifact::parse_json(R"({"a":1,"a":2})", "dup"),
+                    ninfer::artifact::ArtifactError);
+
+    SyntheticArtifact art;
+    ninfer::artifact::Reader reader(art.entry);
+    CHECK(reader.directory().metadata.at("name").as_string() == "synthetic-test");
+    CHECK(reader.directory().component("text").config.at("hidden").as_u64() == 16);
+
+    ninfer::artifact::Binder binder(reader);
+    auto tok_handle = binder.resource("text", "tokenizer");
+    auto tok_bytes  = binder.resource_bytes(tok_handle);
+    CHECK(tok_bytes.size() == 5);
+    CHECK(std::memcmp(tok_bytes.data(), "HELLO", 5) == 0);
+
+    auto p_dense  = binder.parameter("dense", {8, 16}, ninfer::QType::BF16);
+    auto prepared = std::move(binder).finish();
+
+    std::array<ninfer::artifact::PlacementRequest, 1> reqs{
+        ninfer::artifact::PlacementRequest{p_dense.binding.parts[0].object,
+                                           ninfer::MemoryKind::Cpu, -1}};
+    auto plan_buf = ninfer::artifact::plan_materialization(reader, reqs, std::move(prepared));
+    ninfer::artifact::MaterializeOptions opts_buf;
+    opts_buf.read_mode_override = ninfer::io::ReadMode::Buffered;
+    auto mat_buf = ninfer::artifact::materialize(reader, std::move(plan_buf), nullptr, opts_buf);
+    CHECK(mat_buf.stats().read_mode == ninfer::io::ReadMode::Buffered);
+
+    auto plan_dir = ninfer::artifact::plan_materialization(reader, reqs);
+    ninfer::artifact::MaterializeOptions opts_dir;
+    opts_dir.read_mode_override = ninfer::io::ReadMode::Direct;
+    auto mat_dir = ninfer::artifact::materialize(reader, std::move(plan_dir), nullptr, opts_dir);
+    CHECK(mat_dir.stats().read_mode == ninfer::io::ReadMode::Direct);
+
+    const auto& h_buf   = mat_buf.host_parent(p_dense.binding.parts[0].object);
+    const auto& h_dir   = mat_dir.host_parent(p_dense.binding.parts[0].object);
+    const auto hash_ref = ninfer::hash128(std::as_bytes(std::span(art.w_dense)));
+    const auto hash_buf = ninfer::hash128({h_buf.data, static_cast<std::size_t>(h_buf.geometry.bytes)});
+    const auto hash_dir = ninfer::hash128({h_dir.data, static_cast<std::size_t>(h_dir.geometry.bytes)});
+    CHECK(hash_buf == hash_ref);
+    CHECK(hash_dir == hash_ref);
+
+    auto view = ninfer::artifact::bind_view(p_dense, mat_buf, ninfer::MemoryKind::Cpu, -1);
+    CHECK(view.shape == std::vector<std::uint64_t>{8, 16});
+    CHECK(mat_buf.host_bytes(tok_handle).size() == 5);
+}
+
+TEST_CASE("ShardingAdapter compiles RowSharded, ColSharded, Expert, Ix30, and Omitted zero-IO") {
+    SyntheticArtifact art;
+    ninfer::artifact::Reader reader(art.entry);
+
+    ninfer::model::ParallelConfig pcfg;
+    pcfg.dp_size      = 2;
+    pcfg.tp_size      = 2;
+    pcfg.pp_size      = 2;
+    pcfg.ep_size      = 4;
+    pcfg.stage_layers = {{0, 1}, {1, 2}};
+    const auto topo   = ninfer::model::build_topology(pcfg);
+
+    ninfer::model::ShardingRule r_row;
+    r_row.kind = ninfer::model::ShardingKind::RowSharded;
+
+    ninfer::model::ShardingRule r_expert;
+    r_expert.kind        = ninfer::model::ShardingKind::ExpertSharded;
+    r_expert.num_experts = 4;
+
+    ninfer::model::ShardingRule r_omitted;
+    r_omitted.kind       = ninfer::model::ShardingKind::StageOwned;
+    r_omitted.stage_role = ninfer::model::StageRole::Layer;
+    r_omitted.layer_idx  = 1;
+
+    ninfer::model::ShardingRule r_ix30;
+    r_ix30.kind              = ninfer::model::ShardingKind::ExpertSharded;
+    r_ix30.num_experts       = 2;
+    r_ix30.expert_inner_kind = ninfer::model::ShardingKind::ColSharded;
+    r_ix30.expert_inner_axis = ninfer::model::ParallelAxis::Tp;
+
+    std::vector<ninfer::model::WeightParamSpec> specs = {
+        {0, "dense", {8, 16}, r_row},
+        {1, "experts", {4, 4, 16}, r_expert},
+        {2, "nonexistent_stage1_param", {8, 16}, r_omitted},
+        {3, "ix30_experts", {2, 32, 512}, r_ix30},
+    };
+
+    const auto rank0_plan = ninfer::model::plan_rank_weights(specs, topo, 0);
+    CHECK(rank0_plan.omitted_count == 1);
+
+    auto built = ninfer::artifact::build_rank_tensor_requests(reader, rank0_plan,
+                                                              ninfer::MemoryKind::Cpu, -1);
+    CHECK(built.omitted_count == 1);
+    CHECK(built.requests.size() == 3);
+    CHECK_FALSE(built.assignment_request_index[2].has_value());
+
+    auto mat_plan       = ninfer::artifact::plan_materialization(reader, built.requests);
+    const auto dense_id = mat_plan.requests.at(0);
+    const auto ix30_id  = mat_plan.requests.at(2);
+    auto mat            = ninfer::artifact::materialize(reader, std::move(mat_plan));
+
+    const auto& dense_p = mat.parent(dense_id, ninfer::MemoryKind::Cpu, -1);
+    CHECK(dense_p.geometry.shape == std::vector<std::uint64_t>{4, 16});
+    CHECK(std::memcmp(dense_p.data, art.w_dense.data(), 4 * 16 * sizeof(std::uint16_t)) == 0);
+
+    const auto& ix30_p = mat.parent(ix30_id, ninfer::MemoryKind::Cpu, -1);
+    CHECK(ix30_p.geometry.shape == std::vector<std::uint64_t>{1, 32, 256});
+
+    // Verify all-Omitted plan performs literally 0 payload reads!
+    std::vector<ninfer::model::WeightParamSpec> only_omitted = {
+        {0, "nonexistent_stage1_param", {8, 16}, r_omitted},
+    };
+    const auto omitted_plan = ninfer::model::plan_rank_weights(only_omitted, topo, 0);
+    auto omitted_req        = ninfer::artifact::build_rank_tensor_requests(reader, omitted_plan,
+                                                                           ninfer::MemoryKind::Cpu, -1);
+    CHECK(omitted_req.requests.empty());
+    CHECK(omitted_req.omitted_count == 1);
+    auto mp0 = ninfer::artifact::plan_materialization(reader, omitted_req.requests);
+    auto m0  = ninfer::artifact::materialize(reader, std::move(mp0));
+    CHECK(m0.stats().read_bytes == 0);
+    CHECK(m0.stats().host_capacity_bytes == 0);
+    CHECK(m0.stats().device_capacity_bytes == 0);
+}

@@ -1,0 +1,781 @@
+#include "ninfer/artifact/materializer.h"
+#include "ninfer/artifact/csf_selection.h"
+#include "ninfer/artifact/framing.h"
+#include "ninfer/artifact/reader.h"
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/cpu_topology.h"
+#include "ninfer/core/transfer.h"
+
+#if NINFER_HAS_GPU
+#include "ninfer/core/device.h"
+#endif
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <tuple>
+#include <utility>
+
+namespace ninfer::artifact {
+
+struct MaterializedArtifact::DeviceState {
+#if NINFER_HAS_GPU
+    HostRegistration host_registration;
+    DeviceBuffer device_storage;
+#endif
+};
+
+namespace {
+
+constexpr std::size_t kReadBlockBytes   = 64ULL * 1024 * 1024;
+constexpr std::size_t kMaximumSlotCount = 4;
+
+void populate_host_pages(MemorySpan storage) {
+    if (storage.bytes < kReadBlockBytes) { return; }
+    const CpuTopology topology;
+    const auto worker_order = cpu_worker_order(topology.info());
+    const auto workers      = static_cast<std::uint32_t>(std::min<std::size_t>(16, worker_order.size()));
+    if (workers <= 1) {
+        const auto count = (storage.bytes + kPayloadAlignment - 1) / kPayloadAlignment;
+        for (std::size_t page = 0; page < count; ++page) {
+            storage.data[page * kPayloadAlignment] = std::byte{};
+        }
+        return;
+    }
+    const auto plan  = plan_cpu_team(topology.info(), workers);
+    const auto count = (storage.bytes + kPayloadAlignment - 1) / kPayloadAlignment;
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (std::uint32_t rank = 0; rank < workers; ++rank) {
+        threads.emplace_back([&, rank]() {
+            try {
+                bind_current_thread(topology, std::span(&plan.worker_cpus[rank], 1));
+            } catch (...) {}
+            const auto width = count / workers;
+            const auto tail  = count % workers;
+            const auto begin = rank * width + std::min<std::size_t>(rank, tail);
+            const auto end   = begin + width + (rank < tail ? 1u : 0u);
+            for (auto page = begin; page < end; ++page) {
+                storage.data[page * kPayloadAlignment] = std::byte{};
+            }
+        });
+    }
+    for (auto& t : threads) {
+        if (t.joinable()) { t.join(); }
+    }
+}
+
+class Slot {
+public:
+    static std::size_t allocation_bytes(std::size_t bytes, std::size_t alignment, bool use_gpu) {
+        return use_gpu ? checked_add(bytes, alignment - 1, "aligned weight staging") : bytes;
+    }
+
+    Slot(std::size_t bytes, std::size_t alignment, bool use_gpu,
+         [[maybe_unused]] const ExecutionView* execution)
+        : bytes_(bytes) {
+#if NINFER_HAS_GPU
+        if (use_gpu) {
+            pinned_            = PinnedHostBuffer(allocation_bytes(bytes, alignment, true));
+            const auto address = reinterpret_cast<std::uintptr_t>(pinned_.data());
+            const auto padding = (alignment - address % alignment) % alignment;
+            data_              = pinned_.data() + padding;
+            pinned_backing_    = true;
+            DeviceScope scope(execution->device_id());
+            const auto err = cudaEventCreateWithFlags(&event_, cudaEventDisableTiming);
+            if (err != cudaSuccess) {
+                throw ArtifactError(std::string("create weight staging event: ") +
+                                    cudaGetErrorString(err));
+            }
+            return;
+        }
+#else
+        (void)use_gpu;
+#endif
+        host_ = HostBuffer(bytes, alignment);
+        data_ = host_.data();
+    }
+
+    ~Slot() {
+#if NINFER_HAS_GPU
+        if (pending_ && event_) { (void)cudaEventSynchronize(event_); }
+        if (event_) { (void)cudaEventDestroy(event_); }
+#endif
+    }
+
+    void wait() {
+#if NINFER_HAS_GPU
+        if (pending_ && event_) {
+            const auto err = cudaEventSynchronize(event_);
+            if (err != cudaSuccess) {
+                throw ArtifactError(std::string("wait for weight staging transfer: ") +
+                                    cudaGetErrorString(err));
+            }
+            pending_ = false;
+        }
+#endif
+    }
+
+    void record([[maybe_unused]] const ExecutionView& execution) {
+#if NINFER_HAS_GPU
+        const auto err = cudaEventRecord(event_, execution.stream());
+        if (err != cudaSuccess) {
+            throw ArtifactError(std::string("record weight staging completion: ") +
+                                cudaGetErrorString(err));
+        }
+        pending_ = true;
+#endif
+    }
+
+    [[nodiscard]] std::byte* data() const noexcept { return data_; }
+    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+    [[nodiscard]] MemoryKind memory_kind() const noexcept {
+        return pinned_backing_ ? MemoryKind::HostPinned : MemoryKind::Cpu;
+    }
+
+private:
+    HostBuffer host_;
+#if NINFER_HAS_GPU
+    PinnedHostBuffer pinned_;
+    cudaEvent_t event_ = nullptr;
+    bool pending_      = false;
+#endif
+    std::byte* data_     = nullptr;
+    std::size_t bytes_   = 0;
+    bool pinned_backing_ = false;
+};
+
+#if NINFER_HAS_GPU
+struct TransferCompletion {
+    cudaStream_t stream = nullptr;
+    bool pending        = false;
+
+    ~TransferCompletion() {
+        if (pending && stream) { (void)cudaStreamSynchronize(stream); }
+    }
+
+    void finish() {
+        if (!pending || !stream) { return; }
+        const auto err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) {
+            throw ArtifactError(std::string("complete weight upload: ") + cudaGetErrorString(err));
+        }
+        pending = false;
+    }
+};
+#endif
+
+struct CopyRange {
+    std::size_t file                  = 0;
+    std::uint64_t begin               = 0;
+    std::uint64_t end                 = 0;
+    std::byte* host                   = nullptr;
+    std::byte* device                 = nullptr;
+    std::uint64_t object_offset       = 0;
+    std::uint64_t matrix_scale_offset = 0;
+    std::span<std::byte> matrix_scales;
+    std::uint64_t pattern_offset     = 0;
+    std::uint64_t row_bytes          = 0;
+    std::uint64_t rows               = 1;
+    std::uint64_t source_stride      = 0;
+    std::uint64_t destination_stride = 0;
+};
+
+struct ReadSpan {
+    std::size_t file = 0;
+    io::DirectReadWindow window{};
+    std::byte* host_destination = nullptr;
+
+    std::size_t block_bytes(io::FileView source) const {
+        const auto alignment = host_destination
+                                   ? std::max(source.offset_alignment, source.memory_alignment)
+                                   : source.offset_alignment;
+        return std::min(window.bytes, static_cast<std::size_t>(align_up(kReadBlockBytes, alignment,
+                                                                        "weight read block")));
+    }
+};
+
+std::vector<ReadSpan> plan_reads(std::span<const CopyRange> ranges,
+                                 std::span<const io::FileView> files) {
+    std::vector<ReadSpan> spans;
+    bool overlaps          = false;
+    std::uint64_t furthest = 0;
+    for (std::size_t i = 0; i < ranges.size(); ++i) {
+        const auto& range = ranges[i];
+        if (!i || ranges[i - 1].file != range.file) { furthest = 0; }
+        overlaps |= range.begin < furthest;
+        furthest = std::max(furthest, range.end);
+        const auto window =
+            io::read_window(files[range.file], range.begin, range.end - range.begin);
+        if (spans.empty() || spans.back().file != range.file ||
+            window.offset > spans.back().window.offset + spans.back().window.bytes) {
+            spans.push_back({range.file, window, nullptr});
+        } else {
+            auto& previous   = spans.back().window;
+            const auto begin = previous.offset + previous.prefix;
+            const auto end   = std::max(previous.offset + previous.required, range.end);
+            previous         = io::read_window(files[range.file], begin, end - begin);
+        }
+    }
+    if (overlaps) { return spans; }
+    std::vector<ReadSpan> reads;
+    std::size_t next_range = 0;
+    for (const auto& span : spans) {
+        const auto file         = files[span.file];
+        const auto required_end = span.window.offset + span.window.required;
+        auto cursor             = span.window.offset;
+        while (next_range < ranges.size() && ranges[next_range].file == span.file &&
+               ranges[next_range].begin < required_end) {
+            const auto& range = ranges[next_range++];
+            if (!range.host || range.device || range.rows != 1) { continue; }
+            auto begin     = align_up(range.begin, file.offset_alignment, "Host read range");
+            const auto end = range.end / file.offset_alignment * file.offset_alignment;
+            if (begin >= end) { continue; }
+            auto* destination  = range.host + range.pattern_offset + begin - range.begin;
+            const auto address = reinterpret_cast<std::uintptr_t>(destination);
+            const auto padding =
+                (file.memory_alignment - address % file.memory_alignment) % file.memory_alignment;
+            if (padding % file.offset_alignment || padding >= end - begin) { continue; }
+            begin += padding;
+            destination += padding;
+            if (cursor < begin) {
+                reads.push_back({span.file, io::read_window(file, cursor, begin - cursor), nullptr});
+            }
+            reads.push_back(
+                {span.file, io::read_window(file, begin, end - begin), destination});
+            cursor = end;
+        }
+        if (cursor < required_end) {
+            reads.push_back(
+                {span.file, io::read_window(file, cursor, required_end - cursor), nullptr});
+        }
+    }
+    return reads;
+}
+
+void validate_matrix_scales(std::span<float> values, const std::string& name) {
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const auto* word = reinterpret_cast<const std::byte*>(values.data() + i);
+        values[i]        = std::bit_cast<float>(read_u32_le(word));
+        if (!std::isfinite(values[i]) || values[i] <= 0.0f) {
+            throw ArtifactError(name + ": invalid weight matrix scale");
+        }
+    }
+}
+
+} // namespace
+
+io::ReadMode resolve_weight_read_mode(std::uint64_t file_bytes,
+                                      std::optional<io::ReadMode> override_mode) {
+    if (override_mode) { return *override_mode; }
+    const auto* value           = std::getenv("NINFER_WEIGHT_IO");
+    const std::string_view mode = value ? value : "auto";
+    if (mode == "buffered") { return io::ReadMode::Buffered; }
+    if (mode == "direct") { return io::ReadMode::Direct; }
+    if (mode != "auto") {
+        throw ArtifactError("NINFER_WEIGHT_IO must be auto, buffered, or direct");
+    }
+    return io::page_cache_can_fit(file_bytes) ? io::ReadMode::Buffered : io::ReadMode::Direct;
+}
+
+MaterializedArtifact::MaterializedArtifact()
+    : device_state_(std::make_unique<DeviceState>()) {}
+
+MaterializedArtifact::~MaterializedArtifact() {
+    // Destroy host registration before host_storage_ is freed.
+    device_state_.reset();
+}
+
+MaterializedArtifact::MaterializedArtifact(MaterializedArtifact&&) noexcept = default;
+
+MaterializedArtifact& MaterializedArtifact::operator=(MaterializedArtifact&& other) noexcept {
+    if (this != &other) {
+        device_state_.reset();
+        resources_.clear();
+        tensors_.clear();
+        host_storage_   = std::move(other.host_storage_);
+        device_state_   = std::move(other.device_state_);
+        resources_      = std::move(other.resources_);
+        tensors_        = std::move(other.tensors_);
+        object_storage_ = std::move(other.object_storage_);
+        stats_          = other.stats_;
+    }
+    return *this;
+}
+
+MappedHostView MaterializedArtifact::host_transfer_view(ObjectHandle handle) const {
+#if NINFER_HAS_GPU
+    const auto& parent    = host_parent(handle);
+    const auto registered = device_state_ ? device_state_->host_registration.view() : MappedHostView{};
+    if (!registered.host.bytes) { return {}; }
+    const auto offset = static_cast<std::size_t>(parent.data - registered.host.data);
+    if (offset >= registered.host.bytes) { return {}; }
+    return registered.subspan(offset, static_cast<std::size_t>(parent.geometry.bytes));
+#else
+    (void)handle;
+    return {};
+#endif
+}
+
+const WeightParent& MaterializedArtifact::device_parent(ObjectHandle handle) const {
+    if (!has_device(handle)) { throw ArtifactError("object has no device weight backing"); }
+    return *tensors_[object_storage_[handle.index]->index].device;
+}
+
+const WeightParent& MaterializedArtifact::parent(StorageId id, MemoryKind memory_kind,
+                                                 std::int32_t device_id) const {
+    const auto& tensor = tensors_.at(id.index);
+    const auto& value  = (memory_kind == MemoryKind::Cpu) ? tensor.host : tensor.device;
+    if (!value || value->memory_kind != memory_kind || value->device_id != device_id) {
+        throw ArtifactError("tensor has no backing on requested memory location");
+    }
+    return *value;
+}
+
+const WeightParent& MaterializedArtifact::host_parent(ObjectHandle handle) const {
+    if (handle.index >= object_storage_.size() || !object_storage_[handle.index]) {
+        throw ArtifactError("object has no Host weight backing");
+    }
+    return parent(*object_storage_[handle.index], MemoryKind::Cpu, -1);
+}
+
+std::span<const std::byte> MaterializedArtifact::host_bytes(ObjectHandle handle) const {
+    if (handle.index >= resources_.size()) { throw ArtifactError("object has no Host backing"); }
+    const auto& bytes = resources_[handle.index];
+    if (object_storage_[handle.index]) {
+        const auto& tensor = tensors_[object_storage_[handle.index]->index];
+        if (tensor.host) {
+            return {tensor.host->data, static_cast<std::size_t>(tensor.host->geometry.bytes)};
+        }
+    }
+    if (!bytes.empty()) { return bytes; }
+    throw ArtifactError("object has no retained Host bytes");
+}
+
+bool MaterializedArtifact::has_device(ObjectHandle handle) const noexcept {
+    return handle.index < object_storage_.size() && object_storage_[handle.index] &&
+           tensors_[object_storage_[handle.index]->index].device.has_value();
+}
+
+MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& plan,
+                                 const ExecutionView* execution,
+                                 const MaterializeOptions& options) {
+    if (plan.source != &reader || plan.object_count != reader.directory().objects.size()) {
+        throw ArtifactError("materialization plan belongs to another load session");
+    }
+    const bool use_gpu = !plan.device_objects.empty();
+#if !NINFER_HAS_GPU
+    if (use_gpu || plan.registered_host_bytes != 0) {
+        throw ArtifactError("GPU weight materialization is unavailable in cpu-only builds");
+    }
+#else
+    if (plan.registered_host_bytes != 0 && execution == nullptr) {
+        throw ArtifactError("registered Host weights require an ExecutionView");
+    }
+    if (use_gpu && (execution == nullptr || execution->device_id() != plan.device_id)) {
+        throw ArtifactError("device materialization requires its GPU ExecutionView");
+    }
+    std::optional<DeviceScope> device_scope;
+    if (use_gpu) { device_scope.emplace(plan.device_id); }
+#endif
+
+    std::uint64_t total = 0;
+    for (const auto* placements :
+         {&plan.device_objects, &plan.ordinary_host_objects, &plan.registered_host_objects}) {
+        for (const auto& placement : *placements) {
+            const auto& tensor = plan.tensors.at(placement.storage.index);
+            for (const auto& copy : tensor.copies) {
+                total = checked_add(total, checked_mul(copy.bytes, copy.count, "copy payload"),
+                                    "materialized payload bytes");
+            }
+            if (!tensor.csf_slices.empty()) {
+                total = checked_add(total, csf_repack_bytes(tensor.geometry), "CSF payload bytes");
+            }
+        }
+    }
+
+    MaterializedArtifact out;
+    out.resources_.resize(plan.object_count);
+    out.tensors_.resize(plan.tensors.size());
+    out.object_storage_   = plan.objects;
+    out.stats_.file_bytes = reader.file_bytes();
+    out.stats_.read_bytes = checked_add(plan.resources.read_bytes, plan.preparation_read_bytes,
+                                        "prepared payload reads");
+    out.stats_.owned_value_bytes     = plan.resources.owned_value_bytes;
+    out.stats_.device_capacity_bytes = plan.device_capacity_bytes;
+    out.stats_.host_capacity_bytes   = plan.host_capacity_bytes;
+    out.stats_.device_object_count   = plan.device_objects.size();
+    out.stats_.host_object_count     = plan.ordinary_host_objects.size() +
+                                   plan.registered_host_objects.size() +
+                                   plan.resources.objects.size();
+
+    out.host_storage_ = HostBuffer(plan.host_capacity_bytes, plan.host_alignment);
+#if NINFER_HAS_GPU
+    if (use_gpu) {
+        out.device_state_->device_storage = DeviceBuffer(plan.device_id, plan.device_capacity_bytes);
+    }
+#endif
+    populate_host_pages(out.host_storage_.span());
+#if NINFER_HAS_GPU
+    if (plan.registered_host_bytes != 0) {
+        const auto reg_start = std::chrono::steady_clock::now();
+        out.device_state_->host_registration = HostRegistration(
+            out.host_storage_.span().subspan(0, plan.registered_host_bytes), execution->device_id());
+        out.stats_.registered_host_bytes = plan.registered_host_bytes;
+        out.stats_.host_registration_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_start).count();
+    }
+#endif
+
+    for (auto& resource : plan.resources.objects) {
+        reader.validate_object(resource.object);
+        const auto& object = reader.directory().object(resource.object);
+        auto& storage      = out.resources_.at(resource.object.index);
+        if (std::holds_alternative<TensorObject>(object) || !storage.empty() ||
+            resource.data.size() != object_bytes(object)) {
+            throw ArtifactError("invalid prepared resource");
+        }
+        out.stats_.retained_host_bytes += resource.data.size();
+        storage = std::move(resource.data);
+    }
+
+    const auto place = [&](const std::vector<TensorPlacement>& placements, MemorySpan backing,
+                           bool on_device, std::size_t alignment = 1) {
+        LayoutBuilder layout;
+        for (const auto& placement : placements) {
+            const auto& tensor  = plan.tensors.at(placement.storage.index);
+            const auto& g       = tensor.geometry;
+            const auto expected = !on_device && tensor.whole_object
+                                      ? plan_host_tensor_region(layout, reader, *tensor.whole_object)
+                                      : layout.add(g.bytes, g.alignment, "weight placement");
+            const auto& region = placement.region;
+            if (region.offset != expected.offset || region.bytes != expected.bytes ||
+                region.alignment != expected.alignment) {
+                throw ArtifactError("weight placement differs from its encoded geometry");
+            }
+            auto& object = out.tensors_.at(placement.storage.index);
+            auto& parent = on_device ? object.device : object.host;
+            if (parent) { throw ArtifactError("duplicate tensor placement"); }
+            const auto bytes = region.bind(backing);
+            parent           = WeightParent{g, bytes.kind, bytes.device_id, bytes.data, {}};
+            if (!on_device) { out.stats_.retained_host_bytes += g.bytes; }
+            if (!tensor.whole_object) {
+                if (on_device) {
+#if NINFER_HAS_GPU
+                    fill_bytes_async(bytes, 0, *execution);
+#endif
+                } else {
+                    std::memset(bytes.data, 0, bytes.bytes);
+                }
+            }
+        }
+        if (layout.finish(alignment) != backing.bytes) {
+            throw ArtifactError("weight backing capacity differs from placements");
+        }
+    };
+
+    place(plan.registered_host_objects,
+          out.host_storage_.span().subspan(0, plan.registered_host_bytes), false,
+          plan.host_alignment);
+    place(plan.ordinary_host_objects,
+          out.host_storage_.span().subspan(plan.registered_host_bytes,
+                                           out.host_storage_.size() - plan.registered_host_bytes),
+          false);
+#if NINFER_HAS_GPU
+    if (use_gpu) {
+        place(plan.device_objects, out.device_state_->device_storage.span(), true);
+    }
+#endif
+
+    std::vector<CopyRange> ranges;
+    for (std::size_t i = 0; i < out.tensors_.size(); ++i) {
+        auto& object       = out.tensors_[i];
+        const auto& tensor = plan.tensors[i];
+        object.matrix_scales.resize(tensor.geometry.matrix_scale_count);
+        const auto matrix_scales = std::as_writable_bytes(std::span(object.matrix_scales));
+        for (const auto& copy : tensor.copies) {
+            const auto& source = reader.directory().tensor(copy.object);
+            if (!copy.count || !copy.bytes) { throw ArtifactError("empty encoded copy"); }
+            const auto extent =
+                checked_add(checked_mul(copy.count - 1, copy.source_stride, "encoded copy extent"),
+                            copy.bytes, "encoded copy extent");
+            if (copy.source > source.bytes || extent > source.bytes - copy.source ||
+                copy.destination > tensor.geometry.bytes ||
+                checked_add(checked_mul(copy.count - 1, copy.destination_stride, "copy extent"),
+                            copy.bytes, "copy extent") > tensor.geometry.bytes - copy.destination) {
+                throw ArtifactError("encoded copy exceeds backing");
+            }
+            for (const auto& segment : reader.segments(source.offset + copy.source, extent)) {
+                const auto address = [&](const std::optional<WeightParent>& parent) -> std::byte* {
+                    return parent ? const_cast<std::byte*>(parent->data) + copy.destination
+                                  : nullptr;
+                };
+                ranges.push_back(
+                    {segment.file_index, segment.file_offset, segment.file_offset + segment.bytes,
+                     address(object.host), address(object.device), copy.destination,
+                     tensor.geometry.matrix_scale_offset, matrix_scales, segment.destination_offset,
+                     copy.bytes, copy.count, copy.source_stride, copy.destination_stride});
+            }
+        }
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.file, a.begin) < std::tie(b.file, b.begin);
+    });
+
+    const auto mode      = resolve_weight_read_mode(reader.file_bytes(), options.read_mode_override);
+    out.stats_.read_mode = mode;
+
+    std::vector<std::unique_ptr<io::ReadOnlyFile>> files(reader.directory().files.size());
+    std::vector<io::FileView> file_views(files.size());
+    for (const auto& range : ranges) {
+        if (files[range.file]) { continue; }
+        files[range.file] =
+            std::make_unique<io::ReadOnlyFile>(reader.open_file(range.file, mode));
+        files[range.file]->advise_sequential();
+        file_views[range.file] = files[range.file]->view();
+    }
+
+    const auto spans           = plan_reads(ranges, file_views);
+    std::uint64_t staged_bytes = 0;
+    std::size_t slot_bytes     = 0;
+    std::size_t slot_alignment = 1;
+    for (const auto& span : spans) {
+        if (span.host_destination) { continue; }
+        const auto file = file_views[span.file];
+        staged_bytes    = checked_add(staged_bytes, span.window.bytes, "staging bytes");
+        slot_bytes      = std::max(slot_bytes, span.block_bytes(file));
+        slot_alignment  = std::max(slot_alignment, file.memory_alignment);
+    }
+    std::size_t slot_count = slot_bytes ? 1 : 0;
+    if (use_gpu && slot_bytes) {
+        slot_count = static_cast<std::size_t>(
+            std::min<std::uint64_t>(kMaximumSlotCount, 1 + (staged_bytes - 1) / slot_bytes));
+    }
+    std::vector<std::unique_ptr<Slot>> slots;
+    out.stats_.peak_staging_bytes = checked_mul(
+        Slot::allocation_bytes(slot_bytes, slot_alignment, use_gpu), slot_count, "staging backing");
+    for (std::size_t i = 0; i < slot_count; ++i) {
+        slots.push_back(std::make_unique<Slot>(slot_bytes, slot_alignment, use_gpu, execution));
+    }
+
+#if NINFER_HAS_GPU
+    TransferCompletion completion{use_gpu ? execution->stream() : nullptr, use_gpu};
+#endif
+
+    std::size_t next_slot        = 0;
+    std::size_t next_range       = 0;
+    std::uint64_t copied         = 0;
+    std::uint64_t uploaded_bytes = 0;
+    const auto start             = std::chrono::steady_clock::now();
+
+    for (const auto& span : spans) {
+        const auto block_bytes = span.block_bytes(file_views[span.file]);
+        for (std::size_t offset = 0; offset < span.window.bytes; offset += block_bytes) {
+            const auto source = span.window.offset + offset;
+            Slot* slot        = nullptr;
+            auto* destination = span.host_destination ? span.host_destination + offset : nullptr;
+            if (!destination) {
+                slot = slots[next_slot++ % slot_count].get();
+                slot->wait();
+                destination = slot->data();
+            }
+            const auto request   = std::min(block_bytes, span.window.bytes - offset);
+            std::size_t received = 0;
+            try {
+                if (mode == io::ReadMode::Buffered) {
+                    files[span.file]->read_exact(source, {destination, request});
+                    received = request;
+                } else {
+                    received = files[span.file]->read_direct(source, {destination, request});
+                }
+            } catch (const std::system_error& e) {
+                throw ArtifactError(e.what());
+            }
+            const auto chunk_end = checked_add(source, received, "read block end");
+            if (received < request && chunk_end < span.window.offset + span.window.required) {
+                throw ArtifactError("direct read ended before the required payload");
+            }
+            out.stats_.read_bytes = checked_add(out.stats_.read_bytes, received, "read bytes");
+            bool uploaded         = false;
+            while (next_range < ranges.size() &&
+                   (ranges[next_range].file < span.file ||
+                    (ranges[next_range].file == span.file && ranges[next_range].end <= source))) {
+                ++next_range;
+            }
+            for (auto index = next_range;
+                 index < ranges.size() && ranges[index].file == span.file &&
+                 ranges[index].begin < chunk_end;
+                 ++index) {
+                const auto& range = ranges[index];
+                const auto begin  = std::max(source, range.begin);
+                const auto end    = std::min(chunk_end, range.end);
+                if (begin >= end) { continue; }
+                const auto first_byte = range.pattern_offset + begin - range.begin;
+                const auto last_byte  = range.pattern_offset + end - range.begin;
+                auto row              = range.rows == 1 ? 0 : first_byte / range.source_stride;
+                while (row < range.rows) {
+                    const auto row_begin = row * range.source_stride;
+                    if (row_begin >= last_byte) { break; }
+                    const auto first = std::max(first_byte, row_begin);
+                    const auto last  = std::min(last_byte, row_begin + range.row_bytes);
+                    if (first >= last) {
+                        ++row;
+                        continue;
+                    }
+                    auto count = std::uint64_t{1};
+                    if (range.rows > 1 && first == row_begin && last == row_begin + range.row_bytes) {
+                        count = std::min(
+                            range.rows - row,
+                            1 + (last_byte - row_begin - range.row_bytes) / range.source_stride);
+                    }
+                    const auto dst_offset = row * range.destination_stride + first - row_begin;
+                    const auto* bytes     = destination + (begin - source) + (first - first_byte);
+                    const auto width      = last - first;
+                    if (!range.matrix_scales.empty()) {
+                        for (std::uint64_t n = 0; n < count; ++n) {
+                            const auto object_begin =
+                                range.object_offset + dst_offset + n * range.destination_stride;
+                            const auto a = std::max(object_begin, range.matrix_scale_offset);
+                            const auto b =
+                                std::min(object_begin + width,
+                                         range.matrix_scale_offset + range.matrix_scales.size());
+                            if (a < b) {
+                                std::memcpy(
+                                    range.matrix_scales.data() + (a - range.matrix_scale_offset),
+                                    bytes + n * range.source_stride + (a - object_begin),
+                                    static_cast<std::size_t>(b - a));
+                            }
+                        }
+                    }
+                    if (range.host) {
+                        for (std::uint64_t n = 0; n < count; ++n) {
+                            auto* target      = range.host + dst_offset + n * range.destination_stride;
+                            const auto* input = bytes + n * range.source_stride;
+                            if (target != input) {
+                                std::memcpy(target, input, static_cast<std::size_t>(width));
+                            }
+                        }
+                        copied += width * count;
+                    }
+#if NINFER_HAS_GPU
+                    if (range.device) {
+                        if (count == 1) {
+                            copy_bytes_async(
+                                MemorySpan{range.device + dst_offset, static_cast<std::size_t>(width),
+                                           MemoryKind::Device, plan.device_id},
+                                ConstMemorySpan{bytes, static_cast<std::size_t>(width),
+                                                slot->memory_kind(), -1},
+                                *execution);
+                        } else {
+                            const auto dst_span_bytes = static_cast<std::size_t>(
+                                (count - 1) * range.destination_stride + width);
+                            const auto src_span_bytes = static_cast<std::size_t>(
+                                (count - 1) * range.source_stride + width);
+                            copy_rows_async(
+                                MemorySpan{range.device + dst_offset, dst_span_bytes,
+                                           MemoryKind::Device, plan.device_id},
+                                static_cast<std::size_t>(range.destination_stride),
+                                ConstMemorySpan{bytes, src_span_bytes, slot->memory_kind(), -1},
+                                static_cast<std::size_t>(range.source_stride),
+                                static_cast<std::size_t>(width), static_cast<std::size_t>(count),
+                                *execution);
+                        }
+                        uploaded = true;
+                        copied += width * count;
+                        uploaded_bytes += width * count;
+                    }
+#endif
+                    row += count;
+                }
+            }
+            if (uploaded && slot != nullptr) { slot->record(*execution); }
+            if (options.progress_callback) { options.progress_callback(copied, total); }
+        }
+    }
+
+    const auto metadata_read_begin = reader.payload_read_bytes();
+    for (std::size_t i = 0; i < plan.tensors.size(); ++i) {
+        const auto& tensor = plan.tensors[i];
+        if (tensor.csf_slices.empty()) { continue; }
+        const auto& object = out.tensors_[i];
+        if (!object.host && !object.device) { continue; }
+        out.stats_.peak_staging_bytes = std::max(
+            out.stats_.peak_staging_bytes,
+            checked_add(checked_mul(Slot::allocation_bytes(slot_bytes, slot_alignment, use_gpu),
+                                    slot_count, "weight staging"),
+                        kCsfRepackScratchBytes, "CSF staging"));
+        repack_csf_scales(
+            reader, tensor, [&](std::uint64_t csf_off, std::span<const std::byte> bytes) {
+                if (csf_off > tensor.geometry.bytes ||
+                    bytes.size() > tensor.geometry.bytes - csf_off) {
+                    throw ArtifactError("CSF repack exceeds destination backing");
+                }
+                if (object.host) {
+                    std::memcpy(const_cast<std::byte*>(object.host->data) + csf_off, bytes.data(),
+                                bytes.size());
+                    copied += bytes.size();
+                }
+#if NINFER_HAS_GPU
+                if (object.device) {
+                    for (std::size_t begin = 0; begin < bytes.size();) {
+                        auto& slot = *slots[next_slot++ % slot_count];
+                        slot.wait();
+                        const auto count = std::min(slot_bytes, bytes.size() - begin);
+                        std::memcpy(slot.data(), bytes.data() + begin, count);
+                        copy_bytes_async(
+                            MemorySpan{const_cast<std::byte*>(object.device->data) + csf_off + begin,
+                                       count, MemoryKind::Device, plan.device_id},
+                            ConstMemorySpan{slot.data(), count, slot.memory_kind(), -1},
+                            *execution);
+                        slot.record(*execution);
+                        copied += count;
+                        uploaded_bytes += count;
+                        begin += count;
+                    }
+                }
+#endif
+                if (options.progress_callback) { options.progress_callback(copied, total); }
+            });
+    }
+    out.stats_.read_bytes += reader.payload_read_bytes() - metadata_read_begin;
+
+    for (std::size_t i = 0; i < out.tensors_.size(); ++i) {
+        auto& object = out.tensors_[i];
+        if (!object.host && !object.device) { continue; }
+        validate_matrix_scales(object.matrix_scales, "materialized tensor " + std::to_string(i));
+        if (object.host) { object.host->matrix_scales = object.matrix_scales; }
+        if (object.device) { object.device->matrix_scales = object.matrix_scales; }
+    }
+
+#if NINFER_HAS_GPU
+    if (use_gpu && options.storage_preparer != nullptr) {
+        for (auto& object : out.tensors_) {
+            if (!object.device) { continue; }
+            const MemorySpan mutable_bytes{
+                const_cast<std::byte*>(object.device->data),
+                static_cast<std::size_t>(object.device->geometry.bytes),
+                object.device->memory_kind,
+                object.device->device_id,
+            };
+            options.storage_preparer->prepare_device_weight(*object.device, mutable_bytes,
+                                                            *execution);
+        }
+    }
+    if (use_gpu) { completion.finish(); }
+#endif
+
+    if (copied != total) { throw ArtifactError("incomplete tensor materialization"); }
+    out.stats_.h2d_bytes = uploaded_bytes;
+    out.stats_.upload_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return out;
+}
+
+} // namespace ninfer::artifact

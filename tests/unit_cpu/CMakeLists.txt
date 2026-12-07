@@ -64,3 +64,8 @@ ninfer_add_unit_test(test_weight_meta
   SOURCES test_weight_meta_arena.cpp
   LIBS ninfer_base ninfer_io ninfer_context ninfer_weight_meta
 )
+
+ninfer_add_unit_test(test_artifact_cpu
+  SOURCES test_artifact_cpu.cpp
+  LIBS ninfer_base ninfer_io ninfer_weight_meta ninfer_model_contract ninfer_artifact
+)

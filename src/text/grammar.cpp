@@ -489,32 +489,43 @@ std::vector<MaskFillResult> fill_grammar_masks_batch(std::span<const GrammarBatc
         return out;
     }
 
-    std::atomic<std::size_t> remaining{items.size()};
+    std::size_t remaining = 0;
     std::mutex done_mu;
     std::condition_variable done_cv;
     std::exception_ptr first_error;
-    std::mutex err_mu;
+    std::exception_ptr enqueue_error;
 
+    // BUG-03 / A10: Maintain remaining strictly under done_mu so workers never touch done_mu/done_cv
+    // after the main thread wakes and destroys stack locals, and always drain accepted tasks on throw!
     for (std::size_t i = 0; i < items.size(); ++i) {
-        pool->enqueue([&, i]() {
-            try {
-                if (items[i].session) {
-                    out[i] = items[i].session->fill_masks_ex(items[i].drafts, items[i].words);
-                }
-            } catch (...) {
-                std::lock_guard lk(err_mu);
-                if (!first_error) first_error = std::current_exception();
-            }
-            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        {
+            std::lock_guard lk(done_mu);
+            ++remaining;
+        }
+        try {
+            pool->enqueue([&, i]() {
+                std::exception_ptr local_err;
+                try {
+                    if (items[i].session) {
+                        out[i] = items[i].session->fill_masks_ex(items[i].drafts, items[i].words);
+                    }
+                } catch (...) { local_err = std::current_exception(); }
                 std::lock_guard lk(done_mu);
-                done_cv.notify_one();
-            }
-        });
+                if (local_err && !first_error) first_error = std::move(local_err);
+                if (--remaining == 0) done_cv.notify_one();
+            });
+        } catch (...) {
+            enqueue_error = std::current_exception();
+            std::lock_guard lk(done_mu);
+            if (--remaining == 0) done_cv.notify_one();
+            break;
+        }
     }
     {
         std::unique_lock lk(done_mu);
-        done_cv.wait(lk, [&]() { return remaining.load(std::memory_order_acquire) == 0; });
+        done_cv.wait(lk, [&]() { return remaining == 0; });
     }
+    if (enqueue_error) std::rethrow_exception(enqueue_error);
     if (first_error) std::rethrow_exception(first_error);
     return out;
 }

@@ -290,7 +290,18 @@ struct MuxSessionCore : std::enable_shared_from_this<MuxSessionCore> {
         if (!pre_reserved) {
             queued_send_bytes.fetch_add(wire_len, std::memory_order_acq_rel);
         }
-        if (is_control_tag(frame.header.tag)) {
+        // D09: Keep Cancel strictly causally ordered behind any unsent data frames for the same
+        // stream_id; use the priority control lane only when stream_id's start is already sent!
+        bool use_ctrl_lane = is_control_tag(frame.header.tag);
+        if (frame.header.tag == MuxTag::Cancel && frame.header.stream_id != 0) {
+            for (const auto& qf : data_send_queue) {
+                if (qf.size() >= 4 && read_u32_le(qf.data()) == frame.header.stream_id) {
+                    use_ctrl_lane = false;
+                    break;
+                }
+            }
+        }
+        if (use_ctrl_lane) {
             ctrl_send_queue.push_back(std::move(wire));
         } else {
             data_send_queue.push_back(std::move(wire));
@@ -303,37 +314,33 @@ struct MuxSessionCore : std::enable_shared_from_this<MuxSessionCore> {
             writing = false;
             return;
         }
-        writing   = true;
-        auto self = shared_from_this();
-        // Always prioritize control frames ahead of bulky data bursts!
+        writing       = true;
+        auto self     = shared_from_this();
+        auto inflight = std::make_shared<std::vector<std::vector<std::byte>>>();
+        inflight->reserve(32);
         std::vector<asio::const_buffer> bufs;
         bufs.reserve(32);
-        std::size_t ctrl_n            = 0;
-        std::size_t data_n            = 0;
         std::size_t total_batch_bytes = 0;
-        while (ctrl_n < ctrl_send_queue.size() && bufs.size() < 32) {
-            bufs.push_back(asio::buffer(ctrl_send_queue[ctrl_n]));
-            total_batch_bytes += ctrl_send_queue[ctrl_n].size();
-            ++ctrl_n;
+        while (!ctrl_send_queue.empty() && bufs.size() < 32) {
+            inflight->push_back(std::move(ctrl_send_queue.front()));
+            ctrl_send_queue.pop_front();
+            bufs.push_back(asio::buffer(inflight->back()));
+            total_batch_bytes += inflight->back().size();
         }
-        while (data_n < data_send_queue.size() && bufs.size() < 32) {
-            bufs.push_back(asio::buffer(data_send_queue[data_n]));
-            total_batch_bytes += data_send_queue[data_n].size();
-            ++data_n;
+        while (!data_send_queue.empty() && bufs.size() < 32) {
+            inflight->push_back(std::move(data_send_queue.front()));
+            data_send_queue.pop_front();
+            bufs.push_back(asio::buffer(inflight->back()));
+            total_batch_bytes += inflight->back().size();
         }
         asio::async_write(
             socket, bufs,
-            asio::bind_executor(strand, [self, ctrl_n, data_n, total_batch_bytes](
+            asio::bind_executor(strand, [self, inflight = std::move(inflight), total_batch_bytes](
                                             const asio::error_code& ec, std::size_t) {
-                for (std::size_t i = 0; i < ctrl_n && !self->ctrl_send_queue.empty(); ++i) {
-                    self->ctrl_send_queue.pop_front();
-                }
-                for (std::size_t i = 0; i < data_n && !self->data_send_queue.empty(); ++i) {
-                    self->data_send_queue.pop_front();
-                }
                 self->sub_queued_bytes(total_batch_bytes);
-                if (ec) {
-                    self->fail_and_close(ec.message());
+                if (ec || self->closed) {
+                    self->writing = false;
+                    self->fail_and_close(ec ? ec.message() : "mux closed");
                     return;
                 }
                 self->do_write();

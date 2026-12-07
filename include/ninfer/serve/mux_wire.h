@@ -40,6 +40,7 @@ struct MuxPrefillManifest {
     std::vector<std::uint64_t> exported_node_ids{};
     std::optional<TokenId> first_token{};
     double prefill_ms = 0.0;
+    bool hit_eos      = false;
 };
 
 struct MuxDecodeRequest {
@@ -58,6 +59,7 @@ struct MuxDecodeRequest {
     std::string continuation;
     std::vector<std::uint64_t> exported_node_ids{};
     std::uint64_t lora_id = 0;
+    std::optional<TokenId> first_token{};
 };
 
 struct MuxTokenChunk {

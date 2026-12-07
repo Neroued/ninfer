@@ -54,6 +54,13 @@ private:
     std::uint32_t next_block_idx_ = 0;
     std::uint32_t cur_block_idx_  = 0;
     std::uint32_t cur_tool_idx_   = 0;
+
+    // OpenAI /v1/responses item & content_part lifecycle state machine (D29).
+    bool resp_msg_item_open_        = false;
+    bool resp_text_part_open_       = false;
+    std::uint32_t resp_seq_no_      = 0;
+    std::uint32_t resp_output_idx_  = 0;
+    std::string resp_msg_item_id_;
 };
 
 } // namespace ninfer::protocol

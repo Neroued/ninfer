@@ -161,6 +161,7 @@ struct alignas(64) SlotReservation {
     std::atomic<std::size_t> decode_reserved_bytes{0};
     std::atomic<std::size_t> importing_bytes{0};
     std::atomic<std::uint32_t> export_leases{0};
+    std::atomic<std::uint64_t> last_delta_seq{0};
 
     void reset() noexcept {
         prefill_active.store(0, std::memory_order_relaxed);
@@ -168,6 +169,7 @@ struct alignas(64) SlotReservation {
         decode_reserved_bytes.store(0, std::memory_order_relaxed);
         importing_bytes.store(0, std::memory_order_relaxed);
         export_leases.store(0, std::memory_order_relaxed);
+        last_delta_seq.store(0, std::memory_order_relaxed);
     }
 };
 
@@ -906,11 +908,46 @@ void ReplicaRouter::update_telemetry(std::string_view instance_id,
     impl_->publish_locked();
 }
 
+void ReplicaRouter::update_endpoint_abi(std::string_view instance_id, Hash128 kv_abi_fingerprint) {
+    if (kv_abi_fingerprint == Hash128{}) return;
+    std::lock_guard lk(impl_->write_mu);
+    const auto it = impl_->id_to_slot.find(std::string(instance_id));
+    if (it == impl_->id_to_slot.end()) return;
+    auto& entry = impl_->entries.at(it->second);
+    if (entry.endpoint.kv_abi_fingerprint == kv_abi_fingerprint) return;
+    entry.endpoint.kv_abi_fingerprint = kv_abi_fingerprint;
+    impl_->publish_locked();
+}
+
+void ReplicaRouter::reset_prefix_cursor(std::string_view instance_id) {
+    const auto slot = slot_of(instance_id);
+    if (!slot.has_value()) return;
+    if (auto* sr = impl_->slot_res(*slot)) {
+        sr->last_delta_seq.store(0, std::memory_order_release);
+    }
+}
+
 void ReplicaRouter::apply_prefix_deltas(std::string_view instance_id,
                                         std::span<const context::PrefixDelta> deltas) {
     const auto slot = slot_of(instance_id);
     if (!slot.has_value()) return;
-    for (const auto& d : deltas) impl_->prefix_index.apply_delta(*slot, d);
+    auto* sr = impl_->slot_res(*slot);
+    for (const auto& d : deltas) {
+        if (sr != nullptr && d.seq_no != 0) {
+            std::uint64_t cur = sr->last_delta_seq.load(std::memory_order_acquire);
+            bool accepted     = false;
+            while (d.seq_no > cur) {
+                if (sr->last_delta_seq.compare_exchange_weak(cur, d.seq_no,
+                                                             std::memory_order_acq_rel,
+                                                             std::memory_order_acquire)) {
+                    accepted = true;
+                    break;
+                }
+            }
+            if (!accepted) continue;
+        }
+        impl_->prefix_index.apply_delta(*slot, d);
+    }
 }
 
 void ReplicaRouter::mark_media_present(std::string_view instance_id,
@@ -1215,7 +1252,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             static_cast<double>(u.telemetry.queued_prefill_tokens + rs.prefill_tokens) *
                 impl_->config.prefill_ms_per_token +
             static_cast<double>(u_host) * impl_->config.host_promote_ms_per_block +
-            static_cast<double>(u.telemetry.active_requests) *
+            static_cast<double>(u.telemetry.active_requests + rs.prefill_active) *
                 impl_->config.decode_active_load_weight_ms +
             ep_skew_penalty(u) - impl_->config.unified_bypass_bonus_ms;
         if (sc.mm_hits[u.slot_id] > 0) cost -= impl_->config.mm_hash_affinity_bonus_ms;
@@ -1332,6 +1369,11 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         const auto& p = *pc.entry;
         for (const auto& dc : sc.decode_cands) {
             const auto& d = *dc.entry;
+            if (p.endpoint.kv_abi_fingerprint != Hash128{} &&
+                d.endpoint.kv_abi_fingerprint != Hash128{} &&
+                p.endpoint.kv_abi_fingerprint != d.endpoint.kv_abi_fingerprint) {
+                continue;
+            }
             const std::uint32_t transfer_blocks =
                 total_blocks > dc.cached_blocks ? (total_blocks - dc.cached_blocks) : 0;
             const std::size_t transfer_bytes =

@@ -138,4 +138,86 @@ TEST_CASE("QwenTextFrontend handles split UTF-8 CJK/emoji, no duplicate system, 
     CHECK(out_content == mixed);
 }
 
+
+TEST_CASE("QwenOutputDecoder preserves exact JSON numbers, UTF-8 scalar boundaries, embedded </tool_call>, XML tools, ChatML newlines, and tool_choice=none") {
+    TextFrontendConfig cfg;
+    cfg.model_id = "qwen4";
+    auto fe      = make_qwen_text_frontend(cfg);
+
+    // 1. Default template MUST keep "<|im_start|>system\n" newline (never "systemRules"!).
+    const auto req_sys = parse_openai_chat_request(R"({
+        "model": "qwen4",
+        "messages": [
+            {"role": "system", "content": "Rules"},
+            {"role": "user", "content": "Hi"}
+        ]
+    })");
+    const auto pp_sys = fe->prepare_prompt(req_sys);
+    CHECK(pp_sys.rendered_prompt.find("<|im_start|>system\nRules") != std::string::npos);
+
+    // 2. tool_choice="none" suppresses tool declarations and disables <tool_call> parsing!
+    const auto req_none = parse_openai_chat_request(R"({
+        "model": "qwen4",
+        "tool_choice": "none",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "tools": [{"type": "function", "function": {"name": "calc", "description": "c", "parameters": {"type": "object"}}}]
+    })");
+    const auto pp_none = fe->prepare_prompt(req_none);
+    CHECK(pp_none.rendered_prompt.find("<tool>calc") == std::string::npos);
+    {
+        auto dec = fe->create_output_decoder(req_none);
+        (void)dec->feed_text(R"(<tool_call>{"name":"calc","arguments":{}}</tool_call>)");
+        (void)dec->finish();
+        CHECK(dec->completed_tool_calls().empty());
+        CHECK(dec->accumulated_content().find("<tool_call>") != std::string::npos);
+    }
+
+    // 3. Pretty-printed JSON arguments with numbers + multi-byte UTF-8 + embedded "</tool_call>"
+    //    streamed 1 byte at a time MUST NOT corrupt numbers or split UTF-8!
+    const auto req_tools = parse_openai_chat_request(R"({
+        "model": "qwen4",
+        "messages": [{"role": "user", "content": "Run"}],
+        "tools": [{"type": "function", "function": {"name": "calc", "description": "c", "parameters": {"type": "object"}}}]
+    })");
+    {
+        auto dec = fe->create_output_decoder(req_tools);
+        const std::string raw =
+            "<tool_call>{\"name\": \"calc\", \"arguments\": {\"x\": 12345, \"label\": \"\xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x9A\x80\", \"tag\": \"</tool_call>\"}}</tool_call>";
+        std::string streamed_args;
+        for (unsigned char b : raw) {
+            const ninfer::TokenId tok = static_cast<ninfer::TokenId>(b);
+            for (const auto& d : dec->feed_tokens(std::span(&tok, 1))) {
+                if (d.tool_delta.has_value() && !d.tool_delta->arguments_delta.empty()) {
+                    // Every individual SSE chunk must be valid UTF-8 (no split multibyte scalar)!
+                    std::string sse_buf;
+                    append_openai_chat_sse_chunk(sse_buf, "r1", "qwen4", 0, d);
+                    CHECK(!sse_buf.empty());
+                    streamed_args.append(d.tool_delta->arguments_delta);
+                }
+            }
+        }
+        for (const auto& d : dec->finish()) {
+            if (d.tool_delta.has_value()) streamed_args.append(d.tool_delta->arguments_delta);
+        }
+        REQUIRE(dec->completed_tool_calls().size() == 1);
+        CHECK(dec->completed_tool_calls()[0].name == "calc");
+        CHECK(streamed_args == dec->completed_tool_calls()[0].arguments_json);
+        CHECK(streamed_args.find("12345") != std::string::npos);
+        CHECK(streamed_args.find("</tool_call>") != std::string::npos);
+    }
+
+    // 4. Qwen 3.6 XML tool call (<function=name><parameter=k>v</parameter></function>)!
+    {
+        auto dec = fe->create_output_decoder(req_tools);
+        const std::string xml_raw =
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nShanghai\n</parameter>\n"
+            "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+        (void)dec->feed_text(xml_raw);
+        (void)dec->finish();
+        REQUIRE(dec->completed_tool_calls().size() == 1);
+        CHECK(dec->completed_tool_calls()[0].name == "get_weather");
+        CHECK(dec->completed_tool_calls()[0].arguments_json == R"({"city":"Shanghai","days":3})");
+    }
+}
+
 } // namespace

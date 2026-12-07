@@ -199,6 +199,8 @@ public:
     [[nodiscard]] std::uint32_t register_instance(DiscoveredEndpoint ep,
                                                   ReplicaTelemetry initial = {});
     void update_telemetry(std::string_view instance_id, const ReplicaTelemetry& telemetry);
+    void update_endpoint_abi(std::string_view instance_id, Hash128 kv_abi_fingerprint);
+    void reset_prefix_cursor(std::string_view instance_id);
     void apply_prefix_deltas(std::string_view instance_id,
                              std::span<const context::PrefixDelta> deltas);
     void mark_media_present(std::string_view instance_id, std::span<const Hash128> media_hashes);

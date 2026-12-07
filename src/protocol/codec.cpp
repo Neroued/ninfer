@@ -42,7 +42,8 @@ void parse_stop_strings(Val v, std::vector<std::string>& out) {
     }
 }
 
-void parse_response_format(Val rf, std::optional<OutputConstraint>& out) {
+void parse_response_format(Val rf, std::optional<OutputConstraint>& out,
+                           std::string_view raw_body, std::string_view rf_ptr) {
     if (!rf.valid() || rf.is_null()) return;
     if (!rf.is_object()) bad_request("response_format must be an object", "/response_format");
     const Val type_v = rf.find("type");
@@ -62,7 +63,22 @@ void parse_response_format(Val rf, std::optional<OutputConstraint>& out) {
         if (!sc.valid() || !sc.is_object()) {
             bad_request("json_schema response_format requires a schema object");
         }
-        out = OutputConstraint::json_schema(sc.dump());
+        // A12: Re-parse schema subtree with raw_numbers=true so decimal literals like
+        // 0.10000000000000001 reach json_number_check unrounded!
+        std::string schema_src;
+        if (!raw_body.empty()) {
+            try {
+                const auto raw_doc = Doc::parse(raw_body, {.raw_numbers = true});
+                const Val raw_rf   = raw_doc.ptr(rf_ptr);
+                if (raw_rf.is_object()) {
+                    const Val rjs = raw_rf.find("json_schema");
+                    const Val rsc = rjs.is_object() ? rjs.find("schema") : raw_rf.find("schema");
+                    if (rsc.is_object()) schema_src = rsc.dump();
+                }
+            } catch (...) {}
+        }
+        if (schema_src.empty()) schema_src = sc.dump();
+        out = OutputConstraint::json_schema(std::move(schema_src));
         return;
     }
     bad_request("unsupported response_format.type: " + std::string(kind));
@@ -358,7 +374,7 @@ CanonicalRequest parse_openai_chat_request(std::string_view body) {
     parse_common_sampling(r, req.sampling);
     parse_tools_openai(r.find("tools"), req.tools);
     parse_tool_choice(r.find("tool_choice"), req.tool_choice);
-    parse_response_format(r.find("response_format"), req.constraint);
+    parse_response_format(r.find("response_format"), req.constraint, body, "/response_format");
 
     if (!req.constraint.has_value()) {
         if (const Val rx = r.find("guided_regex"); rx.is_string()) {
@@ -496,7 +512,7 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
     parse_tools_openai(r.find("tools"), req.tools);
     parse_tool_choice(r.find("tool_choice"), req.tool_choice);
     if (const Val text_obj = r.find("text"); text_obj.is_object()) {
-        parse_response_format(text_obj.find("format"), req.constraint);
+        parse_response_format(text_obj.find("format"), req.constraint, body, "/text/format");
     }
     return req;
 }
@@ -525,10 +541,67 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body) {
         if (!m.is_object()) bad_request("each message must be an object");
         const auto role = m.find("role").try_string();
         if (!role || role->empty()) bad_request("message requires role");
-        ChatMessage cm;
-        cm.role = std::string(*role);
-        parse_content_into_message(m.find("content"), cm, true);
-        req.messages.push_back(std::move(cm));
+        const Val content_v = m.find("content");
+        bool has_tool_result = false;
+        if (content_v.is_array()) {
+            for (const Val part : content_v.array()) {
+                if (part.is_object() &&
+                    part.find("type").try_string().value_or("") == "tool_result") {
+                    has_tool_result = true;
+                    break;
+                }
+            }
+        }
+        if (has_tool_result) {
+            // D30: Emit one canonical tool message per tool_result block (plus any user text/media)
+            // so parallel tool_result blocks never overwrite each other's tool_call_id!
+            ChatMessage other_msg;
+            other_msg.role = std::string(*role);
+            for (const Val part : content_v.array()) {
+                if (part.is_object() &&
+                    part.find("type").try_string().value_or("") == "tool_result") {
+                    ChatMessage tm;
+                    tm.role         = "tool";
+                    tm.tool_call_id = std::string(part.find("tool_use_id").try_string().value_or(""));
+                    const Val rc    = part.find("content");
+                    if (rc.is_string()) {
+                        tm.content.append(rc.as_string());
+                    } else if (rc.is_array()) {
+                        parse_content_into_message(rc, tm, true);
+                    }
+                    req.messages.push_back(std::move(tm));
+                } else {
+                    // Preserve any interleaved non-tool_result text/image blocks in a separate message.
+                    if (part.is_string()) {
+                        other_msg.content.append(part.as_string());
+                    } else if (part.is_object()) {
+                        const auto pt = part.find("type").try_string().value_or("");
+                        if (pt == "text") {
+                            other_msg.content.append(part.find("text").try_string().value_or(""));
+                        } else if (pt == "image") {
+                            const Val src = part.find("source");
+                            if (src.is_object()) {
+                                const auto url = src.find("url").try_string();
+                                const auto dat = src.find("data").try_string();
+                                if (url && !url->empty()) {
+                                    other_msg.media.push_back(MediaRef{"image", std::string(*url)});
+                                } else if (dat && !dat->empty()) {
+                                    other_msg.media.push_back(MediaRef{"image", std::string(*dat)});
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!other_msg.content.empty() || !other_msg.media.empty()) {
+                req.messages.push_back(std::move(other_msg));
+            }
+        } else {
+            ChatMessage cm;
+            cm.role = std::string(*role);
+            parse_content_into_message(content_v, cm, true);
+            req.messages.push_back(std::move(cm));
+        }
     }
 
     parse_common_sampling(r, req.sampling);
@@ -750,11 +823,15 @@ void append_openai_responses_sse_delta(std::string& out, std::string_view respon
 }
 
 void append_openai_responses_sse_completed(std::string& out, const CanonicalCompletion& comp) {
-    out.append("event: response.completed\ndata: ");
+    const bool incomplete = (comp.finish_reason == "length");
+    const std::string_view ev_type = incomplete ? "response.incomplete" : "response.completed";
+    out.append("event: ");
+    out.append(ev_type);
+    out.append("\ndata: ");
     Writer w(out);
     w.begin_obj();
     w.key("type");
-    w.val_str("response.completed");
+    w.val_str(ev_type);
     w.key("response");
     w.val_raw_json(encode_openai_responses_response(comp));
     w.end_obj();
@@ -1043,8 +1120,16 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp) {
     w.val_str("response");
     w.key("created_at");
     w.val_i64(comp.created_ts);
+    const bool incomplete = (comp.finish_reason == "length");
     w.key("status");
-    w.val_str("completed");
+    w.val_str(incomplete ? "incomplete" : "completed");
+    if (incomplete) {
+        w.key("incomplete_details");
+        w.begin_obj();
+        w.key("reason");
+        w.val_str("max_output_tokens");
+        w.end_obj();
+    }
     w.key("model");
     w.val_str(comp.model);
     w.key("output");

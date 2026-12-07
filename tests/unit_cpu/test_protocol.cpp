@@ -300,4 +300,97 @@ TEST_CASE("Protocol SDK compliance: Anthropic SSE lifecycle, OpenAI multi-turn t
     }
 }
 
+
+TEST_CASE("Protocol preserves raw json_schema numbers, splits Anthropic parallel tool_result, and emits Responses lifecycle + OpenAI usage chunk") {
+    // 1. A12: Raw JSON number precision preserved verbatim inside json_schema constraint!
+    {
+        const auto req = parse_openai_chat_request(R"({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "exact_num",
+                    "schema": {"type": "number", "const": 0.10000000000000001}
+                }
+            }
+        })");
+        REQUIRE(req.constraint.has_value());
+        CHECK(req.constraint->source.find("0.10000000000000001") != std::string::npos);
+    }
+
+    // 2. D30: Anthropic parallel tool_result blocks emit separate canonical tool messages!
+    {
+        const auto req = parse_anthropic_messages_request(R"({
+            "model": "qwen4",
+            "max_tokens": 64,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "res1"},
+                        {"type": "tool_result", "tool_use_id": "toolu_2", "content": "res2"},
+                        {"type": "text", "text": "now summarize"}
+                    ]
+                }
+            ]
+        })");
+        REQUIRE(req.messages.size() == 3);
+        CHECK(req.messages[0].role == "tool");
+        CHECK(req.messages[0].tool_call_id == "toolu_1");
+        CHECK(req.messages[0].content == "res1");
+        CHECK(req.messages[1].role == "tool");
+        CHECK(req.messages[1].tool_call_id == "toolu_2");
+        CHECK(req.messages[1].content == "res2");
+        CHECK(req.messages[2].role == "user");
+        CHECK(req.messages[2].content == "now summarize");
+    }
+
+    // 3. D29: OpenAI /v1/responses SSE emits item/part added/delta/done + response.incomplete on length!
+    {
+        SseStreamEmitter em(ApiFormat::OpenAiResponses, "resp_abc", "qwen4", 100);
+        std::string out;
+        em.emit_start(out, 10);
+        CanonicalStreamDelta d;
+        d.content_delta = "hello";
+        em.emit_delta(out, d);
+        CanonicalCompletion comp;
+        comp.response_id   = "resp_abc";
+        comp.model         = "qwen4";
+        comp.content       = "hello";
+        comp.finish_reason = "length";
+        comp.usage         = {10, 5, 0, 0};
+        em.emit_finish(out, comp);
+
+        CHECK(out.find("event: response.output_item.added\n") != std::string::npos);
+        CHECK(out.find("event: response.content_part.added\n") != std::string::npos);
+        CHECK(out.find("event: response.output_text.delta\n") != std::string::npos);
+        CHECK(out.find("\"item_id\":\"msg_resp_abc\"") != std::string::npos);
+        CHECK(out.find("event: response.output_text.done\n") != std::string::npos);
+        CHECK(out.find("event: response.output_item.done\n") != std::string::npos);
+        CHECK(out.find("event: response.incomplete\n") != std::string::npos);
+        CHECK(out.find("\"status\":\"incomplete\"") != std::string::npos);
+    }
+
+    // 4. D31: OpenAI Chat streaming include_usage emits dedicated choices:[] usage chunk!
+    {
+        SseStreamEmitter em(ApiFormat::OpenAiChat, "chatcmpl-1", "qwen4", 100, /*include_usage=*/true);
+        std::string out;
+        CanonicalStreamDelta d;
+        d.content_delta = "ok";
+        em.emit_delta(out, d);
+        CanonicalCompletion comp;
+        comp.response_id   = "chatcmpl-1";
+        comp.model         = "qwen4";
+        comp.content       = "ok";
+        comp.finish_reason = "stop";
+        comp.usage         = {12, 3, 0, 0};
+        em.emit_finish(out, comp);
+
+        CHECK(out.find("\"choices\":[],\"usage\":{") != std::string::npos);
+        CHECK(out.find("\"total_tokens\":15") != std::string::npos);
+        CHECK(out.find("data: [DONE]\n\n") != std::string::npos);
+    }
+}
+
 } // namespace

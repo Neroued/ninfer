@@ -277,4 +277,45 @@ TEST_CASE("ReplicaRouter scales beyond 256 slots (512+ instances), enforces stri
     CHECK(kv_dec.decode_instance_id == "d-evict");
 }
 
+
+TEST_CASE("ReplicaRouter monotonic PrefixDelta seq_no dedup & P-D KV ABI isolation") {
+    ReplicaRouter r;
+    ReplicaTelemetry healthy;
+    healthy.healthy            = true;
+    healthy.device_avail_bytes = 512ULL * 1024 * 1024;
+
+    const Hash128 abi_a{0xAAAA1111ULL, 0xBBBB2222ULL};
+    const Hash128 abi_b{0xCCCC3333ULL, 0xDDDD4444ULL};
+
+    (void)r.register_instance(
+        DiscoveredEndpoint{"p-a", 1, "127.0.0.1", 32000, ServingRole::PrefillOnly, "m", abi_a, {}, 0, ""},
+        healthy);
+    (void)r.register_instance(
+        DiscoveredEndpoint{"d-b", 1, "127.0.0.1", 32001, ServingRole::DecodeOnly, "m", abi_b, {}, 0, ""},
+        healthy);
+
+    RouteRequest req;
+    req.model_id           = "m";
+    req.prompt_tokens      = 64;
+    req.estimated_kv_bytes = 1024 * 1024;
+    // Mismatched KV ABI between P and D must be rejected!
+    CHECK(r.route(req).mode == RouteMode::Rejected);
+
+    // Once D updates to matching ABI, pairing succeeds!
+    r.update_endpoint_abi("d-b", abi_a);
+    CHECK(r.route(req).mode == RouteMode::DisaggregatedPd);
+
+    // Monotonic seq_no dedup: Add(seq=10), Remove(seq=11), stale Add(seq=10) MUST NOT resurrect!
+    const Hash128 key{0x12345678ULL, 0x9ABCDEF0ULL};
+    ninfer::context::PrefixDelta add10{10, ninfer::context::PrefixDeltaKind::Add, ninfer::context::StorageTier::Device, key};
+    ninfer::context::PrefixDelta rem11{11, ninfer::context::PrefixDeltaKind::Remove, ninfer::context::StorageTier::Device, key};
+    r.apply_prefix_deltas("p-a", std::span(&add10, 1));
+    CHECK(r.prefix_index().total_entries() == 1);
+    r.apply_prefix_deltas("p-a", std::span(&rem11, 1));
+    CHECK(r.prefix_index().total_entries() == 0);
+    // Late duplicate Add(seq=10) arrives out of order -> dropped!
+    r.apply_prefix_deltas("p-a", std::span(&add10, 1));
+    CHECK(r.prefix_index().total_entries() == 0);
+}
+
 } // namespace

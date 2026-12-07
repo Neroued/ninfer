@@ -611,6 +611,8 @@ private:
                 if (!self->writing_) self->do_write();
             }
         }
+        // D15: Arm progress timeout while awaiting fixed/chunked request body bytes!
+        self->arm_header_timer();
         return 0;
     }
 
@@ -630,11 +632,13 @@ private:
             self->reserved_body_bytes_ += extra;
         }
         self->cur_req_.body.append(at, len);
+        self->arm_header_timer();
         return 0;
     }
 
     static int cb_message_complete(llhttp_t* p) {
         auto* self = static_cast<HttpConnection*>(p->data);
+        self->header_timer_.cancel();
         if (self->upgrade_requested_) return 0;
         self->message_ready_ = true;
         return HPE_PAUSED;
@@ -762,10 +766,6 @@ private:
         upgraded_ = true;
         header_timer_.cancel();
         release_reserved_body();
-        {
-            std::lock_guard lk(server_->conn_mu);
-            server_->live_connections.erase(shared_from_this());
-        }
 
         auto resp = std::make_shared<std::string>("HTTP/1.1 101 Switching Protocols\r\n"
                                                   "Connection: Upgrade\r\n"
@@ -775,21 +775,33 @@ private:
             socket_, asio::buffer(*resp),
             asio::bind_executor(strand_, [self, resp, trail = std::move(trailing)](
                                              const asio::error_code& ec, std::size_t) mutable {
-                if (ec) {
+                if (ec || self->closed_) {
                     self->close_now(false);
                     return;
                 }
-                MuxSessionConfig mcfg;
-                mcfg.heartbeat_interval_ms = self->server_->config.mux_heartbeat_interval_ms;
-                mcfg.heartbeat_timeout_ms  = self->server_->config.mux_heartbeat_timeout_ms;
-                auto sess                  = detail::make_mux_session_from_socket(
-                    self->server_, std::move(self->socket_), /*is_client=*/false, mcfg,
-                    std::move(trail));
+                std::shared_ptr<MuxSession> sess;
                 {
+                    // D12: Atomically transfer ownership from live_connections to live_mux_sessions
+                    // while checking stopped under conn_mu so HttpServer::stop() never misses it!
                     std::lock_guard lk(self->server_->conn_mu);
+                    self->server_->live_connections.erase(self);
+                    if (self->server_->stopped.load(std::memory_order_acquire)) {
+                        asio::error_code close_ec;
+                        self->socket_.shutdown(asio::ip::tcp::socket::shutdown_both, close_ec);
+                        self->socket_.close(close_ec);
+                        return;
+                    }
+                    MuxSessionConfig mcfg;
+                    mcfg.heartbeat_interval_ms = self->server_->config.mux_heartbeat_interval_ms;
+                    mcfg.heartbeat_timeout_ms  = self->server_->config.mux_heartbeat_timeout_ms;
+                    sess = detail::make_mux_session_from_socket(
+                        self->server_, std::move(self->socket_), /*is_client=*/false, mcfg,
+                        std::move(trail));
                     self->server_->live_mux_sessions.push_back(sess);
                 }
-                if (self->server_->mux_handler) { self->server_->mux_handler(std::move(sess)); }
+                if (self->server_->mux_handler && sess) {
+                    self->server_->mux_handler(std::move(sess));
+                }
             }));
     }
 
@@ -840,29 +852,32 @@ private:
         }
 
         const std::size_t batch = std::min<std::size_t>(write_queue_.size(), 32);
+        auto inflight           = std::make_shared<std::vector<WriteItem>>();
+        inflight->reserve(batch);
         std::vector<asio::const_buffer> bufs;
         bufs.reserve(batch);
         std::size_t total_accounted = 0;
         bool has_final              = false;
         for (std::size_t i = 0; i < batch; ++i) {
-            bufs.push_back(asio::buffer(write_queue_[i].data));
-            total_accounted += write_queue_[i].accounted_bytes;
-            if (write_queue_[i].final_write) has_final = true;
+            inflight->push_back(std::move(write_queue_.front()));
+            write_queue_.pop_front();
+            const auto& item = inflight->back();
+            bufs.push_back(asio::buffer(item.data));
+            total_accounted += item.accounted_bytes;
+            if (item.final_write) has_final = true;
         }
 
-        auto self = shared_from_this();
+        auto self       = shared_from_this();
+        auto stream_ref = active_stream_;
         asio::async_write(
             socket_, bufs,
-            asio::bind_executor(strand_, [self, batch, total_accounted,
+            asio::bind_executor(strand_, [self, inflight = std::move(inflight),
+                                          stream_ref = std::move(stream_ref), total_accounted,
                                           has_final](const asio::error_code& ec, std::size_t) {
                 self->write_timer_.cancel();
-                for (std::size_t i = 0; i < batch && !self->write_queue_.empty(); ++i) {
-                    self->write_queue_.pop_front();
-                }
-                if (self->active_stream_) {
-                    self->active_stream_->on_bytes_flushed(total_accounted);
-                }
-                if (ec) {
+                if (stream_ref) { stream_ref->on_bytes_flushed(total_accounted); }
+                if (ec || self->closed_) {
+                    self->writing_ = false;
                     self->close_now(true);
                     return;
                 }
@@ -900,15 +915,18 @@ private:
         socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
         socket_.close(ec);
 
+        std::size_t dropped_accounted = 0;
+        for (const auto& wi : write_queue_) dropped_accounted += wi.accounted_bytes;
+        write_queue_.clear();
         if (active_stream_) {
             auto s = std::move(active_stream_);
+            if (dropped_accounted > 0) s->on_bytes_flushed(dropped_accounted);
             if (cancelled) {
                 s->mark_cancelled_from_io();
             } else {
                 s->mark_finished_from_io();
             }
         }
-        write_queue_.clear();
 
         std::lock_guard lk(server_->conn_mu);
         server_->live_connections.erase(shared_from_this());
@@ -1028,7 +1046,10 @@ WriteStatus ConnectionResponseStream::try_write_chunk(std::string data) {
     wire += "\r\n";
 
     const std::size_t bytes = wire.size();
-    if (!try_reserve_write(bytes)) return WriteStatus::Backpressured;
+    if (!try_reserve_write(bytes)) {
+        server_->register_global_bp_waiter(shared_from_this());
+        return WriteStatus::Backpressured;
+    }
 
     conn_->enqueue_response_wire(shared_from_this(), std::move(wire), bytes, /*final_write=*/false);
     return WriteStatus::Ok;

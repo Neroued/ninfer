@@ -175,7 +175,8 @@ public:
         ctx.obj_put(root, "add_generation_prompt", ctx.boolean(true));
         ctx.set_root(root);
 
-        pp.rendered_prompt = tmpl_.render(ctx.root()).text;
+        const auto rendered = tmpl_.render(ctx.root());
+        pp.rendered_prompt  = rendered.text;
 
         const std::uint32_t bt = std::max(1U, cfg_.block_tokens);
         if (!pp.media_refs.empty()) {
@@ -192,8 +193,8 @@ public:
                 }
             }
             if (cfg_.tokenizer) {
-                const auto bres =
-                    cfg_.tokenizer->encode_with_boundaries(pp.rendered_prompt, byte_offsets);
+                const auto bres = cfg_.tokenizer->encode_with_boundaries(
+                    pp.rendered_prompt, byte_offsets, {}, rendered.literal_spans);
                 pp.token_ids = bres.input_ids;
                 for (std::size_t i = 0; i < pp.media_refs.size(); ++i) {
                     const std::size_t tok_off =
@@ -212,9 +213,12 @@ public:
                         hash_media_ref(pp.media_refs[i])});
                 }
             }
+        } else if (cfg_.tokenizer) {
+            const auto bres = cfg_.tokenizer->encode_with_boundaries(
+                pp.rendered_prompt, {}, {}, rendered.literal_spans);
+            pp.token_ids = bres.input_ids;
         } else {
-            pp.token_ids =
-                encode_text_with_optional_tokenizer(cfg_.tokenizer.get(), pp.rendered_prompt);
+            pp.token_ids = encode_text_with_optional_tokenizer(nullptr, pp.rendered_prompt);
         }
         return pp;
     }

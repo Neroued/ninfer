@@ -18,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -191,6 +192,13 @@ struct ServingRuntime::Impl {
     std::atomic<std::uint64_t> next_resp_id{1};
     std::atomic<std::uint64_t> requests_total{0};
     std::atomic<std::uint64_t> requests_active{0};
+    std::atomic<std::uint64_t> mux_requests_active{0};
+    mutable std::mutex mux_drain_mu;
+    std::condition_variable mux_drain_cv;
+    mutable std::mutex step_ewma_mu;
+    mutable std::uint64_t last_step_count_sample = 0;
+    mutable std::uint64_t last_step_sample_ns    = 0;
+    mutable double observed_step_ms              = 5.0;
     std::atomic<std::uint64_t> tokens_generated{0};
     std::atomic<std::uint64_t> disconnect_rx{0};
 
@@ -277,16 +285,38 @@ struct ServingRuntime::Impl {
         return {};
     }
 
-    router::ReplicaTelemetry build_telemetry_from_snapshot(const engine::EngineRuntimeSnapshot& snap) const {
+    router::ReplicaTelemetry build_telemetry_from_snapshot(const engine::EngineRuntimeSnapshot& snap) {
         router::ReplicaTelemetry tel;
-        tel.healthy                 = snap.healthy && !draining.load(std::memory_order_acquire);
-        tel.draining                = draining.load(std::memory_order_acquire);
-        tel.active_requests         = static_cast<std::uint32_t>(requests_active.load(std::memory_order_relaxed));
-        tel.active_export_leases    = static_cast<std::uint32_t>(snap.pd_stats.active_export_leases);
-        tel.device_avail_bytes      = snap.kv_pressure.total_avail_bytes;
-        tel.device_evictable_bytes  = snap.kv_pressure.total_evictable_bytes;
-        tel.peak_kv_utilization     = snap.kv_pressure.peak_utilization;
-        tel.decode_step_ms          = 5.0;
+        tel.healthy  = snap.healthy && !draining.load(std::memory_order_acquire);
+        tel.draining = draining.load(std::memory_order_acquire);
+        tel.active_requests = static_cast<std::uint32_t>(
+            requests_active.load(std::memory_order_relaxed) +
+            mux_requests_active.load(std::memory_order_relaxed));
+        tel.active_export_leases = static_cast<std::uint32_t>(snap.pd_stats.active_export_leases);
+        const std::size_t evictable = snap.kv_pressure.total_evictable_bytes;
+        tel.device_avail_bytes =
+            snap.kv_pressure.total_avail_bytes >= evictable
+                ? (snap.kv_pressure.total_avail_bytes - evictable)
+                : 0;
+        tel.device_evictable_bytes = evictable;
+        tel.supports_sparse_demand = engine_rt.context_schema().has_host_direct_tracks;
+        tel.peak_kv_utilization    = snap.kv_pressure.peak_utilization;
+        {
+            std::lock_guard lk(step_ewma_mu);
+            if (snap.engine_stats.steps_completed > last_step_count_sample &&
+                last_step_sample_ns != 0 && snap.snapshot_ns > last_step_sample_ns) {
+                const std::uint64_t dsteps =
+                    snap.engine_stats.steps_completed - last_step_count_sample;
+                const double dt_ms =
+                    static_cast<double>(snap.snapshot_ns - last_step_sample_ns) / 1'000'000.0;
+                const double sample_ms =
+                    std::clamp(dt_ms / static_cast<double>(dsteps), 0.1, 200.0);
+                observed_step_ms = 0.3 * sample_ms + 0.7 * observed_step_ms;
+            }
+            last_step_count_sample = snap.engine_stats.steps_completed;
+            last_step_sample_ns    = snap.snapshot_ns;
+            tel.decode_step_ms     = observed_step_ms;
+        }
         return tel;
     }
 
@@ -304,18 +334,31 @@ struct ServingRuntime::Impl {
         return h;
     }
 
-    void broadcast_mux_control(net::MuxTag tag, std::span<const std::byte> payload) {
+    void broadcast_mux_control(net::MuxTag tag, std::span<const std::byte> payload,
+                               bool primary_only = false) {
         std::vector<std::shared_ptr<net::MuxSession>> targets;
         {
             std::lock_guard lk(mux_mu);
-            targets.reserve(mux_sessions.size());
-            for (const auto& [id, s] : mux_sessions) {
-                (void)id;
-                if (s && s->alive()) targets.push_back(s);
+            if (primary_only) {
+                std::uint64_t min_id = std::numeric_limits<std::uint64_t>::max();
+                std::shared_ptr<net::MuxSession> best;
+                for (const auto& [id, sess] : mux_sessions) {
+                    if (sess && sess->alive() && id < min_id) {
+                        min_id = id;
+                        best   = sess;
+                    }
+                }
+                if (best) targets.push_back(std::move(best));
+            } else {
+                targets.reserve(mux_sessions.size());
+                for (const auto& [id, sess] : mux_sessions) {
+                    (void)id;
+                    if (sess && sess->alive()) targets.push_back(sess);
+                }
             }
         }
-        for (auto& s : targets) {
-            (void)s->send_frame(0, tag, payload);
+        for (auto& sess : targets) {
+            (void)sess->send_frame(0, tag, payload);
         }
     }
 
@@ -361,10 +404,21 @@ struct ServingRuntime::Impl {
         }
     }
 
-    void enqueue_sse_bytes(const std::shared_ptr<DirectRequestSession>& sess, std::string data) {
-        if (data.empty()) return;
+    static constexpr std::size_t kMaxPendingSseBytes = 4ULL * 1024 * 1024;
+
+    bool enqueue_sse_bytes(const std::shared_ptr<DirectRequestSession>& sess, std::string data) {
+        if (data.empty()) return true;
+        if (sess->pending_bytes + data.size() > kMaxPendingSseBytes) {
+            sess->pending_writes.clear();
+            sess->pending_bytes = 0;
+            if (!sess->engine_done) engine_rt.cancel(sess->req_id);
+            sess->stream->abort();
+            finish_direct_session(sess->req_id);
+            return false;
+        }
         sess->pending_bytes += data.size();
         sess->pending_writes.push_back(std::move(data));
+        return true;
     }
 
     void handle_direct_delta(const std::shared_ptr<DirectRequestSession>& sess,
@@ -377,7 +431,21 @@ struct ServingRuntime::Impl {
 
         if (!ev.new_tokens.empty()) {
             sess->completion_toks += static_cast<std::uint32_t>(ev.new_tokens.size());
-            const auto deltas = sess->decoder->feed_tokens(ev.new_tokens);
+            std::vector<protocol::CanonicalStreamDelta> deltas;
+            try {
+                deltas = sess->decoder->feed_tokens(ev.new_tokens);
+            } catch (const std::exception& ex) {
+                if (!ev.finished) engine_rt.cancel(sess->req_id);
+                if (!sess->headers_written) {
+                    sess->stream->send_response(net::HttpResponse{
+                        500, "application/json", sess->thdrs,
+                        protocol::encode_error_json(500, "decode_error", ex.what())});
+                } else {
+                    sess->stream->abort();
+                }
+                finish_direct_session(sess->req_id);
+                return;
+            }
             if (sess->creq.stream) {
                 if (!sess->headers_written) {
                     sess->headers_written = true;
@@ -417,7 +485,20 @@ struct ServingRuntime::Impl {
             return;
         }
 
-        const auto tail = sess->decoder->finish();
+        std::vector<protocol::CanonicalStreamDelta> tail;
+        try {
+            tail = sess->decoder->finish();
+        } catch (const std::exception& ex) {
+            if (!sess->headers_written) {
+                sess->stream->send_response(net::HttpResponse{
+                    500, "application/json", sess->thdrs,
+                    protocol::encode_error_json(500, "decode_error", ex.what())});
+            } else {
+                sess->stream->abort();
+            }
+            finish_direct_session(sess->req_id);
+            return;
+        }
         if (sess->creq.stream && !sess->stream->is_cancelled()) {
             if (!sess->headers_written) {
                 sess->headers_written = true;
@@ -487,7 +568,12 @@ struct ServingRuntime::Impl {
             }
             if (!ev.finished) return;
             erase_mux_tracking(*ms);
-            mux_requests.erase(ms->req_id);
+            if (mux_requests.erase(ms->req_id) > 0) {
+                if (mux_requests_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard lk(mux_drain_mu);
+                    mux_drain_cv.notify_all();
+                }
+            }
 
             if (ev.finish_reason == engine::FinishReason::Error) {
                 (void)ms->sess->send_frame(
@@ -500,7 +586,7 @@ struct ServingRuntime::Impl {
                 return;
             }
 
-            // Issue L3 ExportLease asynchronously on RT thread across real local replica(s).
+            const bool hit_eos = (ev.finish_reason == engine::FinishReason::Eos);
             const context::PeerId target_decode_peer =
                 ms->decode_peer.instance_id != 0
                     ? ms->decode_peer
@@ -509,7 +595,7 @@ struct ServingRuntime::Impl {
                 ms->namespace_id, ms->prompt_tokens, ms->mm_tags, target_decode_peer,
                 30'000'000'000ULL,
                 [this, sess = ms->sess, sid = ms->stream_id, t0 = ms->started_at,
-                 ft = ms->first_token](engine::ExportedPrefixLease lease) {
+                 ft = ms->first_token, hit_eos](engine::ExportedPrefixLease lease) {
                     MuxPrefillManifest mf;
                     mf.export_lease_id     = lease.lease_id;
                     mf.expires_in_ms       = 30000;
@@ -517,26 +603,45 @@ struct ServingRuntime::Impl {
                     mf.prefill_epoch       = config.incarnation_epoch;
                     mf.exported_node_ids   = std::move(lease.node_ids);
                     mf.first_token         = ft;
+                    mf.hit_eos             = hit_eos;
                     mf.prefill_ms =
                         std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
-                    (void)sess->send_frame(sid, net::MuxTag::PrefillManifest,
-                                           encode_mux_prefill_manifest(mf),
-                                           net::kMuxFlagEndStream);
+                    if (!sess->send_frame(sid, net::MuxTag::PrefillManifest,
+                                          encode_mux_prefill_manifest(mf),
+                                          net::kMuxFlagEndStream)) {
+                        if (lease.lease_id != 0) engine_rt.release_export_lease(lease.lease_id);
+                    }
                 });
             return;
         }
 
-        // Decode or Unified mode over Mux.
         if (!ev.new_tokens.empty()) {
             ms->completion_toks += static_cast<std::uint32_t>(ev.new_tokens.size());
-            (void)ms->sess->send_frame(ms->stream_id, net::MuxTag::TokenChunk,
-                                       encode_mux_token_chunk(MuxTokenChunk{SmallVector<TokenId, 16>(std::span<const TokenId>(ev.new_tokens))}));
+            if (!ms->sess->send_frame(
+                    ms->stream_id, net::MuxTag::TokenChunk,
+                    encode_mux_token_chunk(MuxTokenChunk{
+                        SmallVector<TokenId, 16>(std::span<const TokenId>(ev.new_tokens))}))) {
+                if (!ev.finished) engine_rt.cancel(ms->req_id);
+                erase_mux_tracking(*ms);
+                if (mux_requests.erase(ms->req_id) > 0) {
+                    if (mux_requests_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        std::lock_guard lk(mux_drain_mu);
+                        mux_drain_cv.notify_all();
+                    }
+                }
+                return;
+            }
         }
         if (!ev.finished) return;
         erase_mux_tracking(*ms);
-        mux_requests.erase(ms->req_id);
+        if (mux_requests.erase(ms->req_id) > 0) {
+            if (mux_requests_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard lk(mux_drain_mu);
+                mux_drain_cv.notify_all();
+            }
+        }
 
         if (ev.finish_reason == engine::FinishReason::Error) {
             (void)ms->sess->send_frame(
@@ -575,7 +680,9 @@ struct ServingRuntime::Impl {
                     break;
                 case DeliveryItem::Kind::RegisterMux:
                     if (item.mux_sess) {
-                        mux_requests.emplace(item.req_id, std::move(item.mux_sess));
+                        if (mux_requests.emplace(item.req_id, std::move(item.mux_sess)).second) {
+                            mux_requests_active.fetch_add(1, std::memory_order_acq_rel);
+                        }
                     }
                     break;
                 case DeliveryItem::Kind::EngineDeltas:
@@ -594,8 +701,16 @@ struct ServingRuntime::Impl {
                     break;
                 case DeliveryItem::Kind::PdImported:
                     if (auto mit = mux_requests.find(item.req_id); mit != mux_requests.end()) {
-                        (void)mit->second->sess->send_frame(mit->second->stream_id,
-                                                            net::MuxTag::Imported, {});
+                        if (!mit->second->sess->send_frame(mit->second->stream_id,
+                                                           net::MuxTag::Imported, {})) {
+                            engine_rt.cancel(item.req_id);
+                            erase_mux_tracking(*mit->second);
+                            mux_requests.erase(mit);
+                            if (mux_requests_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                                std::lock_guard lk(mux_drain_mu);
+                                mux_drain_cv.notify_all();
+                            }
+                        }
                     }
                     break;
                 case DeliveryItem::Kind::Writable:
@@ -618,14 +733,19 @@ struct ServingRuntime::Impl {
                     }
                     for (model::RequestId rid : orphan_ids) {
                         engine_rt.cancel(rid);
-                        mux_requests.erase(rid);
+                        if (mux_requests.erase(rid) > 0) {
+                            if (mux_requests_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                                std::lock_guard lk(mux_drain_mu);
+                                mux_drain_cv.notify_all();
+                            }
+                        }
                     }
                     break;
                 }
                 case DeliveryItem::Kind::PrefixDeltas: {
                     const auto wire = encode_mux_prefix_deltas(
                         MuxPrefixDeltaBatch{std::move(item.prefix_deltas), item.prefix_overflowed});
-                    broadcast_mux_control(net::MuxTag::PrefixDelta, wire);
+                    broadcast_mux_control(net::MuxTag::PrefixDelta, wire, /*primary_only=*/true);
                     break;
                 }
                 case DeliveryItem::Kind::BroadcastDrain: {
@@ -869,6 +989,7 @@ struct ServingRuntime::Impl {
         });
 
         (void)engine_rt.submit(std::move(rspec));
+        if (stream->is_cancelled()) { engine_rt.cancel(eng_id); }
     }
 
     // ---------- Internal Same-Port Mux Worker handling ----------
@@ -947,6 +1068,17 @@ struct ServingRuntime::Impl {
                 if (it != mux_stream_to_req.end()) req_id = it->second;
             }
             if (req_id != 0) engine_rt.cancel(req_id);
+            return;
+        }
+
+        if (draining.load(std::memory_order_acquire) &&
+            (frame.header.tag == net::MuxTag::PrefillRequest ||
+             frame.header.tag == net::MuxTag::DecodeImportRequest ||
+             frame.header.tag == net::MuxTag::UnifiedRequest)) {
+            (void)sess->send_frame(
+                sid, net::MuxTag::Error,
+                encode_mux_error(MuxErrorPayload{503, "server_draining", "worker is draining"}),
+                net::kMuxFlagEndStream | net::kMuxFlagError);
             return;
         }
 
@@ -1059,6 +1191,7 @@ struct ServingRuntime::Impl {
             rspec.lora_id           = dreq.lora_id;
             rspec.imported_from_pd  = !dreq.is_unified_direct;
             rspec.pd_imported_nodes = std::move(dreq.exported_node_ids);
+            rspec.pd_first_token    = dreq.first_token;
             rspec.arrival_ns        = steady_now_ns();
 
             if (!dreq.is_unified_direct) {
@@ -1098,7 +1231,12 @@ void ServingRuntime::begin_drain() {
 }
 
 bool ServingRuntime::wait_drained(std::chrono::milliseconds timeout) {
-    return impl_->http->wait_drained(timeout);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    if (!impl_->http->wait_drained(timeout)) return false;
+    std::unique_lock lk(impl_->mux_drain_mu);
+    return impl_->mux_drain_cv.wait_until(lk, deadline, [&]() {
+        return impl_->mux_requests_active.load(std::memory_order_acquire) == 0;
+    });
 }
 
 void ServingRuntime::stop() {

@@ -258,6 +258,7 @@ std::vector<std::byte> encode_mux_prefill_manifest(const MuxPrefillManifest& m) 
     w.u8(m.first_token.has_value() ? 1U : 0U);
     if (m.first_token.has_value()) w.i32(*m.first_token);
     w.f64(m.prefill_ms);
+    w.u8(m.hit_eos ? 1U : 0U);
     return w.take();
 }
 
@@ -271,6 +272,7 @@ MuxPrefillManifest decode_mux_prefill_manifest(std::span<const std::byte> data) 
     m.exported_node_ids   = r.u64_vec();
     if (r.u8() != 0) m.first_token = r.i32();
     m.prefill_ms = r.f64();
+    m.hit_eos    = r.u8() != 0;
     return m;
 }
 
@@ -291,6 +293,8 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     w.str(m.continuation);
     w.u64_vec(m.exported_node_ids);
     w.u64(m.lora_id);
+    w.u8(m.first_token.has_value() ? 1U : 0U);
+    if (m.first_token.has_value()) w.i32(*m.first_token);
     return w.take();
 }
 
@@ -312,6 +316,7 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
     m.continuation        = r.str();
     m.exported_node_ids   = r.u64_vec();
     m.lora_id             = r.u64();
+    if (r.u8() != 0) m.first_token = r.i32();
     return m;
 }
 

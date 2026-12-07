@@ -19,6 +19,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -79,7 +80,9 @@ struct RouterRuntime::Impl {
         std::uint32_t slot_id = 0;
         std::atomic<std::uint64_t> numeric_instance_id{0};
         std::atomic<std::uint64_t> incarnation_epoch{1};
+        std::atomic<std::uint32_t> block_tokens{16};
         std::atomic<bool> hello_received{false};
+        Hash128 kv_abi_fingerprint{};
         std::unique_ptr<net::MuxPool> pool;
     };
 
@@ -191,6 +194,7 @@ struct RouterRuntime::Impl {
     std::atomic<bool> draining{false};
     std::atomic<std::uint64_t> next_req_seq{1};
     std::atomic<std::uint64_t> next_resp_id{1};
+    std::string id_boot_salt;
     std::atomic<std::uint64_t> requests_total{0};
     std::atomic<std::uint64_t> requests_active{0};
     std::atomic<std::uint64_t> mux_errors{0};
@@ -226,6 +230,16 @@ struct RouterRuntime::Impl {
                                         {}}),
           ha_role(config.initial_ha_role),
           learned_block_tokens(std::max(1U, config.default_block_tokens)) {
+        {
+            std::random_device rd;
+            const std::uint64_t salt =
+                (static_cast<std::uint64_t>(rd()) << 32U) ^ static_cast<std::uint64_t>(rd());
+            static constexpr char kHex[] = "0123456789abcdef";
+            id_boot_salt.resize(8);
+            for (int i = 0; i < 8; ++i) {
+                id_boot_salt[static_cast<std::size_t>(i)] = kHex[(salt >> ((7 - i) * 4)) & 0xFU];
+            }
+        }
         http = std::make_unique<net::HttpServer>(
             config.http,
             [this](net::HttpRequest req, std::shared_ptr<net::ResponseStream> stream) {
@@ -257,10 +271,19 @@ struct RouterRuntime::Impl {
                 const auto h = serve::decode_mux_hello(frame.payload);
                 peer->numeric_instance_id.store(h.numeric_instance_id, std::memory_order_release);
                 peer->incarnation_epoch.store(h.incarnation_epoch, std::memory_order_release);
+                if (h.block_tokens > 0) {
+                    peer->block_tokens.store(h.block_tokens, std::memory_order_release);
+                }
                 peer->hello_received.store(true, std::memory_order_release);
+                if (h.kv_abi_fingerprint != Hash128{}) {
+                    replica_router.update_endpoint_abi(peer->ep.instance_id, h.kv_abi_fingerprint);
+                }
                 {
                     std::lock_guard lk(meta_mu);
-                    if (h.kv_abi_fingerprint != Hash128{}) learned_kv_abi = h.kv_abi_fingerprint;
+                    if (h.kv_abi_fingerprint != Hash128{}) {
+                        peer->kv_abi_fingerprint = h.kv_abi_fingerprint;
+                        learned_kv_abi           = h.kv_abi_fingerprint;
+                    }
                     if (h.block_tokens > 0) learned_block_tokens = h.block_tokens;
                 }
             } catch (...) {}
@@ -278,6 +301,7 @@ struct RouterRuntime::Impl {
                 const auto pd = serve::decode_mux_prefix_deltas(frame.payload);
                 if (pd.overflowed) {
                     replica_router.prefix_index().clear_slot(peer->slot_id);
+                    replica_router.reset_prefix_cursor(peer->ep.instance_id);
                 }
                 if (!pd.deltas.empty()) {
                     replica_router.apply_prefix_deltas(peer->ep.instance_id, pd.deltas);
@@ -314,9 +338,6 @@ struct RouterRuntime::Impl {
 
     void on_worker_dead_io(const std::shared_ptr<WorkerPeer>& dead_peer, std::string reason) {
         if (!stop_flag.load(std::memory_order_acquire)) {
-            mux_errors.fetch_add(1, std::memory_order_relaxed);
-            (void)replica_router.remove_instance(dead_peer->ep.instance_id);
-
             std::vector<std::shared_ptr<WorkerPeer>> survivors;
             bool was_present = false;
             {
@@ -334,6 +355,8 @@ struct RouterRuntime::Impl {
                 }
             }
             if (was_present) {
+                mux_errors.fetch_add(1, std::memory_order_relaxed);
+                (void)replica_router.remove_instance(dead_peer->ep.instance_id);
                 const std::uint64_t real_id =
                     dead_peer->hello_received.load(std::memory_order_acquire)
                         ? dead_peer->numeric_instance_id.load(std::memory_order_acquire)
@@ -374,17 +397,22 @@ struct RouterRuntime::Impl {
             *mux_client, ep.host, ep.port, config.mux_connections_per_peer, mcfg, "/internal/mux");
 
         std::weak_ptr<WorkerPeer> weak_peer = peer;
-        peer->pool->start_with_session(
-            [this, weak_peer](std::uint64_t sid, net::MuxFrame frame) {
-                if (auto p = weak_peer.lock()) on_worker_frame_io(p, sid, std::move(frame));
-            },
-            [this, weak_peer](std::string reason) {
-                if (auto p = weak_peer.lock()) on_worker_dead_io(p, std::move(reason));
-            },
-            [this, weak_peer](std::uint64_t sid, std::string reason) {
-                if (auto p = weak_peer.lock())
-                    on_worker_session_closed_io(p, sid, std::move(reason));
-            });
+        try {
+            peer->pool->start_with_session(
+                [this, weak_peer](std::uint64_t sid, net::MuxFrame frame) {
+                    if (auto p = weak_peer.lock()) on_worker_frame_io(p, sid, std::move(frame));
+                },
+                [this, weak_peer](std::string reason) {
+                    if (auto p = weak_peer.lock()) on_worker_dead_io(p, std::move(reason));
+                },
+                [this, weak_peer](std::uint64_t sid, std::string reason) {
+                    if (auto p = weak_peer.lock())
+                        on_worker_session_closed_io(p, sid, std::move(reason));
+                });
+        } catch (...) {
+            (void)replica_router.remove_instance(ep.instance_id);
+            throw;
+        }
 
         std::shared_ptr<WorkerPeer> old_peer;
         {
@@ -561,12 +589,20 @@ struct RouterRuntime::Impl {
         }
     }
 
+    static constexpr std::size_t kMaxRouterPendingSseBytes = 4ULL * 1024 * 1024;
+
     void feed_decoded_tokens(const std::shared_ptr<RoutedRequestSession>& s,
                              std::span<const TokenId> toks, std::uint64_t now_ns) {
         if (toks.empty()) return;
         s->saw_first_token = true;
         s->completion_toks += static_cast<std::uint32_t>(toks.size());
-        const auto deltas = s->decoder->feed_tokens(toks);
+        std::vector<protocol::CanonicalStreamDelta> deltas;
+        try {
+            deltas = s->decoder->feed_tokens(toks);
+        } catch (const std::exception& ex) {
+            fail_session(s, 500, "decode_error", ex.what(), true);
+            return;
+        }
         if (s->creq.stream && !s->stream->is_cancelled()) {
             if (!s->headers_written) {
                 s->headers_written = true;
@@ -579,6 +615,10 @@ struct RouterRuntime::Impl {
                 std::string chunk;
                 s->emitter.emit_delta(chunk, d);
                 enqueue_sse(s, std::move(chunk));
+            }
+            if (s->pending_bytes > kMaxRouterPendingSseBytes) {
+                fail_session(s, 504, "slow_consumer", "client SSE backlog exceeded limit", true);
+                return;
             }
             flush_client_writes(s, now_ns);
             if (s->phase == RoutedRequestSession::Phase::Done) return;
@@ -593,6 +633,24 @@ struct RouterRuntime::Impl {
         auto dsess     = (s->decode_peer && s->decode_peer->pool)
                              ? s->decode_peer->pool->pick_session()
                              : nullptr;
+        if (!dsess) {
+            router::RouteRequest fallback_req;
+            fallback_req.model_id           = s->creq.model;
+            fallback_req.prompt_tokens      = s->prompt_tok_n;
+            fallback_req.estimated_kv_bytes = s->est_kv_bytes;
+            const auto alt                  = replica_router.route(fallback_req);
+            if (alt.mode != router::RouteMode::Rejected) {
+                auto alt_peer = find_peer(alt.decode_instance_id);
+                if (alt_peer && alt_peer->pool) {
+                    if (auto alt_sess = alt_peer->pool->pick_session()) {
+                        s->decision.decode_slot        = alt.decode_slot;
+                        s->decision.decode_instance_id = alt.decode_instance_id;
+                        s->decode_peer                 = std::move(alt_peer);
+                        dsess                          = std::move(alt_sess);
+                    }
+                }
+            }
+        }
         if (!dsess) {
             fail_session(s, 502, "bad_gateway", "decode worker unavailable", false, true);
             return;
@@ -622,10 +680,7 @@ struct RouterRuntime::Impl {
         dreq.namespace_id        = s->prepared.namespace_id;
         dreq.prompt_tokens       = s->prepared.token_ids;
         dreq.max_output_tokens   = s->creq.sampling.max_tokens;
-        if (s->manifest.first_token.has_value()) {
-            dreq.prompt_tokens.push_back(*s->manifest.first_token);
-            if (dreq.max_output_tokens > 0) --dreq.max_output_tokens;
-        }
+        dreq.first_token         = s->manifest.first_token;
         dreq.traceparent       = s->traceparent;
         dreq.is_unified_direct = !is_pd;
         dreq.sampling          = to_sampling_config(s->creq.sampling);
@@ -757,6 +812,77 @@ struct RouterRuntime::Impl {
                 fail_session(s, 502, "bad_gateway", e.what(), false);
                 return;
             }
+            const bool done_on_prefill =
+                s->manifest.hit_eos ||
+                (s->manifest.first_token.has_value() && s->creq.sampling.max_tokens <= 1);
+            if (done_on_prefill) {
+                if (s->manifest.export_lease_id != 0 && s->prefill_peer && s->prefill_peer->pool) {
+                    if (auto psess = s->prefill_peer->pool->pick_session()) {
+                        (void)psess->send_frame(
+                            0, net::MuxTag::ReleaseLease,
+                            serve::encode_mux_release_lease(
+                                serve::MuxReleaseLease{s->manifest.export_lease_id}));
+                    }
+                    s->lease_released = true;
+                }
+                if (s->manifest.first_token.has_value() && !s->manifest.hit_eos) {
+                    const TokenId ft = *s->manifest.first_token;
+                    feed_decoded_tokens(s, std::span(&ft, 1), now_ns);
+                    if (s->phase == RoutedRequestSession::Phase::Done) return;
+                }
+                const std::string fr = s->manifest.hit_eos ? "stop" : "length";
+                release_session_resources(*s, false);
+                std::vector<protocol::CanonicalStreamDelta> tail;
+                try {
+                    tail = s->decoder->finish();
+                } catch (const std::exception& ex) {
+                    fail_session(s, 500, "decode_error", ex.what(), false);
+                    return;
+                }
+                if (s->creq.stream && !s->stream->is_cancelled()) {
+                    if (!s->headers_written) {
+                        s->headers_written = true;
+                        s->stream->write_headers(200, "text/event-stream", s->thdrs);
+                        std::string start_buf;
+                        s->emitter.emit_start(start_buf, s->prompt_tok_n);
+                        enqueue_sse(s, std::move(start_buf));
+                    }
+                    for (const auto& d : tail) {
+                        std::string chunk;
+                        s->emitter.emit_delta(chunk, d);
+                        enqueue_sse(s, std::move(chunk));
+                    }
+                }
+                protocol::CanonicalCompletion comp;
+                comp.response_id   = s->resp_id;
+                comp.model         = s->creq.model;
+                comp.created_ts    = s->created_ts;
+                comp.content       = s->decoder->accumulated_content();
+                comp.reasoning     = s->decoder->accumulated_reasoning();
+                comp.tool_calls    = s->decoder->completed_tool_calls();
+                comp.finish_reason = fr;
+                comp.usage         = {s->prompt_tok_n, s->completion_toks, 0, 0};
+                if (s->creq.stream) {
+                    if (!s->stream->is_cancelled()) {
+                        std::string end_buf;
+                        s->emitter.emit_finish(end_buf, comp);
+                        enqueue_sse(s, std::move(end_buf));
+                        s->finish_pending = true;
+                        s->phase          = RoutedRequestSession::Phase::FlushingEnd;
+                        flush_client_writes(s, now_ns);
+                    } else {
+                        complete_and_erase_session(s);
+                    }
+                } else {
+                    if (!s->stream->is_cancelled()) {
+                        s->stream->send_response(net::HttpResponse{
+                            200, "application/json", s->thdrs,
+                            protocol::encode_completion_response(s->creq.api, comp)});
+                    }
+                    complete_and_erase_session(s);
+                }
+                return;
+            }
             if (s->manifest.export_lease_id != 0) {
                 replica_router.reserve_export_lease(s->decision.prefill_slot);
                 s->lease_reserved = true;
@@ -800,10 +926,17 @@ struct RouterRuntime::Impl {
         }
 
         if (frame.header.tag == net::MuxTag::TokenChunk) {
+            if (s->phase != RoutedRequestSession::Phase::StreamingDecode) {
+                fail_session(s, 502, "protocol_error",
+                             "received TokenChunk before decode import completed", true);
+                return;
+            }
             try {
                 const auto tc = serve::decode_mux_token_chunk(frame.payload);
                 feed_decoded_tokens(s, tc.tokens, now_ns);
-            } catch (...) {}
+            } catch (const std::exception& ex) {
+                fail_session(s, 502, "bad_gateway", ex.what(), true);
+            }
             return;
         }
 
@@ -811,12 +944,20 @@ struct RouterRuntime::Impl {
             serve::MuxStreamEnd end_info{};
             try {
                 end_info = serve::decode_mux_stream_end(frame.payload);
-            } catch (...) {}
+            } catch (const std::exception& ex) {
+                fail_session(s, 502, "bad_gateway", ex.what(), false);
+                return;
+            }
 
-            // Clear upstream stream references & reservations immediately.
             release_session_resources(*s, false);
 
-            const auto tail = s->decoder->finish();
+            std::vector<protocol::CanonicalStreamDelta> tail;
+            try {
+                tail = s->decoder->finish();
+            } catch (const std::exception& ex) {
+                fail_session(s, 500, "decode_error", ex.what(), false);
+                return;
+            }
             if (s->creq.stream && !s->stream->is_cancelled()) {
                 if (!s->headers_written) {
                     s->headers_written = true;
@@ -1212,6 +1353,7 @@ struct RouterRuntime::Impl {
         const std::uint64_t rseq = next_req_seq.fetch_add(1, std::memory_order_relaxed);
         const std::string resp_id =
             (creq.api == protocol::ApiFormat::OpenAiResponses ? "resp_" : "chatcmpl-") +
+            id_boot_salt + "_" +
             std::to_string(next_resp_id.fetch_add(1, std::memory_order_relaxed));
         const std::int64_t now_ts = static_cast<std::int64_t>(std::time(nullptr));
         const std::optional<Hash128> warming_key =

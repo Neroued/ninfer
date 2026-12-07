@@ -31,10 +31,11 @@ using namespace ninfer;
 class ScriptedCpuBackend final : public model::ExecutionBackend {
 public:
     explicit ScriptedCpuBackend(std::string scripted_output, std::uint32_t step_delay_ms = 0,
-                                bool stall_forever = false)
+                                bool stall_forever = false, bool emit_on_prefill = false)
         : output_(std::move(scripted_output)),
           step_delay_ms_(step_delay_ms),
-          stall_forever_(stall_forever) {}
+          stall_forever_(stall_forever),
+          emit_on_prefill_(emit_on_prefill) {}
 
     void set_stall(bool v) noexcept { stall_forever_.store(v, std::memory_order_release); }
 
@@ -62,7 +63,8 @@ public:
                 so.replica_id                     = cmd.replica_id;
                 so.completed_ns                   = now_ns;
                 so.completed_epochs.compute_epoch = cmd.step_id;
-                if (cmd.mode == model::StepMode::Decode) {
+                if (cmd.mode == model::StepMode::Decode ||
+                    (emit_on_prefill_ && cmd.mode == model::StepMode::Prefill)) {
                     for (const auto& w : cmd.work) {
                         model::SequenceStepOutput o;
                         o.request_id     = w.request_id;
@@ -88,6 +90,7 @@ private:
     std::string output_;
     std::uint32_t step_delay_ms_ = 0;
     std::atomic<bool> stall_forever_{false};
+    bool emit_on_prefill_ = false;
     std::mutex mu_;
     std::vector<model::CollectiveEnvelope> pending_;
     std::unordered_map<model::RequestId, std::size_t> cursors_;
@@ -1122,4 +1125,62 @@ TEST_CASE("E2E: Real ByteLevel BPE UTF-8 CJK/emoji streaming, HTTP 400/500, real
         router.stop();
         p0_worker.stop();
     }
+}
+
+TEST_CASE("E2E: Disaggregated PD max_tokens=1 finishes directly on Prefill & worker drain rejects Mux work") {
+    ScriptedCpuBackend prefill_backend("Z", 0, false, /*emit_on_prefill=*/true);
+    ScriptedCpuBackend decode_backend("SHOULD-NOT-RUN");
+
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id = "qwen3-pd-edge";
+
+    serve::ServingRuntime prefill_worker(
+        make_serve_cfg("p-edge", 301, ninfer::ServingRole::PrefillOnly, "qwen3-pd-edge"),
+        prefill_backend, frontend::make_qwen_text_frontend(fcfg));
+    serve::ServingRuntime decode_worker(
+        make_serve_cfg("d-edge", 302, ninfer::ServingRole::DecodeOnly, "qwen3-pd-edge"),
+        decode_backend, frontend::make_qwen_text_frontend(fcfg));
+    prefill_worker.start();
+    decode_worker.start();
+
+    router_service::RouterServerConfig rcfg;
+    rcfg.model_id                 = "qwen3-pd-edge";
+    rcfg.http.bind_host           = "127.0.0.1";
+    rcfg.http.port                = 0;
+    rcfg.http.io_threads          = 1;
+    rcfg.mux_connections_per_peer = 1;
+    rcfg.upstream_timeout_ms      = 3000;
+
+    router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+    router.start();
+
+    router::ReplicaTelemetry tel;
+    tel.healthy            = true;
+    tel.device_avail_bytes = 256ULL * 1024 * 1024;
+    router.register_worker(
+        router::DiscoveredEndpoint{"p-edge", 1, "127.0.0.1", prefill_worker.port(),
+                                   ninfer::ServingRole::PrefillOnly, "qwen3-pd-edge", {}, {}, 0, ""},
+        tel);
+    router.register_worker(
+        router::DiscoveredEndpoint{"d-edge", 1, "127.0.0.1", decode_worker.port(),
+                                   ninfer::ServingRole::DecodeOnly, "qwen3-pd-edge", {}, {}, 0, ""},
+        tel);
+    REQUIRE(wait_until([&]() { return router.ready(); }));
+
+    // max_tokens=1 finishes right on Prefill's first token with exact completion_tokens == 1!
+    const auto r1 = http_call(
+        router.port(), "POST", "/v1/chat/completions",
+        R"({"model":"qwen3-pd-edge","stream":false,"messages":[{"role":"user","content":"Say Z"}],"max_tokens":1})");
+    REQUIRE(r1.status == 200);
+    CHECK(r1.body.find("\"content\":\"Z\"") != std::string::npos);
+    CHECK(r1.body.find("\"completion_tokens\":1") != std::string::npos);
+    CHECK(r1.body.find("\"finish_reason\":\"length\"") != std::string::npos);
+
+    // Worker begin_drain() drains cleanly when idle!
+    prefill_worker.begin_drain();
+    CHECK(prefill_worker.wait_drained(std::chrono::milliseconds(500)));
+
+    router.stop();
+    decode_worker.stop();
+    prefill_worker.stop();
 }

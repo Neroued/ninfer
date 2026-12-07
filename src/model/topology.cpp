@@ -384,6 +384,26 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
         }
     }
 
+    if (group_opts.include_eplb_transfer && cfg.ep_size > 1) {
+        const std::uint32_t ep_groups_per_stage =
+            static_cast<std::uint32_t>(stage_world_ranks / cfg.ep_size);
+        for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
+            for (std::uint32_t g = 0; g < ep_groups_per_stage; ++g) {
+                std::vector<RankId> members;
+                members.reserve(cfg.ep_size);
+                for (std::uint32_t e = 0; e < cfg.ep_size; ++e) {
+                    const std::uint32_t stage_local = g * cfg.ep_size + e;
+                    const std::uint32_t tp          = stage_local % cfg.tp_size;
+                    const std::uint32_t cp          = (stage_local / cfg.tp_size) % cfg.cp_size;
+                    const std::uint32_t dp          = stage_local / (cfg.tp_size * cfg.cp_size);
+                    members.push_back(rank_of(pp, dp, cp, tp));
+                }
+                topo.add_role("eplb_transfer", std::move(members), GroupUsage::General,
+                              StreamDomain::Transfer);
+            }
+        }
+    }
+
     topo.digest = topo.recompute_digest();
     return topo;
 }

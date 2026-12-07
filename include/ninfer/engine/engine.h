@@ -51,6 +51,7 @@ public:
     // Inspection & telemetry.
     [[nodiscard]] bool healthy() const noexcept;
     [[nodiscard]] EngineStats stats() const noexcept;
+    [[nodiscard]] KvPressureSummary kv_pressure() const;
     [[nodiscard]] FlightMode flight_mode() const noexcept;
     [[nodiscard]] std::uint32_t replica_count() const noexcept;
     [[nodiscard]] const context::ContextStore& context_store(std::uint32_t local_replica_idx) const;

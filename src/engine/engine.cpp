@@ -196,12 +196,15 @@ struct EngineCore::Impl {
         events.push_back(std::move(ev));
     }
 
-    // Attempts to free Device memory by evicting cold cache entries.
-    void try_evict_cold(ReplicaState& rep, std::size_t target_bytes) {
+    // Attempts to free Device memory by evicting cold cache entries (excluding protected nodes).
+    std::size_t try_evict_cold(ReplicaState& rep, std::size_t target_bytes,
+                               std::span<const context::NodeId> excluded_nodes = {}) {
         if (target_bytes == 0) target_bytes = context::kChunkBytes;
-        (void)rep.store->evict_to_free(context::StorageTier::Device, target_bytes,
-                                       current_compute_fence(completed_epochs.compute_epoch));
+        const std::size_t freed = rep.store->evict_to_free(
+            context::StorageTier::Device, target_bytes,
+            current_compute_fence(completed_epochs.compute_epoch), excluded_nodes);
         (void)rep.store->advance_completed_epochs(completed_epochs);
+        return freed;
     }
 
     // Ensures seq has at least needed_blocks allocated. Returns false if still OOM.
@@ -331,8 +334,29 @@ struct EngineCore::Impl {
             const context::SequenceId seq_id = rep.store->create_sequence(use_double_slot);
             auto attach = rep.store->attach_prefix(seq_id, match, config.enable_warm_hint);
             if (!attach.has_value()) {
-                try_evict_cold(rep, context::kChunkBytes * 2);
+                // First reclaim cold cache WITHOUT evicting the matched prefix/checkpoint nodes!
+                (void)try_evict_cold(rep, context::kChunkBytes * 2, match.node_ids);
                 attach = rep.store->attach_prefix(seq_id, match, config.enable_warm_hint);
+                if (!attach.has_value() && !match.node_ids.empty()) {
+                    // Fallback: unexcluded reclaim + re-match prefix cleanly.
+                    (void)try_evict_cold(rep, context::kChunkBytes * 2);
+                    const auto keys =
+                        rep.store->compute_prefix_keys(req.namespace_id, tokens, req.mm_tags);
+                    match = keys.empty() ? context::PrefixMatch{}
+                                         : rep.store->match_prefix(keys, /*allow_host_hit=*/true);
+                    if (!req.imported_from_pd &&
+                        match.matched_blocks * block_tokens >= tokens.size() &&
+                        match.matched_blocks > 0) {
+                        --match.matched_blocks;
+                        match.node_ids.resize(match.matched_blocks);
+                        if (match.checkpoint_node.has_value() && match.matched_blocks == 0) {
+                            match.checkpoint_node.reset();
+                        } else if (match.checkpoint_node.has_value()) {
+                            match.checkpoint_node = match.node_ids.back();
+                        }
+                    }
+                    attach = rep.store->attach_prefix(seq_id, match, config.enable_warm_hint);
+                }
             }
             if (!attach.has_value()) {
                 rep.store->release_sequence(seq_id,
@@ -1060,6 +1084,35 @@ EngineStats EngineCore::stats() const noexcept {
     EngineStats s = impl_->stats;
     s.healthy     = impl_->watchdog.healthy();
     return s;
+}
+
+KvPressureSummary EngineCore::kv_pressure() const {
+    KvPressureSummary out{};
+    bool first = true;
+    for (const auto& rep : impl_->replicas) {
+        const auto cap = rep.store->capacity().device;
+        out.total_usable_bytes += cap.usable_bytes;
+        out.total_live_bytes += cap.live_bytes;
+        out.total_avail_bytes += cap.avail_bytes;
+        out.total_evictable_bytes += cap.evictable_bytes;
+        out.total_retiring_bytes += cap.retiring_bytes;
+
+        const double used_ratio =
+            cap.usable_bytes > 0
+                ? static_cast<double>(cap.usable_bytes -
+                                      std::min(cap.usable_bytes, cap.avail_bytes)) /
+                      static_cast<double>(cap.usable_bytes)
+                : 0.0;
+        if (first || used_ratio > out.peak_utilization) {
+            out.peak_utilization      = used_ratio;
+            out.bottleneck_replica_id = rep.replica_id;
+        }
+        if (first || cap.avail_tokens < out.min_avail_tokens) {
+            out.min_avail_tokens = cap.avail_tokens;
+        }
+        first = false;
+    }
+    return out;
 }
 
 FlightMode EngineCore::flight_mode() const noexcept { return impl_->flight_window.mode(); }

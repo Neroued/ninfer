@@ -48,16 +48,29 @@ struct SequenceStepWork {
     std::vector<std::uint32_t> grammar_mask; // Optional packed bitmask for K+1 positions
 };
 
+// Collective geometry agreed across all ranks in a coupled domain to prevent CUDA Graph deadlock.
+struct CollectiveGeometry {
+    std::uint32_t domain_max_tokens = 0;
+    std::uint32_t verify_width      = 1;
+    std::uint32_t mtp_rounds        = 0;
+    std::uint32_t vocab_slot_cols   = 0;
+
+    friend constexpr bool operator==(CollectiveGeometry, CollectiveGeometry) noexcept = default;
+};
+
 struct StepCommand {
-    StepId step_id                  = 0;
-    std::uint32_t flight_slot       = 0;
-    std::uint32_t replica_id        = 0;
-    StepMode mode                   = StepMode::Idle;
+    StepId step_id            = 0;
+    std::uint32_t flight_slot = 0;
+    std::uint32_t replica_id  = 0;
+    StepMode mode             = StepMode::Idle;
+    // Domain-wide decode participation flag shared by Decode, Prefill, and ZeroSource peers.
+    bool is_decode_step             = false;
     bool use_graph                  = false;
     std::uint32_t graph_bucket_rows = 0;
     // True when Overlap Depth=1 Decode runs BodyGraph + HeadDecisionGraph split for grammar masks.
     bool split_head_decision   = false;
     std::uint32_t verify_width = 1;
+    CollectiveGeometry collective{};
     std::uint64_t eplb_epoch   = 0;
     std::uint64_t weight_epoch = 0;
     std::vector<SequenceStepWork> work;

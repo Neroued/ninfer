@@ -77,4 +77,27 @@ private:
 [[nodiscard]] TopologyRemapPlan compile_topology_remap(const EndpointContextDesc& src,
                                                        const EndpointContextDesc& dst);
 
+// Constant-stride 2D coalesced transfer run (merges contiguous or strided page copies for 1M PD).
+struct CoalescedTransferRun {
+    context::StorageTier src_tier = context::StorageTier::Device;
+    context::StorageTier dst_tier = context::StorageTier::Device;
+    std::uint32_t stream_id       = 0;
+    std::uint32_t group_index     = 0;
+    std::uint64_t src_offset      = 0;
+    std::uint64_t dst_offset      = 0;
+    std::size_t row_bytes         = 0;
+    std::int64_t src_stride       = 0;
+    std::int64_t dst_stride       = 0;
+    std::uint32_t count           = 1;
+
+    [[nodiscard]] constexpr std::size_t total_bytes() const noexcept { return row_bytes * count; }
+
+    friend constexpr bool operator==(CoalescedTransferRun, CoalescedTransferRun) noexcept = default;
+};
+
+// Sorts and coalesces TransferCopy descriptors into minimal contiguous 1D or constant-stride 2D
+// runs.
+[[nodiscard]] std::vector<CoalescedTransferRun>
+coalesce_transfer_runs(std::span<const context::TransferCopy> copies);
+
 } // namespace ninfer::model

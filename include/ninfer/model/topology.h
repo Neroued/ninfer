@@ -134,12 +134,13 @@ struct ParallelConfig {
 };
 
 struct StandardGroupOptions {
-    bool include_tp       = true;
-    bool include_cp       = true;
-    bool include_ep       = true;
-    bool include_vocab_tp = true;
-    bool include_transfer = true;
-    bool include_pipeline = true;
+    bool include_tp            = true;
+    bool include_cp            = true;
+    bool include_ep            = true;
+    bool include_vocab_tp      = true;
+    bool include_transfer      = true;
+    bool include_pipeline      = true;
+    bool include_eplb_transfer = false;
 };
 
 struct ExecutionTopology {

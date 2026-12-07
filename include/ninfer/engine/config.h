@@ -125,6 +125,18 @@ struct RequestStatusView {
     bool high_priority_recovery    = false;
 };
 
+// Bottleneck-replica KV pressure summary (never masks skew via cross-replica averaging).
+struct KvPressureSummary {
+    double peak_utilization             = 0.0;
+    std::uint32_t bottleneck_replica_id = 0;
+    std::uint64_t min_avail_tokens      = 0;
+    std::size_t total_usable_bytes      = 0;
+    std::size_t total_live_bytes        = 0;
+    std::size_t total_avail_bytes       = 0;
+    std::size_t total_evictable_bytes   = 0;
+    std::size_t total_retiring_bytes    = 0;
+};
+
 struct EngineStats {
     std::uint64_t steps_submitted             = 0;
     std::uint64_t steps_completed             = 0;

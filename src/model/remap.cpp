@@ -285,4 +285,74 @@ TopologyRemapPlan compile_topology_remap(const EndpointContextDesc& src,
     return plan;
 }
 
+std::vector<CoalescedTransferRun>
+coalesce_transfer_runs(std::span<const context::TransferCopy> copies) {
+    if (copies.empty()) return {};
+
+    std::vector<context::TransferCopy> sorted(copies.begin(), copies.end());
+    std::ranges::sort(sorted, [](const context::TransferCopy& a, const context::TransferCopy& b) {
+        if (a.src_tier != b.src_tier) return a.src_tier < b.src_tier;
+        if (a.dst_tier != b.dst_tier) return a.dst_tier < b.dst_tier;
+        if (a.stream_id != b.stream_id) return a.stream_id < b.stream_id;
+        if (a.group_index != b.group_index) return a.group_index < b.group_index;
+        if (a.dst_offset != b.dst_offset) return a.dst_offset < b.dst_offset;
+        return a.src_offset < b.src_offset;
+    });
+
+    std::vector<CoalescedTransferRun> runs;
+    runs.reserve(sorted.size());
+
+    for (const auto& c : sorted) {
+        if (c.bytes == 0) continue;
+        if (!runs.empty()) {
+            auto& prev          = runs.back();
+            const bool same_key = prev.src_tier == c.src_tier && prev.dst_tier == c.dst_tier &&
+                                  prev.stream_id == c.stream_id &&
+                                  prev.group_index == c.group_index;
+            if (same_key) {
+                // Case 1: Strictly contiguous 1D merge when count == 1.
+                if (prev.count == 1 && prev.src_offset + prev.row_bytes == c.src_offset &&
+                    prev.dst_offset + prev.row_bytes == c.dst_offset) {
+                    prev.row_bytes += c.bytes;
+                    continue;
+                }
+                // Case 2: Constant-stride 2D merge for equal-width rows.
+                if (prev.row_bytes == c.bytes) {
+                    const std::int64_t next_src_delta =
+                        static_cast<std::int64_t>(c.src_offset) -
+                        static_cast<std::int64_t>(prev.src_offset +
+                                                  static_cast<std::int64_t>(prev.count - 1) *
+                                                      prev.src_stride);
+                    const std::int64_t next_dst_delta =
+                        static_cast<std::int64_t>(c.dst_offset) -
+                        static_cast<std::int64_t>(prev.dst_offset +
+                                                  static_cast<std::int64_t>(prev.count - 1) *
+                                                      prev.dst_stride);
+                    if (prev.count == 1) {
+                        prev.src_stride = next_src_delta;
+                        prev.dst_stride = next_dst_delta;
+                        prev.count      = 2;
+                        continue;
+                    }
+                    if (next_src_delta == prev.src_stride && next_dst_delta == prev.dst_stride) {
+                        ++prev.count;
+                        continue;
+                    }
+                }
+            }
+        }
+        CoalescedTransferRun run;
+        run.src_tier    = c.src_tier;
+        run.dst_tier    = c.dst_tier;
+        run.stream_id   = c.stream_id;
+        run.group_index = c.group_index;
+        run.src_offset  = c.src_offset;
+        run.dst_offset  = c.dst_offset;
+        run.row_bytes   = c.bytes;
+        run.count       = 1;
+        runs.push_back(run);
+    }
+    return runs;
+}
+
 } // namespace ninfer::model

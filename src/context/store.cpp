@@ -1071,15 +1071,32 @@ void ContextStore::release_sequence(SequenceId seq_id, RetirementFence fence) {
 }
 
 std::size_t ContextStore::evict_to_free(StorageTier tier, std::size_t target_bytes,
-                                        RetirementFence fence) {
+                                        RetirementFence fence,
+                                        std::span<const NodeId> excluded_nodes) {
     if (target_bytes == 0) return 0;
     std::size_t freed = 0;
 
+    const auto is_excluded = [&](NodeId nid) noexcept -> bool {
+        for (NodeId ex : excluded_nodes) {
+            if (ex == nid) return true;
+        }
+        return false;
+    };
+
+    const auto next_victim = [&](LruKind kind) noexcept -> NodeId {
+        NodeId cur = impl_->lrus[lru_idx(kind)].head;
+        while (cur != kInvalidId) {
+            if (!is_excluded(cur)) return cur;
+            cur = impl_->nodes.at(cur).lru[lru_idx(kind)].next;
+        }
+        return kInvalidId;
+    };
+
     if (tier == StorageTier::Device) {
         // Priority 1: BestEffortWarmHint (zero accuracy impact).
-        while (freed < target_bytes &&
-               impl_->lrus[lru_idx(LruKind::DeviceWarmHint)].head != kInvalidId) {
-            const NodeId nid        = impl_->lrus[lru_idx(LruKind::DeviceWarmHint)].head;
+        while (freed < target_bytes) {
+            const NodeId nid = next_victim(LruKind::DeviceWarmHint);
+            if (nid == kInvalidId) break;
             auto& node              = impl_->nodes.at(nid);
             const std::size_t bytes = node.device_warm_hint->total_bytes();
             impl_->retirement.defer(StorageTier::Device, std::move(node.device_warm_hint->slots),
@@ -1092,9 +1109,9 @@ std::size_t ContextStore::evict_to_free(StorageTier tier, std::size_t target_byt
 
         // Priority 2: Cold StateCheckpoints (decoupled from tree topology — internal nodes
         // allowed).
-        while (freed < target_bytes &&
-               impl_->lrus[lru_idx(LruKind::DeviceCheckpoint)].head != kInvalidId) {
-            const NodeId nid        = impl_->lrus[lru_idx(LruKind::DeviceCheckpoint)].head;
+        while (freed < target_bytes) {
+            const NodeId nid = next_victim(LruKind::DeviceCheckpoint);
+            if (nid == kInvalidId) break;
             auto& node              = impl_->nodes.at(nid);
             const std::size_t bytes = node.device_checkpoint->total_bytes();
             impl_->retirement.defer(StorageTier::Device, std::move(node.device_checkpoint->slots),
@@ -1106,18 +1123,18 @@ std::size_t ContextStore::evict_to_free(StorageTier tier, std::size_t target_byt
         }
 
         // Priority 3: PagedHistory leaves (strict leaf-to-root).
-        while (freed < target_bytes &&
-               impl_->lrus[lru_idx(LruKind::DeviceLeaf)].head != kInvalidId) {
-            const NodeId nid = impl_->lrus[lru_idx(LruKind::DeviceLeaf)].head;
+        while (freed < target_bytes) {
+            const NodeId nid = next_victim(LruKind::DeviceLeaf);
+            if (nid == kInvalidId) break;
             freed += impl_->drop_device_leaf(nid, fence);
         }
         return freed;
     }
 
     // Host tier: StateCheckpoints first, then Host PagedHistory leaves.
-    while (freed < target_bytes &&
-           impl_->lrus[lru_idx(LruKind::HostCheckpoint)].head != kInvalidId) {
-        const NodeId nid        = impl_->lrus[lru_idx(LruKind::HostCheckpoint)].head;
+    while (freed < target_bytes) {
+        const NodeId nid = next_victim(LruKind::HostCheckpoint);
+        if (nid == kInvalidId) break;
         auto& node              = impl_->nodes.at(nid);
         const std::size_t bytes = node.host_checkpoint->total_bytes();
         impl_->retirement.defer(StorageTier::Host, std::move(node.host_checkpoint->slots),
@@ -1128,8 +1145,9 @@ std::size_t ContextStore::evict_to_free(StorageTier tier, std::size_t target_byt
         impl_->maybe_erase_node(nid);
     }
 
-    while (freed < target_bytes && impl_->lrus[lru_idx(LruKind::HostLeaf)].head != kInvalidId) {
-        const NodeId nid = impl_->lrus[lru_idx(LruKind::HostLeaf)].head;
+    while (freed < target_bytes) {
+        const NodeId nid = next_victim(LruKind::HostLeaf);
+        if (nid == kInvalidId) break;
         freed += impl_->drop_host_leaf(nid, fence);
     }
     return freed;

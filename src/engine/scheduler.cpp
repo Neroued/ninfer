@@ -292,8 +292,16 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
             ++consecutive_prefill_steps_;
             prefill_wait_steps_ = 0;
         } else {
-            env.replica_commands.push_back(build_decode_command(step_id, flight_slot, o, model_spec,
-                                                                policy, eplb_epoch, weight_epoch));
+            auto cmd = build_decode_command(step_id, flight_slot, o, model_spec, policy, eplb_epoch,
+                                            weight_epoch);
+            cmd.is_decode_step = true;
+            const std::uint32_t rows =
+                cmd.use_graph ? cmd.graph_bucket_rows : static_cast<std::uint32_t>(cmd.work.size());
+            cmd.collective.domain_max_tokens = rows * cmd.verify_width;
+            cmd.collective.verify_width      = cmd.verify_width;
+            cmd.collective.mtp_rounds        = cmd.verify_width > 1 ? (cmd.verify_width - 1U) : 0U;
+            cmd.collective.vocab_slot_cols   = cmd.collective.domain_max_tokens;
+            env.replica_commands.push_back(std::move(cmd));
             consecutive_prefill_steps_ = 0;
             if (can_p) {
                 ++prefill_wait_steps_;
@@ -392,15 +400,52 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
         }
     }
 
-    // Second pass: emit ZeroSource with aligned verify_width for idle replicas.
-    for (std::size_t i = 0; i < offers.size(); ++i) {
-        if (built[i].has_value()) {
-            env.replica_commands.push_back(std::move(*built[i]));
+    // Compute domain-wide collective geometry so all coupled replicas (including ZeroSource)
+    // agree on token counts, verify_width, and graph eligibility (prevents collective deadlock).
+    std::uint32_t domain_max_tokens = 0;
+    bool any_speculative_replica    = false;
+    bool all_decode_same_width      = true;
+    for (const auto& cmd_opt : built) {
+        if (!cmd_opt.has_value()) continue;
+        std::uint32_t tokens = 0;
+        if (cmd_opt->mode == model::StepMode::Prefill) {
+            for (const auto& w : cmd_opt->work) tokens += w.token_count;
         } else {
-            env.replica_commands.push_back(
-                build_zero_source_command(step_id, flight_slot, offers[i].replica_id,
-                                          collective_verify_width, eplb_epoch, weight_epoch));
+            const std::uint32_t rows = cmd_opt->use_graph
+                                           ? cmd_opt->graph_bucket_rows
+                                           : static_cast<std::uint32_t>(cmd_opt->work.size());
+            tokens                   = rows * cmd_opt->verify_width;
+            if (cmd_opt->mode == model::StepMode::SpeculativeVerify) any_speculative_replica = true;
+            if (cmd_opt->verify_width != collective_verify_width) all_decode_same_width = false;
         }
+        domain_max_tokens = std::max(domain_max_tokens, tokens);
+    }
+
+    const bool domain_is_decode = (decode_replicas > 0 && prefill_replicas == 0);
+    const bool graph_geometry_safe =
+        domain_is_decode && !force_eager && aligned_bucket > 0 && all_decode_same_width &&
+        (!any_speculative_replica || domain_max_tokens == aligned_bucket * collective_verify_width);
+
+    model::CollectiveGeometry geom;
+    geom.domain_max_tokens = domain_max_tokens;
+    geom.verify_width      = collective_verify_width;
+    geom.mtp_rounds        = collective_verify_width > 1 ? (collective_verify_width - 1U) : 0U;
+    geom.vocab_slot_cols   = domain_max_tokens;
+
+    // Second pass: emit ZeroSource with aligned verify_width & shared CollectiveGeometry.
+    for (std::size_t i = 0; i < offers.size(); ++i) {
+        model::StepCommand cmd =
+            built[i].has_value()
+                ? std::move(*built[i])
+                : build_zero_source_command(step_id, flight_slot, offers[i].replica_id,
+                                            collective_verify_width, eplb_epoch, weight_epoch);
+        cmd.is_decode_step = domain_is_decode;
+        cmd.collective     = geom;
+        if (!graph_geometry_safe) {
+            cmd.use_graph         = false;
+            cmd.graph_bucket_rows = 0;
+        }
+        env.replica_commands.push_back(std::move(cmd));
     }
 
     // Update fairness counters.

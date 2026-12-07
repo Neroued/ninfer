@@ -131,7 +131,8 @@ public:
 
     // Evicts cold unpinned entries in priority order: WarmHint -> StateCheckpoint -> Paged Leaf.
     std::size_t evict_to_free(StorageTier tier, std::size_t target_bytes,
-                              RetirementFence fence = {});
+                              RetirementFence fence                  = {},
+                              std::span<const NodeId> excluded_nodes = {});
 
     // Advances completed local epochs and frees all retired slots whose fences are satisfied.
     std::size_t advance_completed_epochs(CompletedEpochs completed);

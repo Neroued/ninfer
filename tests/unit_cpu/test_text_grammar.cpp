@@ -1,7 +1,5 @@
 #include "ninfer/text/grammar.h"
-#include "ninfer/text/json_number_check.h"
 #include "ninfer/text/json_schema.h"
-#include "ninfer/text/schema_composition.h"
 
 #include <doctest.h>
 
@@ -93,11 +91,10 @@ TEST_CASE("JSON Schema validates dialects, local pointers and number spellings")
     const auto normalized = ninfer::json::Doc::parse(
         prepare_json_schema(R"({"const":{"first":1,"second":2,"first":3}})"));
     CHECK(normalized.root().at("const").dump() == R"({"first":3,"second":2})");
-    const auto parsed = parse_json_numbers(
-        R"({"schema":{"minimum":1e-400},"schema":{"maximum":1e-400},"payload":0.10000000000000001})");
-    CHECK(inexact_schema_number(parsed, "/schema") == "/schema/maximum");
-    CHECK_FALSE(inexact_schema_number(parsed).has_value());
-    CHECK_FALSE(inexact_schema_number(parsed, "/missing").has_value());
+    // Duplicate object keys keep the last spelling; non-schema default/payload numbers are ignored.
+    CHECK_THROWS_AS((void)prepare_json_schema(
+                        R"({"$defs":{"s":{"minimum":1e-400},"s":{"maximum":1e-400}},"$ref":"#/$defs/s"})"),
+                    RequestError);
 }
 
 TEST_CASE("Grammar constraints match their public languages") {
@@ -225,3 +222,34 @@ TEST_CASE("Grammar cache and speculative sessions expose committed state") {
     CHECK(session->observation().terminated);
 }
 } // namespace
+
+TEST_CASE("fill_grammar_masks_batch fills multiple sessions in parallel and reports active_mask") {
+    std::vector<std::string> vocab;
+    vocab.reserve(129);
+    for (int c = 0; c < 128; ++c) vocab.emplace_back(1, static_cast<char>(c));
+    vocab.emplace_back(""); // EOS=128
+    ninfer::text::GrammarCompiler compiler(vocab, {128}, 1024 * 1024, /*compiler_threads=*/2);
+
+    ninfer::OutputConstraint c1{ninfer::OutputConstraintKind::Choice, "", {"yes", "no"}};
+    ninfer::OutputConstraint c2{ninfer::OutputConstraintKind::Choice, "", {"ok", "err"}};
+    auto s1 = compiler.compile(c1, "", "");
+    auto s2 = compiler.compile(c2, "", "");
+    const std::size_t w = s1->mask_words();
+    std::vector<std::uint32_t> buf(2 * w, 0U);
+
+    ninfer::TaskPool pool(ninfer::TaskPoolOptions{2, 16, {}, {}});
+    const std::array<ninfer::text::GrammarBatchItem, 2> items{{
+        {s1.get(), {}, std::span<std::uint32_t>(buf.data(), w)},
+        {s2.get(), {}, std::span<std::uint32_t>(buf.data() + w, w)},
+    }};
+    const auto res = ninfer::text::fill_grammar_masks_batch(items, &pool);
+    REQUIRE(res.size() == 2);
+    CHECK(res[0].dead_mask == 0);
+    CHECK((res[0].active_mask & 1U) != 0);
+    CHECK(res[1].dead_mask == 0);
+    CHECK((res[1].active_mask & 1U) != 0);
+    // 'y' and 'n' allowed in s1, 'o' and 'e' allowed in s2
+    CHECK((buf[static_cast<std::size_t>('y') / 32] & (1U << ('y' % 32))) != 0);
+    CHECK((buf[w + static_cast<std::size_t>('o') / 32] & (1U << ('o' % 32))) != 0);
+    pool.shutdown();
+}

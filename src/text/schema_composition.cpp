@@ -1,6 +1,6 @@
-#include "ninfer/text/schema_composition.h"
+#include "schema_composition.h"
 #include "json_tree.h"
-#include "ninfer/text/unicode.h"
+#include "text_unicode.h"
 
 #include "grammar_functor.h"
 #include "json_string_grammar.h"
@@ -17,9 +17,16 @@ namespace {
 using json::MutVal;
 using detail::child;
 using Kind              = RequestErrorKind;
-constexpr unsigned kAll = 127, kInteger = 8, kNumber = 16, kObject = 64;
-constexpr const char* kTypeNames[] = {"null",   "boolean", "string", "integer",
-                                      "number", "array",   "object"};
+constexpr unsigned kNull    = static_cast<unsigned>(SchemaType::Null);
+constexpr unsigned kBoolean = static_cast<unsigned>(SchemaType::Boolean);
+constexpr unsigned kInteger = static_cast<unsigned>(SchemaType::Integer);
+constexpr unsigned kNumber  = static_cast<unsigned>(SchemaType::Number);
+constexpr unsigned kString  = static_cast<unsigned>(SchemaType::String);
+constexpr unsigned kObject  = static_cast<unsigned>(SchemaType::Object);
+constexpr unsigned kArray   = static_cast<unsigned>(SchemaType::Array);
+constexpr unsigned kAll     = kNull | kBoolean | kInteger | kNumber | kString | kObject | kArray;
+constexpr const char* kTypeNames[] = {"null",   "boolean", "integer", "number",
+                                      "string", "object",  "array"};
 
 bool annotation(std::string_view key) {
     static const std::set<std::string_view> keys{
@@ -48,7 +55,7 @@ unsigned types(MutVal schema) {
     unsigned result = 0;
     const auto add  = [&](MutVal value) {
         for (unsigned i = 0; i < 7; ++i)
-            if (value.try_string() == kTypeNames[i]) result |= (1u << i) | (i == 4 ? kInteger : 0);
+            if (value.try_string() == kTypeNames[i]) result |= (1u << i) | ((1u << i) == kNumber ? kInteger : 0);
     };
     if (schema.at("type").is_array())
         for (auto type : schema.at("type").array()) add(type);
@@ -58,12 +65,12 @@ unsigned types(MutVal schema) {
 }
 
 unsigned value_type(MutVal value) {
-    if (value.is_null()) return 1;
-    if (value.is_bool()) return 2;
-    if (value.is_string()) return 4;
+    if (value.is_null()) return kNull;
+    if (value.is_bool()) return kBoolean;
+    if (value.is_string()) return kString;
     if (value.is_int()) return kInteger;
     if (value.is_real()) return std::floor(value.as_f64()) == value.as_f64() ? kInteger : kNumber;
-    return value.is_array() ? 32 : kObject;
+    return value.is_array() ? kArray : kObject;
 }
 
 bool equal_value(MutVal a, MutVal b) {
@@ -422,7 +429,7 @@ private:
         if (!domain) return doc_.boolean(false);
         std::vector<unsigned> kinds;
         for (unsigned i = 0; i < 7; ++i)
-            if ((domain & (1u << i)) && !(i == 3 && (domain & kNumber))) kinds.push_back(i);
+            if ((domain & (1u << i)) && !((1u << i) == kInteger && (domain & kNumber))) kinds.push_back(i);
         if (kinds.size() > 1) {
             auto branches = doc_.arr();
             for (auto kind : kinds) {
@@ -433,8 +440,9 @@ private:
             }
             return branches.empty() ? doc_.boolean(false) : alternatives("anyOf", branches);
         }
-        const auto kind  = kinds.front();
-        auto result      = typed(kTypeNames[kind]);
+        const auto kind     = kinds.front();
+        const auto kind_bit = 1u << kind;
+        auto result         = typed(kTypeNames[kind]);
         const auto bound = [&](const char* name, bool lower) {
             for (const auto& part : parts)
                 if (part.value.contains(name)) {
@@ -447,16 +455,16 @@ private:
                         doc_.obj_put(result, name, doc_.copy(part.value.at(name)));
                 }
         };
-        if (kind == 2 || kind == 5) {
-            const char* lo = kind == 2 ? "minLength" : "minItems";
-            const char* hi = kind == 2 ? "maxLength" : "maxItems";
+        if (kind_bit == kString || kind_bit == kArray) {
+            const char* lo = kind_bit == kString ? "minLength" : "minItems";
+            const char* hi = kind_bit == kString ? "maxLength" : "maxItems";
             bound(lo, true);
             bound(hi, false);
             if (result.contains(lo) && result.contains(hi) &&
                 result.at(lo).as_u64() > result.at(hi).as_u64())
                 return doc_.boolean(false);
         }
-        if (kind == 2) {
+        if (kind_bit == kString) {
             std::vector<std::string_view> patterns;
             for (const auto& part : parts)
                 if (const auto pattern = part.value.find("pattern").try_string();
@@ -476,12 +484,12 @@ private:
                 result = alternatives("allOf", terms);
             }
         }
-        if (kind == 3 || kind == 4) {
+        if (kind_bit == kInteger || kind_bit == kNumber) {
             for (const auto* name : {"minimum", "exclusiveMinimum"}) bound(name, true);
             for (const auto* name : {"maximum", "exclusiveMaximum"}) bound(name, false);
             const auto range = number_range(result);
             if (range.Empty()) return doc_.boolean(false);
-            if (kind == 3 && (range.lower || range.upper)) {
+            if (kind_bit == kInteger && (range.lower || range.upper)) {
                 const auto integers = range.Integers();
                 if (!integers) {
                     // Distinguish an interval between integers from one beyond the int64 domain.
@@ -497,7 +505,7 @@ private:
                 doc_.obj_put(result, "maximum", doc_.i64(integers->second));
             }
         }
-        if (kind == 5) {
+        if (kind_bit == kArray) {
             std::size_t prefix_size = 0;
             for (const auto& part : parts)
                 if (const auto* key = prefix_key(part.value))
@@ -524,7 +532,7 @@ private:
             }
             if (!prefix.empty()) doc_.obj_put(result, "prefixItems", prefix);
         }
-        if (kind == 6) {
+        if (kind_bit == kObject) {
             auto properties = doc_.obj();
             auto required   = doc_.arr();
             std::vector<std::string_view> names;

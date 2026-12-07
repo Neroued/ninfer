@@ -1,6 +1,6 @@
 #include "ninfer/text/tokenizer.h"
 
-#include "ninfer/text/unicode.h"
+#include "text_unicode.h"
 
 #include "ninfer/json/json.h"
 #include "json_tree.h"
@@ -60,29 +60,44 @@ BpePipeline parse_pipeline(Val root, Val model) {
     {
         const auto& pre = root.at("pre_tokenizer");
         require(type(pre, "Sequence") && pre.contains("pretokenizers") &&
-                    pre.at("pretokenizers").is_array() && pre.at("pretokenizers").size() == 2,
+                    pre.at("pretokenizers").is_array() && pre.at("pretokenizers").size() >= 2,
                 "pre_tokenizer");
-        const auto& split = pre.at("pretokenizers").at(0);
-        const auto& bytes = pre.at("pretokenizers").at(1);
-        require(type(split, "Split") && split.contains("pattern") &&
-                    split.at("pattern").is_object() &&
-                    split.find("behavior").try_string().value_or("") == "Isolated" &&
-                    is_false_or_missing(split, "invert", false),
-                "pre_tokenizer.Split");
-        const auto pattern = split.at("pattern").find("Regex").try_string().value_or("");
-        require(pattern == kQwenSplitPattern || pattern == kLetterDigit3Pattern ||
-                    pattern == kO200kSplitPattern,
-                "pre_tokenizer.Split.pattern");
-        if (pattern == kQwenSplitPattern) {
-            pipeline.split = BpeSplit::LetterMarkDigit1;
-        } else if (pattern == kLetterDigit3Pattern) {
-            pipeline.split = BpeSplit::LetterDigit3;
-        } else {
-            pipeline.split = BpeSplit::O200k;
-        }
+        const auto& stages = pre.at("pretokenizers");
+        const auto& bytes  = stages.at(stages.size() - 1);
         require(type(bytes, "ByteLevel") && is_false_or_missing(bytes, "add_prefix_space", true) &&
                     is_false_or_missing(bytes, "use_regex", true),
                 "pre_tokenizer.ByteLevel");
+        if (stages.size() == 2) {
+            const auto& split = stages.at(0);
+            require(type(split, "Split") && split.contains("pattern") &&
+                        split.at("pattern").is_object() &&
+                        split.find("behavior").try_string().value_or("") == "Isolated" &&
+                        is_false_or_missing(split, "invert", false),
+                    "pre_tokenizer.Split");
+            const auto pattern = split.at("pattern").find("Regex").try_string().value_or("");
+            require(pattern == kQwenSplitPattern || pattern == kLetterDigit3Pattern ||
+                        pattern == kO200kSplitPattern,
+                    "pre_tokenizer.Split.pattern");
+            if (pattern == kQwenSplitPattern) {
+                pipeline.split = BpeSplit::LetterMarkDigit1;
+            } else if (pattern == kLetterDigit3Pattern) {
+                pipeline.split = BpeSplit::LetterDigit3;
+            } else {
+                pipeline.split = BpeSplit::O200k;
+            }
+        } else {
+            for (std::size_t si = 0; si + 1 < stages.size(); ++si) {
+                const auto& st = stages.at(si);
+                require(type(st, "Split") && st.contains("pattern") &&
+                            st.at("pattern").is_object() &&
+                            st.find("behavior").try_string().value_or("") == "Isolated" &&
+                            is_false_or_missing(st, "invert", false),
+                        "pre_tokenizer.Split");
+                require(st.at("pattern").find("Regex").try_string().has_value(),
+                        "pre_tokenizer.Split.pattern");
+            }
+            pipeline.split = BpeSplit::DeepSeek;
+        }
     }
     require(root.contains("decoder") && type(root.at("decoder"), "ByteLevel"), "decoder");
     if (root.contains("post_processor") && !root.at("post_processor").is_null()) {
@@ -734,6 +749,43 @@ std::size_t word_end_o200k(std::string_view text, std::size_t begin) {
     return after_first;
 }
 
+bool is_cjk_or_kana(std::int32_t cp) noexcept {
+    return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3040 && cp <= 0x30FF) ||
+           (cp >= 0x3400 && cp <= 0x4DBF);
+}
+
+std::size_t word_end_deepseek(std::string_view text, std::size_t begin) {
+    const auto first = uni::utf8_codepoint_at(text, begin, "DeepSeek pre-tokenizer");
+    if (uni::is_number(first.value)) {
+        std::size_t end   = begin + first.length;
+        std::size_t count = 1;
+        while (end < text.size() && count < 3) {
+            const auto next = uni::utf8_codepoint_at(text, end, "DeepSeek pre-tokenizer");
+            if (!uni::is_number(next.value)) break;
+            end += next.length;
+            ++count;
+        }
+        return end;
+    }
+    if (is_cjk_or_kana(first.value)) {
+        std::size_t end = begin + first.length;
+        while (end < text.size()) {
+            const auto next = uni::utf8_codepoint_at(text, end, "DeepSeek pre-tokenizer");
+            if (!is_cjk_or_kana(next.value)) break;
+            end += next.length;
+        }
+        return end;
+    }
+    const std::size_t end = word_end<BpeSplit::LetterDigit3>(text, begin);
+    std::size_t pos       = begin + first.length;
+    while (pos < end) {
+        const auto cp = uni::utf8_codepoint_at(text, pos, "DeepSeek pre-tokenizer");
+        if (uni::is_number(cp.value) || is_cjk_or_kana(cp.value)) return pos;
+        pos += cp.length;
+    }
+    return end;
+}
+
 std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t begin) {
     switch (split) {
     case BpeSplit::LetterMarkDigit1:
@@ -742,6 +794,8 @@ std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t beg
         return word_end<BpeSplit::LetterDigit3>(text, begin);
     case BpeSplit::O200k:
         return word_end_o200k(text, begin);
+    case BpeSplit::DeepSeek:
+        return word_end_deepseek(text, begin);
     }
     return begin + 1;
 }
@@ -1196,7 +1250,7 @@ std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) c
         if (i == terminal_stop_index) { continue; }
         text += decode_token_bytes(id, options.skip_special_tokens);
     }
-    (void)uni::utf8_codepoints(text, "Tokenizer::decode reconstructed output");
+    uni::validate_utf8(text, "Tokenizer::decode reconstructed output");
     return text;
 }
 
@@ -1234,6 +1288,98 @@ bool Tokenizer::has_exact_token_domain(std::size_t size) const noexcept {
     return valid_token_ids_.size() == size &&
            std::find(valid_token_ids_.begin(), valid_token_ids_.end(), false) ==
                valid_token_ids_.end();
+}
+
+
+std::string Utf8IncrementalDecoder::feed_bytes(std::string_view raw) {
+    if (raw.empty()) return {};
+    pending_.append(raw);
+    std::string out;
+    out.reserve(pending_.size());
+
+    std::size_t i       = 0;
+    const std::size_t n = pending_.size();
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(pending_[i]);
+        if (b0 < 0x80U) {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+            continue;
+        }
+        std::size_t expected = 0;
+        if ((b0 & 0xE0U) == 0xC0U) {
+            if (b0 < 0xC2U) {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+                continue;
+            }
+            expected = 2;
+        } else if ((b0 & 0xF0U) == 0xE0U) {
+            expected = 3;
+        } else if ((b0 & 0xF8U) == 0xF0U) {
+            if (b0 > 0xF4U) {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+                continue;
+            }
+            expected = 4;
+        } else {
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+
+        const std::size_t avail = std::min(expected, n - i);
+        bool valid_prefix       = true;
+        for (std::size_t k = 1; k < avail; ++k) {
+            const unsigned char bk = static_cast<unsigned char>(pending_[i + k]);
+            if ((bk & 0xC0U) != 0x80U) {
+                valid_prefix = false;
+                break;
+            }
+            if (k == 1) {
+                if (expected == 3 && ((b0 == 0xE0U && bk < 0xA0U) || (b0 == 0xEDU && bk >= 0xA0U)))
+                    valid_prefix = false;
+                if (expected == 4 && ((b0 == 0xF0U && bk < 0x90U) || (b0 == 0xF4U && bk >= 0x90U)))
+                    valid_prefix = false;
+                if (!valid_prefix) break;
+            }
+        }
+        if (!valid_prefix) {
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (avail < expected) break;
+        out.append(pending_, i, expected);
+        i += expected;
+    }
+
+    pending_.erase(0, i);
+    return out;
+}
+
+std::string Utf8IncrementalDecoder::feed_token(const Tokenizer& tokenizer, TokenId id,
+                                               bool skip_special_tokens) {
+    if (!tokenizer.is_valid_token(id)) return {};
+    return feed_bytes(tokenizer.decode_token_bytes(id, skip_special_tokens));
+}
+
+std::string Utf8IncrementalDecoder::feed_tokens(const Tokenizer& tokenizer,
+                                                std::span<const TokenId> ids,
+                                                bool skip_special_tokens) {
+    std::string out;
+    for (TokenId id : ids) {
+        if (!tokenizer.is_valid_token(id)) continue;
+        out.append(feed_bytes(tokenizer.decode_token_bytes(id, skip_special_tokens)));
+    }
+    return out;
+}
+
+std::string Utf8IncrementalDecoder::finish() {
+    if (pending_.empty()) return {};
+    pending_.clear();
+    return "\xEF\xBF\xBD";
 }
 
 } // namespace ninfer::text

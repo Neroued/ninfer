@@ -1,4 +1,4 @@
-#include "ninfer/text/unicode.h"
+#include "text_unicode.h"
 
 #include <utf8proc.h>
 
@@ -61,6 +61,13 @@ CodepointSpan utf8_codepoint_at(std::string_view text, std::size_t offset,
         throw std::invalid_argument("truncated UTF-8 sequence in " + std::string(context));
     }
     return CodepointSpan{codepoint, offset, static_cast<std::size_t>(length)};
+}
+
+void validate_utf8(std::string_view text, std::string_view context) {
+    for (std::size_t offset = 0; offset < text.size();) {
+        const auto cp = utf8_codepoint_at(text, offset, context);
+        offset += cp.length;
+    }
 }
 
 std::vector<CodepointSpan> utf8_codepoints(std::string_view text, std::string_view context) {
@@ -155,3 +162,24 @@ bool is_python_whitespace(std::int32_t codepoint) noexcept {
 }
 
 } // namespace ninfer::text::unicode_internal
+
+namespace ninfer::text {
+
+bool is_valid_utf8(std::string_view text) noexcept {
+    for (std::size_t offset = 0; offset < text.size();) {
+        const auto first = static_cast<unsigned char>(text[offset]);
+        if (first < 0x80U) {
+            ++offset;
+            continue;
+        }
+        utf8proc_int32_t cp = 0;
+        const utf8proc_ssize_t len = utf8proc_iterate(
+            reinterpret_cast<const utf8proc_uint8_t*>(text.data() + offset),
+            static_cast<utf8proc_ssize_t>(text.size() - offset), &cp);
+        if (len <= 0) return false;
+        offset += static_cast<std::size_t>(len);
+    }
+    return true;
+}
+
+} // namespace ninfer::text

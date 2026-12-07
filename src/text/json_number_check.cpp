@@ -1,4 +1,4 @@
-#include "ninfer/text/json_number_check.h"
+#include "json_number_check.h"
 
 #include "json_number.h"
 #include "json_tree.h"

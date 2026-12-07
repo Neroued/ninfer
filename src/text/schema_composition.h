@@ -9,10 +9,6 @@
 
 namespace ninfer::text {
 
-// Type hints follow local references and type-bearing assertions without validating a schema
-// or enforcing its value constraints. An unresolved domain returns false.
-bool read_schema_types(json::Val schema, json::Val document, SchemaTypes& types);
-
 // Strict domain inspection and root resolution consume prepare_json_schema output.
 std::uint8_t schema_type_domain(json::Val schema, json::Val document);
 json::Val resolve_schema(json::Val schema, json::Val document);

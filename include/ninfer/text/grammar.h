@@ -1,6 +1,8 @@
 #pragma once
 
+#include "ninfer/core/task_pool.h"
 #include "ninfer/text/constraint.h"
+#include "ninfer/types.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -11,13 +13,28 @@
 #include <string_view>
 #include <vector>
 
-namespace xgrammar {
-class Grammar;
-}
-
 namespace ninfer::text {
 
 [[nodiscard]] RequestErrorKind constraint_error_kind(OutputConstraintKind kind);
+
+// Opaque grammar specification handle (keeps third-party grammar types private to src/text/).
+class CompiledGrammarSpec {
+public:
+    CompiledGrammarSpec();
+    ~CompiledGrammarSpec();
+    CompiledGrammarSpec(CompiledGrammarSpec&&) noexcept;
+    CompiledGrammarSpec& operator=(CompiledGrammarSpec&&) noexcept;
+    CompiledGrammarSpec(const CompiledGrammarSpec&)            = delete;
+    CompiledGrammarSpec& operator=(const CompiledGrammarSpec&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    explicit CompiledGrammarSpec(std::unique_ptr<Impl> impl) noexcept;
+    friend class GrammarCompiler;
+};
 
 // Shared raw token bytes and lazily built byte indexes. A session may outlive its compiler.
 class GrammarVocabulary {
@@ -25,7 +42,7 @@ public:
     explicit GrammarVocabulary(std::vector<std::string> pieces);
     ~GrammarVocabulary();
     [[nodiscard]] const std::vector<std::string>& pieces() const noexcept;
-    [[nodiscard]] const std::vector<std::int32_t>& containing(unsigned char byte) const;
+    [[nodiscard]] const std::vector<TokenId>& containing(unsigned char byte) const;
 
 private:
     class Impl;
@@ -43,16 +60,26 @@ public:
     virtual void discard() noexcept                    = 0;
 };
 
+struct MaskFillResult {
+    // Bit p is 1 if position p has zero allowed tokens (constraint dead end).
+    std::uint32_t dead_mask = 0;
+    // Bit p is 1 if position p actually restricts tokens (0 = all valid tokens allowed, skip mask!).
+    std::uint32_t active_mask = 0;
+};
+
 // One immutable vocabulary/compiler per model; one transactional matcher per request.
 class GrammarSession {
 public:
     ~GrammarSession();
     GrammarSession(GrammarSession&&) noexcept;
     GrammarSession& operator=(GrammarSession&&) noexcept;
-    [[nodiscard]] std::uint32_t masks(std::span<const std::int32_t> drafts,
+
+    [[nodiscard]] MaskFillResult fill_masks_ex(std::span<const TokenId> drafts,
+                                               std::span<std::uint32_t> words);
+    [[nodiscard]] std::uint32_t masks(std::span<const TokenId> drafts,
                                       std::span<std::uint32_t> words);
-    void accept(std::int32_t token);
-    void accept(std::span<const std::int32_t> tokens);
+    void accept(TokenId token);
+    void accept(std::span<const TokenId> tokens);
     void confirm() noexcept;
     void discard();
     [[nodiscard]] std::size_t mask_words() const noexcept;
@@ -67,19 +94,30 @@ private:
     friend class GrammarCompiler;
 };
 
+struct GrammarBatchItem {
+    GrammarSession* session = nullptr;
+    std::span<const TokenId> drafts{};
+    std::span<std::uint32_t> words{};
+};
+
+// Fills grammar bitmasks for a batch of active sessions directly into caller-owned buffers.
+// When pool != nullptr and items.size() > 1, fans out across TaskPool workers in parallel.
+[[nodiscard]] std::vector<MaskFillResult>
+fill_grammar_masks_batch(std::span<const GrammarBatchItem> items, TaskPool* pool = nullptr);
+
 class GrammarCompiler {
 public:
     // Empty entries explicitly identify forbidden/special IDs. EOS is supplied separately.
-    GrammarCompiler(std::vector<std::string> vocabulary, std::vector<std::int32_t> eos,
-                    std::size_t cache_bytes);
+    GrammarCompiler(std::vector<std::string> vocabulary, std::vector<TokenId> eos,
+                    std::size_t cache_bytes, std::uint32_t compiler_threads = 2);
     ~GrammarCompiler();
     [[nodiscard]] std::unique_ptr<GrammarSession> compile(const OutputConstraint& constraint,
                                                           std::string_view reasoning_close,
                                                           std::string_view continuation);
-    [[nodiscard]] xgrammar::Grammar build_constraint(const OutputConstraint& constraint) const;
+    [[nodiscard]] CompiledGrammarSpec build_constraint(const OutputConstraint& constraint) const;
     // Model-owned composition, built only on a miss in the same bounded compiler cache.
     [[nodiscard]] std::unique_ptr<GrammarSession>
-    compile_model(std::string_view identity, const std::function<xgrammar::Grammar()>& build,
+    compile_model(std::string_view identity, const std::function<CompiledGrammarSpec()>& build,
                   std::string_view reasoning_close, std::string_view continuation,
                   std::unique_ptr<GrammarStateConstraint> state = {});
     [[nodiscard]] std::shared_ptr<const GrammarVocabulary> vocabulary() const;

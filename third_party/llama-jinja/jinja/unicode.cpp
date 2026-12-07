@@ -1,6 +1,6 @@
 #include "unicode.h"
 #include "unicode_data.h"
-#include "ninfer/text/unicode.h"
+#include "text_unicode.h"
 #include <utf8proc.h>
 #include <algorithm>
 #include <iterator>

@@ -1,13 +1,11 @@
 #pragma once
 
+#include "ninfer/json/json.h"
+#include "ninfer/text/constraint.h"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
-#include "ninfer/text/constraint.h"
-
-namespace xgrammar {
-class Grammar;
-}
 
 namespace ninfer::text {
 
@@ -26,8 +24,11 @@ struct SchemaTypes {
 };
 
 // Validate the supported JSON Schema dialect, retaining property order and literal data.
-// Returns normalized schema text for the vendor converter; errors carry a JSON Pointer.
+// Returns normalized schema text for the grammar compiler; errors carry a JSON Pointer.
 std::string prepare_json_schema(std::string_view source);
-xgrammar::Grammar build_json_grammar(const OutputConstraint& constraint);
+
+// Type hints follow local references and type-bearing assertions without validating a schema
+// or enforcing its value constraints. An unresolved domain returns false.
+bool read_schema_types(json::Val schema, json::Val document, SchemaTypes& types);
 
 } // namespace ninfer::text

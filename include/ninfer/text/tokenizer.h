@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/text/byte_span.h"
+#include "ninfer/types.h"
 
 #include <array>
 #include <cstddef>
@@ -23,11 +24,11 @@ struct EncodeOptions {
 
 struct DecodeOptions {
     bool skip_special_tokens = false;
-    std::vector<int> stop_token_ids;
+    std::vector<TokenId> stop_token_ids;
 };
 
 struct AddedToken {
-    int id = -1;
+    TokenId id = -1;
     std::string content;
     bool single_word = false;
     bool lstrip      = false;
@@ -59,7 +60,7 @@ struct BpeMergeEntry {
     int result        = -1;
 };
 
-enum class BpeSplit : std::uint8_t { LetterMarkDigit1, LetterDigit3, O200k };
+enum class BpeSplit : std::uint8_t { LetterMarkDigit1, LetterDigit3, O200k, DeepSeek };
 
 struct BpePipeline {
     bool normalize_nfc = false;
@@ -143,7 +144,7 @@ struct TokenBoundaryResult {
 };
 
 struct BoundaryEncodedText {
-    std::vector<int> input_ids;
+    std::vector<TokenId> input_ids;
     std::vector<TokenBoundaryResult> boundaries;
 };
 
@@ -151,21 +152,21 @@ class Tokenizer {
 public:
     explicit Tokenizer(TokenizerResources resources);
 
-    std::vector<int> encode(std::string_view text, EncodeOptions options = {}) const;
+    std::vector<TokenId> encode(std::string_view text, EncodeOptions options = {}) const;
     // Literal spans suppress added-token recognition without splitting normalization/BPE runs.
     BoundaryEncodedText
     encode_with_boundaries(std::string_view text, std::span<const std::size_t> byte_boundaries,
                            EncodeOptions options                         = {},
                            std::span<const text::ByteSpan> literal_spans = {}) const;
-    std::string decode(std::span<const int> ids, DecodeOptions options = {}) const;
-    [[nodiscard]] DecodedTokenView decoded_token(int id) const;
-    [[nodiscard]] std::string_view decode_token_bytes(int id,
+    std::string decode(std::span<const TokenId> ids, DecodeOptions options = {}) const;
+    [[nodiscard]] DecodedTokenView decoded_token(TokenId id) const;
+    [[nodiscard]] std::string_view decode_token_bytes(TokenId id,
                                                       bool skip_special_tokens = false) const;
 
     [[nodiscard]] std::size_t vocab_size() const noexcept { return decoded_token_bytes_.size(); }
 
-    [[nodiscard]] bool is_special_token(int id) const noexcept;
-    [[nodiscard]] bool is_valid_token(int id) const noexcept;
+    [[nodiscard]] bool is_special_token(TokenId id) const noexcept;
+    [[nodiscard]] bool is_valid_token(TokenId id) const noexcept;
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
 
 private:
@@ -178,6 +179,29 @@ private:
     std::array<int, 256> byte_token_ids_{};
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
+};
+
+
+// Never-throwing incremental UTF-8 stream decoder for byte-level BPE token streams.
+// Buffers incomplete 1..3-byte multi-byte UTF-8 tails across token boundaries and emits U+FFFD
+// only for genuinely ill-formed byte sequences or truncated tails on finish().
+// Zero-allocation UTF-8 validation.
+[[nodiscard]] bool is_valid_utf8(std::string_view text) noexcept;
+
+class Utf8IncrementalDecoder {
+public:
+    [[nodiscard]] std::string feed_bytes(std::string_view raw);
+    [[nodiscard]] std::string feed_token(const Tokenizer& tokenizer, TokenId id,
+                                         bool skip_special_tokens = true);
+    [[nodiscard]] std::string feed_tokens(const Tokenizer& tokenizer,
+                                          std::span<const TokenId> ids,
+                                          bool skip_special_tokens = true);
+    [[nodiscard]] std::string finish();
+    void reset() noexcept { pending_.clear(); }
+    [[nodiscard]] bool has_pending_bytes() const noexcept { return !pending_.empty(); }
+
+private:
+    std::string pending_;
 };
 
 } // namespace ninfer::text

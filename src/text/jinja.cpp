@@ -1,6 +1,6 @@
 #include "ninfer/text/jinja.h"
 
-#include "ninfer/text/unicode.h"
+#include "text_unicode.h"
 
 #include <jinja/parser.h>
 
@@ -83,7 +83,7 @@ struct JinjaTemplate::Impl {
 
     Impl(std::string text, std::string name) : source_name(std::move(name)) {
         try {
-            unicode_internal::utf8_codepoints(text, "chat template");
+            unicode_internal::validate_utf8(text, "chat template");
             auto tokens   = jinja::lexer().tokenize(text);
             source        = std::move(tokens.source);
             tokens.source = source;

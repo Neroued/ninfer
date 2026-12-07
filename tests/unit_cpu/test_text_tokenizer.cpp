@@ -233,3 +233,93 @@ TEST_CASE("Qwen and GLM tokenizer contracts match checked-in golden rows") {
     }
 }
 } // namespace
+
+TEST_CASE("Utf8IncrementalDecoder handles split CJK/emoji byte-by-byte and malformed bytes without throwing") {
+    ninfer::text::Utf8IncrementalDecoder dec;
+    const std::string text = "Hello 你好世界 🚀🎉!";
+    std::string reassembled;
+    for (char c : text) {
+        reassembled.append(dec.feed_bytes(std::string_view(&c, 1)));
+    }
+    reassembled.append(dec.finish());
+    CHECK(reassembled == text);
+    CHECK(!dec.has_pending_bytes());
+
+    // Truncated 3-byte UTF-8 sequence at EOF flushes U+FFFD without throwing.
+    ninfer::text::Utf8IncrementalDecoder trunc;
+    CHECK(trunc.feed_bytes("\xE4\xBD").empty());
+    CHECK(trunc.has_pending_bytes());
+    CHECK(trunc.finish() == "\xEF\xBF\xBD");
+
+    // Invalid lead byte / stray continuation recovers cleanly without throwing.
+    ninfer::text::Utf8IncrementalDecoder bad;
+    const std::string rec = bad.feed_bytes(std::string_view("\x80" "ok", 3)) + bad.finish();
+    CHECK(rec == "\xEF\xBF\xBDok");
+}
+
+TEST_CASE("Tokenizer supports O200k and DeepSeek 4-stage Sequence pre_tokenizer") {
+    const auto make_byte_vocab = []() {
+        std::string vocab;
+        const std::vector<std::uint32_t> cp_map = []() {
+            std::vector<std::uint32_t> out(256, 0);
+            std::uint32_t extra = 256;
+            for (int b = 0; b < 256; ++b) {
+                const bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+                out[static_cast<std::size_t>(b)] = direct ? static_cast<std::uint32_t>(b) : extra++;
+            }
+            return out;
+        }();
+        auto to_utf8 = [](std::uint32_t cp) {
+            std::string s;
+            if (cp < 0x80) s.push_back(static_cast<char>(cp));
+            else {
+                s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+            return s;
+        };
+        for (int b = 0; b < 256; ++b) {
+            if (b > 0) vocab += ",";
+            std::string sym = to_utf8(cp_map[static_cast<std::size_t>(b)]);
+            std::string esc;
+            for (char c : sym) {
+                if (c == '"' || c == '\\') esc.push_back('\\');
+                esc.push_back(c);
+            }
+            vocab += "\"" + esc + "\":" + std::to_string(b);
+        }
+        return vocab;
+    };
+    const std::string vocab_json = make_byte_vocab();
+
+    // 1. DeepSeek 4-stage Sequence: [Split(digits), Split(CJK), Split(word), ByteLevel]
+    const std::string ds_json = R"({"normalizer":null,"added_tokens":[],"model":{"type":"BPE","vocab":{)" + vocab_json + R"(},"merges":[]},)"
+        R"("pre_tokenizer":{"type":"Sequence","pretokenizers":[)"
+        R"({"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},)"
+        R"({"type":"Split","pattern":{"Regex":"[\\u4e00-\\u9fff]+"},"behavior":"Isolated","invert":false},)"
+        R"({"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+|\\s+"},"behavior":"Isolated","invert":false},)"
+        R"({"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]},)"
+        R"("decoder":{"type":"ByteLevel"}})";
+    const auto ds_tok = ninfer::text::Tokenizer({ds_json, "{}"});
+    const std::string sample = "DeepSeek2026测试🚀";
+    const auto ids           = ds_tok.encode(sample);
+    CHECK(!ids.empty());
+    CHECK(ds_tok.decode(ids) == sample);
+
+    // Stream byte-level BPE tokens through Utf8IncrementalDecoder (every CJK/emoji char is split across 3..4 tokens!).
+    ninfer::text::Utf8IncrementalDecoder inc;
+    std::string streamed;
+    for (int id : ids) streamed.append(inc.feed_token(ds_tok, id));
+    streamed.append(inc.finish());
+    CHECK(streamed == sample);
+
+    // 2. O200k split pattern
+    const std::string o200k_json = R"({"normalizer":null,"added_tokens":[],"model":{"type":"BPE","vocab":{)" + vocab_json + R"(},"merges":[]},)"
+        R"("pre_tokenizer":{"type":"Sequence","pretokenizers":[)"
+        R"({"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},)"
+        R"({"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]},)"
+        R"("decoder":{"type":"ByteLevel"}})";
+    const auto o200k_tok = ninfer::text::Tokenizer({o200k_json, "{}"});
+    const auto oids      = o200k_tok.encode("It's 123456\n  hello!");
+    CHECK(o200k_tok.decode(oids) == "It's 123456\n  hello!");
+}

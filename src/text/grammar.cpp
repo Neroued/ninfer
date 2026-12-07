@@ -1,6 +1,8 @@
 #include "ninfer/text/grammar.h"
-#include "ninfer/text/json_schema.h"
-#include "ninfer/text/unicode.h"
+#include "json_schema_internal.h"
+#include <atomic>
+#include <condition_variable>
+#include "text_unicode.h"
 
 #include <xgrammar/xgrammar.h>
 #include "fsm_builder.h"
@@ -206,13 +208,29 @@ const std::vector<std::int32_t>& GrammarVocabulary::containing(unsigned char byt
     return impl_->indexes.emplace(byte, std::move(ids)).first->second;
 }
 
+
+struct CompiledGrammarSpec::Impl {
+    xgrammar::Grammar grammar;
+    explicit Impl(xgrammar::Grammar g) : grammar(std::move(g)) {}
+};
+
+CompiledGrammarSpec::CompiledGrammarSpec() = default;
+CompiledGrammarSpec::CompiledGrammarSpec(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+CompiledGrammarSpec::~CompiledGrammarSpec()                                        = default;
+CompiledGrammarSpec::CompiledGrammarSpec(CompiledGrammarSpec&&) noexcept            = default;
+CompiledGrammarSpec& CompiledGrammarSpec::operator=(CompiledGrammarSpec&&) noexcept = default;
+bool CompiledGrammarSpec::valid() const noexcept { return impl_ != nullptr; }
+
 class GrammarCompiler::Impl {
 public:
-    Impl(std::vector<std::string> vocab_, std::vector<std::int32_t> eos_, std::size_t bytes)
+    Impl(std::vector<std::string> vocab_, std::vector<TokenId> eos_, std::size_t bytes,
+         std::uint32_t threads)
         : vocabulary(std::make_shared<GrammarVocabulary>(std::move(vocab_))),
           vocab(vocabulary->pieces()), eos(std::move(eos_)),
           tokenizer(vocab, xgrammar::VocabType::RAW, static_cast<int>(vocab.size()), eos),
-          compiler(tokenizer, 1, true, static_cast<std::int64_t>(bytes)) {}
+          compiler(tokenizer, static_cast<int>(std::max(1U, threads)), true,
+                   static_cast<std::int64_t>(bytes)) {}
 
     std::shared_ptr<const GrammarVocabulary> vocabulary;
     const std::vector<std::string>& vocab;
@@ -234,22 +252,29 @@ public:
     std::shared_ptr<const GrammarVocabulary> token_bytes;
     std::unique_ptr<GrammarStateConstraint> state;
 
-    void fill(std::span<std::uint32_t> target) {
+    bool fill(std::span<std::uint32_t> target) {
         if (matcher.IsTerminated()) {
             std::fill(target.begin(), target.end(), 0);
-            return;
+            return true;
         }
         std::int64_t shape[] = {1, static_cast<std::int64_t>(words)};
         DLTensor tensor{target.data(), {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, nullptr, 0};
-        matcher.FillNextTokenBitmask(&tensor);
+        const bool restricted = matcher.FillNextTokenBitmask(&tensor);
+        if (!restricted) {
+            std::fill(target.begin(), target.end(), ~0u);
+        }
         if (vocabulary % 32) { target.back() &= (1u << (vocabulary % 32)) - 1u; }
-        if (state) state->filter(target);
+        if (state) {
+            state->filter(target);
+            return true;
+        }
+        return restricted;
     }
 };
 
-GrammarCompiler::GrammarCompiler(std::vector<std::string> vocab, std::vector<std::int32_t> eos,
-                                 std::size_t bytes)
-    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(eos), bytes)) {}
+GrammarCompiler::GrammarCompiler(std::vector<std::string> vocab, std::vector<TokenId> eos,
+                                 std::size_t bytes, std::uint32_t compiler_threads)
+    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(eos), bytes, compiler_threads)) {}
 
 GrammarCompiler::~GrammarCompiler() = default;
 
@@ -259,7 +284,7 @@ std::shared_ptr<const GrammarVocabulary> GrammarCompiler::vocabulary() const {
 
 std::unique_ptr<GrammarSession>
 GrammarCompiler::compile_model(std::string_view identity,
-                               const std::function<xgrammar::Grammar()>& build,
+                               const std::function<CompiledGrammarSpec()>& build,
                                std::string_view close, std::string_view continuation,
                                std::unique_ptr<GrammarStateConstraint> state) {
     const std::string key =
@@ -268,7 +293,7 @@ GrammarCompiler::compile_model(std::string_view identity,
     auto compiled = impl_->compiler.CompileCachedGrammar(
         key,
         [&] {
-            auto grammar = build();
+            auto spec = build(); if (!spec.valid()) throw std::invalid_argument("empty CompiledGrammarSpec"); auto grammar = spec.impl_->grammar;
             return close.empty() ? grammar
                                  : xgrammar::Grammar::Concat({reasoning_prefix(close), grammar});
         },
@@ -288,7 +313,10 @@ GrammarCompiler::compile_model(std::string_view identity,
     return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
 }
 
-xgrammar::Grammar GrammarCompiler::build_constraint(const OutputConstraint& constraint) const {
+CompiledGrammarSpec GrammarCompiler::build_constraint(const OutputConstraint& constraint) const {
+    const auto wrap = [](xgrammar::Grammar g) {
+        return CompiledGrammarSpec(std::make_unique<CompiledGrammarSpec::Impl>(std::move(g)));
+    };
     const auto error_kind = constraint_error_kind(constraint.kind);
     try {
         auto choices = constraint.choices;
@@ -303,16 +331,18 @@ xgrammar::Grammar GrammarCompiler::build_constraint(const OutputConstraint& cons
         if (constraint.kind == OutputConstraintKind::Grammar) {
             auto parsed = xgrammar::Grammar::FromEBNF(constraint.source, "root");
             validate(parsed, impl_->vocab, impl_->eos);
-            return parsed;
+            return wrap(std::move(parsed));
         }
-        if (constraint.kind == OutputConstraintKind::Choice) { return choice_grammar(choices); }
+        if (constraint.kind == OutputConstraintKind::Choice) {
+            return wrap(choice_grammar(choices));
+        }
         if (constraint.kind == OutputConstraintKind::Regex) {
             validate_utf8(constraint.source);
-            return xgrammar::GrammarNormalizer::Apply(
+            return wrap(xgrammar::GrammarNormalizer::Apply(
                 ScalarRegex().Apply(xgrammar::Grammar::FromRegex(
-                    xgrammar::NormalizeRegexPattern(constraint.source, true))));
+                    xgrammar::NormalizeRegexPattern(constraint.source, true)))));
         }
-        return build_json_grammar(constraint);
+        return wrap(build_json_grammar(constraint));
     } catch (const xgrammar::JSONSchemaCompileError& error) {
         RequestErrorKind kind = RequestErrorKind::InvalidJsonSchema;
         if (error.kind == xgrammar::SchemaErrorType::kUnsupportedSchema)
@@ -352,7 +382,7 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
         auto compiled = impl_->compiler.CompileCachedGrammar(
             key,
             [&] {
-                auto grammar = build_constraint(constraint);
+                auto grammar = build_constraint(constraint).impl_->grammar;
                 if (!close.empty())
                     grammar = xgrammar::Grammar::Concat({reasoning_prefix(close), grammar});
                 return grammar;
@@ -390,33 +420,36 @@ GrammarSession& GrammarSession::operator=(GrammarSession&&) noexcept = default;
 
 std::size_t GrammarSession::mask_words() const noexcept { return impl_->words; }
 
-std::uint32_t GrammarSession::masks(std::span<const std::int32_t> drafts,
-                                    std::span<std::uint32_t> words) {
+MaskFillResult GrammarSession::fill_masks_ex(std::span<const TokenId> drafts,
+                                             std::span<std::uint32_t> words) {
     if (drafts.size() >= 32 || impl_->tentative ||
         words.size() != (drafts.size() + 1) * impl_->words) {
         throw std::logic_error("invalid grammar lookahead transaction");
     }
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.mask_seconds);
-    int advanced       = 0;
-    bool reachable     = true;
-    std::uint32_t dead = 0;
+    int advanced = 0;
+    bool reachable = true;
+    MaskFillResult result{};
     try {
         for (std::size_t position = 0; position <= drafts.size(); ++position) {
             auto mask = words.subspan(position * impl_->words, impl_->words);
             if (reachable && !impl_->matcher.IsTerminated()) {
-                impl_->fill(mask);
+                const bool restricted = impl_->fill(mask);
                 ++impl_->observed.mask_positions;
-                if (std::all_of(mask.begin(), mask.end(), [](auto word) { return word == 0; })) {
-                    dead |= 1u << position;
-                    reachable = false;
-                    mask[0]   = 1;
+                if (restricted) {
+                    result.active_mask |= (1u << position);
+                    if (std::all_of(mask.begin(), mask.end(), [](auto word) { return word == 0; })) {
+                        result.dead_mask |= 1u << position;
+                        reachable = false;
+                        mask[0]   = 1;
+                    }
                 }
             } else {
+                result.active_mask |= (1u << position);
                 std::fill(mask.begin(), mask.end(), 0);
                 mask[0] = 1;
             }
             if (position == drafts.size()) { break; }
-            // Rejected proposals are expected; advance only through the allowed token set.
             const auto draft = drafts[position];
             if (reachable && !impl_->matcher.IsTerminated() && draft >= 0 &&
                 draft < impl_->vocabulary && (mask[draft / 32] & (1u << (draft % 32))) != 0 &&
@@ -435,7 +468,55 @@ std::uint32_t GrammarSession::masks(std::span<const std::int32_t> drafts,
     }
     if (advanced) { impl_->matcher.Rollback(advanced); }
     if (impl_->state) impl_->state->discard();
-    return dead;
+    return result;
+}
+
+std::uint32_t GrammarSession::masks(std::span<const TokenId> drafts,
+                                    std::span<std::uint32_t> words) {
+    return fill_masks_ex(drafts, words).dead_mask;
+}
+
+std::vector<MaskFillResult> fill_grammar_masks_batch(std::span<const GrammarBatchItem> items,
+                                                     TaskPool* pool) {
+    std::vector<MaskFillResult> out(items.size());
+    if (items.empty()) return out;
+    if (!pool || items.size() == 1) {
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (items[i].session) {
+                out[i] = items[i].session->fill_masks_ex(items[i].drafts, items[i].words);
+            }
+        }
+        return out;
+    }
+
+    std::atomic<std::size_t> remaining{items.size()};
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    std::exception_ptr first_error;
+    std::mutex err_mu;
+
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        pool->enqueue([&, i]() {
+            try {
+                if (items[i].session) {
+                    out[i] = items[i].session->fill_masks_ex(items[i].drafts, items[i].words);
+                }
+            } catch (...) {
+                std::lock_guard lk(err_mu);
+                if (!first_error) first_error = std::current_exception();
+            }
+            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard lk(done_mu);
+                done_cv.notify_one();
+            }
+        });
+    }
+    {
+        std::unique_lock lk(done_mu);
+        done_cv.wait(lk, [&]() { return remaining.load(std::memory_order_acquire) == 0; });
+    }
+    if (first_error) std::rethrow_exception(first_error);
+    return out;
 }
 
 void GrammarSession::accept(std::int32_t token) { accept(std::span(&token, 1)); }

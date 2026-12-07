@@ -1,5 +1,5 @@
 #include "ninfer/text/json_schema.h"
-#include "ninfer/text/schema_composition.h"
+#include "schema_composition.h"
 #include <cmath>
 #include <set>
 

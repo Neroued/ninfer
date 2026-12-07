@@ -45,6 +45,7 @@ ByteSpan trim_utf8(std::string_view text, bool left, bool right, Matches&& match
     return {begin, end};
 }
 
+void validate_utf8(std::string_view text, std::string_view context);
 std::vector<CodepointSpan> utf8_codepoints(std::string_view text, std::string_view context);
 std::string codepoint_to_utf8(std::int32_t codepoint);
 

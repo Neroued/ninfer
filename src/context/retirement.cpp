@@ -34,15 +34,29 @@ void RetirementQueue::enqueue(SlotRef slot, RetirementFence fence) {
     pending_.push_back(RetiringSlot{slot, fence});
 }
 
+void RetirementQueue::enqueue_row(TableRow row, RetirementFence fence) {
+    if (row == kInvalidIndex) return;
+    pending_rows_.push_back(RetiringRow{row, fence});
+}
+
+void RetirementQueue::enqueue_node_ref(NodeId node_id, DeferredRefKind kind, std::uint32_t index,
+                                       RetirementFence fence) {
+    if (node_id == kInvalidId) return;
+    pending_refs_.push_back(RetiringNodeRef{node_id, kind, index, fence});
+}
+
 std::size_t RetirementQueue::drain_ready(CompletedEpochs completed,
-                                         std::vector<SlotRef>& ready_out) {
+                                         std::vector<SlotRef>& ready_slots,
+                                         std::vector<TableRow>& ready_rows,
+                                         std::vector<RetiringNodeRef>& ready_refs) {
     std::size_t released = 0;
-    std::size_t write    = 0;
+
+    std::size_t write = 0;
     for (std::size_t i = 0; i < pending_.size(); ++i) {
         if (completed.satisfies(pending_[i].fence)) {
             const SlotRef slot = pending_[i].slot;
             account(slot, -1);
-            ready_out.push_back(slot);
+            ready_slots.push_back(slot);
             ++released;
         } else {
             if (write != i) pending_[write] = pending_[i];
@@ -50,6 +64,29 @@ std::size_t RetirementQueue::drain_ready(CompletedEpochs completed,
         }
     }
     pending_.resize(write);
+
+    write = 0;
+    for (std::size_t i = 0; i < pending_rows_.size(); ++i) {
+        if (completed.satisfies(pending_rows_[i].fence)) {
+            ready_rows.push_back(pending_rows_[i].row);
+        } else {
+            if (write != i) pending_rows_[write] = pending_rows_[i];
+            ++write;
+        }
+    }
+    pending_rows_.resize(write);
+
+    write = 0;
+    for (std::size_t i = 0; i < pending_refs_.size(); ++i) {
+        if (completed.satisfies(pending_refs_[i].fence)) {
+            ready_refs.push_back(pending_refs_[i]);
+        } else {
+            if (write != i) pending_refs_[write] = pending_refs_[i];
+            ++write;
+        }
+    }
+    pending_refs_.resize(write);
+
     return released;
 }
 

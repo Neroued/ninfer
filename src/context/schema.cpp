@@ -398,6 +398,7 @@ CompiledContextSchema compile_schema(const ContextSchema& schema,
             fp.update(fl.spec.name);
             hash_u64(fp, static_cast<std::uint64_t>(fl.spec.dtype));
             hash_u64(fp, fl.spec.layers);
+            hash_u64(fp, fl.spec.per_layer_bytes);
             hash_u64(fp, fl.offset_bytes);
             hash_u64(fp, fl.layer_stride_bytes);
             hash_u64(fp, fl.total_bytes);

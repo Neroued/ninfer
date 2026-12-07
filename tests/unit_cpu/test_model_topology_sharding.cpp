@@ -494,7 +494,7 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
                        .layer_idx = 2,
                        .fused_segments = {1024, 1024},
                        .num_experts = 4,
-                       .expert_replicas = {{0, 1, 4}, {2, 3}, {5, 6}, {7}},
+                       .expert_replicas = {{0, 1, 2, 3, 4, 5, 6, 7}, {4, 5, 6, 7}, {4, 5, 6, 7}, {4, 5, 6, 7}},
                        .expert_inner_kind = ShardingKind::FusedRowSharded,
                        .expert_inner_axis = ParallelAxis::Tp,
                        .qtype = ninfer::QType::FP4_E2M1_G256_FP32,
@@ -637,6 +637,122 @@ TEST_CASE("TopologyRemapCompiler handles interleaved hybrid PP layers, multi-pla
         CHECK(tp_runs[0].src_stride == 65536LL);
         CHECK(tp_runs[0].dst_stride == 65536LL);
     }
+}
+
+TEST_CASE("ShardingRule rejects incomplete 2D EPLB TP-groups, empty PP stage_layers, and preserves explicit node local_rank") {
+    ParallelConfig cfg;
+    cfg.dp_size = 2;
+    cfg.pp_size = 2;
+    cfg.tp_size = 4;
+    cfg.ep_size = 8;
+    cfg.stage_layers = {{0, 2}, {2, 4}};
+    const auto topo = build_topology(cfg);
+
+    // Incomplete 2D EPLB placement (expert 3 only on ep rank 7 -> missing tp slices 0,1,2) must throw!
+    std::vector<WeightParamSpec> bad_2d{
+        {0, "layer2.moe_w13", {4, 2048, 1024},
+         {.kind = ShardingKind::StageOwned,
+          .inner_kind = ShardingKind::ExpertSharded,
+          .stage_role = StageRole::Layer,
+          .layer_idx = 2,
+          .fused_segments = {1024, 1024},
+          .num_experts = 4,
+          .expert_replicas = {{0, 1, 4}, {2, 3}, {5, 6}, {7}},
+          .expert_inner_kind = ShardingKind::FusedRowSharded,
+          .expert_inner_axis = ParallelAxis::Tp}}};
+    CHECK_THROWS_AS((void)plan_rank_weights(bad_2d, topo, 8), std::invalid_argument);
+
+    // PP > 1 with empty stage_layers must reject StageOwned(Layer) instead of silently omitting all layers!
+    ParallelConfig pp_empty;
+    pp_empty.pp_size = 2;
+    const auto topo_empty = build_topology(pp_empty);
+    std::vector<WeightParamSpec> pp_param{
+        {0, "layer0.w", {64, 64},
+         {.kind = ShardingKind::StageOwned,
+          .inner_kind = ShardingKind::Replicated,
+          .stage_role = StageRole::Layer,
+          .layer_idx = 0}}};
+    CHECK_THROWS_AS((void)plan_rank_weights(pp_param, topo_empty, 0), std::invalid_argument);
+
+    // Explicit non-contiguous physical localities assign distinct per-node local_rank / device_id!
+    ParallelConfig loc_cfg;
+    loc_cfg.tp_size         = 4;
+    loc_cfg.ranks_per_node  = 2;
+    loc_cfg.rank_localities = {
+        ninfer::Locality{0, 0, 0, 0},
+        ninfer::Locality{1, 0, 0, 0},
+        ninfer::Locality{0, 0, 0, 0},
+        ninfer::Locality{1, 0, 0, 0},
+    };
+    const auto loc_topo = build_topology(loc_cfg);
+    CHECK(loc_topo.rank(0).local_rank == 0);
+    CHECK(loc_topo.rank(2).local_rank == 1);
+    CHECK(loc_topo.rank(1).local_rank == 0);
+    CHECK(loc_topo.rank(3).local_rank == 1);
+}
+
+TEST_CASE("TopologyRemapCompiler slices unequal compound planes, enforces semantic ABI, and guarantees single-writer coverage") {
+    using namespace ninfer::context;
+    ParallelConfig p_cfg;
+    p_cfg.tp_size = 2;
+    ParallelConfig d_cfg;
+    d_cfg.tp_size = 2;
+
+    // 1. Unequal Qwen4-like compound track: 4-head FP8 K/V + 4-head FP32 Scale + 1-head Index!
+    auto make_schema = [&](ninfer::DType kv_dtype, std::uint32_t layers) {
+        ContextSchema s;
+        s.model_id = "qwen4_remap";
+        PagedTrackSpec tr;
+        tr.name         = "main_kv";
+        tr.block_tokens = 16;
+        tr.planes       = {
+            {"kv_data", kv_dtype, KvQuantFormat::None, 64, 2, 16, layers, 256, 0},
+            {"kv_scale", ninfer::DType::FP32, KvQuantFormat::None, 4, 2, 16, layers, 256, 0},
+            {"qsa_index", ninfer::DType::BF16, KvQuantFormat::None, 32, 1, 4, layers, 256, 0},
+        };
+        s.paged_tracks.push_back(std::move(tr));
+        return compile_schema(s);
+    };
+
+    EndpointContextDesc src;
+    src.topology         = build_topology(p_cfg);
+    src.schema           = make_schema(ninfer::DType::FP8_E4M3FN, 4);
+    src.track_placements = {{0, 0, 4, 4, true, {}, RecordPlaneLayout::Interleaved, 1}};
+
+    EndpointContextDesc dst;
+    dst.topology         = build_topology(d_cfg);
+    dst.schema           = make_schema(ninfer::DType::FP8_E4M3FN, 4);
+    dst.track_placements = {{0, 0, 4, 4, true, {}, RecordPlaneLayout::Interleaved, 1}};
+
+    const auto plan = compile_topology_remap(src, dst);
+    CHECK(!plan.paged_slices(0, 0).empty());
+    CHECK(!plan.paged_slices(1, 0).empty());
+
+    // 2. Semantic ABI mismatch (BF16 vs FP16 same byte width) MUST be rejected!
+    EndpointContextDesc bf16_src = src;
+    bf16_src.schema              = make_schema(ninfer::DType::BF16, 4);
+    EndpointContextDesc fp16_dst = dst;
+    fp16_dst.schema              = make_schema(ninfer::DType::FP16, 4);
+    CHECK_THROWS_AS((void)compile_topology_remap(bf16_src, fp16_dst), std::invalid_argument);
+
+    // 3. TP-replicated MLA (tp_sharded=false, tp=2 -> tp=2) selects canonical source rank 0 only (no duplicate writers!).
+    ContextSchema mla_s;
+    mla_s.model_id     = "mla_rep";
+    mla_s.paged_tracks = {{"mla_kv", TrackResidency::DeviceResident, 64, 0, 256, {}, 4 * 4096}};
+    EndpointContextDesc mla_src{build_topology(p_cfg), compile_schema(mla_s),
+                                {{0, 0, 4, 1, false, {}, RecordPlaneLayout::Interleaved, 1}},
+                                std::nullopt};
+    EndpointContextDesc mla_dst = mla_src;
+    const auto mla_plan         = compile_topology_remap(mla_src, mla_dst);
+    REQUIRE(mla_plan.paged_slices(0, 0).size() == 1);
+    CHECK(mla_plan.paged_slices(0, 0)[0].src_rank == 0);
+    CHECK(mla_plan.paged_slices(0, 0)[0].bytes == 4 * 4096);
+
+    // 4. Missing source layer hole MUST be rejected!
+    EndpointContextDesc hole_src = mla_src;
+    hole_src.track_placements[0].logical_layer_end = 2;
+    hole_src.schema.paged_tracks[0].record_bytes   = 2 * 4096;
+    CHECK_THROWS_AS((void)compile_topology_remap(hole_src, mla_dst), std::invalid_argument);
 }
 
 } // namespace

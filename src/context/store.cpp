@@ -61,31 +61,60 @@ struct ActiveMigration {
     SlotRef staged_state{};
 };
 
+struct TailQueue {
+    std::vector<SlotRef> data;
+    std::size_t head = 0;
+
+    [[nodiscard]] std::size_t size() const noexcept { return data.size() - head; }
+    [[nodiscard]] bool empty() const noexcept { return head >= data.size(); }
+    SlotRef& operator[](std::size_t i) noexcept { return data[head + i]; }
+    const SlotRef& operator[](std::size_t i) const noexcept { return data[head + i]; }
+    SlotRef& front() noexcept { return data[head]; }
+    SlotRef& back() noexcept { return data.back(); }
+
+    void push_back(SlotRef s) { data.push_back(s); }
+    void pop_back() noexcept {
+        if (data.size() > head) data.pop_back();
+        if (head == data.size()) {
+            data.clear();
+            head = 0;
+        }
+    }
+    SlotRef pop_front() noexcept {
+        const SlotRef s = data[head++];
+        if (head == data.size()) {
+            data.clear();
+            head = 0;
+        } else if (head >= 64U && head * 2U >= data.size()) {
+            data.erase(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(head));
+            head = 0;
+        }
+        return s;
+    }
+};
+
 struct SequenceRecord {
     SequenceId id = kInvalidId;
     TableRow row  = kInvalidIndex;
 
-    // Pinned published prefix nodes [0 .. pinned_nodes.size() - 1].
     std::vector<NodeId> pinned_nodes;
-    // Earliest block index still pinned on pinned_nodes per track (advances for Paged SWA).
+    SmallVector<std::uint32_t, 4> published_track_blocks;
     SmallVector<std::uint32_t, 4> track_window_begin;
-    // Unpublished mutable tail slots per track: tail_blocks[t][k] is logical block
-    // pinned_nodes.size() + k.
-    SmallVector<std::vector<SlotRef>, 4> tail_blocks;
+    SmallVector<TailQueue, 4> tail_blocks;
 
-    // Single active StateImage slot (in-place src==dst, or zero-copy CoW src!=dst).
     SlotRef state_slot{};
     NodeId borrowed_checkpoint_node = kInvalidId;
     bool state_shared_immutable     = false;
 
-    // Host checkpoint pinned during initial PromoteH2D until first step commits.
     NodeId host_promote_pin = kInvalidId;
 
-    // Exact 1-to-1 per-prepared-step borrow release FIFO (safe for Overlap=1 & PP P+2 even when
-    // step N is in-place and step N+1 performs CoW before step N commits).
     struct StepBorrowPin {
-        NodeId primary   = kInvalidId;
-        NodeId secondary = kInvalidId;
+        std::uint64_t step_id  = 0;
+        NodeId primary         = kInvalidId;
+        NodeId secondary       = kInvalidId;
+        SlotRef rollback_src{};
+        SlotRef rollback_dst{};
+        bool restore_shared_immutable = false;
     };
     SmallVector<StepBorrowPin, 4> pending_step_borrows;
 };
@@ -274,6 +303,49 @@ struct ContextStore::Impl {
             free_slot_immediately(slot);
         } else {
             retirement.enqueue(slot, fence);
+        }
+    }
+
+    void retire_table_row(TableRow row, RetirementFence fence) {
+        if (row == kInvalidIndex) return;
+        if (completed_epochs.satisfies(fence)) {
+            free_table_rows.push_back(row);
+        } else {
+            retirement.enqueue_row(row, fence);
+        }
+    }
+
+    void apply_node_ref_release(NodeId nid, DeferredRefKind kind, std::uint32_t index) {
+        auto nit = nodes.find(nid);
+        if (nit == nodes.end()) return;
+        PrefixNode& n = nit->second;
+        switch (kind) {
+        case DeferredRefKind::TrackActive:
+            if (index < n.track_active_refs.size() && n.track_active_refs[index] > 0) {
+                --n.track_active_refs[index];
+                if (n.total_track_active_refs > 0) --n.total_track_active_refs;
+            }
+            break;
+        case DeferredRefKind::StateActive:
+            if (n.state_active_refs > 0) --n.state_active_refs;
+            break;
+        case DeferredRefKind::RemoteReader:
+            if (index < 2U && n.remote_readers[index] > 0) --n.remote_readers[index];
+            break;
+        case DeferredRefKind::QuarantinedReader:
+            if (index < 2U && n.quarantined_readers[index] > 0) --n.quarantined_readers[index];
+            break;
+        }
+        maybe_prune_empty_node(nid);
+    }
+
+    void retire_node_ref(NodeId nid, DeferredRefKind kind, std::uint32_t index,
+                         RetirementFence fence) {
+        if (nid == kInvalidId) return;
+        if (completed_epochs.satisfies(fence)) {
+            apply_node_ref_release(nid, kind, index);
+        } else {
+            retirement.enqueue_node_ref(nid, kind, index, fence);
         }
     }
 
@@ -699,7 +771,8 @@ struct ContextStore::Impl {
         for (const auto& [sid, seq] : sequences) {
             (void)sid;
             if (seq.row == kInvalidIndex) continue;
-            if (logical_block < seq.pinned_nodes.size() &&
+            if (logical_block < seq.published_track_blocks[track_id] &&
+                logical_block < seq.pinned_nodes.size() &&
                 seq.pinned_nodes[logical_block] == node_id &&
                 logical_block >= seq.track_window_begin[track_id]) {
                 emit_page_write(&patch, seq.row, track_id, logical_block, new_slot);
@@ -750,10 +823,11 @@ struct ContextStore::Impl {
             if (best_track == kInvalidIndex) break;
             search_below = best_slab.chunks.start;
 
-            auto& pool       = *tp.track_pools[best_track];
-            const auto live  = pool.live_slots_in_slab(best_slab.slab_id);
-            bool any_moved   = false;
-            bool blocked_pin = false;
+            auto& pool                   = *tp.track_pools[best_track];
+            const std::size_t gap_before = tp.arena.waterline_gap_bytes();
+            const auto live              = pool.live_slots_in_slab(best_slab.slab_id);
+            bool any_moved               = false;
+            bool blocked_pin             = false;
 
             for (const SlotRef old_slot : live) {
                 const auto oit = tp.slot_owners[best_track].find(
@@ -825,12 +899,13 @@ struct ContextStore::Impl {
                         blocked_pin = true;
                         continue;
                     }
-                    auto& seq = sit->second;
-                    if (owner.logical_block < seq.pinned_nodes.size()) {
+                    auto& seq                 = sit->second;
+                    const std::uint32_t pub_b = seq.published_track_blocks[best_track];
+                    if (owner.logical_block < pub_b) {
                         blocked_pin = true;
                         continue;
                     }
-                    const std::size_t tidx = owner.logical_block - seq.pinned_nodes.size();
+                    const std::size_t tidx = owner.logical_block - pub_b;
                     if (tidx >= seq.tail_blocks[best_track].size()) {
                         blocked_pin = true;
                         continue;
@@ -857,7 +932,11 @@ struct ContextStore::Impl {
                 }
             }
 
-            if (any_moved && !blocked_pin) { pending_reclaimed_bytes += best_slab.chunks.bytes(); }
+            if (any_moved && !blocked_pin) {
+                if (tp.arena.waterline_gap_bytes() == gap_before) {
+                    pending_reclaimed_bytes += best_slab.chunks.bytes();
+                }
+            }
             if (!any_moved || blocked_pin) break;
         }
 
@@ -950,19 +1029,22 @@ struct ContextStore::Impl {
                            : schema.device_windowed_bytes_per_block)
                     : schema.host_paged_bytes_per_block;
             if (per_block > 0) {
-                // Only add track-local slab free slots when there is a single track contributing,
-                // avoiding cross-track over-reporting.
                 std::size_t usable_for_tokens = shared_reclaimable;
                 std::uint32_t contributing    = 0;
+                std::size_t contrib_free      = 0;
                 for (std::uint32_t t = 0; t < tc; ++t) {
+                    if (!tp.track_pools[t]) continue;
                     const bool counts =
                         (tier == StorageTier::Host) ||
                         (schema.paged_tracks[t].spec.residency == TrackResidency::DeviceResident &&
                          (schema.device_full_bytes_per_block == 0 ||
                           schema.paged_tracks[t].spec.sliding_window_blocks == 0));
-                    if (counts) ++contributing;
+                    if (counts) {
+                        ++contributing;
+                        contrib_free += tp.track_pools[t]->free_slot_bytes();
+                    }
                 }
-                if (contributing == 1) usable_for_tokens += paged_free_slot_bytes;
+                if (contributing == 1) usable_for_tokens += contrib_free;
 
                 const std::uint64_t avail_blocks =
                     static_cast<std::uint64_t>(usable_for_tokens / per_block);
@@ -1106,6 +1188,7 @@ SequenceId ContextStore::create_sequence() {
     SequenceRecord rec;
     rec.id = id;
     const std::uint32_t tc = impl_->schema.track_count();
+    rec.published_track_blocks.assign(tc, 0);
     rec.track_window_begin.assign(tc, 0);
     rec.tail_blocks.resize(tc);
     impl_->sequences.emplace(id, std::move(rec));
@@ -1126,6 +1209,7 @@ std::optional<AttachResult> ContextStore::attach_prefix(SequenceId seq_id, const
         throw std::invalid_argument("ContextStore::attach_prefix match.node_ids size mismatch");
     }
 
+    if (seq.row == kInvalidIndex && impl_->free_table_rows.empty()) { return std::nullopt; }
     const TableRow row     = impl_->ensure_table_row(seq);
     const std::uint32_t tc = impl_->schema.track_count();
 
@@ -1200,6 +1284,7 @@ std::optional<AttachResult> ContextStore::attach_prefix(SequenceId seq_id, const
 
     // Pin matched prefix nodes per active track window and emit initial GPU page table writes.
     seq.pinned_nodes = match.node_ids;
+    seq.published_track_blocks.assign(tc, match.matched_blocks);
     for (std::uint32_t b = 0; b < match.matched_blocks; ++b) {
         const NodeId nid = match.node_ids[b];
         PrefixNode& n    = impl_->nodes.at(nid);
@@ -1238,8 +1323,8 @@ std::optional<SlotRef> ContextStore::allocate_tail_block(SequenceId seq_id, std:
     }
     auto& seq              = sit->second;
     const TableRow row     = impl_->ensure_table_row(seq);
-    const std::uint32_t lb =
-        static_cast<std::uint32_t>(seq.pinned_nodes.size() + seq.tail_blocks[track_id].size());
+    const std::uint32_t lb = static_cast<std::uint32_t>(seq.published_track_blocks[track_id] +
+                                                        seq.tail_blocks[track_id].size());
 
     if (!impl_->owns_block(lb)) {
         seq.tail_blocks[track_id].push_back(SlotRef{});
@@ -1259,7 +1344,8 @@ std::optional<SlotRef> ContextStore::allocate_tail_block(SequenceId seq_id, std:
 bool ContextStore::prepare_step(SequenceId seq_id,
                                 std::span<const std::uint32_t> target_track_blocks,
                                 bool checkpoint_this_step, ContextStepPatch& patch,
-                                RetirementFence relocate_fence) {
+                                RetirementFence relocate_fence, std::uint64_t step_id,
+                                bool speculative_state_cow) {
     auto sit = impl_->sequences.find(seq_id);
     if (sit == impl_->sequences.end()) {
         throw std::invalid_argument("ContextStore::prepare_step unknown sequence");
@@ -1268,17 +1354,27 @@ bool ContextStore::prepare_step(SequenceId seq_id,
     if (target_track_blocks.size() != tc) {
         throw std::invalid_argument("ContextStore::prepare_step target_track_blocks size mismatch");
     }
-    auto& seq          = sit->second;
+    auto& seq = sit->second;
+    if (seq.row == kInvalidIndex && impl_->free_table_rows.empty()) { return false; }
     const TableRow row = impl_->ensure_table_row(seq);
 
-    // Record rollback watermark so any allocation failure leaves sequence untouched.
+    ContextStepPatch reloc_patch;
+    ContextStepPatch seq_patch;
     SmallVector<std::size_t, 4> prev_tail_sizes;
     prev_tail_sizes.reserve(tc);
     for (std::uint32_t t = 0; t < tc; ++t) prev_tail_sizes.push_back(seq.tail_blocks[t].size());
-    const std::size_t prev_dev_writes  = patch.device_page_writes.size();
-    const std::size_t prev_host_writes = patch.host_page_writes.size();
-    const std::size_t prev_bindings    = patch.state_bindings.size();
-    const std::size_t prev_ops         = patch.record_ops.size();
+
+    auto append_patch = [](ContextStepPatch& dst, ContextStepPatch& src_p) {
+        dst.device_page_writes.insert(dst.device_page_writes.end(),
+                                      src_p.device_page_writes.begin(),
+                                      src_p.device_page_writes.end());
+        dst.host_page_writes.insert(dst.host_page_writes.end(), src_p.host_page_writes.begin(),
+                                    src_p.host_page_writes.end());
+        dst.state_bindings.insert(dst.state_bindings.end(), src_p.state_bindings.begin(),
+                                  src_p.state_bindings.end());
+        dst.record_ops.insert(dst.record_ops.end(), src_p.record_ops.begin(),
+                              src_p.record_ops.end());
+    };
 
     auto rollback = [&]() {
         for (std::uint32_t t = 0; t < tc; ++t) {
@@ -1287,24 +1383,19 @@ bool ContextStore::prepare_step(SequenceId seq_id,
                 seq.tail_blocks[t].pop_back();
             }
         }
-        patch.device_page_writes.resize(prev_dev_writes);
-        patch.host_page_writes.resize(prev_host_writes);
-        patch.state_bindings.resize(prev_bindings);
-        patch.record_ops.resize(prev_ops);
+        append_patch(patch, reloc_patch);
     };
 
-    // 1. Allocate any newly required tail blocks per track.
     for (std::uint32_t t = 0; t < tc; ++t) {
-        const std::uint32_t have =
-            static_cast<std::uint32_t>(seq.pinned_nodes.size() + seq.tail_blocks[t].size());
+        const std::uint32_t have = static_cast<std::uint32_t>(seq.published_track_blocks[t] +
+                                                              seq.tail_blocks[t].size());
         for (std::uint32_t lb = have; lb < target_track_blocks[t]; ++lb) {
-            auto s = allocate_tail_block(seq_id, t, &patch);
+            auto s = allocate_tail_block(seq_id, t, &seq_patch);
             if (!s.has_value()) {
-                // Attempt waterline retraction once on the owning tier before giving up.
                 const StorageTier tier = impl_->native_tier_for_track(t);
                 (void)impl_->retract_waterline_impl(
-                    tier, impl_->schema.paged_tracks[t].slab_bytes, patch, relocate_fence);
-                s = allocate_tail_block(seq_id, t, &patch);
+                    tier, impl_->schema.paged_tracks[t].slab_bytes, reloc_patch, relocate_fence);
+                s = allocate_tail_block(seq_id, t, &seq_patch);
                 if (!s.has_value()) {
                     rollback();
                     return false;
@@ -1313,7 +1404,6 @@ bool ContextStore::prepare_step(SequenceId seq_id,
         }
     }
 
-    // 2. Bind single active StateImage (in-place src==dst, or zero-copy CoW src!=dst).
     if (impl_->schema.has_state_image()) {
         StateBinding binding;
         binding.seq_id    = seq_id;
@@ -1323,7 +1413,7 @@ bool ContextStore::prepare_step(SequenceId seq_id,
             auto fresh = impl_->alloc_state_slot_raw(StorageTier::Device);
             if (!fresh.has_value()) {
                 (void)impl_->retract_waterline_impl(
-                    StorageTier::Device, impl_->schema.state_image->slab_bytes, patch,
+                    StorageTier::Device, impl_->schema.state_image->slab_bytes, reloc_patch,
                     relocate_fence);
                 fresh = impl_->alloc_state_slot_raw(StorageTier::Device);
                 if (!fresh.has_value()) {
@@ -1336,7 +1426,7 @@ bool ContextStore::prepare_step(SequenceId seq_id,
             binding.src_byte_offset    = kInvalidByteOffset;
             binding.dst_byte_offset    = fresh->byte_offset;
             binding.zero_init_src      = true;
-            patch.record_ops.push_back(RecordOp{
+            seq_patch.record_ops.push_back(RecordOp{
                 RecordOp::Kind::ClearState,
                 StorageTier::Device,
                 StorageTier::Device,
@@ -1346,16 +1436,17 @@ bool ContextStore::prepare_step(SequenceId seq_id,
                 fresh->bytes,
             });
             SequenceRecord::StepBorrowPin step_pin{};
+            step_pin.step_id = step_id;
             if (seq.host_promote_pin != kInvalidId) {
                 step_pin.primary     = seq.host_promote_pin;
                 seq.host_promote_pin = kInvalidId;
             }
             seq.pending_step_borrows.push_back(step_pin);
-        } else if (seq.state_shared_immutable || checkpoint_this_step) {
+        } else if (seq.state_shared_immutable || checkpoint_this_step || speculative_state_cow) {
             auto dst = impl_->alloc_state_slot_raw(StorageTier::Device);
             if (!dst.has_value()) {
                 (void)impl_->retract_waterline_impl(
-                    StorageTier::Device, impl_->schema.state_image->slab_bytes, patch,
+                    StorageTier::Device, impl_->schema.state_image->slab_bytes, reloc_patch,
                     relocate_fence);
                 dst = impl_->alloc_state_slot_raw(StorageTier::Device);
                 if (!dst.has_value()) {
@@ -1366,9 +1457,8 @@ bool ContextStore::prepare_step(SequenceId seq_id,
             binding.src_byte_offset = seq.state_slot.byte_offset;
             binding.dst_byte_offset = dst->byte_offset;
             binding.zero_init_src   = false;
-            // Immediately adopt dst as the sequence's latest writable state (safe for Overlap=1
-            // and PP P+2 on the same compute stream); keep borrowed src pinned until commit_step.
             SequenceRecord::StepBorrowPin step_pin{};
+            step_pin.step_id = step_id;
             if (seq.host_promote_pin != kInvalidId) {
                 step_pin.secondary   = seq.host_promote_pin;
                 seq.host_promote_pin = kInvalidId;
@@ -1377,6 +1467,15 @@ bool ContextStore::prepare_step(SequenceId seq_id,
                 if (seq.borrowed_checkpoint_node != kInvalidId) {
                     step_pin.primary = seq.borrowed_checkpoint_node;
                 }
+                if (speculative_state_cow) {
+                    step_pin.rollback_src             = seq.state_slot;
+                    step_pin.rollback_dst             = *dst;
+                    step_pin.restore_shared_immutable = true;
+                }
+            } else if (speculative_state_cow) {
+                // Keep private pre-step StateImage alive until commit_step / rollback_step!
+                step_pin.rollback_src = seq.state_slot;
+                step_pin.rollback_dst = *dst;
             } else {
                 impl_->retire_slot(seq.state_slot, relocate_fence);
             }
@@ -1385,42 +1484,109 @@ bool ContextStore::prepare_step(SequenceId seq_id,
             seq.borrowed_checkpoint_node = kInvalidId;
             seq.state_shared_immutable   = false;
         } else {
-            // Fast path: in-place update on single active slot!
             binding.src_byte_offset = seq.state_slot.byte_offset;
             binding.dst_byte_offset = seq.state_slot.byte_offset;
             binding.zero_init_src   = false;
             SequenceRecord::StepBorrowPin step_pin{};
+            step_pin.step_id = step_id;
             if (seq.host_promote_pin != kInvalidId) {
                 step_pin.primary     = seq.host_promote_pin;
                 seq.host_promote_pin = kInvalidId;
             }
             seq.pending_step_borrows.push_back(step_pin);
         }
-        patch.state_bindings.push_back(binding);
+        seq_patch.state_bindings.push_back(binding);
     }
 
+    append_patch(patch, reloc_patch);
+    append_patch(patch, seq_patch);
     return true;
 }
 
-void ContextStore::commit_step(SequenceId seq_id, RetirementFence cow_retire_fence) {
-    (void)cow_retire_fence;
+void ContextStore::commit_step(SequenceId seq_id, RetirementFence cow_retire_fence,
+                               std::uint64_t step_id) {
     auto sit = impl_->sequences.find(seq_id);
     if (sit == impl_->sequences.end()) return;
     auto& seq = sit->second;
     if (seq.pending_step_borrows.empty()) return;
 
-    const auto pin = seq.pending_step_borrows.front();
-    seq.pending_step_borrows.erase(seq.pending_step_borrows.begin());
-    auto release_one = [&](NodeId nid) {
-        if (nid == kInvalidId) return;
-        auto nit = impl_->nodes.find(nid);
-        if (nit != impl_->nodes.end() && nit->second.state_active_refs > 0) {
-            --nit->second.state_active_refs;
-            impl_->refresh_node(nid);
+    std::size_t idx = 0;
+    if (step_id != 0) {
+        bool found = false;
+        for (std::size_t i = 0; i < seq.pending_step_borrows.size(); ++i) {
+            if (seq.pending_step_borrows[i].step_id == step_id) {
+                idx   = i;
+                found = true;
+                break;
+            }
         }
-    };
-    release_one(pin.primary);
-    release_one(pin.secondary);
+        if (!found) return;
+    }
+
+    const auto pin = seq.pending_step_borrows[idx];
+    seq.pending_step_borrows.erase(seq.pending_step_borrows.begin() +
+                                   static_cast<std::ptrdiff_t>(idx));
+    if (pin.primary != kInvalidId) {
+        impl_->retire_node_ref(pin.primary, DeferredRefKind::StateActive, 0, cow_retire_fence);
+    }
+    if (pin.secondary != kInvalidId) {
+        impl_->retire_node_ref(pin.secondary, DeferredRefKind::StateActive, 0, cow_retire_fence);
+    }
+    if (pin.rollback_src.valid() && !pin.restore_shared_immutable) {
+        impl_->retire_slot(pin.rollback_src, cow_retire_fence);
+    }
+}
+
+bool ContextStore::rollback_step(SequenceId seq_id, RetirementFence discard_fence,
+                                 std::uint64_t step_id) {
+    auto sit = impl_->sequences.find(seq_id);
+    if (sit == impl_->sequences.end()) return false;
+    auto& seq = sit->second;
+    if (seq.pending_step_borrows.empty()) return false;
+
+    std::size_t idx = seq.pending_step_borrows.size() - 1U;
+    if (step_id != 0) {
+        bool found = false;
+        for (std::size_t i = seq.pending_step_borrows.size(); i-- > 0;) {
+            if (seq.pending_step_borrows[i].step_id == step_id) {
+                idx   = i;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+
+    const auto pin = seq.pending_step_borrows[idx];
+    seq.pending_step_borrows.erase(seq.pending_step_borrows.begin() +
+                                   static_cast<std::ptrdiff_t>(idx));
+
+    if (pin.secondary != kInvalidId) {
+        impl_->retire_node_ref(pin.secondary, DeferredRefKind::StateActive, 0, discard_fence);
+    }
+
+    if (pin.rollback_src.valid() && pin.rollback_dst.valid()) {
+        // Retire discarded tentative destination and restore pre-step state slot/borrow.
+        impl_->retire_slot(pin.rollback_dst, discard_fence);
+        seq.state_slot = pin.rollback_src;
+        if (pin.restore_shared_immutable) {
+            seq.state_shared_immutable   = true;
+            seq.borrowed_checkpoint_node = pin.primary;
+            // Keep pin.primary pinned because sequence is borrowing it again!
+        } else {
+            seq.state_shared_immutable   = false;
+            seq.borrowed_checkpoint_node = kInvalidId;
+            if (pin.primary != kInvalidId) {
+                impl_->retire_node_ref(pin.primary, DeferredRefKind::StateActive, 0, discard_fence);
+            }
+        }
+        return true;
+    }
+
+    if (pin.primary != kInvalidId) {
+        impl_->retire_node_ref(pin.primary, DeferredRefKind::StateActive, 0, discard_fence);
+    }
+    return false;
 }
 
 BlockPublishResult ContextStore::publish_full_block(SequenceId seq_id, std::uint32_t block_index,
@@ -1430,19 +1596,60 @@ BlockPublishResult ContextStore::publish_full_block(SequenceId seq_id, std::uint
     if (sit == impl_->sequences.end()) {
         throw std::invalid_argument("ContextStore::publish_full_block unknown sequence");
     }
-    auto& seq = sit->second;
+    auto& seq              = sit->second;
+    const std::uint32_t tc = impl_->schema.track_count();
+
+    if (block_index < seq.pinned_nodes.size()) {
+        const NodeId nid = seq.pinned_nodes[block_index];
+        PrefixNode& n    = impl_->nodes.at(nid);
+        BlockPublishResult res;
+        res.node_id          = nid;
+        res.deduplicated     = true;
+        res.wants_checkpoint = n.wants_checkpoint;
+        bool any_backfilled  = false;
+        for (std::uint32_t t = 0; t < tc; ++t) {
+            if (seq.published_track_blocks[t] != block_index) continue;
+            if (seq.tail_blocks[t].empty()) continue;
+            const SlotRef slot            = seq.tail_blocks[t].pop_front();
+            seq.published_track_blocks[t] = block_index + 1U;
+            ++n.track_active_refs[t];
+            ++n.total_track_active_refs;
+            any_backfilled = true;
+            if (!slot.valid()) continue;
+            const StorageTier native = impl_->native_tier_for_track(t);
+            auto& dst_slots =
+                (native == StorageTier::Device) ? n.device_blocks : n.host_blocks;
+            if (dst_slots[t].valid()) {
+                impl_->retire_slot(slot, dedup_fence);
+                impl_->emit_page_write(patch, seq.row, t, block_index, dst_slots[t]);
+            } else {
+                dst_slots[t] = slot;
+                impl_->register_slot_owner(slot,
+                                           SlotOwner{SlotOwner::Kind::NodeBlock, nid, block_index});
+            }
+        }
+        if (any_backfilled) {
+            impl_->refresh_node(nid);
+            impl_->touch_node_lrus(nid);
+        }
+        return res;
+    }
+
     if (block_index != seq.pinned_nodes.size()) {
         throw std::invalid_argument(
             "ContextStore::publish_full_block must publish the oldest unpublished block in order");
     }
 
-    const std::uint32_t tc = impl_->schema.track_count();
     SmallVector<SlotRef, 4> pulled;
+    SmallVector<std::uint8_t, 4> track_advancing;
     pulled.resize(tc);
+    track_advancing.assign(tc, 0);
     for (std::uint32_t t = 0; t < tc; ++t) {
-        if (!seq.tail_blocks[t].empty()) {
-            pulled[t] = seq.tail_blocks[t].front();
-            seq.tail_blocks[t].erase(seq.tail_blocks[t].begin());
+        if (seq.published_track_blocks[t] == block_index && !seq.tail_blocks[t].empty()) {
+            pulled[t]          = seq.tail_blocks[t].pop_front();
+            track_advancing[t] = 1;
+        } else if (seq.published_track_blocks[t] == block_index && !impl_->owns_block(block_index)) {
+            track_advancing[t] = 1;
         }
     }
 
@@ -1451,13 +1658,14 @@ BlockPublishResult ContextStore::publish_full_block(SequenceId seq_id, std::uint
 
     BlockPublishResult res;
     if (existing != impl_->children_index.end()) {
-        // Deduplicate against existing canonical Radix node.
         const NodeId nid = existing->second;
         PrefixNode& n    = impl_->nodes.at(nid);
         res.node_id      = nid;
         res.deduplicated = true;
 
         for (std::uint32_t t = 0; t < tc; ++t) {
+            if (!track_advancing[t]) continue;
+            seq.published_track_blocks[t] = block_index + 1U;
             ++n.track_active_refs[t];
             ++n.total_track_active_refs;
             if (!pulled[t].valid()) continue;
@@ -1466,11 +1674,9 @@ BlockPublishResult ContextStore::publish_full_block(SequenceId seq_id, std::uint
             auto& dst_slots          = (native == StorageTier::Device) ? n.device_blocks
                                                                        : n.host_blocks;
             if (dst_slots[t].valid()) {
-                // Canonical slot already resident: retire duplicate & update sequence page table!
                 impl_->retire_slot(pulled[t], dedup_fence);
                 impl_->emit_page_write(patch, seq.row, t, block_index, dst_slots[t]);
             } else {
-                // Canonical node had this track evicted (e.g. SWA or demoted): adopt our slot!
                 dst_slots[t] = pulled[t];
                 impl_->register_slot_owner(pulled[t],
                                            SlotOwner{SlotOwner::Kind::NodeBlock, nid, block_index});
@@ -1483,7 +1689,6 @@ BlockPublishResult ContextStore::publish_full_block(SequenceId seq_id, std::uint
         return res;
     }
 
-    // Create new Radix node.
     const NodeId nid = impl_->next_node_id++;
     PrefixNode node;
     node.id        = nid;
@@ -1492,12 +1697,16 @@ BlockPublishResult ContextStore::publish_full_block(SequenceId seq_id, std::uint
     node.depth     = block_index;
     node.device_blocks.resize(tc);
     node.host_blocks.resize(tc);
-    node.track_active_refs.assign(tc, 1);
-    node.total_track_active_refs = tc;
+    node.track_active_refs.assign(tc, 0);
+    node.total_track_active_refs = 0;
 
     bool has_dev_block  = false;
     bool has_host_block = false;
     for (std::uint32_t t = 0; t < tc; ++t) {
+        if (!track_advancing[t]) continue;
+        seq.published_track_blocks[t] = block_index + 1U;
+        node.track_active_refs[t]     = 1;
+        ++node.total_track_active_refs;
         if (!pulled[t].valid()) continue;
         if (pulled[t].tier == StorageTier::Device) {
             node.device_blocks[t] = pulled[t];
@@ -1585,7 +1794,6 @@ bool ContextStore::publish_state_checkpoint(SequenceId seq_id, NodeId node_id,
 std::size_t ContextStore::release_prefix_window(SequenceId seq_id, std::uint32_t track_id,
                                                 std::uint32_t current_frontier_tokens,
                                                 RetirementFence fence) {
-    (void)fence;
     auto sit = impl_->sequences.find(seq_id);
     if (sit == impl_->sequences.end()) return 0;
     if (track_id >= impl_->schema.track_count()) {
@@ -1594,27 +1802,22 @@ std::size_t ContextStore::release_prefix_window(SequenceId seq_id, std::uint32_t
     const std::uint32_t wb = impl_->schema.paged_tracks[track_id].spec.sliding_window_blocks;
     if (wb == 0 || impl_->schema.block_tokens == 0) return 0;
 
-    auto& seq = sit->second;
+    auto& seq                           = sit->second;
     const std::uint32_t frontier_blocks = current_frontier_tokens / impl_->schema.block_tokens;
     if (frontier_blocks <= wb) return 0;
 
-    const std::uint32_t new_begin =
-        std::min<std::uint32_t>(frontier_blocks - wb, static_cast<std::uint32_t>(seq.pinned_nodes.size()));
-    std::uint32_t& cur_begin = seq.track_window_begin[track_id];
+    const std::uint32_t pub_limit = seq.published_track_blocks[track_id];
+    const std::uint32_t new_begin = std::min<std::uint32_t>(frontier_blocks - wb, pub_limit);
+    std::uint32_t& cur_begin      = seq.track_window_begin[track_id];
     if (new_begin <= cur_begin) return 0;
 
     std::size_t unbound = 0;
     for (std::uint32_t b = cur_begin; b < new_begin; ++b) {
         const NodeId nid = seq.pinned_nodes[b];
-        auto nit         = impl_->nodes.find(nid);
-        if (nit == impl_->nodes.end()) continue;
-        PrefixNode& n = nit->second;
-        if (n.track_active_refs[track_id] > 0) {
-            --n.track_active_refs[track_id];
-            if (n.total_track_active_refs > 0) --n.total_track_active_refs;
+        if (impl_->nodes.contains(nid)) {
+            impl_->retire_node_ref(nid, DeferredRefKind::TrackActive, track_id, fence);
             ++unbound;
         }
-        impl_->refresh_node(nid);
     }
     cur_begin = new_begin;
     return unbound;
@@ -1631,10 +1834,9 @@ std::size_t ContextStore::truncate_sequence(SequenceId seq_id,
     }
     auto& seq           = sit->second;
     std::size_t dropped = 0;
-    const std::size_t pinned = seq.pinned_nodes.size();
     for (std::uint32_t t = 0; t < tc; ++t) {
-        const std::size_t keep_tail =
-            keep_track_blocks[t] > pinned ? (keep_track_blocks[t] - pinned) : 0;
+        const std::size_t pub       = seq.published_track_blocks[t];
+        const std::size_t keep_tail = keep_track_blocks[t] > pub ? (keep_track_blocks[t] - pub) : 0;
         while (seq.tail_blocks[t].size() > keep_tail) {
             impl_->retire_slot(seq.tail_blocks[t].back(), fence);
             seq.tail_blocks[t].pop_back();
@@ -1647,8 +1849,8 @@ std::size_t ContextStore::truncate_sequence(SequenceId seq_id,
 std::size_t ContextStore::truncate_sequence(SequenceId seq_id, std::uint32_t keep_blocks,
                                             RetirementFence fence) {
     SmallVector<std::uint32_t, 4> per_track(impl_->schema.track_count(), keep_blocks);
-    return truncate_sequence(seq_id, std::span<const std::uint32_t>(per_track.data(), per_track.size()),
-                             fence);
+    return truncate_sequence(
+        seq_id, std::span<const std::uint32_t>(per_track.data(), per_track.size()), fence);
 }
 
 void ContextStore::release_sequence(SequenceId seq_id, RetirementFence fence) {
@@ -1659,57 +1861,45 @@ void ContextStore::release_sequence(SequenceId seq_id, RetirementFence fence) {
 
     const std::uint32_t tc = impl_->schema.track_count();
 
-    // Release any pending borrowed checkpoint / Host PromoteH2D refs.
-    auto unpin_state_node = [&](NodeId bnid) {
-        if (bnid == kInvalidId) return;
-        auto nit = impl_->nodes.find(bnid);
-        if (nit != impl_->nodes.end() && nit->second.state_active_refs > 0) {
-            --nit->second.state_active_refs;
-            impl_->refresh_node(bnid);
-        }
-    };
-    unpin_state_node(seq.host_promote_pin);
+    if (seq.host_promote_pin != kInvalidId) {
+        impl_->retire_node_ref(seq.host_promote_pin, DeferredRefKind::StateActive, 0, fence);
+    }
     for (const auto& pin : seq.pending_step_borrows) {
-        unpin_state_node(pin.primary);
-        unpin_state_node(pin.secondary);
+        if (pin.primary != kInvalidId) {
+            impl_->retire_node_ref(pin.primary, DeferredRefKind::StateActive, 0, fence);
+        }
+        if (pin.secondary != kInvalidId) {
+            impl_->retire_node_ref(pin.secondary, DeferredRefKind::StateActive, 0, fence);
+        }
+        if (pin.rollback_src.valid() && !pin.restore_shared_immutable) {
+            impl_->retire_slot(pin.rollback_src, fence);
+        }
     }
 
-    // Release active state slot or shared checkpoint borrow.
     if (seq.state_shared_immutable) {
         if (seq.borrowed_checkpoint_node != kInvalidId) {
-            auto nit = impl_->nodes.find(seq.borrowed_checkpoint_node);
-            if (nit != impl_->nodes.end() && nit->second.state_active_refs > 0) {
-                --nit->second.state_active_refs;
-                impl_->refresh_node(seq.borrowed_checkpoint_node);
-            }
+            impl_->retire_node_ref(seq.borrowed_checkpoint_node, DeferredRefKind::StateActive, 0,
+                                   fence);
         }
     } else if (seq.state_slot.valid()) {
         impl_->retire_slot(seq.state_slot, fence);
     }
 
-    // Retire unpublished tail blocks.
     for (std::uint32_t t = 0; t < tc; ++t) {
-        for (const SlotRef s : seq.tail_blocks[t]) impl_->retire_slot(s, fence);
+        for (std::size_t i = 0; i < seq.tail_blocks[t].size(); ++i) {
+            impl_->retire_slot(seq.tail_blocks[t][i], fence);
+        }
     }
 
-    // Unpin published prefix nodes (leaf-to-root so parents update cleanly).
     for (std::size_t b = seq.pinned_nodes.size(); b-- > 0;) {
         const NodeId nid = seq.pinned_nodes[b];
-        auto nit         = impl_->nodes.find(nid);
-        if (nit == impl_->nodes.end()) continue;
-        PrefixNode& n = nit->second;
         for (std::uint32_t t = 0; t < tc; ++t) {
-            if (b < seq.track_window_begin[t]) continue;
-            if (n.track_active_refs[t] > 0) {
-                --n.track_active_refs[t];
-                if (n.total_track_active_refs > 0) --n.total_track_active_refs;
-            }
+            if (b < seq.track_window_begin[t] || b >= seq.published_track_blocks[t]) continue;
+            impl_->retire_node_ref(nid, DeferredRefKind::TrackActive, t, fence);
         }
-        impl_->maybe_prune_empty_node(nid);
     }
 
-    // Return stable table_row.
-    if (seq.row != kInvalidIndex) { impl_->free_table_rows.push_back(seq.row); }
+    impl_->retire_table_row(seq.row, fence);
 }
 
 TableRow ContextStore::table_row(SequenceId seq_id) const {
@@ -1722,7 +1912,7 @@ std::uint32_t ContextStore::sequence_total_blocks(SequenceId seq_id,
                                                   std::uint32_t track_id) const {
     const auto sit = impl_->sequences.find(seq_id);
     if (sit == impl_->sequences.end() || track_id >= impl_->schema.track_count()) return 0;
-    return static_cast<std::uint32_t>(sit->second.pinned_nodes.size() +
+    return static_cast<std::uint32_t>(sit->second.published_track_blocks[track_id] +
                                       sit->second.tail_blocks[track_id].size());
 }
 
@@ -1732,8 +1922,9 @@ std::optional<SlotRef> ContextStore::sequence_block(SequenceId seq_id, std::uint
     if (sit == impl_->sequences.end() || track_id >= impl_->schema.track_count()) {
         return std::nullopt;
     }
-    const auto& seq = sit->second;
-    if (block_index < seq.pinned_nodes.size()) {
+    const auto& seq           = sit->second;
+    const std::uint32_t pub_b = seq.published_track_blocks[track_id];
+    if (block_index < pub_b) {
         if (block_index < seq.track_window_begin[track_id]) return std::nullopt;
         const auto nit = impl_->nodes.find(seq.pinned_nodes[block_index]);
         if (nit == impl_->nodes.end()) return std::nullopt;
@@ -1742,7 +1933,7 @@ std::optional<SlotRef> ContextStore::sequence_block(SequenceId seq_id, std::uint
                                                         : nit->second.host_blocks[track_id];
         return s.valid() ? std::optional<SlotRef>(s) : std::nullopt;
     }
-    const std::size_t tidx = block_index - seq.pinned_nodes.size();
+    const std::size_t tidx = block_index - pub_b;
     if (tidx >= seq.tail_blocks[track_id].size()) return std::nullopt;
     const SlotRef s = seq.tail_blocks[track_id][tidx];
     return s.valid() ? std::optional<SlotRef>(s) : std::nullopt;
@@ -1783,18 +1974,14 @@ ReaderLeaseId ContextStore::acquire_remote_reader(PeerId peer, StorageTier tier,
 }
 
 void ContextStore::release_remote_reader(ReaderLeaseId lease_id, RetirementFence fence) {
-    (void)fence;
     const auto lit = impl_->leases.find(lease_id);
     if (lit == impl_->leases.end() || lit->second.quarantined) return;
     const RemoteLease lease = std::move(lit->second);
     impl_->leases.erase(lit);
 
-    const std::size_t ti = tier_idx(lease.tier);
+    const std::uint32_t ti = static_cast<std::uint32_t>(tier_idx(lease.tier));
     for (NodeId nid : lease.node_ids) {
-        auto nit = impl_->nodes.find(nid);
-        if (nit == impl_->nodes.end()) continue;
-        if (nit->second.remote_readers[ti] > 0) --nit->second.remote_readers[ti];
-        impl_->maybe_prune_empty_node(nid);
+        impl_->retire_node_ref(nid, DeferredRefKind::RemoteReader, ti, fence);
     }
 }
 
@@ -1818,7 +2005,6 @@ std::size_t ContextStore::quarantine_peer(PeerId peer) {
 }
 
 std::size_t ContextStore::release_quarantined_peer(PeerId peer, RetirementFence fence) {
-    (void)fence;
     std::vector<ReaderLeaseId> to_erase;
     std::size_t released = 0;
     for (const auto& [lid, lease] : impl_->leases) {
@@ -1828,15 +2014,12 @@ std::size_t ContextStore::release_quarantined_peer(PeerId peer, RetirementFence 
         const auto lit          = impl_->leases.find(lid);
         const RemoteLease lease = std::move(lit->second);
         impl_->leases.erase(lit);
-        const std::size_t ti = tier_idx(lease.tier);
+        const std::uint32_t ti = static_cast<std::uint32_t>(tier_idx(lease.tier));
         for (NodeId nid : lease.node_ids) {
-            auto nit = impl_->nodes.find(nid);
-            if (nit == impl_->nodes.end()) continue;
-            if (nit->second.quarantined_readers[ti] > 0) {
-                --nit->second.quarantined_readers[ti];
+            if (impl_->nodes.contains(nid)) {
+                impl_->retire_node_ref(nid, DeferredRefKind::QuarantinedReader, ti, fence);
                 ++released;
             }
-            impl_->maybe_prune_empty_node(nid);
         }
     }
     return released;
@@ -1850,9 +2033,16 @@ std::size_t ContextStore::advance_completed_epochs(CompletedEpochs completed) {
     impl_->completed_epochs.transfer_epoch =
         std::max(impl_->completed_epochs.transfer_epoch, completed.transfer_epoch);
 
-    std::vector<SlotRef> ready;
-    const std::size_t n = impl_->retirement.drain_ready(impl_->completed_epochs, ready);
-    for (const SlotRef s : ready) impl_->free_slot_immediately(s);
+    std::vector<SlotRef> ready_slots;
+    std::vector<TableRow> ready_rows;
+    std::vector<RetiringNodeRef> ready_refs;
+    const std::size_t n =
+        impl_->retirement.drain_ready(impl_->completed_epochs, ready_slots, ready_rows, ready_refs);
+    for (const SlotRef s : ready_slots) impl_->free_slot_immediately(s);
+    for (const TableRow r : ready_rows) impl_->free_table_rows.push_back(r);
+    for (const auto& rr : ready_refs) {
+        impl_->apply_node_ref_release(rr.node_id, rr.kind, rr.index);
+    }
     return n;
 }
 
@@ -2071,8 +2261,8 @@ std::optional<MigrationPlan> ContextStore::begin_promote_to_device(NodeId node_i
     return plan;
 }
 
-void ContextStore::complete_promote_to_device(MigrationId id, RetirementFence transfer_fence) {
-    (void)transfer_fence;
+void ContextStore::complete_promote_to_device(MigrationId id, RetirementFence transfer_fence,
+                                              ContextStepPatch* patch) {
     const auto mit = impl_->migrations.find(id);
     if (mit == impl_->migrations.end() || mit->second.to_host) {
         throw std::invalid_argument("ContextStore::complete_promote_to_device invalid migration id");
@@ -2089,14 +2279,16 @@ void ContextStore::complete_promote_to_device(MigrationId id, RetirementFence tr
         for (std::uint32_t t = 0; t < mig.staged_blocks.size(); ++t) {
             if (!mig.staged_blocks[t].valid()) continue;
             if (n.device_blocks[t].valid()) {
-                // Concurrent deduplicating publish already populated this Device slot 鈥?retire
-                // the redundant staged copy instead of overwriting/leaking the live slot!
                 impl_->retire_slot(mig.staged_blocks[t], transfer_fence);
             } else {
                 n.device_blocks[t] = mig.staged_blocks[t];
                 impl_->register_slot_owner(
                     mig.staged_blocks[t],
                     SlotOwner{SlotOwner::Kind::NodeBlock, mig.node_id, n.depth});
+                if (patch) {
+                    impl_->notify_sequences_of_relocation(mig.node_id, t, n.depth,
+                                                          mig.staged_blocks[t], *patch);
+                }
             }
         }
         impl_->record_delta(PrefixDeltaKind::PromoteToDevice, StorageTier::Device, n.key);

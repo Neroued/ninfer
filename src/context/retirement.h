@@ -13,16 +13,37 @@ struct RetiringSlot {
     RetirementFence fence{};
 };
 
-// Delayed slot retirement queue gated by local (compute, pipeline, transfer) flight epochs.
-// Tracks retiring bytes and per-track/state counts in O(1).
+struct RetiringRow {
+    TableRow row = kInvalidIndex;
+    RetirementFence fence{};
+};
+
+enum class DeferredRefKind : std::uint8_t {
+    TrackActive,
+    StateActive,
+    RemoteReader,
+    QuarantinedReader,
+};
+
+struct RetiringNodeRef {
+    NodeId node_id       = kInvalidId;
+    DeferredRefKind kind = DeferredRefKind::TrackActive;
+    std::uint32_t index  = 0;
+    RetirementFence fence{};
+};
+
 class RetirementQueue {
 public:
     explicit RetirementQueue(std::uint32_t track_count);
 
     void enqueue(SlotRef slot, RetirementFence fence);
+    void enqueue_row(TableRow row, RetirementFence fence);
+    void enqueue_node_ref(NodeId node_id, DeferredRefKind kind, std::uint32_t index,
+                          RetirementFence fence);
 
-    // Drains all slots whose fence is satisfied by completed epochs into `ready_out`.
-    std::size_t drain_ready(CompletedEpochs completed, std::vector<SlotRef>& ready_out);
+    std::size_t drain_ready(CompletedEpochs completed, std::vector<SlotRef>& ready_slots,
+                            std::vector<TableRow>& ready_rows,
+                            std::vector<RetiringNodeRef>& ready_refs);
 
     [[nodiscard]] std::size_t pending_count() const noexcept { return pending_.size(); }
     [[nodiscard]] std::size_t pending_bytes(StorageTier tier) const noexcept {
@@ -45,6 +66,8 @@ private:
     void account(const SlotRef& slot, std::ptrdiff_t delta) noexcept;
 
     std::vector<RetiringSlot> pending_;
+    std::vector<RetiringRow> pending_rows_;
+    std::vector<RetiringNodeRef> pending_refs_;
     std::size_t tier_bytes_[2]{0, 0};
     std::vector<std::size_t> track_slots_[2];
     std::size_t state_slots_[2]{0, 0};

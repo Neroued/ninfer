@@ -91,10 +91,19 @@ public:
     [[nodiscard]] bool prepare_step(SequenceId seq,
                                     std::span<const std::uint32_t> target_track_blocks,
                                     bool checkpoint_this_step, ContextStepPatch& patch,
-                                    RetirementFence relocate_fence = {});
+                                    RetirementFence relocate_fence = {},
+                                    std::uint64_t step_id          = 0,
+                                    bool speculative_state_cow     = false);
 
-    // Commits a prepared step: adopts CoW destination state and retires obsolete sources.
-    void commit_step(SequenceId seq, RetirementFence cow_retire_fence = {});
+    // Commits a prepared step: releases its borrowed checkpoint / PromoteH2D pin and retires
+    // any saved speculative CoW source slot (matched by step_id when non-zero, or FIFO when 0).
+    void commit_step(SequenceId seq, RetirementFence cow_retire_fence = {},
+                     std::uint64_t step_id = 0);
+
+    // Rolls back a discarded optimistic step (e.g., Overlap=1 discard): retires the tentative
+    // destination StateImage slot and restores the pre-step StateImage slot/borrow cleanly!
+    bool rollback_step(SequenceId seq, RetirementFence discard_fence = {},
+                       std::uint64_t step_id = 0);
 
     // Single-track tail allocation helper (defaults to track 0).
     [[nodiscard]] std::optional<SlotRef> allocate_tail_block(SequenceId seq,
@@ -161,7 +170,8 @@ public:
 
     [[nodiscard]] std::optional<MigrationPlan> begin_promote_to_device(NodeId node_id,
                                                                        MigrationTarget target);
-    void complete_promote_to_device(MigrationId id, RetirementFence transfer_fence = {});
+    void complete_promote_to_device(MigrationId id, RetirementFence transfer_fence = {},
+                                    ContextStepPatch* patch = nullptr);
     void abort_promote_to_device(MigrationId id);
 
     // O(1) exact capacity telemetry, admission check, and incremental PrefixDelta sync.

@@ -119,7 +119,13 @@ bool rank_owns_stage(const ExecutionTopology& topo, const RankIdentity& id, Stag
     }
     case StageRole::Layer: {
         const auto& rep = topo.replica(id.dp.rank);
-        if (rep.stage_layers.empty()) { return pp_size == 1; }
+        if (rep.stage_layers.empty()) {
+            if (pp_size > 1) {
+                throw std::invalid_argument(
+                    "StageOwned(Layer) requires non-empty stage_layers when pp_size > 1");
+            }
+            return true;
+        }
         return rep.stage_layers.at(pp_rank).contains(layer_idx);
     }
     }
@@ -298,22 +304,37 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
             throw std::invalid_argument("ExpertSharded global_shape[0] != num_experts: " +
                                         param.name);
         }
-        const auto ep = id.ep;
-        out.ownership = WeightOwnership::Expert;
+        const auto ep                = id.ep;
+        out.ownership                = WeightOwnership::Expert;
+        const bool is_2d_expert      = (rule.expert_inner_kind != ShardingKind::Replicated);
+        const auto inner_coord0      = id.coordinate(rule.expert_inner_axis);
+        const std::uint32_t inner_sz = is_2d_expert ? inner_coord0.size : 1U;
+
+        std::vector<std::uint32_t> ep_to_inner;
+        if (is_2d_expert && inner_sz > 1U) {
+            ep_to_inner.assign(ep.size, std::numeric_limits<std::uint32_t>::max());
+            for (const auto& peer : topo.ranks) {
+                if (peer.pp.rank == id.pp.rank &&
+                    peer.locality.domain_id == id.locality.domain_id) {
+                    const auto peer_inner = peer.coordinate(rule.expert_inner_axis).rank;
+                    if (peer.ep.rank < ep.size) { ep_to_inner[peer.ep.rank] = peer_inner; }
+                }
+            }
+        }
 
         if (!rule.expert_replicas.empty()) {
-            // EPLB 1-to-many replicated hot experts.
             if (rule.expert_replicas.size() != rule.num_experts) {
-                throw std::invalid_argument("ExpertSharded expert_replicas length != num_experts: " +
-                                            param.name);
+                throw std::invalid_argument(
+                    "ExpertSharded expert_replicas size must match num_experts: " + param.name);
             }
             for (std::uint32_t e = 0; e < rule.num_experts; ++e) {
                 const auto& ranks = rule.expert_replicas[e];
                 if (ranks.empty()) {
                     throw std::invalid_argument(
-                        "ExpertSharded expert_replicas entry cannot be empty: " + param.name);
+                        "ExpertSharded expert_replicas entry must not be empty: " + param.name);
                 }
                 std::unordered_set<std::uint32_t> seen;
+                std::vector<std::uint32_t> inner_coverage(inner_sz, 0);
                 for (std::uint32_t ep_rank : ranks) {
                     if (ep_rank >= ep.size) {
                         throw std::invalid_argument(
@@ -323,8 +344,44 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
                         throw std::invalid_argument(
                             "ExpertSharded duplicate ep_rank in expert_replicas: " + param.name);
                     }
+                    if (is_2d_expert && inner_sz > 1U) {
+                        const std::uint32_t ic = ep_to_inner[ep_rank];
+                        if (ic < inner_sz) ++inner_coverage[ic];
+                    }
                     if (ep_rank == ep.rank) out.expert_ids.push_back(e);
                 }
+                if (is_2d_expert && inner_sz > 1U) {
+                    const std::uint32_t mult = inner_coverage[0];
+                    if (mult == 0) {
+                        throw std::invalid_argument(
+                            "2D ExpertSharded expert_replicas missing inner TP slices: " +
+                            param.name);
+                    }
+                    for (std::uint32_t c = 1; c < inner_sz; ++c) {
+                        if (inner_coverage[c] != mult) {
+                            throw std::invalid_argument(
+                                "2D ExpertSharded expert_replicas incomplete inner TP group: " +
+                                param.name);
+                        }
+                    }
+                }
+            }
+        } else if (is_2d_expert && inner_sz > 1U) {
+            if ((ep.size % inner_sz) != 0) {
+                throw std::invalid_argument(
+                    "2D ExpertSharded requires ep_size divisible by inner axis size: " +
+                    param.name);
+            }
+            const std::uint32_t num_groups = ep.size / inner_sz;
+            if ((rule.num_experts % num_groups) != 0 && !rule.allow_uneven_tail) {
+                throw std::invalid_argument(
+                    "2D ExpertSharded num_experts not divisible by EP/TP groups: " + param.name);
+            }
+            const decltype(ep) group_coord{ep.rank / inner_sz, num_groups};
+            const auto range =
+                shard_extent(rule.num_experts, group_coord, 1, rule.allow_uneven_tail, param.name);
+            for (std::uint64_t e = range.begin; e < range.end; ++e) {
+                out.expert_ids.push_back(static_cast<std::uint32_t>(e));
             }
         } else {
             if ((rule.num_experts % ep.size) != 0 && !rule.allow_uneven_tail) {

@@ -285,4 +285,22 @@ TEST_CASE("L0 Containers: SmallBitSet, SmallVector, MoveOnlyFunction, SpscRing, 
     }
 }
 
+TEST_CASE("SmallVector push_back/assign/resize handle self-aliased elements safely across growth") {
+    ninfer::SmallVector<std::string, 2> v;
+    v.push_back("alpha_long_string_avoiding_sso_buffer");
+    v.push_back("beta_long_string_avoiding_sso_buffer");
+    // Triggers heap growth while argument aliases v.front()!
+    v.push_back(v.front());
+    REQUIRE(v.size() == 3);
+    CHECK(v[0] == "alpha_long_string_avoiding_sso_buffer");
+    CHECK(v[2] == "alpha_long_string_avoiding_sso_buffer");
+    // Aliased assign & resize
+    v.assign(5, v[1]);
+    REQUIRE(v.size() == 5);
+    for (const auto& s : v) CHECK(s == "beta_long_string_avoiding_sso_buffer");
+    v.resize(9, v.front());
+    REQUIRE(v.size() == 9);
+    for (const auto& s : v) CHECK(s == "beta_long_string_avoiding_sso_buffer");
+}
+
 } // namespace

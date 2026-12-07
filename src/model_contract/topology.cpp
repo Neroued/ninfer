@@ -349,6 +349,17 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
         }
     }
 
+    // When explicit physical localities are supplied, derive local_rank per physical node in
+    // global-rank order (avoiding device aliasing when ranks on one node are non-contiguous).
+    if (!cfg.rank_localities.empty()) {
+        std::unordered_map<std::uint32_t, std::uint32_t> node_next_local;
+        for (RankId r = 0; r < world_size; ++r) {
+            auto& id      = topo.ranks[r];
+            id.local_rank = node_next_local[id.locality.node_id]++;
+            if (cfg.rank_device_ids.empty()) { id.device_id = id.local_rank; }
+        }
+    }
+
     topo.replicas.resize(cfg.dp_size);
     for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
         auto& rep        = topo.replicas[dp];

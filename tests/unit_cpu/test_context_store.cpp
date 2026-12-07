@@ -833,4 +833,60 @@ TEST_CASE("Randomized 8000-step hybrid fuzz preserves exact accounting, SWA, Hos
     CHECK(store.sequence_count() == 0);
 }
 
+TEST_CASE("Main + MTP independent publication preserves lagging track frontier and deferred fence protects table_row") {
+    ContextSchema s;
+    s.model_id = "qwen4_indep_pub";
+    s.paged_tracks = {
+        {"main_kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 256 * kKiB},
+        {"mtp_kv",  TrackResidency::DeviceResident, 16, 0, 256, {},  64 * kKiB},
+    };
+    const auto schema = compile_schema(s);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 16 * kMiB;
+    cfg.max_active_seqs    = 1;
+    ContextStore store(schema, cfg);
+
+    const auto keys = store.compute_prefix_keys(0, make_tokens(64, 5));
+    const auto seq  = store.create_sequence();
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
+
+    // Main has 3 blocks, MTP lags at 2 blocks.
+    const std::uint32_t t0[2] = {3, 2};
+    REQUIRE(store.prepare_step(seq, t0, false, patch));
+    store.commit_step(seq);
+
+    // Publish Main blocks 0, 1, 2 (MTP has blocks 0, 1 -> block 2 is NOT present yet on MTP!).
+    const auto p0 = store.publish_full_block(seq, 0, keys[0]);
+    const auto p1 = store.publish_full_block(seq, 1, keys[1]);
+    const auto p2 = store.publish_full_block(seq, 2, keys[2]);
+    CHECK(store.node_block(p0.node_id, 1, StorageTier::Device).has_value());
+    CHECK(store.node_block(p1.node_id, 1, StorageTier::Device).has_value());
+    CHECK(!store.node_block(p2.node_id, 1, StorageTier::Device).has_value());
+    // MTP frontier MUST remain 2 (not collapse to 3!).
+    CHECK(store.sequence_total_blocks(seq, 0) == 3);
+    CHECK(store.sequence_total_blocks(seq, 1) == 2);
+
+    // MTP catches up to block 2 and backfills p2 cleanly!
+    const std::uint32_t t1[2] = {3, 3};
+    REQUIRE(store.prepare_step(seq, t1, false, patch));
+    store.commit_step(seq);
+    CHECK(store.sequence_total_blocks(seq, 1) == 3);
+    const auto bf = store.publish_full_block(seq, 2, keys[2]);
+    CHECK(bf.node_id == p2.node_id);
+    CHECK(store.node_block(p2.node_id, 1, StorageTier::Device).has_value());
+
+    // Release sequence with future fence (compute_epoch=5): table_row (max=1) MUST NOT be
+    // recycled until epoch 5 completes, and attach_prefix returns nullopt instead of throwing!
+    store.release_sequence(seq, RetirementFence{5, 0, 0});
+    const auto seq2 = store.create_sequence();
+    CHECK(!store.attach_prefix(seq2, {}, &patch).has_value());
+    CHECK(store.capacity().device.pinned_bytes > 0);
+
+    (void)store.advance_completed_epochs(CompletedEpochs{5, 0, 0});
+    CHECK(store.capacity().device.pinned_bytes == 0);
+    REQUIRE(store.attach_prefix(seq2, {}, &patch).has_value());
+    store.release_sequence(seq2);
+}
+
 } // namespace

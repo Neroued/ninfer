@@ -149,4 +149,21 @@ struct CompiledContextSchema {
 compile_schema(const ContextSchema& schema,
                std::size_t reference_arena_bytes = std::size_t{32} << 30);
 
+// Canonical prefix cache namespace combining caller namespace, model weight epoch, and
+// KV-affecting LoRA adapter id. Shared across L3, L4 admission/publication, and PD export.
+[[nodiscard]] constexpr std::uint64_t derive_prefix_namespace(std::uint64_t base_ns,
+                                                              std::uint64_t weight_epoch,
+                                                              std::uint64_t lora_id = 0) noexcept {
+    std::uint64_t ns = base_ns;
+    if (weight_epoch != 0) {
+        const std::uint64_t mix = weight_epoch * 0x9e3779b97f4a7c15ULL;
+        ns ^= (mix ^ (mix >> 30U));
+    }
+    if (lora_id != 0) {
+        const std::uint64_t lmix = lora_id * 0xbf58476d1ce4e5b9ULL;
+        ns ^= (lmix ^ (lmix >> 27U));
+    }
+    return ns;
+}
+
 } // namespace ninfer::context

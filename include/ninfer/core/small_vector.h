@@ -77,7 +77,9 @@ public:
         deallocate_if_heap();
     }
 
-    [[nodiscard]] bool is_inline() const noexcept { return data_ == inline_ptr(); }
+    [[nodiscard]] bool is_inline() const noexcept {
+        return static_cast<const void*>(data_) == static_cast<const void*>(storage_);
+    }
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
     [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
     [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
@@ -124,7 +126,31 @@ public:
 
     template <typename... Args>
     T& emplace_back(Args&&... args) {
-        if (size_ == capacity_) reserve(capacity_ * 2U);
+        if (size_ == capacity_) {
+            const std::size_t target = capacity_ * 2U;
+            T* next                  = allocate_raw(target);
+            // Construct the new element FIRST while args (which may alias existing elements)
+            // are still alive, then relocate [0..size_).
+            T* constructed = nullptr;
+            std::size_t moved = 0;
+            try {
+                constructed = std::construct_at(next + size_, std::forward<Args>(args)...);
+                for (; moved < size_; ++moved) {
+                    std::construct_at(next + moved, std::move_if_noexcept(data_[moved]));
+                }
+            } catch (...) {
+                std::destroy_n(next, moved);
+                if (constructed) std::destroy_at(constructed);
+                deallocate_raw(next);
+                throw;
+            }
+            std::destroy_n(data_, size_);
+            deallocate_if_heap();
+            data_     = next;
+            capacity_ = target;
+            ++size_;
+            return *constructed;
+        }
         T* p = std::construct_at(data_ + size_, std::forward<Args>(args)...);
         ++size_;
         return *p;
@@ -161,17 +187,20 @@ public:
             std::destroy_n(data_ + count, size_ - count);
             size_ = count;
         } else if (count > size_) {
+            // Preserve aliased value reference across potential reallocation.
+            const T copy(value);
             reserve(count);
             while (size_ < count) {
-                std::construct_at(data_ + size_, value);
+                std::construct_at(data_ + size_, copy);
                 ++size_;
             }
         }
     }
 
     void assign(std::size_t count, const T& value) {
+        const T copy(value);
         clear();
-        resize(count, value);
+        resize(count, copy);
     }
 
     iterator erase(iterator pos) {
@@ -188,10 +217,8 @@ public:
     }
 
 private:
-    T* inline_ptr() noexcept { return std::launder(reinterpret_cast<T*>(storage_)); }
-    const T* inline_ptr() const noexcept {
-        return std::launder(reinterpret_cast<const T*>(storage_));
-    }
+    T* inline_ptr() noexcept { return reinterpret_cast<T*>(storage_); }
+    const T* inline_ptr() const noexcept { return reinterpret_cast<const T*>(storage_); }
 
     static T* allocate_raw(std::size_t count) {
         if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {

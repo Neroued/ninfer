@@ -1,0 +1,425 @@
+#include "ninfer/engine/scheduler.h"
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+
+namespace ninfer::engine {
+namespace {
+
+bool is_prefill_higher_priority(const SchedulableSeq& a, const SchedulableSeq& b,
+                                const SchedulerPolicy& policy, std::uint64_t now_ns) noexcept {
+    // Recompute-preempted victims always recover first (anti-starvation).
+    if (a.high_priority_recovery != b.high_priority_recovery) { return a.high_priority_recovery; }
+    if (policy.order == OrderPolicy::SrptAging) {
+        const auto effective_remaining = [&](const SchedulableSeq& s) noexcept -> std::uint64_t {
+            const std::uint64_t rem    = s.remaining_prefill();
+            const std::uint64_t waited = now_ns > s.arrival_ns ? (now_ns - s.arrival_ns) : 0ULL;
+            const std::uint64_t credit =
+                policy.srpt_aging_ns_per_token > 0 ? (waited / policy.srpt_aging_ns_per_token) : 0;
+            return rem > credit ? rem - credit : 0ULL;
+        };
+        const std::uint64_t ea = effective_remaining(a);
+        const std::uint64_t eb = effective_remaining(b);
+        if (ea != eb) return ea < eb;
+    }
+    if (a.arrival_ns != b.arrival_ns) return a.arrival_ns < b.arrival_ns;
+    return a.request_id < b.request_id;
+}
+
+model::StepCommand
+build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const ReplicaOffer& offer,
+                     const model::ModelSpec& model_spec, const SchedulerPolicy& policy,
+                     std::uint64_t eplb_epoch, std::uint64_t weight_epoch,
+                     std::uint32_t forced_graph_bucket = 0, bool force_eager = false) {
+    model::StepCommand cmd;
+    cmd.step_id      = step_id;
+    cmd.flight_slot  = flight_slot;
+    cmd.replica_id   = offer.replica_id;
+    cmd.eplb_epoch   = eplb_epoch;
+    cmd.weight_epoch = weight_epoch;
+
+    const std::uint32_t limit = std::min<std::uint32_t>(
+        policy.max_batch_size, static_cast<std::uint32_t>(offer.decode_candidates.size()));
+
+    bool any_spec           = false;
+    std::uint32_t max_draft = 0;
+    bool any_grammar        = false;
+
+    cmd.work.reserve(limit);
+    for (std::uint32_t i = 0; i < limit; ++i) {
+        const auto& s = offer.decode_candidates[i];
+        model::SequenceStepWork w;
+        w.request_id        = s.request_id;
+        w.seq_id            = s.seq_id;
+        w.token_offset      = s.computed_tokens;
+        w.token_count       = 1;
+        w.active_state_slot = s.active_state_slot;
+        w.has_grammar_mask  = s.has_grammar;
+        if (offer.speculative_enabled && s.draft_budget > 0) {
+            w.draft_budget = s.draft_budget;
+            any_spec       = true;
+            max_draft      = std::max(max_draft, s.draft_budget);
+        }
+        if (s.has_grammar) any_grammar = true;
+        cmd.work.push_back(std::move(w));
+    }
+
+    cmd.mode         = any_spec ? model::StepMode::SpeculativeVerify : model::StepMode::Decode;
+    cmd.verify_width = any_spec ? (max_draft + 1) : 1;
+
+    // MixedPacked: pack remaining token budget with prefill chunks if non-speculative & allowed.
+    if (!any_spec && policy.batch_shape == BatchShapePolicy::MixedPacked &&
+        offer.can_accept_prefill && !offer.prefill_candidates.empty()) {
+        std::uint32_t budget = offer.prefill_budget > limit ? offer.prefill_budget - limit : 0;
+        for (const auto& s : offer.prefill_candidates) {
+            if (budget == 0 || cmd.work.size() >= policy.max_batch_size) break;
+            const std::uint32_t chunk = std::min(budget, s.remaining_prefill());
+            if (chunk == 0) continue;
+            model::SequenceStepWork w;
+            w.request_id        = s.request_id;
+            w.seq_id            = s.seq_id;
+            w.token_offset      = s.computed_tokens;
+            w.token_count       = chunk;
+            w.active_state_slot = s.active_state_slot;
+            w.has_grammar_mask  = s.has_grammar;
+            cmd.work.push_back(std::move(w));
+            budget -= chunk;
+        }
+    }
+
+    const bool pure_decode = (cmd.mode == model::StepMode::Decode) && (cmd.work.size() == limit);
+    if (pure_decode && !force_eager) {
+        const std::uint32_t bucket =
+            forced_graph_bucket > 0
+                ? forced_graph_bucket
+                : StepScheduler::select_graph_bucket(static_cast<std::uint32_t>(cmd.work.size()),
+                                                     model_spec.graph_buckets);
+        if (bucket > 0) {
+            cmd.use_graph         = true;
+            cmd.graph_bucket_rows = bucket;
+        }
+    }
+    if (!any_spec && any_grammar && offer.decode_overlap_supported) {
+        cmd.split_head_decision = true;
+    }
+    return cmd;
+}
+
+model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t flight_slot,
+                                         const ReplicaOffer& offer, std::uint32_t token_cap,
+                                         const SchedulerPolicy& policy, std::uint64_t eplb_epoch,
+                                         std::uint64_t weight_epoch) {
+    model::StepCommand cmd;
+    cmd.step_id      = step_id;
+    cmd.flight_slot  = flight_slot;
+    cmd.replica_id   = offer.replica_id;
+    cmd.mode         = model::StepMode::Prefill;
+    cmd.verify_width = 1;
+    cmd.eplb_epoch   = eplb_epoch;
+    cmd.weight_epoch = weight_epoch;
+
+    std::uint32_t budget = std::min(offer.prefill_budget, token_cap);
+    for (const auto& s : offer.prefill_candidates) {
+        if (budget == 0 || cmd.work.size() >= policy.max_batch_size) break;
+        const std::uint32_t chunk = std::min(budget, s.remaining_prefill());
+        if (chunk == 0) continue;
+        model::SequenceStepWork w;
+        w.request_id        = s.request_id;
+        w.seq_id            = s.seq_id;
+        w.token_offset      = s.computed_tokens;
+        w.token_count       = chunk;
+        w.active_state_slot = s.active_state_slot;
+        w.has_grammar_mask  = s.has_grammar;
+        cmd.work.push_back(std::move(w));
+        budget -= chunk;
+    }
+    return cmd;
+}
+
+model::StepCommand build_zero_source_command(model::StepId step_id, std::uint32_t flight_slot,
+                                             std::uint32_t replica_id, std::uint32_t verify_width,
+                                             std::uint64_t eplb_epoch, std::uint64_t weight_epoch) {
+    model::StepCommand cmd;
+    cmd.step_id      = step_id;
+    cmd.flight_slot  = flight_slot;
+    cmd.replica_id   = replica_id;
+    cmd.mode         = model::StepMode::ZeroSource;
+    cmd.verify_width = verify_width;
+    cmd.eplb_epoch   = eplb_epoch;
+    cmd.weight_epoch = weight_epoch;
+    return cmd;
+}
+
+} // namespace
+
+void AdaptiveSpecState::reset(std::uint32_t max_draft_tokens) noexcept {
+    ewma_accept_rate = 0.70;
+    max_budget       = max_draft_tokens;
+    current_budget   = max_draft_tokens;
+}
+
+void AdaptiveSpecState::observe(std::uint32_t proposed, std::uint32_t accepted,
+                                const SpeculativePolicy& policy) noexcept {
+    if (proposed == 0 || max_budget == 0) return;
+    const double rate =
+        static_cast<double>(std::min(accepted, proposed)) / static_cast<double>(proposed);
+    ewma_accept_rate = policy.ewma_alpha * rate + (1.0 - policy.ewma_alpha) * ewma_accept_rate;
+    if (ewma_accept_rate < policy.max_accept_to_shrink && current_budget > 1) {
+        --current_budget;
+    } else if (ewma_accept_rate >= policy.min_accept_to_expand && current_budget < max_budget) {
+        ++current_budget;
+    }
+}
+
+std::uint32_t StepScheduler::select_graph_bucket(std::uint32_t rows,
+                                                 std::span<const std::uint32_t> buckets) noexcept {
+    if (rows == 0 || buckets.empty()) return 0;
+    for (std::uint32_t b : buckets) {
+        if (b >= rows) return b;
+    }
+    return 0;
+}
+
+ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t free_flight_slots,
+                                        ServingRole role, bool prefill_frozen,
+                                        std::span<const SchedulableSeq> active_seqs,
+                                        const model::ModelSpec& model_spec,
+                                        std::uint64_t now_ns) const {
+    ReplicaOffer offer;
+    offer.replica_id          = replica_id;
+    offer.free_flight_slots   = free_flight_slots;
+    offer.can_accept_prefill  = (role != ServingRole::DecodeOnly) && !prefill_frozen;
+    offer.can_accept_decode   = (role != ServingRole::PrefillOnly);
+    offer.speculative_enabled = policy_.speculative.enabled &&
+                                policy_.speculative.max_draft_tokens > 0 &&
+                                model_spec.max_draft_tokens > 0;
+    offer.decode_overlap_supported = model_spec.decode_overlap_supported;
+
+    for (const auto& s : active_seqs) {
+        if (s.needs_prefill()) {
+            offer.prefill_candidates.push_back(s);
+        } else {
+            offer.decode_candidates.push_back(s);
+            if (s.has_grammar) offer.has_constrained_decode = true;
+        }
+    }
+
+    // Order prefill candidates by recovery priority + OrderPolicy.
+    std::ranges::sort(offer.prefill_candidates,
+                      [&](const SchedulableSeq& a, const SchedulableSeq& b) {
+                          return is_prefill_higher_priority(a, b, policy_, now_ns);
+                      });
+
+    // Order decode candidates deterministically by arrival/id.
+    std::ranges::sort(offer.decode_candidates,
+                      [](const SchedulableSeq& a, const SchedulableSeq& b) {
+                          if (a.arrival_ns != b.arrival_ns) return a.arrival_ns < b.arrival_ns;
+                          return a.request_id < b.request_id;
+                      });
+
+    // Compute prefill token budget according to BudgetPolicy.
+    std::uint32_t budget = policy_.max_prefill_tokens_per_step;
+    switch (policy_.budget) {
+    case BudgetPolicy::Fixed:
+        break;
+    case BudgetPolicy::WaveAdaptive: {
+        const std::uint32_t decode_n = static_cast<std::uint32_t>(offer.decode_candidates.size());
+        budget                       = std::max<std::uint32_t>(64U, budget / (1U + decode_n / 8U));
+        break;
+    }
+    case BudgetPolicy::ItlSloGuard:
+        if (!offer.decode_candidates.empty() && policy_.itl_prefill_chunk_cap > 0) {
+            budget = std::min(budget, policy_.itl_prefill_chunk_cap);
+        }
+        break;
+    }
+    offer.prefill_budget = budget;
+    return offer;
+}
+
+std::optional<model::CollectiveEnvelope>
+DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
+                         std::span<const ReplicaOffer> offers, const model::ModelSpec& model_spec,
+                         const SchedulerPolicy& policy, std::uint64_t eplb_epoch,
+                         std::uint64_t weight_epoch, bool coupled_domain) {
+    if (offers.empty()) return std::nullopt;
+
+    bool any_work    = false;
+    bool any_decode  = false;
+    bool any_prefill = false;
+    for (const auto& o : offers) {
+        if (o.free_flight_slots == 0) return std::nullopt;
+        if (!o.decode_candidates.empty() && o.can_accept_decode) any_decode = true;
+        if (!o.prefill_candidates.empty() && o.can_accept_prefill) any_prefill = true;
+        if (o.has_work()) any_work = true;
+    }
+    if (!any_work) return std::nullopt;
+
+    // Bidirectional fairness gate.
+    const bool force_prefill =
+        any_prefill && (prefill_wait_steps_ >= policy.max_prefill_wait_steps);
+    const bool force_decode =
+        any_decode && (consecutive_prefill_steps_ >= policy.max_consecutive_prefill_steps);
+
+    model::CollectiveEnvelope env;
+    env.step_id     = step_id;
+    env.flight_slot = flight_slot;
+    env.replica_commands.reserve(offers.size());
+
+    if (!coupled_domain || offers.size() == 1) {
+        const auto& o    = offers[0];
+        const bool can_d = o.can_accept_decode && !o.decode_candidates.empty();
+        const bool can_p = o.can_accept_prefill && !o.prefill_candidates.empty();
+
+        bool run_prefill = false;
+        if (can_p && !can_d) {
+            run_prefill = true;
+        } else if (can_p && can_d) {
+            if (force_prefill && !force_decode) {
+                run_prefill = true;
+            } else if (force_decode) {
+                run_prefill = false;
+            } else {
+                // Default low-ITL behavior: run Decode unless prefill waited enough.
+                run_prefill = false;
+            }
+        }
+
+        if (run_prefill) {
+            env.replica_commands.push_back(build_prefill_command(
+                step_id, flight_slot, o, o.prefill_budget, policy, eplb_epoch, weight_epoch));
+            ++consecutive_prefill_steps_;
+            prefill_wait_steps_ = 0;
+        } else {
+            env.replica_commands.push_back(build_decode_command(step_id, flight_slot, o, model_spec,
+                                                                policy, eplb_epoch, weight_epoch));
+            consecutive_prefill_steps_ = 0;
+            if (can_p) {
+                ++prefill_wait_steps_;
+            } else {
+                prefill_wait_steps_ = 0;
+            }
+        }
+        return env;
+    }
+
+    // Multi-replica coupled execution domain (e.g. DP8 x EP8).
+    // Decide per-replica roles first so we can enforce hybrid prefill caps, aligned verify_width,
+    // aligned CUDA Graph bucket (or eager fallback), and ZeroSource for idle replicas.
+    enum class Choice : std::uint8_t { Zero, Decode, Prefill };
+    std::vector<Choice> choices(offers.size(), Choice::Zero);
+    std::uint32_t decode_replicas  = 0;
+    std::uint32_t prefill_replicas = 0;
+
+    for (std::size_t i = 0; i < offers.size(); ++i) {
+        const auto& o    = offers[i];
+        const bool can_d = o.can_accept_decode && !o.decode_candidates.empty();
+        const bool can_p = o.can_accept_prefill && !o.prefill_candidates.empty();
+
+        if (!can_d && !can_p) {
+            choices[i] = Choice::Zero;
+            continue;
+        }
+        if (policy.allow_coupled_hybrid_steps) {
+            if (can_d && can_p) {
+                choices[i] = (force_prefill && !force_decode) ? Choice::Prefill : Choice::Decode;
+            } else if (can_d) {
+                choices[i] = Choice::Decode;
+            } else {
+                choices[i] = Choice::Prefill;
+            }
+        } else {
+            // Homogeneous domain step.
+            const bool domain_prefill =
+                (any_prefill && !any_decode) || (force_prefill && !force_decode);
+            if (domain_prefill) {
+                choices[i] = can_p ? Choice::Prefill : Choice::Zero;
+            } else {
+                choices[i] = can_d ? Choice::Decode : Choice::Zero;
+            }
+        }
+
+        if (choices[i] == Choice::Decode) ++decode_replicas;
+        if (choices[i] == Choice::Prefill) ++prefill_replicas;
+    }
+
+    // If bidirectional fairness forced decode and somehow only prefill was picked while decode
+    // exists, prioritize decode replicas.
+    if (force_decode && decode_replicas == 0 && any_decode) {
+        for (std::size_t i = 0; i < offers.size(); ++i) {
+            if (offers[i].can_accept_decode && !offers[i].decode_candidates.empty()) {
+                if (choices[i] == Choice::Prefill) --prefill_replicas;
+                choices[i] = Choice::Decode;
+                ++decode_replicas;
+            }
+        }
+    }
+
+    env.is_hybrid_step = (decode_replicas > 0 && prefill_replicas > 0);
+
+    // Determine aligned CUDA Graph bucket for pure-Decode coupled steps.
+    std::uint32_t aligned_bucket = 0;
+    bool force_eager             = env.is_hybrid_step;
+    if (!force_eager && decode_replicas > 0) {
+        std::uint32_t max_rows = 0;
+        for (std::size_t i = 0; i < offers.size(); ++i) {
+            if (choices[i] == Choice::Decode) {
+                const std::uint32_t rows = std::min<std::uint32_t>(
+                    policy.max_batch_size,
+                    static_cast<std::uint32_t>(offers[i].decode_candidates.size()));
+                max_rows = std::max(max_rows, rows);
+            }
+        }
+        aligned_bucket = StepScheduler::select_graph_bucket(max_rows, model_spec.graph_buckets);
+        if (aligned_bucket == 0) force_eager = true;
+    }
+
+    // First pass: construct Decode and Prefill commands to discover collective verify_width.
+    std::uint32_t collective_verify_width = 1;
+    std::vector<std::optional<model::StepCommand>> built(offers.size());
+    const std::uint32_t prefill_cap =
+        env.is_hybrid_step ? policy.domain_hybrid_prefill_cap : policy.max_prefill_tokens_per_step;
+
+    for (std::size_t i = 0; i < offers.size(); ++i) {
+        if (choices[i] == Choice::Decode) {
+            built[i] = build_decode_command(step_id, flight_slot, offers[i], model_spec, policy,
+                                            eplb_epoch, weight_epoch, aligned_bucket, force_eager);
+            collective_verify_width = std::max(collective_verify_width, built[i]->verify_width);
+        } else if (choices[i] == Choice::Prefill) {
+            built[i] = build_prefill_command(step_id, flight_slot, offers[i], prefill_cap, policy,
+                                             eplb_epoch, weight_epoch);
+        }
+    }
+
+    // Second pass: emit ZeroSource with aligned verify_width for idle replicas.
+    for (std::size_t i = 0; i < offers.size(); ++i) {
+        if (built[i].has_value()) {
+            env.replica_commands.push_back(std::move(*built[i]));
+        } else {
+            env.replica_commands.push_back(
+                build_zero_source_command(step_id, flight_slot, offers[i].replica_id,
+                                          collective_verify_width, eplb_epoch, weight_epoch));
+        }
+    }
+
+    // Update fairness counters.
+    if (prefill_replicas > 0 && decode_replicas == 0) {
+        ++consecutive_prefill_steps_;
+        prefill_wait_steps_ = 0;
+    } else if (prefill_replicas > 0 && decode_replicas > 0) {
+        consecutive_prefill_steps_ = 0;
+        prefill_wait_steps_        = 0;
+    } else {
+        consecutive_prefill_steps_ = 0;
+        if (any_prefill) {
+            ++prefill_wait_steps_;
+        } else {
+            prefill_wait_steps_ = 0;
+        }
+    }
+
+    return env;
+}
+
+} // namespace ninfer::engine

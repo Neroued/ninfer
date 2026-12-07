@@ -99,6 +99,13 @@ class ExecutionBackend {
 public:
     virtual ~ExecutionBackend() = default;
 
+    // Optional Stage 1 draft proposal for speculative decoding (default returns empty proposals).
+    [[nodiscard]] virtual std::vector<std::vector<TokenId>>
+    propose_drafts(std::uint32_t replica_id, std::span<const SequenceStepWork> work) {
+        (void)replica_id;
+        return std::vector<std::vector<TokenId>>(work.size());
+    }
+
     // Non-blocking launch of one collective step envelope.
     virtual void submit_envelope(const CollectiveEnvelope& envelope) = 0;
 

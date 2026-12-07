@@ -1,0 +1,64 @@
+#pragma once
+
+#include "ninfer/context/store.h"
+#include "ninfer/engine/config.h"
+#include "ninfer/engine/flight.h"
+#include "ninfer/engine/scheduler.h"
+#include "ninfer/model/contract.h"
+#include "ninfer/text/grammar.h"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <vector>
+
+namespace ninfer::engine {
+
+// Deterministic, zero-lock L4 real-time engine core for one coupled ExecutionDomain.
+// Owns one ContextStore per replica in the domain, request registry, scheduler, domain planner,
+// FlightWindow, and StallWatchdog. Driven via tick(now_ns) from either tests or EngineRuntime.
+class EngineCore {
+public:
+    EngineCore(EngineConfig config, model::ExecutionBackend& backend,
+               text::GrammarCompiler* grammar_compiler = nullptr, StepObserver* observer = nullptr);
+    ~EngineCore();
+
+    EngineCore(const EngineCore&)            = delete;
+    EngineCore& operator=(const EngineCore&) = delete;
+    EngineCore(EngineCore&&) noexcept;
+    EngineCore& operator=(EngineCore&&) noexcept;
+
+    // Request lifecycle.
+    [[nodiscard]] model::RequestId submit(RequestSpec spec);
+    bool cancel(model::RequestId request_id);
+    [[nodiscard]] std::vector<RequestDeltaEvent> poll_events();
+    [[nodiscard]] std::optional<RequestStatusView> request_status(model::RequestId id) const;
+
+    // Deterministic single-step real-time advance. Returns true if progress was made.
+    bool tick(std::uint64_t now_ns);
+
+    // Hot-switchable serving role (drains in-flight & incompatible active work before flipping).
+    void request_role_switch(ServingRole new_role);
+    [[nodiscard]] ServingRole serving_role() const noexcept;
+    [[nodiscard]] std::optional<ServingRole> pending_role_switch() const noexcept;
+
+    // Control hooks for weight refit / RL update: pause_drain() -> refit_weights() -> resume().
+    void pause_drain();
+    [[nodiscard]] bool is_drained() const noexcept;
+    void refit_weights(std::uint64_t new_weight_epoch);
+    void resume();
+
+    // Inspection & telemetry.
+    [[nodiscard]] bool healthy() const noexcept;
+    [[nodiscard]] EngineStats stats() const noexcept;
+    [[nodiscard]] FlightMode flight_mode() const noexcept;
+    [[nodiscard]] std::uint32_t replica_count() const noexcept;
+    [[nodiscard]] const context::ContextStore& context_store(std::uint32_t local_replica_idx) const;
+    [[nodiscard]] context::ContextStore& context_store(std::uint32_t local_replica_idx);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ninfer::engine

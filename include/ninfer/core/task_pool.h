@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/core/cpu_topology.h"
+#include "ninfer/core/function.h"
 
 #include <cstddef>
 #include <functional>
@@ -21,8 +22,8 @@ enum class EnqueueResult { Accepted, Full, Closed };
 // their bodies must not let an exception escape. Cancellation belongs to the consumer.
 class TaskPool {
 public:
-    using Task      = std::function<void()>;
-    using WaitCheck = std::function<void()>;
+    using Task      = MoveOnlyFunction<void(), 64>;
+    using WaitCheck = MoveOnlyFunction<void(), 48>;
 
     struct Snapshot {
         std::uint32_t threads;

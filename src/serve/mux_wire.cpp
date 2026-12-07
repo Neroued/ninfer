@@ -323,7 +323,12 @@ std::vector<std::byte> encode_mux_token_chunk(const MuxTokenChunk& m) {
 
 MuxTokenChunk decode_mux_token_chunk(std::span<const std::byte> data) {
     BinReader r(data);
-    return MuxTokenChunk{r.tokens()};
+    const std::uint32_t n = r.u32();
+    r.require_array(n, 4);
+    MuxTokenChunk out;
+    out.tokens.reserve(n);
+    for (std::uint32_t i = 0; i < n; ++i) out.tokens.push_back(r.i32());
+    return out;
 }
 
 std::vector<std::byte> encode_mux_stream_end(const MuxStreamEnd& m) {

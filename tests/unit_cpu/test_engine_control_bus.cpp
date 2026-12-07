@@ -415,7 +415,7 @@ TEST_CASE("ControlBus CollectiveEnvelope and StepOutcome binary codec round-trip
     CHECK(odec.tokens_ready);
     CHECK_FALSE(odec.device_retired);
     REQUIRE(odec.outputs.size() == 1);
-    CHECK(odec.outputs[0].generated_tokens == std::vector<ninfer::TokenId>{77, 78});
+    CHECK(odec.outputs[0].generated_tokens == ninfer::SmallVector<ninfer::TokenId, 8>{77, 78});
     CHECK(odec.outputs[0].sampled_logprob.has_value());
 
     // Truncated wire throws cleanly instead of UB.

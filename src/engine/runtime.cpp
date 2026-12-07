@@ -1,4 +1,5 @@
 #include "ninfer/engine/runtime.h"
+#include "flat_map.h"
 
 #include "ninfer/core/log.h"
 
@@ -79,7 +80,8 @@ struct EngineRuntime::Impl {
 
     mutable std::mutex cmd_mu;
     std::condition_variable cmd_cv;
-    std::deque<Command> cmd_queue;
+    std::vector<Command> cmd_queue;
+    std::vector<Command> cmd_drain_buf;
 
     mutable std::mutex cb_mu;
     DeltaEventCallback event_cb;
@@ -90,7 +92,7 @@ struct EngineRuntime::Impl {
     EngineRuntimeSnapshot latest_snapshot{};
 
     // RT-exclusive state (zero mutex needed).
-    std::unordered_map<model::RequestId, RequestSpec> pending_pd_imports;
+    FlatMap<model::RequestId, RequestSpec> pending_pd_imports;
     std::optional<PendingRefit> active_refit;
     std::uint64_t last_pd_maint_ns       = 0;
     std::uint64_t export_leases_released = 0;
@@ -194,14 +196,14 @@ struct EngineRuntime::Impl {
     }
 
     bool process_commands(std::uint64_t now_ns) {
-        std::deque<Command> local;
+        cmd_drain_buf.clear();
         {
             std::lock_guard lk(cmd_mu);
-            local.swap(cmd_queue);
+            cmd_drain_buf.swap(cmd_queue);
         }
-        if (local.empty()) return false;
+        if (cmd_drain_buf.empty()) return false;
 
-        for (auto& cmd : local) {
+        for (auto& cmd : cmd_drain_buf) {
             switch (cmd.kind) {
             case CmdKind::Submit:
                 try {

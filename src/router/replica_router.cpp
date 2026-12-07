@@ -1,31 +1,29 @@
 #include "ninfer/router/replica_router.h"
 
+#include "flat_map.h"
+#include "ninfer/core/bitset.h"
+#include "ninfer/core/small_vector.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <limits>
-#include <map>
 #include <mutex>
 #include <random>
 #include <shared_mutex>
 #include <stdexcept>
 #include <thread>
-#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace ninfer::router {
 namespace {
-
-struct Hash128Hasher {
-    std::size_t operator()(const Hash128& h) const noexcept {
-        return static_cast<std::size_t>(h.lo ^ (h.hi * 0x9E3779B97F4A7C15ULL));
-    }
-};
 
 constexpr std::size_t shard_of(Hash128 key) noexcept {
     return static_cast<std::size_t>(key.lo & (kPrefixIndexShards - 1U));
@@ -35,6 +33,11 @@ std::uint64_t steady_now_ns() noexcept {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
                                           .count());
+}
+
+std::uint64_t next_router_uid() noexcept {
+    static std::atomic<std::uint64_t> g_uid{1};
+    return g_uid.fetch_add(1, std::memory_order_relaxed);
 }
 
 template <typename T>
@@ -49,53 +52,109 @@ void saturating_sub_atomic(std::atomic<T>& target, T delta) noexcept {
     }
 }
 
-// Dynamic word-sliced bitmap entry: grows in multiples of 4 words (256 slots) under shard write lock.
-// Readers access bits under shard shared_lock with zero reallocations.
-struct DynamicBitmapEntry {
-    std::uint32_t word_count = 4;
-    std::atomic<std::uint64_t> last_touch{0};
-    std::unique_ptr<std::atomic<std::uint64_t>[]> device_bits;
-    std::unique_ptr<std::atomic<std::uint64_t>[]> host_bits;
+// Single-block / inline atomic bitmap stored BY VALUE inside FlatMap<Hash128, InlineAtomicBitmap>:
+// - Up to 256 slots (4 words): 0 heap allocations, 0 pointer chases (inline in dense values()).
+// - Above 256 slots: 1 single contiguous 2*W atomic buffer (device[0..W) followed by host[W..2W)).
+// Move ctor / move assign execute strictly under unique_lock(shard.mu) during FlatMap rehash/erase,
+// establishing a strict happens-before edge with all shared_lock concurrent atomic accesses.
+struct InlineAtomicBitmap {
+    static constexpr std::uint32_t kInlineWords = 4;
 
-    explicit DynamicBitmapEntry(std::uint32_t words = 4)
-        : word_count(std::max(4U, words)),
-          device_bits(std::make_unique<std::atomic<std::uint64_t>[]>(word_count)),
-          host_bits(std::make_unique<std::atomic<std::uint64_t>[]>(word_count)) {
-        for (std::uint32_t i = 0; i < word_count; ++i) {
-            device_bits[i].store(0, std::memory_order_relaxed);
-            host_bits[i].store(0, std::memory_order_relaxed);
+    std::uint32_t word_count = kInlineWords;
+    mutable std::atomic<std::uint64_t> last_touch{0};
+    std::array<std::atomic<std::uint64_t>, kInlineWords> inline_dev{};
+    std::array<std::atomic<std::uint64_t>, kInlineWords> inline_host{};
+    std::unique_ptr<std::atomic<std::uint64_t>[]> overflow{};
+
+    InlineAtomicBitmap() noexcept {
+        for (std::uint32_t i = 0; i < kInlineWords; ++i) {
+            inline_dev[i].store(0, std::memory_order_relaxed);
+            inline_host[i].store(0, std::memory_order_relaxed);
         }
+    }
+
+    explicit InlineAtomicBitmap(std::uint32_t words) : InlineAtomicBitmap() {
+        if (words > kInlineWords) grow_locked(words);
+    }
+
+    InlineAtomicBitmap(const InlineAtomicBitmap&)            = delete;
+    InlineAtomicBitmap& operator=(const InlineAtomicBitmap&) = delete;
+
+    InlineAtomicBitmap(InlineAtomicBitmap&& other) noexcept
+        : word_count(other.word_count),
+          last_touch(other.last_touch.load(std::memory_order_relaxed)),
+          overflow(std::move(other.overflow)) {
+        for (std::uint32_t i = 0; i < kInlineWords; ++i) {
+            inline_dev[i].store(other.inline_dev[i].load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+            inline_host[i].store(other.inline_host[i].load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+        }
+        other.word_count = kInlineWords;
+    }
+
+    InlineAtomicBitmap& operator=(InlineAtomicBitmap&& other) noexcept {
+        if (this != &other) {
+            word_count = other.word_count;
+            last_touch.store(other.last_touch.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+            for (std::uint32_t i = 0; i < kInlineWords; ++i) {
+                inline_dev[i].store(other.inline_dev[i].load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+                inline_host[i].store(other.inline_host[i].load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+            }
+            overflow         = std::move(other.overflow);
+            other.word_count = kInlineWords;
+        }
+        return *this;
+    }
+
+    [[nodiscard]] std::atomic<std::uint64_t>* dev_ptr() noexcept {
+        return overflow ? overflow.get() : inline_dev.data();
+    }
+    [[nodiscard]] const std::atomic<std::uint64_t>* dev_ptr() const noexcept {
+        return overflow ? overflow.get() : inline_dev.data();
+    }
+    [[nodiscard]] std::atomic<std::uint64_t>* host_ptr() noexcept {
+        return overflow ? (overflow.get() + word_count) : inline_host.data();
+    }
+    [[nodiscard]] const std::atomic<std::uint64_t>* host_ptr() const noexcept {
+        return overflow ? (overflow.get() + word_count) : inline_host.data();
     }
 
     void grow_locked(std::uint32_t min_words) {
         if (min_words <= word_count) return;
         std::uint32_t new_words = word_count;
         while (new_words < min_words) new_words *= 2U;
-        auto nd = std::make_unique<std::atomic<std::uint64_t>[]>(new_words);
-        auto nh = std::make_unique<std::atomic<std::uint64_t>[]>(new_words);
+        auto nb              = std::make_unique<std::atomic<std::uint64_t>[]>(new_words * 2U);
+        const auto* old_dev  = dev_ptr();
+        const auto* old_host = host_ptr();
         for (std::uint32_t i = 0; i < word_count; ++i) {
-            nd[i].store(device_bits[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
-            nh[i].store(host_bits[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+            nb[i].store(old_dev[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+            nb[new_words + i].store(old_host[i].load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
         }
         for (std::uint32_t i = word_count; i < new_words; ++i) {
-            nd[i].store(0, std::memory_order_relaxed);
-            nh[i].store(0, std::memory_order_relaxed);
+            nb[i].store(0, std::memory_order_relaxed);
+            nb[new_words + i].store(0, std::memory_order_relaxed);
         }
-        device_bits = std::move(nd);
-        host_bits   = std::move(nh);
-        word_count  = new_words;
+        overflow   = std::move(nb);
+        word_count = new_words;
     }
 
     [[nodiscard]] bool all_zero() const noexcept {
+        const auto* dp = dev_ptr();
+        const auto* hp = host_ptr();
         for (std::uint32_t i = 0; i < word_count; ++i) {
-            if (device_bits[i].load(std::memory_order_relaxed) != 0) return false;
-            if (host_bits[i].load(std::memory_order_relaxed) != 0) return false;
+            if (dp[i].load(std::memory_order_relaxed) != 0) return false;
+            if (hp[i].load(std::memory_order_relaxed) != 0) return false;
         }
         return true;
     }
 };
 
-// Per-slot cache-line-aligned atomic reservations (zero false sharing, zero snapshot clones!).
+// Per-slot cache-line-aligned atomic reservations (zero false sharing, zero snapshot clones).
 struct alignas(64) SlotReservation {
     std::atomic<std::uint32_t> prefill_active{0};
     std::atomic<std::uint64_t> prefill_tokens{0};
@@ -113,7 +172,7 @@ struct alignas(64) SlotReservation {
 };
 
 constexpr std::size_t kResChunkSlots = 64;
-constexpr std::size_t kMaxResChunks  = 256; // Up to 16,384 slots lock-free!
+constexpr std::size_t kMaxResChunks  = 256; // Up to 16,384 slots lock-free.
 
 struct ReservationChunk {
     std::array<SlotReservation, kResChunkSlots> slots{};
@@ -156,11 +215,11 @@ struct FlatBwTable {
 
     void observe(std::uint32_t src, std::uint32_t dst, double sample, double alpha) const noexcept {
         if (src >= stride || dst >= stride) return;
-        auto& cell         = cells[static_cast<std::size_t>(src) * stride + dst];
-        std::uint64_t cur  = cell.load(std::memory_order_relaxed);
+        auto& cell        = cells[static_cast<std::size_t>(src) * stride + dst];
+        std::uint64_t cur = cell.load(std::memory_order_relaxed);
         for (;;) {
-            const double prev = cur == 0 ? 0.0 : u2d(cur);
-            const double next = prev <= 0.0 ? sample : (alpha * sample + (1.0 - alpha) * prev);
+            const double prev      = cur == 0 ? 0.0 : u2d(cur);
+            const double next      = prev <= 0.0 ? sample : (alpha * sample + (1.0 - alpha) * prev);
             const std::uint64_t nb = d2u(next);
             if (cell.compare_exchange_weak(cur, nb, std::memory_order_relaxed,
                                            std::memory_order_relaxed)) {
@@ -178,15 +237,61 @@ struct FlatBwTable {
     }
 };
 
+// Reusable per-thread scratch buffers eliminating per-request heap allocations inside route().
+struct RouteScratch {
+    struct PrefillCand {
+        const ReplicaSnapshotEntry* entry = nullptr;
+        std::uint32_t cached_blocks       = 0;
+        double base_cost_ms               = 0.0;
+    };
+    struct DecodeCand {
+        const ReplicaSnapshotEntry* entry = nullptr;
+        std::uint32_t cached_blocks       = 0;
+        std::size_t importing_bytes       = 0;
+        double base_cost_ms               = 0.0;
+    };
+    struct Candidate {
+        RouteDecision decision;
+        double cost_ms = 0.0;
+    };
+
+    std::vector<std::uint32_t> dev_hits;
+    std::vector<std::uint32_t> host_hits;
+    std::vector<std::uint32_t> mm_hits;
+    std::vector<std::uint32_t> mm_host_dummy;
+    FlatMap<std::uint32_t, std::uint32_t> domain_min_active;
+    std::vector<PrefillCand> prefill_cands;
+    std::vector<DecodeCand> decode_cands;
+    std::vector<DecodeCand> pruned_decode;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> p_cliques;
+    std::vector<std::size_t> decode_order;
+    std::vector<Candidate> candidates;
+    SmallBitSet<4> picked;
+
+    void prepare_slots(std::size_t slot_limit) {
+        dev_hits.assign(slot_limit, 0);
+        host_hits.assign(slot_limit, 0);
+        mm_hits.assign(slot_limit, 0);
+        mm_host_dummy.assign(slot_limit, 0);
+        domain_min_active.clear();
+        prefill_cands.clear();
+        decode_cands.clear();
+        pruned_decode.clear();
+        p_cliques.clear();
+        decode_order.clear();
+        candidates.clear();
+    }
+};
+
 } // namespace
 
-// ---------- ShardedPrefixIndex (1,024 shards x dynamic 64-bit word atomic bitmaps) ----------
+// ---------- ShardedPrefixIndex (1,024 shards x dense FlatMap<Hash128, InlineAtomicBitmap>) ----------
 
 struct ShardedPrefixIndex::Impl {
     struct Shard {
         mutable std::shared_mutex mu;
-        std::unordered_map<Hash128, std::unique_ptr<DynamicBitmapEntry>, Hash128Hasher> map;
-        std::size_t evict_probe = 0;
+        FlatMap<Hash128, InlineAtomicBitmap, Hash128FlatHasher> map;
+        std::uint64_t evict_rng = 0x9E3779B97F4A7C15ULL;
     };
 
     std::size_t max_per_shard = 16384;
@@ -208,20 +313,20 @@ ShardedPrefixIndex::~ShardedPrefixIndex() = default;
 
 void ShardedPrefixIndex::set_present(std::uint32_t slot_id, Hash128 key,
                                      context::StorageTier tier) {
-    auto& shard                  = impl_->shards[shard_of(key)];
-    const std::uint32_t word     = slot_id / 64U;
-    const std::uint64_t mask     = std::uint64_t{1} << (slot_id % 64U);
-    const std::uint64_t tick     = impl_->next_tick();
+    auto& shard              = impl_->shards[shard_of(key)];
+    const std::uint32_t word = slot_id / 64U;
+    const std::uint64_t mask = std::uint64_t{1} << (slot_id % 64U);
+    const std::uint64_t tick = impl_->next_tick();
 
-    // Fast path: shared lock + lock-free atomic fetch_or when key exists with sufficient words.
+    // Fast path: shared lock + lock-free atomic fetch_or directly inside FlatMap dense array!
     {
         std::shared_lock slk(shard.mu);
         const auto it = shard.map.find(key);
-        if (it != shard.map.end() && word < it->second->word_count) {
-            auto& bits = tier == context::StorageTier::Device ? it->second->device_bits
-                                                              : it->second->host_bits;
+        if (it != shard.map.end() && word < it->second.word_count) {
+            auto* bits =
+                tier == context::StorageTier::Device ? it->second.dev_ptr() : it->second.host_ptr();
             bits[word].fetch_or(mask, std::memory_order_relaxed);
-            it->second->last_touch.store(tick, std::memory_order_relaxed);
+            it->second.last_touch.store(tick, std::memory_order_relaxed);
             return;
         }
     }
@@ -231,42 +336,43 @@ void ShardedPrefixIndex::set_present(std::uint32_t slot_id, Hash128 key,
     auto it = shard.map.find(key);
     if (it == shard.map.end()) {
         if (shard.map.size() >= impl_->max_per_shard) {
-            // Sampled approximate LRU eviction (examine up to 8 candidates, drop oldest last_touch).
-            auto victim               = shard.map.end();
+            // True O(1) uniform random sampled LRU directly on FlatMap's contiguous values()!
+            const auto& vals          = shard.map.values();
+            const std::size_t n       = vals.size();
+            Hash128 victim_key{};
+            bool has_victim           = false;
             std::uint64_t oldest_tick = std::numeric_limits<std::uint64_t>::max();
-            const std::size_t nb      = shard.map.bucket_count();
-            const std::size_t start_b = nb > 0 ? (shard.evict_probe++ % nb) : 0;
-            std::size_t sampled       = 0;
-            for (std::size_t off = 0; off < nb && sampled < 8; ++off) {
-                const std::size_t b = (start_b + off) % nb;
-                for (auto bit = shard.map.begin(b); bit != shard.map.end(b) && sampled < 8; ++bit) {
-                    const std::uint64_t t = bit->second->last_touch.load(std::memory_order_relaxed);
-                    if (t < oldest_tick) {
-                        oldest_tick = t;
-                        victim      = shard.map.find(bit->first);
-                    }
-                    ++sampled;
+            const std::size_t samples = std::min<std::size_t>(8, n);
+            for (std::size_t s = 0; s < samples; ++s) {
+                shard.evict_rng ^= shard.evict_rng >> 12;
+                shard.evict_rng ^= shard.evict_rng << 25;
+                shard.evict_rng ^= shard.evict_rng >> 27;
+                const std::size_t idx =
+                    static_cast<std::size_t>((shard.evict_rng * 0x2545F4914F6CDD1DULL) % n);
+                const std::uint64_t t = vals[idx].second.last_touch.load(std::memory_order_relaxed);
+                if (!has_victim || t < oldest_tick) {
+                    oldest_tick = t;
+                    victim_key  = vals[idx].first;
+                    has_victim  = true;
                 }
             }
-            if (victim != shard.map.end()) {
-                shard.map.erase(victim);
+            if (has_victim && shard.map.erase(victim_key) > 0) {
                 impl_->total_entries.fetch_sub(1, std::memory_order_relaxed);
             }
         }
-        std::uint32_t init_words = 4;
+        std::uint32_t init_words = InlineAtomicBitmap::kInlineWords;
         while (init_words <= word) init_words *= 2U;
-        auto [inserted_it, ok] =
-            shard.map.emplace(key, std::make_unique<DynamicBitmapEntry>(init_words));
+        auto [inserted_it, ok] = shard.map.try_emplace(key, init_words);
         if (ok) impl_->total_entries.fetch_add(1, std::memory_order_relaxed);
         it = inserted_it;
-    } else if (word >= it->second->word_count) {
-        it->second->grow_locked(word + 1U);
+    } else if (word >= it->second.word_count) {
+        it->second.grow_locked(word + 1U);
     }
 
-    auto& bits =
-        tier == context::StorageTier::Device ? it->second->device_bits : it->second->host_bits;
+    auto* bits =
+        tier == context::StorageTier::Device ? it->second.dev_ptr() : it->second.host_ptr();
     bits[word].fetch_or(mask, std::memory_order_relaxed);
-    it->second->last_touch.store(tick, std::memory_order_relaxed);
+    it->second.last_touch.store(tick, std::memory_order_relaxed);
 }
 
 void ShardedPrefixIndex::clear_present(std::uint32_t slot_id, Hash128 key,
@@ -279,17 +385,17 @@ void ShardedPrefixIndex::clear_present(std::uint32_t slot_id, Hash128 key,
     {
         std::shared_lock slk(shard.mu);
         const auto it = shard.map.find(key);
-        if (it == shard.map.end() || word >= it->second->word_count) return;
-        auto& bits =
-            tier == context::StorageTier::Device ? it->second->device_bits : it->second->host_bits;
+        if (it == shard.map.end() || word >= it->second.word_count) return;
+        auto* bits =
+            tier == context::StorageTier::Device ? it->second.dev_ptr() : it->second.host_ptr();
         bits[word].fetch_and(mask, std::memory_order_relaxed);
-        maybe_empty = it->second->all_zero();
+        maybe_empty = it->second.all_zero();
     }
 
     if (maybe_empty) {
         std::unique_lock ulk(shard.mu);
         const auto it = shard.map.find(key);
-        if (it != shard.map.end() && it->second->all_zero()) {
+        if (it != shard.map.end() && it->second.all_zero()) {
             shard.map.erase(it);
             impl_->total_entries.fetch_sub(1, std::memory_order_relaxed);
         }
@@ -313,10 +419,10 @@ void ShardedPrefixIndex::clear_slot_range(std::uint32_t slot_id, std::size_t beg
         auto& shard = impl_->shards[s];
         std::unique_lock ulk(shard.mu);
         for (auto it = shard.map.begin(); it != shard.map.end();) {
-            if (word < it->second->word_count) {
-                it->second->device_bits[word].fetch_and(mask, std::memory_order_relaxed);
-                it->second->host_bits[word].fetch_and(mask, std::memory_order_relaxed);
-                if (it->second->all_zero()) {
+            if (word < it->second.word_count) {
+                it->second.dev_ptr()[word].fetch_and(mask, std::memory_order_relaxed);
+                it->second.host_ptr()[word].fetch_and(mask, std::memory_order_relaxed);
+                if (it->second.all_zero()) {
                     it = shard.map.erase(it);
                     impl_->total_entries.fetch_sub(1, std::memory_order_relaxed);
                     continue;
@@ -338,8 +444,8 @@ void ShardedPrefixIndex::score_keys(std::span<const Hash128> keys,
     if (keys.empty() || limit == 0) return;
 
     const std::size_t max_words = (limit + 63U) / 64U;
-    std::vector<std::uint64_t> d_words(max_words, 0);
-    std::vector<std::uint64_t> h_words(max_words, 0);
+    SmallVector<std::uint64_t, 8> d_words(max_words, 0);
+    SmallVector<std::uint64_t, 8> h_words(max_words, 0);
 
     for (const Hash128& key : keys) {
         const auto& shard      = impl_->shards[shard_of(key)];
@@ -348,24 +454,26 @@ void ShardedPrefixIndex::score_keys(std::span<const Hash128> keys,
             std::shared_lock slk(shard.mu);
             const auto it = shard.map.find(key);
             if (it == shard.map.end()) continue;
-            it->second->last_touch.store(impl_->next_tick(), std::memory_order_relaxed);
-            read_words = std::min<std::size_t>(max_words, it->second->word_count);
+            it->second.last_touch.store(impl_->next_tick(), std::memory_order_relaxed);
+            read_words      = std::min<std::size_t>(max_words, it->second.word_count);
+            const auto* dp  = it->second.dev_ptr();
+            const auto* hp  = it->second.host_ptr();
             for (std::size_t w = 0; w < read_words; ++w) {
-                d_words[w] = it->second->device_bits[w].load(std::memory_order_relaxed);
-                h_words[w] = it->second->host_bits[w].load(std::memory_order_relaxed);
+                d_words[w] = dp[w].load(std::memory_order_relaxed);
+                h_words[w] = hp[w].load(std::memory_order_relaxed);
             }
         }
         for (std::size_t w = 0; w < read_words; ++w) {
             std::uint64_t dw = d_words[w];
             while (dw != 0) {
-                const unsigned bit    = static_cast<unsigned>(__builtin_ctzll(dw));
+                const unsigned bit    = static_cast<unsigned>(std::countr_zero(dw));
                 const std::size_t sid = w * 64U + bit;
                 if (sid < limit) ++device_hits[sid];
                 dw &= (dw - 1U);
             }
             std::uint64_t hw = h_words[w] & ~d_words[w];
             while (hw != 0) {
-                const unsigned bit    = static_cast<unsigned>(__builtin_ctzll(hw));
+                const unsigned bit    = static_cast<unsigned>(std::countr_zero(hw));
                 const std::size_t sid = w * 64U + bit;
                 if (sid < limit) ++host_hits[sid];
                 hw &= (hw - 1U);
@@ -381,12 +489,12 @@ void ShardedPrefixIndex::score_prefix_keys(std::span<const Hash128> keys,
     if (keys.empty() || limit == 0) return;
 
     const std::size_t max_words = (limit + 63U) / 64U;
-    std::vector<std::uint64_t> active(max_words, ~std::uint64_t{0});
+    SmallVector<std::uint64_t, 8> active(max_words, ~std::uint64_t{0});
     if ((limit % 64U) != 0) {
         active.back() = (std::uint64_t{1} << (limit % 64U)) - 1U;
     }
-    std::vector<std::uint64_t> d_words(max_words, 0);
-    std::vector<std::uint64_t> h_words(max_words, 0);
+    SmallVector<std::uint64_t, 8> d_words(max_words, 0);
+    SmallVector<std::uint64_t, 8> h_words(max_words, 0);
 
     for (const Hash128& key : keys) {
         const auto& shard      = impl_->shards[shard_of(key)];
@@ -394,12 +502,14 @@ void ShardedPrefixIndex::score_prefix_keys(std::span<const Hash128> keys,
         {
             std::shared_lock slk(shard.mu);
             const auto it = shard.map.find(key);
-            if (it == shard.map.end()) break; // Nobody has block k -> contiguous prefix ends!
-            it->second->last_touch.store(impl_->next_tick(), std::memory_order_relaxed);
-            read_words = std::min<std::size_t>(max_words, it->second->word_count);
+            if (it == shard.map.end()) break;
+            it->second.last_touch.store(impl_->next_tick(), std::memory_order_relaxed);
+            read_words     = std::min<std::size_t>(max_words, it->second.word_count);
+            const auto* dp = it->second.dev_ptr();
+            const auto* hp = it->second.host_ptr();
             for (std::size_t w = 0; w < read_words; ++w) {
-                d_words[w] = it->second->device_bits[w].load(std::memory_order_relaxed);
-                h_words[w] = it->second->host_bits[w].load(std::memory_order_relaxed);
+                d_words[w] = dp[w].load(std::memory_order_relaxed);
+                h_words[w] = hp[w].load(std::memory_order_relaxed);
             }
         }
 
@@ -409,27 +519,27 @@ void ShardedPrefixIndex::score_prefix_keys(std::span<const Hash128> keys,
                 active[w] = 0;
                 continue;
             }
-            const std::uint64_t dw  = d_words[w] & active[w];
-            const std::uint64_t hw  = (h_words[w] & ~d_words[w]) & active[w];
-            active[w]               = dw | hw;
+            const std::uint64_t dw = d_words[w] & active[w];
+            const std::uint64_t hw = (h_words[w] & ~d_words[w]) & active[w];
+            active[w]              = dw | hw;
             if (active[w] != 0) any_active = true;
 
             std::uint64_t td = dw;
             while (td != 0) {
-                const unsigned bit    = static_cast<unsigned>(__builtin_ctzll(td));
+                const unsigned bit    = static_cast<unsigned>(std::countr_zero(td));
                 const std::size_t sid = w * 64U + bit;
                 if (sid < limit) ++device_hits[sid];
                 td &= (td - 1U);
             }
             std::uint64_t th = hw;
             while (th != 0) {
-                const unsigned bit    = static_cast<unsigned>(__builtin_ctzll(th));
+                const unsigned bit    = static_cast<unsigned>(std::countr_zero(th));
                 const std::size_t sid = w * 64U + bit;
                 if (sid < limit) ++host_hits[sid];
                 th &= (th - 1U);
             }
         }
-        if (!any_active) break; // Early exit once every slot misses!
+        if (!any_active) break;
     }
 }
 
@@ -511,33 +621,36 @@ struct ReplicaRouter::Impl {
     };
 
     struct WarmEntry {
-        std::uint32_t refcount     = 0;
+        std::uint32_t refcount      = 0;
         std::uint64_t last_touch_ns = 0;
     };
 
+    std::uint64_t router_uid = next_router_uid();
     ReplicaRouterConfig config;
     ShardedPrefixIndex prefix_index;
 
     mutable std::mutex write_mu;
     std::uint64_t revision = 0;
     std::vector<SlotState> slot_states;
-    std::unordered_map<std::string, std::uint32_t> id_to_slot;
-    std::unordered_map<std::uint32_t, ReplicaSnapshotEntry> entries;
+    FlatMap<std::string, std::uint32_t> id_to_slot;
+    FlatMap<std::uint32_t, ReplicaSnapshotEntry> entries;
 
     // Lock-free chunked per-slot atomic reservation array (zero mutex, zero snapshot clones!).
     std::array<std::atomic<ReservationChunk*>, kMaxResChunks> res_chunks{};
     std::vector<std::unique_ptr<ReservationChunk>> res_chunk_owners;
 
-    // Lock-free atomic RCU pointer to ClusterSnapshot (only rewritten on membership/telemetry change).
+    // Published snapshot + monotonic epoch for thread_local zero-RMW caching on readers!
+    alignas(64) std::atomic<std::uint64_t> snapshot_epoch{1};
     std::atomic<std::shared_ptr<const ClusterSnapshot>> current_snap;
 
     // Lock-free flat EWMA bandwidth matrix (rebuilt only when stride grows).
     std::mutex bw_grow_mu;
     std::atomic<std::shared_ptr<const FlatBwTable>> bw_table;
 
-    // Warming dedup with TTL: prefix_key -> (slot_id -> WarmEntry).
+    // Flat warming dedup with SmallVector (zero nested red-black tree allocations!).
     mutable std::mutex warm_mu;
-    std::unordered_map<Hash128, std::map<std::uint32_t, WarmEntry>, Hash128Hasher> warming;
+    FlatMap<Hash128, SmallVector<std::pair<std::uint32_t, WarmEntry>, 4>, Hash128FlatHasher>
+        warming;
 
     // Background batched slot-clear reaper (keeps remove_instance() non-blocking!).
     std::mutex reaper_mu;
@@ -651,6 +764,35 @@ struct ReplicaRouter::Impl {
                               return a.slot_id < b.slot_id;
                           });
         current_snap.store(std::move(snap), std::memory_order_release);
+        snapshot_epoch.fetch_add(1, std::memory_order_release);
+    }
+
+    // Zero-RMW fast snapshot load: readers hit a thread_local epoch cache (1 acquire uint64_t load,
+    // completely bypassing libstdc++ atomic<shared_ptr>'s spinlock & refcount ping-pong!).
+    const ClusterSnapshot* load_snapshot_tls() const noexcept {
+        struct CacheEntry {
+            std::uint64_t uid   = 0;
+            std::uint64_t epoch = 0;
+            std::shared_ptr<const ClusterSnapshot> snap;
+        };
+        static thread_local std::array<CacheEntry, 4> tls_cache{};
+        static thread_local std::size_t tls_evict = 0;
+
+        const std::uint64_t cur_ep = snapshot_epoch.load(std::memory_order_acquire);
+        for (auto& ce : tls_cache) {
+            if (ce.uid == router_uid) {
+                if (ce.epoch != cur_ep) {
+                    ce.snap  = current_snap.load(std::memory_order_acquire);
+                    ce.epoch = cur_ep;
+                }
+                return ce.snap.get();
+            }
+        }
+        auto& dst = tls_cache[tls_evict++ & 3U];
+        dst.uid   = router_uid;
+        dst.snap  = current_snap.load(std::memory_order_acquire);
+        dst.epoch = cur_ep;
+        return dst.snap.get();
     }
 
     std::shared_ptr<const ClusterSnapshot> load_snapshot() const noexcept {
@@ -674,14 +816,18 @@ struct ReplicaRouter::Impl {
         std::lock_guard lk(warm_mu);
         const auto it = warming.find(key);
         if (it == warming.end()) return false;
-        const auto sit = it->second.find(slot_id);
-        if (sit == it->second.end() || sit->second.refcount == 0) return false;
         const std::uint64_t ttl_ns = config.warming_ttl_ms * 1'000'000ULL;
-        if (ttl_ns > 0 && now_ns > sit->second.last_touch_ns &&
-            (now_ns - sit->second.last_touch_ns) > ttl_ns) {
-            return false;
+        for (const auto& [sid, entry] : it->second) {
+            if (sid == slot_id) {
+                if (entry.refcount == 0) return false;
+                if (ttl_ns > 0 && now_ns > entry.last_touch_ns &&
+                    (now_ns - entry.last_touch_ns) > ttl_ns) {
+                    return false;
+                }
+                return true;
+            }
         }
-        return true;
+        return false;
     }
 };
 
@@ -718,14 +864,13 @@ std::uint32_t ReplicaRouter::register_instance(DiscoveredEndpoint ep, ReplicaTel
                 throw std::runtime_error("ReplicaRouter maximum cluster slot capacity exceeded");
             }
             const std::uint32_t next = static_cast<std::uint32_t>(impl_->slot_states.size());
-            const std::size_t new_sz =
-                std::min<std::size_t>(std::max<std::size_t>(cap, next + 64U),
-                                      kResChunkSlots * kMaxResChunks);
+            const std::size_t new_sz = std::min<std::size_t>(
+                std::max<std::size_t>(cap, next + 64U), kResChunkSlots * kMaxResChunks);
             impl_->slot_states.resize(new_sz, Impl::SlotState::Free);
             free_slot = next;
         }
 
-        assigned_slot                    = *free_slot;
+        assigned_slot                     = *free_slot;
         impl_->slot_states[assigned_slot] = Impl::SlotState::Active;
         impl_->ensure_res_slot_locked(assigned_slot);
         if (auto* sr = impl_->slot_res(assigned_slot)) sr->reset();
@@ -785,19 +930,23 @@ bool ReplicaRouter::remove_instance(std::string_view instance_id) {
         removed_slot = it->second;
         impl_->id_to_slot.erase(it);
         impl_->entries.erase(removed_slot);
-        // Mark Clearing until background reaper finishes sweeping shards so slot ID is never reused
-        // with stale prefix bits!
         impl_->slot_states[removed_slot] = Impl::SlotState::Clearing;
         if (auto* sr = impl_->slot_res(removed_slot)) sr->reset();
         impl_->publish_locked();
     }
 
-    // Clean stale warming entries for removed_slot.
     {
         std::lock_guard lk(impl_->warm_mu);
         for (auto it = impl_->warming.begin(); it != impl_->warming.end();) {
-            it->second.erase(removed_slot);
-            if (it->second.empty()) {
+            auto& vec = it->second;
+            for (auto vit = vec.begin(); vit != vec.end();) {
+                if (vit->first == removed_slot) {
+                    vit = vec.erase(vit);
+                } else {
+                    ++vit;
+                }
+            }
+            if (vec.empty()) {
                 it = impl_->warming.erase(it);
             } else {
                 ++it;
@@ -805,12 +954,10 @@ bool ReplicaRouter::remove_instance(std::string_view instance_id) {
         }
     }
 
-    // Clean stale EWMA bandwidth cells for removed_slot.
     if (auto bw = impl_->bw_table.load(std::memory_order_acquire)) {
         bw->clear_slot(removed_slot);
     }
 
-    // Enqueue async batched shard sweep (returns immediately!).
     {
         std::lock_guard lk(impl_->reaper_mu);
         impl_->pending_clear_slots.push_back(removed_slot);
@@ -828,9 +975,17 @@ void ReplicaRouter::reserve_prefill(std::uint32_t slot_id, std::uint32_t tokens,
     if (warming_key.has_value()) {
         const std::uint64_t now_ns = steady_now_ns();
         std::lock_guard lk(impl_->warm_mu);
-        auto& entry         = impl_->warming[*warming_key][slot_id];
-        entry.refcount     += 1;
-        entry.last_touch_ns = now_ns;
+        auto& vec  = impl_->warming[*warming_key];
+        bool found = false;
+        for (auto& [sid, entry] : vec) {
+            if (sid == slot_id) {
+                entry.refcount     += 1;
+                entry.last_touch_ns = now_ns;
+                found               = true;
+                break;
+            }
+        }
+        if (!found) vec.emplace_back(slot_id, Impl::WarmEntry{1, now_ns});
     }
 }
 
@@ -843,14 +998,18 @@ void ReplicaRouter::release_prefill(std::uint32_t slot_id, std::uint32_t tokens,
     if (warming_key.has_value()) {
         std::lock_guard lk(impl_->warm_mu);
         if (auto wit = impl_->warming.find(*warming_key); wit != impl_->warming.end()) {
-            if (auto sit = wit->second.find(slot_id); sit != wit->second.end()) {
-                if (sit->second.refcount <= 1) {
-                    wit->second.erase(sit);
-                } else {
-                    --sit->second.refcount;
+            auto& vec = wit->second;
+            for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
+                if (vit->first == slot_id) {
+                    if (vit->second.refcount <= 1) {
+                        vec.erase(vit);
+                    } else {
+                        --vit->second.refcount;
+                    }
+                    break;
                 }
             }
-            if (wit->second.empty()) impl_->warming.erase(wit);
+            if (vec.empty()) impl_->warming.erase(wit);
         }
     }
 }
@@ -898,7 +1057,7 @@ void ReplicaRouter::observe_transfer(std::uint32_t src_slot, std::uint32_t dst_s
 }
 
 RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
-    const auto snap = impl_->load_snapshot();
+    const ClusterSnapshot* snap = impl_->load_snapshot_tls();
     if (!snap || snap->replicas.empty()) {
         return RouteDecision{RouteMode::Rejected,      0, 0, {}, {}, 0, 0, 0.0,
                              "no registered instances"};
@@ -910,17 +1069,15 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
                              "no active slots"};
     }
 
-    // Score strict contiguous prefix hits and unordered media hash hits from 1,024-shard bitmap.
-    std::vector<std::uint32_t> dev_hits(slot_limit, 0);
-    std::vector<std::uint32_t> host_hits(slot_limit, 0);
-    std::vector<std::uint32_t> mm_hits(slot_limit, 0);
-    std::vector<std::uint32_t> mm_host_dummy(slot_limit, 0);
+    // Reuse per-thread scratch buffers -> 0 steady-state heap allocations per route()!
+    static thread_local RouteScratch sc;
+    sc.prepare_slots(slot_limit);
 
     if (!req.prefix_keys.empty()) {
-        impl_->prefix_index.score_prefix_keys(req.prefix_keys, dev_hits, host_hits);
+        impl_->prefix_index.score_prefix_keys(req.prefix_keys, sc.dev_hits, sc.host_hits);
     }
     if (!req.media_hashes.empty()) {
-        impl_->prefix_index.score_keys(req.media_hashes, mm_hits, mm_host_dummy);
+        impl_->prefix_index.score_keys(req.media_hashes, sc.mm_hits, sc.mm_host_dummy);
     }
 
     const auto load_res = [&](std::uint32_t slot) noexcept {
@@ -941,15 +1098,13 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         return out;
     };
 
-    // Per-coupled-domain minimum active load for EP skew penalty.
-    std::unordered_map<std::uint32_t, std::uint32_t> domain_min_active;
     for (const auto& r : snap->replicas) {
         if (r.endpoint.coupled_ep_domain_id == 0 || !r.telemetry.healthy || r.telemetry.draining) {
             continue;
         }
         const auto rs            = load_res(r.slot_id);
         const std::uint32_t load = r.telemetry.active_requests + rs.prefill_active;
-        auto [it, inserted]      = domain_min_active.emplace(r.endpoint.coupled_ep_domain_id, load);
+        auto [it, inserted]      = sc.domain_min_active.emplace(r.endpoint.coupled_ep_domain_id, load);
         if (!inserted) it->second = std::min(it->second, load);
     }
 
@@ -972,7 +1127,6 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
 
     const double budget_scale = std::clamp(impl_->config.optimistic_budget_scale, 0.05, 1.0);
 
-    // Single-instance feasible tiered KV gate (includes device_evictable_bytes; never sums replicas).
     const auto decode_kv_feasible = [&](const ReplicaSnapshotEntry& d) -> bool {
         if (d.telemetry.importing_count >= d.telemetry.max_concurrent_imports) return false;
         const auto rs = load_res(d.slot_id);
@@ -989,7 +1143,6 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
     const std::uint32_t total_blocks =
         req.block_tokens > 0 ? (req.prompt_tokens + req.block_tokens - 1U) / req.block_tokens : 0;
 
-    // Prefill concurrency, export-lease, and Prefill KV capacity feasibility gate.
     const auto prefill_feasible = [&](const ReplicaSnapshotEntry& p,
                                       std::uint32_t p_cached_blocks) -> bool {
         const auto rs = load_res(p.slot_id);
@@ -1019,8 +1172,8 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
 
     const auto ep_skew_penalty = [&](const ReplicaSnapshotEntry& r) -> double {
         if (r.endpoint.coupled_ep_domain_id == 0) return 0.0;
-        const auto it = domain_min_active.find(r.endpoint.coupled_ep_domain_id);
-        if (it == domain_min_active.end()) return 0.0;
+        const auto it = sc.domain_min_active.find(r.endpoint.coupled_ep_domain_id);
+        if (it == sc.domain_min_active.end()) return 0.0;
         const auto rs            = load_res(r.slot_id);
         const std::uint32_t load = r.telemetry.active_requests + rs.prefill_active;
         return load > it->second
@@ -1028,11 +1181,6 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
                    : 0.0;
     };
 
-    struct Candidate {
-        RouteDecision decision;
-        double cost_ms = 0.0;
-    };
-    std::vector<Candidate> candidates;
     const std::optional<Hash128> last_key =
         req.prefix_keys.empty() ? std::nullopt : std::optional<Hash128>(req.prefix_keys.back());
     const std::uint64_t now_ns = last_key.has_value() ? steady_now_ns() : 0;
@@ -1041,8 +1189,8 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
     for (const auto& u : snap->replicas) {
         if (u.endpoint.role != ServingRole::Unified) continue;
         if (!matches_basics(u)) continue;
-        const std::uint32_t u_dev    = dev_hits[u.slot_id];
-        const std::uint32_t u_host   = host_hits[u.slot_id];
+        const std::uint32_t u_dev    = sc.dev_hits[u.slot_id];
+        const std::uint32_t u_host   = sc.host_hits[u.slot_id];
         const std::uint32_t u_cached = u_dev + u_host;
         if (!decode_kv_feasible(u)) continue;
         if (!prefill_feasible(u, u_cached)) continue;
@@ -1060,7 +1208,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             static_cast<double>(u.telemetry.active_requests) *
                 impl_->config.decode_active_load_weight_ms +
             ep_skew_penalty(u) - impl_->config.unified_bypass_bonus_ms;
-        if (mm_hits[u.slot_id] > 0) cost -= impl_->config.mm_hash_affinity_bonus_ms;
+        if (sc.mm_hits[u.slot_id] > 0) cost -= impl_->config.mm_hash_affinity_bonus_ms;
         cost = std::max(0.0, cost);
 
         RouteDecision dec;
@@ -1072,29 +1220,15 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         dec.prefill_cached_blocks = u_cached;
         dec.decode_cached_blocks  = u_cached;
         dec.estimated_cost_ms     = cost;
-        candidates.push_back(Candidate{std::move(dec), cost});
+        sc.candidates.push_back(RouteScratch::Candidate{std::move(dec), cost});
     }
 
-    // 2. Collect feasible Prefill & Decode candidates separately, apply Top-K pruning, then score P x D.
-    struct PrefillCand {
-        const ReplicaSnapshotEntry* entry = nullptr;
-        std::uint32_t cached_blocks       = 0;
-        double base_cost_ms               = 0.0;
-    };
-    struct DecodeCand {
-        const ReplicaSnapshotEntry* entry = nullptr;
-        std::uint32_t cached_blocks       = 0;
-        std::size_t importing_bytes       = 0;
-        double base_cost_ms               = 0.0;
-    };
-
-    std::vector<PrefillCand> prefill_cands;
-    std::vector<DecodeCand> decode_cands;
+    // 2. Collect feasible Prefill & Decode candidates, apply locality-aware Top-K pruning, score P x D.
     for (const auto& r : snap->replicas) {
         if (!matches_basics(r)) continue;
         if (r.endpoint.role == ServingRole::PrefillOnly) {
-            const std::uint32_t p_dev  = dev_hits[r.slot_id];
-            const std::uint32_t p_host = host_hits[r.slot_id];
+            const std::uint32_t p_dev  = sc.dev_hits[r.slot_id];
+            const std::uint32_t p_host = sc.host_hits[r.slot_id];
             std::uint32_t p_cached     = p_dev + p_host;
             const bool is_warming =
                 last_key.has_value() && impl_->is_warming_on(*last_key, r.slot_id, now_ns);
@@ -1112,89 +1246,81 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
                 static_cast<double>(r.telemetry.queued_prefill_tokens + rs.prefill_tokens) *
                     impl_->config.prefill_ms_per_token +
                 static_cast<double>(p_host) * impl_->config.host_promote_ms_per_block;
-            if (mm_hits[r.slot_id] > 0) {
+            if (sc.mm_hits[r.slot_id] > 0) {
                 p_cost = std::max(0.0, p_cost - impl_->config.mm_hash_affinity_bonus_ms);
             }
-            prefill_cands.push_back(PrefillCand{&r, p_cached, p_cost});
+            sc.prefill_cands.push_back(RouteScratch::PrefillCand{&r, p_cached, p_cost});
         } else if (r.endpoint.role == ServingRole::DecodeOnly) {
             if (!decode_kv_feasible(r)) continue;
             const auto rs                = load_res(r.slot_id);
-            const std::uint32_t d_cached = dev_hits[r.slot_id] + host_hits[r.slot_id];
+            const std::uint32_t d_cached = sc.dev_hits[r.slot_id] + sc.host_hits[r.slot_id];
             const std::size_t imp_bytes  = r.telemetry.importing_bytes + rs.importing_bytes;
             const double d_base =
                 static_cast<double>(r.telemetry.active_requests) *
                     impl_->config.decode_active_load_weight_ms +
                 ep_skew_penalty(r) +
                 static_cast<double>(imp_bytes) / impl_->config.default_intra_clique_bw_bpms;
-            decode_cands.push_back(DecodeCand{&r, d_cached, imp_bytes, d_base});
+            sc.decode_cands.push_back(RouteScratch::DecodeCand{&r, d_cached, imp_bytes, d_base});
         }
     }
 
     const std::size_t kp = std::max<std::size_t>(1, impl_->config.top_k_prefill);
-    if (prefill_cands.size() > kp) {
-        std::nth_element(prefill_cands.begin(), prefill_cands.begin() + kp, prefill_cands.end(),
-                         [](const PrefillCand& a, const PrefillCand& b) {
+    if (sc.prefill_cands.size() > kp) {
+        std::nth_element(sc.prefill_cands.begin(), sc.prefill_cands.begin() + kp,
+                         sc.prefill_cands.end(),
+                         [](const RouteScratch::PrefillCand& a, const RouteScratch::PrefillCand& b) {
                              return a.base_cost_ms < b.base_cost_ms;
                          });
-        prefill_cands.resize(kp);
+        sc.prefill_cands.resize(kp);
     }
     const std::size_t kd = std::max<std::size_t>(1, impl_->config.top_k_decode);
-    if (decode_cands.size() > kd) {
-        // Locality-aware Top-K pruning: preserve the best same-clique Decode peer for every
-        // surviving top-K Prefill candidate PLUS the global top-K Decode candidates so Top-K
-        // pruning never drops a local-clique match for a prefix-cached Prefill winner.
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> p_cliques;
-        p_cliques.reserve(prefill_cands.size());
-        for (const auto& pc : prefill_cands) {
-            p_cliques.emplace_back(pc.entry->endpoint.locality.node_id,
-                                   pc.entry->endpoint.locality.clique_id);
+    if (sc.decode_cands.size() > kd) {
+        for (const auto& pc : sc.prefill_cands) {
+            sc.p_cliques.emplace_back(pc.entry->endpoint.locality.node_id,
+                                      pc.entry->endpoint.locality.clique_id);
         }
-        std::sort(p_cliques.begin(), p_cliques.end());
-        p_cliques.erase(std::unique(p_cliques.begin(), p_cliques.end()), p_cliques.end());
+        std::sort(sc.p_cliques.begin(), sc.p_cliques.end());
+        sc.p_cliques.erase(std::unique(sc.p_cliques.begin(), sc.p_cliques.end()), sc.p_cliques.end());
 
-        std::vector<DecodeCand> pruned_decode;
-        pruned_decode.reserve(kd + p_cliques.size());
-        std::vector<bool> picked(decode_cands.size(), false);
-
-        // 1. Best Decode candidate in each clique represented by top-K Prefill candidates.
-        for (const auto& clq : p_cliques) {
-            std::size_t best_idx = decode_cands.size();
-            for (std::size_t i = 0; i < decode_cands.size(); ++i) {
-                const auto& loc = decode_cands[i].entry->endpoint.locality;
+        sc.picked.assign(sc.decode_cands.size(), false);
+        for (const auto& clq : sc.p_cliques) {
+            std::size_t best_idx = sc.decode_cands.size();
+            for (std::size_t i = 0; i < sc.decode_cands.size(); ++i) {
+                const auto& loc = sc.decode_cands[i].entry->endpoint.locality;
                 if (loc.node_id == clq.first && loc.clique_id == clq.second) {
-                    if (best_idx == decode_cands.size() ||
-                        decode_cands[i].base_cost_ms < decode_cands[best_idx].base_cost_ms) {
+                    if (best_idx == sc.decode_cands.size() ||
+                        sc.decode_cands[i].base_cost_ms < sc.decode_cands[best_idx].base_cost_ms) {
                         best_idx = i;
                     }
                 }
             }
-            if (best_idx < decode_cands.size() && !picked[best_idx]) {
-                picked[best_idx] = true;
-                pruned_decode.push_back(decode_cands[best_idx]);
+            if (best_idx < sc.decode_cands.size() && !sc.picked.test(best_idx)) {
+                sc.picked.set(best_idx);
+                sc.pruned_decode.push_back(sc.decode_cands[best_idx]);
             }
         }
 
-        // 2. Global top-K Decode candidates (for cross-clique fallback when local clique is busy).
-        std::vector<std::size_t> order(decode_cands.size());
-        for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
-        std::nth_element(order.begin(), order.begin() + kd, order.end(),
-                         [&](std::size_t a, std::size_t b) {
-                             return decode_cands[a].base_cost_ms < decode_cands[b].base_cost_ms;
+        sc.decode_order.resize(sc.decode_cands.size());
+        for (std::size_t i = 0; i < sc.decode_order.size(); ++i) sc.decode_order[i] = i;
+        std::nth_element(sc.decode_order.begin(), sc.decode_order.begin() + kd,
+                         sc.decode_order.end(), [&](std::size_t a, std::size_t b) {
+                             return sc.decode_cands[a].base_cost_ms <
+                                    sc.decode_cands[b].base_cost_ms;
                          });
         for (std::size_t k = 0; k < kd; ++k) {
-            const std::size_t idx = order[k];
-            if (!picked[idx]) {
-                picked[idx] = true;
-                pruned_decode.push_back(decode_cands[idx]);
+            const std::size_t idx = sc.decode_order[k];
+            if (!sc.picked.test(idx)) {
+                sc.picked.set(idx);
+                sc.pruned_decode.push_back(sc.decode_cands[idx]);
             }
         }
-        decode_cands = std::move(pruned_decode);
+        sc.decode_cands.swap(sc.pruned_decode);
     }
 
     const auto bw_snap = impl_->bw_table.load(std::memory_order_acquire);
-    for (const auto& pc : prefill_cands) {
+    for (const auto& pc : sc.prefill_cands) {
         const auto& p = *pc.entry;
-        for (const auto& dc : decode_cands) {
+        for (const auto& dc : sc.decode_cands) {
             const auto& d = *dc.entry;
             const std::uint32_t transfer_blocks =
                 total_blocks > dc.cached_blocks ? (total_blocks - dc.cached_blocks) : 0;
@@ -1227,11 +1353,11 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             dec.prefill_cached_blocks = pc.cached_blocks;
             dec.decode_cached_blocks  = dc.cached_blocks;
             dec.estimated_cost_ms     = total_cost;
-            candidates.push_back(Candidate{std::move(dec), total_cost});
+            sc.candidates.push_back(RouteScratch::Candidate{std::move(dec), total_cost});
         }
     }
 
-    if (candidates.empty()) {
+    if (sc.candidates.empty()) {
         return RouteDecision{RouteMode::Rejected,
                              0,
                              0,
@@ -1243,20 +1369,21 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
                              "no single feasible replica satisfies KV/concurrency/model gates"};
     }
 
-    std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
-        if (a.cost_ms != b.cost_ms) return a.cost_ms < b.cost_ms;
-        if (a.decision.prefill_slot != b.decision.prefill_slot) {
-            return a.decision.prefill_slot < b.decision.prefill_slot;
-        }
-        return a.decision.decode_slot < b.decision.decode_slot;
-    });
+    std::ranges::sort(sc.candidates,
+                      [](const RouteScratch::Candidate& a, const RouteScratch::Candidate& b) {
+                          if (a.cost_ms != b.cost_ms) return a.cost_ms < b.cost_ms;
+                          if (a.decision.prefill_slot != b.decision.prefill_slot) {
+                              return a.decision.prefill_slot < b.decision.prefill_slot;
+                          }
+                          return a.decision.decode_slot < b.decision.decode_slot;
+                      });
 
-    if (impl_->config.top2_random_tiebreak && candidates.size() >= 2 &&
-        candidates[1].cost_ms <= candidates[0].cost_ms * 1.05 + 0.01) {
+    if (impl_->config.top2_random_tiebreak && sc.candidates.size() >= 2 &&
+        sc.candidates[1].cost_ms <= sc.candidates[0].cost_ms * 1.05 + 0.01) {
         static thread_local std::mt19937_64 rng{std::random_device{}()};
-        return candidates[(rng() & 1U)].decision;
+        return sc.candidates[(rng() & 1U)].decision;
     }
-    return candidates.front().decision;
+    return sc.candidates.front().decision;
 }
 
 std::shared_ptr<const ClusterSnapshot> ReplicaRouter::snapshot() const {

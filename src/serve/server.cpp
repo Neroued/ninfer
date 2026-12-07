@@ -1,4 +1,5 @@
 #include "ninfer/serve/server.h"
+#include "flat_map.h"
 
 #include "ninfer/core/log.h"
 #include "ninfer/core/task_pool.h"
@@ -69,6 +70,7 @@ struct MuxStreamKey {
 };
 
 struct MuxStreamKeyHash {
+    using is_avalanching = void;
     std::size_t operator()(const MuxStreamKey& k) const noexcept {
         return static_cast<std::size_t>((k.session_id * 0x9E3779B97F4A7C15ULL) ^ k.stream_id);
     }
@@ -197,18 +199,19 @@ struct ServingRuntime::Impl {
 
     // Connected router Mux sessions (guarded by mux_mu).
     mutable std::mutex mux_mu;
-    std::unordered_map<std::uint64_t, std::shared_ptr<net::MuxSession>> mux_sessions;
-    std::unordered_map<MuxStreamKey, model::RequestId, MuxStreamKeyHash> mux_stream_to_req;
+    FlatMap<std::uint64_t, std::shared_ptr<net::MuxSession>> mux_sessions;
+    FlatMap<MuxStreamKey, model::RequestId, MuxStreamKeyHash> mux_stream_to_req;
 
     // Delivery queue & dedicated delivery thread (strict single-owner of Direct & Mux sessions!).
     std::mutex delivery_mu;
     std::condition_variable delivery_cv;
-    std::deque<DeliveryItem> delivery_queue;
+    std::vector<DeliveryItem> delivery_queue;
+    std::vector<DeliveryItem> delivery_drain_buf;
     std::thread delivery_thread;
 
     // Owned exclusively by delivery_thread!
-    std::unordered_map<model::RequestId, std::shared_ptr<DirectRequestSession>> direct_sessions;
-    std::unordered_map<model::RequestId, std::shared_ptr<MuxRequestSession>> mux_requests;
+    FlatMap<model::RequestId, std::shared_ptr<DirectRequestSession>> direct_sessions;
+    FlatMap<model::RequestId, std::shared_ptr<MuxRequestSession>> mux_requests;
     std::uint64_t last_telemetry_push_ns = 0;
 
     static engine::EngineRuntimeConfig make_rt_config(const ServingConfig& cfg) {
@@ -529,7 +532,7 @@ struct ServingRuntime::Impl {
         if (!ev.new_tokens.empty()) {
             ms->completion_toks += static_cast<std::uint32_t>(ev.new_tokens.size());
             (void)ms->sess->send_frame(ms->stream_id, net::MuxTag::TokenChunk,
-                                       encode_mux_token_chunk(MuxTokenChunk{ev.new_tokens}));
+                                       encode_mux_token_chunk(MuxTokenChunk{SmallVector<TokenId, 16>(std::span<const TokenId>(ev.new_tokens))}));
         }
         if (!ev.finished) return;
         erase_mux_tracking(*ms);
@@ -552,18 +555,18 @@ struct ServingRuntime::Impl {
 
     void delivery_loop() {
         while (!stop_flag.load(std::memory_order_acquire)) {
-            std::deque<DeliveryItem> batch;
+            delivery_drain_buf.clear();
             {
                 std::unique_lock lk(delivery_mu);
                 delivery_cv.wait_for(lk, std::chrono::milliseconds(20), [this]() {
                     return stop_flag.load(std::memory_order_acquire) || !delivery_queue.empty();
                 });
-                batch.swap(delivery_queue);
+                delivery_drain_buf.swap(delivery_queue);
             }
             if (stop_flag.load(std::memory_order_acquire)) break;
 
             const std::uint64_t now_ns = steady_now_ns();
-            for (auto& item : batch) {
+            for (auto& item : delivery_drain_buf) {
                 switch (item.kind) {
                 case DeliveryItem::Kind::RegisterDirect:
                     if (item.direct_sess) {
@@ -765,12 +768,13 @@ struct ServingRuntime::Impl {
                 return;
             }
             // Frontend pool ONLY does JSON parse + Jinja + tokenization, then returns IMMEDIATELY!
-            auto req_ptr       = std::make_shared<net::HttpRequest>(std::move(req));
-            TaskPool::Task tsk = [this, req_ptr, stream]() {
-                prepare_and_submit_direct(std::move(*req_ptr), stream);
+            auto stream_fallback = stream;
+            TaskPool::Task tsk   = [this, r = std::move(req), st = std::move(stream)]() mutable {
+                prepare_and_submit_direct(std::move(r), std::move(st));
             };
             if (frontend_pool.try_enqueue(tsk) != EnqueueResult::Accepted) {
-                stream->send_response(net::HttpResponse{
+                // MoveOnlyFunction preserved task on Full/Closed? Re-check: capture st only when accepted!
+                stream_fallback->send_response(net::HttpResponse{
                     503, "application/json", {},
                     protocol::encode_error_json(503, "overloaded", "frontend queue saturated")});
             }

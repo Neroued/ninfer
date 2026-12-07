@@ -50,3 +50,14 @@ target_compile_definitions(ninfer::asio INTERFACE
   ASIO_NO_DEPRECATED
   ASIO_DISABLE_IO_URING
 )
+
+add_library(ninfer::unordered_dense INTERFACE IMPORTED GLOBAL)
+target_include_directories(ninfer::unordered_dense SYSTEM INTERFACE
+  "${PROJECT_SOURCE_DIR}/third_party/unordered_dense/include"
+)
+
+add_library(ninfer_internal_containers INTERFACE)
+target_include_directories(ninfer_internal_containers INTERFACE
+  "${PROJECT_SOURCE_DIR}/src/internal"
+)
+target_link_libraries(ninfer_internal_containers INTERFACE ninfer::unordered_dense)

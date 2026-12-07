@@ -4,6 +4,7 @@
 #include "ninfer/model/contract.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/text/constraint.h"
+#include "ninfer/core/small_vector.h"
 #include "ninfer/types.h"
 
 #include <cstdint>
@@ -103,7 +104,7 @@ enum class FinishReason : std::uint8_t {
 
 struct RequestDeltaEvent {
     model::RequestId request_id = 0;
-    std::vector<TokenId> new_tokens{};
+    SmallVector<TokenId, 8> new_tokens{};
     bool finished              = false;
     FinishReason finish_reason = FinishReason::None;
     std::string error{};

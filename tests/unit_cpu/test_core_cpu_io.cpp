@@ -180,7 +180,7 @@ TEST_CASE("Task pool bounds admission and drains accepted tasks after a failed w
         CHECK(pool.snapshot().queued == 1);
         if (++checks == 2) throw std::runtime_error("stop waiting");
     };
-    CHECK_THROWS_WITH_AS(pool.enqueue(pending, cancel_wait), "stop waiting", std::runtime_error);
+    CHECK_THROWS_WITH_AS(pool.enqueue([&] { ++tasks_run; }, cancel_wait), "stop waiting", std::runtime_error);
     CHECK(checks == 2);
 
     release.count_down();

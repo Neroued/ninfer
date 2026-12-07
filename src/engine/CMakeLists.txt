@@ -6,11 +6,9 @@ add_library(ninfer_engine STATIC
   runtime.cpp
   shm_control_bus.cpp
 )
-target_link_libraries(ninfer_engine PUBLIC
-  ninfer_base
-  ninfer_context
-  ninfer_grammar
-  ninfer_model_contract
+target_link_libraries(ninfer_engine
+  PUBLIC ninfer_base ninfer_context ninfer_grammar ninfer_model_contract
+  PRIVATE ninfer_internal_containers
 )
 ninfer_apply_warnings(ninfer_engine)
 

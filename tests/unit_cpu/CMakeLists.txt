@@ -15,7 +15,7 @@ endfunction()
 
 ninfer_add_unit_test(test_core
   SOURCES test_core_l0.cpp test_json.cpp test_hash.cpp test_core_cpu_io.cpp
-  LIBS ninfer_base ninfer_io
+  LIBS ninfer_base ninfer_io ninfer_internal_containers
 )
 
 ninfer_add_unit_test(test_text

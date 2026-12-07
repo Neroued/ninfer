@@ -1,4 +1,5 @@
 #include "ninfer/serve/router_server.h"
+#include "flat_map.h"
 
 #include "ninfer/core/log.h"
 #include "ninfer/core/task_pool.h"
@@ -102,6 +103,7 @@ struct SessionStreamKey {
 };
 
 struct SessionStreamKeyHash {
+    using is_avalanching = void;
     std::size_t operator()(const SessionStreamKey& k) const noexcept {
         return static_cast<std::size_t>((k.session_id * 0x9E3779B97F4A7C15ULL) ^ k.stream_id);
     }
@@ -239,18 +241,19 @@ struct RouterRuntime::Impl {
     std::uint32_t learned_block_tokens = 16;
 
     mutable std::mutex peers_mu;
-    std::unordered_map<std::string, std::shared_ptr<WorkerPeer>> peers;
+    FlatMap<std::string, std::shared_ptr<WorkerPeer>> peers;
     std::shared_ptr<router::DiscoveryProvider> discovery;
 
     // Single-owner async orchestration & delivery thread!
     std::mutex delivery_mu;
     std::condition_variable delivery_cv;
-    std::deque<DeliveryEvent> delivery_queue;
+    std::vector<DeliveryEvent> delivery_queue;
+    std::vector<DeliveryEvent> delivery_drain_buf;
     std::thread delivery_thread;
 
     // Confined strictly to delivery_thread (ZERO locks needed!).
-    std::unordered_map<std::uint64_t, std::shared_ptr<RoutedRequestSession>> active_sessions;
-    std::unordered_map<SessionStreamKey, std::uint64_t, SessionStreamKeyHash> stream_to_req;
+    FlatMap<std::uint64_t, std::shared_ptr<RoutedRequestSession>> active_sessions;
+    FlatMap<SessionStreamKey, std::uint64_t, SessionStreamKeyHash> stream_to_req;
 
     Impl(RouterServerConfig cfg, std::unique_ptr<frontend::TextFrontend> fe)
         : config(std::move(cfg)),
@@ -924,18 +927,18 @@ struct RouterRuntime::Impl {
 
     void delivery_loop() {
         while (!stop_flag.load(std::memory_order_acquire)) {
-            std::deque<DeliveryEvent> batch;
+            delivery_drain_buf.clear();
             {
                 std::unique_lock lk(delivery_mu);
                 delivery_cv.wait_for(lk, std::chrono::milliseconds(15), [this]() {
                     return stop_flag.load(std::memory_order_acquire) || !delivery_queue.empty();
                 });
-                batch.swap(delivery_queue);
+                delivery_drain_buf.swap(delivery_queue);
             }
             if (stop_flag.load(std::memory_order_acquire)) break;
 
             const std::uint64_t now_ns = steady_now_ns();
-            for (auto& ev : batch) {
+            for (auto& ev : delivery_drain_buf) {
                 switch (ev.kind) {
                 case DeliveryEvent::Kind::StartSession:
                     if (ev.sess) start_routed_session(ev.sess, now_ns);
@@ -1157,12 +1160,12 @@ struct RouterRuntime::Impl {
             }
             // Frontend pool ONLY parses, runs Jinja/tokenize, computes PrefixKeys, routes,
             // hands off async RoutedRequestSession to delivery_thread, and RETURNS IMMEDIATELY!
-            auto req_ptr       = std::make_shared<net::HttpRequest>(std::move(req));
-            TaskPool::Task tsk = [this, req_ptr, stream]() {
-                prepare_and_dispatch(std::move(*req_ptr), stream);
+            auto stream_fallback = stream;
+            TaskPool::Task tsk   = [this, r = std::move(req), st = std::move(stream)]() mutable {
+                prepare_and_dispatch(std::move(r), std::move(st));
             };
             if (frontend_pool.try_enqueue(tsk) != EnqueueResult::Accepted) {
-                stream->send_response(net::HttpResponse{
+                stream_fallback->send_response(net::HttpResponse{
                     503, "application/json", {},
                     protocol::encode_error_json(503, "overloaded", "router frontend queue full")});
             }

@@ -5,6 +5,7 @@
 #include "ninfer/model/contract.h"
 #include "ninfer/router/replica_router.h"
 #include "ninfer/text/constraint.h"
+#include "ninfer/core/small_vector.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -60,7 +61,7 @@ struct MuxDecodeRequest {
 };
 
 struct MuxTokenChunk {
-    std::vector<TokenId> tokens{};
+    SmallVector<TokenId, 16> tokens{};
 };
 
 struct MuxStreamEnd {

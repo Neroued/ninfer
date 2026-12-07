@@ -254,17 +254,17 @@ public:
         return cancelled_.load(std::memory_order_acquire);
     }
 
-    void set_on_cancel(std::function<void()> cb) override {
-        bool fire_now = false;
+    void set_on_cancel(MoveOnlyFunction<void(), 48> cb) override {
+        MoveOnlyFunction<void(), 48> fire_now;
         {
             std::lock_guard lk(mu_);
             on_cancel_ = std::move(cb);
             if (cancelled_.load(std::memory_order_acquire) && !cancel_fired_ && on_cancel_) {
                 cancel_fired_ = true;
-                fire_now      = true;
+                fire_now      = std::move(on_cancel_);
             }
         }
-        if (fire_now) on_cancel_();
+        if (fire_now) fire_now();
     }
 
     void set_on_writable(std::function<void()> cb) override {
@@ -310,12 +310,12 @@ public:
             std::lock_guard lk(bp_mu_);
             bp_cv_.notify_all();
         }
-        std::function<void()> cb;
+        MoveOnlyFunction<void(), 48> cb;
         {
             std::lock_guard lk(mu_);
             if (!cancel_fired_ && on_cancel_) {
                 cancel_fired_ = true;
-                cb            = on_cancel_;
+                cb            = std::move(on_cancel_);
             }
         }
         if (cb) cb();
@@ -379,7 +379,7 @@ private:
     std::atomic<std::size_t> pending_bytes_{0};
 
     std::mutex mu_;
-    std::function<void()> on_cancel_;
+    MoveOnlyFunction<void(), 48> on_cancel_;
     std::function<void()> on_writable_;
     bool cancel_fired_ = false;
 

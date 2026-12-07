@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/core/function.h"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -86,7 +88,7 @@ public:
     [[nodiscard]] virtual bool is_cancelled() const noexcept = 0;
 
     // Registers a callback fired at most once when the stream transitions to cancelled.
-    virtual void set_on_cancel(std::function<void()> cb) = 0;
+    virtual void set_on_cancel(MoveOnlyFunction<void(), 48> cb) = 0;
 
     // Registers an optional callback invoked when write backpressure clears (below low watermark).
     virtual void set_on_writable(std::function<void()> cb) { (void)cb; }

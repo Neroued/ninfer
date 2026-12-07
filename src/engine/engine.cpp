@@ -1,4 +1,5 @@
 #include "ninfer/engine/engine.h"
+#include "flat_map.h"
 
 #include "ninfer/core/log.h"
 #include "ninfer/hash.h"
@@ -178,12 +179,13 @@ struct EngineCore::Impl {
     context::CompletedEpochs completed_epochs{};
 
     std::vector<ReplicaState> replicas;
-    std::unordered_map<std::uint32_t, std::uint32_t> replica_id_to_local;
-    std::unordered_map<model::RequestId, RequestRecord> requests;
+    FlatMap<std::uint32_t, std::uint32_t> replica_id_to_local;
+    FlatMap<model::RequestId, RequestRecord> requests;
 
     // Bounded history of recently finished requests so completed RequestRecords are freed promptly.
     std::deque<model::RequestId> completed_order;
-    std::unordered_map<model::RequestId, RequestStatusView> completed_history;
+    FlatMap<model::RequestId, RequestStatusView> completed_history;
+    FlatMap<model::RequestId, const model::SequenceStepOutput*> scratch_out_map;
 
     std::vector<RequestDeltaEvent> events;
     EngineStats stats{};
@@ -743,9 +745,10 @@ struct EngineCore::Impl {
             }
             if (!cmd_ptr) continue;
 
-            std::unordered_map<model::RequestId, const model::SequenceStepOutput*> out_map;
-            out_map.reserve(out.outputs.size());
-            for (const auto& so : out.outputs) out_map[so.request_id] = &so;
+            scratch_out_map.clear();
+            scratch_out_map.reserve(out.outputs.size());
+            for (const auto& so : out.outputs) scratch_out_map[so.request_id] = &so;
+            auto& out_map = scratch_out_map;
 
             if (!out.ok()) domain_batch_invalidated = true;
 
@@ -863,7 +866,7 @@ struct EngineCore::Impl {
                     std::min<std::uint32_t>(req.kv_computed_tokens + newly_kv_computed,
                                             req.total_tokens() + so.accepted_drafts);
 
-                std::vector<TokenId> committed_tokens;
+                SmallVector<TokenId, 8> committed_tokens;
                 bool hit_eos = so.hit_eos;
                 bool hit_len = false;
 

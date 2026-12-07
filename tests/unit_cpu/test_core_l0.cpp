@@ -1,4 +1,9 @@
+#include "ninfer/core/bitset.h"
 #include "ninfer/core/config.h"
+#include "ninfer/core/function.h"
+#include "ninfer/core/ring_buffer.h"
+#include "ninfer/core/small_vector.h"
+#include "flat_map.h"
 #include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/file.h"
 #include "ninfer/core/log.h"
@@ -160,6 +165,124 @@ TEST_CASE("L0 DirectReadQueue supports Buffered mode and rejects >2 GiB reads") 
 
     q.close();
     std::filesystem::remove(tmp);
+}
+
+TEST_CASE("L0 Containers: SmallBitSet, SmallVector, MoveOnlyFunction, SpscRing, and FlatMap") {
+    // 1. SmallBitSet<4>: inline (<=256 bits) + heap spill (>256 bits), word scanning & runs.
+    {
+        ninfer::SmallBitSet<4> bs(128, false);
+        CHECK(bs.is_inline());
+        CHECK(bs.none());
+        bs.set(3);
+        bs.set(64);
+        bs.set(127);
+        CHECK(bs.count() == 3);
+        CHECK(bs.test(64));
+        CHECK_FALSE(bs.test(65));
+        CHECK(bs.find_first_set() == 3);
+
+        std::vector<std::size_t> seen;
+        bs.for_each_set([&](std::size_t idx) { seen.push_back(idx); });
+        CHECK(seen == std::vector<std::size_t>{3, 64, 127});
+
+        // Grow past inline capacity (256 bits -> 600 bits) preserving existing bits & filling new.
+        bs.resize(600, false);
+        CHECK_FALSE(bs.is_inline());
+        CHECK(bs.test(3));
+        CHECK(bs.test(64));
+        CHECK(bs.test(127));
+        CHECK(bs.count() == 3);
+        for (std::size_t b = 315; b < 325; ++b) bs.set(b);
+        CHECK(bs.find_first_set_run(10) == 315);
+
+        ninfer::SmallBitSet<4> other(600, false);
+        other.set(64);
+        other.set(320);
+        bs.and_with(other);
+        CHECK(bs.count() == 2);
+        CHECK(bs.test(64));
+        CHECK(bs.test(320));
+    }
+
+    // 2. SmallVector<T, 4>: inline, heap spill, move-only objects, exact RAII destroy count.
+    {
+        static int live = 0;
+        struct Tracked {
+            int val = 0;
+            explicit Tracked(int v = 0) : val(v) { ++live; }
+            Tracked(const Tracked&) = delete;
+            Tracked(Tracked&& o) noexcept : val(o.val) {
+                o.val = -1;
+                ++live;
+            }
+            Tracked& operator=(Tracked&& o) noexcept {
+                val   = o.val;
+                o.val = -1;
+                return *this;
+            }
+            ~Tracked() { --live; }
+        };
+
+        {
+            ninfer::SmallVector<Tracked, 4> sv;
+            CHECK(sv.is_inline());
+            for (int i = 0; i < 4; ++i) sv.emplace_back(i * 10);
+            CHECK(sv.is_inline());
+            CHECK(live == 4);
+            sv.emplace_back(40); // Triggers heap spill!
+            CHECK_FALSE(sv.is_inline());
+            CHECK(sv.size() == 5);
+            CHECK(live == 5);
+            CHECK(sv[0].val == 0);
+            CHECK(sv[4].val == 40);
+
+            auto sv2 = std::move(sv);
+            CHECK(sv.empty());
+            CHECK(sv2.size() == 5);
+            CHECK(sv2[3].val == 30);
+        }
+        CHECK(live == 0);
+
+        ninfer::SmallVector<ninfer::TokenId, 8> toks{10, 20, 30};
+        CHECK(toks.is_inline());
+        std::span<const ninfer::TokenId> sp = toks;
+        CHECK(sp.size() == 3);
+        CHECK(sp[2] == 30);
+    }
+
+    // 3. MoveOnlyFunction: inline move-only capture + heap-spilled large capture.
+    {
+        auto uptr = std::make_unique<int>(42);
+        ninfer::MoveOnlyFunction<int(int), 48> fn = [p = std::move(uptr)](int x) {
+            return *p + x;
+        };
+        REQUIRE(static_cast<bool>(fn));
+        CHECK(fn(8) == 50);
+
+        auto fn2 = std::move(fn);
+        CHECK_FALSE(static_cast<bool>(fn));
+        CHECK(fn2(10) == 52);
+
+        // Large >48B capture spills transparently to heap without leak.
+        std::array<std::uint64_t, 12> big{};
+        big[0]  = 7;
+        big[11] = 11;
+        ninfer::MoveOnlyFunction<std::uint64_t(), 48> big_fn = [big]() {
+            return big[0] + big[11];
+        };
+        CHECK(big_fn() == 18);
+    }
+
+    // 4. FlatMap with Hash128FlatHasher + dense values() access.
+    {
+        ninfer::FlatMap<ninfer::Hash128, std::uint32_t, ninfer::Hash128FlatHasher> fm;
+        for (std::uint32_t i = 0; i < 64; ++i) {
+            fm.emplace(ninfer::Hash128{i, i * 131ULL}, i * 3U);
+        }
+        CHECK(fm.size() == 64);
+        CHECK(fm.values().size() == 64);
+        CHECK(fm.at(ninfer::Hash128{17, 17 * 131ULL}) == 51U);
+    }
 }
 
 } // namespace

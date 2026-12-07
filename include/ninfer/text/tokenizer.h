@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/text/byte_span.h"
+#include "ninfer/core/bitset.h"
 #include "ninfer/types.h"
 
 #include <array>
@@ -171,8 +172,8 @@ public:
 
 private:
     std::vector<std::string> decoded_token_bytes_;
-    std::vector<bool> valid_token_ids_;
-    std::vector<bool> special_token_ids_;
+    SmallBitSet<> valid_token_ids_;
+    SmallBitSet<> special_token_ids_;
     BpePipeline pipeline_;
     TokenBytesMap whole_token_ids_;
     BpeMergeTable bpe_merge_rules_;

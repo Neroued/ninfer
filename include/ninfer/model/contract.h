@@ -2,6 +2,7 @@
 
 #include "ninfer/context/schema.h"
 #include "ninfer/context/types.h"
+#include "ninfer/core/small_vector.h"
 #include "ninfer/types.h"
 
 #include <cstdint>
@@ -187,7 +188,7 @@ struct DecisionBatch {
 struct SequenceStepOutput {
     RequestId request_id       = 0;
     context::SequenceId seq_id = 0;
-    std::vector<TokenId> generated_tokens;
+    SmallVector<TokenId, 8> generated_tokens{};
     std::uint32_t proposed_drafts = 0;
     std::uint32_t accepted_drafts = 0;
     bool hit_eos                  = false;

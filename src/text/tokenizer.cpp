@@ -1086,7 +1086,7 @@ Tokenizer::Tokenizer(TokenizerResources resources) try {
     decoded_token_bytes_         = std::move(vocab_metadata.id_to_token);
     valid_token_ids_.resize(decoded_token_bytes_.size());
     for (const int id : vocab_metadata.occupied_ids) {
-        valid_token_ids_.at(static_cast<std::size_t>(id)) = true;
+        valid_token_ids_.set(static_cast<std::size_t>(id));
     }
     added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_,
                                       vocab_metadata.occupied_ids, vocab_metadata.token_to_id);
@@ -1113,13 +1113,13 @@ Tokenizer::Tokenizer(TokenizerResources resources) try {
     if (valid_token_ids_.size() < decoded_token_bytes_.size()) {
         valid_token_ids_.resize(decoded_token_bytes_.size());
     }
-    std::vector<bool> added_token_ids(decoded_token_bytes_.size());
+    SmallBitSet<> added_token_ids(decoded_token_bytes_.size());
     special_token_ids_.resize(decoded_token_bytes_.size());
     for (const AddedToken& token : added_tokens_) {
         const auto index             = static_cast<std::size_t>(token.id);
-        valid_token_ids_.at(index)   = true;
-        added_token_ids.at(index)    = true;
-        special_token_ids_.at(index) = token.special;
+        valid_token_ids_.set(index);
+        added_token_ids.set(index);
+        special_token_ids_.set(index, token.special);
     }
     for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
         if (valid_token_ids_[index] && !added_token_ids[index]) {
@@ -1261,7 +1261,7 @@ DecodedTokenView Tokenizer::decoded_token(int id) const {
     }
     const auto index = static_cast<std::size_t>(id);
     if (index >= decoded_token_bytes_.size() || index >= valid_token_ids_.size() ||
-        !valid_token_ids_.at(index)) {
+        !valid_token_ids_.test(index)) {
         throw std::out_of_range("Tokenizer::decode token id " + std::to_string(id) +
                                 " is outside loaded vocabulary");
     }
@@ -1285,9 +1285,7 @@ bool Tokenizer::is_valid_token(int id) const noexcept {
 }
 
 bool Tokenizer::has_exact_token_domain(std::size_t size) const noexcept {
-    return valid_token_ids_.size() == size &&
-           std::find(valid_token_ids_.begin(), valid_token_ids_.end(), false) ==
-               valid_token_ids_.end();
+    return valid_token_ids_.size() == size && valid_token_ids_.count() == size;
 }
 
 

@@ -1,5 +1,8 @@
 #include "ninfer/engine/engine.h"
 
+#include "ninfer/core/log.h"
+#include "ninfer/hash.h"
+
 #include <algorithm>
 #include <deque>
 #include <stdexcept>
@@ -9,13 +12,92 @@
 namespace ninfer::engine {
 namespace {
 
+constexpr std::size_t kMaxCompletedHistory = 4096;
+
 std::uint32_t ceil_blocks(std::uint32_t tokens, std::uint32_t block_tokens) noexcept {
     if (block_tokens == 0 || tokens == 0) return 0;
     return (tokens + block_tokens - 1U) / block_tokens;
 }
 
-bool is_eos_token(TokenId tok, const model::ModelSpec& spec) noexcept {
-    return std::ranges::find(spec.eos_token_ids, tok) != spec.eos_token_ids.end();
+bool is_eos_token(TokenId tok, const model::ModelSpec& spec,
+                  const model::SamplingConfig& sampling) noexcept {
+    if (sampling.ignore_eos) return false;
+    if (std::ranges::find(spec.eos_token_ids, tok) != spec.eos_token_ids.end()) return true;
+    return std::ranges::find(sampling.stop_token_ids, tok) != sampling.stop_token_ids.end();
+}
+
+std::uint64_t effective_prefix_namespace(std::uint64_t base_ns, std::uint64_t weight_epoch) noexcept {
+    if (weight_epoch == 0) return base_ns;
+    // Mix weight_epoch into prefix namespace so weight refits never hit stale KV blocks.
+    const std::uint64_t mix = (weight_epoch * 0x9e3779b97f4a7c15ULL);
+    return base_ns ^ (mix ^ (mix >> 30U));
+}
+
+void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_domain) noexcept {
+    std::uint32_t domain_verify_width = 1;
+    std::uint32_t domain_max_tokens   = 0;
+    bool any_decode_mode              = false;
+    bool any_prefill_mode             = false;
+    bool any_stochastic               = false;
+    bool any_full_logits              = false;
+
+    for (auto& cmd : env.replica_commands) {
+        if (cmd.mode == model::StepMode::ZeroSource || cmd.mode == model::StepMode::Idle ||
+            cmd.work.empty()) {
+            continue;
+        }
+        std::uint32_t local_tokens = 0;
+        std::uint32_t local_max_k  = 0;
+        for (const auto& w : cmd.work) {
+            if (w.kind == model::SequenceWorkKind::Prefill) {
+                any_prefill_mode = true;
+                local_tokens += w.token_count;
+            } else {
+                any_decode_mode = true;
+                if (w.kind == model::SequenceWorkKind::SpecVerify) {
+                    local_max_k = std::max(local_max_k, w.draft_budget);
+                }
+                local_tokens += 1U;
+            }
+            if (w.sampling.return_logprobs) any_full_logits = true;
+            if (w.sampling.temperature > 0.0f) any_stochastic = true;
+        }
+        if (cmd.mode == model::StepMode::SpeculativeVerify) {
+            cmd.verify_width    = local_max_k + 1U;
+            domain_verify_width = std::max(domain_verify_width, cmd.verify_width);
+            local_tokens        = static_cast<std::uint32_t>(cmd.work.size()) * cmd.verify_width;
+        } else {
+            cmd.verify_width = 1U;
+        }
+        const std::uint32_t rows =
+            (cmd.use_graph && cmd.graph_bucket_rows > 0) ? cmd.graph_bucket_rows : local_tokens;
+        domain_max_tokens = std::max(domain_max_tokens, rows);
+    }
+
+    model::CollectiveGeometry geom;
+    geom.domain_max_tokens = domain_max_tokens;
+    geom.verify_width      = coupled_domain ? domain_verify_width : 1U;
+    geom.mtp_rounds        = geom.verify_width > 1 ? (geom.verify_width - 1U) : 0U;
+    geom.mtp_max_tokens    = geom.mtp_rounds;
+    geom.vocab_slot_cols   = domain_max_tokens;
+    geom.vocab_mode        = any_full_logits
+                                 ? model::VocabMode::FullLogits
+                                 : (any_stochastic ? model::VocabMode::StochasticTopK
+                                                   : model::VocabMode::GreedyTop1);
+
+    env.is_hybrid_step = any_decode_mode && any_prefill_mode;
+    for (auto& cmd : env.replica_commands) {
+        if (coupled_domain) {
+            cmd.verify_width   = domain_verify_width;
+            cmd.collective     = geom;
+            cmd.is_decode_step = any_decode_mode && !any_prefill_mode;
+        } else {
+            cmd.collective               = geom;
+            cmd.collective.verify_width  = cmd.verify_width;
+            cmd.collective.mtp_rounds    = cmd.verify_width > 1 ? (cmd.verify_width - 1U) : 0U;
+            cmd.collective.mtp_max_tokens = cmd.collective.mtp_rounds;
+        }
+    }
 }
 
 } // namespace
@@ -28,33 +110,36 @@ struct EngineCore::Impl {
         context::SequenceId seq_id      = context::kInvalidId;
         std::uint64_t namespace_id      = 0;
         std::uint64_t arrival_ns        = 0;
-        std::vector<TokenId> prompt_tokens;
+        // Single flat token buffer: [0..prompt_len) = prompt, [prompt_len..size) = generated.
+        // Zero per-step all_tokens() copies; O(1) tail access via tokens.back().
+        std::vector<TokenId> tokens;
+        std::uint32_t prompt_len = 0;
         std::vector<context::MultimodalTag> mm_tags;
-        std::vector<TokenId> generated_tokens;
         std::uint32_t max_output_tokens = 0;
-        std::uint32_t computed_tokens   = 0;
-        std::uint32_t published_blocks  = 0;
-        std::uint32_t active_state_slot = 0;
-        std::uint32_t in_flight_count   = 0;
-        std::uint32_t preemption_count  = 0;
-        bool high_priority_recovery     = false;
-        bool cancel_requested           = false;
-        bool imported_from_pd           = false;
-        RequestPhase phase              = RequestPhase::Queued;
-        FinishReason finish_reason      = FinishReason::None;
+        model::SamplingConfig sampling{};
+        std::uint64_t lora_id = 0;
+        // kv_computed_tokens tracks strictly how many prefix tokens have finished GPU KV compute.
+        // Newly sampled tokens live in tokens[] past kv_computed_tokens until the next forward!
+        std::uint32_t kv_computed_tokens = 0;
+        std::uint32_t published_blocks   = 0;
+        std::uint32_t active_state_slot  = 0;
+        std::uint32_t in_flight_count    = 0;
+        std::uint32_t preemption_count   = 0;
+        bool high_priority_recovery      = false;
+        bool cancel_requested            = false;
+        bool imported_from_pd            = false;
+        RequestPhase phase               = RequestPhase::Queued;
+        FinishReason finish_reason       = FinishReason::None;
         std::unique_ptr<text::GrammarSession> grammar;
         AdaptiveSpecState spec_state;
 
         [[nodiscard]] std::uint32_t total_tokens() const noexcept {
-            return static_cast<std::uint32_t>(prompt_tokens.size() + generated_tokens.size());
+            return static_cast<std::uint32_t>(tokens.size());
         }
 
-        [[nodiscard]] std::vector<TokenId> all_tokens() const {
-            std::vector<TokenId> out;
-            out.reserve(prompt_tokens.size() + generated_tokens.size());
-            out.insert(out.end(), prompt_tokens.begin(), prompt_tokens.end());
-            out.insert(out.end(), generated_tokens.begin(), generated_tokens.end());
-            return out;
+        [[nodiscard]] std::uint32_t generated_count() const noexcept {
+            return tokens.size() >= prompt_len ? static_cast<std::uint32_t>(tokens.size() - prompt_len)
+                                               : 0U;
         }
     };
 
@@ -78,11 +163,12 @@ struct EngineCore::Impl {
 
     ServingRole role = ServingRole::Unified;
     std::optional<ServingRole> pending_role;
-    bool paused                  = false;
-    bool coupled_domain          = false;
-    std::uint32_t pp_size        = 1;
-    std::uint32_t block_tokens   = 0;
-    bool has_durable_fixed_state = false;
+    bool paused                      = false;
+    bool coupled_domain              = false;
+    std::uint32_t pp_size            = 1;
+    std::uint32_t block_tokens       = 0;
+    std::uint32_t effective_max_batch = 64;
+    bool has_durable_fixed_state     = false;
 
     model::RequestId next_request_id  = 1;
     model::StepId next_step_id        = 1;
@@ -94,6 +180,11 @@ struct EngineCore::Impl {
     std::vector<ReplicaState> replicas;
     std::unordered_map<std::uint32_t, std::uint32_t> replica_id_to_local;
     std::unordered_map<model::RequestId, RequestRecord> requests;
+
+    // Bounded history of recently finished requests so completed RequestRecords are freed promptly.
+    std::deque<model::RequestId> completed_order;
+    std::unordered_map<model::RequestId, RequestStatusView> completed_history;
+
     std::vector<RequestDeltaEvent> events;
     EngineStats stats{};
 
@@ -115,6 +206,10 @@ struct EngineCore::Impl {
         pp_size         = config.topology.config.pp_size;
         block_tokens    = config.model_spec.context_schema.block_tokens;
         has_durable_fixed_state = config.model_spec.context_schema.has_durable_fixed_state;
+        effective_max_batch     = std::min(config.scheduler.max_batch_size,
+                                       config.model_spec.max_batch_size > 0
+                                           ? config.model_spec.max_batch_size
+                                           : config.scheduler.max_batch_size);
 
         replicas.reserve(dom.replica_ids.size());
         for (std::uint32_t i = 0; i < dom.replica_ids.size(); ++i) {
@@ -129,9 +224,7 @@ struct EngineCore::Impl {
     }
 
     static std::uint32_t resolve_pp_size(const EngineConfig& cfg) noexcept {
-
-        return cfg.topology.domains.empty() ? std::max(1U, cfg.topology.config.pp_size)
-                                            : std::max(1U, cfg.topology.config.pp_size);
+        return std::max(1U, cfg.topology.config.pp_size);
     }
 
     [[nodiscard]] std::uint32_t choose_replica(std::optional<std::uint32_t> target) const {
@@ -169,15 +262,62 @@ struct EngineCore::Impl {
         return f;
     }
 
-    void finish_request(RequestRecord& req, FinishReason reason, model::StepId release_fence_step,
-                        std::string err = {}) {
-        auto& rep = replicas[req.local_replica_idx];
-        remove_active_id(rep, req.id);
-        if (req.seq_id != context::kInvalidId) {
-            rep.store->release_sequence(req.seq_id, current_compute_fence(release_fence_step));
-            req.seq_id = context::kInvalidId;
+    [[nodiscard]] model::StepId safe_fence_for_replica(std::uint32_t replica_id) const noexcept {
+        return std::max(completed_epochs.compute_epoch,
+                        flight_window.highest_in_flight_step(replica_id));
+    }
+
+    [[nodiscard]] RequestStatusView make_status_view(const RequestRecord& r) const noexcept {
+        RequestStatusView view;
+        view.request_id             = r.id;
+        view.replica_id             = r.replica_id;
+        view.phase                  = r.phase;
+        view.finish_reason          = r.finish_reason;
+        view.prompt_tokens          = r.prompt_len;
+        view.computed_tokens        = r.kv_computed_tokens;
+        view.generated_tokens       = r.generated_count();
+        view.preemption_count       = r.preemption_count;
+        view.high_priority_recovery = r.high_priority_recovery;
+        return view;
+    }
+
+    void record_completed_status(const RequestRecord& r) {
+        const RequestStatusView view = make_status_view(r);
+        if (completed_history.emplace(r.id, view).second) {
+            completed_order.push_back(r.id);
+            while (completed_order.size() > kMaxCompletedHistory) {
+                completed_history.erase(completed_order.front());
+                completed_order.pop_front();
+            }
+        } else {
+            completed_history[r.id] = view;
         }
-        if (req.grammar) req.grammar->discard();
+    }
+
+    void finish_request_by_id(model::RequestId req_id, FinishReason reason,
+                              model::StepId release_fence_step, std::string err = {}) {
+        const auto it = requests.find(req_id);
+        if (it == requests.end()) return;
+        auto& req = it->second;
+        auto& rep = replicas[req.local_replica_idx];
+
+        const model::StepId safe_fence =
+            std::max(release_fence_step, safe_fence_for_replica(rep.replica_id));
+
+        remove_active_id(rep, req.id);
+        std::erase(rep.pending_queue, req.id);
+        std::erase(rep.recovery_queue, req.id);
+
+        if (req.seq_id != context::kInvalidId) {
+            const context::SequenceId old_seq = req.seq_id;
+            rep.store->release_sequence(old_seq, current_compute_fence(safe_fence));
+            req.seq_id = context::kInvalidId;
+            backend.on_release_sequence(rep.replica_id, old_seq);
+        }
+        if (req.grammar) {
+            req.grammar->discard();
+            req.grammar.reset();
+        }
 
         req.finish_reason = reason;
         if (reason == FinishReason::Cancelled) {
@@ -194,9 +334,12 @@ struct EngineCore::Impl {
         ev.finish_reason = reason;
         ev.error         = std::move(err);
         events.push_back(std::move(ev));
+
+        record_completed_status(req);
+        // Free heavy RequestRecord immediately once no flights still reference it.
+        if (req.in_flight_count == 0) { requests.erase(it); }
     }
 
-    // Attempts to free Device memory by evicting cold cache entries (excluding protected nodes).
     std::size_t try_evict_cold(ReplicaState& rep, std::size_t target_bytes,
                                std::span<const context::NodeId> excluded_nodes = {}) {
         if (target_bytes == 0) target_bytes = context::kChunkBytes;
@@ -207,12 +350,10 @@ struct EngineCore::Impl {
         return freed;
     }
 
-    // Ensures seq has at least needed_blocks allocated. Returns false if still OOM.
     bool ensure_tail_blocks(ReplicaState& rep, RequestRecord& req, std::uint32_t needed_blocks) {
         if (block_tokens == 0 || req.seq_id == context::kInvalidId) return true;
         while (rep.store->sequence_total_blocks(req.seq_id) < needed_blocks) {
             if (rep.store->allocate_tail_block(req.seq_id).has_value()) continue;
-            // First try evicting cold unpinned cache.
             try_evict_cold(rep, context::kChunkBytes * 2);
             if (rep.store->allocate_tail_block(req.seq_id).has_value()) continue;
             return false;
@@ -220,21 +361,18 @@ struct EngineCore::Impl {
         return true;
     }
 
-    // vLLM v1 style Recompute preemption: pick youngest active victim != protected_id,
-    // immediately release its L3 sequence, and push it to the front of high-priority recovery.
     bool try_preempt_victim(ReplicaState& rep, model::RequestId protected_id) {
         RequestRecord* victim = nullptr;
         for (model::RequestId id : rep.active_ids) {
             if (id == protected_id) continue;
             auto& cand = requests.at(id);
-            if (cand.in_flight_count > 0) continue; // Don't yank while GPU is writing it
+            if (cand.in_flight_count > 0) continue;
             if (!victim) {
                 victim = &cand;
                 continue;
             }
-            // Prefer preempting Prefilling before Decoding; then youngest (largest arrival / id).
-            const bool cand_prefill   = cand.computed_tokens < cand.total_tokens();
-            const bool victim_prefill = victim->computed_tokens < victim->total_tokens();
+            const bool cand_prefill   = cand.kv_computed_tokens < cand.prompt_len;
+            const bool victim_prefill = victim->kv_computed_tokens < victim->prompt_len;
             if (cand_prefill != victim_prefill) {
                 if (cand_prefill) victim = &cand;
             } else if (cand.arrival_ns > victim->arrival_ns ||
@@ -244,42 +382,58 @@ struct EngineCore::Impl {
         }
         if (!victim) return false;
 
-        // If any optimistic step is flying on this replica, mark it for discard.
-        const auto [discard_step, discarded_n] =
-            flight_window.mark_optimistic_discard_for_replica(rep.replica_id);
+        const auto [discard_step, discarded_n] = flight_window.mark_optimistic_discard_for_domain();
         stats.optimistic_rollbacks += discarded_n;
-
         const model::StepId fence_step =
-            discard_step > 0 ? discard_step : completed_epochs.compute_epoch;
+            std::max(discard_step, safe_fence_for_replica(rep.replica_id));
 
-        remove_active_id(rep, victim->id);
+        const model::RequestId victim_id = victim->id;
+        ++stats.preemptions;
+        if (observer) observer->on_preempt(victim_id, rep.replica_id);
+
+        // DecodeOnly cannot recompute prompt KV from scratch -> fail cleanly instead of hanging.
+        if (role == ServingRole::DecodeOnly) {
+            finish_request_by_id(victim_id, FinishReason::Error, fence_step,
+                                 "DecodeOnly KV cache capacity exhausted during preemption");
+            (void)rep.store->advance_completed_epochs(completed_epochs);
+            return true;
+        }
+
+        remove_active_id(rep, victim_id);
         if (victim->seq_id != context::kInvalidId) {
-            rep.store->release_sequence(victim->seq_id, current_compute_fence(fence_step));
+            const context::SequenceId old_seq = victim->seq_id;
+            rep.store->release_sequence(old_seq, current_compute_fence(fence_step));
             victim->seq_id = context::kInvalidId;
+            backend.on_release_sequence(rep.replica_id, old_seq);
         }
         (void)rep.store->advance_completed_epochs(completed_epochs);
 
-        victim->computed_tokens        = 0;
+        // Clear imported_from_pd so recovery properly recomputes prompt+generated prefix KV!
+        victim->imported_from_pd       = false;
+        victim->kv_computed_tokens     = 0;
         victim->published_blocks       = 0;
         victim->active_state_slot      = 0;
         victim->phase                  = RequestPhase::PreemptedRecovery;
         victim->high_priority_recovery = true;
         ++victim->preemption_count;
 
-        rep.recovery_queue.push_front(victim->id);
+        rep.recovery_queue.push_front(victim_id);
         rep.prefill_frozen = true;
-        ++stats.preemptions;
-        if (observer) observer->on_preempt(victim->id, rep.replica_id);
         return true;
     }
 
     void publish_completed_blocks(ReplicaState& rep, RequestRecord& req) {
-        if (block_tokens == 0 || req.seq_id == context::kInvalidId) return;
-        const std::uint32_t full_blocks = req.computed_tokens / block_tokens;
+        if (!config.enable_prefix_cache || block_tokens == 0 || req.seq_id == context::kInvalidId) {
+            return;
+        }
+        // Only publish blocks whose KV cache has ACTUALLY been computed on GPU!
+        const std::uint32_t full_blocks = req.kv_computed_tokens / block_tokens;
         if (full_blocks <= req.published_blocks) return;
 
-        const auto tokens = req.all_tokens();
-        const auto keys   = rep.store->compute_prefix_keys(req.namespace_id, tokens, req.mm_tags);
+        const std::uint64_t ns = effective_prefix_namespace(req.namespace_id, weight_epoch);
+        const std::span<const TokenId> computed_span(
+            req.tokens.data(), std::min<std::size_t>(req.kv_computed_tokens, req.tokens.size()));
+        const auto keys = rep.store->compute_prefix_keys(ns, computed_span, req.mm_tags);
 
         while (req.published_blocks < full_blocks && req.published_blocks < keys.size()) {
             const std::uint32_t b = req.published_blocks;
@@ -298,27 +452,32 @@ struct EngineCore::Impl {
     bool admit_one_from_queue(ReplicaState& rep, std::deque<model::RequestId>& q) {
         while (!q.empty()) {
             const model::RequestId id = q.front();
-            auto& req                 = requests.at(id);
-            if (req.cancel_requested) {
+            auto req_it               = requests.find(id);
+            if (req_it == requests.end()) {
                 q.pop_front();
-                finish_request(req, FinishReason::Cancelled, completed_epochs.compute_epoch);
                 continue;
             }
-            if (rep.active_ids.size() >= config.scheduler.max_batch_size) return false;
+            auto& req = req_it->second;
+            if (req.cancel_requested) {
+                q.pop_front();
+                finish_request_by_id(id, FinishReason::Cancelled,
+                                     safe_fence_for_replica(rep.replica_id));
+                continue;
+            }
+            if (rep.active_ids.size() >= effective_max_batch) return false;
 
-            const bool use_double_slot = (flight_window.mode() == FlightMode::OverlapDepth1) &&
-                                         config.model_spec.decode_overlap_supported;
+            const bool use_double_slot =
+                has_durable_fixed_state && (flight_window.mode() == FlightMode::OverlapDepth1) &&
+                config.model_spec.decode_overlap_supported;
 
-            context::PrefixMatch match{};
-            const auto tokens = req.all_tokens();
-            if (config.enable_prefix_cache && block_tokens > 0 && !tokens.empty()) {
-                const auto keys =
-                    rep.store->compute_prefix_keys(req.namespace_id, tokens, req.mm_tags);
+            const std::uint64_t ns = effective_prefix_namespace(req.namespace_id, weight_epoch);
+            context::PrefixMatch match;
+            if (config.enable_prefix_cache && block_tokens > 0 && !req.tokens.empty()) {
+                const auto keys = rep.store->compute_prefix_keys(ns, req.tokens, req.mm_tags);
                 if (!keys.empty()) {
                     match = rep.store->match_prefix(keys, /*allow_host_hit=*/true);
-                    // Ensure at least 1 token remains for forward logits unless imported_from_pd.
                     if (!req.imported_from_pd &&
-                        match.matched_blocks * block_tokens >= tokens.size() &&
+                        match.matched_blocks * block_tokens >= req.tokens.size() &&
                         match.matched_blocks > 0) {
                         --match.matched_blocks;
                         match.node_ids.resize(match.matched_blocks);
@@ -334,18 +493,15 @@ struct EngineCore::Impl {
             const context::SequenceId seq_id = rep.store->create_sequence(use_double_slot);
             auto attach = rep.store->attach_prefix(seq_id, match, config.enable_warm_hint);
             if (!attach.has_value()) {
-                // First reclaim cold cache WITHOUT evicting the matched prefix/checkpoint nodes!
                 (void)try_evict_cold(rep, context::kChunkBytes * 2, match.node_ids);
                 attach = rep.store->attach_prefix(seq_id, match, config.enable_warm_hint);
                 if (!attach.has_value() && !match.node_ids.empty()) {
-                    // Fallback: unexcluded reclaim + re-match prefix cleanly.
                     (void)try_evict_cold(rep, context::kChunkBytes * 2);
-                    const auto keys =
-                        rep.store->compute_prefix_keys(req.namespace_id, tokens, req.mm_tags);
+                    const auto keys = rep.store->compute_prefix_keys(ns, req.tokens, req.mm_tags);
                     match = keys.empty() ? context::PrefixMatch{}
                                          : rep.store->match_prefix(keys, /*allow_host_hit=*/true);
                     if (!req.imported_from_pd &&
-                        match.matched_blocks * block_tokens >= tokens.size() &&
+                        match.matched_blocks * block_tokens >= req.tokens.size() &&
                         match.matched_blocks > 0) {
                         --match.matched_blocks;
                         match.node_ids.resize(match.matched_blocks);
@@ -364,9 +520,6 @@ struct EngineCore::Impl {
                 return false;
             }
 
-            // Note: if any matched blocks live only on Host tier, promote synchronously in pure
-            // CPU engine simulation (real GPU backends handle Host->Device async via
-            // BackgroundPlane).
             for (context::NodeId nid : attach->blocks_needing_promote) {
                 auto plan =
                     rep.store->begin_promote_to_device(nid, context::MigrationTarget::PagedBlock);
@@ -378,31 +531,37 @@ struct EngineCore::Impl {
             req.active_state_slot = 0;
             req.published_blocks  = match.matched_blocks;
             if (req.imported_from_pd) {
-                req.computed_tokens = req.total_tokens();
-                req.phase           = RequestPhase::Decoding;
+                req.kv_computed_tokens = req.prompt_len;
+                req.phase              = RequestPhase::Decoding;
             } else {
-                req.computed_tokens = match.matched_blocks * block_tokens;
-                req.phase = (req.computed_tokens < req.total_tokens()) ? RequestPhase::Prefilling
-                                                                       : RequestPhase::Decoding;
+                req.kv_computed_tokens = match.matched_blocks * block_tokens;
+                req.phase = (req.kv_computed_tokens < req.total_tokens()) ? RequestPhase::Prefilling
+                                                                          : RequestPhase::Decoding;
             }
 
-            // Pre-allocate first tail block if needed; if OOM on admission, cleanly roll back.
-            const std::uint32_t init_needed =
-                ceil_blocks(std::min<std::uint32_t>(
-                                req.total_tokens(),
-                                req.computed_tokens + config.scheduler.max_prefill_tokens_per_step),
-                            block_tokens);
+            const std::uint32_t init_needed = ceil_blocks(
+                std::min<std::uint32_t>(
+                    req.total_tokens(),
+                    req.kv_computed_tokens + config.scheduler.max_prefill_tokens_per_step),
+                block_tokens);
             if (!ensure_tail_blocks(rep, req, init_needed)) {
                 rep.store->release_sequence(seq_id,
                                             current_compute_fence(completed_epochs.compute_epoch));
-                req.seq_id           = context::kInvalidId;
-                req.computed_tokens  = 0;
-                req.published_blocks = 0;
-                q.push_front(req.id);
+                req.seq_id             = context::kInvalidId;
+                req.kv_computed_tokens = 0;
+                req.published_blocks   = 0;
+                // If zero active requests and nothing in flight, this single request exceeds capacity!
+                if (rep.active_ids.empty() && flight_window.empty()) {
+                    finish_request_by_id(id, FinishReason::Error,
+                                         safe_fence_for_replica(rep.replica_id),
+                                         "Request exceeds available KV cache capacity");
+                    continue;
+                }
+                q.push_front(id);
                 return false;
             }
 
-            rep.active_ids.push_back(req.id);
+            rep.active_ids.push_back(id);
             return true;
         }
         return false;
@@ -411,7 +570,6 @@ struct EngineCore::Impl {
     void admit_requests() {
         if (paused || pending_role.has_value()) return;
         for (auto& rep : replicas) {
-            // Re-enable new prefill admission once recovery queue drains and Device has room.
             if (rep.prefill_frozen && rep.recovery_queue.empty()) {
                 const auto cap            = rep.store->capacity();
                 const std::size_t min_buf = std::max<std::size_t>(
@@ -422,18 +580,15 @@ struct EngineCore::Impl {
                 }
             }
 
-            // Always admit preempted victims FIRST (even while new prefill is frozen).
             while (admit_one_from_queue(rep, rep.recovery_queue)) {}
 
             if (rep.prefill_frozen) continue;
 
             if (role == ServingRole::DecodeOnly) {
-                // Only admit imported_from_pd requests in DecodeOnly mode.
-                if (!rep.pending_queue.empty() &&
-                    requests.at(rep.pending_queue.front()).imported_from_pd) {
-                    while (!rep.pending_queue.empty() &&
-                           requests.at(rep.pending_queue.front()).imported_from_pd &&
-                           admit_one_from_queue(rep, rep.pending_queue)) {}
+                while (!rep.pending_queue.empty()) {
+                    const auto it = requests.find(rep.pending_queue.front());
+                    if (it == requests.end() || !it->second.imported_from_pd) break;
+                    if (!admit_one_from_queue(rep, rep.pending_queue)) break;
                 }
                 continue;
             }
@@ -443,7 +598,8 @@ struct EngineCore::Impl {
 
     bool poll_and_process_outcomes(std::uint64_t now_ns) {
         bool progressed = false;
-        // Pump two-phase async CPU decisions (e.g., speculative draft proposal masks).
+
+        // 1a. Pump two-phase async CPU decisions (speculative draft masks & split head sampling).
         for (auto& needed : backend.poll_decisions(now_ns)) {
             progressed = true;
             model::DecisionBatch batch;
@@ -451,45 +607,67 @@ struct EngineCore::Impl {
             batch.flight_slot = needed.flight_slot;
             batch.replica_id  = needed.replica_id;
             batch.stage       = needed.stage;
-            batch.inputs.reserve(needed.requests.size());
-            for (const auto& dreq : needed.requests) {
-                model::SequenceDecisionInput in;
+            batch.inputs.resize(needed.requests.size());
+
+            std::vector<text::GrammarBatchItem> batch_items;
+            std::vector<std::size_t> item_indices;
+            batch_items.reserve(needed.requests.size());
+            item_indices.reserve(needed.requests.size());
+
+            for (std::size_t i = 0; i < needed.requests.size(); ++i) {
+                const auto& dreq = needed.requests[i];
+                auto& in         = batch.inputs[i];
                 in.request_id      = dreq.request_id;
                 in.seq_id          = dreq.seq_id;
                 in.approved_drafts = dreq.proposed_drafts;
-                const auto rit     = requests.find(dreq.request_id);
+
+                const auto rit = requests.find(dreq.request_id);
                 if (rit != requests.end() && rit->second.grammar) {
                     auto& gs              = *rit->second.grammar;
                     const std::size_t pos = in.approved_drafts.size() + 1;
-                    in.grammar_mask.resize(pos * gs.mask_words());
-                    const auto res = gs.fill_masks_ex(in.approved_drafts, in.grammar_mask);
-                    in.mask_active = res.active_mask != 0;
-                    in.dead_end    = res.dead_mask != 0;
+                    in.grammar_mask.assign(pos * gs.mask_words(), 0U);
+                    text::GrammarBatchItem gi;
+                    gi.session = &gs;
+                    gi.drafts  = in.approved_drafts;
+                    gi.words   = in.grammar_mask;
+                    batch_items.push_back(gi);
+                    item_indices.push_back(i);
                 }
-                batch.inputs.push_back(std::move(in));
+            }
+
+            if (!batch_items.empty()) {
+                const auto results = text::fill_grammar_masks_batch(batch_items);
+                for (std::size_t k = 0; k < results.size(); ++k) {
+                    auto& in       = batch.inputs[item_indices[k]];
+                    in.mask_active = results[k].active_mask != 0;
+                    in.dead_end    = results[k].dead_mask != 0;
+                    if (!in.mask_active && !in.dead_end) in.grammar_mask.clear();
+                }
             }
             backend.submit_decisions(batch);
         }
 
+        // 1b. Poll completed replica outcomes from ExecutionBackend.
         auto outcomes = backend.poll_outcomes(now_ns);
         if (outcomes.empty()) return progressed;
 
         for (auto& outcome : outcomes) {
             if (observer) observer->on_step_completed(outcome);
 
-            completed_epochs.compute_epoch =
-                std::max(completed_epochs.compute_epoch, outcome.completed_epochs.compute_epoch);
-            completed_epochs.pipeline_epoch =
-                std::max(completed_epochs.pipeline_epoch, outcome.completed_epochs.pipeline_epoch);
-            completed_epochs.transfer_epoch =
-                std::max(completed_epochs.transfer_epoch, outcome.completed_epochs.transfer_epoch);
+            if (outcome.device_retired) {
+                completed_epochs.compute_epoch =
+                    std::max(completed_epochs.compute_epoch, outcome.completed_epochs.compute_epoch);
+                completed_epochs.pipeline_epoch = std::max(
+                    completed_epochs.pipeline_epoch, outcome.completed_epochs.pipeline_epoch);
+                completed_epochs.transfer_epoch = std::max(
+                    completed_epochs.transfer_epoch, outcome.completed_epochs.transfer_epoch);
+            }
 
             auto finished_flight = flight_window.record_outcome(std::move(outcome));
             if (!finished_flight.has_value()) continue;
 
             ++stats.steps_completed;
 
-            // Advance epochs on every replica store before processing completions.
             for (auto& rep : replicas) {
                 (void)rep.store->advance_completed_epochs(completed_epochs);
             }
@@ -505,42 +683,57 @@ struct EngineCore::Impl {
     }
 
     void handle_discarded_flight(const InFlightStep& flight) {
-        // Discarded optimistic step k+1:
-        // - Ignore all generated tokens;
-        // - Restore active_state_slot back to pristine step k slot;
-        // - Truncate any unpublished tail blocks allocated optimistically;
-        // - Decrement in_flight_count.
         for (const auto& cmd : flight.envelope.replica_commands) {
             const auto local_it = replica_id_to_local.find(cmd.replica_id);
             if (local_it == replica_id_to_local.end()) continue;
             auto& rep = replicas[local_it->second];
 
+            std::vector<model::RequestId> deferred_erase;
             for (const auto& w : cmd.work) {
                 auto req_it = requests.find(w.request_id);
                 if (req_it == requests.end()) continue;
                 auto& req = req_it->second;
                 if (req.in_flight_count > 0) --req.in_flight_count;
 
+                if (req.phase == RequestPhase::Completed || req.phase == RequestPhase::Cancelled ||
+                    req.phase == RequestPhase::Failed) {
+                    if (req.in_flight_count == 0) deferred_erase.push_back(req.id);
+                    continue;
+                }
+
                 if (req.seq_id != context::kInvalidId) {
-                    rep.store->swap_active_state_slot(req.seq_id);
-                    req.active_state_slot ^= 1U;
+                    if (has_durable_fixed_state) {
+                        rep.store->swap_active_state_slot(req.seq_id);
+                        req.active_state_slot ^= 1U;
+                    }
                     const std::uint32_t keep_blocks = ceil_blocks(req.total_tokens(), block_tokens);
                     (void)rep.store->truncate_sequence(
                         req.seq_id, keep_blocks,
-                        current_compute_fence(completed_epochs.compute_epoch));
+                        current_compute_fence(safe_fence_for_replica(rep.replica_id)));
                 }
             }
+            for (model::RequestId id : deferred_erase) requests.erase(id);
             (void)rep.store->advance_completed_epochs(completed_epochs);
         }
     }
 
     void handle_committed_flight(const InFlightStep& flight) {
+        struct PendingFinish {
+            model::RequestId id = 0;
+            FinishReason reason = FinishReason::None;
+            std::string error;
+        };
+
+        // Pass 1: Process ALL replica outcomes across the domain BEFORE deciding whether
+        // to promote or discard an optimistic step k+1 (prevents multi-DP premature promote UAF!).
+        bool domain_batch_invalidated = false;
+        std::vector<PendingFinish> pending_finishes;
+
         for (const auto& out : flight.collected_outcomes) {
             const auto local_it = replica_id_to_local.find(out.replica_id);
             if (local_it == replica_id_to_local.end()) continue;
             auto& rep = replicas[local_it->second];
 
-            // Match command for this replica.
             const model::StepCommand* cmd_ptr = nullptr;
             for (const auto& c : flight.envelope.replica_commands) {
                 if (c.replica_id == out.replica_id) {
@@ -550,16 +743,11 @@ struct EngineCore::Impl {
             }
             if (!cmd_ptr) continue;
 
-            // Index outputs by request_id.
             std::unordered_map<model::RequestId, const model::SequenceStepOutput*> out_map;
             out_map.reserve(out.outputs.size());
             for (const auto& so : out.outputs) out_map[so.request_id] = &so;
 
-            bool batch_invalidated = !out.ok();
-            std::vector<model::RequestId> to_finish_eos;
-            std::vector<model::RequestId> to_finish_len;
-            std::vector<model::RequestId> to_finish_cancel;
-            std::vector<model::RequestId> to_finish_prefill_export;
+            if (!out.ok()) domain_batch_invalidated = true;
 
             for (const auto& w : cmd_ptr->work) {
                 auto req_it = requests.find(w.request_id);
@@ -568,70 +756,84 @@ struct EngineCore::Impl {
                 if (req.in_flight_count > 0) --req.in_flight_count;
 
                 if (!out.ok()) {
-                    finish_request(req, FinishReason::Error, last_submitted_step, out.error);
+                    pending_finishes.push_back({req.id, FinishReason::Error, out.error});
                     continue;
                 }
 
                 if (req.cancel_requested) {
-                    batch_invalidated = true;
-                    to_finish_cancel.push_back(req.id);
+                    domain_batch_invalidated = true;
+                    pending_finishes.push_back({req.id, FinishReason::Cancelled, {}});
                     continue;
                 }
 
                 const auto so_it = out_map.find(w.request_id);
-                if (cmd_ptr->mode == model::StepMode::Prefill) {
-                    req.computed_tokens =
-                        std::min(req.total_tokens(), req.computed_tokens + w.token_count);
+
+                // Branch strictly on per-sequence SequenceWorkKind (supports MixedPacked!).
+                if (w.kind == model::SequenceWorkKind::Prefill) {
+                    const std::uint32_t target_prefill_end =
+                        std::min<std::uint32_t>(req.total_tokens(), w.token_offset + w.token_count);
+                    req.kv_computed_tokens =
+                        std::max(req.kv_computed_tokens, target_prefill_end);
                     publish_completed_blocks(rep, req);
 
-                    if (req.computed_tokens == req.total_tokens()) {
-                        // Prefill complete!
+                    if (req.kv_computed_tokens >= req.total_tokens()) {
                         req.high_priority_recovery = false;
                         if (role == ServingRole::PrefillOnly) {
-                            // PrefillOnly finishes after prompt KV is computed and emitted.
+                            bool hit_eos = false;
                             if (so_it != out_map.end() &&
                                 !so_it->second->generated_tokens.empty()) {
                                 const TokenId first_tok = so_it->second->generated_tokens.front();
+                                hit_eos = so_it->second->hit_eos ||
+                                          is_eos_token(first_tok, config.model_spec, req.sampling);
                                 if (req.grammar) {
                                     req.grammar->accept(first_tok);
                                     req.grammar->confirm();
                                 }
-                                req.generated_tokens.push_back(first_tok);
-                                RequestDeltaEvent ev;
-                                ev.request_id = req.id;
-                                ev.new_tokens.push_back(first_tok);
-                                events.push_back(std::move(ev));
+                                if (!hit_eos) {
+                                    req.tokens.push_back(first_tok);
+                                    RequestDeltaEvent ev;
+                                    ev.request_id = req.id;
+                                    ev.new_tokens.push_back(first_tok);
+                                    events.push_back(std::move(ev));
+                                }
                             }
-                            to_finish_prefill_export.push_back(req.id);
+                            domain_batch_invalidated = true;
+                            pending_finishes.push_back(
+                                {req.id, hit_eos ? FinishReason::Eos : FinishReason::PrefillExported,
+                                 {}});
                         } else {
-                            // Transition to Decoding; emit first sampled token if backend returned
-                            // one.
                             req.phase = RequestPhase::Decoding;
                             if (so_it != out_map.end() &&
                                 !so_it->second->generated_tokens.empty()) {
                                 const TokenId tok = so_it->second->generated_tokens.front();
                                 const bool hit_eos =
-                                    so_it->second->hit_eos || is_eos_token(tok, config.model_spec);
+                                    so_it->second->hit_eos ||
+                                    is_eos_token(tok, config.model_spec, req.sampling);
                                 if (req.grammar) {
                                     req.grammar->accept(tok);
                                     req.grammar->confirm();
                                 }
                                 if (!hit_eos) {
-                                    req.generated_tokens.push_back(tok);
-                                    ++req.computed_tokens;
-                                    publish_completed_blocks(rep, req);
+                                    req.tokens.push_back(tok);
+                                    // Do NOT increment kv_computed_tokens: tok's KV is computed in Decode!
                                 }
                                 RequestDeltaEvent ev;
                                 ev.request_id = req.id;
                                 if (!hit_eos) ev.new_tokens.push_back(tok);
-                                events.push_back(std::move(ev));
+                                if (!ev.new_tokens.empty()) events.push_back(std::move(ev));
 
                                 const bool grammar_done =
                                     req.grammar && req.grammar->observation().terminated;
+                                const bool hit_ctx =
+                                    config.model_spec.max_context_tokens > 0 &&
+                                    req.total_tokens() >= config.model_spec.max_context_tokens;
                                 if (hit_eos || grammar_done) {
-                                    to_finish_eos.push_back(req.id);
-                                } else if (req.generated_tokens.size() >= req.max_output_tokens) {
-                                    to_finish_len.push_back(req.id);
+                                    domain_batch_invalidated = true;
+                                    pending_finishes.push_back({req.id, FinishReason::Eos, {}});
+                                } else if (req.generated_count() >= req.max_output_tokens ||
+                                           hit_ctx) {
+                                    domain_batch_invalidated = true;
+                                    pending_finishes.push_back({req.id, FinishReason::Length, {}});
                                 }
                             }
                         }
@@ -639,23 +841,34 @@ struct EngineCore::Impl {
                     continue;
                 }
 
-                // Decode or SpeculativeVerify completion.
+                // Decode or SpecVerify completion.
                 if (so_it == out_map.end()) continue;
                 const auto& so = *so_it->second;
 
-                if (cmd_ptr->mode == model::StepMode::SpeculativeVerify) {
+                const bool had_uncomputed_tail = (req.total_tokens() > req.kv_computed_tokens);
+                if (w.kind == model::SequenceWorkKind::SpecVerify) {
                     stats.speculative_drafts_proposed += so.proposed_drafts;
                     stats.speculative_drafts_accepted += so.accepted_drafts;
                     req.spec_state.observe(so.proposed_drafts, so.accepted_drafts,
                                            config.scheduler.speculative);
                 }
 
+                // Tokens whose KV was ACTUALLY written on GPU by this forward pass:
+                // - If an uncomputed tail token was fed in, its KV is now computed (+1).
+                // - For SpecVerify, all accepted draft tokens ALSO had their KV computed in target pass!
+                const std::uint32_t newly_kv_computed =
+                    (had_uncomputed_tail ? 1U : 0U) +
+                    (w.kind == model::SequenceWorkKind::SpecVerify ? so.accepted_drafts : 0U);
+                req.kv_computed_tokens =
+                    std::min<std::uint32_t>(req.kv_computed_tokens + newly_kv_computed,
+                                            req.total_tokens() + so.accepted_drafts);
+
                 std::vector<TokenId> committed_tokens;
                 bool hit_eos = so.hit_eos;
                 bool hit_len = false;
 
                 for (TokenId tok : so.generated_tokens) {
-                    const bool tok_is_eos = is_eos_token(tok, config.model_spec);
+                    const bool tok_is_eos = is_eos_token(tok, config.model_spec, req.sampling);
                     if (req.grammar) {
                         req.grammar->accept(tok);
                         req.grammar->confirm();
@@ -664,30 +877,31 @@ struct EngineCore::Impl {
                         hit_eos = true;
                         break;
                     }
-                    req.generated_tokens.push_back(tok);
+                    req.tokens.push_back(tok);
                     committed_tokens.push_back(tok);
-                    ++req.computed_tokens;
 
                     if (req.grammar && req.grammar->observation().terminated) {
                         hit_eos = true;
                         break;
                     }
-                    if (req.generated_tokens.size() >= req.max_output_tokens) {
+                    const bool hit_ctx =
+                        config.model_spec.max_context_tokens > 0 &&
+                        req.total_tokens() >= config.model_spec.max_context_tokens;
+                    if (req.generated_count() >= req.max_output_tokens || hit_ctx) {
                         hit_len = true;
                         break;
                     }
                 }
 
+                // Publish ONLY blocks strictly covered by kv_computed_tokens (zero off-by-one!).
                 publish_completed_blocks(rep, req);
 
-                // Speculative rollback: truncate any pre-allocated excess tail blocks beyond
-                // actual committed tokens!
-                if (cmd_ptr->mode == model::StepMode::SpeculativeVerify &&
+                if (w.kind == model::SequenceWorkKind::SpecVerify &&
                     req.seq_id != context::kInvalidId && block_tokens > 0) {
                     const std::uint32_t keep_blocks = ceil_blocks(req.total_tokens(), block_tokens);
                     (void)rep.store->truncate_sequence(
                         req.seq_id, keep_blocks,
-                        current_compute_fence(completed_epochs.compute_epoch));
+                        current_compute_fence(safe_fence_for_replica(rep.replica_id)));
                 }
 
                 if (!committed_tokens.empty()) {
@@ -698,41 +912,33 @@ struct EngineCore::Impl {
                 }
 
                 if (hit_eos) {
-                    batch_invalidated = true;
-                    to_finish_eos.push_back(req.id);
+                    domain_batch_invalidated = true;
+                    pending_finishes.push_back({req.id, FinishReason::Eos, {}});
                 } else if (hit_len) {
-                    batch_invalidated = true;
-                    to_finish_len.push_back(req.id);
+                    domain_batch_invalidated = true;
+                    pending_finishes.push_back({req.id, FinishReason::Length, {}});
                 }
             }
+        }
 
-            // If Overlap Depth=1 had an optimistic step k+1 flying on this replica:
-            // - If batch changed (EOS/length/cancel/error), mark step k+1 for discard and fence
-            //   released sequences on step k+1's completion epoch!
-            // - Otherwise promote step k+1 to authoritative so steady-state Overlap continues!
-            model::StepId release_fence_step = completed_epochs.compute_epoch;
-            if (batch_invalidated) {
-                const auto [discard_step, count] =
-                    flight_window.mark_optimistic_discard_for_replica(rep.replica_id);
-                stats.optimistic_rollbacks += count;
-                if (discard_step > 0) release_fence_step = discard_step;
-            } else {
-                flight_window.promote_oldest_optimistic(rep.replica_id);
-            }
+        // Pass 2: Domain-wide decision for any optimistic step k+1 in flight.
+        model::StepId domain_discard_step = 0;
+        if (domain_batch_invalidated) {
+            const auto [dstep, count] = flight_window.mark_optimistic_discard_for_domain();
+            stats.optimistic_rollbacks += count;
+            domain_discard_step = dstep;
+        } else {
+            flight_window.promote_oldest_optimistic_domain();
+        }
 
-            for (model::RequestId id : to_finish_cancel) {
-                finish_request(requests.at(id), FinishReason::Cancelled, release_fence_step);
-            }
-            for (model::RequestId id : to_finish_eos) {
-                finish_request(requests.at(id), FinishReason::Eos, release_fence_step);
-            }
-            for (model::RequestId id : to_finish_len) {
-                finish_request(requests.at(id), FinishReason::Length, release_fence_step);
-            }
-            for (model::RequestId id : to_finish_prefill_export) {
-                finish_request(requests.at(id), FinishReason::PrefillExported, release_fence_step);
-            }
+        // Pass 3: Execute finishes using max(completed_epoch, domain_discard_step, highest_in_flight).
+        for (auto& pf : pending_finishes) {
+            finish_request_by_id(pf.id, pf.reason,
+                                 std::max(completed_epochs.compute_epoch, domain_discard_step),
+                                 std::move(pf.error));
+        }
 
+        for (auto& rep : replicas) {
             (void)rep.store->advance_completed_epochs(completed_epochs);
         }
     }
@@ -749,122 +955,38 @@ struct EngineCore::Impl {
         if (observer) observer->on_role_switched(old_role, role);
     }
 
-    bool try_submit_next_step(std::uint64_t now_ns) {
-        if (paused || !flight_window.has_free_slot()) return false;
+    bool prepare_and_launch_envelope(model::CollectiveEnvelope env, bool is_overlap_second,
+                                     std::uint64_t now_ns) {
+        std::vector<model::RequestId> dead_end_ids;
+        std::vector<model::RequestId> oom_fail_ids;
 
-        const bool is_overlap_second = (flight_window.mode() == FlightMode::OverlapDepth1) &&
-                                       (flight_window.in_flight_count() == 1);
+        // Collect all grammar mask jobs across the entire domain to run in ONE batched call!
+        struct GrammarJobRef {
+            std::size_t cmd_idx  = 0;
+            std::size_t work_idx = 0;
+            model::RequestId req_id = 0;
+        };
 
-        // When launching the optimistic second slot of Overlap Depth=1, only overlap if the
-        // currently flying step is a pure non-grammar Decode step without pending discard.
-        if (is_overlap_second) {
-            const auto& first = flight_window.active_flights().front();
-            if (first.discard_on_complete) return false;
-            for (const auto& cmd : first.envelope.replica_commands) {
-                if (cmd.mode != model::StepMode::Decode &&
-                    cmd.mode != model::StepMode::ZeroSource) {
-                    return false;
-                }
-                if (cmd.split_head_decision) return false;
-            }
-        }
-
-        // Build per-replica offers.
-        std::vector<ReplicaOffer> offers;
-        offers.reserve(replicas.size());
-
-        const std::uint32_t free_slots = flight_window.free_slots();
-        for (auto& rep : replicas) {
-            std::vector<SchedulableSeq> candidates;
-            candidates.reserve(rep.active_ids.size());
-
-            for (model::RequestId id : rep.active_ids) {
-                const auto& req = requests.at(id);
-                if (req.cancel_requested) continue;
-                if (is_overlap_second) {
-                    // Overlap Depth=1 step k+1 runs the SAME decode batch already in flight (1
-                    // flight).
-                    if (req.in_flight_count != 1 || req.computed_tokens < req.total_tokens()) {
-                        continue;
-                    }
-                } else {
-                    // Normal / Speculative / PP micro-batch: do not double-schedule a sequence
-                    // already in flight.
-                    if (req.in_flight_count > 0) continue;
-                }
-
-                SchedulableSeq s;
-                s.request_id             = req.id;
-                s.seq_id                 = req.seq_id;
-                s.arrival_ns             = req.arrival_ns;
-                s.computed_tokens        = req.computed_tokens + (is_overlap_second ? 1U : 0U);
-                s.total_tokens           = req.total_tokens() + (is_overlap_second ? 1U : 0U);
-                s.max_output_tokens      = req.max_output_tokens;
-                s.generated_tokens       = static_cast<std::uint32_t>(req.generated_tokens.size());
-                s.active_state_slot      = req.active_state_slot;
-                s.draft_budget           = req.spec_state.current_budget;
-                s.high_priority_recovery = req.high_priority_recovery;
-                s.has_grammar            = (req.grammar != nullptr);
-                candidates.push_back(s);
-            }
-
-            const bool freeze_for_overlap = is_overlap_second;
-            offers.push_back(scheduler.build_offer(rep.replica_id, free_slots, role,
-                                                   freeze_for_overlap, candidates,
-                                                   config.model_spec, now_ns));
-        }
-
-        const model::StepId step_id     = next_step_id;
-        const std::uint32_t flight_slot = flight_window.allocate_slot();
-        auto env_opt =
-            domain_planner.plan_step(step_id, flight_slot, offers, config.model_spec,
-                                     config.scheduler, eplb_epoch, weight_epoch, coupled_domain);
-        if (!env_opt.has_value()) return false;
-
-        auto& env = *env_opt;
-
-        // In PipelineMicroBatch (pp_size > 1), cap per-microbatch sequence count so multiple
-        // micro-batches can simultaneously fill up to P+2 flights.
-        if (flight_window.mode() == FlightMode::PipelineMicroBatch) {
-            for (auto& cmd : env.replica_commands) {
-                if (cmd.work.size() > 1) {
-                    const auto slices =
-                        FlightWindow::split_micro_batches(cmd.work, flight_window.max_flights());
-                    if (!slices.empty()) cmd.work = slices.front();
-                }
-            }
-        }
-
-        // Prepare each replica command:
-        // 1) Stage 1 Proposal + Stage 2 GrammarSession masks (for SpeculativeVerify & constrained
-        // Decode) 2) Ensure L3 tail blocks exist, triggering Recompute preemption on OOM! 3) Swap
-        // active_state_slot for Overlap Depth=1 optimistic step k+1.
-        for (auto& cmd : env.replica_commands) {
+        for (std::size_t ci = 0; ci < env.replica_commands.size(); ++ci) {
+            auto& cmd = env.replica_commands[ci];
             if (cmd.mode == model::StepMode::ZeroSource || cmd.mode == model::StepMode::Idle) {
                 continue;
             }
             auto& rep = replicas[replica_id_to_local.at(cmd.replica_id)];
 
-            // Speculative drafts are proposed asynchronously by the backend via
-            // poll_decisions(DraftProposal) / submit_decisions(); reserve up to draft_budget here.
-            if (cmd.mode == model::StepMode::SpeculativeVerify) {
-                std::uint32_t max_k = 0;
-                for (const auto& w : cmd.work) {
-                    max_k = std::max<std::uint32_t>(max_k, w.draft_budget);
-                }
-                cmd.verify_width = max_k + 1;
-            }
-
-            // Stage 2: Allocate tail blocks (with Recompute preemption on OOM!) + compute masks.
             for (auto it = cmd.work.begin(); it != cmd.work.end();) {
-                auto& req                    = requests.at(it->request_id);
+                auto& req = requests.at(it->request_id);
+                it->sampling = req.sampling;
+                it->sampling.sampling_position = req.generated_count();
+                it->lora_id  = req.lora_id;
+
                 std::uint32_t horizon_tokens = req.total_tokens();
-                if (cmd.mode == model::StepMode::Prefill) {
-                    horizon_tokens = req.computed_tokens + it->token_count;
-                } else if (cmd.mode == model::StepMode::SpeculativeVerify) {
+                if (it->kind == model::SequenceWorkKind::Prefill) {
+                    horizon_tokens = std::max(req.total_tokens(),
+                                              it->token_offset + it->token_count);
+                } else if (it->kind == model::SequenceWorkKind::SpecVerify) {
                     horizon_tokens = req.total_tokens() + it->draft_budget + 1U;
                 } else {
-                    // Decode (if optimistic step k+1, reserve +2 ahead of committed total_tokens).
                     horizon_tokens = req.total_tokens() + (is_overlap_second ? 2U : 1U);
                 }
 
@@ -876,41 +998,117 @@ struct EngineCore::Impl {
                 }
 
                 if (!alloc_ok) {
-                    // Even after preempting every possible victim, cannot fit this tick (likely
-                    // waiting for in-flight retirement fence to release blocks). Drop from this
-                    // step and retry next tick!
+                    // Single-request OOM with nothing in flight -> fail cleanly instead of hanging!
+                    if (rep.active_ids.size() <= 1 && flight_window.empty()) {
+                        oom_fail_ids.push_back(req.id);
+                    }
                     it = cmd.work.erase(it);
                     continue;
                 }
 
-                // Populate input_tokens for backend.
-                if (cmd.mode == model::StepMode::Prefill) {
-                    const auto all            = req.all_tokens();
-                    const std::uint32_t begin = std::min<std::uint32_t>(
-                        it->token_offset, static_cast<std::uint32_t>(all.size()));
-                    const std::uint32_t end = std::min<std::uint32_t>(
-                        begin + it->token_count, static_cast<std::uint32_t>(all.size()));
-                    it->input_tokens.assign(all.begin() + begin, all.begin() + end);
+                // Populate input_tokens strictly based on SequenceWorkKind (zero all_tokens() copy!).
+                if (it->kind == model::SequenceWorkKind::Prefill) {
+                    const std::uint32_t begin =
+                        std::min<std::uint32_t>(it->token_offset, req.total_tokens());
+                    const std::uint32_t end =
+                        std::min<std::uint32_t>(begin + it->token_count, req.total_tokens());
+                    it->input_tokens.assign(req.tokens.begin() + begin, req.tokens.begin() + end);
+                    it->use_gpu_prev_token = false;
+                } else if (is_overlap_second) {
+                    // Overlap Depth=1 step k+1 consumes step k's GPU-resident sampled token!
+                    it->input_tokens.clear();
+                    it->use_gpu_prev_token = true;
                 } else {
-                    const auto all = req.all_tokens();
-                    if (!all.empty()) it->input_tokens = {all.back()};
+                    it->use_gpu_prev_token = false;
+                    if (!req.tokens.empty()) it->input_tokens = {req.tokens.back()};
                 }
 
-                // Compute exact XGrammar bitmasks (1 mask for Decode, K+1 masks for Speculative).
-                if (req.grammar != nullptr && cmd.mode != model::StepMode::Prefill) {
-                    const std::size_t positions = it->draft_tokens.size() + 1;
-                    it->grammar_mask.assign(positions * req.grammar->mask_words(), 0U);
-                    (void)req.grammar->masks(it->draft_tokens, it->grammar_mask);
-                    it->has_grammar_mask = true;
-                }
                 ++it;
             }
 
-            // If preemption pruned all work from a non-ZeroSource command, convert to ZeroSource.
             if (cmd.work.empty()) { cmd.mode = model::StepMode::ZeroSource; }
         }
 
-        // Verify at least one replica still has active work.
+        // Batch-fill XGrammar bitmasks for Decode AND Prefill final chunks (when sample == true).
+        // SpecVerify masks are computed asynchronously via poll_decisions(DraftProposal).
+        std::vector<GrammarJobRef> gjobs;
+        std::vector<text::GrammarBatchItem> gitems;
+        for (std::size_t ci = 0; ci < env.replica_commands.size(); ++ci) {
+            auto& cmd = env.replica_commands[ci];
+            if (cmd.mode == model::StepMode::ZeroSource || cmd.mode == model::StepMode::Idle) {
+                continue;
+            }
+            for (std::size_t wi = 0; wi < cmd.work.size(); ++wi) {
+                auto& w   = cmd.work[wi];
+                auto& req = requests.at(w.request_id);
+                const bool needs_sync_mask =
+                    (req.grammar != nullptr) &&
+                    (w.kind == model::SequenceWorkKind::Decode ||
+                     (w.kind == model::SequenceWorkKind::Prefill && w.sample));
+                w.has_grammar_mask = false;
+                w.grammar_mask.clear();
+                if (needs_sync_mask) {
+                    w.grammar_mask.assign(req.grammar->mask_words(), 0U);
+                    text::GrammarBatchItem item;
+                    item.session = req.grammar.get();
+                    item.drafts  = {};
+                    item.words   = w.grammar_mask;
+                    gitems.push_back(item);
+                    gjobs.push_back({ci, wi, req.id});
+                }
+            }
+        }
+
+        if (!gitems.empty()) {
+            const auto results = text::fill_grammar_masks_batch(gitems);
+            for (std::size_t k = 0; k < results.size(); ++k) {
+                auto& w = env.replica_commands[gjobs[k].cmd_idx].work[gjobs[k].work_idx];
+                if (results[k].dead_mask != 0) {
+                    dead_end_ids.push_back(gjobs[k].req_id);
+                    w.grammar_mask.clear();
+                    w.has_grammar_mask = false;
+                } else if (results[k].active_mask != 0) {
+                    w.has_grammar_mask = true;
+                } else {
+                    // Unconstrained free-text/reasoning phase: skip uploading all-ones mask!
+                    w.grammar_mask.clear();
+                    w.has_grammar_mask = false;
+                }
+            }
+        }
+
+        // Remove any dead-end requests from commands and fail them cleanly with ConstraintDeadEnd.
+        if (!dead_end_ids.empty()) {
+            for (auto& cmd : env.replica_commands) {
+                std::erase_if(cmd.work, [&](const model::SequenceStepWork& w) {
+                    return std::ranges::find(dead_end_ids, w.request_id) != dead_end_ids.end();
+                });
+                if (cmd.work.empty() && cmd.mode != model::StepMode::Idle) {
+                    cmd.mode = model::StepMode::ZeroSource;
+                }
+            }
+            for (model::RequestId id : dead_end_ids) {
+                const auto it = requests.find(id);
+                if (it != requests.end()) {
+                    const std::uint32_t rid = it->second.replica_id;
+                    finish_request_by_id(id, FinishReason::Error, safe_fence_for_replica(rid),
+                                         "ConstraintDeadEnd");
+                }
+            }
+        }
+
+        for (model::RequestId id : oom_fail_ids) {
+            const auto it = requests.find(id);
+            if (it != requests.end()) {
+                const std::uint32_t rid = it->second.replica_id;
+                finish_request_by_id(id, FinishReason::Error, safe_fence_for_replica(rid),
+                                     "Request exceeds available KV cache capacity");
+            }
+        }
+
+        // Realign CollectiveGeometry & verify_width across ALL coupled replicas AFTER pruning!
+        recompute_collective_geometry(env, coupled_domain);
+
         const bool any_real_work =
             std::ranges::any_of(env.replica_commands, [](const model::StepCommand& c) {
                 return c.mode != model::StepMode::ZeroSource && c.mode != model::StepMode::Idle &&
@@ -927,7 +1125,8 @@ struct EngineCore::Impl {
             auto& rep = replicas[replica_id_to_local.at(cmd.replica_id)];
             for (auto& w : cmd.work) {
                 auto& req = requests.at(w.request_id);
-                if (is_overlap_second && req.seq_id != context::kInvalidId) {
+                if (is_overlap_second && req.seq_id != context::kInvalidId &&
+                    has_durable_fixed_state) {
                     rep.store->swap_active_state_slot(req.seq_id);
                     req.active_state_slot ^= 1U;
                     w.active_state_slot = req.active_state_slot;
@@ -951,6 +1150,130 @@ struct EngineCore::Impl {
         flight_window.register_submit(std::move(env), now_ns, is_overlap_second, spec_stage);
         return true;
     }
+
+    bool try_submit_next_step(std::uint64_t now_ns) {
+        if (paused || !flight_window.has_free_slot()) return false;
+
+        const bool is_overlap_second = (flight_window.mode() == FlightMode::OverlapDepth1) &&
+                                       (flight_window.in_flight_count() == 1);
+
+        if (is_overlap_second) {
+            const auto& first = flight_window.active_flights().front();
+            if (first.discard_on_complete) return false;
+            for (const auto& cmd : first.envelope.replica_commands) {
+                if (cmd.mode != model::StepMode::Decode &&
+                    cmd.mode != model::StepMode::ZeroSource) {
+                    return false;
+                }
+                if (cmd.split_head_decision) return false;
+                for (const auto& w : cmd.work) {
+                    if (w.kind != model::SequenceWorkKind::Decode) return false;
+                }
+            }
+        }
+
+        std::vector<ReplicaOffer> offers;
+        offers.reserve(replicas.size());
+
+        const std::uint32_t free_slots = flight_window.free_slots();
+        for (auto& rep : replicas) {
+            std::vector<SchedulableSeq> candidates;
+            candidates.reserve(rep.active_ids.size());
+
+            for (model::RequestId id : rep.active_ids) {
+                const auto& req = requests.at(id);
+                if (req.cancel_requested) continue;
+                const bool needs_prefill = (req.phase == RequestPhase::Prefilling) &&
+                                           (req.kv_computed_tokens < req.total_tokens());
+                if (is_overlap_second) {
+                    if (req.in_flight_count != 1 || needs_prefill) continue;
+                } else {
+                    if (req.in_flight_count > 0) continue;
+                }
+
+                SchedulableSeq s;
+                s.request_id = req.id;
+                s.seq_id     = req.seq_id;
+                s.arrival_ns = req.arrival_ns;
+                if (needs_prefill) {
+                    s.computed_tokens = req.kv_computed_tokens;
+                    s.total_tokens    = req.total_tokens();
+                } else {
+                    // Ready for Decode: needs_prefill() is false when computed_tokens == total_tokens.
+                    s.computed_tokens = req.total_tokens() + (is_overlap_second ? 1U : 0U);
+                    s.total_tokens    = s.computed_tokens;
+                }
+                s.max_output_tokens      = req.max_output_tokens;
+                s.generated_tokens       = req.generated_count();
+                s.active_state_slot      = req.active_state_slot;
+                s.draft_budget           = req.spec_state.current_budget;
+                s.high_priority_recovery = req.high_priority_recovery;
+                s.has_grammar            = (req.grammar != nullptr);
+                candidates.push_back(s);
+            }
+
+            offers.push_back(scheduler.build_offer(rep.replica_id, free_slots, role,
+                                                   is_overlap_second, candidates, config.model_spec,
+                                                   now_ns));
+        }
+
+        const model::StepId base_step_id = next_step_id;
+        const std::uint32_t first_slot   = flight_window.allocate_slot();
+        auto env_opt =
+            domain_planner.plan_step(base_step_id, first_slot, offers, config.model_spec,
+                                     config.scheduler, eplb_epoch, weight_epoch, coupled_domain);
+        if (!env_opt.has_value()) return false;
+
+        // PipelineMicroBatch (pp_size > 1): partition work across up to free_slots() micro-batches
+        // and submit ALL slices cleanly with incrementing step_id / flight_slot / microbatch_id!
+        if (flight_window.mode() == FlightMode::PipelineMicroBatch) {
+            std::uint32_t max_slices = 1;
+            for (const auto& cmd : env_opt->replica_commands) {
+                if (cmd.work.size() > 1) {
+                    const auto s = static_cast<std::uint32_t>(
+                        std::min<std::size_t>(cmd.work.size(), flight_window.free_slots()));
+                    max_slices = std::max(max_slices, s);
+                }
+            }
+            if (max_slices > 1) {
+                std::vector<std::vector<std::vector<model::SequenceStepWork>>> per_cmd_slices(
+                    env_opt->replica_commands.size());
+                for (std::size_t ci = 0; ci < env_opt->replica_commands.size(); ++ci) {
+                    const auto& cmd = env_opt->replica_commands[ci];
+                    if (!cmd.work.empty()) {
+                        per_cmd_slices[ci] =
+                            FlightWindow::split_micro_batches(cmd.work, max_slices);
+                    }
+                }
+                bool any_launched = false;
+                for (std::uint32_t mb = 0; mb < max_slices && flight_window.has_free_slot(); ++mb) {
+                    model::CollectiveEnvelope mb_env = *env_opt;
+                    mb_env.step_id                   = next_step_id;
+                    mb_env.flight_slot               = flight_window.allocate_slot();
+                    for (std::size_t ci = 0; ci < mb_env.replica_commands.size(); ++ci) {
+                        auto& cmd         = mb_env.replica_commands[ci];
+                        cmd.step_id       = mb_env.step_id;
+                        cmd.flight_slot   = mb_env.flight_slot;
+                        cmd.microbatch_id = mb;
+                        if (mb < per_cmd_slices[ci].size()) {
+                            cmd.work = std::move(per_cmd_slices[ci][mb]);
+                        } else {
+                            cmd.work.clear();
+                            if (cmd.mode != model::StepMode::Idle) {
+                                cmd.mode = model::StepMode::ZeroSource;
+                            }
+                        }
+                    }
+                    if (prepare_and_launch_envelope(std::move(mb_env), false, now_ns)) {
+                        any_launched = true;
+                    }
+                }
+                return any_launched;
+            }
+        }
+
+        return prepare_and_launch_envelope(std::move(*env_opt), is_overlap_second, now_ns);
+    }
 };
 
 EngineCore::EngineCore(EngineConfig config, model::ExecutionBackend& backend,
@@ -965,6 +1288,11 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     if (!spec.imported_from_pd && spec.prompt_tokens.empty()) {
         throw std::invalid_argument("EngineCore::submit prompt_tokens cannot be empty");
     }
+    if (impl_->config.model_spec.max_context_tokens > 0 &&
+        spec.prompt_tokens.size() > impl_->config.model_spec.max_context_tokens) {
+        throw std::invalid_argument("EngineCore::submit prompt_tokens exceeds max_context_tokens");
+    }
+
     const model::RequestId id = spec.request_id != 0 ? spec.request_id : impl_->next_request_id++;
     if (impl_->requests.contains(id)) {
         throw std::invalid_argument("EngineCore::submit duplicate request_id");
@@ -980,9 +1308,12 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     rec.local_replica_idx = local_idx;
     rec.namespace_id      = spec.namespace_id;
     rec.arrival_ns        = spec.arrival_ns;
-    rec.prompt_tokens     = std::move(spec.prompt_tokens);
+    rec.prompt_len        = static_cast<std::uint32_t>(spec.prompt_tokens.size());
+    rec.tokens            = std::move(spec.prompt_tokens);
     rec.mm_tags           = std::move(spec.mm_tags);
     rec.max_output_tokens = spec.max_output_tokens;
+    rec.sampling          = std::move(spec.sampling);
+    rec.lora_id           = spec.lora_id;
     rec.imported_from_pd  = spec.imported_from_pd;
     rec.phase             = RequestPhase::Queued;
     rec.spec_state.reset(std::min(impl_->config.scheduler.speculative.max_draft_tokens,
@@ -1015,17 +1346,13 @@ bool EngineCore::cancel(model::RequestId request_id) {
     auto& rep            = impl_->replicas[req.local_replica_idx];
 
     if (req.in_flight_count == 0) {
-        // Not in flight: cancel immediately!
-        std::erase(rep.pending_queue, request_id);
-        std::erase(rep.recovery_queue, request_id);
-        impl_->finish_request(req, FinishReason::Cancelled, impl_->completed_epochs.compute_epoch);
+        impl_->finish_request_by_id(request_id, FinishReason::Cancelled,
+                                    impl_->safe_fence_for_replica(rep.replica_id));
         (void)rep.store->advance_completed_epochs(impl_->completed_epochs);
         return true;
     }
 
-    // In flight: invalidate any optimistic step k+1 on this replica immediately.
-    const auto [discard_step, count] =
-        impl_->flight_window.mark_optimistic_discard_for_replica(rep.replica_id);
+    const auto [discard_step, count] = impl_->flight_window.mark_optimistic_discard_for_domain();
     (void)discard_step;
     impl_->stats.optimistic_rollbacks += count;
     return true;
@@ -1039,40 +1366,26 @@ std::vector<RequestDeltaEvent> EngineCore::poll_events() {
 
 std::optional<RequestStatusView> EngineCore::request_status(model::RequestId id) const {
     const auto it = impl_->requests.find(id);
-    if (it == impl_->requests.end()) return std::nullopt;
-    const auto& r = it->second;
-    RequestStatusView view;
-    view.request_id             = r.id;
-    view.replica_id             = r.replica_id;
-    view.phase                  = r.phase;
-    view.finish_reason          = r.finish_reason;
-    view.prompt_tokens          = static_cast<std::uint32_t>(r.prompt_tokens.size());
-    view.computed_tokens        = r.computed_tokens;
-    view.generated_tokens       = static_cast<std::uint32_t>(r.generated_tokens.size());
-    view.preemption_count       = r.preemption_count;
-    view.high_priority_recovery = r.high_priority_recovery;
-    return view;
+    if (it != impl_->requests.end()) { return impl_->make_status_view(it->second); }
+    const auto hit = impl_->completed_history.find(id);
+    if (hit != impl_->completed_history.end()) return hit->second;
+    return std::nullopt;
 }
 
 bool EngineCore::tick(std::uint64_t now_ns) {
     bool progressed = false;
 
-    // 1. Poll completed steps and commit / rollback.
     if (impl_->poll_and_process_outcomes(now_ns)) progressed = true;
 
-    // 2. Check stall watchdog.
     if (const auto stall = impl_->watchdog.check(impl_->flight_window, now_ns)) {
         impl_->stats.healthy = false;
+        ninfer::log::error("engine", "stall detected: oldest_step_id=" + std::to_string(stall->oldest_step_id) + " elapsed_ns=" + std::to_string(stall->elapsed_ns));
         if (impl_->observer) impl_->observer->on_stall(stall->oldest_step_id, stall->elapsed_ns);
     }
 
-    // 3. Complete pending hot role switch once drained.
     impl_->maybe_complete_role_switch();
-
-    // 4. Admit queued / preempted-recovery requests.
     impl_->admit_requests();
 
-    // 5. Submit next step (or optimistic Overlap Depth=1 slot / PP micro-batch).
     if (impl_->try_submit_next_step(now_ns)) progressed = true;
 
     return progressed;

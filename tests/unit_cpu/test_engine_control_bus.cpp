@@ -1,1 +1,493 @@
+#include "ninfer/engine/control_bus.h"
+#include "ninfer/engine/mux_control_transport.h"
+#include "ninfer/net/http.h"
 
+#include <doctest.h>
+
+#include <csignal>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace ninfer::engine;
+
+std::vector<std::byte> to_bytes(std::string_view s) {
+    std::vector<std::byte> out(s.size());
+    if (!s.empty()) std::memcpy(out.data(), s.data(), s.size());
+    return out;
+}
+
+std::size_t count_ninfer_dev_shm_entries() {
+    namespace fs = std::filesystem;
+    if (!fs::exists("/dev/shm")) return 0;
+    std::size_t n = 0;
+    for (const auto& entry : fs::directory_iterator("/dev/shm")) {
+        const auto name = entry.path().filename().string();
+        if (name.find("ninfer") != std::string::npos) ++n;
+    }
+    return n;
+}
+
+TEST_CASE("ShmControlBus 1->8 Broadcast+Delta fanout delivers exact payloads with low latency") {
+    constexpr std::uint32_t kRanks = 8;
+    ShmControlConfig cfg;
+    cfg.rank_count          = kRanks;
+    cfg.ring_capacity_bytes = 65536;
+    cfg.broadcast_slots     = 64;
+    cfg.max_broadcast_bytes = 8192;
+    cfg.spin_iters          = 4000;
+
+    ShmControlBus bus(cfg);
+    std::atomic<bool> stop{false};
+    std::atomic<bool> payload_ok{true};
+    std::vector<std::thread> workers;
+    workers.reserve(kRanks);
+
+    const std::vector<std::byte> shared_buf(4096, std::byte{0x5A});
+
+    for (std::uint32_t r = 0; r < kRanks; ++r) {
+        ShmRankFds fds = bus.take_worker_fds(r);
+        workers.emplace_back([fds, r, &stop, &payload_ok, &shared_buf]() mutable {
+            ShmControlWorker worker(fds, 4000);
+            while (!stop.load(std::memory_order_acquire)) {
+                auto msg = worker.wait_broadcast(50);
+                if (!msg.has_value()) continue;
+                if (msg->shared_payload != shared_buf) payload_ok.store(false);
+                const std::string expected_delta =
+                    "r" + std::to_string(r) + "_s" + std::to_string(msg->step_seq);
+                if (msg->rank_delta != to_bytes(expected_delta)) payload_ok.store(false);
+                worker.send_ack(msg->step_seq, 0, to_bytes("ok"));
+            }
+        });
+    }
+
+    // Warmup 20 steps.
+    for (std::uint64_t seq = 1; seq <= 20; ++seq) {
+        std::vector<RankDelta> deltas;
+        deltas.reserve(kRanks);
+        for (std::uint32_t r = 0; r < kRanks; ++r) {
+            deltas.push_back(
+                RankDelta{r, to_bytes("r" + std::to_string(r) + "_s" + std::to_string(seq))});
+        }
+        bus.broadcast_step(seq, shared_buf, deltas);
+        const auto acks = bus.wait_acks(seq, kRanks, 2000);
+        REQUIRE(acks.size() == kRanks);
+    }
+
+    // Measure 200 steady-state 1->8 fanout + 8->1 ACK round-trips.
+    constexpr std::uint64_t kMeasureSteps = 200;
+    const auto t0                         = std::chrono::steady_clock::now();
+    for (std::uint64_t i = 1; i <= kMeasureSteps; ++i) {
+        const std::uint64_t seq = 20 + i;
+        std::vector<RankDelta> deltas;
+        deltas.reserve(kRanks);
+        for (std::uint32_t r = 0; r < kRanks; ++r) {
+            deltas.push_back(
+                RankDelta{r, to_bytes("r" + std::to_string(r) + "_s" + std::to_string(seq))});
+        }
+        bus.broadcast_step(seq, shared_buf, deltas);
+        const auto acks = bus.wait_acks(seq, kRanks, 2000);
+        REQUIRE(acks.size() == kRanks);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double us_per_roundtrip =
+        std::chrono::duration<double, std::micro>(t1 - t0).count() / kMeasureSteps;
+    MESSAGE("ShmControlBus 1->8 Broadcast+Delta+ACK RTT = " << us_per_roundtrip << " us");
+
+    stop.store(true, std::memory_order_release);
+    for (auto& th : workers) th.join();
+
+    CHECK(payload_ok.load());
+    // 1->8 round-trip (2x one-way fanout) well under 100 us in Release (generous bound under ASan).
+#ifdef NDEBUG
+    CHECK(us_per_roundtrip < 100.0);
+#else
+    CHECK(us_per_roundtrip < 2000.0);
+#endif
+}
+
+TEST_CASE("ShmControlWorker wait_broadcast_with_fds wakes immediately on external eventfd") {
+    ShmControlConfig cfg;
+    cfg.rank_count = 1;
+    cfg.spin_iters = 0; // Go straight to ppoll!
+    ShmControlBus bus(cfg);
+    ShmControlWorker worker(bus.take_worker_fds(0), 0);
+
+    const int ext_efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    REQUIRE(ext_efd >= 0);
+
+    std::thread trigger([ext_efd]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const std::uint64_t one = 1;
+        const ssize_t rc        = ::write(ext_efd, &one, sizeof(one));
+        (void)rc;
+    });
+
+    const auto t0  = std::chrono::steady_clock::now();
+    const auto msg = worker.wait_broadcast_with_fds(std::chrono::milliseconds(500),
+                                                    std::span<const int>(&ext_efd, 1));
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+
+    trigger.join();
+    ::close(ext_efd);
+
+    CHECK_FALSE(msg.has_value());
+    CHECK(elapsed_ms < 250);
+}
+
+TEST_CASE(
+    "ShmControlBus SCM_RIGHTS across fork() detects SIGKILL cleanly with zero /dev/shm leak") {
+    const std::size_t shm_before = count_ninfer_dev_shm_entries();
+
+    ShmControlConfig cfg;
+    cfg.rank_count          = 1;
+    cfg.ring_capacity_bytes = 32768;
+    cfg.broadcast_slots     = 16;
+    cfg.max_broadcast_bytes = 4096;
+    ShmControlBus bus(cfg);
+
+    int uds[2]{-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, uds) == 0);
+
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        ::close(uds[0]);
+        try {
+            ShmRankFds fds = recv_shm_rank_fds(uds[1], 5000);
+            ::close(uds[1]);
+            ShmControlWorker worker(fds, 200);
+            for (;;) {
+                auto msg = worker.wait_broadcast(500);
+                if (!msg.has_value()) {
+                    if (!worker.leader_alive()) _exit(0);
+                    continue;
+                }
+                worker.send_ack(msg->step_seq, 7, msg->rank_delta);
+            }
+        } catch (...) { _exit(2); }
+    }
+
+    ::close(uds[1]);
+    ShmRankFds wfds = bus.take_worker_fds(0);
+    send_shm_rank_fds(uds[0], wfds, 5000);
+    close_shm_rank_fds(
+        wfds); // Parent must close its copy of worker_liveness_fd so SIGKILL fires HUP!
+    ::close(uds[0]);
+
+    CHECK(bus.peer_alive(0));
+    for (std::uint64_t seq = 1; seq <= 5; ++seq) {
+        const auto shared = to_bytes("shared_payload_" + std::to_string(seq));
+        const auto delta  = to_bytes("delta_" + std::to_string(seq));
+        const RankDelta rd{0, delta};
+        bus.broadcast_step(seq, shared, std::span(&rd, 1));
+        const auto acks = bus.wait_acks(seq, 1, 2000);
+        REQUIRE(acks.size() == 1);
+        CHECK(acks[0].status == 7);
+        CHECK(acks[0].payload == delta);
+    }
+
+    // SIGKILL child and verify millisecond-scale peer_alive() == false!
+    REQUIRE(::kill(pid, SIGKILL) == 0);
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    bool dead     = false;
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(100)) {
+        if (!bus.peer_alive(0)) {
+            dead = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    CHECK(dead);
+    CHECK(count_ninfer_dev_shm_entries() == shm_before);
+}
+
+TEST_CASE("Two-tier HierarchicalControlBus fans out once per remote node via NodeProxy and "
+          "propagates node death") {
+    // 12 global ranks across 3 nodes (4 ranks per node):
+    // Node 0: local ranks 0..3
+    // Node 1: remote ranks 4..7 via NodeProxy + ShmControlBus
+    // Node 2: remote ranks 8..11 via NodeProxy + ShmControlBus
+    ShmControlConfig node_cfg;
+    node_cfg.rank_count = 4;
+
+    ShmControlBus shm0(node_cfg);
+    ShmControlBus shm1(node_cfg);
+    ShmControlBus shm2(node_cfg);
+
+    NodeProxy proxy1(1, {4, 5, 6, 7}, shm1);
+    NodeProxy proxy2(2, {8, 9, 10, 11}, shm2);
+
+    LoopbackRemoteTransport transport;
+    transport.attach_proxy(&proxy1);
+    transport.attach_proxy(&proxy2);
+
+    HierarchicalControlBus bus(12, &shm0, {0, 1, 2, 3}, &transport,
+                               {{1, {4, 5, 6, 7}}, {2, {8, 9, 10, 11}}});
+
+    std::vector<ShmControlWorker> workers;
+    workers.reserve(12);
+    for (std::uint32_t i = 0; i < 4; ++i) workers.emplace_back(shm0.take_worker_fds(i), 0);
+    for (std::uint32_t i = 0; i < 4; ++i) workers.emplace_back(shm1.take_worker_fds(i), 0);
+    for (std::uint32_t i = 0; i < 4; ++i) workers.emplace_back(shm2.take_worker_fds(i), 0);
+
+    const auto shared = to_bytes("two_tier_shared_step_payload");
+    std::vector<RankDelta> deltas;
+    for (std::uint32_t r = 0; r < 12; ++r) {
+        deltas.push_back(RankDelta{r, to_bytes("rank_" + std::to_string(r))});
+    }
+
+    bus.broadcast_step(1, shared, deltas);
+
+    // Exactly 1 cross-node send per remote node (NOT 4 per rank!).
+    CHECK(transport.node_sends(1) == 1);
+    CHECK(transport.node_sends(2) == 1);
+
+    for (std::uint32_t r = 0; r < 12; ++r) {
+        const auto msg = workers[r].poll_broadcast();
+        REQUIRE(msg.has_value());
+        CHECK(msg->step_seq == 1);
+        CHECK(msg->shared_payload == shared);
+        CHECK(msg->rank_delta == to_bytes("rank_" + std::to_string(r)));
+        workers[r].send_ack(1, 0, msg->rank_delta);
+    }
+
+    const auto acks = bus.wait_acks(1, 12, 1000);
+    REQUIRE(acks.size() == 12);
+    std::vector<std::uint32_t> seen_ranks;
+    for (const auto& a : acks) seen_ranks.push_back(a.rank);
+    std::ranges::sort(seen_ranks);
+    CHECK(seen_ranks == std::vector<std::uint32_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+
+    // Simulate Node 2 failure -> ranks 8..11 report dead while 0..7 remain alive.
+    for (std::uint32_t r = 0; r < 12; ++r) CHECK(bus.peer_alive(r));
+    transport.mark_node_dead(2);
+    for (std::uint32_t r = 0; r < 8; ++r) CHECK(bus.peer_alive(r));
+    for (std::uint32_t r = 8; r < 12; ++r) CHECK_FALSE(bus.peer_alive(r));
+}
+
+TEST_CASE("ShmControlBus supports >256 KiB chunked broadcasts, rejects oversized delta, and preserves pipelined ACKs") {
+    ShmControlConfig cfg;
+    cfg.rank_count          = 2;
+    cfg.ring_capacity_bytes = 16384;
+    cfg.broadcast_slots     = 8;
+    cfg.max_broadcast_bytes = 8192;
+    cfg.spin_iters          = 200;
+
+    ShmControlBus bus(cfg);
+    ShmControlWorker w0(bus.take_worker_fds(0), 200);
+    ShmControlWorker w1(bus.take_worker_fds(1), 200);
+
+    // 1. Oversized per-rank delta throws immediately instead of spinning forever.
+    std::vector<std::byte> huge_delta(32768, std::byte{0x5A});
+    const std::vector<RankDelta> bad_deltas{{0, huge_delta}};
+    CHECK_THROWS_AS(bus.broadcast_step(1, {}, bad_deltas), std::invalid_argument);
+
+    // 2. Large shared payload (> 4x max_broadcast_bytes) transparently chunks & reassembles!
+    std::vector<std::byte> big_shared(35000);
+    for (std::size_t i = 0; i < big_shared.size(); ++i) {
+        big_shared[i] = static_cast<std::byte>((i * 31U + 7U) & 0xFFU);
+    }
+    const std::vector<RankDelta> deltas{{0, to_bytes("d0")}, {1, to_bytes("d1")}};
+
+    std::atomic<bool> ok0{false}, ok1{false};
+    std::thread t0([&]() {
+        auto m1 = w0.wait_broadcast(2000);
+        auto m2 = w0.wait_broadcast(2000);
+        if (m1 && m2 && m1->shared_payload == big_shared && m1->rank_delta == to_bytes("d0")) {
+            ok0.store(true);
+            // Send pipelined ACKs OUT OF ORDER (step 2 before step 1!)
+            w0.send_ack(m2->step_seq, 0, to_bytes("ack2_r0"));
+            w0.send_ack(m1->step_seq, 0, to_bytes("ack1_r0"));
+        }
+    });
+    std::thread t1([&]() {
+        auto m1 = w1.wait_broadcast(2000);
+        auto m2 = w1.wait_broadcast(2000);
+        if (m1 && m2 && m1->shared_payload == big_shared && m1->rank_delta == to_bytes("d1")) {
+            ok1.store(true);
+            w1.send_ack(m2->step_seq, 0, to_bytes("ack2_r1"));
+            w1.send_ack(m1->step_seq, 0, to_bytes("ack1_r1"));
+        }
+    });
+
+    bus.broadcast_step(10, big_shared, deltas);
+    bus.broadcast_step(11, to_bytes("step11_small"), {});
+
+    // wait_acks(10) MUST NOT drop the already-arrived step 11 ACKs!
+    const auto acks10 = bus.wait_acks(10, 2, 2000);
+    const auto acks11 = bus.wait_acks(11, 2, 2000);
+    t0.join();
+    t1.join();
+
+    CHECK(ok0.load());
+    CHECK(ok1.load());
+    CHECK(acks10.size() == 2);
+    CHECK(acks11.size() == 2);
+}
+
+TEST_CASE("ControlBus CollectiveEnvelope and StepOutcome binary codec round-trips cleanly") {
+    ninfer::model::CollectiveEnvelope env;
+    env.step_id        = 42;
+    env.flight_slot    = 1;
+    env.is_hybrid_step = true;
+
+    ninfer::model::StepCommand cmd;
+    cmd.step_id                      = 42;
+    cmd.flight_slot                  = 1;
+    cmd.replica_id                   = 3;
+    cmd.microbatch_id                = 2;
+    cmd.pp_stage                     = 1;
+    cmd.mode                         = ninfer::model::StepMode::Decode;
+    cmd.is_decode_step               = true;
+    cmd.use_graph                    = true;
+    cmd.graph_bucket_rows            = 8;
+    cmd.verify_width                 = 4;
+    cmd.collective.domain_max_tokens = 32;
+    cmd.collective.verify_width      = 4;
+    cmd.collective.mtp_rounds        = 3;
+    cmd.collective.mtp_max_tokens    = 3;
+    cmd.collective.vocab_slot_cols   = 32;
+    cmd.collective.vocab_mode        = ninfer::model::VocabMode::StochasticTopK;
+    cmd.eplb_epoch                   = 7;
+    cmd.weight_epoch                 = 9;
+
+    ninfer::model::SequenceStepWork sw;
+    sw.request_id                  = 99;
+    sw.seq_id                      = 12;
+    sw.kind                        = ninfer::model::SequenceWorkKind::Decode;
+    sw.token_offset                = 128;
+    sw.token_count                 = 1;
+    sw.sample                      = true;
+    sw.use_gpu_prev_token          = true;
+    sw.has_grammar_mask            = true;
+    sw.sampling.temperature        = 0.7f;
+    sw.sampling.top_k              = 40;
+    sw.sampling.top_p              = 0.9f;
+    sw.sampling.seed               = 12345;
+    sw.lora_id                     = 555;
+    sw.input_tokens                = {10, 20};
+    sw.grammar_mask                = {0xFFFFU, 0x1234U};
+    cmd.work.push_back(sw);
+    env.replica_commands.push_back(cmd);
+
+    const auto wire    = encode_collective_envelope(env);
+    const auto decoded = decode_collective_envelope(wire);
+    CHECK(decoded.step_id == 42);
+    CHECK(decoded.is_hybrid_step);
+    REQUIRE(decoded.replica_commands.size() == 1);
+    CHECK(decoded.replica_commands[0].microbatch_id == 2);
+    CHECK(decoded.replica_commands[0].collective == cmd.collective);
+    REQUIRE(decoded.replica_commands[0].work.size() == 1);
+    CHECK(decoded.replica_commands[0].work[0].use_gpu_prev_token);
+    CHECK(decoded.replica_commands[0].work[0].sampling.top_k == 40);
+    CHECK(decoded.replica_commands[0].work[0].lora_id == 555);
+    CHECK(decoded.replica_commands[0].work[0].grammar_mask == sw.grammar_mask);
+
+    ninfer::model::StepOutcome out;
+    out.step_id                         = 42;
+    out.replica_id                      = 3;
+    out.tokens_ready                    = true;
+    out.device_retired                  = false;
+    out.completed_epochs.compute_epoch  = 42;
+    out.outputs.push_back(ninfer::model::SequenceStepOutput{99, 12, {77, 78}, 3, 2, false, {}, -0.5f, {}});
+    const auto owire = encode_step_outcome(out);
+    const auto odec  = decode_step_outcome(owire);
+    CHECK(odec.step_id == 42);
+    CHECK(odec.tokens_ready);
+    CHECK_FALSE(odec.device_retired);
+    REQUIRE(odec.outputs.size() == 1);
+    CHECK(odec.outputs[0].generated_tokens == std::vector<ninfer::TokenId>{77, 78});
+    CHECK(odec.outputs[0].sampled_logprob.has_value());
+
+    // Truncated wire throws cleanly instead of UB.
+    CHECK_THROWS_AS((void)decode_collective_envelope(std::span<const std::byte>(wire.data(), 10)),
+                    std::runtime_error);
+}
+
+TEST_CASE("MuxRemoteControlTransport async ProxyRelay handles slow steps without blocking Asio") {
+    using namespace ninfer::net;
+
+    ShmControlConfig node_cfg;
+    node_cfg.rank_count = 2;
+    ShmControlBus remote_shm(node_cfg);
+    NodeProxy proxy(1, {0, 1}, remote_shm);
+
+    ShmControlWorker w0(remote_shm.take_worker_fds(0), 200);
+    ShmControlWorker w1(remote_shm.take_worker_fds(1), 200);
+
+    std::atomic<bool> stop_workers{false};
+    std::thread th0([&]() {
+        while (!stop_workers.load()) {
+            if (auto m = w0.wait_broadcast(20)) {
+                if (m->step_seq == 1) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                w0.send_ack(m->step_seq, 0, m->rank_delta);
+            }
+        }
+    });
+    std::thread th1([&]() {
+        while (!stop_workers.load()) {
+            if (auto m = w1.wait_broadcast(20)) w1.send_ack(m->step_seq, 0, m->rank_delta);
+        }
+    });
+
+    HttpServerConfig scfg;
+    scfg.port       = 0;
+    scfg.io_threads = 1;
+    std::mutex proxy_mu;
+    std::vector<std::shared_ptr<MuxSession>> proxy_sessions;
+    HttpServer node_server(
+        scfg,
+        [](HttpRequest, std::shared_ptr<ResponseStream> s) {
+            s->send_response(HttpResponse{404, "text/plain", {}, ""});
+        },
+        [&](std::shared_ptr<MuxSession> sess) {
+            MuxRemoteControlTransport::bind_proxy_session(proxy, sess);
+            std::lock_guard lk(proxy_mu);
+            proxy_sessions.push_back(std::move(sess));
+        });
+    node_server.start();
+
+    MuxClient client(1);
+    MuxRemoteControlTransport transport;
+    transport.attach_node_session(1, client.connect("127.0.0.1", node_server.port()));
+
+    HierarchicalControlBus hbus(2, nullptr, {}, &transport, {{1, {0, 1}}});
+    CHECK(hbus.peer_alive(0));
+    CHECK(hbus.peer_alive(1));
+
+    const auto shared = to_bytes("tcp_mux_shared_step");
+    const std::vector<RankDelta> deltas{{0, to_bytes("d0")}, {1, to_bytes("d1")}};
+    hbus.broadcast_step(1, shared, deltas);
+    hbus.broadcast_step(2, to_bytes("pipelined_step2"), deltas);
+    const auto acks1 = hbus.wait_acks(1, 2, 2000);
+    const auto acks2 = hbus.wait_acks(2, 2, 2000);
+    CHECK(acks1.size() == 2);
+    CHECK(acks2.size() == 2);
+
+    stop_workers.store(true);
+    th0.join();
+    th1.join();
+    for (auto& s : proxy_sessions) s->close();
+    node_server.stop();
+}
+
+} // namespace

@@ -37,7 +37,8 @@ PdCoordinator::PdCoordinator(TransferSubmitter* submitter, PdCoordinatorConfig c
 std::uint64_t PdCoordinator::issue_export_lease(context::ContextStore& store,
                                                 context::PeerId decode_peer,
                                                 std::span<const context::NodeId> node_ids,
-                                                std::uint64_t now_ns, std::uint64_t ttl_ns) {
+                                                std::uint64_t now_ns, std::uint64_t ttl_ns,
+                                                std::uint32_t replica_idx) {
     const context::ReaderLeaseId reader_id =
         store.acquire_remote_reader(decode_peer, context::StorageTier::Device, node_ids);
     const std::uint64_t lease_id      = next_export_lease_id_++;
@@ -45,12 +46,20 @@ std::uint64_t PdCoordinator::issue_export_lease(context::ContextStore& store,
 
     ExportLease lease;
     lease.lease_id      = lease_id;
+    lease.replica_idx   = replica_idx;
     lease.reader_id     = reader_id;
     lease.peer          = decode_peer;
     lease.expires_at_ns = now_ns + effective_ttl;
     export_leases_.emplace(lease_id, lease);
     ++stats_.active_export_leases;
     return lease_id;
+}
+
+std::optional<std::uint32_t>
+PdCoordinator::export_lease_replica(std::uint64_t lease_id) const noexcept {
+    const auto it = export_leases_.find(lease_id);
+    if (it == export_leases_.end()) return std::nullopt;
+    return it->second.replica_idx;
 }
 
 bool PdCoordinator::release_export_lease(context::ContextStore& store, std::uint64_t lease_id,
@@ -64,9 +73,11 @@ bool PdCoordinator::release_export_lease(context::ContextStore& store, std::uint
 }
 
 std::size_t PdCoordinator::expire_export_leases(context::ContextStore& store, std::uint64_t now_ns,
-                                                context::RetirementFence fence) {
+                                                context::RetirementFence fence,
+                                                std::optional<std::uint32_t> replica_filter) {
     std::vector<std::uint64_t> expired;
     for (const auto& [id, lease] : export_leases_) {
+        if (replica_filter.has_value() && lease.replica_idx != *replica_filter) continue;
         if (!lease.quarantined && now_ns >= lease.expires_at_ns) { expired.push_back(id); }
     }
     for (std::uint64_t id : expired) {
@@ -81,11 +92,13 @@ std::size_t PdCoordinator::expire_export_leases(context::ContextStore& store, st
 }
 
 std::size_t PdCoordinator::on_peer_disconnected(context::ContextStore& store,
-                                                context::PeerId peer) {
+                                                context::PeerId peer,
+                                                std::optional<std::uint32_t> replica_filter) {
     const std::size_t quarantined_slots = store.quarantine_peer(peer);
     bool any_marked                     = false;
     for (auto& [id, lease] : export_leases_) {
         (void)id;
+        if (replica_filter.has_value() && lease.replica_idx != *replica_filter) continue;
         if (lease.peer == peer && !lease.quarantined) {
             lease.quarantined = true;
             any_marked        = true;
@@ -97,16 +110,31 @@ std::size_t PdCoordinator::on_peer_disconnected(context::ContextStore& store,
 
 std::size_t PdCoordinator::on_peer_quarantine_reclaimed(context::ContextStore& store,
                                                         context::PeerId peer,
-                                                        context::RetirementFence fence) {
+                                                        context::RetirementFence fence,
+                                                        std::optional<std::uint32_t> replica_filter) {
     const std::size_t released = store.release_quarantined_peer(peer, fence);
-    std::erase_if(export_leases_, [&](const auto& kv) {
-        if (kv.second.peer == peer && kv.second.quarantined) {
-            if (stats_.active_export_leases > 0) --stats_.active_export_leases;
-            return true;
-        }
-        return false;
+    const std::size_t removed  = std::erase_if(export_leases_, [&](const auto& kv) {
+        if (replica_filter.has_value() && kv.second.replica_idx != *replica_filter) return false;
+        return kv.second.peer == peer && kv.second.quarantined;
     });
+    if (stats_.active_export_leases >= removed) {
+        stats_.active_export_leases -= removed;
+    } else {
+        stats_.active_export_leases = 0;
+    }
     return released;
+}
+
+void PdCoordinator::archive_finished_import(std::uint64_t import_id, PdImportPhase final_phase) {
+    if (import_history_.emplace(import_id, final_phase).second) {
+        import_history_order_.push_back(import_id);
+        while (import_history_order_.size() > kMaxImportHistory) {
+            import_history_.erase(import_history_order_.front());
+            import_history_order_.pop_front();
+        }
+    } else {
+        import_history_[import_id] = final_phase;
+    }
 }
 
 std::uint64_t PdCoordinator::start_import(model::RequestId req_id, context::PeerId prefill_peer,
@@ -117,20 +145,20 @@ std::uint64_t PdCoordinator::start_import(model::RequestId req_id, context::Peer
         throw std::logic_error("PdCoordinator::start_import requires a TransferSubmitter");
     }
     const std::uint64_t import_id = next_import_id_++;
+    if (!submitter_->submit_copies(import_id, copies)) {
+        throw std::runtime_error("PdCoordinator::start_import TransferSubmitter rejected copies");
+    }
+
     ImportRecord rec;
     rec.import_id              = import_id;
     rec.request_id             = req_id;
     rec.prefill_peer           = prefill_peer;
     rec.remote_export_lease_id = remote_export_lease_id;
+    rec.phase                  = PdImportPhase::Transferring;
+    rec.started_ns             = now_ns;
     rec.next_retry_ns          = now_ns;
-
-    if (!submitter_->submit_copies(import_id, copies)) {
-        rec.phase = PdImportPhase::Failed;
-    } else {
-        rec.phase = PdImportPhase::Transferring;
-        ++stats_.imports_started;
-    }
     imports_.emplace(import_id, std::move(rec));
+    ++stats_.imports_started;
     return import_id;
 }
 
@@ -153,9 +181,19 @@ void PdCoordinator::tick_imports(std::uint64_t now_ns) {
         }
     }
 
-    // 2. Drive capped exponential-backoff remote lease release queue (with horizon bound).
+    // 2. Check transfer timeouts and drive capped exponential-backoff remote lease release queue.
+    std::vector<std::pair<std::uint64_t, PdImportPhase>> to_prune;
     for (auto& [id, rec] : imports_) {
-        (void)id;
+        if (rec.phase == PdImportPhase::Transferring) {
+            if (config_.transfer_timeout_ns > 0 && now_ns >= rec.started_ns &&
+                (now_ns - rec.started_ns) >= config_.transfer_timeout_ns) {
+                rec.phase = PdImportPhase::Failed;
+                ++stats_.transfer_timeouts;
+                newly_failed_.push_back({rec.import_id, rec.request_id, "PD KV transfer timed out"});
+                to_prune.emplace_back(id, PdImportPhase::Failed);
+            }
+            continue;
+        }
         if (rec.phase != PdImportPhase::Imported && rec.phase != PdImportPhase::ReleaseRetrying) {
             continue;
         }
@@ -167,6 +205,7 @@ void PdCoordinator::tick_imports(std::uint64_t now_ns) {
                                                      rec.remote_export_lease_id)) {
             rec.phase = PdImportPhase::Completed;
             ++stats_.imports_completed;
+            to_prune.emplace_back(id, PdImportPhase::Completed);
         } else {
             const bool over_retries = rec.release_attempts >= config_.release_max_retries;
             const bool over_horizon =
@@ -175,6 +214,9 @@ void PdCoordinator::tick_imports(std::uint64_t now_ns) {
             if (over_retries || over_horizon) {
                 rec.phase = PdImportPhase::Failed;
                 ++stats_.release_retry_exhausted;
+                newly_failed_.push_back(
+                    {rec.import_id, rec.request_id, "PD remote lease release retry exhausted"});
+                to_prune.emplace_back(id, PdImportPhase::Failed);
             } else {
                 rec.phase                 = PdImportPhase::ReleaseRetrying;
                 const std::uint32_t shift = std::min<std::uint32_t>(rec.release_attempts - 1U, 20U);
@@ -186,6 +228,11 @@ void PdCoordinator::tick_imports(std::uint64_t now_ns) {
             }
         }
     }
+
+    for (const auto& [id, final_phase] : to_prune) {
+        archive_finished_import(id, final_phase);
+        imports_.erase(id);
+    }
 }
 
 std::vector<model::RequestId> PdCoordinator::poll_imported_requests() {
@@ -194,103 +241,104 @@ std::vector<model::RequestId> PdCoordinator::poll_imported_requests() {
     return out;
 }
 
+std::vector<PdFailedImport> PdCoordinator::poll_failed_imports() {
+    std::vector<PdFailedImport> out;
+    out.swap(newly_failed_);
+    return out;
+}
+
 std::optional<PdImportPhase> PdCoordinator::import_phase(std::uint64_t import_id) const noexcept {
     const auto it = imports_.find(import_id);
-    if (it == imports_.end()) return std::nullopt;
-    return it->second.phase;
+    if (it != imports_.end()) return it->second.phase;
+    const auto hit = import_history_.find(import_id);
+    if (hit != import_history_.end()) return hit->second;
+    return std::nullopt;
 }
 
 PdStats PdCoordinator::stats() const noexcept { return stats_; }
 
-AsyncBackgroundPlane::AsyncBackgroundPlane(std::vector<context::ContextStore*> stores,
-                                           HostTransferPacerConfig pacer_cfg, PdCoordinator* pd,
+AsyncBackgroundPlane::AsyncBackgroundPlane(HostTransferPacerConfig pacer_cfg,
+                                           TransferSubmitter* io_submitter,
                                            std::size_t ring_capacity)
-    : stores_(std::move(stores)), pacer_(pacer_cfg), pd_(pd), rt_to_bg_(ring_capacity),
+    : pacer_(pacer_cfg), io_submitter_(io_submitter), rt_to_bg_(ring_capacity),
       bg_to_rt_(ring_capacity) {}
 
 AsyncBackgroundPlane::~AsyncBackgroundPlane() { stop(); }
 
-bool AsyncBackgroundPlane::enqueue(BgCommand cmd) { return rt_to_bg_.try_push(std::move(cmd)); }
+bool AsyncBackgroundPlane::enqueue(BgTransferJob job) { return rt_to_bg_.try_push(std::move(job)); }
 
 bool AsyncBackgroundPlane::poll_event(BgEvent& out) { return bg_to_rt_.try_pop(out); }
 
-bool AsyncBackgroundPlane::try_execute_demote(const BgCommand& cmd) {
-    if (cmd.replica_idx >= stores_.size() || stores_[cmd.replica_idx] == nullptr) return true;
-    auto* store = stores_[cmd.replica_idx];
-
-    const std::size_t est_bytes   = cmd.target == context::MigrationTarget::PagedBlock
-                                        ? store->schema().device_paged_bytes_per_block
-                                        : store->schema().device_fixed_bytes_per_state;
-    const std::size_t paced_bytes = std::max<std::size_t>(est_bytes, cmd.target_bytes);
-
-    if (!pacer_.try_acquire(paced_bytes)) {
-        (void)bg_to_rt_.try_push(
-            BgEvent{BgEventKind::DemotionDeferred, cmd.replica_idx, cmd.node_id, 0});
+bool AsyncBackgroundPlane::try_execute_job(const BgTransferJob& job) {
+    std::size_t bytes = job.total_bytes;
+    if (bytes == 0) {
+        for (const auto& c : job.copies) bytes += c.bytes;
+    }
+    if (!pacer_.try_acquire(bytes)) {
+        (void)bg_to_rt_.try_push(BgEvent{BgEventKind::TransferDeferred, job.kind, job.job_id,
+                                         job.replica_idx, job.migration_id, job.node_id, 0, true});
         return false;
     }
 
-    auto plan = store->begin_demote_to_host(cmd.node_id, cmd.target);
-    if (!plan.has_value()) {
-        pacer_.on_complete(paced_bytes);
+    if (io_submitter_ != nullptr) {
+        if (!io_submitter_->submit_copies(job.job_id, job.copies)) {
+            pacer_.on_complete(bytes);
+            (void)bg_to_rt_.try_push(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id,
+                                             job.replica_idx, job.migration_id, job.node_id, 0,
+                                             false});
+            return true;
+        }
+        auto copy        = job;
+        copy.total_bytes = bytes;
+        in_flight_io_.emplace(job.job_id, std::move(copy));
         return true;
     }
 
-    std::size_t moved = 0;
-    for (const auto& c : plan->copies) moved += c.bytes;
-    store->complete_demote_to_host(plan->id, {}, /*drop_device=*/true);
-    pacer_.on_complete(paced_bytes);
-    (void)bg_to_rt_.try_push(
-        BgEvent{BgEventKind::DemotionCompleted, cmd.replica_idx, cmd.node_id, moved});
+    // Pure CPU/zero-copy simulation path: completes immediately after pacer reservation.
+    pacer_.on_complete(bytes);
+    (void)bg_to_rt_.try_push(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id,
+                                     job.replica_idx, job.migration_id, job.node_id, bytes, true});
     return true;
 }
 
-std::size_t AsyncBackgroundPlane::pump_once(std::uint64_t now_ns) {
+std::size_t AsyncBackgroundPlane::pump_once(std::uint64_t /*now_ns*/) {
     pacer_.refill_tick();
     std::size_t processed = 0;
 
-    // 1. Retry previously paced/deferred demotions first.
-    const std::size_t deferred_n = deferred_demotes_.size();
-    for (std::size_t i = 0; i < deferred_n; ++i) {
-        BgCommand cmd = deferred_demotes_.front();
-        deferred_demotes_.pop_front();
-        if (try_execute_demote(cmd)) {
+    // 1. Poll completed async I/O transfers.
+    if (io_submitter_ != nullptr && !in_flight_io_.empty()) {
+        for (std::uint64_t done_id : io_submitter_->poll_completed()) {
+            const auto it = in_flight_io_.find(done_id);
+            if (it == in_flight_io_.end()) continue;
+            const auto& job = it->second;
+            pacer_.on_complete(job.total_bytes);
+            (void)bg_to_rt_.try_push(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id,
+                                             job.replica_idx, job.migration_id, job.node_id,
+                                             job.total_bytes, true});
+            in_flight_io_.erase(it);
             ++processed;
-        } else {
-            deferred_demotes_.push_back(cmd);
         }
     }
 
-    // 2. Drain lock-free command ring from real-time plane.
-    BgCommand cmd;
-    while (rt_to_bg_.try_pop(cmd)) {
-        switch (cmd.kind) {
-        case BgCommandKind::DemoteNodeToHost:
-            if (try_execute_demote(cmd)) {
-                ++processed;
-            } else {
-                deferred_demotes_.push_back(cmd);
-            }
-            break;
-        case BgCommandKind::EvictLowWatermark:
-            if (cmd.replica_idx < stores_.size() && stores_[cmd.replica_idx] != nullptr) {
-                const std::size_t freed = stores_[cmd.replica_idx]->evict_to_free(
-                    context::StorageTier::Device, cmd.target_bytes);
-                (void)bg_to_rt_.try_push(
-                    BgEvent{BgEventKind::EvictionCompleted, cmd.replica_idx, 0, freed});
-            }
+    // 2. Retry previously paced/deferred transfers.
+    const std::size_t deferred_n = deferred_jobs_.size();
+    for (std::size_t i = 0; i < deferred_n; ++i) {
+        BgTransferJob job = std::move(deferred_jobs_.front());
+        deferred_jobs_.pop_front();
+        if (try_execute_job(job)) {
             ++processed;
-            break;
-        case BgCommandKind::TickPd:
-            if (pd_) {
-                const std::uint64_t ts = cmd.now_ns != 0 ? cmd.now_ns : now_ns;
-                pd_->tick_imports(ts);
-                for (auto* st : stores_) {
-                    if (st) (void)pd_->expire_export_leases(*st, ts);
-                }
-                (void)bg_to_rt_.try_push(BgEvent{BgEventKind::PdTicked, 0, 0, 0});
-            }
+        } else {
+            deferred_jobs_.push_back(std::move(job));
+        }
+    }
+
+    // 3. Drain lock-free job ring from RT plane.
+    BgTransferJob job;
+    while (rt_to_bg_.try_pop(job)) {
+        if (try_execute_job(job)) {
             ++processed;
-            break;
+        } else {
+            deferred_jobs_.push_back(std::move(job));
         }
     }
     return processed;
@@ -315,42 +363,6 @@ void AsyncBackgroundPlane::start() {
 void AsyncBackgroundPlane::stop() {
     stop_.store(true, std::memory_order_release);
     if (worker_.joinable()) worker_.join();
-}
-
-EngineRuntime::EngineRuntime(EngineCore& core, HostTransferPacerConfig pacer_cfg, PdCoordinator* pd)
-    : core_(core) {
-    std::vector<context::ContextStore*> stores;
-    stores.reserve(core_.replica_count());
-    for (std::uint32_t i = 0; i < core_.replica_count(); ++i) {
-        stores.push_back(&core_.context_store(i));
-    }
-    bg_ = std::make_unique<AsyncBackgroundPlane>(std::move(stores), pacer_cfg, pd);
-}
-
-EngineRuntime::~EngineRuntime() { stop(); }
-
-void EngineRuntime::start() {
-    if (rt_thread_.joinable()) return;
-    stop_.store(false, std::memory_order_release);
-    running_.store(true, std::memory_order_release);
-    bg_->start();
-    rt_thread_ = std::thread([this]() {
-        while (!stop_.load(std::memory_order_acquire)) {
-            const auto now_ns =
-                static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                               std::chrono::steady_clock::now().time_since_epoch())
-                                               .count());
-            if (!core_.tick(now_ns)) { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
-        }
-        running_.store(false, std::memory_order_release);
-    });
-}
-
-void EngineRuntime::stop() {
-    stop_.store(true, std::memory_order_release);
-    if (rt_thread_.joinable()) rt_thread_.join();
-    if (bg_) bg_->stop();
-    running_.store(false, std::memory_order_release);
 }
 
 } // namespace ninfer::engine

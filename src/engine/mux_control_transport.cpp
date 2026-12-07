@@ -1,6 +1,8 @@
 #include "ninfer/engine/mux_control_transport.h"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -85,9 +87,74 @@ void MuxRemoteControlTransport::attach_node_session(std::uint32_t node_id,
 void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
                                                    std::shared_ptr<MuxSession> session) {
     if (!session) throw std::invalid_argument("bind_proxy_session null session");
-    std::weak_ptr<MuxSession> weak_sess = session;
+
+    // Asynchronous relay decouples SHM ACK collection from the Asio I/O thread completely
+    // (zero I/O blocking and zero lost ACKs on slow steps > 500 ms).
+    struct ProxyRelay {
+        engine::NodeProxy& proxy;
+        std::weak_ptr<MuxSession> weak_sess;
+        std::atomic<bool> stop{false};
+        std::atomic<std::uint64_t> pending_acks{0};
+        std::mutex mu;
+        std::condition_variable cv;
+        std::thread relay_thread;
+
+        ProxyRelay(engine::NodeProxy& p, std::weak_ptr<MuxSession> ws)
+            : proxy(p), weak_sess(std::move(ws)) {
+            relay_thread = std::thread([this]() { run(); });
+        }
+
+        ~ProxyRelay() { shutdown(); }
+
+        void shutdown() {
+            stop.store(true, std::memory_order_release);
+            cv.notify_all();
+            if (relay_thread.joinable()) relay_thread.join();
+        }
+
+        void notify_broadcast(std::size_t expected_acks) {
+            pending_acks.fetch_add(expected_acks, std::memory_order_release);
+            cv.notify_one();
+        }
+
+        void run() {
+            while (!stop.load(std::memory_order_acquire)) {
+                auto s = weak_sess.lock();
+                if (!s || !s->alive()) break;
+
+                const auto acks = proxy.poll_relayed_acks();
+                if (!acks.empty()) {
+                    for (const auto& ack : acks) {
+                        std::vector<std::byte> out;
+                        out.reserve(20 + ack.payload.size());
+                        append_u32(out, ack.rank);
+                        append_u32(out, static_cast<std::uint32_t>(ack.status));
+                        append_u64(out, ack.step_seq);
+                        append_u32(out, static_cast<std::uint32_t>(ack.payload.size()));
+                        append_bytes(out, ack.payload);
+                        (void)s->send_frame(0, MuxTag::ControlAck, out);
+                        std::uint64_t cur = pending_acks.load(std::memory_order_relaxed);
+                        while (cur > 0 && !pending_acks.compare_exchange_weak(cur, cur - 1)) {}
+                    }
+                    continue;
+                }
+
+                if (pending_acks.load(std::memory_order_acquire) > 0) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                } else {
+                    std::unique_lock lk(mu);
+                    cv.wait_for(lk, std::chrono::milliseconds(5), [this]() {
+                        return stop.load(std::memory_order_acquire) ||
+                               pending_acks.load(std::memory_order_acquire) > 0;
+                    });
+                }
+            }
+        }
+    };
+
+    auto relay = std::make_shared<ProxyRelay>(proxy, std::weak_ptr<MuxSession>(session));
     session->set_callbacks(
-        [&proxy, weak_sess](MuxFrame frame) {
+        [&proxy, relay](MuxFrame frame) {
             if (frame.header.tag != MuxTag::ControlBroadcast || frame.payload.size() < 20) return;
             const std::byte* p = frame.payload.data();
             std::size_t off    = 0;
@@ -100,18 +167,19 @@ void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
             off += 4;
             const std::uint32_t delta_cnt = read_u32_le(p + off);
             off += 4;
-            if (off + shared_len > frame.payload.size()) return;
+            if (shared_len > frame.payload.size() - off) return;
             env.shared_payload.assign(frame.payload.begin() + off,
                                       frame.payload.begin() + off + shared_len);
             off += shared_len;
+            if (static_cast<std::size_t>(delta_cnt) * 8U > frame.payload.size() - off) return;
             env.rank_deltas.reserve(delta_cnt);
             for (std::uint32_t i = 0; i < delta_cnt; ++i) {
-                if (off + 8 > frame.payload.size()) return;
+                if (frame.payload.size() - off < 8) return;
                 const std::uint32_t r = read_u32_le(p + off);
                 off += 4;
                 const std::uint32_t dl = read_u32_le(p + off);
                 off += 4;
-                if (off + dl > frame.payload.size()) return;
+                if (dl > frame.payload.size() - off) return;
                 engine::RankDelta rd;
                 rd.rank = r;
                 rd.payload.assign(frame.payload.begin() + off, frame.payload.begin() + off + dl);
@@ -119,32 +187,9 @@ void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
                 env.rank_deltas.push_back(std::move(rd));
             }
             proxy.on_node_envelope(env);
-
-            // Collect local worker ACKs for this step (typically < 15 us over SHM) and relay back.
-            if (auto s = weak_sess.lock()) {
-                const std::size_t expected = proxy.global_ranks().size();
-                std::size_t sent           = 0;
-                const auto deadline =
-                    std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                while (sent < expected && s->alive() &&
-                       std::chrono::steady_clock::now() < deadline) {
-                    const auto acks = proxy.poll_relayed_acks();
-                    for (const auto& ack : acks) {
-                        std::vector<std::byte> out;
-                        out.reserve(20 + ack.payload.size());
-                        append_u32(out, ack.rank);
-                        append_u32(out, static_cast<std::uint32_t>(ack.status));
-                        append_u64(out, ack.step_seq);
-                        append_u32(out, static_cast<std::uint32_t>(ack.payload.size()));
-                        append_bytes(out, ack.payload);
-                        (void)s->send_frame(0, MuxTag::ControlAck, out);
-                        if (ack.step_seq == env.step_seq) ++sent;
-                    }
-                    if (sent < expected) std::this_thread::yield();
-                }
-            }
+            relay->notify_broadcast(proxy.global_ranks().size());
         },
-        [](std::string) {});
+        [relay](std::string) { relay->stop.store(true, std::memory_order_release); relay->cv.notify_all(); });
     session->start();
 }
 

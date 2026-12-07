@@ -73,6 +73,8 @@ struct RequestSpec {
     std::vector<TokenId> prompt_tokens{};
     std::vector<context::MultimodalTag> mm_tags{};
     std::uint32_t max_output_tokens = 128;
+    model::SamplingConfig sampling{};
+    std::uint64_t lora_id = 0;
     std::optional<OutputConstraint> constraint{};
     std::string reasoning_close{};
     std::string continuation{};

@@ -46,14 +46,27 @@ void FlightWindow::register_submit(model::CollectiveEnvelope envelope, std::uint
         throw std::runtime_error("FlightWindow::register_submit exceeds max_flights");
     }
     InFlightStep step;
-    step.step_id          = envelope.step_id;
-    step.flight_slot      = envelope.flight_slot;
-    step.submitted_ns     = submitted_ns;
-    step.pending_replicas = static_cast<std::uint32_t>(envelope.replica_commands.size());
-    step.optimistic       = optimistic;
-    step.spec_stage       = spec_stage;
-    step.envelope         = std::move(envelope);
+    step.step_id             = envelope.step_id;
+    step.flight_slot         = envelope.flight_slot;
+    step.submitted_ns        = submitted_ns;
+    step.pending_replicas    = static_cast<std::uint32_t>(envelope.replica_commands.size());
+    step.pending_retirements = step.pending_replicas;
+    step.optimistic          = optimistic;
+    step.spec_stage          = spec_stage;
+    step.envelope            = std::move(envelope);
     flights_.push_back(std::move(step));
+}
+
+model::StepId FlightWindow::highest_in_flight_step(std::uint32_t replica_id) const noexcept {
+    model::StepId highest = 0;
+    for (const auto& f : flights_) {
+        const bool touches_replica =
+            std::ranges::any_of(f.envelope.replica_commands, [&](const model::StepCommand& cmd) {
+                return cmd.replica_id == replica_id;
+            });
+        if (touches_replica) highest = std::max(highest, f.step_id);
+    }
+    return highest;
 }
 
 std::pair<model::StepId, std::uint32_t>
@@ -61,14 +74,29 @@ FlightWindow::mark_optimistic_discard_for_replica(std::uint32_t replica_id) noex
     model::StepId highest = 0;
     std::uint32_t count   = 0;
     for (auto& f : flights_) {
-        if (!f.optimistic || f.discard_on_complete) continue;
+        if (!f.optimistic) continue;
         const bool touches_replica =
             std::ranges::any_of(f.envelope.replica_commands, [&](const model::StepCommand& cmd) {
                 return cmd.replica_id == replica_id;
             });
-        if (touches_replica) {
+        if (!touches_replica) continue;
+        highest = std::max(highest, f.step_id);
+        if (!f.discard_on_complete) {
             f.discard_on_complete = true;
-            highest               = std::max(highest, f.step_id);
+            ++count;
+        }
+    }
+    return {highest, count};
+}
+
+std::pair<model::StepId, std::uint32_t> FlightWindow::mark_optimistic_discard_for_domain() noexcept {
+    model::StepId highest = 0;
+    std::uint32_t count   = 0;
+    for (auto& f : flights_) {
+        if (!f.optimistic) continue;
+        highest = std::max(highest, f.step_id);
+        if (!f.discard_on_complete) {
+            f.discard_on_complete = true;
             ++count;
         }
     }
@@ -89,12 +117,55 @@ void FlightWindow::promote_oldest_optimistic(std::uint32_t replica_id) noexcept 
     }
 }
 
+void FlightWindow::promote_oldest_optimistic_domain() noexcept {
+    for (auto& f : flights_) {
+        if (!f.optimistic || f.discard_on_complete) continue;
+        f.optimistic = false;
+        return;
+    }
+}
+
 std::optional<InFlightStep> FlightWindow::record_outcome(model::StepOutcome outcome) {
     for (auto it = flights_.begin(); it != flights_.end(); ++it) {
         if (it->step_id != outcome.step_id) continue;
-        it->collected_outcomes.push_back(std::move(outcome));
-        if (it->pending_replicas > 0) --it->pending_replicas;
-        if (it->pending_replicas == 0) {
+
+        const bool has_tokens = outcome.tokens_ready;
+        const bool retired    = outcome.device_retired;
+
+        // Merge with existing replica outcome if split into tokens_ready then device_retired.
+        bool merged = false;
+        for (auto& existing : it->collected_outcomes) {
+            if (existing.replica_id == outcome.replica_id) {
+                if (has_tokens && !existing.tokens_ready) {
+                    existing.tokens_ready = true;
+                    existing.outputs      = std::move(outcome.outputs);
+                    if (it->pending_replicas > 0) --it->pending_replicas;
+                }
+                if (retired && !existing.device_retired) {
+                    existing.device_retired = true;
+                    existing.completed_epochs.compute_epoch =
+                        std::max(existing.completed_epochs.compute_epoch,
+                                 outcome.completed_epochs.compute_epoch);
+                    existing.completed_epochs.pipeline_epoch =
+                        std::max(existing.completed_epochs.pipeline_epoch,
+                                 outcome.completed_epochs.pipeline_epoch);
+                    existing.completed_epochs.transfer_epoch =
+                        std::max(existing.completed_epochs.transfer_epoch,
+                                 outcome.completed_epochs.transfer_epoch);
+                    if (it->pending_retirements > 0) --it->pending_retirements;
+                }
+                if (!outcome.ok() && existing.ok()) existing.error = std::move(outcome.error);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            if (has_tokens && it->pending_replicas > 0) --it->pending_replicas;
+            if (retired && it->pending_retirements > 0) --it->pending_retirements;
+            it->collected_outcomes.push_back(std::move(outcome));
+        }
+
+        if (it->pending_replicas == 0 && it->pending_retirements == 0) {
             InFlightStep done = std::move(*it);
             flights_.erase(it);
             return done;
@@ -126,8 +197,7 @@ FlightWindow::split_micro_batches(std::span<const model::SequenceStepWork> work,
                                   std::uint32_t max_slices) {
     std::vector<std::vector<model::SequenceStepWork>> out;
     if (work.empty() || max_slices == 0) return out;
-    const std::uint32_t slices =
-        std::min<std::uint32_t>(max_slices, static_cast<std::uint32_t>(work.size()));
+    const std::size_t slices = std::min<std::size_t>(work.size(), max_slices);
     out.resize(slices);
     for (std::size_t i = 0; i < work.size(); ++i) { out[i % slices].push_back(work[i]); }
     return out;
@@ -137,14 +207,15 @@ std::optional<StallEvent> StallWatchdog::check(const FlightWindow& window,
                                                std::uint64_t now_ns) noexcept {
     if (timeout_ns_ == 0) return std::nullopt;
     const auto oldest = window.oldest_submitted();
-    if (!oldest) return std::nullopt;
-    if (now_ns <= oldest->second) return std::nullopt;
-    const std::uint64_t elapsed = now_ns - oldest->second;
-    if (elapsed > timeout_ns_) {
+    if (!oldest.has_value()) return std::nullopt;
+    const auto [step_id, submitted_ns] = *oldest;
+    if (now_ns <= submitted_ns) return std::nullopt;
+    const std::uint64_t elapsed = now_ns - submitted_ns;
+    if (elapsed >= timeout_ns_) {
         healthy_.store(false, std::memory_order_release);
-        if (reported_step_ != oldest->first) {
-            reported_step_ = oldest->first;
-            return StallEvent{oldest->first, elapsed};
+        if (reported_step_ != step_id) {
+            reported_step_ = step_id;
+            return StallEvent{step_id, elapsed};
         }
     }
     return std::nullopt;

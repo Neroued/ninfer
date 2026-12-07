@@ -39,8 +39,11 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
     cmd.eplb_epoch   = eplb_epoch;
     cmd.weight_epoch = weight_epoch;
 
+    const std::uint32_t max_batch =
+        std::min(policy.max_batch_size,
+                 model_spec.max_batch_size > 0 ? model_spec.max_batch_size : policy.max_batch_size);
     const std::uint32_t limit = std::min<std::uint32_t>(
-        policy.max_batch_size, static_cast<std::uint32_t>(offer.decode_candidates.size()));
+        max_batch, static_cast<std::uint32_t>(offer.decode_candidates.size()));
 
     bool any_spec           = false;
     std::uint32_t max_draft = 0;
@@ -52,8 +55,12 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
         model::SequenceStepWork w;
         w.request_id        = s.request_id;
         w.seq_id            = s.seq_id;
+        w.kind              = (offer.speculative_enabled && s.draft_budget > 0)
+                                  ? model::SequenceWorkKind::SpecVerify
+                                  : model::SequenceWorkKind::Decode;
         w.token_offset      = s.computed_tokens;
         w.token_count       = 1;
+        w.sample            = true;
         w.active_state_slot = s.active_state_slot;
         w.has_grammar_mask  = s.has_grammar;
         if (offer.speculative_enabled && s.draft_budget > 0) {
@@ -73,16 +80,18 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
         offer.can_accept_prefill && !offer.prefill_candidates.empty()) {
         std::uint32_t budget = offer.prefill_budget > limit ? offer.prefill_budget - limit : 0;
         for (const auto& s : offer.prefill_candidates) {
-            if (budget == 0 || cmd.work.size() >= policy.max_batch_size) break;
+            if (budget == 0 || cmd.work.size() >= max_batch) break;
             const std::uint32_t chunk = std::min(budget, s.remaining_prefill());
             if (chunk == 0) continue;
             model::SequenceStepWork w;
             w.request_id        = s.request_id;
             w.seq_id            = s.seq_id;
+            w.kind              = model::SequenceWorkKind::Prefill;
             w.token_offset      = s.computed_tokens;
             w.token_count       = chunk;
+            w.sample            = (s.computed_tokens + chunk >= s.total_tokens);
             w.active_state_slot = s.active_state_slot;
-            w.has_grammar_mask  = s.has_grammar;
+            w.has_grammar_mask  = s.has_grammar && w.sample;
             cmd.work.push_back(std::move(w));
             budget -= chunk;
         }
@@ -108,6 +117,7 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
 
 model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t flight_slot,
                                          const ReplicaOffer& offer, std::uint32_t token_cap,
+                                         const model::ModelSpec& model_spec,
                                          const SchedulerPolicy& policy, std::uint64_t eplb_epoch,
                                          std::uint64_t weight_epoch) {
     model::StepCommand cmd;
@@ -119,18 +129,23 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
     cmd.eplb_epoch   = eplb_epoch;
     cmd.weight_epoch = weight_epoch;
 
+    const std::uint32_t max_batch =
+        std::min(policy.max_batch_size,
+                 model_spec.max_batch_size > 0 ? model_spec.max_batch_size : policy.max_batch_size);
     std::uint32_t budget = std::min(offer.prefill_budget, token_cap);
     for (const auto& s : offer.prefill_candidates) {
-        if (budget == 0 || cmd.work.size() >= policy.max_batch_size) break;
+        if (budget == 0 || cmd.work.size() >= max_batch) break;
         const std::uint32_t chunk = std::min(budget, s.remaining_prefill());
         if (chunk == 0) continue;
         model::SequenceStepWork w;
         w.request_id        = s.request_id;
         w.seq_id            = s.seq_id;
+        w.kind              = model::SequenceWorkKind::Prefill;
         w.token_offset      = s.computed_tokens;
         w.token_count       = chunk;
+        w.sample            = (s.computed_tokens + chunk >= s.total_tokens);
         w.active_state_slot = s.active_state_slot;
-        w.has_grammar_mask  = s.has_grammar;
+        w.has_grammar_mask  = s.has_grammar && w.sample;
         cmd.work.push_back(std::move(w));
         budget -= chunk;
     }
@@ -288,7 +303,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
 
         if (run_prefill) {
             env.replica_commands.push_back(build_prefill_command(
-                step_id, flight_slot, o, o.prefill_budget, policy, eplb_epoch, weight_epoch));
+                step_id, flight_slot, o, o.prefill_budget, model_spec, policy, eplb_epoch, weight_epoch));
             ++consecutive_prefill_steps_;
             prefill_wait_steps_ = 0;
         } else {
@@ -300,6 +315,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
             cmd.collective.domain_max_tokens = rows * cmd.verify_width;
             cmd.collective.verify_width      = cmd.verify_width;
             cmd.collective.mtp_rounds        = cmd.verify_width > 1 ? (cmd.verify_width - 1U) : 0U;
+            cmd.collective.mtp_max_tokens    = cmd.collective.mtp_rounds;
             cmd.collective.vocab_slot_cols   = cmd.collective.domain_max_tokens;
             env.replica_commands.push_back(std::move(cmd));
             consecutive_prefill_steps_ = 0;
@@ -395,7 +411,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
                                             eplb_epoch, weight_epoch, aligned_bucket, force_eager);
             collective_verify_width = std::max(collective_verify_width, built[i]->verify_width);
         } else if (choices[i] == Choice::Prefill) {
-            built[i] = build_prefill_command(step_id, flight_slot, offers[i], prefill_cap, policy,
+            built[i] = build_prefill_command(step_id, flight_slot, offers[i], prefill_cap, model_spec, policy,
                                              eplb_epoch, weight_epoch);
         }
     }

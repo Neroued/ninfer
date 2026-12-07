@@ -101,6 +101,9 @@ struct ServingRuntime::Impl {
         std::uint64_t epoch      = 0;
         std::uint64_t lease_id   = 0;
         context::PeerId peer{};
+        PendingEngineCmd() = default;
+        PendingEngineCmd(PendingEngineCmd&&) noexcept = default;
+        PendingEngineCmd& operator=(PendingEngineCmd&&) noexcept = default;
     };
 
     ServingConfig config;
@@ -179,10 +182,10 @@ struct ServingRuntime::Impl {
     }
 
     void cancel_async(model::RequestId id) {
-        PendingEngineCmd cmd;
+        std::lock_guard lk(cmd_mu);
+        auto& cmd  = cmd_queue.emplace_back();
         cmd.kind   = PendingEngineCmd::Kind::Cancel;
         cmd.req_id = id;
-        enqueue_cmd(std::move(cmd));
     }
 
     void submit_on_engine_thread(model::RequestId id, EngineSubmission sub) {

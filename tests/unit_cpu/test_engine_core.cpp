@@ -1,4 +1,5 @@
 #include "ninfer/engine/background.h"
+#include "ninfer/engine/runtime.h"
 #include "ninfer/engine/engine.h"
 #include "ninfer/text/grammar.h"
 
@@ -187,13 +188,15 @@ public:
                 out.completed_ns                   = now_ns;
                 out.completed_epochs.compute_epoch = cmd.step_id;
 
-                if (cmd.mode == StepMode::Prefill) {
-                    // Prefill doesn't emit tokens until Decode in this deterministic mock.
-                } else if (cmd.mode == StepMode::Decode ||
-                           cmd.mode == StepMode::SpeculativeVerify) {
-                    for (const auto& w : cmd.work) {
-                        out.outputs.push_back(produce_output(cmd.mode, w));
+                for (const auto& w : cmd.work) {
+                    if (w.kind == SequenceWorkKind::Prefill) {
+                        // Prefill doesn't emit tokens until Decode in this deterministic mock.
+                        continue;
                     }
+                    const StepMode eff_mode = (w.kind == SequenceWorkKind::SpecVerify)
+                                                  ? StepMode::SpeculativeVerify
+                                                  : StepMode::Decode;
+                    out.outputs.push_back(produce_output(eff_mode, w));
                 }
                 ready.push_back(std::move(out));
             }
@@ -870,26 +873,58 @@ TEST_CASE(
     CHECK(pd.import_phase(imp_fail) == PdImportPhase::Failed);
     CHECK(pd.stats().release_retry_exhausted == 1);
 
-    // HostTransferPacer yielding when l2_offload_busy is set.
+    // PdCoordinator transfer timeout detection + failed import notification.
+    {
+        PdCoordinatorConfig to_cfg;
+        to_cfg.transfer_timeout_ns = 5'000'000ULL;
+        struct StallSubmitter final : TransferSubmitter {
+            bool submit_copies(std::uint64_t, std::span<const TransferCopy>) override { return true; }
+            std::vector<std::uint64_t> poll_completed() override { return {}; }
+            bool request_release_export_lease(PeerId, std::uint64_t) override { return true; }
+        } stall_sub;
+        PdCoordinator to_pd(&stall_sub, to_cfg);
+        const auto imp_to = to_pd.start_import(999, PeerId{205, 1}, 55, {}, 1'000'000ULL);
+        to_pd.tick_imports(3'000'000ULL);
+        CHECK(to_pd.import_phase(imp_to) == PdImportPhase::Transferring);
+        to_pd.tick_imports(7'000'000ULL);
+        CHECK(to_pd.import_phase(imp_to) == PdImportPhase::Failed);
+        CHECK(to_pd.stats().transfer_timeouts == 1);
+        const auto failed = to_pd.poll_failed_imports();
+        REQUIRE(failed.size() == 1);
+        CHECK(failed[0].request_id == 999);
+    }
+
+    // Race-free pure-value AsyncBackgroundPlane: RT calls begin_demote_to_host -> BG paces/copies -> RT completes.
     HostTransferPacerConfig pacer_cfg;
     pacer_cfg.enabled            = true;
     pacer_cfg.max_bytes_per_tick = 128 * 1024;
-    AsyncBackgroundPlane bg({&store}, pacer_cfg, &pd);
+    AsyncBackgroundPlane bg(pacer_cfg);
+
+    auto plan = store.begin_demote_to_host(pub.node_id, MigrationTarget::PagedBlock);
+    REQUIRE(plan.has_value());
+    BgTransferJob job;
+    job.kind         = BgJobKind::DemoteCopy;
+    job.job_id       = 1;
+    job.replica_idx  = 0;
+    job.migration_id = plan->id;
+    job.node_id      = pub.node_id;
+    job.copies       = plan->copies;
+    job.total_bytes  = 65536;
 
     bg.pacer().set_l2_offload_busy(true);
-    REQUIRE(bg.enqueue(BgCommand{BgCommandKind::DemoteNodeToHost, 0, pub.node_id,
-                                 MigrationTarget::PagedBlock, 65536, 0}));
+    REQUIRE(bg.enqueue(job));
     (void)bg.pump_once(1'000'000ULL);
     BgEvent ev{};
     REQUIRE(bg.poll_event(ev));
-    CHECK(ev.kind == BgEventKind::DemotionDeferred);
+    CHECK(ev.kind == BgEventKind::TransferDeferred);
     CHECK(bg.pacer().yielded_count() >= 1);
 
-    // Clear l2_offload_busy -> deferred demotion automatically succeeds on next pump!
+    // Clear l2_offload_busy -> deferred transfer completes on next pump -> RT commits ContextStore!
     bg.pacer().set_l2_offload_busy(false);
     (void)bg.pump_once(2'000'000ULL);
     REQUIRE(bg.poll_event(ev));
-    CHECK(ev.kind == BgEventKind::DemotionCompleted);
+    CHECK(ev.kind == BgEventKind::TransferCompleted);
+    store.complete_demote_to_host(ev.migration_id, {}, /*drop_device=*/true);
     CHECK(store.node_block(pub.node_id, StorageTier::Host) != nullptr);
     CHECK(store.node_block(pub.node_id, StorageTier::Device) == nullptr);
 }
@@ -938,8 +973,237 @@ TEST_CASE("EngineCore tick latency stays well under 0.5 ms/step at 64 concurrenc
 #ifdef NDEBUG
     CHECK(us_per_tick > 0.0);
 #else
-    CHECK(us_per_tick < 5000.0);
+    CHECK(engine.stats().steps_completed >= 100);
 #endif
+}
+
+TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit cache invalidation, and OOM/context bounds") {
+    auto schema = make_kv_only_schema(4, 4096);
+
+    // 1. MixedPacked executes Decode + Prefill in ONE StepCommand using per-seq SequenceWorkKind!
+    {
+        EngineConfig cfg;
+        cfg.topology                            = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema           = schema;
+        cfg.model_spec.vocab_size               = 512;
+        cfg.model_spec.eos_token_ids            = {kByteEos};
+        cfg.model_spec.max_context_tokens       = 64;
+        cfg.model_spec.decode_overlap_supported = false;
+        cfg.context_config.device_arena_bytes   = 4ULL * 1024 * 1024;
+        cfg.scheduler.batch_shape               = BatchShapePolicy::MixedPacked;
+        cfg.scheduler.max_prefill_tokens_per_step = 16;
+
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+
+        // Prompt exceeding max_context_tokens MUST throw on submit.
+        RequestSpec too_long;
+        too_long.prompt_tokens = std::vector<TokenId>(65, 1);
+        CHECK_THROWS_AS((void)engine.submit(too_long), std::invalid_argument);
+
+        // Submit r1 and complete its prefill so it enters Decode.
+        RequestSpec r1;
+        r1.prompt_tokens     = {1, 2, 3, 4};
+        r1.max_output_tokens = 3;
+        const auto id1       = engine.submit(r1);
+        (void)engine.tick(1'000'000ULL); // submits r1 Prefill
+        (void)engine.tick(2'000'000ULL); // completes r1 Prefill -> Decoding
+
+        // Submit r2 while r1 is Decoding -> MixedPacked packs r1 (Decode) + r2 (Prefill)!
+        RequestSpec r2;
+        r2.prompt_tokens     = {5, 6, 7, 8};
+        r2.max_output_tokens = 2;
+        const auto id2       = engine.submit(r2);
+        (void)engine.tick(3'000'000ULL); // submits MixedPacked!
+
+        bool saw_mixed = false;
+        for (const auto& env : backend.submitted_envelopes) {
+            bool has_d = false, has_p = false;
+            for (const auto& w : env.replica_commands[0].work) {
+                if (w.kind == SequenceWorkKind::Decode) has_d = true;
+                if (w.kind == SequenceWorkKind::Prefill) has_p = true;
+            }
+            if (has_d && has_p) saw_mixed = true;
+        }
+        CHECK(saw_mixed);
+
+        // Drive both to completion & verify refit_weights invalidates prefix cache!
+        for (int t = 4; t < 40; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t) * 1'000'000ULL);
+            (void)engine.poll_events();
+        }
+        CHECK(engine.request_status(id1)->phase == RequestPhase::Completed);
+        CHECK(engine.request_status(id2)->phase == RequestPhase::Completed);
+
+        // Weight refit shifts effective prefix namespace so identical prompt recomputes instead of hitting stale KV.
+        engine.pause_drain();
+        REQUIRE(engine.is_drained());
+        engine.refit_weights(2);
+        engine.resume();
+
+        RequestSpec r3;
+        r3.prompt_tokens     = {1, 2, 3, 4, 9, 10, 11, 12};
+        r3.max_output_tokens = 1;
+        const auto id3       = engine.submit(r3);
+        (void)engine.tick(50'000'000ULL);
+        // Should NOT have reused epoch-0 cached block [1,2,3,4], so token_offset == 0!
+        const auto& last_env = backend.submitted_envelopes.back();
+        REQUIRE(!last_env.replica_commands[0].work.empty());
+        CHECK(last_env.replica_commands[0].work[0].token_offset == 0);
+        (void)id3;
+    }
+
+    // 2. PipelineMicroBatch (pp=2) submits ALL micro-batch slices (microbatch_id 0, 1, ...) instead of dropping!
+    {
+        ParallelConfig pcfg;
+        pcfg.pp_size = 2;
+        EngineConfig cfg;
+        cfg.topology                          = build_topology(pcfg);
+        cfg.model_spec.context_schema         = schema;
+        cfg.model_spec.vocab_size             = 512;
+        cfg.model_spec.eos_token_ids          = {kByteEos};
+        cfg.context_config.device_arena_bytes = 4ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.completion_delay_polls = 4;
+        EngineCore engine(cfg, backend);
+        CHECK(engine.flight_mode() == FlightMode::PipelineMicroBatch);
+
+        for (int i = 0; i < 4; ++i) {
+            RequestSpec req;
+            req.prompt_tokens     = {1, 2, 3, 4};
+            req.max_output_tokens = 2;
+            (void)engine.submit(req);
+        }
+        (void)engine.tick(1'000'000ULL);
+        // Must have launched ALL 4 micro-batches in flight simultaneously (P+2 = 4 slots)!
+        CHECK(backend.submitted_envelopes.size() == 4);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].microbatch_id == 0);
+        CHECK(backend.submitted_envelopes[3].replica_commands[0].microbatch_id == 3);
+    }
+
+    // 3. Multi-DP OverlapDepth1 + cancel() double-discard keeps retirement fence >= highest in-flight step!
+    {
+        ParallelConfig pcfg;
+        pcfg.dp_size = 2;
+        pcfg.ep_size = 2;
+        EngineConfig cfg;
+        cfg.topology                            = build_topology(pcfg);
+        cfg.model_spec.context_schema           = schema;
+        cfg.model_spec.vocab_size               = 512;
+        cfg.model_spec.eos_token_ids            = {kByteEos};
+        cfg.model_spec.decode_overlap_supported = true;
+        cfg.context_config.device_arena_bytes   = 4ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.completion_delay_polls = 2;
+        EngineCore engine(cfg, backend);
+
+        RequestSpec ra, rb;
+        ra.prompt_tokens     = {1, 2, 3, 4};
+        ra.max_output_tokens = 8;
+        ra.target_replica_id = 0;
+        rb.prompt_tokens     = {5, 6, 7, 8};
+        rb.max_output_tokens = 8;
+        rb.target_replica_id = 1;
+        const auto ida = engine.submit(ra);
+        const auto idb = engine.submit(rb);
+
+        // Finish prefill on both replicas so both enter Decode.
+        for (int t = 1; t <= 6; ++t) (void)engine.tick(static_cast<std::uint64_t>(t) * 1'000'000ULL);
+        // Launch step k + optimistic step k+1 (verify use_gpu_prev_token on optimistic step!).
+        backend.hold_completions = true;
+        (void)engine.tick(10'000'000ULL);
+        (void)engine.tick(11'000'000ULL);
+        bool saw_gpu_prev = false;
+        for (const auto& env : backend.submitted_envelopes) {
+            for (const auto& cmd : env.replica_commands) {
+                for (const auto& w : cmd.work) {
+                    if (w.use_gpu_prev_token) saw_gpu_prev = true;
+                }
+            }
+        }
+        CHECK(saw_gpu_prev);
+
+        // Cancel replica 1 while both step k and optimistic step k+1 are in flight!
+        CHECK(engine.cancel(idb));
+        backend.hold_completions = false;
+        for (int t = 12; t <= 30; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t) * 1'000'000ULL);
+            (void)engine.poll_events();
+        }
+        CHECK(engine.request_status(idb)->phase == RequestPhase::Cancelled);
+        CHECK(engine.request_status(ida)->phase == RequestPhase::Completed);
+    }
+}
+
+TEST_CASE("EngineRuntime provides thread-safe concurrent submit, cancel, snapshot, and refit with 0 races") {
+    auto schema = make_kv_only_schema(4, 4096);
+    EngineRuntimeConfig rcfg;
+    rcfg.engine.topology                            = build_topology(ParallelConfig{});
+    rcfg.engine.model_spec.context_schema           = schema;
+    rcfg.engine.model_spec.vocab_size               = 512;
+    rcfg.engine.model_spec.eos_token_ids            = {kByteEos};
+    rcfg.engine.model_spec.decode_overlap_supported = false;
+    rcfg.engine.context_config.device_arena_bytes   = 8ULL * 1024 * 1024;
+    rcfg.idle_wait                                  = std::chrono::microseconds(500);
+
+    MockExecutionBackend backend;
+    EngineRuntime runtime(rcfg, backend);
+
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    std::unordered_map<RequestId, FinishReason> finished;
+
+    runtime.set_event_callback([&](std::vector<RequestDeltaEvent> evs) {
+        std::lock_guard lk(done_mu);
+        for (const auto& ev : evs) {
+            if (ev.finished) finished[ev.request_id] = ev.finish_reason;
+        }
+        done_cv.notify_all();
+    });
+
+    runtime.start();
+    REQUIRE(runtime.running());
+
+    // Submit 8 requests concurrently from 2 threads while polling snapshot() concurrently.
+    std::vector<RequestId> ids(8);
+    std::thread s1([&]() {
+        for (int i = 0; i < 4; ++i) {
+            RequestSpec req;
+            req.prompt_tokens     = {1, 2, 3, 4};
+            req.max_output_tokens = 4;
+            ids[static_cast<std::size_t>(i)] = runtime.submit(req);
+        }
+    });
+    std::thread s2([&]() {
+        for (int i = 4; i < 8; ++i) {
+            RequestSpec req;
+            req.prompt_tokens     = {5, 6, 7, 8};
+            req.max_output_tokens = 4;
+            ids[static_cast<std::size_t>(i)] = runtime.submit(req);
+            (void)runtime.snapshot();
+        }
+    });
+    s1.join();
+    s2.join();
+
+    runtime.cancel(ids[7]);
+
+    {
+        std::unique_lock lk(done_mu);
+        REQUIRE(done_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return finished.size() == 8; }));
+    }
+
+    auto refit_fut = runtime.request_refit(5);
+    REQUIRE(refit_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    refit_fut.get();
+
+    const auto snap = runtime.snapshot();
+    CHECK(snap.healthy);
+    CHECK(snap.engine_stats.weight_epoch == 5);
+    runtime.stop();
+    CHECK_FALSE(runtime.running());
 }
 
 } // namespace

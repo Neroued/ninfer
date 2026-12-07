@@ -1,11 +1,14 @@
 #pragma once
 
+#include "ninfer/model/contract.h"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -68,9 +71,9 @@ void send_shm_rank_fds(int unix_sock_fd, const ShmRankFds& fds, int timeout_ms =
 
 struct ShmControlConfig {
     std::uint32_t rank_count          = 1;
-    std::size_t ring_capacity_bytes   = 65536;
+    std::size_t ring_capacity_bytes   = 262144;
     std::uint32_t broadcast_slots     = 64;
-    std::uint32_t max_broadcast_bytes = 65536;
+    std::uint32_t max_broadcast_bytes = 262144;
     std::uint32_t spin_iters          = 2000;
 };
 
@@ -227,6 +230,18 @@ private:
     std::vector<RemoteNodeBinding> remote_nodes_;
     // rank -> (is_local, local_idx_or_node_id)
     std::vector<std::pair<bool, std::uint32_t>> rank_routing_;
+    std::unordered_map<std::uint64_t, std::vector<WorkerAck>> buffered_acks_;
 };
+
+// Bounds-checked binary wire codec for CollectiveEnvelope and StepOutcome over ControlBus.
+[[nodiscard]] std::vector<std::byte>
+encode_collective_envelope(const model::CollectiveEnvelope& env);
+[[nodiscard]] model::CollectiveEnvelope
+decode_collective_envelope(std::span<const std::byte> bytes);
+
+[[nodiscard]] std::vector<std::byte>
+encode_step_outcome(const model::StepOutcome& outcome);
+[[nodiscard]] model::StepOutcome
+decode_step_outcome(std::span<const std::byte> bytes);
 
 } // namespace ninfer::engine

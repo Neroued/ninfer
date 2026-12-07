@@ -66,6 +66,7 @@ struct alignas(64) ShmRingHeader {
 
     alignas(64) std::atomic<std::uint64_t> c2w_write{0};
     alignas(64) std::atomic<std::uint64_t> c2w_read{0};
+    alignas(64) std::atomic<std::uint64_t> c2w_last_slot_gen{0};
     alignas(64) std::atomic<std::uint32_t> worker_sleeping{0};
 
     alignas(64) std::atomic<std::uint64_t> w2c_write{0};
@@ -76,11 +77,12 @@ struct alignas(64) ShmRingHeader {
 static_assert(alignof(ShmRingHeader) == 64);
 
 struct alignas(16) BroadcastRecordHeader {
-    std::uint32_t delta_len  = 0;
-    std::uint32_t slab_slot  = 0;
-    std::uint32_t shared_len = 0;
-    std::uint32_t reserved   = 0;
-    std::uint64_t step_seq   = 0;
+    std::uint32_t delta_len   = 0;
+    std::uint32_t slab_slot   = 0;
+    std::uint32_t shared_len  = 0;
+    std::uint16_t chunk_index = 0;
+    std::uint16_t chunk_count = 1;
+    std::uint64_t step_seq    = 0;
 };
 
 static_assert(sizeof(BroadcastRecordHeader) == 32);
@@ -102,7 +104,8 @@ struct alignas(64) BroadcastSlabHeader {
 };
 
 struct alignas(64) BroadcastSlotHeader {
-    std::atomic<std::uint64_t> seq{0};
+    std::atomic<std::uint64_t> seqlock{0};
+    std::uint64_t slot_gen = 0;
     std::uint32_t len      = 0;
     std::uint32_t reserved = 0;
 };
@@ -213,7 +216,7 @@ bool ring_try_write(std::byte* base, std::size_t cap, std::atomic<std::uint64_t>
     if (!payload.empty()) {
         std::memcpy(base + off + sizeof(HeaderT), payload.data(), payload.size());
     }
-    w_pos.store(w + rec_size, std::memory_order_release);
+    w_pos.store(w + rec_size, std::memory_order_seq_cst);
     return true;
 }
 
@@ -223,7 +226,7 @@ bool ring_try_read(const std::byte* base, std::size_t cap, const std::atomic<std
                    std::vector<std::byte>& payload_out, std::size_t payload_len_offset) {
     const std::size_t mask = cap - 1;
     std::uint64_t r        = r_pos.load(std::memory_order_relaxed);
-    const std::uint64_t w  = w_pos.load(std::memory_order_acquire);
+    const std::uint64_t w  = w_pos.load(std::memory_order_seq_cst);
     if (r == w) return false;
 
     std::size_t off          = static_cast<std::size_t>(r & mask);
@@ -439,6 +442,12 @@ struct ShmControlWorker::Impl {
                ring_hdr->c2w_read.load(std::memory_order_relaxed);
     }
 
+    std::uint64_t reasm_step_seq    = 0;
+    std::uint16_t reasm_next_chunk  = 0;
+    std::uint16_t reasm_total_chunks = 0;
+    std::vector<std::byte> reasm_shared;
+    std::vector<std::byte> reasm_delta;
+
     void cleanup() noexcept {
         if (epoll_fd >= 0) {
             ::close(epoll_fd);
@@ -468,31 +477,78 @@ std::uint32_t ShmControlWorker::rank() const noexcept { return impl_->fds.rank; 
 int ShmControlWorker::poll_fd() const noexcept { return impl_->epoll_fd; }
 
 std::optional<BroadcastMessage> ShmControlWorker::poll_broadcast() {
-    BroadcastRecordHeader hdr{};
-    std::vector<std::byte> delta;
-    if (!ring_try_read(impl_->c2w_buf, impl_->fds.ring_capacity_bytes, impl_->ring_hdr->c2w_write,
-                       impl_->ring_hdr->c2w_read, hdr, delta,
-                       offsetof(BroadcastRecordHeader, delta_len))) {
-        return std::nullopt;
-    }
+    for (;;) {
+        BroadcastRecordHeader hdr{};
+        std::vector<std::byte> delta;
+        if (!ring_try_read(impl_->c2w_buf, impl_->fds.ring_capacity_bytes,
+                           impl_->ring_hdr->c2w_write, impl_->ring_hdr->c2w_read, hdr, delta,
+                           offsetof(BroadcastRecordHeader, delta_len))) {
+            return std::nullopt;
+        }
 
-    BroadcastMessage msg;
-    msg.step_seq   = hdr.step_seq;
-    msg.rank_delta = std::move(delta);
+        std::vector<std::byte> chunk_shared;
+        std::uint64_t observed_gen = 0;
+        if (hdr.shared_len > 0) {
+            if (hdr.slab_slot >= impl_->slab_hdr->slot_count ||
+                hdr.shared_len > impl_->slab_hdr->max_broadcast_bytes) {
+                throw std::runtime_error("ShmControlWorker: corrupt broadcast slab slot header");
+            }
+            const std::size_t slot_off =
+                align64(sizeof(BroadcastSlabHeader)) +
+                static_cast<std::size_t>(hdr.slab_slot) * impl_->slab_hdr->slot_stride;
+            const auto* slot_hdr =
+                reinterpret_cast<const BroadcastSlotHeader*>(impl_->slab_map + slot_off);
+            const std::byte* data_ptr = impl_->slab_map + slot_off + sizeof(BroadcastSlotHeader);
 
-    if (hdr.shared_len > 0) {
-        const std::size_t slot_off =
-            align64(sizeof(BroadcastSlabHeader)) +
-            static_cast<std::size_t>(hdr.slab_slot) * impl_->slab_hdr->slot_stride;
-        const auto* slot_hdr =
-            reinterpret_cast<const BroadcastSlotHeader*>(impl_->slab_map + slot_off);
-        const std::uint64_t seq = slot_hdr->seq.load(std::memory_order_acquire);
-        (void)seq;
-        const std::byte* data_ptr = impl_->slab_map + slot_off + sizeof(BroadcastSlotHeader);
-        msg.shared_payload.resize(hdr.shared_len);
-        std::memcpy(msg.shared_payload.data(), data_ptr, hdr.shared_len);
+            chunk_shared.resize(hdr.shared_len);
+            // True seqlock read protocol: verify even version before & after copy.
+            const std::uint64_t v1 = slot_hdr->seqlock.load(std::memory_order_acquire);
+            if ((v1 & 1ULL) != 0) {
+                throw std::runtime_error("ShmControlWorker: slab slot torn during write");
+            }
+            observed_gen = slot_hdr->slot_gen;
+            std::memcpy(chunk_shared.data(), data_ptr, hdr.shared_len);
+            const std::uint64_t v2 = slot_hdr->seqlock.load(std::memory_order_acquire);
+            if (v1 != v2) {
+                throw std::runtime_error("ShmControlWorker: slab slot overwritten before read");
+            }
+            if (observed_gen > 0) {
+                impl_->ring_hdr->c2w_last_slot_gen.store(observed_gen, std::memory_order_release);
+            }
+        }
+
+        const std::uint16_t total_chunks = hdr.chunk_count == 0 ? 1U : hdr.chunk_count;
+        if (total_chunks == 1U) {
+            BroadcastMessage msg;
+            msg.step_seq       = hdr.step_seq;
+            msg.shared_payload = std::move(chunk_shared);
+            msg.rank_delta     = std::move(delta);
+            return msg;
+        }
+
+        if (hdr.chunk_index == 0) {
+            impl_->reasm_step_seq     = hdr.step_seq;
+            impl_->reasm_next_chunk   = 0;
+            impl_->reasm_total_chunks = total_chunks;
+            impl_->reasm_shared.clear();
+            impl_->reasm_delta = std::move(delta);
+        }
+        if (hdr.step_seq != impl_->reasm_step_seq || hdr.chunk_index != impl_->reasm_next_chunk) {
+            throw std::runtime_error("ShmControlWorker: out-of-order broadcast chunk sequence");
+        }
+        impl_->reasm_shared.insert(impl_->reasm_shared.end(), chunk_shared.begin(),
+                                   chunk_shared.end());
+        ++impl_->reasm_next_chunk;
+        if (impl_->reasm_next_chunk == impl_->reasm_total_chunks) {
+            BroadcastMessage msg;
+            msg.step_seq       = impl_->reasm_step_seq;
+            msg.shared_payload = std::move(impl_->reasm_shared);
+            msg.rank_delta     = std::move(impl_->reasm_delta);
+            impl_->reasm_next_chunk   = 0;
+            impl_->reasm_total_chunks = 0;
+            return msg;
+        }
     }
-    return msg;
 }
 
 std::optional<BroadcastMessage> ShmControlWorker::wait_broadcast(int timeout_ms) {
@@ -522,9 +578,7 @@ ShmControlWorker::wait_broadcast_with_fds(std::chrono::microseconds timeout,
 
     for (;;) {
         drain_doorbell(impl_->fds.c2w_efd);
-        impl_->ring_hdr->worker_sleeping.store(1U, std::memory_order_relaxed);
-        // Pairs with Leader's seq_cst fence between ring publish and worker_sleeping check.
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        impl_->ring_hdr->worker_sleeping.store(1U, std::memory_order_seq_cst);
 
         if (impl_->has_pending_input()) {
             impl_->ring_hdr->worker_sleeping.store(0U, std::memory_order_release);
@@ -568,6 +622,9 @@ ShmControlWorker::wait_broadcast_with_fds(std::chrono::microseconds timeout,
 
 void ShmControlWorker::send_ack(std::uint64_t step_seq, std::int32_t status,
                                 std::span<const std::byte> payload) {
+    if (align16(sizeof(AckRecordHeader) + payload.size()) >= impl_->fds.ring_capacity_bytes) {
+        throw std::invalid_argument("ShmControlWorker::send_ack payload exceeds ring capacity");
+    }
     AckRecordHeader hdr{};
     hdr.payload_len = static_cast<std::uint32_t>(payload.size());
     hdr.status      = status;
@@ -578,8 +635,7 @@ void ShmControlWorker::send_ack(std::uint64_t step_seq, std::int32_t status,
         if (!leader_alive()) return;
         cpu_relax();
     }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (impl_->ring_hdr->leader_sleeping.load(std::memory_order_relaxed) != 0) {
+    if (impl_->ring_hdr->leader_sleeping.load(std::memory_order_seq_cst) != 0) {
         ring_doorbell(impl_->fds.w2c_efd);
     }
 }
@@ -614,8 +670,10 @@ struct ShmControlBus::Impl {
     int slab_fd                   = -1;
     std::byte* slab_map           = nullptr;
     BroadcastSlabHeader* slab_hdr = nullptr;
-    std::uint64_t next_slab_slot  = 0;
+    std::uint64_t next_slab_gen = 1;
+    std::vector<std::uint64_t> slot_gens;
     std::vector<RankChannel> channels;
+    std::unordered_map<std::uint64_t, std::vector<WorkerAck>> buffered_acks;
 
     explicit Impl(ShmControlConfig config) : cfg(config) {
         if (cfg.rank_count == 0) {
@@ -636,6 +694,7 @@ struct ShmControlBus::Impl {
         slab_hdr->slot_count          = cfg.broadcast_slots;
         slab_hdr->max_broadcast_bytes = cfg.max_broadcast_bytes;
         slab_hdr->slot_stride = align64(sizeof(BroadcastSlotHeader) + cfg.max_broadcast_bytes);
+        slot_gens.assign(cfg.broadcast_slots, 0ULL);
         for (std::uint32_t s = 0; s < cfg.broadcast_slots; ++s) {
             const std::size_t off =
                 align64(sizeof(BroadcastSlabHeader)) + s * slab_hdr->slot_stride;
@@ -712,54 +771,116 @@ ShmRankFds ShmControlBus::take_worker_fds(std::uint32_t rank) {
 void ShmControlBus::broadcast_step(std::uint64_t step_seq,
                                    std::span<const std::byte> shared_payload,
                                    std::span<const RankDelta> deltas) {
-    if (shared_payload.size() > impl_->cfg.max_broadcast_bytes) {
-        throw std::invalid_argument("ShmControlBus shared_payload exceeds max_broadcast_bytes");
-    }
-
-    // 1. Write shared_payload ONCE into the shared Broadcast Slab.
-    const std::uint32_t slot =
-        static_cast<std::uint32_t>(impl_->next_slab_slot++ % impl_->cfg.broadcast_slots);
-    if (!shared_payload.empty()) {
-        const std::size_t off = align64(sizeof(BroadcastSlabHeader)) +
-                                static_cast<std::size_t>(slot) * impl_->slab_hdr->slot_stride;
-        auto* slot_hdr = reinterpret_cast<BroadcastSlotHeader*>(impl_->slab_map + off);
-        slot_hdr->len  = static_cast<std::uint32_t>(shared_payload.size());
-        std::memcpy(impl_->slab_map + off + sizeof(BroadcastSlotHeader), shared_payload.data(),
-                    shared_payload.size());
-        slot_hdr->seq.store(step_seq, std::memory_order_release);
-    }
-
-    // 2. Index per-rank deltas (empty slice if rank has no delta).
+    // Index and validate per-rank deltas up front so oversized deltas fail fast (zero infinite spin).
     std::vector<std::span<const std::byte>> per_rank(impl_->channels.size());
     for (const auto& d : deltas) {
-        if (d.rank < per_rank.size()) per_rank[d.rank] = d.payload;
+        if (d.rank < per_rank.size()) {
+            if (align16(sizeof(BroadcastRecordHeader) + d.payload.size()) >= impl_->ring_cap) {
+                throw std::invalid_argument(
+                    "ShmControlBus rank delta payload exceeds ring_capacity_bytes");
+            }
+            per_rank[d.rank] = d.payload;
+        }
     }
 
-    // 3. Push compact BroadcastRecordHeader + delta into each rank's lock-free ring.
-    for (std::uint32_t r = 0; r < impl_->channels.size(); ++r) {
-        auto& ch = impl_->channels[r];
-        if (!peer_alive(r)) continue;
+    const std::size_t max_chunk = impl_->cfg.max_broadcast_bytes;
+    const std::size_t num_chunks =
+        shared_payload.empty() ? 1U : ((shared_payload.size() + max_chunk - 1U) / max_chunk);
+    if (num_chunks > 65535U) {
+        throw std::invalid_argument("ShmControlBus shared_payload exceeds max chunk count");
+    }
 
-        BroadcastRecordHeader hdr{};
-        hdr.delta_len  = static_cast<std::uint32_t>(per_rank[r].size());
-        hdr.slab_slot  = slot;
-        hdr.shared_len = static_cast<std::uint32_t>(shared_payload.size());
-        hdr.step_seq   = step_seq;
+    for (std::size_t ci = 0; ci < num_chunks; ++ci) {
+        const std::size_t off_bytes = ci * max_chunk;
+        const std::size_t len_bytes =
+            shared_payload.empty()
+                ? 0U
+                : std::min<std::size_t>(max_chunk, shared_payload.size() - off_bytes);
 
-        while (!ring_try_write(ch.c2w_buf, impl_->ring_cap, ch.hdr->c2w_write, ch.hdr->c2w_read,
-                               hdr, per_rank[r])) {
-            if (!peer_alive(r)) break;
-            cpu_relax();
+        std::uint32_t slot = 0;
+        if (len_bytes > 0) {
+            const std::uint64_t gen = impl_->next_slab_gen++;
+            slot                    = static_cast<std::uint32_t>((gen - 1U) % impl_->cfg.broadcast_slots);
+            const std::uint64_t prev_gen = impl_->slot_gens[slot];
+
+            // Backpressure: ensure no alive rank is still reading prev_gen from this slab slot.
+            if (prev_gen > 0) {
+                for (std::uint32_t r = 0; r < impl_->channels.size(); ++r) {
+                    auto& ch = impl_->channels[r];
+                    std::uint32_t spins = 0;
+                    while (ch.hdr->c2w_last_slot_gen.load(std::memory_order_acquire) < prev_gen) {
+                        if ((ch.hdr->closed_flags.load(std::memory_order_acquire) & kClosedWorker) != 0) {
+                            break;
+                        }
+                        if (++spins >= 64) {
+                            if (!peer_alive(r)) break;
+                            std::this_thread::yield();
+                            spins = 0;
+                        } else {
+                            cpu_relax();
+                        }
+                    }
+                }
+            }
+
+            const std::size_t slab_off = align64(sizeof(BroadcastSlabHeader)) +
+                                         static_cast<std::size_t>(slot) * impl_->slab_hdr->slot_stride;
+            auto* slot_hdr = reinterpret_cast<BroadcastSlotHeader*>(impl_->slab_map + slab_off);
+            const std::uint64_t v = slot_hdr->seqlock.load(std::memory_order_relaxed);
+            slot_hdr->seqlock.store(v + 1U, std::memory_order_release); // Odd = writing
+            slot_hdr->slot_gen = gen;
+            slot_hdr->len      = static_cast<std::uint32_t>(len_bytes);
+            std::memcpy(impl_->slab_map + slab_off + sizeof(BroadcastSlotHeader),
+                        shared_payload.data() + off_bytes, len_bytes);
+            slot_hdr->seqlock.store(v + 2U, std::memory_order_release); // Even = committed
+            impl_->slot_gens[slot] = gen;
         }
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (ch.hdr->worker_sleeping.load(std::memory_order_relaxed) != 0) {
-            ring_doorbell(ch.c2w_efd);
+
+        // Push compact BroadcastRecordHeader (+ rank delta on chunk 0) into each rank's SPSC ring.
+        // Fast path avoids any ::poll() syscall; falls back to peer_alive() only on backpressure.
+        for (std::uint32_t r = 0; r < impl_->channels.size(); ++r) {
+            auto& ch = impl_->channels[r];
+            if ((ch.hdr->closed_flags.load(std::memory_order_acquire) & kClosedWorker) != 0) {
+                continue;
+            }
+            const auto delta_span = (ci == 0) ? per_rank[r] : std::span<const std::byte>{};
+
+            BroadcastRecordHeader hdr{};
+            hdr.delta_len   = static_cast<std::uint32_t>(delta_span.size());
+            hdr.slab_slot   = slot;
+            hdr.shared_len  = static_cast<std::uint32_t>(len_bytes);
+            hdr.chunk_index = static_cast<std::uint16_t>(ci);
+            hdr.chunk_count = static_cast<std::uint16_t>(num_chunks);
+            hdr.step_seq    = step_seq;
+
+            std::uint32_t spins = 0;
+            while (!ring_try_write(ch.c2w_buf, impl_->ring_cap, ch.hdr->c2w_write, ch.hdr->c2w_read,
+                                   hdr, delta_span)) {
+                if (++spins >= 64) {
+                    if (!peer_alive(r)) break;
+                    std::this_thread::yield();
+                    spins = 0;
+                } else {
+                    cpu_relax();
+                }
+            }
+            if (ch.hdr->worker_sleeping.load(std::memory_order_seq_cst) != 0) {
+                ring_doorbell(ch.c2w_efd);
+            }
         }
     }
 }
 
 std::vector<WorkerAck> ShmControlBus::poll_acks() {
     std::vector<WorkerAck> out;
+    if (!impl_->buffered_acks.empty()) {
+        for (auto& [seq, vec] : impl_->buffered_acks) {
+            (void)seq;
+            out.insert(out.end(), std::make_move_iterator(vec.begin()),
+                       std::make_move_iterator(vec.end()));
+        }
+        impl_->buffered_acks.clear();
+    }
     for (std::uint32_t r = 0; r < impl_->channels.size(); ++r) {
         auto& ch = impl_->channels[r];
         AckRecordHeader hdr{};
@@ -775,18 +896,37 @@ std::vector<WorkerAck> ShmControlBus::poll_acks() {
 
 std::vector<WorkerAck> ShmControlBus::wait_acks(std::uint64_t step_seq, std::size_t expected_count,
                                                 int timeout_ms) {
-    std::vector<WorkerAck> collected;
-    collected.reserve(expected_count);
-
-    const auto drain = [&]() {
-        for (auto& ack : poll_acks()) {
-            if (ack.step_seq == step_seq) collected.push_back(std::move(ack));
+    // Drain raw ring ACKs into per-step_seq buffer so pipelined future-step ACKs are NEVER dropped!
+    const auto drain_rings = [&]() {
+        for (std::uint32_t r = 0; r < impl_->channels.size(); ++r) {
+            auto& ch = impl_->channels[r];
+            AckRecordHeader hdr{};
+            std::vector<std::byte> payload;
+            while (ring_try_read(ch.w2c_buf, impl_->ring_cap, ch.hdr->w2c_write, ch.hdr->w2c_read,
+                                 hdr, payload, offsetof(AckRecordHeader, payload_len))) {
+                impl_->buffered_acks[hdr.step_seq].push_back(
+                    WorkerAck{r, hdr.step_seq, hdr.status, std::move(payload)});
+                payload.clear();
+            }
         }
     };
 
+    const auto take_target = [&]() -> std::vector<WorkerAck> {
+        auto it = impl_->buffered_acks.find(step_seq);
+        if (it == impl_->buffered_acks.end()) return {};
+        auto res = std::move(it->second);
+        impl_->buffered_acks.erase(it);
+        return res;
+    };
+
+    const auto cur_count = [&]() -> std::size_t {
+        const auto it = impl_->buffered_acks.find(step_seq);
+        return it == impl_->buffered_acks.end() ? 0U : it->second.size();
+    };
+
     for (std::uint32_t i = 0; i < impl_->cfg.spin_iters; ++i) {
-        drain();
-        if (collected.size() >= expected_count) return collected;
+        drain_rings();
+        if (cur_count() >= expected_count) return take_target();
         cpu_relax();
     }
 
@@ -794,17 +934,16 @@ std::vector<WorkerAck> ShmControlBus::wait_acks(std::uint64_t step_seq, std::siz
         std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
     std::vector<pollfd> pfds(impl_->channels.size() * 2);
 
-    while (collected.size() < expected_count) {
+    while (cur_count() < expected_count) {
         for (auto& ch : impl_->channels) {
-            ch.hdr->leader_sleeping.store(1U, std::memory_order_relaxed);
+            ch.hdr->leader_sleeping.store(1U, std::memory_order_seq_cst);
         }
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        drain();
-        if (collected.size() >= expected_count) {
+        drain_rings();
+        if (cur_count() >= expected_count) {
             for (auto& ch : impl_->channels) {
                 ch.hdr->leader_sleeping.store(0U, std::memory_order_release);
             }
-            return collected;
+            return take_target();
         }
 
         std::size_t alive_n = 0;
@@ -814,11 +953,11 @@ std::vector<WorkerAck> ShmControlBus::wait_acks(std::uint64_t step_seq, std::siz
             pfds[r * 2 + 1] = {impl_->channels[r].leader_liveness_fd, POLLHUP | POLLERR | POLLRDHUP,
                                0};
         }
-        if (alive_n < expected_count && collected.size() >= alive_n) {
+        if (alive_n < expected_count && cur_count() >= alive_n) {
             for (auto& ch : impl_->channels) {
                 ch.hdr->leader_sleeping.store(0U, std::memory_order_release);
             }
-            return collected;
+            return take_target();
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -826,7 +965,7 @@ std::vector<WorkerAck> ShmControlBus::wait_acks(std::uint64_t step_seq, std::siz
             for (auto& ch : impl_->channels) {
                 ch.hdr->leader_sleeping.store(0U, std::memory_order_release);
             }
-            return collected;
+            return take_target();
         }
         const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
         const int rc   = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()),
@@ -839,9 +978,9 @@ std::vector<WorkerAck> ShmControlBus::wait_acks(std::uint64_t step_seq, std::siz
                 if (pfds[r * 2].revents & POLLIN) drain_doorbell(impl_->channels[r].w2c_efd);
             }
         }
-        drain();
+        drain_rings();
     }
-    return collected;
+    return take_target();
 }
 
 bool ShmControlBus::peer_alive(std::uint32_t rank) const noexcept {
@@ -989,6 +1128,14 @@ void HierarchicalControlBus::broadcast_step(std::uint64_t step_seq,
 
 std::vector<WorkerAck> HierarchicalControlBus::poll_acks() {
     std::vector<WorkerAck> out;
+    if (!buffered_acks_.empty()) {
+        for (auto& [seq, vec] : buffered_acks_) {
+            (void)seq;
+            out.insert(out.end(), std::make_move_iterator(vec.begin()),
+                       std::make_move_iterator(vec.end()));
+        }
+        buffered_acks_.clear();
+    }
     if (local_shm_) {
         auto local_acks = local_shm_->poll_acks();
         for (auto& a : local_acks) {
@@ -1007,18 +1154,38 @@ std::vector<WorkerAck> HierarchicalControlBus::poll_acks() {
 std::vector<WorkerAck> HierarchicalControlBus::wait_acks(std::uint64_t step_seq,
                                                          std::size_t expected_count,
                                                          int timeout_ms) {
-    std::vector<WorkerAck> collected;
+    const auto drain_into_buf = [&]() {
+        if (local_shm_) {
+            for (auto& a : local_shm_->poll_acks()) {
+                if (a.rank < local_ranks_.size()) a.rank = local_ranks_[a.rank];
+                buffered_acks_[a.step_seq].push_back(std::move(a));
+            }
+        }
+        if (remote_transport_) {
+            for (auto& a : remote_transport_->poll_acks_from_nodes()) {
+                buffered_acks_[a.step_seq].push_back(std::move(a));
+            }
+        }
+    };
+
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
-    while (collected.size() < expected_count) {
-        for (auto& a : poll_acks()) {
-            if (a.step_seq == step_seq) collected.push_back(std::move(a));
+    for (;;) {
+        drain_into_buf();
+        const auto it = buffered_acks_.find(step_seq);
+        if (it != buffered_acks_.end() && it->second.size() >= expected_count) {
+            auto res = std::move(it->second);
+            buffered_acks_.erase(it);
+            return res;
         }
-        if (collected.size() >= expected_count) break;
-        if (std::chrono::steady_clock::now() >= deadline) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (it == buffered_acks_.end()) return {};
+            auto res = std::move(it->second);
+            buffered_acks_.erase(it);
+            return res;
+        }
         std::this_thread::yield();
     }
-    return collected;
 }
 
 bool HierarchicalControlBus::peer_alive(std::uint32_t rank) const noexcept {
@@ -1026,6 +1193,294 @@ bool HierarchicalControlBus::peer_alive(std::uint32_t rank) const noexcept {
     const auto [is_local, target] = rank_routing_[rank];
     if (is_local) { return local_shm_ && local_shm_->peer_alive(target); }
     return remote_transport_ && remote_transport_->node_alive(target);
+}
+
+// ---------- Binary Wire Codec for CollectiveEnvelope & StepOutcome ----------
+
+namespace {
+
+constexpr std::uint32_t kCtrlWireMagic   = 0x4E43544CU; // "NCTL"
+constexpr std::uint32_t kCtrlWireVersion = 1U;
+
+struct WireWriter {
+    std::vector<std::byte> buf;
+
+    void u8(std::uint8_t v) { buf.push_back(static_cast<std::byte>(v)); }
+    void u32(std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) buf.push_back(static_cast<std::byte>((v >> (i * 8)) & 0xFFU));
+    }
+    void i32(std::int32_t v) { u32(static_cast<std::uint32_t>(v)); }
+    void u64(std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) buf.push_back(static_cast<std::byte>((v >> (i * 8)) & 0xFFU));
+    }
+    void f32(float v) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        u32(bits);
+    }
+    void str(std::string_view s) {
+        u32(static_cast<std::uint32_t>(s.size()));
+        const auto* p = reinterpret_cast<const std::byte*>(s.data());
+        buf.insert(buf.end(), p, p + s.size());
+    }
+};
+
+struct WireReader {
+    std::span<const std::byte> data;
+    std::size_t off = 0;
+
+    void require(std::size_t n) const {
+        if (n > data.size() || off > data.size() - n) {
+            throw std::runtime_error("ControlBus wire decode truncated");
+        }
+    }
+    std::uint8_t u8() {
+        require(1);
+        return static_cast<std::uint8_t>(data[off++]);
+    }
+    std::uint32_t u32() {
+        require(4);
+        std::uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            v |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[off++])) << (i * 8);
+        }
+        return v;
+    }
+    std::int32_t i32() { return static_cast<std::int32_t>(u32()); }
+    std::uint64_t u64() {
+        require(8);
+        std::uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) {
+            v |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(data[off++])) << (i * 8);
+        }
+        return v;
+    }
+    float f32() {
+        const std::uint32_t bits = u32();
+        float v                  = 0.0f;
+        std::memcpy(&v, &bits, sizeof(v));
+        return v;
+    }
+    std::string str() {
+        const std::uint32_t n = u32();
+        require(n);
+        std::string s(reinterpret_cast<const char*>(data.data() + off), n);
+        off += n;
+        return s;
+    }
+};
+
+} // namespace
+
+std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelope& env) {
+    WireWriter w;
+    w.u32(kCtrlWireMagic);
+    w.u32(kCtrlWireVersion);
+    w.u64(env.step_id);
+    w.u32(env.flight_slot);
+    w.u8(env.is_hybrid_step ? 1U : 0U);
+    w.u32(static_cast<std::uint32_t>(env.replica_commands.size()));
+    for (const auto& cmd : env.replica_commands) {
+        w.u64(cmd.step_id);
+        w.u32(cmd.flight_slot);
+        w.u32(cmd.replica_id);
+        w.u32(cmd.microbatch_id);
+        w.u32(cmd.pp_stage);
+        w.u8(static_cast<std::uint8_t>(cmd.mode));
+        w.u8(cmd.is_decode_step ? 1U : 0U);
+        w.u8(cmd.use_graph ? 1U : 0U);
+        w.u32(cmd.graph_bucket_rows);
+        w.u8(cmd.split_head_decision ? 1U : 0U);
+        w.u32(cmd.verify_width);
+        w.u32(cmd.collective.domain_max_tokens);
+        w.u32(cmd.collective.verify_width);
+        w.u32(cmd.collective.mtp_rounds);
+        w.u32(cmd.collective.mtp_max_tokens);
+        w.u32(cmd.collective.vocab_slot_cols);
+        w.u8(static_cast<std::uint8_t>(cmd.collective.vocab_mode));
+        w.u64(cmd.eplb_epoch);
+        w.u64(cmd.weight_epoch);
+        w.u32(static_cast<std::uint32_t>(cmd.work.size()));
+        for (const auto& sw : cmd.work) {
+            w.u64(sw.request_id);
+            w.u64(sw.seq_id);
+            w.u8(static_cast<std::uint8_t>(sw.kind));
+            w.u32(sw.token_offset);
+            w.u32(sw.token_count);
+            w.u32(sw.draft_budget);
+            w.u32(sw.active_state_slot);
+            w.u8(sw.sample ? 1U : 0U);
+            w.u8(sw.use_gpu_prev_token ? 1U : 0U);
+            w.u8(sw.has_grammar_mask ? 1U : 0U);
+            w.f32(sw.sampling.temperature);
+            w.i32(sw.sampling.top_k);
+            w.f32(sw.sampling.top_p);
+            w.f32(sw.sampling.min_p);
+            w.f32(sw.sampling.presence_penalty);
+            w.f32(sw.sampling.frequency_penalty);
+            w.f32(sw.sampling.repetition_penalty);
+            w.u64(sw.sampling.seed);
+            w.u32(sw.sampling.sampling_position);
+            w.u8(sw.sampling.ignore_eos ? 1U : 0U);
+            w.u32(sw.sampling.min_tokens);
+            w.u8(sw.sampling.return_logprobs ? 1U : 0U);
+            w.u32(sw.sampling.top_logprobs);
+            w.u64(sw.lora_id);
+            w.u32(static_cast<std::uint32_t>(sw.input_tokens.size()));
+            for (TokenId t : sw.input_tokens) w.i32(t);
+            w.u32(static_cast<std::uint32_t>(sw.draft_tokens.size()));
+            for (TokenId t : sw.draft_tokens) w.i32(t);
+            w.u32(static_cast<std::uint32_t>(sw.grammar_mask.size()));
+            for (std::uint32_t m : sw.grammar_mask) w.u32(m);
+        }
+    }
+    return std::move(w.buf);
+}
+
+model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> bytes) {
+    WireReader r{bytes, 0};
+    if (r.u32() != kCtrlWireMagic || r.u32() != kCtrlWireVersion) {
+        throw std::runtime_error("decode_collective_envelope invalid header");
+    }
+    model::CollectiveEnvelope env;
+    env.step_id        = r.u64();
+    env.flight_slot    = r.u32();
+    env.is_hybrid_step = r.u8() != 0;
+    const std::uint32_t n_cmds = r.u32();
+    r.require(n_cmds); // Lower bound sanity before reserve
+    env.replica_commands.reserve(n_cmds);
+    for (std::uint32_t i = 0; i < n_cmds; ++i) {
+        model::StepCommand cmd;
+        cmd.step_id                      = r.u64();
+        cmd.flight_slot                  = r.u32();
+        cmd.replica_id                   = r.u32();
+        cmd.microbatch_id                = r.u32();
+        cmd.pp_stage                     = r.u32();
+        cmd.mode                         = static_cast<model::StepMode>(r.u8());
+        cmd.is_decode_step               = r.u8() != 0;
+        cmd.use_graph                    = r.u8() != 0;
+        cmd.graph_bucket_rows            = r.u32();
+        cmd.split_head_decision          = r.u8() != 0;
+        cmd.verify_width                 = r.u32();
+        cmd.collective.domain_max_tokens = r.u32();
+        cmd.collective.verify_width      = r.u32();
+        cmd.collective.mtp_rounds        = r.u32();
+        cmd.collective.mtp_max_tokens    = r.u32();
+        cmd.collective.vocab_slot_cols   = r.u32();
+        cmd.collective.vocab_mode        = static_cast<model::VocabMode>(r.u8());
+        cmd.eplb_epoch                   = r.u64();
+        cmd.weight_epoch                 = r.u64();
+        const std::uint32_t n_work       = r.u32();
+        r.require(n_work);
+        cmd.work.reserve(n_work);
+        for (std::uint32_t wi = 0; wi < n_work; ++wi) {
+            model::SequenceStepWork sw;
+            sw.request_id                  = r.u64();
+            sw.seq_id                      = r.u64();
+            sw.kind                        = static_cast<model::SequenceWorkKind>(r.u8());
+            sw.token_offset                = r.u32();
+            sw.token_count                 = r.u32();
+            sw.draft_budget                = r.u32();
+            sw.active_state_slot           = r.u32();
+            sw.sample                      = r.u8() != 0;
+            sw.use_gpu_prev_token          = r.u8() != 0;
+            sw.has_grammar_mask            = r.u8() != 0;
+            sw.sampling.temperature        = r.f32();
+            sw.sampling.top_k              = r.i32();
+            sw.sampling.top_p              = r.f32();
+            sw.sampling.min_p              = r.f32();
+            sw.sampling.presence_penalty   = r.f32();
+            sw.sampling.frequency_penalty  = r.f32();
+            sw.sampling.repetition_penalty = r.f32();
+            sw.sampling.seed               = r.u64();
+            sw.sampling.sampling_position  = r.u32();
+            sw.sampling.ignore_eos         = r.u8() != 0;
+            sw.sampling.min_tokens         = r.u32();
+            sw.sampling.return_logprobs    = r.u8() != 0;
+            sw.sampling.top_logprobs       = r.u32();
+            sw.lora_id                     = r.u64();
+            const std::uint32_t nin        = r.u32();
+            r.require(static_cast<std::size_t>(nin) * 4U);
+            sw.input_tokens.resize(nin);
+            for (std::uint32_t k = 0; k < nin; ++k) sw.input_tokens[k] = r.i32();
+            const std::uint32_t ndraft = r.u32();
+            r.require(static_cast<std::size_t>(ndraft) * 4U);
+            sw.draft_tokens.resize(ndraft);
+            for (std::uint32_t k = 0; k < ndraft; ++k) sw.draft_tokens[k] = r.i32();
+            const std::uint32_t nmask = r.u32();
+            r.require(static_cast<std::size_t>(nmask) * 4U);
+            sw.grammar_mask.resize(nmask);
+            for (std::uint32_t k = 0; k < nmask; ++k) sw.grammar_mask[k] = r.u32();
+            cmd.work.push_back(std::move(sw));
+        }
+        env.replica_commands.push_back(std::move(cmd));
+    }
+    return env;
+}
+
+std::vector<std::byte> encode_step_outcome(const model::StepOutcome& outcome) {
+    WireWriter w;
+    w.u32(kCtrlWireMagic);
+    w.u32(kCtrlWireVersion);
+    w.u64(outcome.step_id);
+    w.u32(outcome.flight_slot);
+    w.u32(outcome.replica_id);
+    w.u64(outcome.completed_ns);
+    w.u8(outcome.tokens_ready ? 1U : 0U);
+    w.u8(outcome.device_retired ? 1U : 0U);
+    w.u64(outcome.completed_epochs.compute_epoch);
+    w.u64(outcome.completed_epochs.pipeline_epoch);
+    w.u64(outcome.completed_epochs.transfer_epoch);
+    w.str(outcome.error);
+    w.u32(static_cast<std::uint32_t>(outcome.outputs.size()));
+    for (const auto& so : outcome.outputs) {
+        w.u64(so.request_id);
+        w.u64(so.seq_id);
+        w.u32(so.proposed_drafts);
+        w.u32(so.accepted_drafts);
+        w.u8(so.hit_eos ? 1U : 0U);
+        w.u8(so.sampled_logprob.has_value() ? 1U : 0U);
+        if (so.sampled_logprob) w.f32(*so.sampled_logprob);
+        w.u32(static_cast<std::uint32_t>(so.generated_tokens.size()));
+        for (TokenId t : so.generated_tokens) w.i32(t);
+    }
+    return std::move(w.buf);
+}
+
+model::StepOutcome decode_step_outcome(std::span<const std::byte> bytes) {
+    WireReader r{bytes, 0};
+    if (r.u32() != kCtrlWireMagic || r.u32() != kCtrlWireVersion) {
+        throw std::runtime_error("decode_step_outcome invalid header");
+    }
+    model::StepOutcome out;
+    out.step_id                         = r.u64();
+    out.flight_slot                     = r.u32();
+    out.replica_id                      = r.u32();
+    out.completed_ns                    = r.u64();
+    out.tokens_ready                    = r.u8() != 0;
+    out.device_retired                  = r.u8() != 0;
+    out.completed_epochs.compute_epoch  = r.u64();
+    out.completed_epochs.pipeline_epoch = r.u64();
+    out.completed_epochs.transfer_epoch = r.u64();
+    out.error                           = r.str();
+    const std::uint32_t n_out           = r.u32();
+    r.require(n_out);
+    out.outputs.reserve(n_out);
+    for (std::uint32_t i = 0; i < n_out; ++i) {
+        model::SequenceStepOutput so;
+        so.request_id      = r.u64();
+        so.seq_id          = r.u64();
+        so.proposed_drafts = r.u32();
+        so.accepted_drafts = r.u32();
+        so.hit_eos         = r.u8() != 0;
+        if (r.u8() != 0) so.sampled_logprob = r.f32();
+        const std::uint32_t ntok = r.u32();
+        r.require(static_cast<std::size_t>(ntok) * 4U);
+        so.generated_tokens.resize(ntok);
+        for (std::uint32_t k = 0; k < ntok; ++k) so.generated_tokens[k] = r.i32();
+        out.outputs.push_back(std::move(so));
+    }
+    return out;
 }
 
 } // namespace ninfer::engine

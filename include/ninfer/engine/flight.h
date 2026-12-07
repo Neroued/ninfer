@@ -36,10 +36,12 @@ struct InFlightStep {
     std::uint32_t flight_slot  = 0;
     std::uint64_t submitted_ns = 0;
     model::CollectiveEnvelope envelope{};
-    std::uint32_t pending_replicas = 0;
-    bool optimistic                = false;
-    bool discard_on_complete       = false;
-    SpeculativeStage spec_stage    = SpeculativeStage::Idle;
+    std::uint32_t pending_replicas    = 0;
+    std::uint32_t pending_retirements = 0;
+    bool optimistic                   = false;
+    bool discard_on_complete          = false;
+    bool tokens_committed             = false;
+    SpeculativeStage spec_stage       = SpeculativeStage::Idle;
     std::vector<model::StepOutcome> collected_outcomes{};
 };
 
@@ -70,16 +72,26 @@ public:
                          bool optimistic             = false,
                          SpeculativeStage spec_stage = SpeculativeStage::Idle);
 
+    // Returns the highest in-flight step_id touching replica_id, REGARDLESS of discard_on_complete.
+    // Must be used as the minimum retirement fence whenever releasing/truncating GPU state.
+    [[nodiscard]] model::StepId highest_in_flight_step(std::uint32_t replica_id) const noexcept;
+
     // Marks all optimistic in-flight steps containing replica_id for discard on completion.
-    // Returns the highest step_id marked (0 if none) and number of steps marked.
     [[nodiscard]] std::pair<model::StepId, std::uint32_t>
     mark_optimistic_discard_for_replica(std::uint32_t replica_id) noexcept;
 
-    // Promotes the oldest optimistic flight on replica_id to authoritative once step k succeeds.
+    // Marks all optimistic in-flight steps across the entire domain for discard on completion.
+    [[nodiscard]] std::pair<model::StepId, std::uint32_t>
+    mark_optimistic_discard_for_domain() noexcept;
+
+    // Promotes the oldest optimistic flight on replica_id to authoritative.
     void promote_oldest_optimistic(std::uint32_t replica_id) noexcept;
 
-    // Records one replica's completion. When all replicas in the envelope finish, removes and
-    // returns the completed InFlightStep.
+    // Promotes the oldest optimistic flight in the domain to authoritative once ALL peers succeed.
+    void promote_oldest_optimistic_domain() noexcept;
+
+    // Records one replica's completion (supporting split tokens_ready vs device_retired).
+    // Returns the completed InFlightStep once all replicas have fully retired on device.
     [[nodiscard]] std::optional<InFlightStep> record_outcome(model::StepOutcome outcome);
 
     [[nodiscard]] const InFlightStep* find(model::StepId step_id) const noexcept;

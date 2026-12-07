@@ -3,6 +3,7 @@ add_library(ninfer_engine STATIC
   flight.cpp
   engine.cpp
   background.cpp
+  runtime.cpp
   shm_control_bus.cpp
 )
 target_link_libraries(ninfer_engine PUBLIC

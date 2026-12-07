@@ -57,6 +57,7 @@ inline TestWeightBundle make_test_weight(const DeviceContext& dev, QType qtype, 
         }
         b.dev_buf = DeviceBuffer(dev_id, bytes);
         CUDA_CHECK(cudaMemcpy(b.dev_buf.data(), b.host_bytes.data(), bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
         b.weight.memory_kind     = MemoryKind::Device;
         b.weight.device_id       = dev_id;
         b.weight.payload         = b.dev_buf.data();
@@ -142,6 +143,7 @@ inline TestWeightBundle make_test_weight(const DeviceContext& dev, QType qtype, 
         b.dev_buf = DeviceBuffer(dev_id, total_bytes);
         CUDA_CHECK(cudaMemcpy(b.dev_buf.data(), b.host_bytes.data(), total_bytes,
                               cudaMemcpyHostToDevice));
+                              CUDA_CHECK(cudaStreamSynchronize(nullptr));
         auto* dp                 = reinterpret_cast<std::uint8_t*>(b.dev_buf.data());
         b.weight.memory_kind     = MemoryKind::Device;
         b.weight.device_id       = dev_id;
@@ -373,6 +375,7 @@ struct CanaryDeviceBuffer {
     CanaryDeviceBuffer(std::int32_t dev_id, std::size_t bytes)
         : backing(dev_id, bytes + 2 * kGuardBytes), payload_bytes(bytes) {
         CUDA_CHECK(cudaMemset(backing.data(), kPoison, bytes + 2 * kGuardBytes));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
     }
 
     MemorySpan span() noexcept {

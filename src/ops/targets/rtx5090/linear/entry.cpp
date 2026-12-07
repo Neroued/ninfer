@@ -6,6 +6,12 @@
 #include "ops/shared/sm12x/linear/bf16/bf16_pool.cuh"
 #include "ops/shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
 #include "ops/shared/sm12x/linear/q8/q8_pool.cuh"
+#include "ops/shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
+#include "ops/shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
+#include "ops/shared/sm12x/linear/fp8_block/fp8_block_pool.cuh"
+#include "ops/shared/sm12x/linear/q4/q4_pool.cuh"
+#include "ops/shared/sm12x/linear/q5/q5_pool.cuh"
+#include "ops/shared/sm12x/linear/q6/q6_pool.cuh"
 #include "ops/shared/sm12x/linear/core/pool_registry.h"
 #include "ops/shared/sm12x/linear/core/sm12x_dispatch.h"
 #include "hw_profile.h"
@@ -16,11 +22,17 @@ namespace {
 
 const sm12x::TargetLinearConfig& target_config() noexcept {
     static const sm12x::TargetLinearConfig kCfg{
-        .hw           = target_linear::kHardwareProfile,
-        .bf16_pool    = sm12x::bf16::default_bf16_descriptors(),
-        .nvfp4_pool   = sm12x::nvfp4::default_nvfp4_descriptors(),
-        .q8_pool      = sm12x::q8::default_q8_descriptors(),
-        .tier2_routes = target_linear::tier2_routes(),
+        .hw              = target_linear::kHardwareProfile,
+        .bf16_pool       = sm12x::bf16::default_bf16_descriptors(),
+        .nvfp4_pool      = sm12x::nvfp4::default_nvfp4_descriptors(),
+        .q8_pool         = sm12x::q8::default_q8_descriptors(),
+        .fp8_row_pool    = sm12x::fp8_row::default_fp8_row_descriptors(),
+        .q4_pool         = sm12x::q4::default_q4_descriptors(),
+        .q5_pool         = sm12x::q5::default_q5_descriptors(),
+        .q6_pool         = sm12x::q6::default_q6_descriptors(),
+        .mxfp8_pool      = sm12x::mxfp8::default_mxfp8_descriptors(),
+        .fp8_block_pool  = sm12x::fp8_block::default_fp8_block_descriptors(),
+        .tier2_routes    = target_linear::tier2_routes(),
     };
     return kCfg;
 }

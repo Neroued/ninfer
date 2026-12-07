@@ -22,7 +22,7 @@ TEST_CASE(
         ParallelConfig cfg;
         cfg.pp_size        = 2;
         cfg.ranks_per_node = 1;
-        cfg.stage_layers   = {{0, 20, LayerPhase::PrefillOnly}, {20, 40, LayerPhase::DecodeOnly}};
+        cfg.stage_layers   = {{0, 20}, {20, 40}};
         const auto topo    = build_topology(cfg);
         CHECK(topo.world_size() == 2);
         CHECK(topo.domains.size() == 1);
@@ -92,7 +92,7 @@ TEST_CASE("ShardingRule plans all 7 rules with exact-once coverage and Omitted s
     cfg.tp_size       = 2;
     cfg.ep_size       = 2;
     cfg.vocab_tp_size = 2;
-    cfg.stage_layers  = {{0, 2, LayerPhase::Both}, {2, 4, LayerPhase::Both}};
+    cfg.stage_layers  = {{0, 2}, {2, 4}};
     const auto topo   = build_topology(cfg);
 
     // Build a realistic 7-rule parameter table spanning Embedding, layer 0, layer 2, MoE, LmHead.
@@ -393,6 +393,250 @@ TEST_CASE("coalesce_transfer_runs merges contiguous 1D and constant-stride 2D pa
     CHECK(merged_2d[0].src_stride == 65536LL);
     CHECK(merged_2d[0].dst_stride == 131072LL);
     CHECK(merged_2d[0].total_bytes() == 16384ULL * 32768ULL);
+}
+
+TEST_CASE("ExecutionTopology enforces coupled-domain divisibility, lcm domains, and decoupled locality") {
+    // 1. Non-multiple coupled ep_size (tp=4, dp=3, ep=6) MUST throw instead of truncating.
+    {
+        ParallelConfig bad;
+        bad.tp_size = 4;
+        bad.dp_size = 3;
+        bad.ep_size = 6;
+        CHECK_THROWS_AS((void)build_topology(bad), std::invalid_argument);
+    }
+
+    // 2. Coupled EP (2 replicas) + VocabTP (3 replicas) -> std::lcm(2, 3) = 6 replicas per domain!
+    {
+        ParallelConfig cfg;
+        cfg.dp_size       = 6;
+        cfg.tp_size       = 2;
+        cfg.ep_size       = 4; // 2 replicas
+        cfg.vocab_tp_size = 6; // 3 replicas
+        const auto topo   = build_topology(cfg);
+        CHECK(topo.domains.size() == 1);
+        CHECK(topo.domains[0].replica_ids.size() == 6);
+        CHECK(topo.domains[0].coupled_ep);
+        CHECK(topo.domains[0].coupled_vocab);
+        CHECK(topo.domain_of_rank(11) == 0);
+        CHECK(topo.replica_of(11) == 5);
+    }
+
+    // 3. Decoupled DP + PP keeps each replica contiguous inside its physical node!
+    {
+        ParallelConfig cfg;
+        cfg.dp_size          = 2;
+        cfg.pp_size          = 2;
+        cfg.tp_size          = 2;
+        cfg.ranks_per_node   = 4;
+        cfg.ranks_per_clique = 8;
+        const auto topo      = build_topology(cfg);
+        CHECK(topo.domains.size() == 2);
+        CHECK(topo.replicas[0].ranks == std::vector<RankId>{0, 1, 2, 3});
+        CHECK(topo.replicas[1].ranks == std::vector<RankId>{4, 5, 6, 7});
+        for (RankId r : topo.replicas[0].ranks) {
+            CHECK(topo.rank(r).locality.node_id == 0);
+            CHECK(topo.replica_of(r) == 0);
+            CHECK(topo.domain_of_rank(r) == 0);
+        }
+        for (RankId r : topo.replicas[1].ranks) {
+            CHECK(topo.rank(r).locality.node_id == 1);
+            CHECK(topo.replica_of(r) == 1);
+            CHECK(topo.domain_of_rank(r) == 1);
+            CHECK(topo.rank(r).local_rank == r - 4);
+            CHECK(topo.rank(r).device_id == r - 4);
+        }
+        const auto tp0 = topo.role_group("tp", 0);
+        REQUIRE(tp0.has_value());
+        CHECK(topo.group(*tp0).fabric == GroupFabricProfile::IntraNodeHighSpeed);
+    }
+}
+
+TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replication, MixedSegment, and QType alignment") {
+    ParallelConfig cfg;
+    cfg.pp_size      = 2;
+    cfg.dp_size      = 2;
+    cfg.tp_size      = 4;
+    cfg.ep_size      = 8; // coupled across 2 replicas x 4 TP
+    cfg.stage_layers = {{0, 2}, {2, 4}};
+    const auto topo  = build_topology(cfg);
+
+    std::vector<WeightParamSpec> params;
+    // 0: Tied Embedding + LmHead owned by both PP0 and PP1
+    params.push_back({0, "tied.embed_lm", {4096, 1024},
+                      {.kind = ShardingKind::StageOwned,
+                       .axis = ParallelAxis::Tp,
+                       .inner_kind = ShardingKind::RowSharded,
+                       .stage_role = StageRole::TiedEmbeddingLmHead,
+                       .qtype = ninfer::QType::FP8_E4M3FN_BLOCK64X64_BF16,
+                       .quant_group_size = 64}});
+    // 1: GQA head replication (tp=4 > global_kv_heads=2)
+    params.push_back({1, "layer0.k_proj", {256, 1024},
+                      {.kind = ShardingKind::StageOwned,
+                       .axis = ParallelAxis::Tp,
+                       .inner_kind = ShardingKind::GqaHeadReplicated,
+                       .stage_role = StageRole::Layer,
+                       .layer_idx = 0,
+                       .global_kv_heads = 2}});
+    // 2: MixedSegmentSharded (e.g. KDA / conv [Q sharded, K GQA-replicated, gate replicated])
+    params.push_back({2, "layer0.mixed_proj", {1024 + 256 + 128, 1024},
+                      {.kind = ShardingKind::StageOwned,
+                       .inner_kind = ShardingKind::MixedSegmentSharded,
+                       .stage_role = StageRole::Layer,
+                       .layer_idx = 0,
+                       .mixed_segments = {
+                           {1024, ShardingKind::RowSharded, ParallelAxis::Tp, 0, 1},
+                           {256, ShardingKind::GqaHeadReplicated, ParallelAxis::Tp, 2, 1},
+                           {128, ShardingKind::Replicated, ParallelAxis::Tp, 0, 1},
+                       }}});
+    // 3: EPLB 1-to-many replicated hot expert 0 on ep ranks {0, 1, 4} + 2D EP x TP FusedRowSharded
+    params.push_back({3, "layer2.moe_w13", {4, 2048, 1024},
+                      {.kind = ShardingKind::StageOwned,
+                       .inner_kind = ShardingKind::ExpertSharded,
+                       .stage_role = StageRole::Layer,
+                       .layer_idx = 2,
+                       .fused_segments = {1024, 1024},
+                       .num_experts = 4,
+                       .expert_replicas = {{0, 1, 4}, {2, 3}, {5, 6}, {7}},
+                       .expert_inner_kind = ShardingKind::FusedRowSharded,
+                       .expert_inner_axis = ParallelAxis::Tp,
+                       .qtype = ninfer::QType::FP4_E2M1_G256_FP32,
+                       .quant_group_size = 256}});
+    // 4: Vision encoder (PP0 only) & 5: MTP head (last PP stage)
+    params.push_back({4, "vision.proj", {512, 512},
+                      {.kind = ShardingKind::StageOwned,
+                       .inner_kind = ShardingKind::Replicated,
+                       .stage_role = StageRole::Vision}});
+    params.push_back({5, "mtp.head", {512, 512},
+                      {.kind = ShardingKind::StageOwned,
+                       .inner_kind = ShardingKind::Replicated,
+                       .stage_role = StageRole::Mtp}});
+
+    // Rank 0 (pp=0, tp=0, ep=0) vs Rank 1 (pp=0, tp=1, ep=1)
+    const auto p0 = plan_rank_weights(params, topo, 0);
+    const auto p1 = plan_rank_weights(params, topo, 1);
+    CHECK(p0.assignments[0].ownership == WeightOwnership::Sliced);
+    CHECK(p0.assignments[0].scale_slices == std::vector<SliceRange>{{0, 16}});
+    // GQA head replication: tp=0 and tp=1 BOTH hold head 0 [0, 128)!
+    CHECK(p0.assignments[1].axis_slices == std::vector<SliceRange>{{0, 128}});
+    CHECK(p1.assignments[1].axis_slices == std::vector<SliceRange>{{0, 128}});
+    // MixedSegment: Q sliced 256, K head-replicated 128, gate replicated 128 -> local rows = 512
+    CHECK(p0.assignments[2].local_shape == std::vector<std::uint64_t>{512, 1024});
+    CHECK(p0.assignments[2].axis_slices ==
+          std::vector<SliceRange>{{0, 256}, {1024, 1152}, {1280, 1408}});
+    CHECK(p1.assignments[2].axis_slices ==
+          std::vector<SliceRange>{{256, 512}, {1024, 1152}, {1280, 1408}});
+    CHECK(p0.assignments[4].ownership == WeightOwnership::Whole);
+    CHECK(p0.assignments[5].ownership == WeightOwnership::Omitted);
+
+    // PP1 rank 8 (pp=1, dp=0, tp=0, ep=0) owns tied embed_lm, hot expert 0 with 2D TP slice, and MTP!
+    const auto p8 = plan_rank_weights(params, topo, 8);
+    CHECK(p8.assignments[0].ownership == WeightOwnership::Sliced); // TiedEmbeddingLmHead on PP1 too!
+    CHECK(p8.assignments[3].ownership == WeightOwnership::Expert);
+    CHECK(p8.assignments[3].expert_ids == std::vector<std::uint32_t>{0});
+    CHECK(p8.assignments[3].local_shape == std::vector<std::uint64_t>{1, 512, 1024});
+    REQUIRE(p8.assignments[3].inner_slice_axis.has_value());
+    CHECK(*p8.assignments[3].inner_slice_axis == 1);
+    CHECK(p8.assignments[3].inner_axis_slices ==
+          std::vector<SliceRange>{{0, 256}, {1024, 1280}});
+    CHECK(p8.assignments[3].scale_slices == std::vector<SliceRange>{{0, 1}, {4, 5}});
+    CHECK(p8.assignments[4].ownership == WeightOwnership::Omitted);
+    CHECK(p8.assignments[5].ownership == WeightOwnership::Whole);
+}
+
+TEST_CASE("TopologyRemapCompiler handles interleaved hybrid PP layers, multi-plane K/V, GQA fan-out, and safe 2D coalescing") {
+    // 1. Interleaved hybrid model (layers {3, 7, 11, 15} are Full Attention) PP2 + TP2 (PlaneMajor)
+    //    -> PP1 + TP4 (LayerPlaneHead) with GQA head replication (global_kv_heads = 2 < dst tp = 4)!
+    {
+        ParallelConfig p_cfg;
+        p_cfg.pp_size      = 2;
+        p_cfg.tp_size      = 2;
+        p_cfg.stage_layers = {{0, 8}, {8, 16}};
+        ParallelConfig d_cfg;
+        d_cfg.pp_size = 1;
+        d_cfg.tp_size = 4;
+
+        // 2 planes (K, V), 2 local layers per src PP stage, 1 local head per src TP rank, 4096 B/unit
+        ContextSchema p_raw;
+        p_raw.streams = {{"full_kv", StreamKind::PagedHistory, Residency::MustResident,
+                          Persistence::DurableCheckpoint, 64, 1, 2ULL * 2 * 1 * 4096, 64}};
+        // dst has 4 local layers, 2 planes, 1 replicated head per dst TP rank, 4096 B/unit
+        ContextSchema d_raw;
+        d_raw.streams = {{"full_kv", StreamKind::PagedHistory, Residency::MustResident,
+                          Persistence::DurableCheckpoint, 64, 1, 4ULL * 2 * 1 * 4096, 64}};
+
+        StreamPlacementDesc src_pl;
+        src_pl.stream_id       = 0;
+        src_pl.global_kv_heads = 2;
+        src_pl.tp_sharded      = true;
+        src_pl.logical_layers  = {3, 7, 11, 15};
+        src_pl.plane_layout    = StreamPlaneLayout::PlaneMajor;
+        src_pl.plane_count     = 2;
+
+        StreamPlacementDesc dst_pl = src_pl;
+        dst_pl.plane_layout        = StreamPlaneLayout::LayerPlaneHead;
+
+        EndpointContextDesc src{build_topology(p_cfg), compile_schema(p_raw), {src_pl}};
+        EndpointContextDesc dst{build_topology(d_cfg), compile_schema(d_raw), {dst_pl}};
+
+        const auto remap = compile_topology_remap(src, dst);
+        // dst_rank=2 and dst_rank=3 BOTH replicate kv head 1 (owned by src tp=1: rank 1 on PP0, rank 3 on PP1)
+        for (RankId dr : {2U, 3U}) {
+            const auto slices = remap.paged_slices(dr, 0);
+            REQUIRE(slices.size() == 8); // 4 layers x 2 planes (different layout so each plane unit maps individually)
+            std::size_t total = 0;
+            for (const auto& s : slices) {
+                CHECK((s.src_rank == 1 || s.src_rank == 3));
+                CHECK(s.dst_rank == dr);
+                total += s.bytes;
+            }
+            CHECK(total == 4ULL * 2 * 4096);
+        }
+    }
+
+    // 2. coalesce_transfer_runs rejects negative & overlapping 2D strides, and runs two-pass 1D -> 2D!
+    {
+        // Negative src stride (src decreases as dst increases) MUST NOT coalesce into negative stride.
+        std::vector<TransferCopy> neg = {
+            {StorageTier::Device, StorageTier::Device, 0, 0, 8192, 0, 4096},
+            {StorageTier::Device, StorageTier::Device, 0, 0, 4096, 4096, 4096},
+            {StorageTier::Device, StorageTier::Device, 0, 0, 0, 8192, 4096},
+        };
+        const auto neg_runs = coalesce_transfer_runs(neg);
+        CHECK(neg_runs.size() == 3);
+        for (const auto& r : neg_runs) {
+            CHECK(r.count == 1);
+            CHECK(r.src_stride >= 0);
+            CHECK(r.dst_stride >= 0);
+        }
+
+        // Overlapping src broadcast (same src_offset=0 -> multiple dst offsets): src_stride would be 0 < row_bytes!
+        std::vector<TransferCopy> bcast = {
+            {StorageTier::Device, StorageTier::Device, 0, 0, 0, 0, 4096},
+            {StorageTier::Device, StorageTier::Device, 0, 0, 0, 4096, 4096},
+        };
+        const auto bcast_runs = coalesce_transfer_runs(bcast);
+        CHECK(bcast_runs.size() == 2);
+
+        // Two-pass 1D -> 2D: 4 groups of (3 contiguous 4KiB blocks = 12KiB) spaced by +64KiB stride
+        // MUST merge into ONE single 2D run (row_bytes = 12KiB, count = 4, stride = 64KiB)!
+        std::vector<TransferCopy> two_pass;
+        for (std::uint32_t g = 0; g < 4; ++g) {
+            for (std::uint32_t b = 0; b < 3; ++b) {
+                two_pass.push_back(TransferCopy{
+                    StorageTier::Device, StorageTier::Device, 0, 0,
+                    g * 65536ULL + b * 4096ULL,
+                    g * 65536ULL + b * 4096ULL,
+                    4096ULL,
+                });
+            }
+        }
+        const auto tp_runs = coalesce_transfer_runs(two_pass);
+        REQUIRE(tp_runs.size() == 1);
+        CHECK(tp_runs[0].row_bytes == 3 * 4096ULL);
+        CHECK(tp_runs[0].count == 4);
+        CHECK(tp_runs[0].src_stride == 65536LL);
+        CHECK(tp_runs[0].dst_stride == 65536LL);
+    }
 }
 
 } // namespace

@@ -87,6 +87,7 @@ public:
     struct PendingStep {
         CollectiveEnvelope env;
         std::uint64_t ready_tick = 0;
+        bool awaiting_decision   = false;
     };
 
     std::uint64_t completion_delay_polls = 0;
@@ -108,34 +109,74 @@ public:
 
     std::deque<PendingStep> pending;
 
-    std::vector<std::vector<TokenId>>
-    propose_drafts(std::uint32_t /*replica_id*/, std::span<const SequenceStepWork> work) override {
-        std::vector<std::vector<TokenId>> out(work.size());
-        for (std::size_t i = 0; i < work.size(); ++i) {
-            const auto& w = work[i];
-            if (w.draft_budget == 0) continue;
-            const auto it = scripted_drafts.find(w.request_id);
-            if (it != scripted_drafts.end()) {
-                out[i] = it->second;
-                if (out[i].size() > w.draft_budget) out[i].resize(w.draft_budget);
-            } else {
-                // Default: propose a mix of plausible and bogus drafts to exercise rejection.
-                out[i].resize(w.draft_budget, static_cast<TokenId>('?'));
-            }
-        }
-        return out;
-    }
+    std::vector<DecisionNeeded> pending_decisions;
 
     void submit_envelope(const CollectiveEnvelope& envelope) override {
         submitted_envelopes.push_back(envelope);
-        pending.push_back(PendingStep{envelope, poll_counter + completion_delay_polls});
+        PendingStep ps{envelope, poll_counter + completion_delay_polls, false};
+        for (auto& cmd : ps.env.replica_commands) {
+            if (cmd.mode != StepMode::SpeculativeVerify || cmd.work.empty()) continue;
+            DecisionNeeded dn;
+            dn.step_id     = cmd.step_id;
+            dn.flight_slot = cmd.flight_slot;
+            dn.replica_id  = cmd.replica_id;
+            dn.stage       = DecisionStage::DraftProposal;
+            for (auto& w : cmd.work) {
+                if (w.draft_budget == 0) continue;
+                SequenceDecisionRequest req;
+                req.request_id = w.request_id;
+                req.seq_id     = w.seq_id;
+                const auto it  = scripted_drafts.find(w.request_id);
+                if (it != scripted_drafts.end()) {
+                    req.proposed_drafts = it->second;
+                    if (req.proposed_drafts.size() > w.draft_budget) {
+                        req.proposed_drafts.resize(w.draft_budget);
+                    }
+                } else {
+                    req.proposed_drafts.resize(w.draft_budget, static_cast<TokenId>('?'));
+                }
+                dn.requests.push_back(std::move(req));
+            }
+            if (!dn.requests.empty()) {
+                ps.awaiting_decision = true;
+                pending_decisions.push_back(std::move(dn));
+            }
+        }
+        pending.push_back(std::move(ps));
+    }
+
+    std::vector<DecisionNeeded> poll_decisions(std::uint64_t /*now_ns*/) override {
+        auto out = std::move(pending_decisions);
+        pending_decisions.clear();
+        return out;
+    }
+
+    void submit_decisions(const DecisionBatch& batch) override {
+        for (auto& ps : pending) {
+            if (ps.env.step_id != batch.step_id) continue;
+            for (auto& cmd : ps.env.replica_commands) {
+                if (cmd.replica_id != batch.replica_id) continue;
+                for (const auto& in : batch.inputs) {
+                    for (auto& w : cmd.work) {
+                        if (w.request_id != in.request_id) continue;
+                        w.draft_tokens = in.approved_drafts;
+                        if (!in.grammar_mask.empty()) {
+                            w.has_grammar_mask = true;
+                            w.grammar_mask     = in.grammar_mask;
+                        }
+                    }
+                }
+            }
+            ps.awaiting_decision = false;
+        }
     }
 
     std::vector<StepOutcome> poll_outcomes(std::uint64_t now_ns) override {
         ++poll_counter;
         if (hold_completions) return {};
         std::vector<StepOutcome> ready;
-        while (!pending.empty() && pending.front().ready_tick <= poll_counter) {
+        while (!pending.empty() && !pending.front().awaiting_decision &&
+               pending.front().ready_tick <= poll_counter) {
             auto item = std::move(pending.front());
             pending.pop_front();
             for (const auto& cmd : item.env.replica_commands) {

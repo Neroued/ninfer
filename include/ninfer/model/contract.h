@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::model {
@@ -21,6 +22,64 @@ enum class StepMode : std::uint8_t {
     Decode,
     SpeculativeVerify,
     ZeroSource,
+};
+
+enum class SequenceWorkKind : std::uint8_t {
+    Prefill,
+    Decode,
+    SpecVerify,
+};
+
+enum class VocabMode : std::uint8_t {
+    GreedyTop1,
+    StochasticTopK,
+    FullLogits,
+};
+
+struct SamplingConfig {
+    float temperature               = 0.0f;
+    std::int32_t top_k              = 0;
+    float top_p                     = 1.0f;
+    float min_p                     = 0.0f;
+    float presence_penalty          = 0.0f;
+    float frequency_penalty         = 0.0f;
+    float repetition_penalty        = 1.0f;
+    std::uint64_t seed              = 0;
+    std::uint32_t sampling_position = 0;
+    std::vector<TokenId> stop_token_ids{};
+    bool ignore_eos                 = false;
+    std::uint32_t min_tokens        = 0;
+    bool return_logprobs            = false;
+    std::uint32_t top_logprobs      = 0;
+};
+
+struct MultimodalSliceRef {
+    std::uint64_t media_handle   = 0;
+    std::uint32_t token_position = 0;
+    std::uint32_t token_count    = 0;
+    std::uint32_t grid_t         = 0;
+    std::uint32_t grid_h         = 0;
+    std::uint32_t grid_w         = 0;
+
+    friend constexpr bool operator==(MultimodalSliceRef, MultimodalSliceRef) noexcept = default;
+};
+
+struct MRopeDelta {
+    std::int32_t t_delta = 0;
+    std::int32_t h_delta = 0;
+    std::int32_t w_delta = 0;
+    bool enabled         = false;
+
+    friend constexpr bool operator==(MRopeDelta, MRopeDelta) noexcept = default;
+};
+
+// Opaque handle slot reserved for future ContextStore execution-binding alignment.
+struct ContextBindingSlot {
+    std::uint64_t binding_token = 0;
+    std::uint32_t slot_index    = 0;
+    std::uint32_t flags         = 0;
+
+    friend constexpr bool operator==(ContextBindingSlot, ContextBindingSlot) noexcept = default;
 };
 
 struct ModelSpec {
@@ -38,22 +97,33 @@ struct ModelSpec {
 struct SequenceStepWork {
     RequestId request_id            = 0;
     context::SequenceId seq_id      = 0;
+    SequenceWorkKind kind           = SequenceWorkKind::Prefill;
     std::uint32_t token_offset      = 0; // Start position in prompt/sequence
     std::uint32_t token_count       = 0; // Tokens processed in this step
     std::uint32_t draft_budget      = 0; // Speculative drafts proposed (0 for ordinary)
     std::uint32_t active_state_slot = 0; // 0 or 1 for Overlap Depth=1 double slot
+    bool sample                     = true;
+    bool use_gpu_prev_token         = false;
     bool has_grammar_mask           = false;
+    SamplingConfig sampling{};
+    std::uint64_t lora_id           = 0;
     std::vector<TokenId> input_tokens;
     std::vector<TokenId> draft_tokens;       // Populated in SpeculativeVerify stage
     std::vector<std::uint32_t> grammar_mask; // Optional packed bitmask for K+1 positions
+    std::vector<MultimodalSliceRef> multimodal_slices;
+    MRopeDelta mrope{};
+    std::vector<TokenId> ple_token_ids; // Optional per-layer-embedding token ids
+    ContextBindingSlot context_binding{};
 };
 
-// Collective geometry agreed across all ranks in a coupled domain to prevent CUDA Graph deadlock.
+// Collective geometry agreed across all ranks in a coupled domain to prevent graph deadlock.
 struct CollectiveGeometry {
     std::uint32_t domain_max_tokens = 0;
     std::uint32_t verify_width      = 1;
     std::uint32_t mtp_rounds        = 0;
+    std::uint32_t mtp_max_tokens    = 0;
     std::uint32_t vocab_slot_cols   = 0;
+    VocabMode vocab_mode            = VocabMode::GreedyTop1;
 
     friend constexpr bool operator==(CollectiveGeometry, CollectiveGeometry) noexcept = default;
 };
@@ -62,7 +132,9 @@ struct StepCommand {
     StepId step_id            = 0;
     std::uint32_t flight_slot = 0;
     std::uint32_t replica_id  = 0;
-    StepMode mode             = StepMode::Idle;
+    std::uint32_t microbatch_id = 0;
+    std::uint32_t pp_stage      = 0;
+    StepMode mode               = StepMode::Idle;
     // Domain-wide decode participation flag shared by Decode, Prefill, and ZeroSource peers.
     bool is_decode_step             = false;
     bool use_graph                  = false;
@@ -85,6 +157,43 @@ struct CollectiveEnvelope {
     std::vector<StepCommand> replica_commands;
 };
 
+// Async two-phase decision handshake between GPU backend and CPU scheduler/grammar engine.
+enum class DecisionStage : std::uint8_t {
+    DraftProposal, // Backend proposed speculative draft tokens; awaits CPU grammar masks
+    HeadSampling,  // Backend finished BodyGraph; awaits CPU grammar mask for HeadDecisionGraph
+};
+
+struct SequenceDecisionRequest {
+    RequestId request_id       = 0;
+    context::SequenceId seq_id = 0;
+    std::vector<TokenId> proposed_drafts;
+};
+
+struct DecisionNeeded {
+    StepId step_id            = 0;
+    std::uint32_t flight_slot = 0;
+    std::uint32_t replica_id  = 0;
+    DecisionStage stage       = DecisionStage::HeadSampling;
+    std::vector<SequenceDecisionRequest> requests;
+};
+
+struct SequenceDecisionInput {
+    RequestId request_id       = 0;
+    context::SequenceId seq_id = 0;
+    bool mask_active           = false;
+    bool dead_end              = false;
+    std::vector<TokenId> approved_drafts;
+    std::vector<std::uint32_t> grammar_mask;
+};
+
+struct DecisionBatch {
+    StepId step_id            = 0;
+    std::uint32_t flight_slot = 0;
+    std::uint32_t replica_id  = 0;
+    DecisionStage stage       = DecisionStage::HeadSampling;
+    std::vector<SequenceDecisionInput> inputs;
+};
+
 struct SequenceStepOutput {
     RequestId request_id       = 0;
     context::SequenceId seq_id = 0;
@@ -93,6 +202,8 @@ struct SequenceStepOutput {
     std::uint32_t accepted_drafts = 0;
     bool hit_eos                  = false;
     std::optional<float> target_top1_prob;
+    std::optional<float> sampled_logprob;
+    std::vector<std::pair<TokenId, float>> top_logprobs;
 };
 
 struct StepOutcome {
@@ -100,6 +211,9 @@ struct StepOutcome {
     std::uint32_t flight_slot  = 0;
     std::uint32_t replica_id   = 0;
     std::uint64_t completed_ns = 0;
+    // Host-visible sampled tokens vs full GPU device retirement for safe KV/slot reclamation.
+    bool tokens_ready   = true;
+    bool device_retired = true;
     context::CompletedEpochs completed_epochs{};
     std::vector<SequenceStepOutput> outputs;
     std::string error;
@@ -112,21 +226,36 @@ class ExecutionBackend {
 public:
     virtual ~ExecutionBackend() = default;
 
-    // Optional Stage 1 draft proposal for speculative decoding (default returns empty proposals).
-    [[nodiscard]] virtual std::vector<std::vector<TokenId>>
-    propose_drafts(std::uint32_t replica_id, std::span<const SequenceStepWork> work) {
-        (void)replica_id;
-        return std::vector<std::vector<TokenId>>(work.size());
+    // Non-blocking domain-wide launch of one collective step envelope.
+    virtual void submit_envelope(const CollectiveEnvelope& envelope) = 0;
+
+    // Non-blocking poll for two-phase CPU decisions (speculative draft masks / split head masks).
+    [[nodiscard]] virtual std::vector<DecisionNeeded> poll_decisions(std::uint64_t now_ns) {
+        (void)now_ns;
+        return {};
     }
 
-    // Non-blocking launch of one collective step envelope.
-    virtual void submit_envelope(const CollectiveEnvelope& envelope) = 0;
+    // Non-blocking delivery of CPU decision inputs (grammar masks / approved drafts) to backend.
+    virtual void submit_decisions(const DecisionBatch& batch) { (void)batch; }
 
     // Non-blocking poll of completed replica outcomes.
     [[nodiscard]] virtual std::vector<StepOutcome> poll_outcomes(std::uint64_t now_ns) = 0;
 
     // Called during pause_drain() -> refit_weights() -> resume() while no flights are in progress.
     virtual void on_refit_weights(std::uint64_t new_weight_epoch) { (void)new_weight_epoch; }
+
+    // Called when EPLB updates logical-expert -> EP-rank replica placements.
+    virtual void on_eplb_update(std::uint64_t new_eplb_epoch,
+                                std::span<const std::vector<std::uint32_t>> expert_to_ranks) {
+        (void)new_eplb_epoch;
+        (void)expert_to_ranks;
+    }
+
+    // Called once a sequence is permanently retired and its GPU-side auxiliary state can be freed.
+    virtual void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) {
+        (void)replica_id;
+        (void)seq_id;
+    }
 };
 
 } // namespace ninfer::model

@@ -5,20 +5,32 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
 namespace ninfer::model {
 
-// Describes how one CompiledContextSchema stream maps onto logical layers and TP heads.
+// Storage axis ordering for multi-plane streams (e.g., separate K/V planes or [Q][K][V] conv).
+enum class StreamPlaneLayout : std::uint8_t {
+    Interleaved,    // [layer, head, unit_bytes] (single logical plane or interleaved inside unit)
+    PlaneMajor,     // [plane, layer, head, unit_bytes]
+    LayerPlaneHead, // [layer, plane, head, unit_bytes]
+};
+
+// Describes how one CompiledContextSchema stream maps onto logical layers, planes, and TP heads.
 // Used by TopologyRemapCompiler to precompile zero-overhead PD transfer slices across
-// heterogeneous topologies (e.g., PP4 Prefill -> EP8 Decode, TP2 -> TP4, CP4 -> CP1).
+// heterogeneous topologies (e.g., PP4 Prefill -> EP8 Decode, TP2 -> TP4, CP4 -> CP1, GQA fan-out).
 struct StreamPlacementDesc {
     std::uint32_t stream_id           = 0;
     std::uint32_t logical_layer_begin = 0;
     std::uint32_t logical_layer_end   = 0; // Exclusive; 0..0 for model-wide metadata streams
     std::uint32_t global_kv_heads     = 1; // 1 for MLA / head-replicated streams
     bool tp_sharded                   = false;
+    // Optional explicit sorted logical layer ids for interleaved hybrid models (overrides begin/end).
+    std::vector<std::uint32_t> logical_layers{};
+    StreamPlaneLayout plane_layout = StreamPlaneLayout::Interleaved;
+    std::uint32_t plane_count      = 1;
 };
 
 struct EndpointContextDesc {
@@ -26,6 +38,12 @@ struct EndpointContextDesc {
     context::CompiledContextSchema schema;
     // Must match schema.streams.size() and be ordered by stream_id.
     std::vector<StreamPlacementDesc> placements;
+};
+
+struct RemapCompileOptions {
+    std::uint32_t src_replica_id                 = 0;
+    std::optional<std::uint32_t> dst_replica_id  = std::nullopt; // nullopt = compile all dst ranks
+    std::uint32_t fixed_src_cp_rank              = 0;
 };
 
 struct RemapSlice {
@@ -61,7 +79,8 @@ public:
 
 private:
     friend TopologyRemapPlan compile_topology_remap(const EndpointContextDesc&,
-                                                    const EndpointContextDesc&);
+                                                    const EndpointContextDesc&,
+                                                    RemapCompileOptions);
 
     std::uint32_t block_tokens_    = 0;
     std::uint32_t paged_cp_period_ = 1;
@@ -72,10 +91,11 @@ private:
 };
 
 // Startup-time precompiler for heterogeneous PD topologies.
-// Validates block_tokens, logical layer coverage, head divisibility, and skips WarmHint /
-// ExactBoundedReplay streams. Throws std::invalid_argument on any incompatibility.
+// Validates block_tokens, logical layer coverage, plane layout, head divisibility/replication,
+// and skips WarmHint / ExactBoundedReplay streams. Throws std::invalid_argument on mismatch.
 [[nodiscard]] TopologyRemapPlan compile_topology_remap(const EndpointContextDesc& src,
-                                                       const EndpointContextDesc& dst);
+                                                       const EndpointContextDesc& dst,
+                                                       RemapCompileOptions options = {});
 
 // Constant-stride 2D coalesced transfer run (merges contiguous or strided page copies for 1M PD).
 struct CoalescedTransferRun {
@@ -95,8 +115,9 @@ struct CoalescedTransferRun {
     friend constexpr bool operator==(CoalescedTransferRun, CoalescedTransferRun) noexcept = default;
 };
 
-// Sorts and coalesces TransferCopy descriptors into minimal contiguous 1D or constant-stride 2D
-// runs.
+// Two-pass coalescer:
+//   Pass 1: merges strictly contiguous 1D copies into maximal rows.
+//   Pass 2: merges equal-width rows into positive, non-overlapping constant-stride 2D runs.
 [[nodiscard]] std::vector<CoalescedTransferRun>
 coalesce_transfer_runs(std::span<const context::TransferCopy> copies);
 

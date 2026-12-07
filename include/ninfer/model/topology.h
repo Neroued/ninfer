@@ -20,6 +20,7 @@ enum class ParallelAxis : std::uint8_t {
     Pp,
     Tp,
     Cp,
+    Sp,
     Ep,
     VocabTp,
 };
@@ -31,16 +32,9 @@ struct ParallelCoordinate {
     friend constexpr bool operator==(ParallelCoordinate, ParallelCoordinate) noexcept = default;
 };
 
-enum class LayerPhase : std::uint8_t {
-    Both,
-    PrefillOnly,
-    DecodeOnly,
-};
-
 struct StageLayerRange {
     std::uint32_t begin = 0;
     std::uint32_t end   = 0;
-    LayerPhase phase    = LayerPhase::Both;
 
     [[nodiscard]] constexpr std::uint32_t size() const noexcept {
         return end >= begin ? end - begin : 0;
@@ -58,11 +52,26 @@ enum class GroupUsage : std::uint8_t {
     PeerExchange,
 };
 
+enum class GroupFabricProfile : std::uint8_t {
+    Unknown,
+    IntraNodeHighSpeed,
+    IntraCliqueFabric,
+    InterCliqueRdma,
+    HostSharedMemory,
+};
+
+enum class MtpExpertPolicy : std::uint8_t {
+    CoLocatedWithLastStage,
+    ReplicatedAcrossDomain,
+    DedicatedStage,
+};
+
 struct GroupDescription {
     GroupId id = 0;
     std::vector<RankId> members;
     GroupUsage usage           = GroupUsage::General;
     StreamDomain stream_domain = StreamDomain::Compute;
+    GroupFabricProfile fabric  = GroupFabricProfile::Unknown;
 
     [[nodiscard]] std::uint32_t index(RankId rank) const;
     friend bool operator==(const GroupDescription&, const GroupDescription&) = default;
@@ -76,12 +85,15 @@ struct RoleGroup {
 };
 
 struct RankIdentity {
-    RankId rank = 0;
+    RankId rank              = 0;
+    std::uint32_t local_rank = 0;
+    std::uint32_t device_id  = 0;
     Locality locality{};
     ParallelCoordinate dp;
     ParallelCoordinate pp;
     ParallelCoordinate tp;
     ParallelCoordinate cp;
+    ParallelCoordinate sp;
     ParallelCoordinate ep;
     ParallelCoordinate vocab_tp;
 
@@ -106,7 +118,7 @@ struct ReplicaTopology {
 };
 
 // One coupled execution & communication domain (1 engine instance = 1 domain).
-// Decoupled DP places 1 replica per domain; coupled EP places the EP-sharing replicas together.
+// Decoupled DP places 1 replica per domain; coupled EP/VocabTP places sharing replicas together.
 struct ExecutionDomainTopology {
     std::uint32_t domain_id = 0;
     bool coupled_ep         = false;
@@ -123,12 +135,16 @@ struct ParallelConfig {
     std::uint32_t pp_size          = 1;
     std::uint32_t tp_size          = 1;
     std::uint32_t cp_size          = 1;
+    std::uint32_t sp_size          = 1;
     std::uint32_t ep_size          = 1;
     std::uint32_t vocab_tp_size    = 1;
     std::uint32_t ranks_per_node   = 8;
     std::uint32_t ranks_per_clique = 8;
+    MtpExpertPolicy mtp_expert_policy = MtpExpertPolicy::CoLocatedWithLastStage;
     // Optional explicit per-rank physical locality (length == world_size when provided).
     std::vector<Locality> rank_localities;
+    // Optional explicit per-rank physical device id (length == world_size when provided).
+    std::vector<std::uint32_t> rank_device_ids;
     // Optional explicit per-PP-stage layer assignment (length == pp_size when provided).
     std::vector<StageLayerRange> stage_layers;
 };
@@ -136,6 +152,7 @@ struct ParallelConfig {
 struct StandardGroupOptions {
     bool include_tp            = true;
     bool include_cp            = true;
+    bool include_sp            = true;
     bool include_ep            = true;
     bool include_vocab_tp      = true;
     bool include_transfer      = true;
@@ -161,10 +178,15 @@ struct ExecutionTopology {
     [[nodiscard]] const ReplicaTopology& replica(std::uint32_t replica_id) const;
     [[nodiscard]] const ExecutionDomainTopology& domain(std::uint32_t domain_id) const;
 
+    // O(1) rank -> replica / domain lookup.
+    [[nodiscard]] std::uint32_t replica_of(RankId id) const;
+    [[nodiscard]] std::uint32_t domain_of_rank(RankId id) const;
+
     // Deduplicates physical groups strictly by (usage, stream_domain, members).
     GroupId add_role(std::string role, std::vector<RankId> members,
                      GroupUsage usage           = GroupUsage::General,
-                     StreamDomain stream_domain = StreamDomain::Compute);
+                     StreamDomain stream_domain = StreamDomain::Compute,
+                     GroupFabricProfile fabric  = GroupFabricProfile::Unknown);
 
     [[nodiscard]] std::optional<GroupId> role_group(std::string_view role,
                                                     RankId rank) const noexcept;

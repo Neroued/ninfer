@@ -442,8 +442,37 @@ struct EngineCore::Impl {
     }
 
     bool poll_and_process_outcomes(std::uint64_t now_ns) {
+        bool progressed = false;
+        // Pump two-phase async CPU decisions (e.g., speculative draft proposal masks).
+        for (auto& needed : backend.poll_decisions(now_ns)) {
+            progressed = true;
+            model::DecisionBatch batch;
+            batch.step_id     = needed.step_id;
+            batch.flight_slot = needed.flight_slot;
+            batch.replica_id  = needed.replica_id;
+            batch.stage       = needed.stage;
+            batch.inputs.reserve(needed.requests.size());
+            for (const auto& dreq : needed.requests) {
+                model::SequenceDecisionInput in;
+                in.request_id      = dreq.request_id;
+                in.seq_id          = dreq.seq_id;
+                in.approved_drafts = dreq.proposed_drafts;
+                const auto rit     = requests.find(dreq.request_id);
+                if (rit != requests.end() && rit->second.grammar) {
+                    auto& gs              = *rit->second.grammar;
+                    const std::size_t pos = in.approved_drafts.size() + 1;
+                    in.grammar_mask.resize(pos * gs.mask_words());
+                    const auto res = gs.fill_masks_ex(in.approved_drafts, in.grammar_mask);
+                    in.mask_active = res.active_mask != 0;
+                    in.dead_end    = res.dead_mask != 0;
+                }
+                batch.inputs.push_back(std::move(in));
+            }
+            backend.submit_decisions(batch);
+        }
+
         auto outcomes = backend.poll_outcomes(now_ns);
-        if (outcomes.empty()) return false;
+        if (outcomes.empty()) return progressed;
 
         for (auto& outcome : outcomes) {
             if (observer) observer->on_step_completed(outcome);
@@ -816,18 +845,12 @@ struct EngineCore::Impl {
             }
             auto& rep = replicas[replica_id_to_local.at(cmd.replica_id)];
 
-            // Stage 1: Propose K draft tokens when running SpeculativeVerify.
+            // Speculative drafts are proposed asynchronously by the backend via
+            // poll_decisions(DraftProposal) / submit_decisions(); reserve up to draft_budget here.
             if (cmd.mode == model::StepMode::SpeculativeVerify) {
-                auto proposals      = backend.propose_drafts(cmd.replica_id, cmd.work);
                 std::uint32_t max_k = 0;
-                for (std::size_t i = 0; i < cmd.work.size() && i < proposals.size(); ++i) {
-                    auto& w = cmd.work[i];
-                    if (proposals[i].size() > w.draft_budget) {
-                        proposals[i].resize(w.draft_budget);
-                    }
-                    w.draft_tokens = std::move(proposals[i]);
-                    max_k          = std::max<std::uint32_t>(
-                        max_k, static_cast<std::uint32_t>(w.draft_tokens.size()));
+                for (const auto& w : cmd.work) {
+                    max_k = std::max<std::uint32_t>(max_k, w.draft_budget);
                 }
                 cmd.verify_width = max_k + 1;
             }
@@ -839,8 +862,7 @@ struct EngineCore::Impl {
                 if (cmd.mode == model::StepMode::Prefill) {
                     horizon_tokens = req.computed_tokens + it->token_count;
                 } else if (cmd.mode == model::StepMode::SpeculativeVerify) {
-                    horizon_tokens = req.total_tokens() +
-                                     static_cast<std::uint32_t>(it->draft_tokens.size()) + 1U;
+                    horizon_tokens = req.total_tokens() + it->draft_budget + 1U;
                 } else {
                     // Decode (if optimistic step k+1, reserve +2 ahead of committed total_tokens).
                     horizon_tokens = req.total_tokens() + (is_overlap_second ? 2U : 1U);

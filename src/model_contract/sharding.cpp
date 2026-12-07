@@ -1,11 +1,21 @@
 #include "ninfer/model/sharding.h"
 
+#include <algorithm>
 #include <numeric>
 #include <stdexcept>
 #include <unordered_set>
 
 namespace ninfer::model {
 namespace {
+
+std::uint64_t effective_align(std::uint64_t align_multiple, std::uint32_t quant_group_size,
+                              const std::string& name) {
+    if (align_multiple == 0) {
+        throw std::invalid_argument("ShardingRule align_multiple must be positive: " + name);
+    }
+    if (quant_group_size == 0) return align_multiple;
+    return std::lcm<std::uint64_t>(align_multiple, quant_group_size);
+}
 
 SliceRange shard_extent(std::uint64_t extent, ParallelCoordinate coord, std::uint64_t align,
                         bool allow_uneven, const std::string& name) {
@@ -24,7 +34,6 @@ SliceRange shard_extent(std::uint64_t extent, ParallelCoordinate coord, std::uin
         return SliceRange{part * coord.rank, part * (coord.rank + 1)};
     }
 
-    // Uneven tail partitioning in aligned units.
     if ((extent % align) != 0) {
         throw std::invalid_argument("ShardingRule total extent violates alignment: " + name);
     }
@@ -37,16 +46,77 @@ SliceRange shard_extent(std::uint64_t extent, ParallelCoordinate coord, std::uin
     return SliceRange{begin_u * align, (begin_u + count_u) * align};
 }
 
+SliceRange shard_gqa_extent(std::uint64_t extent, std::uint32_t global_kv_heads,
+                            ParallelCoordinate coord, std::uint64_t align,
+                            const std::string& name) {
+    if (global_kv_heads == 0) {
+        throw std::invalid_argument("GqaHeadReplicated requires global_kv_heads > 0: " + name);
+    }
+    if ((extent % global_kv_heads) != 0) {
+        throw std::invalid_argument("GqaHeadReplicated extent not divisible by global_kv_heads: " +
+                                    name);
+    }
+    if (coord.size == 1) return SliceRange{0, extent};
+
+    const std::uint64_t head_stride = extent / global_kv_heads;
+    std::uint32_t head_begin        = 0;
+    std::uint32_t head_count        = 0;
+    if (global_kv_heads >= coord.size) {
+        if ((global_kv_heads % coord.size) != 0) {
+            throw std::invalid_argument(
+                "GqaHeadReplicated global_kv_heads not divisible by shard size: " + name);
+        }
+        head_count = global_kv_heads / coord.size;
+        head_begin = coord.rank * head_count;
+    } else {
+        if ((coord.size % global_kv_heads) != 0) {
+            throw std::invalid_argument(
+                "GqaHeadReplicated shard size not divisible by global_kv_heads: " + name);
+        }
+        const std::uint32_t rep_factor = coord.size / global_kv_heads;
+        head_begin                     = coord.rank / rep_factor;
+        head_count                     = 1;
+    }
+
+    const SliceRange range{head_begin * head_stride, (head_begin + head_count) * head_stride};
+    if ((range.size() % align) != 0 || (range.begin % align) != 0) {
+        throw std::invalid_argument("GqaHeadReplicated slice violates alignment: " + name);
+    }
+    return range;
+}
+
+std::vector<SliceRange> build_scale_slices(std::span<const SliceRange> slices,
+                                           std::uint32_t quant_group_size) {
+    if (quant_group_size == 0) return {};
+    std::vector<SliceRange> out;
+    out.reserve(slices.size());
+    for (const auto& r : slices) {
+        out.push_back(SliceRange{r.begin / quant_group_size, r.end / quant_group_size});
+    }
+    return out;
+}
+
 bool rank_owns_stage(const ExecutionTopology& topo, const RankIdentity& id, StageRole role,
                      std::uint32_t layer_idx) {
     const auto pp_rank = id.pp.rank;
     const auto pp_size = id.pp.size;
     switch (role) {
     case StageRole::Embedding:
+    case StageRole::Vision:
         return pp_rank == 0;
     case StageRole::LmHead:
     case StageRole::Draft:
         return pp_rank + 1 == pp_size;
+    case StageRole::TiedEmbeddingLmHead:
+        return pp_rank == 0 || (pp_rank + 1 == pp_size);
+    case StageRole::Mtp:
+        if (topo.config.mtp_expert_policy == MtpExpertPolicy::ReplicatedAcrossDomain) return true;
+        return pp_rank + 1 == pp_size;
+    case StageRole::Ple: {
+        const auto& rep = topo.replica(id.dp.rank);
+        if (rep.stage_layers.empty()) return pp_rank == 0 || pp_size == 1;
+        return rep.stage_layers.at(pp_rank).contains(layer_idx);
+    }
     case StageRole::Layer: {
         const auto& rep = topo.replica(id.dp.rank);
         if (rep.stage_layers.empty()) { return pp_size == 1; }
@@ -59,14 +129,18 @@ bool rank_owns_stage(const ExecutionTopology& topo, const RankIdentity& id, Stag
 RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind kind,
                                      const ExecutionTopology& topo, const RankIdentity& id) {
     RankWeightAssignment out;
-    out.param_id = param.param_id;
-    out.name     = param.name;
+    out.param_id         = param.param_id;
+    out.name             = param.name;
+    out.qtype            = param.rule.qtype;
+    out.quant_group_size = param.rule.quant_group_size;
 
     const auto& rule  = param.rule;
     const auto& shape = param.global_shape;
     if (shape.empty()) {
         throw std::invalid_argument("WeightParamSpec global_shape cannot be empty: " + param.name);
     }
+    const std::uint64_t align =
+        effective_align(rule.align_multiple, rule.quant_group_size, param.name);
 
     switch (kind) {
     case ShardingKind::Replicated:
@@ -76,13 +150,13 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
 
     case ShardingKind::RowSharded: {
         const auto coord = id.coordinate(rule.axis);
-        const auto range =
-            shard_extent(shape[0], coord, rule.align_multiple, rule.allow_uneven_tail, param.name);
+        const auto range = shard_extent(shape[0], coord, align, rule.allow_uneven_tail, param.name);
         out.ownership      = coord.size == 1 ? WeightOwnership::Whole : WeightOwnership::Sliced;
         out.local_shape    = shape;
         out.local_shape[0] = range.size();
         out.slice_axis     = 0;
         out.axis_slices    = {range};
+        out.scale_slices   = build_scale_slices(out.axis_slices, rule.quant_group_size);
         return out;
     }
 
@@ -91,13 +165,13 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
             throw std::invalid_argument("ColSharded requires rank >= 2 tensor: " + param.name);
         }
         const auto coord = id.coordinate(rule.axis);
-        const auto range =
-            shard_extent(shape[1], coord, rule.align_multiple, rule.allow_uneven_tail, param.name);
+        const auto range = shard_extent(shape[1], coord, align, rule.allow_uneven_tail, param.name);
         out.ownership      = coord.size == 1 ? WeightOwnership::Whole : WeightOwnership::Sliced;
         out.local_shape    = shape;
         out.local_shape[1] = range.size();
         out.slice_axis     = 1;
         out.axis_slices    = {range};
+        out.scale_slices   = build_scale_slices(out.axis_slices, rule.quant_group_size);
         return out;
     }
 
@@ -117,20 +191,102 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
             throw std::invalid_argument("FusedRowSharded segments do not sum to global_shape[0]: " +
                                         param.name);
         }
-        const auto coord     = id.coordinate(rule.axis);
-        out.ownership        = coord.size == 1 ? WeightOwnership::Whole : WeightOwnership::Sliced;
-        out.slice_axis       = 0;
-        out.local_shape      = shape;
-        std::uint64_t offset = 0;
+        const auto coord         = id.coordinate(rule.axis);
+        out.ownership            = coord.size == 1 ? WeightOwnership::Whole : WeightOwnership::Sliced;
+        out.slice_axis           = 0;
+        out.local_shape          = shape;
+        std::uint64_t offset     = 0;
         std::uint64_t local_rows = 0;
         for (std::uint64_t seg : rule.fused_segments) {
-            const auto local =
-                shard_extent(seg, coord, rule.align_multiple, rule.allow_uneven_tail, param.name);
+            const auto local = shard_extent(seg, coord, align, rule.allow_uneven_tail, param.name);
             out.axis_slices.push_back(SliceRange{offset + local.begin, offset + local.end});
             local_rows += local.size();
             offset += seg;
         }
         out.local_shape[0] = local_rows;
+        out.scale_slices   = build_scale_slices(out.axis_slices, rule.quant_group_size);
+        return out;
+    }
+
+    case ShardingKind::GqaHeadReplicated: {
+        if (rule.slice_dim >= shape.size()) {
+            throw std::invalid_argument("GqaHeadReplicated slice_dim out of range: " + param.name);
+        }
+        const auto coord = id.coordinate(rule.axis);
+        const auto range = shard_gqa_extent(shape[rule.slice_dim], rule.global_kv_heads, coord,
+                                            align, param.name);
+        out.ownership = (range.begin == 0 && range.end == shape[rule.slice_dim])
+                            ? WeightOwnership::Whole
+                            : WeightOwnership::Sliced;
+        out.local_shape                 = shape;
+        out.local_shape[rule.slice_dim] = range.size();
+        out.slice_axis                  = rule.slice_dim;
+        out.axis_slices                 = {range};
+        out.scale_slices                = build_scale_slices(out.axis_slices, rule.quant_group_size);
+        return out;
+    }
+
+    case ShardingKind::MixedSegmentSharded: {
+        if (rule.mixed_segments.empty()) {
+            throw std::invalid_argument("MixedSegmentSharded requires mixed_segments: " +
+                                        param.name);
+        }
+        if (rule.slice_dim >= shape.size()) {
+            throw std::invalid_argument("MixedSegmentSharded slice_dim out of range: " +
+                                        param.name);
+        }
+        std::uint64_t sum = 0;
+        for (const auto& seg : rule.mixed_segments) {
+            if (seg.extent == 0) {
+                throw std::invalid_argument("MixedSegmentSharded segment extent must be positive: " +
+                                            param.name);
+            }
+            sum += seg.extent;
+        }
+        if (sum != shape[rule.slice_dim]) {
+            throw std::invalid_argument(
+                "MixedSegmentSharded segments do not sum to global_shape[slice_dim]: " +
+                param.name);
+        }
+
+        out.slice_axis            = rule.slice_dim;
+        out.local_shape           = shape;
+        std::uint64_t offset      = 0;
+        std::uint64_t local_total = 0;
+        bool any_sliced           = false;
+
+        for (const auto& seg : rule.mixed_segments) {
+            const std::uint64_t seg_align =
+                effective_align(std::lcm<std::uint64_t>(rule.align_multiple, seg.align_multiple),
+                                rule.quant_group_size, param.name);
+            const auto coord = id.coordinate(seg.parallel_axis);
+            SliceRange local{0, seg.extent};
+            switch (seg.kind) {
+            case ShardingKind::Replicated:
+                local = SliceRange{0, seg.extent};
+                break;
+            case ShardingKind::RowSharded:
+            case ShardingKind::ColSharded:
+                local = shard_extent(seg.extent, coord, seg_align, rule.allow_uneven_tail,
+                                     param.name);
+                break;
+            case ShardingKind::GqaHeadReplicated:
+                local = shard_gqa_extent(seg.extent, seg.global_kv_heads, coord, seg_align,
+                                         param.name);
+                break;
+            default:
+                throw std::invalid_argument(
+                    "MixedSegmentSharded unsupported segment ShardingKind: " + param.name);
+            }
+            if (local.begin != 0 || local.end != seg.extent) any_sliced = true;
+            out.axis_slices.push_back(SliceRange{offset + local.begin, offset + local.end});
+            local_total += local.size();
+            offset += seg.extent;
+        }
+
+        out.ownership                   = any_sliced ? WeightOwnership::Sliced : WeightOwnership::Whole;
+        out.local_shape[rule.slice_dim] = local_total;
+        out.scale_slices                = build_scale_slices(out.axis_slices, rule.quant_group_size);
         return out;
     }
 
@@ -142,9 +298,41 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
             throw std::invalid_argument("ExpertSharded global_shape[0] != num_experts: " +
                                         param.name);
         }
+        if (!rule.expert_placement.empty() && !rule.expert_replicas.empty()) {
+            throw std::invalid_argument(
+                "ExpertSharded cannot specify both expert_placement and expert_replicas: " +
+                param.name);
+        }
+
         const auto ep = id.ep;
         out.ownership = WeightOwnership::Expert;
-        if (!rule.expert_placement.empty()) {
+
+        if (!rule.expert_replicas.empty()) {
+            // EPLB 1-to-many replicated hot experts.
+            if (rule.expert_replicas.size() != rule.num_experts) {
+                throw std::invalid_argument("ExpertSharded expert_replicas length != num_experts: " +
+                                            param.name);
+            }
+            for (std::uint32_t e = 0; e < rule.num_experts; ++e) {
+                const auto& ranks = rule.expert_replicas[e];
+                if (ranks.empty()) {
+                    throw std::invalid_argument(
+                        "ExpertSharded expert_replicas entry cannot be empty: " + param.name);
+                }
+                std::unordered_set<std::uint32_t> seen;
+                for (std::uint32_t ep_rank : ranks) {
+                    if (ep_rank >= ep.size) {
+                        throw std::invalid_argument(
+                            "ExpertSharded expert_replicas rank out of range: " + param.name);
+                    }
+                    if (!seen.insert(ep_rank).second) {
+                        throw std::invalid_argument(
+                            "ExpertSharded duplicate ep_rank in expert_replicas: " + param.name);
+                    }
+                    if (ep_rank == ep.rank) out.expert_ids.push_back(e);
+                }
+            }
+        } else if (!rule.expert_placement.empty()) {
             if (rule.expert_placement.size() != rule.num_experts) {
                 throw std::invalid_argument("ExpertSharded placement length != num_experts: " +
                                             param.name);
@@ -167,12 +355,76 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
                 out.expert_ids.push_back(static_cast<std::uint32_t>(e));
             }
         }
+
         if (out.expert_ids.empty()) {
             out.ownership = WeightOwnership::Omitted;
             return out;
         }
+
         out.local_shape    = shape;
         out.local_shape[0] = out.expert_ids.size();
+
+        // Optional 2D EP x TP inner sharding along expert dimensions [1..].
+        if (rule.expert_inner_kind != ShardingKind::Replicated) {
+            const auto inner_coord = id.coordinate(rule.expert_inner_axis);
+            switch (rule.expert_inner_kind) {
+            case ShardingKind::RowSharded: {
+                if (shape.size() < 2) {
+                    throw std::invalid_argument("2D ExpertSharded RowSharded needs rank >= 2: " +
+                                                param.name);
+                }
+                const auto r = shard_extent(shape[1], inner_coord, align, rule.allow_uneven_tail,
+                                            param.name);
+                out.local_shape[1]    = r.size();
+                out.inner_slice_axis  = 1;
+                out.inner_axis_slices = {r};
+                out.scale_slices = build_scale_slices(out.inner_axis_slices, rule.quant_group_size);
+                break;
+            }
+            case ShardingKind::ColSharded: {
+                if (shape.size() < 3) {
+                    throw std::invalid_argument("2D ExpertSharded ColSharded needs rank >= 3: " +
+                                                param.name);
+                }
+                const auto r = shard_extent(shape[2], inner_coord, align, rule.allow_uneven_tail,
+                                            param.name);
+                out.local_shape[2]    = r.size();
+                out.inner_slice_axis  = 2;
+                out.inner_axis_slices = {r};
+                out.scale_slices = build_scale_slices(out.inner_axis_slices, rule.quant_group_size);
+                break;
+            }
+            case ShardingKind::FusedRowSharded: {
+                if (shape.size() < 2 || rule.fused_segments.empty()) {
+                    throw std::invalid_argument(
+                        "2D ExpertSharded FusedRowSharded needs rank >= 2 and fused_segments: " +
+                        param.name);
+                }
+                std::uint64_t sum = 0;
+                for (std::uint64_t seg : rule.fused_segments) sum += seg;
+                if (sum != shape[1]) {
+                    throw std::invalid_argument(
+                        "2D ExpertSharded fused_segments sum != global_shape[1]: " + param.name);
+                }
+                std::uint64_t offset     = 0;
+                std::uint64_t local_rows = 0;
+                for (std::uint64_t seg : rule.fused_segments) {
+                    const auto local =
+                        shard_extent(seg, inner_coord, align, rule.allow_uneven_tail, param.name);
+                    out.inner_axis_slices.push_back(
+                        SliceRange{offset + local.begin, offset + local.end});
+                    local_rows += local.size();
+                    offset += seg;
+                }
+                out.local_shape[1]   = local_rows;
+                out.inner_slice_axis = 1;
+                out.scale_slices = build_scale_slices(out.inner_axis_slices, rule.quant_group_size);
+                break;
+            }
+            default:
+                throw std::invalid_argument("Unsupported expert_inner_kind: " + param.name);
+            }
+        }
         return out;
     }
 

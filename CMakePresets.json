@@ -64,6 +64,26 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "spark-debug",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "NINFER_TARGET": "spark",
+        "CMAKE_CUDA_COMPILER": "/usr/local/cuda/bin/nvcc",
+        "CMAKE_CUDA_ARCHITECTURES": "121a",
+        "NINFER_WARNINGS_AS_ERRORS": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "spark-release",
+      "inherits": "spark-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
     }
   ],
   "buildPresets": [
@@ -90,6 +110,14 @@
     {
       "name": "rtx5090-release",
       "configurePreset": "rtx5090-release"
+    },
+    {
+      "name": "spark-debug",
+      "configurePreset": "spark-debug"
+    },
+    {
+      "name": "spark-release",
+      "configurePreset": "spark-release"
     }
   ],
   "testPresets": [
@@ -131,6 +159,20 @@
     {
       "name": "rtx5090-release",
       "configurePreset": "rtx5090-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "spark-debug",
+      "configurePreset": "spark-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "spark-release",
+      "configurePreset": "spark-release",
       "output": {
         "outputOnFailure": true
       }

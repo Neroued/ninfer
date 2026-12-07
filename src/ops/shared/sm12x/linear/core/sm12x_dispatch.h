@@ -1,0 +1,109 @@
+#pragma once
+
+#include "ninfer/artifact/materializer.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/core/tensor.h"
+#include "ninfer/core/weight.h"
+#include "ninfer/ops/activation_packet.h"
+#include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_candidates.h"
+#include "ninfer/ops/linear_split.h"
+#include "ninfer/ops/linear_swiglu.h"
+#include "ops/shared/sm12x/linear/core/pool_registry.h"
+#include "ops/shared/sm12x/linear/core/tier2_table.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace ninfer::ops::sm12x {
+
+ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
+                                                  std::span<const ActivationConsumerDesc> consumers,
+                                                  std::int32_t min_tokens, std::int32_t max_tokens,
+                                                  bool allow_alias_bf16);
+
+void sm12x_prepare_activation_packet(const TargetLinearConfig& cfg, const Tensor& x,
+                                     const ActivationPacketPlan& plan, ActivationPacket& out,
+                                     WorkspaceArena& scratch, const ExecutionView& exec);
+
+std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
+                                         QuantLayout layout, std::int32_t n, std::int32_t k,
+                                         ActivationPolicy policy, std::int32_t min_tokens,
+                                         std::int32_t max_tokens, bool has_bias, bool has_residual);
+
+void sm12x_linear(const TargetLinearConfig& cfg, const Tensor& x, const Weight& w, Tensor& out,
+                  ActivationPolicy policy, WorkspaceArena& workspace, const ExecutionView& exec,
+                  LinearEpilogue epilogue);
+
+void sm12x_linear_packet(const TargetLinearConfig& cfg, const ActivationPacket& x, const Weight& w,
+                         Tensor& out, ActivationPolicy policy, WorkspaceArena& workspace,
+                         const ExecutionView& exec, LinearEpilogue epilogue);
+
+std::size_t sm12x_linear_split_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
+                                               QuantLayout layout,
+                                               std::span<const std::int32_t> segment_rows,
+                                               std::int32_t k, ActivationPolicy policy,
+                                               std::int32_t min_tokens, std::int32_t max_tokens,
+                                               bool has_bias);
+
+void sm12x_linear_split(const TargetLinearConfig& cfg, const Tensor& x, const Weight& w,
+                        std::span<const SplitOutputSlice> outputs, ActivationPolicy policy,
+                        WorkspaceArena& workspace, const ExecutionView& exec, const Tensor* bias);
+
+void sm12x_linear_split_packet(const TargetLinearConfig& cfg, const ActivationPacket& x,
+                               const Weight& w, std::span<const SplitOutputSlice> outputs,
+                               ActivationPolicy policy, WorkspaceArena& workspace,
+                               const ExecutionView& exec, const Tensor* bias);
+
+std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
+                                                QuantLayout layout, std::int32_t gate_up_rows,
+                                                std::int32_t k, ActivationPolicy policy,
+                                                std::int32_t min_tokens, std::int32_t max_tokens,
+                                                bool has_bias);
+
+void sm12x_linear_swiglu(const TargetLinearConfig& cfg, const Tensor& x, const Weight& gate_up_w,
+                         Tensor& out, ActivationPolicy policy, WorkspaceArena& workspace,
+                         const ExecutionView& exec, const Tensor* bias, float clamp_limit);
+
+void sm12x_linear_swiglu_packet(const TargetLinearConfig& cfg, const ActivationPacket& x,
+                                const Weight& gate_up_w, Tensor& out, ActivationPolicy policy,
+                                WorkspaceArena& workspace, const ExecutionView& exec,
+                                const Tensor* bias, float clamp_limit);
+
+std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
+                                                    QuantLayout layout, std::int32_t n,
+                                                    std::int32_t k, const CandidateSpec& spec,
+                                                    ActivationPolicy policy,
+                                                    std::int32_t min_tokens,
+                                                    std::int32_t max_tokens, bool has_bias);
+
+void sm12x_linear_candidates(const TargetLinearConfig& cfg, const Tensor& x, const Weight& w,
+                             Tensor& out_keys, const CandidateSpec& spec, ActivationPolicy policy,
+                             WorkspaceArena& workspace, const ExecutionView& exec,
+                             const Tensor* bias);
+
+void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const ActivationPacket& x,
+                                    const Weight& w, Tensor& out_keys, const CandidateSpec& spec,
+                                    ActivationPolicy policy, WorkspaceArena& workspace,
+                                    const ExecutionView& exec, const Tensor* bias);
+
+std::unique_ptr<artifact::WeightStoragePreparer> sm12x_make_weight_preparer();
+
+// Tuning hooks for bench/ops/linear --sweep-pool
+std::vector<tuning::PoolCandidateInfo>
+sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
+                          std::int32_t n, std::int32_t k, std::int32_t tokens,
+                          ActivationPolicy policy, bool has_bias, bool has_residual);
+
+void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint32_t kernel_id,
+                                        const common::SplitKPlan& split_k,
+                                        const common::RasterPlan& raster, const Tensor& x,
+                                        const Weight& w, Tensor& out, ActivationPolicy policy,
+                                        WorkspaceArena& workspace, const ExecutionView& exec,
+                                        LinearEpilogue epilogue);
+
+} // namespace ninfer::ops::sm12x

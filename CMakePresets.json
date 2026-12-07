@@ -44,6 +44,26 @@
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
       }
+    },
+    {
+      "name": "rtx5090-debug",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "NINFER_TARGET": "rtx5090",
+        "CMAKE_CUDA_COMPILER": "/usr/local/cuda/bin/nvcc",
+        "CMAKE_CUDA_ARCHITECTURES": "120a",
+        "NINFER_WARNINGS_AS_ERRORS": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "rtx5090-release",
+      "inherits": "rtx5090-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
     }
   ],
   "buildPresets": [
@@ -62,6 +82,14 @@
     {
       "name": "cpu-only-tsan",
       "configurePreset": "cpu-only-tsan"
+    },
+    {
+      "name": "rtx5090-debug",
+      "configurePreset": "rtx5090-debug"
+    },
+    {
+      "name": "rtx5090-release",
+      "configurePreset": "rtx5090-release"
     }
   ],
   "testPresets": [
@@ -89,6 +117,20 @@
     {
       "name": "cpu-only-tsan",
       "configurePreset": "cpu-only-tsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "rtx5090-debug",
+      "configurePreset": "rtx5090-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "rtx5090-release",
+      "configurePreset": "rtx5090-release",
       "output": {
         "outputOnFailure": true
       }

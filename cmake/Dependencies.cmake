@@ -61,3 +61,7 @@ target_include_directories(ninfer_internal_containers INTERFACE
   "${PROJECT_SOURCE_DIR}/src/internal"
 )
 target_link_libraries(ninfer_internal_containers INTERFACE ninfer::unordered_dense)
+
+if(NINFER_GPU_BACKEND STREQUAL "CUDA")
+  find_package(CUDAToolkit REQUIRED)
+endif()

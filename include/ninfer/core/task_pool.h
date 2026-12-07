@@ -11,7 +11,8 @@ namespace ninfer {
 struct TaskPoolOptions {
     std::uint32_t threads      = 0;
     std::size_t queue_capacity = 0;
-    CpuAffinity affinity; // Empty inherits the creator's affinity.
+    CpuAffinity affinity;         // Shared affinity for all workers when worker_cpus is empty.
+    CpuAffinity worker_cpus;      // Optional 1-CPU-per-worker rank pinning (from CpuTeamPlan).
 };
 
 enum class EnqueueResult { Accepted, Full, Closed };

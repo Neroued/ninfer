@@ -75,11 +75,21 @@ CpuTopology::CpuTopology() : impl_(std::make_unique<Impl>()) {
     hwloc_obj_t pu = nullptr;
     while ((pu = hwloc_get_next_obj_by_type(state.topology, HWLOC_OBJ_PU, pu))) {
         if (!hwloc_bitmap_isset(allowed.value, pu->os_index)) continue;
-        CpuProcessor processor{pu->os_index, {}, {}};
+        CpuProcessor processor{pu->os_index, {}, {}, {}, {}};
         hwloc_obj_t cache = nullptr;
         for (auto parent = pu->parent; parent; parent = parent->parent) {
             if (parent->type == HWLOC_OBJ_CORE) processor.core = parent->logical_index;
+            if (parent->type == HWLOC_OBJ_PACKAGE && !processor.package)
+                processor.package = parent->logical_index;
             if (data_cache(parent->type)) cache = parent;
+        }
+        const int numa_count = hwloc_get_nbobjs_by_type(state.topology, HWLOC_OBJ_NUMANODE);
+        for (int ni = 0; ni < numa_count; ++ni) {
+            auto* numa = hwloc_get_obj_by_type(state.topology, HWLOC_OBJ_NUMANODE, ni);
+            if (numa && numa->cpuset && hwloc_bitmap_isset(numa->cpuset, pu->os_index)) {
+                processor.numa_node = static_cast<std::uint32_t>(numa->os_index);
+                break;
+            }
         }
         if (cache) {
             const auto [it, inserted] = caches.emplace(cache, state.info.caches.size());

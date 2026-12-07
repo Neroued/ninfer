@@ -21,7 +21,6 @@
 namespace {
 
 using namespace ninfer::net;
-using namespace ninfer::engine;
 
 int dial_loopback(std::uint16_t port) {
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -378,65 +377,6 @@ TEST_CASE("Same-port Upgrade ninfer-mux supports 100 concurrent streams, in-band
     CHECK_FALSE(bh_sess->alive());
     stop_bh.store(true);
     bh_server.join();
-}
-
-TEST_CASE("MuxRemoteControlTransport bridges Step 3 HierarchicalControlBus over real TCP 12B Mux") {
-    ShmControlConfig node_cfg;
-    node_cfg.rank_count = 2;
-    ShmControlBus remote_shm(node_cfg);
-    NodeProxy proxy(1, {0, 1}, remote_shm);
-
-    ShmControlWorker w0(remote_shm.take_worker_fds(0), 200);
-    ShmControlWorker w1(remote_shm.take_worker_fds(1), 200);
-
-    std::atomic<bool> stop_workers{false};
-    std::thread th0([&]() {
-        while (!stop_workers.load()) {
-            if (auto m = w0.wait_broadcast(20)) w0.send_ack(m->step_seq, 0, m->rank_delta);
-        }
-    });
-    std::thread th1([&]() {
-        while (!stop_workers.load()) {
-            if (auto m = w1.wait_broadcast(20)) w1.send_ack(m->step_seq, 0, m->rank_delta);
-        }
-    });
-
-    HttpServerConfig scfg;
-    scfg.port       = 0;
-    scfg.io_threads = 1;
-    std::mutex proxy_mu;
-    std::vector<std::shared_ptr<MuxSession>> proxy_sessions;
-    HttpServer node_server(
-        scfg,
-        [](HttpRequest, std::shared_ptr<ResponseStream> s) {
-            s->send_response(HttpResponse{404, "text/plain", {}, ""});
-        },
-        [&](std::shared_ptr<MuxSession> sess) {
-            MuxRemoteControlTransport::bind_proxy_session(proxy, sess);
-            std::lock_guard lk(proxy_mu);
-            proxy_sessions.push_back(std::move(sess));
-        });
-    node_server.start();
-
-    MuxClient client(1);
-    MuxRemoteControlTransport transport;
-    transport.attach_node_session(1, client.connect("127.0.0.1", node_server.port()));
-
-    HierarchicalControlBus hbus(2, nullptr, {}, &transport, {{1, {0, 1}}});
-    CHECK(hbus.peer_alive(0));
-    CHECK(hbus.peer_alive(1));
-
-    const auto shared = to_bytes("tcp_mux_shared_step");
-    const std::vector<RankDelta> deltas{{0, to_bytes("d0")}, {1, to_bytes("d1")}};
-    hbus.broadcast_step(1, shared, deltas);
-    const auto acks1 = hbus.wait_acks(1, 2, 1000);
-    CHECK(acks1.size() == 2);
-
-    stop_workers.store(true);
-    th0.join();
-    th1.join();
-    for (auto& s : proxy_sessions) s->close();
-    node_server.stop();
 }
 
 } // namespace

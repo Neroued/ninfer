@@ -1,6 +1,3 @@
-add_library(ninfer_utf8proc STATIC "${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c")
-target_include_directories(ninfer_utf8proc SYSTEM PUBLIC "${PROJECT_SOURCE_DIR}/third_party/utf8proc")
-
 add_library(ninfer_text STATIC unicode.cpp tokenizer.cpp)
 target_link_libraries(ninfer_text PUBLIC ninfer_headers PRIVATE ninfer_base ninfer_utf8proc)
 ninfer_apply_warnings(ninfer_text)

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "ninfer/context/types.h"
-#include "ninfer/engine/config.h"
 #include "ninfer/hash.h"
 #include "ninfer/types.h"
 
@@ -60,7 +59,7 @@ struct DiscoveredEndpoint {
     std::uint64_t incarnation_epoch = 1;
     std::string host                = "127.0.0.1";
     std::uint16_t port              = 0;
-    engine::ServingRole role        = engine::ServingRole::Unified;
+    ServingRole role        = ServingRole::Unified;
     std::string model_id;
     Hash128 kv_abi_fingerprint{};
     Locality locality{};

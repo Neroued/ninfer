@@ -99,7 +99,11 @@ class PreadReads {
 public:
     explicit PreadReads(std::uint32_t capacity) : work_(capacity), completions_(capacity) {
         staged_.reserve(capacity);
-        worker_ = std::thread([this] { run(); });
+        const std::uint32_t n_workers = std::clamp<std::uint32_t>(capacity / 2U, 2U, 4U);
+        workers_.reserve(n_workers);
+        for (std::uint32_t i = 0; i < n_workers; ++i) {
+            workers_.emplace_back([this] { run(); });
+        }
     }
 
     ~PreadReads() {
@@ -107,8 +111,10 @@ public:
             std::lock_guard lock(mutex_);
             stop_ = true;
         }
-        available_.notify_one();
-        worker_.join();
+        available_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
     }
 
     void stage(DirectRead read, FileView file, MemorySpan buffer) {
@@ -122,7 +128,7 @@ public:
             for (auto read : staged_) work_.push(read);
         }
         staged_.clear();
-        available_.notify_one();
+        available_.notify_all();
     }
 
     template <class Complete>
@@ -174,7 +180,7 @@ private:
     std::vector<Work> staged_;
     BoundedFifo<Work> work_;
     BoundedFifo<Completion> completions_;
-    std::thread worker_;
+    std::vector<std::thread> workers_;
 };
 
 #if NINFER_HAS_LIBURING
@@ -203,16 +209,29 @@ public:
         for (const auto buffer : buffers) vectors.push_back({buffer.data, buffer.bytes});
         check(io_uring_register_files(&ring_, descriptors.data(), descriptors.size()),
               "register read files");
-        check(io_uring_register_buffers(&ring_, vectors.data(), vectors.size()),
-              "register read buffers");
+        const int reg_buf_rc =
+            io_uring_register_buffers(&ring_, vectors.data(), vectors.size());
+        if (reg_buf_rc == 0) {
+            registered_buffers_ = true;
+        } else if (reg_buf_rc == -ENOMEM || reg_buf_rc == -EPERM) {
+            registered_buffers_ = false;
+        } else {
+            check(reg_buf_rc, "register read buffers");
+        }
         return true;
     }
 
     bool stage(DirectRead read, MemorySpan buffer) noexcept {
         auto* sqe = io_uring_get_sqe(&ring_);
         if (!sqe) return false;
-        io_uring_prep_read_fixed(sqe, static_cast<int>(read.file_index), buffer.data, read.bytes,
-                                 read.file_offset, static_cast<int>(read.buffer_index));
+        if (registered_buffers_) {
+            io_uring_prep_read_fixed(sqe, static_cast<int>(read.file_index), buffer.data,
+                                     read.bytes, read.file_offset,
+                                     static_cast<int>(read.buffer_index));
+        } else {
+            io_uring_prep_read(sqe, static_cast<int>(read.file_index), buffer.data, read.bytes,
+                               read.file_offset);
+        }
         sqe->flags |= IOSQE_FIXED_FILE;
         sqe->user_data = read.buffer_index;
         return true;
@@ -244,24 +263,42 @@ public:
 
 private:
     io_uring ring_{};
-    bool initialized_ = false;
+    bool initialized_        = false;
+    bool registered_buffers_ = false;
 };
 #endif
 
+constexpr std::size_t kMaxSingleReadBytes = 0x7ffff000ULL;
+
+void validate_queue_file_read(FileView file, std::uint64_t offset, std::span<std::byte> dst) {
+    if (file.descriptor < 0 || dst.size() > kMaxSingleReadBytes) {
+        throw std::invalid_argument("invalid read queue file or >2GiB read size");
+    }
+    if (file.mode == ReadMode::Direct) {
+        validate_direct_read(file, offset, dst);
+    } else if (!dst.empty() && !dst.data()) {
+        throw std::invalid_argument("buffered read buffer pointer is null");
+    }
+}
+
 void validate_storage(std::span<const FileView> files, std::span<const MemorySpan> buffers) {
-    auto alignment = files.front();
+    auto alignment  = files.front();
+    bool any_direct = false;
     for (const auto file : files) {
-        validate_direct_read(file, 0, {});
-        alignment.memory_alignment = std::max(alignment.memory_alignment, file.memory_alignment);
-        alignment.offset_alignment = std::max(alignment.offset_alignment, file.offset_alignment);
+        validate_queue_file_read(file, 0, {});
+        if (file.mode == ReadMode::Direct) {
+            any_direct                 = true;
+            alignment.mode             = ReadMode::Direct;
+            alignment.memory_alignment = std::max(alignment.memory_alignment, file.memory_alignment);
+            alignment.offset_alignment = std::max(alignment.offset_alignment, file.offset_alignment);
+        }
     }
     auto sorted = std::vector<MemorySpan>(buffers.begin(), buffers.end());
     for (const auto buffer : sorted) {
         if ((buffer.kind != MemoryKind::Cpu && buffer.kind != MemoryKind::HostPinned) ||
-            !buffer.data || buffer.empty() ||
-            buffer.bytes > std::numeric_limits<std::uint32_t>::max())
-            throw std::invalid_argument("read queue requires nonempty host buffers");
-        validate_direct_read(alignment, 0, {buffer.data, buffer.bytes});
+            !buffer.data || buffer.empty() || buffer.bytes > kMaxSingleReadBytes)
+            throw std::invalid_argument("read queue requires nonempty host buffers <= 2 GiB");
+        if (any_direct) validate_direct_read(alignment, 0, {buffer.data, buffer.bytes});
     }
     auto address = [](MemorySpan buffer) { return reinterpret_cast<std::uintptr_t>(buffer.data); };
     std::ranges::sort(sorted, {}, address);
@@ -338,7 +375,7 @@ ReadAdmission DirectReadQueue::try_enqueue(DirectRead request) {
     if (tag || request.bytes > buffer.bytes)
         throw std::invalid_argument("direct read buffer is busy or too small");
     const auto file = p.files[request.file_index];
-    validate_direct_read(file, request.file_offset, {buffer.data, request.bytes});
+    validate_queue_file_read(file, request.file_offset, {buffer.data, request.bytes});
 #if NINFER_HAS_LIBURING
     if (!p.pread) {
         if (!p.uring.stage(request, buffer)) return ReadAdmission::Full;

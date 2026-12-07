@@ -12,7 +12,7 @@ using namespace ninfer::router;
 using namespace ninfer::context;
 using ninfer::Hash128;
 using ninfer::Locality;
-using ninfer::engine::ServingRole;
+using ninfer::ServingRole;
 
 TEST_CASE("ShardedPrefixIndex 1024-shard 64B atomic bitmap handles concurrent read/write and slot "
           "clear") {
@@ -67,18 +67,18 @@ TEST_CASE("ReplicaRouter enforces single-instance feasible KV gate (rejects sum-
     p_tel.device_avail_bytes = 2ULL * 1024 * 1024 * 1024;
     (void)router.register_instance(
         DiscoveredEndpoint{
-            "p0", 1, "127.0.0.1", 8001, ServingRole::PrefillOnly, "m", {}, {0, 0, 0}, 0, ""},
+            "p0", 1, "127.0.0.1", 8001, ServingRole::PrefillOnly, "m", {}, {0, 0, 0, 0}, 0, ""},
         p_tel);
 
     ReplicaTelemetry d_tel;
     d_tel.device_avail_bytes = 400ULL * 1024 * 1024;
     (void)router.register_instance(
         DiscoveredEndpoint{
-            "d0", 1, "127.0.0.1", 8002, ServingRole::DecodeOnly, "m", {}, {0, 0, 0}, 0, ""},
+            "d0", 1, "127.0.0.1", 8002, ServingRole::DecodeOnly, "m", {}, {0, 0, 0, 0}, 0, ""},
         d_tel);
     (void)router.register_instance(
         DiscoveredEndpoint{
-            "d1", 1, "127.0.0.1", 8003, ServingRole::DecodeOnly, "m", {}, {0, 0, 0}, 0, ""},
+            "d1", 1, "127.0.0.1", 8003, ServingRole::DecodeOnly, "m", {}, {0, 0, 0, 0}, 0, ""},
         d_tel);
 
     RouteRequest req;
@@ -111,19 +111,19 @@ TEST_CASE("ReplicaRouter joint cost honors Locality, importing_bytes queueing, w
     // P0 on clique 0, P1 on clique 1; D0 on clique 0, D1 on clique 1.
     const auto p0 = router.register_instance(
         DiscoveredEndpoint{
-            "p0", 1, "127.0.0.1", 9001, ServingRole::PrefillOnly, "qwen4", {}, {0, 0, 0}, 0, ""},
+            "p0", 1, "127.0.0.1", 9001, ServingRole::PrefillOnly, "qwen4", {}, {0, 0, 0, 0}, 0, ""},
         ok_tel);
     const auto p1 = router.register_instance(
         DiscoveredEndpoint{
-            "p1", 1, "127.0.0.1", 9002, ServingRole::PrefillOnly, "qwen4", {}, {1, 0, 1}, 0, ""},
+            "p1", 1, "127.0.0.1", 9002, ServingRole::PrefillOnly, "qwen4", {}, {1, 0, 1, 0}, 0, ""},
         ok_tel);
     const auto d0 = router.register_instance(
         DiscoveredEndpoint{
-            "d0", 1, "127.0.0.1", 9003, ServingRole::DecodeOnly, "qwen4", {}, {0, 0, 0}, 0, ""},
+            "d0", 1, "127.0.0.1", 9003, ServingRole::DecodeOnly, "qwen4", {}, {0, 0, 0, 0}, 0, ""},
         ok_tel);
     const auto d1 = router.register_instance(
         DiscoveredEndpoint{
-            "d1", 1, "127.0.0.1", 9004, ServingRole::DecodeOnly, "qwen4", {}, {1, 0, 1}, 0, ""},
+            "d1", 1, "127.0.0.1", 9004, ServingRole::DecodeOnly, "qwen4", {}, {1, 0, 1, 0}, 0, ""},
         ok_tel);
 
     // 1. Prefix warming on p1 attracts concurrent identical-prefix request to (p1, d1) same clique!
@@ -160,7 +160,7 @@ TEST_CASE("ReplicaRouter joint cost honors Locality, importing_bytes queueing, w
     u_tel.decode_step_ms   = 12.0; // Under 30 ms SLO!
     (void)router.register_instance(
         DiscoveredEndpoint{
-            "u0", 1, "127.0.0.1", 9005, ServingRole::Unified, "qwen4", {}, {0, 0, 0}, 0, ""},
+            "u0", 1, "127.0.0.1", 9005, ServingRole::Unified, "qwen4", {}, {0, 0, 0, 0}, 0, ""},
         u_tel);
     const auto dec3 = router.route(req);
     CHECK(dec3.mode == RouteMode::DirectUnified);

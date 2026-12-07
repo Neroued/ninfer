@@ -1,5 +1,7 @@
 #include "ninfer/core/task_pool.h"
+#include "ninfer/core/log.h"
 #include "workers.h"
+#include <atomic>
 
 #include <chrono>
 #include <condition_variable>
@@ -15,15 +17,28 @@ struct TaskPool::Impl {
         if (this->options.threads == 0 || this->options.queue_capacity == 0)
             throw std::invalid_argument("task pool requires nonzero threads and queue capacity");
         queue.resize(this->options.queue_capacity);
+        if (!this->options.worker_cpus.empty() &&
+            this->options.worker_cpus.size() != this->options.threads) {
+            throw std::invalid_argument("task pool worker_cpus size must match threads");
+        }
         std::optional<CpuTopology> topology;
-        if (!this->options.affinity.empty()) {
+        if (!this->options.worker_cpus.empty()) {
+            topology.emplace();
+            validate_cpu_affinity(topology->info(), this->options.worker_cpus);
+        } else if (!this->options.affinity.empty()) {
             topology.emplace();
             validate_cpu_affinity(topology->info(), this->options.affinity);
         }
         workers = cpu_detail::start_workers(
             this->options.threads,
-            [&](std::uint32_t) {
-                if (topology) bind_current_thread(*topology, this->options.affinity);
+            [&](std::uint32_t rank) {
+                if (!topology) return;
+                if (!this->options.worker_cpus.empty()) {
+                    const std::uint32_t cpu = this->options.worker_cpus[rank];
+                    bind_current_thread(*topology, std::span<const std::uint32_t>(&cpu, 1));
+                } else {
+                    bind_current_thread(*topology, this->options.affinity);
+                }
             },
             [](void* self, std::uint32_t) noexcept { static_cast<Impl*>(self)->worker_loop(); },
             this);
@@ -56,14 +71,17 @@ struct TaskPool::Impl {
                 task = std::exchange(queue[head], {});
                 head = (head + 1) % queue.size();
                 --queued;
-                ++active;
+                active.fetch_add(1, std::memory_order_acq_rel);
             }
             space.notify_one();
-            task();
-            {
-                std::lock_guard lock(mutex);
-                --active;
+            try {
+                task();
+            } catch (const std::exception& e) {
+                log::error("task_pool", std::string("uncaught task exception: ") + e.what());
+            } catch (...) {
+                log::error("task_pool", "uncaught unknown task exception");
             }
+            active.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
 
@@ -71,7 +89,8 @@ struct TaskPool::Impl {
     mutable std::mutex mutex;
     std::condition_variable available, space;
     std::vector<Task> queue;
-    std::size_t head = 0, queued = 0, active = 0;
+    std::size_t head = 0, queued = 0;
+    std::atomic<std::size_t> active{0};
     bool closed = false;
     std::vector<std::thread> workers;
 };
@@ -114,7 +133,7 @@ void TaskPool::enqueue(Task task, WaitCheck check) {
 
 TaskPool::Snapshot TaskPool::snapshot() const {
     std::lock_guard lock(impl_->mutex);
-    return {impl_->options.threads, impl_->queued, impl_->active};
+    return {impl_->options.threads, impl_->queued, impl_->active.load(std::memory_order_acquire)};
 }
 
 void TaskPool::shutdown() noexcept { impl_->shutdown(); }

@@ -1,11 +1,13 @@
 add_library(ninfer_base STATIC
   hash.cpp
+  log.cpp
+  config.cpp
   json/json.cpp
   cpu/system.cpp
   cpu/task_pool.cpp)
 target_link_libraries(ninfer_base
   PUBLIC ninfer_headers Threads::Threads
-  PRIVATE ninfer_yyjson ninfer::xxhash PkgConfig::HWLOC ninfer_third_party_spdlog)
+  PRIVATE ninfer_yyjson ninfer::xxhash ninfer::toml PkgConfig::HWLOC ninfer_third_party_spdlog)
 ninfer_apply_warnings(ninfer_base)
 
 add_library(ninfer_io STATIC

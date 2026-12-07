@@ -29,7 +29,20 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
-        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer"
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined"
+      }
+    },
+    {
+      "name": "cpu-only-tsan",
+      "inherits": "cpu-only-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
       }
     }
   ],
@@ -45,6 +58,10 @@
     {
       "name": "cpu-only-asan",
       "configurePreset": "cpu-only-asan"
+    },
+    {
+      "name": "cpu-only-tsan",
+      "configurePreset": "cpu-only-tsan"
     }
   ],
   "testPresets": [
@@ -65,6 +82,13 @@
     {
       "name": "cpu-only-asan",
       "configurePreset": "cpu-only-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cpu-only-tsan",
+      "configurePreset": "cpu-only-tsan",
       "output": {
         "outputOnFailure": true
       }

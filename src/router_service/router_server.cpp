@@ -88,7 +88,7 @@ struct RouterRuntime::Impl {
           mux_client(std::make_unique<net::MuxClient>(2)),
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
                                         std::max<std::size_t>(16, config.frontend_queue_capacity),
-                                        {}}),
+                                        {}, {}}),
           ha_role(config.initial_ha_role) {
         http = std::make_unique<net::HttpServer>(
             config.http,
@@ -294,9 +294,9 @@ struct RouterRuntime::Impl {
         bool has_p = false, has_d = false, has_u = false;
         for (const auto& r : snap->replicas) {
             if (!r.telemetry.healthy || r.telemetry.draining) continue;
-            if (r.endpoint.role == engine::ServingRole::PrefillOnly) has_p = true;
-            if (r.endpoint.role == engine::ServingRole::DecodeOnly) has_d = true;
-            if (r.endpoint.role == engine::ServingRole::Unified) has_u = true;
+            if (r.endpoint.role == ServingRole::PrefillOnly) has_p = true;
+            if (r.endpoint.role == ServingRole::DecodeOnly) has_d = true;
+            if (r.endpoint.role == ServingRole::Unified) has_u = true;
         }
         return has_u || (has_p && has_d);
     }
@@ -331,9 +331,9 @@ struct RouterRuntime::Impl {
                     std::max(snap.peak_kv_utilization, r.telemetry.peak_kv_utilization);
                 snap.instances.push_back(protocol::InstanceMetricRow{
                     r.endpoint.instance_id,
-                    r.endpoint.role == engine::ServingRole::PrefillOnly
+                    r.endpoint.role == ServingRole::PrefillOnly
                         ? "prefill"
-                        : (r.endpoint.role == engine::ServingRole::DecodeOnly ? "decode" : "unified"),
+                        : (r.endpoint.role == ServingRole::DecodeOnly ? "decode" : "unified"),
                     r.telemetry.healthy, r.telemetry.draining, r.telemetry.active_requests,
                     r.telemetry.active_export_leases, r.telemetry.peak_kv_utilization});
             }

@@ -152,7 +152,7 @@ TEST_CASE("CPU topology discovers available CPUs and binds only the calling thre
 TEST_CASE("Task pool bounds admission and drains accepted tasks after a failed wait check") {
     std::size_t tasks_run = 0;
     std::latch started(1), release(1);
-    TaskPool pool({1, 1, {}});
+    TaskPool pool({1, 1, {}, {}});
 
     struct Unblock {
         std::latch& latch;

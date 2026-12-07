@@ -32,7 +32,7 @@ add_library(ninfer_xgrammar STATIC
   cpp/tokenizer_info.cc
 )
 target_compile_features(ninfer_xgrammar PUBLIC cxx_std_20)
-target_include_directories(ninfer_xgrammar
+target_include_directories(ninfer_xgrammar SYSTEM
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(ninfer_xgrammar SYSTEM
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/dlpack/include

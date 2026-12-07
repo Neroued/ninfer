@@ -9,7 +9,10 @@ else()
 endif()
 
 add_library(ninfer_yyjson STATIC "${PROJECT_SOURCE_DIR}/third_party/yyjson/yyjson.c")
-target_include_directories(ninfer_yyjson PUBLIC "${PROJECT_SOURCE_DIR}/third_party/yyjson")
+target_include_directories(ninfer_yyjson SYSTEM PUBLIC "${PROJECT_SOURCE_DIR}/third_party/yyjson")
+
+add_library(ninfer_utf8proc STATIC "${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c")
+target_include_directories(ninfer_utf8proc SYSTEM PUBLIC "${PROJECT_SOURCE_DIR}/third_party/utf8proc")
 
 add_library(ninfer::doctest INTERFACE IMPORTED GLOBAL)
 target_include_directories(ninfer::doctest SYSTEM INTERFACE
@@ -25,7 +28,6 @@ target_include_directories(ninfer::toml SYSTEM INTERFACE
   "${PROJECT_SOURCE_DIR}/third_party/tomlplusplus")
 
 add_subdirectory(third_party/spdlog EXCLUDE_FROM_ALL)
-add_custom_target(spdlog DEPENDS ninfer_third_party_spdlog)
 add_subdirectory(third_party/xgrammar EXCLUDE_FROM_ALL)
 add_subdirectory(third_party/llama-jinja EXCLUDE_FROM_ALL)
 

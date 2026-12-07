@@ -1,6 +1,5 @@
 #pragma once
 
-#include "ninfer/engine/control_bus.h"
 
 #include <array>
 #include <chrono>
@@ -140,28 +139,6 @@ public:
 private:
     struct Impl;
     std::shared_ptr<Impl> impl_;
-};
-
-// Thin adapter wiring Step 3's cross-node HierarchicalControlBus over 12B MuxSession frames.
-class MuxRemoteControlTransport final : public engine::RemoteControlTransport {
-public:
-    MuxRemoteControlTransport() = default;
-    ~MuxRemoteControlTransport() override;
-
-    void attach_node_session(std::uint32_t node_id, std::shared_ptr<MuxSession> session);
-
-    // Server-side helper: binds a NodeProxy to an incoming MuxSession from the Leader.
-    static void bind_proxy_session(engine::NodeProxy& proxy, std::shared_ptr<MuxSession> session);
-
-    void send_to_node(std::uint32_t node_id, std::uint64_t step_seq,
-                      std::span<const std::byte> shared_payload,
-                      std::span<const engine::RankDelta> rank_deltas) override;
-    [[nodiscard]] std::vector<engine::WorkerAck> poll_acks_from_nodes() override;
-    [[nodiscard]] bool node_alive(std::uint32_t node_id) const noexcept override;
-
-private:
-    struct NodeLink;
-    std::vector<std::shared_ptr<NodeLink>> nodes_;
 };
 
 } // namespace ninfer::net

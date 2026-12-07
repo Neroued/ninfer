@@ -1,7 +1,6 @@
 #include "ninfer/text/jinja.h"
 
 #include <doctest.h>
-#include <jinja/value.h>
 
 #include <array>
 #include <stdexcept>
@@ -50,15 +49,6 @@ TEST_CASE("Jinja renders Python string and JSON filter contracts") {
         const auto mutable_doc = MutDoc::from(doc.root());
         CHECK(renderer.render(mutable_doc.root()).text == item.expected);
     }
-}
-
-TEST_CASE("Jinja JSON serialization rejects a circular value") {
-    auto array = jinja::mk_val<jinja::value_array>();
-    array->push_back(array);
-    CHECK_THROWS_WITH_AS(jinja::value_to_json(array), "Circular value cannot be serialized to JSON",
-                         std::runtime_error);
-    array->pop_at(0);
-    CHECK(jinja::value_to_json(array) == "[]");
 }
 
 TEST_CASE("Jinja preserves literals and source byte coordinates") {

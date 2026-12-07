@@ -13,11 +13,7 @@
 
 namespace ninfer::engine {
 
-enum class ServingRole : std::uint8_t {
-    Unified,
-    PrefillOnly,
-    DecodeOnly,
-};
+using ninfer::ServingRole;
 
 enum class OrderPolicy : std::uint8_t {
     Fcfs,

@@ -414,7 +414,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     ep_p.port              = prefill_worker.port();
     ep_p.role              = engine::ServingRole::PrefillOnly;
     ep_p.model_id          = "qwen3-pd";
-    ep_p.locality          = Locality{0, 1, 1};
+    ep_p.locality          = Locality{0, 1, 1, 0};
 
     router::DiscoveredEndpoint ep_d;
     ep_d.instance_id       = "decode-0";
@@ -423,7 +423,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     ep_d.port              = decode_worker.port();
     ep_d.role              = engine::ServingRole::DecodeOnly;
     ep_d.model_id          = "qwen3-pd";
-    ep_d.locality          = Locality{0, 1, 1};
+    ep_d.locality          = Locality{0, 1, 1, 0};
 
     router::ReplicaTelemetry healthy_tel;
     healthy_tel.healthy            = true;

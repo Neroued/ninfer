@@ -149,7 +149,7 @@ struct ServingRuntime::Impl {
           pd(transfer ? transfer : default_transfer.get()),
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
                                         std::max<std::size_t>(16, config.frontend_queue_capacity),
-                                        {}}) {
+                                        {}, {}}) {
         cached_engine_stats = engine.stats();
         cached_pd_stats     = pd.stats();
         http                = std::make_unique<net::HttpServer>(

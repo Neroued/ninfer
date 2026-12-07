@@ -1,11 +1,11 @@
 #pragma once
 
+#include <array>
 #include <bit>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <span>
 #include <string_view>
 
@@ -29,34 +29,38 @@ struct Hash128 {
     return hash128(std::as_bytes(std::span(text)), seed);
 }
 
-// finish() snapshots the current digest. reset() reuses the allocated state.
+// Stack-inline streaming XXH3-128 hasher (zero heap allocation, zero xxhash header leakage).
 class Hasher128 {
 public:
-    explicit Hasher128(std::uint64_t seed = 0);
-    ~Hasher128();
-    Hasher128(const Hasher128&)            = delete;
-    Hasher128& operator=(const Hasher128&) = delete;
+    explicit Hasher128(std::uint64_t seed = 0) noexcept;
+    ~Hasher128() noexcept                          = default;
+    Hasher128(const Hasher128&) noexcept           = default;
+    Hasher128& operator=(const Hasher128&) noexcept = default;
+    Hasher128(Hasher128&&) noexcept                = default;
+    Hasher128& operator=(Hasher128&&) noexcept     = default;
 
     void reset(std::uint64_t seed = 0) noexcept;
     void update(std::span<const std::byte> data) noexcept;
 
     void update(std::string_view text) noexcept { update(std::as_bytes(std::span(text))); }
 
+    template <class T>
+        requires std::has_unique_object_representations_v<T>
+    void update_value(const T& value) noexcept {
+        update(std::as_bytes(std::span(&value, 1)));
+    }
+
     [[nodiscard]] Hash128 finish() const noexcept;
 
 private:
-    struct State;
-    std::unique_ptr<State> state_;
+    alignas(64) std::array<std::byte, 640> storage_{};
 };
 
 } // namespace ninfer
 
 template <>
 struct std::hash<ninfer::Hash128> {
-    [[nodiscard]] std::size_t operator()(ninfer::Hash128 value) const noexcept {
-        const auto bits = value.lo ^ std::rotl(value.hi, 32);
-        if constexpr (sizeof(std::size_t) < sizeof(bits))
-            return static_cast<std::size_t>(bits ^ (bits >> 32));
-        return static_cast<std::size_t>(bits);
+    std::size_t operator()(ninfer::Hash128 value) const noexcept {
+        return static_cast<std::size_t>(value.lo ^ std::rotl(value.hi, 29));
     }
 };

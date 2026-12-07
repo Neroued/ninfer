@@ -8,6 +8,12 @@ namespace ninfer {
 
 using TokenId = std::int32_t;
 
+enum class ServingRole : std::uint8_t {
+    Unified,
+    PrefillOnly,
+    DecodeOnly,
+};
+
 enum class DType : std::uint8_t {
     BF16       = 0,
     FP32       = 1,
@@ -19,28 +25,52 @@ enum class DType : std::uint8_t {
     FP8_E4M3FN = 7,
     U32        = 8,
     U64        = 9,
+    FP8_E5M2   = 10,
+    UE8M0      = 11,
+    FP4_E2M1   = 12,
+    I4         = 13,
+    U4         = 14,
+    I16        = 15,
+    U16        = 16,
+    BOOL       = 17,
 };
 
-[[nodiscard]] constexpr std::size_t dtype_size(DType type) noexcept {
+[[nodiscard]] constexpr std::size_t dtype_bits(DType type) noexcept {
     switch (type) {
+    case DType::FP4_E2M1:
+    case DType::I4:
+    case DType::U4:
+        return 4;
     case DType::U8:
     case DType::I8:
+    case DType::BOOL:
     case DType::FP8_E4M3FN:
-        return 1;
+    case DType::FP8_E5M2:
+    case DType::UE8M0:
+        return 8;
     case DType::BF16:
     case DType::FP16:
-        return 2;
+    case DType::I16:
+    case DType::U16:
+        return 16;
     case DType::FP32:
     case DType::I32:
     case DType::U32:
-        return 4;
+        return 32;
     case DType::I64:
     case DType::U64:
-        return 8;
+        return 64;
     }
     return 0;
 }
 
+// Byte size for byte-addressable types (returns 0 for sub-byte 4-bit types; use dtype_bits()).
+[[nodiscard]] constexpr std::size_t dtype_size(DType type) noexcept {
+    const std::size_t bits = dtype_bits(type);
+    return (bits >= 8 && (bits % 8) == 0) ? (bits / 8) : 0;
+}
+
+// On-disk v3 .ninfer quantization formats (synced across CUDA / Blackwell / Spark / TG-V300).
 enum class QType : std::uint16_t {
     Q4_G64_FP16                  = 0,
     Q5_G64_FP16                  = 1,
@@ -58,8 +88,10 @@ enum class QType : std::uint16_t {
     MXFP8                        = 13,
     FP8_E4M3FN_BLOCK128X128_FP32 = 14,
     FP4_E2M1_G256_FP32           = 15,
+    MXFP4                        = 16,
 };
 
+// On-disk v3 .ninfer tensor layout descriptors (pure runtime kernel repacks stay private in L1).
 enum class QuantLayout : std::uint16_t {
     RowSplit                   = 0,
     Contiguous                 = 1,
@@ -88,7 +120,7 @@ enum class MatrixScaleOperation : std::uint8_t { None, Divide, Multiply };
     }
 }
 
-enum class MemoryKind : std::uint8_t { Cpu, HostPinned, Device };
+enum class MemoryKind : std::uint8_t { Cpu, HostPinned, Device, Unified, Fabric };
 
 struct ConstMemorySpan {
     const std::byte* data  = nullptr;
@@ -124,12 +156,13 @@ struct MemorySpan {
     }
 };
 
-enum class StreamDomain : std::uint8_t { Compute, Transfer, Pipeline };
+enum class StreamDomain : std::uint8_t { Compute, Transfer, Pipeline, Comm };
 
 struct Locality {
     std::uint32_t node_id                  = 0;
     std::uint32_t domain_id                = 0;
     std::uint32_t clique_id                = 0;
+    std::uint32_t numa_node                = 0;
     bool operator==(const Locality&) const = default;
 };
 

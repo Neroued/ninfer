@@ -1,7 +1,6 @@
 #include "ninfer/json/json.h"
 
 #include <doctest.h>
-#include <json_number.h>
 
 #include <algorithm>
 #include <array>
@@ -209,8 +208,6 @@ TEST_CASE("Finite decimal formatting round-trips and agrees with the published d
         const auto text   = format_f64(number);
         const auto parsed = Doc::parse(text).root().as_f64();
         CHECK(std::bit_cast<std::uint64_t>(parsed) == std::bit_cast<std::uint64_t>(number));
-        CHECK(xgrammar::DecimalNumber::Parse(text).Compare(
-                  xgrammar::DecimalNumber::Published(number)) == 0);
     }
     CHECK(format_f64(0.1) == "0.1");
     CHECK(format_f64(std::numeric_limits<double>::denorm_min()) == "5e-324");

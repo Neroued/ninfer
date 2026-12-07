@@ -614,7 +614,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
 
     // 1. Evaluate DirectUnified candidates (guarded by single-instance KV + Decode ITL SLO!).
     for (const auto& u : snap->replicas) {
-        if (u.endpoint.role != engine::ServingRole::Unified) continue;
+        if (u.endpoint.role != ServingRole::Unified) continue;
         if (!matches_basics(u) || !decode_kv_feasible(u)) continue;
         // ITL SLO guard: protect hot Unified decode from long Prefill interference when P+D exists.
         const bool itl_hot = impl_->config.decode_itl_slo_ms > 0.0 &&
@@ -653,7 +653,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
     // 2. Evaluate Disaggregated (Prefill, Decode) pairs with joint cost + importing_bytes +
     // Locality.
     for (const auto& p : snap->replicas) {
-        if (p.endpoint.role != engine::ServingRole::PrefillOnly) continue;
+        if (p.endpoint.role != ServingRole::PrefillOnly) continue;
         if (!matches_basics(p) || !prefill_feasible(p)) continue;
 
         const std::uint32_t p_dev     = dev_hits[p.slot_id];
@@ -678,7 +678,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         }
 
         for (const auto& d : snap->replicas) {
-            if (d.endpoint.role != engine::ServingRole::DecodeOnly) continue;
+            if (d.endpoint.role != ServingRole::DecodeOnly) continue;
             if (!matches_basics(d) || !decode_kv_feasible(d)) continue;
 
             const std::uint32_t d_cached = dev_hits[d.slot_id] + host_hits[d.slot_id];

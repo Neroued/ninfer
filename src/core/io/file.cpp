@@ -115,7 +115,7 @@ void validate_direct_read(FileView file, std::uint64_t offset, std::span<std::by
         (!destination.empty() &&
          (!destination.data() ||
           reinterpret_cast<std::uintptr_t>(destination.data()) % file.memory_alignment)) ||
-        destination.size() > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max()))
+        destination.size() > 0x7ffff000ULL)
         throw std::invalid_argument("invalid direct read range or alignment");
     (void)position(offset);
 }

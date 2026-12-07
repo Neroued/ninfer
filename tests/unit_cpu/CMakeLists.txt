@@ -1,29 +1,61 @@
-add_executable(ninfer_unit_cpu_test
-  main.cpp
-  test_json.cpp
-  test_hash.cpp
-  test_core_cpu_io.cpp
-  test_text_jinja.cpp
-  test_text_grammar.cpp
-  test_text_tokenizer.cpp
-  test_context_packing.cpp
-  test_context_store.cpp
-  test_model_topology_sharding.cpp
-  test_engine_core.cpp
-  test_engine_control_bus.cpp
-  test_net_http_mux.cpp
-  test_protocol.cpp
-  test_frontends.cpp
-  test_replica_router.cpp
-  test_e2e_serve_router.cpp)
-target_link_libraries(ninfer_unit_cpu_test PRIVATE
-  ninfer_base ninfer_io ninfer_text ninfer_jinja ninfer_grammar ninfer_context ninfer_model_contract ninfer_engine ninfer_net ninfer_protocol ninfer_frontends ninfer_replica_router ninfer_serve ninfer_router_service
-  ninfer::doctest ninfer_xgrammar ninfer_llama_jinja)
-target_compile_definitions(ninfer_unit_cpu_test PRIVATE
-  NINFER_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-target_include_directories(ninfer_unit_cpu_test SYSTEM PRIVATE
-  "${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp")
-ninfer_apply_warnings(ninfer_unit_cpu_test)
+function(ninfer_add_unit_test name)
+  cmake_parse_arguments(ARG "" "" "SOURCES;LIBS;DEFS;PRIVATE_INCLUDES" ${ARGN})
+  add_executable(${name} main.cpp ${ARG_SOURCES})
+  target_link_libraries(${name} PRIVATE ${ARG_LIBS} ninfer::doctest)
+  if(ARG_DEFS)
+    target_compile_definitions(${name} PRIVATE ${ARG_DEFS})
+  endif()
+  if(ARG_PRIVATE_INCLUDES)
+    target_include_directories(${name} SYSTEM PRIVATE ${ARG_PRIVATE_INCLUDES})
+  endif()
+  ninfer_apply_warnings(${name})
+  add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 30)
+endfunction()
 
-add_test(NAME unit_cpu COMMAND ninfer_unit_cpu_test)
-set_tests_properties(unit_cpu PROPERTIES TIMEOUT 30)
+ninfer_add_unit_test(test_core
+  SOURCES test_core_l0.cpp test_json.cpp test_hash.cpp test_core_cpu_io.cpp
+  LIBS ninfer_base ninfer_io
+)
+
+ninfer_add_unit_test(test_text
+  SOURCES test_text_jinja.cpp test_text_grammar.cpp test_text_tokenizer.cpp
+  LIBS ninfer_base ninfer_text ninfer_jinja ninfer_grammar
+  DEFS NINFER_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+)
+
+ninfer_add_unit_test(test_context
+  SOURCES test_context_packing.cpp test_context_store.cpp
+  LIBS ninfer_base ninfer_context
+)
+
+ninfer_add_unit_test(test_model_contract
+  SOURCES test_model_topology_sharding.cpp
+  LIBS ninfer_base ninfer_context ninfer_model_contract
+)
+
+ninfer_add_unit_test(test_engine
+  SOURCES test_engine_core.cpp test_engine_control_bus.cpp
+  LIBS ninfer_base ninfer_context ninfer_grammar ninfer_model_contract ninfer_engine ninfer_engine_net
+)
+
+ninfer_add_unit_test(test_net_protocol
+  SOURCES test_net_http_mux.cpp test_protocol.cpp
+  LIBS ninfer_base ninfer_net ninfer_protocol
+)
+
+ninfer_add_unit_test(test_frontends
+  SOURCES test_frontends.cpp
+  LIBS ninfer_base ninfer_text ninfer_jinja ninfer_context ninfer_protocol ninfer_frontends
+  DEFS NINFER_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+)
+
+ninfer_add_unit_test(test_router
+  SOURCES test_replica_router.cpp
+  LIBS ninfer_base ninfer_context ninfer_replica_router
+)
+
+ninfer_add_unit_test(test_e2e
+  SOURCES test_e2e_serve_router.cpp
+  LIBS ninfer_base ninfer_net ninfer_protocol ninfer_frontends ninfer_replica_router ninfer_serve ninfer_router_service
+)

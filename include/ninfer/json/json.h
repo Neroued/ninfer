@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -326,9 +327,34 @@ private:
     void begin(Frame frame, char token);
     void end(bool object, char token);
 
+    [[nodiscard]] std::size_t depth() const noexcept { return depth_; }
+    [[nodiscard]] Frame& top_frame() noexcept {
+        return depth_ <= kInlineDepth ? inline_stack_[depth_ - 1]
+                                      : overflow_stack_[depth_ - 1 - kInlineDepth];
+    }
+    [[nodiscard]] Frame top_frame() const noexcept {
+        return depth_ <= kInlineDepth ? inline_stack_[depth_ - 1]
+                                      : overflow_stack_[depth_ - 1 - kInlineDepth];
+    }
+    void push_frame(Frame f) {
+        if (depth_ < kInlineDepth) {
+            inline_stack_[depth_] = f;
+        } else {
+            overflow_stack_.push_back(f);
+        }
+        ++depth_;
+    }
+    void pop_frame() noexcept {
+        if (depth_ > kInlineDepth) overflow_stack_.pop_back();
+        --depth_;
+    }
+
+    static constexpr std::size_t kInlineDepth = 32;
     std::string& out_;
-    std::vector<Frame> stack_;
-    bool has_root_ = false;
+    std::array<Frame, kInlineDepth> inline_stack_{};
+    std::vector<Frame> overflow_stack_;
+    std::size_t depth_ = 0;
+    bool has_root_     = false;
 };
 
 } // namespace ninfer::json

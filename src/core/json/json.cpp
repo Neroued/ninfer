@@ -272,6 +272,14 @@ Value BasicVal<Value, Native>::object_value() const noexcept {
 
 template <class Value, class Native>
 bool BasicVal<Value, Native>::equals(Value a, Value b) noexcept {
+    static thread_local std::size_t eq_depth = 0;
+    constexpr std::size_t kMaxEqualsDepth    = 256;
+    if (eq_depth >= kMaxEqualsDepth) return false;
+    struct DepthGuard {
+        std::size_t& d;
+        explicit DepthGuard(std::size_t& v) noexcept : d(v) { ++d; }
+        ~DepthGuard() noexcept { --d; }
+    } guard(eq_depth);
     if (a.value_ == b.value_) return true;
     if (!a || !b) return false;
     if (a.is_number() && b.is_number()) return numeric_equal(a, b);
@@ -584,11 +592,11 @@ void append_token(std::string& out, bool comma, Append append) {
 } // namespace
 
 bool Writer::value_needs_comma() const {
-    if (stack_.empty()) {
+    if (depth_ == 0) {
         if (has_root_) throw JsonError("JSON writer already has a root value");
         return false;
     }
-    const auto frame = stack_.back();
+    const auto frame = top_frame();
     if (frame == Frame::ObjectFirst || frame == Frame::ObjectNext)
         throw JsonError("JSON object value requires a key");
     return frame == Frame::ArrayNext;
@@ -598,28 +606,29 @@ void Writer::finish_value(std::size_t depth) noexcept {
     if (depth == 0) {
         has_root_ = true;
     } else {
-        auto& frame = stack_[depth - 1];
+        auto& frame = depth <= kInlineDepth ? inline_stack_[depth - 1]
+                                            : overflow_stack_[depth - 1 - kInlineDepth];
         frame       = frame == Frame::ObjectValue ? Frame::ObjectNext : Frame::ArrayNext;
     }
 }
 
 void Writer::begin(Frame frame, char token) {
-    const auto depth = stack_.size();
+    const auto depth = depth_;
     append_token(out_, value_needs_comma(), [&] {
         out_.push_back(token);
-        stack_.push_back(frame);
+        push_frame(frame);
     });
     finish_value(depth);
 }
 
 void Writer::end(bool object, char token) {
-    if (stack_.empty() || stack_.back() == Frame::ObjectValue)
+    if (depth_ == 0 || top_frame() == Frame::ObjectValue)
         throw JsonError("JSON container end has no matching complete container");
-    const auto frame = stack_.back();
+    const auto frame = top_frame();
     if (object != (frame == Frame::ObjectFirst || frame == Frame::ObjectNext))
         throw JsonError("mismatched JSON container end");
     out_.push_back(token);
-    stack_.pop_back();
+    pop_frame();
 }
 
 void Writer::begin_obj() { begin(Frame::ObjectFirst, '{'); }
@@ -631,14 +640,14 @@ void Writer::begin_arr() { begin(Frame::ArrayFirst, '['); }
 void Writer::end_arr() { end(false, ']'); }
 
 void Writer::key(std::string_view name) {
-    if (stack_.empty() ||
-        (stack_.back() != Frame::ObjectFirst && stack_.back() != Frame::ObjectNext))
+    if (depth_ == 0 ||
+        (top_frame() != Frame::ObjectFirst && top_frame() != Frame::ObjectNext))
         throw JsonError("JSON key must appear in an object before its value");
-    append_token(out_, stack_.back() == Frame::ObjectNext, [&] {
+    append_token(out_, top_frame() == Frame::ObjectNext, [&] {
         append_string(out_, name, false);
         out_.push_back(':');
     });
-    stack_.back() = Frame::ObjectValue;
+    top_frame() = Frame::ObjectValue;
 }
 
 void Writer::val_null() { val_raw_json("null"); }
@@ -662,12 +671,12 @@ void Writer::val_f64(double value) {
 
 void Writer::val_str(std::string_view value, bool ensure_ascii) {
     append_token(out_, value_needs_comma(), [&] { append_string(out_, value, ensure_ascii); });
-    finish_value(stack_.size());
+    finish_value(depth_);
 }
 
 void Writer::val_raw_json(std::string_view value) {
     append_token(out_, value_needs_comma(), [&] { out_.append(value); });
-    finish_value(stack_.size());
+    finish_value(depth_);
 }
 
 } // namespace ninfer::json

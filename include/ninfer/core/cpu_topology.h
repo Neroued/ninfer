@@ -14,6 +14,8 @@ struct CpuProcessor {
     std::uint32_t cpu = 0;
     std::optional<std::uint32_t> core;
     std::optional<std::uint32_t> cache;
+    std::optional<std::uint32_t> numa_node;
+    std::optional<std::uint32_t> package;
 };
 
 struct CpuCache {

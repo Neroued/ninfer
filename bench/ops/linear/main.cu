@@ -263,6 +263,7 @@ int main(int argc, char** argv) {
     int repeat        = 15;
     std::size_t flush_mib = 256;
     std::string csv_out;
+    std::string cand_csv_out;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -354,6 +355,11 @@ int main(int argc, char** argv) {
         csv.open(csv_out);
         csv << "qtype,N,K,T,median_us,min_us,p95_us,eff_gbs,tflops,cublaslt_us,oracle_us,oracle_name,heur_name,heur_vs_oracle_pct\n";
     }
+    std::ofstream cand_csv;
+    if (!cand_csv_out.empty()) {
+        cand_csv.open(cand_csv_out);
+        cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,sk_mode,sk_splits,raster,est_us,actual_us,selected\n";
+    }
 
     std::printf("# GPU=%s SM=%d.%d SMs=%d qtype=%s N=%d K=%d graph=%d cache=%s tier3_only=%d\n",
                 dev.properties().name.c_str(), dev.properties().compute_capability_major,
@@ -407,6 +413,15 @@ int main(int argc, char** argv) {
                                              c.kernel_id, c.split_k, c.raster, x_t, wb.weight,
                                              out_t, policy, ws, exec, ep);
                                      });
+                if (cand_csv.is_open()) {
+                    cand_csv << qtype_name(qtype) << "," << n << "," << k << "," << t << ","
+                             << c.kernel_id << "," << c.name << "," << static_cast<int>(c.archetype)
+                             << "," << static_cast<int>(c.act_path) << "," << c.bm << "," << c.bn
+                             << "," << c.bk << "," << c.min_blocks << ","
+                             << static_cast<int>(c.split_k.mode) << "," << c.split_k.splits << ","
+                             << static_cast<int>(c.raster.order) << "," << c.est_us << ","
+                             << cs.median_us << "," << (c.selected_by_heuristic ? 1 : 0) << "\n";
+                }
                 if (cs.median_us < oracle_us) {
                     oracle_us   = cs.median_us;
                     oracle_name = c.name;

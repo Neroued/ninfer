@@ -25,3 +25,8 @@ ninfer_add_gpu_test(test_artifact_gpu
   LIBS ninfer_device ninfer_artifact
   TIMEOUT 180
 )
+
+ninfer_add_gpu_test(test_comm_local_transfer
+  SOURCES test_comm_local_transfer.cu
+  LIBS ninfer_device ninfer_comm ninfer_engine
+)

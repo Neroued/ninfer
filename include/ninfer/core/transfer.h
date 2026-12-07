@@ -19,6 +19,9 @@ void copy_bytes(MemorySpan destination, ConstMemorySpan source, ExecutionView ex
 // to execution.device_id(). The caller keeps both spans alive until stream/event retirement.
 void copy_bytes_async(MemorySpan destination, ConstMemorySpan source, ExecutionView execution);
 
+// Startup/non-graph async byte fill for device memory (never call inside a switchable DecodeGraphSection).
+void fill_bytes_async(MemorySpan destination, int byte_value, ExecutionView execution);
+
 // Copies unchanged rows between disjoint spans. Pitches include row gaps; both spans cover
 // every addressed row.
 void copy_rows_async(MemorySpan destination, std::size_t destination_pitch, ConstMemorySpan source,

@@ -19,3 +19,9 @@ ninfer_add_gpu_test(test_device_primitives
   SOURCES test_device_primitives.cu
   LIBS ninfer_device
 )
+
+ninfer_add_gpu_test(test_artifact_gpu
+  SOURCES test_artifact_gpu.cu
+  LIBS ninfer_device ninfer_artifact
+  TIMEOUT 180
+)

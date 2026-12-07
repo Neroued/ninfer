@@ -18,3 +18,14 @@ target_link_libraries(ninfer_io
   PRIVATE $<$<BOOL:${NINFER_HAS_LIBURING}>:PkgConfig::URING>)
 target_compile_definitions(ninfer_io PRIVATE NINFER_HAS_LIBURING=${NINFER_HAS_LIBURING})
 ninfer_apply_warnings(ninfer_io)
+
+add_library(ninfer_weight_meta STATIC
+  tensor.cpp
+  layout.cpp
+  weight_view.cpp
+  weight_bank.cpp
+  nf4.cpp
+  execution_arena.cpp)
+target_link_libraries(ninfer_weight_meta
+  PUBLIC ninfer_base ninfer_context)
+ninfer_apply_warnings(ninfer_weight_meta)

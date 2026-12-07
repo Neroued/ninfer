@@ -59,3 +59,8 @@ ninfer_add_unit_test(test_e2e
   SOURCES test_e2e_serve_router.cpp
   LIBS ninfer_base ninfer_net ninfer_protocol ninfer_frontends ninfer_replica_router ninfer_serve ninfer_router_service
 )
+
+ninfer_add_unit_test(test_weight_meta
+  SOURCES test_weight_meta_arena.cpp
+  LIBS ninfer_base ninfer_io ninfer_context ninfer_weight_meta
+)

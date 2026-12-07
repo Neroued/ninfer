@@ -122,6 +122,14 @@ enum class MatrixScaleOperation : std::uint8_t { None, Divide, Multiply };
 
 enum class MemoryKind : std::uint8_t { Cpu, HostPinned, Device, Unified, Fabric };
 
+[[nodiscard]] constexpr bool is_device_memory(MemoryKind kind) noexcept {
+    return kind == MemoryKind::Device || kind == MemoryKind::Unified || kind == MemoryKind::Fabric;
+}
+
+[[nodiscard]] constexpr bool is_host_accessible(MemoryKind kind) noexcept {
+    return kind == MemoryKind::Cpu || kind == MemoryKind::HostPinned || kind == MemoryKind::Unified;
+}
+
 struct ConstMemorySpan {
     const std::byte* data  = nullptr;
     std::size_t bytes      = 0;
@@ -155,6 +163,15 @@ struct MemorySpan {
         return {offset ? data + offset : data, count, kind, device_id};
     }
 };
+
+inline void validate_memory_span(ConstMemorySpan span) {
+    if (span.bytes > 0 && span.data == nullptr)
+        throw std::invalid_argument("non-empty memory span requires non-null data");
+    if (is_device_memory(span.kind) && span.device_id < 0)
+        throw std::invalid_argument("device memory span requires non-negative device_id");
+    if (span.kind == MemoryKind::Cpu && span.device_id != -1)
+        throw std::invalid_argument("CPU memory span must not carry a device_id");
+}
 
 enum class StreamDomain : std::uint8_t { Compute, Transfer, Pipeline, Comm };
 

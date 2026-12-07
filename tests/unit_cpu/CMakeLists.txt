@@ -74,3 +74,5 @@ ninfer_add_unit_test(test_comm_registries
   SOURCES test_comm_registries.cpp
   LIBS ninfer_base ninfer_context ninfer_weight_meta ninfer_model_contract ninfer_comm
 )
+
+ninfer_add_unit_test(test_linear_common SOURCES test_linear_common.cpp LIBS ninfer_ops_common)

@@ -3,6 +3,7 @@ project(ninfer LANGUAGES C CXX)
 
 set(NINFER_TARGET "cpu-only" CACHE STRING "Hardware target")
 option(NINFER_BUILD_TESTS "Enable testing" ON)
+option(NINFER_BUILD_BENCH "Enable operator benchmarks" OFF)
 
 include(cmake/NinferPlatform.cmake)
 include(cmake/NinferCompiler.cmake)
@@ -18,4 +19,8 @@ add_subdirectory(apps)
 if(NINFER_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(NINFER_BUILD_BENCH AND NINFER_HAS_GPU)
+  add_subdirectory(bench)
 endif()

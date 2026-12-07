@@ -1,0 +1,179 @@
+#include "ninfer/core/device.h"
+#include "ops/shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
+
+#include <algorithm>
+#include <climits>
+
+namespace ninfer::ops::sm12x {
+namespace {
+// ============================================================================
+// Standalone Post-Projection SwiGLU & Candidates Reduction Kernels
+// (Used when direct fused epilogue is unavailable or for non-aligned half_n)
+// ============================================================================
+__global__ void swiglu_from_gate_up_bf16_kernel(const __nv_bfloat16* __restrict__ gate_up,
+                                                       __nv_bfloat16* __restrict__ out,
+                                                       std::int32_t half_n, std::int32_t tokens,
+                                                       float clamp_limit) {
+    const std::int64_t total = static_cast<std::int64_t>(half_n) * tokens;
+    for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        const std::int32_t t   = static_cast<std::int32_t>(idx / half_n);
+        const std::int32_t row = static_cast<std::int32_t>(idx - static_cast<std::int64_t>(t) * half_n);
+        const std::int64_t base = static_cast<std::int64_t>(t) * (2 * half_n);
+        const float g = __bfloat162float(gate_up[base + row]);
+        const float u = __bfloat162float(gate_up[base + half_n + row]);
+        out[static_cast<std::int64_t>(t) * half_n + row] =
+            __float2bfloat16_rn(swiglu_scalar(g, u, clamp_limit));
+    }
+}
+
+// Candidate reduction from BF16 or FP32 logits [N, T] -> I64 out_keys.
+// One CTA per token for small/medium N, or striped 2-stage for huge vocab (248K).
+__global__ void candidates_top1_lse_from_bf16_kernel(
+    const __nv_bfloat16* __restrict__ logits, std::int64_t* __restrict__ out_keys,
+    std::int32_t rows, std::int32_t tokens, std::int32_t token_begin, std::int32_t token_domain,
+    const std::int32_t* __restrict__ row_to_global_ids, bool with_lse) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= tokens) { return; }
+    const __nv_bfloat16* col = logits + static_cast<std::int64_t>(t) * rows;
+
+    unsigned long long best_key = 0ULL;
+    double local_max            = -1.0e300;
+    for (int r = static_cast<int>(threadIdx.x); r < rows; r += static_cast<int>(blockDim.x)) {
+        const std::int32_t gid = row_to_global_ids ? row_to_global_ids[r] : (token_begin + r);
+        if (!row_to_global_ids && gid >= token_domain) { continue; }
+        if (gid == INT_MAX) { continue; }
+        const float val = __bfloat162float(col[r]);
+        const unsigned long long k =
+            static_cast<unsigned long long>(common::score_id_order_key(val, gid));
+        if (k > best_key) { best_key = k; }
+        if (static_cast<double>(val) > local_max) { local_max = static_cast<double>(val); }
+    }
+
+    __shared__ unsigned long long s_keys[32];
+    const unsigned long long win = common::block_reduce_max_key(best_key, s_keys);
+
+    if (!with_lse) {
+        if (threadIdx.x == 0) { out_keys[t] = static_cast<std::int64_t>(win); }
+        return;
+    }
+
+    // Reduce global max in FP64 across block, then sum exp(x - max) in FP64.
+    __shared__ double s_vals[32];
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const double other = __shfl_down_sync(0xffffffffU, local_max, offset);
+        if (other > local_max) { local_max = other; }
+    }
+    if (lane == 0) { s_vals[warp] = local_max; }
+    __syncthreads();
+    if (warp == 0) {
+        double v = (lane < static_cast<int>(blockDim.x >> 5)) ? s_vals[lane] : -1.0e300;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const double other = __shfl_down_sync(0xffffffffU, v, offset);
+            if (other > v) { v = other; }
+        }
+        if (lane == 0) { s_vals[0] = v; }
+    }
+    __syncthreads();
+    const double global_max = s_vals[0];
+    __syncthreads();
+
+    double local_sum = 0.0;
+    for (int r = static_cast<int>(threadIdx.x); r < rows; r += static_cast<int>(blockDim.x)) {
+        const std::int32_t gid = row_to_global_ids ? row_to_global_ids[r] : (token_begin + r);
+        if (!row_to_global_ids && gid >= token_domain) { continue; }
+        if (gid == INT_MAX) { continue; }
+        const double val = static_cast<double>(__bfloat162float(col[r]));
+        local_sum += exp(val - global_max);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_sum += __shfl_down_sync(0xffffffffU, local_sum, offset);
+    }
+    if (lane == 0) { s_vals[warp] = local_sum; }
+    __syncthreads();
+    if (warp == 0) {
+        double v = (lane < static_cast<int>(blockDim.x >> 5)) ? s_vals[lane] : 0.0;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            v += __shfl_down_sync(0xffffffffU, v, offset);
+        }
+        if (lane == 0) {
+            const double lse = global_max + log(v);
+            out_keys[static_cast<std::int64_t>(t) * 2 + 0] = static_cast<std::int64_t>(win);
+            out_keys[static_cast<std::int64_t>(t) * 2 + 1] = __double_as_longlong(lse);
+        }
+    }
+}
+
+__global__ void candidates_topk_from_bf16_kernel(
+    const __nv_bfloat16* __restrict__ logits, std::int64_t* __restrict__ out_keys,
+    std::int32_t rows, std::int32_t tokens, std::int32_t k, std::int32_t token_begin,
+    std::int32_t token_domain, const std::int32_t* __restrict__ row_to_global_ids) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= tokens) { return; }
+    const __nv_bfloat16* col = logits + static_cast<std::int64_t>(t) * rows;
+
+    __shared__ unsigned long long s_keys[32];
+    __shared__ unsigned long long s_selected[64];
+
+    for (int rank = 0; rank < k; ++rank) {
+        unsigned long long best = 0ULL;
+        for (int r = static_cast<int>(threadIdx.x); r < rows; r += static_cast<int>(blockDim.x)) {
+            const std::int32_t gid = row_to_global_ids ? row_to_global_ids[r] : (token_begin + r);
+            if (!row_to_global_ids && gid >= token_domain) { continue; }
+            if (gid == INT_MAX) { continue; }
+            const unsigned long long key = static_cast<unsigned long long>(
+                common::score_id_order_key(__bfloat162float(col[r]), gid));
+            if (rank == 0 || key < s_selected[rank - 1]) {
+                if (key > best) { best = key; }
+            }
+        }
+        const unsigned long long win = common::block_reduce_max_key(best, s_keys);
+        if (threadIdx.x == 0) {
+            s_selected[rank] = win;
+            out_keys[static_cast<std::int64_t>(t) * k + rank] = static_cast<std::int64_t>(win);
+        }
+        __syncthreads();
+    }
+}
+
+
+} // namespace
+} // namespace ninfer::ops::sm12x
+
+namespace ninfer::ops::sm12x::bf16 {
+
+void launch_bf16_swiglu_post(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
+                             std::int32_t half_n, std::int32_t tokens, float clamp_limit,
+                             cudaStream_t stream) {
+    const std::int64_t total = static_cast<std::int64_t>(half_n) * tokens;
+    const unsigned blocks =
+        static_cast<unsigned>(std::min<std::int64_t>((total + 255) / 256, 65535));
+    swiglu_from_gate_up_bf16_kernel<<<blocks, 256, 0, stream>>>(gate_up, out, half_n, tokens,
+                                                                clamp_limit);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_bf16_candidates_post(const __nv_bfloat16* logits, std::int64_t* out_keys,
+                                 std::int32_t rows, std::int32_t tokens, const CandidateSpec& spec,
+                                 cudaStream_t stream) {
+    const std::int32_t domain =
+        spec.token_domain == 0 ? (spec.token_begin + rows) : spec.token_domain;
+    const auto* id_map =
+        spec.row_to_global_ids ? static_cast<const std::int32_t*>(spec.row_to_global_ids->data)
+                               : nullptr;
+    const unsigned grid = static_cast<unsigned>(tokens);
+    if (spec.kind == CandidateKind::Top1 || spec.kind == CandidateKind::Top1WithLse) {
+        candidates_top1_lse_from_bf16_kernel<<<grid, 512, 0, stream>>>(
+            logits, out_keys, rows, tokens, spec.token_begin, domain, id_map,
+            spec.kind == CandidateKind::Top1WithLse);
+    } else {
+        candidates_topk_from_bf16_kernel<<<grid, 512, 0, stream>>>(
+            logits, out_keys, rows, tokens, spec.k, spec.token_begin, domain, id_map);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace ninfer::ops::sm12x::bf16

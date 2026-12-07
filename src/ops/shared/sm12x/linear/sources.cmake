@@ -1,0 +1,27 @@
+set(NINFER_SM12X_LINEAR_NON_RDC_SOURCES
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_gemv.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_simt.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_sliced_k.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_cpasync.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_tma_warpspec_a.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_tma_warpspec_b.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_tma_regb_persist.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_post.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/nvfp4/nvfp4_a16_small.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/nvfp4/nvfp4_a16_mma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/nvfp4/nvfp4_a4_quantize.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/nvfp4/nvfp4_a4_mma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/nvfp4/nvfp4_a4_tma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q8/q8_small.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q8/q8_sliced.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q8/q8_mma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q8/q8_tma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q8/q8_tma_k32_pref.cu"
+)
+
+set(NINFER_SM12X_LINEAR_HOST_SOURCES
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_descriptors.cpp"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/nvfp4/nvfp4_descriptors.cpp"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q8/q8_descriptors.cpp"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/core/sm12x_dispatch.cpp"
+)

@@ -1,0 +1,125 @@
+#include "ninfer/ops/activation_packet.h"
+#include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_candidates.h"
+#include "ninfer/ops/linear_split.h"
+#include "ninfer/ops/linear_swiglu.h"
+#include "ops/common/linear/cost_model.h"
+#include "ops/common/linear/operands.h"
+#include "ops/common/linear/reference.h"
+
+#include <doctest.h>
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+using namespace ninfer;
+using namespace ninfer::ops;
+using namespace ninfer::ops::common;
+
+TEST_CASE("linear candidate order key packing preserves strict score desc and id asc order") {
+    const auto k_pos_hi = pack_candidate_order_key(2.5F, 100);
+    const auto k_pos_lo = pack_candidate_order_key(2.5F, 200);
+    const auto k_zero   = pack_candidate_order_key(0.0F, 5);
+    const auto k_neg_hi = pack_candidate_order_key(-1.25F, 10);
+    const auto k_neg_lo = pack_candidate_order_key(-5.0F, 0);
+
+    CHECK(k_pos_hi > k_pos_lo);
+    CHECK(k_pos_lo > k_zero);
+    CHECK(k_zero > k_neg_hi);
+    CHECK(k_neg_hi > k_neg_lo);
+    CHECK(unpack_candidate_score(k_neg_hi) == doctest::Approx(-1.25F));
+    CHECK(unpack_candidate_id(k_neg_hi) == 10);
+    CHECK(unpack_candidate_id(pack_candidate_order_key(1.0F, INT_MAX)) == INT_MAX);
+}
+
+TEST_CASE("FP64 reference decodes BF16 with bias/residual, SwiGLU, and Top1WithLse accurately") {
+    std::vector<std::uint16_t> w_bf16 = {
+        float_to_bf16_bits_rn(1.0F), float_to_bf16_bits_rn(-2.0F),
+        float_to_bf16_bits_rn(0.5F), float_to_bf16_bits_rn(4.0F),
+        float_to_bf16_bits_rn(-1.5F), float_to_bf16_bits_rn(0.25F),
+        float_to_bf16_bits_rn(2.0F), float_to_bf16_bits_rn(-0.5F),
+    };
+    std::vector<std::uint16_t> x_bf16 = {
+        float_to_bf16_bits_rn(2.0F), float_to_bf16_bits_rn(1.0F),
+        float_to_bf16_bits_rn(-2.0F), float_to_bf16_bits_rn(0.5F),
+        float_to_bf16_bits_rn(0.0F), float_to_bf16_bits_rn(4.0F),
+        float_to_bf16_bits_rn(1.0F), float_to_bf16_bits_rn(-1.0F),
+    };
+    std::vector<std::uint16_t> bias = {
+        float_to_bf16_bits_rn(0.5F), float_to_bf16_bits_rn(-0.5F)
+    };
+    std::vector<std::uint16_t> res = {
+        float_to_bf16_bits_rn(10.0F), float_to_bf16_bits_rn(-10.0F),
+        float_to_bf16_bits_rn(1.0F), float_to_bf16_bits_rn(2.0F),
+    };
+    HostWeightView wv{
+        .qtype = QType::BF16, .layout = QuantLayout::Contiguous,
+        .n = 2, .k = 4, .padded_k = 4, .qdata = w_bf16.data(),
+    };
+    std::vector<double> out;
+    reference_linear_f64(wv, x_bf16.data(), 2, bias.data(), res.data(), {}, out);
+    CHECK(out[0] == doctest::Approx(11.5));
+    CHECK(out[1] == doctest::Approx(-17.5));
+
+    CandidateSpec spec{.kind = CandidateKind::Top1WithLse, .k = 1, .token_begin = 100, .token_domain = 102};
+    std::vector<std::int64_t> keys;
+    reference_linear_candidates_f64(wv, x_bf16.data(), 2, bias.data(), spec, nullptr, keys);
+    CHECK(unpack_candidate_id(static_cast<std::uint64_t>(keys[0])) == 100);
+    CHECK(unpack_candidate_score(static_cast<std::uint64_t>(keys[0])) == doctest::Approx(1.5F));
+    const double expected_lse = 1.5 + std::log(1.0 + std::exp(-7.5 - 1.5));
+    CHECK(std::bit_cast<double>(keys[1]) == doctest::Approx(expected_lse));
+
+    std::vector<double> swiglu_out;
+    reference_linear_swiglu_f64(wv, x_bf16.data(), 2, bias.data(), 1.0F, {}, swiglu_out);
+    const double expected_sw = (1.0 / (1.0 + std::exp(-1.0))) * (-1.0);
+    CHECK(swiglu_out[0] == doctest::Approx(expected_sw));
+}
+
+TEST_CASE("physics cost model distinguishes RTX 5090 vs DGX Spark and uses TailWave Split-K") {
+    constexpr TargetHardwareProfile k5090{
+        .sm_count = 170, .l2_bytes = 96ULL << 20, .smem_per_sm_bytes = 99ULL << 10,
+        .hbm_bw_gbps = 1674.5, .bf16_tflops = 209.5, .fp8_tflops = 419.0,
+        .mxfp8_tflops = 838.0, .fp4_tflops = 1676.0,
+    };
+    constexpr TargetHardwareProfile kSpark{
+        .sm_count = 48, .l2_bytes = 24ULL << 20, .smem_per_sm_bytes = 99ULL << 10,
+        .hbm_bw_gbps = 257.42, .bf16_tflops = 125.89, .fp8_tflops = 249.75,
+        .mxfp8_tflops = 249.52, .fp4_tflops = 499.02,
+    };
+
+    const std::array<KernelDescriptor, 3> pool = {{
+        {.id = 1, .name = "gemv", .archetype = KernelArchetype::Gemv,
+         .bm = 8, .bn = 1, .bk = 64, .k_warps = 4, .min_blocks_per_sm = 2,
+         .max_tokens = 4, .bw_efficiency = 0.88, .mma_efficiency = 0.25, .fixed_us = 0.5},
+        {.id = 2, .name = "sliced_16x16", .archetype = KernelArchetype::SlicedKMma,
+         .bm = 16, .bn = 16, .bk = 64, .k_warps = 8, .min_blocks_per_sm = 2,
+         .bw_efficiency = 0.84, .mma_efficiency = 0.55, .fixed_us = 1.0},
+        {.id = 3, .name = "tma_128x128", .archetype = KernelArchetype::TmaMma,
+         .split_k_cap = SplitKCapability::Both,
+         .bm = 128, .bn = 128, .bk = 64, .min_blocks_per_sm = 1,
+         .bw_efficiency = 0.85, .mma_efficiency = 0.82, .fixed_us = 1.5},
+    }};
+
+    const auto r_t1 = select_best_generic_kernel(k5090, pool,
+        {.qtype = QType::BF16, .m = 4096, .n = 1, .k = 4096});
+    CHECK(r_t1.found);
+    CHECK(r_t1.kernel_id == 1);
+
+    const auto r_t1024 = select_best_generic_kernel(k5090, pool,
+        {.qtype = QType::BF16, .m = 4096, .n = 1024, .k = 4096});
+    CHECK(r_t1024.found);
+    CHECK(r_t1024.kernel_id == 3);
+
+    const auto tw = compute_tail_wave_plan(192, 170, 64, 8);
+    CHECK(tw.mode == SplitKMode::TailWave);
+    CHECK(tw.full_tiles == 170);
+    CHECK(tw.tail_tiles == 22);
+    CHECK(tw.split_ctas == 170);
+
+    const auto rast_5090  = choose_raster_plan(k5090, pool[2], {.qtype = QType::BF16, .m = 14336, .n = 1024, .k = 5120});
+    const auto rast_spark = choose_raster_plan(kSpark, pool[2], {.qtype = QType::BF16, .m = 14336, .n = 1024, .k = 5120});
+    CHECK(rast_spark.group_size <= rast_5090.group_size);
+}

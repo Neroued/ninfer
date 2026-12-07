@@ -1,0 +1,473 @@
+#include <doctest.h>
+
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/decode_graph.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/core/expert_cache.h"
+#include "ninfer/core/pdl.cuh"
+#include "ninfer/core/transfer.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <numeric>
+#include <vector>
+
+namespace {
+
+__global__ void add_const_kernel(std::uint32_t* data, std::uint32_t n, std::uint32_t delta) {
+    const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) { data[idx] += delta; }
+}
+
+__global__ void cooperative_add_kernel(std::uint32_t* data, std::uint32_t n, std::uint32_t delta) {
+    const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) { data[idx] += delta; }
+}
+
+__global__ void pdl_producer_kernel(std::uint32_t* buf, std::uint32_t n, std::uint32_t base) {
+    const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) { buf[idx] = base + idx; }
+    ninfer::pdl::trigger_dependents();
+}
+
+__global__ void pdl_consumer_kernel(const std::uint32_t* in, std::uint32_t* out, std::uint32_t n,
+                                    std::uint32_t scale) {
+    ninfer::pdl::wait_for_dependencies();
+    const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) { out[idx] = in[idx] * scale; }
+}
+
+__global__ void verify_cached_expert_kernel(const std::byte* base,
+                                            const std::uint64_t* offsets,
+                                            std::uint32_t expert_id, std::uint32_t count_u32,
+                                            std::uint32_t* out) {
+    const std::uint64_t off = offsets[expert_id];
+    const auto* ptr         = reinterpret_cast<const std::uint32_t*>(base + off);
+    const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < count_u32) { out[idx] = ptr[idx]; }
+}
+
+} // namespace
+
+TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
+    ninfer::DeviceContext ctx(0);
+    CHECK(ctx.device_id() == 0);
+    CHECK(ctx.multiprocessor_count() > 0);
+    CHECK(ctx.total_vram() > 0);
+    CHECK(ctx.properties().warp_size == 32);
+    CHECK(ctx.properties().supports_pdl == (ctx.properties().compute_capability_major >= 9));
+
+    // Compute and Transfer created eagerly; Pipeline and Comm created lazily.
+    CHECK(ctx.has_stream(ninfer::StreamDomain::Compute));
+    CHECK(ctx.has_stream(ninfer::StreamDomain::Transfer));
+    CHECK_FALSE(ctx.has_stream(ninfer::StreamDomain::Pipeline));
+    CHECK_FALSE(ctx.has_stream(ninfer::StreamDomain::Comm));
+
+    auto pipe_view = ctx.view(ninfer::StreamDomain::Pipeline);
+    CHECK(pipe_view.valid());
+    CHECK(pipe_view.domain() == ninfer::StreamDomain::Pipeline);
+    CHECK(ctx.has_stream(ninfer::StreamDomain::Pipeline));
+    CHECK(ctx.stream(ninfer::StreamDomain::Pipeline) == pipe_view.stream());
+
+    auto comm_view = ctx.view(ninfer::StreamDomain::Comm);
+    CHECK(comm_view.valid());
+    CHECK(comm_view.domain() == ninfer::StreamDomain::Comm);
+    CHECK(ctx.has_stream(ninfer::StreamDomain::Comm));
+
+    ninfer::DeviceStream extra(ctx);
+    auto borrowed = ctx.borrowed_view(extra.stream(), ninfer::StreamDomain::Compute);
+    CHECK(borrowed.stream() == extra.stream());
+
+    auto env = ninfer::query_device_environment(0);
+    CHECK_FALSE(env.gpu_name.empty());
+    CHECK_FALSE(env.gpu_uuid.empty());
+    CHECK(env.total_device_memory_bytes == ctx.total_vram());
+
+    auto snap_before = ninfer::device_memory_snapshot(0);
+    CHECK(snap_before.available_bytes() > 0);
+    CHECK(snap_before.total_bytes > 0);
+
+    // Three-zone memory budget planner integrates directly with live snapshot.
+    ninfer::MemoryBudgetInputs budget_in;
+    budget_in.total_usable_bytes = snap_before.available_bytes();
+    budget_in.zone1_weight_bytes  = std::size_t{64} * 1024 * 1024;
+    budget_in.zone2_workspace_bytes    = std::size_t{32} * 1024 * 1024;
+    budget_in.zone2_fixed_aux_bytes    = std::size_t{16} * 1024 * 1024;
+    budget_in.safety_margin_bytes = std::size_t{256} * 1024 * 1024;
+    auto budget = ninfer::plan_three_zone_memory(budget_in);
+    CHECK(budget.zone3_device_bytes > 0);
+    CHECK((budget.zone3_device_bytes % (std::size_t{2} * 1024 * 1024)) == 0);
+
+    // Cross-stream CompletionEvent & EventTimer.
+    ninfer::DeviceBuffer buf(0, 64 * sizeof(std::uint32_t));
+    buf.fill(0);
+    ninfer::EventTimer timer(ctx);
+    ninfer::CompletionEvent ev(ctx);
+    timer.start();
+    add_const_kernel<<<1, 64, 0, ctx.stream()>>>(reinterpret_cast<std::uint32_t*>(buf.data()), 64,
+                                                 7u);
+    ev.record(ctx.compute_view());
+    ev.wait(ctx.transfer_view());
+    const float ms = timer.stop_ms();
+    CHECK(ms >= 0.0f);
+    ev.synchronize();
+    CHECK(ev.ready());
+}
+
+TEST_CASE("Buffers, ArenaBacking, and Transfer CopyBatch coalescing and overlap safety") {
+    ninfer::DeviceContext ctx(0);
+
+    // HostBuffer + HostRegistration + PinnedHostBuffer + ArenaBacking.
+    ninfer::HostBuffer host_a(4096, 4096);
+    CHECK((reinterpret_cast<std::uintptr_t>(host_a.data()) % 4096) == 0);
+    std::memset(host_a.data(), 0x5a, host_a.size());
+    ninfer::HostRegistration reg(host_a.span(), 0);
+    CHECK(reg.view().device_address != nullptr);
+    CHECK(reg.view().device_id == 0);
+
+    ninfer::ArenaBacking dev_arena(ninfer::MemoryKind::Device, 0, std::size_t{4} * 1024 * 1024);
+    CHECK(dev_arena.ipc_exportable());
+    CHECK(dev_arena.span().kind == ninfer::MemoryKind::Device);
+    CHECK(dev_arena.span().device_id == 0);
+    dev_arena.zero_fill();
+
+    ninfer::ArenaBacking host_arena(ninfer::MemoryKind::HostPinned, -1, std::size_t{1} * 1024 * 1024);
+    CHECK_FALSE(host_arena.ipc_exportable());
+    CHECK(host_arena.span().kind == ninfer::MemoryKind::HostPinned);
+    host_arena.zero_fill();
+
+    CHECK_THROWS_AS((void)ninfer::ArenaBacking(ninfer::MemoryKind::Device, 0, 4096,
+                                               ninfer::ArenaBackingKind::VmmReserved),
+                    std::logic_error);
+    CHECK_THROWS_AS((void)ninfer::ArenaBacking(ninfer::MemoryKind::Cpu, -1, 4096),
+                    std::invalid_argument);
+
+    // Prepare pinned pattern and verify CopyBatch adjacent coalescing + multi-copy batch + overlap.
+    ninfer::PinnedHostBuffer src_pinned(8192);
+    ninfer::PinnedHostBuffer dst_pinned(8192);
+    for (std::size_t i = 0; i < 8192; ++i) {
+        src_pinned.data()[i] = static_cast<std::byte>((i * 37u + 13u) & 0xffu);
+    }
+
+    ninfer::CopyBatch batch(0, 8);
+    // 4 adjacent 1 KiB chunks must coalesce into 1 entry.
+    for (std::size_t c = 0; c < 4; ++c) {
+        CHECK(batch.try_append(dev_arena.span().subspan(c * 1024, 1024),
+                               src_pinned.span().subspan(c * 1024, 1024)));
+    }
+    CHECK(batch.size() == 1);
+    // Add 2 non-adjacent chunks so batch.size() == 3 (exercises cudaMemcpyBatchAsync).
+    CHECK(batch.try_append(dev_arena.span().subspan(8192, 1024),
+                           src_pinned.span().subspan(4096, 1024)));
+    CHECK(batch.try_append(dev_arena.span().subspan(16384, 1024),
+                           src_pinned.span().subspan(6144, 1024)));
+    CHECK(batch.size() == 3);
+    // Overlapping write must be rejected until submitted and cleared.
+    CHECK_FALSE(batch.try_append(dev_arena.span().subspan(512, 1024),
+                                 src_pinned.span().subspan(0, 1024)));
+    batch.submit(ctx.transfer_view());
+    batch.clear();
+
+    // D2D batch copy & D2H readback verification.
+    CHECK(batch.try_append(dev_arena.span().subspan(65536, 4096),
+                           dev_arena.span().subspan(0, 4096)));
+    CHECK(batch.try_append(dev_arena.span().subspan(65536 + 4096, 1024),
+                           dev_arena.span().subspan(8192, 1024)));
+    CHECK(batch.try_append(dev_arena.span().subspan(65536 + 6144, 1024),
+                           dev_arena.span().subspan(16384, 1024)));
+    CHECK(batch.size() == 3);
+    batch.submit(ctx.transfer_view());
+    batch.clear();
+
+    ninfer::copy_bytes_async(dst_pinned.span().subspan(0, 4096),
+                             dev_arena.span().subspan(65536, 4096), ctx.transfer_view());
+    ninfer::copy_bytes_async(dst_pinned.span().subspan(4096, 1024),
+                             dev_arena.span().subspan(65536 + 4096, 1024), ctx.transfer_view());
+    ninfer::copy_bytes_async(dst_pinned.span().subspan(6144, 1024),
+                             dev_arena.span().subspan(65536 + 6144, 1024), ctx.transfer_view());
+    ctx.synchronize(ninfer::StreamDomain::Transfer);
+
+    CHECK(std::memcmp(dst_pinned.data(), src_pinned.data(), 4096) == 0);
+    CHECK(std::memcmp(dst_pinned.data() + 4096, src_pinned.data() + 4096, 1024) == 0);
+    CHECK(std::memcmp(dst_pinned.data() + 6144, src_pinned.data() + 6144, 1024) == 0);
+
+    // 2D pitched copy check.
+    ninfer::PinnedHostBuffer dst2d(1024);
+    std::memset(dst2d.data(), 0, 1024);
+    ninfer::copy_rows_async(dev_arena.span().subspan(131072, 4 * 256), 256,
+                            src_pinned.span().subspan(0, 4 * 128), 128, 64, 4,
+                            ctx.transfer_view());
+    ninfer::copy_rows_async(dst2d.span().subspan(0, 4 * 64), 64,
+                            dev_arena.span().subspan(131072, 4 * 256), 256, 64, 4,
+                            ctx.transfer_view());
+    ctx.synchronize(ninfer::StreamDomain::Transfer);
+    for (std::size_t r = 0; r < 4; ++r) {
+        CHECK(std::memcmp(dst2d.data() + r * 64, src_pinned.data() + r * 128, 64) == 0);
+    }
+}
+
+TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, and PDL slice patch") {
+    ninfer::DeviceContext ctx(0);
+    constexpr std::uint32_t kN = 64;
+    ninfer::DeviceBuffer dev_a(0, kN * sizeof(std::uint32_t));
+    ninfer::DeviceBuffer dev_b(0, kN * sizeof(std::uint32_t));
+    dev_a.fill(0);
+    dev_b.fill(0);
+
+    // 1. 64x leaf-node disable/enable alternating regression (no tail sentinel!).
+    {
+        ninfer::DecodeGraphSection leaf_section;
+        ninfer::DecodeGraphDefinition def;
+        def.capture(ctx.stream(), [&] {
+            add_const_kernel<<<1, kN, 0, ctx.stream()>>>(
+                reinterpret_cast<std::uint32_t*>(dev_a.data()), kN, 1u);
+            leaf_section.capture(ctx.stream(), [&] {
+                add_const_kernel<<<1, kN, 0, ctx.stream()>>>(
+                    reinterpret_cast<std::uint32_t*>(dev_a.data()), kN, 10u);
+            });
+        });
+        ninfer::DecodeGraphExecutable exec;
+        exec.instantiate(def);
+        exec.upload(ctx.stream());
+
+        std::uint32_t expected = 0;
+        for (int iter = 0; iter < 64; ++iter) {
+            const bool enable_leaf = (iter % 2) == 0;
+            leaf_section.set_enabled(exec, enable_leaf);
+            exec.launch(ctx.stream());
+            expected += enable_leaf ? 11u : 1u;
+        }
+        ctx.synchronize();
+
+        std::vector<std::uint32_t> host_out(kN, 0);
+        dev_a.copy_to_host(host_out.data(), kN * sizeof(std::uint32_t));
+        for (auto v : host_out) { CHECK(v == expected); }
+    }
+
+    // 2. Blackwell switchable-memset protection: capturing cudaMemsetAsync inside a
+    //    DecodeGraphSection must throw std::logic_error.
+    {
+        ninfer::DecodeGraphSection bad_section;
+        CHECK_THROWS_AS(
+            [&] {
+                ninfer::DecodeGraphCapture cap(ctx.stream());
+                bad_section.capture(ctx.stream(), [&] {
+                    CUDA_CHECK(cudaMemsetAsync(dev_a.data(), 0, kN * sizeof(std::uint32_t),
+                                               ctx.stream()));
+                });
+                (void)cap.finish();
+            }(),
+            std::logic_error);
+    }
+
+    // 3. Cooperative kernel toggle inside DecodeGraphSection (GB10 protection path).
+    if (ctx.properties().cooperative_launch) {
+        dev_a.fill(0);
+        ninfer::DecodeGraphSection coop_section;
+        ninfer::DecodeGraphDefinition def;
+        auto* ptr           = reinterpret_cast<std::uint32_t*>(dev_a.data());
+        std::uint32_t n     = kN;
+        std::uint32_t delta = 5u;
+        void* args[]        = {&ptr, &n, &delta};
+        def.capture(ctx.stream(), [&] {
+            coop_section.capture(ctx.stream(), [&] {
+                CUDA_CHECK(cudaLaunchCooperativeKernel(
+                    reinterpret_cast<const void*>(cooperative_add_kernel), dim3(1), dim3(kN), args,
+                    0, ctx.stream()));
+            });
+        });
+        ninfer::DecodeGraphExecutable exec;
+        exec.instantiate(def);
+
+        coop_section.set_enabled(exec, false);
+        exec.launch(ctx.stream());
+        ctx.synchronize();
+        std::vector<std::uint32_t> out(kN, 99);
+        dev_a.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
+        for (auto v : out) { CHECK(v == 0u); }
+
+        coop_section.set_enabled(exec, true);
+        exec.launch(ctx.stream());
+        ctx.synchronize();
+        dev_a.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
+        for (auto v : out) { CHECK(v == 5u); }
+    }
+
+    // 4. CUDA 13 PDL programmatic edge capture + DecodeGraphKernelSlice + KernelPatch hot update.
+    if (ctx.properties().supports_pdl) {
+        dev_a.fill(0);
+        dev_b.fill(0);
+        auto* a_ptr = reinterpret_cast<std::uint32_t*>(dev_a.data());
+        auto* b_ptr = reinterpret_cast<std::uint32_t*>(dev_b.data());
+
+        ninfer::DecodeGraphKernelSlice slice;
+        ninfer::DecodeGraphDefinition def;
+        def.capture(ctx.stream(), [&] {
+            slice.capture(ctx.stream(), [&] {
+                pdl_producer_kernel<<<1, kN, 0, ctx.stream()>>>(a_ptr, kN, 10u);
+                ninfer::pdl::LaunchConfig cfg{dim3(1), dim3(kN), 0, ctx.stream()};
+                CUDA_CHECK(ninfer::pdl::launch_dependent(cfg, pdl_consumer_kernel,
+                                                         static_cast<const std::uint32_t*>(a_ptr),
+                                                         b_ptr, kN, std::uint32_t{2}));
+            });
+        });
+        CHECK(slice.size() == 2);
+
+        ninfer::DecodeGraphExecutable exec;
+        exec.instantiate(def);
+        exec.launch(ctx.stream());
+        ctx.synchronize();
+
+        std::vector<std::uint32_t> out(kN, 0);
+        dev_b.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
+        for (std::uint32_t i = 0; i < kN; ++i) { CHECK(out[i] == (10u + i) * 2u); }
+
+        // Hot-patch the PDL slice with base=100, scale=3 without re-instantiating the graph.
+        ninfer::DecodeGraphKernelPatch patch;
+        patch.capture(ctx.stream(), [&] {
+            pdl_producer_kernel<<<1, kN, 0, ctx.stream()>>>(a_ptr, kN, 100u);
+            ninfer::pdl::LaunchConfig cfg{dim3(1), dim3(kN), 0, ctx.stream()};
+            CUDA_CHECK(ninfer::pdl::launch_dependent(cfg, pdl_consumer_kernel,
+                                                     static_cast<const std::uint32_t*>(a_ptr),
+                                                     b_ptr, kN, std::uint32_t{3}));
+        });
+        exec.update_slice(slice, patch);
+        exec.launch(ctx.stream());
+        ctx.synchronize();
+
+        dev_b.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
+        for (std::uint32_t i = 0; i < kN; ++i) { CHECK(out[i] == (100u + i) * 3u); }
+    }
+
+    // 5. External CompletionEvent record_external / wait_external across streams.
+    {
+        dev_a.fill(0);
+        ninfer::CompletionEvent prod_done(ctx);
+        ninfer::CompletionEvent graph_done(ctx);
+        ninfer::DecodeGraphDefinition def;
+        def.capture(ctx.stream(), [&] {
+            prod_done.wait_external(ctx.stream());
+            add_const_kernel<<<1, kN, 0, ctx.stream()>>>(
+                reinterpret_cast<std::uint32_t*>(dev_a.data()), kN, 4u);
+            graph_done.record_external(ctx.stream());
+        });
+        ninfer::DecodeGraphExecutable exec;
+        exec.instantiate(def);
+
+        add_const_kernel<<<1, kN, 0, ctx.transfer_stream()>>>(
+            reinterpret_cast<std::uint32_t*>(dev_a.data()), kN, 3u);
+        prod_done.record(ctx.transfer_view());
+        exec.launch(ctx.stream());
+        graph_done.synchronize();
+
+        std::vector<std::uint32_t> out(kN, 0);
+        dev_a.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
+        for (auto v : out) { CHECK(v == 7u); }
+    }
+}
+
+TEST_CASE("ExpertCache host offload lifecycle, GPU readback, and busy callback") {
+    ninfer::DeviceContext ctx(0);
+
+    // Build a small 4-expert BF16 bank on ordinary HostBuffer registered with CUDA.
+    const std::array<std::uint64_t, 3> shape{4, 32, 64}; // 4 experts, 32x64 BF16 each (4096 B)
+    const auto geom = ninfer::weight_geometry(ninfer::QType::BF16, ninfer::QuantLayout::Contiguous,
+                                              shape);
+    ninfer::HostBuffer gu_host(geom.bytes, 4096);
+    ninfer::HostBuffer down_host(geom.bytes, 4096);
+
+    const std::uint32_t words_per_expert = static_cast<std::uint32_t>((32 * 64 * 2) / sizeof(std::uint32_t));
+    auto* gu_u32   = reinterpret_cast<std::uint32_t*>(gu_host.data());
+    auto* down_u32 = reinterpret_cast<std::uint32_t*>(down_host.data());
+    for (std::uint32_t e = 0; e < 4; ++e) {
+        for (std::uint32_t i = 0; i < words_per_expert; ++i) {
+            gu_u32[e * words_per_expert + i]   = (e + 1u) * 10000u + i;
+            down_u32[e * words_per_expert + i] = (e + 5u) * 10000u + i;
+        }
+    }
+
+    ninfer::HostRegistration gu_reg(gu_host.span(), 0);
+    ninfer::HostRegistration down_reg(down_host.span(), 0);
+
+    ninfer::WeightParent gu_parent;
+    gu_parent.geometry    = geom;
+    gu_parent.memory_kind = ninfer::MemoryKind::Cpu;
+    gu_parent.device_id   = -1;
+    gu_parent.data        = gu_host.data();
+
+    ninfer::WeightParent down_parent;
+    down_parent.geometry    = geom;
+    down_parent.memory_kind = ninfer::MemoryKind::Cpu;
+    down_parent.device_id   = -1;
+    down_parent.data        = down_host.data();
+
+    const ninfer::WeightBankRegion region{0, 4, 32, 32};
+    const auto bank_layout = ninfer::describe_weight_bank(geom, region);
+    ninfer::ExpertBankSource source;
+    source.gate_up        = ninfer::bind_weight_bank(gu_parent, bank_layout);
+    source.down           = ninfer::bind_weight_bank(down_parent, bank_layout);
+    source.gate_up_upload = gu_reg.view();
+    source.down_upload    = down_reg.view();
+
+    ninfer::ExpertCacheConfig cfg;
+    cfg.capacity_bytes = 64 * 1024; // 64 KiB pool (256B aligned)
+    cfg.fixed_bytes    = 0;
+    cfg.upload_slots   = 2;
+    cfg.max_in_flight_uses = 4;
+
+    const std::array<ninfer::ExpertBankSource, 1> sources{source};
+    const auto req = ninfer::describe_expert_cache(sources, cfg);
+    CHECK(req.entry_count == 4);
+    const std::size_t entry_bytes = req.banks[0].entry_bytes;
+    CHECK(entry_bytes >= 8192);
+    CHECK((entry_bytes % 256) == 0);
+
+    std::vector<bool> busy_transitions;
+    ninfer::ExpertCache cache(sources, req, ctx, ctx.transfer_view(), {},
+                              [&](bool busy) { busy_transitions.push_back(busy); });
+
+    const ninfer::ExpertKey k1{{0}, 1};
+    const ninfer::ExpertKey k3{{0}, 3};
+    const std::array<ninfer::ExpertPlacement, 2> placements{
+        ninfer::ExpertPlacement{k1, 0},
+        ninfer::ExpertPlacement{k3, entry_bytes},
+    };
+    cache.replace({0, cfg.capacity_bytes, 256}, placements);
+
+    const std::array<ninfer::ExpertKey, 2> req_keys{k1, k3};
+    cache.prepare({req_keys, {}});
+    auto prog = cache.progress();
+    CHECK(prog.required_published);
+    CHECK(prog.submitted_batches >= 1);
+    CHECK(prog.submitted_bytes == 2 * req.banks[0].payload_bytes);
+
+    auto use = cache.acquire(req_keys, ctx.compute_view());
+    REQUIRE(use.has_value());
+
+    const auto& dev_view = cache.view({0});
+    ninfer::DeviceBuffer verify_buf(0, words_per_expert * sizeof(std::uint32_t));
+    verify_cached_expert_kernel<<<(words_per_expert + 63) / 64, 64, 0, ctx.stream()>>>(
+        dev_view.gate_up.codes, dev_view.gate_up.offsets, 3u, words_per_expert,
+        reinterpret_cast<std::uint32_t*>(verify_buf.data()));
+    cache.release(*use, ctx.compute_view());
+    ctx.synchronize();
+
+    std::vector<std::uint32_t> readback(words_per_expert, 0);
+    verify_buf.copy_to_host(readback.data(), words_per_expert * sizeof(std::uint32_t));
+    for (std::uint32_t i = 0; i < words_per_expert; ++i) {
+        CHECK(readback[i] == 4u * 10000u + i);
+    }
+
+    cache.wait_for_progress();
+    CHECK_FALSE(cache.has_pending_uploads());
+    CHECK_FALSE(busy_transitions.empty());
+    CHECK(busy_transitions.front() == true);
+    CHECK(busy_transitions.back() == false);
+
+    auto usage = cache.usage();
+    CHECK(usage.published_experts == 2);
+    CHECK(usage.data_bytes == 2 * req.banks[0].payload_bytes);
+}

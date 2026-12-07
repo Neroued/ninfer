@@ -79,9 +79,9 @@ struct WeightBankView {
 struct ExpertBankSource {
     WeightBankView gate_up;
     WeightBankView down;
-    // Optional for CPU-only math; GPU offload requires HostPinned spans covering both parents.
-    ConstMemorySpan gate_up_upload;
-    ConstMemorySpan down_upload;
+    // Optional for CPU-only math and resident device banks; GPU offload requires mapped host views.
+    MappedHostView gate_up_upload;
+    MappedHostView down_upload;
 };
 
 struct Csf32BankDeviceView {

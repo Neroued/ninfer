@@ -25,7 +25,25 @@ add_library(ninfer_weight_meta STATIC
   weight_view.cpp
   weight_bank.cpp
   nf4.cpp
-  execution_arena.cpp)
+  execution_arena.cpp
+  buffer.cpp
+  transfer.cpp)
 target_link_libraries(ninfer_weight_meta
   PUBLIC ninfer_base ninfer_context)
 ninfer_apply_warnings(ninfer_weight_meta)
+
+if(NINFER_HAS_GPU)
+  add_library(ninfer_device STATIC
+    device/device.cu
+    device/device_memory.cpp
+    device/buffer.cu
+    device/transfer.cu
+    device/decode_graph.cpp
+    device/decode_graph.cu
+    device/expert_cache.cpp)
+  target_link_libraries(ninfer_device
+    PUBLIC ninfer_weight_meta CUDA::cudart)
+  ninfer_cuda_library(ninfer_device)
+  ninfer_apply_target_private_defines(ninfer_device)
+  ninfer_apply_warnings(ninfer_device)
+endif()

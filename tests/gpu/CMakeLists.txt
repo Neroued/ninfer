@@ -1,0 +1,21 @@
+function(ninfer_add_gpu_test name)
+  cmake_parse_arguments(ARG "" "TIMEOUT" "SOURCES;LIBS;DEFS" ${ARGN})
+  add_executable(${name} ../unit_cpu/main.cpp ${ARG_SOURCES})
+  target_link_libraries(${name} PRIVATE ${ARG_LIBS} ninfer::doctest)
+  if(ARG_DEFS)
+    target_compile_definitions(${name} PRIVATE ${ARG_DEFS})
+  endif()
+  ninfer_cuda_library(${name})
+  ninfer_apply_warnings(${name})
+  add_test(NAME ${name} COMMAND ${name})
+  if(ARG_TIMEOUT)
+    set_tests_properties(${name} PROPERTIES TIMEOUT ${ARG_TIMEOUT})
+  else()
+    set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+  endif()
+endfunction()
+
+ninfer_add_gpu_test(test_device_primitives
+  SOURCES test_device_primitives.cu
+  LIBS ninfer_device
+)

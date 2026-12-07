@@ -164,6 +164,19 @@ struct MemorySpan {
     }
 };
 
+struct MappedHostView {
+    ConstMemorySpan host;
+    void* device_address   = nullptr;
+    std::int32_t device_id = -1;
+
+    [[nodiscard]] MappedHostView subspan(std::size_t offset, std::size_t count) const {
+        const auto slice = host.subspan(offset, count);
+        void* mapped =
+            device_address ? static_cast<std::byte*>(device_address) + offset : nullptr;
+        return {slice, mapped, device_id};
+    }
+};
+
 inline void validate_memory_span(ConstMemorySpan span) {
     if (span.bytes > 0 && span.data == nullptr)
         throw std::invalid_argument("non-empty memory span requires non-null data");

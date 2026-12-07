@@ -1382,4 +1382,142 @@ TEST_CASE("Pacer oversized transfer, buffered BG events, and clean stop settling
     CHECK_THROWS_AS(rf.get(), std::runtime_error);
 }
 
+TEST_CASE("Tight hybrid StateImage arena uses ZeroSource maintenance and preemption without livelock") {
+    EngineConfig ecfg;
+    ecfg.topology                              = build_topology(ParallelConfig{});
+    ecfg.enable_prefix_cache                   = true;
+    ecfg.checkpoint_interval_blocks            = 1;
+    ecfg.model_spec.context_schema             = make_hybrid_schema(16, 256 * 1024, 512 * 1024);
+    ecfg.model_spec.vocab_size                 = 512;
+    ecfg.model_spec.eos_token_ids              = {kByteEos};
+    ecfg.model_spec.max_context_tokens         = 48 * 16;
+    ecfg.model_spec.max_batch_size             = 32;
+    ecfg.model_spec.decode_overlap_supported   = true;
+    ecfg.context_config.device_arena_bytes     = std::size_t{32} * 1024 * 1024;
+    ecfg.context_config.host_arena_bytes       = std::size_t{32} * 1024 * 1024;
+    ecfg.context_config.max_active_seqs        = 32;
+    ecfg.scheduler.max_prefill_tokens_per_step = 256;
+
+    MockExecutionBackend backend;
+    EngineCore engine(ecfg, backend);
+
+    std::vector<RequestId> ids;
+    for (int r = 0; r < 16; ++r) {
+        RequestSpec req;
+        req.max_output_tokens = 12;
+        req.prompt_tokens.resize(192);
+        for (std::size_t j = 0; j < req.prompt_tokens.size(); ++j) {
+            req.prompt_tokens[j] =
+                (j < 48) ? static_cast<TokenId>('a' + ((r / 4 + j) % 26))
+                         : static_cast<TokenId>('A' + ((r * 13 + j * 5) % 26));
+        }
+        ids.push_back(engine.submit(std::move(req)));
+    }
+
+    std::map<RequestId, FinishReason> done;
+    for (int step = 0; step < 5000 && done.size() < ids.size(); ++step) {
+        (void)engine.tick(static_cast<std::uint64_t>(step + 1) * 1000ULL);
+        for (const auto& ev : engine.poll_events()) {
+            if (ev.finished) { done[ev.request_id] = ev.finish_reason; }
+        }
+    }
+    REQUIRE(done.size() == ids.size());
+    for (RequestId id : ids) { CHECK(done[id] == FinishReason::Length); }
+    CHECK(engine.stats().preemptions >= 1);
+    CHECK(engine.stats().zero_source_commands >= 1);
+    CHECK(engine.context_store(0).capacity().device.retiring_bytes == 0);
+    for (const auto& env : backend.submitted_envelopes) {
+        CHECK(env.replica_commands[0].context_patch.record_ops.size() <= 64);
+    }
+
+    // Also verify Host-only prefix demotion emits explicit PromoteH2D ops on re-admission!
+    auto& store = engine.context_store(0);
+    std::vector<TokenId> p(64);
+    for (std::size_t j = 0; j < p.size(); ++j) p[j] = static_cast<TokenId>('0' + (j % 10));
+    RequestSpec r1;
+    r1.prompt_tokens     = p;
+    r1.max_output_tokens = 4;
+    const RequestId id1  = engine.submit(r1);
+    bool id1_done        = false;
+    for (int step = 0; step < 500 && !id1_done; ++step) {
+        (void)engine.tick(10'000'000ULL + static_cast<std::uint64_t>(step) * 1000ULL);
+        for (const auto& ev : engine.poll_events()) {
+            if (ev.request_id == id1 && ev.finished) id1_done = true;
+        }
+    }
+    REQUIRE(id1_done);
+
+    const auto ns   = derive_prefix_namespace(0, 0, 0);
+    const auto keys = store.compute_prefix_keys(ns, p, {});
+    const auto m1   = store.match_prefix(keys, false);
+    REQUIRE(m1.matched_blocks == 4);
+    for (std::size_t i = m1.node_ids.size(); i-- > 0;) {
+        if (auto dp = store.begin_demote_to_host(m1.node_ids[i], MigrationTarget::PagedBlock)) {
+            store.complete_demote_to_host(dp->id, {}, /*drop_device=*/true);
+        }
+    }
+    if (m1.checkpoint_node.has_value()) {
+        if (auto sp = store.begin_demote_to_host(*m1.checkpoint_node, MigrationTarget::StateCheckpoint)) {
+            store.complete_demote_to_host(sp->id, {}, /*drop_device=*/true);
+        }
+    }
+
+    const std::size_t env_before = backend.submitted_envelopes.size();
+    RequestSpec r2               = r1;
+    for (int j = 0; j < 16; ++j) r2.prompt_tokens.push_back(static_cast<TokenId>('a' + j));
+    const RequestId id2          = engine.submit(r2);
+    bool id2_done                = false;
+    for (int step = 0; step < 500 && !id2_done; ++step) {
+        (void)engine.tick(20'000'000ULL + static_cast<std::uint64_t>(step) * 1000ULL);
+        for (const auto& ev : engine.poll_events()) {
+            if (ev.request_id == id2 && ev.finished) id2_done = true;
+        }
+    }
+    REQUIRE(id2_done);
+    std::size_t promote_ops = 0;
+    for (std::size_t e = env_before; e < backend.submitted_envelopes.size(); ++e) {
+        for (const auto& op : backend.submitted_envelopes[e].replica_commands[0].context_patch.record_ops) {
+            if (op.kind == RecordOp::Kind::PromoteH2D) ++promote_ops;
+        }
+    }
+    CHECK(promote_ops >= 2);
+}
+
+TEST_CASE("Single request exceeding StateImage CoW capacity fails cleanly instead of livelocking") {
+    // 4 MiB Device Arena (2 chunks): 1 KV slab (2 MiB) + 1 StateImage slot (2 MiB) fits initially,
+    // but after publishing a checkpoint at block 1, CoW requires a 2nd StateImage chunk (6 MiB > 4 MiB).
+    EngineConfig ecfg;
+    ecfg.topology                              = build_topology(ParallelConfig{});
+    ecfg.enable_prefix_cache                   = true;
+    ecfg.checkpoint_interval_blocks            = 1;
+    ecfg.model_spec.context_schema             = make_hybrid_schema(16, 256 * 1024, 2 * 1024 * 1024);
+    ecfg.model_spec.vocab_size                 = 512;
+    ecfg.model_spec.eos_token_ids              = {kByteEos};
+    ecfg.model_spec.max_context_tokens         = 64;
+    ecfg.model_spec.max_batch_size             = 4;
+    ecfg.model_spec.decode_overlap_supported   = false;
+    ecfg.context_config.device_arena_bytes     = std::size_t{4} * 1024 * 1024;
+    ecfg.context_config.host_arena_bytes       = std::size_t{4} * 1024 * 1024;
+    ecfg.context_config.max_active_seqs        = 4;
+    ecfg.scheduler.max_prefill_tokens_per_step = 16;
+
+    MockExecutionBackend backend;
+    EngineCore engine(ecfg, backend);
+
+    RequestSpec req;
+    req.prompt_tokens     = std::vector<TokenId>(32, 42);
+    req.max_output_tokens = 4;
+    const RequestId id    = engine.submit(std::move(req));
+
+    std::optional<FinishReason> reason;
+    for (int step = 0; step < 200 && !reason.has_value(); ++step) {
+        (void)engine.tick(static_cast<std::uint64_t>(step + 1) * 1000ULL);
+        for (const auto& ev : engine.poll_events()) {
+            if (ev.request_id == id && ev.finished) reason = ev.finish_reason;
+        }
+    }
+    REQUIRE(reason.has_value());
+    CHECK(*reason == FinishReason::Error);
+}
+
 } // namespace

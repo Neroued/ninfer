@@ -4,26 +4,26 @@ ninfer 是面向单机、集群和超节点的多硬件 C++20 推理引擎。架
 
 ## 目录布局
 
-| 层 | 规划目录与职责 |
+| 层 | 目录与职责 |
 | --- | --- |
 | L1 硬件基础 | `src/ops/` 算子、`src/comm/` 通信 |
-| L2 模型 | `src/models/` 模型实现、`src/artifact/` 模型产物读取 |
-| L3 上下文存储 | `src/context/` 统一多态上下文存储 |
-| L4 实时引擎 | `src/engine/` 双通道调度和执行 |
-| L5 服务与集群 | `src/{net,protocol,router,serve,router_service}/` 网络、协议、路由和服务 |
+| L2 模型 | `src/models/` 模型实现、`src/artifact/` 模型产物读取、`src/model/` 拓扑与分片契约 |
+| L3 上下文存储 | `src/context/` 统一多态上下文存储（Paged / Sliding / Linear / Checkpoint / Tiering） |
+| L4 实时引擎 | `src/engine/` 双通道调度、FlightWindow、Recompute 抢占、PD 协调与 SHM 控制面 |
+| L5 服务与集群 | `src/{net,protocol,frontends,router,serve,router_service}/` 异步网络与多路复用、OpenAI/Anthropic 协议、纯文本前端、联合代价路由与服务编排 |
 
-`include/ninfer/` 存放公开头文件，`src/{core,text,frontends}/` 提供基础、文本和前端模块。`apps/` 存放程序入口，`tests/` 和 `bench/` 分别存放测试与基准，`tools/`、`eval/` 和 `dashboard/` 存放工具、评测和监控界面。
+`include/ninfer/` 存放对外公开头文件（零第三方依赖泄露），`src/{core,text}/` 提供基础与文本模块，`apps/` 提供 `ninfer-serve` 与纯 CPU `ninfer-router` 可执行入口，`tests/` 存放纯 CPU 确定性单测与端到端仿真测试。
 
-## CPU 构建
+## CPU 构建与测试
 
 需要 Linux、CMake 3.25+、Ninja、支持 C11 和 C++20 的编译器、pkg-config 以及 hwloc 2.5+ 的开发文件。可选使用 liburing 2.5+ 和 ccache。
 
 ```bash
 cmake --preset cpu-only-debug
 cmake --build --preset cpu-only-debug
-ctest --preset cpu-only-debug
+ctest --preset cpu-only-debug --output-on-failure
 ```
 
-构建输出位于 `build/cpu-only-debug/`。另有 `cpu-only-release` 和 `cpu-only-asan` 预设。CTest 已注册纯 CPU 单元测试套件 `unit_cpu`，覆盖 `ninfer_base`、`ninfer_io`、`ninfer_text`、`ninfer_jinja`、`ninfer_grammar` 和 `ninfer_context`。推理和路由程序尚未接入构建。
+构建输出位于 `build/cpu-only-debug/`，包含 `apps/ninfer-serve`、`apps/ninfer-router` 及测试套件 `unit_cpu`。另有 `cpu-only-release` 与 `cpu-only-asan` 预设。`unit_cpu` 覆盖基础设施、文本/模板/约束解码、多态上下文存储、6 轴拓扑与分片、确定性 L4 引擎与 SHM 控制总线、异步 HTTP/1.1 与 12B Mux、OpenAI/Anthropic 协议、纯 CPU 文本前端、联合代价路由器及本地环回 PD 分离与故障注入端到端测试。
 
 项目采用 [Apache License 2.0](LICENSE)。

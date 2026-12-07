@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -40,6 +41,7 @@ void write_all(int fd, std::string_view s) {
     std::size_t off = 0;
     while (off < s.size()) {
         const ssize_t n = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
         REQUIRE(n > 0);
         off += static_cast<std::size_t>(n);
     }
@@ -50,6 +52,7 @@ std::string read_until_eof(int fd) {
     char buf[4096];
     for (;;) {
         const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         out.append(buf, static_cast<std::size_t>(n));
     }

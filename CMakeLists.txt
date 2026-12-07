@@ -9,6 +9,7 @@ include(cmake/NinferTargetTraits.cmake)
 include(cmake/Dependencies.cmake)
 
 add_subdirectory(src)
+add_subdirectory(apps)
 
 if(NINFER_BUILD_TESTS)
   enable_testing()

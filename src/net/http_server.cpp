@@ -700,9 +700,10 @@ private:
         if (server_->config.write_timeout_ms > 0) {
             write_timer_.expires_after(std::chrono::milliseconds(server_->config.write_timeout_ms));
             auto self = shared_from_this();
-            write_timer_.async_wait([self](const asio::error_code& ec) {
-                if (!ec && !self->closed_ && self->writing_) { self->close_now(true); }
-            });
+            write_timer_.async_wait(
+                asio::bind_executor(strand_, [self](const asio::error_code& ec) {
+                    if (!ec && !self->closed_ && self->writing_) { self->close_now(true); }
+                }));
         }
 
         const std::size_t batch = std::min<std::size_t>(write_queue_.size(), 32);

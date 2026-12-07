@@ -1,0 +1,672 @@
+#include "ninfer/frontend/frontend.h"
+#include "ninfer/json/json.h"
+#include "ninfer/serve/router_server.h"
+#include "ninfer/serve/server.h"
+
+#include <arpa/inet.h>
+#include <doctest.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cerrno>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using namespace ninfer;
+
+// Deterministic scripted CPU backend that emits chosen UTF-8 text tokens one step at a time,
+// with optional per-step delay (for mid-stream cancel & 504 timeout fault injection).
+class ScriptedCpuBackend final : public model::ExecutionBackend {
+public:
+    explicit ScriptedCpuBackend(std::string scripted_output, std::uint32_t step_delay_ms = 0,
+                                bool stall_forever = false)
+        : output_(std::move(scripted_output)),
+          step_delay_ms_(step_delay_ms),
+          stall_forever_(stall_forever) {}
+
+    void set_stall(bool v) noexcept { stall_forever_.store(v, std::memory_order_release); }
+
+    void submit_envelope(const model::CollectiveEnvelope& env) override {
+        std::lock_guard lk(mu_);
+        pending_.push_back(env);
+    }
+
+    std::vector<model::StepOutcome> poll_outcomes(std::uint64_t now_ns) override {
+        if (stall_forever_.load(std::memory_order_acquire)) return {};
+        if (step_delay_ms_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(step_delay_ms_));
+        }
+        std::vector<model::CollectiveEnvelope> batch;
+        {
+            std::lock_guard lk(mu_);
+            batch.swap(pending_);
+        }
+        std::vector<model::StepOutcome> out;
+        for (const auto& env : batch) {
+            for (const auto& cmd : env.replica_commands) {
+                model::StepOutcome so;
+                so.step_id                        = cmd.step_id;
+                so.flight_slot                    = cmd.flight_slot;
+                so.replica_id                     = cmd.replica_id;
+                so.completed_ns                   = now_ns;
+                so.completed_epochs.compute_epoch = cmd.step_id;
+                if (cmd.mode == model::StepMode::Decode) {
+                    for (const auto& w : cmd.work) {
+                        model::SequenceStepOutput o;
+                        o.request_id     = w.request_id;
+                        o.seq_id         = w.seq_id;
+                        std::size_t& pos = cursors_[w.request_id];
+                        if (pos < output_.size()) {
+                            o.generated_tokens.push_back(
+                                static_cast<TokenId>(static_cast<unsigned char>(output_[pos++])));
+                        } else {
+                            o.generated_tokens.push_back(256); // EOS
+                            o.hit_eos = true;
+                        }
+                        so.outputs.push_back(std::move(o));
+                    }
+                }
+                out.push_back(std::move(so));
+            }
+        }
+        return out;
+    }
+
+private:
+    std::string output_;
+    std::uint32_t step_delay_ms_ = 0;
+    std::atomic<bool> stall_forever_{false};
+    std::mutex mu_;
+    std::vector<model::CollectiveEnvelope> pending_;
+    std::unordered_map<model::RequestId, std::size_t> cursors_;
+};
+
+serve::ServingConfig make_serve_cfg(const std::string& id, std::uint64_t num_id,
+                                    engine::ServingRole role,
+                                    const std::string& model_id = "qwen3-test") {
+    serve::ServingConfig cfg;
+    cfg.instance_id             = id;
+    cfg.numeric_instance_id     = num_id;
+    cfg.incarnation_epoch       = 1;
+    cfg.model_id                = model_id;
+    cfg.frontend_threads        = 2;
+    cfg.http.bind_host          = "127.0.0.1";
+    cfg.http.port               = 0;
+    cfg.http.io_threads         = 1;
+    cfg.engine.initial_role     = role;
+    cfg.engine.topology         = model::build_topology({});
+    cfg.engine.model_spec.vocab_size    = 257;
+    cfg.engine.model_spec.eos_token_ids = {256};
+
+    context::ContextSchema raw;
+    raw.streams = {{"kv", context::StreamKind::PagedHistory, context::Residency::MustResident,
+                    context::Persistence::DurableCheckpoint, 16, 1, 65536, 256}};
+    cfg.engine.model_spec.context_schema         = context::compile_schema(raw);
+    cfg.engine.context_config.device_arena_bytes = 32ULL * 1024 * 1024;
+    return cfg;
+}
+
+int connect_tcp(std::uint16_t port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    timeval tv{};
+    tv.tv_sec  = 8;
+    tv.tv_usec = 0;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in addr{};
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = htons(port);
+    addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
+    errno  = 0;
+    int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (rc < 0 && (errno == EINTR || errno == EINPROGRESS)) {
+        pollfd pfd{};
+        pfd.fd     = fd;
+        pfd.events = POLLOUT;
+        int prc    = 0;
+        do {
+            prc = ::poll(&pfd, 1, 8000);
+        } while (prc < 0 && errno == EINTR);
+        REQUIRE(prc == 1);
+        int so_err     = 0;
+        socklen_t slen = sizeof(so_err);
+        REQUIRE(::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0);
+        rc = (so_err == 0) ? 0 : -1;
+    }
+    REQUIRE(rc == 0);
+    return fd;
+}
+
+void write_all(int fd, std::string_view data) {
+    std::size_t off = 0;
+    while (off < data.size()) {
+        const ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        REQUIRE(n > 0);
+        off += static_cast<std::size_t>(n);
+    }
+}
+
+struct RawHttpResp {
+    int status = 0;
+    int last_errno = 0;
+    std::size_t raw_bytes = 0;
+    std::string headers;
+    std::string body;
+};
+
+// Decodes chunked body if Transfer-Encoding: chunked is present.
+std::string decode_chunked_if_needed(const std::string& hdrs, const std::string& raw) {
+    if (hdrs.find("Transfer-Encoding: chunked") == std::string::npos &&
+        hdrs.find("transfer-encoding: chunked") == std::string::npos) {
+        return raw;
+    }
+    std::string out;
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+        const std::size_t crlf = raw.find("\r\n", pos);
+        if (crlf == std::string::npos) break;
+        const std::string hex = raw.substr(pos, crlf - pos);
+        const std::size_t len = std::stoull(hex, nullptr, 16);
+        pos                   = crlf + 2;
+        if (len == 0) break;
+        if (pos + len <= raw.size()) out.append(raw, pos, len);
+        pos += len + 2;
+    }
+    return out;
+}
+
+RawHttpResp http_call(std::uint16_t port, std::string_view method, std::string_view path,
+                      std::string_view body = {}, std::string_view extra_headers = {}) {
+    const int fd = connect_tcp(port);
+    std::string req;
+    req.append(method).append(" ").append(path).append(" HTTP/1.1\r\n");
+    req.append("Host: 127.0.0.1\r\n");
+    req.append("Connection: close\r\n");
+    if (!extra_headers.empty()) req.append(extra_headers);
+    if (!body.empty()) {
+        req.append("Content-Type: application/json\r\n");
+        req.append("Content-Length: ").append(std::to_string(body.size())).append("\r\n");
+    }
+    req.append("\r\n");
+    req.append(body);
+    write_all(fd, req);
+
+    std::string resp;
+    char buf[4096];
+    int last_err = 0;
+    for (;;) {
+        errno = 0;
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0) { if (errno == EINTR) continue; last_err = errno; break; }
+        if (n == 0) break;
+        resp.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+
+    RawHttpResp out;
+    out.last_errno = last_err;
+    out.raw_bytes  = resp.size();
+    const std::size_t sep = resp.find("\r\n\r\n");
+    if (sep == std::string::npos) return out;
+    out.headers = resp.substr(0, sep);
+    const std::size_t sp1 = out.headers.find(' ');
+    if (sp1 != std::string::npos) {
+        out.status = std::atoi(out.headers.c_str() + sp1 + 1);
+    }
+    out.body = decode_chunked_if_needed(out.headers, resp.substr(sep + 4));
+    return out;
+}
+
+template <typename Pred>
+bool wait_until(Pred&& pred, std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return pred();
+}
+
+
+struct SseChatAccum {
+    std::string reasoning;
+    std::string content;
+    bool saw_done      = false;
+    std::size_t chunks = 0;
+};
+
+SseChatAccum parse_openai_chat_sse(const std::string& body) {
+    SseChatAccum acc;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        std::size_t nl = body.find('\n', pos);
+        if (nl == std::string::npos) nl = body.size();
+        std::string line = body.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        pos = nl + 1;
+        if (!line.starts_with("data: ")) continue;
+        const std::string payload = line.substr(6);
+        if (payload == "[DONE]") {
+            acc.saw_done = true;
+            continue;
+        }
+        const auto doc     = json::Doc::parse(payload);
+        const auto choices = doc.root().find("choices");
+        if (!choices.valid() || choices.size() == 0) continue;
+        const auto delta = choices.at(0).find("delta");
+        if (const auto rc = delta.find("reasoning_content").try_string()) acc.reasoning.append(*rc);
+        if (const auto cc = delta.find("content").try_string()) acc.content.append(*cc);
+        ++acc.chunks;
+    }
+    return acc;
+}
+
+} // namespace
+
+TEST_CASE("E2E: ninfer-serve direct 0-hop OpenAI Chat/Responses, Anthropic Messages, Metrics, Refit") {
+    ScriptedCpuBackend backend("<think>step1</think>\nHello from ninfer!");
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id = "qwen3-test";
+    auto fe       = frontend::make_qwen_text_frontend(fcfg);
+
+    serve::ServingRuntime server(
+        make_serve_cfg("serve-direct", 1, engine::ServingRole::Unified), backend, std::move(fe));
+    server.start();
+    const std::uint16_t port = server.port();
+    REQUIRE(port > 0);
+    REQUIRE(server.ready());
+
+    // 1. Health / Ready / Models
+    CHECK(http_call(port, "GET", "/health").status == 200);
+    CHECK(http_call(port, "GET", "/ready").status == 200);
+    const auto models_r = http_call(port, "GET", "/v1/models");
+    CHECK(models_r.status == 200);
+    CHECK(models_r.body.find("qwen3-test") != std::string::npos);
+
+    // 2. OpenAI Chat non-streaming (reasoning + content split by QwenTextFrontend!)
+    const std::string trace_hdr = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n";
+    const auto chat_r = http_call(
+        port, "POST", "/v1/chat/completions",
+        R"({"model":"qwen3-test","messages":[{"role":"user","content":"Hi"}],"max_tokens":64})",
+        trace_hdr);
+    REQUIRE(chat_r.status == 200);
+    CHECK(chat_r.headers.find("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") !=
+          std::string::npos);
+    const auto chat_doc = json::Doc::parse(chat_r.body);
+    const auto msg      = chat_doc.root().find("choices").at(0).find("message");
+    CHECK(msg.find("reasoning_content").as_string() == "step1");
+    CHECK(msg.find("content").as_string() == "Hello from ninfer!");
+
+    // 3. OpenAI Chat streaming SSE
+    const auto sse_r = http_call(
+        port, "POST", "/v1/chat/completions",
+        R"({"model":"qwen3-test","stream":true,"messages":[{"role":"user","content":"Hi"}],"max_tokens":64})");
+    REQUIRE(sse_r.status == 200);
+    INFO("sse_headers=", sse_r.headers);
+    INFO("sse_body=", sse_r.body);
+    const auto sse_acc = parse_openai_chat_sse(sse_r.body);
+    CHECK(sse_acc.reasoning == "step1");
+    CHECK(sse_acc.content == "Hello from ninfer!");
+    CHECK(sse_acc.saw_done);
+    CHECK(sse_acc.chunks >= 10);
+
+    // 4. OpenAI Responses POST + previous_response_id chaining + GET + DELETE
+    const auto resp1 = http_call(
+        port, "POST", "/v1/responses",
+        R"({"model":"qwen3-test","input":"Turn one","store":true,"max_output_tokens":64})");
+    REQUIRE(resp1.status == 200);
+    const std::string rid1 = std::string(json::Doc::parse(resp1.body).root().find("id").as_string());
+    REQUIRE(!rid1.empty());
+
+    const auto get_r = http_call(port, "GET", "/v1/responses/" + rid1);
+    CHECK(get_r.status == 200);
+    CHECK(get_r.body.find("Hello from ninfer!") != std::string::npos);
+
+    const auto resp2 = http_call(
+        port, "POST", "/v1/responses",
+        std::string(R"({"model":"qwen3-test","previous_response_id":")") + rid1 +
+            R"(","input":"Turn two","max_output_tokens":64})");
+    INFO("resp2 errno=", resp2.last_errno, " raw_bytes=", resp2.raw_bytes, " hdrs=", resp2.headers);
+    CHECK(resp2.status == 200);
+
+    CHECK(http_call(port, "DELETE", "/v1/responses/" + rid1).status == 200);
+    CHECK(http_call(port, "GET", "/v1/responses/" + rid1).status == 404);
+
+    // 5. Anthropic Messages (streaming + non-streaming)
+    const auto anth_r = http_call(
+        port, "POST", "/v1/messages",
+        R"({"model":"qwen3-test","max_tokens":64,"messages":[{"role":"user","content":"Ping"}]})");
+    REQUIRE(anth_r.status == 200);
+    CHECK(anth_r.body.find("Hello from ninfer!") != std::string::npos);
+
+    const auto anth_sse = http_call(
+        port, "POST", "/v1/messages",
+        R"({"model":"qwen3-test","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"Ping"}]})");
+    REQUIRE(anth_sse.status == 200);
+    INFO("anth_headers=", anth_sse.headers);
+    INFO("anth_body=", anth_sse.body);
+    CHECK(anth_sse.body.find("event: message_start") != std::string::npos);
+    CHECK(anth_sse.body.find("event: message_stop") != std::string::npos);
+
+    // 6. Prometheus /metrics + online /admin/refit
+    const auto metrics_r = http_call(port, "GET", "/metrics");
+    CHECK(metrics_r.status == 200);
+    CHECK(metrics_r.body.find("ninfer_requests_total") != std::string::npos);
+
+    const std::uint64_t epoch_before = server.engine_stats().weight_epoch;
+    CHECK(http_call(port, "POST", "/admin/refit", R"({"epoch":7})").status == 200);
+    CHECK(wait_until([&]() { return server.engine_stats().weight_epoch == 7; }));
+    CHECK(server.engine_stats().weight_epoch > epoch_before);
+
+    server.begin_drain();
+    CHECK(http_call(port, "GET", "/ready").status == 503);
+    CHECK(server.wait_drained(std::chrono::seconds(2)));
+    server.stop();
+}
+
+TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport Decode -> SSE) & DirectUnified") {
+    ScriptedCpuBackend prefill_backend("X");
+    ScriptedCpuBackend decode_backend("PD-disagg-answer!");
+
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id = "qwen3-pd";
+
+    serve::ServingRuntime prefill_worker(
+        make_serve_cfg("prefill-0", 10, engine::ServingRole::PrefillOnly, "qwen3-pd"),
+        prefill_backend, frontend::make_qwen_text_frontend(fcfg));
+    serve::ServingRuntime decode_worker(
+        make_serve_cfg("decode-0", 20, engine::ServingRole::DecodeOnly, "qwen3-pd"),
+        decode_backend, frontend::make_qwen_text_frontend(fcfg));
+    prefill_worker.start();
+    decode_worker.start();
+
+    router_service::RouterServerConfig rcfg;
+    rcfg.model_id                 = "qwen3-pd";
+    rcfg.http.bind_host           = "127.0.0.1";
+    rcfg.http.port                = 0;
+    rcfg.http.io_threads          = 1;
+    rcfg.mux_connections_per_peer = 1;
+    rcfg.upstream_timeout_ms      = 3000;
+
+    router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+    router.start();
+
+    // Not ready before workers register.
+    CHECK(http_call(router.port(), "GET", "/ready").status == 503);
+
+    router::DiscoveredEndpoint ep_p;
+    ep_p.instance_id       = "prefill-0";
+    ep_p.incarnation_epoch = 1;
+    ep_p.host              = "127.0.0.1";
+    ep_p.port              = prefill_worker.port();
+    ep_p.role              = engine::ServingRole::PrefillOnly;
+    ep_p.model_id          = "qwen3-pd";
+    ep_p.locality          = Locality{0, 1, 1};
+
+    router::DiscoveredEndpoint ep_d;
+    ep_d.instance_id       = "decode-0";
+    ep_d.incarnation_epoch = 1;
+    ep_d.host              = "127.0.0.1";
+    ep_d.port              = decode_worker.port();
+    ep_d.role              = engine::ServingRole::DecodeOnly;
+    ep_d.model_id          = "qwen3-pd";
+    ep_d.locality          = Locality{0, 1, 1};
+
+    router::ReplicaTelemetry healthy_tel;
+    healthy_tel.healthy            = true;
+    healthy_tel.device_avail_bytes = 256ULL * 1024 * 1024;
+    healthy_tel.decode_step_ms     = 10.0;
+
+    router.register_worker(ep_p, healthy_tel);
+    router.register_worker(ep_d, healthy_tel);
+    CHECK(http_call(router.port(), "GET", "/ready").status == 200);
+
+    // Give Mux Upgrade handshake a brief moment to complete cleanly.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Send a prompt > 16 tokens so Prefill publishes full Radix blocks & issues a real L3 ExportLease!
+    const std::string tp = "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01";
+    const auto r = http_call(
+        router.port(), "POST", "/v1/chat/completions",
+        R"({"model":"qwen3-pd","stream":true,"messages":[{"role":"user","content":"Please summarize disaggregated prefill and decode KV cache transfer architecture."}],"max_tokens":64})",
+        "traceparent: " + tp + "\r\n");
+    REQUIRE(r.status == 200);
+    CHECK(r.headers.find(tp) != std::string::npos);
+    INFO("pd_headers=", r.headers);
+    INFO("pd_body=", r.body);
+    const auto pd_sse = parse_openai_chat_sse(r.body);
+    CHECK(pd_sse.content == "PD-disagg-answer!");
+    CHECK(pd_sse.saw_done);
+    CHECK(pd_sse.chunks >= 10);
+
+    // Verify W3C traceparent reached BOTH Prefill and Decode workers, AND Prefill export lease was
+    // issued and subsequently released after Decode sent TAG_IMPORTED!
+    CHECK(prefill_worker.last_mux_traceparent() == tp);
+    CHECK(decode_worker.last_mux_traceparent() == tp);
+    CHECK(wait_until([&]() {
+        const auto st = prefill_worker.pd_stats();
+        return prefill_worker.export_leases_released() >= 1 && st.active_export_leases == 0;
+    }));
+    CHECK(decode_worker.pd_stats().imports_completed >= 1);
+
+    // Active-Standby HA toggle
+    CHECK(http_call(router.port(), "POST", "/admin/demote").status == 200);
+    CHECK(http_call(router.port(), "GET", "/ready").status == 503);
+    CHECK(http_call(router.port(), "POST", "/admin/promote").status == 200);
+    CHECK(http_call(router.port(), "GET", "/ready").status == 200);
+
+    // Add a low-ITL Unified worker so short request takes DirectUnified bypass!
+    ScriptedCpuBackend unified_backend("Unified-fast-path!");
+    serve::ServingRuntime unified_worker(
+        make_serve_cfg("unified-0", 30, engine::ServingRole::Unified, "qwen3-pd"),
+        unified_backend, frontend::make_qwen_text_frontend(fcfg));
+    unified_worker.start();
+
+    router::DiscoveredEndpoint ep_u;
+    ep_u.instance_id = "unified-0";
+    ep_u.host        = "127.0.0.1";
+    ep_u.port        = unified_worker.port();
+    ep_u.role        = engine::ServingRole::Unified;
+    ep_u.model_id    = "qwen3-pd";
+    router.register_worker(ep_u, healthy_tel);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    const auto ur = http_call(
+        router.port(), "POST", "/v1/chat/completions",
+        R"({"model":"qwen3-pd","messages":[{"role":"user","content":"Hi"}],"max_tokens":32})");
+    REQUIRE(ur.status == 200);
+    CHECK(ur.body.find("Unified-fast-path!") != std::string::npos);
+
+    router.stop();
+    unified_worker.stop();
+    decode_worker.stop();
+    prefill_worker.stop();
+}
+
+TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), Worker Crash (502 + DisconnectPeer), Upstream Timeout (504)") {
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id = "qwen3-fault";
+
+    // Subtest A: Mid-stream client cancel sends TAG_CANCEL without tearing down Mux TCP connection.
+    {
+        ScriptedCpuBackend slow_decode(std::string(40, 'A'), /*step_delay_ms=*/8);
+        serve::ServingRuntime worker(
+            make_serve_cfg("u-cancel", 40, engine::ServingRole::Unified, "qwen3-fault"),
+            slow_decode, frontend::make_qwen_text_frontend(fcfg));
+        worker.start();
+
+        router_service::RouterServerConfig rcfg;
+        rcfg.model_id                 = "qwen3-fault";
+        rcfg.http.bind_host           = "127.0.0.1";
+        rcfg.http.port                = 0;
+        rcfg.http.io_threads          = 1;
+        rcfg.mux_connections_per_peer = 1;
+        rcfg.upstream_timeout_ms      = 3000;
+
+        router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+        router.start();
+
+        router::DiscoveredEndpoint ep;
+        ep.instance_id = "u-cancel";
+        ep.host        = "127.0.0.1";
+        ep.port        = worker.port();
+        ep.role        = engine::ServingRole::Unified;
+        ep.model_id    = "qwen3-fault";
+        router::ReplicaTelemetry tel;
+        tel.healthy            = true;
+        tel.device_avail_bytes = 256ULL * 1024 * 1024;
+        tel.decode_step_ms     = 5.0;
+        router.register_worker(ep, tel);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // Open streaming request and abruptly close socket after first chunk.
+        const int fd          = connect_tcp(router.port());
+        const std::string bdy = R"({"model":"qwen3-fault","stream":true,"messages":[{"role":"user","content":"Cancel me"}],"max_tokens":40})";
+        std::string req       = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                          std::to_string(bdy.size()) + "\r\n\r\n" + bdy;
+        write_all(fd, req);
+        char first_buf[256];
+        ssize_t got = 0;
+        do {
+            got = ::recv(fd, first_buf, sizeof(first_buf), 0);
+        } while (got < 0 && errno == EINTR);
+        CHECK(got > 0);
+        ::close(fd); // Abrupt client disconnect!
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+        // Immediately send another request over the SAME Mux session — must succeed with 200!
+        const auto next_r = http_call(
+            router.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen3-fault","messages":[{"role":"user","content":"Still alive?"}],"max_tokens":3})");
+        CHECK(next_r.status == 200);
+        CHECK(next_r.body.find("AAA") != std::string::npos);
+
+        router.stop();
+        worker.stop();
+    }
+
+    // Subtest B: Worker crash -> 502 Bad Gateway + DisconnectPeer broadcast to surviving worker!
+    {
+        ScriptedCpuBackend stalled_prefill("P", 0, /*stall_forever=*/true);
+        ScriptedCpuBackend decode_be("D");
+
+        auto prefill_worker = std::make_unique<serve::ServingRuntime>(
+            make_serve_cfg("p-crash", 50, engine::ServingRole::PrefillOnly, "qwen3-fault"),
+            stalled_prefill, frontend::make_qwen_text_frontend(fcfg));
+        serve::ServingRuntime decode_worker(
+            make_serve_cfg("d-survive", 51, engine::ServingRole::DecodeOnly, "qwen3-fault"),
+            decode_be, frontend::make_qwen_text_frontend(fcfg));
+        prefill_worker->start();
+        decode_worker.start();
+
+        router_service::RouterServerConfig rcfg;
+        rcfg.model_id                 = "qwen3-fault";
+        rcfg.http.bind_host           = "127.0.0.1";
+        rcfg.http.port                = 0;
+        rcfg.http.io_threads          = 1;
+        rcfg.mux_connections_per_peer = 1;
+        rcfg.upstream_timeout_ms      = 3000;
+
+        router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+        router.start();
+
+        router::ReplicaTelemetry tel;
+        tel.healthy            = true;
+        tel.device_avail_bytes = 256ULL * 1024 * 1024;
+        tel.decode_step_ms     = 5.0;
+
+        router::DiscoveredEndpoint ep_p;
+        ep_p.instance_id       = "p-crash";
+        ep_p.incarnation_epoch = 3;
+        ep_p.host              = "127.0.0.1";
+        ep_p.port              = prefill_worker->port();
+        ep_p.role              = engine::ServingRole::PrefillOnly;
+        ep_p.model_id          = "qwen3-fault";
+
+        router::DiscoveredEndpoint ep_d;
+        ep_d.instance_id       = "d-survive";
+        ep_d.incarnation_epoch = 1;
+        ep_d.host              = "127.0.0.1";
+        ep_d.port              = decode_worker.port();
+        ep_d.role              = engine::ServingRole::DecodeOnly;
+        ep_d.model_id          = "qwen3-fault";
+
+        router.register_worker(ep_p, tel);
+        router.register_worker(ep_d, tel);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // Kill Prefill worker mid-flight while request is waiting on it.
+        RawHttpResp crash_resp;
+        std::thread client_thr([&]() {
+            crash_resp = http_call(
+                router.port(), "POST", "/v1/chat/completions",
+                R"({"model":"qwen3-fault","messages":[{"role":"user","content":"Crash prefill mid-flight"}],"max_tokens":8})");
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        prefill_worker->stop();
+        prefill_worker.reset();
+        client_thr.join();
+
+        CHECK(crash_resp.status == 502);
+        CHECK(wait_until([&]() { return decode_worker.disconnect_notifications_received() >= 1; }));
+        CHECK(!router.replica_router().slot_of("p-crash").has_value());
+
+        router.stop();
+        decode_worker.stop();
+    }
+
+    // Subtest C: Stalled upstream worker exceeds upstream_timeout_ms -> 504 Gateway Timeout (distinct from 502).
+    {
+        ScriptedCpuBackend stalled_backend("Never", 0, /*stall_forever=*/true);
+        serve::ServingRuntime worker(
+            make_serve_cfg("u-timeout", 60, engine::ServingRole::Unified, "qwen3-fault"),
+            stalled_backend, frontend::make_qwen_text_frontend(fcfg));
+        worker.start();
+
+        router_service::RouterServerConfig rcfg;
+        rcfg.model_id                 = "qwen3-fault";
+        rcfg.http.bind_host           = "127.0.0.1";
+        rcfg.http.port                = 0;
+        rcfg.http.io_threads          = 1;
+        rcfg.mux_connections_per_peer = 1;
+        rcfg.upstream_timeout_ms      = 150;
+
+        router_service::RouterRuntime router(rcfg, frontend::make_qwen_text_frontend(fcfg));
+        router.start();
+
+        router::DiscoveredEndpoint ep;
+        ep.instance_id = "u-timeout";
+        ep.host        = "127.0.0.1";
+        ep.port        = worker.port();
+        ep.role        = engine::ServingRole::Unified;
+        ep.model_id    = "qwen3-fault";
+        router::ReplicaTelemetry tel;
+        tel.healthy            = true;
+        tel.device_avail_bytes = 256ULL * 1024 * 1024;
+        tel.decode_step_ms     = 5.0;
+        router.register_worker(ep, tel);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        const auto to_r = http_call(
+            router.port(), "POST", "/v1/chat/completions",
+            R"({"model":"qwen3-fault","messages":[{"role":"user","content":"Timeout test"}],"max_tokens":8})");
+        CHECK(to_r.status == 504);
+
+        router.stop();
+        worker.stop();
+    }
+}

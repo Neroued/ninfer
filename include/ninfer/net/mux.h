@@ -22,6 +22,7 @@ enum class MuxTag : std::uint8_t {
     TelemetryDelta      = 4,
     DrainNotice         = 5,
     DisconnectPeer      = 6,
+    ReleaseLease        = 7,
     PrefillRequest      = 16,
     PrefillManifest     = 17,
     DecodeImportRequest = 18,
@@ -138,7 +139,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 // Thin adapter wiring Step 3's cross-node HierarchicalControlBus over 12B MuxSession frames.

@@ -1,0 +1,61 @@
+#pragma once
+
+#include "ninfer/engine/background.h"
+#include "ninfer/engine/engine.h"
+#include "ninfer/frontend/frontend.h"
+#include "ninfer/net/http.h"
+#include "ninfer/protocol/types.h"
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace ninfer::serve {
+
+struct ServingConfig {
+    std::string instance_id               = "serve-0";
+    std::uint64_t numeric_instance_id     = 1;
+    std::uint64_t incarnation_epoch       = 1;
+    std::string model_id                  = "default-model";
+    std::uint32_t frontend_threads        = 2;
+    std::size_t frontend_queue_capacity   = 1024;
+    std::uint32_t stream_write_timeout_ms = 10000;
+    net::HttpServerConfig http{};
+    engine::EngineConfig engine{};
+};
+
+// Complete single-binary inference server (ninfer-serve):
+// - Serves OpenAI Chat/Completions/Responses & Anthropic Messages directly over L4 EngineCore (0-hop).
+// - Simultaneously accepts same-port Upgrade: ninfer-mux connections from ninfer-router for
+//   PrefillOnly, DecodeOnly (strict AfterImport), and Unified cluster worker roles.
+class ServingRuntime {
+public:
+    ServingRuntime(ServingConfig config, model::ExecutionBackend& backend,
+                   std::unique_ptr<frontend::TextFrontend> frontend,
+                   text::GrammarCompiler* grammar_compiler = nullptr,
+                   engine::TransferSubmitter* transfer     = nullptr);
+    ~ServingRuntime();
+
+    ServingRuntime(const ServingRuntime&)            = delete;
+    ServingRuntime& operator=(const ServingRuntime&) = delete;
+
+    void start();
+    void begin_drain();
+    bool wait_drained(std::chrono::milliseconds timeout);
+    void stop();
+
+    [[nodiscard]] std::uint16_t port() const noexcept;
+    [[nodiscard]] bool ready() const noexcept;
+    [[nodiscard]] std::uint64_t disconnect_notifications_received() const noexcept;
+    [[nodiscard]] std::uint64_t export_leases_released() const noexcept;
+    [[nodiscard]] std::string last_mux_traceparent() const;
+    [[nodiscard]] engine::PdStats pd_stats() const noexcept;
+    [[nodiscard]] engine::EngineStats engine_stats() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ninfer::serve

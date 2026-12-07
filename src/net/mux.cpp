@@ -546,7 +546,7 @@ struct MuxPool::Impl {
 
 MuxPool::MuxPool(MuxClient& client, std::string host, std::uint16_t port,
                  std::uint32_t connection_count, MuxSessionConfig cfg, std::string path)
-    : impl_(std::make_unique<Impl>(client, std::move(host), port, connection_count, cfg,
+    : impl_(std::make_shared<Impl>(client, std::move(host), port, connection_count, cfg,
                                    std::move(path))) {}
 
 MuxPool::~MuxPool() { close_all(); }
@@ -561,16 +561,23 @@ void MuxPool::start(MuxSession::FrameCallback on_frame, MuxSession::ClosedCallba
 
     for (std::uint32_t i = 0; i < impl_->count; ++i) {
         auto sess = impl_->client.connect(impl_->host, impl_->port, impl_->path, impl_->cfg);
-        sess->set_callbacks(on_frame, [this](std::string reason) {
-            if (alive_sessions() == 0 &&
-                !impl_->all_closed_notified.exchange(true, std::memory_order_acq_rel)) {
-                MuxSession::ClosedCallback cb;
-                {
-                    std::lock_guard lk(impl_->mu);
-                    cb = impl_->on_all_closed;
+        std::weak_ptr<Impl> weak_impl = impl_;
+        sess->set_callbacks(on_frame, [weak_impl](std::string reason) {
+            auto imp = weak_impl.lock();
+            if (!imp) return;
+            std::size_t alive = 0;
+            MuxSession::ClosedCallback cb;
+            {
+                std::lock_guard lk(imp->mu);
+                for (const auto& s : imp->sessions) {
+                    if (s && s->alive()) ++alive;
                 }
-                if (cb) cb(std::move(reason));
+                if (alive == 0 &&
+                    !imp->all_closed_notified.exchange(true, std::memory_order_acq_rel)) {
+                    cb = imp->on_all_closed;
+                }
             }
+            if (cb) cb(std::move(reason));
         });
         created.push_back(std::move(sess));
     }
@@ -605,9 +612,12 @@ std::size_t MuxPool::alive_sessions() const noexcept {
 }
 
 void MuxPool::close_all() {
+    if (!impl_) return;
+    impl_->all_closed_notified.store(true, std::memory_order_release);
     std::vector<std::shared_ptr<MuxSession>> to_close;
     {
         std::lock_guard lk(impl_->mu);
+        impl_->on_all_closed = nullptr;
         to_close.swap(impl_->sessions);
     }
     for (auto& s : to_close) {

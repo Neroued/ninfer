@@ -1,0 +1,221 @@
+#pragma once
+
+#include "ninfer/context/types.h"
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/core/transfer.h"
+#include "ninfer/model/contract.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace ninfer {
+
+// Device-visible descriptor for one batched PageOffset256 page-table update.
+struct DevicePageScatterEntry {
+    std::uint32_t* page_table_base = nullptr;
+    std::uint32_t flat_index       = 0;
+    std::uint32_t raw_offset       = context::PageOffset256::kInvalidRaw;
+};
+
+// Resolved GPU device pointers for one sequence's StateImage read/write pair.
+struct ResolvedStateBinding {
+    context::SequenceId seq_id   = context::kInvalidId;
+    context::TableRow table_row  = context::kInvalidIndex;
+    const std::byte* src_ptr     = nullptr;
+    std::byte* dst_ptr           = nullptr;
+    std::size_t state_bytes      = 0;
+    bool zero_init_src           = false;
+};
+
+struct ContextPatchStats {
+    std::uint64_t patches_applied    = 0;
+    std::uint64_t relocate_ops       = 0;
+    std::uint64_t promote_ops        = 0;
+    std::uint64_t device_page_writes = 0;
+    std::uint64_t host_page_writes   = 0;
+    std::uint64_t clear_state_ops    = 0;
+    std::uint64_t copy_state_ops     = 0;
+};
+
+// Initializes all DeviceResident page tables in FixedAuxPool to PageOffset256::kInvalidRaw
+// (0xFFFFFFFFu) via a GPU fill kernel (no cudaMemsetAsync) and all HostDirect page tables to
+// kInvalidByteOffset.
+void initialize_fixed_aux_page_tables(FixedAuxPool& aux_pool, ExecutionView stream);
+
+// Launches a graph-safe GPU zero kernel (never cudaMemsetAsync, avoiding Blackwell switchable
+// memset faults).
+void zero_device_bytes_kernel_async(MemorySpan destination, ExecutionView stream);
+
+// Applies one rank's ContextStepPatch asynchronously on compute_stream with zero host sync.
+// Maintains independent per-flight_slot pinned & device scatter staging buffers so Overlap=1
+// and P+2 multi-flight steps never trample each other.
+class ContextPatchApplier {
+public:
+    ContextPatchApplier(const DeviceContext& device_ctx, std::uint32_t max_flight_slots = 4,
+                        std::size_t scatter_capacity_per_slot = 8192,
+                        std::size_t relocate_batch_capacity   = 512);
+    ~ContextPatchApplier();
+
+    ContextPatchApplier(const ContextPatchApplier&)            = delete;
+    ContextPatchApplier& operator=(const ContextPatchApplier&) = delete;
+
+    // Executes in strict causal order on compute_stream:
+    //   1. RecordOp::RelocatePage D2D via CopyBatch
+    //   2. device_page_writes batched H2D + scatter_page_table_kernel
+    //   3. host_page_writes CPU updates on HostPageTable
+    //   4. RecordOp::ClearState (zero kernel) / CopyState (async D2D) + StateBinding resolution
+    void apply(const context::ContextStepPatch& patch, std::uint32_t flight_slot,
+               ExecutionView compute_stream, const ArenaBacking& device_arena,
+               const ArenaBacking* host_arena, FixedAuxPool& aux_pool,
+               std::size_t state_image_bytes,
+               std::vector<ResolvedStateBinding>& out_state_bindings);
+
+    [[nodiscard]] const ContextPatchStats& stats() const noexcept { return stats_; }
+
+private:
+    struct FlightStaging {
+        PinnedHostBuffer host_scatter;
+        DeviceBuffer device_scatter;
+        CopyBatch relocate_batch;
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> batch_ranges;
+        std::size_t scatter_capacity = 0;
+
+        FlightStaging(std::int32_t device_id, std::size_t scatter_cap, std::size_t relocate_cap);
+    };
+
+    std::int32_t device_id_ = 0;
+    std::vector<FlightStaging> slots_;
+    std::unordered_map<std::uint64_t, std::size_t> dedup_index_;
+    ContextPatchStats stats_{};
+};
+
+// Context handed to a concrete GPU model step executor inside GpuExecutionBackend::submit_envelope.
+struct GpuStepContext {
+    const model::StepCommand& command;
+    std::uint32_t flight_slot = 0;
+    ExecutionView compute_stream;
+    const ArenaBacking& device_arena;
+    const ArenaBacking* host_arena = nullptr;
+    FixedAuxPool& aux_pool;
+    WorkspaceArena& workspace;
+    std::span<const ResolvedStateBinding> state_bindings;
+    MemorySpan output_staging;
+    // Executor may record tokens_event early once output_staging D2H completes before post-step work.
+    CompletionEvent* tokens_event = nullptr;
+};
+
+// Narrow GPU model execution plugin driven by GpuExecutionBackend.
+class GpuStepExecutor {
+public:
+    virtual ~GpuStepExecutor() = default;
+
+    // Submits step GPU work asynchronously on ctx.compute_stream (zero host sync).
+    // Return true if the executor explicitly recorded ctx.tokens_event; return false to have
+    // GpuExecutionBackend record tokens_event immediately after execute_step() returns.
+    virtual bool execute_step(const GpuStepContext& ctx) = 0;
+
+    // Reads sampled outputs from ctx.output_staging after tokens_event is ready.
+    virtual std::vector<model::SequenceStepOutput>
+    decode_outputs(const model::StepCommand& command, ConstMemorySpan output_staging) = 0;
+
+    // Optional hooks for two-phase decisions, weight refit, EPLB table swap, and sequence cleanup.
+    [[nodiscard]] virtual std::optional<model::DecisionNeeded>
+    poll_decision(const model::StepCommand& /*command*/, std::uint64_t /*now_ns*/) {
+        return std::nullopt;
+    }
+    virtual void on_decision_batch(const model::DecisionBatch& /*batch*/,
+                                   ExecutionView /*compute_stream*/) {}
+    virtual void on_refit_weights(std::uint64_t /*new_weight_epoch*/) {}
+    virtual void on_eplb_update(std::uint64_t /*new_eplb_epoch*/,
+                                std::span<const std::vector<std::uint32_t>> /*expert_to_ranks*/) {}
+    virtual void on_release_sequence(std::uint32_t /*replica_id*/, context::SequenceId /*seq_id*/) {}
+};
+
+struct GpuExecutionBackendConfig {
+    std::uint32_t max_flight_slots        = 4;
+    std::size_t output_staging_bytes      = std::size_t{64} * 1024;
+    std::size_t scatter_capacity_per_slot = 8192;
+    std::size_t state_image_bytes         = 0;
+};
+
+struct GpuBackendStats {
+    std::uint64_t envelopes_submitted  = 0;
+    std::uint64_t zero_source_steps    = 0;
+    std::uint64_t token_outcomes_sent  = 0;
+    std::uint64_t retire_outcomes_sent = 0;
+    std::uint64_t refit_calls          = 0;
+    std::uint64_t eplb_updates         = 0;
+    std::uint64_t sequences_released   = 0;
+};
+
+// Concrete Stage I model::ExecutionBackend managing per-flight GPU async lifecycle:
+//   - Non-blocking submit_envelope() applying ContextStepPatch -> GpuStepExecutor -> events
+//   - Non-blocking poll_outcomes() emitting two-stage (tokens_ready, then device_retired)
+//     StepOutcomes with monotonic completed_epochs.compute_epoch
+//   - Two-phase decision hooks, StepMode::Idle/ZeroSource handling, and safe teardown.
+class GpuExecutionBackend final : public model::ExecutionBackend {
+public:
+    GpuExecutionBackend(DeviceContext& device_ctx, const ArenaBacking& device_arena,
+                        const ArenaBacking* host_arena, FixedAuxPool& aux_pool,
+                        WorkspaceArena& workspace, GpuStepExecutor& executor,
+                        GpuExecutionBackendConfig config = {});
+    ~GpuExecutionBackend() override;
+
+    GpuExecutionBackend(const GpuExecutionBackend&)            = delete;
+    GpuExecutionBackend& operator=(const GpuExecutionBackend&) = delete;
+
+    void submit_envelope(const model::CollectiveEnvelope& envelope) override;
+    [[nodiscard]] std::vector<model::DecisionNeeded> poll_decisions(std::uint64_t now_ns) override;
+    void submit_decisions(const model::DecisionBatch& batch) override;
+    [[nodiscard]] std::vector<model::StepOutcome> poll_outcomes(std::uint64_t now_ns) override;
+
+    void on_refit_weights(std::uint64_t new_weight_epoch) override;
+    void on_eplb_update(std::uint64_t new_eplb_epoch,
+                        std::span<const std::vector<std::uint32_t>> expert_to_ranks) override;
+    void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
+
+    [[nodiscard]] const ContextPatchStats& patch_stats() const noexcept {
+        return patch_applier_.stats();
+    }
+    [[nodiscard]] const GpuBackendStats& stats() const noexcept { return stats_; }
+
+private:
+    struct FlightState {
+        CompletionEvent tokens_event;
+        CompletionEvent retire_event;
+        PinnedHostBuffer output_staging;
+        std::vector<ResolvedStateBinding> resolved_states;
+        model::StepCommand command{};
+        std::uint64_t submit_seq = 0;
+        bool active              = false;
+        bool is_empty_step       = false;
+        bool tokens_emitted      = false;
+        bool retired_emitted     = false;
+        bool decision_emitted    = false;
+
+        FlightState(const DeviceContext& ctx, std::size_t output_bytes);
+    };
+
+    DeviceContext& device_ctx_;
+    const ArenaBacking& device_arena_;
+    const ArenaBacking* host_arena_ = nullptr;
+    FixedAuxPool& aux_pool_;
+    WorkspaceArena& workspace_;
+    GpuStepExecutor& executor_;
+    GpuExecutionBackendConfig config_;
+    ContextPatchApplier patch_applier_;
+    std::vector<FlightState> flights_;
+    std::uint64_t next_submit_seq_          = 1;
+    std::uint64_t last_retired_compute_epoch_ = 0;
+    GpuBackendStats stats_{};
+};
+
+} // namespace ninfer

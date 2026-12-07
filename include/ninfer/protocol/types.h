@@ -3,6 +3,7 @@
 #include "ninfer/text/constraint.h"
 #include "ninfer/types.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -48,8 +49,17 @@ struct ToolDefinition {
 
 struct SamplingParams {
     float temperature        = 0.0f;
+    std::int32_t top_k       = 0;
     float top_p              = 1.0f;
+    float min_p              = 0.0f;
+    float presence_penalty   = 0.0f;
+    float frequency_penalty  = 0.0f;
+    float repetition_penalty = 1.0f;
     std::uint32_t max_tokens = 256;
+    std::uint32_t min_tokens = 0;
+    bool ignore_eos          = false;
+    bool return_logprobs     = false;
+    std::uint32_t top_logprobs = 0;
     std::optional<std::int64_t> seed{};
     std::vector<std::string> stop_strings{};
 };
@@ -60,7 +70,7 @@ struct CanonicalRequest {
     std::string request_id;
     bool stream          = false;
     bool include_usage   = false;
-    bool enable_thinking = false;
+    std::optional<bool> enable_thinking{};
     bool store_response  = true;
     std::vector<ChatMessage> messages{};
     std::string raw_prompt;
@@ -89,6 +99,7 @@ struct ToolCallDelta {
 };
 
 struct CanonicalStreamDelta {
+    bool is_first_chunk = false;
     std::string content_delta;
     std::string reasoning_delta;
     std::optional<ToolCallDelta> tool_delta{};
@@ -104,6 +115,7 @@ struct CanonicalCompletion {
     std::string reasoning;
     std::vector<ToolCallRecord> tool_calls{};
     std::string finish_reason = "stop";
+    std::string stop_sequence{};
     UsageStats usage{};
 };
 
@@ -115,7 +127,6 @@ struct StoredResponseRecord {
     std::vector<ChatMessage> conversation_history{};
 };
 
-// Pluggable response persistence seam (default InMemoryResponseStore; Redis/SQLite drops in later).
 class ResponseStateStore {
 public:
     virtual ~ResponseStateStore() = default;
@@ -129,7 +140,8 @@ public:
 class InMemoryResponseStore final : public ResponseStateStore {
 public:
     explicit InMemoryResponseStore(std::size_t max_entries = 4096,
-                                   std::size_t max_bytes   = std::size_t{64} * 1024 * 1024);
+                                   std::size_t max_bytes   = std::size_t{64} * 1024 * 1024,
+                                   std::chrono::seconds ttl = std::chrono::seconds{3600});
     ~InMemoryResponseStore() override;
 
     void put(StoredResponseRecord record) override;

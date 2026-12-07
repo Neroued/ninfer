@@ -35,6 +35,8 @@ struct HttpRequest {
     std::string body;
     TraceContext trace{};
     bool keep_alive = true;
+    // Opaque RAII lease holding global inflight_body_bytes until this HttpRequest is destroyed.
+    std::shared_ptr<void> body_lease{};
 
     [[nodiscard]] std::optional<std::string_view> header(std::string_view key) const noexcept;
 };
@@ -85,6 +87,9 @@ public:
 
     // Registers a callback fired at most once when the stream transitions to cancelled.
     virtual void set_on_cancel(std::function<void()> cb) = 0;
+
+    // Registers an optional callback invoked when write backpressure clears (below low watermark).
+    virtual void set_on_writable(std::function<void()> cb) { (void)cb; }
 };
 
 struct HttpServerConfig {
@@ -98,6 +103,9 @@ struct HttpServerConfig {
     std::size_t global_max_write_queue_bytes = std::size_t{256} * 1024 * 1024;
     std::uint32_t write_timeout_ms           = 15000;
     std::uint32_t header_timeout_ms          = 15000;
+    std::size_t max_url_bytes                = 16384;
+    std::size_t max_header_count             = 128;
+    std::size_t max_header_bytes             = 65536;
     std::uint32_t drain_timeout_ms           = 5000;
     std::uint32_t mux_heartbeat_interval_ms  = 1000;
     std::uint32_t mux_heartbeat_timeout_ms   = 3500;

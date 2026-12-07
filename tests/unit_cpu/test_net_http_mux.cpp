@@ -80,6 +80,8 @@ TEST_CASE("HttpServer handles chunked bodies, Expect 100-continue, 413 reject, S
     cfg.max_request_body_bytes = 1024;
 
     std::atomic<bool> saw_shut_wr_cancel{false};
+    std::mutex th_mu;
+    std::vector<std::thread> bg_threads;
     HttpServer server(cfg, [&](HttpRequest req, std::shared_ptr<ResponseStream> stream) {
         if (req.path == "/echo") {
             stream->send_response(HttpResponse{200, "text/plain", {}, req.body});
@@ -88,7 +90,8 @@ TEST_CASE("HttpServer handles chunked bodies, Expect 100-continue, 413 reject, S
         if (req.path == "/halfclose") {
             stream->set_on_cancel([&]() { saw_shut_wr_cancel.store(true); });
             // Simulate delayed streaming response AFTER client has called shutdown(SHUT_WR)!
-            std::thread([stream]() {
+            std::lock_guard lk(th_mu);
+            bg_threads.emplace_back([stream]() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 stream->write_headers(200, "text/event-stream");
                 CHECK(stream->write_chunk_blocking("data: hello\n\n",
@@ -96,7 +99,7 @@ TEST_CASE("HttpServer handles chunked bodies, Expect 100-continue, 413 reject, S
                 CHECK(stream->write_chunk_blocking("data: world\n\n",
                                                    std::chrono::milliseconds(500)));
                 stream->finish();
-            }).detach();
+            });
             return;
         }
         stream->send_response(HttpResponse{404, "text/plain", {}, "nope"});
@@ -168,6 +171,9 @@ TEST_CASE("HttpServer handles chunked bodies, Expect 100-continue, 413 reject, S
         CHECK(resp.find("data: world\n\n") != std::string::npos);
     }
 
+    for (auto& th : bg_threads) {
+        if (th.joinable()) th.join();
+    }
     server.begin_drain();
     CHECK(server.wait_drained(std::chrono::milliseconds(1000)));
     server.stop();
@@ -184,10 +190,13 @@ TEST_CASE("HttpServer enforces slow-SSE output backpressure and triggers on_canc
     std::atomic<bool> backpressured{false};
     std::atomic<bool> cancelled{false};
     std::atomic<bool> writer_done{false};
+    std::mutex slow_th_mu;
+    std::vector<std::thread> slow_threads;
 
     HttpServer server(cfg, [&](HttpRequest, std::shared_ptr<ResponseStream> stream) {
         stream->set_on_cancel([&]() { cancelled.store(true); });
-        std::thread([stream, &backpressured, &writer_done]() {
+        std::lock_guard lk(slow_th_mu);
+        slow_threads.emplace_back([stream, &backpressured, &writer_done]() {
             stream->write_headers(200, "text/event-stream");
             const std::string big_chunk(16 * 1024, 'x');
             for (int i = 0; i < 256; ++i) {
@@ -202,7 +211,7 @@ TEST_CASE("HttpServer enforces slow-SSE output backpressure and triggers on_canc
                 }
             }
             writer_done.store(true);
-        }).detach();
+        });
     });
     server.start();
 
@@ -220,7 +229,9 @@ TEST_CASE("HttpServer enforces slow-SSE output backpressure and triggers on_canc
     CHECK(writer_done.load());
     CHECK((backpressured.load() || cancelled.load()));
     CHECK(cancelled.load());
-
+    for (auto& th : slow_threads) {
+        if (th.joinable()) th.join();
+    }
     server.stop();
 }
 
@@ -377,6 +388,94 @@ TEST_CASE("Same-port Upgrade ninfer-mux supports 100 concurrent streams, in-band
     CHECK_FALSE(bh_sess->alive());
     stop_bh.store(true);
     bh_server.join();
+}
+
+TEST_CASE("HttpServer Keep-Alive 12 consecutive + pipelining, header_timeout_ms, >512KB chunk, and RAII body budget") {
+    HttpServerConfig cfg;
+    cfg.port                        = 0;
+    cfg.io_threads                  = 2;
+    cfg.header_timeout_ms           = 150;
+    cfg.stream_high_watermark_bytes = 64 * 1024;
+    cfg.stream_low_watermark_bytes  = 16 * 1024;
+    cfg.global_max_write_queue_bytes = 4 * 1024 * 1024;
+
+    std::atomic<int> req_count{0};
+    HttpServer server(cfg, [&](HttpRequest req, std::shared_ptr<ResponseStream> stream) {
+        req_count.fetch_add(1);
+        if (req.path == "/bigchunk") {
+            stream->write_headers(200, "text/event-stream");
+            // Single chunk 4x larger than stream_high_watermark_bytes MUST NOT livelock!
+            std::string huge(256 * 1024, 'A');
+            CHECK(stream->write_chunk_blocking(std::move(huge), std::chrono::milliseconds(1000)));
+            stream->finish();
+            return;
+        }
+        stream->send_response(HttpResponse{200, "text/plain", {}, "ok:" + req.body});
+    });
+    server.start();
+
+    // 1. 12 consecutive Keep-Alive requests on ONE TCP connection (zero double-read race!).
+    {
+        const int fd = dial_loopback(server.port());
+        for (int i = 0; i < 12; ++i) {
+            const std::string body = "req_" + std::to_string(i);
+            const std::string req  = "POST /ka HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                    std::to_string(body.size()) +
+                                    "\r\nConnection: keep-alive\r\n\r\n" + body;
+            write_all(fd, req);
+            std::string acc;
+            char buf[1024];
+            while (acc.find("ok:" + body) == std::string::npos) {
+                const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                REQUIRE(n > 0);
+                acc.append(buf, static_cast<std::size_t>(n));
+            }
+            CHECK(acc.find("HTTP/1.1 200 OK") != std::string::npos);
+        }
+        ::close(fd);
+    }
+    CHECK(server.inflight_body_bytes() == 0);
+
+    // 2. Pipelined Keep-Alive (3 requests sent back-to-back in one write!).
+    {
+        const int fd = dial_loopback(server.port());
+        std::string pipe;
+        for (int i = 0; i < 3; ++i) {
+            const std::string b = "p" + std::to_string(i);
+            pipe += "POST /pipe HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                    std::to_string(b.size()) +
+                    (i == 2 ? "\r\nConnection: close\r\n\r\n"
+                            : "\r\nConnection: keep-alive\r\n\r\n") +
+                    b;
+        }
+        write_all(fd, pipe);
+        const std::string resp = read_until_eof(fd);
+        ::close(fd);
+        CHECK(resp.find("ok:p0") != std::string::npos);
+        CHECK(resp.find("ok:p1") != std::string::npos);
+        CHECK(resp.find("ok:p2") != std::string::npos);
+    }
+
+    // 3. Slowloris header_timeout_ms closes stalled partial-header connection with 408!
+    {
+        const int fd = dial_loopback(server.port());
+        write_all(fd, "GET /slowloris HTTP/1.1\r\nHost: loca");
+        const std::string resp = read_until_eof(fd);
+        ::close(fd);
+        CHECK(resp.find("408 Request Timeout") != std::string::npos);
+    }
+
+    // 4. Single chunk exceeding stream_high_watermark_bytes succeeds without livelock!
+    {
+        const int fd = dial_loopback(server.port());
+        write_all(fd, "GET /bigchunk HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const std::string resp = read_until_eof(fd);
+        ::close(fd);
+        CHECK(resp.find("HTTP/1.1 200 OK") == 0);
+        CHECK(resp.size() >= 256 * 1024);
+    }
+
+    server.stop();
 }
 
 } // namespace

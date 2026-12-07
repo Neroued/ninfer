@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -89,6 +90,7 @@ struct MuxSessionCore : std::enable_shared_from_this<MuxSessionCore> {
     MuxSessionConfig cfg;
 
     std::atomic<bool> alive{true};
+    bool is_client = true;
     std::atomic<std::uint32_t> next_stream_id{1};
     std::atomic<std::uint64_t> last_rtt_us{0};
     std::atomic<std::size_t> queued_send_bytes{0};
@@ -99,7 +101,8 @@ struct MuxSessionCore : std::enable_shared_from_this<MuxSessionCore> {
 
     std::vector<std::byte> read_buf;
     std::array<std::byte, 16384> tmp_read{};
-    std::deque<std::vector<std::byte>> send_queue;
+    std::deque<std::vector<std::byte>> ctrl_send_queue;
+    std::deque<std::vector<std::byte>> data_send_queue;
     bool writing = false;
     bool closed  = false;
     std::chrono::steady_clock::time_point last_rx;
@@ -107,7 +110,7 @@ struct MuxSessionCore : std::enable_shared_from_this<MuxSessionCore> {
     MuxSessionCore(std::shared_ptr<void> owner, asio::ip::tcp::socket sock, bool client,
                    MuxSessionConfig config, std::vector<std::byte> initial_bytes)
         : io_owner(std::move(owner)), strand(asio::make_strand(sock.get_executor())),
-          socket(std::move(sock)), hb_timer(strand), cfg(config), next_stream_id(client ? 1U : 2U),
+          socket(std::move(sock)), hb_timer(strand), cfg(config), is_client(client), next_stream_id(client ? 1U : 2U),
           read_buf(std::move(initial_bytes)), last_rx(std::chrono::steady_clock::now()) {
         asio::error_code ec;
         socket.set_option(asio::ip::tcp::no_delay(true), ec);
@@ -244,52 +247,91 @@ struct MuxSessionCore : std::enable_shared_from_this<MuxSessionCore> {
         }
     }
 
-    void enqueue_on_strand(MuxFrame frame) {
-        if (closed) return;
+    static bool is_control_tag(MuxTag tag) noexcept {
+        switch (tag) {
+        case MuxTag::Ping:
+        case MuxTag::Pong:
+        case MuxTag::Cancel:
+        case MuxTag::ControlBroadcast:
+        case MuxTag::ControlAck:
+        case MuxTag::Hello:
+        case MuxTag::DrainNotice:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    void sub_queued_bytes(std::size_t n) noexcept {
+        if (n == 0) return;
+        const std::size_t prev = queued_send_bytes.fetch_sub(n, std::memory_order_acq_rel);
+        if (prev < n) queued_send_bytes.store(0, std::memory_order_release);
+    }
+
+    void enqueue_on_strand(MuxFrame frame, bool pre_reserved = false) {
+        const std::size_t wire_len = kMuxHeaderBytes + frame.payload.size();
+        if (closed) {
+            if (pre_reserved) sub_queued_bytes(wire_len);
+            return;
+        }
         frame.header.length = static_cast<std::uint32_t>(frame.payload.size());
         const auto raw_hdr  = encode_mux_header(frame.header);
-        std::vector<std::byte> wire(kMuxHeaderBytes + frame.payload.size());
+        std::vector<std::byte> wire(wire_len);
         std::memcpy(wire.data(), raw_hdr.data(), kMuxHeaderBytes);
         if (!frame.payload.empty()) {
             std::memcpy(wire.data() + kMuxHeaderBytes, frame.payload.data(), frame.payload.size());
         }
-        queued_send_bytes.fetch_add(wire.size(), std::memory_order_acq_rel);
-        send_queue.push_back(std::move(wire));
+        if (!pre_reserved) {
+            queued_send_bytes.fetch_add(wire_len, std::memory_order_acq_rel);
+        }
+        if (is_control_tag(frame.header.tag)) {
+            ctrl_send_queue.push_back(std::move(wire));
+        } else {
+            data_send_queue.push_back(std::move(wire));
+        }
         if (!writing) do_write();
     }
 
     void do_write() {
-        if (closed || send_queue.empty()) {
+        if (closed || (ctrl_send_queue.empty() && data_send_queue.empty())) {
             writing = false;
             return;
         }
         writing   = true;
         auto self = shared_from_this();
+        // Always prioritize control frames ahead of bulky data bursts!
         std::vector<asio::const_buffer> bufs;
-        const std::size_t batch = std::min<std::size_t>(send_queue.size(), 32);
-        bufs.reserve(batch);
+        bufs.reserve(32);
+        std::size_t ctrl_n            = 0;
+        std::size_t data_n            = 0;
         std::size_t total_batch_bytes = 0;
-        for (std::size_t i = 0; i < batch; ++i) {
-            bufs.push_back(asio::buffer(send_queue[i]));
-            total_batch_bytes += send_queue[i].size();
+        while (ctrl_n < ctrl_send_queue.size() && bufs.size() < 32) {
+            bufs.push_back(asio::buffer(ctrl_send_queue[ctrl_n]));
+            total_batch_bytes += ctrl_send_queue[ctrl_n].size();
+            ++ctrl_n;
         }
-        asio::async_write(socket, bufs,
-                          asio::bind_executor(strand, [self, batch, total_batch_bytes](
-                                                          const asio::error_code& ec, std::size_t) {
-                              for (std::size_t i = 0; i < batch && !self->send_queue.empty(); ++i) {
-                                  self->send_queue.pop_front();
-                              }
-                              const std::size_t prev = self->queued_send_bytes.fetch_sub(
-                                  total_batch_bytes, std::memory_order_acq_rel);
-                              if (prev < total_batch_bytes) {
-                                  self->queued_send_bytes.store(0, std::memory_order_release);
-                              }
-                              if (ec) {
-                                  self->fail_and_close(ec.message());
-                                  return;
-                              }
-                              self->do_write();
-                          }));
+        while (data_n < data_send_queue.size() && bufs.size() < 32) {
+            bufs.push_back(asio::buffer(data_send_queue[data_n]));
+            total_batch_bytes += data_send_queue[data_n].size();
+            ++data_n;
+        }
+        asio::async_write(
+            socket, bufs,
+            asio::bind_executor(strand, [self, ctrl_n, data_n, total_batch_bytes](
+                                            const asio::error_code& ec, std::size_t) {
+                for (std::size_t i = 0; i < ctrl_n && !self->ctrl_send_queue.empty(); ++i) {
+                    self->ctrl_send_queue.pop_front();
+                }
+                for (std::size_t i = 0; i < data_n && !self->data_send_queue.empty(); ++i) {
+                    self->data_send_queue.pop_front();
+                }
+                self->sub_queued_bytes(total_batch_bytes);
+                if (ec) {
+                    self->fail_and_close(ec.message());
+                    return;
+                }
+                self->do_write();
+            }));
     }
 };
 
@@ -322,7 +364,17 @@ void MuxSession::set_callbacks(FrameCallback on_frame, ClosedCallback on_closed)
 void MuxSession::start() { impl_->core->start(); }
 
 std::uint32_t MuxSession::allocate_stream_id() noexcept {
-    return impl_->core->next_stream_id.fetch_add(2U, std::memory_order_relaxed);
+    auto& core = *impl_->core;
+    const std::uint32_t base = core.is_client ? 1U : 2U;
+    std::uint32_t cur        = core.next_stream_id.load(std::memory_order_relaxed);
+    for (;;) {
+        const std::uint32_t id   = (cur == 0) ? base : cur;
+        std::uint32_t next       = id + 2U;
+        if (next == 0) next      = base;
+        if (core.next_stream_id.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
+            return id;
+        }
+    }
 }
 
 bool MuxSession::send_frame(MuxFrame frame) {
@@ -330,13 +382,24 @@ bool MuxSession::send_frame(MuxFrame frame) {
     if (!core.alive.load(std::memory_order_acquire)) return false;
     const std::size_t bytes = kMuxHeaderBytes + frame.payload.size();
     if (frame.payload.size() > core.cfg.max_frame_payload_bytes) return false;
-    if (core.queued_send_bytes.load(std::memory_order_acquire) + bytes >
-        core.cfg.max_send_queue_bytes) {
-        return false;
+
+    const bool is_ctrl = MuxSessionCore::is_control_tag(frame.header.tag);
+    // Atomically reserve send queue bytes before posting to strand (control frames get headroom).
+    std::size_t cur = core.queued_send_bytes.load(std::memory_order_relaxed);
+    const std::size_t limit =
+        is_ctrl ? (core.cfg.max_send_queue_bytes + 1024 * 1024) : core.cfg.max_send_queue_bytes;
+    for (;;) {
+        if (cur + bytes > limit) return false;
+        if (core.queued_send_bytes.compare_exchange_weak(cur, cur + bytes,
+                                                         std::memory_order_acq_rel,
+                                                         std::memory_order_relaxed)) {
+            break;
+        }
     }
+
     auto c = impl_->core;
     asio::post(c->strand,
-               [c, f = std::move(frame)]() mutable { c->enqueue_on_strand(std::move(f)); });
+               [c, f = std::move(frame)]() mutable { c->enqueue_on_strand(std::move(f), true); });
     return true;
 }
 
@@ -433,123 +496,178 @@ MuxClient::~MuxClient() = default;
 std::shared_ptr<MuxSession> MuxClient::connect(std::string_view host, std::uint16_t port,
                                                std::string_view path, MuxSessionConfig cfg,
                                                std::uint32_t connect_timeout_ms) {
-    asio::ip::tcp::resolver resolver(impl_->io->ioc);
-    auto endpoints = resolver.resolve(std::string(host), std::to_string(port));
+    struct ConnectOp : std::enable_shared_from_this<ConnectOp> {
+        std::shared_ptr<MuxClientIoHolder> io;
+        asio::strand<asio::io_context::executor_type> strand;
+        asio::ip::tcp::resolver resolver;
+        asio::ip::tcp::socket sock;
+        asio::steady_timer timer;
+        std::string host;
+        std::uint16_t port;
+        std::string req_str;
+        MuxSessionConfig cfg;
+        asio::streambuf resp_buf;
+        std::promise<std::shared_ptr<MuxSession>> promise;
+        bool completed = false;
 
-    asio::ip::tcp::socket sock(impl_->io->ioc);
-    asio::steady_timer timer(impl_->io->ioc);
-    asio::error_code connect_ec;
-    bool done = false;
-    std::mutex mu;
-    std::condition_variable cv;
-
-    timer.expires_after(std::chrono::milliseconds(std::max(1U, connect_timeout_ms)));
-    timer.async_wait([&](const asio::error_code& ec) {
-        if (!ec) {
-            asio::error_code close_ec;
-            sock.close(close_ec);
+        ConnectOp(std::shared_ptr<MuxClientIoHolder> io_in, std::string h, std::uint16_t p,
+                  std::string pa, MuxSessionConfig sc)
+            : io(std::move(io_in)), strand(asio::make_strand(io->ioc)), resolver(strand),
+              sock(strand), timer(strand), host(std::move(h)), port(p), cfg(sc) {
+            req_str = "GET " + pa + " HTTP/1.1\r\nHost: " + host + ":" + std::to_string(port) +
+                      "\r\nConnection: Upgrade\r\nUpgrade: ninfer-mux\r\n\r\n";
         }
-    });
 
-    asio::async_connect(sock, endpoints,
-                        [&](const asio::error_code& ec, const asio::ip::tcp::endpoint&) {
-                            timer.cancel();
-                            {
-                                std::lock_guard lk(mu);
-                                connect_ec = ec;
-                                done       = true;
+        void fail(const std::string& msg) {
+            if (completed) return;
+            completed = true;
+            timer.cancel();
+            resolver.cancel();
+            asio::error_code ec;
+            sock.close(ec);
+            promise.set_exception(std::make_exception_ptr(std::runtime_error(msg)));
+        }
+
+        void start(std::uint32_t timeout_ms) {
+            auto self = shared_from_this();
+            asio::post(strand, [self, timeout_ms]() {
+                self->timer.expires_after(std::chrono::milliseconds(std::max(1U, timeout_ms)));
+                self->timer.async_wait([self](const asio::error_code& ec) {
+                    if (!ec) self->fail("MuxClient::connect timed out");
+                });
+                self->resolver.async_resolve(
+                    self->host, std::to_string(self->port),
+                    asio::bind_executor(
+                        self->strand,
+                        [self](const asio::error_code& ec,
+                               asio::ip::tcp::resolver::results_type results) {
+                            if (self->completed) return;
+                            if (ec) {
+                                self->fail("MuxClient resolve failed: " + ec.message());
+                                return;
                             }
-                            cv.notify_one();
-                        });
-
-    {
-        std::unique_lock lk(mu);
-        cv.wait(lk, [&]() { return done; });
-    }
-    if (connect_ec) {
-        throw std::runtime_error("MuxClient connect failed: " + connect_ec.message());
-    }
-
-    asio::error_code ec;
-    sock.set_option(asio::ip::tcp::no_delay(true), ec);
-
-    // Fixed minimal HTTP/1.1 Upgrade: ninfer-mux handshake (zero full HTTP client library!).
-    const std::string req = "GET " + std::string(path) + " HTTP/1.1\r\n" +
-                            "Host: " + std::string(host) + ":" + std::to_string(port) + "\r\n" +
-                            "Connection: Upgrade\r\n" + "Upgrade: ninfer-mux\r\n\r\n";
-    asio::write(sock, asio::buffer(req));
-
-    std::string resp;
-    std::array<char, 1024> buf{};
-    std::size_t hdr_end = std::string::npos;
-    while (hdr_end == std::string::npos) {
-        const std::size_t n = sock.read_some(asio::buffer(buf));
-        resp.append(buf.data(), n);
-        hdr_end = resp.find("\r\n\r\n");
-        if (resp.size() > 8192) {
-            throw std::runtime_error("MuxClient handshake response header too large");
+                            self->do_connect(std::move(results));
+                        }));
+            });
         }
-    }
-    if (resp.find("HTTP/1.1 101") != 0) {
-        throw std::runtime_error("MuxClient upgrade rejected: " +
-                                 resp.substr(0, std::min<std::size_t>(resp.size(), 64)));
-    }
 
-    std::vector<std::byte> trailing;
-    const std::size_t body_off = hdr_end + 4;
-    if (body_off < resp.size()) {
-        trailing.resize(resp.size() - body_off);
-        std::memcpy(trailing.data(), resp.data() + body_off, trailing.size());
-    }
-    auto sess = detail::make_mux_session_from_socket(impl_->io, std::move(sock), /*is_client=*/true,
-                                                     cfg, std::move(trailing));
-    impl_->io->register_session(sess);
-    return sess;
+        void do_connect(asio::ip::tcp::resolver::results_type results) {
+            auto self = shared_from_this();
+            asio::async_connect(
+                sock, std::move(results),
+                asio::bind_executor(strand, [self](const asio::error_code& ec,
+                                                   const asio::ip::tcp::endpoint&) {
+                    if (self->completed) return;
+                    if (ec) {
+                        self->fail("MuxClient connect failed: " + ec.message());
+                        return;
+                    }
+                    self->do_write_upgrade();
+                }));
+        }
+
+        void do_write_upgrade() {
+            auto self = shared_from_this();
+            asio::async_write(
+                sock, asio::buffer(req_str),
+                asio::bind_executor(strand, [self](const asio::error_code& ec, std::size_t) {
+                    if (self->completed) return;
+                    if (ec) {
+                        self->fail("MuxClient upgrade write failed: " + ec.message());
+                        return;
+                    }
+                    self->do_read_upgrade();
+                }));
+        }
+
+        void do_read_upgrade() {
+            auto self = shared_from_this();
+            asio::async_read_until(
+                sock, resp_buf, "\r\n\r\n",
+                asio::bind_executor(strand, [self](const asio::error_code& ec, std::size_t) {
+                    if (self->completed) return;
+                    if (ec) {
+                        self->fail("MuxClient upgrade read failed: " + ec.message());
+                        return;
+                    }
+                    const auto bufs = self->resp_buf.data();
+                    std::string resp(asio::buffers_begin(bufs), asio::buffers_end(bufs));
+                    const std::size_t hdr_end = resp.find("\r\n\r\n");
+                    if (hdr_end == std::string::npos || resp.find(" 101 ") == std::string::npos ||
+                        resp.find("HTTP/1.1") != 0) {
+                        self->fail("MuxClient upgrade rejected: " +
+                                   resp.substr(0, std::min<std::size_t>(resp.size(), 64)));
+                        return;
+                    }
+                    std::vector<std::byte> trailing;
+                    const std::size_t body_off = hdr_end + 4;
+                    if (body_off < resp.size()) {
+                        trailing.resize(resp.size() - body_off);
+                        std::memcpy(trailing.data(), resp.data() + body_off, trailing.size());
+                    }
+                    self->completed = true;
+                    self->timer.cancel();
+                    auto sess = detail::make_mux_session_from_socket(
+                        self->io, std::move(self->sock), /*is_client=*/true, self->cfg,
+                        std::move(trailing));
+                    self->io->register_session(sess);
+                    self->promise.set_value(std::move(sess));
+                }));
+        }
+    };
+
+    auto op  = std::make_shared<ConnectOp>(impl_->io, std::string(host), port, std::string(path), cfg);
+    auto fut = op->promise.get_future();
+    op->start(connect_timeout_ms);
+    return fut.get();
 }
 
 // ---------- MuxPool ----------
 
-struct MuxPool::Impl {
+struct MuxPool::Impl : std::enable_shared_from_this<MuxPool::Impl> {
     MuxClient& client;
     std::string host;
     std::uint16_t port  = 0;
     std::uint32_t count = 1;
     MuxSessionConfig cfg;
     std::string path;
+    bool auto_reconnect = false;
 
     mutable std::mutex mu;
     std::vector<std::shared_ptr<MuxSession>> sessions;
     std::atomic<std::uint64_t> rr{0};
+    std::atomic<bool> closed{false};
     std::atomic<bool> all_closed_notified{false};
+    MuxSession::FrameCallback on_frame;
     MuxSession::ClosedCallback on_all_closed;
+    std::thread reconnect_thread;
+    std::condition_variable reconnect_cv;
+    std::atomic<bool> reconnect_needed{false};
 
     Impl(MuxClient& c, std::string h, std::uint16_t p, std::uint32_t n, MuxSessionConfig sc,
-         std::string pa)
+         std::string pa, bool ar)
         : client(c), host(std::move(h)), port(p), count(std::max(1U, n)), cfg(sc),
-          path(std::move(pa)) {}
-};
+          path(std::move(pa)), auto_reconnect(ar) {}
 
-MuxPool::MuxPool(MuxClient& client, std::string host, std::uint16_t port,
-                 std::uint32_t connection_count, MuxSessionConfig cfg, std::string path)
-    : impl_(std::make_shared<Impl>(client, std::move(host), port, connection_count, cfg,
-                                   std::move(path))) {}
+    ~Impl() { stop_reconnect(); }
 
-MuxPool::~MuxPool() { close_all(); }
-
-void MuxPool::start(MuxSession::FrameCallback on_frame, MuxSession::ClosedCallback on_all_closed) {
-    std::vector<std::shared_ptr<MuxSession>> created;
-    created.reserve(impl_->count);
-    {
-        std::lock_guard lk(impl_->mu);
-        impl_->on_all_closed = std::move(on_all_closed);
+    void stop_reconnect() {
+        closed.store(true, std::memory_order_release);
+        reconnect_cv.notify_all();
+        if (reconnect_thread.joinable()) reconnect_thread.join();
     }
 
-    for (std::uint32_t i = 0; i < impl_->count; ++i) {
-        auto sess = impl_->client.connect(impl_->host, impl_->port, impl_->path, impl_->cfg);
-        std::weak_ptr<Impl> weak_impl = impl_;
-        sess->set_callbacks(on_frame, [weak_impl](std::string reason) {
+    void attach_callbacks(const std::shared_ptr<MuxSession>& sess, std::size_t slot_idx) {
+        std::weak_ptr<Impl> weak_impl = weak_from_this();
+        MuxSession::FrameCallback fcb;
+        {
+            std::lock_guard lk(mu);
+            fcb = on_frame;
+        }
+        sess->set_callbacks(std::move(fcb), [weak_impl, slot_idx](std::string reason) {
+            (void)slot_idx;
             auto imp = weak_impl.lock();
-            if (!imp) return;
+            if (!imp || imp->closed.load(std::memory_order_acquire)) return;
             std::size_t alive = 0;
             MuxSession::ClosedCallback cb;
             {
@@ -563,8 +681,93 @@ void MuxPool::start(MuxSession::FrameCallback on_frame, MuxSession::ClosedCallba
                 }
             }
             if (cb) cb(std::move(reason));
+            if (imp->auto_reconnect && !imp->closed.load(std::memory_order_acquire)) {
+                imp->reconnect_needed.store(true, std::memory_order_release);
+                imp->reconnect_cv.notify_one();
+            }
         });
-        created.push_back(std::move(sess));
+    }
+
+    void start_reconnect_worker() {
+        if (!auto_reconnect || reconnect_thread.joinable()) return;
+        reconnect_thread = std::thread([this]() {
+            std::uint32_t backoff_ms = 100;
+            while (!closed.load(std::memory_order_acquire)) {
+                {
+                    std::unique_lock lk(mu);
+                    reconnect_cv.wait_for(lk, std::chrono::milliseconds(backoff_ms), [this]() {
+                        return closed.load(std::memory_order_acquire) ||
+                               reconnect_needed.load(std::memory_order_acquire);
+                    });
+                }
+                if (closed.load(std::memory_order_acquire)) break;
+                reconnect_needed.store(false, std::memory_order_release);
+
+                bool any_dead      = false;
+                bool any_recovered = false;
+                for (std::size_t i = 0; i < count && !closed.load(std::memory_order_acquire); ++i) {
+                    bool need = false;
+                    {
+                        std::lock_guard lk(mu);
+                        need = (i < sessions.size()) && (!sessions[i] || !sessions[i]->alive());
+                    }
+                    if (!need) continue;
+                    any_dead = true;
+                    try {
+                        auto s = client.connect(host, port, path, cfg, 1000);
+                        if (closed.load(std::memory_order_acquire)) {
+                            s->close();
+                            break;
+                        }
+                        attach_callbacks(s, i);
+                        {
+                            std::lock_guard lk(mu);
+                            if (i < sessions.size()) sessions[i] = s;
+                            all_closed_notified.store(false, std::memory_order_release);
+                        }
+                        s->start();
+                        any_recovered = true;
+                    } catch (...) {}
+                }
+                if (any_dead && !any_recovered) {
+                    backoff_ms = std::min<std::uint32_t>(backoff_ms * 2U, 2000U);
+                } else {
+                    backoff_ms = 100;
+                }
+            }
+        });
+    }
+};
+
+MuxPool::MuxPool(MuxClient& client, std::string host, std::uint16_t port,
+                 std::uint32_t connection_count, MuxSessionConfig cfg, std::string path,
+                 bool auto_reconnect)
+    : impl_(std::make_shared<Impl>(client, std::move(host), port, connection_count, cfg,
+                                   std::move(path), auto_reconnect)) {}
+
+MuxPool::~MuxPool() { close_all(); }
+
+void MuxPool::start(MuxSession::FrameCallback on_frame, MuxSession::ClosedCallback on_all_closed) {
+    std::vector<std::shared_ptr<MuxSession>> created;
+    created.reserve(impl_->count);
+    {
+        std::lock_guard lk(impl_->mu);
+        impl_->on_frame      = std::move(on_frame);
+        impl_->on_all_closed = std::move(on_all_closed);
+    }
+
+    try {
+        for (std::uint32_t i = 0; i < impl_->count; ++i) {
+            auto sess = impl_->client.connect(impl_->host, impl_->port, impl_->path, impl_->cfg);
+            impl_->attach_callbacks(sess, i);
+            created.push_back(std::move(sess));
+        }
+    } catch (...) {
+        // Clean rollback of all already-established sockets on partial failure.
+        for (auto& s : created) {
+            if (s) s->close();
+        }
+        throw;
     }
 
     {
@@ -572,6 +775,7 @@ void MuxPool::start(MuxSession::FrameCallback on_frame, MuxSession::ClosedCallba
         impl_->sessions = created;
     }
     for (auto& s : created) s->start();
+    impl_->start_reconnect_worker();
 }
 
 std::shared_ptr<MuxSession> MuxPool::pick_session() noexcept {
@@ -599,6 +803,7 @@ std::size_t MuxPool::alive_sessions() const noexcept {
 void MuxPool::close_all() {
     if (!impl_) return;
     impl_->all_closed_notified.store(true, std::memory_order_release);
+    impl_->stop_reconnect();
     std::vector<std::shared_ptr<MuxSession>> to_close;
     {
         std::lock_guard lk(impl_->mu);

@@ -9,60 +9,77 @@
 namespace ninfer::frontend {
 namespace {
 
-constexpr std::string_view kDefaultGenericTemplate =
-    "{%- for m in messages -%}{{ m.role }}: {{ m.content }}\n{%- endfor -%}assistant:";
+constexpr std::string_view kGenericChatTemplate =
+    "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant: ";
 
 std::vector<TokenId> encode_text_with_optional_tokenizer(const text::Tokenizer* tok,
                                                          std::string_view text) {
-    if (tok) {
-        const auto ids = tok->encode(text);
-        std::vector<TokenId> out;
-        out.reserve(ids.size());
-        for (int id : ids) out.push_back(static_cast<TokenId>(id));
-        return out;
-    }
+    if (tok) { return tok->encode(text); }
     std::vector<TokenId> out;
     out.reserve(text.size());
     for (unsigned char c : text) out.push_back(static_cast<TokenId>(c));
     return out;
 }
 
-std::string decode_tokens_with_optional_tokenizer(const text::Tokenizer* tok,
-                                                  std::span<const TokenId> ids,
-                                                  std::span<const TokenId> eos_ids) {
-    if (tok) {
-        std::vector<int> filtered;
-        filtered.reserve(ids.size());
-        for (TokenId id : ids) {
-            if (std::ranges::find(eos_ids, id) != eos_ids.end()) continue;
-            filtered.push_back(static_cast<int>(id));
+bool is_eos(TokenId id, std::span<const TokenId> eos_ids) noexcept {
+    return std::ranges::find(eos_ids, id) != eos_ids.end();
+}
+
+json::MutVal build_jinja_message(json::MutDoc& ctx, const protocol::ChatMessage& m,
+                                 std::string_view content_override) {
+    auto mo = ctx.obj();
+    ctx.obj_put(mo, "role", ctx.str(m.role));
+    ctx.obj_put(mo, "content", ctx.str(content_override));
+    if (!m.name.empty()) ctx.obj_put(mo, "name", ctx.str(m.name));
+    if (!m.tool_call_id.empty()) ctx.obj_put(mo, "tool_call_id", ctx.str(m.tool_call_id));
+    if (!m.tool_calls.empty()) {
+        auto tcs = ctx.arr();
+        for (const auto& tc : m.tool_calls) {
+            auto tco = ctx.obj();
+            ctx.obj_put(tco, "id", ctx.str(tc.id));
+            ctx.obj_put(tco, "type", ctx.str("function"));
+            auto fn = ctx.obj();
+            ctx.obj_put(fn, "name", ctx.str(tc.name));
+            ctx.obj_put(fn, "arguments", ctx.str(tc.arguments_json));
+            ctx.obj_put(tco, "function", fn);
+            ctx.arr_push(tcs, tco);
         }
-        return tok->decode(filtered);
+        ctx.obj_put(mo, "tool_calls", tcs);
     }
-    std::string out;
-    out.reserve(ids.size());
-    for (TokenId id : ids) {
-        if (std::ranges::find(eos_ids, id) != eos_ids.end()) continue;
-        if (id >= 0 && id < 256) out.push_back(static_cast<char>(id));
-    }
-    return out;
+    return mo;
 }
 
 class GenericOutputDecoder final : public StreamingOutputDecoder {
 public:
     GenericOutputDecoder(std::shared_ptr<const text::Tokenizer> tok, std::vector<TokenId> eos_ids,
-                         std::vector<std::string> stops)
-        : tok_(std::move(tok)), eos_ids_(std::move(eos_ids)), matcher_(std::move(stops)) {}
+                         std::vector<std::string> stop_strings)
+        : tok_(std::move(tok)), eos_ids_(std::move(eos_ids)), matcher_(std::move(stop_strings)) {}
 
     std::vector<protocol::CanonicalStreamDelta>
     feed_tokens(std::span<const TokenId> tokens) override {
-        return feed_text(decode_tokens_with_optional_tokenizer(tok_.get(), tokens, eos_ids_));
+        if (matcher_.stopped() || tokens.empty()) return {};
+        std::string piece;
+        if (tok_) {
+            for (TokenId id : tokens) {
+                if (is_eos(id, eos_ids_)) break;
+                piece.append(utf8_dec_.feed_token(*tok_, id, /*skip_special_tokens=*/true));
+            }
+        } else {
+            for (TokenId id : tokens) {
+                if (is_eos(id, eos_ids_)) break;
+                if (id >= 0 && id <= 255) {
+                    const char ch = static_cast<char>(id);
+                    piece.append(utf8_dec_.feed_bytes(std::string_view(&ch, 1)));
+                }
+            }
+        }
+        return feed_text(piece);
     }
 
     std::vector<protocol::CanonicalStreamDelta> feed_text(std::string_view text) override {
-        std::vector<protocol::CanonicalStreamDelta> out;
-        if (matcher_.stopped() || text.empty()) return out;
+        if (matcher_.stopped() || text.empty()) return {};
         auto res = matcher_.feed(text);
+        std::vector<protocol::CanonicalStreamDelta> out;
         if (!res.emit_text.empty()) {
             content_.append(res.emit_text);
             protocol::CanonicalStreamDelta d;
@@ -74,6 +91,12 @@ public:
 
     std::vector<protocol::CanonicalStreamDelta> finish() override {
         std::vector<protocol::CanonicalStreamDelta> out;
+        const std::string tail_utf8 = utf8_dec_.finish();
+        if (!tail_utf8.empty()) {
+            auto d = feed_text(tail_utf8);
+            out.insert(out.end(), std::make_move_iterator(d.begin()),
+                       std::make_move_iterator(d.end()));
+        }
         std::string tail = matcher_.flush();
         if (!tail.empty()) {
             content_.append(tail);
@@ -85,38 +108,34 @@ public:
     }
 
     bool stopped_by_stop_string() const noexcept override { return matcher_.stopped(); }
-
     std::string_view matched_stop_string() const noexcept override {
         return matcher_.matched_stop();
     }
-
     const std::string& accumulated_content() const noexcept override { return content_; }
-
     const std::string& accumulated_reasoning() const noexcept override { return reasoning_; }
-
     const std::vector<protocol::ToolCallRecord>& completed_tool_calls() const noexcept override {
-        return tools_;
+        return tool_calls_;
     }
 
 private:
     std::shared_ptr<const text::Tokenizer> tok_;
     std::vector<TokenId> eos_ids_;
+    text::Utf8IncrementalDecoder utf8_dec_;
     StopStringMatcher matcher_;
     std::string content_;
     std::string reasoning_;
-    std::vector<protocol::ToolCallRecord> tools_;
+    std::vector<protocol::ToolCallRecord> tool_calls_;
 };
 
 class GenericTextFrontend final : public TextFrontend {
 public:
     explicit GenericTextFrontend(TextFrontendConfig cfg)
         : cfg_(std::move(cfg)),
-          tmpl_(cfg_.chat_template_source.empty() ? std::string(kDefaultGenericTemplate)
+          tmpl_(cfg_.chat_template_source.empty() ? std::string(kGenericChatTemplate)
                                                   : cfg_.chat_template_source,
                 "generic_chat") {}
 
     std::string_view family_name() const noexcept override { return "generic"; }
-
     std::string_view model_id() const noexcept override { return cfg_.model_id; }
 
     PreparedPrompt prepare_prompt(const protocol::CanonicalRequest& request) const override {
@@ -135,25 +154,68 @@ public:
             return pp;
         }
 
-        // Collect multimodal refs & render Jinja chat template via Step 1 ninfer::json::MutDoc.
+        // Insert deterministic media markers so we can compute exact token offset & block_index!
         json::MutDoc ctx;
         auto root = ctx.obj();
         auto msgs = ctx.arr();
+        std::vector<std::string> markers;
         for (const auto& m : request.messages) {
-            auto mo = ctx.obj();
-            ctx.obj_put(mo, "role", ctx.str(m.role));
-            ctx.obj_put(mo, "content", ctx.str(m.content));
-            ctx.arr_push(msgs, mo);
-            for (const auto& media : m.media) pp.media_refs.push_back(media);
+            std::string c = m.content;
+            for (const auto& media : m.media) {
+                const std::string marker =
+                    "<|" + media.kind + "_" + std::to_string(pp.media_refs.size()) + "|>";
+                if (!c.empty()) c.push_back(' ');
+                c.append(marker);
+                markers.push_back(marker);
+                pp.media_refs.push_back(media);
+            }
+            ctx.arr_push(msgs, build_jinja_message(ctx, m, c));
         }
         ctx.obj_put(root, "messages", msgs);
         ctx.obj_put(root, "add_generation_prompt", ctx.boolean(true));
         ctx.set_root(root);
 
         pp.rendered_prompt = tmpl_.render(ctx.root()).text;
-        pp.token_ids =
-            encode_text_with_optional_tokenizer(cfg_.tokenizer.get(), pp.rendered_prompt);
-        pp.mm_tags = build_multimodal_tags(pp.media_refs, 0);
+
+        const std::uint32_t bt = std::max(1U, cfg_.block_tokens);
+        if (!pp.media_refs.empty()) {
+            std::vector<std::size_t> byte_offsets;
+            byte_offsets.reserve(markers.size());
+            std::size_t search_from = 0;
+            for (const auto& mk : markers) {
+                const std::size_t pos = pp.rendered_prompt.find(mk, search_from);
+                if (pos != std::string::npos) {
+                    byte_offsets.push_back(pos);
+                    search_from = pos + mk.size();
+                } else {
+                    byte_offsets.push_back(0);
+                }
+            }
+            if (cfg_.tokenizer) {
+                const auto bres =
+                    cfg_.tokenizer->encode_with_boundaries(pp.rendered_prompt, byte_offsets);
+                pp.token_ids = bres.input_ids;
+                for (std::size_t i = 0; i < pp.media_refs.size(); ++i) {
+                    const std::size_t tok_off =
+                        (i < bres.boundaries.size())
+                            ? bres.boundaries[i].exact_frontier.value_or(
+                                  bres.boundaries[i].stable_frontier)
+                            : 0U;
+                    pp.mm_tags.push_back(context::MultimodalTag{
+                        static_cast<std::uint32_t>(tok_off / bt), hash_media_ref(pp.media_refs[i])});
+                }
+            } else {
+                pp.token_ids = encode_text_with_optional_tokenizer(nullptr, pp.rendered_prompt);
+                for (std::size_t i = 0; i < pp.media_refs.size(); ++i) {
+                    pp.mm_tags.push_back(context::MultimodalTag{
+                        static_cast<std::uint32_t>(byte_offsets[i] / bt),
+                        hash_media_ref(pp.media_refs[i])});
+                }
+            }
+        } else {
+            pp.token_ids =
+                encode_text_with_optional_tokenizer(cfg_.tokenizer.get(), pp.rendered_prompt);
+        }
         return pp;
     }
 
@@ -188,7 +250,6 @@ StopMatchResult StopStringMatcher::feed(std::string_view text) {
 
     pending_.append(text);
 
-    // Search for earliest full occurrence of any stop string.
     std::size_t best_pos = std::string::npos;
     std::string best_stop;
     for (const auto& stop : stops_) {
@@ -210,7 +271,6 @@ StopMatchResult StopStringMatcher::feed(std::string_view text) {
         return res;
     }
 
-    // Hold back ONLY the longest suffix that matches a proper prefix of some stop string.
     std::size_t hold            = 0;
     const std::size_t max_check = std::min(pending_.size(), max_stop_len_ - 1);
     for (std::size_t len = max_check; len > 0; --len) {

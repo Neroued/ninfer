@@ -87,7 +87,55 @@ TEST_CASE("QwenTextFrontend renders ChatML via Jinja, hashes media without decod
     REQUIRE(dec->completed_tool_calls().size() == 1);
     CHECK(dec->completed_tool_calls()[0].name == "weather");
     CHECK(dec->completed_tool_calls()[0].arguments_json == R"({"city":"SH"})");
-    REQUIRE(seen_tools.size() == 1);
+    REQUIRE(seen_tools.size() >= 2);
+    CHECK(seen_tools.front().is_start);
+    CHECK(seen_tools.front().name == "weather");
+    CHECK(seen_tools.back().is_end);
+    std::string streamed_args;
+    for (const auto& td : seen_tools) streamed_args.append(td.arguments_delta);
+    CHECK(streamed_args == R"({"city":"SH"})");
+}
+
+TEST_CASE("QwenTextFrontend handles split UTF-8 CJK/emoji, no duplicate system, enable_thinking=false, and real media block_index") {
+    TextFrontendConfig cfg;
+    cfg.model_id     = "qwen4";
+    cfg.block_tokens = 16;
+    auto fe          = make_qwen_text_frontend(cfg);
+
+    // 1. Existing system message + tools MUST NOT emit duplicate <|im_start|>system!
+    const auto req = parse_openai_chat_request(R"({
+        "model": "qwen4",
+        "enable_thinking": false,
+        "messages": [
+            {"role": "system", "content": "Custom system prompt with enough text to span blocks."},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Look at this image far into the prompt:"},
+                {"type": "image_url", "image_url": {"url": "https://img.local/pic.png"}}
+            ]}
+        ],
+        "tools": [{"type": "function", "function": {"name": "search", "description": "s", "parameters": {"type": "object"}}}]
+    })");
+    const auto pp = fe->prepare_prompt(req);
+    const std::size_t first_sys = pp.rendered_prompt.find("<|im_start|>system");
+    REQUIRE(first_sys != std::string::npos);
+    CHECK(pp.rendered_prompt.find("<|im_start|>system", first_sys + 1) == std::string::npos);
+    // Real media block_index MUST be > 0 (not hardcoded 0)!
+    REQUIRE(pp.mm_tags.size() == 1);
+    CHECK(pp.mm_tags[0].block_index > 0);
+
+    // 2. enable_thinking=false MUST NOT swallow <think> as reasoning; split multi-byte UTF-8 CJK/emoji streams cleanly!
+    auto dec = fe->create_output_decoder(req);
+    const std::string mixed = "Literal <think> tag + 涓枃娴嬭瘯馃殌!";
+    std::string out_content;
+    for (unsigned char b : mixed) {
+        const ninfer::TokenId tok = static_cast<ninfer::TokenId>(b);
+        for (const auto& d : dec->feed_tokens(std::span(&tok, 1))) {
+            out_content.append(d.content_delta);
+        }
+    }
+    for (const auto& d : dec->finish()) out_content.append(d.content_delta);
+    CHECK(dec->accumulated_reasoning().empty());
+    CHECK(out_content == mixed);
 }
 
 } // namespace

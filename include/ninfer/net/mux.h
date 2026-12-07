@@ -125,7 +125,7 @@ class MuxPool {
 public:
     MuxPool(MuxClient& client, std::string host, std::uint16_t port,
             std::uint32_t connection_count = 2, MuxSessionConfig cfg = {},
-            std::string path = "/internal/mux");
+            std::string path = "/internal/mux", bool auto_reconnect = false);
     ~MuxPool();
 
     MuxPool(const MuxPool&)            = delete;

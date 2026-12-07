@@ -1,0 +1,59 @@
+#pragma once
+
+#include "ninfer/protocol/codec.h"
+#include "ninfer/protocol/types.h"
+
+#include <cstdint>
+#include <string>
+
+namespace ninfer::protocol {
+
+// Stateful shared SSE emitter used by both ServingRuntime and RouterRuntime across all 4 APIs.
+// Guarantees SDK-compliant framing (OpenAI Chat initial role, Anthropic content_block_start/stop
+// with sequential indices, Responses created/delta/completed, and [DONE]).
+class SseStreamEmitter {
+public:
+    SseStreamEmitter(ApiFormat api, std::string response_id, std::string model,
+                     std::int64_t created_ts, bool include_usage = false);
+
+    // Emits initial stream framing (Anthropic message_start, Responses response.created, etc.).
+    void emit_start(std::string& out, std::uint32_t prompt_tokens);
+
+    // Emits one incremental content / reasoning / tool delta.
+    void emit_delta(std::string& out, const CanonicalStreamDelta& delta);
+
+    // Closes open blocks, emits final finish_reason / usage / terminal events.
+    void emit_finish(std::string& out, const CanonicalCompletion& comp);
+
+    [[nodiscard]] bool started() const noexcept { return started_; }
+    [[nodiscard]] bool finished() const noexcept { return finished_; }
+
+private:
+    enum class BlockKind : std::uint8_t {
+        None,
+        Thinking,
+        Text,
+        ToolUse,
+    };
+
+    void ensure_anthropic_block(std::string& out, BlockKind kind, std::string_view tool_id = {},
+                                std::string_view tool_name = {}, std::uint32_t tool_index = 0);
+    void close_anthropic_block(std::string& out);
+
+    ApiFormat api_;
+    std::string response_id_;
+    std::string model_;
+    std::int64_t created_ts_ = 0;
+    bool include_usage_      = false;
+    bool started_            = false;
+    bool finished_           = false;
+    bool sent_first_chunk_   = false;
+
+    // Anthropic block state machine.
+    BlockKind active_block_       = BlockKind::None;
+    std::uint32_t next_block_idx_ = 0;
+    std::uint32_t cur_block_idx_  = 0;
+    std::uint32_t cur_tool_idx_   = 0;
+};
+
+} // namespace ninfer::protocol

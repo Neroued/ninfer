@@ -122,6 +122,10 @@ std::string_view http_status_reason(int status) noexcept {
         return "Request Timeout";
     case 413:
         return "Payload Too Large";
+    case 414:
+        return "URI Too Long";
+    case 431:
+        return "Request Header Fields Too Large";
     case 429:
         return "Too Many Requests";
     case 500:
@@ -138,6 +142,8 @@ std::string_view http_status_reason(int status) noexcept {
 }
 
 // ---------- HttpServer internals ----------
+
+class ConnectionResponseStream;
 
 struct HttpServerState {
     HttpServerConfig config;
@@ -193,6 +199,28 @@ struct HttpServerState {
             drain_cv.notify_all();
         }
     }
+
+    std::mutex global_bp_mu;
+    std::vector<std::weak_ptr<ConnectionResponseStream>> global_bp_waiters;
+
+    void register_global_bp_waiter(const std::shared_ptr<ConnectionResponseStream>& st) {
+        std::lock_guard lk(global_bp_mu);
+        global_bp_waiters.push_back(st);
+    }
+
+    void notify_global_write_freed();
+};
+
+struct BodyBudgetLease {
+    std::shared_ptr<HttpServerState> server;
+    std::size_t bytes = 0;
+
+    BodyBudgetLease(std::shared_ptr<HttpServerState> s, std::size_t b)
+        : server(std::move(s)), bytes(b) {}
+
+    ~BodyBudgetLease() {
+        if (server && bytes > 0) server->release_body(bytes);
+    }
 };
 
 class HttpConnection;
@@ -239,6 +267,27 @@ public:
         if (fire_now) on_cancel_();
     }
 
+    void set_on_writable(std::function<void()> cb) override {
+        std::lock_guard lk(mu_);
+        on_writable_ = std::move(cb);
+    }
+
+    void wake_writable() {
+        {
+            std::lock_guard lk(bp_mu_);
+            bp_cv_.notify_all();
+        }
+        std::function<void()> cb;
+        {
+            std::lock_guard lk(mu_);
+            cb = on_writable_;
+        }
+        if (cb && !cancelled_.load(std::memory_order_acquire) &&
+            !finished_.load(std::memory_order_acquire)) {
+            cb();
+        }
+    }
+
     // Called from HttpConnection strand when write completes, fails, or peer RSTs.
     void on_bytes_flushed(std::size_t bytes) {
         if (bytes > 0) {
@@ -246,9 +295,9 @@ public:
             const std::size_t now  = prev >= bytes ? prev - bytes : 0;
             if (prev < bytes) pending_bytes_.store(0, std::memory_order_release);
             sub_global_write(bytes);
+            server_->notify_global_write_freed();
             if (now <= server_->config.stream_low_watermark_bytes) {
-                std::lock_guard lk(bp_mu_);
-                bp_cv_.notify_all();
+                wake_writable();
             }
         }
     }
@@ -296,11 +345,18 @@ private:
 
     bool try_reserve_write(std::size_t bytes) noexcept {
         const std::size_t cur_stream = pending_bytes_.load(std::memory_order_acquire);
-        if (cur_stream + bytes > server_->config.stream_high_watermark_bytes) return false;
+        // Allow a single chunk exceeding stream_high_watermark_bytes when stream queue is empty
+        // (prevents livelock on >512 KiB single SSE payloads).
+        if (cur_stream > 0 && cur_stream + bytes > server_->config.stream_high_watermark_bytes) {
+            return false;
+        }
 
         std::size_t cur_global = server_->total_write_queue_bytes.load(std::memory_order_relaxed);
         while (true) {
-            if (cur_global + bytes > server_->config.global_max_write_queue_bytes) return false;
+            if (cur_global > 0 &&
+                cur_global + bytes > server_->config.global_max_write_queue_bytes) {
+                return false;
+            }
             if (server_->total_write_queue_bytes.compare_exchange_weak(
                     cur_global, cur_global + bytes, std::memory_order_acq_rel,
                     std::memory_order_relaxed)) {
@@ -324,17 +380,36 @@ private:
 
     std::mutex mu_;
     std::function<void()> on_cancel_;
+    std::function<void()> on_writable_;
     bool cancel_fired_ = false;
 
     std::mutex bp_mu_;
     std::condition_variable bp_cv_;
 };
 
+inline void HttpServerState::notify_global_write_freed() {
+    std::vector<std::shared_ptr<ConnectionResponseStream>> to_wake;
+    {
+        std::lock_guard lk(global_bp_mu);
+        if (global_bp_waiters.empty()) return;
+        std::vector<std::weak_ptr<ConnectionResponseStream>> alive;
+        alive.reserve(global_bp_waiters.size());
+        for (auto& w : global_bp_waiters) {
+            if (auto st = w.lock()) {
+                to_wake.push_back(st);
+                alive.push_back(w);
+            }
+        }
+        global_bp_waiters.swap(alive);
+    }
+    for (auto& st : to_wake) st->wake_writable();
+}
+
 class HttpConnection : public std::enable_shared_from_this<HttpConnection> {
 public:
     HttpConnection(std::shared_ptr<HttpServerState> server, asio::ip::tcp::socket socket)
         : server_(std::move(server)), strand_(asio::make_strand(socket.get_executor())),
-          socket_(std::move(socket)), write_timer_(strand_) {
+          socket_(std::move(socket)), write_timer_(strand_), header_timer_(strand_) {
         asio::error_code ec;
         socket_.set_option(asio::ip::tcp::no_delay(true), ec);
 
@@ -360,7 +435,10 @@ public:
             std::lock_guard lk(server_->conn_mu);
             server_->live_connections.insert(self);
         }
-        asio::post(strand_, [self]() { self->arm_read(); });
+        asio::post(strand_, [self]() {
+            self->arm_header_timer();
+            self->arm_read();
+        });
     }
 
     void force_close() {
@@ -405,8 +483,22 @@ private:
         in_header_val_        = false;
         body_too_large_       = false;
         body_overflow_global_ = false;
+        uri_too_long_         = false;
+        headers_too_large_    = false;
         upgrade_requested_    = false;
+        header_bytes_seen_    = 0;
         release_reserved_body();
+    }
+
+    void arm_header_timer() {
+        if (closed_ || upgraded_ || server_->config.header_timeout_ms == 0) return;
+        header_timer_.expires_after(std::chrono::milliseconds(server_->config.header_timeout_ms));
+        auto self = shared_from_this();
+        header_timer_.async_wait(asio::bind_executor(strand_, [self](const asio::error_code& ec) {
+            if (!ec && !self->closed_ && !self->upgraded_ && !self->active_stream_) {
+                self->send_immediate_error(408, "request header timeout");
+            }
+        }));
     }
 
     void release_reserved_body() noexcept {
@@ -428,13 +520,29 @@ private:
 
     static int cb_url(llhttp_t* p, const char* at, std::size_t len) {
         auto* self = static_cast<HttpConnection*>(p->data);
+        if (self->cur_req_.target.size() + len > self->server_->config.max_url_bytes) {
+            self->uri_too_long_ = true;
+            return HPE_USER;
+        }
         self->cur_req_.target.append(at, len);
         return 0;
     }
 
     static int cb_header_field(llhttp_t* p, const char* at, std::size_t len) {
         auto* self = static_cast<HttpConnection*>(p->data);
-        if (self->in_header_val_) self->flush_pending_header();
+        if (self->in_header_val_) {
+            self->flush_pending_header();
+            self->in_header_val_ = false;
+        }
+        if (self->cur_req_.headers.size() >= self->server_->config.max_header_count) {
+            self->headers_too_large_ = true;
+            return HPE_USER;
+        }
+        self->header_bytes_seen_ += len;
+        if (self->header_bytes_seen_ > self->server_->config.max_header_bytes) {
+            self->headers_too_large_ = true;
+            return HPE_USER;
+        }
         self->cur_header_name_.append(at, len);
         return 0;
     }
@@ -442,12 +550,18 @@ private:
     static int cb_header_value(llhttp_t* p, const char* at, std::size_t len) {
         auto* self           = static_cast<HttpConnection*>(p->data);
         self->in_header_val_ = true;
+        self->header_bytes_seen_ += len;
+        if (self->header_bytes_seen_ > self->server_->config.max_header_bytes) {
+            self->headers_too_large_ = true;
+            return HPE_USER;
+        }
         self->cur_header_val_.append(at, len);
         return 0;
     }
 
     static int cb_headers_complete(llhttp_t* p) {
         auto* self = static_cast<HttpConnection*>(p->data);
+        self->header_timer_.cancel();
         self->flush_pending_header();
         self->cur_req_.method = llhttp_method_name(static_cast<llhttp_method_t>(p->method));
         self->cur_req_.keep_alive =
@@ -526,12 +640,16 @@ private:
         return HPE_PAUSED;
     }
 
+    static constexpr std::size_t kMaxPipelinedBytes = 65536;
+
     void arm_read() {
-        if (closed_ || upgraded_ || read_eof_) return;
+        if (closed_ || upgraded_ || read_eof_ || reading_) return;
+        reading_  = true;
         auto self = shared_from_this();
         socket_.async_read_some(
             asio::buffer(read_buf_),
             asio::bind_executor(strand_, [self](const asio::error_code& ec, std::size_t n) {
+                self->reading_ = false;
                 if (self->closed_ || self->upgraded_) return;
                 if (ec) {
                     if (ec == asio::error::eof) {
@@ -554,9 +672,15 @@ private:
                     return;
                 }
 
-                // While an SSE stream is active, ignore unexpected pipelined bytes until done.
+                // Buffer pipelined HTTP/1.1 bytes up to 64 KiB while an active response runs;
+                // stop reading if buffer hits cap until active stream completes.
                 if (self->active_stream_) {
-                    self->arm_read();
+                    if (self->pending_input_.size() + n > kMaxPipelinedBytes) {
+                        self->close_now(true);
+                        return;
+                    }
+                    self->pending_input_.append(self->read_buf_.data(), n);
+                    if (self->pending_input_.size() < kMaxPipelinedBytes) { self->arm_read(); }
                     return;
                 }
 
@@ -608,7 +732,11 @@ private:
 
         // Error path: distinguish 413 / 503 body limits vs 400 malformed HTTP.
         pending_input_.clear();
-        if (body_too_large_) {
+        if (uri_too_long_) {
+            send_immediate_error(414, "request URI exceeds max_url_bytes");
+        } else if (headers_too_large_) {
+            send_immediate_error(431, "request headers exceed configured limits");
+        } else if (body_too_large_) {
             send_immediate_error(413, "request body exceeds max_request_body_bytes");
         } else if (body_overflow_global_) {
             send_immediate_error(503, "server inflight body memory budget exceeded");
@@ -632,6 +760,7 @@ private:
 
     void handle_mux_upgrade(std::vector<std::byte> trailing) {
         upgraded_ = true;
+        header_timer_.cancel();
         release_reserved_body();
         {
             std::lock_guard lk(server_->conn_mu);
@@ -671,7 +800,11 @@ private:
         req.trace       = TraceContext::from_header_or_new(tp.value_or(""));
 
         const bool keep_alive = req.keep_alive && !read_eof_ && !server_->draining.load();
-        release_reserved_body(); // Ownership of req.body transfers to handler now.
+        // Transfer reserved body budget to RAII lease attached to HttpRequest lifetime.
+        if (reserved_body_bytes_ > 0) {
+            req.body_lease       = std::make_shared<BodyBudgetLease>(server_, reserved_body_bytes_);
+            reserved_body_bytes_ = 0;
+        }
 
         server_->active_requests.fetch_add(1, std::memory_order_acq_rel);
         auto stream    = std::make_shared<ConnectionResponseStream>(server_, shared_from_this(),
@@ -742,6 +875,7 @@ private:
                     self->writing_ = false;
                     if (keep) {
                         self->reset_parser();
+                        self->arm_header_timer();
                         if (!self->pending_input_.empty()) {
                             self->parse_pending_input();
                         } else {
@@ -760,6 +894,7 @@ private:
         if (closed_) return;
         closed_ = true;
         write_timer_.cancel();
+        header_timer_.cancel();
         release_reserved_body();
         asio::error_code ec;
         socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
@@ -783,6 +918,7 @@ private:
     asio::strand<asio::any_io_executor> strand_;
     asio::ip::tcp::socket socket_;
     asio::steady_timer write_timer_;
+    asio::steady_timer header_timer_;
 
     llhttp_settings_t settings_{};
     llhttp_t parser_{};
@@ -793,9 +929,13 @@ private:
     bool message_ready_              = false;
     bool body_too_large_             = false;
     bool body_overflow_global_       = false;
+    bool uri_too_long_               = false;
+    bool headers_too_large_          = false;
     bool upgrade_requested_          = false;
     bool read_eof_                   = false;
+    bool reading_                    = false;
     bool writing_                    = false;
+    std::size_t header_bytes_seen_   = 0;
     bool closed_                     = false;
     bool upgraded_                   = false;
     bool close_after_write_          = false;
@@ -896,20 +1036,43 @@ WriteStatus ConnectionResponseStream::try_write_chunk(std::string data) {
 
 bool ConnectionResponseStream::write_chunk_blocking(std::string data,
                                                     std::chrono::milliseconds wait_timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + wait_timeout;
+    const auto deadline   = std::chrono::steady_clock::now() + wait_timeout;
+    bool registered_global = false;
     for (;;) {
         const WriteStatus st = try_write_chunk(data);
         if (st == WriteStatus::Ok) return true;
         if (st == WriteStatus::Closed) return false;
 
+        if (std::chrono::steady_clock::now() >= deadline) {
+            abort();
+            return false;
+        }
+
+        if (!registered_global) {
+            server_->register_global_bp_waiter(shared_from_this());
+            registered_global = true;
+        }
+
+        const std::size_t observed_global =
+            server_->total_write_queue_bytes.load(std::memory_order_acquire);
+        const std::size_t observed_stream = pending_bytes_.load(std::memory_order_acquire);
+
         std::unique_lock lk(bp_mu_);
         const bool woke = bp_cv_.wait_until(lk, deadline, [&]() {
-            return cancelled_.load(std::memory_order_acquire) ||
-                   finished_.load(std::memory_order_acquire) ||
-                   pending_bytes_.load(std::memory_order_acquire) <=
-                       server_->config.stream_low_watermark_bytes;
+            if (cancelled_.load(std::memory_order_acquire) ||
+                finished_.load(std::memory_order_acquire)) {
+                return true;
+            }
+            const std::size_t cur_s = pending_bytes_.load(std::memory_order_acquire);
+            const std::size_t cur_g =
+                server_->total_write_queue_bytes.load(std::memory_order_acquire);
+            if (observed_stream > server_->config.stream_low_watermark_bytes &&
+                cur_s <= server_->config.stream_low_watermark_bytes) {
+                return true;
+            }
+            return cur_g < observed_global || cur_s < observed_stream;
         });
-        if (!woke) {
+        if (!woke || std::chrono::steady_clock::now() >= deadline) {
             abort();
             return false;
         }

@@ -3,6 +3,7 @@
 #include "ninfer/error.h"
 #include "ninfer/json/json.h"
 
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <utility>
@@ -67,7 +68,30 @@ void parse_response_format(Val rf, std::optional<OutputConstraint>& out) {
     bad_request("unsupported response_format.type: " + std::string(kind));
 }
 
-void parse_content_into_message(Val content_v, ChatMessage& msg) {
+void parse_openai_tool_calls(Val tc_arr, std::vector<ToolCallRecord>& out) {
+    if (!tc_arr.valid() || tc_arr.is_null()) return;
+    if (!tc_arr.is_array()) bad_request("message.tool_calls must be an array");
+    for (const Val item : tc_arr.array()) {
+        if (!item.is_object()) bad_request("tool_call entry must be an object");
+        const Val fn = item.find("function");
+        if (!fn.is_object()) bad_request("tool_call requires function object");
+        ToolCallRecord rec;
+        rec.id   = std::string(item.find("id").try_string().value_or(""));
+        rec.name = std::string(fn.find("name").try_string().value_or(""));
+        if (rec.name.empty()) bad_request("tool_call function requires name");
+        const Val args = fn.find("arguments");
+        if (args.is_string()) {
+            rec.arguments_json = std::string(args.as_string());
+        } else if (args.valid() && !args.is_null()) {
+            rec.arguments_json = args.dump();
+        } else {
+            rec.arguments_json = "{}";
+        }
+        out.push_back(std::move(rec));
+    }
+}
+
+void parse_content_into_message(Val content_v, ChatMessage& msg, bool anthropic_mode = false) {
     if (!content_v.valid() || content_v.is_null()) return;
     if (content_v.is_string()) {
         msg.content = std::string(content_v.as_string());
@@ -81,6 +105,12 @@ void parse_content_into_message(Val content_v, ChatMessage& msg) {
         const auto ptype = part.find("type").try_string().value_or("");
         if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
             if (const auto txt = part.find("text").try_string()) { msg.content.append(*txt); }
+        } else if (ptype == "thinking") {
+            if (const auto th = part.find("thinking").try_string()) {
+                msg.content.append("<think>\n");
+                msg.content.append(*th);
+                msg.content.append("\n</think>\n");
+            }
         } else if (ptype == "image_url" || ptype == "input_image") {
             std::string uri;
             const Val iu = part.find("image_url");
@@ -92,10 +122,45 @@ void parse_content_into_message(Val content_v, ChatMessage& msg) {
                 uri = std::string(part.find("url").as_string());
             }
             if (!uri.empty()) msg.media.push_back(MediaRef{"image", std::move(uri)});
+        } else if (ptype == "image" && anthropic_mode) {
+            const Val src = part.find("source");
+            if (src.is_object()) {
+                const auto stype = src.find("type").try_string().value_or("");
+                if (stype == "url") {
+                    if (const auto u = src.find("url").try_string(); u && !u->empty()) {
+                        msg.media.push_back(MediaRef{"image", std::string(*u)});
+                    }
+                } else if (stype == "base64") {
+                    const auto mt   = src.find("media_type").try_string().value_or("image/png");
+                    const auto data = src.find("data").try_string().value_or("");
+                    if (!data.empty()) {
+                        msg.media.push_back(
+                            MediaRef{"image", "data:" + std::string(mt) + ";base64," + std::string(data)});
+                    }
+                }
+            }
         } else if (ptype == "video_url" || ptype == "input_video") {
             const Val vu = part.find("video_url");
             if (vu.is_object() && vu.find("url").is_string()) {
                 msg.media.push_back(MediaRef{"video", std::string(vu.find("url").as_string())});
+            }
+        } else if (ptype == "tool_use" && anthropic_mode) {
+            ToolCallRecord tc;
+            tc.id   = std::string(part.find("id").try_string().value_or(""));
+            tc.name = std::string(part.find("name").try_string().value_or(""));
+            if (!tc.name.empty()) {
+                const Val inp     = part.find("input");
+                tc.arguments_json = inp.valid() && !inp.is_null() ? inp.dump() : "{}";
+                msg.tool_calls.push_back(std::move(tc));
+            }
+        } else if (ptype == "tool_result" && anthropic_mode) {
+            msg.role         = "tool";
+            msg.tool_call_id = std::string(part.find("tool_use_id").try_string().value_or(""));
+            const Val rc     = part.find("content");
+            if (rc.is_string()) {
+                msg.content.append(rc.as_string());
+            } else if (rc.is_array()) {
+                parse_content_into_message(rc, msg, true);
             }
         }
     }
@@ -122,15 +187,92 @@ void parse_tools_openai(Val tools_v, std::vector<ToolDefinition>& out) {
     }
 }
 
+void parse_tool_choice(Val tc, std::string& out) {
+    if (!tc.valid() || tc.is_null()) return;
+    if (tc.is_string()) {
+        out = std::string(tc.as_string());
+        return;
+    }
+    if (tc.is_object()) {
+        const auto t = tc.find("type").try_string().value_or("");
+        if (t == "function") {
+            const Val fn = tc.find("function");
+            if (fn.is_object()) {
+                if (const auto n = fn.find("name").try_string(); n && !n->empty()) {
+                    out = "function:" + std::string(*n);
+                    return;
+                }
+            }
+        }
+        if (const auto n = tc.find("name").try_string(); n && !n->empty()) {
+            out = std::string(t.empty() ? "tool" : t) + ":" + std::string(*n);
+            return;
+        }
+        if (!t.empty()) {
+            out = std::string(t);
+            return;
+        }
+    }
+    bad_request("invalid tool_choice", "/tool_choice");
+}
+
 void parse_common_sampling(Val root, SamplingParams& sp) {
-    if (const auto t = root.find("temperature").try_f64()) sp.temperature = static_cast<float>(*t);
-    if (const auto p = root.find("top_p").try_f64()) sp.top_p = static_cast<float>(*p);
+    if (const auto t = root.find("temperature").try_f64()) {
+        if (!std::isfinite(*t) || *t < 0.0) {
+            bad_request("temperature must be finite and >= 0", "/temperature");
+        }
+        sp.temperature = static_cast<float>(*t);
+    }
+    if (const auto tk = root.find("top_k").try_i64()) {
+        if (*tk < 0) bad_request("top_k must be >= 0", "/top_k");
+        sp.top_k = static_cast<std::int32_t>(*tk);
+    }
+    if (const auto p = root.find("top_p").try_f64()) {
+        if (!std::isfinite(*p) || *p <= 0.0 || *p > 1.0) {
+            bad_request("top_p must be in (0, 1]", "/top_p");
+        }
+        sp.top_p = static_cast<float>(*p);
+    }
+    if (const auto mp = root.find("min_p").try_f64()) {
+        if (!std::isfinite(*mp) || *mp < 0.0 || *mp > 1.0) {
+            bad_request("min_p must be in [0, 1]", "/min_p");
+        }
+        sp.min_p = static_cast<float>(*mp);
+    }
+    if (const auto pp = root.find("presence_penalty").try_f64()) {
+        if (!std::isfinite(*pp) || *pp < -2.0 || *pp > 2.0) {
+            bad_request("presence_penalty must be in [-2, 2]", "/presence_penalty");
+        }
+        sp.presence_penalty = static_cast<float>(*pp);
+    }
+    if (const auto fp = root.find("frequency_penalty").try_f64()) {
+        if (!std::isfinite(*fp) || *fp < -2.0 || *fp > 2.0) {
+            bad_request("frequency_penalty must be in [-2, 2]", "/frequency_penalty");
+        }
+        sp.frequency_penalty = static_cast<float>(*fp);
+    }
+    if (const auto rp = root.find("repetition_penalty").try_f64()) {
+        if (!std::isfinite(*rp) || *rp <= 0.0) {
+            bad_request("repetition_penalty must be > 0", "/repetition_penalty");
+        }
+        sp.repetition_penalty = static_cast<float>(*rp);
+    }
     if (const auto m = root.find("max_completion_tokens").try_u64()) {
         sp.max_tokens = static_cast<std::uint32_t>(*m);
     } else if (const auto m2 = root.find("max_tokens").try_u64()) {
         sp.max_tokens = static_cast<std::uint32_t>(*m2);
     } else if (const auto m3 = root.find("max_output_tokens").try_u64()) {
         sp.max_tokens = static_cast<std::uint32_t>(*m3);
+    }
+    if (const auto mt = root.find("min_tokens").try_u64()) {
+        sp.min_tokens = static_cast<std::uint32_t>(*mt);
+    }
+    if (const auto ie = root.find("ignore_eos").try_bool()) sp.ignore_eos = *ie;
+    if (const auto lp = root.find("logprobs").try_bool()) sp.return_logprobs = *lp;
+    if (const auto tlp = root.find("top_logprobs").try_u64()) {
+        if (*tlp > 20) bad_request("top_logprobs must be <= 20", "/top_logprobs");
+        sp.top_logprobs    = static_cast<std::uint32_t>(*tlp);
+        sp.return_logprobs = true;
     }
     if (const auto sd = root.find("seed").try_i64()) sp.seed = *sd;
     parse_stop_strings(root.find("stop"), sp.stop_strings);
@@ -154,7 +296,30 @@ void write_usage_object(Writer& w, const UsageStats& u, bool anthropic_style = f
     w.end_obj();
 }
 
+void append_prom_escaped_label(std::string& out, std::string_view v) {
+    for (char c : v) {
+        if (c == '\\') {
+            out.append("\\\\");
+        } else if (c == '"') {
+            out.append("\\\"");
+        } else if (c == '\n') {
+            out.append("\\n");
+        } else {
+            out.push_back(c);
+        }
+    }
+}
+
 } // namespace
+
+std::string_view map_anthropic_stop_reason(std::string_view canonical_reason, bool has_tool_calls,
+                                           bool stopped_by_sequence) noexcept {
+    if (has_tool_calls) return "tool_use";
+    if (stopped_by_sequence) return "stop_sequence";
+    if (canonical_reason == "length" || canonical_reason == "max_tokens") return "max_tokens";
+    if (canonical_reason == "tool_calls" || canonical_reason == "tool_use") return "tool_use";
+    return "end_turn";
+}
 
 CanonicalRequest parse_openai_chat_request(std::string_view body) {
     const Doc doc = parse_json_object(body);
@@ -167,7 +332,11 @@ CanonicalRequest parse_openai_chat_request(std::string_view body) {
     if (const Val so = r.find("stream_options"); so.is_object()) {
         req.include_usage = so.find("include_usage").try_bool().value_or(false);
     }
-    req.enable_thinking = r.find("enable_thinking").try_bool().value_or(false);
+    if (auto et = r.find("enable_thinking").try_bool()) {
+        req.enable_thinking = *et;
+    } else if (const auto ctk = r.find("chat_template_kwargs"); ctk.is_object()) {
+        if (auto et2 = ctk.find("enable_thinking").try_bool()) req.enable_thinking = *et2;
+    }
 
     const Val msgs = r.find("messages");
     if (!msgs.is_array() || msgs.size() == 0) {
@@ -181,26 +350,28 @@ CanonicalRequest parse_openai_chat_request(std::string_view body) {
         cm.role         = std::string(*role);
         cm.name         = std::string(m.find("name").try_string().value_or(""));
         cm.tool_call_id = std::string(m.find("tool_call_id").try_string().value_or(""));
-        parse_content_into_message(m.find("content"), cm);
+        parse_content_into_message(m.find("content"), cm, false);
+        parse_openai_tool_calls(m.find("tool_calls"), cm.tool_calls);
         req.messages.push_back(std::move(cm));
     }
 
     parse_common_sampling(r, req.sampling);
     parse_tools_openai(r.find("tools"), req.tools);
-    if (const auto tc = r.find("tool_choice").try_string()) req.tool_choice = std::string(*tc);
+    parse_tool_choice(r.find("tool_choice"), req.tool_choice);
     parse_response_format(r.find("response_format"), req.constraint);
 
-    // Optional custom guided decoding shortcuts (choice / regex / grammar).
     if (!req.constraint.has_value()) {
         if (const Val rx = r.find("guided_regex"); rx.is_string()) {
             req.constraint = OutputConstraint::regex(std::string(rx.as_string()));
         } else if (const Val ch = r.find("guided_choice"); ch.is_array()) {
-            std::vector<std::string> vals;
-            for (const Val item : ch.array()) {
-                if (!item.is_string()) bad_request("guided_choice items must be strings");
-                vals.emplace_back(item.as_string());
+            std::vector<std::string> choices;
+            for (const Val c : ch.array()) {
+                if (!c.is_string()) bad_request("guided_choice items must be strings");
+                choices.emplace_back(c.as_string());
             }
-            req.constraint = OutputConstraint::choice(std::move(vals));
+            req.constraint = OutputConstraint::choice(std::move(choices));
+        } else if (const Val gr = r.find("guided_grammar"); gr.is_string()) {
+            req.constraint = OutputConstraint::grammar(std::string(gr.as_string()));
         }
     }
     return req;
@@ -218,21 +389,27 @@ CanonicalRequest parse_openai_completions_request(std::string_view body) {
         req.include_usage = so.find("include_usage").try_bool().value_or(false);
     }
 
-    const Val pr = r.find("prompt");
-    if (pr.is_string()) {
-        req.raw_prompt = std::string(pr.as_string());
-    } else if (pr.is_array() && pr.size() > 0 && pr.at(0).is_int()) {
-        req.raw_prompt_tokens.reserve(pr.size());
-        for (const Val t : pr.array()) {
-            if (!t.is_int()) bad_request("token prompt entries must be integers", "/prompt");
-            req.raw_prompt_tokens.push_back(static_cast<TokenId>(t.as_i64()));
+    const Val p = r.find("prompt");
+    if (p.is_string()) {
+        req.raw_prompt = std::string(p.as_string());
+    } else if (p.is_array() && p.size() > 0) {
+        if (p.at(0).is_int() || p.at(0).is_uint()) {
+            req.raw_prompt_tokens.reserve(p.size());
+            for (const Val id : p.array()) {
+                const auto v = id.try_i64();
+                if (!v || *v < 0) bad_request("prompt token ids must be non-negative integers");
+                req.raw_prompt_tokens.push_back(static_cast<TokenId>(*v));
+            }
+        } else if (p.at(0).is_string()) {
+            req.raw_prompt = std::string(p.at(0).as_string());
+        } else {
+            bad_request("unsupported prompt array element type", "/prompt");
         }
     } else {
-        bad_request("prompt must be a string or integer token array", "/prompt");
+        bad_request("prompt must be a string or non-empty array", "/prompt");
     }
 
     parse_common_sampling(r, req.sampling);
-    parse_response_format(r.find("response_format"), req.constraint);
     return req;
 }
 
@@ -259,11 +436,16 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
         req.messages = prior->conversation_history;
     }
 
+    // Avoid duplicating leading system message when chaining with previous_response_id.
     if (const auto inst = r.find("instructions").try_string(); inst && !inst->empty()) {
-        ChatMessage sys;
-        sys.role    = "system";
-        sys.content = std::string(*inst);
-        req.messages.insert(req.messages.begin(), std::move(sys));
+        if (!req.messages.empty() && req.messages.front().role == "system") {
+            req.messages.front().content = std::string(*inst);
+        } else {
+            ChatMessage sys;
+            sys.role    = "system";
+            sys.content = std::string(*inst);
+            req.messages.insert(req.messages.begin(), std::move(sys));
+        }
     }
 
     const Val inp = r.find("input");
@@ -275,10 +457,36 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
     } else if (inp.is_array()) {
         for (const Val item : inp.array()) {
             if (!item.is_object()) bad_request("responses input items must be objects", "/input");
-            ChatMessage cm;
-            cm.role = std::string(item.find("role").try_string().value_or("user"));
-            parse_content_into_message(item.find("content"), cm);
-            req.messages.push_back(std::move(cm));
+            const auto itype = item.find("type").try_string().value_or("");
+            if (itype == "function_call_output") {
+                ChatMessage tm;
+                tm.role         = "tool";
+                tm.tool_call_id = std::string(item.find("call_id").try_string().value_or(""));
+                const Val ov    = item.find("output");
+                if (ov.is_string()) {
+                    tm.content = std::string(ov.as_string());
+                } else if (ov.valid() && !ov.is_null()) {
+                    tm.content = ov.dump();
+                }
+                req.messages.push_back(std::move(tm));
+            } else if (itype == "function_call") {
+                ChatMessage am;
+                am.role = "assistant";
+                ToolCallRecord tc;
+                tc.id   = std::string(item.find("call_id").try_string().value_or(
+                    item.find("id").try_string().value_or("")));
+                tc.name = std::string(item.find("name").try_string().value_or(""));
+                const Val av = item.find("arguments");
+                tc.arguments_json =
+                    av.is_string() ? std::string(av.as_string()) : (av.valid() ? av.dump() : "{}");
+                am.tool_calls.push_back(std::move(tc));
+                req.messages.push_back(std::move(am));
+            } else {
+                ChatMessage cm;
+                cm.role = std::string(item.find("role").try_string().value_or("user"));
+                parse_content_into_message(item.find("content"), cm, false);
+                req.messages.push_back(std::move(cm));
+            }
         }
     } else {
         bad_request("responses input must be a string or message array", "/input");
@@ -286,6 +494,7 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
 
     parse_common_sampling(r, req.sampling);
     parse_tools_openai(r.find("tools"), req.tools);
+    parse_tool_choice(r.find("tool_choice"), req.tool_choice);
     if (const Val text_obj = r.find("text"); text_obj.is_object()) {
         parse_response_format(text_obj.find("format"), req.constraint);
     }
@@ -304,7 +513,7 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body) {
     if (const Val sys = r.find("system"); sys.valid() && !sys.is_null()) {
         ChatMessage sm;
         sm.role = "system";
-        parse_content_into_message(sys, sm);
+        parse_content_into_message(sys, sm, true);
         if (!sm.content.empty()) req.messages.push_back(std::move(sm));
     }
 
@@ -318,7 +527,7 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body) {
         if (!role || role->empty()) bad_request("message requires role");
         ChatMessage cm;
         cm.role = std::string(*role);
-        parse_content_into_message(m.find("content"), cm);
+        parse_content_into_message(m.find("content"), cm, true);
         req.messages.push_back(std::move(cm));
     }
 
@@ -326,7 +535,12 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body) {
     parse_stop_strings(r.find("stop_sequences"), req.sampling.stop_strings);
 
     if (const Val th = r.find("thinking"); th.is_object()) {
-        if (th.find("type").try_string().value_or("") == "enabled") req.enable_thinking = true;
+        const auto ttype = th.find("type").try_string().value_or("");
+        if (ttype == "enabled") {
+            req.enable_thinking = true;
+        } else if (ttype == "disabled") {
+            req.enable_thinking = false;
+        }
     }
 
     if (const Val tools = r.find("tools"); tools.is_array()) {
@@ -335,19 +549,19 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body) {
             const auto name = t.find("name").try_string();
             if (!name || name->empty()) bad_request("anthropic tool requires name");
             ToolDefinition def;
-            def.name            = std::string(*name);
-            def.description     = std::string(t.find("description").try_string().value_or(""));
-            const Val isch      = t.find("input_schema");
-            def.parameters_json = isch.is_object()
-                                      ? isch.dump()
-                                      : std::string(R"({"type":"object","properties":{}})");
+            def.name        = std::string(*name);
+            def.description = std::string(t.find("description").try_string().value_or(""));
+            const Val isch  = t.find("input_schema");
+            def.parameters_json =
+                isch.is_object() ? isch.dump() : R"({"type":"object","properties":{}})";
             req.tools.push_back(std::move(def));
         }
     }
+    parse_tool_choice(r.find("tool_choice"), req.tool_choice);
     return req;
 }
 
-// ---------- Zero-DOM SSE Formatters ----------
+// ---------- Zero-DOM SSE Encoders ----------
 
 void append_openai_chat_sse_chunk(std::string& out, std::string_view response_id,
                                   std::string_view model, std::int64_t created_ts,
@@ -370,6 +584,10 @@ void append_openai_chat_sse_chunk(std::string& out, std::string_view response_id
     w.val_u64(0);
     w.key("delta");
     w.begin_obj();
+    if (delta.is_first_chunk) {
+        w.key("role");
+        w.val_str("assistant");
+    }
     if (!delta.reasoning_delta.empty()) {
         w.key("reasoning_content");
         w.val_str(delta.reasoning_delta);
@@ -485,18 +703,50 @@ void append_openai_responses_sse_created(std::string& out, std::string_view resp
 
 void append_openai_responses_sse_delta(std::string& out, std::string_view response_id,
                                        const CanonicalStreamDelta& delta) {
-    if (delta.content_delta.empty()) return;
-    out.append("event: response.output_text.delta\ndata: ");
-    Writer w(out);
-    w.begin_obj();
-    w.key("type");
-    w.val_str("response.output_text.delta");
-    w.key("response_id");
-    w.val_str(response_id);
-    w.key("delta");
-    w.val_str(delta.content_delta);
-    w.end_obj();
-    out.append("\n\n");
+    if (!delta.reasoning_delta.empty()) {
+        out.append("event: response.reasoning_text.delta\ndata: ");
+        Writer w(out);
+        w.begin_obj();
+        w.key("type");
+        w.val_str("response.reasoning_text.delta");
+        w.key("response_id");
+        w.val_str(response_id);
+        w.key("delta");
+        w.val_str(delta.reasoning_delta);
+        w.end_obj();
+        out.append("\n\n");
+    }
+    if (!delta.content_delta.empty()) {
+        out.append("event: response.output_text.delta\ndata: ");
+        Writer w(out);
+        w.begin_obj();
+        w.key("type");
+        w.val_str("response.output_text.delta");
+        w.key("response_id");
+        w.val_str(response_id);
+        w.key("delta");
+        w.val_str(delta.content_delta);
+        w.end_obj();
+        out.append("\n\n");
+    }
+    if (delta.tool_delta.has_value()) {
+        const auto& td = *delta.tool_delta;
+        if (!td.arguments_delta.empty()) {
+            out.append("event: response.function_call_arguments.delta\ndata: ");
+            Writer w(out);
+            w.begin_obj();
+            w.key("type");
+            w.val_str("response.function_call_arguments.delta");
+            w.key("response_id");
+            w.val_str(response_id);
+            w.key("call_id");
+            w.val_str(td.id);
+            w.key("delta");
+            w.val_str(td.arguments_delta);
+            w.end_obj();
+            out.append("\n\n");
+        }
+    }
 }
 
 void append_openai_responses_sse_completed(std::string& out, const CanonicalCompletion& comp) {
@@ -531,6 +781,10 @@ void append_anthropic_sse_start(std::string& out, std::string_view response_id,
     w.key("content");
     w.begin_arr();
     w.end_arr();
+    w.key("stop_reason");
+    w.val_null();
+    w.key("stop_sequence");
+    w.val_null();
     w.key("usage");
     w.begin_obj();
     w.key("input_tokens");
@@ -538,6 +792,40 @@ void append_anthropic_sse_start(std::string& out, std::string_view response_id,
     w.key("output_tokens");
     w.val_u64(0);
     w.end_obj();
+    w.end_obj();
+    w.end_obj();
+    out.append("\n\n");
+}
+
+void append_anthropic_sse_block_start(std::string& out, std::uint32_t block_index,
+                                      std::string_view block_type, std::string_view tool_id,
+                                      std::string_view tool_name) {
+    out.append("event: content_block_start\ndata: ");
+    Writer w(out);
+    w.begin_obj();
+    w.key("type");
+    w.val_str("content_block_start");
+    w.key("index");
+    w.val_u64(block_index);
+    w.key("content_block");
+    w.begin_obj();
+    w.key("type");
+    w.val_str(block_type);
+    if (block_type == "text") {
+        w.key("text");
+        w.val_str("");
+    } else if (block_type == "thinking") {
+        w.key("thinking");
+        w.val_str("");
+    } else if (block_type == "tool_use") {
+        w.key("id");
+        w.val_str(tool_id);
+        w.key("name");
+        w.val_str(tool_name);
+        w.key("input");
+        w.begin_obj();
+        w.end_obj();
+    }
     w.end_obj();
     w.end_obj();
     out.append("\n\n");
@@ -583,8 +871,40 @@ void append_anthropic_sse_thinking_delta(std::string& out, std::uint32_t block_i
     out.append("\n\n");
 }
 
+void append_anthropic_sse_input_json_delta(std::string& out, std::uint32_t block_index,
+                                           std::string_view partial_json) {
+    out.append("event: content_block_delta\ndata: ");
+    Writer w(out);
+    w.begin_obj();
+    w.key("type");
+    w.val_str("content_block_delta");
+    w.key("index");
+    w.val_u64(block_index);
+    w.key("delta");
+    w.begin_obj();
+    w.key("type");
+    w.val_str("input_json_delta");
+    w.key("partial_json");
+    w.val_str(partial_json);
+    w.end_obj();
+    w.end_obj();
+    out.append("\n\n");
+}
+
+void append_anthropic_sse_block_stop(std::string& out, std::uint32_t block_index) {
+    out.append("event: content_block_stop\ndata: ");
+    Writer w(out);
+    w.begin_obj();
+    w.key("type");
+    w.val_str("content_block_stop");
+    w.key("index");
+    w.val_u64(block_index);
+    w.end_obj();
+    out.append("\n\n");
+}
+
 void append_anthropic_sse_stop(std::string& out, std::string_view stop_reason,
-                               std::uint32_t output_tokens) {
+                               std::uint32_t output_tokens, std::string_view stop_sequence) {
     out.append("event: message_delta\ndata: ");
     {
         Writer w(out);
@@ -595,6 +915,12 @@ void append_anthropic_sse_stop(std::string& out, std::string_view stop_reason,
         w.begin_obj();
         w.key("stop_reason");
         w.val_str(stop_reason);
+        w.key("stop_sequence");
+        if (!stop_sequence.empty()) {
+            w.val_str(stop_sequence);
+        } else {
+            w.val_null();
+        }
         w.end_obj();
         w.key("usage");
         w.begin_obj();
@@ -663,7 +989,11 @@ std::string encode_openai_chat_response(const CanonicalCompletion& comp) {
     }
     w.end_obj();
     w.key("finish_reason");
-    w.val_str(comp.finish_reason);
+    const std::string_view fr =
+        (!comp.tool_calls.empty() && comp.finish_reason == "stop")
+            ? std::string_view("tool_calls")
+            : std::string_view(comp.finish_reason);
+    w.val_str(fr);
     w.end_obj();
     w.end_arr();
     w.key("usage");
@@ -674,7 +1004,7 @@ std::string encode_openai_chat_response(const CanonicalCompletion& comp) {
 
 std::string encode_openai_completions_response(const CanonicalCompletion& comp) {
     std::string out;
-    out.reserve(192 + comp.content.size());
+    out.reserve(256 + comp.content.size());
     Writer w(out);
     w.begin_obj();
     w.key("id");
@@ -704,7 +1034,7 @@ std::string encode_openai_completions_response(const CanonicalCompletion& comp) 
 
 std::string encode_openai_responses_response(const CanonicalCompletion& comp) {
     std::string out;
-    out.reserve(256 + comp.content.size());
+    out.reserve(256 + comp.content.size() + comp.reasoning.size());
     Writer w(out);
     w.begin_obj();
     w.key("id");
@@ -717,25 +1047,52 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp) {
     w.val_str("completed");
     w.key("model");
     w.val_str(comp.model);
-    w.key("output_text");
-    w.val_str(comp.content);
     w.key("output");
     w.begin_arr();
-    w.begin_obj();
-    w.key("type");
-    w.val_str("message");
-    w.key("role");
-    w.val_str("assistant");
-    w.key("content");
-    w.begin_arr();
-    w.begin_obj();
-    w.key("type");
-    w.val_str("output_text");
-    w.key("text");
-    w.val_str(comp.content);
-    w.end_obj();
-    w.end_arr();
-    w.end_obj();
+    if (!comp.reasoning.empty()) {
+        w.begin_obj();
+        w.key("type");
+        w.val_str("reasoning");
+        w.key("summary");
+        w.begin_arr();
+        w.begin_obj();
+        w.key("type");
+        w.val_str("summary_text");
+        w.key("text");
+        w.val_str(comp.reasoning);
+        w.end_obj();
+        w.end_arr();
+        w.end_obj();
+    }
+    if (!comp.content.empty() || comp.tool_calls.empty()) {
+        w.begin_obj();
+        w.key("type");
+        w.val_str("message");
+        w.key("role");
+        w.val_str("assistant");
+        w.key("content");
+        w.begin_arr();
+        w.begin_obj();
+        w.key("type");
+        w.val_str("output_text");
+        w.key("text");
+        w.val_str(comp.content);
+        w.end_obj();
+        w.end_arr();
+        w.end_obj();
+    }
+    for (const auto& tc : comp.tool_calls) {
+        w.begin_obj();
+        w.key("type");
+        w.val_str("function_call");
+        w.key("call_id");
+        w.val_str(tc.id);
+        w.key("name");
+        w.val_str(tc.name);
+        w.key("arguments");
+        w.val_str(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
+        w.end_obj();
+    }
     w.end_arr();
     w.key("usage");
     w.begin_obj();
@@ -795,11 +1152,32 @@ std::string encode_anthropic_messages_response(const CanonicalCompletion& comp) 
     }
     w.end_arr();
     w.key("stop_reason");
-    w.val_str(comp.tool_calls.empty() ? "end_turn" : "tool_use");
+    w.val_str(map_anthropic_stop_reason(comp.finish_reason, !comp.tool_calls.empty(),
+                                        !comp.stop_sequence.empty()));
+    w.key("stop_sequence");
+    if (!comp.stop_sequence.empty()) {
+        w.val_str(comp.stop_sequence);
+    } else {
+        w.val_null();
+    }
     w.key("usage");
     write_usage_object(w, comp.usage, /*anthropic_style=*/true);
     w.end_obj();
     return out;
+}
+
+std::string encode_completion_response(ApiFormat api, const CanonicalCompletion& comp) {
+    switch (api) {
+    case ApiFormat::OpenAiChat:
+        return encode_openai_chat_response(comp);
+    case ApiFormat::OpenAiCompletions:
+        return encode_openai_completions_response(comp);
+    case ApiFormat::OpenAiResponses:
+        return encode_openai_responses_response(comp);
+    case ApiFormat::AnthropicMessages:
+        return encode_anthropic_messages_response(comp);
+    }
+    return encode_openai_chat_response(comp);
 }
 
 std::string encode_error_json(int http_status, std::string_view error_type,
@@ -845,30 +1223,55 @@ std::string encode_models_list_json(std::span<const std::string> model_ids) {
 
 std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
     std::string out;
-    out.reserve(512 + snap.instances.size() * 192);
-    char buf[256];
-    const auto add_u64 = [&](const char* name, std::uint64_t val) {
-        std::snprintf(buf, sizeof(buf), "%s %llu\n", name, static_cast<unsigned long long>(val));
-        out.append(buf);
+    out.reserve(1024 + snap.instances.size() * 256);
+
+    const auto add_metric_u64 = [&](std::string_view name, std::string_view type,
+                                    std::string_view help, std::uint64_t val) {
+        out.append("# HELP ").append(name).append(" ").append(help).push_back('\n');
+        out.append("# TYPE ").append(name).append(" ").append(type).push_back('\n');
+        out.append(name).push_back(' ');
+        out.append(std::to_string(val));
+        out.push_back('\n');
     };
-    const auto add_f64 = [&](const char* name, double val) {
-        std::snprintf(buf, sizeof(buf), "%s %.6f\n", name, val);
-        out.append(buf);
+    const auto format_f64 = [](double v) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.6f", v);
+        return std::string(buf);
     };
-    add_u64("ninfer_requests_total", snap.requests_total);
-    add_u64("ninfer_requests_active", snap.requests_active);
-    add_u64("ninfer_requests_queued", snap.requests_queued);
-    add_u64("ninfer_tokens_generated_total", snap.tokens_generated_total);
-    add_u64("ninfer_preemptions_total", snap.preemptions_total);
-    add_u64("ninfer_mux_errors_total", snap.mux_errors_total);
-    add_f64("ninfer_kv_peak_utilization", snap.peak_kv_utilization);
-    for (const auto& inst : snap.instances) {
-        std::snprintf(buf, sizeof(buf),
-                      "ninfer_instance_kv_utilization{instance=\"%s\",role=\"%s\",healthy=\"%d\","
-                      "draining=\"%d\"} %.6f\n",
-                      inst.instance_id.c_str(), inst.role.c_str(), inst.healthy ? 1 : 0,
-                      inst.draining ? 1 : 0, inst.kv_utilization);
-        out.append(buf);
+
+    add_metric_u64("ninfer_requests_total", "counter", "Total serving requests accepted",
+                   snap.requests_total);
+    add_metric_u64("ninfer_requests_active", "gauge", "Currently active requests",
+                   snap.requests_active);
+    add_metric_u64("ninfer_requests_queued", "gauge", "Currently queued requests",
+                   snap.requests_queued);
+    add_metric_u64("ninfer_tokens_generated_total", "counter", "Total output tokens generated",
+                   snap.tokens_generated_total);
+    add_metric_u64("ninfer_preemptions_total", "counter", "Total KV preemptions",
+                   snap.preemptions_total);
+    add_metric_u64("ninfer_mux_errors_total", "counter", "Total internal mux errors",
+                   snap.mux_errors_total);
+
+    out.append("# HELP ninfer_kv_peak_utilization Peak KV cache utilization across replicas\n");
+    out.append("# TYPE ninfer_kv_peak_utilization gauge\n");
+    out.append("ninfer_kv_peak_utilization ").append(format_f64(snap.peak_kv_utilization)).push_back('\n');
+
+    if (!snap.instances.empty()) {
+        out.append("# HELP ninfer_instance_kv_utilization Per-instance KV cache utilization\n");
+        out.append("# TYPE ninfer_instance_kv_utilization gauge\n");
+        for (const auto& inst : snap.instances) {
+            out.append("ninfer_instance_kv_utilization{instance=\"");
+            append_prom_escaped_label(out, inst.instance_id);
+            out.append("\",role=\"");
+            append_prom_escaped_label(out, inst.role);
+            out.append("\",healthy=\"");
+            out.push_back(inst.healthy ? '1' : '0');
+            out.append("\",draining=\"");
+            out.push_back(inst.draining ? '1' : '0');
+            out.append("\"} ");
+            out.append(format_f64(inst.kv_utilization));
+            out.push_back('\n');
+        }
     }
     return out;
 }

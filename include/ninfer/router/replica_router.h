@@ -1,0 +1,229 @@
+#pragma once
+
+#include "ninfer/context/types.h"
+#include "ninfer/engine/config.h"
+#include "ninfer/hash.h"
+#include "ninfer/types.h"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::router {
+
+inline constexpr std::size_t kPrefixIndexShards = 1024;
+inline constexpr std::uint32_t kMaxRouterSlots  = 256;
+
+// Fixed-width 64-byte atomic bitmap per prefix/media key (256 slots x Device + Host).
+// Existing keys update via lock-free fetch_or/fetch_and under a shared shard lock.
+struct alignas(64) PrefixBitmapEntry {
+    std::array<std::atomic<std::uint64_t>, 4> device_bits{};
+    std::array<std::atomic<std::uint64_t>, 4> host_bits{};
+};
+
+static_assert(sizeof(PrefixBitmapEntry) == 64);
+
+class ShardedPrefixIndex {
+public:
+    explicit ShardedPrefixIndex(std::size_t max_entries_per_shard = 16384);
+    ~ShardedPrefixIndex();
+
+    ShardedPrefixIndex(const ShardedPrefixIndex&)            = delete;
+    ShardedPrefixIndex& operator=(const ShardedPrefixIndex&) = delete;
+
+    void apply_delta(std::uint32_t slot_id, const context::PrefixDelta& delta);
+    void set_present(std::uint32_t slot_id, Hash128 key, context::StorageTier tier);
+    void clear_present(std::uint32_t slot_id, Hash128 key, context::StorageTier tier);
+    void clear_slot(std::uint32_t slot_id);
+
+    // Accumulates prefix hit counts per slot_id in [0, max_slots).
+    void score_keys(std::span<const Hash128> keys, std::span<std::uint32_t> device_hits,
+                    std::span<std::uint32_t> host_hits) const;
+
+    [[nodiscard]] std::size_t total_entries() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct DiscoveredEndpoint {
+    std::string instance_id;
+    std::uint64_t incarnation_epoch = 1;
+    std::string host                = "127.0.0.1";
+    std::uint16_t port              = 0;
+    engine::ServingRole role        = engine::ServingRole::Unified;
+    std::string model_id;
+    Hash128 kv_abi_fingerprint{};
+    Locality locality{};
+    std::uint32_t coupled_ep_domain_id = 0;
+    std::string length_pool_tag;
+};
+
+// Thin pluggable discovery seam (default StaticDiscoveryProvider; zero mandatory external daemon).
+class DiscoveryProvider {
+public:
+    using ChangeCallback         = std::function<void(std::vector<DiscoveredEndpoint>)>;
+    virtual ~DiscoveryProvider() = default;
+
+    [[nodiscard]] virtual std::vector<DiscoveredEndpoint> list_endpoints() const = 0;
+    virtual void set_on_change(ChangeCallback cb)                                = 0;
+};
+
+class StaticDiscoveryProvider final : public DiscoveryProvider {
+public:
+    explicit StaticDiscoveryProvider(std::vector<DiscoveredEndpoint> initial = {});
+    ~StaticDiscoveryProvider() override;
+
+    void upsert(DiscoveredEndpoint ep);
+    bool remove(std::string_view instance_id);
+
+    [[nodiscard]] std::vector<DiscoveredEndpoint> list_endpoints() const override;
+    void set_on_change(ChangeCallback cb) override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct ReplicaTelemetry {
+    bool healthy                          = true;
+    bool draining                         = false;
+    std::uint32_t active_requests         = 0;
+    std::uint32_t max_prefill_concurrency = 32;
+    std::uint64_t queued_prefill_tokens   = 0;
+    std::uint32_t importing_count         = 0;
+    std::uint32_t max_concurrent_imports  = 8;
+    std::size_t importing_bytes           = 0;
+    std::uint32_t active_export_leases    = 0;
+    std::uint32_t max_export_leases       = 64;
+    std::size_t device_avail_bytes        = 0;
+    std::size_t host_avail_bytes          = 0;
+    std::size_t device_evictable_bytes    = 0;
+    double peak_kv_utilization            = 0.0;
+    double decode_step_ms                 = 0.0;
+    bool supports_sparse_demand           = false;
+};
+
+struct ReplicaSnapshotEntry {
+    std::uint32_t slot_id = 0;
+    DiscoveredEndpoint endpoint{};
+    ReplicaTelemetry telemetry{};
+    // Router-local optimistic reservations (subtracted before single-instance feasibility check).
+    std::uint32_t router_prefill_active      = 0;
+    std::uint64_t router_prefill_tokens      = 0;
+    std::size_t router_decode_reserved_bytes = 0;
+    std::size_t router_importing_bytes       = 0;
+    std::uint32_t router_leases              = 0;
+};
+
+struct ClusterSnapshot {
+    std::uint64_t revision = 0;
+    std::vector<ReplicaSnapshotEntry> replicas{};
+};
+
+struct ReplicaRouterConfig {
+    // Physical cost model defaults (all in ms / bytes-per-ms for apples-to-apples comparison).
+    double prefill_ms_per_token         = 0.015; // ~66K tok/s prefill reference
+    double host_promote_ms_per_block    = 0.15;
+    double default_intra_clique_bw_bpms = 40.0 * 1024.0 * 1024.0; // ~40 GB/s Direct-IPC
+    double default_inter_node_bw_bpms   = 10.0 * 1024.0 * 1024.0; // ~10 GB/s RoCE v2
+    double ewma_bw_alpha                = 0.25;
+    double pd_handoff_overhead_ms       = 1.5;
+    double cross_clique_penalty_ms      = 1.5;
+    double coupled_ep_skew_penalty_ms   = 2.0;
+    double decode_active_load_weight_ms = 0.5;
+    double decode_itl_slo_ms            = 35.0; // Guard for adaptive Unified bypass (0 = off)
+    double mm_hash_affinity_bonus_ms    = 4.0;
+    // Active-Standby default = 1.0; optional N-way active-active sets 1.0/N + top2 tie-break.
+    double optimistic_budget_scale           = 1.0;
+    bool top2_random_tiebreak                = false;
+    std::size_t max_prefix_entries_per_shard = 16384;
+};
+
+struct RouteRequest {
+    std::string model_id;
+    std::optional<Hash128> required_kv_abi{};
+    std::uint32_t prompt_tokens    = 0;
+    std::uint32_t block_tokens     = 64;
+    std::size_t bytes_per_kv_block = 0;
+    std::size_t estimated_kv_bytes = 0;
+    std::span<const Hash128> prefix_keys{};
+    std::span<const Hash128> media_hashes{};
+    std::string required_length_pool;
+};
+
+enum class RouteMode : std::uint8_t {
+    Rejected,
+    DirectUnified,
+    DisaggregatedPd,
+};
+
+struct RouteDecision {
+    RouteMode mode             = RouteMode::Rejected;
+    std::uint32_t prefill_slot = 0;
+    std::uint32_t decode_slot  = 0;
+    std::string prefill_instance_id;
+    std::string decode_instance_id;
+    std::uint32_t prefill_cached_blocks = 0;
+    std::uint32_t decode_cached_blocks  = 0;
+    double estimated_cost_ms            = 0.0;
+    std::string reject_reason;
+};
+
+// Unique shared joint-cost router used by both single-node coupled multi-DP and ninfer-router.
+class ReplicaRouter {
+public:
+    explicit ReplicaRouter(ReplicaRouterConfig config = {});
+    ~ReplicaRouter();
+
+    ReplicaRouter(const ReplicaRouter&)            = delete;
+    ReplicaRouter& operator=(const ReplicaRouter&) = delete;
+
+    // Instance membership & telemetry updates (publishes < 16 KB atomic RCU snapshot).
+    [[nodiscard]] std::uint32_t register_instance(DiscoveredEndpoint ep,
+                                                  ReplicaTelemetry initial = {});
+    void update_telemetry(std::string_view instance_id, const ReplicaTelemetry& telemetry);
+    void apply_prefix_deltas(std::string_view instance_id,
+                             std::span<const context::PrefixDelta> deltas);
+    void mark_media_present(std::string_view instance_id, std::span<const Hash128> media_hashes);
+    bool set_draining(std::string_view instance_id, bool draining);
+    bool remove_instance(std::string_view instance_id);
+
+    // In-flight router reservation & warming deduplication hooks.
+    void reserve_prefill(std::uint32_t slot_id, std::uint32_t tokens,
+                         std::optional<Hash128> warming_key = std::nullopt);
+    void release_prefill(std::uint32_t slot_id, std::uint32_t tokens,
+                         std::optional<Hash128> warming_key = std::nullopt);
+    void reserve_decode(std::uint32_t slot_id, std::size_t kv_bytes, std::size_t importing_bytes);
+    void finish_decode_import(std::uint32_t slot_id, std::size_t importing_bytes);
+    void release_decode(std::uint32_t slot_id, std::size_t kv_bytes);
+    void reserve_export_lease(std::uint32_t prefill_slot);
+    void release_export_lease(std::uint32_t prefill_slot);
+
+    // EWMA transfer bandwidth learning between source and destination slots.
+    void observe_transfer(std::uint32_t src_slot, std::uint32_t dst_slot, std::size_t bytes,
+                          double elapsed_ms);
+
+    // Joint-cost routing decision (reads lock-free RCU snapshot + 1024-shard atomic bitmap).
+    [[nodiscard]] RouteDecision route(const RouteRequest& req) const;
+
+    [[nodiscard]] std::shared_ptr<const ClusterSnapshot> snapshot() const noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> slot_of(std::string_view instance_id) const;
+    [[nodiscard]] ShardedPrefixIndex& prefix_index() noexcept;
+    [[nodiscard]] const ShardedPrefixIndex& prefix_index() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ninfer::router

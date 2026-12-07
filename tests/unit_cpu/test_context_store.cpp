@@ -305,7 +305,7 @@ TEST_CASE("Remote reader leases and peer quarantine block eviction until confirm
     // Transfer layer confirms peer disconnect -> release quarantine with fence {10, 0, 3}.
     CHECK(store.release_quarantined_peer(peer, RetirementFence{10, 0, 3}) == 1);
     CHECK(store.capacity().device.quarantined_bytes == 0);
-    CHECK(store.capacity().device.evictable_bytes == schema.device_paged_bytes_per_block);
+    CHECK(store.capacity().device.evictable_bytes == 2 * schema.device_paged_bytes_per_block);
 
     // Evicting immediately MUST honor the node's retirement fence {10, 0, 3}.
     CHECK(store.evict_to_free(StorageTier::Device, std::numeric_limits<std::size_t>::max()) ==

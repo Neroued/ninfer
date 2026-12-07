@@ -411,10 +411,15 @@ struct EngineCore::Impl {
     void admit_requests() {
         if (paused || pending_role.has_value()) return;
         for (auto& rep : replicas) {
-            // Re-enable prefill once recovery queue drains and Device has free capacity.
+            // Re-enable new prefill admission once recovery queue drains and Device has room.
             if (rep.prefill_frozen && rep.recovery_queue.empty()) {
-                const auto cap = rep.store->capacity();
-                if (cap.device.avail_bytes >= context::kChunkBytes) { rep.prefill_frozen = false; }
+                const auto cap            = rep.store->capacity();
+                const std::size_t min_buf = std::max<std::size_t>(
+                    config.model_spec.context_schema.device_paged_bytes_per_block * 2,
+                    std::size_t{1});
+                if (rep.active_ids.empty() || cap.device.avail_bytes >= min_buf) {
+                    rep.prefill_frozen = false;
+                }
             }
 
             // Always admit preempted victims FIRST (even while new prefill is frozen).
@@ -763,8 +768,8 @@ struct EngineCore::Impl {
                 s.request_id             = req.id;
                 s.seq_id                 = req.seq_id;
                 s.arrival_ns             = req.arrival_ns;
-                s.computed_tokens        = req.computed_tokens;
-                s.total_tokens           = req.total_tokens();
+                s.computed_tokens        = req.computed_tokens + (is_overlap_second ? 1U : 0U);
+                s.total_tokens           = req.total_tokens() + (is_overlap_second ? 1U : 0U);
                 s.max_output_tokens      = req.max_output_tokens;
                 s.generated_tokens       = static_cast<std::uint32_t>(req.generated_tokens.size());
                 s.active_state_slot      = req.active_state_slot;
@@ -774,7 +779,7 @@ struct EngineCore::Impl {
                 candidates.push_back(s);
             }
 
-            const bool freeze_for_overlap = is_overlap_second || rep.prefill_frozen;
+            const bool freeze_for_overlap = is_overlap_second;
             offers.push_back(scheduler.build_offer(rep.replica_id, free_slots, role,
                                                    freeze_for_overlap, candidates,
                                                    config.model_spec, now_ns));

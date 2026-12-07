@@ -347,4 +347,52 @@ TEST_CASE("TopologyRemapCompiler skips ExactBoundedReplay and rejects ABI mismat
     CHECK_THROWS_AS((void)compile_topology_remap(src, bad_dst), std::invalid_argument);
 }
 
+TEST_CASE("ExecutionTopology isolates eplb_transfer on StreamDomain::Transfer") {
+    ParallelConfig cfg;
+    cfg.dp_size = 8;
+    cfg.ep_size = 8;
+    StandardGroupOptions opts;
+    opts.include_eplb_transfer = true;
+    const auto topo            = build_topology(cfg, opts);
+
+    const auto ep_gid   = topo.role_group("ep", 0);
+    const auto eplb_gid = topo.role_group("eplb_transfer", 0);
+    REQUIRE(ep_gid.has_value());
+    REQUIRE(eplb_gid.has_value());
+    CHECK(*ep_gid != *eplb_gid);
+    CHECK(topo.group(*ep_gid).members == topo.group(*eplb_gid).members);
+    CHECK(topo.group(*ep_gid).stream_domain == StreamDomain::Compute);
+    CHECK(topo.group(*eplb_gid).stream_domain == StreamDomain::Transfer);
+}
+
+TEST_CASE("coalesce_transfer_runs merges contiguous 1D and constant-stride 2D page runs") {
+    // 1. Strictly contiguous 1D copies merge into 1 single contiguous run.
+    std::vector<TransferCopy> contig;
+    for (std::uint32_t i = 0; i < 16; ++i) {
+        contig.push_back(TransferCopy{StorageTier::Device, StorageTier::Device, 0, 0, i * 4096ULL,
+                                      8192ULL + i * 4096ULL, 4096ULL});
+    }
+    const auto merged_1d = coalesce_transfer_runs(contig);
+    REQUIRE(merged_1d.size() == 1);
+    CHECK(merged_1d[0].count == 1);
+    CHECK(merged_1d[0].row_bytes == 16 * 4096ULL);
+    CHECK(merged_1d[0].src_offset == 0);
+    CHECK(merged_1d[0].dst_offset == 8192ULL);
+
+    // 2. 1M-context simulation: 16,384 strided page copies collapse to 1 constant-stride 2D run!
+    std::vector<TransferCopy> strided;
+    strided.reserve(16384);
+    for (std::uint32_t i = 0; i < 16384; ++i) {
+        strided.push_back(TransferCopy{StorageTier::Device, StorageTier::Device, 0, 0, i * 65536ULL,
+                                       i * 131072ULL, 32768ULL});
+    }
+    const auto merged_2d = coalesce_transfer_runs(strided);
+    REQUIRE(merged_2d.size() == 1);
+    CHECK(merged_2d[0].count == 16384);
+    CHECK(merged_2d[0].row_bytes == 32768ULL);
+    CHECK(merged_2d[0].src_stride == 65536LL);
+    CHECK(merged_2d[0].dst_stride == 131072LL);
+    CHECK(merged_2d[0].total_bytes() == 16384ULL * 32768ULL);
+}
+
 } // namespace

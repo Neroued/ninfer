@@ -6,6 +6,7 @@
 #include <array>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace ninfer::context {
@@ -575,13 +576,51 @@ struct ContextStore::Impl {
         cap.retiring_bytes    = retirement.retiring_bytes(tier);
         cap.quarantined_bytes = retirement.quarantined_bytes(tier);
 
+        // Compute exact recursively-evictable bytes (cold internal Radix blocks become evictable
+        // as their cold descendants are dropped, matching what evict_to_free(max) reclaims).
+        std::unordered_set<NodeId> locked_block_ancestors;
+        const auto mark_ancestors_locked = [&](NodeId start) {
+            NodeId cur = start;
+            while (cur != kInvalidId && locked_block_ancestors.insert(cur).second) {
+                const auto it = nodes.find(cur);
+                if (it == nodes.end()) break;
+                cur = it->second.parent;
+            }
+        };
+
+        for (const auto& [nid, n] : nodes) {
+            if (tier == StorageTier::Device) {
+                if (n.device_block_present &&
+                    (n.pin_count > 0 || n.device_remote_readers > 0 ||
+                     n.device_quarantined_readers > 0 || n.device_block_migrating ||
+                     n.device_ckpt_migrating)) {
+                    mark_ancestors_locked(nid);
+                }
+            } else {
+                const bool host_block_pin = n.pin_count > 0 && !n.device_block_present;
+                if (n.host_block_present && (host_block_pin || n.host_remote_readers > 0 ||
+                                             n.host_quarantined_readers > 0 ||
+                                             n.host_block_migrating || n.host_ckpt_migrating)) {
+                    mark_ancestors_locked(nid);
+                }
+            }
+        }
+
         if (tier == StorageTier::Device) {
             cap.evictable_bytes = lrus[lru_idx(LruKind::DeviceWarmHint)].bytes +
-                                  lrus[lru_idx(LruKind::DeviceCheckpoint)].bytes +
-                                  lrus[lru_idx(LruKind::DeviceLeaf)].bytes;
+                                  lrus[lru_idx(LruKind::DeviceCheckpoint)].bytes;
+            for (const auto& [nid, n] : nodes) {
+                if (n.device_block_present && !locked_block_ancestors.contains(nid)) {
+                    cap.evictable_bytes += n.device_block.total_bytes();
+                }
+            }
         } else {
-            cap.evictable_bytes = lrus[lru_idx(LruKind::HostCheckpoint)].bytes +
-                                  lrus[lru_idx(LruKind::HostLeaf)].bytes;
+            cap.evictable_bytes = lrus[lru_idx(LruKind::HostCheckpoint)].bytes;
+            for (const auto& [nid, n] : nodes) {
+                if (n.host_block_present && !locked_block_ancestors.contains(nid)) {
+                    cap.evictable_bytes += n.host_block.total_bytes();
+                }
+            }
         }
 
         // Count node-held bytes locked solely by quarantined remote peers.

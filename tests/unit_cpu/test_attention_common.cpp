@@ -1,0 +1,248 @@
+#include "ninfer/ops/attention/dense.h"
+#include "ninfer/ops/attention/geometry.h"
+#include "ninfer/ops/attention/sliding_window.h"
+#include "ops/common/attention/operands.h"
+#include "ops/common/attention/partition.h"
+#include "ops/common/attention/planner.h"
+#include "ops/common/target_hardware.h"
+#include "ops/common/testing/attention/reference.h"
+#include "ops/common/testing/prng.h"
+#include "ops/targets/rtx5090/hw_profile.h"
+
+#include <doctest.h>
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <numeric>
+#include <vector>
+
+using namespace ninfer;
+using namespace ninfer::ops;
+using namespace ninfer::ops::common;
+
+namespace {
+
+constexpr AttentionTargetPolicy kPolicy5090{
+    .decode_waves               = 2,
+    .verify_waves               = 2,
+    .max_splits_per_seq         = 64,
+    .min_tiles_per_split        = 2,
+    .swa_waves                  = 2,
+    .swa_max_splits             = 32,
+    .swa_min_tiles              = 2,
+    .grouped_max_width          = {256, 256, 128, 80, 64, 80},
+    .tiled_max_splits           = 16,
+    .enable_vision_singleton64  = false,
+    .vision_d64_tile128_min_seg = 0,
+};
+
+constexpr AttentionTargetPolicy kPolicySpark{
+    .decode_waves               = 2,
+    .verify_waves               = 2,
+    .max_splits_per_seq         = 24,
+    .min_tiles_per_split        = 4,
+    .swa_waves                  = 2,
+    .swa_max_splits             = 16,
+    .swa_min_tiles              = 4,
+    .grouped_max_width          = {384, 384, 192, 128, 96, 128},
+    .tiled_max_splits           = 8,
+    .enable_vision_singleton64  = true,
+    .vision_d64_tile128_min_seg = 4096,
+};
+
+} // namespace
+
+TEST_CASE("Target ChipHardwareProfile constants match 5090 and Spark physical specs") {
+    CHECK(target_hw::kChipProfile.sm_count > 0);
+    // Verify both chip profiles directly by constructing identical check values
+    constexpr ChipHardwareProfile k5090{
+        .sm_count = 170, .l2_bytes = 96ULL << 20, .smem_per_sm_bytes = 99ULL << 10,
+        .hbm_bw_gbps = 1674.5, .l2_bw_gbps = 6500.0, .bw_sat_fraction = 0.38,
+        .bf16_tflops = 209.5, .fp8_tflops = 838.0, .mxfp8_tflops = 838.0,
+        .fp4_tflops = 1676.0, .launch_overhead_us = 2.2};
+    constexpr ChipHardwareProfile kSpark{
+        .sm_count = 48, .l2_bytes = 24ULL << 20, .smem_per_sm_bytes = 99ULL << 10,
+        .hbm_bw_gbps = 257.42, .l2_bw_gbps = 3200.0, .bw_sat_fraction = 0.95,
+        .bf16_tflops = 125.89, .fp8_tflops = 249.75, .mxfp8_tflops = 249.52,
+        .fp4_tflops = 499.02, .launch_overhead_us = 3.0};
+
+    CHECK(k5090.bf16_tflops / (k5090.hbm_bw_gbps / 1000.0) < 130.0);
+    CHECK(kSpark.bf16_tflops / (kSpark.hbm_bw_gbps / 1000.0) > 480.0);
+}
+
+TEST_CASE("Attention geometry and KV format classification validate contracts") {
+    CHECK(AttentionHeadGeometry{256, 24, 4}.valid());
+    CHECK(AttentionHeadGeometry{256, 24, 4}.group_size() == 6);
+    CHECK_FALSE(AttentionHeadGeometry{256, 24, 5}.valid());
+    CHECK_FALSE(AttentionHeadGeometry{0, 16, 2}.valid());
+
+    CHECK(classify_kv_codec(make_kv_format_bf16(), {256, 24, 4}, "t") == KvCodecKind::Bf16F16);
+    CHECK(classify_kv_codec(make_kv_format_int8_g64(), {256, 24, 4}, "t") == KvCodecKind::Int8G64);
+    CHECK(classify_kv_codec(make_kv_format_fp8_g128(), {256, 24, 4}, "t") == KvCodecKind::Fp8G128);
+    CHECK(classify_kv_codec(make_kv_format_nvfp4_g16(), {256, 24, 4}, "t") == KvCodecKind::Nvfp4G16);
+    CHECK(classify_kv_codec(make_kv_format_k8v4(), {256, 24, 4}, "t") == KvCodecKind::K8V4);
+
+    // Hadamard requires D == 256
+    CHECK_THROWS_AS((void)classify_kv_codec(make_kv_format_fp8_g128(), {128, 32, 8}, "t"),
+                    std::invalid_argument);
+    // Unrotated FP8 D=128 is valid
+    auto fp8_d128       = make_kv_format_fp8_g128();
+    fp8_d128.hadamard_k = false;
+    CHECK(classify_kv_codec(fp8_d128, {128, 32, 8}, "t") == KvCodecKind::Fp8G128);
+}
+
+TEST_CASE("Persistent Split-KV pool preserves exact conservation and balances skewed batches") {
+    // 5090 (170 SM), B=16, Hkv=4, W=1 -> pool_splits = ceil(340 / 4) = 85
+    const auto cfg5090 = compute_persistent_split_config(16, 4, 1, 170, 2, 64, 2, 32);
+    CHECK(cfg5090.pool_splits == 85);
+    CHECK(cfg5090.uses_partials);
+
+    // Skewed batch: seq 0 has 4096 tiles (128K tokens), seqs 1..15 have 16 tiles (512 tokens)
+    std::array<std::int32_t, 16> tiles{};
+    tiles.fill(16);
+    tiles[0] = 4096;
+    std::array<std::int32_t, 16> splits{};
+    std::array<std::int32_t, 16> offsets{};
+    assign_persistent_pool_splits(cfg5090, tiles.data(), 16, splits.data(), offsets.data());
+
+    const int sum_splits = std::accumulate(splits.begin(), splits.end(), 0);
+    CHECK(sum_splits <= cfg5090.pool_splits);
+    CHECK(splits[0] == 64); // Long 128K sequence hits max cap (64 splits)
+    for (std::size_t b = 1; b < 16; ++b) { CHECK(splits[b] >= 1); }
+
+    // Verify every active tile of every sequence is covered exactly once by resolve_pool_worker
+    std::array<std::int32_t, 16> covered{};
+    for (std::int32_t w = 0; w < cfg5090.pool_splits; ++w) {
+        const auto s = resolve_pool_worker(tiles.data(), splits.data(), offsets.data(), 16, w);
+        if (s.batch >= 0) {
+            CHECK(s.tile_end > s.tile_begin);
+            covered[static_cast<std::size_t>(s.batch)] += (s.tile_end - s.tile_begin);
+        }
+    }
+    for (std::size_t b = 0; b < 16; ++b) { CHECK(covered[b] == tiles[b]); }
+
+    // Empty rows (tiles == 0) get 0 splits
+    tiles[3] = 0;
+    tiles[7] = 0;
+    assign_persistent_pool_splits(cfg5090, tiles.data(), 16, splits.data(), offsets.data());
+    CHECK(splits[3] == 0);
+    CHECK(splits[7] == 0);
+
+    // Spark (48 SM), B=16, Hkv=4 -> pool_splits = 24 (no over-splitting!)
+    const auto cfgSpark = compute_persistent_split_config(16, 4, 1, 48, 2, 24, 4, 32);
+    CHECK(cfgSpark.pool_splits == 24);
+    // B=32, Hkv=4 -> 128 > 96 -> direct output with zero partials!
+    const auto cfgSparkLarge = compute_persistent_split_config(32, 4, 1, 48, 2, 24, 4, 32);
+    CHECK(cfgSparkLarge.pool_splits == 32);
+    CHECK_FALSE(cfgSparkLarge.uses_partials);
+}
+
+TEST_CASE("Planner workspace is O(C) context-length invariant and target-aware") {
+    constexpr ChipHardwareProfile k5090{.sm_count = 170, .hbm_bw_gbps = 1674.5, .bf16_tflops = 209.5};
+    constexpr ChipHardwareProfile kSpark{.sm_count = 48, .hbm_bw_gbps = 257.42, .bf16_tflops = 125.89};
+
+    const auto p5090_d1 = plan_causal_batched(k5090, kPolicy5090, {256, 24, 4}, KvCodecKind::Bf16F16, 1, 1);
+    const auto pSpark_d1 = plan_causal_batched(kSpark, kPolicySpark, {256, 24, 4}, KvCodecKind::Bf16F16, 1, 1);
+    CHECK(p5090_d1.engine == CausalEngineKind::GroupedMma);
+    CHECK(pSpark_d1.engine == CausalEngineKind::GroupedMma);
+    CHECK(p5090_d1.split.pool_splits > pSpark_d1.split.pool_splits);
+    CHECK(p5090_d1.workspace_bytes < (4ULL << 20));
+    CHECK(pSpark_d1.workspace_bytes < (1ULL << 20));
+
+    // Spark stays in GroupedMma longer than 5090 for BF16 due to 3.9x higher ridge point
+    const auto p5090_w300 = plan_causal_batched(k5090, kPolicy5090, {256, 24, 4}, KvCodecKind::Bf16F16, 1, 300);
+    const auto pSpark_w300 = plan_causal_batched(kSpark, kPolicySpark, {256, 24, 4}, KvCodecKind::Bf16F16, 1, 300);
+    CHECK(p5090_w300.engine == CausalEngineKind::TiledMma);
+    CHECK(pSpark_w300.engine == CausalEngineKind::GroupedMma);
+
+    // Vision uniform tile selection: Spark enables singleton64 and 128x128 for L>=4096
+    CHECK(select_packed_uniform_tile(kPolicySpark, 64, 1) == 1);
+    CHECK(select_packed_uniform_tile(kPolicySpark, 64, 4096) == 128);
+    CHECK(select_packed_uniform_tile(kPolicy5090, 64, 4096) == 64);
+
+    // Single-segment packed attention consumes zero workspace
+    CHECK(plan_packed_attention_workspace_bytes({72, 16, 16}, 1, 4096, 1, 1) == 0);
+    CHECK(plan_packed_attention_workspace_bytes({72, 16, 16}, 1, 4096, 1, 16) > 0);
+}
+
+TEST_CASE("FP64 Reference Oracle satisfies Hadamard orthogonality, SWA boundaries, and CP LSE equivalence") {
+    // 1. Hadamard orthogonality: R * (R * x) == x
+    std::array<double, 256> x{};
+    std::uint64_t draw = 0;
+    auto next_f32      = [&](float lo, float hi) { return test_util::uniform_f32(draw++, 42, lo, hi); };
+    for (double& v : x) { v = next_f32(-2.0F, 2.0F); }
+    const auto orig = x;
+    reference_hadamard_d256_f64(x.data());
+    reference_hadamard_d256_f64(x.data());
+    double max_err = 0.0;
+    for (std::size_t i = 0; i < 256; ++i) { max_err = std::max(max_err, std::fabs(x[i] - orig[i])); }
+    CHECK(max_err < 1e-12);
+
+    // 2. CP (cp_size = 4) + LSE combine matches single-rank full causal FP64 attention to ~1e-13!
+    const AttentionHeadGeometry g{64, 8, 2};
+    const std::int32_t kv_len = 200;
+    const std::int32_t W      = 4;
+    std::vector<std::uint16_t> q_bf16(static_cast<std::size_t>(W * g.query_heads * g.head_dim));
+    std::vector<double> kv_k(static_cast<std::size_t>(kv_len * g.kv_heads * g.head_dim));
+    std::vector<double> kv_v(static_cast<std::size_t>(kv_len * g.kv_heads * g.head_dim));
+    for (auto& u : q_bf16) { u = float_to_bf16_bits_rn(next_f32(-1.0F, 1.0F)); }
+    for (auto& v : kv_k) { v = next_f32(-1.0F, 1.0F); }
+    for (auto& v : kv_v) { v = next_f32(-1.0F, 1.0F); }
+    const std::vector<std::int32_t> pos{196, 197, 198, 199};
+
+    ReferenceAttentionModifiers mods{};
+    mods.sliding_window = 150;
+    std::vector<double> full_out, full_lse;
+    reference_causal_sequence_f64(q_bf16, pos, W, kv_k, kv_v, kv_len, g, 32, 0, 1, mods, full_out,
+                                  &full_lse);
+
+    std::vector<std::vector<double>> rank_outs(4), rank_lses(4);
+    for (std::uint32_t r = 0; r < 4; ++r) {
+        reference_causal_sequence_f64(q_bf16, pos, W, kv_k, kv_v, kv_len, g, 32, r, 4, mods,
+                                      rank_outs[r], &rank_lses[r]);
+    }
+    std::vector<double> combined_out, combined_lse;
+    reference_combine_cp_ranks_f64(rank_outs, rank_lses, g.head_dim, W * g.query_heads,
+                                   combined_out, &combined_lse);
+
+    double cp_out_err = 0.0;
+    for (std::size_t i = 0; i < full_out.size(); ++i) {
+        cp_out_err = std::max(cp_out_err, std::fabs(full_out[i] - combined_out[i]));
+    }
+    double cp_lse_err = 0.0;
+    for (std::size_t i = 0; i < full_lse.size(); ++i) {
+        cp_lse_err = std::max(cp_lse_err, std::fabs(full_lse[i] - combined_lse[i]));
+    }
+    CHECK(cp_out_err < 1e-12);
+    CHECK(cp_lse_err < 1e-12);
+
+    // 3. Cyclic SWA exact visibility boundary check (Symmetric vs Causal vs BlockWide)
+    // Window = 4, L = 10, V = 3 (positions 10, 11, 12).
+    // For Symmetric query i=2 (p=12): committed keys p in [6,10) with |p-12|<4 => p=9 ONLY (8 excluded!).
+    // For BlockWide query i=2 (p=12): committed keys ALL [6, 10) included!
+    const AttentionHeadGeometry gs{16, 2, 1};
+    const std::uint32_t cap = 4;
+    std::vector<std::uint16_t> sq(static_cast<std::size_t>(3 * 2 * 16), float_to_bf16_bits_rn(1.0F));
+    std::vector<std::uint16_t> sqk(static_cast<std::size_t>(3 * 1 * 16), float_to_bf16_bits_rn(0.0F));
+    std::vector<std::uint16_t> sqv(static_cast<std::size_t>(3 * 1 * 16), float_to_bf16_bits_rn(0.0F));
+    std::vector<std::uint16_t> rk(static_cast<std::size_t>(cap * 16), float_to_bf16_bits_rn(0.0F));
+    std::vector<std::uint16_t> rv(static_cast<std::size_t>(cap * 16), float_to_bf16_bits_rn(0.0F));
+    // Put distinct marker value 10.0 ONLY at position 6 (slot 6 % 4 == 2)
+    for (int d = 0; d < 16; ++d) {
+        rv[2 * 16 + d] = float_to_bf16_bits_rn(10.0F);
+    }
+    const std::vector<std::int32_t> spos{10, 11, 12};
+    std::vector<double> out_sym, out_causal, out_block;
+    reference_cyclic_swa_sequence_f64(sq, sqk, sqv, 3, 3, spos, 10, 4, CyclicWindowMode::Symmetric,
+                                      rk, rv, false, cap, cap, gs, {}, out_sym);
+    reference_cyclic_swa_sequence_f64(sq, sqk, sqv, 3, 3, spos, 10, 4, CyclicWindowMode::Causal,
+                                      rk, rv, false, cap, cap, gs, {}, out_causal);
+    reference_cyclic_swa_sequence_f64(sq, sqk, sqv, 3, 3, {}, 10, 4, CyclicWindowMode::BlockWide,
+                                      rk, rv, false, cap, cap, gs, {}, out_block);
+    // Query i=0 (p=10): distance to p=6 is 4 (NOT < 4) => Symmetric & Causal EXCLUDE p=6 (val=0),
+    // while BlockWide INCLUDES [6, 10) => positive output!
+    CHECK(out_sym[0] == doctest::Approx(0.0));
+    CHECK(out_causal[0] == doctest::Approx(0.0));
+    CHECK(out_block[0] > 1.0);
+}

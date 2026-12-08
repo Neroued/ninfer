@@ -23,3 +23,12 @@ ninfer_add_ops_test(test_ops_base_rope_kv base/test_base_wave1b.cu
 
 ninfer_add_ops_test(test_ops_base_decode base/test_base_wave1c.cu
   LIBS ninfer_ops_base)
+
+ninfer_add_ops_test(test_ops_attention_noncausal attention/test_attention_noncausal.cu
+  LIBS ninfer_ops_attention)
+
+ninfer_add_ops_test(test_ops_attention_context_swa attention/test_attention_context_swa.cu
+  LIBS ninfer_ops_attention)
+
+ninfer_add_ops_test(test_ops_attention_causal attention/test_attention_causal.cu
+  LIBS ninfer_ops_attention ninfer_ops_base)

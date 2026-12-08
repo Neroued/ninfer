@@ -1,0 +1,705 @@
+#include "ninfer/core/device.h"
+#include "ninfer/ops/indexing.h"
+#include "ops/common/base/operands.h"
+#include "ops/shared/cuda/primitives/memory.cuh"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+
+namespace ninfer::ops {
+namespace {
+
+inline unsigned grid_for_1d(std::int64_t items, int block = 256) noexcept {
+    const std::int64_t raw = (items + block - 1) / block;
+    return static_cast<unsigned>(std::min<std::int64_t>(raw, 65535));
+}
+
+// Fast block-cooperative byte copy (16B -> 4B -> 1B)
+__device__ __forceinline__ void copy_row_bytes(std::uint8_t* __restrict__ dst,
+                                               const std::uint8_t* __restrict__ src,
+                                               std::size_t bytes) {
+    const bool align16 = ((reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0U) &&
+                         ((reinterpret_cast<std::uintptr_t>(src) & 15U) == 0U) &&
+                         ((bytes & 15U) == 0U);
+    if (align16) {
+        const std::size_t n16 = bytes >> 4;
+        auto* d16             = reinterpret_cast<uint4*>(dst);
+        const auto* s16       = reinterpret_cast<const uint4*>(src);
+        for (std::size_t i = threadIdx.x; i < n16; i += blockDim.x) { d16[i] = s16[i]; }
+        return;
+    }
+    const bool align4 = ((reinterpret_cast<std::uintptr_t>(dst) & 3U) == 0U) &&
+                        ((reinterpret_cast<std::uintptr_t>(src) & 3U) == 0U) &&
+                        ((bytes & 3U) == 0U);
+    if (align4) {
+        const std::size_t n4 = bytes >> 2;
+        auto* d4             = reinterpret_cast<std::uint32_t*>(dst);
+        const auto* s4       = reinterpret_cast<const std::uint32_t*>(src);
+        for (std::size_t i = threadIdx.x; i < n4; i += blockDim.x) { d4[i] = s4[i]; }
+        return;
+    }
+    for (std::size_t i = threadIdx.x; i < bytes; i += blockDim.x) { dst[i] = src[i]; }
+}
+
+__device__ __forceinline__ void zero_row_bytes(std::uint8_t* __restrict__ dst, std::size_t bytes) {
+    if (((reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0U) && ((bytes & 15U) == 0U)) {
+        const std::size_t n16 = bytes >> 4;
+        auto* d16             = reinterpret_cast<uint4*>(dst);
+        for (std::size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+            d16[i] = make_uint4(0, 0, 0, 0);
+        }
+        return;
+    }
+    if (((reinterpret_cast<std::uintptr_t>(dst) & 3U) == 0U) && ((bytes & 3U) == 0U)) {
+        const std::size_t n4 = bytes >> 2;
+        auto* d4             = reinterpret_cast<std::uint32_t*>(dst);
+        for (std::size_t i = threadIdx.x; i < n4; i += blockDim.x) { d4[i] = 0; }
+        return;
+    }
+    for (std::size_t i = threadIdx.x; i < bytes; i += blockDim.x) { dst[i] = 0; }
+}
+
+__global__ void scatter_rows_kernel(const std::uint8_t* __restrict__ src, std::size_t src_stride,
+                                    const std::int32_t* __restrict__ indices,
+                                    std::uint8_t* __restrict__ dst, std::size_t dst_stride,
+                                    std::size_t row_bytes, int count) {
+    for (int col = static_cast<int>(blockIdx.x); col < count; col += static_cast<int>(gridDim.x)) {
+        const int dst_col = indices[col];
+        copy_row_bytes(dst + static_cast<std::size_t>(dst_col) * dst_stride,
+                       src + static_cast<std::size_t>(col) * src_stride, row_bytes);
+    }
+}
+
+__global__ void scatter_batch_kernel(const std::uint8_t* __restrict__ src, std::size_t src_s1,
+                                     std::size_t src_s2, const std::int32_t* __restrict__ lanes,
+                                     const std::int32_t* __restrict__ valid_cols,
+                                     std::uint8_t* __restrict__ dst, std::size_t dst_s1,
+                                     std::size_t dst_s2, std::size_t row_bytes, int width,
+                                     int batch) {
+    const int total = batch * width;
+    for (int idx = static_cast<int>(blockIdx.x); idx < total; idx += static_cast<int>(gridDim.x)) {
+        const int b = idx / width;
+        const int j = idx - b * width;
+        if (j >= valid_cols[b]) { continue; }
+        const int lane = lanes[b];
+        copy_row_bytes(dst + static_cast<std::size_t>(lane) * dst_s2 +
+                           static_cast<std::size_t>(j) * dst_s1,
+                       src + static_cast<std::size_t>(b) * src_s2 +
+                           static_cast<std::size_t>(j) * src_s1,
+                       row_bytes);
+    }
+}
+
+__global__ void extract_features_kernel(const std::uint8_t* __restrict__ src, std::size_t src_stride,
+                                        std::size_t byte_offset, std::uint8_t* __restrict__ dst,
+                                        std::size_t dst_bytes, int tokens) {
+    for (int t = static_cast<int>(blockIdx.x); t < tokens; t += static_cast<int>(gridDim.x)) {
+        copy_row_bytes(dst + static_cast<std::size_t>(t) * dst_bytes,
+                       src + static_cast<std::size_t>(t) * src_stride + byte_offset, dst_bytes);
+    }
+}
+
+__global__ void concat_features_kernel(const std::uint8_t* __restrict__ first, std::size_t b1,
+                                       const std::uint8_t* __restrict__ second, std::size_t b2,
+                                       std::uint8_t* __restrict__ out, int tokens) {
+    const std::size_t out_stride = b1 + b2;
+    for (int t = static_cast<int>(blockIdx.x); t < tokens; t += static_cast<int>(gridDim.x)) {
+        std::uint8_t* dst = out + static_cast<std::size_t>(t) * out_stride;
+        copy_row_bytes(dst, first + static_cast<std::size_t>(t) * b1, b1);
+        copy_row_bytes(dst + b1, second + static_cast<std::size_t>(t) * b2, b2);
+    }
+}
+
+struct SplitOutputDesc {
+    std::uint8_t* dst[8]{};
+    std::size_t offset_bytes[8]{};
+    std::size_t row_bytes[8]{};
+    int count = 0;
+};
+
+__global__ void split_features_kernel(const std::uint8_t* __restrict__ src, std::size_t src_stride,
+                                      SplitOutputDesc desc, int tokens) {
+    for (int t = static_cast<int>(blockIdx.x); t < tokens; t += static_cast<int>(gridDim.x)) {
+        const std::uint8_t* srow = src + static_cast<std::size_t>(t) * src_stride;
+        for (int k = 0; k < desc.count; ++k) {
+            copy_row_bytes(desc.dst[k] + static_cast<std::size_t>(t) * desc.row_bytes[k],
+                           srow + desc.offset_bytes[k], desc.row_bytes[k]);
+        }
+    }
+}
+
+__global__ void gather_batch_columns_kernel(const std::uint8_t* __restrict__ src,
+                                            std::size_t src_s1, std::size_t src_s2,
+                                            const std::int32_t* __restrict__ selectors,
+                                            std::uint8_t* __restrict__ out, std::size_t row_bytes,
+                                            int batch) {
+    for (int b = static_cast<int>(blockIdx.x); b < batch; b += static_cast<int>(gridDim.x)) {
+        const int col = selectors[b];
+        copy_row_bytes(out + static_cast<std::size_t>(b) * row_bytes,
+                       src + static_cast<std::size_t>(b) * src_s2 +
+                           static_cast<std::size_t>(col) * src_s1,
+                       row_bytes);
+    }
+}
+
+__global__ void gather_batch_rows_kernel(const std::uint8_t* __restrict__ src,
+                                         std::size_t slice_bytes,
+                                         const std::int32_t* __restrict__ rows,
+                                         std::uint8_t* __restrict__ out, int batch) {
+    for (int b = static_cast<int>(blockIdx.x); b < batch; b += static_cast<int>(gridDim.x)) {
+        const int r       = rows[b];
+        std::uint8_t* dst = out + static_cast<std::size_t>(b) * slice_bytes;
+        if (r < 0) {
+            zero_row_bytes(dst, slice_bytes);
+        } else {
+            copy_row_bytes(dst, src + static_cast<std::size_t>(r) * slice_bytes, slice_bytes);
+        }
+    }
+}
+
+__global__ void remap_ids_inplace_kernel(std::int32_t* __restrict__ ids,
+                                         const std::int32_t* __restrict__ id_map, int n) {
+    for (int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<int>(gridDim.x) * blockDim.x) {
+        ids[i] = id_map[ids[i]];
+    }
+}
+
+// L3 StateImageBatchView kernels
+struct StateGatherEntry {
+    const std::uint8_t* arena_base = nullptr;
+    const std::int64_t* src_offs   = nullptr;
+    const std::int32_t* active     = nullptr;
+    std::uint8_t* out              = nullptr;
+    std::size_t field_off          = 0;
+    std::size_t row_bytes          = 0;
+    std::size_t out_stride         = 0;
+    int batch                      = 0;
+};
+
+struct StateGatherPack {
+    StateGatherEntry entries[kMaxBatchedStateFields]{};
+    int count = 0;
+};
+
+__global__ void gather_state_fields_kernel(StateGatherPack pack) {
+    const int e_idx = static_cast<int>(blockIdx.y);
+    const int b     = static_cast<int>(blockIdx.x);
+    if (e_idx >= pack.count || b >= pack.entries[e_idx].batch) { return; }
+    const auto& e     = pack.entries[e_idx];
+    std::uint8_t* dst = e.out + static_cast<std::size_t>(b) * e.out_stride;
+    if (e.active[b] <= 0) {
+        zero_row_bytes(dst, e.row_bytes);
+        return;
+    }
+    const std::uint64_t rec_off = static_cast<std::uint64_t>(e.src_offs[b]);
+    if (rec_off == context::kInvalidByteOffset) {
+        zero_row_bytes(dst, e.row_bytes);
+        return;
+    }
+    copy_row_bytes(dst, e.arena_base + rec_off + e.field_off, e.row_bytes);
+}
+
+struct StateScatterEntry {
+    const std::uint8_t* src      = nullptr;
+    const std::int32_t* columns  = nullptr; // nullptr for dense scatter_state_field
+    const std::int32_t* live     = nullptr; // optional for scatter_state_field
+    std::uint8_t* arena_base     = nullptr;
+    const std::int64_t* dst_offs = nullptr;
+    std::size_t field_off        = 0;
+    std::size_t row_bytes        = 0;
+    std::size_t src_s1           = 0;
+    std::size_t src_s2           = 0;
+    int batch                    = 0;
+};
+
+struct StateScatterPack {
+    StateScatterEntry entries[kMaxBatchedStateFields]{};
+    int count = 0;
+};
+
+__global__ void scatter_state_fields_kernel(StateScatterPack pack) {
+    const int e_idx = static_cast<int>(blockIdx.y);
+    const int b     = static_cast<int>(blockIdx.x);
+    if (e_idx >= pack.count || b >= pack.entries[e_idx].batch) { return; }
+    const auto& e = pack.entries[e_idx];
+    const std::uint8_t* src_ptr = nullptr;
+    if (e.columns != nullptr) {
+        const int col = e.columns[b];
+        if (col < 0) { return; }
+        src_ptr = e.src + static_cast<std::size_t>(b) * e.src_s2 +
+                  static_cast<std::size_t>(col) * e.src_s1;
+    } else {
+        if (e.live != nullptr && e.live[b] == 0) { return; }
+        src_ptr = e.src + static_cast<std::size_t>(b) * e.src_s1;
+    }
+    const std::uint64_t rec_off = static_cast<std::uint64_t>(e.dst_offs[b]);
+    if (rec_off == context::kInvalidByteOffset) { return; }
+    copy_row_bytes(e.arena_base + rec_off + e.field_off, src_ptr, e.row_bytes);
+}
+
+__global__ void scatter_ragged_last_columns_kernel(const std::uint8_t* __restrict__ src,
+                                                   std::size_t src_stride,
+                                                   const std::int32_t* __restrict__ cu_seqlens,
+                                                   std::uint8_t* __restrict__ arena_base,
+                                                   const std::int64_t* __restrict__ dst_offs,
+                                                   std::size_t field_off, std::size_t row_bytes,
+                                                   int num_seqs) {
+    for (int s = static_cast<int>(blockIdx.x); s < num_seqs; s += static_cast<int>(gridDim.x)) {
+        const int last_tok          = cu_seqlens[s + 1] - 1;
+        const std::uint64_t rec_off = static_cast<std::uint64_t>(dst_offs[s]);
+        if (last_tok < 0 || rec_off == context::kInvalidByteOffset) { continue; }
+        copy_row_bytes(arena_base + rec_off + field_off,
+                       src + static_cast<std::size_t>(last_tok) * src_stride, row_bytes);
+    }
+}
+
+} // namespace
+
+void scatter(const Tensor& source, const Tensor& indices, Tensor& destination,
+             const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("scatter: invalid ExecutionView"); }
+    if (!common::is_indexing_dtype(source.dtype) || source.dtype != destination.dtype) {
+        throw std::invalid_argument("scatter: unsupported or mismatched dtype");
+    }
+    common::check_device_tensor(source, "source", exec.device_id(), "scatter");
+    common::check_device_tensor(destination, "destination", exec.device_id(), "scatter");
+    common::check_contiguous_dtype(indices, DType::I32, "indices", exec.device_id(), "scatter");
+    if (source.ne[2] != 1 || source.ne[3] != 1 || destination.ne[2] != 1 || destination.ne[3] != 1 ||
+        indices.ne[1] != 1 || indices.ne[2] != 1 || indices.ne[3] != 1 ||
+        source.ne[0] != destination.ne[0] || indices.ne[0] != source.ne[1]) {
+        throw std::invalid_argument("scatter: invalid operand shapes");
+    }
+    const std::size_t es = dtype_size(source.dtype);
+    if (common::tensor_numel(source) == 0) { return; }
+    if (source.nb[0] != static_cast<std::int64_t>(es) || destination.nb[0] != static_cast<std::int64_t>(es)) {
+        throw std::invalid_argument("scatter: features (ne[0]) must be contiguous");
+    }
+    common::check_disjoint(source, destination, "source and destination", "scatter");
+    common::check_disjoint(indices, destination, "indices and destination", "scatter");
+    const std::size_t row_bytes = static_cast<std::size_t>(source.ne[0]) * es;
+    const unsigned blocks       = static_cast<unsigned>(std::min<int>(source.ne[1], 65535));
+    scatter_rows_kernel<<<blocks, 256, 0, exec.stream()>>>(
+        static_cast<const std::uint8_t*>(source.data), source.nb[1],
+        static_cast<const std::int32_t*>(indices.data),
+        static_cast<std::uint8_t*>(destination.data), destination.nb[1], row_bytes, source.ne[1]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void scatter_batch(const Tensor& source, const Tensor& lanes, const Tensor& valid_columns,
+                   Tensor& destination, const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("scatter_batch: invalid ExecutionView"); }
+    if (!common::is_indexing_dtype(source.dtype) || source.dtype != destination.dtype) {
+        throw std::invalid_argument("scatter_batch: unsupported or mismatched dtype");
+    }
+    common::check_contiguous_dtype(source, source.dtype, "source", exec.device_id(), "scatter_batch");
+    common::check_contiguous_dtype(lanes, DType::I32, "lanes", exec.device_id(), "scatter_batch");
+    common::check_contiguous_dtype(valid_columns, DType::I32, "valid_columns", exec.device_id(),
+                                   "scatter_batch");
+    common::check_device_tensor(destination, "destination", exec.device_id(), "scatter_batch");
+    if (source.ne[3] != 1 || destination.ne[3] != 1 || source.ne[0] != destination.ne[0] ||
+        source.ne[1] != destination.ne[1] || lanes.ne[0] != source.ne[2] ||
+        valid_columns.ne[0] != source.ne[2] || lanes.ne[1] != 1 || valid_columns.ne[1] != 1) {
+        throw std::invalid_argument("scatter_batch: shape mismatch");
+    }
+    if (common::tensor_numel(source) == 0) { return; }
+    const std::size_t es = dtype_size(source.dtype);
+    if (destination.nb[0] != static_cast<std::int64_t>(es)) {
+        throw std::invalid_argument("scatter_batch: destination features must be contiguous");
+    }
+    common::check_disjoint(source, destination, "source and destination", "scatter_batch");
+    common::check_disjoint(lanes, destination, "lanes and destination", "scatter_batch");
+    common::check_disjoint(valid_columns, destination, "valid_columns and destination",
+                           "scatter_batch");
+    const std::size_t row_bytes = static_cast<std::size_t>(source.ne[0]) * es;
+    const int total             = source.ne[1] * source.ne[2];
+    const unsigned blocks       = static_cast<unsigned>(std::min<int>(total, 65535));
+    scatter_batch_kernel<<<blocks, 256, 0, exec.stream()>>>(
+        static_cast<const std::uint8_t*>(source.data), source.nb[1], source.nb[2],
+        static_cast<const std::int32_t*>(lanes.data),
+        static_cast<const std::int32_t*>(valid_columns.data),
+        static_cast<std::uint8_t*>(destination.data), destination.nb[1], destination.nb[2],
+        row_bytes, source.ne[1], source.ne[2]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void extract_features(const Tensor& source, std::int32_t feature_offset, Tensor& destination,
+                      const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("extract_features: invalid ExecutionView"); }
+    if (!common::is_indexing_dtype(source.dtype) || source.dtype != destination.dtype) {
+        throw std::invalid_argument("extract_features: unsupported or mismatched dtype");
+    }
+    common::check_contiguous_dtype(source, source.dtype, "source", exec.device_id(),
+                                   "extract_features", false);
+    common::check_contiguous_dtype(destination, destination.dtype, "destination", exec.device_id(),
+                                   "extract_features", false);
+    if (source.ne[2] != 1 || source.ne[3] != 1 || destination.ne[2] != 1 ||
+        destination.ne[3] != 1 || source.ne[1] != destination.ne[1] || feature_offset < 0 ||
+        feature_offset + destination.ne[0] > source.ne[0]) {
+        throw std::invalid_argument("extract_features: invalid geometry or feature_offset");
+    }
+    common::check_disjoint(source, destination, "source and destination", "extract_features");
+    const std::size_t es = dtype_size(source.dtype);
+    const unsigned blocks = static_cast<unsigned>(std::min<int>(source.ne[1], 65535));
+    extract_features_kernel<<<blocks, 256, 0, exec.stream()>>>(
+        static_cast<const std::uint8_t*>(source.data), static_cast<std::size_t>(source.ne[0]) * es,
+        static_cast<std::size_t>(feature_offset) * es,
+        static_cast<std::uint8_t*>(destination.data),
+        static_cast<std::size_t>(destination.ne[0]) * es, source.ne[1]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void concat_features(const Tensor& first, const Tensor& second, Tensor& out,
+                     const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("concat_features: invalid ExecutionView"); }
+    if (!common::is_indexing_dtype(first.dtype) || first.dtype != second.dtype ||
+        first.dtype != out.dtype) {
+        throw std::invalid_argument("concat_features: unsupported or mismatched dtype");
+    }
+    common::check_contiguous_dtype(first, first.dtype, "first", exec.device_id(), "concat_features",
+                                   false);
+    common::check_contiguous_dtype(second, second.dtype, "second", exec.device_id(),
+                                   "concat_features", false);
+    common::check_contiguous_dtype(out, out.dtype, "out", exec.device_id(), "concat_features", false);
+    if (first.ne[2] != 1 || first.ne[3] != 1 || second.ne[2] != 1 || second.ne[3] != 1 ||
+        out.ne[2] != 1 || out.ne[3] != 1 || first.ne[1] != second.ne[1] ||
+        first.ne[1] != out.ne[1] || first.ne[0] + second.ne[0] != out.ne[0]) {
+        throw std::invalid_argument("concat_features: shape mismatch");
+    }
+    common::check_disjoint(first, out, "first and out", "concat_features");
+    common::check_disjoint(second, out, "second and out", "concat_features");
+    const std::size_t es  = dtype_size(first.dtype);
+    const unsigned blocks = static_cast<unsigned>(std::min<int>(first.ne[1], 65535));
+    concat_features_kernel<<<blocks, 256, 0, exec.stream()>>>(
+        static_cast<const std::uint8_t*>(first.data), static_cast<std::size_t>(first.ne[0]) * es,
+        static_cast<const std::uint8_t*>(second.data), static_cast<std::size_t>(second.ne[0]) * es,
+        static_cast<std::uint8_t*>(out.data), first.ne[1]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void split_features(const Tensor& source, std::span<const Tensor> outputs,
+                    const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("split_features: invalid ExecutionView"); }
+    if (outputs.empty() || outputs.size() > 8) {
+        throw std::invalid_argument("split_features: requires 1..8 outputs");
+    }
+    if (!common::is_indexing_dtype(source.dtype)) {
+        throw std::invalid_argument("split_features: unsupported dtype");
+    }
+    common::check_contiguous_dtype(source, source.dtype, "source", exec.device_id(),
+                                   "split_features", false);
+    if (source.ne[2] != 1 || source.ne[3] != 1) {
+        throw std::invalid_argument("split_features: source must be 2D [D, T]");
+    }
+    const std::size_t es = dtype_size(source.dtype);
+    const int tokens     = source.ne[1];
+    SplitOutputDesc desc{};
+    desc.count          = static_cast<int>(outputs.size());
+    std::int32_t sum_d  = 0;
+    std::size_t cur_off = 0;
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const auto& o = outputs[i];
+        if (o.dtype != source.dtype) {
+            throw std::invalid_argument("split_features: output dtype mismatch");
+        }
+        common::check_contiguous_dtype(o, o.dtype, "output", exec.device_id(), "split_features",
+                                       false);
+        // Allow [Di, T] or reshaped [a, b, T] whose inner product equals Di and outer extent == T
+        const std::int64_t total_elems = common::tensor_numel(o);
+        if ((total_elems % tokens) != 0) {
+            throw std::invalid_argument("split_features: output total elements not divisible by T");
+        }
+        const auto di = static_cast<std::int32_t>(total_elems / tokens);
+        common::check_disjoint(source, o, "source and output", "split_features");
+        for (std::size_t j = 0; j < i; ++j) {
+            common::check_disjoint(outputs[j], o, "outputs", "split_features");
+        }
+        desc.dst[i]          = static_cast<std::uint8_t*>(o.data);
+        desc.offset_bytes[i] = cur_off;
+        desc.row_bytes[i]    = static_cast<std::size_t>(di) * es;
+        cur_off += desc.row_bytes[i];
+        sum_d += di;
+    }
+    if (sum_d != source.ne[0]) {
+        throw std::invalid_argument("split_features: sum of output widths must equal source.ne[0]");
+    }
+    const unsigned blocks = static_cast<unsigned>(std::min<int>(tokens, 65535));
+    split_features_kernel<<<blocks, 256, 0, exec.stream()>>>(
+        static_cast<const std::uint8_t*>(source.data), static_cast<std::size_t>(source.ne[0]) * es,
+        desc, tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gather_batch_columns(const Tensor& source, const Tensor& selectors, Tensor& out,
+                          const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("gather_batch_columns: invalid ExecutionView"); }
+    if (!common::is_indexing_dtype(source.dtype) || source.dtype != out.dtype) {
+        throw std::invalid_argument("gather_batch_columns: unsupported or mismatched dtype");
+    }
+    common::check_contiguous_dtype(source, source.dtype, "source", exec.device_id(),
+                                   "gather_batch_columns", false);
+    common::check_contiguous_dtype(selectors, DType::I32, "selectors", exec.device_id(),
+                                   "gather_batch_columns", false);
+    common::check_contiguous_dtype(out, out.dtype, "out", exec.device_id(), "gather_batch_columns",
+                                   false);
+    if (source.ne[3] != 1 || out.ne[2] != 1 || out.ne[3] != 1 || selectors.ne[1] != 1 ||
+        source.ne[0] != out.ne[0] || source.ne[2] != out.ne[1] || selectors.ne[0] != source.ne[2]) {
+        throw std::invalid_argument("gather_batch_columns: shape mismatch");
+    }
+    common::check_disjoint(source, out, "source and out", "gather_batch_columns");
+    common::check_disjoint(selectors, out, "selectors and out", "gather_batch_columns");
+    const std::size_t es  = dtype_size(source.dtype);
+    const unsigned blocks = static_cast<unsigned>(std::min<int>(source.ne[2], 65535));
+    gather_batch_columns_kernel<<<blocks, 256, 0, exec.stream()>>>(
+        static_cast<const std::uint8_t*>(source.data), source.nb[1], source.nb[2],
+        static_cast<const std::int32_t*>(selectors.data), static_cast<std::uint8_t*>(out.data),
+        static_cast<std::size_t>(source.ne[0]) * es, source.ne[2]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gather_batch_rows(const Tensor& source, const Tensor& rows, Tensor& out,
+                       const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("gather_batch_rows: invalid ExecutionView"); }
+    if (!common::is_indexing_dtype(source.dtype) || source.dtype != out.dtype) {
+        throw std::invalid_argument("gather_batch_rows: unsupported or mismatched dtype");
+    }
+    common::check_contiguous_dtype(source, source.dtype, "source", exec.device_id(),
+                                   "gather_batch_rows", false);
+    common::check_contiguous_dtype(rows, DType::I32, "rows", exec.device_id(), "gather_batch_rows",
+                                   false);
+    common::check_contiguous_dtype(out, out.dtype, "out", exec.device_id(), "gather_batch_rows",
+                                   false);
+    if (source.ne[3] != 1 || out.ne[3] != 1 || rows.ne[1] != 1 || source.ne[0] != out.ne[0] ||
+        source.ne[1] != out.ne[1] || rows.ne[0] != out.ne[2]) {
+        throw std::invalid_argument("gather_batch_rows: shape mismatch");
+    }
+    common::check_disjoint(source, out, "source and out", "gather_batch_rows");
+    common::check_disjoint(rows, out, "rows and out", "gather_batch_rows");
+    const std::size_t slice_bytes = static_cast<std::size_t>(source.ne[0]) *
+                                    static_cast<std::size_t>(source.ne[1]) *
+                                    dtype_size(source.dtype);
+    const unsigned blocks = static_cast<unsigned>(std::min<int>(out.ne[2], 65535));
+    gather_batch_rows_kernel<<<blocks, 256, 0, exec.stream()>>>(
+        static_cast<const std::uint8_t*>(source.data), slice_bytes,
+        static_cast<const std::int32_t*>(rows.data), static_cast<std::uint8_t*>(out.data),
+        out.ne[2]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void remap_ids_inplace(Tensor& ids, const Tensor& id_map, const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("remap_ids_inplace: invalid ExecutionView"); }
+    common::check_contiguous_dtype(ids, DType::I32, "ids", exec.device_id(), "remap_ids_inplace",
+                                   false);
+    common::check_contiguous_dtype(id_map, DType::I32, "id_map", exec.device_id(),
+                                   "remap_ids_inplace", false);
+    if (ids.ne[1] != 1 || ids.ne[2] != 1 || ids.ne[3] != 1 || id_map.ne[1] != 1 ||
+        id_map.ne[2] != 1 || id_map.ne[3] != 1) {
+        throw std::invalid_argument("remap_ids_inplace: ids and id_map must be 1D");
+    }
+    common::check_disjoint(ids, id_map, "ids and id_map", "remap_ids_inplace");
+    remap_ids_inplace_kernel<<<grid_for_1d(ids.ne[0]), 256, 0, exec.stream()>>>(
+        static_cast<std::int32_t*>(ids.data), static_cast<const std::int32_t*>(id_map.data),
+        ids.ne[0]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gather_state_field(const StateImageBatchView& state, const StateFieldSlice& field,
+                        std::uint32_t layer, const Tensor& active, Tensor& out,
+                        const ExecutionView& exec) {
+    const StateFieldGatherDesc desc{state, field, layer, active, out};
+    gather_state_fields(std::span(&desc, 1), exec);
+}
+
+void gather_state_fields(std::span<const StateFieldGatherDesc> fields, const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("gather_state_fields: invalid ExecutionView"); }
+    if (fields.empty()) { return; }
+    if (fields.size() > kMaxBatchedStateFields) {
+        throw std::invalid_argument("gather_state_fields: exceeds kMaxBatchedStateFields");
+    }
+    StateGatherPack pack{};
+    pack.count    = static_cast<int>(fields.size());
+    int max_batch = 0;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto& f = fields[i];
+        if (!common::is_indexing_dtype(f.output.dtype)) {
+            throw std::invalid_argument("gather_state_fields: unsupported output dtype");
+        }
+        common::check_device_tensor(f.output, "output", exec.device_id(), "gather_state_fields",
+                                    false);
+        common::check_contiguous_dtype(f.active, DType::I32, "active", exec.device_id(),
+                                       "gather_state_fields", false);
+        common::check_contiguous_dtype(f.state.src_offsets, DType::I64, "state.src_offsets",
+                                       exec.device_id(), "gather_state_fields", false);
+        const std::size_t es        = dtype_size(f.output.dtype);
+        const std::size_t row_bytes = static_cast<std::size_t>(f.output.ne[0]) * es;
+        const int batch             = f.output.ne[1];
+        if (f.output.ne[2] != 1 || f.output.ne[3] != 1 || f.output.nb[0] != static_cast<std::int64_t>(es) ||
+            f.active.ne[0] != batch || f.active.ne[1] != 1 ||
+            f.state.src_offsets.ne[0] != batch || f.state.src_offsets.ne[1] != 1) {
+            throw std::invalid_argument("gather_state_fields: shape or stride mismatch");
+        }
+        common::validate_state_image_batch(f.state, f.field, f.layer, batch, row_bytes,
+                                           exec.device_id(), "gather_state_fields");
+        pack.entries[i] = StateGatherEntry{
+            .arena_base = reinterpret_cast<const std::uint8_t*>(f.state.arena_base.data),
+            .src_offs   = static_cast<const std::int64_t*>(f.state.src_offsets.data),
+            .active     = static_cast<const std::int32_t*>(f.active.data),
+            .out        = static_cast<std::uint8_t*>(f.output.data),
+            .field_off  = f.field.offset_bytes +
+                          static_cast<std::size_t>(f.layer) * f.field.layer_stride_bytes,
+            .row_bytes  = row_bytes,
+            .out_stride = static_cast<std::size_t>(f.output.nb[1]),
+            .batch      = batch,
+        };
+        max_batch = std::max(max_batch, batch);
+    }
+    const dim3 grid(static_cast<unsigned>(max_batch), static_cast<unsigned>(pack.count));
+    gather_state_fields_kernel<<<grid, 256, 0, exec.stream()>>>(pack);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void scatter_state_field(const Tensor& source, const StateImageBatchView& state,
+                         const StateFieldSlice& field, std::uint32_t layer,
+                         const Tensor& live_rows, const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("scatter_state_field: invalid ExecutionView"); }
+    if (!common::is_indexing_dtype(source.dtype)) {
+        throw std::invalid_argument("scatter_state_field: unsupported source dtype");
+    }
+    common::check_device_tensor(source, "source", exec.device_id(), "scatter_state_field", false);
+    common::check_contiguous_dtype(state.dst_offsets, DType::I64, "state.dst_offsets",
+                                   exec.device_id(), "scatter_state_field", false);
+    const std::size_t es        = dtype_size(source.dtype);
+    const std::size_t row_bytes = static_cast<std::size_t>(source.ne[0]) * es;
+    const int batch             = source.ne[1];
+    if (source.ne[2] != 1 || source.ne[3] != 1 || source.nb[0] != static_cast<std::int64_t>(es) ||
+        state.dst_offsets.ne[0] != batch || state.dst_offsets.ne[1] != 1) {
+        throw std::invalid_argument("scatter_state_field: shape mismatch");
+    }
+    const std::int32_t* live_ptr = nullptr;
+    if (live_rows.data != nullptr && common::tensor_numel(live_rows) > 0) {
+        common::check_contiguous_dtype(live_rows, DType::I32, "live_rows", exec.device_id(),
+                                       "scatter_state_field", false);
+        if (live_rows.ne[0] != batch || live_rows.ne[1] != 1) {
+            throw std::invalid_argument("scatter_state_field: live_rows shape mismatch");
+        }
+        live_ptr = static_cast<const std::int32_t*>(live_rows.data);
+    }
+    common::validate_state_image_batch(state, field, layer, batch, row_bytes, exec.device_id(),
+                                       "scatter_state_field");
+    StateScatterPack pack{};
+    pack.count      = 1;
+    pack.entries[0] = StateScatterEntry{
+        .src        = static_cast<const std::uint8_t*>(source.data),
+        .columns    = nullptr,
+        .live       = live_ptr,
+        .arena_base = reinterpret_cast<std::uint8_t*>(state.arena_base.data),
+        .dst_offs   = static_cast<const std::int64_t*>(state.dst_offsets.data),
+        .field_off  = field.offset_bytes +
+                      static_cast<std::size_t>(layer) * field.layer_stride_bytes,
+        .row_bytes  = row_bytes,
+        .src_s1     = static_cast<std::size_t>(source.nb[1]),
+        .src_s2     = 0,
+        .batch      = batch,
+    };
+    const dim3 grid(static_cast<unsigned>(batch), 1);
+    scatter_state_fields_kernel<<<grid, 256, 0, exec.stream()>>>(pack);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void scatter_state_batch_columns(const Tensor& source, const Tensor& columns,
+                                 const StateImageBatchView& state, const StateFieldSlice& field,
+                                 std::uint32_t layer, const ExecutionView& exec) {
+    const StateFieldScatterDesc desc{source, columns, state, field, layer};
+    scatter_state_fields(std::span(&desc, 1), exec);
+}
+
+void scatter_state_fields(std::span<const StateFieldScatterDesc> fields, const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("scatter_state_fields: invalid ExecutionView"); }
+    if (fields.empty()) { return; }
+    if (fields.size() > kMaxBatchedStateFields) {
+        throw std::invalid_argument("scatter_state_fields: exceeds kMaxBatchedStateFields");
+    }
+    StateScatterPack pack{};
+    pack.count    = static_cast<int>(fields.size());
+    int max_batch = 0;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto& f = fields[i];
+        if (!common::is_indexing_dtype(f.source.dtype)) {
+            throw std::invalid_argument("scatter_state_fields: unsupported source dtype");
+        }
+        common::check_device_tensor(f.source, "source", exec.device_id(), "scatter_state_fields",
+                                    false);
+        common::check_contiguous_dtype(f.columns, DType::I32, "columns", exec.device_id(),
+                                       "scatter_state_fields", false);
+        common::check_contiguous_dtype(f.state.dst_offsets, DType::I64, "state.dst_offsets",
+                                       exec.device_id(), "scatter_state_fields", false);
+        const std::size_t es        = dtype_size(f.source.dtype);
+        const std::size_t row_bytes = static_cast<std::size_t>(f.source.ne[0]) * es;
+        const int batch             = f.source.ne[2];
+        if (f.source.ne[3] != 1 || f.source.nb[0] != static_cast<std::int64_t>(es) || f.columns.ne[0] != batch ||
+            f.columns.ne[1] != 1 || f.state.dst_offsets.ne[0] != batch ||
+            f.state.dst_offsets.ne[1] != 1) {
+            throw std::invalid_argument("scatter_state_fields: shape mismatch");
+        }
+        common::validate_state_image_batch(f.state, f.field, f.layer, batch, row_bytes,
+                                           exec.device_id(), "scatter_state_fields");
+        pack.entries[i] = StateScatterEntry{
+            .src        = static_cast<const std::uint8_t*>(f.source.data),
+            .columns    = static_cast<const std::int32_t*>(f.columns.data),
+            .live       = nullptr,
+            .arena_base = reinterpret_cast<std::uint8_t*>(f.state.arena_base.data),
+            .dst_offs   = static_cast<const std::int64_t*>(f.state.dst_offsets.data),
+            .field_off  = f.field.offset_bytes +
+                          static_cast<std::size_t>(f.layer) * f.field.layer_stride_bytes,
+            .row_bytes  = row_bytes,
+            .src_s1     = static_cast<std::size_t>(f.source.nb[1]),
+            .src_s2     = static_cast<std::size_t>(f.source.nb[2]),
+            .batch      = batch,
+        };
+        max_batch = std::max(max_batch, batch);
+    }
+    const dim3 grid(static_cast<unsigned>(max_batch), static_cast<unsigned>(pack.count));
+    scatter_state_fields_kernel<<<grid, 256, 0, exec.stream()>>>(pack);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void scatter_ragged_last_columns(const Tensor& source, const RaggedBatchView& ragged,
+                                 const StateImageBatchView& state, const StateFieldSlice& field,
+                                 std::uint32_t layer, const ExecutionView& exec) {
+    if (!exec.valid()) {
+        throw std::invalid_argument("scatter_ragged_last_columns: invalid ExecutionView");
+    }
+    if (!common::is_indexing_dtype(source.dtype)) {
+        throw std::invalid_argument("scatter_ragged_last_columns: unsupported source dtype");
+    }
+    common::check_contiguous_dtype(source, source.dtype, "source", exec.device_id(),
+                                   "scatter_ragged_last_columns", false);
+    common::check_contiguous_dtype(ragged.cu_seqlens, DType::I32, "ragged.cu_seqlens",
+                                   exec.device_id(), "scatter_ragged_last_columns", false);
+    common::check_contiguous_dtype(state.dst_offsets, DType::I64, "state.dst_offsets",
+                                   exec.device_id(), "scatter_ragged_last_columns", false);
+    if (source.ne[2] != 1 || source.ne[3] != 1 || ragged.num_seqs <= 0 ||
+        source.ne[1] != ragged.total_tokens || ragged.cu_seqlens.ne[0] != ragged.num_seqs + 1 ||
+        state.dst_offsets.ne[0] != ragged.num_seqs) {
+        throw std::invalid_argument("scatter_ragged_last_columns: shape mismatch");
+    }
+    const std::size_t es        = dtype_size(source.dtype);
+    const std::size_t row_bytes = static_cast<std::size_t>(source.ne[0]) * es;
+    common::validate_state_image_batch(state, field, layer, ragged.num_seqs, row_bytes,
+                                       exec.device_id(), "scatter_ragged_last_columns");
+    const std::size_t field_off =
+        field.offset_bytes + static_cast<std::size_t>(layer) * field.layer_stride_bytes;
+    const unsigned blocks = static_cast<unsigned>(std::min<int>(ragged.num_seqs, 65535));
+    scatter_ragged_last_columns_kernel<<<blocks, 256, 0, exec.stream()>>>(
+        static_cast<const std::uint8_t*>(source.data), source.nb[1],
+        static_cast<const std::int32_t*>(ragged.cu_seqlens.data),
+        reinterpret_cast<std::uint8_t*>(state.arena_base.data),
+        static_cast<const std::int64_t*>(state.dst_offsets.data), field_off, row_bytes,
+        ragged.num_seqs);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace ninfer::ops

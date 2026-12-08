@@ -8,3 +8,13 @@ target_link_libraries(ninfer_bench_linear PRIVATE
   CUDA::cublasLt)
 ninfer_cuda_library(ninfer_bench_linear)
 ninfer_apply_warnings(ninfer_bench_linear)
+
+add_executable(ninfer_bench_base
+  ops/base/main.cu)
+target_link_libraries(ninfer_bench_base PRIVATE
+  ninfer_ops_base
+  ninfer_ops_linear
+  ninfer_ops_test_support
+  ninfer_device)
+ninfer_cuda_library(ninfer_bench_base)
+ninfer_apply_warnings(ninfer_bench_base)

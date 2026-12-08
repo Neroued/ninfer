@@ -1,0 +1,378 @@
+#include "../common/bench_harness.h"
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/ops/activation_packet.h"
+#include "ninfer/ops/elementwise.h"
+#include "ninfer/ops/embedding.h"
+#include "ninfer/ops/indexing.h"
+#include "ninfer/ops/kv_cache.h"
+#include "ninfer/ops/normalization.h"
+#include "ninfer/ops/reduction.h"
+#include "ninfer/ops/rope.h"
+#include "ninfer/ops/sampling.h"
+#include "ninfer/ops/sequence.h"
+#include "ops/shared/cuda/testing/linear_weight_factory.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace ninfer;
+using namespace ninfer::ops;
+using namespace ninfer::ops::bench;
+using namespace ninfer::ops::test_util;
+
+namespace {
+
+void print_row(const char* family, const char* name, const char* shape, double bytes_moved,
+               const TimingStats& s, const HardwareRoofline& rf) {
+    const double gbs = (s.median_us > 0.0) ? (bytes_moved / (s.median_us * 1e3)) : 0.0;
+    if (rf.sustained_read_gbs > 0.0) {
+        const double pct = 100.0 * gbs / rf.sustained_read_gbs;
+        std::printf("%-14s %-34s %-22s %8.2f us  %8.2f us  %8.2f us  %7.1f GB/s (%5.1f%%)\n",
+                    family, name, shape, s.median_us, s.min_us, s.p95_us, gbs, pct);
+    } else {
+        std::printf("%-14s %-34s %-22s %8.2f us  %8.2f us  %8.2f us  %7.1f GB/s (  N/A)\n",
+                    family, name, shape, s.median_us, s.min_us, s.p95_us, gbs);
+    }
+}
+
+std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) & ~(a - 1); }
+
+} // namespace
+
+int main(int argc, char** argv) {
+    bool cold_cache = true;
+    int warmup      = 5;
+    int repeat      = 25;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a(argv[i]);
+        if (a == "--warm") cold_cache = false;
+        else if (a == "--cold") cold_cache = true;
+        else if (a == "--repeat" && i + 1 < argc) repeat = std::atoi(argv[++i]);
+        else if (a == "--warmup" && i + 1 < argc) warmup = std::atoi(argv[++i]);
+    }
+
+    DeviceContext dev(0);
+    auto exec             = dev.compute_view();
+    const int dev0        = dev.device_id();
+    const auto rf         = detect_roofline(dev);
+    const std::size_t fb  = std::size_t{256} << 20;
+    DeviceBuffer flush_b(dev0, fb);
+    auto* flush_ptr = reinterpret_cast<std::uint64_t*>(flush_b.data());
+    wake_gpu_clocks(dev, flush_ptr, fb);
+
+    std::printf("ninfer_bench_base | GPU=%s (%s, SM=%d.%d, MPs=%d, roof=%.1f GB/s) | %s Graph\n",
+                dev.properties().name.c_str(), rf.name, dev.properties().compute_capability_major,
+                dev.properties().compute_capability_minor, dev.multiprocessor_count(),
+                rf.sustained_read_gbs, cold_cache ? "Cold-L2" : "Warm-L2");
+    std::printf("%-14s %-34s %-22s %11s %11s %11s %19s\n", "Family", "Op", "Shape", "Median",
+                "Min", "P95", "EffBW (%Sustained)");
+    std::printf("----------------------------------------------------------------------------------------------------------------\n");
+
+    auto run_case = [&](const char* fam, const char* name, const char* shape, double bytes,
+                        auto&& fn) {
+        const auto s = measure_op(dev, true, cold_cache, warmup, repeat, fb, flush_ptr, fn);
+        print_row(fam, name, shape, bytes, s, rf);
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Normalization: rmsnorm, residual_add_rmsnorm, and fused rmsnorm_to_packet vs separate!
+    // -------------------------------------------------------------------------
+    for (const auto& [d, t] : std::vector<std::pair<int, int>>{
+             {4096, 1}, {4096, 16}, {4096, 128}, {4096, 1024}, {5120, 1024}, {20480, 1024}}) {
+        const std::size_t n = static_cast<std::size_t>(d) * t;
+        DeviceBuffer dx(dev0, n * 2), dy(dev0, n * 2), dr(dev0, n * 2), dw(dev0, std::size_t(d) * 2);
+        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dx.data()), n, 1, -1.0F, 1.0F);
+        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dr.data()), n, 2, -1.0F, 1.0F);
+        fill_bf16_uniform_kernel<<<64, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dw.data()), d, 3, 0.5F, 1.5F);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+
+        Tensor tx(dx.span(), DType::BF16, {d, t});
+        Tensor ty(dy.span(), DType::BF16, {d, t});
+        Tensor tr(dr.span(), DType::BF16, {d, t});
+        Tensor tw(dw.span(), DType::BF16, {d});
+
+        char shp[64];
+        std::snprintf(shp, sizeof(shp), "D=%d,T=%d", d, t);
+        run_case("normalization", "rmsnorm", shp, double(n * 4 + d * 2),
+                 [&]() { rmsnorm(tx, tw, ty, exec); });
+
+        RmsNormOptions ropts{};
+        ropts.residual     = &tr;
+        ropts.residual_out = &tr;
+        run_case("normalization", "residual_add_rmsnorm", shp, double(n * 8 + d * 2),
+                 [&]() { rmsnorm(tx, tw, ty, exec, ropts); });
+    }
+
+    // Compare separate rmsnorm + prepare_activation_packet vs FUSED rmsnorm_to_packet (NVFP4 & FP8_ROW)
+    {
+        const int d = 4096, t = 1024, n_out = 4096;
+        const std::size_t n = static_cast<std::size_t>(d) * t;
+        DeviceBuffer dx(dev0, n * 2), dy(dev0, n * 2), dw(dev0, d * 2);
+        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dx.data()), n, 11, -1.0F, 1.0F);
+        fill_bf16_uniform_kernel<<<64, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dw.data()), d, 12, 0.5F, 1.5F);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        Tensor tx(dx.span(), DType::BF16, {d, t}), ty(dy.span(), DType::BF16, {d, t}),
+            tw(dw.span(), DType::BF16, {d});
+
+        for (QType qt : {QType::FP8_E4M3FN_ROW_BF16, QType::NVFP4}) {
+            const bool is_nv4 = qt == QType::NVFP4;
+            const ActivationConsumerDesc cons[1] = {{
+                .weight_qtype     = qt,
+                .weight_layout    = is_nv4 ? QuantLayout::BlockScaleK16M128x4 : QuantLayout::RowScale,
+                .policy           = is_nv4 ? ActivationPolicy::AllowA4 : ActivationPolicy::AllowA8,
+                .k                = d,
+                .activation_scale = is_nv4 ? 16.0F : 1.0F,
+                .n                = n_out,
+            }};
+            const auto plan = plan_activation_packet(cons, t, t, {.allow_alias_bf16 = false, .require_bf16 = false});
+            DeviceBuffer pkt_buf(dev0, std::max<std::size_t>(plan.packet_bytes, 256));
+            DeviceBuffer scratch_buf(dev0, std::max<std::size_t>(plan.prepare_scratch_bytes, 256));
+            WorkspaceArena scratch_ws(scratch_buf.span());
+            ActivationPacket pkt{};
+            pkt.opaque_storage = pkt_buf.span();
+            const double bytes_sep   = double(n * 2 + d * 2 + n * 2 + n * 2 + plan.packet_bytes);
+            const double bytes_fused = double(n * 2 + d * 2 + plan.packet_bytes);
+            const char* tag          = is_nv4 ? "NVFP4" : "FP8_ROW";
+            char n_sep[64], n_fus[64];
+            std::snprintf(n_sep, sizeof(n_sep), "rmsnorm+prep_pkt(%s)", tag);
+            std::snprintf(n_fus, sizeof(n_fus), "rmsnorm_to_packet(%s)", tag);
+
+            run_case("norm->packet", n_sep, "D=4096,T=1024", bytes_sep, [&]() {
+                rmsnorm(tx, tw, ty, exec);
+                prepare_activation_packet(ty, plan, pkt, scratch_ws, exec);
+            });
+            RmsNormOptions opts{};
+            opts.write_bf16 = false;
+            run_case("norm->packet", n_fus, "D=4096,T=1024", bytes_fused, [&]() {
+                rmsnorm_to_packet(tx, tw, plan, pkt, exec, opts);
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Elementwise: residual_add, silu_mul, and fused silu_mul_to_packet (NVFP4)
+    // -------------------------------------------------------------------------
+    {
+        const int d = 14336, t = 1024;
+        const std::size_t n = static_cast<std::size_t>(d) * t;
+        DeviceBuffer da(dev0, n * 2), db(dev0, n * 2), dc(dev0, n * 2);
+        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(da.data()), n, 21, -1.0F, 1.0F);
+        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(db.data()), n, 22, -1.0F, 1.0F);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        Tensor ta(da.span(), DType::BF16, {d, t}), tb(db.span(), DType::BF16, {d, t}),
+            tc(dc.span(), DType::BF16, {d, t});
+
+        run_case("elementwise", "residual_add", "D=14336,T=1024", double(n * 6),
+                 [&]() { residual_add(ta, tb, exec, 1.0F); });
+        run_case("elementwise", "silu_mul", "D=14336,T=1024", double(n * 6),
+                 [&]() { silu_mul(ta, tb, tc, exec); });
+
+        const ActivationConsumerDesc cons[1] = {{
+            .weight_qtype     = QType::NVFP4,
+            .weight_layout    = QuantLayout::BlockScaleK16M128x4,
+            .policy           = ActivationPolicy::AllowA4,
+            .k                = d,
+            .activation_scale = 16.0F,
+            .n                = 4096,
+        }};
+        const auto plan = plan_activation_packet(cons, t, t, {.allow_alias_bf16 = false, .require_bf16 = false});
+        DeviceBuffer pkt_buf(dev0, std::max<std::size_t>(plan.packet_bytes, 256));
+        DeviceBuffer scratch_buf(dev0, std::max<std::size_t>(plan.prepare_scratch_bytes, 256));
+        WorkspaceArena scratch_ws(scratch_buf.span());
+        ActivationPacket pkt{};
+        pkt.opaque_storage = pkt_buf.span();
+        run_case("elementwise", "silu_mul+prep_pkt(NVFP4)", "D=14336,T=1024",
+                 double(n * 8 + plan.packet_bytes), [&]() {
+                     silu_mul(ta, tb, tc, exec);
+                     prepare_activation_packet(tc, plan, pkt, scratch_ws, exec);
+                 });
+        run_case("elementwise", "silu_mul_to_packet(NVFP4)", "D=14336,T=1024",
+                 double(n * 4 + plan.packet_bytes), [&]() {
+                     silu_mul_to_packet(ta, tb, plan, pkt, exec,
+                                        {.clamp_limit = 0.0F, .write_bf16 = false});
+                 });
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Embedding (BF16 & Q8_G32_FP16, D=4096, T=1024)
+    // -------------------------------------------------------------------------
+    {
+        const int vocab = 16384, d = 4096, t = 1024;
+        std::vector<std::int32_t> h_ids(t);
+        for (int i = 0; i < t; ++i) h_ids[i] = (i * 131 + 7) % vocab;
+        DeviceBuffer dids(dev0, t * 4), dout(dev0, std::size_t(d) * t * 2);
+        CUDA_CHECK(cudaMemcpy(dids.data(), h_ids.data(), t * 4, cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        Tensor tids(dids.span(), DType::I32, {t}), tout(dout.span(), DType::BF16, {d, t});
+
+        auto w_bf16 = make_test_weight(dev, QType::BF16, vocab, d, 31, 0.2F, false);
+        run_case("embedding", "embedding(BF16)", "V=16K,D=4096,T=1024", double(std::size_t(d) * t * 4),
+                 [&]() { embedding(tids, w_bf16.weight, tout, exec); });
+
+        auto w_q8 = make_test_weight(dev, QType::Q8_G32_FP16, vocab, d, 32, 0.2F, false);
+        run_case("embedding", "embedding(Q8_G32_FP16)", "V=16K,D=4096,T=1024",
+                 double(std::size_t(d) * t * (1.0625 + 2.0)),
+                 [&]() { embedding(tids, w_q8.weight, tout, exec); });
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. RoPE & Fused rmsnorm_rope (D=128, Hq=32, Hkv=8, T=1024)
+    // -------------------------------------------------------------------------
+    {
+        const int d = 128, hq = 32, hk = 8, t = 1024;
+        const std::size_t nq = std::size_t(d) * hq * t, nk = std::size_t(d) * hk * t;
+        DeviceBuffer dq(dev0, nq * 2), dk(dev0, nk * 2), dp(dev0, t * 4), dqw(dev0, d * 2),
+            dkw(dev0, d * 2);
+        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dq.data()), nq, 41, -1.0F, 1.0F);
+        fill_bf16_uniform_kernel<<<128, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dk.data()), nk, 42, -1.0F, 1.0F);
+        fill_bf16_uniform_kernel<<<4, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dqw.data()), d, 43, 0.5F, 1.5F);
+        fill_bf16_uniform_kernel<<<4, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dkw.data()), d, 44, 0.5F, 1.5F);
+        std::vector<std::int32_t> hp(t);
+        for (int i = 0; i < t; ++i) hp[i] = i;
+        CUDA_CHECK(cudaMemcpy(dp.data(), hp.data(), t * 4, cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        Tensor tq(dq.span(), DType::BF16, {d, hq, t}), tk(dk.span(), DType::BF16, {d, hk, t}),
+            tp(dp.span(), DType::I32, {t}), tqw(dqw.span(), DType::BF16, {d}),
+            tkw(dkw.span(), DType::BF16, {d});
+        RopeSpec spec{};
+        run_case("rope", "rope(Q+K)", "D=128,H=32+8,T=1024", double((nq + nk) * 4),
+                 [&]() { rope(tp, spec, tq, tk, exec); });
+        run_case("rope", "rmsnorm_rope(Q+K)", "D=128,H=32+8,T=1024", double((nq + nk) * 4),
+                 [&]() { rmsnorm_rope(tp, tqw, tkw, 1e-6F, spec, tq, tk, exec, true); });
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. KV Cache Append (BF16, FP8+Hadamard, NVFP4+Hadamard, D=256, Hkv=8, T=1024)
+    // -------------------------------------------------------------------------
+    {
+        const int d = 256, hkv = 8, t = 1024, bt = 64, pages = t / bt;
+        const std::size_t n = std::size_t(d) * hkv * t;
+        DeviceBuffer dk(dev0, n * 2), dv(dev0, n * 2), dcu(dev0, 8), drw(dev0, 4), dp(dev0, t * 4),
+            dpt(dev0, pages * 4);
+        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dk.data()), n, 51, -1.0F, 1.0F);
+        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+            reinterpret_cast<__nv_bfloat16*>(dv.data()), n, 52, -1.0F, 1.0F);
+        const std::int32_t hcu[2] = {0, t}, hrw[1] = {0};
+        std::vector<std::int32_t> hp(t);
+        for (int i = 0; i < t; ++i) hp[i] = i;
+        CUDA_CHECK(cudaMemcpy(dcu.data(), hcu, 8, cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        CUDA_CHECK(cudaMemcpy(drw.data(), hrw, 4, cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        CUDA_CHECK(cudaMemcpy(dp.data(), hp.data(), t * 4, cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        RaggedBatchView rb{Tensor(dcu.span(), DType::I32, {2}), Tensor(drw.span(), DType::I32, {1}),
+                           Tensor(dp.span(), DType::I32, {t}), 1, t, t};
+        Tensor tk(dk.span(), DType::BF16, {d, hkv, t}), tv(dv.span(), DType::BF16, {d, hkv, t});
+
+        struct KvBenchCase {
+            const char* label;
+            context::KvQuantFormat q;
+            bool had;
+            double out_bytes_per_elem;
+        };
+        const KvBenchCase kcases[] = {
+            {"kv_append(BF16/FP16)", context::KvQuantFormat::None, false, 2.0},
+            {"kv_append(FP8+Had256)", context::KvQuantFormat::Fp8Group128Ue8m0, true, 1.0078125},
+            {"kv_append(NVFP4+Had256)", context::KvQuantFormat::Nvfp4Group16Ue4m3, true, 0.5625},
+        };
+        for (const auto& kc : kcases) {
+            const std::size_t rows = std::size_t(hkv) * bt;
+            const std::size_t d_sz =
+                kc.q == context::KvQuantFormat::None
+                    ? rows * d * 2
+                    : (kc.q == context::KvQuantFormat::Fp8Group128Ue8m0 ? rows * d : rows * (d / 2));
+            const std::size_t s_sz =
+                kc.q == context::KvQuantFormat::None
+                    ? 0
+                    : (kc.q == context::KvQuantFormat::Fp8Group128Ue8m0 ? rows * (d / 128)
+                                                                        : rows * (d / 16));
+            PagedKvTrackView tr{};
+            tr.residency         = context::TrackResidency::DeviceResident;
+            tr.block_tokens      = bt;
+            tr.max_pages_per_seq = pages;
+            tr.page_table        = Tensor(dpt.span(), DType::I32, {pages, 1});
+            std::size_t off      = 0;
+            tr.planes[0] = {off, align_up(d_sz, 256), DType::BF16, kc.q, d, hkv, bt, 1};
+            off += tr.planes[0].layer_stride_bytes;
+            tr.planes[1] = {off, align_up(d_sz, 256), DType::BF16, kc.q, d, hkv, bt, 1};
+            off += tr.planes[1].layer_stride_bytes;
+            tr.num_planes = 2;
+            if (s_sz > 0) {
+                tr.planes[2] = {off, align_up(s_sz, 256), DType::U8, context::KvQuantFormat::None, d, hkv, bt, 1};
+                off += tr.planes[2].layer_stride_bytes;
+                tr.planes[3] = {off, align_up(s_sz, 256), DType::U8, context::KvQuantFormat::None, d, hkv, bt, 1};
+                off += tr.planes[3].layer_stride_bytes;
+                tr.num_planes = 4;
+            }
+            tr.record_bytes = align_up(off, 256);
+            DeviceBuffer arena(dev0, tr.record_bytes * pages);
+            tr.arena_base = arena.span();
+            std::vector<std::uint32_t> hpt(pages);
+            for (int p = 0; p < pages; ++p) {
+                hpt[p] = context::PageOffset256::from_bytes_checked(std::uint64_t(p) * tr.record_bytes).raw;
+            }
+            CUDA_CHECK(cudaMemcpy(dpt.data(), hpt.data(), pages * 4, cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
+            const double bytes = double(n) * 2.0 * (2.0 + kc.out_bytes_per_elem);
+            run_case("kv_cache", kc.label, "D=256,Hkv=8,T=1024", bytes, [&]() {
+                kv_cache_append(tk, tv, tr, 0, rb, exec,
+                                {.hadamard_k = kc.had, .hadamard_v = kc.had, .store_v_as_f16 = true});
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Sampling: vocabulary_candidates on 248,320 vocab (B=1 & B=16, greedy & Top-20)
+    // -------------------------------------------------------------------------
+    {
+        const int vocab = 248320;
+        for (int b : {1, 16}) {
+            const std::size_t n = std::size_t(vocab) * b;
+            DeviceBuffer dl(dev0, n * 2), dcfgs(dev0, b * sizeof(SamplingConfig)),
+                dout_g(dev0, std::size_t(b) * 8), dout_k(dev0, std::size_t(20) * b * 8);
+            fill_bf16_uniform_kernel<<<512, 256, 0, exec.stream()>>>(
+                reinterpret_cast<__nv_bfloat16*>(dl.data()), n, 61 + b, -8.0F, 8.0F);
+            std::vector<SamplingConfig> hcfgs(b);
+            for (int i = 0; i < b; ++i) {
+                hcfgs[i] = {0.8F, 20, 0.95F, 0.0F, 0.0F, 0.0F, 42ULL + i, nullptr, {}};
+            }
+            CUDA_CHECK(cudaMemcpy(dcfgs.data(), hcfgs.data(), b * sizeof(SamplingConfig), cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
+            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+
+            const std::size_t ws_cap = vocabulary_candidates_workspace_capacity_bytes(
+                vocab, b, 20, CandidateFormat::Keys);
+            DeviceBuffer ws_buf(dev0, std::max<std::size_t>(ws_cap, 256));
+            WorkspaceArena ws(ws_buf.span());
+
+            Tensor tl(dl.span(), DType::BF16, {vocab, 1, b});
+            Tensor tg(dout_g.span(), DType::I64, {1, 1, b});
+            Tensor tk(dout_k.span(), DType::I64, {20, 1, b});
+            char shp[64];
+            std::snprintf(shp, sizeof(shp), "V=248320,B=%d", b);
+
+            run_case("sampling", "vocab_candidates(greedy K=1)", shp, double(n * 2), [&]() {
+                vocabulary_candidates(tl, 0, vocab, nullptr, {}, {}, CandidateFormat::Keys, tg, ws,
+                                      exec);
+            });
+            run_case("sampling", "vocab_candidates(top20 T=0.8)", shp, double(n * 2), [&]() {
+                vocabulary_candidates(tl, 0, vocab,
+                                      reinterpret_cast<const SamplingConfig*>(dcfgs.data()), {}, {},
+                                      CandidateFormat::Keys, tk, ws, exec);
+            });
+        }
+    }
+
+    return 0;
+}

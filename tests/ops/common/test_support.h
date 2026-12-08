@@ -16,6 +16,21 @@
 
 namespace ninfer::ops::test_util {
 
+// Synchronous H2D copy & memset ordered before kernels on non-blocking ExecutionView streams.
+// Plain cudaMemcpy(H2D) from pageable memory returns after staging while DMA completes on stream 0,
+// which does NOT synchronize with cudaStreamNonBlocking!
+inline void h2d_sync(void* dst, const void* src, std::size_t bytes) {
+    if (bytes == 0) { return; }
+    CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+}
+
+inline void memset_sync(void* dst, int value, std::size_t bytes) {
+    if (bytes == 0) { return; }
+    CUDA_CHECK(cudaMemset(dst, value, bytes));
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+}
+
 inline std::vector<std::uint16_t> make_host_bf16(std::size_t count, std::uint64_t seed,
                                                  float scale = 0.5F) {
     std::vector<std::uint16_t> v(count);

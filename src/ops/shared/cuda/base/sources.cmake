@@ -1,0 +1,21 @@
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/elementwise/sources.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/embedding/sources.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/indexing/sources.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/normalization/sources.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/rope/sources.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/kv_cache/sources.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/reduction/sources.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/sampling/sources.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/sequence/sources.cmake")
+
+set(NINFER_CUDA_BASE_NON_RDC_SOURCES
+  ${NINFER_CUDA_ELEMENTWISE_SOURCES}
+  ${NINFER_CUDA_EMBEDDING_SOURCES}
+  ${NINFER_CUDA_INDEXING_SOURCES}
+  ${NINFER_CUDA_NORMALIZATION_SOURCES}
+  ${NINFER_CUDA_ROPE_SOURCES}
+  ${NINFER_CUDA_KV_CACHE_SOURCES}
+  ${NINFER_CUDA_REDUCTION_SOURCES}
+  ${NINFER_CUDA_SAMPLING_SOURCES}
+  ${NINFER_CUDA_SEQUENCE_SOURCES}
+)

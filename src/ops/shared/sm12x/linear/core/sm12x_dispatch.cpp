@@ -1,5 +1,6 @@
 #include "ops/shared/sm12x/linear/core/sm12x_dispatch.h"
 
+#include "ops/common/activation_packet_encoding.h"
 #include "ops/common/linear/cost_model.h"
 #include "ops/common/linear/operands.h"
 #include "ops/common/linear/split_plan.h"
@@ -21,25 +22,18 @@
 namespace ninfer::ops::sm12x {
 namespace {
 
-constexpr std::uint32_t kPktTagBf16Alias      = 0x42463136U;
-constexpr std::uint32_t kPktTagBf16Copy       = 0x42463137U;
-constexpr std::uint32_t kPktTagNvfp4RowMajor  = 0x4E563430U;
-constexpr std::uint32_t kPktTagNvfp4Tiled128  = 0x4E563431U;
-constexpr std::uint32_t kPktTagNvfp4Tiled256  = 0x4E563432U;
-constexpr std::uint32_t kPktTagFp8RowA8       = 0x46503852U;
-constexpr std::uint32_t kPktTagMxfp8A8        = 0x4D584638U;
-constexpr std::uint32_t kPktTagFp8BlockA8     = 0x46503842U;
-
-inline std::uint64_t encode_packet_tag(std::uint32_t kind, float scale = 1.0F) noexcept {
-    return (static_cast<std::uint64_t>(std::bit_cast<std::uint32_t>(scale)) << 32) |
-           static_cast<std::uint64_t>(kind);
-}
-inline std::uint32_t packet_tag_kind(std::uint64_t tag) noexcept {
-    return static_cast<std::uint32_t>(tag & 0xFFFFFFFFULL);
-}
-inline float packet_tag_scale(std::uint64_t tag) noexcept {
-    return std::bit_cast<float>(static_cast<std::uint32_t>(tag >> 32));
-}
+using common::encode_packet_tag;
+using common::kPktTagBf16Alias;
+using common::kPktTagBf16Copy;
+using common::kPktTagFp8BlockA8;
+using common::kPktTagFp8RowA8;
+using common::kPktTagMxfp8A8;
+using common::kPktTagNvfp4RowMajor;
+using common::kPktTagNvfp4Tiled128;
+using common::kPktTagNvfp4Auto;
+using common::kPktTagNvfp4Tiled256;
+using common::packet_tag_kind;
+using common::packet_tag_scale;
 
 const common::KernelDescriptor* find_descriptor(std::span<const common::KernelDescriptor> pool,
                                                 std::uint32_t id) noexcept {
@@ -911,9 +905,12 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
         }
     }
 
+    std::uint32_t chosen_nvfp4_tag = kPktTagNvfp4Auto;
     auto can_omit_bf16 = [&](QuantKind qk) -> bool {
         if (opts.require_bf16 || !all_same_quant || qk == QuantKind::None) { return false; }
         const std::int32_t probes[] = {min_tokens, max_tokens, 16, 32, 64, 128, 129, 256, 257};
+        bool nvfp4_layout_set = false;
+        nvfp4::Nvfp4ScaleLayout uniform_nvfp4_layout = nvfp4::Nvfp4ScaleLayout::RowMajor;
         for (const auto& c : consumers) {
             if (c.n <= 0) { return false; } // Unknown N cannot guarantee align_m or A4/A8 selection
             const auto pool = pool_for_qtype(cfg, c.weight_qtype, c.weight_layout);
@@ -926,16 +923,24 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
                 const auto& d  = pool[dec.kernel_index];
                 if (qk == QuantKind::Nvfp4A4) {
                     if (d.act_path != common::ActivationPath::A4) { return false; }
-                    nvfp4::Nvfp4ScaleLayout pkt_layout = nvfp4::Nvfp4ScaleLayout::RowMajor;
-                    if ((k % 256) == 0) {
-                        if (t > 256) pkt_layout = nvfp4::Nvfp4ScaleLayout::Tiled256;
-                        else if (t > 128) pkt_layout = nvfp4::Nvfp4ScaleLayout::Tiled128;
+                    const auto req_layout = nvfp4::nvfp4_required_scale_layout(d.id);
+                    if (!nvfp4_layout_set) {
+                        uniform_nvfp4_layout = req_layout;
+                        nvfp4_layout_set     = true;
+                    } else if (req_layout != uniform_nvfp4_layout) {
+                        return false;
                     }
-                    if (nvfp4::nvfp4_required_scale_layout(d.id) != pkt_layout) { return false; }
                 } else {
                     if (d.act_path != common::ActivationPath::A8) { return false; }
                 }
             }
+        }
+        if (qk == QuantKind::Nvfp4A4 && nvfp4_layout_set) {
+            chosen_nvfp4_tag = (uniform_nvfp4_layout == nvfp4::Nvfp4ScaleLayout::Tiled256)
+                                   ? kPktTagNvfp4Tiled256
+                                   : (uniform_nvfp4_layout == nvfp4::Nvfp4ScaleLayout::Tiled128
+                                          ? kPktTagNvfp4Tiled128
+                                          : kPktTagNvfp4RowMajor);
         }
         return true;
     };
@@ -951,10 +956,15 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
     if (wants_nvfp4_a4) {
         plan.requires_bf16 = !can_omit_bf16(QuantKind::Nvfp4A4);
         const auto worst_layout =
-            (k % 256 == 0) ? nvfp4::Nvfp4ScaleLayout::Tiled256 : nvfp4::Nvfp4ScaleLayout::RowMajor;
+            chosen_nvfp4_tag == kPktTagNvfp4RowMajor
+                ? nvfp4::Nvfp4ScaleLayout::RowMajor
+                : (chosen_nvfp4_tag == kPktTagNvfp4Tiled128
+                       ? nvfp4::Nvfp4ScaleLayout::Tiled128
+                       : ((k % 256 == 0) ? nvfp4::Nvfp4ScaleLayout::Tiled256
+                                         : nvfp4::Nvfp4ScaleLayout::RowMajor));
         const std::size_t a4_bytes = nvfp4::nvfp4_a4_packet_bytes(max_tokens, k, worst_layout);
         plan.packet_bytes          = a4_bytes + (plan.requires_bf16 ? raw_bf16_bytes : 0ULL);
-        plan.opaque_encoding_tag   = encode_packet_tag(kPktTagNvfp4RowMajor, nvfp4_act_scale);
+        plan.opaque_encoding_tag   = encode_packet_tag(chosen_nvfp4_tag, nvfp4_act_scale);
         return plan;
     }
     if (wants_fp8_row_a8) {
@@ -999,23 +1009,14 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
     out.opaque_encoding_tag   = plan.opaque_encoding_tag;
 
     const auto kind = packet_tag_kind(plan.opaque_encoding_tag);
-    if (kind == kPktTagNvfp4RowMajor || kind == kPktTagNvfp4Tiled128 ||
-        kind == kPktTagNvfp4Tiled256) {
-        // Choose the exact scale layout matching our A4 tier crossover at runtime T:
-        //   T <= 128 or K%256 != 0 -> RowMajor (A4 MMA)
-        //   129 <= T <= 256        -> Tiled128 (A4 TMA 128)
-        //   T > 256                -> Tiled256 (A4 TMA 256)
-        nvfp4::Nvfp4ScaleLayout layout = nvfp4::Nvfp4ScaleLayout::RowMajor;
-        std::uint32_t actual_kind      = kPktTagNvfp4RowMajor;
-        if ((k % 256) == 0) {
-            if (tokens > 256) {
-                layout      = nvfp4::Nvfp4ScaleLayout::Tiled256;
-                actual_kind = kPktTagNvfp4Tiled256;
-            } else if (tokens > 128) {
-                layout      = nvfp4::Nvfp4ScaleLayout::Tiled128;
-                actual_kind = kPktTagNvfp4Tiled128;
-            }
-        }
+    if (common::is_nvfp4_packet_kind(kind)) {
+        const std::uint32_t actual_kind =
+            common::resolve_runtime_nvfp4_packet_kind(kind, tokens, k);
+        const nvfp4::Nvfp4ScaleLayout layout =
+            actual_kind == kPktTagNvfp4Tiled256
+                ? nvfp4::Nvfp4ScaleLayout::Tiled256
+                : (actual_kind == kPktTagNvfp4Tiled128 ? nvfp4::Nvfp4ScaleLayout::Tiled128
+                                                       : nvfp4::Nvfp4ScaleLayout::RowMajor);
         const float scale          = packet_tag_scale(plan.opaque_encoding_tag);
         const std::size_t a4_bytes = nvfp4::nvfp4_a4_packet_bytes(tokens, k, layout);
         const std::size_t bf16_bytes =

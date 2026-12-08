@@ -162,6 +162,22 @@ struct RouteDecision {
     return 2.0;
 }
 
+[[nodiscard]] inline std::int32_t kernel_residency(const TargetHardwareProfile& hw,
+                                                    const KernelDescriptor& d) noexcept {
+    const std::int32_t smem_max_occ =
+        (d.smem_bytes > 0)
+            ? std::max<std::int32_t>(
+                  1, static_cast<std::int32_t>(hw.smem_per_sm_bytes /
+                                               static_cast<std::size_t>(d.smem_bytes)))
+            : 8;
+    return std::clamp(d.min_blocks_per_sm, 1, smem_max_occ);
+}
+
+[[nodiscard]] inline std::int32_t kernel_wave_slots(const TargetHardwareProfile& hw,
+                                                    const KernelDescriptor& d) noexcept {
+    return std::max<std::int32_t>(1, hw.sm_count * kernel_residency(hw, d));
+}
+
 [[nodiscard]] inline RasterPlan choose_raster_plan(const TargetHardwareProfile& hw,
                                                    const KernelDescriptor& d,
                                                    const ProblemDesc& p) noexcept {
@@ -183,14 +199,7 @@ struct RouteDecision {
     // Fast path: when X fits comfortably in L2 and W > L2, TokenFast streams each W row tile once.
     if (x_bytes <= 0.45 * l2_f && w_bytes > l2_f) { return {RasterOrder::TokenFast, 1}; }
 
-    const std::int32_t smem_max_occ =
-        (d.smem_bytes > 0)
-            ? std::max<std::int32_t>(
-                  1, static_cast<std::int32_t>(hw.smem_per_sm_bytes /
-                                               static_cast<std::size_t>(d.smem_bytes)))
-            : 8;
-    const std::int32_t occ = std::clamp(d.min_blocks_per_sm, 1, smem_max_occ);
-    const double wave_ctas = static_cast<double>(std::max<std::int32_t>(1, hw.sm_count * occ));
+    const double wave_ctas = static_cast<double>(kernel_wave_slots(hw, d));
 
     // First-principles 2D L2 working-set DRAM traffic minimizer across GroupedRows(g) and GroupedTokens(g).
     // Handles both L2-resident strips (g*strip <= l2_eff) and lockstep wave-square sharing when both W and X >> L2.
@@ -266,6 +275,8 @@ struct RouteDecision {
     return plan;
 }
 
+inline constexpr std::int32_t kUniformSplitKParts[] = {2, 4, 8};
+
 [[nodiscard]] inline CostEvalResult evaluate_kernel_cost(const TargetHardwareProfile& hw,
                                                          const KernelDescriptor& d,
                                                          const ProblemDesc& p) noexcept {
@@ -282,13 +293,7 @@ struct RouteDecision {
     const std::int32_t tiles_n    = div_up(p.n, d.bn);
     const std::int32_t base_tiles = tiles_m * tiles_n;
     const std::int32_t k_tiles    = std::max<std::int32_t>(1, div_up(p.k, d.bk));
-    const std::int32_t smem_max_occ =
-        (d.smem_bytes > 0)
-            ? std::max<std::int32_t>(
-                  1, static_cast<std::int32_t>(hw.smem_per_sm_bytes /
-                                               static_cast<std::size_t>(d.smem_bytes)))
-            : 8;
-    const std::int32_t occ        = std::clamp(d.min_blocks_per_sm, 1, smem_max_occ);
+    const std::int32_t occ        = kernel_residency(hw, d);
     const std::int32_t wave_slots = std::max<std::int32_t>(1, hw.sm_count * occ);
 
     const double bw_elem = qtype_weight_bytes_per_elem(p.qtype);
@@ -468,7 +473,7 @@ struct RouteDecision {
                              (d.split_k_cap == SplitKCapability::Uniform ||
                               d.split_k_cap == SplitKCapability::Both);
     if (can_uniform && base_tiles < wave_slots && k_tiles >= 4) {
-        for (std::int32_t sp : {2, 4, 8}) {
+        for (std::int32_t sp : kUniformSplitKParts) {
             if (k_tiles >= sp * 2) {
                 SplitKPlan sk{};
                 sk.mode   = SplitKMode::Uniform;

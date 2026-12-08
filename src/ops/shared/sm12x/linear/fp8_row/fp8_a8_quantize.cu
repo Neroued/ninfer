@@ -53,7 +53,7 @@ fp8_a8_quantize_rt_kernel(const __nv_bfloat16* __restrict__ input,
     if (warp == 0) {
         maximum = lane < warps ? warp_maxima[lane] : 0.0F;
         maximum = common::warp_max(maximum);
-        if (lane == 0) { token_scale = maximum > 0.0F ? maximum / 448.0F : 0.0F; }
+        if (lane == 0) { token_scale = maximum > 0.0F ? fmaxf(maximum / 448.0F, 1.0e-30F) : 0.0F; }
     }
     __syncthreads();
 

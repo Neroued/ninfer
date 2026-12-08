@@ -28,8 +28,6 @@ bool dispatch_q8_tma_k32_pref(std::uint32_t id, const Q8LaunchArgs& a) {
         return go_k32.template operator()<Q8A16TmaK32Schedule<8, 0, false>>();
     case kQ8TmaK32_128x128_R8_Bias:
         return go_k32.template operator()<Q8A16TmaK32Schedule<8, 0, true>>();
-    case kQ8TmaK32_128x128_R16_Bias:
-        return go_k32.template operator()<Q8A16TmaK32Schedule<16, 0, true>>();
     case kQ8TmaK32Pref_128x128_R8:
         return go_k32.template operator()<Q8A16TmaK32PrefetchSchedule<8, 0, true, 4, 1, 4>>();
     case kQ8TmaPref_64x128_K64_G2:

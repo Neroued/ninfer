@@ -36,6 +36,7 @@ struct CandidateSpec {
 [[nodiscard]] inline std::uint64_t pack_candidate_order_key(float score, std::int32_t global_id) noexcept {
     if (global_id == INT_MAX) { return 0; }
     if (std::isnan(score)) { return 0; }
+    if (score == 0.0F) { score = 0.0F; }
     const std::uint32_t bits    = std::bit_cast<std::uint32_t>(score);
     const std::uint32_t ordered = (bits & 0x80000000U) != 0U ? ~bits : (bits ^ 0x80000000U);
     return (static_cast<std::uint64_t>(ordered) << 32) |

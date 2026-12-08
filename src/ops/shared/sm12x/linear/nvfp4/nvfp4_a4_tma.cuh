@@ -369,6 +369,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
                 }
             }
         }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncwarp();
         if (lane == 0) { common::cta_mbarrier_arrive(&shared.empty[stage]); }
         if (++stage == Schedule::kStages) {
             stage = 0;

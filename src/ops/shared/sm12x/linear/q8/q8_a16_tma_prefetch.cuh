@@ -189,10 +189,14 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
 
     const int nkt = part_tiles;
     stage_scales.template operator()<0>(0);
-    stage_scales.template operator()<1>(1);
     issue_x(0, 0);
-    issue_x(1, 1);
-    for (int stage = 0; stage < Stages; ++stage) issue_codes(stage, stage);
+    if (1 < nkt) {
+        stage_scales.template operator()<1>(1);
+        issue_x(1, 1);
+    }
+    for (int stage = 0; stage < Stages; ++stage) {
+        if (stage < part_groups) { issue_codes(stage, stage); }
+    }
     auto compute = [&]<int Slot>(int kt) {
         if (tid == 0) common::cta_mbarrier_wait(&ready[Slot], (kt / 2) & 1);
         if (kt % Group == 0 && tid == 0)
@@ -249,7 +253,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
 #pragma unroll 1
     for (int kt = 0; kt < nkt; kt += 2) {
         compute.template operator()<0>(kt);
-        compute.template operator()<1>(kt + 1);
+        if (kt + 1 < nkt) { compute.template operator()<1>(kt + 1); }
     }
 
     if constexpr (SplitK) {

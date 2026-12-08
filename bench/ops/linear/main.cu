@@ -1,3 +1,4 @@
+#include "ninfer/artifact/materializer.h"
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
@@ -7,21 +8,16 @@
 #include "ninfer/ops/linear_candidates.h"
 #include "ninfer/ops/linear_split.h"
 #include "ninfer/ops/linear_swiglu.h"
-#include "ops/common/linear/operands.h"
-#include "ops/shared/sm12x/linear/core/pool_registry.h"
-#include "ops/common/weight_factory.h"
+#include "ops/common/linear/pool_diagnostics.h"
+#include "ops/common/linear/weight_factory.h"
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
-#include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -239,13 +235,13 @@ ActivationPolicy parse_policy(const std::string& s) {
 
 struct HardwareRoofline {
     const char* name          = "unknown";
-    double dram_spec_gbs      = 1000.0;
-    double sustained_read_gbs = 900.0;
-    double bf16_f32_tflops    = 100.0;
-    double fp8_f16_tflops     = 200.0;
-    double fp8_f32_tflops     = 200.0;
-    double mxfp8_f32_tflops   = 200.0;
-    double nvfp4_f32_tflops   = 400.0;
+    double dram_spec_gbs      = 0.0;
+    double sustained_read_gbs = 0.0;
+    double bf16_f32_tflops    = 0.0;
+    double fp8_f16_tflops     = 0.0;
+    double fp8_f32_tflops     = 0.0;
+    double mxfp8_f32_tflops   = 0.0;
+    double nvfp4_f32_tflops   = 0.0;
 };
 
 HardwareRoofline detect_roofline(const DeviceContext& dev) {
@@ -253,7 +249,10 @@ HardwareRoofline detect_roofline(const DeviceContext& dev) {
     if (prop.compute_capability_major == 12 && prop.compute_capability_minor == 1) {
         return {"dgx_spark", 273.0, 257.42, 125.89, 250.80, 249.75, 249.52, 499.02};
     }
-    return {"rtx5090", 1792.0, 1674.5, 209.5, 838.0, 838.0, 838.0, 1676.0};
+    if (prop.compute_capability_major == 12 && prop.compute_capability_minor == 0) {
+        return {"rtx5090", 1792.0, 1674.5, 209.5, 838.0, 838.0, 838.0, 1676.0};
+    }
+    return {};
 }
 
 double roofline_tc_tflops(const HardwareRoofline& rf, QType qtype, ActivationPolicy policy) {
@@ -356,7 +355,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    sm12x::tuning::set_tier3_only(tier3_only);
+    if (tier3_only) { common::tuning::set_tier3_only(true); }
 
     DeviceContext dev(0);
     auto exec = dev.compute_view();
@@ -388,6 +387,16 @@ int main(int argc, char** argv) {
     } else {
         wb = make_test_weight(dev, qtype, n, k, 0x51ULL, 0.05F, /*host_mirror=*/false);
     }
+    const auto weight_preparer = make_linear_weight_preparer();
+    auto prepare_weight = [&](TestWeightBundle& bundle) {
+        const std::uint64_t shape[]{static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k)};
+        const auto bytes = bundle.dev_buf.span();
+        const WeightParent parent{weight_geometry(qtype, bundle.weight.layout, shape),
+                                  bytes.kind, bytes.device_id, bytes.data, {}};
+        weight_preparer->prepare_device_weight(parent, bytes, exec);
+    };
+    prepare_weight(wb);
+
     DeviceBuffer d_x(dev.device_id(), static_cast<std::size_t>(k) * max_t * 2ULL);
     DeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(n) * max_t * 2ULL);
     DeviceBuffer d_bias(dev.device_id(), static_cast<std::size_t>(n) * 2ULL);
@@ -430,6 +439,13 @@ int main(int argc, char** argv) {
     std::ofstream csv;
     const HardwareRoofline hw_rf = detect_roofline(dev);
     const double tc_peak         = roofline_tc_tflops(hw_rf, qtype, policy);
+    const bool has_roofline      = hw_rf.sustained_read_gbs > 0.0 && tc_peak > 0.0;
+    auto roofline_text = [&](double value, const char* format) -> std::string {
+        if (!has_roofline) { return "N/A"; }
+        char buffer[32];
+        std::snprintf(buffer, sizeof(buffer), format, value);
+        return buffer;
+    };
 
     if (!csv_out.empty()) {
         csv.open(csv_out);
@@ -443,10 +459,11 @@ int main(int argc, char** argv) {
         cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,sk_mode,sk_splits,raster,est_us,actual_us,selected\n";
     }
 
-    std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s read_GBs=%.2f tc_TF=%.2f qtype=%s N=%d K=%d graph=%d cache=%s tier3_only=%d\n",
+    std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s read_GBs=%s tc_TF=%s qtype=%s N=%d K=%d graph=%d cache=%s tier3_only=%d\n",
                 dev.properties().name.c_str(), dev.properties().compute_capability_major,
                 dev.properties().compute_capability_minor, dev.multiprocessor_count(),
-                hw_rf.name, hw_rf.sustained_read_gbs, tc_peak, qtype_name(qtype), n, k,
+                hw_rf.name, roofline_text(hw_rf.sustained_read_gbs, "%.2f").c_str(),
+                roofline_text(tc_peak, "%.2f").c_str(), qtype_name(qtype), n, k,
                 use_graph ? 1 : 0, cold_cache ? "cold" : "warm", tier3_only ? 1 : 0);
     std::printf("%-5s %9s %9s %9s %8s %7s %8s %6s %-4s %6s %7s  %s\n",
                 "T", "med_us", "min_us", "p95_us", "eff_GBs", "TFLOPs", "rf_us", "RF%", "reg",
@@ -463,6 +480,7 @@ int main(int argc, char** argv) {
         consumers.reserve(static_cast<std::size_t>(packet_fanout));
         for (int fi = 0; fi < packet_fanout; ++fi) {
             weights.push_back(make_test_weight(dev, qtype, n, k, 9000ULL + fi, 0.05F, false));
+            prepare_weight(weights.back());
             outs.emplace_back(dev.device_id(), static_cast<std::size_t>(n) * max_t * 2ULL);
             consumers.push_back(ActivationConsumerDesc{
                 .weight_qtype = qtype, .weight_layout = weights.back().weight.layout,
@@ -625,22 +643,26 @@ int main(int argc, char** argv) {
         double oracle_us = stats.median_us;
         std::string oracle_name = "-";
         std::string heur_name   = "-";
-        auto cands = sm12x::tuning::inspect_linear_pool(qtype, wb.weight.layout, n, k, t, policy,
-                                                        has_bias, has_residual);
-        for (const auto& c : cands) {
-            if (c.selected_by_heuristic) { heur_name = c.name; }
-        }
-
-        if (sweep_pool) {
-            oracle_us = 1e30;
+        if (sweep_pool || cand_csv.is_open() || tier3_only) {
+            const auto cands = common::tuning::inspect_linear_pool(
+                qtype, wb.weight.layout, n, k, t, policy, has_bias, has_residual);
+            if (sweep_pool && !cands.empty()) { oracle_us = 1e30; }
             for (const auto& c : cands) {
-                auto cs = measure_op(dev, use_graph, cold_cache, std::min(warmup, 2),
-                                     std::min(repeat, 8), flush_bytes, flush_ptr, [&]() {
-                                         ws.reset();
-                                         sm12x::tuning::launch_linear_pool_candidate(
-                                             c.kernel_id, c.split_k, c.raster, x_t, wb.weight,
-                                             out_t, policy, ws, exec, ep);
-                                     });
+                if (c.selected_by_heuristic) { heur_name = c.name; }
+                std::string actual_us;
+                if (sweep_pool) {
+                    const auto cs = measure_op(dev, use_graph, cold_cache, std::min(warmup, 2),
+                                               std::min(repeat, 8), flush_bytes, flush_ptr, [&]() {
+                        ws.reset();
+                        common::tuning::launch_linear_pool_candidate(
+                            c.kernel_id, c.split_k, c.raster, x_t, wb.weight, out_t, policy, ws, exec, ep);
+                    });
+                    actual_us = std::to_string(cs.median_us);
+                    if (cs.median_us < oracle_us) {
+                        oracle_us   = cs.median_us;
+                        oracle_name = c.name;
+                    }
+                }
                 if (cand_csv.is_open()) {
                     cand_csv << qtype_name(qtype) << "," << n << "," << k << "," << t << ","
                              << c.kernel_id << "," << c.name << "," << static_cast<int>(c.archetype)
@@ -648,11 +670,7 @@ int main(int argc, char** argv) {
                              << "," << c.bk << "," << c.min_blocks << ","
                              << static_cast<int>(c.split_k.mode) << "," << c.split_k.splits << ","
                              << static_cast<int>(c.raster.order) << "," << c.est_us << ","
-                             << cs.median_us << "," << (c.selected_by_heuristic ? 1 : 0) << "\n";
-                }
-                if (cs.median_us < oracle_us) {
-                    oracle_us   = cs.median_us;
-                    oracle_name = c.name;
+                             << actual_us << "," << (c.selected_by_heuristic ? 1 : 0) << "\n";
                 }
             }
         }
@@ -663,13 +681,13 @@ int main(int argc, char** argv) {
         const double flops      = 2.0 * static_cast<double>(n) * k * t;
         const double gbs        = bytes / (stats.median_us * 1e3);
         const double tflops     = flops / (stats.median_us * 1e6);
-        const double mem_fl_us  = bytes / (hw_rf.sustained_read_gbs * 1e3);
-        const double comp_fl_us = flops / (tc_peak * 1e6);
+        const double mem_fl_us  = has_roofline ? bytes / (hw_rf.sustained_read_gbs * 1e3) : 0.0;
+        const double comp_fl_us = has_roofline ? flops / (tc_peak * 1e6) : 0.0;
         const double rf_fl_us   = std::max(mem_fl_us, comp_fl_us);
         const double rf_pct     = 100.0 * rf_fl_us / std::max(stats.median_us, 1e-6);
-        const double dram_pct   = 100.0 * gbs / hw_rf.sustained_read_gbs;
-        const double tc_pct     = 100.0 * tflops / tc_peak;
-        const char* regime      = (mem_fl_us >= comp_fl_us) ? "mem" : "comp";
+        const double dram_pct   = has_roofline ? 100.0 * gbs / hw_rf.sustained_read_gbs : 0.0;
+        const double tc_pct     = has_roofline ? 100.0 * tflops / tc_peak : 0.0;
+        const char* regime      = has_roofline ? (mem_fl_us >= comp_fl_us ? "mem" : "comp") : "N/A";
         const double ratio      = sweep_pool ? (100.0 * oracle_us / stats.median_us) : 100.0;
 
         double mono_ratio = 1.0;
@@ -686,21 +704,24 @@ int main(int argc, char** argv) {
         rf_pct_sum += rf_pct;
         ++rf_pct_count;
 
-        std::printf("%-5d %9.3f %9.3f %9.3f %8.1f %7.2f %8.2f %5.1f%% %-4s %6s %6.1f%%  %s / %s\n",
-                    t, stats.median_us, stats.min_us, stats.p95_us, gbs, tflops, rf_fl_us, rf_pct,
+        std::printf("%-5d %9.3f %9.3f %9.3f %8.1f %7.2f %8s %6s %-4s %6s %6.1f%%  %s / %s\n",
+                    t, stats.median_us, stats.min_us, stats.p95_us, gbs, tflops,
+                    roofline_text(rf_fl_us, "%.2f").c_str(), roofline_text(rf_pct, "%.1f%%").c_str(),
                     regime, mono_buf, ratio, heur_name.c_str(), oracle_name.c_str());
         if (csv.is_open()) {
             csv << qtype_name(qtype) << "," << n << "," << k << "," << t << "," << stats.median_us
                 << "," << stats.min_us << "," << stats.p95_us << "," << gbs << "," << tflops << ","
                 << cublas_us << "," << oracle_us << "," << oracle_name << "," << heur_name << ","
-                << ratio << "," << mem_fl_us << "," << comp_fl_us << "," << rf_fl_us << ","
-                << rf_pct << "," << dram_pct << "," << tc_pct << "," << regime << "," << mono_ratio
+                << ratio << "," << roofline_text(mem_fl_us, "%g") << ","
+                << roofline_text(comp_fl_us, "%g") << "," << roofline_text(rf_fl_us, "%g") << ","
+                << roofline_text(rf_pct, "%g") << "," << roofline_text(dram_pct, "%g") << ","
+                << roofline_text(tc_pct, "%g") << "," << regime << "," << mono_ratio
                 << "\n";
         }
     }
     if (rf_pct_count > 0) {
-        std::printf("# SUMMARY avg_RF=%.1f%% mono_violations=%d worst_mono=%.3fx\n",
-                    rf_pct_sum / rf_pct_count, mono_violations, worst_mono);
+        std::printf("# SUMMARY avg_RF=%s mono_violations=%d worst_mono=%.3fx\n",
+                    roofline_text(rf_pct_sum / rf_pct_count, "%.1f%%").c_str(), mono_violations, worst_mono);
     }
     return 0;
 }

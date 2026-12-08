@@ -62,7 +62,6 @@ enum Q8KernelId : std::uint32_t {
     // TMA K32 & TMA Prefetch (T=64..inf, runtime-K unrolled!)
     kQ8TmaK32_128x128_R8       = 3061,
     kQ8TmaK32_128x128_R8_Bias  = 3062,
-    kQ8TmaK32_128x128_R16_Bias = 3063,
     kQ8TmaK32Pref_128x128_R8   = 3064,
     kQ8TmaPref_64x128_K64_G2   = 3065,
     kQ8TmaPref_32x64_K64       = 3066,

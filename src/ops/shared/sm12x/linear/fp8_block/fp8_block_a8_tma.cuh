@@ -311,6 +311,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
                 }
             }
             if (rc == RC - 1) {
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 __syncwarp();
                 if (lane == 0) { common::cta_mbarrier_arrive(empty + stage); }
                 if (threadIdx.x == 0 && kt + ST < kt_count) {

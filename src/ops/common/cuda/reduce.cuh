@@ -115,6 +115,7 @@ __device__ __forceinline__ std::uint32_t ordered_score_bits(float value) {
 
 __device__ __forceinline__ std::uint64_t score_id_order_key(float value, std::int32_t id) {
     if (id == INT_MAX) { return 0; }
+    if (isnan(value)) { return 0; }
     return (static_cast<std::uint64_t>(ordered_score_bits(value)) << 32) |
            static_cast<std::uint32_t>(0xffffffffu - static_cast<std::uint32_t>(id));
 }

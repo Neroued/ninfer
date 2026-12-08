@@ -10,17 +10,17 @@ constexpr std::int32_t kMaxT = std::numeric_limits<std::int32_t>::max();
 
 inline constexpr auto kDefaultBf16Descriptors = std::to_array<common::KernelDescriptor>({
     // GEMV (T=1 template specialization)
-    make_kernel_descriptor(kBf16Gemv_R16_RPW4_KW1, "bf16_gemv_r16_rpw4_kw1", kSpecGemv_R16_RPW4_KW1, 0, 1, 1, 1, 1, 0.96, 0.25, 0.4),
-    make_kernel_descriptor(kBf16Gemv_R16_RPW8_KW1, "bf16_gemv_r16_rpw8_kw1", kSpecGemv_R16_RPW8_KW1, 0, 1, 1, 1, 1, 0.96, 0.25, 0.4),
-    make_kernel_descriptor(kBf16Gemv_R4_KW4_V8,    "bf16_gemv_r4_kw4_v8",    kSpecGemv_R4_KW4_V8,   64, 1, 1, 1, 1, 0.95, 0.25, 0.5),
-    make_kernel_descriptor(kBf16Gemv_R2_KW4_V8,    "bf16_gemv_r2_kw4_v8",    kSpecGemv_R2_KW4_V8,   32, 1, 1, 1, 1, 0.94, 0.25, 0.5),
-    make_kernel_descriptor(kBf16Gemv_R2_KW4_V16,   "bf16_gemv_r2_kw4_v16",   kSpecGemv_R2_KW4_V16,  32, 1, 1, 1, 1, 0.93, 0.25, 0.6),
+    make_kernel_descriptor(kBf16Gemv_R16_RPW4_KW1, "bf16_gemv_r16_rpw4_kw1", kSpecGemv_R16_RPW4_KW1, 0, 1, 8, 1, 1, 0.96, 0.25, 0.4),
+    make_kernel_descriptor(kBf16Gemv_R16_RPW8_KW1, "bf16_gemv_r16_rpw8_kw1", kSpecGemv_R16_RPW8_KW1, 0, 1, 8, 1, 1, 0.96, 0.25, 0.4),
+    make_kernel_descriptor(kBf16Gemv_R4_KW4_V8,    "bf16_gemv_r4_kw4_v8",    kSpecGemv_R4_KW4_V8,   64, 1, 8, 1, 1, 0.95, 0.25, 0.5),
+    make_kernel_descriptor(kBf16Gemv_R2_KW4_V8,    "bf16_gemv_r2_kw4_v8",    kSpecGemv_R2_KW4_V8,   32, 1, 8, 1, 1, 0.94, 0.25, 0.5),
+    make_kernel_descriptor(kBf16Gemv_R2_KW4_V16,   "bf16_gemv_r2_kw4_v16",   kSpecGemv_R2_KW4_V16,  32, 1, 8, 1, 1, 0.93, 0.25, 0.6),
     // SIMT (T=2..4 template specialization)
-    make_kernel_descriptor(kBf16Simt_R16_RPW4_T2,  "bf16_simt_r16_rpw4_t2",  kSpecSimt_R16_RPW4_T2,  0, 1, 1, 2, 2, 0.95, 0.25, 0.5),
-    make_kernel_descriptor(kBf16Simt_R16_RPW4_T3,  "bf16_simt_r16_rpw4_t3",  kSpecSimt_R16_RPW4_T3,  0, 1, 1, 3, 3, 0.95, 0.25, 0.5),
-    make_kernel_descriptor(kBf16Simt_R16_RPW4_T4,  "bf16_simt_r16_rpw4_t4",  kSpecSimt_R16_RPW4_T4,  0, 1, 1, 2, 4, 0.94, 0.25, 0.5),
-    make_kernel_descriptor(kBf16Simt_R4_T2_KW2,    "bf16_simt_r4_t2_kw2",    kSpecSimt_R4_T2_KW2,   64, 1, 1, 2, 2, 0.91, 0.25, 0.6),
-    make_kernel_descriptor(kBf16Simt_R4_T4_KW2,    "bf16_simt_r4_t4_kw2",    kSpecSimt_R4_T4_KW2,  128, 1, 1, 2, 4, 0.90, 0.25, 0.6),
+    make_kernel_descriptor(kBf16Simt_R16_RPW4_T2,  "bf16_simt_r16_rpw4_t2",  kSpecSimt_R16_RPW4_T2,  0, 1, 8, 2, 2, 0.95, 0.25, 0.5),
+    make_kernel_descriptor(kBf16Simt_R16_RPW4_T3,  "bf16_simt_r16_rpw4_t3",  kSpecSimt_R16_RPW4_T3,  0, 1, 8, 3, 3, 0.95, 0.25, 0.5),
+    make_kernel_descriptor(kBf16Simt_R16_RPW4_T4,  "bf16_simt_r16_rpw4_t4",  kSpecSimt_R16_RPW4_T4,  0, 1, 8, 2, 4, 0.94, 0.25, 0.5),
+    make_kernel_descriptor(kBf16Simt_R4_T2_KW2,    "bf16_simt_r4_t2_kw2",    kSpecSimt_R4_T2_KW2,   64, 1, 8, 2, 2, 0.91, 0.25, 0.6),
+    make_kernel_descriptor(kBf16Simt_R4_T4_KW2,    "bf16_simt_r4_t4_kw2",    kSpecSimt_R4_T4_KW2,  128, 1, 8, 2, 4, 0.90, 0.25, 0.6),
     // Sliced-K MMA (general T >= 1, no artificial walls!)
     make_kernel_descriptor(kBf16Sliced_16x8_KW16,  "bf16_sliced_16x8_kw16",  kSpecSliced_16x8_KW16, 98304, 1, 8, 1, kMaxT, 0.92, 0.58, 0.8),
     make_kernel_descriptor(kBf16Sliced_16x8_KW8,   "bf16_sliced_16x8_kw8",   kSpecSliced_16x8_KW8,  49152, 1, 8, 1, kMaxT, 0.92, 0.58, 0.8),

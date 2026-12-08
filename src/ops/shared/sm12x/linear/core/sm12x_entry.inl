@@ -16,7 +16,7 @@
 #include "ops/shared/sm12x/linear/q4/q4_pool.cuh"
 #include "ops/shared/sm12x/linear/q5/q5_pool.cuh"
 #include "ops/shared/sm12x/linear/q6/q6_pool.cuh"
-#include "ops/shared/sm12x/linear/core/pool_registry.h"
+#include "ops/common/linear/pool_diagnostics.h"
 #include "ops/shared/sm12x/linear/core/sm12x_dispatch.h"
 
 namespace ninfer::ops {
@@ -144,13 +144,13 @@ void linear_candidates(const ActivationPacket& x, const Weight& w, Tensor& out_k
                                           exec, bias);
 }
 
-namespace sm12x::tuning {
+namespace common::tuning {
 
 std::vector<PoolCandidateInfo> inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n,
                                                    std::int32_t k, std::int32_t tokens,
                                                    ActivationPolicy policy, bool has_bias,
                                                    bool has_residual) {
-    return sm12x_inspect_linear_pool(target_config(), qtype, layout, n, k, tokens, policy, has_bias,
+    return sm12x::sm12x_inspect_linear_pool(target_config(), qtype, layout, n, k, tokens, policy, has_bias,
                                      has_residual);
 }
 
@@ -159,10 +159,10 @@ void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKP
                                   const Weight& w, Tensor& out, ActivationPolicy policy,
                                   WorkspaceArena& workspace, const ExecutionView& exec,
                                   LinearEpilogue epilogue) {
-    sm12x_launch_linear_pool_candidate(target_config(), kernel_id, split_k, raster, x, w, out,
+    sm12x::sm12x_launch_linear_pool_candidate(target_config(), kernel_id, split_k, raster, x, w, out,
                                        policy, workspace, exec, epilogue);
 }
 
-} // namespace sm12x::tuning
+} // namespace common::tuning
 
 } // namespace ninfer::ops

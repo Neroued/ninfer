@@ -106,6 +106,8 @@ enum Fp8BlockKernelId : std::uint32_t {
     kFp8BlockA8Tma_128x128_K128_S3 = 6056,
     kFp8BlockA8Tma_192x96_K128_S2  = 6057,
     kFp8BlockA8Tma_128x144_K128_S2 = 6058,
+    kFp8BlockA8Tma_192x128_K128_S2 = 6059,
+    kFp8BlockA8Tma_128x192_K128_S2 = 6060,
 };
 
 struct Fp8BlockLaunchArgs {

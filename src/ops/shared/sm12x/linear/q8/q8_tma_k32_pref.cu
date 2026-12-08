@@ -7,13 +7,19 @@ bool dispatch_q8_tma_k32_pref(std::uint32_t id, const Q8LaunchArgs& a) {
     const Q8LinearOperands ops{a.x, a.codes, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go_k32 = [&]<class S>() {
         with_q8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q8_a16_tma_k32<S>(ops, out, CtaWarpStoreAdapter{ep}, a.stream);
+            launch_q8_a16_tma_k32<S>(ops, out, CtaWarpStoreAdapter{ep}, a.stream,
+                                     static_cast<int>(a.raster.order),
+                                     std::max<int>(1, a.raster.group_size), a.split_partials,
+                                     &a.sched, ep);
         });
         return true;
     };
     auto go_pref = [&]<class S>() {
         with_q8_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q8_a16_tma_prefetch<S>(ops, out, CtaWarpStoreAdapter{ep}, a.stream);
+            launch_q8_a16_tma_prefetch<S>(ops, out, CtaWarpStoreAdapter{ep}, a.stream,
+                                          static_cast<int>(a.raster.order),
+                                          std::max<int>(1, a.raster.group_size),
+                                          a.split_partials, &a.sched, ep);
         });
         return true;
     };

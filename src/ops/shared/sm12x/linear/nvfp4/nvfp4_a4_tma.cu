@@ -68,7 +68,9 @@ void launch_a4_tma_direct(const Nvfp4LaunchArgs& a, Output output, Epilogue epil
     const Nvfp4A4Operands p{a.a4_ws.codes, a.a4_ws.scales, a.codes, a.scales,
                             a.m,           a.k,            a.n,     a.alpha,
                             Schedule::kScaleLayout};
-    launch_nvfp4_a4_tma_mma<Schedule>(p, output, epilogue, a.stream);
+    launch_nvfp4_a4_tma_mma<Schedule>(p, output, epilogue, a.stream,
+                                      static_cast<int>(a.raster.order),
+                                      std::max<int>(1, a.raster.group_size));
 }
 
 template <class Schedule, int Parts, class Output, class Epilogue>
@@ -106,7 +108,8 @@ void launch_a4_tma_split(const Nvfp4LaunchArgs& a, Output output, Epilogue epilo
                         static_cast<unsigned>(Parts));
         kernel<<<grid, Schedule::kThreads, static_cast<std::size_t>(smem), a.stream>>>(
             desc, p.alpha, Nvfp4A4PartialStore{}, Nvfp4A4PartialOutput{a.a4_ws.partials, p.tokens},
-            offset + count, p.rows, p.k, offset);
+            offset + count, p.rows, p.k, offset, static_cast<int>(a.raster.order),
+            std::max<int>(1, a.raster.group_size));
         CUDA_CHECK(cudaGetLastError());
     });
     const std::int64_t total = static_cast<std::int64_t>(p.rows) * p.tokens;

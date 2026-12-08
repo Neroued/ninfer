@@ -142,6 +142,7 @@ struct Fp8RowLaunchArgs {
     std::int32_t k                = 0;
     std::int32_t sm_count         = 170;
     cudaStream_t stream           = nullptr;
+    common::RasterPlan raster{};
 };
 
 void launch_fp8_a8_quantize(const __nv_bfloat16* x, std::int32_t tokens, std::int32_t k,

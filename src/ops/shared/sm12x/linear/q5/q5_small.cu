@@ -1,5 +1,6 @@
 #include "ops/shared/sm12x/linear/q5/q5_gemv_launch.cuh"
 #include "ops/shared/sm12x/linear/q5/q5_simt_launch.cuh"
+#include "ops/shared/sm12x/linear/row_split/row_split_direct_simt.cuh"
 
 namespace ninfer::ops::sm12x::q5 {
 
@@ -8,6 +9,15 @@ bool dispatch_q5_small(std::uint32_t id, const Q5LaunchArgs& a) {
     auto go_gemv = [&]<class S>() {
         with_q5_output_epilogue(a, [&](auto out, auto ep) {
             launch_q5_a16_gemv<S>(ops, out, ep, a.stream);
+        });
+        return true;
+    };
+    auto go_reg_direct = [&]<class S>() {
+        validate_q5_operands(ops);
+        with_q5_output_epilogue(a, [&](auto out, auto ep) {
+            row_split::launch_row_split_direct_simt<row_split::Q5DirectTraits, S>(
+                ops.x, ops.codes, ops.high, ops.scales, ops.rows, ops.k, ops.tokens, ops.padded_k,
+                out, ep, a.stream);
         });
         return true;
     };
@@ -34,6 +44,11 @@ bool dispatch_q5_small(std::uint32_t id, const Q5LaunchArgs& a) {
     case kQ5Direct_R1_T4_W2: return go_direct.template operator()<Q5A16DirectSimtSchedule<1, 4, 2, 8, 16>>();
     case kQ5Direct_R2_T4_W2: return go_direct.template operator()<Q5A16DirectSimtSchedule<2, 4, 2, 8, 4>>();
     case kQ5Direct_R2_T4_W4: return go_direct.template operator()<Q5A16DirectSimtSchedule<2, 4, 4, 4, 4>>();
+    case kQ5Direct_R2_T1_W4: return go_reg_direct.template operator()<row_split::DirectSimtSchedule<2, 1, 4, 8>>();
+    case kQ5Direct_R4_T2_W4: return go_reg_direct.template operator()<row_split::DirectSimtSchedule<4, 2, 4, 6>>();
+    case kQ5Direct_R4_T4_W4: return go_reg_direct.template operator()<row_split::DirectSimtSchedule<4, 4, 4, 4>>();
+    case kQ5Direct_R4_T1_W4: return go_reg_direct.template operator()<row_split::DirectSimtSchedule<4, 1, 4, 6>>();
+    case kQ5Direct_R4_T8_W4: return go_reg_direct.template operator()<row_split::DirectSimtSchedule<4, 8, 4, 4>>();
     default: return false;
     }
 }

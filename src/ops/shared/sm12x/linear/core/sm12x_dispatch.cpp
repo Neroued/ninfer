@@ -125,7 +125,7 @@ std::size_t route_workspace_bytes(QType qtype, const common::KernelDescriptor& d
                                   std::int32_t m, std::int32_t n, std::int32_t k,
                                   bool prequantized) {
     if (qtype == QType::BF16 || qtype == QType::Q4_G64_FP16 || qtype == QType::Q5_G64_FP16 ||
-        qtype == QType::Q6_G64_FP16) {
+        qtype == QType::Q6_G64_FP16 || qtype == QType::Q8_G32_FP16) {
         if (sk.mode == common::SplitKMode::None) { return 0; }
         const auto sched      = make_runtime_schedule(m, n, k, desc.bm, desc.bn, desc.bk, rast, sk);
         const std::size_t raw = split_k_partial_bytes(sched, m, n, desc.bm, desc.bn);
@@ -288,7 +288,8 @@ bool packet_matches_nvfp4_a4(const ActivationPacket* pkt, const Weight& w,
     return std::abs(pkt_scale - ref_scale) <= 1.0e-5F * std::max(1.0F, std::abs(ref_scale));
 }
 
-void launch_nvfp4_kernel_by_id(const common::KernelDescriptor& desc, const __nv_bfloat16* x_bf16,
+void launch_nvfp4_kernel_by_id(const common::KernelDescriptor& desc, const common::RasterPlan& rast,
+                               const __nv_bfloat16* x_bf16,
                                const ActivationPacket* pkt, const Weight& w, __nv_bfloat16* out,
                                bool is_split, const common::LinearSplitPlan& split_plan,
                                const __nv_bfloat16* bias, const __nv_bfloat16* residual,
@@ -341,6 +342,7 @@ void launch_nvfp4_kernel_by_id(const common::KernelDescriptor& desc, const __nv_
         .n               = n,
         .k               = w.k,
         .stream          = exec.stream(),
+        .raster          = rast,
     };
 
     const bool ok = nvfp4::dispatch_nvfp4_a16_small(desc.id, args) ||
@@ -352,26 +354,37 @@ void launch_nvfp4_kernel_by_id(const common::KernelDescriptor& desc, const __nv_
     }
 }
 
-void launch_q8_kernel_by_id(const common::KernelDescriptor& desc, const __nv_bfloat16* x_bf16,
+void launch_q8_kernel_by_id(const common::KernelDescriptor& desc, const common::SplitKPlan& sk,
+                            const common::RasterPlan& rast, const __nv_bfloat16* x_bf16,
                             const Weight& w, __nv_bfloat16* out, bool is_split,
                             const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
                             const __nv_bfloat16* residual, std::int32_t residual_ld,
-                            std::int32_t n, const ExecutionView& exec) {
+                            std::int32_t n, WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto ws_scope         = workspace.scope();
+    const auto sched      = make_runtime_schedule(w.n, n, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+    const std::size_t psz = split_k_partial_bytes(sched, w.n, n, desc.bm, desc.bn);
+    float* partials =
+        (psz > 0 && workspace.remaining_bytes() >= common::align_up<256>(psz))
+            ? reinterpret_cast<float*>(workspace.alloc_bytes(psz, 256).data)
+            : nullptr;
     const q8::Q8LaunchArgs args{
-        .x           = x_bf16,
-        .codes       = static_cast<const std::uint8_t*>(w.qdata),
-        .scales      = static_cast<const std::uint8_t*>(w.scales),
-        .out         = out,
-        .split       = split_plan,
-        .is_split    = is_split,
-        .bias        = bias,
-        .residual    = residual,
-        .residual_ld = residual_ld,
-        .rows        = w.n,
-        .k           = w.k,
-        .padded_k    = w.padded_shape[1],
-        .tokens      = n,
-        .stream      = exec.stream(),
+        .x              = x_bf16,
+        .codes          = static_cast<const std::uint8_t*>(w.qdata),
+        .scales         = static_cast<const std::uint8_t*>(w.scales),
+        .out            = out,
+        .split          = split_plan,
+        .is_split       = is_split,
+        .bias           = bias,
+        .residual       = residual,
+        .residual_ld    = residual_ld,
+        .rows           = w.n,
+        .k              = w.k,
+        .padded_k       = w.padded_shape[1],
+        .tokens         = n,
+        .stream         = exec.stream(),
+        .raster         = rast,
+        .split_partials = partials,
+        .sched          = sched,
     };
     const bool ok = q8::dispatch_q8_small(desc.id, args) ||
                     q8::dispatch_q8_sliced(desc.id, args) ||
@@ -384,7 +397,8 @@ void launch_q8_kernel_by_id(const common::KernelDescriptor& desc, const __nv_bfl
 }
 
 void launch_fp8_row_kernel_by_id(const TargetLinearConfig& cfg,
-                                 const common::KernelDescriptor& desc, const __nv_bfloat16* x_bf16,
+                                 const common::KernelDescriptor& desc, const common::RasterPlan& rast,
+                                 const __nv_bfloat16* x_bf16,
                                  const ActivationPacket* pkt, const Weight& w, __nv_bfloat16* out,
                                  bool is_split, const common::LinearSplitPlan& split_plan,
                                  const __nv_bfloat16* bias, const __nv_bfloat16* residual,
@@ -426,6 +440,7 @@ void launch_fp8_row_kernel_by_id(const TargetLinearConfig& cfg,
         .k               = w.k,
         .sm_count        = cfg.hw.sm_count,
         .stream          = exec.stream(),
+        .raster          = rast,
     };
     const bool ok = fp8_row::dispatch_fp8_row_a16_small(desc.id, args) ||
                     fp8_row::dispatch_fp8_row_a16_mma(desc.id, args) ||
@@ -687,17 +702,17 @@ void launch_engine_kernel(const TargetLinearConfig& cfg, const common::KernelDes
         return;
     }
     if (w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) {
-        launch_nvfp4_kernel_by_id(desc, x_bf16, pkt, w, out, is_split, split_plan, bias, residual,
+        launch_nvfp4_kernel_by_id(desc, rast, x_bf16, pkt, w, out, is_split, split_plan, bias, residual,
                                   residual_ld, n, workspace, exec);
         return;
     }
     if (w.qtype == QType::Q8_G32_FP16) {
-        launch_q8_kernel_by_id(desc, x_bf16, w, out, is_split, split_plan, bias, residual,
-                               residual_ld, n, exec);
+        launch_q8_kernel_by_id(desc, sk, rast, x_bf16, w, out, is_split, split_plan, bias,
+                               residual, residual_ld, n, workspace, exec);
         return;
     }
     if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        launch_fp8_row_kernel_by_id(cfg, desc, x_bf16, pkt, w, out, is_split, split_plan, bias,
+        launch_fp8_row_kernel_by_id(cfg, desc, rast, x_bf16, pkt, w, out, is_split, split_plan, bias,
                                     residual, residual_ld, n, workspace, exec);
         return;
     }

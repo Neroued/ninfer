@@ -154,12 +154,35 @@ struct Nvfp4A4TmaSharedStorage {
 // share a weight tile run together, and the matrix is read once. bf16_a16_mma_kernel
 // already makes this choice; Bf16MmaRaster::TokenFast is the default for every bf16
 // schedule in the tree.
-__device__ __forceinline__ void nvfp4_tma_raster_blocks(int& block_x, int& block_y) {
-    const int rows = static_cast<int>(gridDim.y);
+__device__ __forceinline__ void nvfp4_tma_raster_blocks(int raster_order, int group_size,
+                                                        int& block_x, int& block_y) {
+    const int row_tiles   = static_cast<int>(gridDim.x);
+    const int token_tiles = static_cast<int>(gridDim.y);
     const int linear =
-        static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
-    block_y = linear % rows;
-    block_x = linear / rows;
+        static_cast<int>(blockIdx.y) * row_tiles + static_cast<int>(blockIdx.x);
+    if (raster_order == 0) {
+        block_y = linear / row_tiles;
+        block_x = linear - block_y * row_tiles;
+    } else if (raster_order == 1 || group_size <= 1) {
+        block_x = linear / token_tiles;
+        block_y = linear - block_x * token_tiles;
+    } else if (raster_order == 2) {
+        const int group_span  = group_size * token_tiles;
+        const int group       = linear / group_span;
+        const int first_row   = group * group_size;
+        const int active_rows = min(group_size, row_tiles - first_row);
+        const int within      = linear - group * group_span;
+        block_y               = within / active_rows;
+        block_x               = first_row + (within - block_y * active_rows);
+    } else {
+        const int group_span  = group_size * row_tiles;
+        const int group       = linear / group_span;
+        const int first_tok   = group * group_size;
+        const int active_toks = min(group_size, token_tiles - first_tok);
+        const int within      = linear - group * group_span;
+        block_x               = within / active_toks;
+        block_y               = first_tok + (within - block_x * active_toks);
+    }
 }
 
 template <class Schedule, class Epilogue, class OutputPolicy, class Rows,
@@ -168,7 +191,8 @@ __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_tma_kernel(
     const __grid_constant__ Descriptors descriptor_set, float alpha,
     const __grid_constant__ Epilogue epilogue, const __grid_constant__ OutputPolicy output,
-    int token_count, int output_rows, int input_rows, int token_offset) {
+    int token_count, int output_rows, int input_rows, int token_offset,
+    int raster_order = 1, int group_size = 1) {
     const int K               = Schedule::kStaticK ? Schedule::kStaticK : input_rows;
     const auto& descriptors   = nvfp4_tma_descriptor(descriptor_set);
     constexpr int branches    = Rows::kPaired ? 2 : 1;
@@ -180,7 +204,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
         *reinterpret_cast<Nvfp4A4TmaSharedStorage<Schedule, Rows, Epilogue>*>(shared_bytes);
     int block_x = 0;
     int block_y = 0;
-    nvfp4_tma_raster_blocks(block_x, block_y);
+    nvfp4_tma_raster_blocks(raster_order, group_size, block_x, block_y);
     const int token_begin = token_offset + block_y * Schedule::kBlockTokens;
     const int row_begin   = block_x * loaded_rows;
 
@@ -413,7 +437,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
 
 template <class Schedule, class Output, class Epilogue, class Rows = Nvfp4IdentityRows>
 void launch_nvfp4_a4_tma_mma(const Nvfp4A4Operands& p, Output output, Epilogue epilogue,
-                             cudaStream_t stream, Rows = {}) {
+                             cudaStream_t stream, int raster_order = 1, int group_size = 1,
+                             Rows = {}) {
     static_assert(nvfp4_tma_k_partitions<Schedule> == 1,
                   "partitioned TMA schedules require the split-K launcher");
     validate_nvfp4_operands<Schedule>(p);
@@ -443,7 +468,8 @@ void launch_nvfp4_a4_tma_mma(const Nvfp4A4Operands& p, Output output, Epilogue e
         const dim3 grid(p.rows / Schedule::kBlockRows,
                         common::div_up(count, Schedule::kBlockTokens));
         kernel<<<grid, Schedule::kThreads, bytes, stream>>>(descriptors, p.alpha, epilogue, output,
-                                                            offset + count, p.rows, p.k, offset);
+                                                            offset + count, p.rows, p.k, offset,
+                                                            raster_order, group_size);
         CUDA_CHECK(cudaGetLastError());
     });
 }

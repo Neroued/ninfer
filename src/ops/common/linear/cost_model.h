@@ -171,36 +171,91 @@ struct RouteDecision {
     if (d.archetype == KernelArchetype::Gemv || d.archetype == KernelArchetype::Simt) {
         return {RasterOrder::RowFast, 1};
     }
-    const double bw_elem        = qtype_weight_bytes_per_elem(p.qtype);
-    const double row_tile_bytes = static_cast<double>(d.bm) * p.k * bw_elem;
-    const double act_bytes      = static_cast<double>(p.n) * p.k * act_bytes_per_elem(d.act_path);
-    // When full activation matrix fits comfortably in L2 and W > L2, TokenFast visits all N-tiles
-    // of each M-tile concurrently so each weight tile is read ONCE from HBM while X stays L2-hot!
-    if (act_bytes <= 0.50 * static_cast<double>(hw.l2_bytes) &&
-        static_cast<double>(p.m) * p.k * bw_elem > static_cast<double>(hw.l2_bytes)) {
-        return {RasterOrder::TokenFast, 1};
+    const double wt_elem        = qtype_weight_bytes_per_elem(p.qtype);
+    const double act_elem       = act_bytes_per_elem(d.act_path);
+    const double w_bytes        = static_cast<double>(p.m) * static_cast<double>(p.k) * wt_elem;
+    const double x_bytes        = static_cast<double>(p.n) * static_cast<double>(p.k) * act_elem;
+    const double row_tile_bytes = static_cast<double>(d.bm) * static_cast<double>(p.k) * wt_elem;
+    const double tok_tile_bytes = static_cast<double>(d.bn) * static_cast<double>(p.k) * act_elem;
+    const double l2_f           = static_cast<double>(hw.l2_bytes);
+    const double l2_eff         = 0.78 * l2_f;
+
+    // Fast path: when X fits comfortably in L2 and W > L2, TokenFast streams each W row tile once.
+    if (x_bytes <= 0.45 * l2_f && w_bytes > l2_f) { return {RasterOrder::TokenFast, 1}; }
+
+    const std::int32_t smem_max_occ =
+        (d.smem_bytes > 0)
+            ? std::max<std::int32_t>(
+                  1, static_cast<std::int32_t>(hw.smem_per_sm_bytes /
+                                               static_cast<std::size_t>(d.smem_bytes)))
+            : 8;
+    const std::int32_t occ = std::clamp(d.min_blocks_per_sm, 1, smem_max_occ);
+    const double wave_ctas = static_cast<double>(std::max<std::int32_t>(1, hw.sm_count * occ));
+
+    // First-principles 2D L2 working-set DRAM traffic minimizer across GroupedRows(g) and GroupedTokens(g).
+    // Handles both L2-resident strips (g*strip <= l2_eff) and lockstep wave-square sharing when both W and X >> L2.
+    RasterPlan best{RasterOrder::TokenFast, 1};
+    double best_dram = std::numeric_limits<double>::infinity();
+
+    auto eval_rows = [&](std::int32_t g) {
+        if (g > tiles_m) { return; }
+        const double g_f     = static_cast<double>(g);
+        const double c_wave  = std::min(static_cast<double>(tiles_n), std::max(1.0, wave_ctas / g_f));
+        const double w_strip = g_f * row_tile_bytes;
+        const double w_spill = std::clamp((w_strip - 0.65 * l2_eff) / (0.35 * l2_eff), 0.0, 1.0);
+        const double n_waves = std::max(1.0, static_cast<double>(tiles_n) / c_wave);
+        const double w_mult  = 1.0 + (n_waves - 1.0) * w_spill;
+        const double x_spill = std::clamp((x_bytes - 0.55 * l2_eff) / (0.45 * l2_eff), 0.0, 1.0);
+        const double m_grps  = static_cast<double>(div_up(tiles_m, g));
+        const double x_mult  = 1.0 + (m_grps - 1.0) * x_spill;
+        const double dram    = w_mult * w_bytes + x_mult * x_bytes;
+        // Slight preference for larger g when tied (reduces L2 bank contention and X re-reads)
+        const double score   = dram * (1.0 - 1e-4 * g_f);
+        if (score < best_dram) {
+            best_dram = score;
+            best      = (g <= 1) ? RasterPlan{RasterOrder::TokenFast, 1}
+                                 : RasterPlan{RasterOrder::GroupedRows, g};
+        }
+    };
+
+    auto eval_tokens = [&](std::int32_t g) {
+        if (g > tiles_n) { return; }
+        const double g_f     = static_cast<double>(g);
+        const double r_wave  = std::min(static_cast<double>(tiles_m), std::max(1.0, wave_ctas / g_f));
+        const double x_strip = g_f * tok_tile_bytes;
+        const double x_spill = std::clamp((x_strip - 0.65 * l2_eff) / (0.35 * l2_eff), 0.0, 1.0);
+        const double m_waves = std::max(1.0, static_cast<double>(tiles_m) / r_wave);
+        const double x_mult  = 1.0 + (m_waves - 1.0) * x_spill;
+        const double w_spill = std::clamp((w_bytes - 0.55 * l2_eff) / (0.45 * l2_eff), 0.0, 1.0);
+        const double n_grps  = static_cast<double>(div_up(tiles_n, g));
+        const double w_mult  = 1.0 + (n_grps - 1.0) * w_spill;
+        const double dram    = w_mult * w_bytes + x_mult * x_bytes;
+        // Slight bias (1.01x) toward GroupedRows unless GroupedTokens saves meaningful DRAM traffic
+        const double score   = dram * 1.01 * (1.0 - 1e-4 * g_f);
+        if (score < best_dram) {
+            best_dram = score;
+            best      = (g <= 1) ? RasterPlan{RasterOrder::RowFast, 1}
+                                 : RasterPlan{RasterOrder::GroupedTokens, g};
+        }
+    };
+
+    for (std::int32_t g : {1, 2, 4, 6, 8, 12, 16}) {
+        eval_rows(g);
+        eval_tokens(g);
     }
-    const double l2_budget      = 0.55 * static_cast<double>(hw.l2_bytes);
-    if (row_tile_bytes <= 0.0) { return {RasterOrder::TokenFast, 1}; }
-    std::int32_t max_g = static_cast<std::int32_t>(std::floor(l2_budget / row_tile_bytes));
-    max_g              = std::clamp(max_g, 1, std::min<std::int32_t>(tiles_m, 16));
-    std::int32_t g     = 1;
-    for (std::int32_t cand : {2, 4, 8, 12, 16}) {
-        if (cand <= max_g && cand <= tiles_m) { g = cand; }
-    }
-    if (g >= 2) { return {RasterOrder::GroupedRows, g}; }
-    return {RasterOrder::TokenFast, 1};
+    return best;
 }
 
 [[nodiscard]] inline SplitKPlan compute_tail_wave_plan(std::int32_t base_tiles,
                                                        std::int32_t wave_slots,
                                                        std::int32_t k_tiles,
-                                                       std::int32_t max_parts = 8) noexcept {
+                                                       std::int32_t max_parts = 24) noexcept {
     SplitKPlan plan{};
     if (wave_slots <= 1 || base_tiles <= 0 || k_tiles < 2) { return plan; }
     const std::int32_t tail = base_tiles % wave_slots;
     if (tail == 0 || tail > wave_slots / 2) { return plan; }
-    const std::int32_t avail_parts = std::min<std::int32_t>(max_parts, k_tiles);
+    const std::int32_t k_cap       = k_tiles >= 4 ? (k_tiles / 2) : k_tiles;
+    const std::int32_t avail_parts = std::min<std::int32_t>(max_parts, k_cap);
     if (avail_parts < 2) { return plan; }
     const std::int32_t split_ctas = std::min<std::int32_t>(wave_slots, tail * avail_parts);
     if (split_ctas <= tail) { return plan; }
@@ -275,6 +330,19 @@ struct RouteDecision {
         const double x_spill  = std::clamp((x_bytes - 0.55 * l2_f) / (0.50 * l2_f), 0.0, 1.0);
         const double m_groups = std::max(1.0, static_cast<double>(tiles_m) / g_rows);
         x_read_mult = 1.0 + (m_groups - 1.0) * (0.04 + 0.75 * x_spill);
+    } else if (raster.order == RasterOrder::GroupedTokens) {
+        const double sm_f           = static_cast<double>(std::max(1, hw.sm_count));
+        const double g_toks         = static_cast<double>(std::max<std::int32_t>(1, raster.group_size));
+        const double tok_tile_bytes = static_cast<double>(d.bn) * static_cast<double>(p.k) * ax_elem;
+        const double active_x       = g_toks * tok_tile_bytes;
+        const double x_spill = std::clamp((active_x + std::min(w_bytes, 0.25 * l2_f) - 0.75 * l2_f) /
+                                              (0.50 * l2_f), 0.0, 1.0);
+        const double m_waves_per_tok = std::max(1.0, static_cast<double>(tiles_m) / sm_f);
+        x_read_mult = 1.0 + (m_waves_per_tok - 1.0) * 0.65 +
+                      static_cast<double>(tiles_m - 1) * (0.03 + 0.60 * x_spill);
+        const double w_spill  = std::clamp((w_bytes - 0.55 * l2_f) / (0.50 * l2_f), 0.0, 1.0);
+        const double n_groups = std::max(1.0, static_cast<double>(tiles_n) / g_toks);
+        w_read_mult = 1.0 + (n_groups - 1.0) * (0.04 + 0.75 * w_spill);
     } else {
         // RowFast (e.g. GEMV/SIMT or single tile): X stays resident across all M-tiles if X fits in L2
         const double w_spill = std::clamp((w_bytes - 0.60 * l2_f) / (0.50 * l2_f), 0.0, 1.0);

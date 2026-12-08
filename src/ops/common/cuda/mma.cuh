@@ -109,6 +109,24 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                    "h"(kScaleThreadId));
 }
 
+__device__ __forceinline__ void mma_fp8_e4m3_zero(float& d0, float& d1, float& d2, float& d3,
+                                                  unsigned a0, unsigned a1, unsigned a2,
+                                                  unsigned a3, unsigned b0, unsigned b1) {
+    constexpr unsigned kUnitScale8          = 0x7Fu;
+    constexpr unsigned short kScaleBlockId  = 0;
+    constexpr unsigned short kScaleThreadId = 0;
+    constexpr float kZero                   = 0.0F;
+    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
+                 "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13}, "
+                 "{%14}, {%15,%16}, {%17}, {%18,%19};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                   "f"(kZero), "f"(kZero), "f"(kZero), "f"(kZero),
+                   "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId),
+                   "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
+}
+
 // scale_vec::1X selects one byte from each packed scale word. For B,
 // lane%4==0 supplies column lane/4.
 // A uses lanes 0 and 1 in each quad for rows lane/4 and lane/4+8.

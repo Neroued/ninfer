@@ -18,6 +18,14 @@ enum Q4KernelId : std::uint32_t {
     kQ4Gemv_R4_W1 = 7001,
     kQ4Gemv_R4_W4 = 7002,
     kQ4Gemv_R1_W8 = 7003,
+    // Direct zero-SMEM register-reusing SIMT (T=1..8)
+    kQ4Direct_R1_T1_W4 = 7004,
+    kQ4Direct_R2_T1_W4 = 7005,
+    kQ4Direct_R2_T2_W4 = 7006,
+    kQ4Direct_R4_T2_W4 = 7007,
+    kQ4Direct_R4_T4_W4 = 7008,
+    kQ4Direct_R4_T8_W4 = 7009,
+    kQ4Direct_R4_T1_W4 = 7010,
     // SIMT (T=1..4)
     kQ4Simt_R4_T1_W2 = 7011,
     kQ4Simt_R4_T2_W2 = 7012,

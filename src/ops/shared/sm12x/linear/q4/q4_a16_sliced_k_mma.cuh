@@ -38,12 +38,14 @@ __device__ __forceinline__ int q4_sliced_k_swizzle(int row, int col) {
     return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
 }
 
-template <class Schedule, bool Full, bool FullTokens, class Output, class Epilogue, class RowPolicy>
+template <class Schedule, bool Full, bool FullTokens, class Output, class Epilogue, class RowPolicy,
+          bool SplitK = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sliced_k_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue, int rows, int k,
-    int tokens, int padded_k, int token_begin, RowPolicy row_policy) {
+    int tokens, int padded_k, int token_begin, RowPolicy row_policy,
+    float* __restrict__ split_partials = nullptr, int total_tokens = 0) {
     constexpr int R  = Schedule::kBlockRows;
     constexpr int T  = Schedule::kBlockTokens;
     constexpr int W  = Schedule::kKWarps;
@@ -74,6 +76,16 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sli
     const int groups     = logical_k / 64;
     const int row_groups = (Schedule::kStaticK ? Schedule::kStaticK : padded_k) / 64;
     const int tiles      = (groups + W - 1) / W;
+    int tile_begin       = 0;
+    int tile_end         = tiles;
+    if constexpr (SplitK) {
+        const int split_idx = static_cast<int>(blockIdx.z);
+        const int splits    = static_cast<int>(gridDim.z);
+        const int per       = tiles / splits;
+        const int rem       = tiles - per * splits;
+        tile_begin          = split_idx * per + (split_idx < rem ? split_idx : rem);
+        tile_end            = tile_begin + per + (split_idx < rem ? 1 : 0);
+    }
 
     const auto stage_inputs = [&](int slot, int tile) {
         const int first_group = tile * W;
@@ -130,15 +142,15 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sli
     float acc[MT][NT][4] = {};
 #pragma unroll
     for (int slot = 0; slot < S; ++slot) {
-        if (slot < tiles)
-            stage_inputs(slot, slot);
+        if (tile_begin + slot < tile_end)
+            stage_inputs(slot, tile_begin + slot);
         else
             common::cp_commit();
     }
-    constexpr int kUnroll = Schedule::kStaticK ? (Schedule::kStaticK / 64 + W - 1) / W : 1;
+    constexpr int kUnroll = (!SplitK && Schedule::kStaticK) ? (Schedule::kStaticK / 64 + W - 1) / W : 1;
 #pragma unroll kUnroll
-    for (int tile = 0; tile < tiles; ++tile) {
-        const int slot = tile % S;
+    for (int tile = tile_begin; tile < tile_end; ++tile) {
+        const int slot = (tile - tile_begin) % S;
         common::cp_wait<S - 1>();
         __syncthreads();
         float group_acc[MT][NT][4] = {};
@@ -184,7 +196,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sli
                 acc[mi][ni][3] = fmaf(group_acc[mi][ni][3], bottom, acc[mi][ni][3]);
             }
         }
-        if (tile + S < tiles) {
+        if (tile + S < tile_end) {
             // Only a reused stage needs a barrier here. The final reduction
             // barrier covers the drained stages without an extra CTA stall.
             __syncthreads();
@@ -254,7 +266,20 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sli
                 const int r0        = row_begin + mi * 16 + gid;
                 const int t0        = token0 + ni * 8 + 2 * lid;
                 const int token_end = token_begin + min(tokens, token0 + Schedule::kTokenCapacity);
-                if constexpr (requires {
+                if constexpr (SplitK) {
+                    const std::int64_t split_base =
+                        static_cast<std::int64_t>(blockIdx.z) * static_cast<std::int64_t>(rows) * total_tokens;
+                    const auto store_part = [&](int row, int token, float value) {
+                        if (token - token0 < Schedule::kTokenCapacity && (Full || row < rows) &&
+                            (FullTokens || token < tokens)) {
+                            split_partials[split_base + static_cast<std::int64_t>(token_begin + token) * rows + row] = value;
+                        }
+                    };
+                    store_part(r0, t0, sum.x);
+                    store_part(r0, t0 + 1, sum.y);
+                    store_part(r0 + 8, t0, sum.z);
+                    store_part(r0 + 8, t0 + 1, sum.w);
+                } else if constexpr (requires {
                                   epilogue.store_fragment(output, r0, token_begin + t0, sum, rows,
                                                           token_end);
                               }) {

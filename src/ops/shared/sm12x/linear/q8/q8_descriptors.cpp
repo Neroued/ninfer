@@ -14,13 +14,14 @@ constexpr KernelDescriptor mk(std::uint32_t id, const char* name, KernelArchetyp
                               std::int32_t k_warps, std::int32_t occ, std::int32_t smem,
                               std::int32_t m_align, std::int32_t k_align, std::int32_t min_t,
                               std::int32_t max_t, double eta_bw, double eta_tc,
-                              double overhead_us) {
+                              double overhead_us,
+                              common::SplitKCapability sk_cap = common::SplitKCapability::None) {
     return KernelDescriptor{
         .id                    = id,
         .name                  = name,
         .archetype             = arch,
         .act_path              = ActivationPath::A16,
-        .split_k_cap           = common::SplitKCapability::None,
+        .split_k_cap           = sk_cap,
         .bm                    = bm,
         .bn                    = bn,
         .bk                    = bk,
@@ -86,14 +87,14 @@ constexpr std::array kDefaultQ8Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ8Tma_64x128_K128, "q8_tma_64x128_k128", KernelArchetype::TmaMma, 64, 128, 128, 1, 1, 99328, 64, 256, 1, kMaxT, 0.94, 0.90, 1.1),
     mk(kQ8Tma_128x64_K64, "q8_tma_128x64_k64", KernelArchetype::TmaMma, 128, 64, 64, 1, 2, 50176, 128, 128, 1, kMaxT, 0.93, 0.87, 1.0),
     // TMA K32 & TMA Prefetch (128x128 @ 2 CTAs/SM, runtime-K!)
-    mk(kQ8TmaK32_128x128_R8, "q8_tma_k32_128x128_r8", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 1, kMaxT, 0.94, 0.93, 1.0),
-    mk(kQ8TmaK32_128x128_R8_Bias, "q8_tma_k32_128x128_r8_bias", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 1, kMaxT, 0.94, 0.94, 1.0),
-    mk(kQ8TmaK32_128x128_R16_Bias, "q8_tma_k32_128x128_r16_bias", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 1, kMaxT, 0.94, 0.94, 1.0),
-    mk(kQ8TmaK32Pref_128x128_R8, "q8_tma_k32_pref_128x128_r8", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 50176, 128, 128, 1, kMaxT, 0.95, 0.95, 1.0),
-    mk(kQ8TmaPref_32x64_K64, "q8_tma_pref_32x64_k64", KernelArchetype::TmaMma, 32, 64, 64, 1, 4, 49152, 32, 256, 1, kMaxT, 0.94, 0.88, 1.0),
-    mk(kQ8TmaPref_64x96_K64_G2, "q8_tma_pref_64x96_k64_g2", KernelArchetype::TmaMma, 64, 96, 64, 1, 1, 65536, 64, 256, 1, kMaxT, 0.95, 0.91, 1.0),
-    mk(kQ8TmaPref_64x128_K64, "q8_tma_pref_64x128_k64", KernelArchetype::TmaMma, 64, 128, 64, 1, 2, 65536, 64, 256, 1, kMaxT, 0.95, 0.93, 1.0),
-    mk(kQ8TmaPref_64x128_K64_G2, "q8_tma_pref_64x128_k64_g2", KernelArchetype::TmaMma, 64, 128, 64, 1, 2, 50176, 64, 256, 1, kMaxT, 0.94, 0.91, 1.0),
+    mk(kQ8TmaK32_128x128_R8, "q8_tma_k32_128x128_r8", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 1, kMaxT, 0.94, 0.93, 1.0, common::SplitKCapability::Uniform),
+    mk(kQ8TmaK32_128x128_R8_Bias, "q8_tma_k32_128x128_r8_bias", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 1, kMaxT, 0.94, 0.94, 1.0, common::SplitKCapability::Uniform),
+    mk(kQ8TmaK32_128x128_R16_Bias, "q8_tma_k32_128x128_r16_bias", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 1, kMaxT, 0.94, 0.94, 1.0, common::SplitKCapability::Uniform),
+    mk(kQ8TmaK32Pref_128x128_R8, "q8_tma_k32_pref_128x128_r8", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 50176, 128, 128, 1, kMaxT, 0.95, 0.95, 1.0, common::SplitKCapability::Uniform),
+    mk(kQ8TmaPref_32x64_K64, "q8_tma_pref_32x64_k64", KernelArchetype::TmaMma, 32, 64, 64, 1, 4, 49152, 32, 256, 1, kMaxT, 0.94, 0.88, 1.0, common::SplitKCapability::Uniform),
+    mk(kQ8TmaPref_64x96_K64_G2, "q8_tma_pref_64x96_k64_g2", KernelArchetype::TmaMma, 64, 96, 64, 1, 1, 65536, 64, 256, 1, kMaxT, 0.95, 0.91, 1.0, common::SplitKCapability::Uniform),
+    mk(kQ8TmaPref_64x128_K64, "q8_tma_pref_64x128_k64", KernelArchetype::TmaMma, 64, 128, 64, 1, 2, 65536, 64, 256, 1, kMaxT, 0.95, 0.93, 1.0, common::SplitKCapability::Uniform),
+    mk(kQ8TmaPref_64x128_K64_G2, "q8_tma_pref_64x128_k64_g2", KernelArchetype::TmaMma, 64, 128, 64, 1, 2, 50176, 64, 256, 1, kMaxT, 0.94, 0.91, 1.0, common::SplitKCapability::Uniform),
 });
 
 } // namespace

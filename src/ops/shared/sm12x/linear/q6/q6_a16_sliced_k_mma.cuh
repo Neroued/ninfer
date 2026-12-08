@@ -28,12 +28,13 @@ __device__ __forceinline__ int q6_sliced_k_swizzle(int row, int col) {
     return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
 }
 
-template <class Schedule, bool Full, class Output, class Epilogue>
+template <class Schedule, bool Full, class Output, class Epilogue, bool SplitK = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sliced_k_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales, Output output,
-    Epilogue epilogue, int rows, int k, int tokens, int padded_k, int token_begin) {
+    Epilogue epilogue, int rows, int k, int tokens, int padded_k, int token_begin,
+    float* __restrict__ split_partials = nullptr, int total_tokens = 0) {
     constexpr int R  = Schedule::kBlockRows;
     constexpr int T  = Schedule::kBlockTokens;
     constexpr int W  = Schedule::kKWarps;
@@ -64,6 +65,16 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
     const int groups     = k / 64;
     const int row_groups = padded_k / 64;
     const int tiles      = (groups + W - 1) / W;
+    int tile_begin       = 0;
+    int tile_end         = tiles;
+    if constexpr (SplitK) {
+        const int split_idx = static_cast<int>(blockIdx.z);
+        const int splits    = static_cast<int>(gridDim.z);
+        const int per       = tiles / splits;
+        const int rem       = tiles - per * splits;
+        tile_begin          = split_idx * per + (split_idx < rem ? split_idx : rem);
+        tile_end            = tile_begin + per + (split_idx < rem ? 1 : 0);
+    }
 
     const auto stage_inputs = [&](int slot, int tile) {
         const int first_group = tile * W;
@@ -120,14 +131,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
     float acc[MT][NT][4] = {};
 #pragma unroll
     for (int slot = 0; slot < S; ++slot) {
-        if (slot < tiles)
-            stage_inputs(slot, slot);
+        if (tile_begin + slot < tile_end)
+            stage_inputs(slot, tile_begin + slot);
         else
             common::cp_commit();
     }
 #pragma unroll 1
-    for (int tile = 0; tile < tiles; ++tile) {
-        const int slot = tile % S;
+    for (int tile = tile_begin; tile < tile_end; ++tile) {
+        const int slot = (tile - tile_begin) % S;
         common::cp_wait<S - 1>();
         __syncthreads();
         float group_acc[MT][NT][4] = {};
@@ -213,7 +224,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
                 const auto store = [&](int row, int token, float value) {
                     if (Full || (row < rows && token < tokens)) {
                         const int global_token = token_begin + token;
-                        output.store(row, global_token, epilogue.apply(row, global_token, value));
+                        if constexpr (SplitK) {
+                            const std::int64_t split_base =
+                                static_cast<std::int64_t>(blockIdx.z) * static_cast<std::int64_t>(rows) * total_tokens;
+                            split_partials[split_base + static_cast<std::int64_t>(global_token) * rows + row] = value;
+                        } else {
+                            output.store(row, global_token, epilogue.apply(row, global_token, value));
+                        }
                     }
                 };
                 store(r0, t0, sum.x);

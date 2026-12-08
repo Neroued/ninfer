@@ -18,3 +18,13 @@ target_link_libraries(ninfer_bench_base PRIVATE
   ninfer_device)
 ninfer_cuda_library(ninfer_bench_base)
 ninfer_apply_warnings(ninfer_bench_base)
+
+add_executable(ninfer_bench_attention
+  ops/attention/main.cu)
+target_link_libraries(ninfer_bench_attention PRIVATE
+  ninfer_ops_attention
+  ninfer_ops_base
+  ninfer_ops_test_support
+  ninfer_device)
+ninfer_cuda_library(ninfer_bench_attention)
+ninfer_apply_warnings(ninfer_bench_attention)

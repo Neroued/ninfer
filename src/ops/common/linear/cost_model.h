@@ -4,6 +4,7 @@
 #include "ninfer/types.h"
 #include "ops/common/linear/operands.h"
 #include "ops/common/numeric/math.h"
+#include "ops/common/target_hardware.h"
 
 #include <algorithm>
 #include <cmath>
@@ -64,6 +65,26 @@ struct TargetHardwareProfile {
     double quant_bw_efficiency    = 0.75;
     double reduce_bw_efficiency   = 0.80;
 };
+
+[[nodiscard]] constexpr TargetHardwareProfile
+make_linear_hardware_profile(const ChipHardwareProfile& chip, double quant_bw_efficiency,
+                             double reduce_bw_efficiency) noexcept {
+    return TargetHardwareProfile{
+        .sm_count             = chip.sm_count,
+        .l2_bytes             = chip.l2_bytes,
+        .smem_per_sm_bytes    = chip.smem_per_sm_bytes,
+        .hbm_bw_gbps          = chip.hbm_bw_gbps,
+        .l2_bw_gbps           = chip.l2_bw_gbps,
+        .bw_sat_fraction      = chip.bw_sat_fraction,
+        .bf16_tflops          = chip.bf16_tflops,
+        .fp8_tflops           = chip.fp8_tflops,
+        .mxfp8_tflops         = chip.mxfp8_tflops,
+        .fp4_tflops           = chip.fp4_tflops,
+        .launch_overhead_us   = chip.launch_overhead_us,
+        .quant_bw_efficiency  = quant_bw_efficiency,
+        .reduce_bw_efficiency = reduce_bw_efficiency,
+    };
+}
 
 struct SplitKPlan {
     SplitKMode mode         = SplitKMode::None;

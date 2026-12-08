@@ -1,0 +1,81 @@
+#pragma once
+
+#include "ninfer/core/tensor.h"
+#include "ninfer/ops/attention/geometry.h"
+#include "ops/common/attention/operands.h"
+#include "ops/common/attention/planner.h"
+#include "ops/shared/sm12x/attention/core/page_accessor.cuh"
+#include "ops/shared/sm12x/attention/core/softmax.cuh"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace ninfer::ops::sm12x_attn {
+
+struct CausalPartialView {
+    float* acc = nullptr;
+    float* m   = nullptr;
+    float* l   = nullptr;
+};
+
+struct CausalBatchedLaunchArgs {
+    const __nv_bfloat16* q       = nullptr;
+    const __nv_bfloat16* k_in    = nullptr; // non-null iff appends_kv
+    const __nv_bfloat16* v_in    = nullptr;
+    const std::int32_t* pos      = nullptr; // [W, B]
+    const std::int32_t* valid    = nullptr; // [B] or nullptr (dense)
+    const std::int32_t* tbl_rows = nullptr; // [B]
+    __nv_bfloat16* out           = nullptr;
+    AttentionHeadGeometry geom{};
+    std::int32_t width           = 0;
+    std::int32_t batch           = 0;
+    common::KvCodecKind codec    = common::KvCodecKind::Bf16F16;
+    common::PersistentSplitConfig split{};
+    PagedKvDeviceDesc paged{};
+    CausalPartialView partials{};
+    DeviceMathModifiers mod{};
+};
+
+// Coalesced KV append helpers (used by Prefill TiledMMA, Ragged, and General fallback)
+void launch_causal_append_batched(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+
+void launch_causal_append_ragged(const __nv_bfloat16* k, const __nv_bfloat16* v,
+                                 const std::int32_t* cu_seqlens, const std::int32_t* table_rows,
+                                 const std::int32_t* positions, std::int32_t num_seqs,
+                                 std::int32_t total_tokens, AttentionHeadGeometry geom,
+                                 common::KvCodecKind codec, const PagedKvDeviceDesc& paged,
+                                 bool hadamard_k, bool hadamard_v, cudaStream_t stream);
+
+// Unified PDL Merge for Batched Persistent Split-KV (and Tiled Split-KV when B == 1)
+void launch_causal_batched_merge(const CausalBatchedLaunchArgs& args, std::int32_t q_tiles_per_head,
+                                 std::int32_t rows_per_qtile, bool tiled_mode, cudaStream_t stream);
+
+// Per-format GroupedMMA launchers (Persistent Dynamic Split Pool)
+void launch_causal_bf16_grouped(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+void launch_causal_int8_grouped(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+void launch_causal_fp8_grouped(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+void launch_causal_nvfp4_grouped(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+void launch_causal_k8v4_grouped(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+
+// Per-format TiledMMA launchers (Long Prefill B == 1)
+void launch_causal_bf16_tiled(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+void launch_causal_int8_tiled(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+void launch_causal_fp8_tiled(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+void launch_causal_nvfp4_tiled(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+void launch_causal_k8v4_tiled(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+
+// Tier 2 General Parameterized Batched launcher (any D, GQA, codec, HostDirect, CP, Softcap/Sinks/Gate)
+void launch_causal_general_batched(const CausalBatchedLaunchArgs& args, cudaStream_t stream);
+
+// Ragged continuous-batching launcher (mixed prefill + verify + decode)
+void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                                    const RaggedBatchView& batch, AttentionHeadGeometry geom,
+                                    const common::ValidatedCausalRaggedOperands& v_ops,
+                                    const PagedKvDeviceDesc& paged,
+                                    const DeviceMathModifiers& mod,
+                                    std::int32_t grouped_max_width, std::int32_t sm_count,
+                                    void* ws_ptr, std::size_t ws_bytes, Tensor& out,
+                                    cudaStream_t stream);
+
+} // namespace ninfer::ops::sm12x_attn

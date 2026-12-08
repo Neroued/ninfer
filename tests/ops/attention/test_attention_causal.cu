@@ -1,0 +1,651 @@
+#include "../common/test_support.h"
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/decode_graph.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/ops/attention/dense.h"
+#include "ninfer/ops/kv_cache.h"
+#include "ops/common/testing/attention/reference.h"
+#include "ops/common/testing/prng.h"
+
+#include <doctest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <initializer_list>
+#include <vector>
+
+using namespace ninfer;
+using namespace ninfer::ops;
+using namespace ninfer::ops::common;
+using namespace ninfer::ops::test_util;
+
+namespace {
+
+struct OwnedTensor {
+    DeviceBuffer buf;
+    Tensor tensor;
+};
+
+OwnedTensor upload_bf16(const DeviceContext& dev, std::initializer_list<std::int32_t> shape,
+                        const std::vector<std::uint16_t>& h) {
+    DeviceBuffer buf(dev.device_id(), h.size() * sizeof(std::uint16_t));
+    h2d_sync(buf.data(), h.data(), h.size() * sizeof(std::uint16_t));
+    Tensor t(buf.span(), DType::BF16, shape);
+    return {std::move(buf), t};
+}
+
+OwnedTensor upload_i32(const DeviceContext& dev, std::initializer_list<std::int32_t> shape,
+                       const std::vector<std::int32_t>& h) {
+    DeviceBuffer buf(dev.device_id(), h.size() * sizeof(std::int32_t));
+    h2d_sync(buf.data(), h.data(), h.size() * sizeof(std::int32_t));
+    Tensor t(buf.span(), DType::I32, shape);
+    return {std::move(buf), t};
+}
+
+void d2h_sync(void* dst, const void* src, std::size_t bytes) {
+    CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
+}
+
+struct OwnedPagedKv {
+    DeviceBuffer arena;
+    DeviceBuffer pt_buf;
+    PagedKvTrackView track{};
+};
+
+std::size_t align256(std::size_t x) { return ((x + 255U) / 256U) * 256U; }
+
+// Build a realistic compound L3 PagedKvTrackView (4B PageOffset256 scrambled physical pages!)
+// matching Wave 1 kv_cache_append byte-for-byte across all 5 KV formats!
+OwnedPagedKv make_paged_kv(const DeviceContext& dev, AttentionHeadGeometry g,
+                           const AttentionKvFormat& fmt, std::int32_t num_rows,
+                           std::uint32_t max_pages, std::uint32_t swa_blocks = 0,
+                           std::uint32_t cp_rank = 0, std::uint32_t cp_size = 1) {
+    const std::size_t rows_per_page = static_cast<std::size_t>(g.kv_heads) * fmt.block_tokens;
+    auto data_row_bytes = [&](context::KvQuantFormat q, DType dt) -> std::size_t {
+        switch (q) {
+        case context::KvQuantFormat::None:
+            return static_cast<std::size_t>(g.head_dim) * (dt == DType::FP16 ? 2U : 2U);
+        case context::KvQuantFormat::Int8Group64F16: return static_cast<std::size_t>(g.head_dim);
+        case context::KvQuantFormat::Fp8Group128Ue8m0: return static_cast<std::size_t>(g.head_dim);
+        case context::KvQuantFormat::Nvfp4Group16Ue4m3: return static_cast<std::size_t>(g.head_dim) / 2U;
+        default: return 0;
+        }
+    };
+    auto scale_row_bytes = [&](context::KvQuantFormat q) -> std::size_t {
+        switch (q) {
+        case context::KvQuantFormat::Int8Group64F16: return static_cast<std::size_t>(g.head_dim / 64) * 2U;
+        case context::KvQuantFormat::Fp8Group128Ue8m0: return static_cast<std::size_t>(g.head_dim / 128);
+        case context::KvQuantFormat::Nvfp4Group16Ue4m3: return static_cast<std::size_t>(g.head_dim / 16);
+        default: return 0;
+        }
+    };
+
+    const std::size_t k_bytes  = align256(rows_per_page * data_row_bytes(fmt.k_quant, DType::BF16));
+    const std::size_t v_bytes  = align256(rows_per_page * data_row_bytes(fmt.v_quant, fmt.v_unquantized_dtype));
+    const bool has_sc          = fmt.k_quant != context::KvQuantFormat::None ||
+                                 fmt.v_quant != context::KvQuantFormat::None;
+    const std::size_t ks_bytes = has_sc ? align256(rows_per_page * scale_row_bytes(fmt.k_quant)) : 0U;
+    const std::size_t vs_bytes = has_sc ? align256(rows_per_page * scale_row_bytes(fmt.v_quant)) : 0U;
+    const std::size_t page_bytes = k_bytes + v_bytes + ks_bytes + vs_bytes;
+
+    const std::uint32_t total_pages = static_cast<std::uint32_t>(num_rows) * max_pages;
+    DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(total_pages) * page_bytes);
+    memset_sync(arena.data(), 0, arena.size());
+
+    // Deterministic bijective page scramble (gcd(stride, total_pages) == 1 via odd/prime step or reverse)
+    std::vector<std::int32_t> h_pt(total_pages);
+    for (std::uint32_t idx = 0; idx < total_pages; ++idx) {
+        const std::uint32_t phys     = total_pages - 1U - idx;
+        const std::uint64_t byte_off = static_cast<std::uint64_t>(phys) * page_bytes;
+        h_pt[idx]                    = static_cast<std::int32_t>(byte_off >> 8);
+    }
+    DeviceBuffer pt_buf(dev.device_id(), h_pt.size() * sizeof(std::int32_t));
+    h2d_sync(pt_buf.data(), h_pt.data(), h_pt.size() * sizeof(std::int32_t));
+
+    PagedKvTrackView tr{};
+    tr.arena_base            = arena.span();
+    tr.page_table            = Tensor(pt_buf.span(), DType::I32,
+                                      {static_cast<std::int32_t>(max_pages), num_rows});
+    tr.residency             = context::TrackResidency::DeviceResident;
+    tr.block_tokens          = fmt.block_tokens;
+    tr.max_pages_per_seq     = max_pages;
+    tr.sliding_window_blocks = swa_blocks;
+    tr.cp_rank               = cp_rank;
+    tr.cp_size               = cp_size;
+    tr.record_bytes          = page_bytes;
+    tr.num_planes            = has_sc ? 4U : 2U;
+    tr.planes[0] = {0, k_bytes, DType::BF16, fmt.k_quant, static_cast<std::uint32_t>(g.head_dim),
+                    static_cast<std::uint32_t>(g.kv_heads), 1, 1};
+    tr.planes[1] = {k_bytes, v_bytes, fmt.v_unquantized_dtype, fmt.v_quant,
+                    static_cast<std::uint32_t>(g.head_dim), static_cast<std::uint32_t>(g.kv_heads),
+                    1, 1};
+    if (has_sc) {
+        tr.planes[2] = {k_bytes + v_bytes, ks_bytes, DType::U8, fmt.k_quant, 1,
+                        static_cast<std::uint32_t>(g.kv_heads), 1, 1};
+        tr.planes[3] = {k_bytes + v_bytes + ks_bytes, vs_bytes, DType::U8, fmt.v_quant, 1,
+                        static_cast<std::uint32_t>(g.kv_heads), 1, 1};
+    }
+    return {std::move(arena), std::move(pt_buf), tr};
+}
+
+// Populate historical KV [0, hist_len) via Wave 1 kv_cache_append AND compute exact decoded FP64 history!
+void populate_history_via_kv_append(const DeviceContext& dev, const PagedKvTrackView& track,
+                                    AttentionHeadGeometry g, const AttentionKvFormat& fmt,
+                                    const std::vector<std::int32_t>& hist_lens,
+                                    std::vector<std::vector<double>>& decoded_k,
+                                    std::vector<std::vector<double>>& decoded_v,
+                                    std::uint64_t seed) {
+    const auto exec      = dev.compute_view();
+    const std::int32_t B = static_cast<std::int32_t>(hist_lens.size());
+    std::vector<std::int32_t> cu{0}, tbl(B), pos;
+    std::int32_t max_l = 0;
+    for (std::int32_t b = 0; b < B; ++b) {
+        const std::int32_t L = hist_lens[static_cast<std::size_t>(b)];
+        cu.push_back(cu.back() + L);
+        tbl[static_cast<std::size_t>(b)] = b;
+        max_l                            = std::max(max_l, L);
+        for (std::int32_t p = 0; p < L; ++p) { pos.push_back(p); }
+    }
+    const std::int32_t N = cu.back();
+    decoded_k.resize(B);
+    decoded_v.resize(B);
+    if (N == 0) { return; }
+
+    const std::size_t row_el = static_cast<std::size_t>(g.head_dim);
+    std::vector<std::uint16_t> hk(static_cast<std::size_t>(N) * g.kv_heads * row_el);
+    std::vector<std::uint16_t> hv(static_cast<std::size_t>(N) * g.kv_heads * row_el);
+    for (std::size_t i = 0; i < hk.size(); ++i) {
+        hk[i] = float_to_bf16_bits_rn(uniform_f32(i, seed, -0.6F, 0.6F));
+        hv[i] = float_to_bf16_bits_rn(uniform_f32(i, seed + 1, -0.6F, 0.6F));
+    }
+
+    KvAppendOptions aopts{fmt.hadamard_k, fmt.hadamard_v, fmt.v_unquantized_dtype == DType::FP16};
+    const std::int32_t chunk_cap =
+        track.sliding_window_blocks > 0U
+            ? static_cast<std::int32_t>(track.sliding_window_blocks * track.block_tokens)
+            : max_l;
+    for (std::int32_t c0 = 0; c0 < max_l; c0 += chunk_cap) {
+        std::vector<std::int32_t> c_cu{0}, c_tbl, c_pos;
+        std::vector<std::uint16_t> c_hk, c_hv;
+        std::int32_t c_max_l = 0;
+        for (std::int32_t b = 0; b < B; ++b) {
+            const std::int32_t L  = hist_lens[static_cast<std::size_t>(b)];
+            const std::int32_t lo = std::min(c0, L);
+            const std::int32_t hi = std::min(c0 + chunk_cap, L);
+            const std::int32_t n  = hi - lo;
+            if (n <= 0) { continue; }
+            c_tbl.push_back(b);
+            c_cu.push_back(c_cu.back() + n);
+            c_max_l = std::max(c_max_l, n);
+            for (std::int32_t p = lo; p < hi; ++p) { c_pos.push_back(p); }
+            const std::size_t b_base = static_cast<std::size_t>(cu[static_cast<std::size_t>(b)] + lo) *
+                                       g.kv_heads * row_el;
+            const std::size_t b_cnt = static_cast<std::size_t>(n) * g.kv_heads * row_el;
+            c_hk.insert(c_hk.end(), hk.begin() + static_cast<std::ptrdiff_t>(b_base),
+                        hk.begin() + static_cast<std::ptrdiff_t>(b_base + b_cnt));
+            c_hv.insert(c_hv.end(), hv.begin() + static_cast<std::ptrdiff_t>(b_base),
+                        hv.begin() + static_cast<std::ptrdiff_t>(b_base + b_cnt));
+        }
+        const std::int32_t c_seqs = static_cast<std::int32_t>(c_tbl.size());
+        const std::int32_t c_N    = c_cu.back();
+        if (c_N == 0) { continue; }
+        auto dk   = upload_bf16(dev, {g.head_dim, g.kv_heads, c_N}, c_hk);
+        auto dv   = upload_bf16(dev, {g.head_dim, g.kv_heads, c_N}, c_hv);
+        auto dcu  = upload_i32(dev, {c_seqs + 1}, c_cu);
+        auto dtbl = upload_i32(dev, {c_seqs}, c_tbl);
+        auto dpos = upload_i32(dev, {c_N}, c_pos);
+        RaggedBatchView rb{dcu.tensor, dtbl.tensor, dpos.tensor, c_seqs, c_N, c_max_l};
+        kv_cache_append(dk.tensor, dv.tensor, track, 0, rb, exec, aopts);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    }
+
+    std::vector<double> tmp;
+    for (std::int32_t b = 0; b < B; ++b) {
+        const std::int32_t L = hist_lens[static_cast<std::size_t>(b)];
+        decoded_k[b].resize(static_cast<std::size_t>(L) * g.kv_heads * row_el);
+        decoded_v[b].resize(static_cast<std::size_t>(L) * g.kv_heads * row_el);
+        const std::int32_t base = cu[static_cast<std::size_t>(b)];
+        for (std::int32_t p = 0; p < L; ++p) {
+            for (std::int32_t h = 0; h < g.kv_heads; ++h) {
+                const std::size_t src =
+                    (static_cast<std::size_t>(base + p) * g.kv_heads + h) * row_el;
+                const std::size_t dst = (static_cast<std::size_t>(p) * g.kv_heads + h) * row_el;
+                reference_kv_codec_roundtrip_f64(
+                    std::span<const std::uint16_t>(hk.data() + src, row_el), fmt.k_quant,
+                    DType::BF16, fmt.hadamard_k, tmp);
+                std::copy(tmp.begin(), tmp.end(), decoded_k[b].begin() + static_cast<std::ptrdiff_t>(dst));
+                reference_kv_codec_roundtrip_f64(
+                    std::span<const std::uint16_t>(hv.data() + src, row_el), fmt.v_quant,
+                    fmt.v_unquantized_dtype, fmt.hadamard_v, tmp);
+                std::copy(tmp.begin(), tmp.end(), decoded_v[b].begin() + static_cast<std::ptrdiff_t>(dst));
+            }
+        }
+    }
+}
+
+void run_causal_batched_case(const DeviceContext& dev, AttentionHeadGeometry g,
+                             const AttentionKvFormat& fmt, std::int32_t W,
+                             const std::vector<std::int32_t>& hist_lens,
+                             const std::vector<std::int32_t>& valids, bool masked,
+                             bool fused_append, std::uint32_t swa_window, std::uint32_t swa_blocks,
+                             bool with_lse, std::uint64_t seed, double tol_abs, double tol_rel) {
+    const auto exec      = dev.compute_view();
+    const std::int32_t B = static_cast<std::int32_t>(hist_lens.size());
+    std::int32_t max_end = 0;
+    for (std::int32_t b = 0; b < B; ++b) {
+        max_end = std::max(max_end, hist_lens[static_cast<std::size_t>(b)] + W);
+    }
+    const std::uint32_t max_pages =
+        swa_blocks > 0U ? swa_blocks : static_cast<std::uint32_t>((max_end + fmt.block_tokens - 1) / fmt.block_tokens + 2);
+    auto kv = make_paged_kv(dev, g, fmt, B, max_pages, swa_blocks);
+
+    std::vector<std::vector<double>> dk_ref, dv_ref;
+    populate_history_via_kv_append(dev, kv.track, g, fmt, hist_lens, dk_ref, dv_ref, seed);
+
+    const std::size_t q_el  = static_cast<std::size_t>(g.head_dim) * g.query_heads * W * B;
+    const std::size_t kv_el = static_cast<std::size_t>(g.head_dim) * g.kv_heads * W * B;
+    std::vector<std::uint16_t> hq(q_el), hk_new(kv_el), hv_new(kv_el);
+    for (std::size_t i = 0; i < q_el; ++i)
+        hq[i] = float_to_bf16_bits_rn(uniform_f32(i, seed + 10, -0.5F, 0.5F));
+    for (std::size_t i = 0; i < kv_el; ++i) {
+        hk_new[i] = float_to_bf16_bits_rn(uniform_f32(i, seed + 11, -0.5F, 0.5F));
+        hv_new[i] = float_to_bf16_bits_rn(uniform_f32(i, seed + 12, -0.5F, 0.5F));
+    }
+
+    std::vector<std::int32_t> hpos(static_cast<std::size_t>(W) * B, 0), htbl(B);
+    std::vector<double> tmp;
+    const std::size_t row_el = static_cast<std::size_t>(g.head_dim);
+    for (std::int32_t b = 0; b < B; ++b) {
+        htbl[static_cast<std::size_t>(b)] = b;
+        const std::int32_t L = hist_lens[static_cast<std::size_t>(b)];
+        const std::int32_t V = masked ? valids[static_cast<std::size_t>(b)] : W;
+        for (std::int32_t i = 0; i < W; ++i) {
+            hpos[static_cast<std::size_t>(b) * W + i] = i < V ? (L + i) : (V > 0 ? (L + V - 1) : 0);
+        }
+        // Extend FP64 decoded history with the V newly appended rows
+        const std::size_t new_len = static_cast<std::size_t>(L + V);
+        dk_ref[b].resize(new_len * g.kv_heads * row_el);
+        dv_ref[b].resize(new_len * g.kv_heads * row_el);
+        for (std::int32_t i = 0; i < V; ++i) {
+            for (std::int32_t h = 0; h < g.kv_heads; ++h) {
+                const std::size_t src =
+                    ((static_cast<std::size_t>(b) * W + i) * g.kv_heads + h) * row_el;
+                const std::size_t dst = (static_cast<std::size_t>(L + i) * g.kv_heads + h) * row_el;
+                reference_kv_codec_roundtrip_f64(
+                    std::span<const std::uint16_t>(hk_new.data() + src, row_el), fmt.k_quant,
+                    DType::BF16, fmt.hadamard_k, tmp);
+                std::copy(tmp.begin(), tmp.end(), dk_ref[b].begin() + static_cast<std::ptrdiff_t>(dst));
+                reference_kv_codec_roundtrip_f64(
+                    std::span<const std::uint16_t>(hv_new.data() + src, row_el), fmt.v_quant,
+                    fmt.v_unquantized_dtype, fmt.hadamard_v, tmp);
+                std::copy(tmp.begin(), tmp.end(), dv_ref[b].begin() + static_cast<std::ptrdiff_t>(dst));
+            }
+        }
+    }
+
+    auto dq   = upload_bf16(dev, {g.head_dim, g.query_heads, W, B}, hq);
+    auto dk   = upload_bf16(dev, {g.head_dim, g.kv_heads, W, B}, hk_new);
+    auto dv   = upload_bf16(dev, {g.head_dim, g.kv_heads, W, B}, hv_new);
+    auto dpos = upload_i32(dev, {W, B}, hpos);
+    auto dtbl = upload_i32(dev, {B}, htbl);
+    auto dval = upload_i32(dev, {B}, valids);
+
+    // If read-only cached mode, pre-append via Wave 1 kv_cache_append_prefix!
+    if (!fused_append) {
+        std::vector<std::int32_t> cnts(B);
+        for (std::int32_t b = 0; b < B; ++b) {
+            cnts[static_cast<std::size_t>(b)] = masked ? valids[static_cast<std::size_t>(b)] : W;
+        }
+        auto dcnt = upload_i32(dev, {B}, cnts);
+        kv_cache_append_prefix(dk.tensor, dv.tensor, dpos.tensor, dcnt.tensor, dtbl.tensor,
+                               KvPrefixEnvelope{0U, static_cast<std::uint32_t>(W)}, kv.track, 0,
+                               exec,
+                               KvAppendOptions{fmt.hadamard_k, fmt.hadamard_v,
+                                               fmt.v_unquantized_dtype == DType::FP16});
+    }
+
+    CanaryDeviceBuffer out_canary(dev.device_id(), q_el * 2);
+    Tensor dout(out_canary.span(), DType::BF16, {g.head_dim, g.query_heads, W, B});
+    const std::size_t ws_bytes = causal_paged_attention_workspace_capacity_bytes(
+        g, fmt, B, W, W, dev.multiprocessor_count());
+    DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
+    WorkspaceArena ws(ws_buf.span());
+
+    AttentionMathOptions opts{};
+    opts.sliding_window = swa_window;
+    opts.hadamard_k     = fmt.hadamard_k;
+    opts.hadamard_v     = fmt.hadamard_v;
+    DeviceBuffer dlse_buf;
+    Tensor dlse;
+    if (with_lse) {
+        dlse_buf = DeviceBuffer(dev.device_id(),
+                                static_cast<std::size_t>(g.query_heads) * W * B * sizeof(float));
+        dlse         = Tensor(dlse_buf.span(), DType::FP32, {g.query_heads, W, B});
+        opts.lse_out = &dlse;
+    }
+
+    const Tensor empty_t{};
+    causal_paged_attention(dq.tensor, fused_append ? dk.tensor : empty_t,
+                           fused_append ? dv.tensor : empty_t, dpos.tensor,
+                           masked ? dval.tensor : empty_t, dtbl.tensor, g, kv.track, 0, ws, dout,
+                           exec, opts);
+    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CHECK(out_canary.verify_guards());
+
+    std::vector<std::uint16_t> got(q_el);
+    d2h_sync(got.data(), dout.data, q_el * 2);
+    const std::size_t q_per_b = static_cast<std::size_t>(g.head_dim) * g.query_heads * W;
+
+    for (std::int32_t b = 0; b < B; ++b) {
+        const std::int32_t L = hist_lens[static_cast<std::size_t>(b)];
+        const std::int32_t V = masked ? valids[static_cast<std::size_t>(b)] : W;
+        ReferenceAttentionModifiers rmods{};
+        rmods.sliding_window = swa_window;
+        rmods.hadamard_k     = fmt.hadamard_k;
+        rmods.hadamard_v     = fmt.hadamard_v;
+        std::vector<double> ref_out, ref_lse;
+        reference_causal_sequence_f64(
+            std::span<const std::uint16_t>(hq.data() + b * q_per_b, q_per_b),
+            std::span<const std::int32_t>(hpos.data() + static_cast<std::size_t>(b) * W, W), V,
+            dk_ref[b], dv_ref[b], L + V, g, fmt.block_tokens, 0, 1, rmods, ref_out,
+            with_lse ? &ref_lse : nullptr);
+        std::vector<std::uint16_t> got_b(got.begin() + static_cast<std::ptrdiff_t>(b * q_per_b),
+                                         got.begin() + static_cast<std::ptrdiff_t>((b + 1) * q_per_b));
+        const auto err = compare_bf16_vs_f64(got_b, ref_out);
+        CHECK(err.max_abs < tol_abs);
+        CHECK(err.rel_l2 < tol_rel);
+
+        // Exact BF16 zero on inert tail i >= V
+        std::uint16_t tail_or = 0;
+        for (std::size_t i = static_cast<std::size_t>(V) * g.query_heads * g.head_dim; i < q_per_b; ++i) {
+            tail_or |= got_b[i];
+        }
+        CHECK(tail_or == 0);
+    }
+}
+
+} // namespace
+
+TEST_CASE("causal_paged_attention Decode and Verify match FP64 across ALL 5 KV formats + Fused/Cached") {
+    DeviceContext dev(0);
+    const AttentionHeadGeometry g6{256, 24, 4};
+    const AttentionHeadGeometry g8{256, 16, 2};
+    // 1. BF16/FP16 (Decode W=1, Verify W=4/8, Masked with V=0, Read-Only Cached closed-loop with Wave 1 kv_cache_append)
+    run_causal_batched_case(dev, g6, make_kv_format_bf16(), 1, {0, 17, 130, 512}, {1, 1, 1, 1}, false, true, 0, 0, true, 501, 1e-2, 5e-3);
+    run_causal_batched_case(dev, g8, make_kv_format_bf16(), 8, {63, 256, 700}, {5, 0, 8}, true, false, 0, 0, true, 502, 1e-2, 5e-3);
+    // 2. INT8-G64 + Hadamard
+    run_causal_batched_case(dev, g6, make_kv_format_int8_g64(), 1, {25, 300}, {1, 1}, false, true, 0, 0, true, 503, 1.5e-2, 8e-3);
+    run_causal_batched_case(dev, g8, make_kv_format_int8_g64(), 4, {120, 400}, {3, 4}, true, false, 0, 0, false, 504, 1.5e-2, 8e-3);
+    // 3. FP8-G128 + Hadamard
+    run_causal_batched_case(dev, g6, make_kv_format_fp8_g128(), 1, {40, 350}, {1, 1}, false, true, 0, 0, true, 505, 1.5e-2, 8e-3);
+    run_causal_batched_case(dev, g8, make_kv_format_fp8_g128(), 8, {100, 500}, {8, 0}, true, false, 0, 0, true, 506, 1.5e-2, 8e-3);
+    // 4. NVFP4-G16 + Hadamard R*K & R*V + R^T
+    run_causal_batched_case(dev, g6, make_kv_format_nvfp4_g16(), 1, {32, 260}, {1, 1}, false, true, 0, 0, true, 507, 1.5e-2, 8e-3);
+    run_causal_batched_case(dev, g8, make_kv_format_nvfp4_g16(), 4, {90, 300}, {4, 2}, true, false, 0, 0, false, 508, 1.5e-2, 8e-3);
+    // 5. K8V4 (FP8 K + NVFP4 V + Hadamard R*K & R*V + R^T)
+    run_causal_batched_case(dev, g6, make_kv_format_k8v4(), 1, {55, 290}, {1, 1}, false, true, 0, 0, true, 509, 1.5e-2, 8e-3);
+    run_causal_batched_case(dev, g8, make_kv_format_k8v4(), 6, {80, 410}, {6, 3}, true, true, 0, 0, true, 510, 1.5e-2, 8e-3);
+    // 6. Standard Llama/Qwen D=128 (32, 8) BF16 & unrotated FP8
+    auto fp8_d128       = make_kv_format_fp8_g128();
+    fp8_d128.hadamard_k = false;
+    run_causal_batched_case(dev, {128, 32, 8}, make_kv_format_bf16(), 4, {128, 512}, {4, 2}, true, true, 0, 0, true, 511, 1e-2, 5e-3);
+    run_causal_batched_case(dev, {128, 32, 8}, fp8_d128, 1, {128, 512}, {1, 1}, false, true, 0, 0, false, 512, 1.5e-2, 8e-3);
+}
+
+TEST_CASE("causal_paged_attention Prefill TiledMMA (incl. SM12x MXFP8) matches FP64 across all 5 KV formats") {
+    DeviceContext dev(0);
+    const AttentionHeadGeometry g6{256, 24, 4};
+    // Crosses Grouped->Tiled threshold on both 5090 and Spark!
+    run_causal_batched_case(dev, g6, make_kv_format_bf16(), 400, {128}, {400}, false, true, 0, 0, true, 601, 1.2e-2, 6e-3);
+    run_causal_batched_case(dev, g6, make_kv_format_int8_g64(), 200, {96}, {200}, false, true, 0, 0, false, 602, 1.8e-2, 1e-2);
+    // SM12x Native MXFP8 QK^T (on-chip Q->FP8 quant adds tiny FP8 Q rounding; verify tight envelope!)
+    run_causal_batched_case(dev, g6, make_kv_format_fp8_g128(), 160, {128}, {160}, false, true, 0, 0, true, 603, 5e-2, 2.5e-2);
+    run_causal_batched_case(dev, g6, make_kv_format_nvfp4_g16(), 160, {64}, {160}, false, true, 0, 0, true, 604, 1.8e-2, 1e-2);
+    run_causal_batched_case(dev, g6, make_kv_format_k8v4(), 160, {128}, {160}, false, true, 0, 0, true, 605, 5e-2, 2.5e-2);
+}
+
+TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE closed-loop, and Single-Graph invariance") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+
+    // 1. Paged Causal SWA (window = 192, circular sliding_window_blocks = 4 => 256 slots, L = 600 wraps 2+ times!)
+    run_causal_batched_case(dev, {256, 24, 4}, make_kv_format_bf16(), 4, {50, 600}, {4, 4}, false, true, 192, 4, true, 701, 1e-2, 5e-3);
+    run_causal_batched_case(dev, {256, 16, 2}, make_kv_format_fp8_g128(), 1, {650}, {1}, false, true, 256, 4, false, 702, 1.5e-2, 8e-3);
+
+    // 2. Context Parallelism (cp_size = 4) + LSE combine closed-loop vs single-rank FP64 reference!
+    {
+        const AttentionHeadGeometry g{128, 16, 4};
+        const auto fmt = make_kv_format_bf16();
+        const std::int32_t L = 320, W = 4;
+        std::vector<std::uint16_t> hq(static_cast<std::size_t>(W) * g.query_heads * g.head_dim);
+        std::vector<std::uint16_t> hk(static_cast<std::size_t>(L + W) * g.kv_heads * g.head_dim);
+        std::vector<std::uint16_t> hv(static_cast<std::size_t>(L + W) * g.kv_heads * g.head_dim);
+        for (std::size_t i = 0; i < hq.size(); ++i) hq[i] = float_to_bf16_bits_rn(uniform_f32(i, 801, -0.5F, 0.5F));
+        for (std::size_t i = 0; i < hk.size(); ++i) {
+            hk[i] = float_to_bf16_bits_rn(uniform_f32(i, 802, -0.5F, 0.5F));
+            hv[i] = float_to_bf16_bits_rn(uniform_f32(i, 803, -0.5F, 0.5F));
+        }
+        std::vector<double> dk_full(hk.size()), dv_full(hv.size());
+        for (std::size_t i = 0; i < hk.size(); ++i) {
+            dk_full[i] = bf16_bits_to_float(hk[i]);
+            dv_full[i] = fp16_bits_to_float(float_to_fp16_bits_rn(bf16_bits_to_float(hv[i])));
+        }
+        const std::vector<std::int32_t> qpos{L, L + 1, L + 2, L + 3};
+        std::vector<double> full_ref_out, full_ref_lse;
+        reference_causal_sequence_f64(hq, qpos, W, dk_full, dv_full, L + W, g, fmt.block_tokens, 0,
+                                      1, {}, full_ref_out, &full_ref_lse);
+
+        std::vector<std::vector<double>> rank_outs(4), rank_lses(4);
+        auto dq   = upload_bf16(dev, {g.head_dim, g.query_heads, W, 1}, hq);
+        auto dpos = upload_i32(dev, {W, 1}, qpos);
+        auto dtbl = upload_i32(dev, {1}, {0});
+        std::vector<std::int32_t> all_pos(L + W);
+        for (int i = 0; i < L + W; ++i) { all_pos[static_cast<std::size_t>(i)] = i; }
+        auto dall_k   = upload_bf16(dev, {g.head_dim, g.kv_heads, L + W}, hk);
+        auto dall_v   = upload_bf16(dev, {g.head_dim, g.kv_heads, L + W}, hv);
+        auto dall_cu  = upload_i32(dev, {2}, {0, L + W});
+        auto dall_pos = upload_i32(dev, {L + W}, all_pos);
+        RaggedBatchView full_rb{dall_cu.tensor, dtbl.tensor, dall_pos.tensor, 1, L + W, L + W};
+
+        const std::size_t ws_bytes = causal_paged_attention_workspace_capacity_bytes(
+            g, fmt, 1, W, W, dev.multiprocessor_count());
+        DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
+        WorkspaceArena ws(ws_buf.span());
+
+        for (std::uint32_t r = 0; r < 4U; ++r) {
+            auto kv_r = make_paged_kv(dev, g, fmt, 1, 8, 0, r, 4U);
+            kv_cache_append(dall_k.tensor, dall_v.tensor, kv_r.track, 0, full_rb, exec, {false, false, true});
+            DeviceBuffer out_b(dev.device_id(), hq.size() * 2);
+            DeviceBuffer lse_b(dev.device_id(), static_cast<std::size_t>(W) * g.query_heads * sizeof(float));
+            Tensor tout(out_b.span(), DType::BF16, {g.head_dim, g.query_heads, W, 1});
+            Tensor tlse(lse_b.span(), DType::FP32, {g.query_heads, W, 1});
+            AttentionMathOptions opts{};
+            opts.lse_out = &tlse;
+            causal_paged_attention(dq.tensor, Tensor{}, Tensor{}, dpos.tensor, Tensor{}, dtbl.tensor,
+                                   g, kv_r.track, 0, ws, tout, exec, opts);
+            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            std::vector<std::uint16_t> ho(hq.size());
+            std::vector<float> hl(static_cast<std::size_t>(W) * g.query_heads);
+            d2h_sync(ho.data(), tout.data, ho.size() * 2);
+            d2h_sync(hl.data(), tlse.data, hl.size() * sizeof(float));
+            rank_outs[r].resize(ho.size());
+            rank_lses[r].resize(hl.size());
+            for (std::size_t i = 0; i < ho.size(); ++i) rank_outs[r][i] = bf16_bits_to_float(ho[i]);
+            for (std::size_t i = 0; i < hl.size(); ++i) rank_lses[r][i] = hl[i];
+        }
+        std::vector<double> comb_out, comb_lse;
+        reference_combine_cp_ranks_f64(rank_outs, rank_lses, g.head_dim, W * g.query_heads, comb_out, &comb_lse);
+        double max_cp_err = 0.0;
+        for (std::size_t i = 0; i < full_ref_out.size(); ++i) {
+            max_cp_err = std::max(max_cp_err, std::fabs(comb_out[i] - full_ref_out[i]));
+        }
+        CHECK(max_cp_err < 1e-2);
+    }
+
+    // 3. Ragged Mixed Batch (W = {1, 8, 96, 160} simultaneously with mixed histories!)
+    {
+        const AttentionHeadGeometry g{256, 24, 4};
+        const auto fmt = make_kv_format_fp8_g128();
+        const std::vector<std::int32_t> h_lens{128, 64, 0, 192};
+        const std::vector<std::int32_t> q_lens{1, 8, 96, 160};
+        const std::int32_t S = 4;
+        auto kv = make_paged_kv(dev, g, fmt, S, 10);
+        std::vector<std::vector<double>> dk_ref, dv_ref;
+        populate_history_via_kv_append(dev, kv.track, g, fmt, h_lens, dk_ref, dv_ref, 901);
+
+        std::vector<std::int32_t> cu{0}, tbl{0, 1, 2, 3}, pos;
+        std::int32_t max_q = 0;
+        for (std::int32_t s = 0; s < S; ++s) {
+            cu.push_back(cu.back() + q_lens[s]);
+            max_q = std::max(max_q, q_lens[s]);
+            for (std::int32_t i = 0; i < q_lens[s]; ++i) { pos.push_back(h_lens[s] + i); }
+        }
+        const std::int32_t N = cu.back();
+        std::vector<std::uint16_t> hq(static_cast<std::size_t>(N) * g.query_heads * g.head_dim);
+        std::vector<std::uint16_t> hk(static_cast<std::size_t>(N) * g.kv_heads * g.head_dim);
+        std::vector<std::uint16_t> hv(static_cast<std::size_t>(N) * g.kv_heads * g.head_dim);
+        for (std::size_t i = 0; i < hq.size(); ++i) hq[i] = float_to_bf16_bits_rn(uniform_f32(i, 910, -0.5F, 0.5F));
+        for (std::size_t i = 0; i < hk.size(); ++i) {
+            hk[i] = float_to_bf16_bits_rn(uniform_f32(i, 911, -0.5F, 0.5F));
+            hv[i] = float_to_bf16_bits_rn(uniform_f32(i, 912, -0.5F, 0.5F));
+        }
+
+        auto dq   = upload_bf16(dev, {g.head_dim, g.query_heads, N}, hq);
+        auto dk   = upload_bf16(dev, {g.head_dim, g.kv_heads, N}, hk);
+        auto dv   = upload_bf16(dev, {g.head_dim, g.kv_heads, N}, hv);
+        auto dcu  = upload_i32(dev, {S + 1}, cu);
+        auto dtbl = upload_i32(dev, {S}, tbl);
+        auto dpos = upload_i32(dev, {N}, pos);
+        RaggedBatchView rb{dcu.tensor, dtbl.tensor, dpos.tensor, S, N, max_q};
+
+        CanaryDeviceBuffer out_canary(dev.device_id(), hq.size() * 2);
+        Tensor dout(out_canary.span(), DType::BF16, {g.head_dim, g.query_heads, N});
+        const std::size_t ws_bytes = causal_paged_attention_ragged_workspace_capacity_bytes(
+            g, fmt, 1, N, 1, S, dev.multiprocessor_count());
+        DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
+        WorkspaceArena ws(ws_buf.span());
+        AttentionMathOptions opts{};
+        opts.hadamard_k = fmt.hadamard_k;
+        opts.hadamard_v = fmt.hadamard_v;
+        causal_paged_attention(dq.tensor, dk.tensor, dv.tensor, rb, g, kv.track, 0, ws, dout, exec, opts);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CHECK(out_canary.verify_guards());
+
+        std::vector<std::uint16_t> got(hq.size());
+        d2h_sync(got.data(), dout.data, got.size() * 2);
+        std::vector<double> tmp;
+        for (std::int32_t s = 0; s < S; ++s) {
+            const std::int32_t L = h_lens[s], Q = q_lens[s], base = cu[s];
+            dk_ref[s].resize(static_cast<std::size_t>(L + Q) * g.kv_heads * g.head_dim);
+            dv_ref[s].resize(static_cast<std::size_t>(L + Q) * g.kv_heads * g.head_dim);
+            for (std::int32_t i = 0; i < Q; ++i) {
+                for (std::int32_t h = 0; h < g.kv_heads; ++h) {
+                    const std::size_t src = (static_cast<std::size_t>(base + i) * g.kv_heads + h) * g.head_dim;
+                    const std::size_t dst = (static_cast<std::size_t>(L + i) * g.kv_heads + h) * g.head_dim;
+                    reference_kv_codec_roundtrip_f64(std::span<const std::uint16_t>(hk.data() + src, g.head_dim), fmt.k_quant, DType::BF16, fmt.hadamard_k, tmp);
+                    std::copy(tmp.begin(), tmp.end(), dk_ref[s].begin() + static_cast<std::ptrdiff_t>(dst));
+                    reference_kv_codec_roundtrip_f64(std::span<const std::uint16_t>(hv.data() + src, g.head_dim), fmt.v_quant, fmt.v_unquantized_dtype, fmt.hadamard_v, tmp);
+                    std::copy(tmp.begin(), tmp.end(), dv_ref[s].begin() + static_cast<std::ptrdiff_t>(dst));
+                }
+            }
+            const std::size_t qb = static_cast<std::size_t>(base) * g.query_heads * g.head_dim;
+            const std::size_t qn = static_cast<std::size_t>(Q) * g.query_heads * g.head_dim;
+            ReferenceAttentionModifiers rmods{};
+            rmods.hadamard_k = fmt.hadamard_k;
+            rmods.hadamard_v = fmt.hadamard_v;
+            std::vector<double> ref_out;
+            reference_causal_sequence_f64(std::span<const std::uint16_t>(hq.data() + qb, qn),
+                                          std::span<const std::int32_t>(pos.data() + base, Q), Q,
+                                          dk_ref[s], dv_ref[s], L + Q, g, fmt.block_tokens, 0, 1,
+                                          rmods, ref_out);
+            std::vector<std::uint16_t> got_s(got.begin() + static_cast<std::ptrdiff_t>(qb),
+                                             got.begin() + static_cast<std::ptrdiff_t>(qb + qn));
+            const auto err = compare_bf16_vs_f64(got_s, ref_out);
+            CHECK(err.max_abs < 1.8e-2);
+            CHECK(err.rel_l2 < 1e-2);
+        }
+    }
+
+    // 4. Single-Graph Context-Length Invariance: ONE captured CUDA Graph replays across
+    //    L = {16, 16, 16, 16} -> {4096, 64, 0(empty), 2048} -> {128, 4096, 1024, 512}
+    //    with ZERO graph patching and ZERO recapture!
+    {
+        const AttentionHeadGeometry g{256, 24, 4};
+        const auto fmt       = make_kv_format_bf16();
+        const std::int32_t B = 4, W = 4;
+        const std::int32_t max_L = 4096;
+        auto kv = make_paged_kv(dev, g, fmt, B, 70);
+        std::vector<std::vector<double>> dk_ref, dv_ref;
+        populate_history_via_kv_append(dev, kv.track, g, fmt, {max_L, max_L, max_L, max_L}, dk_ref,
+                                       dv_ref, 1001);
+
+        const std::size_t q_el = static_cast<std::size_t>(g.head_dim) * g.query_heads * W * B;
+        std::vector<std::uint16_t> hq(q_el);
+        for (std::size_t i = 0; i < q_el; ++i)
+            hq[i] = float_to_bf16_bits_rn(uniform_f32(i, 1010, -0.5F, 0.5F));
+
+        auto dq   = upload_bf16(dev, {g.head_dim, g.query_heads, W, B}, hq);
+        auto dpos = upload_i32(dev, {W, B}, std::vector<std::int32_t>(W * B, 0));
+        auto dval = upload_i32(dev, {B}, {4, 4, 4, 4});
+        auto dtbl = upload_i32(dev, {B}, {0, 1, 2, 3});
+        CanaryDeviceBuffer out_canary(dev.device_id(), q_el * 2);
+        Tensor dout(out_canary.span(), DType::BF16, {g.head_dim, g.query_heads, W, B});
+
+        const std::size_t ws_bytes = causal_paged_attention_workspace_capacity_bytes(
+            g, fmt, B, W, W, dev.multiprocessor_count());
+        DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
+        WorkspaceArena ws(ws_buf.span());
+
+        DecodeGraphDefinition def;
+        def.capture(exec.stream(), [&] {
+            causal_paged_attention(dq.tensor, Tensor{}, Tensor{}, dpos.tensor, dval.tensor,
+                                   dtbl.tensor, g, kv.track, 0, ws, dout, exec, {});
+        });
+        DecodeGraphExecutable gexec;
+        gexec.instantiate(def);
+
+        const std::vector<std::vector<std::int32_t>> l_steps = {
+            {16, 16, 16, 16},
+            {4090, 64, 0, 2048},
+            {128, 4090, 1024, 512},
+        };
+        const std::vector<std::vector<std::int32_t>> v_steps = {
+            {4, 4, 4, 4},
+            {4, 2, 0, 3},
+            {1, 4, 4, 0},
+        };
+
+        const std::size_t q_per_b = static_cast<std::size_t>(g.head_dim) * g.query_heads * W;
+        for (std::size_t step = 0; step < l_steps.size(); ++step) {
+            std::vector<std::int32_t> hpos(W * B, 0);
+            for (int b = 0; b < B; ++b) {
+                const int L = l_steps[step][b];
+                const int V = v_steps[step][b];
+                for (int i = 0; i < W; ++i) { hpos[b * W + i] = i < V ? (L + i) : 0; }
+            }
+            h2d_sync(dpos.tensor.data, hpos.data(), hpos.size() * sizeof(std::int32_t));
+            h2d_sync(dval.tensor.data, v_steps[step].data(), B * sizeof(std::int32_t));
+            gexec.launch(exec.stream());
+            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CHECK(out_canary.verify_guards());
+
+            std::vector<std::uint16_t> got(q_el);
+            d2h_sync(got.data(), dout.data, q_el * 2);
+            for (int b = 0; b < B; ++b) {
+                std::vector<double> ref_out;
+                reference_causal_sequence_f64(
+                    std::span<const std::uint16_t>(hq.data() + b * q_per_b, q_per_b),
+                    std::span<const std::int32_t>(hpos.data() + b * W, W), v_steps[step][b],
+                    dk_ref[b], dv_ref[b], max_L, g, fmt.block_tokens, 0, 1, {}, ref_out);
+                std::vector<std::uint16_t> got_b(
+                    got.begin() + static_cast<std::ptrdiff_t>(b * q_per_b),
+                    got.begin() + static_cast<std::ptrdiff_t>((b + 1) * q_per_b));
+                const auto err = compare_bf16_vs_f64(got_b, ref_out);
+                CHECK(err.max_abs < 1e-2);
+                CHECK(err.rel_l2 < 5e-3);
+            }
+        }
+    }
+}

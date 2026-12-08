@@ -1,6 +1,8 @@
 #include <doctest.h>
 
+#include "ninfer/artifact/backing.h"
 #include "ninfer/artifact/binder.h"
+#include "ninfer/artifact/formats.h"
 #include "ninfer/artifact/materializer.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/artifact/sharding_adapter.h"
@@ -10,12 +12,24 @@
 #include "ninfer/model/sharding.h"
 #include "ninfer/model/topology.h"
 
+#include <array>
 #include <atomic>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
+
+void write_u64_le(std::byte* dst, std::uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) {
+        dst[i] = static_cast<std::byte>((v >> (8 * i)) & 0xffu);
+    }
+}
 
 __global__ void stamp_first_byte_kernel(std::byte* ptr) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -53,21 +67,134 @@ std::vector<std::byte> readback_device(const ninfer::WeightParent& parent,
     return host;
 }
 
+// Self-contained v3 .ninfer artifact on temp storage so GPU materialization tests run
+// deterministically across RTX 5090, DGX Spark, CI, and container hosts without external weights.
+struct SyntheticGpuArtifact {
+    std::filesystem::path dir;
+    std::filesystem::path entry;
+    std::vector<float> expected_expert_scales;
+
+    explicit SyntheticGpuArtifact(const char* tag) {
+        static std::atomic<std::uint64_t> seq{0};
+        dir = std::filesystem::temp_directory_path() /
+              ("ninfer_artifact_gpu_" + std::string(tag) + "_" +
+               std::to_string(static_cast<long>(::getpid())) + "_" +
+               std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
+        std::filesystem::create_directories(dir);
+        entry = dir / "model.ninfer";
+
+        const std::array<std::uint64_t, 1> norm_shape{256};
+        const auto g_norm = ninfer::weight_geometry(ninfer::QType::BF16,
+                                                    ninfer::QuantLayout::Contiguous, norm_shape);
+
+        const std::array<std::uint64_t, 2> q4_shape{256, 512};
+        const auto g_q4 = ninfer::weight_geometry(ninfer::QType::Q4_G64_FP16,
+                                                  ninfer::QuantLayout::RowSplit, q4_shape);
+
+        const std::array<std::uint64_t, 3> moe_shape{16, 256, 256};
+        const auto g_moe = ninfer::weight_geometry(
+            ninfer::QType::NVFP4, ninfer::QuantLayout::BatchedBlockScaleK16M128x4, moe_shape);
+
+        const std::array<std::uint64_t, 2> fp8_shape{256, 256};
+        const auto g_fp8 = ninfer::weight_geometry(ninfer::QType::FP8_E4M3FN_ROW_BF16,
+                                                   ninfer::QuantLayout::RowScale, fp8_shape);
+
+        auto make_pattern = [](std::uint64_t bytes, std::uint32_t seed) {
+            std::vector<std::byte> buf(static_cast<std::size_t>(bytes));
+            for (std::size_t i = 0; i < buf.size(); ++i) {
+                buf[i] = static_cast<std::byte>((i * 31u + seed * 17u + 13u) & 0xffu);
+            }
+            return buf;
+        };
+
+        auto b_norm = make_pattern(g_norm.bytes, 1);
+        auto b_q4   = make_pattern(g_q4.bytes, 2);
+        auto b_moe  = make_pattern(g_moe.bytes, 3);
+        auto b_fp8  = make_pattern(g_fp8.bytes, 4);
+
+        REQUIRE(g_moe.matrix_scale_count == 16);
+        expected_expert_scales.resize(16);
+        for (std::uint64_t e = 0; e < 16; ++e) {
+            const float s = 0.25f + 0.05f * static_cast<float>(e);
+            expected_expert_scales[static_cast<std::size_t>(e)] = s;
+            std::memcpy(b_moe.data() + g_moe.matrix_scale_offset + e * sizeof(float), &s,
+                        sizeof(float));
+        }
+
+        const std::uint64_t off0 = 0;
+        const std::uint64_t off1 = ninfer::artifact::align_up(off0 + b_norm.size(), 4096, "off1");
+        const std::uint64_t off2 = ninfer::artifact::align_up(off1 + b_q4.size(), 4096, "off2");
+        const std::uint64_t off3 = ninfer::artifact::align_up(off2 + b_moe.size(), 4096, "off3");
+        const std::uint64_t payload_total =
+            ninfer::artifact::align_up(off3 + b_fp8.size(), 4096, "total");
+
+        std::string json = "{";
+        json += R"("files":[{"path":null,"payload_bytes":)" + std::to_string(payload_total) + "}],";
+        json += R"("objects":[)";
+        json += R"({"id":"weight/norm","kind":"tensor","shape":[256],"format":"bf16","layout":"contiguous_le_v1","offset":)" +
+                std::to_string(off0) + R"(,"bytes":)" + std::to_string(b_norm.size()) + "},";
+        json += R"({"id":"weight/q4_down","kind":"tensor","shape":[256,512],"format":"q4_g64_fp16","layout":"row_split_k128_v1","offset":)" +
+                std::to_string(off1) + R"(,"bytes":)" + std::to_string(b_q4.size()) + "},";
+        json += R"({"id":"weight/moe_nvfp4","kind":"tensor","shape":[16,256,256],"format":"nvfp4","layout":"batched_block_scale_k16_m128x4_v1","offset":)" +
+                std::to_string(off2) + R"(,"bytes":)" + std::to_string(b_moe.size()) + "},";
+        json += R"({"id":"weight/fp8_row","kind":"tensor","shape":[256,256],"format":"fp8_e4m3fn_row_bf16","layout":"row_scale_v1","offset":)" +
+                std::to_string(off3) + R"(,"bytes":)" + std::to_string(b_fp8.size()) + "}";
+        json += "],";
+        json += R"("components":{"text":{"config":{"arch":"synthetic-gpu","hidden":256}}},)";
+        json += R"("bindings":{)"
+                R"("text/final_norm":{"object":"weight/norm"},)"
+                R"("text/layers/0/mlp/down":{"object":"weight/q4_down"},)"
+                R"("text/layers/1/mlp/down":{"object":"weight/q4_down"},)"
+                R"("text/layers/0/moe/experts/down":{"object":"weight/moe_nvfp4"},)"
+                R"("text/layers/0/proj/fp8":{"object":"weight/fp8_row"})"
+                "},";
+        json += R"("uses":[],)";
+        json += R"("metadata":{"name":"synthetic-gpu-artifact"})";
+        json += "}";
+
+        std::array<std::byte, 32> header{};
+        std::copy(ninfer::artifact::kEntryMagic.begin(), ninfer::artifact::kEntryMagic.end(),
+                  header.begin());
+        write_u64_le(header.data() + 8, json.size());
+        for (std::size_t i = 0; i < 16; ++i) {
+            header[16 + i] = static_cast<std::byte>(0xb0u + i);
+        }
+
+        const auto payload_start =
+            ninfer::artifact::align_up(32 + json.size(), ninfer::artifact::kPayloadAlignment, "ps");
+        std::vector<std::byte> file_buf(static_cast<std::size_t>(payload_start + payload_total),
+                                        std::byte{0});
+        std::memcpy(file_buf.data(), header.data(), header.size());
+        std::memcpy(file_buf.data() + 32, json.data(), json.size());
+        std::memcpy(file_buf.data() + payload_start + off0, b_norm.data(), b_norm.size());
+        std::memcpy(file_buf.data() + payload_start + off1, b_q4.data(), b_q4.size());
+        std::memcpy(file_buf.data() + payload_start + off2, b_moe.data(), b_moe.size());
+        std::memcpy(file_buf.data() + payload_start + off3, b_fp8.data(), b_fp8.size());
+
+        std::ofstream ofs(entry, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(file_buf.data()),
+                  static_cast<std::streamsize>(file_buf.size()));
+        REQUIRE(ofs.good());
+    }
+
+    ~SyntheticGpuArtifact() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
 } // namespace
 
-TEST_CASE("Real qwen3_6_27b.ninfer: Buffered vs Direct XXH3 parity, Row/Col sharding, and WeightStoragePreparer") {
-    const std::filesystem::path path("/home/neroued/ninfer/out/qwen3_6_27b.ninfer");
-    REQUIRE(std::filesystem::exists(path));
-
+TEST_CASE("Artifact v3 GPU materialization: Buffered vs Direct XXH3 parity, ColSharded Q4, Omitted zero-IO, and WeightStoragePreparer") {
+    SyntheticGpuArtifact art("dense");
     ninfer::DeviceContext ctx(0);
-    ninfer::artifact::Reader reader(path);
-    CHECK(reader.directory().objects.size() > 1000);
-    CHECK(reader.directory().bindings.size() > 1000);
+    ninfer::artifact::Reader reader(art.entry);
+    CHECK(reader.directory().objects.size() == 4);
+    CHECK(reader.directory().bindings.size() == 5);
     CHECK(reader.directory().component("text").config.is_object());
 
-    // Pick small real tensors: 1D BF16 norm, 2D BF16 weight, and 2D Q4_G64_FP16 weight.
     const auto h_norm = reader.directory().bindings.at("text/final_norm").parts.at(0).object;
-    const auto h_q4   = reader.find("weight/000000"); // [4096, 5120] q4_g64_fp16 (~11 MiB)
+    const auto h_q4   = reader.find("weight/q4_down");
     const auto& g_q4  = reader.geometry(h_q4);
     CHECK(g_q4.format == ninfer::QType::Q4_G64_FP16);
 
@@ -124,19 +251,18 @@ TEST_CASE("Real qwen3_6_27b.ninfer: Buffered vs Direct XXH3 parity, Row/Col shar
           static_cast<std::byte>(std::to_integer<unsigned>(rb_buf_norm[0]) ^ 0x5au));
     CHECK(std::memcmp(rb_prep_norm.data() + 1, rb_buf_norm.data() + 1, rb_prep_norm.size() - 1) == 0);
 
-    // 4. ShardingRule RowSharded & ColSharded on real Q4_G64_FP16 tensor via RankWeightPlan.
+    // 4. ShardingRule ColSharded & StageOwned Omitted on Q4_G64_FP16 via RankWeightPlan.
     ninfer::model::ParallelConfig tspec;
     tspec.tp_size      = 2;
     tspec.pp_size      = 2;
     tspec.stage_layers = {{0, 1}, {1, 2}};
     const auto topo    = ninfer::model::build_topology(tspec);
 
-    // Find a real binding pointing to a 2D Q4_G64_FP16 tensor (e.g. text/layers/0/mlp/down).
     const auto& down_binding = reader.directory().bindings.at("text/layers/0/mlp/down");
     REQUIRE(down_binding.whole_object);
     const auto down_obj   = down_binding.parts.at(0).object;
     const auto down_shape = reader.directory().tensor(down_obj).shape;
-    REQUIRE(down_shape.size() == 2);
+    REQUIRE(down_shape == std::vector<std::uint64_t>{256, 512});
 
     ninfer::model::ShardingRule col_rule;
     col_rule.kind             = ninfer::model::ShardingKind::ColSharded;
@@ -163,10 +289,9 @@ TEST_CASE("Real qwen3_6_27b.ninfer: Buffered vs Direct XXH3 parity, Row/Col shar
     const auto sid = mplan.requests.at(0);
     auto mat_shard = ninfer::artifact::materialize(reader, std::move(mplan), &exec_view);
     const auto& sliced_p = mat_shard.parent(sid, ninfer::MemoryKind::Device, 0);
-    CHECK(sliced_p.geometry.shape[0] == down_shape[0]);
-    CHECK(sliced_p.geometry.shape[1] == down_shape[1] / 2);
+    CHECK(sliced_p.geometry.shape == std::vector<std::uint64_t>{256, 256});
 
-    // Verify all-Omitted plan reads 0 bytes from disk on a 17 GiB real .ninfer!
+    // Verify all-Omitted plan performs 0 disk reads and 0 device allocations.
     std::vector<ninfer::model::WeightParamSpec> omit_only = {
         {0, "text/layers/1/mlp/down", down_shape, omit_rule},
     };
@@ -180,36 +305,31 @@ TEST_CASE("Real qwen3_6_27b.ninfer: Buffered vs Direct XXH3 parity, Row/Col shar
     CHECK(omit_mat.stats().device_capacity_bytes == 0);
 }
 
-TEST_CASE("Real qwen4_35b_a3b.ninfer: 3D NVFP4 ExpertSharded + FP8 RowSharded GPU materialization") {
-    const std::filesystem::path path("/home/neroued/ninfer/out/qwen4_35b_a3b.ninfer");
-    REQUIRE(std::filesystem::exists(path));
-
+TEST_CASE("Artifact v3 GPU materialization: 3D NVFP4 ExpertSharded + FP8 RowSharded Buffered/Direct parity") {
+    SyntheticGpuArtifact art("moe");
     ninfer::DeviceContext ctx(0);
     auto exec_view = ctx.transfer_view();
-    ninfer::artifact::Reader reader(path);
-    CHECK(reader.directory().objects.size() > 1400);
+    ninfer::artifact::Reader reader(art.entry);
 
-    // 1. Test real 3D NVFP4 [256, 1024, 2048] MoE expert bank: EP=64 extracts 4 experts onto GPU!
     const auto& moe_binding = reader.directory().bindings.at("text/layers/0/moe/experts/down");
     REQUIRE(moe_binding.whole_object);
     const auto moe_obj   = moe_binding.parts.at(0).object;
     const auto moe_shape = reader.directory().tensor(moe_obj).shape;
-    REQUIRE(moe_shape == std::vector<std::uint64_t>{256, 2048, 512});
+    REQUIRE(moe_shape == std::vector<std::uint64_t>{16, 256, 256});
     CHECK(reader.geometry(moe_obj).format == ninfer::QType::NVFP4);
 
-    // 2. Test real 2D FP8_E4M3FN_ROW_BF16 tensor RowSharded across TP=2.
-    const auto fp8_obj   = reader.find("weight/000211");
+    const auto fp8_obj   = reader.find("weight/fp8_row");
     const auto& fp8_geom = reader.geometry(fp8_obj);
     CHECK(fp8_geom.format == ninfer::QType::FP8_E4M3FN_ROW_BF16);
 
     ninfer::model::ParallelConfig ep_spec;
-    ep_spec.dp_size    = 64;
-    ep_spec.ep_size    = 64;
+    ep_spec.dp_size    = 4;
+    ep_spec.ep_size    = 4;
     const auto ep_topo = ninfer::model::build_topology(ep_spec);
 
     ninfer::model::ShardingRule ep_rule;
     ep_rule.kind        = ninfer::model::ShardingKind::ExpertSharded;
-    ep_rule.num_experts = 256;
+    ep_rule.num_experts = 16;
 
     std::vector<ninfer::model::WeightParamSpec> ep_params = {
         {0, "text/layers/0/moe/experts/down", moe_shape, ep_rule},
@@ -220,7 +340,7 @@ TEST_CASE("Real qwen4_35b_a3b.ninfer: 3D NVFP4 ExpertSharded + FP8 RowSharded GP
 
     auto built_ep = ninfer::artifact::build_rank_tensor_requests(reader, r1_plan,
                                                                  ninfer::MemoryKind::Device, 0);
-    // Also add a RowSharded slice of the real FP8 tensor (second half of rows).
+    // Add a RowSharded slice of the FP8 tensor (second half of rows).
     const std::uint64_t half_rows = fp8_geom.shape[0] / 2;
     const std::array<std::uint64_t, 2> fp8_slice_shape{half_rows, fp8_geom.shape[1]};
     const std::array<ninfer::artifact::MatrixSlice, 1> fp8_slices{
@@ -229,7 +349,7 @@ TEST_CASE("Real qwen4_35b_a3b.ninfer: 3D NVFP4 ExpertSharded + FP8 RowSharded GP
         {ninfer::artifact::slice_tensor(reader, fp8_slice_shape, fp8_slices),
          ninfer::MemoryKind::Device, 0});
 
-    // Materialize in both Buffered and Direct modes and assert exact XXH3-128 match!
+    // Materialize in both Buffered and Direct modes and assert exact XXH3-128 parity.
     auto plan_b = ninfer::artifact::plan_materialization(reader, built_ep.requests);
     const auto sid_moe = plan_b.requests[0];
     const auto sid_fp8 = plan_b.requests[1];
@@ -244,13 +364,15 @@ TEST_CASE("Real qwen4_35b_a3b.ninfer: 3D NVFP4 ExpertSharded + FP8 RowSharded GP
 
     const auto& moe_p_b = mat_b.parent(sid_moe, ninfer::MemoryKind::Device, 0);
     const auto& moe_p_d = mat_d.parent(sid_moe, ninfer::MemoryKind::Device, 0);
-    CHECK(moe_p_b.geometry.shape == std::vector<std::uint64_t>{4, 2048, 512});
-    CHECK(moe_p_b.matrix_scales.size() == 4);
-    for (float s : moe_p_b.matrix_scales) { CHECK(s > 0.0f); }
+    CHECK(moe_p_b.geometry.shape == std::vector<std::uint64_t>{4, 256, 256});
+    REQUIRE(moe_p_b.matrix_scales.size() == 4);
+    for (std::size_t i = 0; i < 4; ++i) {
+        CHECK(std::abs(moe_p_b.matrix_scales[i] - art.expected_expert_scales[4 + i]) < 1e-6f);
+    }
     CHECK(ninfer::hash128(readback_device(moe_p_b, ctx)) ==
           ninfer::hash128(readback_device(moe_p_d, ctx)));
 
-    // Verify FP8 RowSharded slice matches raw disk codes & row scales byte-for-byte!
+    // Verify FP8 RowSharded slice matches raw disk codes & row scales byte-for-byte.
     const auto& fp8_p_b = mat_b.parent(sid_fp8, ninfer::MemoryKind::Device, 0);
     const auto rb_fp8   = readback_device(fp8_p_b, ctx);
     const auto raw_fp8  = reader.read_object(fp8_obj);

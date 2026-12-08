@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/common/host/launch.h"
+#include "ops/shared/cuda/primitives/launch.h"
 #include "ops/common/numeric/math.h"
 #include "ninfer/core/device.h"
 #include "ops/shared/sm12x/linear/q5/q5_a16_simt.cuh"

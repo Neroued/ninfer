@@ -1,5 +1,5 @@
 #include "ninfer/core/device.h"
-#include "ops/common/host/launch.h"
+#include "ops/shared/cuda/primitives/launch.h"
 #include "ops/common/numeric/math.h"
 #include "ops/shared/sm12x/linear/q8/q8_a16_gemv.cuh"
 #include "ops/shared/sm12x/linear/q8/q8_a16_simt.cuh"

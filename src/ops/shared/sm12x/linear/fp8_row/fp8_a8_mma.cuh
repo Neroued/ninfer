@@ -1,7 +1,7 @@
 #pragma once
-#include "ops/common/cuda/pipeline.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/common/cuda/memory.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
 
 // Row-scaled E4M3 weight x materialized row-scaled E4M3 activation Tensor Core GEMM.

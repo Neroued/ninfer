@@ -3,7 +3,7 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
-#include "ops/common/cuda/memory.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/common/linear/cost_model.h"
 #include "ops/common/linear/split_plan.h"
 #include "ops/common/numeric/math.h"

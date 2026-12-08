@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/common/cuda/memory.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/common/linear/split_plan.h"
 
 #include <cuda_bf16.h>

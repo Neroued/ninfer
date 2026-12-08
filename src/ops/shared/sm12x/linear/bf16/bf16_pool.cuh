@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ninfer/ops/linear.h"
-#include "ninfer/ops/linear_candidates.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_candidates.h"
 #include "ops/common/linear/cost_model.h"
 #include "ops/common/linear/split_plan.h"
 #include "ops/shared/sm12x/linear/core/spec.cuh"

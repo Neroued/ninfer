@@ -1,11 +1,12 @@
 #include "ninfer/ops/activation_packet.h"
-#include "ninfer/ops/linear.h"
-#include "ninfer/ops/linear_candidates.h"
-#include "ninfer/ops/linear_split.h"
-#include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/views.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_candidates.h"
+#include "ninfer/ops/linear/linear_split.h"
+#include "ninfer/ops/linear/linear_swiglu.h"
 #include "ops/common/linear/cost_model.h"
 #include "ops/common/linear/operands.h"
-#include "ops/common/linear/reference.h"
+#include "ops/common/testing/linear/reference.h"
 
 #include <doctest.h>
 
@@ -122,4 +123,18 @@ TEST_CASE("physics cost model distinguishes RTX 5090 vs DGX Spark and uses TailW
     const auto rast_5090  = choose_raster_plan(k5090, pool[2], {.qtype = QType::BF16, .m = 14336, .n = 1024, .k = 5120});
     const auto rast_spark = choose_raster_plan(kSpark, pool[2], {.qtype = QType::BF16, .m = 14336, .n = 1024, .k = 5120});
     CHECK(rast_spark.group_size <= rast_5090.group_size);
+}
+
+TEST_CASE("views.h PagedKvTrackView circular window & StateImageBatchView invariants") {
+    PagedKvTrackView full{};
+    full.sliding_window_blocks = 0;
+    CHECK(full.logical_to_slot_page(0) == 0);
+    CHECK(full.logical_to_slot_page(17) == 17);
+
+    PagedKvTrackView swa{};
+    swa.sliding_window_blocks = 8;
+    CHECK(swa.logical_to_slot_page(0) == 0);
+    CHECK(swa.logical_to_slot_page(7) == 7);
+    CHECK(swa.logical_to_slot_page(8) == 0);
+    CHECK(swa.logical_to_slot_page(19) == 3);
 }

@@ -1,4 +1,4 @@
-#include "ops/common/linear/reference.h"
+#include "ops/common/testing/linear/reference.h"
 
 #include "ops/common/numeric/math.h"
 #include "ops/common/quant/nvfp4.h"

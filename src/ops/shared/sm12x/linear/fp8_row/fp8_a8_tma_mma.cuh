@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ops/common/cuda/pipeline.cuh"
-#include "ops/common/host/launch.h"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "ops/shared/cuda/primitives/launch.h"
 #include "ops/common/numeric/math.h"
 
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"

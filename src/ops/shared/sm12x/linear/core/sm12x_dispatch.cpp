@@ -41,11 +41,6 @@ inline float packet_tag_scale(std::uint64_t tag) noexcept {
     return std::bit_cast<float>(static_cast<std::uint32_t>(tag >> 32));
 }
 
-struct NoopWeightPreparer final : artifact::WeightStoragePreparer {
-    void prepare_device_weight(const ninfer::WeightParent&, MemorySpan,
-                               const ExecutionView&) const override {}
-};
-
 const common::KernelDescriptor* find_descriptor(std::span<const common::KernelDescriptor> pool,
                                                 std::uint32_t id) noexcept {
     for (const auto& d : pool) {
@@ -780,23 +775,72 @@ void execute_linear_common(const TargetLinearConfig& cfg, LinearOpKind op,
         }
     }
 
-    auto dec = resolve_route(cfg, op, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, has_ws);
-    const auto& desc = pool[dec.kernel_index];
-    const bool actual_prequant =
-        ((w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) &&
-         desc.act_path == common::ActivationPath::A4 &&
-         packet_matches_nvfp4_a4(pkt, w, nvfp4::nvfp4_required_scale_layout(desc.id))) ||
-        (w.qtype == QType::FP8_E4M3FN_ROW_BF16 && desc.act_path == common::ActivationPath::A8 &&
-         pkt && pkt->opaque_storage.data && packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8RowA8) ||
-        (w.qtype == QType::MXFP8 && desc.act_path == common::ActivationPath::A8 &&
-         pkt && pkt->opaque_storage.data && packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagMxfp8A8) ||
-        (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 && desc.act_path == common::ActivationPath::A8 &&
-         pkt && pkt->opaque_storage.data && packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);
+    auto desc_uses_packet = [&](const common::KernelDescriptor& d) noexcept {
+        return ((w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) &&
+                d.act_path == common::ActivationPath::A4 &&
+                packet_matches_nvfp4_a4(pkt, w, nvfp4::nvfp4_required_scale_layout(d.id))) ||
+               (w.qtype == QType::FP8_E4M3FN_ROW_BF16 && d.act_path == common::ActivationPath::A8 &&
+                pkt && pkt->opaque_storage.data &&
+                packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8RowA8) ||
+               (w.qtype == QType::MXFP8 && d.act_path == common::ActivationPath::A8 &&
+                pkt && pkt->opaque_storage.data &&
+                packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagMxfp8A8) ||
+               (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+                d.act_path == common::ActivationPath::A8 && pkt && pkt->opaque_storage.data &&
+                packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);
+    };
 
-    if (route_workspace_bytes(cfg, w.qtype, desc, dec.split_k, dec.raster, w.n, t, w.k, actual_prequant) >
+    auto dec = resolve_route(cfg, op, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, has_ws);
+    if (route_workspace_bytes(cfg, w.qtype, pool[dec.kernel_index], dec.split_k, dec.raster, w.n, t,
+                              w.k, desc_uses_packet(pool[dec.kernel_index])) >
         workspace.remaining_bytes()) {
         dec = resolve_route(cfg, op, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, false);
     }
+
+    if (x_bf16 == nullptr && !desc_uses_packet(pool[dec.kernel_index])) {
+        // Zero-BF16-roundtrip packet path: select the best eligible kernel that consumes the packet directly.
+        const common::ProblemDesc prob{
+            .qtype         = w.qtype,
+            .m             = w.n,
+            .n             = t,
+            .k             = w.k,
+            .policy        = eff_pol,
+            .prequantized  = true,
+            .has_workspace = has_ws,
+            .allow_split_k = has_ws,
+        };
+        common::RouteDecision best{};
+        best.est_us = 1e30;
+        for (std::size_t idx = 0; idx < pool.size(); ++idx) {
+            const auto& cand = pool[idx];
+            if (!desc_uses_packet(cand)) { continue; }
+            const auto ev = common::evaluate_kernel_cost(cfg.hw, cand, prob);
+            if (!ev.eligible) { continue; }
+            auto sk = ev.split_k;
+            if (route_workspace_bytes(cfg, w.qtype, cand, sk, ev.raster, w.n, t, w.k, true) >
+                workspace.remaining_bytes()) {
+                sk = {};
+                if (route_workspace_bytes(cfg, w.qtype, cand, sk, ev.raster, w.n, t, w.k, true) >
+                    workspace.remaining_bytes()) {
+                    continue;
+                }
+            }
+            if (ev.est_us < best.est_us) {
+                best.found        = true;
+                best.kernel_index = idx;
+                best.kernel_id    = cand.id;
+                best.est_us       = ev.est_us;
+                best.split_k      = sk;
+                best.raster       = ev.raster;
+            }
+        }
+        if (!best.found) {
+            throw std::invalid_argument(
+                "linear: ActivationPacket lacks bf16_view required by selected weight/geometry");
+        }
+        dec = best;
+    }
+
     const auto& final_desc = pool[dec.kernel_index];
     launch_engine_kernel(cfg, final_desc, dec.split_k, dec.raster, x_bf16, pkt, w, out, is_split,
                          split_plan, bias, residual, residual_ld, t, workspace, exec);
@@ -807,76 +851,137 @@ void execute_linear_common(const TargetLinearConfig& cfg, LinearOpKind op,
 ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
                                                   std::span<const ActivationConsumerDesc> consumers,
                                                   std::int32_t min_tokens, std::int32_t max_tokens,
-                                                  bool allow_alias_bf16) {
+                                                  ActivationPacketPlanOptions opts) {
     common::validate_token_range(min_tokens, max_tokens, "plan_activation_packet");
     if (consumers.empty()) {
         throw std::invalid_argument("plan_activation_packet: consumers must not be empty");
     }
     const std::int32_t k = consumers[0].k;
     if (k <= 0) { throw std::invalid_argument("plan_activation_packet: consumer K must be > 0"); }
-    bool wants_nvfp4_a4   = false;
-    bool wants_fp8_row_a8 = false;
+
+    enum class QuantKind : std::uint8_t { None, Nvfp4A4, Fp8RowA8, Mxfp8A8, Fp8BlockA8 };
+    bool wants_nvfp4_a4     = false;
+    bool wants_fp8_row_a8   = false;
     bool wants_mxfp8_a8     = false;
     bool wants_fp8_block_a8 = false;
-    float nvfp4_act_scale = 1.0F;
+    float nvfp4_act_scale   = 1.0F;
+    bool all_same_quant     = true;
+    QuantKind first_quant   = QuantKind::None;
+    bool first_quant_set    = false;
+
     for (const auto& c : consumers) {
         if (c.k != k) {
             throw std::invalid_argument("plan_activation_packet: all consumers must share K");
         }
+        if (c.n < 0) {
+            throw std::invalid_argument("plan_activation_packet: consumer N must be >= 0");
+        }
         (void)pool_for_qtype(cfg, c.weight_qtype, c.weight_layout);
+        QuantKind qk = QuantKind::None;
         if ((c.weight_qtype == QType::NVFP4 || c.weight_qtype == QType::NVFP4_MUL) &&
             c.policy == ActivationPolicy::AllowA4 && (k % 64) == 0 && c.activation_scale > 0.0F) {
-            wants_nvfp4_a4  = true;
-            nvfp4_act_scale = c.activation_scale;
+            wants_nvfp4_a4 = true;
+            if (!first_quant_set) {
+                nvfp4_act_scale = c.activation_scale;
+            } else if (nvfp4_act_scale != c.activation_scale) {
+                all_same_quant = false;
+            }
+            qk = QuantKind::Nvfp4A4;
         } else if (c.weight_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
                    (c.policy == ActivationPolicy::AllowA8 || c.policy == ActivationPolicy::AllowA4) &&
                    (k % 32) == 0) {
             wants_fp8_row_a8 = true;
+            qk               = QuantKind::Fp8RowA8;
         } else if (c.weight_qtype == QType::MXFP8 &&
                    (c.policy == ActivationPolicy::AllowA8 || c.policy == ActivationPolicy::AllowA4) &&
                    (k % 32) == 0) {
             wants_mxfp8_a8 = true;
+            qk             = QuantKind::Mxfp8A8;
         } else if (c.weight_qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
                    (c.policy == ActivationPolicy::AllowA8 || c.policy == ActivationPolicy::AllowA4) &&
                    (k % 128) == 0) {
             wants_fp8_block_a8 = true;
+            qk                 = QuantKind::Fp8BlockA8;
+        }
+        if (!first_quant_set) {
+            first_quant     = qk;
+            first_quant_set = true;
+        } else if (qk != first_quant) {
+            all_same_quant = false;
         }
     }
 
+    auto can_omit_bf16 = [&](QuantKind qk) -> bool {
+        if (opts.require_bf16 || !all_same_quant || qk == QuantKind::None) { return false; }
+        const std::int32_t probes[] = {min_tokens, max_tokens, 16, 32, 64, 128, 129, 256, 257};
+        for (const auto& c : consumers) {
+            if (c.n <= 0) { return false; } // Unknown N cannot guarantee align_m or A4/A8 selection
+            const auto pool = pool_for_qtype(cfg, c.weight_qtype, c.weight_layout);
+            const auto eff_pol =
+                effective_policy_for_weight(c.weight_qtype, c.policy, c.activation_scale);
+            for (const std::int32_t t : probes) {
+                if (t < min_tokens || t > max_tokens) { continue; }
+                const auto dec = resolve_route(cfg, LinearOpKind::Linear, c.weight_qtype,
+                                               c.weight_layout, c.n, t, k, eff_pol, true, true);
+                const auto& d  = pool[dec.kernel_index];
+                if (qk == QuantKind::Nvfp4A4) {
+                    if (d.act_path != common::ActivationPath::A4) { return false; }
+                    nvfp4::Nvfp4ScaleLayout pkt_layout = nvfp4::Nvfp4ScaleLayout::RowMajor;
+                    if ((k % 256) == 0) {
+                        if (t > 256) pkt_layout = nvfp4::Nvfp4ScaleLayout::Tiled256;
+                        else if (t > 128) pkt_layout = nvfp4::Nvfp4ScaleLayout::Tiled128;
+                    }
+                    if (nvfp4::nvfp4_required_scale_layout(d.id) != pkt_layout) { return false; }
+                } else {
+                    if (d.act_path != common::ActivationPath::A8) { return false; }
+                }
+            }
+        }
+        return true;
+    };
+
     ActivationPacketPlan plan{};
-    plan.aliases_bf16 = allow_alias_bf16;
-    const std::size_t bf16_bytes =
-        allow_alias_bf16
+    plan.aliases_bf16 = opts.allow_alias_bf16;
+    const std::size_t raw_bf16_bytes =
+        opts.allow_alias_bf16
             ? 0ULL
-            : common::align_up<256>(static_cast<std::size_t>(k) * static_cast<std::size_t>(max_tokens) * 2ULL);
+            : common::align_up<256>(static_cast<std::size_t>(k) *
+                                    static_cast<std::size_t>(max_tokens) * 2ULL);
 
     if (wants_nvfp4_a4) {
-        // Reserve worst-case A4 packet storage across [min_tokens, max_tokens] (Tiled256 >= Tiled128 >= RowMajor)
+        plan.requires_bf16 = !can_omit_bf16(QuantKind::Nvfp4A4);
         const auto worst_layout =
             (k % 256 == 0) ? nvfp4::Nvfp4ScaleLayout::Tiled256 : nvfp4::Nvfp4ScaleLayout::RowMajor;
         const std::size_t a4_bytes = nvfp4::nvfp4_a4_packet_bytes(max_tokens, k, worst_layout);
-        plan.packet_bytes          = a4_bytes + bf16_bytes;
+        plan.packet_bytes          = a4_bytes + (plan.requires_bf16 ? raw_bf16_bytes : 0ULL);
         plan.opaque_encoding_tag   = encode_packet_tag(kPktTagNvfp4RowMajor, nvfp4_act_scale);
         return plan;
     }
     if (wants_fp8_row_a8) {
-        plan.packet_bytes        = fp8_row::fp8_a8_packet_bytes(max_tokens, k) + bf16_bytes;
+        plan.requires_bf16       = !can_omit_bf16(QuantKind::Fp8RowA8);
+        plan.packet_bytes        = fp8_row::fp8_a8_packet_bytes(max_tokens, k) +
+                                   (plan.requires_bf16 ? raw_bf16_bytes : 0ULL);
         plan.opaque_encoding_tag = encode_packet_tag(kPktTagFp8RowA8);
         return plan;
     }
     if (wants_mxfp8_a8) {
-        plan.packet_bytes        = mxfp8::mxfp8_a8_packet_bytes(max_tokens, k) + bf16_bytes;
+        plan.requires_bf16       = !can_omit_bf16(QuantKind::Mxfp8A8);
+        plan.packet_bytes        = mxfp8::mxfp8_a8_packet_bytes(max_tokens, k) +
+                                   (plan.requires_bf16 ? raw_bf16_bytes : 0ULL);
         plan.opaque_encoding_tag = encode_packet_tag(kPktTagMxfp8A8);
         return plan;
     }
     if (wants_fp8_block_a8) {
-        plan.packet_bytes        = fp8_block::fp8_block_a8_packet_bytes(max_tokens, k) + bf16_bytes;
+        plan.requires_bf16       = !can_omit_bf16(QuantKind::Fp8BlockA8);
+        plan.packet_bytes        = fp8_block::fp8_block_a8_packet_bytes(max_tokens, k) +
+                                   (plan.requires_bf16 ? raw_bf16_bytes : 0ULL);
         plan.opaque_encoding_tag = encode_packet_tag(kPktTagFp8BlockA8);
         return plan;
     }
 
-    plan.packet_bytes        = bf16_bytes;
-    plan.opaque_encoding_tag = encode_packet_tag(allow_alias_bf16 ? kPktTagBf16Alias : kPktTagBf16Copy);
+    plan.requires_bf16       = true;
+    plan.packet_bytes        = raw_bf16_bytes;
+    plan.opaque_encoding_tag = encode_packet_tag(opts.allow_alias_bf16 ? kPktTagBf16Alias : kPktTagBf16Copy);
     return plan;
 }
 
@@ -914,7 +1019,7 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         const float scale          = packet_tag_scale(plan.opaque_encoding_tag);
         const std::size_t a4_bytes = nvfp4::nvfp4_a4_packet_bytes(tokens, k, layout);
         const std::size_t bf16_bytes =
-            plan.aliases_bf16 ? 0ULL : static_cast<std::size_t>(k) * tokens * 2ULL;
+            (plan.aliases_bf16 || !plan.requires_bf16) ? 0ULL : static_cast<std::size_t>(k) * tokens * 2ULL;
         if (!out.opaque_storage.data || out.opaque_storage.bytes < a4_bytes + bf16_bytes) {
             throw std::invalid_argument("prepare_activation_packet: insufficient NVFP4 opaque_storage");
         }
@@ -922,7 +1027,9 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         nvfp4::launch_nvfp4_a4_quantize(static_cast<const __nv_bfloat16*>(x.data), tokens, k, scale,
                                         a4_ws, layout, exec.stream(), false);
         out.opaque_encoding_tag = encode_packet_tag(actual_kind, scale);
-        if (plan.aliases_bf16) {
+        if (!plan.requires_bf16) {
+            out.bf16_view = plan.aliases_bf16 ? x : Tensor{};
+        } else if (plan.aliases_bf16) {
             out.bf16_view = x;
         } else {
             auto bf16_span = out.opaque_storage.subspan(a4_bytes, bf16_bytes);
@@ -935,14 +1042,16 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
     if (kind == kPktTagFp8RowA8) {
         const std::size_t a8_bytes   = fp8_row::fp8_a8_packet_bytes(tokens, k);
         const std::size_t bf16_bytes =
-            plan.aliases_bf16 ? 0ULL : static_cast<std::size_t>(k) * tokens * 2ULL;
+            (plan.aliases_bf16 || !plan.requires_bf16) ? 0ULL : static_cast<std::size_t>(k) * tokens * 2ULL;
         if (!out.opaque_storage.data || out.opaque_storage.bytes < a8_bytes + bf16_bytes) {
             throw std::invalid_argument("prepare_activation_packet: insufficient FP8_ROW opaque_storage");
         }
         const auto a8_ws = fp8_row::bind_fp8_a8_packet_storage(out.opaque_storage, tokens, k);
         fp8_row::launch_fp8_a8_quantize(static_cast<const __nv_bfloat16*>(x.data), tokens, k, a8_ws,
                                         exec.stream());
-        if (plan.aliases_bf16) {
+        if (!plan.requires_bf16) {
+            out.bf16_view = plan.aliases_bf16 ? x : Tensor{};
+        } else if (plan.aliases_bf16) {
             out.bf16_view = x;
         } else {
             auto bf16_span = out.opaque_storage.subspan(a8_bytes, bf16_bytes);
@@ -955,14 +1064,16 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
     if (kind == kPktTagMxfp8A8) {
         const std::size_t a8_bytes   = mxfp8::mxfp8_a8_packet_bytes(tokens, k);
         const std::size_t bf16_bytes =
-            plan.aliases_bf16 ? 0ULL : static_cast<std::size_t>(k) * tokens * 2ULL;
+            (plan.aliases_bf16 || !plan.requires_bf16) ? 0ULL : static_cast<std::size_t>(k) * tokens * 2ULL;
         if (!out.opaque_storage.data || out.opaque_storage.bytes < a8_bytes + bf16_bytes) {
             throw std::invalid_argument("prepare_activation_packet: insufficient MXFP8 opaque_storage");
         }
         const auto a8_ws = mxfp8::bind_mxfp8_a8_packet_storage(out.opaque_storage, tokens, k);
         mxfp8::launch_mxfp8_a8_quantize_bf16(static_cast<const __nv_bfloat16*>(x.data), k, tokens,
                                              a8_ws, exec.stream());
-        if (plan.aliases_bf16) {
+        if (!plan.requires_bf16) {
+            out.bf16_view = plan.aliases_bf16 ? x : Tensor{};
+        } else if (plan.aliases_bf16) {
             out.bf16_view = x;
         } else {
             auto bf16_span = out.opaque_storage.subspan(a8_bytes, bf16_bytes);
@@ -975,14 +1086,16 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
     if (kind == kPktTagFp8BlockA8) {
         const std::size_t a8_bytes   = fp8_block::fp8_block_a8_packet_bytes(tokens, k);
         const std::size_t bf16_bytes =
-            plan.aliases_bf16 ? 0ULL : static_cast<std::size_t>(k) * tokens * 2ULL;
+            (plan.aliases_bf16 || !plan.requires_bf16) ? 0ULL : static_cast<std::size_t>(k) * tokens * 2ULL;
         if (!out.opaque_storage.data || out.opaque_storage.bytes < a8_bytes + bf16_bytes) {
             throw std::invalid_argument("prepare_activation_packet: insufficient FP8_BLOCK opaque_storage");
         }
         const auto a8_ws = fp8_block::bind_fp8_block_a8_packet_storage(out.opaque_storage, tokens, k);
         fp8_block::launch_fp8_block_a8_quantize(static_cast<const __nv_bfloat16*>(x.data), tokens, k,
                                                 a8_ws, exec.stream());
-        if (plan.aliases_bf16) {
+        if (!plan.requires_bf16) {
+            out.bf16_view = plan.aliases_bf16 ? x : Tensor{};
+        } else if (plan.aliases_bf16) {
             out.bf16_view = x;
         } else {
             auto bf16_span = out.opaque_storage.subspan(a8_bytes, bf16_bytes);
@@ -1293,10 +1406,6 @@ void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const Activat
     bf16::launch_bf16_candidates_post(static_cast<const __nv_bfloat16*>(logits_tmp.data),
                                       static_cast<std::int64_t*>(out_keys.data), partials, w.n, t,
                                       spec, exec.stream());
-}
-
-std::unique_ptr<artifact::WeightStoragePreparer> sm12x_make_weight_preparer() {
-    return std::make_unique<NoopWeightPreparer>();
 }
 
 std::vector<common::tuning::PoolCandidateInfo>

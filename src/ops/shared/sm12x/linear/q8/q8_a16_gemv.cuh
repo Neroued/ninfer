@@ -1,8 +1,8 @@
 #pragma once
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/reduce.cuh"
-#include "ops/common/numeric/convert.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "ops/shared/cuda/primitives/convert.cuh"
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
 #include "ops/shared/sm12x/linear/q8/q8_schedule.cuh"
 #include "ops/shared/sm12x/linear/q8/q8_operands.cuh"

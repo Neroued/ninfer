@@ -1,9 +1,9 @@
 #pragma once
-#include "ops/common/cuda/pipeline.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/mma.cuh"
-#include "ops/common/quant/fp8.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/sm12x/primitives/mma.cuh"
+#include "ops/shared/cuda/primitives/quant/fp8.cuh"
 
 // Large-T row-scaled E4M3 weight x BF16 activation Tensor Core GEMM.
 //

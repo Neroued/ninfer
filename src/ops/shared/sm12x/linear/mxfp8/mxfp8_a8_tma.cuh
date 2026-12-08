@@ -1,6 +1,6 @@
 #pragma once
-#include "ops/common/cuda/mma.cuh"
-#include "ops/common/cuda/pipeline.cuh"
+#include "ops/shared/sm12x/primitives/mma.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
 
 #include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
 #include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"

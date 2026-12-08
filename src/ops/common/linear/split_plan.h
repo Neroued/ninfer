@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ninfer/ops/linear_split.h"
+#include "ninfer/ops/linear/linear_split.h"
 
 #include <cstdint>
 #include <span>

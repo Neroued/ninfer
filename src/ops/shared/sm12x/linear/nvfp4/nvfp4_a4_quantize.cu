@@ -1,7 +1,7 @@
 #include "ninfer/core/device.h"
 #include "ninfer/core/pdl.cuh"
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/quant/nvfp4.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
 #include "ops/shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
 
 #include <cuda_bf16.h>

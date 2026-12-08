@@ -3,10 +3,10 @@
 // route_tables.h before including this file.
 
 #include "ninfer/ops/activation_packet.h"
-#include "ninfer/ops/linear.h"
-#include "ninfer/ops/linear_candidates.h"
-#include "ninfer/ops/linear_split.h"
-#include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_candidates.h"
+#include "ninfer/ops/linear/linear_split.h"
+#include "ninfer/ops/linear/linear_swiglu.h"
 #include "ops/shared/sm12x/linear/bf16/bf16_pool.cuh"
 #include "ops/shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
 #include "ops/shared/sm12x/linear/q8/q8_pool.cuh"
@@ -43,9 +43,9 @@ const sm12x::TargetLinearConfig& target_config() noexcept {
 
 ActivationPacketPlan plan_activation_packet(std::span<const ActivationConsumerDesc> consumers,
                                             std::int32_t min_tokens, std::int32_t max_tokens,
-                                            bool allow_alias_bf16) {
+                                            ActivationPacketPlanOptions opts) {
     return sm12x::sm12x_plan_activation_packet(target_config(), consumers, min_tokens, max_tokens,
-                                               allow_alias_bf16);
+                                               opts);
 }
 
 void prepare_activation_packet(const Tensor& x, const ActivationPacketPlan& plan,
@@ -70,10 +70,6 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, ActivationPolicy poli
 void linear(const ActivationPacket& x, const Weight& w, Tensor& out, ActivationPolicy policy,
             WorkspaceArena& workspace, const ExecutionView& exec, LinearEpilogue epilogue) {
     sm12x::sm12x_linear_packet(target_config(), x, w, out, policy, workspace, exec, epilogue);
-}
-
-std::unique_ptr<artifact::WeightStoragePreparer> make_linear_weight_preparer() {
-    return sm12x::sm12x_make_weight_preparer();
 }
 
 std::size_t linear_split_workspace_capacity_bytes(QType qtype, QuantLayout layout,

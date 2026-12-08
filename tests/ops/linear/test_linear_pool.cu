@@ -1,4 +1,5 @@
-#include "linear_test_support.h"
+#include "../common/test_support.h"
+#include "ops/shared/cuda/testing/linear_weight_factory.h"
 #include "ops/common/linear/pool_diagnostics.h"
 
 using namespace ninfer;

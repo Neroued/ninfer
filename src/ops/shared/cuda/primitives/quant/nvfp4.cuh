@@ -1,8 +1,8 @@
 #pragma once
 
 #include "ops/common/quant/nvfp4.h"
-#include "ops/common/numeric/convert.cuh"
-#include "ops/common/quant/fp8.cuh"
+#include "ops/shared/cuda/primitives/convert.cuh"
+#include "ops/shared/cuda/primitives/quant/fp8.cuh"
 
 #include <cuda_fp4.h>
 

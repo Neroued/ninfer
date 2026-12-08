@@ -1,7 +1,7 @@
 #pragma once
-#include "ops/common/cuda/mma.cuh"
-#include "ops/common/cuda/pipeline.cuh"
-#include "ops/common/quant/fp8.cuh"
+#include "ops/shared/sm12x/primitives/mma.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "ops/shared/cuda/primitives/quant/fp8.cuh"
 #include "ops/shared/sm12x/linear/fp8_block/fp8_block_operands.cuh"
 #include "ops/shared/sm12x/linear/fp8_common/native_common.cuh"
 #include "ops/shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"

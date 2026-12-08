@@ -1,4 +1,4 @@
-#include "ops/common/host/launch.h"
+#include "ops/shared/cuda/primitives/launch.h"
 #include "ops/shared/sm12x/linear/nvfp4/nvfp4_a16_gemv.cuh"
 #include "ops/shared/sm12x/linear/nvfp4/nvfp4_a16_sliced_k_mma.cuh"
 

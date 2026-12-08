@@ -1,9 +1,9 @@
 #pragma once
-#include "ops/common/numeric/convert.cuh"
-#include "ops/common/cuda/pipeline.cuh"
+#include "ops/shared/cuda/primitives/convert.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/mma.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/sm12x/primitives/mma.cuh"
 
 // Q8G32 RowSplit K-split MMA contraction.
 //

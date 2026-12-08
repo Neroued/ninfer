@@ -1,5 +1,5 @@
 #include "ninfer/core/pdl.cuh"
-#include "ops/common/host/launch.h"
+#include "ops/shared/cuda/primitives/launch.h"
 #include "ops/shared/sm12x/linear/nvfp4/nvfp4_a4_mma.cuh"
 
 namespace ninfer::ops::sm12x::nvfp4 {

@@ -1,10 +1,10 @@
 #pragma once
-#include "ops/common/cuda/pipeline.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/reduce.cuh"
-#include "ops/common/numeric/convert.cuh"
-#include "ops/common/quant/integer.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "ops/shared/cuda/primitives/convert.cuh"
+#include "ops/shared/cuda/primitives/quant/integer.cuh"
 
 #include "ops/shared/sm12x/linear/q6/q6_schedule.cuh"
 

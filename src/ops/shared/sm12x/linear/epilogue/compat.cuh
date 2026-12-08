@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/common/cuda/memory.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
 #include "ops/shared/sm12x/linear/epilogue/output.cuh"
 

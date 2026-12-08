@@ -1,5 +1,6 @@
 #pragma once
 #include "ops/common/cuda/pipeline.cuh"
+#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
 
 #include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/mma.cuh"
@@ -30,7 +31,7 @@ void q5_a16_mma_kernel(
     std::int32_t rows,
     std::int32_t k,
     std::int32_t cols,
-    std::int32_t padded_k, std::int32_t token_begin) {
+    std::int32_t padded_k, std::int32_t token_begin, RuntimeTileSchedule sched) {
     // clang-format on
     constexpr bool kFull = Full;
     constexpr int BM     = Schedule::kBlockRows;
@@ -63,8 +64,11 @@ void q5_a16_mma_kernel(
     const int mma_row        = lane >> 2;
     const int mma_col        = lane & 3;
 
-    const int row0 = static_cast<int>(blockIdx.x) * BM;
-    const int col0 = static_cast<int>(blockIdx.y) * BN;
+    std::int32_t tile_m = 0;
+    std::int32_t tile_n = 0;
+    decode_raster_coords(sched, static_cast<std::int32_t>(blockIdx.x), tile_m, tile_n);
+    const int row0 = tile_m * BM;
+    const int col0 = tile_n * BN;
 
     float accum[MT][NT][4];
 #pragma unroll
@@ -361,7 +365,7 @@ void q5_a16_mma_kernel(
     } else {
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
-            const int row0 = static_cast<int>(blockIdx.x) * BM + warp_row * WM + mi * 16 + mma_row;
+            const int out_row0 = row0 + warp_row * WM + mi * 16 + mma_row;
 #pragma unroll
             for (int ni = 0; ni < NT; ++ni) {
                 const int token0 = col0 + warp_col * WN + ni * 8 + 2 * mma_col;
@@ -371,10 +375,10 @@ void q5_a16_mma_kernel(
                         output.store(row, global_token, epilogue.apply(row, global_token, value));
                     }
                 };
-                store(row0, token0, accum[mi][ni][0]);
-                store(row0, token0 + 1, accum[mi][ni][1]);
-                store(row0 + 8, token0, accum[mi][ni][2]);
-                store(row0 + 8, token0 + 1, accum[mi][ni][3]);
+                store(out_row0, token0, accum[mi][ni][0]);
+                store(out_row0, token0 + 1, accum[mi][ni][1]);
+                store(out_row0 + 8, token0, accum[mi][ni][2]);
+                store(out_row0 + 8, token0 + 1, accum[mi][ni][3]);
             }
         }
     }

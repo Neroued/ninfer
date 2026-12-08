@@ -637,7 +637,9 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
     constexpr int kMmaN   = Spec.mma_n();
     constexpr int kKSteps = BK / 16;
     static_assert(Spec.producer_warps() == 0);
-    static_assert(bf16_tma_total_smem_bytes<Spec>() <= 99 * 1024);
+    constexpr bool kUseDirectWarpStore =
+        std::is_same_v<Output, ContiguousBf16Output> && !PredicatedRows;
+    static_assert(bf16_tma_total_smem_bytes<Spec, kUseDirectWarpStore>() <= 99 * 1024);
 
     const TileWork tw = decode_tile_work(sched, static_cast<int>(blockIdx.x));
     if (!tw.valid) { return; }
@@ -662,7 +664,8 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
     extern __shared__ __align__(128) unsigned char storage[];
     auto* a_smem  = reinterpret_cast<__nv_bfloat16*>(storage);
     auto* b_smem  = a_smem + 2 * BM * BK;
-    auto* a_ready = reinterpret_cast<std::uint64_t*>(storage + bf16_tma_scratch_bytes<Spec>());
+    auto* a_ready = reinterpret_cast<std::uint64_t*>(
+        storage + bf16_tma_scratch_bytes<Spec, kUseDirectWarpStore>());
     auto* b_ready = a_ready + 2;
 
     if (threadIdx.x == 0) {
@@ -810,7 +813,7 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
     const bool pred_k    = (k % BK) != 0;
     const bool full_toks = (n % Spec.tile.n) == 0;
     const bool shift_tail =
-        (!full_toks) && (n > Spec.tile.n) && (sched.split_k_mode == common::SplitKMode::None);
+        (!full_toks) && (n > Spec.tile.n) && (sched.split_k_mode != common::SplitKMode::TailWave);
 
     const unsigned grid_x =
         (Spec.archetype == common::KernelArchetype::PersistentTmaMma &&
@@ -826,7 +829,8 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
             make_bf16_tma_map<BK, PK>(x, n, k, Spec.tile.n),
         };
         if constexpr (Spec.tma_pipe == TmaPipeMode::RegisterB) {
-            constexpr int kSmem = bf16_tma_total_smem_bytes<Spec, false>();
+            constexpr bool kDirect = std::is_same_v<Output, ContiguousBf16Output> && !PR;
+            constexpr int kSmem    = bf16_tma_total_smem_bytes<Spec, kDirect>();
             constexpr auto kernel =
                 bf16_tma_regb_kernel<Spec, FT, PR, PK, ST, Output, Epilogue>;
             common::prepare_shared<kSmem, kernel, true>();

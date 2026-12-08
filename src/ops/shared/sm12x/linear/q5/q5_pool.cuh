@@ -42,6 +42,12 @@ enum Q5KernelId : std::uint32_t {
     kQ5Mma_32x128_K64     = 8043,
     kQ5Mma_64x96_K128     = 8044,
     kQ5Mma_64x128_K64     = 8045,
+    kQ5TmaPref_32x48_K128     = 8061U,
+    kQ5TmaPref_32x64_K64      = 8062U,
+    kQ5TmaPref_64x96_K128     = 8063U,
+    kQ5TmaPref_64x128_K64     = 8064U,
+    kQ5TmaPref_128x96_K64     = 8065U,
+    kQ5TmaPref_64x256_K64_R16 = 8066U,
 };
 
 struct Q5LaunchArgs {
@@ -60,11 +66,13 @@ struct Q5LaunchArgs {
     std::int32_t padded_k         = 0;
     std::int32_t tokens           = 0;
     cudaStream_t stream           = nullptr;
+    common::RasterPlan raster{};
 };
 
 bool dispatch_q5_small(std::uint32_t id, const Q5LaunchArgs& a);
 bool dispatch_q5_sliced(std::uint32_t id, const Q5LaunchArgs& a);
 bool dispatch_q5_mma(std::uint32_t id, const Q5LaunchArgs& a);
+bool dispatch_q5_tma(std::uint32_t id, const Q5LaunchArgs& a);
 
 [[nodiscard]] std::span<const common::KernelDescriptor> default_q5_descriptors() noexcept;
 

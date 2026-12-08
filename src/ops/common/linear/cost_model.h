@@ -100,6 +100,7 @@ struct KernelDescriptor {
     double fixed_us                = 1.0;
     double occ_overlap_alpha       = 0.55;
     bool internal_tail_split_k     = false;
+    std::int32_t fixed_split_k     = 1;
 };
 
 struct ProblemDesc {
@@ -226,7 +227,13 @@ struct RouteDecision {
     const std::int32_t tiles_n    = div_up(p.n, d.bn);
     const std::int32_t base_tiles = tiles_m * tiles_n;
     const std::int32_t k_tiles    = std::max<std::int32_t>(1, div_up(p.k, d.bk));
-    const std::int32_t occ        = std::max<std::int32_t>(1, d.min_blocks_per_sm);
+    const std::int32_t smem_max_occ =
+        (d.smem_bytes > 0)
+            ? std::max<std::int32_t>(
+                  1, static_cast<std::int32_t>(hw.smem_per_sm_bytes /
+                                               static_cast<std::size_t>(d.smem_bytes)))
+            : 8;
+    const std::int32_t occ        = std::clamp(d.min_blocks_per_sm, 1, smem_max_occ);
     const std::int32_t wave_slots = std::max<std::int32_t>(1, hw.sm_count * occ);
 
     const double bw_elem = qtype_weight_bytes_per_elem(p.qtype);
@@ -357,8 +364,16 @@ struct RouteDecision {
             extra_mem_us;
         const double comp_us = base_comp_us * split_eff * comp_wave_factor;
 
+        double tma_oob_mult = 1.0;
+        if ((d.archetype == KernelArchetype::TmaMma ||
+             d.archetype == KernelArchetype::PersistentTmaMma) &&
+            p.n < d.bn) {
+            const double oob_frac  = static_cast<double>(d.bn - p.n) / static_cast<double>(d.bn);
+            const double oob_coeff = 0.60 * (ax_elem / 2.0);
+            tma_oob_mult           = 1.0 + oob_coeff * oob_frac;
+        }
         const double body_us =
-            std::max(mem_us, comp_us) + 0.15 * std::min(mem_us, comp_us);
+            (std::max(mem_us, comp_us) + 0.15 * std::min(mem_us, comp_us)) * tma_oob_mult;
         const double total_us = body_us + reduce_us + quant_us + d.fixed_us + hw.launch_overhead_us;
 
         if (!best.eligible || total_us < best.est_us) {
@@ -368,6 +383,16 @@ struct RouteDecision {
             best.raster   = raster;
         }
     };
+
+    if (d.fixed_split_k > 1) {
+        if (!p.has_workspace || !p.allow_split_k || k_tiles < d.fixed_split_k) { return best; }
+        SplitKPlan fixed_sk{};
+        fixed_sk.mode   = SplitKMode::Uniform;
+        fixed_sk.splits = d.fixed_split_k;
+        score_variant(fixed_sk);
+        best.split_k = SplitKPlan{}; // Fixed-split-K kernel manages its own partitions internally.
+        return best;
+    }
 
     score_variant(SplitKPlan{});
 

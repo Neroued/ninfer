@@ -515,7 +515,8 @@ void launch_q4_kernel_by_id(const common::KernelDescriptor& desc, const __nv_bfl
     if (!ok) { throw std::logic_error("Q4 dispatch: unknown kernel id " + std::to_string(desc.id)); }
 }
 
-void launch_q5_kernel_by_id(const common::KernelDescriptor& desc, const __nv_bfloat16* x_bf16,
+void launch_q5_kernel_by_id(const common::KernelDescriptor& desc, const common::RasterPlan& rast,
+                            const __nv_bfloat16* x_bf16,
                             const Weight& w, __nv_bfloat16* out, bool is_split,
                             const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
                             const __nv_bfloat16* residual, std::int32_t residual_ld,
@@ -536,14 +537,17 @@ void launch_q5_kernel_by_id(const common::KernelDescriptor& desc, const __nv_bfl
         .padded_k    = w.padded_shape[1],
         .tokens      = n,
         .stream      = exec.stream(),
+        .raster      = rast,
     };
     const bool ok = q5::dispatch_q5_small(desc.id, args) ||
                     q5::dispatch_q5_sliced(desc.id, args) ||
-                    q5::dispatch_q5_mma(desc.id, args);
+                    q5::dispatch_q5_mma(desc.id, args) ||
+                    q5::dispatch_q5_tma(desc.id, args);
     if (!ok) { throw std::logic_error("Q5 dispatch: unknown kernel id " + std::to_string(desc.id)); }
 }
 
-void launch_q6_kernel_by_id(const common::KernelDescriptor& desc, const __nv_bfloat16* x_bf16,
+void launch_q6_kernel_by_id(const common::KernelDescriptor& desc, const common::RasterPlan& rast,
+                            const __nv_bfloat16* x_bf16,
                             const Weight& w, __nv_bfloat16* out, bool is_split,
                             const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
                             const __nv_bfloat16* residual, std::int32_t residual_ld,
@@ -564,10 +568,12 @@ void launch_q6_kernel_by_id(const common::KernelDescriptor& desc, const __nv_bfl
         .padded_k    = w.padded_shape[1],
         .tokens      = n,
         .stream      = exec.stream(),
+        .raster      = rast,
     };
     const bool ok = q6::dispatch_q6_small(desc.id, args) ||
                     q6::dispatch_q6_sliced(desc.id, args) ||
-                    q6::dispatch_q6_mma(desc.id, args);
+                    q6::dispatch_q6_mma(desc.id, args) ||
+                    q6::dispatch_q6_tma(desc.id, args);
     if (!ok) { throw std::logic_error("Q6 dispatch: unknown kernel id " + std::to_string(desc.id)); }
 }
 
@@ -616,12 +622,12 @@ void launch_engine_kernel(const TargetLinearConfig& cfg, const common::KernelDes
         return;
     }
     if (w.qtype == QType::Q5_G64_FP16) {
-        launch_q5_kernel_by_id(desc, x_bf16, w, out, is_split, split_plan, bias, residual,
+        launch_q5_kernel_by_id(desc, rast, x_bf16, w, out, is_split, split_plan, bias, residual,
                                residual_ld, n, exec);
         return;
     }
     if (w.qtype == QType::Q6_G64_FP16) {
-        launch_q6_kernel_by_id(desc, x_bf16, w, out, is_split, split_plan, bias, residual,
+        launch_q6_kernel_by_id(desc, rast, x_bf16, w, out, is_split, split_plan, bias, residual,
                                residual_ld, n, exec);
         return;
     }

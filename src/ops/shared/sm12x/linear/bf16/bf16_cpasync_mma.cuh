@@ -115,10 +115,12 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpa
                 if (valid == 16 && (reinterpret_cast<std::uintptr_t>(x + static_cast<std::int64_t>(gt) * k + kk) & 15U) == 0U) {
                     common::cp_async<16, Spec.act_cache>(
                         dst, x + static_cast<std::int64_t>(gt) * k + kk);
+                } else if (!ok_t) {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0U, 0U, 0U, 0U);
                 } else {
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        dst[i] = (ok_t && kk + i < k)
+                        dst[i] = (kk + i < k)
                                      ? x[static_cast<std::int64_t>(gt) * k + kk + i]
                                      : __float2bfloat16_rn(0.0F);
                     }

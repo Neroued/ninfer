@@ -17,6 +17,14 @@ enum Q6KernelId : std::uint32_t {
     // GEMV & SIMT (T=1..4)
     kQ6Gemv_R4_W2_G16 = 9001,
     kQ6Simt_R8_T4     = 9002,
+    // Direct zero-SMEM register-reusing SIMT (T=1..8)
+    kQ6Direct_R1_T1_W4 = 9003,
+    kQ6Direct_R2_T1_W4 = 9004,
+    kQ6Direct_R2_T2_W4 = 9005,
+    kQ6Direct_R4_T2_W4 = 9006,
+    kQ6Direct_R4_T4_W4 = 9007,
+    kQ6Direct_R4_T8_W4 = 9008,
+    kQ6Direct_R4_T1_W4 = 9009,
     // Sliced-K MMA (T=2..64)
     kQ6Sliced_16x8_W4     = 9021,
     kQ6Sliced_16x24_W4    = 9022,

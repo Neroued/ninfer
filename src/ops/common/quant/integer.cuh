@@ -17,18 +17,25 @@ struct Q4RowSplitStorage {
 
 struct Q4SimtDecodeAtom {
     __device__ static __forceinline__ void
-    decode_eight(std::uint32_t packed, std::uint16_t scale_bits, float (&weights)[8]) {
+    decode_eight_unscaled(std::uint32_t packed, float (&weights)[8]) {
         const std::uint32_t word = packed ^ 0x88888888u;
-        const float scale        = __half2float(__ushort_as_half(scale_bits));
         const __half2 bias       = __half2half2(__ushort_as_half(0x6408)); // 1032.0
 #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
             const std::uint32_t bits = ((word >> (4 * pair)) & 0x000f000fu) | 0x64006400u;
             const __half2 decoded    = __hsub2(half2_from_bits(bits), bias);
             const float2 values      = __half22float2(decoded);
-            weights[pair]            = values.x * scale;
-            weights[pair + 4]        = values.y * scale;
+            weights[pair]            = values.x;
+            weights[pair + 4]        = values.y;
         }
+    }
+
+    __device__ static __forceinline__ void
+    decode_eight(std::uint32_t packed, std::uint16_t scale_bits, float (&weights)[8]) {
+        const float scale = __half2float(__ushort_as_half(scale_bits));
+        decode_eight_unscaled(packed, weights);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { weights[i] *= scale; }
     }
 
     __device__ static __forceinline__ void
@@ -139,12 +146,10 @@ struct Q5SimtDecodeAtom {
         decode_eight(packed, high_bits, scale_bits, weights);
     }
 
-    __device__ static __forceinline__ void decode_eight(std::uint32_t packed,
-                                                        std::uint8_t high_bits,
-                                                        std::uint16_t scale_bits,
-                                                        float (&weights)[8]) {
+    __device__ static __forceinline__ void decode_eight_unscaled(std::uint32_t packed,
+                                                                 std::uint8_t high_bits,
+                                                                 float (&weights)[8]) {
         const std::uint32_t high = static_cast<std::uint32_t>(high_bits) ^ 0xffu;
-        const float scale        = __half2float(__ushort_as_half(scale_bits));
         const __half2 bias       = __half2half2(__ushort_as_half(0x6410)); // 1040.0
 #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
@@ -152,9 +157,19 @@ struct Q5SimtDecodeAtom {
             bits |= (((high >> pair) & 1u) << 4) | (((high >> (pair + 4)) & 1u) << 20);
             const __half2 decoded = __hsub2(half2_from_bits(bits), bias);
             const float2 values   = __half22float2(decoded);
-            weights[pair]         = values.x * scale;
-            weights[pair + 4]     = values.y * scale;
+            weights[pair]         = values.x;
+            weights[pair + 4]     = values.y;
         }
+    }
+
+    __device__ static __forceinline__ void decode_eight(std::uint32_t packed,
+                                                        std::uint8_t high_bits,
+                                                        std::uint16_t scale_bits,
+                                                        float (&weights)[8]) {
+        const float scale = __half2float(__ushort_as_half(scale_bits));
+        decode_eight_unscaled(packed, high_bits, weights);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { weights[i] *= scale; }
     }
 };
 
@@ -241,12 +256,10 @@ struct Q6SimtDecodeAtom {
         decode_eight(packed, high_bits, scale_bits, weights);
     }
 
-    __device__ static __forceinline__ void decode_eight(std::uint32_t packed,
-                                                        std::uint16_t high_bits,
-                                                        std::uint16_t scale_bits,
-                                                        float (&weights)[8]) {
+    __device__ static __forceinline__ void decode_eight_unscaled(std::uint32_t packed,
+                                                                 std::uint16_t high_bits,
+                                                                 float (&weights)[8]) {
         const std::uint32_t high = static_cast<std::uint32_t>(high_bits) ^ 0xaaaau;
-        const float scale        = __half2float(__ushort_as_half(scale_bits));
         const __half2 bias       = __half2half2(__ushort_as_half(0x6420)); // 1056.0
 #pragma unroll
         for (int pair = 0; pair < 4; ++pair) {
@@ -254,9 +267,19 @@ struct Q6SimtDecodeAtom {
             bits |= (((high >> (2 * pair)) & 3u) << 4) | (((high >> (2 * pair + 8)) & 3u) << 20);
             const __half2 decoded = __hsub2(half2_from_bits(bits), bias);
             const float2 values   = __half22float2(decoded);
-            weights[pair]         = values.x * scale;
-            weights[pair + 4]     = values.y * scale;
+            weights[pair]         = values.x;
+            weights[pair + 4]     = values.y;
         }
+    }
+
+    __device__ static __forceinline__ void decode_eight(std::uint32_t packed,
+                                                        std::uint16_t high_bits,
+                                                        std::uint16_t scale_bits,
+                                                        float (&weights)[8]) {
+        const float scale = __half2float(__ushort_as_half(scale_bits));
+        decode_eight_unscaled(packed, high_bits, weights);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { weights[i] *= scale; }
     }
 };
 

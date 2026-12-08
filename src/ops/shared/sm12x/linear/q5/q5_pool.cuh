@@ -24,6 +24,11 @@ enum Q5KernelId : std::uint32_t {
     kQ5Direct_R1_T4_W2   = 8007,
     kQ5Direct_R2_T4_W2   = 8008,
     kQ5Direct_R2_T4_W4   = 8009,
+    kQ5Direct_R2_T1_W4   = 8010,
+    kQ5Direct_R4_T2_W4   = 8011,
+    kQ5Direct_R4_T4_W4   = 8012,
+    kQ5Direct_R4_T8_W4   = 8013,
+    kQ5Direct_R4_T1_W4   = 8014,
     // Sliced-K MMA (T=2..64)
     kQ5Sliced_16x8_W4     = 8021,
     kQ5Sliced_16x16_W2    = 8022,

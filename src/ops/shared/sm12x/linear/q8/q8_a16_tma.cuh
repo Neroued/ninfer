@@ -18,6 +18,39 @@
 
 namespace ninfer::ops::sm12x::q8 {
 
+struct Q8SplitKNullTag {};
+
+__device__ __forceinline__ void q8_dynamic_raster(int raster_order, int group_size,
+                                                  int& bx, int& by) {
+    const int row_tiles   = static_cast<int>(gridDim.x);
+    const int token_tiles = static_cast<int>(gridDim.y);
+    const int linear      = static_cast<int>(blockIdx.y) * row_tiles + static_cast<int>(blockIdx.x);
+    if (raster_order == 0) {
+        by = linear / row_tiles;
+        bx = linear - by * row_tiles;
+    } else if (raster_order == 1 || group_size <= 1) {
+        bx = linear / token_tiles;
+        by = linear - bx * token_tiles;
+    } else if (raster_order == 2) {
+        const int span   = group_size * token_tiles;
+        const int group  = linear / span;
+        const int first  = group * group_size;
+        const int active = min(group_size, row_tiles - first);
+        const int within = linear - group * span;
+        by               = within / active;
+        bx               = first + (within - by * active);
+    } else {
+        const int span   = group_size * row_tiles;
+        const int group  = linear / span;
+        const int first  = group * group_size;
+        const int active = min(group_size, token_tiles - first);
+        const int within = linear - group * span;
+        bx               = within / active;
+        by               = first + (within - bx * active);
+    }
+}
+
+
 // Q8-G32 and FP16 scales keep their stored representation. Two TMA stages hold
 // raw codes and BF16 activations. Consume the current activation tile into
 // registers before reusing its shared buffer: this gives both inputs two stages
@@ -178,7 +211,8 @@ __device__ __forceinline__ int q8_tma_activation_col(int row, int column) {
 template <class Cfg, bool Full, class Output, class Epilogue, class RowPolicy>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tma_mma_kernel(
     Q8LinearOperands operands, const __grid_constant__ Q8A16TmaDescriptors maps, Output output,
-    Epilogue epilogue, int token_begin, int token_count) {
+    Epilogue epilogue, int token_begin, int token_count,
+    int raster_order = -1, int group_size = 1) {
     const auto* __restrict__ scales = operands.scales;
     const int m = operands.rows, k = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k,
               n                     = token_begin + token_count;
@@ -210,7 +244,9 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
     const int lid  = lane & 3;
 
     int bx = blockIdx.x, by = blockIdx.y;
-    if constexpr (Cfg::kRasterRows > 0) {
+    if (raster_order >= 0) {
+        q8_dynamic_raster(raster_order, group_size, bx, by);
+    } else if constexpr (Cfg::kRasterRows > 0) {
         const int linear = int(blockIdx.y) * int(gridDim.x) + int(blockIdx.x);
         const int span   = Cfg::kRasterRows * int(gridDim.y);
         const int group  = linear / span;
@@ -463,7 +499,8 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
 template <class Schedule, class RowPolicy = Q8MmaIdentityRows<Schedule>, class Output,
           class Epilogue>
 void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
-                           cudaStream_t stream, int output_tokens = 0) {
+                           cudaStream_t stream, int output_tokens = 0,
+                           int raster_order = -1, int group_size = 1) {
     validate_q8_operands(operands);
     const int tokens = output_tokens ? output_tokens : operands.tokens;
     if (tokens <= 0 || tokens > operands.tokens)
@@ -499,7 +536,8 @@ void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epil
             static_assert(bytes >= sizeof(Q8A16TmaStorage<Schedule>) && bytes <= 99 * 1024);
             (void)common::prepare_shared<bytes, kernel>();
             kernel<<<grid, Schedule::kThreads, bytes, stream>>>(operands, maps, output, epilogue,
-                                                                offset, count);
+                                                                offset, count, raster_order,
+                                                                group_size);
             CUDA_CHECK(cudaGetLastError());
         };
         if (operands.rows % Schedule::kBlockRows == 0 && count % Schedule::kBlockTokens == 0)

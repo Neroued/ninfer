@@ -2,6 +2,7 @@
 
 #include "ops/common/linear/cost_model.h"
 #include "ops/common/linear/split_plan.h"
+#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -84,6 +85,9 @@ struct Q8LaunchArgs {
     std::int32_t padded_k         = 0;
     std::int32_t tokens           = 0;
     cudaStream_t stream           = nullptr;
+    common::RasterPlan raster{};
+    float* split_partials         = nullptr;
+    RuntimeTileSchedule sched{};
 };
 
 bool dispatch_q8_small(std::uint32_t id, const Q8LaunchArgs& a);

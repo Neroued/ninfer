@@ -21,6 +21,35 @@ __device__ __forceinline__ float2 fp8_apply_row_pair(Epilogue epilogue, int row,
                        epilogue.apply(next_row, token, value.y));
 }
 
+__device__ __forceinline__ void
+fp8_dynamic_tile_coordinates(std::int32_t linear, std::int32_t row_tiles, std::int32_t token_tiles,
+                             std::int32_t raster_order, std::int32_t group_size,
+                             std::int32_t& row_tile, std::int32_t& token_tile) {
+    if (raster_order == 0) {
+        token_tile = linear / row_tiles;
+        row_tile   = linear - token_tile * row_tiles;
+    } else if (raster_order == 1 || group_size <= 1) {
+        row_tile   = linear / token_tiles;
+        token_tile = linear - row_tile * token_tiles;
+    } else if (raster_order == 2) {
+        const std::int32_t group_span  = group_size * token_tiles;
+        const std::int32_t group       = linear / group_span;
+        const std::int32_t first_row   = group * group_size;
+        const std::int32_t active_rows = min(group_size, row_tiles - first_row);
+        const std::int32_t within      = linear - group * group_span;
+        token_tile                     = within / active_rows;
+        row_tile                       = first_row + (within - token_tile * active_rows);
+    } else {
+        const std::int32_t group_span  = group_size * row_tiles;
+        const std::int32_t group       = linear / group_span;
+        const std::int32_t first_tok   = group * group_size;
+        const std::int32_t active_toks = min(group_size, token_tiles - first_tok);
+        const std::int32_t within      = linear - group * group_span;
+        row_tile                       = within / active_toks;
+        token_tile                     = first_tok + (within - row_tile * active_toks);
+    }
+}
+
 template <class Schedule>
 __device__ __forceinline__ void
 fp8_mma_tile_coordinates(std::int32_t linear, std::int32_t row_tiles, std::int32_t token_tiles,

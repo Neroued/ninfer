@@ -66,7 +66,7 @@ __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma_mma_kernel(
     const __grid_constant__ Fp8TmaDescriptors descriptors, Fp8A8Operands operands, Output output,
     Epilogue epilogue, RowPolicy row_policy, int token_offset, int count, Fp8TmaSplitKPlan plan,
-    float* partials) {
+    float* partials, int raster_order = -1, int group_size = 1) {
     constexpr int BT = Schedule::kBlockTokens, BR = Schedule::kBlockRows;
     constexpr int BK = Schedule::kBlockK, S = Schedule::kStages;
     const int k = Schedule::kStaticK ? Schedule::kStaticK : operands.k;
@@ -88,7 +88,11 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
     }
     const int row_tiles = operands.rows / BR, token_tiles = common::div_up(count, BT);
     int row_tile, token_tile;
-    fp8_mma_tile_coordinates<Schedule>(tile, row_tiles, token_tiles, row_tile, token_tile);
+    if (raster_order >= 0)
+        fp8_dynamic_tile_coordinates(tile, row_tiles, token_tiles, raster_order, group_size,
+                                     row_tile, token_tile);
+    else
+        fp8_mma_tile_coordinates<Schedule>(tile, row_tiles, token_tiles, row_tile, token_tile);
     const int row_begin   = row_tile * (BR / (RowPolicy::kPaired ? 2 : 1));
     const int token_begin = token_offset + token_tile * BT;
 
@@ -181,15 +185,21 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
 template <class Schedule, class Output, class Epilogue, class RowPolicy>
 __global__ void fp8_a8_tma_split_k_reduce(Fp8A8Operands p, const float* partials, Output output,
                                           Epilogue epilogue, RowPolicy row_policy,
-                                          Fp8TmaSplitKPlan plan, int token_offset, int count) {
+                                          Fp8TmaSplitKPlan plan, int token_offset, int count,
+                                          int raster_order = -1, int group_size = 1) {
     constexpr int BT = Schedule::kBlockTokens, BR = Schedule::kBlockRows;
     constexpr int stored_rows    = BR / (RowPolicy::kPaired ? 2 : 1);
     constexpr int chunk_elements = BT * stored_rows / Schedule::kReductionBlocks;
     const int tail               = blockIdx.x / Schedule::kReductionBlocks;
     const int chunk              = blockIdx.x % Schedule::kReductionBlocks;
     int row_tile, token_tile;
-    fp8_mma_tile_coordinates<Schedule>(plan.full_tiles + tail, p.rows / BR,
-                                       common::div_up(count, BT), row_tile, token_tile);
+    if (raster_order >= 0)
+        fp8_dynamic_tile_coordinates(plan.full_tiles + tail, p.rows / BR,
+                                     common::div_up(count, BT), raster_order, group_size,
+                                     row_tile, token_tile);
+    else
+        fp8_mma_tile_coordinates<Schedule>(plan.full_tiles + tail, p.rows / BR,
+                                           common::div_up(count, BT), row_tile, token_tile);
     const int first = plan.first_part(tail), parts = plan.parts(tail);
     const int row_begin    = row_tile * stored_rows;
     const auto tile_output = linear_output_tile<stored_rows>(output, row_begin);
@@ -242,7 +252,8 @@ template <class Schedule, class Output, class Epilogue, class RowPolicy = Fp8Ide
 void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue,
                            cudaStream_t stream, float* partials = nullptr,
                            int wave_ctas = Schedule::kSplitWaveCtas,
-                           RowPolicy row_policy = {}) {
+                           RowPolicy row_policy = {}, int raster_order = -1,
+                           int group_size = 1) {
     validate_fp8_operands<Schedule>(p);
     if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK)
         throw std::invalid_argument("FP8 TMA requires complete row/K tiles");
@@ -267,12 +278,14 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
             const int dynamic = common::prepare_shared<bytes, kernel, true>();
             const int grid    = Split ? plan.full_tiles + plan.split_ctas : blocks;
             kernel<<<grid, Schedule::kThreads, dynamic, stream>>>(
-                descriptors, p, output, epilogue, row_policy, offset, count, plan, partials);
+                descriptors, p, output, epilogue, row_policy, offset, count, plan, partials,
+                raster_order, group_size);
             CUDA_CHECK(cudaGetLastError());
             if constexpr (Split) {
                 fp8_a8_tma_split_k_reduce<Schedule>
                     <<<plan.tail_tiles * Schedule::kReductionBlocks, 256, 0, stream>>>(
-                        p, partials, output, epilogue, row_policy, plan, offset, count);
+                        p, partials, output, epilogue, row_policy, plan, offset, count,
+                        raster_order, group_size);
                 CUDA_CHECK(cudaGetLastError());
             }
         };

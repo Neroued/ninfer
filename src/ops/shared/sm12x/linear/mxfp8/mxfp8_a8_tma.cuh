@@ -134,10 +134,13 @@ mxfp8_tma_scale_stage(const Mxfp8ScaledTmaDescriptors& maps, const Rows& rows, i
                             group * 16, rows.weight_row(row_begin, row, row_count), full + slot);
 }
 
-template <class S, bool Full, bool TmaScales, bool SplitK, class Output, class Epilogue, class Rows>
+// SplitMode: 0 = None, 1 = Uniform (NullSplitKTag), 2 = TailWave (full->output, tail->compact partials)
+template <class S, bool Full, bool TmaScales, int SplitMode, class Output, class Epilogue, class Rows>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_kernel(
     const __grid_constant__ Mxfp8TmaDescriptors<TmaScales> maps, Mxfp8A8Operands p, Output output,
-    Epilogue epilogue, Rows rows, float* __restrict__ split_partials) {
+    Epilogue epilogue, Rows rows, float* __restrict__ split_partials,
+    int raster_order = -1, int group_size = 1, int full_tiles = 0, int tail_tiles = 0,
+    int split_ctas = 0) {
     constexpr int BR              = S::kBlockRows;
     constexpr int BT              = S::kBlockTokens;
     constexpr int BK              = S::kBlockK;
@@ -152,8 +155,8 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
     constexpr int Panels          = mxfp8_tma_panel_rows<S, Rows>;
     using Consumer                = Mxfp8TmaConsumerSchedule<S>;
     constexpr int code_bytes      = ST * (BR + BT) * BK;
-    constexpr int barrier_offset  = SplitK ? ((Storage::kStorageBytes + 127) / 128 * 128)
-                                           : mxfp8_tma_scratch_bytes<S, Epilogue, TmaScales>;
+    constexpr int barrier_offset  = (SplitMode == 1) ? ((Storage::kStorageBytes + 127) / 128 * 128)
+                                                     : mxfp8_tma_scratch_bytes<S, Epilogue, TmaScales>;
 
     extern __shared__ __align__(128) unsigned char storage[];
     auto* weights       = storage;
@@ -168,28 +171,78 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
     const int tid       = threadIdx.x;
     const int lane      = tid & 31;
     const bool producer = tid >= S::kConsumerThreads;
+    const int k             = S::kStaticK ? S::kStaticK : p.k;
+    const int total_k_tiles = k / BK;
+    int linear_tile         = static_cast<int>(blockIdx.x);
+    int split_idx           = 0;
+    int partial_slot        = -1;
+    int kt_begin            = 0;
+    int k_tiles             = total_k_tiles;
+    if constexpr (SplitMode == 1) {
+        split_idx        = static_cast<int>(blockIdx.y);
+        const int splits = static_cast<int>(gridDim.y);
+        const int per    = total_k_tiles / splits;
+        const int rem    = total_k_tiles - per * splits;
+        kt_begin         = split_idx * per + (split_idx < rem ? split_idx : rem);
+        k_tiles          = per + (split_idx < rem ? 1 : 0);
+    } else if constexpr (SplitMode == 2) {
+        if (linear_tile >= full_tiles) {
+            partial_slot         = linear_tile - full_tiles;
+            const int base       = split_ctas / tail_tiles;
+            const int extra      = split_ctas - base * tail_tiles;
+            const int pivot      = extra * (base + 1);
+            const int tail_idx   = partial_slot < pivot
+                                       ? (partial_slot / (base + 1))
+                                       : (extra + (partial_slot - pivot) / base);
+            const int parts      = base + (tail_idx < extra ? 1 : 0);
+            const int first_slot = tail_idx * base + (tail_idx < extra ? tail_idx : extra);
+            const int part_idx   = partial_slot - first_slot;
+            linear_tile          = full_tiles + tail_idx;
+            const int per        = total_k_tiles / parts;
+            const int rem        = total_k_tiles - per * parts;
+            kt_begin             = part_idx * per + (part_idx < rem ? part_idx : rem);
+            k_tiles              = per + (part_idx < rem ? 1 : 0);
+        }
+    }
+
     int row_tile, token_tile;
-    native_fp8_tile<S>(blockIdx.x, p.rows, p.tokens, row_tile, token_tile);
+    if (raster_order >= 0) {
+        const int row_tiles   = common::div_up(p.rows, BR);
+        const int token_tiles = common::div_up(p.tokens, BT);
+        const int linear      = linear_tile;
+        if (raster_order == 0) {
+            token_tile = linear / row_tiles;
+            row_tile   = linear - token_tile * row_tiles;
+        } else if (raster_order == 1 || group_size <= 1) {
+            row_tile   = linear / token_tiles;
+            token_tile = linear - row_tile * token_tiles;
+        } else if (raster_order == 2) {
+            const int group_span  = group_size * token_tiles;
+            const int group       = linear / group_span;
+            const int first_row   = group * group_size;
+            const int active_rows = min(group_size, row_tiles - first_row);
+            const int within      = linear - group * group_span;
+            token_tile            = within / active_rows;
+            row_tile              = first_row + (within - token_tile * active_rows);
+        } else {
+            const int group_span  = group_size * row_tiles;
+            const int group       = linear / group_span;
+            const int first_tok   = group * group_size;
+            const int active_toks = min(group_size, token_tiles - first_tok);
+            const int within      = linear - group * group_span;
+            row_tile              = within / active_toks;
+            token_tile            = first_tok + (within - row_tile * active_toks);
+        }
+    } else {
+        native_fp8_tile<S>(linear_tile, p.rows, p.tokens, row_tile, token_tile);
+    }
     const int row_begin   = row_tile * (BR / (Rows::kPaired ? 2 : 1));
     const int token_begin = token_tile * BT;
-    if constexpr (!SplitK) {
+    if constexpr (SplitMode == 0) {
         if constexpr (requires { output.clear_if_empty(0, 0, 0, 0); })
             if (output.clear_if_empty(row_begin, token_begin, min(BR, p.rows - row_begin),
                                       min(BT, p.tokens - token_begin)))
                 return;
-    }
-
-    const int k             = S::kStaticK ? S::kStaticK : p.k;
-    const int total_k_tiles = k / BK;
-    int split_idx           = 0;
-    int kt_begin            = 0;
-    int k_tiles             = total_k_tiles;
-    if constexpr (SplitK) {
-        split_idx        = static_cast<int>(blockIdx.y);
-        const int splits = static_cast<int>(gridDim.y);
-        kt_begin         = (total_k_tiles * split_idx) / splits;
-        const int kt_end = (total_k_tiles * (split_idx + 1)) / splits;
-        k_tiles          = kt_end - kt_begin;
     }
 
     if (tid == 0) {
@@ -429,7 +482,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
     __syncthreads();
     if (producer) return;
 
-    if constexpr (SplitK) {
+    if constexpr (SplitMode == 1) {
         const int warp = tid >> 5;
         const int wr = warp / S::kWarpsTokens, wt = warp % S::kWarpsTokens;
         const std::int64_t split_base =
@@ -453,6 +506,29 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
             }
         }
     } else {
+        if constexpr (SplitMode == 2) {
+            if (partial_slot >= 0) {
+                const int warp  = tid >> 5;
+                const int wr    = warp / S::kWarpsTokens;
+                const int wt    = warp % S::kWarpsTokens;
+                float* dst_tile = split_partials + static_cast<std::int64_t>(partial_slot) *
+                                                       static_cast<std::int64_t>(BT) * BR;
+#pragma unroll
+                for (int mi = 0; mi < S::kMmaRows; ++mi) {
+                    const int rl0 = wr * S::kWarpRows + mi * 16 + (lane >> 2);
+#pragma unroll
+                    for (int ni = 0; ni < S::kMmaTokens; ++ni) {
+                        const int tl0 = wt * S::kWarpTokens + ni * 8 + ((lane & 3) << 1);
+                        const auto& a = accum[mi][ni];
+                        dst_tile[static_cast<std::int64_t>(tl0) * BR + rl0]         = a[0];
+                        dst_tile[static_cast<std::int64_t>(tl0 + 1) * BR + rl0]     = a[1];
+                        dst_tile[static_cast<std::int64_t>(tl0) * BR + rl0 + 8]     = a[2];
+                        dst_tile[static_cast<std::int64_t>(tl0 + 1) * BR + rl0 + 8] = a[3];
+                    }
+                }
+                return;
+            }
+        }
         native_fp8_finish<Consumer, Full>(output, epilogue, storage, accum, row_begin, token_begin,
                                           p.rows, p.tokens);
     }
@@ -490,12 +566,14 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
                 fp8_tma_map(p.x, code_tokens, p.k, S::kBlockTokens, 128),
                 fp8_tma_map(p.codes, p.rows, p.k, panel, 128),
             };
-            constexpr auto kernel = mxfp8_a8_tma_kernel<S, Full, false, true, NullSplitKTag, NullSplitKTag, Rows>;
+            constexpr auto kernel = mxfp8_a8_tma_kernel<S, Full, false, 1, NullSplitKTag, NullSplitKTag, Rows>;
             constexpr int bytes   = Mxfp8TmaStorage<S, false>::kSharedBytes;
             const auto shared     = common::prepare_shared<bytes, kernel, true>();
             const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(effective_splits));
+            const int r_ord = static_cast<int>(sched.raster_order);
+            const int r_grp = std::max<int>(1, sched.group_size);
             kernel<<<grid, S::kThreads, shared, stream>>>(maps, p, NullSplitKTag{}, NullSplitKTag{}, rows,
-                                                          split_partials);
+                                                          split_partials, r_ord, r_grp, 0, 0, 0);
             CUDA_CHECK(cudaGetLastError());
         };
         if (p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0)
@@ -507,6 +585,33 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
         eff_sched.split_k_mode        = common::SplitKMode::Uniform;
         eff_sched.uniform_splits      = effective_splits;
         launch_split_k_reduce(eff_sched, split_partials, p.rows, p.tokens, S::kBlockRows,
+                              S::kBlockTokens, output, epilogue, stream);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    if (split_partials != nullptr && sched.split_k_mode == common::SplitKMode::TailWave &&
+        sched.tail_tiles > 0 && sched.grid_ctas > 0 &&
+        sched.tiles_m == common::div_up(p.rows, S::kBlockRows) &&
+        sched.tiles_n == common::div_up(p.tokens, S::kBlockTokens)) {
+        const int code_tokens =
+            PaddedCodes ? mxfp8_a8_padded_tokens(p.tokens, S::kBlockTokens) : p.tokens;
+        const Fp8TmaDescriptors maps{
+            fp8_tma_map(p.x, code_tokens, p.k, S::kBlockTokens, 128),
+            fp8_tma_map(p.codes, p.rows, p.k, panel, 128),
+        };
+        constexpr auto kernel =
+            mxfp8_a8_tma_kernel<S, false, false, 2, Output, Epilogue, Rows>;
+        constexpr int bytes = mxfp8_tma_scratch_bytes<S, Epilogue, false> +
+                              Mxfp8TmaStorage<S, false>::kBarrierBytes;
+        const auto shared = common::prepare_shared<bytes, kernel, true>();
+        const int r_ord   = static_cast<int>(sched.raster_order);
+        const int r_grp   = std::max<int>(1, sched.group_size);
+        kernel<<<static_cast<unsigned>(sched.grid_ctas), S::kThreads, shared, stream>>>(
+            maps, p, output, epilogue, rows, split_partials, r_ord, r_grp,
+            sched.full_tiles, sched.tail_tiles, sched.split_ctas);
+        CUDA_CHECK(cudaGetLastError());
+        launch_split_k_reduce(sched, split_partials, p.rows, p.tokens, S::kBlockRows,
                               S::kBlockTokens, output, epilogue, stream);
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -529,12 +634,14 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
                     return Fp8TmaDescriptors{xmap, wmap};
             }();
             constexpr auto kernel =
-                mxfp8_a8_tma_kernel<S, Full, TmaScales, false, Output, ActiveEp, Rows>;
+                mxfp8_a8_tma_kernel<S, Full, TmaScales, 0, Output, ActiveEp, Rows>;
             constexpr int bytes = mxfp8_tma_scratch_bytes<S, ActiveEp, TmaScales> +
                                   Mxfp8TmaStorage<S, TmaScales>::kBarrierBytes;
             const auto shared = common::prepare_shared<bytes, kernel, true>();
+            const int r_ord = static_cast<int>(sched.raster_order);
+            const int r_grp = std::max<int>(1, sched.group_size);
             kernel<<<static_cast<unsigned>(blocks), S::kThreads, shared, stream>>>(
-                maps, p, output, active_ep, rows, nullptr);
+                maps, p, output, active_ep, rows, nullptr, r_ord, r_grp, 0, 0, 0);
             CUDA_CHECK(cudaGetLastError());
         };
         const auto selected = [&]<bool TmaScales>(std::bool_constant<TmaScales> ts) {

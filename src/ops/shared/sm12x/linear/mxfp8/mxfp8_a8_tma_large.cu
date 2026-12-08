@@ -2,6 +2,8 @@
 
 namespace ninfer::ops::sm12x::mxfp8 {
 
+bool dispatch_mxfp8_a8_tma_xl(std::uint32_t id, const Mxfp8LaunchArgs& a);
+
 bool dispatch_mxfp8_a8_tma_large(std::uint32_t id, const Mxfp8LaunchArgs& a) {
     auto go = [&]<class S>() {
         if (!a.a8_prequantized) {
@@ -21,18 +23,10 @@ bool dispatch_mxfp8_a8_tma_large(std::uint32_t id, const Mxfp8LaunchArgs& a) {
     case kMxfp8A8Tma_128x192_K128:
         return go.template operator()<Mxfp8A8TmaSchedule<128, 192, 128, 64, 48, 2, 1, 8, true, 1>>();
     case kMxfp8A8Tma_192x128_K128_RG2:
-        return go.template operator()<Mxfp8A8TmaSchedule<192, 128, 128, 48, 64, 2, 1, 2, true, 1>>();
     case kMxfp8A8Tma_192x128_K128_RG8:
-        return go.template operator()<Mxfp8A8TmaSchedule<192, 128, 128, 48, 64, 2, 1, 8, true, 1>>();
     case kMxfp8A8Tma_192x128_K128_RG4:
         return go.template operator()<Mxfp8A8TmaSchedule<192, 128, 128, 48, 64, 2, 1, 4, true, 1>>();
-    case kMxfp8A8Tma_128x128_K128_S3_LDG:
-        return go.template operator()<Mxfp8A8TmaSchedule<128, 128, 128, 64, 32, 3, 1, 4, false, 2, 0, true>>();
-    case kMxfp8A8Tma_256x96_K128_S2_LDG:
-        return go.template operator()<Mxfp8A8TmaSchedule<256, 96, 128, 64, 48, 2, 1, 4, false, 1, 0, true>>();
-    case kMxfp8A8Tma_96x256_K128_S2_LDG:
-        return go.template operator()<Mxfp8A8TmaSchedule<96, 256, 128, 48, 64, 2, 1, 8, false, 1, 0, true>>();
-    default: return false;
+    default: return dispatch_mxfp8_a8_tma_xl(id, a);
     }
 }
 

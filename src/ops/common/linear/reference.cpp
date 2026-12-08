@@ -336,11 +336,11 @@ void reference_linear_candidates_f64(const HostWeightView& w, const std::uint16_
                     if (!host_row_to_global_ids && gid >= domain) { continue; }
                     if (gid == INT_MAX) { continue; }
                     const double sd = scores_f64[static_cast<std::size_t>(t) * w.n + r];
-                    sum_exp += std::exp(sd - max_score);
+                    if (!std::isnan(sd)) { sum_exp += std::exp(sd - max_score); }
                 }
             }
             const double lse = std::isfinite(max_score) ? (max_score + std::log(sum_exp))
-                                                        : -std::numeric_limits<double>::infinity();
+                                                        : max_score;
             dst[1] = std::bit_cast<std::int64_t>(lse);
         } else {
             for (std::size_t i = 0; i < static_cast<std::size_t>(spec.k); ++i) {

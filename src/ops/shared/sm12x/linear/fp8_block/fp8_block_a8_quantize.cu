@@ -1,5 +1,6 @@
 #include "ninfer/core/device.h"
 #include "ops/common/cuda/memory.cuh"
+#include "ops/common/host/launch.h"
 #include "ops/common/numeric/convert.cuh"
 #include "ops/shared/sm12x/linear/fp8_block/fp8_block_pool.cuh"
 
@@ -13,14 +14,14 @@ namespace ninfer::ops::sm12x::fp8_block {
 namespace {
 
 // Single-pass per-(token, K128) dynamic FP8 E4M3FN activation quantizer.
-// 2D grid (div_up(tokens, 16), k_blocks), 256 threads = 16 half-warps per CTA:
+// 2D grid (k_blocks, div_up(tokens, 16)), 256 threads = 16 half-warps per CTA:
 //   - Each half-warp (16 threads) owns 1 token's 128-element K block for the same kb.
 //   - Coalesced 256B uint4 load -> 4-step half-warp __shfl_xor_sync max -> coalesced 128B uint2 store.
-//   - Scales staged in 64B SMEM then written as 16 contiguous FP32s into scales[kb * tokens + token0]
+//   - Scales staged in 64B SMEM then written as 16 contiguous FP32s into scales[kb * total_tokens + token_offset + token0]
 //     (eliminating strided scatter writes and 64-bit div/mod).
 __global__ __launch_bounds__(256, 4) void fp8_block_a8_quantize_kernel(
     const __nv_bfloat16* __restrict__ input, std::uint8_t* __restrict__ codes,
-    float* __restrict__ scales, int tokens, int k) {
+    float* __restrict__ scales, int tokens, int k, int total_tokens, int token_offset) {
     __shared__ float s_scales[16];
     const int sublane    = static_cast<int>(threadIdx.x) & 15;
     const int hw         = static_cast<int>(threadIdx.x) >> 4;
@@ -50,7 +51,7 @@ __global__ __launch_bounds__(256, 4) void fp8_block_a8_quantize_kernel(
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1));
 
     if (active) {
-        const float scale = amax > 0.0F ? amax / 448.0F : 0.0F;
+        const float scale = amax > 0.0F ? fmaxf(amax / 448.0F, 1.0e-30F) : 0.0F;
         const float inv   = scale > 0.0F ? 1.0F / scale : 0.0F;
         const std::uint32_t q0 =
             __nv_cvt_float2_to_fp8x2(make_float2(a.x * inv, a.y * inv), __NV_SATFINITE, __NV_E4M3);
@@ -69,7 +70,7 @@ __global__ __launch_bounds__(256, 4) void fp8_block_a8_quantize_kernel(
     if (threadIdx.x < 16) {
         const int out_tok = token_base + static_cast<int>(threadIdx.x);
         if (out_tok < tokens) {
-            scales[static_cast<std::int64_t>(kb) * tokens + out_tok] = s_scales[threadIdx.x];
+            scales[static_cast<std::int64_t>(kb) * total_tokens + token_offset + out_tok] = s_scales[threadIdx.x];
         }
     }
 }
@@ -81,10 +82,13 @@ void launch_fp8_block_a8_quantize(const __nv_bfloat16* x, std::int32_t tokens, s
     if (!x || !workspace.codes || !workspace.scales || tokens <= 0 || k <= 0 || (k % 128) != 0) {
         throw std::invalid_argument("FP8_BLOCK A8 quantize: invalid operands or K % 128 != 0");
     }
-    const dim3 grid(static_cast<unsigned>(k / 128), static_cast<unsigned>((tokens + 15) / 16));
-    fp8_block_a8_quantize_kernel<<<grid, 256, 0, stream>>>(x, workspace.codes, workspace.scales,
-                                                           tokens, k);
-    CUDA_CHECK(cudaGetLastError());
+    common::for_each_token_slice(tokens, 16, [&](int offset, int count) {
+        const dim3 grid(static_cast<unsigned>(k / 128), static_cast<unsigned>((count + 15) / 16));
+        const auto elements = static_cast<std::int64_t>(offset) * k;
+        fp8_block_a8_quantize_kernel<<<grid, 256, 0, stream>>>(
+            x + elements, workspace.codes + elements, workspace.scales, count, k, tokens, offset);
+        CUDA_CHECK(cudaGetLastError());
+    });
 }
 
 } // namespace ninfer::ops::sm12x::fp8_block

@@ -3,7 +3,9 @@
 #include "ninfer/core/device.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 
 namespace ninfer::ops::common {
@@ -15,9 +17,22 @@ template <int Bytes, auto Kernel, bool AlwaysDynamic = false>
 int prepare_shared() {
     static_assert(Bytes >= 0 && Bytes <= 99 * 1024);
     if constexpr (Bytes > 48 * 1024 || (AlwaysDynamic && Bytes > 0)) {
-        static const cudaError_t status =
-            cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-        CUDA_CHECK(status);
+        static std::atomic<std::uint64_t> configured_mask{0};
+        int dev = -1;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        if (dev < 0 || dev >= 64) {
+            CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+            return Bytes;
+        }
+        const auto bit = std::uint64_t{1} << dev;
+        if ((configured_mask.load(std::memory_order_acquire) & bit) == 0) {
+            static std::mutex configure;
+            const std::lock_guard lock(configure);
+            if ((configured_mask.load(std::memory_order_relaxed) & bit) == 0) {
+                CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+                configured_mask.fetch_or(bit, std::memory_order_release);
+            }
+        }
         return Bytes;
     } else {
         return AlwaysDynamic ? Bytes : 0;

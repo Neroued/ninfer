@@ -43,8 +43,8 @@ constexpr KernelDescriptor mk(std::uint32_t id, const char* name, KernelArchetyp
 
 constexpr std::array kDefaultMxfp8Descriptors = std::to_array<KernelDescriptor>({
     // A16 SIMT (T=1..4)
-    mk(kMxfp8A16Simt_T1_W8, "mxfp8_a16_simt_t1_w8", KernelArchetype::Gemv, ActivationPath::A16, 8, 1, 512, 1, 1, 0, 1, 32, 1, 1, 0.91, 0.01, 0.5),
-    mk(kMxfp8A16Simt_T4_W8, "mxfp8_a16_simt_t4_w8", KernelArchetype::Simt, ActivationPath::A16, 8, 4, 512, 1, 1, 0, 1, 32, 2, 4, 0.90, 0.05, 0.6),
+    mk(kMxfp8A16Simt_T1_W8, "mxfp8_a16_simt_t1_w8", KernelArchetype::Gemv, ActivationPath::A16, 8, 1, 512, 1, 1, 0, 1, 128, 1, 1, 0.91, 0.01, 0.5),
+    mk(kMxfp8A16Simt_T4_W8, "mxfp8_a16_simt_t4_w8", KernelArchetype::Simt, ActivationPath::A16, 8, 4, 512, 1, 1, 0, 1, 128, 2, 4, 0.90, 0.05, 0.6),
     // A16 Sliced-K MMA (T=1..32)
     mk(kMxfp8A16Sliced_8x1_KW16,     "mxfp8_a16_sliced_8x1_kw16",   KernelArchetype::SlicedKMma, ActivationPath::A16, 8,  1,  2048, 16, 2, 32768, 1, 128, 1, kMaxT,  0.91, 0.45, 0.7),
     mk(kMxfp8A16Sliced_8x2_KW8,      "mxfp8_a16_sliced_8x2_kw8",    KernelArchetype::SlicedKMma, ActivationPath::A16, 8,  2,  1024, 8,  1, 16384, 1, 128, 1, kMaxT,  0.91, 0.50, 0.7),
@@ -84,9 +84,7 @@ constexpr std::array kDefaultMxfp8Descriptors = std::to_array<KernelDescriptor>(
     mk(kMxfp8A8Tma_128x128_K128_S2, "mxfp8_a8_tma_128x128_k128_s2",KernelArchetype::TmaMma, ActivationPath::A8, 128, 128, 128, 1, 1, 81920, 1, 128, 1, kMaxT, 0.94, 0.92, 1.3, SplitKCapability::Uniform),
     mk(kMxfp8A8Tma_128x128_K128_RG8,"mxfp8_a8_tma_128x128_k128_rg8",KernelArchetype::TmaMma, ActivationPath::A8, 128, 128, 128, 1, 1, 81920, 1, 128, 1, kMaxT, 0.94, 0.92, 1.3, SplitKCapability::Both),
     mk(kMxfp8A8Tma_128x192_K128,    "mxfp8_a8_tma_128x192_k128",   KernelArchetype::TmaMma, ActivationPath::A8, 128, 192, 128, 1, 1, 90112, 1, 128, 1, kMaxT, 0.94, 0.93, 1.3, SplitKCapability::Uniform),
-    mk(kMxfp8A8Tma_192x128_K128_RG2,"mxfp8_a8_tma_192x128_k128_rg2",KernelArchetype::TmaMma, ActivationPath::A8, 192, 128, 128, 1, 1, 90112, 1, 128, 1, kMaxT, 0.94, 0.94, 1.3, SplitKCapability::Uniform),
-    mk(kMxfp8A8Tma_192x128_K128_RG8,"mxfp8_a8_tma_192x128_k128_rg8",KernelArchetype::TmaMma, ActivationPath::A8, 192, 128, 128, 1, 1, 90112, 1, 128, 1, kMaxT, 0.94, 0.94, 1.3, SplitKCapability::Uniform),
-    mk(kMxfp8A8Tma_192x128_K128_RG4,"mxfp8_a8_tma_192x128_k128_rg4",KernelArchetype::TmaMma, ActivationPath::A8, 192, 128, 128, 1, 1, 90112, 1, 128, 1, kMaxT, 0.94, 0.95, 1.3, SplitKCapability::Uniform),
+    mk(kMxfp8A8Tma_192x128_K128,"mxfp8_a8_tma_192x128_k128",KernelArchetype::TmaMma, ActivationPath::A8, 192, 128, 128, 1, 1, 90112, 1, 128, 1, kMaxT, 0.94, 0.94, 1.3, SplitKCapability::Uniform),
     mk(kMxfp8A8Tma_128x128_K128_S3_LDG, "mxfp8_a8_tma_128x128_k128_s3_ldg", KernelArchetype::TmaMma, ActivationPath::A8, 128, 128, 128, 1, 1, 98352, 1, 128, 1, kMaxT, 0.94, 0.94, 1.3, SplitKCapability::Both),
     mk(kMxfp8A8Tma_256x96_K128_S2_LDG,  "mxfp8_a8_tma_256x96_k128_s2_ldg",  KernelArchetype::TmaMma, ActivationPath::A8, 256,  96, 128, 1, 1, 90144, 1, 128, 1, kMaxT, 0.95, 0.96, 1.3, SplitKCapability::Both),
     mk(kMxfp8A8Tma_96x256_K128_S2_LDG,  "mxfp8_a8_tma_96x256_k128_s2_ldg",  KernelArchetype::TmaMma, ActivationPath::A8,  96, 256, 128, 1, 1, 90144, 1, 128, 1, kMaxT, 0.95, 0.96, 1.3, SplitKCapability::Both),

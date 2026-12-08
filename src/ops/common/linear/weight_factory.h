@@ -366,36 +366,4 @@ inline TestWeightBundle make_test_weight(const DeviceContext& dev, QType qtype, 
     throw std::invalid_argument("make_test_weight: unsupported QType");
 }
 
-struct CanaryDeviceBuffer {
-    static constexpr std::size_t kGuardBytes = 4096;
-    static constexpr std::uint8_t kPoison    = 0xA5U;
-    DeviceBuffer backing;
-    std::size_t payload_bytes = 0;
-
-    CanaryDeviceBuffer(std::int32_t dev_id, std::size_t bytes)
-        : backing(dev_id, bytes + 2 * kGuardBytes), payload_bytes(bytes) {
-        CUDA_CHECK(cudaMemset(backing.data(), kPoison, bytes + 2 * kGuardBytes));
-        CUDA_CHECK(cudaStreamSynchronize(nullptr));
-    }
-
-    MemorySpan span() noexcept {
-        return backing.span().subspan(kGuardBytes, payload_bytes);
-    }
-
-    bool verify_guards() const {
-        std::vector<std::uint8_t> pre(kGuardBytes), post(kGuardBytes);
-        auto* base = reinterpret_cast<const std::uint8_t*>(backing.data());
-        CUDA_CHECK(cudaMemcpy(pre.data(), base, kGuardBytes, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(post.data(), base + kGuardBytes + payload_bytes, kGuardBytes,
-                              cudaMemcpyDeviceToHost));
-        for (auto v : pre) {
-            if (v != kPoison) { return false; }
-        }
-        for (auto v : post) {
-            if (v != kPoison) { return false; }
-        }
-        return true;
-    }
-};
-
 } // namespace ninfer::ops::test_util

@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::ops::sm12x::tuning {
+namespace ninfer::ops::common::tuning {
 
 inline std::atomic<bool>& tier3_only_flag() noexcept {
     static std::atomic<bool> flag{false};
@@ -35,6 +35,7 @@ struct PoolCandidateInfo {
     common::ActivationPath act_path   = common::ActivationPath::A16;
     std::int32_t bm = 0, bn = 0, bk = 0, min_blocks = 1;
     double est_us = 0.0;
+    common::SplitKCapability split_k_cap = common::SplitKCapability::None;
     common::SplitKPlan split_k{};
     common::RasterPlan raster{};
     std::size_t workspace_bytes = 0;
@@ -53,4 +54,4 @@ void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKP
                                   WorkspaceArena& workspace, const ExecutionView& exec,
                                   LinearEpilogue epilogue = {});
 
-} // namespace ninfer::ops::sm12x::tuning
+} // namespace ninfer::ops::common::tuning

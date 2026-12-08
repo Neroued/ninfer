@@ -9,27 +9,6 @@
 
 namespace ninfer::ops::sm12x {
 
-// Single-segment fast-path view returned by linear_output_tile when a whole CTA tile
-// falls cleanly inside one contiguous SplitBf16Output segment.
-struct ResolvedSegmentOutput {
-    __nv_bfloat16* data        = nullptr;
-    std::int32_t ld            = 0;
-    std::int32_t parent_begin  = 0;
-    std::int32_t local_offset  = 0;
-
-    __device__ __forceinline__ __nv_bfloat16* at(int row, int token) const {
-        return data + static_cast<std::int64_t>(token) * ld + local_offset + (row - parent_begin);
-    }
-
-    __device__ __forceinline__ void store(int row, int token, float value) const {
-        *at(row, token) = __float2bfloat16_rn(value);
-    }
-
-    __device__ __forceinline__ void store_vector(int row, int token, uint4 values) const {
-        common::store_vec(at(row, token), values);
-    }
-};
-
 template <int TileRows, class Output>
 __device__ __forceinline__ auto linear_output_tile(Output output, int row_begin) {
     if constexpr (std::is_same_v<Output, SplitBf16Output>) {

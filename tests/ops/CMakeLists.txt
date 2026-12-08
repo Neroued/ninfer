@@ -1,15 +1,11 @@
-add_executable(test_ops_linear
-  ../unit_cpu/main.cpp
-  linear/test_linear.cu)
-target_include_directories(test_ops_linear PRIVATE
-  "${PROJECT_SOURCE_DIR}/src"
-  "${PROJECT_SOURCE_DIR}/tests")
-target_link_libraries(test_ops_linear PRIVATE
-  ninfer_ops
-  ninfer_ops_common
-  ninfer_device
-  ninfer::doctest)
-ninfer_cuda_library(test_ops_linear)
-ninfer_apply_warnings(test_ops_linear)
-add_test(NAME test_ops_linear COMMAND test_ops_linear)
-set_tests_properties(test_ops_linear PROPERTIES TIMEOUT 300)
+function(ninfer_add_ops_test target source)
+  add_executable(${target} ../unit_cpu/main.cpp ${source})
+  target_link_libraries(${target} PRIVATE ninfer_ops ninfer_ops_common ninfer::doctest)
+  ninfer_cuda_library(${target})
+  ninfer_apply_warnings(${target})
+  add_test(NAME ${target} COMMAND ${target})
+  set_tests_properties(${target} PROPERTIES TIMEOUT 300)
+endfunction()
+
+ninfer_add_ops_test(test_ops_linear linear/test_linear.cu)
+ninfer_add_ops_test(test_ops_linear_pool linear/test_linear_pool.cu)

@@ -89,8 +89,7 @@ constexpr std::array kDefaultQ8Descriptors = std::to_array<KernelDescriptor>({
     // TMA K32 & TMA Prefetch (128x128 @ 2 CTAs/SM, runtime-K!)
     mk(kQ8TmaK32_128x128_R8, "q8_tma_k32_128x128_r8", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 1, kMaxT, 0.94, 0.93, 1.0, common::SplitKCapability::Uniform),
     mk(kQ8TmaK32_128x128_R8_Bias, "q8_tma_k32_128x128_r8_bias", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 1, kMaxT, 0.94, 0.94, 1.0, common::SplitKCapability::Uniform),
-    mk(kQ8TmaK32_128x128_R16_Bias, "q8_tma_k32_128x128_r16_bias", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 46080, 128, 128, 1, kMaxT, 0.94, 0.94, 1.0, common::SplitKCapability::Uniform),
-    mk(kQ8TmaK32Pref_128x128_R8, "q8_tma_k32_pref_128x128_r8", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 50176, 128, 128, 1, kMaxT, 0.95, 0.95, 1.0, common::SplitKCapability::Uniform),
+    mk(kQ8TmaK32Pref_128x128_R8, "q8_tma_k32_pref_128x128_r8", KernelArchetype::TmaMma, 128, 128, 32, 1, 2, 50176, 128, 256, 1, kMaxT, 0.95, 0.95, 1.0, common::SplitKCapability::Uniform),
     mk(kQ8TmaPref_32x64_K64, "q8_tma_pref_32x64_k64", KernelArchetype::TmaMma, 32, 64, 64, 1, 4, 49152, 32, 256, 1, kMaxT, 0.94, 0.88, 1.0, common::SplitKCapability::Uniform),
     mk(kQ8TmaPref_64x96_K64_G2, "q8_tma_pref_64x96_k64_g2", KernelArchetype::TmaMma, 64, 96, 64, 1, 1, 65536, 64, 256, 1, kMaxT, 0.95, 0.91, 1.0, common::SplitKCapability::Uniform),
     mk(kQ8TmaPref_64x128_K64, "q8_tma_pref_64x128_k64", KernelArchetype::TmaMma, 64, 128, 64, 1, 2, 65536, 64, 256, 1, kMaxT, 0.95, 0.93, 1.0, common::SplitKCapability::Uniform),

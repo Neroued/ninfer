@@ -10,7 +10,7 @@
 #include "ninfer/ops/linear_candidates.h"
 #include "ninfer/ops/linear_split.h"
 #include "ninfer/ops/linear_swiglu.h"
-#include "ops/shared/sm12x/linear/core/pool_registry.h"
+#include "ops/common/linear/pool_diagnostics.h"
 #include "ops/shared/sm12x/linear/core/tier2_table.h"
 
 #include <cstddef>
@@ -94,7 +94,7 @@ void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const Activat
 std::unique_ptr<artifact::WeightStoragePreparer> sm12x_make_weight_preparer();
 
 // Tuning hooks for bench/ops/linear --sweep-pool
-std::vector<tuning::PoolCandidateInfo>
+std::vector<common::tuning::PoolCandidateInfo>
 sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
                           std::int32_t n, std::int32_t k, std::int32_t tokens,
                           ActivationPolicy policy, bool has_bias, bool has_residual);

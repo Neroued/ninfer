@@ -67,11 +67,11 @@ constexpr std::array kDefaultFp8BlockDescriptors = std::to_array<KernelDescripto
     mk(kFp8BlockMma_96x64_K128,  "fp8_block_mma_96x64_k128",  KernelArchetype::CpAsyncMma, 96,  64, 128, 1, 1, 65536, 1, 128, 1, kMaxT, 0.91, 0.85, 1.0),
     mk(kFp8BlockMma_128x64_K128, "fp8_block_mma_128x64_k128", KernelArchetype::CpAsyncMma, 128, 64, 128, 1, 1, 65536, 1, 128, 1, kMaxT, 0.91, 0.86, 1.0),
     // A16 TMA MMA (K % 128 == 0)
-    mk(kFp8BlockTma_64x64_K128_RG8,   "fp8_block_tma_64x64_k128_rg8",   KernelArchetype::TmaMma, 64,  64,  128, 1, 1, 49152, 1, 128, 1, kMaxT, 0.93, 0.88, 1.1),
-    mk(kFp8BlockTma_128x64_K128_RG8,  "fp8_block_tma_128x64_k128_rg8",  KernelArchetype::TmaMma, 128, 64,  128, 1, 1, 65536, 1, 128, 1, kMaxT, 0.93, 0.90, 1.1),
-    mk(kFp8BlockTma_128x128_K64_S3,   "fp8_block_tma_128x128_k64_s3",   KernelArchetype::TmaMma, 128, 128, 64,  1, 1, 73728, 1, 128, 1, kMaxT, 0.94, 0.92, 1.1),
-    mk(kFp8BlockTma_128x128_K128_RG2, "fp8_block_tma_128x128_k128_rg2", KernelArchetype::TmaMma, 128, 128, 128, 1, 1, 98304, 1, 128, 1, kMaxT, 0.94, 0.94, 1.2),
-    mk(kFp8BlockTma_128x128_K128_RG8, "fp8_block_tma_128x128_k128_rg8", KernelArchetype::TmaMma, 128, 128, 128, 1, 1, 98304, 1, 128, 1, kMaxT, 0.94, 0.94, 1.2),
+    mk(kFp8BlockTma_64x64_K128_RG8,   "fp8_block_tma_64x64_k128_rg8",   KernelArchetype::TmaMma, 64,  64,  128, 1, 1, 49152, 128, 128, 1, kMaxT, 0.93, 0.88, 1.1),
+    mk(kFp8BlockTma_128x64_K128_RG8,  "fp8_block_tma_128x64_k128_rg8",  KernelArchetype::TmaMma, 128, 64,  128, 1, 1, 65536, 128, 128, 1, kMaxT, 0.93, 0.90, 1.1),
+    mk(kFp8BlockTma_128x128_K64_S3,   "fp8_block_tma_128x128_k64_s3",   KernelArchetype::TmaMma, 128, 128, 64,  1, 1, 73728, 128, 128, 1, kMaxT, 0.94, 0.92, 1.1),
+    mk(kFp8BlockTma_128x128_K128_RG2, "fp8_block_tma_128x128_k128_rg2", KernelArchetype::TmaMma, 128, 128, 128, 1, 1, 98304, 128, 128, 1, kMaxT, 0.94, 0.94, 1.2),
+    mk(kFp8BlockTma_128x128_K128_RG8, "fp8_block_tma_128x128_k128_rg8", KernelArchetype::TmaMma, 128, 128, 128, 1, 1, 98304, 128, 128, 1, kMaxT, 0.94, 0.94, 1.2),
     // A8 FP8 TMA MMA (unit-scale MXFP8 MMA = 838 TF on 5090 / 250 TF on Spark, K % 128 == 0)
     mk(kFp8BlockA8Tma_64x32_K128_S3,   "fp8_block_a8_tma_64x32_k128_s3",   KernelArchetype::TmaMma,  64,  32, 128, 1, 2, 36912,  64, 128, 1, kMaxT, 0.90, 0.65, 1.0, ActivationPath::A8, SplitKCapability::Both),
     mk(kFp8BlockA8Tma_64x64_K128_S3,   "fp8_block_a8_tma_64x64_k128_s3",   KernelArchetype::TmaMma,  64,  64, 128, 1, 2, 49200,  64, 128, 1, kMaxT, 0.92, 0.72, 1.0, ActivationPath::A8, SplitKCapability::Both),

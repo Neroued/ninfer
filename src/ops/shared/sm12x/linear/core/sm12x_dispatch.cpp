@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <stdexcept>
 #include <string>
 
@@ -120,7 +119,8 @@ ActivationPolicy effective_policy_for_weight(QType qtype, ActivationPolicy polic
     return policy;
 }
 
-std::size_t route_workspace_bytes(QType qtype, const common::KernelDescriptor& desc,
+std::size_t route_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
+                                  const common::KernelDescriptor& desc,
                                   const common::SplitKPlan& sk, const common::RasterPlan& rast,
                                   std::int32_t m, std::int32_t n, std::int32_t k,
                                   bool prequantized) {
@@ -148,7 +148,7 @@ std::size_t route_workspace_bytes(QType qtype, const common::KernelDescriptor& d
     if (qtype == QType::FP8_E4M3FN_ROW_BF16) {
         if (desc.act_path != common::ActivationPath::A8) { return 0; }
         std::size_t total = prequantized ? 0ULL : fp8_row::fp8_a8_packet_bytes(n, k);
-        const std::size_t pb = fp8_row::fp8_row_tma_split_partial_bytes(desc.id, 170);
+        const std::size_t pb = fp8_row::fp8_row_tma_split_partial_bytes(desc.id, cfg.hw.sm_count);
         if (pb > 0) { total += common::align_up<256>(pb); }
         return total;
     }
@@ -196,7 +196,7 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, LinearOpKind 
         .allow_split_k = has_workspace,
     };
 
-    if (!tuning::is_tier3_only()) {
+    if (!common::tuning::is_tier3_only()) {
         if (const auto* t2 = lookup_tier2_route(cfg.tier2_routes, op, qtype, policy, m, k, n)) {
             if (const auto* desc = find_descriptor(pool, t2->kernel_id);
                 desc && common::evaluate_kernel_cost(cfg.hw, *desc, prob).eligible) {
@@ -285,7 +285,7 @@ bool packet_matches_nvfp4_a4(const ActivationPacket* pkt, const Weight& w,
     if (pkt_layout != needed_layout) { return false; }
     const float pkt_scale = packet_tag_scale(pkt->opaque_encoding_tag);
     const float ref_scale = w.input_scale;
-    return std::abs(pkt_scale - ref_scale) <= 1.0e-5F * std::max(1.0F, std::abs(ref_scale));
+    return pkt_scale == ref_scale;
 }
 
 void launch_nvfp4_kernel_by_id(const common::KernelDescriptor& desc, const common::RasterPlan& rast,
@@ -764,8 +764,7 @@ void execute_linear_common(const TargetLinearConfig& cfg, LinearOpKind op,
             (kind == kPktTagNvfp4RowMajor || kind == kPktTagNvfp4Tiled128 ||
              kind == kPktTagNvfp4Tiled256)) {
             const float pkt_scale = packet_tag_scale(pkt->opaque_encoding_tag);
-            pkt_has_a4 = std::abs(pkt_scale - w.input_scale) <=
-                         1.0e-5F * std::max(1.0F, std::abs(w.input_scale));
+            pkt_has_a4 = pkt_scale == w.input_scale;
         } else if (w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
                    (eff_pol == ActivationPolicy::AllowA8 || eff_pol == ActivationPolicy::AllowA4) &&
                    kind == kPktTagFp8RowA8) {
@@ -794,7 +793,7 @@ void execute_linear_common(const TargetLinearConfig& cfg, LinearOpKind op,
         (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 && desc.act_path == common::ActivationPath::A8 &&
          pkt && pkt->opaque_storage.data && packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);
 
-    if (route_workspace_bytes(w.qtype, desc, dec.split_k, dec.raster, w.n, t, w.k, actual_prequant) >
+    if (route_workspace_bytes(cfg, w.qtype, desc, dec.split_k, dec.raster, w.n, t, w.k, actual_prequant) >
         workspace.remaining_bytes()) {
         dec = resolve_route(cfg, op, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, false);
     }
@@ -1018,78 +1017,88 @@ std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qt
     const auto pool = pool_for_qtype(cfg, qtype, layout);
 
     std::size_t peak = 0;
-    auto consider = [&](std::int32_t t) {
+    const bool a4 = (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) &&
+                    policy == ActivationPolicy::AllowA4;
+    const bool a8 = (qtype == QType::FP8_E4M3FN_ROW_BF16 ||
+                     qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::MXFP8) &&
+                    common::policy_allows_path(policy, common::ActivationPath::A8);
+    auto consider = [&](std::int64_t t) {
         if (t < min_tokens || t > max_tokens) { return; }
-        const auto dec =
-            resolve_route(cfg, LinearOpKind::Linear, qtype, layout, n, t, k, policy, false, true);
-        const auto& d = pool[dec.kernel_index];
-        peak = std::max(peak, route_workspace_bytes(qtype, d, dec.split_k, dec.raster, n, t, k, false));
+        auto consider_route = [&](bool prequantized) {
+            const auto dec = resolve_route(cfg, LinearOpKind::Linear, qtype, layout, n,
+                                           static_cast<std::int32_t>(t), k, policy, prequantized, true);
+            const auto& d = pool[dec.kernel_index];
+            // A4 packets can require requantization when the selected scale layout differs.
+            peak = std::max(peak, route_workspace_bytes(cfg, qtype, d, dec.split_k, dec.raster,
+                                                        n, static_cast<std::int32_t>(t), k,
+                                                        prequantized && !a4));
+        };
+        consider_route(false);
+        if (a4 || a8) { consider_route(true); }
+    };
+    auto scan = [&](std::int64_t first, std::int64_t last) {
+        for (auto t = first; t <= last; ++t) { consider(t); }
     };
 
-    consider(min_tokens);
-    consider(max_tokens);
-    for (std::int32_t pt : {1, 2, 3, 4, 8, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256, 320,
-                            384, 512, 768, 1024, 1536, 2048, 4096}) {
-        consider(pt);
-        if (pt >= 32 && pt <= 512) { consider(pt - 1); }
+    if (max_tokens - min_tokens <= 1024) {
+        scan(min_tokens, max_tokens);
+        return peak;
     }
+
+    scan(min_tokens, static_cast<std::int64_t>(min_tokens) + 512);
+    scan(max_tokens - 512, max_tokens);
+    std::vector<std::int32_t> split_tile_widths;
     for (const auto& d : pool) {
+        if (d.split_k_cap != common::SplitKCapability::None || d.fixed_split_k > 1 ||
+            d.internal_tail_split_k) {
+            split_tile_widths.push_back(d.bn);
+        }
+    }
+    std::sort(split_tile_widths.begin(), split_tile_widths.end());
+    const auto last = std::unique(split_tile_widths.begin(), split_tile_widths.end());
+    for (auto it = split_tile_widths.begin(); it != last; ++it) {
+        const std::int64_t bn = *it;
+        for (auto boundary = ((min_tokens - 1) / bn + 1) * bn;
+             boundary <= static_cast<std::int64_t>(max_tokens) + 1; boundary += bn) {
+            scan(boundary - 1, boundary + 1);
+        }
+    }
+
+    // Packet sizes and fixed-partition workspace are monotonic in the token count.
+    // Generic uniform Split-K fits below one wave, and tail-wave uses at most one
+    // wave of tile-sized partials. Bound both independently of the selected routes.
+    for (const auto& d : pool) {
+        const auto first_t = std::max(min_tokens, d.min_tokens);
+        const auto last_t = std::min(max_tokens, d.max_tokens);
+        if (first_t > last_t || n % d.align_m != 0 || k % d.align_k != 0 || k > d.max_k ||
+            !common::policy_allows_path(policy, d.act_path)) {
+            continue;
+        }
+        const auto packet_and_fixed = route_workspace_bytes(cfg, qtype, d, {}, {}, n, max_tokens,
+                                                            k, false);
+        const auto kt = common::div_up(k, d.bk);
+        const auto tm = common::div_up(n, d.bm);
+        const auto wave_slots = common::kernel_wave_slots(cfg.hw, d);
+        std::size_t partials = 0;
         if (d.split_k_cap == common::SplitKCapability::Uniform ||
             d.split_k_cap == common::SplitKCapability::Both) {
-            const std::int32_t tm = common::div_up(n, d.bm);
-            const std::int32_t kt = std::max<std::int32_t>(1, common::div_up(k, d.bk));
-            const std::int32_t wave_slots =
-                std::max<std::int32_t>(1, cfg.hw.sm_count * std::max<std::int32_t>(1, d.min_blocks_per_sm));
-            const std::int32_t max_tn = (wave_slots - 1) / std::max<std::int32_t>(1, tm);
-            if (max_tn >= 1 && kt >= 4) {
-                const std::int32_t max_sk_t = std::min<std::int32_t>(max_tokens, max_tn * d.bn);
-                consider(max_sk_t);
-                consider(max_sk_t - 1);
+            const auto uniform_last_t =
+                std::min<std::int64_t>(last_t, static_cast<std::int64_t>((wave_slots - 1) / tm) * d.bn);
+            if (uniform_last_t >= first_t) {
+                for (const auto splits : common::kUniformSplitKParts) {
+                    if (kt >= 2 * splits) {
+                        partials = static_cast<std::size_t>(splits) * n * uniform_last_t * sizeof(float);
+                    }
+                }
             }
         }
-    }
-    if (max_tokens > min_tokens) {
-        consider((min_tokens + max_tokens) / 2);
-        for (std::int32_t d = 1; d <= 128; d *= 2) {
-            consider(max_tokens - d);
-            consider(min_tokens + d);
+        if ((d.split_k_cap == common::SplitKCapability::TailWave ||
+             d.split_k_cap == common::SplitKCapability::Both) &&
+            kt >= 2 && static_cast<std::int64_t>(tm) * common::div_up(last_t, d.bn) > wave_slots) {
+            partials = std::max(partials, static_cast<std::size_t>(wave_slots) * d.bm * d.bn *
+                                              sizeof(float));
         }
-    }
-    // Guarantee monotonic upper bound across all intermediate T in [min_tokens, max_tokens]
-    if ((qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) &&
-        policy == ActivationPolicy::AllowA4 && (k % 64) == 0) {
-        const auto worst_l = (k % 256 == 0) ? nvfp4::Nvfp4ScaleLayout::Tiled256
-                                            : nvfp4::Nvfp4ScaleLayout::RowMajor;
-        std::size_t a4_ub = nvfp4::nvfp4_a4_packet_bytes(max_tokens, k, worst_l);
-        if ((k % 1024) == 0 && max_tokens >= 33) {
-            const std::int32_t sk_t = std::min<std::int32_t>(max_tokens, 512);
-            a4_ub += common::align_up<256>(nvfp4::nvfp4_a4_split_k_partial_bytes(n, sk_t, 4));
-        } else if ((k % 512) == 0 && max_tokens >= 33) {
-            const std::int32_t sk_t = std::min<std::int32_t>(max_tokens, 512);
-            a4_ub += common::align_up<256>(nvfp4::nvfp4_a4_split_k_partial_bytes(n, sk_t, 2));
-        }
-        peak = std::max(peak, a4_ub);
-    }
-    if (qtype == QType::FP8_E4M3FN_ROW_BF16 &&
-        (policy == ActivationPolicy::AllowA8 || policy == ActivationPolicy::AllowA4) &&
-        (k % 32) == 0) {
-        std::size_t a8_ub = fp8_row::fp8_a8_packet_bytes(max_tokens, k);
-        if ((k % 256) == 0 && max_tokens >= 33) {
-            a8_ub += common::align_up<256>(
-                fp8_row::fp8_row_tma_split_partial_bytes(fp8_row::kFp8RowA8Tma_T256_R128_SK,
-                                                         std::max(cfg.hw.sm_count, 170)));
-        }
-        peak = std::max(peak, a8_ub);
-    }
-    if (qtype == QType::MXFP8 &&
-        (policy == ActivationPolicy::AllowA8 || policy == ActivationPolicy::AllowA4) &&
-        (k % 32) == 0) {
-        peak = std::max(peak, mxfp8::mxfp8_a8_packet_bytes(max_tokens, k));
-    }
-    if (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
-        (policy == ActivationPolicy::AllowA8 || policy == ActivationPolicy::AllowA4) &&
-        (k % 128) == 0) {
-        peak = std::max(peak, fp8_block::fp8_block_a8_packet_bytes(max_tokens, k));
+        peak = std::max(peak, packet_and_fixed + common::align_up<256>(partials));
     }
     return peak;
 }
@@ -1290,33 +1299,30 @@ std::unique_ptr<artifact::WeightStoragePreparer> sm12x_make_weight_preparer() {
     return std::make_unique<NoopWeightPreparer>();
 }
 
-std::vector<tuning::PoolCandidateInfo>
+std::vector<common::tuning::PoolCandidateInfo>
 sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
                           std::int32_t n, std::int32_t k, std::int32_t tokens,
                           ActivationPolicy policy, bool, bool) {
     const auto pool = pool_for_qtype(cfg, qtype, layout);
-    const auto eff_pol =
-        (qtype == QType::NVFP4_MUL && policy == ActivationPolicy::AllowA4) ? ActivationPolicy::A16Only
-                                                                           : policy;
     common::ProblemDesc prob{
         .qtype         = qtype,
         .m             = n,
         .n             = tokens,
         .k             = k,
-        .policy        = eff_pol,
+        .policy        = policy,
         .prequantized  = false,
         .has_workspace = true,
         .allow_split_k = true,
     };
-    const auto heur = resolve_route(cfg, LinearOpKind::Linear, qtype, layout, n, tokens, k, eff_pol, false, true);
+    const auto heur = resolve_route(cfg, LinearOpKind::Linear, qtype, layout, n, tokens, k, policy, false, true);
 
-    std::vector<tuning::PoolCandidateInfo> out;
+    std::vector<common::tuning::PoolCandidateInfo> out;
     out.reserve(pool.size());
     for (std::size_t i = 0; i < pool.size(); ++i) {
         const auto& d = pool[i];
         const auto ev = common::evaluate_kernel_cost(cfg.hw, d, prob);
         if (!ev.eligible) { continue; }
-        tuning::PoolCandidateInfo info{};
+        common::tuning::PoolCandidateInfo info{};
         info.kernel_id             = d.id;
         info.name                  = d.name;
         info.archetype             = d.archetype;
@@ -1326,9 +1332,10 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
         info.bk                    = d.bk;
         info.min_blocks            = d.min_blocks_per_sm;
         info.est_us                = ev.est_us;
+        info.split_k_cap           = d.split_k_cap;
         info.split_k               = ev.split_k;
         info.raster                = ev.raster;
-        info.workspace_bytes       = route_workspace_bytes(qtype, d, ev.split_k, ev.raster, n, tokens, k, false);
+        info.workspace_bytes       = route_workspace_bytes(cfg, qtype, d, ev.split_k, ev.raster, n, tokens, k, false);
         info.selected_by_heuristic = (heur.found && heur.kernel_id == d.id);
         out.push_back(std::move(info));
     }

@@ -1,4 +1,5 @@
 #include "ninfer/core/device.h"
+#include "ops/common/host/launch.h"
 #include "ops/shared/sm12x/linear/bf16/bf16_pool.cuh"
 #include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
 
@@ -39,7 +40,6 @@ __global__ void candidates_top1_lse_from_bf16_kernel(
     const __nv_bfloat16* col = logits + static_cast<std::int64_t>(t) * rows;
 
     unsigned long long best_key = 0ULL;
-    double local_max            = -1.0e300;
     for (int r = static_cast<int>(threadIdx.x); r < rows; r += static_cast<int>(blockDim.x)) {
         const std::int32_t gid = row_to_global_ids ? row_to_global_ids[r] : (token_begin + r);
         if (!row_to_global_ids && gid >= token_domain) { continue; }
@@ -48,7 +48,6 @@ __global__ void candidates_top1_lse_from_bf16_kernel(
         const unsigned long long k =
             static_cast<unsigned long long>(common::score_id_order_key(val, gid));
         if (k > best_key) { best_key = k; }
-        if (static_cast<double>(val) > local_max) { local_max = static_cast<double>(val); }
     }
 
     __shared__ unsigned long long s_keys[32];
@@ -59,35 +58,30 @@ __global__ void candidates_top1_lse_from_bf16_kernel(
         return;
     }
 
-    // Reduce global max in FP64 across block, then sum exp(x - max) in FP64.
+    __shared__ float max_score;
+    if (threadIdx.x == 0) {
+        max_score = win == 0 ? -CUDART_INF_F : common::score_from_order_key(win);
+        out_keys[static_cast<std::int64_t>(t) * 2] = static_cast<std::int64_t>(win);
+    }
+    __syncthreads();
+    const double global_max = max_score;
+    if (isinf(global_max)) {
+        if (threadIdx.x == 0) {
+            out_keys[static_cast<std::int64_t>(t) * 2 + 1] = __double_as_longlong(global_max);
+        }
+        return;
+    }
+
     __shared__ double s_vals[32];
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        const double other = __shfl_down_sync(0xffffffffU, local_max, offset);
-        if (other > local_max) { local_max = other; }
-    }
-    if (lane == 0) { s_vals[warp] = local_max; }
-    __syncthreads();
-    if (warp == 0) {
-        double v = (lane < static_cast<int>(blockDim.x >> 5)) ? s_vals[lane] : -1.0e300;
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            const double other = __shfl_down_sync(0xffffffffU, v, offset);
-            if (other > v) { v = other; }
-        }
-        if (lane == 0) { s_vals[0] = v; }
-    }
-    __syncthreads();
-    const double global_max = s_vals[0];
-    __syncthreads();
-
     double local_sum = 0.0;
     for (int r = static_cast<int>(threadIdx.x); r < rows; r += static_cast<int>(blockDim.x)) {
         const std::int32_t gid = row_to_global_ids ? row_to_global_ids[r] : (token_begin + r);
         if (!row_to_global_ids && gid >= token_domain) { continue; }
         if (gid == INT_MAX) { continue; }
         const double val = static_cast<double>(__bfloat162float(col[r]));
-        local_sum += exp(val - global_max);
+        if (!isnan(val)) { local_sum += exp(val - global_max); }
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
         local_sum += __shfl_down_sync(0xffffffffU, local_sum, offset);
@@ -101,7 +95,6 @@ __global__ void candidates_top1_lse_from_bf16_kernel(
         }
         if (lane == 0) {
             const double lse = global_max + log(v);
-            out_keys[static_cast<std::int64_t>(t) * 2 + 0] = static_cast<std::int64_t>(win);
             out_keys[static_cast<std::int64_t>(t) * 2 + 1] = __double_as_longlong(lse);
         }
     }
@@ -252,11 +245,14 @@ void launch_bf16_candidates_post(const __nv_bfloat16* logits, std::int64_t* out_
             spec.kind == CandidateKind::Top1WithLse);
     } else if (stage1_partials && rows > 4096) {
         const std::int32_t chunks = (rows + 2047) / 2048;
-        const dim3 g1(static_cast<unsigned>(chunks), static_cast<unsigned>(tokens));
-        candidates_topk_stage1_bf16_kernel<<<g1, 256, 0, stream>>>(
-            logits, stage1_partials, rows, tokens, spec.k, chunks, spec.token_begin, domain,
-            id_map);
-        CUDA_CHECK(cudaGetLastError());
+        common::for_each_token_slice(tokens, 1, [&](int offset, int count) {
+            const auto token_offset = static_cast<std::int64_t>(offset);
+            const dim3 g1(static_cast<unsigned>(chunks), static_cast<unsigned>(count));
+            candidates_topk_stage1_bf16_kernel<<<g1, 256, 0, stream>>>(
+                logits + token_offset * rows, stage1_partials + token_offset * chunks * spec.k,
+                rows, count, spec.k, chunks, spec.token_begin, domain, id_map);
+            CUDA_CHECK(cudaGetLastError());
+        });
         candidates_topk_stage2_merge_kernel<<<grid, 512, 0, stream>>>(
             stage1_partials, out_keys, chunks * spec.k, tokens, spec.k);
     } else {

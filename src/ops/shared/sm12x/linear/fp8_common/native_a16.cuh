@@ -323,8 +323,10 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void native_fp8_a1
     };
 #pragma unroll
     for (int slot = 0; slot < ST; ++slot) {
-        stage(slot, slot);
-        common::cp_commit();
+        if (slot < tiles) {
+            stage(slot, slot);
+            common::cp_commit();
+        }
     }
     float acc[S::kMmaRows][S::kMmaTokens][4]{};
 #pragma unroll 1
@@ -473,7 +475,7 @@ template <class S, class Operands, class Output, class Epilogue, class Rows = Fp
 void launch_native_fp8_a16_mma(const Operands& p, Output output, Epilogue epilogue,
                                cudaStream_t stream, Rows rows = {}) {
     validate_native_fp8<S>(p);
-    if (p.k % S::kBlockK || p.k / S::kBlockK < S::kStages)
+    if (p.k % S::kBlockK)
         throw std::invalid_argument("native A16 MMA requires complete K stages");
     const int grid =
         common::div_up(p.rows, S::kBlockRows) * common::div_up(p.tokens, S::kBlockTokens);

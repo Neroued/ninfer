@@ -114,7 +114,7 @@ enum Fp8RowKernelId : std::uint32_t {
 
 inline constexpr std::size_t fp8_row_tma_split_partial_bytes(std::uint32_t id,
                                                              std::int32_t sm_count) noexcept {
-    const std::size_t sm = static_cast<std::size_t>(sm_count > 0 ? sm_count : 170);
+    const std::size_t sm = static_cast<std::size_t>(sm_count);
     switch (id) {
     case kFp8RowA8Tma_T64_R128_SK:  return sm * 64ULL * 128ULL * sizeof(float);
     case kFp8RowA8Tma_T128_R128_SK: return sm * 128ULL * 128ULL * sizeof(float);

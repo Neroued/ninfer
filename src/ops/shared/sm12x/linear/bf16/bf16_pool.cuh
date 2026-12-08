@@ -308,7 +308,7 @@ inline constexpr GemmKernelSpec kSpecTmaRegB_64x128_K64{
     .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::RegisterB,
     .tile = {.m = 64, .n = 128, .k = 64}, .warp = {.m = 32, .n = 32, .k_warps = 1},
-    .pipe = {.stages = 2, .min_blocks = 2},
+    .pipe = {.stages = 2, .min_blocks = 3},
 };
 inline constexpr GemmKernelSpec kSpecTmaRegB_128x64_K64{
     .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
@@ -320,7 +320,7 @@ inline constexpr GemmKernelSpec kSpecTmaRegB_128x128_K64{
     .archetype = common::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::RegisterB,
     .tile = {.m = 128, .n = 128, .k = 64}, .warp = {.m = 64, .n = 32, .k_warps = 1},
-    .pipe = {.stages = 2, .min_blocks = 1},
+    .pipe = {.stages = 2, .min_blocks = 2},
 };
 
 inline constexpr GemmKernelSpec kSpecPersistTma_64x128_K64{

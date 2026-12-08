@@ -35,6 +35,12 @@ enum Q6KernelId : std::uint32_t {
     kQ6Mma_64x96_K128     = 9047,
     kQ6Mma_64x112_K64     = 9048,
     kQ6Mma_64x128_K64     = 9049,
+    kQ6TmaPref_32x48_K128     = 9061U,
+    kQ6TmaPref_32x64_K64      = 9062U,
+    kQ6TmaPref_64x96_K128     = 9063U,
+    kQ6TmaPref_64x128_K64     = 9064U,
+    kQ6TmaPref_128x96_K64     = 9065U,
+    kQ6TmaPref_64x256_K64_R16 = 9066U,
 };
 
 struct Q6LaunchArgs {
@@ -53,11 +59,13 @@ struct Q6LaunchArgs {
     std::int32_t padded_k         = 0;
     std::int32_t tokens           = 0;
     cudaStream_t stream           = nullptr;
+    common::RasterPlan raster{};
 };
 
 bool dispatch_q6_small(std::uint32_t id, const Q6LaunchArgs& a);
 bool dispatch_q6_sliced(std::uint32_t id, const Q6LaunchArgs& a);
 bool dispatch_q6_mma(std::uint32_t id, const Q6LaunchArgs& a);
+bool dispatch_q6_tma(std::uint32_t id, const Q6LaunchArgs& a);
 
 [[nodiscard]] std::span<const common::KernelDescriptor> default_q6_descriptors() noexcept;
 

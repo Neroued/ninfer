@@ -237,7 +237,53 @@ ActivationPolicy parse_policy(const std::string& s) {
     throw std::invalid_argument("unknown --policy: " + s);
 }
 
+struct HardwareRoofline {
+    const char* name          = "unknown";
+    double dram_spec_gbs      = 1000.0;
+    double sustained_read_gbs = 900.0;
+    double bf16_f32_tflops    = 100.0;
+    double fp8_f16_tflops     = 200.0;
+    double fp8_f32_tflops     = 200.0;
+    double mxfp8_f32_tflops   = 200.0;
+    double nvfp4_f32_tflops   = 400.0;
+};
+
+HardwareRoofline detect_roofline(const DeviceContext& dev) {
+    const auto& prop = dev.properties();
+    if (prop.compute_capability_major == 12 && prop.compute_capability_minor == 1) {
+        return {"dgx_spark", 273.0, 257.42, 125.89, 250.80, 249.75, 249.52, 499.02};
+    }
+    return {"rtx5090", 1792.0, 1674.5, 209.5, 838.0, 838.0, 838.0, 1676.0};
+}
+
+double roofline_tc_tflops(const HardwareRoofline& rf, QType qtype, ActivationPolicy policy) {
+    if (qtype == QType::NVFP4 && policy == ActivationPolicy::AllowA4) return rf.nvfp4_f32_tflops;
+    if (qtype == QType::MXFP8 && policy != ActivationPolicy::A16Only) return rf.mxfp8_f32_tflops;
+    if (qtype == QType::FP8_E4M3FN_ROW_BF16 && policy != ActivationPolicy::A16Only) {
+        return rf.fp8_f16_tflops;
+    }
+    if (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 && policy != ActivationPolicy::A16Only) {
+        return rf.fp8_f32_tflops;
+    }
+    return rf.bf16_f32_tflops;
+}
+
 std::vector<std::int32_t> parse_tokens(const std::string& s) {
+    if (s == "dense") {
+        return {1,  2,  3,  4,  5,  6,  7,  8,  10, 12, 16,  20,  24,  32,  40, 48,
+                56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 512, 768, 1024};
+    }
+    if (s == "decode") {
+        return {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    }
+    if (s == "full") {
+        std::vector<std::int32_t> out;
+        for (int t = 1; t <= 32; ++t) out.push_back(t);
+        for (int t : {40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 512, 768, 1024}) {
+            out.push_back(t);
+        }
+        return out;
+    }
     std::vector<std::int32_t> out;
     std::stringstream ss(s);
     std::string item;
@@ -372,14 +418,19 @@ int main(int argc, char** argv) {
 
     std::size_t ws_cap = linear_workspace_capacity_bytes(
         qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias, has_residual);
-    if (sweep_pool) { ws_cap = std::max<std::size_t>(ws_cap, 64ULL << 20); }
+    if (sweep_pool) { ws_cap = std::max<std::size_t>(ws_cap, 512ULL << 20); }
     DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
     WorkspaceArena ws(d_ws.span());
 
     std::ofstream csv;
+    const HardwareRoofline hw_rf = detect_roofline(dev);
+    const double tc_peak         = roofline_tc_tflops(hw_rf, qtype, policy);
+
     if (!csv_out.empty()) {
         csv.open(csv_out);
-        csv << "qtype,N,K,T,median_us,min_us,p95_us,eff_gbs,tflops,cublaslt_us,oracle_us,oracle_name,heur_name,heur_vs_oracle_pct\n";
+        csv << "qtype,N,K,T,median_us,min_us,p95_us,eff_gbs,tflops,cublaslt_us,oracle_us,"
+               "oracle_name,heur_name,heur_vs_oracle_pct,mem_floor_us,comp_floor_us,"
+               "roofline_floor_us,roofline_pct,dram_read_pct,tc_peak_pct,regime,mono_ratio\n";
     }
     std::ofstream cand_csv;
     if (!cand_csv_out.empty()) {
@@ -387,14 +438,14 @@ int main(int argc, char** argv) {
         cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,sk_mode,sk_splits,raster,est_us,actual_us,selected\n";
     }
 
-    std::printf("# GPU=%s SM=%d.%d SMs=%d qtype=%s N=%d K=%d graph=%d cache=%s tier3_only=%d\n",
+    std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s read_GBs=%.2f tc_TF=%.2f qtype=%s N=%d K=%d graph=%d cache=%s tier3_only=%d\n",
                 dev.properties().name.c_str(), dev.properties().compute_capability_major,
                 dev.properties().compute_capability_minor, dev.multiprocessor_count(),
-                qtype_name(qtype), n, k, use_graph ? 1 : 0, cold_cache ? "cold" : "warm",
-                tier3_only ? 1 : 0);
-    std::printf("%-6s %10s %10s %10s %9s %8s %10s %10s %7s  %s\n",
-                "T", "median_us", "min_us", "p95_us", "eff_GB/s", "TFLOP/s", "cuBLAS_us",
-                "oracle_us", "H/Or%", "heur_kernel / oracle_kernel");
+                hw_rf.name, hw_rf.sustained_read_gbs, tc_peak, qtype_name(qtype), n, k,
+                use_graph ? 1 : 0, cold_cache ? "cold" : "warm", tier3_only ? 1 : 0);
+    std::printf("%-5s %9s %9s %9s %8s %7s %8s %6s %-4s %6s %7s  %s\n",
+                "T", "med_us", "min_us", "p95_us", "eff_GBs", "TFLOPs", "rf_us", "RF%", "reg",
+                "mono", "H/Or%", "heur_kernel / oracle_kernel");
 
     Tensor bias_t(d_bias.span(), DType::BF16, {n});
 
@@ -537,6 +588,13 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    double prev_med_us  = -1.0;
+    std::int32_t prev_t = -1;
+    int mono_violations = 0;
+    double worst_mono   = 1.0;
+    double rf_pct_sum   = 0.0;
+    int rf_pct_count    = 0;
+
     for (std::int32_t t : tokens) {
         Tensor x_t(d_x.span().subspan(0, static_cast<std::size_t>(k) * t * 2ULL), DType::BF16,
                    {k, t});
@@ -594,21 +652,50 @@ int main(int argc, char** argv) {
             }
         }
 
-        const double bytes  = static_cast<double>(wb.model_weight_bytes) +
-                              static_cast<double>(k) * t * 2.0 + static_cast<double>(n) * t * 2.0;
-        const double gbs    = bytes / (stats.median_us * 1e3);
-        const double tflops = (2.0 * static_cast<double>(n) * k * t) / (stats.median_us * 1e6);
-        const double ratio  = sweep_pool ? (100.0 * oracle_us / stats.median_us) : 100.0;
+        const double bytes      = static_cast<double>(wb.model_weight_bytes) +
+                                  static_cast<double>(k) * t * 2.0 +
+                                  static_cast<double>(n) * t * 2.0;
+        const double flops      = 2.0 * static_cast<double>(n) * k * t;
+        const double gbs        = bytes / (stats.median_us * 1e3);
+        const double tflops     = flops / (stats.median_us * 1e6);
+        const double mem_fl_us  = bytes / (hw_rf.sustained_read_gbs * 1e3);
+        const double comp_fl_us = flops / (tc_peak * 1e6);
+        const double rf_fl_us   = std::max(mem_fl_us, comp_fl_us);
+        const double rf_pct     = 100.0 * rf_fl_us / std::max(stats.median_us, 1e-6);
+        const double dram_pct   = 100.0 * gbs / hw_rf.sustained_read_gbs;
+        const double tc_pct     = 100.0 * tflops / tc_peak;
+        const char* regime      = (mem_fl_us >= comp_fl_us) ? "mem" : "comp";
+        const double ratio      = sweep_pool ? (100.0 * oracle_us / stats.median_us) : 100.0;
 
-        std::printf("%-6d %10.3f %10.3f %10.3f %9.1f %8.2f %10.3f %10.3f %6.1f%%  %s / %s\n", t,
-                    stats.median_us, stats.min_us, stats.p95_us, gbs, tflops, cublas_us, oracle_us,
-                    ratio, heur_name.c_str(), oracle_name.c_str());
+        double mono_ratio = 1.0;
+        char mono_buf[16] = "OK";
+        if (prev_t > 0 && t > prev_t && prev_med_us > stats.median_us * 1.02 &&
+            (prev_med_us - stats.median_us) >= 0.4) {
+            mono_ratio = prev_med_us / stats.median_us;
+            ++mono_violations;
+            if (mono_ratio > worst_mono) { worst_mono = mono_ratio; }
+            std::snprintf(mono_buf, sizeof(mono_buf), "%.2fx", mono_ratio);
+        }
+        prev_med_us = stats.median_us;
+        prev_t      = t;
+        rf_pct_sum += rf_pct;
+        ++rf_pct_count;
+
+        std::printf("%-5d %9.3f %9.3f %9.3f %8.1f %7.2f %8.2f %5.1f%% %-4s %6s %6.1f%%  %s / %s\n",
+                    t, stats.median_us, stats.min_us, stats.p95_us, gbs, tflops, rf_fl_us, rf_pct,
+                    regime, mono_buf, ratio, heur_name.c_str(), oracle_name.c_str());
         if (csv.is_open()) {
             csv << qtype_name(qtype) << "," << n << "," << k << "," << t << "," << stats.median_us
                 << "," << stats.min_us << "," << stats.p95_us << "," << gbs << "," << tflops << ","
                 << cublas_us << "," << oracle_us << "," << oracle_name << "," << heur_name << ","
-                << ratio << "\n";
+                << ratio << "," << mem_fl_us << "," << comp_fl_us << "," << rf_fl_us << ","
+                << rf_pct << "," << dram_pct << "," << tc_pct << "," << regime << "," << mono_ratio
+                << "\n";
         }
+    }
+    if (rf_pct_count > 0) {
+        std::printf("# SUMMARY avg_RF=%.1f%% mono_violations=%d worst_mono=%.3fx\n",
+                    rf_pct_sum / rf_pct_count, mono_violations, worst_mono);
     }
     return 0;
 }

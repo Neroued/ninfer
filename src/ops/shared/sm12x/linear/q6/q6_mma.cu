@@ -6,7 +6,7 @@ bool dispatch_q6_mma(std::uint32_t id, const Q6LaunchArgs& a) {
     const Q6LinearOperands ops{a.x, a.codes, a.high, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go = [&]<class S>() {
         with_q6_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q6_a16_mma<S>(ops, out, ep, a.stream);
+            launch_q6_a16_mma<S>(ops, out, ep, a.stream, a.raster);
         });
         return true;
     };
@@ -28,9 +28,9 @@ bool dispatch_q6_mma(std::uint32_t id, const Q6LaunchArgs& a) {
     case kQ6Mma_64x96_K128:
         return go.template operator()<Q6A16MmaSchedule<64, 96, 128, 16, 48, 1, 2, Q6MmaFragmentPipeline::Serial, Cache::cg, Cache::cg, Q6ScaleLoad::Pair32, 1>>();
     case kQ6Mma_64x112_K64:
-        return go.template operator()<Q6A16MmaSchedule<64, 112, 64, 64, 16, 2, 1, Q6MmaFragmentPipeline::Serial, Cache::cg, Cache::cg, Q6ScaleLoad::Pair32>>();
+        return go.template operator()<Q6A16MmaSchedule<64, 112, 64, 64, 16, 2, 2, Q6MmaFragmentPipeline::Serial, Cache::cg, Cache::cg, Q6ScaleLoad::Pair32>>();
     case kQ6Mma_64x128_K64:
-        return go.template operator()<Q6A16MmaSchedule<64, 128, 64, 64, 32, 2, 1, Q6MmaFragmentPipeline::Serial, Cache::cg, Cache::cg, Q6ScaleLoad::Pair32>>();
+        return go.template operator()<Q6A16MmaSchedule<64, 128, 64, 64, 32, 2, 2, Q6MmaFragmentPipeline::Serial, Cache::cg, Cache::cg, Q6ScaleLoad::Pair32>>();
     default: return false;
     }
 }

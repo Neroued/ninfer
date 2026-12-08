@@ -35,9 +35,11 @@ set(NINFER_SM12X_LINEAR_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q5/q5_small.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q5/q5_sliced.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q5/q5_mma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q5/q5_tma.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q6/q6_small.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q6/q6_sliced.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q6/q6_mma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q6/q6_tma.cu"
 )
 
 set(NINFER_SM12X_LINEAR_HOST_SOURCES

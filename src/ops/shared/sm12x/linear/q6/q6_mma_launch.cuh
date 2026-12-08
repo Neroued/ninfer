@@ -1,9 +1,13 @@
 #pragma once
 
+#include <type_traits>
+
 #include "ops/common/host/launch.h"
+#include "ops/common/linear/cost_model.h"
 #include "ops/common/numeric/math.h"
 
 #include "ninfer/core/device.h"
+#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
 #include "ops/shared/sm12x/linear/q6/q6_operands.cuh"
 #include "ops/shared/sm12x/linear/q6/q6_a16_mma.cuh"
@@ -12,28 +16,42 @@ namespace ninfer::ops::sm12x::q6 {
 
 template <class Schedule, class Output, class Epilogue = IdentityEpilogue>
 void launch_q6_a16_mma(const Q6LinearOperands& operands, Output output, Epilogue epilogue,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, common::RasterPlan raster = {}) {
     validate_q6_operands(operands);
     if (operands.padded_k % Schedule::kBlockK != 0) {
         throw std::invalid_argument("Q6 MMA padded K must contain complete K tiles");
     }
+    auto prepare_carveout = []<bool Full>(std::bool_constant<Full>) {
+        static const bool done = []() {
+            if constexpr (Schedule::kSharedBytes >= 32 * 1024) {
+                constexpr auto k = q6_a16_mma_kernel<Schedule, Full, Output, Epilogue>;
+                (void)cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                           cudaSharedmemCarveoutMaxShared);
+            }
+            return true;
+        }();
+        (void)done;
+    };
     common::for_each_token_slice(
         operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-            const dim3 grid(
-                static_cast<unsigned>(common::div_up(operands.rows, Schedule::kBlockRows)),
-                static_cast<unsigned>(common::div_up(count, Schedule::kBlockTokens)));
+            const RuntimeTileSchedule sched = make_runtime_schedule(
+                operands.rows, count, operands.padded_k, Schedule::kBlockRows,
+                Schedule::kBlockTokens, Schedule::kBlockK, raster, common::SplitKPlan{});
+            const dim3 grid(static_cast<unsigned>(sched.grid_ctas));
             const auto* x = operands.x + static_cast<std::int64_t>(offset) * operands.k;
             const bool full =
                 operands.rows % Schedule::kBlockRows == 0 && count % Schedule::kBlockTokens == 0 &&
                 operands.k == operands.padded_k && operands.k % Schedule::kBlockK == 0;
             if (full) {
+                prepare_carveout(std::true_type{});
                 q6_a16_mma_kernel<Schedule, true><<<grid, Schedule::kThreads, 0, stream>>>(
                     x, operands.codes, operands.high, operands.scales, output, epilogue,
-                    operands.rows, operands.k, count, operands.padded_k, offset);
+                    operands.rows, operands.k, count, operands.padded_k, offset, sched);
             } else {
+                prepare_carveout(std::false_type{});
                 q6_a16_mma_kernel<Schedule, false><<<grid, Schedule::kThreads, 0, stream>>>(
                     x, operands.codes, operands.high, operands.scales, output, epilogue,
-                    operands.rows, operands.k, count, operands.padded_k, offset);
+                    operands.rows, operands.k, count, operands.padded_k, offset, sched);
             }
             CUDA_CHECK(cudaGetLastError());
         });

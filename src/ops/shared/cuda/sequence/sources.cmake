@@ -1,0 +1,3 @@
+set(NINFER_CUDA_SEQUENCE_SOURCES
+  "${CMAKE_CURRENT_LIST_DIR}/sequence.cu"
+)

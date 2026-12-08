@@ -1,0 +1,111 @@
+#pragma once
+
+#include "ninfer/core/tensor.h"
+#include "ninfer/ops/views.h"
+#include "ninfer/types.h"
+
+#include <cstdint>
+
+namespace ninfer {
+class ExecutionView;
+} // namespace ninfer
+
+namespace ninfer::ops {
+
+struct CausalPairInputs {
+    Tensor hidden;          // BF16 [D, W, B], 16B-aligned columns, D % 8 == 0
+    Tensor previous_hidden; // BF16 [D, B]
+    Tensor ids;             // I32 [W, B]
+    Tensor positions;       // I32 [W, B]
+    Tensor rope;            // Optional I32 [W, A, B], A in {1, 3}
+    Tensor previous_rope;   // Optional I32 [A, B]
+    Tensor prefix;          // Contiguous I32 [B]
+    Tensor skip_first;      // Contiguous I32 [B] in {0, 1}
+    Tensor rows;            // Optional contiguous I32 [C] in {-1} U [0, B)
+};
+
+struct CausalPairOutputs {
+    Tensor hidden;    // BF16 [D, P, C]
+    Tensor ids;       // I32 [P, C]
+    Tensor positions; // I32 [P, C]
+    Tensor lengths;   // Contiguous I32 [C]
+    Tensor rope;      // Optional I32 [P, A, C]
+};
+
+void prepare_causal_pairs(const CausalPairInputs& input, const CausalPairOutputs& output,
+                          const ExecutionView& exec);
+
+struct RaggedCausalPairInputs {
+    RaggedBatchView ragged{}; // cu_seqlens I32 [S_in + 1], num_seqs = S_in, total_tokens = N_in
+    Tensor hidden;            // BF16 [D, N_in]
+    Tensor previous_hidden;   // BF16 [D, B_prev]
+    Tensor ids;               // I32 [N_in]
+    Tensor positions;         // I32 [N_in]
+    Tensor rope;              // Optional I32 [N_in, A], A in {1, 3}
+    Tensor previous_rope;     // Optional I32 [A, B_prev]
+    Tensor input_segments;    // Optional I32 [S_out] in [0, S_in)
+    Tensor previous_rows;     // Optional I32 [S_out] in [0, B_prev)
+    Tensor skip_first;        // Contiguous I32 [S_out] in {0, 1}
+};
+
+struct RaggedCausalPairOutputs {
+    RaggedBatchView ragged{}; // cu_seqlens I32 [S_out + 1], num_seqs = S_out, total_tokens = N_out
+    Tensor hidden;            // BF16 [D, N_out]
+    Tensor ids;               // I32 [N_out]
+    Tensor positions;         // I32 [N_out]
+    Tensor rope;              // Optional I32 [N_out, A]
+};
+
+void prepare_causal_pairs(const RaggedCausalPairInputs& input,
+                          const RaggedCausalPairOutputs& output, const ExecutionView& exec);
+
+// Speculative target verification input preparation (arbitrary dynamic width W >= 2, D >= 1).
+void prepare_verify_inputs(const Tensor& anchors, const Tensor& drafts,
+                           const Tensor& base_positions, const Tensor& current_extents,
+                           Tensor& verify_ids, Tensor& positions, const ExecutionView& exec);
+
+void prepare_verify_ids(const Tensor& anchors, const Tensor& drafts, const Tensor& current_extents,
+                        Tensor& verify_ids, const ExecutionView& exec);
+
+// Autoregressive speculative round state advancement (supports arbitrary speculative depth K >= 1).
+void prepare_autoregressive_round(const Tensor& verify_ids, const Tensor& next_anchors,
+                                  const Tensor& accepted, const Tensor& updated_frontiers,
+                                  const Tensor& remaining_budgets, const Tensor& licensed_counts,
+                                  const Tensor& rope_deltas, Tensor& alignment_ids,
+                                  Tensor& next_extents, Tensor& ar_positions,
+                                  Tensor& ar_rope_positions, Tensor& ar_valid_columns,
+                                  std::int32_t max_context, const ExecutionView& exec);
+
+// Anchor-and-mask query block preparation (arbitrary width W >= 1, B >= 1).
+void prepare_masked_block(const Tensor& anchors, const Tensor& lengths, const Tensor& valid_columns,
+                          std::int32_t mask_id, Tensor& ids, Tensor& positions,
+                          const ExecutionView& exec);
+
+// Compact lane-owned BF16 prefix extraction with safe tail zeroing & position repeat.
+void prepare_ragged_prefix(const Tensor& source, const Tensor& lanes, const Tensor& starts,
+                           const Tensor& ends, Tensor& destination, Tensor& positions,
+                           Tensor& counts, const ExecutionView& exec);
+
+// Single-Graph double-slot lookahead cursor (Depth = 1) for Overlap=1 DecodeGraphSuite.
+// Lives at a fixed Device address so ONE cudaGraphExec_t serves both even and odd steps.
+struct alignas(16) LookaheadDeviceControl {
+    std::uint32_t cursor       = 0; // Active slot in {0, 1}
+    std::uint32_t step_counter = 0; // Monotonic published step counter
+    std::uint32_t batch_rows   = 0;
+    std::uint32_t max_context  = 0;
+};
+static_assert(sizeof(LookaheadDeviceControl) == 16);
+
+void device_lookahead_init(LookaheadDeviceControl* ctrl, const std::int64_t* state_slot_a,
+                           const std::int64_t* state_slot_b, std::int64_t* state_src_offsets,
+                           std::int64_t* state_dst_offsets, std::uint32_t batch_rows,
+                           std::uint32_t max_context, const ExecutionView& exec);
+
+void device_lookahead_publish_and_advance(
+    LookaheadDeviceControl* ctrl, const std::int32_t* sampled_ids, const std::int32_t* live_rows,
+    const std::int64_t* state_slot_a, const std::int64_t* state_slot_b, std::int32_t* input_ids,
+    std::int32_t* positions, std::int32_t* rope_positions, std::uint32_t rope_axes,
+    std::int64_t* state_src_offsets, std::int64_t* state_dst_offsets, std::int32_t* egress_ids,
+    std::uint32_t* egress_steps, std::uint32_t batch_rows, const ExecutionView& exec);
+
+} // namespace ninfer::ops

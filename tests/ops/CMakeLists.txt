@@ -12,3 +12,14 @@ ninfer_add_ops_test(test_ops_linear linear/test_linear.cu
   LIBS ninfer_ops_linear ninfer_ops_weight_preparer)
 ninfer_add_ops_test(test_ops_linear_pool linear/test_linear_pool.cu
   LIBS ninfer_ops_linear)
+
+ninfer_add_ops_test(test_ops_base base/test_base_wave1a.cu
+  LIBS ninfer_ops_base)
+ninfer_add_ops_test(test_ops_base_packet base/test_base_packet_interop.cu
+  LIBS ninfer_ops_base ninfer_ops_linear)
+
+ninfer_add_ops_test(test_ops_base_rope_kv base/test_base_wave1b.cu
+  LIBS ninfer_ops_base)
+
+ninfer_add_ops_test(test_ops_base_decode base/test_base_wave1c.cu
+  LIBS ninfer_ops_base)

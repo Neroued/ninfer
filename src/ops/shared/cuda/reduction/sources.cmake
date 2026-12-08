@@ -1,0 +1,3 @@
+set(NINFER_CUDA_REDUCTION_SOURCES
+  "${CMAKE_CURRENT_LIST_DIR}/reduction.cu"
+)

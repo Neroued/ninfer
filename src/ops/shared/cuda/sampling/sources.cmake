@@ -1,0 +1,3 @@
+set(NINFER_CUDA_SAMPLING_SOURCES
+  "${CMAKE_CURRENT_LIST_DIR}/sampling.cu"
+)

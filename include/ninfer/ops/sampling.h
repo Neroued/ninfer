@@ -1,0 +1,151 @@
+#pragma once
+
+#include "ninfer/core/tensor.h"
+#include "ninfer/ops/views.h"
+#include "ninfer/types.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace ninfer {
+class ExecutionView;
+class WorkspaceArena;
+} // namespace ninfer
+
+namespace ninfer::ops {
+
+inline constexpr std::int32_t kSamplerCandidateCap         = 20;
+inline constexpr std::int32_t kSparseSpeculativeCandidates = 16;
+
+// Counter-based RNG subkey. Distinct purposes keep draws at the same logical position separate.
+enum SamplePurpose : std::int32_t {
+    kSamplePurposePrefill               = 0,
+    kSamplePurposeDecode                = 1,
+    kSamplePurposeSpeculativeAccept     = 2,
+    kSamplePurposeSpeculativeCorrection = 3,
+    kSamplePurposeSpeculativeBonus      = 4,
+    kSamplePurposeDFlash2Proposal       = 5,
+};
+
+// Bit-packed vocabulary grammar mask (1 bit = allowed, 0 = masked out).
+// words == nullptr disables masking.
+// vocab_begin == 0 indexes global token IDs; setting vocab_begin == shard token_begin enables
+// zero-copy shard-local XGrammar bitsets in VocabTP shards without full-vocab mask replication.
+struct SamplingMask {
+    const std::uint32_t* words = nullptr;
+    std::int32_t stride        = 0; // uint32 words per column t
+    std::int32_t vocab_begin   = 0; // global ID represented by bit 0 of words[t * stride]
+};
+
+// Device-resident per-request sampling parameters.
+// token_counts is an optional Device I32 [token_domain] committed token occurrence-count array.
+struct SamplingConfig {
+    float temperature                = 0.0F; // <= 0 => greedy argmax over allowed tokens
+    std::int32_t top_k               = kSamplerCandidateCap; // capped at kSamplerCandidateCap
+    float top_p                      = 1.0F; // >= 1 => disabled
+    float min_p                      = 0.0F; // <= 0 => disabled
+    float presence_penalty           = 0.0F;
+    float frequency_penalty          = 0.0F;
+    unsigned long long seed          = 0;
+    const std::int32_t* token_counts = nullptr;
+    SamplingMask mask{};
+};
+
+// Candidate records use views.h pack_candidate_order_key (I64 storage, unsigned 64-bit order).
+// KeysWithLse appends 1 trailing I64 word per column holding the FP32 bits of
+// log(sum exp((adjusted_score - shard_max) / tau)) in its low 32 bits (high 32 bits zero).
+enum class CandidateFormat : std::uint8_t {
+    Keys,
+    KeysWithLse,
+};
+
+[[nodiscard]] std::size_t vocabulary_candidates_workspace_capacity_bytes(
+    std::int32_t physical_rows, std::int64_t max_columns, std::int32_t candidates,
+    CandidateFormat format = CandidateFormat::Keys);
+
+// Sole O(V) vocabulary reduction Op.
+// logits: contiguous Device BF16 or FP32 [V, T, B]; local row v has global ID token_begin + v.
+// configs: nullptr (raw greedy K=1, no mask/penalties) or Device SamplingConfig[B].
+// valid_columns: empty (all T active) or Device I32 [B] in [0, T].
+// drafts: empty or strided Device I32 [D, B] supplying penalty overlay drafts[0:t, b].
+// out: contiguous Device I64 [K + (KeysWithLse ? 1 : 0), T, B], K in {1, 20}.
+void vocabulary_candidates(const Tensor& logits, std::int32_t token_begin,
+                           std::int32_t token_domain, const SamplingConfig* configs,
+                           const Tensor& valid_columns, const Tensor& drafts,
+                           CandidateFormat format, Tensor& out, WorkspaceArena& workspace,
+                           const ExecutionView& exec);
+
+// Sample 1 global token ID per row from gathered disjoint candidate lists I64 [W, 1, B, R] (R=1..16).
+// top1_probabilities: optional Device FP32 [B] (requires KeysWithLse input when non-empty).
+// live_rows: optional Device I32 [B] (0/1). Inactive rows write 0 without reading inputs.
+void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig* configs,
+                                  const Tensor& logical_positions, std::int32_t purpose,
+                                  Tensor& output, Tensor top1_probabilities,
+                                  const Tensor& live_rows, const ExecutionView& exec);
+
+// Greedy-draft speculative acceptance from gathered keys I64 [K, W, B, R] (W=2..32, R=1..16).
+void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* configs,
+                                  const Tensor& drafts, const Tensor& current_extents,
+                                  const Tensor& base_positions, Tensor& licensed_tokens,
+                                  Tensor& licensed_counts, const Tensor& live_rows,
+                                  const ExecutionView& exec);
+
+// Sparse-proposal speculative acceptance (DFlash2 / top-16 conditional proposal q).
+void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfig* configs,
+                                         const Tensor& drafts, const Tensor& candidate_ids,
+                                         const Tensor& proposal_q, const Tensor& current_extents,
+                                         const Tensor& base_positions, Tensor& licensed_tokens,
+                                         Tensor& licensed_counts, const Tensor& live_rows,
+                                         const ExecutionView& exec);
+
+// DFlash2 conditional path reranker + sampler (16 candidates x K steps).
+enum class CandidateSelectorInput : std::uint8_t {
+    Candidates,
+    GatheredKeys,
+};
+
+[[nodiscard]] std::size_t candidate_selector_path_workspace_capacity_bytes(
+    CandidateSelectorInput input, std::int32_t min_steps, std::int32_t max_steps,
+    std::int32_t min_batch, std::int32_t max_batch);
+
+void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
+                             const Tensor& projected_hidden, const Tensor& anchors,
+                             const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+                             std::int32_t token_domain, const Tensor& base_positions,
+                             const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
+                             const Tensor& live_rows, WorkspaceArena& workspace,
+                             const ExecutionView& exec);
+
+void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
+                             const Tensor& anchors, const Tensor& predecessor_codebook,
+                             const Tensor& successor_codebook, std::int32_t token_domain,
+                             const Tensor& base_positions, const SamplingConfig* configs,
+                             Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
+                             const Tensor& live_rows, WorkspaceArena& workspace,
+                             const ExecutionView& exec);
+
+void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
+                             const Tensor& projected_hidden, const Tensor& anchors,
+                             const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+                             std::int32_t token_domain, const Tensor& base_positions,
+                             const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
+                             Tensor& confidence, const Tensor& live_rows,
+                             WorkspaceArena& workspace, const ExecutionView& exec);
+
+void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
+                             const Tensor& anchors, const Tensor& predecessor_codebook,
+                             const Tensor& successor_codebook, std::int32_t token_domain,
+                             const Tensor& base_positions, const SamplingConfig* configs,
+                             Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
+                             Tensor& confidence, const Tensor& live_rows,
+                             WorkspaceArena& workspace, const ExecutionView& exec);
+
+// Committed token count updates for presence / frequency penalties.
+void increment_token_counts(const Tensor& token_ids, Tensor& token_counts,
+                            const ExecutionView& exec);
+
+void increment_token_counts_batch(const Tensor& token_ids, const Tensor& valid_columns,
+                                  const Tensor& slots, Tensor& token_counts,
+                                  const ExecutionView& exec);
+
+} // namespace ninfer::ops

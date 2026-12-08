@@ -14,7 +14,7 @@
 // row scale is applied once before BF16 output storage.
 
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_schedule.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
 #include "ops/shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
 
 #include <cuda_bf16.h>

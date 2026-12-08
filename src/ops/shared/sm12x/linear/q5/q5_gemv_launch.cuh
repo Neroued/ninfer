@@ -20,8 +20,8 @@ void launch_q5_a16_gemv(const Q5LinearOperands& operands, Output output, Epilogu
     const dim3 grid(common::div_up(operands.rows, Schedule::kBlockRows));
     const dim3 block(Schedule::kThreads);
     const std::size_t shared_bytes = Schedule::kStageX ? std::size_t(operands.k) * 2 : 0;
-    if (shared_bytes + Schedule::kSharedBytes > 48 * 1024)
-        throw std::invalid_argument("Q5 GEMV shared memory exceeds 48 KiB");
+    if (shared_bytes + Schedule::kSharedBytes > 99 * 1024)
+        throw std::invalid_argument("Q5 GEMV shared memory exceeds 99 KiB");
     constexpr int W        = Schedule::kWarpsPerRow;
     const bool wide_scales = Schedule::kGroupsPerWarpTile % 8 == 0 &&
                              (operands.k / 64) % (W * 8) == 0 &&
@@ -35,8 +35,14 @@ void launch_q5_a16_gemv(const Q5LinearOperands& operands, Output output, Epilogu
                 operands.x, operands.codes, operands.high, operands.scales, output, epilogue,
                 operands.rows, operands.k, operands.padded_k));
         } else {
-            q5_a16_gemv_kernel<Schedule, WideScales, Output, Epilogue, TriggerPdl, JoinPdl>
-                <<<grid, block, shared_bytes, stream>>>(
+            constexpr auto fn =
+                q5_a16_gemv_kernel<Schedule, WideScales, Output, Epilogue, TriggerPdl, JoinPdl>;
+            if (shared_bytes + Schedule::kSharedBytes > 48 * 1024) {
+                CUDA_CHECK(cudaFuncSetAttribute(
+                    fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(shared_bytes)));
+            }
+            fn<<<grid, block, shared_bytes, stream>>>(
                     operands.x, operands.codes, operands.high, operands.scales, output, epilogue,
                     operands.rows, operands.k, operands.padded_k);
             CUDA_CHECK(cudaGetLastError());

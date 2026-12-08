@@ -369,7 +369,7 @@ struct RouteDecision {
              d.archetype == KernelArchetype::PersistentTmaMma) &&
             p.n < d.bn) {
             const double oob_frac  = static_cast<double>(d.bn - p.n) / static_cast<double>(d.bn);
-            const double oob_coeff = 0.60 * (ax_elem / 2.0);
+            const double oob_coeff = 0.15 * (ax_elem / 2.0);
             tma_oob_mult           = 1.0 + oob_coeff * oob_frac;
         }
         const double body_us =

@@ -18,7 +18,14 @@ bool dispatch_q5_small(std::uint32_t id, const Q5LaunchArgs& a) {
         return true;
     };
     switch (id) {
-    case kQ5Gemv_R16_W1:     return go_gemv.template operator()<Q5A16GemvSchedule<16, 1, 16, 2, Cache::ca, 1, true, 0>>();
+    case kQ5Gemv_R16_W1: {
+        using Staged = Q5A16GemvSchedule<16, 1, 16, 2, Cache::ca, 1, true, 0>;
+        using Direct = Q5A16GemvSchedule<16, 1, 16, 2, Cache::ca, 1, false, 0>;
+        if (static_cast<std::size_t>(a.k) * 2 + Staged::kSharedBytes <= 99 * 1024) {
+            return go_gemv.template operator()<Staged>();
+        }
+        return go_gemv.template operator()<Direct>();
+    }
     case kQ5Direct_R1_T1_W4: return go_direct.template operator()<Q5A16DirectSimtSchedule<1, 1, 4, 4, 10>>();
     case kQ5Direct_R1_T2_W4: return go_direct.template operator()<Q5A16DirectSimtSchedule<1, 2, 4, 4, 10>>();
     case kQ5Direct_R1_T2_W2: return go_direct.template operator()<Q5A16DirectSimtSchedule<1, 2, 2, 8, 16>>();

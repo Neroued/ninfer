@@ -2,6 +2,7 @@
 
 #include "ops/common/linear/cost_model.h"
 #include "ops/common/linear/split_plan.h"
+#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -55,6 +56,8 @@ enum Q4KernelId : std::uint32_t {
     kQ4TmaPref_128x96_K64    = 7065,
     kQ4TmaPref_64x256_K64_R16 = 7066,
     kQ4TmaPref_64x256_K64_R64 = 7067,
+    kQ4TmaPref_32x32_K128      = 7068U,
+    kQ4TmaPref_64x64_K128      = 7069U,
 };
 
 struct Q4LaunchArgs {
@@ -72,6 +75,9 @@ struct Q4LaunchArgs {
     std::int32_t padded_k         = 0;
     std::int32_t tokens           = 0;
     cudaStream_t stream           = nullptr;
+    common::RasterPlan raster{};
+    float* split_partials         = nullptr;
+    RuntimeTileSchedule sched{};
 };
 
 bool dispatch_q4_small(std::uint32_t id, const Q4LaunchArgs& a);

@@ -6,15 +6,19 @@ bool dispatch_q4_tma(std::uint32_t id, const Q4LaunchArgs& a) {
     const Q4LinearOperands ops{a.x, a.codes, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go = [&]<class S>() {
         with_q4_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q4_a16_tma_prefetch<S>(ops, out, make_cta_warp_store<true>(ep), a.stream);
+            launch_q4_a16_tma_prefetch<S>(ops, out, ep, a.split_partials, a.sched, a.stream);
         });
         return true;
     };
     switch (id) {
+    case kQ4TmaPref_32x32_K128:
+        return go.template operator()<Q4A16TmaPrefetchSchedule<32, 32, 32, 8, 3, 0, 1, 16, 4, 1, 128>>();
     case kQ4TmaPref_32x48_K128:
         return go.template operator()<Q4A16TmaPrefetchSchedule<32, 48, 32, 8, 2, 0, 1, 16, 4, 1, 128>>();
     case kQ4TmaPref_32x64_K64:
         return go.template operator()<Q4A16TmaPrefetchSchedule<32, 64, 32, 16, 3, 0>>();
+    case kQ4TmaPref_64x64_K128:
+        return go.template operator()<Q4A16TmaPrefetchSchedule<64, 64, 32, 16, 2, 0, 1, 16, 4, 1, 128, 1>>();
     case kQ4TmaPref_64x96_K128:
         return go.template operator()<Q4A16TmaPrefetchSchedule<64, 96, 32, 24, 2, 0, 1, 16, 4, 1, 128, 1>>();
     case kQ4TmaPref_64x128_K64:

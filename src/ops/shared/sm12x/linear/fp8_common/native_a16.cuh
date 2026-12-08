@@ -9,7 +9,7 @@
 #include "ops/common/numeric/math.h"
 #include "ops/common/numeric/convert.cuh"
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/native_common.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/native_common.cuh"
 
 #include <type_traits>
 

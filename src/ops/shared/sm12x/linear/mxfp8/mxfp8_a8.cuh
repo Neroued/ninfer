@@ -4,7 +4,7 @@
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/quant/fp8.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/native_common.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/native_common.cuh"
 #include "ops/shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
 #include <type_traits>
 

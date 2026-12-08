@@ -3,6 +3,7 @@
 #include "ops/common/linear/cost_model.h"
 #include "ops/common/numeric/math.h"
 
+#include <cuda_runtime.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>

@@ -5,6 +5,7 @@
 #include "ops/common/numeric/math.h"
 
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
 #include "ops/shared/sm12x/linear/fp8_row/fp8_a8_mma_common.cuh"
 #include "ops/shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
 
@@ -15,11 +16,6 @@
 #include <type_traits>
 
 namespace ninfer::ops::sm12x::fp8_row {
-
-struct alignas(128) Fp8TmaDescriptors {
-    CUtensorMap activation;
-    CUtensorMap weight;
-};
 
 struct Fp8TmaSplitKPlan {
     int full_tiles = 0;
@@ -49,30 +45,6 @@ inline Fp8TmaSplitKPlan fp8_tma_split_k_plan(int tiles, int k, int wave_ctas = S
         }
     }
     return plan;
-}
-
-inline CUtensorMap fp8_tma_map(const std::uint8_t* pointer, int rows, int k, int block_rows,
-                               int block_k) {
-    CUtensorMap result{};
-    const std::uint64_t dimensions[]{static_cast<std::uint64_t>(k),
-                                     static_cast<std::uint64_t>(rows)};
-    const std::uint64_t strides[]{static_cast<std::uint64_t>(k)};
-    const std::uint32_t box[]{static_cast<std::uint32_t>(block_k),
-                              static_cast<std::uint32_t>(block_rows)};
-    const std::uint32_t steps[]{1, 1};
-    const auto swizzle = block_k == 128 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B;
-    // Copy the represented E4M3 bytes; the row scales remain explicit FP32 epilogue operands.
-    const auto status = cuTensorMapEncodeTiled(
-        &result, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<std::uint8_t*>(pointer), dimensions,
-        strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle,
-        CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    if (status != CUDA_SUCCESS) {
-        const char* name = nullptr;
-        (void)cuGetErrorName(status, &name);
-        throw std::runtime_error(std::string("FP8 TMA descriptor: ") +
-                                 (name ? name : "CUDA error"));
-    }
-    return result;
 }
 
 template <class Schedule, class Epilogue>

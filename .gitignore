@@ -69,3 +69,6 @@ profiles/
 *.toml
 !/ninfer.example.toml
 !/examples/configs/*.toml
+
+# Agent scratch space
+/.temp/

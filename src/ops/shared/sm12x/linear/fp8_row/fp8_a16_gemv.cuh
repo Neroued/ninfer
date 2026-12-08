@@ -1,8 +1,8 @@
 #pragma once
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/reduce.cuh"
-#include "ops/common/numeric/convert.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "ops/shared/cuda/primitives/convert.cuh"
 
 // Reusable row-scaled FP8 T=1 CUDA-core mainloop. Each warp owns contiguous output rows and reads
 // naturally aligned E4M3 code packs. The persistent codes are decoded exactly, multiplied by the

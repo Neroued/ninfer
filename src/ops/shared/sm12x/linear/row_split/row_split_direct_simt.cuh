@@ -9,12 +9,12 @@
 //   fmaf(dot, scale, acc) per 8-element chunk (eliminates 7 FMULs/8 weights for T=1!).
 // - Warp-convergent scale broadcast (__shfl_sync outside active predicate) safe for arbitrary K%8==0.
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/reduce.cuh"
-#include "ops/common/host/launch.h"
-#include "ops/common/numeric/convert.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "ops/shared/cuda/primitives/launch.h"
+#include "ops/shared/cuda/primitives/convert.cuh"
 #include "ops/common/numeric/math.h"
-#include "ops/common/quant/integer.cuh"
+#include "ops/shared/cuda/primitives/quant/integer.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

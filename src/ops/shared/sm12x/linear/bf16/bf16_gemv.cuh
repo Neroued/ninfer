@@ -2,9 +2,9 @@
 
 #include "ninfer/core/device.h"
 #include "ninfer/core/pdl.cuh"
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/reduce.cuh"
-#include "ops/common/numeric/convert.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "ops/shared/cuda/primitives/convert.cuh"
 #include "ops/common/numeric/math.h"
 #include "ops/shared/sm12x/linear/core/spec.cuh"
 #include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"

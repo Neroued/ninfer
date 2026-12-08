@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ninfer/core/weight.h"
-#include "ninfer/ops/linear_candidates.h"
+#include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/types.h"
 
 #include <cstdint>

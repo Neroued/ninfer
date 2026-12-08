@@ -1,6 +1,5 @@
 #pragma once
 
-#include "ninfer/artifact/materializer.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
 #include "ninfer/ops/activation_packet.h"
@@ -8,7 +7,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 
 namespace ninfer {
 class ExecutionView;
@@ -40,8 +38,5 @@ void linear(const Tensor& x, const Weight& w, Tensor& out,
 void linear(const ActivationPacket& x, const Weight& w, Tensor& out,
             ActivationPolicy policy, WorkspaceArena& workspace,
             const ExecutionView& exec, LinearEpilogue epilogue = {});
-
-// Target-owned startup weight storage preparer (in-place repack/swizzle if needed, else no-op).
-[[nodiscard]] std::unique_ptr<artifact::WeightStoragePreparer> make_linear_weight_preparer();
 
 } // namespace ninfer::ops

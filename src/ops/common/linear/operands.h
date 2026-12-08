@@ -3,10 +3,10 @@
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
 #include "ninfer/ops/activation_packet.h"
-#include "ninfer/ops/linear.h"
-#include "ninfer/ops/linear_candidates.h"
-#include "ninfer/ops/linear_split.h"
-#include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_candidates.h"
+#include "ninfer/ops/linear/linear_split.h"
+#include "ninfer/ops/linear/linear_swiglu.h"
 #include "ops/common/linear/split_plan.h"
 
 #include <cstdint>

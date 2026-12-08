@@ -1,5 +1,5 @@
-#include "ops/common/host/launch.h"
-#include "ops/common/numeric/convert.cuh"
+#include "ops/shared/cuda/primitives/launch.h"
+#include "ops/shared/cuda/primitives/convert.cuh"
 #include "ops/shared/sm12x/linear/nvfp4/nvfp4_a4_tma.cuh"
 
 namespace ninfer::ops::sm12x::nvfp4 {

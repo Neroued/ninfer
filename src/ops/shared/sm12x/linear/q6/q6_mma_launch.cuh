@@ -2,7 +2,7 @@
 
 #include <type_traits>
 
-#include "ops/common/host/launch.h"
+#include "ops/shared/cuda/primitives/launch.h"
 #include "ops/common/linear/cost_model.h"
 #include "ops/common/numeric/math.h"
 

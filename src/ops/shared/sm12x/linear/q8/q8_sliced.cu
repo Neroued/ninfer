@@ -1,4 +1,4 @@
-#include "ops/common/host/launch.h"
+#include "ops/shared/cuda/primitives/launch.h"
 #include "ops/common/numeric/math.h"
 #include "ops/shared/sm12x/linear/q8/q8_a16_grouped_sliced_k_mma.cuh"
 #include "ops/shared/sm12x/linear/q8/q8_a16_sliced_k_mma.cuh"

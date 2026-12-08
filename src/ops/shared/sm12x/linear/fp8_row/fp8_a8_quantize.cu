@@ -1,7 +1,7 @@
 #include "ninfer/core/device.h"
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/reduce.cuh"
-#include "ops/common/numeric/convert.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "ops/shared/cuda/primitives/convert.cuh"
 #include "ops/shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
 
 #include <cuda_bf16.h>

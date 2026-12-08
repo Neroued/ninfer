@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/common/cuda/memory.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
 #include <cuda.h>
 #include <cuda_bf16.h>

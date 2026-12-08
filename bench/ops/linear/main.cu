@@ -3,13 +3,15 @@
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
+#include "../common/bench_harness.h"
 #include "ninfer/ops/activation_packet.h"
-#include "ninfer/ops/linear.h"
-#include "ninfer/ops/linear_candidates.h"
-#include "ninfer/ops/linear_split.h"
-#include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/weight_preparer.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_candidates.h"
+#include "ninfer/ops/linear/linear_split.h"
+#include "ninfer/ops/linear/linear_swiglu.h"
 #include "ops/common/linear/pool_diagnostics.h"
-#include "ops/common/linear/weight_factory.h"
+#include "ops/shared/cuda/testing/linear_weight_factory.h"
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -27,121 +29,9 @@
 using namespace ninfer;
 using namespace ninfer::ops;
 using namespace ninfer::ops::test_util;
+using namespace ninfer::ops::bench;
 
 namespace {
-
-__global__ void fill_bf16_uniform_kernel(__nv_bfloat16* __restrict__ dst, std::size_t n,
-                                         std::uint64_t seed, float lo, float hi) {
-    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-         i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
-        std::uint64_t x = (i ^ (seed * 0x9e3779b97f4a7c15ULL)) + 0x9e3779b97f4a7c15ULL;
-        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-        x = x ^ (x >> 31);
-        const float u = static_cast<float>(x >> 40) * (1.0F / 16777216.0F);
-        dst[i] = __float2bfloat16_rn(lo + (hi - lo) * u);
-    }
-}
-
-__global__ void l2_flush_read_kernel(const uint4* __restrict__ buf, std::size_t n,
-                                     uint4* __restrict__ sink) {
-    uint4 acc{0, 0, 0, 0};
-    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-         i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
-        const uint4 v = buf[i];
-        acc.x ^= v.x;
-        acc.y ^= v.y;
-        acc.z ^= v.z;
-        acc.w ^= v.w;
-    }
-    for (int off = 16; off > 0; off >>= 1) {
-        acc.x ^= __shfl_xor_sync(0xffffffffU, acc.x, off);
-        acc.y ^= __shfl_xor_sync(0xffffffffU, acc.y, off);
-        acc.z ^= __shfl_xor_sync(0xffffffffU, acc.z, off);
-        acc.w ^= __shfl_xor_sync(0xffffffffU, acc.w, off);
-    }
-    if ((threadIdx.x & 31) == 0 && blockIdx.x == 0 && threadIdx.x == 0) {
-        sink[0] = acc;
-    }
-}
-
-struct TimingStats {
-    double median_us = 0.0;
-    double min_us    = 0.0;
-    double p95_us    = 0.0;
-};
-
-template <class LaunchFn>
-TimingStats measure_op(const DeviceContext& dev, bool use_graph, bool cold_cache, int warmup,
-                       int repeat, std::size_t flush_bytes, std::uint64_t* flush_buf,
-                       LaunchFn&& fn) {
-    const auto stream = dev.compute_view().stream();
-    cudaGraph_t graph = nullptr;
-    cudaGraphExec_t graph_exec = nullptr;
-
-    if (use_graph) {
-        fn();
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        fn();
-        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-        CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
-    }
-
-    auto run_once = [&]() {
-        if (use_graph) {
-            CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
-        } else {
-            fn();
-        }
-    };
-
-    auto flush_l2 = [&]() {
-        if (!cold_cache || !flush_buf || flush_bytes < 64) { return; }
-        // Match V1 L2FlushBuffer::evict: synchronize, reset persisting L2 lines, then read-only evict.
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaCtxResetPersistingL2Cache());
-        const auto* vec_base = reinterpret_cast<const uint4*>(flush_buf) + 1;
-        auto* sink           = reinterpret_cast<uint4*>(flush_buf);
-        const std::size_t vecs = (flush_bytes / sizeof(uint4)) - 1;
-        l2_flush_read_kernel<<<1024, 256, 0, stream>>>(vec_base, vecs, sink);
-    };
-
-    for (int i = 0; i < std::max(warmup, 3); ++i) {
-        flush_l2();
-        run_once();
-    }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
-    CUDA_CHECK(cudaEventCreate(&ev_start));
-    CUDA_CHECK(cudaEventCreate(&ev_stop));
-    std::vector<double> samples;
-    samples.reserve(static_cast<std::size_t>(repeat));
-
-    for (int i = 0; i < repeat; ++i) {
-        flush_l2();
-        CUDA_CHECK(cudaEventRecord(ev_start, stream));
-        run_once();
-        CUDA_CHECK(cudaEventRecord(ev_stop, stream));
-        CUDA_CHECK(cudaEventSynchronize(ev_stop));
-        float ms = 0.0F;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
-        samples.push_back(static_cast<double>(ms) * 1000.0);
-    }
-
-    CUDA_CHECK(cudaEventDestroy(ev_start));
-    CUDA_CHECK(cudaEventDestroy(ev_stop));
-    if (graph_exec) { CUDA_CHECK(cudaGraphExecDestroy(graph_exec)); }
-    if (graph) { CUDA_CHECK(cudaGraphDestroy(graph)); }
-
-    std::sort(samples.begin(), samples.end());
-    TimingStats s{};
-    s.min_us    = samples.front();
-    s.median_us = samples[samples.size() / 2];
-    s.p95_us    = samples[std::min(samples.size() - 1, (samples.size() * 95) / 100)];
-    return s;
-}
 
 double measure_cublaslt_bf16(const DeviceContext& dev, const Tensor& x, const Weight& w,
                              Tensor& out, bool use_graph, bool cold_cache, int warmup, int repeat,
@@ -233,28 +123,6 @@ ActivationPolicy parse_policy(const std::string& s) {
     throw std::invalid_argument("unknown --policy: " + s);
 }
 
-struct HardwareRoofline {
-    const char* name          = "unknown";
-    double dram_spec_gbs      = 0.0;
-    double sustained_read_gbs = 0.0;
-    double bf16_f32_tflops    = 0.0;
-    double fp8_f16_tflops     = 0.0;
-    double fp8_f32_tflops     = 0.0;
-    double mxfp8_f32_tflops   = 0.0;
-    double nvfp4_f32_tflops   = 0.0;
-};
-
-HardwareRoofline detect_roofline(const DeviceContext& dev) {
-    const auto& prop = dev.properties();
-    if (prop.compute_capability_major == 12 && prop.compute_capability_minor == 1) {
-        return {"dgx_spark", 273.0, 257.42, 125.89, 250.80, 249.75, 249.52, 499.02};
-    }
-    if (prop.compute_capability_major == 12 && prop.compute_capability_minor == 0) {
-        return {"rtx5090", 1792.0, 1674.5, 209.5, 838.0, 838.0, 838.0, 1676.0};
-    }
-    return {};
-}
-
 double roofline_tc_tflops(const HardwareRoofline& rf, QType qtype, ActivationPolicy policy) {
     if (qtype == QType::NVFP4 && policy == ActivationPolicy::AllowA4) return rf.nvfp4_f32_tflops;
     if (qtype == QType::MXFP8 && policy != ActivationPolicy::A16Only) return rf.mxfp8_f32_tflops;
@@ -265,31 +133,6 @@ double roofline_tc_tflops(const HardwareRoofline& rf, QType qtype, ActivationPol
         return rf.fp8_f32_tflops;
     }
     return rf.bf16_f32_tflops;
-}
-
-std::vector<std::int32_t> parse_tokens(const std::string& s) {
-    if (s == "dense") {
-        return {1,  2,  3,  4,  5,  6,  7,  8,  10, 12, 16,  20,  24,  32,  40, 48,
-                56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 512, 768, 1024};
-    }
-    if (s == "decode") {
-        return {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    }
-    if (s == "full") {
-        std::vector<std::int32_t> out;
-        for (int t = 1; t <= 32; ++t) out.push_back(t);
-        for (int t : {40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 512, 768, 1024}) {
-            out.push_back(t);
-        }
-        return out;
-    }
-    std::vector<std::int32_t> out;
-    std::stringstream ss(s);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) { out.push_back(std::stoi(item)); }
-    }
-    return out;
 }
 
 } // namespace
@@ -387,7 +230,7 @@ int main(int argc, char** argv) {
     } else {
         wb = make_test_weight(dev, qtype, n, k, 0x51ULL, 0.05F, /*host_mirror=*/false);
     }
-    const auto weight_preparer = make_linear_weight_preparer();
+    const auto weight_preparer = make_weight_preparer();
     auto prepare_weight = [&](TestWeightBundle& bundle) {
         const std::uint64_t shape[]{static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k)};
         const auto bytes = bundle.dev_buf.span();
@@ -412,18 +255,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaDeviceSynchronize());
     auto* flush_ptr = cold_cache ? reinterpret_cast<std::uint64_t*>(d_flush.data()) : nullptr;
 
-    // Wake GPU out of idle P-state (e.g., GB10 208 MHz P8 -> P0 boost) before timed measurements.
-    if (flush_ptr && flush_bytes >= 64) {
-        const auto wake_stream = dev.compute_view().stream();
-        const auto* vec_base   = reinterpret_cast<const uint4*>(flush_ptr) + 1;
-        auto* sink             = reinterpret_cast<uint4*>(flush_ptr);
-        const std::size_t vecs = (flush_bytes / sizeof(uint4)) - 1;
-        const int wake_iters   = (dev.multiprocessor_count() <= 64) ? 160 : 80;
-        for (int wi = 0; wi < wake_iters; ++wi) {
-            l2_flush_read_kernel<<<1024, 256, 0, wake_stream>>>(vec_base, vecs, sink);
-        }
-        CUDA_CHECK(cudaStreamSynchronize(wake_stream));
-    }
+    wake_gpu_clocks(dev, flush_ptr, flush_bytes);
 
     std::size_t ws_cap = linear_workspace_capacity_bytes(
         qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias, has_residual);
@@ -486,7 +318,7 @@ int main(int argc, char** argv) {
                 .weight_qtype = qtype, .weight_layout = weights.back().weight.layout,
                 .policy = policy, .k = k, .activation_scale = weights.back().weight.input_scale});
         }
-        const auto pkt_plan = plan_activation_packet(consumers, min_t, max_t, true);
+        const auto pkt_plan = plan_activation_packet(consumers, min_t, max_t, ActivationPacketPlanOptions{.allow_alias_bf16 = true});
         DeviceBuffer d_pkt(dev.device_id(), std::max<std::size_t>(pkt_plan.packet_bytes, 4096));
         const std::size_t pws_cap = std::max<std::size_t>(
             std::max(ws_cap, pkt_plan.prepare_scratch_bytes) + 4096ULL, 64ULL << 20);

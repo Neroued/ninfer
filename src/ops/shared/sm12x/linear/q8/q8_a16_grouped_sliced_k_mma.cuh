@@ -1,9 +1,9 @@
 #pragma once
-#include "ops/common/numeric/convert.cuh"
-#include "ops/common/cuda/pipeline.cuh"
+#include "ops/shared/cuda/primitives/convert.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/mma.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/sm12x/primitives/mma.cuh"
 
 // Q8G32 RowSplit medium-T split-K MMA core. K-split warps share one 16-row
 // weight tile while N-groups cover disjoint column ranges. Output owns the

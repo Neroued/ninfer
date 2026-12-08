@@ -1,9 +1,9 @@
 #pragma once
-#include "ops/common/cuda/pipeline.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/mma.cuh"
-#include "ops/common/quant/nvfp4.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/sm12x/primitives/mma.cuh"
+#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
 
 // NVFP4 codes multiplied by their raw E4M3 G16 scales are exactly representable
 // in BF16. The global weight divisor is applied to the complete FP32 reduction.

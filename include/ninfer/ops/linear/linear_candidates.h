@@ -3,11 +3,9 @@
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
 #include "ninfer/ops/activation_packet.h"
+#include "ninfer/ops/views.h"
 #include "ninfer/types.h"
 
-#include <bit>
-#include <climits>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -31,29 +29,6 @@ struct CandidateSpec {
     std::int32_t token_domain       = 0; // 0 means default = w.n when row_to_global_ids == nullptr
     const Tensor* row_to_global_ids = nullptr; // Optional I32 [N] mapping local row -> global token ID
 };
-
-// Lossless descending-score, ascending-ID 64-bit order key (larger uint64 = better candidate).
-[[nodiscard]] inline std::uint64_t pack_candidate_order_key(float score, std::int32_t global_id) noexcept {
-    if (global_id == INT_MAX) { return 0; }
-    if (std::isnan(score)) { return 0; }
-    if (score == 0.0F) { score = 0.0F; }
-    const std::uint32_t bits    = std::bit_cast<std::uint32_t>(score);
-    const std::uint32_t ordered = (bits & 0x80000000U) != 0U ? ~bits : (bits ^ 0x80000000U);
-    return (static_cast<std::uint64_t>(ordered) << 32) |
-           static_cast<std::uint32_t>(0xffffffffU - static_cast<std::uint32_t>(global_id));
-}
-
-[[nodiscard]] inline float unpack_candidate_score(std::uint64_t key) noexcept {
-    const std::uint32_t ordered = static_cast<std::uint32_t>(key >> 32);
-    const std::uint32_t bits =
-        (ordered & 0x80000000U) != 0U ? (ordered ^ 0x80000000U) : ~ordered;
-    return std::bit_cast<float>(bits);
-}
-
-[[nodiscard]] inline std::int32_t unpack_candidate_id(std::uint64_t key) noexcept {
-    if (key == 0) { return INT_MAX; }
-    return static_cast<std::int32_t>(0xffffffffU - static_cast<std::uint32_t>(key));
-}
 
 [[nodiscard]] std::size_t
 linear_candidates_workspace_capacity_bytes(QType qtype, QuantLayout layout,

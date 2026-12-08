@@ -1,9 +1,9 @@
 #pragma once
 #include "ninfer/core/pdl.cuh"
-#include "ops/common/cuda/pipeline.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/mma.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/sm12x/primitives/mma.cuh"
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
 
 #include "ops/shared/sm12x/linear/nvfp4/nvfp4_schedule.cuh"

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/common/cuda/memory.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/common/linear/cost_model.h"
 #include "ops/common/numeric/math.h"
 

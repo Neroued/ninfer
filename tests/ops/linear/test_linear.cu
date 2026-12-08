@@ -4,12 +4,14 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/ops/activation_packet.h"
-#include "ninfer/ops/linear.h"
-#include "ninfer/ops/linear_candidates.h"
-#include "ninfer/ops/linear_split.h"
-#include "ninfer/ops/linear_swiglu.h"
-#include "ops/common/linear/reference.h"
-#include "linear_test_support.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_candidates.h"
+#include "ninfer/ops/linear/linear_split.h"
+#include "ninfer/ops/linear/linear_swiglu.h"
+#include "ops/common/testing/linear/reference.h"
+#include "../common/test_support.h"
+#include "ninfer/ops/weight_preparer.h"
+#include "ops/shared/cuda/testing/linear_weight_factory.h"
 
 #include <doctest.h>
 
@@ -224,7 +226,7 @@ TEST_CASE("BF16 linear_split, linear_swiglu, linear_candidates, and ActivationPa
 
         const ActivationConsumerDesc cons[1] = {
             {QType::BF16, QuantLayout::Contiguous, ActivationPolicy::A16Only, k}};
-        const auto pkt_plan = plan_activation_packet(cons, 1, t, false);
+        const auto pkt_plan = plan_activation_packet(cons, 1, t, ActivationPacketPlanOptions{.allow_alias_bf16 = false});
         DeviceBuffer pkt_buf(dev.device_id(), std::max<std::size_t>(pkt_plan.packet_bytes, 256));
         DeviceBuffer ws_buf(dev.device_id(),
                             linear_swiglu_workspace_capacity_bytes(
@@ -419,7 +421,7 @@ TEST_CASE("NVFP4 and NVFP4_MUL cover A16Only, AllowA4, all 4 epilogues, Split, S
         {QType::NVFP4, QuantLayout::BlockScaleK16M128x4, ActivationPolicy::AllowA4, k, wb1.weight.input_scale},
         {QType::NVFP4, QuantLayout::BlockScaleK16M128x4, ActivationPolicy::AllowA4, k, wb2.weight.input_scale},
     }};
-    const auto plan = plan_activation_packet(consumers, 1, 256, true);
+    const auto plan = plan_activation_packet(consumers, 1, 256, ActivationPacketPlanOptions{.allow_alias_bf16 = true});
     CHECK(plan.packet_bytes > 0);
     CanaryDeviceBuffer pkt_buf(dev.device_id(), plan.packet_bytes);
     ActivationPacket pkt{};
@@ -698,7 +700,7 @@ TEST_CASE("FP8_E4M3FN_ROW_BF16 linear engine: A16 & A8, ActivationPacket 1->N, S
         {QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, ActivationPolicy::AllowA8, k, 1.0F},
         {QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, ActivationPolicy::AllowA8, k, 1.0F},
     }};
-    const auto plan = plan_activation_packet(consumers, 1, 128, true);
+    const auto plan = plan_activation_packet(consumers, 1, 128, ActivationPacketPlanOptions{.allow_alias_bf16 = true});
     CHECK(plan.packet_bytes > 0);
     CanaryDeviceBuffer pkt_buf(dev.device_id(), plan.packet_bytes);
     ActivationPacket pkt{};
@@ -803,7 +805,7 @@ TEST_CASE("MXFP8 linear engine: A16 & A8, ActivationPacket 1->N, Split, SwiGLU, 
     const std::array<ActivationConsumerDesc, 1> consumers = {{
         {QType::MXFP8, QuantLayout::RowGroupScale, ActivationPolicy::AllowA8, k, 1.0F},
     }};
-    const auto plan = plan_activation_packet(consumers, 1, 128, true);
+    const auto plan = plan_activation_packet(consumers, 1, 128, ActivationPacketPlanOptions{.allow_alias_bf16 = true});
     CHECK(plan.packet_bytes > 0);
     CanaryDeviceBuffer pkt_buf(dev.device_id(), plan.packet_bytes);
     ActivationPacket pkt{};
@@ -913,7 +915,7 @@ TEST_CASE("FP8_E4M3FN_BLOCK128X128_FP32 linear engine: epilogues, Split, SwiGLU,
             {QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128,
              ActivationPolicy::AllowA8, k, 1.0F},
         }};
-        const auto plan = plan_activation_packet(consumers, 1, 128, true);
+        const auto plan = plan_activation_packet(consumers, 1, 128, ActivationPacketPlanOptions{.allow_alias_bf16 = true});
         CHECK(plan.packet_bytes > 0);
         CanaryDeviceBuffer pkt_buf(dev.device_id(), plan.packet_bytes);
         ActivationPacket pkt{};
@@ -1136,7 +1138,7 @@ TEST_CASE("Linear handles odd dimensions and executes within its queried workspa
         CAPTURE(sc.tokens);
         auto wb = make_test_weight(dev, sc.qtype, sc.n, sc.k, 0x1221ULL);
         if (sc.qtype == QType::BF16) {
-            const auto preparer = make_linear_weight_preparer();
+            const auto preparer = make_weight_preparer();
             REQUIRE(preparer);
             const std::uint64_t shape[]{static_cast<std::uint64_t>(sc.n),
                                        static_cast<std::uint64_t>(sc.k)};
@@ -1216,7 +1218,7 @@ TEST_CASE("NVFP4 requantizes packets when the activation scales differ") {
     Tensor x(d_x.span(), DType::BF16, {k, t});
 
     const ActivationConsumerDesc consumer{QType::NVFP4, wb.weight.layout, policy, k, 0x1p-18F};
-    const auto plan = plan_activation_packet(std::span(&consumer, 1), t, t, true);
+    const auto plan = plan_activation_packet(std::span(&consumer, 1), t, t, ActivationPacketPlanOptions{.allow_alias_bf16 = true});
     REQUIRE(plan.packet_bytes > 0);
     CanaryDeviceBuffer packet_storage(dev.device_id(), plan.packet_bytes);
     ActivationPacket packet{};
@@ -1306,4 +1308,83 @@ TEST_CASE("Candidate keys and log-sum-exp agree on NaNs, signed zero and infinit
         }
         CHECK(d_ws.verify_guards());
     }
+}
+
+TEST_CASE("ActivationPacket requires_bf16=false executes cleanly with empty bf16_view and rejects BF16 fallback") {
+    DeviceContext dev(0);
+    auto exec = dev.compute_view();
+
+    constexpr std::int32_t k = 1024;
+    constexpr std::int32_t n = 1024;
+    constexpr std::int32_t t = 256;
+
+    auto wb  = make_test_weight(dev, QType::MXFP8, n, k, 0x7711ULL, 0.08F);
+    auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x7722ULL, 0.4F);
+    DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
+    CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+    Tensor x_t(d_x.span(), DType::BF16, {k, t});
+
+    const ActivationConsumerDesc cons[] = {{
+        .weight_qtype  = QType::MXFP8,
+        .weight_layout = QuantLayout::RowGroupScale,
+        .policy        = ActivationPolicy::AllowA8,
+        .k             = k,
+        .n             = n,
+    }};
+    // Decode T=1 routes to A16 GEMV -> must keep BF16 available
+    const auto plan_decode = plan_activation_packet(
+        cons, 1, 1, ActivationPacketPlanOptions{.allow_alias_bf16 = false, .require_bf16 = false});
+    CHECK(plan_decode.requires_bf16);
+
+    // Compute-bound T=256 routes strictly to A8 -> can omit BF16 writeback completely
+    const auto plan_no_bf16 = plan_activation_packet(
+        cons, t, t, ActivationPacketPlanOptions{.allow_alias_bf16 = false, .require_bf16 = false});
+    CHECK_FALSE(plan_no_bf16.requires_bf16);
+
+    const auto plan_force_bf16 = plan_activation_packet(
+        cons, t, t, ActivationPacketPlanOptions{.allow_alias_bf16 = false, .require_bf16 = true});
+    CHECK(plan_force_bf16.requires_bf16);
+    CHECK(plan_force_bf16.packet_bytes > plan_no_bf16.packet_bytes);
+
+    DeviceBuffer d_pkt(dev.device_id(), std::max<std::size_t>(plan_no_bf16.packet_bytes, 4096));
+    const std::size_t ws_cap = std::max(
+        plan_no_bf16.prepare_scratch_bytes,
+        linear_workspace_capacity_bytes(QType::MXFP8, QuantLayout::RowGroupScale, n, k,
+                                        ActivationPolicy::AllowA8, t, t));
+    DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
+    WorkspaceArena ws(d_ws.span());
+
+    ActivationPacket pkt{};
+    pkt.opaque_storage = d_pkt.span();
+    prepare_activation_packet(x_t, plan_no_bf16, pkt, ws, exec);
+    // Zero-BF16-roundtrip producer contract: bf16_view is empty
+    CHECK(pkt.bf16_view.data == nullptr);
+
+    CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
+    Tensor out_t(d_out.span(), DType::BF16, {n, t});
+    ws.reset();
+    linear(pkt, wb.weight, out_t, ActivationPolicy::AllowA8, ws, exec);
+    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CHECK(d_out.verify_guards());
+
+    std::vector<std::uint16_t> got_full(static_cast<std::size_t>(n) * t);
+    CUDA_CHECK(cudaMemcpy(got_full.data(), out_t.data, got_full.size() * 2, cudaMemcpyDeviceToHost));
+    const std::int32_t sample_rows[] = {0, 1, 17, 127, 256, 511, 777, 1023};
+    std::vector<std::uint16_t> got_sub(std::size(sample_rows) * static_cast<std::size_t>(t));
+    for (std::int32_t ti = 0; ti < t; ++ti) {
+        for (std::size_t ri = 0; ri < std::size(sample_rows); ++ri) {
+            got_sub[static_cast<std::size_t>(ti) * std::size(sample_rows) + ri] =
+                got_full[static_cast<std::size_t>(ti) * n + sample_rows[ri]];
+        }
+    }
+    std::vector<double> ref;
+    reference_linear_f64(wb.host_view, h_x.data(), t, nullptr, nullptr, sample_rows, ref);
+    const auto err = compare_bf16_vs_f64(got_sub, ref);
+    CHECK(err.rel_l2 < 0.035);
+
+    // Negative test: empty bf16_view packet passed to a BF16 weight must throw, not crash.
+    auto wb_bf16 = make_test_weight(dev, QType::BF16, n, k, 0x7733ULL, 0.08F, /*host_mirror=*/false);
+    ws.reset();
+    CHECK_THROWS_AS(linear(pkt, wb_bf16.weight, out_t, ActivationPolicy::A16Only, ws, exec),
+                    std::invalid_argument);
 }

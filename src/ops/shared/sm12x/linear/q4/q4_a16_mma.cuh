@@ -1,9 +1,9 @@
 #pragma once
-#include "ops/common/cuda/pipeline.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/mma.cuh"
-#include "ops/common/quant/integer.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/sm12x/primitives/mma.cuh"
+#include "ops/shared/cuda/primitives/quant/integer.cuh"
 
 // Row/tokens tiled Q4 x BF16 MMA. Scaled weights are materialized as BF16;
 // accumulation is FP32. N/K/T stay runtime values and the launcher owns bounds.

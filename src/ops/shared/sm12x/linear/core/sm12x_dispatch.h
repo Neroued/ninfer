@@ -1,21 +1,19 @@
 #pragma once
 
-#include "ninfer/artifact/materializer.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
 #include "ninfer/ops/activation_packet.h"
-#include "ninfer/ops/linear.h"
-#include "ninfer/ops/linear_candidates.h"
-#include "ninfer/ops/linear_split.h"
-#include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_candidates.h"
+#include "ninfer/ops/linear/linear_split.h"
+#include "ninfer/ops/linear/linear_swiglu.h"
 #include "ops/common/linear/pool_diagnostics.h"
 #include "ops/shared/sm12x/linear/core/tier2_table.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <span>
 #include <vector>
 
@@ -24,7 +22,7 @@ namespace ninfer::ops::sm12x {
 ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
                                                   std::span<const ActivationConsumerDesc> consumers,
                                                   std::int32_t min_tokens, std::int32_t max_tokens,
-                                                  bool allow_alias_bf16);
+                                                  ActivationPacketPlanOptions opts);
 
 void sm12x_prepare_activation_packet(const TargetLinearConfig& cfg, const Tensor& x,
                                      const ActivationPacketPlan& plan, ActivationPacket& out,
@@ -91,7 +89,6 @@ void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const Activat
                                     ActivationPolicy policy, WorkspaceArena& workspace,
                                     const ExecutionView& exec, const Tensor* bias);
 
-std::unique_ptr<artifact::WeightStoragePreparer> sm12x_make_weight_preparer();
 
 // Tuning hooks for bench/ops/linear --sweep-pool
 std::vector<common::tuning::PoolCandidateInfo>

@@ -1,11 +1,18 @@
+# 100% pure-CPU shared validation, geometry math, and physics cost models.
 add_library(ninfer_ops_common STATIC
-  common/linear/operands.cpp
-  common/linear/reference.cpp)
+  common/linear/operands.cpp)
 target_include_directories(ninfer_ops_common
   PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(ninfer_ops_common
-  PUBLIC ninfer_weight_meta ninfer_artifact)
+  PUBLIC ninfer_headers ninfer_weight_meta ninfer_artifact)
 ninfer_apply_warnings(ninfer_ops_common)
+
+# Pure-CPU FP64 reference & test/bench support library (linked ONLY by tests/ and bench/).
+add_library(ninfer_ops_test_support STATIC
+  common/testing/linear/reference.cpp)
+target_link_libraries(ninfer_ops_test_support
+  PUBLIC ninfer_ops_common)
+ninfer_apply_warnings(ninfer_ops_test_support)
 
 if(NINFER_HAS_GPU)
   set(NINFER_OPS_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}")

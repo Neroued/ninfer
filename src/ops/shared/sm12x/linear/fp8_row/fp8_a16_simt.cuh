@@ -1,8 +1,8 @@
 #pragma once
 
-#include "ops/common/cuda/memory.cuh"
-#include "ops/common/cuda/reduce.cuh"
-#include "ops/common/numeric/convert.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "ops/shared/cuda/primitives/convert.cuh"
 
 // Reusable row-scaled FP8 CUDA-core mainloop for a compile-time number of BF16 activation
 // columns. A CTA owns one row tile and one compile-time token tile, reusing each decoded weight

@@ -11,7 +11,7 @@
 // codes are widened exactly to BF16 MMA operands; the represented BF16 row multiplier is applied
 // once to the complete FP32 dot product. The public activation is never quantized.
 
-#include "ops/shared/sm12x/linear/fp8_row/fp8_schedule.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
 #include "ops/shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
 

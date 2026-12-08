@@ -1,8 +1,10 @@
 #pragma once
+#include "ops/common/cuda/mma.cuh"
+#include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/quant/fp8.cuh"
 #include "ops/shared/sm12x/linear/fp8_block/fp8_block_operands.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/native_common.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_a8_tma_mma.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/native_common.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
 #include <cuda.h>
 #include <stdexcept>
 #include <string>
@@ -11,6 +13,7 @@ namespace ninfer::ops::sm12x::fp8_block {
 using namespace ninfer::ops::sm12x::fp8_native;
 using fp8_row::Fp8TmaDescriptors;
 using fp8_row::fp8_tma_map;
+using fp8_row::fp8_mma_shared_byte;
 
 enum class Bf16MmaSwizzle : std::uint8_t { Plain, Tma128 };
 

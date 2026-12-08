@@ -418,7 +418,12 @@ int main(int argc, char** argv) {
 
     std::size_t ws_cap = linear_workspace_capacity_bytes(
         qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias, has_residual);
-    if (sweep_pool) { ws_cap = std::max<std::size_t>(ws_cap, 512ULL << 20); }
+    if (sweep_pool) {
+        const std::size_t max_sweep_ws =
+            static_cast<std::size_t>(n) * static_cast<std::size_t>(max_t) * 8ULL * sizeof(float) +
+            static_cast<std::size_t>(max_t) * static_cast<std::size_t>(k) * 2ULL + (16ULL << 20);
+        ws_cap = std::max<std::size_t>(ws_cap, std::max<std::size_t>(512ULL << 20, max_sweep_ws));
+    }
     DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
     WorkspaceArena ws(d_ws.span());
 

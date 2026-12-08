@@ -4,6 +4,7 @@
 #include "ops/common/linear/cost_model.h"
 #include "ops/common/linear/split_plan.h"
 #include "ops/common/numeric/math.h"
+#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -116,7 +117,10 @@ enum Mxfp8KernelId : std::uint32_t {
     kMxfp8A8Tma_128x192_K128   = 5062,
     kMxfp8A8Tma_192x128_K128_RG2 = 5063,
     kMxfp8A8Tma_192x128_K128_RG8 = 5064,
-    kMxfp8A8Tma_192x128_K128_RG4 = 5065,
+    kMxfp8A8Tma_192x128_K128_RG4   = 5065,
+    kMxfp8A8Tma_128x128_K128_S3_LDG = 5066,
+    kMxfp8A8Tma_256x96_K128_S2_LDG  = 5067,
+    kMxfp8A8Tma_96x256_K128_S2_LDG  = 5068,
 };
 
 struct Mxfp8LaunchArgs {
@@ -135,6 +139,8 @@ struct Mxfp8LaunchArgs {
     std::int32_t n                = 0;
     std::int32_t k                = 0;
     cudaStream_t stream           = nullptr;
+    float* split_partials         = nullptr;
+    RuntimeTileSchedule sched{};
 };
 
 void launch_mxfp8_a8_quantize_bf16(const __nv_bfloat16* x, std::int32_t k, std::int32_t tokens,

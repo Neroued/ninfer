@@ -11,7 +11,7 @@
 // output vectors, while the output policy remains replaceable by a fused semantic Op.
 
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_schedule.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
 #include "ops/shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
 #include "ops/shared/sm12x/linear/fp8_row/fp8_a8_mma_common.cuh"
 

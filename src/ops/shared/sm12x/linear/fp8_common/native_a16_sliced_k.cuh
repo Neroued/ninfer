@@ -7,7 +7,7 @@
 #include "ops/common/numeric/math.h"
 #include "ops/common/quant/fp8.cuh"
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/native_schedule.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/native_schedule.cuh"
 
 #include <type_traits>
 #include <utility>

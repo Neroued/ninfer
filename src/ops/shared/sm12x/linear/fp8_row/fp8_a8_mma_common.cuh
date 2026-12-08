@@ -5,7 +5,8 @@
 #include "ops/common/numeric/convert.cuh"
 
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_schedule.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
 
 namespace ninfer::ops::sm12x::fp8_row {
 
@@ -18,20 +19,6 @@ __device__ __forceinline__ float2 fp8_apply_row_pair(Epilogue epilogue, int row,
     }
     return make_float2(epilogue.apply(row, token, value.x),
                        epilogue.apply(next_row, token, value.y));
-}
-
-template <class Schedule>
-__device__ __forceinline__ int fp8_mma_shared_byte(int row, int logical_byte) {
-    if constexpr (Schedule::kTmaSwizzle) {
-        // TMA swizzles bits from the byte address, including the row's K stride.
-        return logical_byte ^
-               ((((row * Schedule::kBlockK + logical_byte) >> 7) & (Schedule::kSegmentsPerRow - 1))
-                << 4);
-    }
-    const int logical_segment  = logical_byte >> 4;
-    const int byte_in_segment  = logical_byte & 15;
-    const int physical_segment = logical_segment ^ (row & (Schedule::kSegmentsPerRow - 1));
-    return physical_segment * 16 + byte_in_segment;
 }
 
 template <class Schedule>

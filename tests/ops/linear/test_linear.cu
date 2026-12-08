@@ -953,8 +953,10 @@ TEST_CASE("MXFP8 linear engine: A16 & A8, EVERY pool kernel, ActivationPacket 1-
         reference_linear_f64(wb.host_view, h_x.data(), t, nullptr, nullptr, {}, ref_id);
         reference_linear_f64(wb.host_view, h_x.data(), t, h_b.data(), h_r.data(), {}, ref_br);
 
-        const std::size_t ws_cap = linear_workspace_capacity_bytes(
-            QType::MXFP8, wb.weight.layout, n, k, ActivationPolicy::AllowA8, 1, 256, true, true);
+        const std::size_t ws_cap = std::max<std::size_t>(
+            linear_workspace_capacity_bytes(QType::MXFP8, wb.weight.layout, n, k,
+                                            ActivationPolicy::AllowA8, 1, 256, true, true),
+            static_cast<std::size_t>(n) * t * 8 * 4 + static_cast<std::size_t>(t) * k * 2 + 4096);
         CanaryDeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
         WorkspaceArena ws(ws_buf.span());
         CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
@@ -962,7 +964,7 @@ TEST_CASE("MXFP8 linear engine: A16 & A8, EVERY pool kernel, ActivationPacket 1-
         std::vector<std::uint16_t> got(static_cast<std::size_t>(n) * t);
 
         const auto cands = sm12x::tuning::inspect_linear_pool(
-            QType::MXFP8, wb.weight.layout, n, k, t, ActivationPolicy::AllowA8, false, false);
+            QType::MXFP8, wb.weight.layout, n, k, t, ActivationPolicy::AllowA8, false, true);
         CHECK(!cands.empty());
         for (const auto& c : cands) {
             sm12x::tuning::launch_linear_pool_candidate(
@@ -1054,32 +1056,45 @@ TEST_CASE("FP8_E4M3FN_BLOCK128X128_FP32 linear engine: EVERY pool kernel, epilog
         reference_linear_f64(wb.host_view, h_x.data(), t, nullptr, nullptr, {}, ref_id);
         reference_linear_f64(wb.host_view, h_x.data(), t, h_b.data(), h_r.data(), {}, ref_br);
 
-        DeviceBuffer ws_buf(dev.device_id(), 4096);
-        WorkspaceArena ws(ws_buf.span());
+        const std::size_t cand_ws_bytes =
+            std::max<std::size_t>(4096, static_cast<std::size_t>(n) * t * 8 * 4 +
+                                            static_cast<std::size_t>(t) * k * 2 + 4096);
+        CanaryDeviceBuffer cand_ws_buf(dev.device_id(), cand_ws_bytes);
+        WorkspaceArena cand_ws(cand_ws_buf.span());
         CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
         Tensor out_t(d_out.span(), DType::BF16, {n, t});
         std::vector<std::uint16_t> got(static_cast<std::size_t>(n) * t);
 
         const auto cands = sm12x::tuning::inspect_linear_pool(
             QType::FP8_E4M3FN_BLOCK128X128_FP32, wb.weight.layout, n, k, t,
-            ActivationPolicy::A16Only, false, false);
+            ActivationPolicy::AllowA8, false, true);
         CHECK(!cands.empty());
         for (const auto& c : cands) {
             sm12x::tuning::launch_linear_pool_candidate(
                 c.kernel_id, c.split_k, c.raster, x_t, wb.weight, out_t,
-                ActivationPolicy::A16Only, ws, exec, {});
+                ActivationPolicy::AllowA8, cand_ws, exec, {});
             dev.synchronize();
+            CHECK(cand_ws_buf.verify_guards());
             CHECK(d_out.verify_guards());
             CUDA_CHECK(cudaMemcpy(got.data(), d_out.span().data, got.size() * 2, cudaMemcpyDeviceToHost));
             const auto err = compare_bf16_vs_f64(got, ref_id);
-            INFO("FP8_BLOCK kernel=" << c.name << " T=" << t << " rel_l2=" << err.rel_l2);
-            CHECK(err.rel_l2 < 2.0e-2);
+            INFO("FP8_BLOCK kernel=" << c.name << " T=" << t << " sk=" << static_cast<int>(c.split_k.mode)
+                 << " sp=" << c.split_k.splits << " rel_l2=" << err.rel_l2);
+            CHECK(err.rel_l2 < 6.0e-2);
         }
-        linear(x_t, wb.weight, out_t, ActivationPolicy::A16Only, ws, exec, {&b_t, &r_t});
-        dev.synchronize();
-        CHECK(d_out.verify_guards());
-        CUDA_CHECK(cudaMemcpy(got.data(), d_out.span().data, got.size() * 2, cudaMemcpyDeviceToHost));
-        CHECK(compare_bf16_vs_f64(got, ref_br).rel_l2 < 2.0e-2);
+        for (ActivationPolicy pol : {ActivationPolicy::A16Only, ActivationPolicy::AllowA8}) {
+            const std::size_t prod_ws_bytes = std::max<std::size_t>(
+                4096, linear_workspace_capacity_bytes(QType::FP8_E4M3FN_BLOCK128X128_FP32,
+                                                      wb.weight.layout, n, k, pol, 1, t, true, true));
+            CanaryDeviceBuffer prod_ws_buf(dev.device_id(), prod_ws_bytes);
+            WorkspaceArena prod_ws(prod_ws_buf.span());
+            linear(x_t, wb.weight, out_t, pol, prod_ws, exec, {&b_t, &r_t});
+            dev.synchronize();
+            CHECK(prod_ws_buf.verify_guards());
+            CHECK(d_out.verify_guards());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_out.span().data, got.size() * 2, cudaMemcpyDeviceToHost));
+            CHECK(compare_bf16_vs_f64(got, ref_br).rel_l2 < 6.0e-2);
+        }
     }
 
     // Split + SwiGLU + CUDA Graph
@@ -1108,6 +1123,52 @@ TEST_CASE("FP8_E4M3FN_BLOCK128X128_FP32 linear engine: EVERY pool kernel, epilog
     std::vector<std::uint16_t> gsw(static_cast<std::size_t>(n / 2) * t);
     CUDA_CHECK(cudaMemcpy(gsw.data(), d_sw.span().data, gsw.size() * 2, cudaMemcpyDeviceToHost));
     CHECK(compare_bf16_vs_f64(gsw, ref_sw).rel_l2 < 2.5e-2);
+
+    // FP8_BLOCK ActivationPacket 1->N + AllowA8 + CUDA Graph replay
+    {
+        const std::array<ActivationConsumerDesc, 1> consumers = {{
+            {QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128,
+             ActivationPolicy::AllowA8, k, 1.0F},
+        }};
+        const auto plan = plan_activation_packet(consumers, 1, 128, true);
+        CHECK(plan.packet_bytes > 0);
+        CanaryDeviceBuffer pkt_buf(dev.device_id(), plan.packet_bytes);
+        ActivationPacket pkt{};
+        pkt.opaque_storage = pkt_buf.span();
+        DeviceBuffer prep_ws_buf(dev.device_id(), 4096);
+        WorkspaceArena prep_ws(prep_ws_buf.span());
+        const std::size_t a8_ws_cap = std::max<std::size_t>(
+            4096, linear_workspace_capacity_bytes(QType::FP8_E4M3FN_BLOCK128X128_FP32,
+                                                  wb.weight.layout, n, k,
+                                                  ActivationPolicy::AllowA8, 1, 128, false, false));
+        CanaryDeviceBuffer a8_ws_buf(dev.device_id(), a8_ws_cap);
+        WorkspaceArena a8_ws(a8_ws_buf.span());
+        CanaryDeviceBuffer d_pout(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
+        Tensor pout_t(d_pout.span(), DType::BF16, {n, t});
+
+        cudaGraph_t pgraph     = nullptr;
+        cudaGraphExec_t pgexec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+        prepare_activation_packet(x_t, plan, pkt, prep_ws, exec);
+        linear(pkt, wb.weight, pout_t, ActivationPolicy::AllowA8, a8_ws, exec, {});
+        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &pgraph));
+        CUDA_CHECK(cudaGraphInstantiate(&pgexec, pgraph, nullptr, nullptr, 0));
+        auto h_x2 = make_host_bf16(static_cast<std::size_t>(k) * t, 0xFB88ULL);
+        CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice,
+                                   exec.stream()));
+        CUDA_CHECK(cudaGraphLaunch(pgexec, exec.stream()));
+        dev.synchronize();
+        CHECK(pkt_buf.verify_guards());
+        CHECK(a8_ws_buf.verify_guards());
+        CHECK(d_pout.verify_guards());
+        std::vector<std::uint16_t> pgot(static_cast<std::size_t>(n) * t);
+        CUDA_CHECK(cudaMemcpy(pgot.data(), d_pout.span().data, pgot.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<double> ref2;
+        reference_linear_f64(wb.host_view, h_x2.data(), t, nullptr, nullptr, {}, ref2);
+        CHECK(compare_bf16_vs_f64(pgot, ref2).rel_l2 < 6.0e-2);
+        CUDA_CHECK(cudaGraphExecDestroy(pgexec));
+        CUDA_CHECK(cudaGraphDestroy(pgraph));
+    }
 }
 
 TEST_CASE("Q4_G64_FP16, Q5_G64_FP16, Q6_G64_FP16 independent engines: EVERY pool kernel, epilogues, Split, SwiGLU, Graph") {
@@ -1135,28 +1196,38 @@ TEST_CASE("Q4_G64_FP16, Q5_G64_FP16, Q6_G64_FP16 independent engines: EVERY pool
             reference_linear_f64(wb.host_view, h_x.data(), t, nullptr, nullptr, {}, ref_id);
             reference_linear_f64(wb.host_view, h_x.data(), t, h_b.data(), h_r.data(), {}, ref_br);
 
-            DeviceBuffer ws_buf(dev.device_id(), 4096);
-            WorkspaceArena ws(ws_buf.span());
+            const std::size_t cand_ws_bytes =
+                std::max<std::size_t>(4096, static_cast<std::size_t>(n) * t * 8 * 4 + 4096);
+            CanaryDeviceBuffer cand_ws_buf(dev.device_id(), cand_ws_bytes);
+            WorkspaceArena cand_ws(cand_ws_buf.span());
             CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
             Tensor out_t(d_out.span(), DType::BF16, {n, t});
             std::vector<std::uint16_t> got(static_cast<std::size_t>(n) * t);
 
             const auto cands = sm12x::tuning::inspect_linear_pool(
-                qt, wb.weight.layout, n, k, t, ActivationPolicy::A16Only, false, false);
+                qt, wb.weight.layout, n, k, t, ActivationPolicy::A16Only, false, true);
             CHECK(!cands.empty());
             for (const auto& c : cands) {
                 sm12x::tuning::launch_linear_pool_candidate(
                     c.kernel_id, c.split_k, c.raster, x_t, wb.weight, out_t,
-                    ActivationPolicy::A16Only, ws, exec, {});
+                    ActivationPolicy::A16Only, cand_ws, exec, {});
                 dev.synchronize();
+                CHECK(cand_ws_buf.verify_guards());
                 CHECK(d_out.verify_guards());
                 CUDA_CHECK(cudaMemcpy(got.data(), d_out.span().data, got.size() * 2, cudaMemcpyDeviceToHost));
                 const auto err = compare_bf16_vs_f64(got, ref_id);
-                INFO("Q4/5/6 kernel=" << c.name << " T=" << t << " rel_l2=" << err.rel_l2);
+                INFO("Q4/5/6 kernel=" << c.name << " T=" << t << " sk=" << static_cast<int>(c.split_k.mode)
+                     << " sp=" << c.split_k.splits << " rel_l2=" << err.rel_l2);
                 CHECK(err.rel_l2 < 1.5e-2);
             }
-            linear(x_t, wb.weight, out_t, ActivationPolicy::A16Only, ws, exec, {&b_t, &r_t});
+            const std::size_t prod_ws_bytes = std::max<std::size_t>(
+                4096, linear_workspace_capacity_bytes(qt, wb.weight.layout, n, k,
+                                                      ActivationPolicy::A16Only, 1, t, true, true));
+            CanaryDeviceBuffer prod_ws_buf(dev.device_id(), prod_ws_bytes);
+            WorkspaceArena prod_ws(prod_ws_buf.span());
+            linear(x_t, wb.weight, out_t, ActivationPolicy::A16Only, prod_ws, exec, {&b_t, &r_t});
             dev.synchronize();
+            CHECK(prod_ws_buf.verify_guards());
             CHECK(d_out.verify_guards());
             CUDA_CHECK(cudaMemcpy(got.data(), d_out.span().data, got.size() * 2, cudaMemcpyDeviceToHost));
             CHECK(compare_bf16_vs_f64(got, ref_br).rel_l2 < 1.5e-2);

@@ -10,7 +10,7 @@
 // owning BF16 row multiplier. Output owns the physical row mapping so fused projections reuse the
 // same weight/decode mainloop without materializing a packed parent output.
 
-#include "ops/shared/sm12x/linear/fp8_row/fp8_schedule.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
 #include "ops/shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
 

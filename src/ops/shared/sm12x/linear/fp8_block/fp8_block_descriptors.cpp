@@ -17,13 +17,15 @@ constexpr KernelDescriptor mk(std::uint32_t id, const char* name, KernelArchetyp
                               std::int32_t bm, std::int32_t bn, std::int32_t bk,
                               std::int32_t k_warps, std::int32_t occ, std::int32_t smem,
                               std::int32_t align_m, std::int32_t align_k, std::int32_t min_t,
-                              std::int32_t max_t, double bw, double mma, double fix_us) {
+                              std::int32_t max_t, double bw, double mma, double fix_us,
+                              ActivationPath act_path = ActivationPath::A16,
+                              SplitKCapability sk_cap = SplitKCapability::None) {
     return KernelDescriptor{
         .id                = id,
         .name              = name,
         .archetype         = arch,
-        .act_path          = ActivationPath::A16,
-        .split_k_cap       = SplitKCapability::None,
+        .act_path          = act_path,
+        .split_k_cap       = sk_cap,
         .bm                = bm,
         .bn                = bn,
         .bk                = bk,
@@ -70,6 +72,15 @@ constexpr std::array kDefaultFp8BlockDescriptors = std::to_array<KernelDescripto
     mk(kFp8BlockTma_128x128_K64_S3,   "fp8_block_tma_128x128_k64_s3",   KernelArchetype::TmaMma, 128, 128, 64,  1, 1, 73728, 1, 128, 1, kMaxT, 0.94, 0.92, 1.1),
     mk(kFp8BlockTma_128x128_K128_RG2, "fp8_block_tma_128x128_k128_rg2", KernelArchetype::TmaMma, 128, 128, 128, 1, 1, 98304, 1, 128, 1, kMaxT, 0.94, 0.94, 1.2),
     mk(kFp8BlockTma_128x128_K128_RG8, "fp8_block_tma_128x128_k128_rg8", KernelArchetype::TmaMma, 128, 128, 128, 1, 1, 98304, 1, 128, 1, kMaxT, 0.94, 0.94, 1.2),
+    // A8 FP8 TMA MMA (unit-scale MXFP8 MMA = 838 TF on 5090 / 250 TF on Spark, K % 128 == 0)
+    mk(kFp8BlockA8Tma_64x32_K128_S3,   "fp8_block_a8_tma_64x32_k128_s3",   KernelArchetype::TmaMma,  64,  32, 128, 1, 2, 36912,  64, 128, 1, kMaxT, 0.90, 0.65, 1.0, ActivationPath::A8, SplitKCapability::Uniform),
+    mk(kFp8BlockA8Tma_64x64_K128_S3,   "fp8_block_a8_tma_64x64_k128_s3",   KernelArchetype::TmaMma,  64,  64, 128, 1, 2, 49200,  64, 128, 1, kMaxT, 0.92, 0.72, 1.0, ActivationPath::A8, SplitKCapability::Uniform),
+    mk(kFp8BlockA8Tma_128x64_K128_S2,  "fp8_block_a8_tma_128x64_k128_s2",  KernelArchetype::TmaMma, 128,  64, 128, 1, 2, 49184, 128, 128, 1, kMaxT, 0.93, 0.76, 1.0, ActivationPath::A8, SplitKCapability::Uniform),
+    mk(kFp8BlockA8Tma_64x128_K128_S2,  "fp8_block_a8_tma_64x128_k128_s2",  KernelArchetype::TmaMma,  64, 128, 128, 1, 2, 49184,  64, 128, 1, kMaxT, 0.93, 0.76, 1.0, ActivationPath::A8, SplitKCapability::Uniform),
+    mk(kFp8BlockA8Tma_128x128_K128_S2, "fp8_block_a8_tma_128x128_k128_s2", KernelArchetype::TmaMma, 128, 128, 128, 1, 1, 65568, 128, 128, 1, kMaxT, 0.94, 0.80, 1.0, ActivationPath::A8, SplitKCapability::Uniform),
+    mk(kFp8BlockA8Tma_128x128_K128_S3, "fp8_block_a8_tma_128x128_k128_s3", KernelArchetype::TmaMma, 128, 128, 128, 1, 1, 98352, 128, 128, 1, kMaxT, 0.94, 0.82, 1.0, ActivationPath::A8, SplitKCapability::Uniform),
+    mk(kFp8BlockA8Tma_192x96_K128_S2,  "fp8_block_a8_tma_192x96_k128_s2",  KernelArchetype::TmaMma, 192,  96, 128, 1, 1, 73760, 192, 128, 1, kMaxT, 0.95, 0.82, 1.0, ActivationPath::A8, SplitKCapability::Uniform),
+    mk(kFp8BlockA8Tma_128x144_K128_S2, "fp8_block_a8_tma_128x144_k128_s2", KernelArchetype::TmaMma, 128, 144, 128, 1, 1, 69664, 128, 128, 1, kMaxT, 0.95, 0.82, 1.0, ActivationPath::A8, SplitKCapability::Uniform),
 });
 
 } // namespace

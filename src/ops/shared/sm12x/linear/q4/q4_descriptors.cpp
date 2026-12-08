@@ -17,13 +17,14 @@ constexpr KernelDescriptor mk(std::uint32_t id, const char* name, KernelArchetyp
                               std::int32_t bm, std::int32_t bn, std::int32_t bk,
                               std::int32_t k_warps, std::int32_t occ, std::int32_t smem,
                               std::int32_t align_m, std::int32_t align_k, std::int32_t min_t,
-                              std::int32_t max_t, double bw, double mma, double fix_us) {
+                              std::int32_t max_t, double bw, double mma, double fix_us,
+                              SplitKCapability sk_cap = SplitKCapability::None) {
     return KernelDescriptor{
         .id                = id,
         .name              = name,
         .archetype         = arch,
         .act_path          = ActivationPath::A16,
-        .split_k_cap       = SplitKCapability::None,
+        .split_k_cap       = sk_cap,
         .bm                = bm,
         .bn                = bn,
         .bk                = bk,
@@ -76,13 +77,15 @@ constexpr std::array kDefaultQ4Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ4Mma_64x112_K64, "q4_mma_64x112_k64", KernelArchetype::CpAsyncMma, 64, 112, 64, 1, 1, 40960, 1, 128, 1, kMaxT, 0.91, 0.85, 1.0),
     mk(kQ4Mma_64x128_K64, "q4_mma_64x128_k64", KernelArchetype::CpAsyncMma, 64, 128, 64, 1, 1, 45056, 1, 128, 1, kMaxT, 0.91, 0.86, 1.0),
     // TMA Prefetch (runtime-K! K % 256 == 0, rows % BM == 0)
-    mk(kQ4TmaPref_32x48_K128, "q4_tma_pref_32x48_k128", KernelArchetype::TmaMma, 32, 48, 128, 1, 2, 36864, 32, 256, 1, kMaxT, 0.93, 0.86, 1.0),
-    mk(kQ4TmaPref_32x64_K64, "q4_tma_pref_32x64_k64", KernelArchetype::TmaMma, 32, 64, 64, 1, 3, 28672, 32, 256, 1, kMaxT, 0.93, 0.87, 1.0),
-    mk(kQ4TmaPref_64x96_K128, "q4_tma_pref_64x96_k128", KernelArchetype::TmaMma, 64, 96, 128, 1, 2, 49152, 64, 256, 1, kMaxT, 0.94, 0.90, 1.0),
-    mk(kQ4TmaPref_64x128_K64, "q4_tma_pref_64x128_k64", KernelArchetype::TmaMma, 64, 128, 64, 1, 2, 45056, 64, 256, 1, kMaxT, 0.94, 0.92, 1.0),
-    mk(kQ4TmaPref_128x96_K64, "q4_tma_pref_128x96_k64", KernelArchetype::TmaMma, 128, 96, 64, 1, 2, 40960, 128, 256, 1, kMaxT, 0.94, 0.91, 1.0),
-    mk(kQ4TmaPref_64x256_K64_R16, "q4_tma_pref_64x256_k64_r16", KernelArchetype::TmaMma, 64, 256, 64, 1, 2, 49152, 64, 256, 1, kMaxT, 0.95, 0.94, 1.0),
-    mk(kQ4TmaPref_64x256_K64_R64, "q4_tma_pref_64x256_k64_r64", KernelArchetype::TmaMma, 64, 256, 64, 1, 2, 49152, 64, 256, 1, kMaxT, 0.95, 0.94, 1.0),
+    mk(kQ4TmaPref_32x48_K128, "q4_tma_pref_32x48_k128", KernelArchetype::TmaMma, 32, 48, 128, 1, 2, 36864, 32, 256, 1, kMaxT, 0.93, 0.86, 1.0, SplitKCapability::Uniform),
+    mk(kQ4TmaPref_32x64_K64, "q4_tma_pref_32x64_k64", KernelArchetype::TmaMma, 32, 64, 64, 1, 3, 28672, 32, 256, 1, kMaxT, 0.93, 0.87, 1.0, SplitKCapability::Uniform),
+    mk(kQ4TmaPref_64x96_K128, "q4_tma_pref_64x96_k128", KernelArchetype::TmaMma, 64, 96, 128, 1, 2, 49152, 64, 256, 1, kMaxT, 0.94, 0.90, 1.0, SplitKCapability::Uniform),
+    mk(kQ4TmaPref_64x128_K64, "q4_tma_pref_64x128_k64", KernelArchetype::TmaMma, 64, 128, 64, 1, 2, 45056, 64, 256, 1, kMaxT, 0.94, 0.92, 1.0, SplitKCapability::Uniform),
+    mk(kQ4TmaPref_128x96_K64, "q4_tma_pref_128x96_k64", KernelArchetype::TmaMma, 128, 96, 64, 1, 2, 40960, 128, 256, 1, kMaxT, 0.94, 0.91, 1.0, SplitKCapability::Uniform),
+    mk(kQ4TmaPref_64x256_K64_R16, "q4_tma_pref_64x256_k64_r16", KernelArchetype::TmaMma, 64, 256, 64, 1, 2, 49152, 64, 256, 1, kMaxT, 0.95, 0.94, 1.0, SplitKCapability::Uniform),
+    mk(kQ4TmaPref_64x256_K64_R64, "q4_tma_pref_64x256_k64_r64", KernelArchetype::TmaMma, 64, 256, 64, 1, 2, 49152, 64, 256, 1, kMaxT, 0.95, 0.94, 1.0, SplitKCapability::Uniform),
+    mk(kQ4TmaPref_32x32_K128,      "q4_tma_pref_32x32_k128",      KernelArchetype::TmaMma, 32,  32,  128, 1, 3, 29696, 32,  256, 1, kMaxT, 0.93, 0.84, 1.0, SplitKCapability::Uniform),
+    mk(kQ4TmaPref_64x64_K128,      "q4_tma_pref_64x64_k128",      KernelArchetype::TmaMma, 64,  64,  128, 1, 2, 41984, 64,  256, 1, kMaxT, 0.94, 0.89, 1.0, SplitKCapability::Uniform),
 });
 
 } // namespace

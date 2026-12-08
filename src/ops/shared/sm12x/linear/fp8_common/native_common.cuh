@@ -3,7 +3,7 @@
 #include "ops/common/host/launch.h"
 #include "ops/common/numeric/math.h"
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/native_schedule.cuh"
+#include "ops/shared/sm12x/linear/fp8_common/native_schedule.cuh"
 
 namespace ninfer::ops::sm12x::fp8_native {
 

@@ -4,7 +4,15 @@
 
 #include <algorithm>
 #include <cstring>
+#ifdef _WIN32
+// The Host placement tables allocate 2 MiB-aligned shards. MSVC has no
+// posix_memalign/madvise; _aligned_malloc covers the alignment and the huge-page
+// hint has no Windows equivalent (large pages need privileges and are opt-in).
+#include <intrin.h> // _mm_prefetch
+#include <malloc.h>
+#else
 #include <sys/mman.h>
+#endif
 
 namespace ninfer::models::qwen4::ple::host {
 namespace {
@@ -46,10 +54,16 @@ Table::Table(const artifact::Reader& reader, const LookupParameters& params)
         constexpr std::size_t alignment = 2U << 20;
         const auto size = artifact::checked_mul(rows, row_.bytes(), "PLE Host shard");
         void* address   = nullptr;
+#ifdef _WIN32
+        address = ::_aligned_malloc(size, alignment);
+        if (!address) throw std::bad_alloc();
+        std::unique_ptr<std::byte, Shard::Free> data(static_cast<std::byte*>(address));
+#else
         if (posix_memalign(&address, alignment, size) != 0) throw std::bad_alloc();
         std::unique_ptr<std::byte, Shard::Free> data(static_cast<std::byte*>(address));
         // Advisory only. The immutable backing stays pageable on kernels without THP.
         (void)madvise(address, size, MADV_HUGEPAGE);
+#endif
         try {
             const auto lut   = make_nf4_bf16_lut(shard.divisor);
             const auto pages = geometry.page_count;
@@ -107,8 +121,15 @@ void Table::decode_rows(std::span<const RowRequest> requests,
         const auto count = std::min(requests.size(), batch.size());
         for (std::size_t i = 0; i < count; ++i) {
             batch[i] = locate(requests[i].row);
+#ifdef _MSC_VER
+            // MSVC has no __builtin_prefetch; _mm_prefetch carries the same hint.
+            _mm_prefetch(reinterpret_cast<const char*>(batch[i].encoded), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(batch[i].encoded) + row_.bytes() - 1,
+                         _MM_HINT_T0);
+#else
             __builtin_prefetch(batch[i].encoded, 0, 3);
             __builtin_prefetch(batch[i].encoded + row_.bytes() - 1, 0, 3);
+#endif
         }
         for (std::size_t i = 0; i < count; ++i)
             decode_nf4_row_validated(

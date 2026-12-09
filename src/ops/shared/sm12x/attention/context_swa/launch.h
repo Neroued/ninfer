@@ -14,6 +14,14 @@
 
 namespace ninfer::ops::sm12x_attn {
 
+// SM12x-owned single source of truth for Tier-1 ContextQ / Cyclic-SWA MMA instantiations.
+[[nodiscard]] inline constexpr bool sm12x_has_tier1_context_swa_mma(
+    AttentionHeadGeometry g) noexcept {
+    if (!g.valid()) { return false; }
+    const std::int32_t grp = g.group_size();
+    return g.head_dim == 128 && (grp == 3 || grp == 4 || grp == 8);
+}
+
 struct ContextSwaPartialView {
     float* acc = nullptr;
     float* m   = nullptr;

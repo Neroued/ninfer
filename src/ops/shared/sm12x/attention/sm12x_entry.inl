@@ -6,7 +6,7 @@
 #include "ops/common/attention/planner.h"
 #include "ops/shared/sm12x/attention/causal/launch.h"
 #include "ops/shared/sm12x/attention/context_swa/launch.h"
-#include "ops/shared/sm12x/attention/noncausal/launch.h"
+#include "ops/shared/sm12x/attention/packed/launch.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -138,7 +138,7 @@ void packed_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 }
 
 // ============================================================================
-// 2. Causal Paged-KV Attention (Wave 2.1c populates GPU launchers; workspace ready now)
+// 2. Causal Paged-KV Attention
 // ============================================================================
 std::size_t causal_paged_attention_workspace_capacity_bytes(AttentionHeadGeometry geometry,
                                                             const AttentionKvFormat& kv_format,
@@ -146,20 +146,27 @@ std::size_t causal_paged_attention_workspace_capacity_bytes(AttentionHeadGeometr
                                                             std::int32_t min_tokens,
                                                             std::int32_t max_tokens,
                                                             std::int32_t sm_count) {
+    const auto codec =
+        common::classify_kv_codec(kv_format, geometry, "causal_paged_attention_workspace");
+    const bool has_tier1 = sm12x_attn::sm12x_has_tier1_causal_mma(geometry, codec);
     return common::plan_causal_batched_workspace_bytes(target_hw::kChipProfile,
                                                        target_attention::kPolicy, geometry,
                                                        kv_format, batch_size, min_tokens,
-                                                       max_tokens, sm_count);
+                                                       max_tokens, has_tier1, sm_count);
 }
 
 std::size_t causal_paged_attention_ragged_workspace_capacity_bytes(
     AttentionHeadGeometry geometry, const AttentionKvFormat& kv_format, std::int32_t min_tokens,
     std::int32_t max_tokens, std::int32_t min_segments, std::int32_t max_segments,
     std::int32_t sm_count) {
+    const auto codec =
+        common::classify_kv_codec(kv_format, geometry, "causal_paged_attention_ragged_workspace");
+    const bool has_tier1 = sm12x_attn::sm12x_has_tier1_causal_mma(geometry, codec);
     return common::plan_causal_ragged_workspace_bytes(target_hw::kChipProfile,
                                                       target_attention::kPolicy, geometry,
                                                       kv_format, min_tokens, max_tokens,
-                                                      min_segments, max_segments, sm_count);
+                                                      min_segments, max_segments, has_tier1,
+                                                      sm_count);
 }
 
 void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -171,12 +178,14 @@ void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const auto val = common::validate_causal_paged_batched(
         q, k, v, positions, valid_columns, table_rows, geometry, track, layer_idx, out, opts,
         exec.device_id());
-    const bool simple_math =
-        opts.logit_softcap == 0.0F && opts.sinks == nullptr && opts.output_gate == nullptr;
-    const bool force_general = !simple_math || val.kv.host_direct || val.kv.cp_size > 1U;
-    const auto plan          = common::plan_causal_batched(
+    // All SM12x Tier-1 causal kernels and merge kernels natively support output_gate & lse_out.
+    // Only softcap, sinks, HostDirect, or CP striping require the Tier-2 general kernel.
+    const bool tier1_math = (opts.logit_softcap == 0.0F && opts.sinks == nullptr);
+    const bool use_tier1  = tier1_math && !val.kv.host_direct && val.kv.cp_size <= 1U &&
+                           sm12x_attn::sm12x_has_tier1_causal_mma(geometry, val.kv.codec);
+    const auto plan = common::plan_causal_batched(
         target_hw::kChipProfile, target_attention::kPolicy, geometry, val.kv.codec, val.batch,
-        val.width, exec.multiprocessor_count(), force_general);
+        val.width, use_tier1, exec.multiprocessor_count());
 
     auto scope = workspace.scope();
     sm12x_attn::CausalPartialView partials{};
@@ -243,9 +252,10 @@ void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const auto val = common::validate_causal_paged_ragged(q, k, v, batch, geometry, track,
                                                           layer_idx, out, opts, exec.device_id());
     const auto kv_fmt = kv_format_from_track(track, opts.hadamard_k, opts.hadamard_v);
+    const bool has_tier1 = sm12x_attn::sm12x_has_tier1_causal_mma(geometry, val.kv.codec);
     const std::size_t req_ws = common::plan_causal_ragged_workspace_bytes(
         target_hw::kChipProfile, target_attention::kPolicy, geometry, kv_fmt, batch.total_tokens,
-        batch.total_tokens, batch.num_seqs, batch.num_seqs, exec.multiprocessor_count());
+        batch.total_tokens, batch.num_seqs, batch.num_seqs, has_tier1, exec.multiprocessor_count());
     auto scope   = workspace.scope();
     auto ws_span = workspace.alloc_bytes(req_ws, common::kAttentionWorkspaceAlign);
     sm12x_attn::launch_causal_ragged_attention(
@@ -265,13 +275,21 @@ std::size_t context_query_attention_workspace_capacity_bytes(AttentionHeadGeomet
     if (batch_size < 1 || min_tokens < 1 || max_tokens < min_tokens) {
         throw std::invalid_argument("context_query_attention_workspace: invalid batch/token range");
     }
-    std::size_t peak = 0;
+    const bool has_tier1 = sm12x_attn::sm12x_has_tier1_context_swa_mma(geometry);
+    std::size_t peak     = 0;
     for (std::int32_t t = min_tokens; t <= max_tokens; ++t) {
         peak = std::max(peak,
                         common::plan_context_or_swa(target_hw::kChipProfile,
                                                     target_attention::kPolicy, geometry, batch_size,
-                                                    t, 0U, sm_count)
+                                                    t, 0U, false, sm_count)
                             .workspace_bytes);
+        if (has_tier1) {
+            peak = std::max(peak,
+                            common::plan_context_or_swa(target_hw::kChipProfile,
+                                                        target_attention::kPolicy, geometry,
+                                                        batch_size, t, 0U, true, sm_count)
+                                .workspace_bytes);
+        }
     }
     return peak;
 }
@@ -285,9 +303,13 @@ void context_query_attention(const Tensor& q, const Tensor& query_k, const Tenso
     const auto v = common::validate_context_query_attention(
         q, query_k, query_v, context_lengths, valid_columns, table_rows, geometry, context,
         layer_idx, out, opts, exec.device_id());
+    const bool simple_math =
+        opts.logit_softcap == 0.0F && opts.sinks == nullptr && opts.output_gate == nullptr;
+    const bool use_tier1 =
+        simple_math && !v.kv.host_direct && sm12x_attn::sm12x_has_tier1_context_swa_mma(geometry);
     const auto plan = common::plan_context_or_swa(
         target_hw::kChipProfile, target_attention::kPolicy, geometry, v.batch, v.tokens, 0U,
-        exec.multiprocessor_count());
+        use_tier1, exec.multiprocessor_count());
     auto scope   = workspace.scope();
     auto partials = alloc_context_swa_partials(workspace, geometry, v.tokens, plan.split);
     const auto paged = sm12x_attn::make_paged_kv_desc(context, v.kv);
@@ -322,13 +344,21 @@ std::size_t cyclic_sliding_window_attention_workspace_capacity_bytes(
         throw std::invalid_argument(
             "cyclic_sliding_window_attention_workspace: invalid window/batch/token range");
     }
-    std::size_t peak = 0;
+    const bool has_tier1 = sm12x_attn::sm12x_has_tier1_context_swa_mma(geometry);
+    std::size_t peak     = 0;
     for (std::int32_t t = min_tokens; t <= max_tokens; ++t) {
         peak = std::max(peak,
                         common::plan_context_or_swa(target_hw::kChipProfile,
                                                     target_attention::kPolicy, geometry, batch_size,
-                                                    t, window, sm_count)
+                                                    t, window, false, sm_count)
                             .workspace_bytes);
+        if (has_tier1) {
+            peak = std::max(peak,
+                            common::plan_context_or_swa(target_hw::kChipProfile,
+                                                        target_attention::kPolicy, geometry,
+                                                        batch_size, t, window, true, sm_count)
+                                .workspace_bytes);
+        }
     }
     return peak;
 }
@@ -342,9 +372,12 @@ void cyclic_sliding_window_attention(const Tensor& q, const Tensor& query_k, con
     const auto v = common::validate_cyclic_swa_attention(
         q, query_k, query_v, anchor, valid_columns, geometry, window, mode, context, out, opts,
         exec.device_id());
+    const bool simple_math =
+        opts.logit_softcap == 0.0F && opts.sinks == nullptr && opts.output_gate == nullptr;
+    const bool use_tier1 = simple_math && sm12x_attn::sm12x_has_tier1_context_swa_mma(geometry);
     const auto plan = common::plan_context_or_swa(
         target_hw::kChipProfile, target_attention::kPolicy, geometry, v.batch, v.tokens, window,
-        exec.multiprocessor_count());
+        use_tier1, exec.multiprocessor_count());
     auto scope    = workspace.scope();
     auto partials = alloc_context_swa_partials(workspace, geometry, v.tokens, plan.split);
     const auto ring = sm12x_attn::make_cyclic_ring_desc(context, v);

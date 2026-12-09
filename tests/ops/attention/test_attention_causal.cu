@@ -230,7 +230,8 @@ void run_causal_batched_case(const DeviceContext& dev, AttentionHeadGeometry g,
                              const std::vector<std::int32_t>& hist_lens,
                              const std::vector<std::int32_t>& valids, bool masked,
                              bool fused_append, std::uint32_t swa_window, std::uint32_t swa_blocks,
-                             bool with_lse, std::uint64_t seed, double tol_abs, double tol_rel) {
+                             bool with_lse, std::uint64_t seed, double tol_abs, double tol_rel,
+                             bool with_gate = false) {
     const auto exec      = dev.compute_view();
     const std::int32_t B = static_cast<std::int32_t>(hist_lens.size());
     std::int32_t max_end = 0;
@@ -325,6 +326,16 @@ void run_causal_batched_case(const DeviceContext& dev, AttentionHeadGeometry g,
         dlse         = Tensor(dlse_buf.span(), DType::FP32, {g.query_heads, W, B});
         opts.lse_out = &dlse;
     }
+    std::vector<std::uint16_t> hgate;
+    OwnedTensor dgate;
+    if (with_gate) {
+        hgate.resize(q_el);
+        for (std::size_t i = 0; i < q_el; ++i) {
+            hgate[i] = float_to_bf16_bits_rn(uniform_f32(i, seed + 77, -1.5F, 1.5F));
+        }
+        dgate            = upload_bf16(dev, {g.head_dim, g.query_heads, W, B}, hgate);
+        opts.output_gate = &dgate.tensor;
+    }
 
     const Tensor empty_t{};
     causal_paged_attention(dq.tensor, fused_append ? dk.tensor : empty_t,
@@ -345,6 +356,9 @@ void run_causal_batched_case(const DeviceContext& dev, AttentionHeadGeometry g,
         rmods.sliding_window = swa_window;
         rmods.hadamard_k     = fmt.hadamard_k;
         rmods.hadamard_v     = fmt.hadamard_v;
+        if (with_gate) {
+            rmods.gate = std::span<const std::uint16_t>(hgate.data() + b * q_per_b, q_per_b);
+        }
         std::vector<double> ref_out, ref_lse;
         reference_causal_sequence_f64(
             std::span<const std::uint16_t>(hq.data() + b * q_per_b, q_per_b),
@@ -746,6 +760,133 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
                 CHECK(err.max_abs < 1e-2);
                 CHECK(err.rel_l2 < 5e-3);
             }
+        }
+    }
+
+    // 5. Tier-1 Fused Output-Gate verification (direct Grouped, multi-split Grouped, Tiled Prefill,
+    //    D=128 BF16, and Ragged Mixed Batch across all 5 KV formats -> ZERO Tier-2 fallback!).
+    {
+        const AttentionHeadGeometry g256{256, 24, 4};
+        const std::vector<std::pair<AttentionKvFormat, double>> fmts = {
+            {make_kv_format_bf16(), 1.2e-2},
+            {make_kv_format_int8_g64(), 2.2e-2},
+            {make_kv_format_fp8_g128(), 2.2e-2},
+            {make_kv_format_nvfp4_g16(), 2.5e-2},
+            {make_kv_format_k8v4(), 2.5e-2},
+        };
+        std::uint64_t s = 4200;
+        for (const auto& [fmt, tol] : fmts) {
+            // (a) Direct single-split GroupedMMA + output_gate (L=12, W=4, B=1)
+            run_causal_batched_case(dev, g256, fmt, 4, {12}, {4}, false, true, 0, 0, false, s++,
+                                    tol, tol * 0.6, /*with_gate=*/true);
+            // (b) Multi-split GroupedMMA + PDL Stateless Merge + output_gate + LSE (L=384, W=4, B=2)
+            run_causal_batched_case(dev, g256, fmt, 4, {384, 256}, {4, 3}, true, true, 0, 0, true,
+                                    s++, tol, tol * 0.6, /*with_gate=*/true);
+            // (c) TiledMMA Prefill (W=320 > grouped_max_width) + output_gate + LSE
+            run_causal_batched_case(dev, g256, fmt, 320, {128}, {320}, false, true, 0, 0, true, s++,
+                                    tol, tol * 0.6, /*with_gate=*/true);
+        }
+        // (d) D=128 BF16 Tier-1 Grouped + output_gate
+        const AttentionHeadGeometry g128{128, 16, 4};
+        run_causal_batched_case(dev, g128, make_kv_format_bf16(), 4, {320, 192}, {4, 4}, false,
+                                true, 0, 0, true, 4300, 1.2e-2, 6e-3, /*with_gate=*/true);
+
+        // (e) Ragged Mixed Batch (short grouped + long tiled in one batch) + output_gate
+        for (const auto& fmt : {make_kv_format_bf16(), make_kv_format_fp8_g128(),
+                                make_kv_format_k8v4()}) {
+            const std::vector<std::int32_t> h_lens{256, 128, 512, 128};
+            const std::vector<std::int32_t> q_lens{8, 3, 1, 144};
+            const std::int32_t S = 4;
+            std::vector<std::int32_t> cu(S + 1, 0), tbl{0, 1, 2, 3};
+            for (int i = 0; i < S; ++i) { cu[i + 1] = cu[i] + q_lens[i]; }
+            const std::int32_t N = cu[S];
+
+            auto kv = make_paged_kv(dev, g256, fmt, S, 16);
+            std::vector<std::vector<double>> dk_ref, dv_ref;
+            populate_history_via_kv_append(dev, kv.track, g256, fmt, h_lens, dk_ref, dv_ref, s++);
+
+            std::vector<std::uint16_t> hq(static_cast<std::size_t>(N) * g256.query_heads * 256);
+            std::vector<std::uint16_t> hg(hq.size());
+            std::vector<std::uint16_t> hk(static_cast<std::size_t>(N) * g256.kv_heads * 256);
+            std::vector<std::uint16_t> hv(hk.size());
+            std::vector<std::int32_t> pos(N);
+            for (std::size_t i = 0; i < hq.size(); ++i) {
+                hq[i] = float_to_bf16_bits_rn(uniform_f32(i, s + 1, -0.5F, 0.5F));
+                hg[i] = float_to_bf16_bits_rn(uniform_f32(i, s + 2, -1.5F, 1.5F));
+            }
+            for (std::size_t i = 0; i < hk.size(); ++i) {
+                hk[i] = float_to_bf16_bits_rn(uniform_f32(i, s + 3, -0.5F, 0.5F));
+                hv[i] = float_to_bf16_bits_rn(uniform_f32(i, s + 4, -0.5F, 0.5F));
+            }
+            for (int seg = 0; seg < S; ++seg) {
+                for (int i = 0; i < q_lens[seg]; ++i) { pos[cu[seg] + i] = h_lens[seg] + i; }
+            }
+            auto dq   = upload_bf16(dev, {256, g256.query_heads, N}, hq);
+            auto dg   = upload_bf16(dev, {256, g256.query_heads, N}, hg);
+            auto dk   = upload_bf16(dev, {256, g256.kv_heads, N}, hk);
+            auto dv   = upload_bf16(dev, {256, g256.kv_heads, N}, hv);
+            auto dcu  = upload_i32(dev, {S + 1}, cu);
+            auto dpos = upload_i32(dev, {N}, pos);
+            auto dtbl = upload_i32(dev, {S}, tbl);
+            CanaryDeviceBuffer out_c(dev.device_id(), hq.size() * 2);
+            Tensor dout(out_c.span(), DType::BF16, {256, g256.query_heads, N});
+            const std::size_t ws_b = causal_paged_attention_ragged_workspace_capacity_bytes(
+                g256, fmt, N, N, S, S, dev.multiprocessor_count());
+            DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_b, 256));
+            WorkspaceArena ws(ws_buf.span());
+            RaggedBatchView rb{dcu.tensor, dtbl.tensor, dpos.tensor, S, N, 144};
+            AttentionMathOptions opts{};
+            opts.hadamard_k  = fmt.hadamard_k;
+            opts.hadamard_v  = fmt.hadamard_v;
+            opts.output_gate = &dg.tensor;
+            causal_paged_attention(dq.tensor, dk.tensor, dv.tensor, rb, g256, kv.track, 0, ws, dout,
+                                   exec, opts);
+            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CHECK(out_c.verify_guards());
+
+            std::vector<std::uint16_t> got(hq.size());
+            d2h_sync(got.data(), dout.data, hq.size() * 2);
+            std::vector<double> tmp;
+            for (int seg = 0; seg < S; ++seg) {
+                const int L = h_lens[seg], Q = q_lens[seg], base = cu[seg];
+                dk_ref[seg].resize(static_cast<std::size_t>(L + Q) * g256.kv_heads * 256);
+                dv_ref[seg].resize(static_cast<std::size_t>(L + Q) * g256.kv_heads * 256);
+                for (int i = 0; i < Q; ++i) {
+                    for (int h = 0; h < g256.kv_heads; ++h) {
+                        const std::size_t src =
+                            (static_cast<std::size_t>(base + i) * g256.kv_heads + h) * 256;
+                        const std::size_t dst =
+                            (static_cast<std::size_t>(L + i) * g256.kv_heads + h) * 256;
+                        reference_kv_codec_roundtrip_f64(
+                            std::span<const std::uint16_t>(hk.data() + src, 256), fmt.k_quant,
+                            DType::BF16, fmt.hadamard_k, tmp);
+                        std::copy(tmp.begin(), tmp.end(),
+                                  dk_ref[seg].begin() + static_cast<std::ptrdiff_t>(dst));
+                        reference_kv_codec_roundtrip_f64(
+                            std::span<const std::uint16_t>(hv.data() + src, 256), fmt.v_quant,
+                            fmt.v_unquantized_dtype, fmt.hadamard_v, tmp);
+                        std::copy(tmp.begin(), tmp.end(),
+                                  dv_ref[seg].begin() + static_cast<std::ptrdiff_t>(dst));
+                    }
+                }
+                const std::size_t qb = static_cast<std::size_t>(base) * g256.query_heads * 256;
+                const std::size_t qn = static_cast<std::size_t>(Q) * g256.query_heads * 256;
+                ReferenceAttentionModifiers rmods{};
+                rmods.hadamard_k = fmt.hadamard_k;
+                rmods.hadamard_v = fmt.hadamard_v;
+                rmods.gate       = std::span<const std::uint16_t>(hg.data() + qb, qn);
+                std::vector<double> ref_out;
+                reference_causal_sequence_f64(
+                    std::span<const std::uint16_t>(hq.data() + qb, qn),
+                    std::span<const std::int32_t>(pos.data() + base, Q), Q, dk_ref[seg],
+                    dv_ref[seg], L + Q, g256, fmt.block_tokens, 0, 1, rmods, ref_out);
+                std::vector<std::uint16_t> got_s(got.begin() + static_cast<std::ptrdiff_t>(qb),
+                                                 got.begin() + static_cast<std::ptrdiff_t>(qb + qn));
+                const auto err = compare_bf16_vs_f64(got_s, ref_out);
+                CHECK(err.max_abs < 2.5e-2);
+                CHECK(err.rel_l2 < 1.5e-2);
+            }
+            s += 10;
         }
     }
 }

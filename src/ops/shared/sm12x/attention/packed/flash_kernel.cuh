@@ -7,7 +7,7 @@
 #include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/shared/cuda/primitives/reduce.cuh"
 #include "ops/shared/sm12x/attention/core/softmax.cuh"
-#include "ops/shared/sm12x/attention/noncausal/launch.h"
+#include "ops/shared/sm12x/attention/packed/launch.h"
 #include "ops/shared/sm12x/primitives/mma.cuh"
 #include "ops/shared/sm12x/primitives/pipeline.cuh"
 

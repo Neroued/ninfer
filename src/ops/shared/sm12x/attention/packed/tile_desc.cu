@@ -1,5 +1,5 @@
 #include "ninfer/core/device.h"
-#include "ops/shared/sm12x/attention/noncausal/launch.h"
+#include "ops/shared/sm12x/attention/packed/launch.h"
 
 namespace ninfer::ops::sm12x_attn {
 namespace {

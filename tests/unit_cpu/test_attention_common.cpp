@@ -156,6 +156,18 @@ TEST_CASE("Planner workspace is O(C) context-length invariant and target-aware")
     CHECK(p5090_w300.engine == CausalEngineKind::TiledMma);
     CHECK(pSpark_w300.engine == CausalEngineKind::GroupedMma);
 
+    // Caller-supplied use_tier1_mma=false routes cleanly to General without target-specific checks in common/
+    const auto p5090_gen = plan_causal_batched(k5090, kPolicy5090, {256, 24, 4}, KvCodecKind::Bf16F16, 1, 300, false);
+    CHECK(p5090_gen.engine == CausalEngineKind::General);
+
+    // Unified Grouped & Tiled schedules match batched planner exactly
+    const auto g5090 = plan_causal_grouped_schedule(kPolicy5090, {256, 24, 4}, KvCodecKind::Bf16F16, 1, 1, 170);
+    CHECK(g5090.split.pool_splits == p5090_d1.split.pool_splits);
+    CHECK(g5090.key_tile == p5090_d1.key_tile);
+    const auto t5090 = plan_causal_tiled_schedule(kPolicy5090, {256, 24, 4}, KvCodecKind::Bf16F16, 300, 0, 170);
+    CHECK(t5090.split.pool_splits == p5090_w300.split.pool_splits);
+    CHECK(t5090.query_tile == p5090_w300.query_tile);
+
     // Vision uniform tile selection: Spark enables singleton64 and 128x128 for L>=4096
     CHECK(select_packed_uniform_tile(kPolicySpark, 64, 1) == 1);
     CHECK(select_packed_uniform_tile(kPolicySpark, 64, 4096) == 128);

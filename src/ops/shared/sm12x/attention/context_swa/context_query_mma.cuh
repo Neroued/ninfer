@@ -1019,10 +1019,8 @@ inline void dispatch_context_swa_split(const ContextSwaLaunchArgs& args,
                                        const CyclicRingDeviceDesc& ring, cudaStream_t stream) {
     const bool simple_math = args.mod.logit_softcap == 0.0F && args.mod.sinks == nullptr &&
                              args.mod.output_gate == nullptr;
-    const bool can_mma = simple_math && args.geom.head_dim == 128 &&
-                         (!IsPaged || !paged.host_direct) &&
-                         (args.geom.group_size() == 3 || args.geom.group_size() == 4 ||
-                          args.geom.group_size() == 8);
+    const bool can_mma = simple_math && (!IsPaged || !paged.host_direct) &&
+                         sm12x_has_tier1_context_swa_mma(args.geom);
     const bool v_f16 = IsPaged ? paged.v_is_f16 : ring.v_is_f16;
 
     if (can_mma) {

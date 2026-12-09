@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/attention/causal/tiled_mma_mxfp8.cuh"
+#include "ops/shared/sm12x/attention/causal/mxfp8_tiled.cuh"
 
 namespace ninfer::ops::sm12x_attn {
 

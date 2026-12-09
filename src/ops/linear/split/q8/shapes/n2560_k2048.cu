@@ -39,7 +39,8 @@ bool launch_fixed(const Q8LinearOperands& operands, std::span<const Tensor> outp
     const LinearBf16SegmentedOutput<First, Second, Third> output{
         static_cast<__nv_bfloat16*>(outputs[0].data), static_cast<__nv_bfloat16*>(outputs[1].data),
         static_cast<__nv_bfloat16*>(outputs[2].data)};
-    launch_routes(Q8A16OutputLaunch{operands, output, stream});
+    launch_routes(Q8A16OutputLaunch<LinearBf16SegmentedOutput<First, Second, Third>>{
+        operands, output, stream});
     return true;
 }
 
@@ -80,7 +81,7 @@ void launch_split(const Tensor& x, Weights weights, std::span<const Tensor> outp
             output.segments[i] = {static_cast<__nv_bfloat16*>(out.data), out.ne[0], slice.rows};
             slice.rows += out.ne[0];
         }
-        launch_routes(Q8A16OutputLaunch{slice, output, stream});
+        launch_routes(Q8A16OutputLaunch<SegmentedOutput>{slice, output, stream});
         row_begin += slice.rows;
         outputs = outputs.subspan(count);
     }

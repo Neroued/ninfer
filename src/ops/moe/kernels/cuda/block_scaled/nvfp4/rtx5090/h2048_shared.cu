@@ -217,11 +217,15 @@ void launch_small(const Tensor& x, const CudaSwiGLUExperts& experts, const Exper
             [&](auto out) {
                 const auto down = [&](auto dense) {
                     using Shared = decltype(dense);
+                    // Rederive from the template parameter: MSVC does not find the
+                    // enclosing lambda's constexpr locals in a nested generic lambda.
+                    constexpr int stripes   = Packed ? 2 : 1;
+                    constexpr int down_rows = (Packed ? 8 : 4) * stripes;
                     constexpr int threads =
-                        (8 + 2 * !std::is_same_v<Shared, decode::NoShared>)*32 * Stripes;
+                        (8 + 2 * !std::is_same_v<Shared, decode::NoShared>)*32 * stripes;
                     CUDA_CHECK(pdl::launch_dependent(
                         {H / down_rows, threads, 0, stream},
-                        small::vector_down<Packed, down_rows, Stripes, decltype(out), Shared>,
+                        small::vector_down<Packed, down_rows, stripes, decltype(out), Shared>,
                         s.decode_product, s.small_product, experts.bank.down, s.small, alpha,
                         subset.kind, mask, tokens, dn, out, dense));
                 };

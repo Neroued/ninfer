@@ -179,31 +179,4 @@ __device__ __forceinline__ WarpSplitPool compute_warp_split_pool(
     return pool;
 }
 
-// Temporary compatibility helper for not-yet-rewritten context_swa/ragged files (removed in Steps 5-6).
-struct DeviceSplitPoolSmem {
-    std::int32_t tiles[kMaxDynamicPoolBatch];
-    std::int32_t splits[kMaxDynamicPoolBatch];
-    std::int32_t offsets[kMaxDynamicPoolBatch];
-};
-
-template <class TileCountFn>
-__device__ __forceinline__ void populate_split_pool_smem(DeviceSplitPoolSmem& smem,
-                                                         const common::PersistentSplitConfig& cfg,
-                                                         int batch_size, int tid,
-                                                         TileCountFn&& tile_count_fn) {
-    if (tid < 32) {
-        const auto pool = compute_warp_split_pool(cfg, batch_size, tile_count_fn);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int b = tid + k * 32;
-            if (b < batch_size) {
-                smem.tiles[b]   = pool.s[k].tiles;
-                smem.splits[b]  = pool.s[k].count;
-                smem.offsets[b] = pool.s[k].offset;
-            }
-        }
-    }
-    __syncthreads();
-}
-
 } // namespace ninfer::ops::sm12x_attn

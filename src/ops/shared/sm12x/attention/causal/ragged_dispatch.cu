@@ -260,36 +260,24 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
     const auto* tbl_p   = static_cast<const std::int32_t*>(batch.table_rows.data);
     const auto* pos_p   = static_cast<const std::int32_t*>(batch.positions.data);
 
-    const bool simple_math =
-        mod.logit_softcap == 0.0F && mod.sinks == nullptr && mod.output_gate == nullptr;
+    // All SM12x Tier-1 causal kernels and merge kernels natively support output_gate & lse_out.
+    const bool tier1_math = (mod.logit_softcap == 0.0F && mod.sinks == nullptr);
     const bool tier1_ok =
-        simple_math && !v_ops.kv.host_direct && v_ops.kv.cp_size <= 1U &&
-        common::is_tier1_causal_geometry(geom, v_ops.kv.codec);
-    const int sms    = sm_count > 0 ? sm_count : 128;
-    const int grp    = geom.group_size();
-    const bool is_mxfp8 =
-        geom.head_dim == 256 &&
-        (v_ops.kv.codec == common::KvCodecKind::Fp8G128 ||
-         v_ops.kv.codec == common::KvCodecKind::K8V4);
-    const bool is_quant_d256 =
-        is_mxfp8 || (geom.head_dim == 256 && (v_ops.kv.codec == common::KvCodecKind::Int8G64 ||
-                                              v_ops.kv.codec == common::KvCodecKind::Nvfp4G16));
+        tier1_math && !v_ops.kv.host_direct && v_ops.kv.cp_size <= 1U &&
+        sm12x_has_tier1_causal_mma(geom, v_ops.kv.codec);
+    const int sms = sm_count > 0 ? sm_count : 128;
+    const bool is_mxfp8 = common::is_mxfp8_kv_codec(v_ops.kv.codec);
     const int grouped_max_width =
         policy.grouped_max_width[static_cast<std::size_t>(v_ops.kv.codec)];
-    const int max_splits_cap = policy.max_splits_per_seq;
-    const int decode_waves   = policy.decode_waves;
-    const int verify_waves   = policy.verify_waves;
 
     // =========================================================================
-    // Fast Path A: Pure Ragged Decode (max_seqlen == 1 && total_tokens == num_seqs)
-    //   Exact memory equivalence with Batched (B = num_seqs, W = 1) -> ZERO plan
-    //   kernel, 100% inline fused KV append, 1770 GB/s GroupedDecode + 4-way Merge!
+    // Fast Path A: Pure Decode Ragged Batch (all segments length == 1)
     // =========================================================================
     if (tier1_ok && batch.max_seqlen == 1 && batch.total_tokens == batch.num_seqs) {
-        const auto scfg = common::compute_persistent_split_config(
-            batch.num_seqs, geom.kv_heads, 1, sms, decode_waves, max_splits_cap, is_quant_d256 ? 4 : policy.min_tiles_per_split, 32);
-        auto partials = slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes, geom.head_dim,
-                                       geom.query_heads, 1, scfg.pool_splits);
+        const auto plan = common::plan_causal_grouped_schedule(policy, geom, v_ops.kv.codec,
+                                                               batch.num_seqs, 1, sms);
+        auto partials   = slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes,
+                                         geom.head_dim, geom.query_heads, 1, plan.split.pool_splits);
         CausalBatchedLaunchArgs args{
             .q        = q_ptr,
             .k_in     = k_ptr,
@@ -302,7 +290,9 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             .width    = 1,
             .batch    = batch.num_seqs,
             .codec    = v_ops.kv.codec,
-            .split    = partials.acc != nullptr ? scfg : common::PersistentSplitConfig{1, 1, 1, 32, false},
+            .split    = partials.acc != nullptr
+                            ? plan.split
+                            : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
             .paged    = paged,
             .partials = partials,
             .mod      = mod,
@@ -317,14 +307,11 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
     if (tier1_ok && batch.num_seqs == 1) {
         const int w = batch.total_tokens;
         if (w <= grouped_max_width) {
-            const int tok_cap = std::min(8, std::max(1, 64 / grp));
-            const int qtiles  = is_quant_d256 ? common::div_up(w, std::min(w, tok_cap))
-                                              : common::div_up(w * grp, (w * grp <= 16 ? 16 : 64));
-            const int key_t   = (is_mxfp8 && w > 1) ? 64 : 32;
-            const auto scfg   = common::compute_persistent_split_config(
-                1, geom.kv_heads, qtiles, sms, w == 1 ? decode_waves : verify_waves, max_splits_cap, is_quant_d256 ? 4 : policy.min_tiles_per_split, key_t);
+            const auto plan =
+                common::plan_causal_grouped_schedule(policy, geom, v_ops.kv.codec, 1, w, sms);
             auto partials = slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes,
-                                           geom.head_dim, geom.query_heads, w, scfg.pool_splits);
+                                           geom.head_dim, geom.query_heads, w,
+                                           plan.split.pool_splits);
             CausalBatchedLaunchArgs args{
                 .q        = q_ptr,
                 .k_in     = k_ptr,
@@ -337,8 +324,9 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
                 .width    = w,
                 .batch    = 1,
                 .codec    = v_ops.kv.codec,
-                .split    = partials.acc != nullptr ? scfg
-                                                    : common::PersistentSplitConfig{1, 1, 1, key_t, false},
+                .split    = partials.acc != nullptr
+                                ? plan.split
+                                : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
                 .paged    = paged,
                 .partials = partials,
                 .mod      = mod,
@@ -346,12 +334,11 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             dispatch_grouped_by_codec(args, stream);
             return;
         }
-        const int br      = is_mxfp8 ? 128 : 64;
-        const int q_ctas  = geom.query_heads * common::div_up(w, br);
-        const int cap     = is_mxfp8 ? 8 : (q_ctas >= sms ? 3 : 8);
-        const int tsplits = q_ctas < sms * 2 ? common::select_tiled_makespan_splits(q_ctas, sms, cap) : 1;
-        auto partials     = slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes,
-                                           geom.head_dim, geom.query_heads, w, tsplits);
+        const auto plan =
+            common::plan_causal_tiled_schedule(policy, geom, v_ops.kv.codec, w, 0, sms);
+        auto partials = slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes, geom.head_dim,
+                                       geom.query_heads, w, plan.split.pool_splits);
+        const bool use_p = partials.acc != nullptr && plan.split.uses_partials;
         CausalBatchedLaunchArgs args{
             .q        = q_ptr,
             .k_in     = k_ptr,
@@ -364,8 +351,9 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             .width    = w,
             .batch    = 1,
             .codec    = v_ops.kv.codec,
-            .split    = {partials.acc ? tsplits : 1, partials.acc ? tsplits : 1,
-                         is_mxfp8 ? 8 : 16, 64, partials.acc != nullptr},
+            .split    = use_p ? plan.split
+                              : common::PersistentSplitConfig{1, 1, plan.split.min_tiles_per_split,
+                                                              plan.key_tile, false},
             .paged    = paged,
             .partials = partials,
             .mod      = mod,
@@ -378,8 +366,8 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
     // General Mixed Continuous-Batching Ragged Path:
     //   1. Coalesced ragged KV append (if k/v provided)
     //   2. GPU plan + LJF sort into short_segs (<= 16) and long_tiles (> 16)
-    //   3. Native GroupedMMA on short_segs (with host-deduced tight max_short_w!)
-    //   4. Native TiledMMA on long_tiles (with Split-KV for unbalanced chunked prefill!)
+    //   3. Native GroupedMMA on short_segs (via unified plan_causal_grouped_schedule)
+    //   4. Native TiledMMA on long_tiles (via unified plan_causal_tiled_schedule)
     // =========================================================================
     if (v_ops.appends_kv) {
         launch_causal_append_ragged(k_ptr, v_ptr, cu_p, tbl_p, pos_p, batch.num_seqs,
@@ -417,10 +405,6 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
         return;
     }
 
-    // Host algebraic bound on max short-segment length (ZERO D2H sync!):
-    //   - If max_seqlen <= 16: all segments are short, max_short_w = max_seqlen!
-    //   - Else if num_seqs >= 2: every non-max segment has len <= (total - max_seqlen) - (num_seqs - 2)!
-    //     E.g. mix_1xP1024_15xD4K (N=1039, max=1024, S=16) => max_other = 15 - 14 = 1 -> GroupedDecode!
     const bool has_long  = (batch.max_seqlen == 0 || batch.max_seqlen > kRaggedShortCap);
     const bool has_short = !has_long || (batch.num_seqs > 1 && batch.total_tokens > batch.max_seqlen);
     const int max_other_seq =
@@ -436,30 +420,10 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             max_short_w = std::clamp(max_other_seq, 1, kRaggedShortCap);
         }
         const int eff_short_b = has_long ? std::max(1, batch.num_seqs - 1) : batch.num_seqs;
-        const int tok_cap     = std::min(8, std::max(1, 64 / grp));
-        const int tok_tile    = max_short_w <= tok_cap ? max_short_w : tok_cap;
-        const int rtiles      = common::div_up(tok_tile * grp, 16);
-        int key_t             = 32;
-        if (is_mxfp8) { key_t = (max_short_w == 1) ? 32 : 64; }
-        else if (v_ops.kv.codec == common::KvCodecKind::Nvfp4G16) { key_t = rtiles <= 2 ? 32 : 64; }
-        else if (v_ops.kv.codec == common::KvCodecKind::Int8G64) {
-            key_t = (grp == 8 && rtiles >= 3) ? 64 : 32;
-        }
-        const int qtiles = is_quant_d256
-                               ? common::div_up(max_short_w, tok_tile)
-                               : common::div_up(max_short_w * grp,
-                                                (max_short_w * grp <= 16 ? 16 : 64));
-        const int indep  = eff_short_b * geom.kv_heads * qtiles;
-        const auto underfills = [&](int t) {
-            return t > 0 && static_cast<std::int64_t>(sms / t) * t * 10 <
-                                static_cast<std::int64_t>(sms) * 9;
-        };
-        const int waves = is_quant_d256 ? ((key_t == 32 || underfills(indep)) ? decode_waves : 1) : verify_waves;
-        const auto scfg = common::compute_persistent_split_config(
-            eff_short_b, geom.kv_heads, qtiles, sms, waves, max_splits_cap,
-            is_quant_d256 ? 4 : 2, key_t);
-        auto partials = slice_partials(p_raw, p_avail, geom.head_dim, geom.query_heads, max_short_w,
-                                       scfg.pool_splits);
+        const auto plan = common::plan_causal_grouped_schedule(policy, geom, v_ops.kv.codec,
+                                                               eff_short_b, max_short_w, sms);
+        auto partials   = slice_partials(p_raw, p_avail, geom.head_dim, geom.query_heads,
+                                         max_short_w, plan.split.pool_splits);
         CausalBatchedLaunchArgs sargs{
             .q            = q_ptr,
             .k_in         = nullptr,
@@ -473,8 +437,8 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             .batch        = batch.num_seqs,
             .codec        = v_ops.kv.codec,
             .split        = partials.acc != nullptr
-                                ? scfg
-                                : common::PersistentSplitConfig{1, 1, 1, key_t, false},
+                                ? plan.split
+                                : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
             .paged        = paged,
             .partials     = partials,
             .mod          = mod,
@@ -489,20 +453,12 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
         const int est_long_toks =
             (has_short && max_other_seq <= kRaggedShortCap) ? batch.max_seqlen : batch.total_tokens;
         const int est_long_tiles = std::max(1, common::div_up(est_long_toks, long_tile_r));
-        const int q_ctas         = geom.query_heads * est_long_tiles;
-        int tsplits              = 1;
-        if (is_mxfp8) {
-            // Enable Split-KV on FP8/K8V4 chunked prefill up to 4 waves to eliminate unbalanced
-            // multi-seq wave tails (e.g. 2x1024@16K + 2x256@4K -> 6 splits = 99.6% SM fill!).
-            if (q_ctas < sms * 4) {
-                tsplits = common::select_tiled_makespan_splits(q_ctas, sms, 8);
-            }
-        } else if (q_ctas < sms * 2) {
-            tsplits = common::select_tiled_makespan_splits(q_ctas, sms, q_ctas >= sms ? 3 : 8);
-        }
+        const auto plan = common::plan_causal_tiled_schedule(
+            policy, geom, v_ops.kv.codec, batch.total_tokens, est_long_tiles, sms,
+            /*allow_4wave_mxfp8=*/true, /*min_tiles_override=*/24);
         auto partials = slice_partials(p_raw, p_avail, geom.head_dim, geom.query_heads,
-                                       batch.total_tokens, tsplits);
-        const bool use_p = partials.acc != nullptr && tsplits > 1;
+                                       batch.total_tokens, plan.split.pool_splits);
+        const bool use_p = partials.acc != nullptr && plan.split.uses_partials;
         CausalBatchedLaunchArgs largs{
             .q                = q_ptr,
             .k_in             = nullptr,
@@ -515,7 +471,8 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             .width            = batch.total_tokens,
             .batch            = 1,
             .codec            = v_ops.kv.codec,
-            .split            = {use_p ? tsplits : 1, use_p ? tsplits : 1, 24, 64, use_p},
+            .split            = use_p ? plan.split
+                                      : common::PersistentSplitConfig{1, 1, 24, plan.key_tile, false},
             .paged            = paged,
             .partials         = partials,
             .mod              = mod,

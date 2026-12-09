@@ -1,8 +1,8 @@
 set(NINFER_SM12X_ATTENTION_NON_RDC_SOURCES
-  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/noncausal/tile_desc.cu"
-  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/noncausal/flash_d64.cu"
-  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/noncausal/flash_d72.cu"
-  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/noncausal/flash_general.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/packed/tile_desc.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/packed/flash_d64.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/packed/flash_d72.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/packed/flash_general.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/context_swa/context_paged.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/context_swa/cyclic_symmetric.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/context_swa/cyclic_causal.cu"

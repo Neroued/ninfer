@@ -13,6 +13,19 @@
 
 namespace ninfer::ops::sm12x_attn {
 
+// SM12x-owned single source of truth for Tier-1 MMA kernel instantiations.
+[[nodiscard]] inline constexpr bool sm12x_has_tier1_causal_mma(AttentionHeadGeometry g,
+                                                               common::KvCodecKind codec) noexcept {
+    if (!g.valid()) { return false; }
+    const std::int32_t grp = g.group_size();
+    if (g.head_dim == 256 && (grp == 4 || grp == 6 || grp == 8)) { return true; }
+    if (g.head_dim == 128 && (grp == 1 || grp == 2 || grp == 4 || grp == 8) &&
+        (codec == common::KvCodecKind::Bf16F16 || codec == common::KvCodecKind::Bf16Bf16)) {
+        return true;
+    }
+    return false;
+}
+
 struct CausalPartialView {
     float* acc = nullptr;
     float* m   = nullptr;
@@ -71,8 +84,6 @@ void launch_causal_stateless_merge(const CausalBatchedLaunchArgs& args, bool log
                                    cudaStream_t stream);
 void launch_causal_tiled_merge(const CausalBatchedLaunchArgs& args, int q_blocks,
                                int q_tile, bool log2_max, cudaStream_t stream);
-void launch_causal_batched_merge(const CausalBatchedLaunchArgs& args, std::int32_t q_tiles_per_head,
-                                 std::int32_t rows_per_qtile, bool tiled_mode, cudaStream_t stream);
 
 // Per-format GroupedMMA launchers (Persistent Dynamic Split Pool)
 void launch_causal_bf16_grouped(const CausalBatchedLaunchArgs& args, cudaStream_t stream);

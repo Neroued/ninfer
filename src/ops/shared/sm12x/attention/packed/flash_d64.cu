@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/attention/noncausal/flash_kernel.cuh"
+#include "ops/shared/sm12x/attention/packed/flash_kernel.cuh"
 
 namespace ninfer::ops::sm12x_attn {
 namespace {

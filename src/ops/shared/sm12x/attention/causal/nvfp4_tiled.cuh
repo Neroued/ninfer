@@ -176,10 +176,10 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
     const int split_k0   = k_base + tile_begin * Bc;
 
     if (tid == 0) {
-        common::cta_mbarrier_init(&barriers->k_full, 1);
-        common::cta_mbarrier_init(&barriers->k_empty, 1);
-        common::cta_mbarrier_init(&barriers->v_full, 1);
-        common::cta_mbarrier_init(&barriers->v_empty, 1);
+        common::cta_mbarrier_init(&barriers->k_full, ProducerThreads);
+        common::cta_mbarrier_init(&barriers->k_empty, ConsumerWarps * 32);
+        common::cta_mbarrier_init(&barriers->v_full, ProducerThreads);
+        common::cta_mbarrier_init(&barriers->v_empty, ConsumerWarps * 32);
         common::cta_mbarrier_fence_init();
     }
 
@@ -223,15 +223,13 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
             nvfp4_producer_decode_tile<PagedSwa>(k_f16, args, table_row, kv_head,
                                                  args.paged.k_data_off, args.paged.k_scale_off, k0,
                                                  max_query_abs, ptid);
-            asm volatile("bar.sync 1, %0;" : : "r"(ProducerThreads) : "memory");
-            if (ptid == 0) { common::cta_mbarrier_arrive(&barriers->k_full); }
+            common::cta_mbarrier_arrive(&barriers->k_full);
 
             common::cta_mbarrier_wait(&barriers->v_empty, empty_phase);
             nvfp4_producer_decode_tile<PagedSwa>(v_f16, args, table_row, kv_head,
                                                  args.paged.v_data_off, args.paged.v_scale_off, k0,
                                                  max_query_abs, ptid);
-            asm volatile("bar.sync 1, %0;" : : "r"(ProducerThreads) : "memory");
-            if (ptid == 0) { common::cta_mbarrier_arrive(&barriers->v_full); }
+            common::cta_mbarrier_arrive(&barriers->v_full);
         }
         return;
     }
@@ -324,8 +322,7 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
             }
         }
         // Release k_f16 IMMEDIATELY so 12 Producers start decoding K[kb+1] during Softmax + PV!
-        asm volatile("bar.sync 2, 128;" : : : "memory");
-        if (consumer_tid == 0) { common::cta_mbarrier_arrive(&barriers->k_empty); }
+        common::cta_mbarrier_arrive(&barriers->k_empty);
 
         float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
         if constexpr (FullTile) {
@@ -437,8 +434,7 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
                             p_frag[k][0], p_frag[k][1], p_frag[k][2], p_frag[k][3], vf[cur][2],
                             vf[cur][3]);
         }
-        asm volatile("bar.sync 2, 128;" : : : "memory");
-        if (consumer_tid == 0) { common::cta_mbarrier_arrive(&barriers->v_empty); }
+        common::cta_mbarrier_arrive(&barriers->v_empty);
     };
 
     const bool all_valid_rows = (tile_rows == Br);
@@ -459,6 +455,8 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
     if (direct_write) {
         const float inv0 = state0.sum > 0.0F ? __frcp_rn(state0.sum) : 0.0F;
         const float inv1 = state1.sum > 0.0F ? __frcp_rn(state1.sum) : 0.0F;
+        // Ensure all consumer warps finished reading q_f16/k_f16 before reusing dyn_smem[0..64K).
+        asm volatile("bar.sync 2, 128;" : : : "memory");
         // 64 * 256 * 4 = 65,536 B fits comfortably inside our 98,336 B dyn_smem!
         float* rot_out = reinterpret_cast<float*>(dyn_smem);
 #pragma unroll

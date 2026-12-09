@@ -38,29 +38,64 @@ __global__ void causal_general_batched_kernel(CausalBatchedLaunchArgs args, int 
     const int warp       = tid >> 5;
     const int lane       = tid & 31;
 
-    __shared__ DeviceSplitPoolSmem pool_smem;
-
-    common::SequenceSplitSlice slice{};
-    if (!args.split.uses_partials) {
+    __shared__ int s_slice[5]; // {batch, local_split, num_splits, partial_base, total_tiles}
+    int b = 0, local_split = 0, num_splits = 1, partial_base = 0, total_tiles = 0;
+    if (!args.split.uses_partials || args.batch > kMaxDynamicPoolBatch) {
         if (worker_id >= args.batch) { return; }
-        slice.batch        = worker_id;
-        slice.local_split  = 0;
-        slice.num_splits   = 1;
-        slice.partial_base = worker_id;
-        slice.tile_begin   = 0;
-        slice.tile_end     = causal_seq_visible_tiles(args, worker_id);
+        b            = worker_id;
+        local_split  = 0;
+        total_tiles  = causal_seq_visible_tiles(args, b);
+        num_splits   = 1;
+        partial_base = b;
+    } else if (args.batch == 1) {
+        b           = 0;
+        total_tiles = causal_seq_visible_tiles(args, 0);
+        if (total_tiles > 0) {
+            const int by_t = total_tiles / args.split.min_tiles_per_split;
+            int c          = by_t < 1 ? 1 : by_t;
+            if (c > args.split.max_splits_per_seq) { c = args.split.max_splits_per_seq; }
+            num_splits = c < args.split.pool_splits ? c : args.split.pool_splits;
+            if (num_splits < 1) { num_splits = 1; }
+        } else {
+            num_splits = 0;
+        }
+        local_split  = worker_id;
+        partial_base = 0;
+        if (num_splits <= 0 || local_split >= num_splits) {
+            ninfer::pdl::trigger_dependents();
+            return;
+        }
     } else {
-        populate_split_pool_smem(pool_smem, args.split, args.batch, tid,
-                                 [&](int b) { return causal_seq_visible_tiles(args, b); });
-        slice = common::resolve_pool_worker(pool_smem.tiles, pool_smem.splits, pool_smem.offsets,
-                                            args.batch, worker_id);
-        if (slice.batch < 0) {
+        if (warp == 0) {
+            const auto pool = compute_warp_split_pool(
+                args.split, args.batch, [&](int bi) { return causal_seq_visible_tiles(args, bi); });
+            const auto sl = pool.worker(worker_id);
+            if (lane == 0) {
+                s_slice[0] = sl.batch;
+                s_slice[1] = sl.local_split;
+                s_slice[2] = sl.num_splits;
+                s_slice[3] = sl.partial_base;
+                s_slice[4] = sl.tiles;
+            }
+        }
+        __syncthreads();
+        b            = s_slice[0];
+        local_split  = s_slice[1];
+        num_splits   = s_slice[2];
+        partial_base = s_slice[3];
+        total_tiles  = s_slice[4];
+        if (b < 0 || num_splits <= 0 || local_split >= num_splits) {
             ninfer::pdl::trigger_dependents();
             return;
         }
     }
+    const int base_t     = num_splits > 0 ? (total_tiles / num_splits) : 0;
+    const int rem_t      = total_tiles - base_t * num_splits;
+    const int tile_begin = local_split * base_t + min(local_split, rem_t);
+    const int tile_end   = tile_begin + base_t + (local_split < rem_t ? 1 : 0);
+    const common::SequenceSplitSlice slice{b, local_split, num_splits, partial_base, tile_begin,
+                                           tile_end};
 
-    const int b          = slice.batch;
     const int valid      = causal_seq_valid(args, b);
     const int D          = args.geom.head_dim;
     const int q_heads    = args.geom.query_heads;
@@ -103,7 +138,7 @@ __global__ void causal_general_batched_kernel(CausalBatchedLaunchArgs args, int 
     const int p_last         = bpos[valid - 1];
     const int k_begin =
         (args.mod.sliding_window > 0U && p_first + 1 > static_cast<int>(args.mod.sliding_window))
-            ? (p_first + 1 - static_cast<int>(args.mod.sliding_window))
+            ? ((p_first + 1 - static_cast<int>(args.mod.sliding_window)) & ~(args.split.key_tile - 1))
             : 0;
     const int kt          = args.split.key_tile;
     const int split_k0    = k_begin + slice.tile_begin * kt;
@@ -254,7 +289,7 @@ void launch_causal_general_batched(const CausalBatchedLaunchArgs& args, cudaStre
     causal_general_batched_kernel<<<grid, 128, 0, stream>>>(args, qtiles);
     CUDA_CHECK(cudaGetLastError());
     if (args.split.uses_partials) {
-        launch_causal_batched_merge(args, qtiles, 16, false, stream);
+        launch_causal_stateless_merge(args, /*log2_max=*/false, stream);
     }
 }
 

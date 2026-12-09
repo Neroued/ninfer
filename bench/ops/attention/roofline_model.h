@@ -124,7 +124,7 @@ struct BenchRecord {
     r.p95_us       = ts.p95_us;
     r.useful_flops = useful_flops;
     r.min_bytes    = min_bytes;
-    r.peak_bw_gbs  = hw.sustained_read_gbs;
+    r.peak_bw_gbs  = hw.dram_spec_gbs > 0.0 ? hw.dram_spec_gbs : hw.sustained_read_gbs;
     r.peak_tflops  = peak_tflops;
     r.t_launch_us  = use_graph ? 1.5 : 3.0;
     r.t_mem_us     = (r.peak_bw_gbs > 0.0) ? ((min_bytes / 1e9) / r.peak_bw_gbs * 1e6) : 0.0;

@@ -2,14 +2,19 @@
 
 #include "ninfer/core/device.h"
 #include "ninfer/core/pdl.cuh"
+#include "ops/common/attention/partition.h"
 #include "ops/shared/cuda/primitives/convert.cuh"
 #include "ops/shared/cuda/primitives/math.cuh"
 #include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/shared/cuda/primitives/quant/fp8.cuh"
+#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
 #include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/sm12x/attention/causal/grouped_mma.cuh"
+#include "ops/shared/sm12x/attention/causal/launch.h"
 #include "ops/shared/sm12x/attention/core/hadamard.cuh"
 #include "ops/shared/sm12x/attention/core/kv_codec.cuh"
+#include "ops/shared/sm12x/attention/core/page_accessor.cuh"
+#include "ops/shared/sm12x/attention/core/softmax.cuh"
+#include "ops/shared/sm12x/attention/core/split_pool_dev.cuh"
 #include "ops/shared/sm12x/primitives/mma.cuh"
 #include "ops/shared/sm12x/primitives/pipeline.cuh"
 
@@ -21,132 +26,126 @@
 
 namespace ninfer::ops::sm12x_attn {
 
-__device__ __forceinline__ int mxfp8_swizzle_byte(int row, int col_byte) {
-    return col_byte ^ ((row & 7) << 4);
-}
+template <bool VIsNvfp4, bool DirectOut>
+__global__ __launch_bounds__(256, 1) void causal_mxfp8_tiled_mma_kernel(
+    CausalBatchedLaunchArgs args) {
+    constexpr int D             = 256;
+    constexpr int Br            = 128; // 8 warps x 16 rows
+    constexpr int Bc            = 64;
+    constexpr int Warps         = 8;
+    constexpr int Threads       = 256;
+    constexpr int QKNt          = Bc / 8;  // 8
+    constexpr int QKKs          = D / 32;  // 8
+    constexpr int PVKs          = Bc / 16; // 4
+    constexpr int PVNt          = D / 8;   // 32
+    constexpr int PVHalf        = PVNt / 2; // 16
+    constexpr int PVLoads       = PVKs * PVHalf; // 64
+    constexpr int kVRawRowBytes = VIsNvfp4 ? 128 : 256;
+    constexpr unsigned FullMask = 0xffffffffU;
 
-// 8-Warp SM12x Native MXFP8 Block-Scaled Prefill TiledMMA (Br=128, Bc=64, D=256, 256 threads):
-// - QK^T runs SM12x native `mma_fp8_e4m3_scaled` (838 TFLOPS peak on 5090!) with ZERO K dequant!
-// - 2-stage cp.async.cg overlaps raw V fetch with MXFP8 QK and next K fetch with PV!
-// - 256 threads decode raw V (FP8 or NVFP4) in SMEM in ~25 cycles!
-// - Branchless FullTile inner loop + ldmatrix_x4_t FP16 PV!
-template <bool VIsNvfp4, bool PagedSwa>
-__launch_bounds__(256, 1) __global__
-    void causal_mxfp8_tiled_mma_kernel(CausalBatchedLaunchArgs args) {
-    constexpr int Br         = 128;
-    constexpr int Bc         = 64;
-    constexpr int D          = 256;
-    constexpr int Warps      = 8;
-    constexpr int Threads    = 256;
-    constexpr int QKNt       = Bc / 8;  // 8
-    constexpr int QKKs       = D / 32;  // 8 (m16n8k32!)
-    constexpr int PVNt       = D / 8;   // 32
-    constexpr int PVKs       = Bc / 16; // 4
-    constexpr int VRowBytes  = D * 2;   // 512B FP16
-    constexpr unsigned kFull = 0xffffffffU;
-    constexpr auto kCodec    = VIsNvfp4 ? common::KvCodecKind::K8V4 : common::KvCodecKind::Fp8G128;
-    using Lay                = GroupedRawSmemLayout<kCodec, D>;
+    // Exact dynamic SMEM layout (fits <= 99 KiB on SM120/SM121!):
+    //   q_fp8     [128 * 256]      = 32768 B
+    //   k_fp8     [64 * 256]       = 16384 B
+    //   v_raw     [64 * 256|128]   = 16384 B | 8192 B
+    //   v_f16     [64 * 256 * 2]   = 32768 B
+    //   q_scale   [128 * 4]        =   512 B
+    //   k_scale   [64 * 2]         =   128 B
+    //   v_scale   [64 * 8 | 64*16] =   512 B | 1024 B
+    //   Total: FP8 = 99,456 B | K8V4 = 91,776 B  (<= 101,376 B!)
+    extern __shared__ std::uint8_t dyn_smem[];
+    std::uint8_t* q_fp8     = dyn_smem;
+    std::uint8_t* k_fp8     = q_fp8 + Br * D;
+    std::uint8_t* v_raw     = k_fp8 + Bc * D;
+    __half* v_f16           = reinterpret_cast<__half*>(v_raw + Bc * kVRawRowBytes);
+    float* q_scale_s        = reinterpret_cast<float*>(v_f16 + Bc * D);
+    std::uint8_t* k_scale_s = reinterpret_cast<std::uint8_t*>(q_scale_s + Br);
+    unsigned* v_scale_fp8_s = reinterpret_cast<unsigned*>(k_scale_s + Bc * 2);
+    std::uint8_t* v_scale_fp4_s = k_scale_s + Bc * 2;
 
-    const int q_block = static_cast<int>(blockIdx.x);
-    const int q_head  = static_cast<int>(blockIdx.y);
-    const int split   = static_cast<int>(blockIdx.z);
-    const int tid     = static_cast<int>(threadIdx.x);
-    const int warp    = tid >> 5;
-    const int lane    = tid & 31;
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int warp     = tid >> 5;
+    const int lane     = tid & 31;
+    const int q_head   = static_cast<int>(blockIdx.x);
+    const int split    = static_cast<int>(blockIdx.z);
+    const int q_heads  = args.geom.query_heads;
+    const int kv_heads = args.geom.kv_heads;
+    const int grp      = q_heads / kv_heads;
+    const int kv_head  = q_head / grp;
+    const int width    = args.width;
+    int q0 = 0, live = 0, table_row = 0;
+    if (args.ragged_long != nullptr) {
+        const int tidx = static_cast<int>(blockIdx.y);
+        if (tidx >= args.ragged_hdr[1]) {
+            if constexpr (!DirectOut) { ninfer::pdl::trigger_dependents(); }
+            return;
+        }
+        const auto desc = args.ragged_long[tidx];
+        if (desc.q_start < 0 || desc.q_start >= desc.seq_end) {
+            if constexpr (!DirectOut) { ninfer::pdl::trigger_dependents(); }
+            return;
+        }
+        q0        = desc.q_start;
+        live      = desc.seq_end;
+        table_row = desc.tbl_row;
+    } else {
+        const int q_tile = (static_cast<int>(gridDim.y) - 1) - static_cast<int>(blockIdx.y);
+        live             = args.valid != nullptr ? min(width, max(0, args.valid[0])) : width;
+        q0               = q_tile * Br;
+        table_row        = args.tbl_rows != nullptr ? args.tbl_rows[0] : 0;
+    }
 
-    const int q_heads = args.geom.query_heads;
-    const int kv_head = q_head / (q_heads / args.geom.kv_heads);
-    const int width   = args.width;
-    const int valid   = causal_seq_valid(args, 0);
-    const int q0      = q_block * Br;
-    if (q0 >= width) { return; }
+    if (args.k_in != nullptr) { ninfer::pdl::wait_for_dependencies(); }
 
-    __nv_bfloat16* out_ptr = args.out;
-    float* lse_ptr         = args.mod.lse_out;
-
-    if (valid <= 0 || q0 >= valid) {
-        if (!args.split.uses_partials && split == 0) {
-            for (int r = warp; r < Br; r += Warps) {
-                const int tok = q0 + r;
-                if (tok >= width) { break; }
-                __nv_bfloat16* dst = out_ptr + (static_cast<std::int64_t>(tok) * q_heads + q_head) * D;
-                for (int d = lane; d < D; d += 32) { dst[d] = __float2bfloat16_rn(0.0F); }
-                if (lse_ptr != nullptr && lane == 0) {
-                    lse_ptr[static_cast<std::int64_t>(tok) * q_heads + q_head] = -CUDART_INF_F;
+    const int tile_rows = min(Br, max(0, live - q0));
+    if (tile_rows <= 0) {
+        if constexpr (DirectOut) {
+            const int end_tok = min(width, q0 + Br);
+            for (int tok = q0 + warp; tok < end_tok; tok += Warps) {
+                const std::int64_t roff = static_cast<std::int64_t>(tok) * q_heads + q_head;
+                common::store_vec(args.out + roff * D + lane * 8, make_uint4(0, 0, 0, 0));
+                if (lane == 0 && args.mod.lse_out != nullptr) {
+                    args.mod.lse_out[roff] = -CUDART_INF_F;
                 }
             }
-        } else if (args.split.uses_partials) {
+        } else {
             ninfer::pdl::trigger_dependents();
         }
         return;
     }
 
-    const int tile_rows      = min(Br, valid - q0);
-    const std::int32_t* bpos = args.pos;
-    const int p_first        = bpos[0];
-    const int p_last         = bpos[valid - 1];
-    const int seq_k_begin =
-        (args.mod.sliding_window > 0U && p_first + 1 > static_cast<int>(args.mod.sliding_window))
-            ? (p_first + 1 - static_cast<int>(args.mod.sliding_window))
-            : 0;
-    const int total_vis      = (p_last + 1) - seq_k_begin;
-    const int total_k_blocks = (total_vis + Bc - 1) / Bc;
-
-    int num_splits = 1;
-    int kb_begin   = 0;
-    int kb_end     = total_k_blocks;
-    if (args.split.uses_partials) {
-        num_splits = max(
-            1, min(args.split.pool_splits, total_k_blocks / max(1, args.split.min_tiles_per_split)));
-        if (split >= num_splits) {
-            ninfer::pdl::trigger_dependents();
-            return;
-        }
-        const int base = total_k_blocks / num_splits;
-        const int rem  = total_k_blocks - base * num_splits;
-        kb_begin       = split * base + min(split, rem);
-        kb_end         = kb_begin + base + (split < rem ? 1 : 0);
+    const int min_query_abs = args.pos[q0];
+    const int max_query_abs = args.pos[q0 + tile_rows - 1];
+    const int max_k_end     = max_query_abs + 1;
+    int k_base              = 0;
+    if (args.mod.sliding_window > 0U) {
+        const int kmin = min_query_abs - static_cast<int>(args.mod.sliding_window) + 1;
+        k_base         = kmin > 0 ? (kmin & ~(Bc - 1)) : 0;
     }
 
-    const int q_pmin = bpos[q0];
-    const int q_pmax = bpos[q0 + tile_rows - 1];
-    const int q_kmin =
-        (args.mod.sliding_window > 0U && q_pmin + 1 > static_cast<int>(args.mod.sliding_window))
-            ? (q_pmin + 1 - static_cast<int>(args.mod.sliding_window))
-            : 0;
-    const int tile_kb_min = max(0, (q_kmin - seq_k_begin) / Bc);
-    const int tile_kb_max = min(total_k_blocks, ((q_pmax + 1) - seq_k_begin + Bc - 1) / Bc);
-    kb_begin              = max(kb_begin, tile_kb_min);
-    kb_end                = min(kb_end, tile_kb_max);
+    const int total_tiles = max_k_end > k_base ? common::div_up(max_k_end - k_base, Bc) : 0;
+    const int active_splits =
+        DirectOut ? 1
+                  : max(1, min(args.split.pool_splits,
+                               total_tiles / max(1, args.split.min_tiles_per_split)));
+    if (split >= active_splits) {
+        if constexpr (!DirectOut) { ninfer::pdl::trigger_dependents(); }
+        return;
+    }
 
-    const std::int32_t table_row = args.tbl_rows[0];
+    const int base_t     = total_tiles / active_splits;
+    const int rem_t      = total_tiles - base_t * active_splits;
+    const int tile_begin = split * base_t + min(split, rem_t);
+    const int tile_end   = tile_begin + base_t + (split < rem_t ? 1 : 0);
+    const int key_blocks = tile_end - tile_begin;
+    const int split_k0   = k_base + tile_begin * Bc;
 
-    // SMEM layout (<= 98 KiB total 鈥?fits 99 KiB SM120/SM121!):
-    //   q_fp8     : 128 * 256 * 1B = 32 KiB (swizzled, stays resident!)
-    //   k_fp8     :  64 * 256 * 1B = 16 KiB (swizzled!)
-    //   v_f16     :  64 * 256 * 2B = 32 KiB (swizzled FP16!)
-    //   v_raw     :  64 * (256 or 128) = 16 KiB (FP8) or 8 KiB (NVFP4)
-    //   q_scale_s : 128 * 4B = 512 B
-    //   k_scale_s :  64 * 2B = 128 B
-    //   v_scale_s :  64 * (2 or 16) = 128 B or 1024 B
-    // Total: 32 + 16 + 32 + 16 + 0.75 = 96.75 KiB (FP8) / 89.6 KiB (K8V4)!
-    extern __shared__ __align__(16) std::uint8_t smem_raw[];
-    std::uint8_t* q_fp8  = smem_raw;
-    std::uint8_t* k_fp8  = q_fp8 + Br * D;
-    std::uint16_t* v_f16 = reinterpret_cast<std::uint16_t*>(k_fp8 + Bc * D);
-    std::uint8_t* v_raw  = reinterpret_cast<std::uint8_t*>(v_f16 + Bc * D);
-    float* q_scale_s     = reinterpret_cast<float*>(v_raw + Bc * Lay::kVRowBytes);
-    std::uint8_t* k_sc_s = reinterpret_cast<std::uint8_t*>(q_scale_s + Br);
-    std::uint8_t* v_sc_s = k_sc_s + ((Bc * 2 + 15) & ~15);
-
-    // 1. Quantize Q rows [0..Br) into swizzled FP8 E4M3 + per-row FP32 scale
+    // 1. Load + Hadamard (if enabled) + MXFP8 quantize 128 Q rows into swizzled q_fp8
     for (int r = warp; r < Br; r += Warps) {
+        const int qtok = q0 + r;
         float vals[8];
-        float local_max = 0.0F;
-        if (r < tile_rows) {
-            const __nv_bfloat16* src =
-                args.q + (static_cast<std::int64_t>(q0 + r) * q_heads + q_head) * D + lane * 8;
-            const uint4 raw = common::load_vec<uint4>(src);
+        if (qtok < live) {
+            const uint4 raw = common::load_vec<uint4>(
+                args.q + (static_cast<std::int64_t>(qtok) * q_heads + q_head) * D + lane * 8);
             const float2 f0 = common::bf16x2_bits_to_float2(raw.x);
             const float2 f1 = common::bf16x2_bits_to_float2(raw.y);
             const float2 f2 = common::bf16x2_bits_to_float2(raw.z);
@@ -154,174 +153,203 @@ __launch_bounds__(256, 1) __global__
             vals[0] = f0.x; vals[1] = f0.y; vals[2] = f1.x; vals[3] = f1.y;
             vals[4] = f2.x; vals[5] = f2.y; vals[6] = f3.x; vals[7] = f3.y;
             if (args.mod.hadamard_k) { hadamard_d256_warp_contiguous(vals, lane); }
-#pragma unroll
-            for (int i = 0; i < 8; ++i) { local_max = fmaxf(local_max, fabsf(vals[i])); }
         } else {
 #pragma unroll
             for (int i = 0; i < 8; ++i) { vals[i] = 0.0F; }
         }
-        const float amax = common::warp_max<32>(local_max, kFull);
-        const float qs   = amax > 0.0F ? (amax / common::kFp8E4M3MaxFinite) : 0.0F;
-        const float inv  = qs > 0.0F ? (1.0F / qs) : 0.0F;
-        std::uint8_t bytes[8];
+        float amax = 0.0F;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { bytes[i] = common::fp8_quant_code(vals[i], inv); }
-        const int col0 = lane * 8;
-        const int swz  = mxfp8_swizzle_byte(r, col0);
-        *reinterpret_cast<std::uint64_t*>(q_fp8 + r * D + swz) =
-            *reinterpret_cast<const std::uint64_t*>(bytes);
+        for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(vals[i])); }
+        amax            = common::warp_max(amax, FullMask);
+        const float qs  = amax > 0.0F ? (amax * (1.0F / common::kFp8E4M3MaxFinite)) : 0.0F;
+        const float inv = qs > 0.0F ? __frcp_rn(qs) : 0.0F;
+
+        const std::uint32_t p0 =
+            static_cast<std::uint32_t>(common::fp8_quant_code(vals[0], inv)) |
+            (static_cast<std::uint32_t>(common::fp8_quant_code(vals[1], inv)) << 8) |
+            (static_cast<std::uint32_t>(common::fp8_quant_code(vals[2], inv)) << 16) |
+            (static_cast<std::uint32_t>(common::fp8_quant_code(vals[3], inv)) << 24);
+        const std::uint32_t p1 =
+            static_cast<std::uint32_t>(common::fp8_quant_code(vals[4], inv)) |
+            (static_cast<std::uint32_t>(common::fp8_quant_code(vals[5], inv)) << 8) |
+            (static_cast<std::uint32_t>(common::fp8_quant_code(vals[6], inv)) << 16) |
+            (static_cast<std::uint32_t>(common::fp8_quant_code(vals[7], inv)) << 24);
+        const int d8     = lane * 8;
+        const int sw_col = (((d8 >> 4) ^ (r & 7)) << 4) + (d8 & 8);
+        *reinterpret_cast<uint2*>(q_fp8 + r * D + sw_col) = make_uint2(p0, p1);
         if (lane == 0) { q_scale_s[r] = qs; }
     }
+    __syncthreads();
 
     const int gid      = lane >> 2;
     const int lid      = lane & 3;
-    const int a_mat    = lane >> 3;
-    const int a_rin    = lane & 7;
-    const int a_rowoff = a_rin + ((a_mat & 1) << 3);
-    const int b_rin    = lane & 7;
-    const int b_koff   = ((lane >> 3) & 1) << 4;
     const int warp_r0  = warp * 16;
+    const int row0     = warp_r0 + gid;
+    const int row1     = row0 + 8;
+    const int qtok0    = q0 + row0;
+    const int qtok1    = q0 + row1;
+    const int qabs0    = (qtok0 < live) ? args.pos[qtok0] : -1;
+    const int qabs1    = (qtok1 < live) ? args.pos[qtok1] : -1;
+    const float qs0    = q_scale_s[row0];
+    const float qs1    = q_scale_s[row1];
+    const float scale_l2 = args.mod.scale * common::kLog2E;
 
-    const unsigned q_sbase     = common::smem_addr(q_fp8);
-    const unsigned q_lane_base = q_sbase + static_cast<unsigned>((warp_r0 + a_rowoff) * D);
-    const unsigned q_as        = static_cast<unsigned>((a_mat >> 1) << 4);
-    const unsigned q_r         = static_cast<unsigned>(a_rin << 4);
+    // Precomputed per-lane swizzled ldmatrix addresses (matches SM12x cuobjdump optimal schedule!)
+    const int a_mat        = lane >> 3;
+    const int a_rin        = lane & 7;
+    const int a_rowoff     = a_rin + ((a_mat & 1) << 3);
+    const int a_coloff     = (a_mat >> 1) << 3;
+    const int b_rin        = lane & 7;
+    const int b_koff       = ((lane >> 3) & 1) << 3;
+    const unsigned q_base  = common::smem_addr(q_fp8) + (warp_r0 + a_rowoff) * D;
+    const unsigned q_as    = (a_coloff >> 3) << 4;
+    const unsigned q_r     = a_rin << 4;
+    const unsigned k_base_sm = common::smem_addr(k_fp8) + b_rin * D + (lane >> 4) * (8 * D);
+    const unsigned k_as    = (b_koff >> 3) << 4;
+    const unsigned k_r     = b_rin << 4;
+    const unsigned v_base  = common::smem_addr(v_f16) + (((lane >> 3) & 1) * 8 + b_rin) * D * 2;
+    const unsigned v_as    = (lane >> 4) << 4;
+    const unsigned v_r     = b_rin << 4;
 
-    const unsigned k_sbase     = common::smem_addr(k_fp8);
-    const unsigned k_lane_base = k_sbase + static_cast<unsigned>(b_rin * D) +
-                                 static_cast<unsigned>((lane >> 4) * 8 * D);
-    const unsigned k_as        = static_cast<unsigned>(b_koff);
-    const unsigned k_r         = static_cast<unsigned>(b_rin << 4);
+    const bool paged_swa         = (args.paged.swa_blocks > 0U);
+    const std::uint32_t blk_toks = args.paged.block_tokens;
+    const std::size_t kv_stride  = static_cast<std::size_t>(kv_head) * blk_toks;
 
-    const unsigned v_sbase     = common::smem_addr(v_f16);
-    const unsigned v_lane_base = v_sbase + static_cast<unsigned>(((lane >> 3) & 1) * 8 * VRowBytes) +
-                                 static_cast<unsigned>(b_rin * VRowBytes);
-    const unsigned v_as        = static_cast<unsigned>((lane >> 4) << 4);
-    const unsigned v_r         = static_cast<unsigned>(b_rin << 4);
+    auto issue_kv_tile = [&](int k0) {
+        const std::uint32_t lp  = static_cast<std::uint32_t>(k0) >> args.paged.page_shift;
+        const std::uint32_t tip = static_cast<std::uint32_t>(k0) & args.paged.page_mask;
+        const std::uint64_t poff =
+            paged_swa ? resolve_local_page_offset<false, true>(args.paged, table_row, lp)
+                      : resolve_local_page_offset<false, false>(args.paged, table_row, lp);
+        const std::uint8_t* page_ptr = args.paged.arena_base + poff;
+        const std::uint8_t* kp       = page_ptr + args.paged.k_data_off + (kv_stride + tip) * D;
+        const std::uint8_t* ks       = page_ptr + args.paged.k_scale_off + (kv_stride + tip) * 2;
+        const std::uint8_t* vp =
+            page_ptr + args.paged.v_data_off + (kv_stride + tip) * kVRawRowBytes;
+        const std::uint8_t* vs =
+            page_ptr + args.paged.v_scale_off + (kv_stride + tip) * (VIsNvfp4 ? 16 : 2);
 
-    const int row0   = warp_r0 + gid;
-    const int row1   = row0 + 8;
-    const bool live0 = row0 < tile_rows;
-    const bool live1 = row1 < tile_rows;
-    const int qpos0  = live0 ? bpos[q0 + row0] : -1;
-    const int qpos1  = live1 ? bpos[q0 + row1] : -1;
-    const int qmin0  = (live0 && args.mod.sliding_window > 0U &&
-                        qpos0 + 1 > static_cast<int>(args.mod.sliding_window))
-                           ? (qpos0 + 1 - static_cast<int>(args.mod.sliding_window))
-                           : 0;
-    const int qmin1  = (live1 && args.mod.sliding_window > 0U &&
-                        qpos1 + 1 > static_cast<int>(args.mod.sliding_window))
-                           ? (qpos1 + 1 - static_cast<int>(args.mod.sliding_window))
-                           : 0;
+        bool single_factor = true;
+        for (int kl = tid; kl < Bc; kl += Threads) {
+            if (k0 + kl <= max_query_abs) {
+                *reinterpret_cast<std::uint16_t*>(k_scale_s + 2 * kl) =
+                    *reinterpret_cast<const std::uint16_t*>(ks + 2 * kl);
+                if constexpr (!VIsNvfp4) {
+                    const unsigned pair = *reinterpret_cast<const std::uint16_t*>(vs + 2 * kl);
+#pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        const unsigned raw = (pair >> (8 * g)) & 255u;
+                        const __half fac   = __float2half_rn(__uint_as_float(raw << 23));
+                        v_scale_fp8_s[2 * kl + g] =
+                            static_cast<unsigned>(__half_as_ushort(fac)) | (raw << 16);
+                        single_factor &= (raw >= 103u && raw <= 142u);
+                    }
+                } else {
+                    common::cp_async<16, Cache::cg>(v_scale_fp4_s + kl * 16, vs + kl * 16);
+                }
+            } else {
+                *reinterpret_cast<std::uint16_t*>(k_scale_s + 2 * kl) = 0;
+                if constexpr (!VIsNvfp4) {
+                    v_scale_fp8_s[2 * kl]     = 0;
+                    v_scale_fp8_s[2 * kl + 1] = 0;
+                } else {
+                    common::store_vec(v_scale_fp4_s + kl * 16, make_int4(0, 0, 0, 0));
+                }
+            }
+        }
 
-    __syncthreads();
-    const float qsc0_l2 = q_scale_s[row0] * args.mod.scale * common::kLog2E;
-    const float qsc1_l2 = q_scale_s[row1] * args.mod.scale * common::kLog2E;
-    const float qsc0_nat = q_scale_s[row0] * args.mod.scale;
-    const float qsc1_nat = q_scale_s[row1] * args.mod.scale;
+#pragma unroll 1
+        for (int chunk = tid; chunk < Bc * (D / 16); chunk += Threads) {
+            const int kl     = chunk / (D / 16);
+            const int dc     = chunk - kl * (D / 16);
+            std::uint8_t* kd = k_fp8 + kl * D + ((dc ^ (kl & 7)) << 4);
+            if (k0 + kl <= max_query_abs) {
+                common::cp_async<16, Cache::cg>(kd, kp + kl * D + dc * 16);
+                if constexpr (!VIsNvfp4) {
+                    common::cp_async<16, Cache::cg>(v_raw + kl * D + dc * 16,
+                                                    vp + kl * D + dc * 16);
+                }
+            } else {
+                common::store_vec(kd, make_int4(0, 0, 0, 0));
+                if constexpr (!VIsNvfp4) {
+                    common::store_vec(v_raw + kl * D + dc * 16, make_int4(0, 0, 0, 0));
+                }
+            }
+        }
+        if constexpr (VIsNvfp4) {
+#pragma unroll 1
+            for (int chunk = tid; chunk < Bc * (kVRawRowBytes / 16); chunk += Threads) {
+                const int kl = chunk / (kVRawRowBytes / 16);
+                const int dc = chunk - kl * (kVRawRowBytes / 16);
+                if (k0 + kl <= max_query_abs) {
+                    common::cp_async<16, Cache::cg>(v_raw + kl * kVRawRowBytes + dc * 16,
+                                                    vp + kl * kVRawRowBytes + dc * 16);
+                } else {
+                    common::store_vec(v_raw + kl * kVRawRowBytes + dc * 16, make_int4(0, 0, 0, 0));
+                }
+            }
+        }
+        common::cp_commit();
+        return single_factor;
+    };
+
+    bool value_half = true;
+    if (key_blocks > 0) {
+        value_half = issue_kv_tile(split_k0);
+        common::cp_wait<0>();
+        if constexpr (!VIsNvfp4) { value_half = __syncthreads_and(value_half); }
+        else { __syncthreads(); }
+    }
 
     float acc[PVNt][4];
 #pragma unroll
     for (int n = 0; n < PVNt; ++n) {
         acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0F;
     }
-    float m0 = -CUDART_INF_F, m1 = -CUDART_INF_F;
-    float l0 = 0.0F, l1 = 0.0F;
+    OnlineSoftmaxRow state0, state1;
 
-    // Helper: stage swizzled K FP8 (16 KiB) + K UE8M0 scales (128B) via 100% cp.async.cg!
-    auto stage_k_mxfp8_async = [&](int tile_k0) {
-        const int vcnt              = max(0, min(p_last + 1, tile_k0 + Bc) - tile_k0);
-        const std::uint32_t p0      = static_cast<std::uint32_t>(tile_k0) >> args.paged.page_shift;
-        const std::uint32_t plast_t = vcnt > 0 ? (static_cast<std::uint32_t>(tile_k0 + vcnt - 1) >>
-                                                  args.paged.page_shift)
-                                               : p0;
-        const std::uint64_t poff0 =
-            resolve_local_page_offset<false, PagedSwa>(args.paged, table_row, p0);
-        const std::uint64_t poff1 =
-            (plast_t > p0) ? resolve_local_page_offset<false, PagedSwa>(args.paged, table_row, p0 + 1U)
-                           : poff0;
-        const std::uint64_t poff2 =
-            (plast_t > p0 + 1U)
-                ? resolve_local_page_offset<false, PagedSwa>(args.paged, table_row, p0 + 2U)
-                : poff1;
-        const bool single_page   = (plast_t == p0);
-        const std::uint32_t tip0 = static_cast<std::uint32_t>(tile_k0) & args.paged.page_mask;
+    const auto run_tile = [&]<bool FullTile>(int kb) {
+        const int k0 = split_k0 + kb * Bc;
 
-        constexpr int KVecs = D / 16; // 16 vectors of 16B per row
-        if (single_page) {
-            const std::size_t srow0 =
-                static_cast<std::size_t>(kv_head) * args.paged.block_tokens + tip0;
-            const std::uint8_t* kbase =
-                args.paged.arena_base + poff0 + args.paged.k_data_off + srow0 * D;
-            const std::uint8_t* scbase =
-                args.paged.arena_base + poff0 + args.paged.k_scale_off + srow0 * 2;
-            for (int c = tid; c < Bc * KVecs; c += Threads) {
-                const int r   = c / KVecs;
-                const int cb  = (c - r * KVecs) * 16;
-                const bool ok = r < vcnt;
-                common::cp_async_zfill<16, Cache::cg>(k_fp8 + r * D + mxfp8_swizzle_byte(r, cb),
-                                                      kbase + (ok ? r : 0) * D + cb, ok ? 16 : 0);
-            }
-            if (((srow0 * 2U) & 15U) == 0U) {
-                const int valid_b = vcnt * 2;
-                if (tid < 8) {
-                    const int bo = tid * 16;
-                    common::cp_async_zfill<16, Cache::cg>(k_sc_s + bo, scbase + bo,
-                                                          max(0, min(16, valid_b - bo)));
-                }
-            } else if (tid < Bc) {
-                *reinterpret_cast<std::uint16_t*>(k_sc_s + tid * 2) =
-                    (tid < vcnt) ? __ldg(reinterpret_cast<const std::uint16_t*>(scbase + tid * 2))
-                                 : std::uint16_t{0x7f7fU};
+        // Expand V_raw -> swizzled v_f16 (256 threads in parallel!)
+        if constexpr (VIsNvfp4) {
+#pragma unroll 1
+            for (int task = tid; task < Bc * 16; task += Threads) {
+                const int kl   = task >> 4;
+                const int grp  = task & 15;
+                const int d    = grp * 16;
+                const auto dec = common::nvfp4_dequant_f16x16(
+                    v_raw + kl * kVRawRowBytes + grp * 8, v_scale_fp4_s[kl * 16 + grp]);
+                common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec.lo);
+                common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d + 8), dec.hi);
             }
         } else {
-            for (int c = tid; c < Bc * KVecs; c += Threads) {
-                const int r   = c / KVecs;
-                const int cb  = (c - r * KVecs) * 16;
-                const bool ok = r < vcnt;
-                const int kp  = ok ? (tile_k0 + r) : tile_k0;
-                const std::uint32_t lp  = static_cast<std::uint32_t>(kp) >> args.paged.page_shift;
-                const std::uint32_t tip = static_cast<std::uint32_t>(kp) & args.paged.page_mask;
-                const std::uint64_t poff = (lp == p0) ? poff0 : ((lp == p0 + 1U) ? poff1 : poff2);
-                const std::size_t srow =
-                    static_cast<std::size_t>(kv_head) * args.paged.block_tokens + tip;
-                common::cp_async_zfill<16, Cache::cg>(
-                    k_fp8 + r * D + mxfp8_swizzle_byte(r, cb),
-                    args.paged.arena_base + poff + args.paged.k_data_off + srow * D + cb,
-                    ok ? 16 : 0);
-            }
-            if (tid < Bc) {
-                if (tid < vcnt) {
-                    const int kp            = tile_k0 + tid;
-                    const std::uint32_t lp  = static_cast<std::uint32_t>(kp) >> args.paged.page_shift;
-                    const std::uint32_t tip = static_cast<std::uint32_t>(kp) & args.paged.page_mask;
-                    const std::uint64_t poff =
-                        (lp == p0) ? poff0 : ((lp == p0 + 1U) ? poff1 : poff2);
-                    const std::size_t srow =
-                        static_cast<std::size_t>(kv_head) * args.paged.block_tokens + tip;
-                    *reinterpret_cast<std::uint16_t*>(k_sc_s + tid * 2) =
-                        __ldg(reinterpret_cast<const std::uint16_t*>(
-                            args.paged.arena_base + poff + args.paged.k_scale_off + srow * 2));
-                } else {
-                    *reinterpret_cast<std::uint16_t*>(k_sc_s + tid * 2) = 0x7f7fU;
+            if (value_half) {
+#pragma unroll 1
+                for (int chunk = tid; chunk < Bc * 32; chunk += Threads) {
+                    const int kl = chunk >> 5;
+                    const int c  = chunk & 31;
+                    const int d  = c * 8;
+                    const int4 dec = common::fp8_dequant_f16x8_scaled(
+                        v_raw + kl * D + d,
+                        __ushort_as_half(static_cast<std::uint16_t>(v_scale_fp8_s[2 * kl + (c >> 4)])));
+                    common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec);
+                }
+            } else {
+#pragma unroll 1
+                for (int chunk = tid; chunk < Bc * 32; chunk += Threads) {
+                    const int kl = chunk >> 5;
+                    const int c  = chunk & 31;
+                    const int d  = c * 8;
+                    const int4 dec = common::fp8_dequant_f16x8(
+                        v_raw + kl * D + d,
+                        static_cast<std::uint8_t>(v_scale_fp8_s[2 * kl + (c >> 4)] >> 16));
+                    common::store_vec(v_f16 + kl * D + common::swizzle_xor_64(kl, d), dec);
                 }
             }
         }
-        common::cp_commit();
-    };
 
-    if (kb_begin < kb_end) { stage_k_mxfp8_async(seq_k_begin + kb_begin * Bc); }
-
-    auto run_step = [&]<bool FullTile>(int kb) {
-        const int tile_k0 = seq_k_begin + kb * Bc;
-
-        // Wait for K(kb) -> immediately issue raw V(kb) async cp.async.cg overlapping MXFP8 QK!
-        common::cp_wait<0>();
-        __syncthreads();
-        stage_raw_kv_tile_async<kCodec, D, Bc, Threads, true, PagedSwa>(
-            v_raw, v_sc_s, v_f16, args.paged, table_row, kv_head, tile_k0, p_last, tid);
-
-        // SM12x Native MXFP8 Block-Scaled QK^T (m16n8k32, 838 TFLOPS peak!)
+        // Software-pipelined MXFP8 QK MMA (ldmatrix_x4 overlapped with mma_fp8_e4m3_scaled!)
         float score[QKNt][4];
 #pragma unroll
         for (int nt = 0; nt < QKNt; ++nt) {
@@ -330,48 +358,51 @@ __launch_bounds__(256, 1) __global__
         unsigned af[2][4];
         unsigned bf[2][QKNt][2];
         common::ldmatrix_x4(af[0][0], af[0][1], af[0][2], af[0][3],
-                            common::swizzle_xor_address(q_lane_base, 0U, q_as, q_r));
+                            common::swizzle_xor_address(q_base, 0u, q_as, q_r));
 #pragma unroll
         for (int nt2 = 0; nt2 < QKNt; nt2 += 2) {
             common::ldmatrix_x4(
                 bf[0][nt2][0], bf[0][nt2][1], bf[0][nt2 + 1][0], bf[0][nt2 + 1][1],
-                common::swizzle_xor_address(k_lane_base + static_cast<unsigned>(nt2 * 8 * D), 0U,
-                                            k_as, k_r));
+                common::swizzle_xor_address(k_base_sm + static_cast<unsigned>(nt2 * (8 * D)),
+                                            0u, k_as, k_r));
         }
 #pragma unroll
-        for (int ks = 0; ks < QKKs; ++ks) {
-            const int cur      = ks & 1;
-            const int nxt      = cur ^ 1;
-            const int k_sc_idx = ks >> 2;
-            if (ks + 1 < QKKs) {
-                const unsigned ck = static_cast<unsigned>((ks + 1) << 5);
+        for (int kk = 0; kk < QKKs; ++kk) {
+            const int cur = kk & 1;
+            const int nxt = cur ^ 1;
+            if (kk + 1 < QKKs) {
+                const unsigned ck = static_cast<unsigned>((kk + 1) << 5);
                 common::ldmatrix_x4(af[nxt][0], af[nxt][1], af[nxt][2], af[nxt][3],
-                                    common::swizzle_xor_address(q_lane_base, ck, q_as, q_r));
+                                    common::swizzle_xor_address(q_base, ck, q_as, q_r));
 #pragma unroll
                 for (int nt2 = 0; nt2 < QKNt; nt2 += 2) {
                     common::ldmatrix_x4(
                         bf[nxt][nt2][0], bf[nxt][nt2][1], bf[nxt][nt2 + 1][0], bf[nxt][nt2 + 1][1],
                         common::swizzle_xor_address(
-                            k_lane_base + static_cast<unsigned>(nt2 * 8 * D), ck, k_as, k_r));
+                            k_base_sm + static_cast<unsigned>(nt2 * (8 * D)), ck, k_as, k_r));
                 }
             }
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
-                const unsigned k_scale = k_sc_s[2 * (nt * 8 + gid) + k_sc_idx];
                 common::mma_fp8_e4m3_scaled(score[nt][0], score[nt][1], score[nt][2], score[nt][3],
                                             af[cur][0], af[cur][1], af[cur][2], af[cur][3],
-                                            bf[cur][nt][0], bf[cur][nt][1], 0x7FU, k_scale);
+                                            bf[cur][nt][0], bf[cur][nt][1], 0x7fu,
+                                            k_scale_s[2 * (nt * 8 + gid) + (kk >> 2)]);
             }
         }
 
-        // Wait for raw V(kb) -> immediately issue next K(kb+1) async cp.async.cg overlapping PV!
-        common::cp_wait<0>();
-        __syncthreads();
-        if (kb + 1 < kb_end) { stage_k_mxfp8_async(seq_k_begin + (kb + 1) * Bc); }
+#pragma unroll
+        for (int nt = 0; nt < QKNt; ++nt) {
+            score[nt][0] *= qs0;
+            score[nt][1] *= qs0;
+            score[nt][2] *= qs1;
+            score[nt][3] *= qs1;
+        }
 
-        // 256-thread fast SMEM vector dequant v_raw -> v_f16 (~25 cycles!)
-        dequant_raw_smem_to_f16<kCodec, D, Bc, Threads, true>(v_raw, v_sc_s, v_f16, tid);
+        // QK finished reading k_fp8 & V finished expanding into v_f16 -> issue NEXT tile NOW!
         __syncthreads();
+        bool next_half = true;
+        if (kb + 1 < key_blocks) { next_half = issue_kv_tile(k0 + Bc); }
 
         float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
         if constexpr (FullTile) {
@@ -381,267 +412,332 @@ __launch_bounds__(256, 1) __global__
                 bm1 = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
             }
         } else {
+            const int swa_min0 = (args.mod.sliding_window > 0U)
+                                     ? (qabs0 - static_cast<int>(args.mod.sliding_window) + 1)
+                                     : 0;
+            const int swa_min1 = (args.mod.sliding_window > 0U)
+                                     ? (qabs1 - static_cast<int>(args.mod.sliding_window) + 1)
+                                     : 0;
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
-                const int ka    = tile_k0 + nt * 8 + lid * 2;
-                const int kb_c  = ka + 1;
-                const bool ok00 = live0 && (ka >= qmin0 && ka <= qpos0);
-                const bool ok01 = live0 && (kb_c >= qmin0 && kb_c <= qpos0);
-                const bool ok10 = live1 && (ka >= qmin1 && ka <= qpos1);
-                const bool ok11 = live1 && (kb_c >= qmin1 && kb_c <= qpos1);
-                score[nt][0] = ok00 ? score[nt][0] : -CUDART_INF_F;
-                score[nt][1] = ok01 ? score[nt][1] : -CUDART_INF_F;
-                score[nt][2] = ok10 ? score[nt][2] : -CUDART_INF_F;
-                score[nt][3] = ok11 ? score[nt][3] : -CUDART_INF_F;
-                bm0          = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
-                bm1          = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
+                const int key0 = k0 + nt * 8 + 2 * lid;
+                const int key1 = key0 + 1;
+                score[nt][0] = (qtok0 < live && key0 <= qabs0 &&
+                                (args.mod.sliding_window == 0U || key0 >= swa_min0))
+                                   ? score[nt][0]
+                                   : -CUDART_INF_F;
+                score[nt][1] = (qtok0 < live && key1 <= qabs0 &&
+                                (args.mod.sliding_window == 0U || key1 >= swa_min0))
+                                   ? score[nt][1]
+                                   : -CUDART_INF_F;
+                score[nt][2] = (qtok1 < live && key0 <= qabs1 &&
+                                (args.mod.sliding_window == 0U || key0 >= swa_min1))
+                                   ? score[nt][2]
+                                   : -CUDART_INF_F;
+                score[nt][3] = (qtok1 < live && key1 <= qabs1 &&
+                                (args.mod.sliding_window == 0U || key1 >= swa_min1))
+                                   ? score[nt][3]
+                                   : -CUDART_INF_F;
+                bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
+                bm1 = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
             }
         }
-        bm0 = common::warp_max<4>(bm0, kFull);
-        bm1 = common::warp_max<4>(bm1, kFull);
+        bm0 = common::warp_max<4>(bm0, FullMask);
+        bm1 = common::warp_max<4>(bm1, FullMask);
 
-        const float next_m0 = fmaxf(m0, bm0);
-        const float next_m1 = fmaxf(m1, bm1);
-        const float nm0_l2  = isfinite(next_m0) ? (next_m0 * qsc0_l2) : 0.0F;
-        const float nm1_l2  = isfinite(next_m1) ? (next_m1 * qsc1_l2) : 0.0F;
-        const float alpha0  = (isfinite(m0) && isfinite(next_m0))
-                                  ? common::exp2_approx(__fmaf_rn(m0, qsc0_l2, -nm0_l2))
-                                  : 0.0F;
-        const float alpha1  = (isfinite(m1) && isfinite(next_m1))
-                                  ? common::exp2_approx(__fmaf_rn(m1, qsc1_l2, -nm1_l2))
-                                  : 0.0F;
+        const float alpha0 = state0.update<!FullTile>(bm0, scale_l2);
+        const float alpha1 = state1.update<!FullTile>(bm1, scale_l2);
+        const float nm0_l2 = state0.scaled_maximum;
+        const float nm1_l2 = state1.scaled_maximum;
 
+        float bl0 = 0.0F, bl1 = 0.0F;
         unsigned p_frag[PVKs][4];
-        float bsum0 = 0.0F, bsum1 = 0.0F;
         if constexpr (FullTile) {
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
-                const float p00 = common::exp2_approx(__fmaf_rn(score[nt][0], qsc0_l2, -nm0_l2));
-                const float p01 = common::exp2_approx(__fmaf_rn(score[nt][1], qsc0_l2, -nm0_l2));
-                const float p10 = common::exp2_approx(__fmaf_rn(score[nt][2], qsc1_l2, -nm1_l2));
-                const float p11 = common::exp2_approx(__fmaf_rn(score[nt][3], qsc1_l2, -nm1_l2));
-                bsum0 += p00 + p01;
-                bsum1 += p10 + p11;
-                const int pk                  = nt >> 1;
-                p_frag[pk][(nt & 1) * 2]     = common::pack_f16x2(p00, p01);
-                p_frag[pk][(nt & 1) * 2 + 1] = common::pack_f16x2(p10, p11);
+                const float p00 = common::exp2_approx(__fmaf_rn(score[nt][0], scale_l2, -nm0_l2));
+                const float p01 = common::exp2_approx(__fmaf_rn(score[nt][1], scale_l2, -nm0_l2));
+                const float p10 = common::exp2_approx(__fmaf_rn(score[nt][2], scale_l2, -nm1_l2));
+                const float p11 = common::exp2_approx(__fmaf_rn(score[nt][3], scale_l2, -nm1_l2));
+                bl0 += p00 + p01;
+                bl1 += p10 + p11;
+                const int pk = nt >> 1;
+                if ((nt & 1) == 0) {
+                    p_frag[pk][0] = common::pack_f16x2(p00, p01);
+                    p_frag[pk][1] = common::pack_f16x2(p10, p11);
+                } else {
+                    p_frag[pk][2] = common::pack_f16x2(p00, p01);
+                    p_frag[pk][3] = common::pack_f16x2(p10, p11);
+                }
             }
         } else {
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
-                const float p00 = isfinite(score[nt][0])
-                                      ? common::exp2_approx(__fmaf_rn(score[nt][0], qsc0_l2, -nm0_l2))
-                                      : 0.0F;
-                const float p01 = isfinite(score[nt][1])
-                                      ? common::exp2_approx(__fmaf_rn(score[nt][1], qsc0_l2, -nm0_l2))
-                                      : 0.0F;
-                const float p10 = isfinite(score[nt][2])
-                                      ? common::exp2_approx(__fmaf_rn(score[nt][2], qsc1_l2, -nm1_l2))
-                                      : 0.0F;
-                const float p11 = isfinite(score[nt][3])
-                                      ? common::exp2_approx(__fmaf_rn(score[nt][3], qsc1_l2, -nm1_l2))
-                                      : 0.0F;
-                bsum0 += p00 + p01;
-                bsum1 += p10 + p11;
-                const int pk                  = nt >> 1;
-                p_frag[pk][(nt & 1) * 2]     = common::pack_f16x2(p00, p01);
-                p_frag[pk][(nt & 1) * 2 + 1] = common::pack_f16x2(p10, p11);
-            }
-        }
-        l0 = __fmaf_rn(l0, alpha0, bsum0);
-        l1 = __fmaf_rn(l1, alpha1, bsum1);
-        m0 = next_m0;
-        m1 = next_m1;
-
-        if (alpha0 != 1.0F) {
-#pragma unroll
-            for (int n = 0; n < PVNt; ++n) {
-                acc[n][0] *= alpha0;
-                acc[n][1] *= alpha0;
-            }
-        }
-        if (alpha1 != 1.0F) {
-#pragma unroll
-            for (int n = 0; n < PVNt; ++n) {
-                acc[n][2] *= alpha1;
-                acc[n][3] *= alpha1;
+                const float p00 =
+                    score[nt][0] > -CUDART_INF_F
+                        ? common::exp2_approx(__fmaf_rn(score[nt][0], scale_l2, -nm0_l2))
+                        : 0.0F;
+                const float p01 =
+                    score[nt][1] > -CUDART_INF_F
+                        ? common::exp2_approx(__fmaf_rn(score[nt][1], scale_l2, -nm0_l2))
+                        : 0.0F;
+                const float p10 =
+                    score[nt][2] > -CUDART_INF_F
+                        ? common::exp2_approx(__fmaf_rn(score[nt][2], scale_l2, -nm1_l2))
+                        : 0.0F;
+                const float p11 =
+                    score[nt][3] > -CUDART_INF_F
+                        ? common::exp2_approx(__fmaf_rn(score[nt][3], scale_l2, -nm1_l2))
+                        : 0.0F;
+                bl0 += p00 + p01;
+                bl1 += p10 + p11;
+                const int pk = nt >> 1;
+                if ((nt & 1) == 0) {
+                    p_frag[pk][0] = common::pack_f16x2(p00, p01);
+                    p_frag[pk][1] = common::pack_f16x2(p10, p11);
+                } else {
+                    p_frag[pk][2] = common::pack_f16x2(p00, p01);
+                    p_frag[pk][3] = common::pack_f16x2(p10, p11);
+                }
             }
         }
 
+        state0.accumulate(alpha0, bl0);
+        state1.accumulate(alpha1, bl1);
 #pragma unroll
-        for (int ks = 0; ks < PVKs; ++ks) {
-            const unsigned v_row_base = v_lane_base + static_cast<unsigned>(ks * 16 * VRowBytes);
+        for (int n = 0; n < PVNt; ++n) {
+            acc[n][0] *= alpha0;
+            acc[n][1] *= alpha0;
+            acc[n][2] *= alpha1;
+            acc[n][3] *= alpha1;
+        }
+
+        // Software-pipelined FP16 PV MMA (64 ldmatrix_x4_t overlapped with 128 mma_f16!)
+        unsigned vf[2][4];
+        common::ldmatrix_x4_t(vf[0][0], vf[0][1], vf[0][2], vf[0][3],
+                              common::swizzle_xor_address(v_base, 0u, v_as, v_r));
 #pragma unroll
-            for (int n2 = 0; n2 < PVNt; n2 += 2) {
-                unsigned vb0 = 0, vb1 = 0, vb2 = 0, vb3 = 0;
+        for (int li = 0; li < PVLoads; ++li) {
+            const int k   = li / PVHalf;
+            const int n2  = (li % PVHalf) * 2;
+            const int cur = li & 1;
+            const int nxt = cur ^ 1;
+            if (li + 1 < PVLoads) {
+                const int k2       = (li + 1) / PVHalf;
+                const int n2b      = ((li + 1) % PVHalf) * 2;
+                const unsigned ckv = static_cast<unsigned>(n2b << 4);
                 common::ldmatrix_x4_t(
-                    vb0, vb1, vb2, vb3,
-                    common::swizzle_xor_address(v_row_base, static_cast<unsigned>(n2 * 16), v_as,
-                                                v_r));
-                common::mma_f16(acc[n2][0], acc[n2][1], acc[n2][2], acc[n2][3], p_frag[ks][0],
-                                p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], vb0, vb1);
-                common::mma_f16(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2], acc[n2 + 1][3],
-                                p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], vb2,
-                                vb3);
+                    vf[nxt][0], vf[nxt][1], vf[nxt][2], vf[nxt][3],
+                    common::swizzle_xor_address(v_base + static_cast<unsigned>(k2 * (16 * D * 2)),
+                                                ckv, v_as, v_r));
             }
+            common::mma_f16(acc[n2][0], acc[n2][1], acc[n2][2], acc[n2][3], p_frag[k][0],
+                            p_frag[k][1], p_frag[k][2], p_frag[k][3], vf[cur][0], vf[cur][1]);
+            common::mma_f16(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2], acc[n2 + 1][3],
+                            p_frag[k][0], p_frag[k][1], p_frag[k][2], p_frag[k][3], vf[cur][2],
+                            vf[cur][3]);
         }
-        __syncthreads();
+
+        if (kb + 1 < key_blocks) {
+            common::cp_wait<0>();
+            if constexpr (!VIsNvfp4) { value_half = __syncthreads_and(next_half); }
+            else { __syncthreads(); }
+        }
     };
 
-    const int q_kmin_max =
-        (args.mod.sliding_window > 0U && q_pmax + 1 > static_cast<int>(args.mod.sliding_window))
-            ? (q_pmax + 1 - static_cast<int>(args.mod.sliding_window))
+    const bool all_valid_rows = (tile_rows == Br);
+    const bool no_swa         = (args.mod.sliding_window == 0U);
+    const int full_blocks =
+        (all_valid_rows && no_swa && min_query_abs >= split_k0)
+            ? min(key_blocks, (min_query_abs + 1 - split_k0) / Bc)
             : 0;
-    const int full_lo = max(kb_begin, (q_kmin_max - seq_k_begin + Bc - 1) / Bc);
-    const int full_hi =
-        (tile_rows == Br) ? min(kb_end, (q_pmin + 1 - seq_k_begin) / Bc) : kb_begin;
+    for (int kb = 0; kb < full_blocks; ++kb) { run_tile.template operator()<true>(kb); }
+    for (int kb = full_blocks; kb < key_blocks; ++kb) { run_tile.template operator()<false>(kb); }
 
-    if (full_lo < full_hi) {
-        for (int kb = kb_begin; kb < full_lo; ++kb) { run_step.template operator()<false>(kb); }
-        for (int kb = full_lo; kb < full_hi; ++kb) { run_step.template operator()<true>(kb); }
-        for (int kb = full_hi; kb < kb_end; ++kb) { run_step.template operator()<false>(kb); }
-    } else {
-        for (int kb = kb_begin; kb < kb_end; ++kb) { run_step.template operator()<false>(kb); }
-    }
+    // 3. Epilogue: Direct BF16 when DirectOut || active_splits == 1; else FP32 partials + PDL!
+    const bool direct_write = DirectOut || (active_splits == 1);
+    if constexpr (!DirectOut) { ninfer::pdl::trigger_dependents(); }
+    state0.finish();
+    state1.finish();
 
-    m0 = isfinite(m0) ? (m0 * qsc0_nat) : -CUDART_INF_F;
-    m1 = isfinite(m1) ? (m1 * qsc1_nat) : -CUDART_INF_F;
-    l0 = common::warp_sum<4>(l0, kFull);
-    l1 = common::warp_sum<4>(l1, kFull);
-
-    if (num_splits == 1 && args.mod.hadamard_v) {
-        // Process 128 rows in 2 waves of 64 rows (64 * 256 * 4 = 64 KiB <= smem!)
-        float* s_acc = reinterpret_cast<float*>(smem_raw);
-        for (int half = 0; half < 2; ++half) {
-            const int w_lo = half * 4;
-            const int w_hi = w_lo + 4;
-            if (warp >= w_lo && warp < w_hi) {
-                const int lr0 = (warp - w_lo) * 16 + gid;
-                auto dump = [&](int lr, float inv_l, int hidx) {
-                    float* dst = s_acc + lr * 256;
-#pragma unroll
-                    for (int n = 0; n < 32; ++n) {
-                        const float v0 = (hidx == 0 ? acc[n][0] : acc[n][2]) * inv_l;
-                        const float v1 = (hidx == 0 ? acc[n][1] : acc[n][3]) * inv_l;
-                        common::store_vec(dst + n * 8 + lid * 2, make_float2(v0, v1));
-                    }
-                };
-                dump(lr0, l0 > 0.0F ? (1.0F / l0) : 0.0F, 0);
-                dump(lr0 + 8, l1 > 0.0F ? (1.0F / l1) : 0.0F, 1);
-            }
-            __syncthreads();
-            for (int lr = warp; lr < 64; lr += Warps) {
-                const int tok = q0 + half * 64 + lr;
-                if (tok >= width) { break; }
-                __nv_bfloat16* dst =
-                    out_ptr + (static_cast<std::int64_t>(tok) * q_heads + q_head) * 256;
-                if (tok >= valid) {
-                    common::store_vec(dst + lane * 8, make_uint4(0, 0, 0, 0));
-                    continue;
-                }
-                const float* src = s_acc + lr * 256 + lane * 8;
-                const float4 lo  = common::load_vec<float4>(src);
-                const float4 hi  = common::load_vec<float4>(src + 4);
-                float vals[8]{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-                hadamard_d256_warp_contiguous(vals, lane);
-                common::store_vec(dst + lane * 8,
-                                  make_uint4(common::pack_bf16x2(vals[0], vals[1]),
-                                             common::pack_bf16x2(vals[2], vals[3]),
-                                             common::pack_bf16x2(vals[4], vals[5]),
-                                             common::pack_bf16x2(vals[6], vals[7])));
-            }
-            __syncthreads();
-        }
-        if (lse_ptr != nullptr && lid == 0) {
-            if (q0 + row0 < width) {
-                lse_ptr[static_cast<std::int64_t>(q0 + row0) * q_heads + q_head] =
-                    live0 ? natural_lse(m0, l0) : -CUDART_INF_F;
-            }
-            if (q0 + row1 < width) {
-                lse_ptr[static_cast<std::int64_t>(q0 + row1) * q_heads + q_head] =
-                    live1 ? natural_lse(m1, l1) : -CUDART_INF_F;
-            }
-        }
-    } else {
-        auto emit = [&](int r, bool live, float m, float l, int hidx) {
-            const int tok = q0 + r;
-            if (tok >= width) { return; }
-            const std::int64_t row_off = static_cast<std::int64_t>(tok) * q_heads + q_head;
-            if (num_splits == 1) {
-                __nv_bfloat16* dst = out_ptr + row_off * D;
-                if (!live) {
-#pragma unroll
-                    for (int n = 0; n < PVNt; ++n) {
-                        common::store_vec(dst + n * 8 + lid * 2, static_cast<std::uint32_t>(0));
-                    }
-                    if (lse_ptr != nullptr && lid == 0) { lse_ptr[row_off] = -CUDART_INF_F; }
-                    return;
-                }
-                const float inv_l = l > 0.0F ? (1.0F / l) : 0.0F;
+    if (direct_write) {
+        const float inv0 = state0.sum > 0.0F ? __frcp_rn(state0.sum) : 0.0F;
+        const float inv1 = state1.sum > 0.0F ? __frcp_rn(state1.sum) : 0.0F;
+        if constexpr (VIsNvfp4) {
+            // Inverse Hadamard needs the full 256-dim row -> reuse 16 rows/warp in dyn_smem!
+            // 8 warps * 16 rows * 256 * 4 = 131072 > 91KB -> process 2 halves of 8 rows/warp (65536 B <= 91KB)!
+            float* out_s = reinterpret_cast<float*>(dyn_smem);
+            for (int half = 0; half < 2; ++half) {
+                __syncthreads();
+                const int r_loc = warp * 8 + gid;
+                const float inv = (half == 0) ? inv0 : inv1;
 #pragma unroll
                 for (int n = 0; n < PVNt; ++n) {
-                    const float v0 = (hidx == 0 ? acc[n][0] : acc[n][2]) * inv_l;
-                    const float v1 = (hidx == 0 ? acc[n][1] : acc[n][3]) * inv_l;
-                    common::store_vec(dst + n * 8 + lid * 2, common::pack_bf16x2(v0, v1));
+                    const int d0 = n * 8 + 2 * lid;
+                    *reinterpret_cast<float2*>(out_s + r_loc * D + d0) =
+                        make_float2(acc[n][half * 2] * inv, acc[n][half * 2 + 1] * inv);
                 }
-                if (lse_ptr != nullptr && lid == 0) { lse_ptr[row_off] = natural_lse(m, l); }
-            } else {
-                if (!live) { return; }
-                const std::int64_t prow = causal_partial_row(split, tok, q_head, width, q_heads);
-                float* pdst             = args.partials.acc + prow * D;
+                __syncthreads();
+                for (int r = 0; r < 8; ++r) {
+                    const int qtok = q0 + warp * 16 + half * 8 + r;
+                    if (qtok >= width || (args.ragged_long != nullptr && qtok >= live)) { continue; }
+                    const std::int64_t roff = static_cast<std::int64_t>(qtok) * q_heads + q_head;
+                    if (qtok >= live) {
+                        common::store_vec(args.out + roff * D + lane * 8, make_uint4(0, 0, 0, 0));
+                        continue;
+                    }
+                    float vals[8];
 #pragma unroll
-                for (int n = 0; n < PVNt; ++n) {
-                    const float v0 = (hidx == 0) ? acc[n][0] : acc[n][2];
-                    const float v1 = (hidx == 0) ? acc[n][1] : acc[n][3];
-                    common::store_vec(pdst + n * 8 + lid * 2, make_float2(v0, v1));
-                }
-                if (lid == 0) {
-                    args.partials.m[prow] = m;
-                    args.partials.l[prow] = l;
+                    for (int i = 0; i < 8; ++i) { vals[i] = out_s[(warp * 8 + r) * D + lane * 8 + i]; }
+                    if (args.mod.hadamard_v) { hadamard_d256_warp_contiguous(vals, lane); }
+                    if (args.mod.output_gate != nullptr) {
+                        const uint4 graw = common::load_vec<uint4>(
+                            args.mod.output_gate + roff * D + lane * 8);
+                        const float2 g0 = common::bf16x2_bits_to_float2(graw.x);
+                        const float2 g1 = common::bf16x2_bits_to_float2(graw.y);
+                        const float2 g2 = common::bf16x2_bits_to_float2(graw.z);
+                        const float2 g3 = common::bf16x2_bits_to_float2(graw.w);
+                        vals[0] *= common::sigmoid(g0.x); vals[1] *= common::sigmoid(g0.y);
+                        vals[2] *= common::sigmoid(g1.x); vals[3] *= common::sigmoid(g1.y);
+                        vals[4] *= common::sigmoid(g2.x); vals[5] *= common::sigmoid(g2.y);
+                        vals[6] *= common::sigmoid(g3.x); vals[7] *= common::sigmoid(g3.y);
+                    }
+                    uint4 packed;
+                    packed.x = common::pack_bf16x2(vals[0], vals[1]);
+                    packed.y = common::pack_bf16x2(vals[2], vals[3]);
+                    packed.z = common::pack_bf16x2(vals[4], vals[5]);
+                    packed.w = common::pack_bf16x2(vals[6], vals[7]);
+                    common::store_vec(args.out + roff * D + lane * 8, packed);
                 }
             }
-        };
-        emit(row0, live0, m0, l0, 0);
-        emit(row1, live1, m1, l1, 1);
+        } else {
+#pragma unroll
+            for (int n = 0; n < PVNt; ++n) {
+                const int d0 = n * 8 + 2 * lid;
+                if (qtok0 < live) {
+                    const std::int64_t roff = static_cast<std::int64_t>(qtok0) * q_heads + q_head;
+                    float v0 = acc[n][0] * inv0;
+                    float v1 = acc[n][1] * inv0;
+                    if (args.mod.output_gate != nullptr) {
+                        const float2 gf = common::bf16x2_bits_to_float2(
+                            *reinterpret_cast<const unsigned*>(args.mod.output_gate + roff * D +
+                                                               d0));
+                        v0 *= common::sigmoid(gf.x);
+                        v1 *= common::sigmoid(gf.y);
+                    }
+                    *reinterpret_cast<unsigned*>(args.out + roff * D + d0) =
+                        common::pack_bf16x2(v0, v1);
+                }
+                if (qtok1 < live) {
+                    const std::int64_t roff = static_cast<std::int64_t>(qtok1) * q_heads + q_head;
+                    float v0 = acc[n][2] * inv1;
+                    float v1 = acc[n][3] * inv1;
+                    if (args.mod.output_gate != nullptr) {
+                        const float2 gf = common::bf16x2_bits_to_float2(
+                            *reinterpret_cast<const unsigned*>(args.mod.output_gate + roff * D +
+                                                               d0));
+                        v0 *= common::sigmoid(gf.x);
+                        v1 *= common::sigmoid(gf.y);
+                    }
+                    *reinterpret_cast<unsigned*>(args.out + roff * D + d0) =
+                        common::pack_bf16x2(v0, v1);
+                }
+            }
+            if (args.ragged_long == nullptr && live < min(width, q0 + Br)) {
+                const int end_tok = min(width, q0 + Br);
+                for (int tok = live + warp; tok < end_tok; tok += Warps) {
+                    const std::int64_t roff = static_cast<std::int64_t>(tok) * q_heads + q_head;
+                    common::store_vec(args.out + roff * D + lane * 8, make_uint4(0, 0, 0, 0));
+                }
+            }
+        }
+        if (lid == 0 && args.mod.lse_out != nullptr) {
+            if (qtok0 < live) {
+                args.mod.lse_out[static_cast<std::int64_t>(qtok0) * q_heads + q_head] =
+                    natural_lse_from_log2(state0.maximum * scale_l2, state0.sum);
+            }
+            if (qtok1 < live) {
+                args.mod.lse_out[static_cast<std::int64_t>(qtok1) * q_heads + q_head] =
+                    natural_lse_from_log2(state1.maximum * scale_l2, state1.sum);
+            }
+        }
+    } else {
+        // Store FP32 partials with m in log2-scaled units for unified causal_tiled_merge_kernel!
+        const float m0_l2 = state0.maximum > -CUDART_INF_F ? state0.maximum * scale_l2 : -CUDART_INF_F;
+        const float m1_l2 = state1.maximum > -CUDART_INF_F ? state1.maximum * scale_l2 : -CUDART_INF_F;
+#pragma unroll
+        for (int n = 0; n < PVNt; ++n) {
+            const int d0 = n * 8 + 2 * lid;
+            if (qtok0 < live) {
+                const std::int64_t prow =
+                    (static_cast<std::int64_t>(split) * width + qtok0) * q_heads + q_head;
+                *reinterpret_cast<float2*>(args.partials.acc + prow * D + d0) =
+                    make_float2(acc[n][0], acc[n][1]);
+            }
+            if (qtok1 < live) {
+                const std::int64_t prow =
+                    (static_cast<std::int64_t>(split) * width + qtok1) * q_heads + q_head;
+                *reinterpret_cast<float2*>(args.partials.acc + prow * D + d0) =
+                    make_float2(acc[n][2], acc[n][3]);
+            }
+        }
+        if (lid == 0) {
+            if (qtok0 < live) {
+                const std::int64_t prow =
+                    (static_cast<std::int64_t>(split) * width + qtok0) * q_heads + q_head;
+                args.partials.m[prow] = m0_l2;
+                args.partials.l[prow] = state0.sum;
+            }
+            if (qtok1 < live) {
+                const std::int64_t prow =
+                    (static_cast<std::int64_t>(split) * width + qtok1) * q_heads + q_head;
+                args.partials.m[prow] = m1_l2;
+                args.partials.l[prow] = state1.sum;
+            }
+        }
     }
-
-    if (args.split.uses_partials) { ninfer::pdl::trigger_dependents(); }
 }
 
 template <bool VIsNvfp4>
-inline void launch_causal_mxfp8_tiled_impl(const CausalBatchedLaunchArgs& args,
-                                           cudaStream_t stream) {
-    if (args.k_in != nullptr) { launch_causal_append_batched(args, stream); }
-    constexpr int Br = 128;
-    constexpr int Bc = 64;
-    constexpr int D  = 256;
-    constexpr auto kCodec = VIsNvfp4 ? common::KvCodecKind::K8V4 : common::KvCodecKind::Fp8G128;
-    using Lay             = GroupedRawSmemLayout<kCodec, D>;
-    const int q_blocks    = common::div_up(args.width, Br);
-    const int splits      = args.split.uses_partials ? args.split.pool_splits : 1;
-    const dim3 grid(static_cast<unsigned>(q_blocks), static_cast<unsigned>(args.geom.query_heads),
-                    static_cast<unsigned>(splits));
-    const bool swa = args.paged.swa_blocks > 0U;
+void launch_causal_mxfp8_tiled_impl(const CausalBatchedLaunchArgs& args, cudaStream_t stream) {
+    if (args.k_in != nullptr && args.ragged_long == nullptr) { launch_causal_append_batched(args, stream); }
+    constexpr int D             = 256;
+    constexpr int Br            = 128;
+    constexpr int Bc            = 64;
+    constexpr int kVRawRowBytes = VIsNvfp4 ? 128 : 256;
+    constexpr int kSmemBytes    = Br * D + Bc * D + Bc * kVRawRowBytes + Bc * D * 2 + Br * 4 +
+                               Bc * 2 + (VIsNvfp4 ? Bc * 16 : Bc * 2 * 4);
+    static_assert(kSmemBytes <= 101376);
 
-    constexpr std::size_t kSmem =
-        Br * D + Bc * D + Bc * D * 2 + Bc * Lay::kVRowBytes + Br * 4 + ((Bc * 2 + 15) & ~15) +
-        ((Bc * Lay::kVScaleRowBytes + 15) & ~15);
-    static_assert(kSmem <= 99 * 1024);
+    const int q_tiles    = args.ragged_long != nullptr ? args.ragged_max_tiles : common::div_up(args.width, Br);
+    const bool direct    = !args.split.uses_partials || args.split.pool_splits <= 1;
+    const int num_splits = direct ? 1 : args.split.pool_splits;
 
-    if (swa) {
-        auto* fn = causal_mxfp8_tiled_mma_kernel<VIsNvfp4, true>;
-        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(kSmem)));
-        fn<<<grid, 256, kSmem, stream>>>(args);
-    } else {
-        auto* fn = causal_mxfp8_tiled_mma_kernel<VIsNvfp4, false>;
-        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(kSmem)));
-        fn<<<grid, 256, kSmem, stream>>>(args);
-    }
-    CUDA_CHECK(cudaGetLastError());
-    if (args.split.uses_partials) {
-        launch_causal_batched_merge(args, q_blocks, Br, true, stream);
+    const dim3 grid(static_cast<unsigned>(args.geom.query_heads), static_cast<unsigned>(q_tiles),
+                    static_cast<unsigned>(num_splits));
+    const dim3 block(256U, 1U, 1U);
+
+    auto invoke = [&]<bool DirectOut>() {
+        auto* fn = &causal_mxfp8_tiled_mma_kernel<VIsNvfp4, DirectOut>;
+        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+        if (args.k_in != nullptr) {
+            const ninfer::pdl::LaunchConfig cfg{
+                .grid               = grid,
+                .block              = block,
+                .dynamic_smem_bytes = static_cast<std::size_t>(kSmemBytes),
+                .stream             = stream,
+            };
+            CUDA_CHECK(ninfer::pdl::launch_dependent(cfg, fn, args));
+        } else {
+            fn<<<grid, block, static_cast<std::size_t>(kSmemBytes), stream>>>(args);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+
+    if (direct) { invoke.template operator()<true>(); }
+    else {
+        invoke.template operator()<false>();
+        launch_causal_tiled_merge(args, q_tiles, Br, /*log2_max=*/true, stream);
     }
 }
 

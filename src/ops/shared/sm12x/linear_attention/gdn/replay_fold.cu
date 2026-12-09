@@ -41,15 +41,9 @@ void launch_gdn_fold_typed(const LinearReplayRecordView& records,
         const int nl    = std::min(65535, v.layers - l0);
         const dim3 grid(static_cast<unsigned>(v.geometry.value_heads), static_cast<unsigned>(nl),
                         static_cast<unsigned>(batch));
-        if constexpr (std::is_same_v<StateT, __nv_bfloat16>) {
-            // BF16: 16 subgroups/CTA x 2 rows/pass = 32 rows/pass (4 passes over 128)
-            linear_replay_fold_kernel<false, kWarps, 2, __nv_bfloat16, Rows>
-                <<<grid, kWarps * 32, 0, stream>>>(a, rows);
-        } else {
-            // FP32: 8 warps/CTA x 4 rows/pass = 32 rows/pass (4 passes over 128)
-            linear_replay_fold_kernel<false, kWarps, 4, float, Rows>
-                <<<grid, kWarps * 32, 0, stream>>>(a, rows);
-        }
+        // Unified 32-lane x 4-col, 8 warps x 4 rows/pass = 32 rows/pass (4 passes over 128).
+        linear_replay_fold_kernel<false, kWarps, 4, StateT, Rows>
+            <<<grid, kWarps * 32, 0, stream>>>(a, rows);
         CUDA_CHECK(cudaGetLastError());
     }
 }

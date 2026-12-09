@@ -23,9 +23,9 @@ enum class KdaRecMode : int {
 };
 
 template <int Warps, int RowsPerSub, bool Normalize, bool Streaming, KdaRecMode Mode, class StateT>
-__global__ __launch_bounds__(Warps * 32, (RowsPerSub >= 4 ? 2 : 3))
+__global__ __launch_bounds__(Warps * 32, 3)
 void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
-                          common::FastDivisorU31 qk_div, int batch_begin,
+                          common::FastDivisorU31 group_div, int batch_begin,
                           const std::int32_t* __restrict__ cu_seqlens,
                           const common::RaggedChunkHeader* __restrict__ ragged_header,
                           const std::int32_t* __restrict__ short_segments) {
@@ -34,7 +34,6 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
     }
 
     constexpr int kBlockDv = Warps * 2 * RowsPerSub;
-    constexpr int kTiles   = 128 / kBlockDv;
 
     const int tid   = static_cast<int>(threadIdx.x);
     const int warp  = tid >> 5;
@@ -43,13 +42,10 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
     const int slane = lane & 15;
     const int col   = slane * 8;
 
-    const int group        = args.value_heads / args.qk_heads;
-    const int g_idx        = static_cast<int>(blockIdx.x) / kTiles;
-    const int tile         = static_cast<int>(blockIdx.x) % kTiles;
-    const int by           = static_cast<int>(blockIdx.y);
-    const int item_idx     = batch_begin + static_cast<int>(qk_div.divide(by));
-    const int qh           = by - (item_idx - batch_begin) * args.qk_heads;
-    const int head         = qh * group + g_idx;
+    const int head         = static_cast<int>(blockIdx.x);
+    const int item_idx     = batch_begin + static_cast<int>(blockIdx.y);
+    const int tile         = static_cast<int>(blockIdx.z);
+    const int qh           = static_cast<int>(group_div.divide(static_cast<std::uint32_t>(head)));
     const int warp_dv_base = tile * kBlockDv + warp * (2 * RowsPerSub);
     const int dv_row       = warp_dv_base + sub * RowsPerSub;
 
@@ -109,22 +105,17 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
         if (!same_slot) {
             float st[8]{};
             for (int r = 0; r < RowsPerSub; ++r) {
-                constexpr StateLoadPolicy kLP = Streaming ? StateLoadPolicy::L2Retained : StateLoadPolicy::Cached;
+                constexpr StateLoadPolicy kLP =
+                    Streaming ? StateLoadPolicy::L2Retained : StateLoadPolicy::Cached;
                 if (valid_src) { load_state_8_pol<kLP>(st, src_ptr + (dv_row + r) * 128 + col); }
                 store_state_8<Streaming>(dst_ptr + (dv_row + r) * 128 + col, st);
             }
         }
         if constexpr (Mode == KdaRecMode::Batched) {
-            for (int t = 0; t < total_width; ++t) {
-                const std::int64_t vo = ((tok_col + t) * args.value_heads + head) * 128;
-                if (lane == 0) {
-                    if constexpr (RowsPerSub == 1) {
-                        common::store_vec(out_p + vo + warp_dv_base, std::uint32_t{0});
-                    } else if constexpr (RowsPerSub == 2) {
-                        common::store_vec(out_p + vo + warp_dv_base, uint2{0, 0});
-                    } else {
-                        common::store_vec(out_p + vo + warp_dv_base, uint4{0, 0, 0, 0});
-                    }
+            if (slane < RowsPerSub) {
+                for (int t = 0; t < total_width; ++t) {
+                    const std::int64_t vo     = ((tok_col + t) * args.value_heads + head) * 128;
+                    out_p[vo + dv_row + slane] = __float2bfloat16(0.0F);
                 }
             }
         }
@@ -135,7 +126,8 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
     if (valid_src) {
 #pragma unroll
         for (int r = 0; r < RowsPerSub; ++r) {
-            constexpr StateLoadPolicy kLP = Streaming ? StateLoadPolicy::L2Retained : StateLoadPolicy::Cached;
+            constexpr StateLoadPolicy kLP =
+                Streaming ? StateLoadPolicy::L2Retained : StateLoadPolicy::Cached;
             load_state_8_pol<kLP>(state[r], src_ptr + (dv_row + r) * 128 + col);
         }
     } else {
@@ -195,17 +187,20 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
                 lb_log2e * common::sigmoid_approx(a_scale * (gv[c] + dt_b[c])));
         }
 
-        float o_vals[RowsPerSub];
+        const float v_local =
+            (slane < RowsPerSub) ? __bfloat162float(v_p[vo + dv_row + slane]) : 0.0F;
+
+        float o_local = 0.0F;
 #pragma unroll
         for (int r = 0; r < RowsPerSub; ++r) {
-            const float val = __bfloat162float(v_p[vo + dv_row + r]);
-            float dot       = 0.0F;
+            float dot = 0.0F;
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
                 state[r][c] *= alpha[c];
                 dot = fmaf(state[r][c], kv[c], dot);
             }
             dot               = common::warp_sum<16>(dot);
+            const float val   = __shfl_sync(common::kFullWarpMask, v_local, r, 16);
             const float delta = bv * (val - dot);
             float odot        = 0.0F;
 #pragma unroll
@@ -213,41 +208,19 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
                 state[r][c] = fmaf(delta, kv[c], state[r][c]);
                 odot        = fmaf(state[r][c], qv[c], odot);
             }
-            o_vals[r] = common::warp_sum<16>(odot) * args.scale;
+            odot = common::warp_sum<16>(odot);
+            if (slane == r) { o_local = odot; }
         }
-
-        if constexpr (RowsPerSub == 1) {
-            const float o_hi = __shfl_xor_sync(common::kFullWarpMask, o_vals[0], 16);
-            if (lane == 0) {
-                common::store_vec(out_p + vo + warp_dv_base,
-                                  __floats2bfloat162_rn(o_vals[0], o_hi));
-            }
-        } else if constexpr (RowsPerSub == 2) {
-            const std::uint32_t p0 = common::pack_bf16x2(o_vals[0], o_vals[1]);
-            const std::uint32_t p1 = __shfl_xor_sync(common::kFullWarpMask, p0, 16);
-            if (lane == 0) { common::store_vec(out_p + vo + warp_dv_base, uint2{p0, p1}); }
-        } else {
-            const std::uint32_t p0 = common::pack_bf16x2(o_vals[0], o_vals[1]);
-            const std::uint32_t p1 = common::pack_bf16x2(o_vals[2], o_vals[3]);
-            const std::uint32_t p2 = __shfl_xor_sync(common::kFullWarpMask, p0, 16);
-            const std::uint32_t p3 = __shfl_xor_sync(common::kFullWarpMask, p1, 16);
-            if (lane == 0) {
-                common::store_vec(out_p + vo + warp_dv_base, uint4{p0, p1, p2, p3});
-            }
+        if (slane < RowsPerSub) {
+            out_p[vo + dv_row + slane] = __float2bfloat16_rn(o_local * args.scale);
         }
     }
 
     if constexpr (Mode == KdaRecMode::Batched) {
-        for (int t = valid_tokens; t < total_width; ++t) {
-            const std::int64_t vo = ((tok_col + t) * args.value_heads + head) * 128;
-            if (lane == 0) {
-                if constexpr (RowsPerSub == 1) {
-                    common::store_vec(out_p + vo + warp_dv_base, std::uint32_t{0});
-                } else if constexpr (RowsPerSub == 2) {
-                    common::store_vec(out_p + vo + warp_dv_base, uint2{0, 0});
-                } else {
-                    common::store_vec(out_p + vo + warp_dv_base, uint4{0, 0, 0, 0});
-                }
+        if (slane < RowsPerSub) {
+            for (int t = valid_tokens; t < total_width; ++t) {
+                const std::int64_t vo     = ((tok_col + t) * args.value_heads + head) * 128;
+                out_p[vo + dv_row + slane] = __float2bfloat16(0.0F);
             }
         }
     }
@@ -267,44 +240,38 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
     if (max_items <= 0) { return; }
     const std::int64_t total_heads = static_cast<std::int64_t>(args.value_heads) * max_items;
     const std::int64_t sm          = policy.hw.sm_count;
-    int rows_per_sub               = 2;
-    if (total_heads * 8 < sm * 3) {
-        rows_per_sub = 1;
-    } else if (total_heads * 4 >= sm * 4 && args.width <= 4) {
-        rows_per_sub = 4;
-    }
+    const int rows_per_sub         = (total_heads * 8 < sm * 3) ? 1 : 2;
 
     const std::size_t state_bytes = static_cast<std::size_t>(total_heads) * 128ULL * 128ULL *
                                     dtype_size(args.state_dtype);
     const bool streaming = (state_bytes * 2 >
                             static_cast<std::size_t>(static_cast<double>(policy.hw.l2_bytes) * 0.85));
-    const auto qk_div = common::FastDivisorU31::make(static_cast<std::uint32_t>(args.qk_heads));
-    const int group   = args.value_heads / args.qk_heads;
+    const int group      = args.value_heads / args.qk_heads;
+    const auto group_div = common::FastDivisorU31::make(static_cast<std::uint32_t>(group));
 
     const auto submit = [&]<int RowsPerSub, bool Norm, bool Stream, class StateT>() {
-        constexpr int kWarps     = 4;
-        constexpr int kBlockDv   = kWarps * 2 * RowsPerSub;
-        constexpr int kTiles     = 128 / kBlockDv;
-        const int max_b_per_step = std::max(1, 65535 / args.qk_heads);
-        for (int b0 = 0; b0 < max_items; b0 += max_b_per_step) {
-            const int nb = std::min(max_b_per_step, max_items - b0);
-            const dim3 grid(static_cast<unsigned>(group * kTiles),
-                            static_cast<unsigned>(nb * args.qk_heads));
+        constexpr int kWarps   = 4;
+        constexpr int kBlockDv = kWarps * 2 * RowsPerSub;
+        constexpr int kTiles   = 128 / kBlockDv;
+        for (int b0 = 0; b0 < max_items; b0 += 65535) {
+            const int nb = std::min(65535, max_items - b0);
+            const dim3 grid(static_cast<unsigned>(args.value_heads), static_cast<unsigned>(nb),
+                            static_cast<unsigned>(kTiles));
             if constexpr (Mode == KdaRecMode::RaggedShort) {
                 if (header != nullptr) {
                     CUDA_CHECK(pdl::launch_dependent(
                         {grid, dim3(kWarps * 32), 0, stream},
                         kda_recurrent_kernel<kWarps, RowsPerSub, Norm, Stream, Mode, StateT>, args,
-                        qk_div, b0, cu_seqlens, header, short_segments));
+                        group_div, b0, cu_seqlens, header, short_segments));
                 } else {
                     kda_recurrent_kernel<kWarps, RowsPerSub, Norm, Stream, Mode, StateT>
-                        <<<grid, kWarps * 32, 0, stream>>>(args, qk_div, b0, cu_seqlens, nullptr,
+                        <<<grid, kWarps * 32, 0, stream>>>(args, group_div, b0, cu_seqlens, nullptr,
                                                            nullptr);
                     CUDA_CHECK(cudaGetLastError());
                 }
             } else {
                 kda_recurrent_kernel<kWarps, RowsPerSub, Norm, Stream, Mode, StateT>
-                    <<<grid, kWarps * 32, 0, stream>>>(args, qk_div, b0, cu_seqlens, header,
+                    <<<grid, kWarps * 32, 0, stream>>>(args, group_div, b0, cu_seqlens, header,
                                                        short_segments);
                 CUDA_CHECK(cudaGetLastError());
             }
@@ -324,7 +291,6 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
         else d_state.template operator()<R, false>();
     };
     if (rows_per_sub == 1) d_norm.template operator()<1>();
-    else if (rows_per_sub == 4) d_norm.template operator()<4>();
     else d_norm.template operator()<2>();
 }
 

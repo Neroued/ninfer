@@ -33,9 +33,21 @@ struct BenchCfg {
     std::string suite = "all";
     bool use_graph    = true;
     bool cold_cache   = true;
+    bool body_timing  = true;
     int warmup        = 10;
     int repeat        = 50;
 };
+
+template <class LaunchFn>
+TimingStats time_op(const DeviceContext& dev, const BenchCfg& cfg, std::size_t flush_bytes,
+                    std::uint64_t* flush_buf, LaunchFn&& fn) {
+    if (cfg.body_timing && cfg.use_graph) {
+        return measure_op_body(dev, true, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes,
+                               flush_buf, std::forward<LaunchFn>(fn));
+    }
+    return measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes,
+                      flush_buf, std::forward<LaunchFn>(fn));
+}
 
 std::size_t align256(std::size_t x) { return ((x + 255U) / 256U) * 256U; }
 
@@ -94,7 +106,12 @@ struct BenchStateArena {
         const int num_slots         = alias_slots ? num_seqs : (num_seqs * 2);
 
         DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(num_slots) * img_bytes);
-        CUDA_CHECK(cudaMemset(arena.data(), 0, arena.size()));
+        if (rec_dtype == DType::BF16) {
+            fill_bf16(arena, arena.size() / 2, 0x211ULL, -0.02F, 0.02F);
+        } else {
+            fill_f32(arena, arena.size() / 4, 0x211ULL, -0.02F, 0.02F);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
 
         std::vector<std::int64_t> hs(num_seqs), hd(num_seqs);
         for (int i = 0; i < num_seqs; ++i) {
@@ -197,8 +214,7 @@ void run_suite1_decode(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                 Tensor to(out.span(), DType::BF16, {128, g.value_heads, W, B});
                 WorkspaceArena ws{};
                 auto sv = arena.rec_view(0, B);
-                auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                     flush_bytes, flush_ptr, [&] {
+                auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                          gated_delta_net(tq, tk, tv, tg, tb, Tensor{}, g, sv, ws,
                                                          to, exec);
                                      });
@@ -242,8 +258,7 @@ void run_suite1_decode(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             Tensor to(out.span(), DType::BF16, {128, kg.value_heads, W, B});
             WorkspaceArena ws{};
             auto sv = arena.rec_view(0, B);
-            auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                 flush_bytes, flush_ptr, [&] {
+            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                      kimi_delta_attention(tq, tk, tv, tg, tb, tal, tdt, Tensor{},
                                                           kg, sv, ws, to, exec);
                                  });
@@ -289,8 +304,7 @@ void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                 Tensor tb(be.span(), DType::FP32, {gg_geom.value_heads, W, B});
                 Tensor to(out.span(), DType::BF16, {128, gg_geom.value_heads, W, B});
                 auto sv = arena.rec_view(0, B);
-                auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                     flush_bytes, flush_ptr, [&] {
+                auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                          gated_delta_net_replay_record(
                                              tq, tk, tv, tg, tb, Tensor{}, gg_geom, sv,
                                              layer_v.recurrence, to, exec);
@@ -341,8 +355,7 @@ void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                 Tensor tdt(dtp.span(), DType::FP32, {128, kg.value_heads});
                 Tensor to(out.span(), DType::BF16, {128, kg.value_heads, W, B});
                 auto sv = arena.rec_view(0, B);
-                auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                     flush_bytes, flush_ptr, [&] {
+                auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                          kimi_delta_attention_replay_record(
                                              tq, tk, tv, tg, tb, tal, tdt, Tensor{}, kg, sv,
                                              layer_v.recurrence, to, exec);
@@ -396,8 +409,7 @@ void run_suite3_fold(const DeviceContext& dev, const BenchCfg& cfg, const Hardwa
                     Tensor tc(cb.span(), DType::I32, {B});
                     auto all_v = arena.all_layers(B, true);
 
-                    auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                         flush_bytes, flush_ptr, [&] {
+                    auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                              if (fc.kind == LinearReplayKind::Gdn) {
                                                  gated_delta_net_replay_fold(rec_view, all_v, tc,
                                                                              exec);
@@ -477,8 +489,7 @@ void run_suite4_chunked(const DeviceContext& dev, const BenchCfg& cfg, const Har
                 Tensor tsi(si.span(), dt, {128, 128, g.value_heads});
                 Tensor tso(so.span(), dt, {128, 128, g.value_heads});
 
-                auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                     flush_bytes, flush_ptr, [&] {
+                auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                          ws.reset();
                                          gated_delta_net(tq, tk, tv, tg, tb, g, tsi, tso, ws, to,
                                                          exec);
@@ -536,8 +547,7 @@ void run_suite4_chunked(const DeviceContext& dev, const BenchCfg& cfg, const Har
             Tensor tsi(si.span(), dt, {128, 128, kg.value_heads});
             Tensor tso(so.span(), dt, {128, 128, kg.value_heads});
 
-            auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                 flush_bytes, flush_ptr, [&] {
+            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                      ws.reset();
                                      kimi_delta_attention(tq, tk, tv, tg, tb, tal, tdt, kg, tsi,
                                                           tso, ws, to, exec);
@@ -616,8 +626,7 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             Tensor tb(be.span(), DType::FP32, {gg.value_heads, N});
             Tensor to(out.span(), DType::BF16, {128, gg.value_heads, N});
             auto sv = arena.rec_view(0, S);
-            auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                 flush_bytes, flush_ptr, [&] {
+            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                      ws.reset();
                                      gated_delta_net(tq, tk, tv, tg, tb, rb, gg, sv, ws, to, exec);
                                  });
@@ -661,8 +670,7 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             Tensor tdt(dtp.span(), DType::FP32, {128, kg.value_heads});
             Tensor to(out.span(), DType::BF16, {128, kg.value_heads, N});
             auto sv = arena.rec_view(0, S);
-            auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                 flush_bytes, flush_ptr, [&] {
+            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                      ws.reset();
                                      kimi_delta_attention(tq, tk, tv, tg, tb, tal, tdt, rb, kg, sv,
                                                           ws, to, exec);
@@ -699,8 +707,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             Tensor tw(w.span(), DType::BF16, {C, 4});
             Tensor ts(s.span(), DType::BF16, {C, 3});
             Tensor to(o.span(), DType::BF16, {C, T});
-            auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                 flush_bytes, flush_ptr,
+            auto st = time_op(dev, cfg, flush_bytes, flush_ptr,
                                  [&] { causal_conv1d_silu(tx, tw, ts, ts, to, exec); });
             const std::uint64_t bytes =
                 static_cast<std::uint64_t>(C) * (2ULL * T + 4ULL + 6ULL) * 2ULL;
@@ -740,8 +747,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             Tensor tb(b.span(), DType::FP32, {cs.H, M});
             WorkspaceArena ws{};
 
-            auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                 flush_bytes, flush_ptr, [&] {
+            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                      gdn_norm_control_proj(tx, tnw, 1e-6F, taw, tbw, tal, tdt, tno,
                                                            {tg, tb}, ws, exec, true);
                                  });
@@ -753,6 +759,18 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "gdn_norm_ctrl H=%d K=%d M=%d", cs.H, cs.K, M);
             print_row("ctrl", lbl, st.median_us, bytes, 4.0 * cs.K * cs.H * M, hw);
+
+            if (cs.K == 2560) {
+                auto st_p = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
+                    gdn_control_proj(tx, taw, tbw, tal, tdt, {tg, tb}, ws, exec);
+                });
+                const std::uint64_t pbytes =
+                    (static_cast<std::uint64_t>(cs.K) * M * 2ULL +
+                     static_cast<std::uint64_t>(cs.K) * cs.H * 4ULL +
+                     static_cast<std::uint64_t>(cs.H) * M * 8ULL);
+                std::snprintf(lbl, sizeof(lbl), "gdn_ctrl_proj H=%d K=%d M=%d", cs.H, cs.K, M);
+                print_row("ctrl", lbl, st_p.median_us, pbytes, 4.0 * cs.K * cs.H * M, hw);
+            }
         }
     }
 
@@ -813,8 +831,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             Tensor to2(o2.span().subspan(0, static_cast<std::size_t>(pc.c2) * M * 2ULL),
                        DType::BF16, {pc.c2, M});
 
-            auto st = measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                 flush_bytes, flush_ptr, [&] {
+            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
                                      ws.reset();
                                      linear(tx, wb.weight, ttmp, (pc.qtype == QType::NVFP4 ? ActivationPolicy::AllowA4 : ActivationPolicy::AllowA8), ws, exec);
                                      causal_conv1d_silu(
@@ -845,6 +862,7 @@ int main(int argc, char** argv) {
         else if (arg == "--graph" && i + 1 < argc) cfg.use_graph = std::stoi(argv[++i]) != 0;
         else if (arg == "--warmup" && i + 1 < argc) cfg.warmup = std::stoi(argv[++i]);
         else if (arg == "--repeat" && i + 1 < argc) cfg.repeat = std::stoi(argv[++i]);
+        else if (arg == "--body" && i + 1 < argc) cfg.body_timing = std::stoi(argv[++i]) != 0;
     }
 
     DeviceContext dev(0);
@@ -854,7 +872,8 @@ int main(int argc, char** argv) {
 
     constexpr std::size_t kFlushBytes = 256ULL << 20;
     DeviceBuffer flush_buf(dev.device_id(), kFlushBytes);
-    CUDA_CHECK(cudaMemset(flush_buf.data(), 1, kFlushBytes));
+    fill_f32(flush_buf, kFlushBytes / 4, 0x4c324576ULL, -1.0F, 1.0F);
+    CUDA_CHECK(cudaDeviceSynchronize());
     auto* flush_ptr = reinterpret_cast<std::uint64_t*>(flush_buf.data());
     wake_gpu_clocks(dev, flush_ptr, kFlushBytes);
 

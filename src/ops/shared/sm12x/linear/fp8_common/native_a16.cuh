@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/core/pdl.cuh"
+
 #include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/shared/sm12x/primitives/mma.cuh"
 #include "ops/shared/sm12x/primitives/pipeline.cuh"
@@ -190,6 +192,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void native_fp8_a1
         native_fp8_a16_simt_body<S>(p, output, epilogue, rows, blockIdx.x,
                                     blockIdx.y * S::kBlockTokens);
     }
+    pdl::trigger_dependents();
 }
 
 template <class S>
@@ -459,6 +462,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void native_fp8_a1
     }
     native_fp8_finish<S, Full>(output, epilogue, raw, acc, row_begin, token_begin, p.rows,
                                p.tokens);
+    pdl::trigger_dependents();
 }
 
 template <class S, class Operands, class Output, class Epilogue, class Rows = Fp8IdentityRows>

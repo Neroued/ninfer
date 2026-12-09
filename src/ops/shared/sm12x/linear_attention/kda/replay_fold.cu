@@ -41,13 +41,8 @@ void launch_kda_fold_typed(const LinearReplayRecordView& records,
         const int nl  = std::min(65535, v.layers - l0);
         const dim3 grid(static_cast<unsigned>(v.geometry.value_heads), static_cast<unsigned>(nl),
                         static_cast<unsigned>(batch));
-        if constexpr (std::is_same_v<StateT, __nv_bfloat16>) {
-            linear_replay_fold_kernel<true, kWarps, 2, __nv_bfloat16, Rows>
-                <<<grid, kWarps * 32, 0, stream>>>(a, rows);
-        } else {
-            linear_replay_fold_kernel<true, kWarps, 4, float, Rows>
-                <<<grid, kWarps * 32, 0, stream>>>(a, rows);
-        }
+        linear_replay_fold_kernel<true, kWarps, 4, StateT, Rows>
+            <<<grid, kWarps * 32, 0, stream>>>(a, rows);
         CUDA_CHECK(cudaGetLastError());
     }
 }

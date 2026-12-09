@@ -28,3 +28,14 @@ target_link_libraries(ninfer_bench_attention PRIVATE
   ninfer_device)
 ninfer_cuda_library(ninfer_bench_attention)
 ninfer_apply_warnings(ninfer_bench_attention)
+
+add_executable(ninfer_bench_linear_attention
+  ops/linear_attention/main.cu)
+target_link_libraries(ninfer_bench_linear_attention PRIVATE
+  ninfer_ops_linear_attention
+  ninfer_ops_linear
+  ninfer_ops_weight_preparer
+  ninfer_ops_test_support
+  ninfer_device)
+ninfer_cuda_library(ninfer_bench_linear_attention)
+ninfer_apply_warnings(ninfer_bench_linear_attention)

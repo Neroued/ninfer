@@ -1,0 +1,16 @@
+set(NINFER_SM12X_LINEAR_ATTENTION_NON_RDC_SOURCES
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/core/ragged_index.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/causal_conv/conv_batched.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/causal_conv/conv_ragged.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/gdn/control.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/gdn/recurrent.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/gdn/chunked_prepare.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/gdn/chunked_recurrence.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/gdn/replay_record.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/gdn/replay_fold.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/kda/recurrent.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/kda/chunked_prepare.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/kda/chunked_recurrence.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/kda/replay_record.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/kda/replay_fold.cu"
+)

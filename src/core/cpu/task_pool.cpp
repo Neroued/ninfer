@@ -1,8 +1,9 @@
 #include "ninfer/core/task_pool.h"
 #include "ninfer/core/log.h"
 #include "workers.h"
-#include <atomic>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -10,7 +11,24 @@
 #include <stdexcept>
 #include <utility>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 namespace ninfer {
+namespace {
+
+inline void cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+
+constexpr std::uint32_t kTeamIdleSpin = 32768U;
+
+} // namespace
 
 struct TaskPool::Impl {
     explicit Impl(TaskPoolOptions options) : options(std::move(options)) {
@@ -40,13 +58,16 @@ struct TaskPool::Impl {
                     bind_current_thread(*topology, this->options.affinity);
                 }
             },
-            [](void* self, std::uint32_t) noexcept { static_cast<Impl*>(self)->worker_loop(); },
+            [](void* self, std::uint32_t rank) noexcept {
+                static_cast<Impl*>(self)->worker_loop(rank);
+            },
             this);
     }
 
     ~Impl() { shutdown(); }
 
     void shutdown() noexcept {
+        closed_flag.store(true, std::memory_order_release);
         {
             std::lock_guard lock(mutex);
             closed = true;
@@ -59,19 +80,87 @@ struct TaskPool::Impl {
     void push(Task& task) {
         queue[(head + queued) % queue.size()] = std::exchange(task, {});
         ++queued;
+        queued_hint.store(queued, std::memory_order_release);
     }
 
-    void worker_loop() noexcept {
+    void run_team(std::uint32_t req_workers, TeamFn fn, void* arg) noexcept {
+        if (!fn) { return; }
+        const std::uint32_t max_team = options.threads + 1U;
+        const std::uint32_t nworkers = std::min(std::max(req_workers, 1U), max_team);
+        if (nworkers <= 1U || closed_flag.load(std::memory_order_acquire)) {
+            fn(arg, 0U, 1U);
+            return;
+        }
+        std::lock_guard team_lock(team_call_mu);
+        if (closed_flag.load(std::memory_order_acquire)) {
+            fn(arg, 0U, 1U);
+            return;
+        }
+        const std::uint32_t pool_participants = nworkers - 1U;
+        team_fn                               = fn;
+        team_arg                              = arg;
+        team_size.store(nworkers, std::memory_order_relaxed);
+        team_done.store(0U, std::memory_order_relaxed);
+        team_epoch.fetch_add(1U, std::memory_order_seq_cst);
+        if (sleeping.load(std::memory_order_seq_cst) > 0U) {
+            {
+                std::lock_guard lk(mutex);
+            }
+            available.notify_all();
+        }
+        fn(arg, 0U, nworkers);
+        while (team_done.load(std::memory_order_acquire) < pool_participants) { cpu_pause(); }
+    }
+
+    void worker_loop(std::uint32_t rank) noexcept {
+        std::uint64_t seen_epoch = 0U;
         for (;;) {
+            // 1. Check for pending SPMD team work without taking mutex.
+            const std::uint64_t ep = team_epoch.load(std::memory_order_acquire);
+            if (ep != seen_epoch) {
+                seen_epoch               = ep;
+                const std::uint32_t tsz  = team_size.load(std::memory_order_relaxed);
+                const std::uint32_t trnk = rank + 1U;
+                if (trnk < tsz) {
+                    const TeamFn fn = team_fn;
+                    void* const arg = team_arg;
+                    fn(arg, trnk, tsz);
+                    team_done.fetch_add(1U, std::memory_order_release);
+                }
+                // Brief spin-wait for back-to-back team bursts before parking on CV.
+                for (std::uint32_t s = 0U; s < kTeamIdleSpin; ++s) {
+                    if (team_epoch.load(std::memory_order_acquire) != seen_epoch ||
+                        queued_hint.load(std::memory_order_acquire) != 0U ||
+                        closed_flag.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    cpu_pause();
+                }
+                continue;
+            }
+
             Task task;
             {
                 std::unique_lock lock(mutex);
-                available.wait(lock, [&] { return closed || queued != 0; });
-                if (queued == 0) return;
+                if (queued == 0U && !closed &&
+                    team_epoch.load(std::memory_order_acquire) == seen_epoch) {
+                    sleeping.fetch_add(1U, std::memory_order_seq_cst);
+                    available.wait(lock, [&] {
+                        return closed || queued != 0U ||
+                               team_epoch.load(std::memory_order_seq_cst) != seen_epoch;
+                    });
+                    sleeping.fetch_sub(1U, std::memory_order_seq_cst);
+                }
+                if (team_epoch.load(std::memory_order_acquire) != seen_epoch) { continue; }
+                if (queued == 0U) {
+                    if (closed) { return; }
+                    continue;
+                }
                 task = std::exchange(queue[head], {});
-                head = (head + 1) % queue.size();
+                head = (head + 1U) % queue.size();
                 --queued;
-                active.fetch_add(1, std::memory_order_acq_rel);
+                queued_hint.store(queued, std::memory_order_release);
+                active.fetch_add(1U, std::memory_order_acq_rel);
             }
             space.notify_one();
             try {
@@ -81,7 +170,7 @@ struct TaskPool::Impl {
             } catch (...) {
                 log::error("task_pool", "uncaught unknown task exception");
             }
-            active.fetch_sub(1, std::memory_order_acq_rel);
+            active.fetch_sub(1U, std::memory_order_acq_rel);
         }
     }
 
@@ -90,8 +179,19 @@ struct TaskPool::Impl {
     std::condition_variable available, space;
     std::vector<Task> queue;
     std::size_t head = 0, queued = 0;
+    std::atomic<std::size_t> queued_hint{0};
     std::atomic<std::size_t> active{0};
     bool closed = false;
+    std::atomic<bool> closed_flag{false};
+
+    std::mutex team_call_mu;
+    alignas(64) std::atomic<std::uint64_t> team_epoch{0};
+    TeamFn team_fn          = nullptr;
+    void* team_arg          = nullptr;
+    std::atomic<std::uint32_t> team_size{0U};
+    alignas(64) std::atomic<std::uint32_t> team_done{0};
+    alignas(64) std::atomic<std::uint32_t> sleeping{0};
+
     std::vector<std::thread> workers;
 };
 
@@ -129,6 +229,10 @@ void TaskPool::enqueue(Task task, WaitCheck check) {
         else
             impl_->space.wait(lock, ready);
     }
+}
+
+void TaskPool::run_team(std::uint32_t workers, TeamFn fn, void* arg) noexcept {
+    impl_->run_team(workers, fn, arg);
 }
 
 TaskPool::Snapshot TaskPool::snapshot() const {

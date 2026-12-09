@@ -1,0 +1,293 @@
+#include "moe_test_helpers.cuh"
+#include "ninfer/core/task_pool.h"
+#include "ninfer/ops/moe/moe.h"
+
+#include <doctest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+using namespace ninfer;
+using namespace ninfer::ops;
+using namespace ninfer::ops::common;
+using namespace ninfer::test::moe_util;
+
+namespace {
+
+void run_int_gpu_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32_t E,
+                      std::int32_t K, std::int32_t T, QType gu_q, QType dn_q,
+                      MoeActivationSpec act, ExpertSubsetKind subset_kind, MoeEpilogue epilogue,
+                      DType out_dtype, bool with_shared, bool with_indexed_absent, bool test_graph,
+                      bool check_cpu_match, std::uint64_t seed) {
+    const std::int32_t phys_e = with_indexed_absent ? (E - 2) : E;
+    auto gu_bank = DeviceSyntheticBank::create(ctx, gu_q, QuantLayout::RowSplit, phys_e, 2 * I, H,
+                                               seed + 1, 0.25F);
+    auto dn_bank = DeviceSyntheticBank::create(ctx, dn_q, QuantLayout::RowSplit, phys_e, H, I,
+                                               seed + 2, 0.25F);
+
+    std::vector<std::uint32_t> h_perm(E);
+    for (std::int32_t e = 0; e < E; ++e) {
+        h_perm[e] = with_indexed_absent
+                        ? ((e < phys_e) ? static_cast<std::uint32_t>(phys_e - 1 - e) : UINT32_MAX)
+                        : static_cast<std::uint32_t>(e);
+    }
+    DeviceBuffer d_perm;
+    if (with_indexed_absent) {
+        d_perm = DeviceBuffer(ctx.device_id(), h_perm.size() * 4);
+        CUDA_CHECK(cudaMemcpy(d_perm.data(), h_perm.data(), d_perm.size(), cudaMemcpyHostToDevice));
+        gu_bank.dev_matrix_view.expert_indices =
+            reinterpret_cast<const std::uint32_t*>(d_perm.data());
+        dn_bank.dev_matrix_view.expert_indices =
+            reinterpret_cast<const std::uint32_t*>(d_perm.data());
+    }
+
+    DeviceSyntheticBank sh_gu, sh_dn;
+    if (with_shared) {
+        sh_gu = DeviceSyntheticBank::create(ctx, gu_q, QuantLayout::RowSplit, 1, 2 * I, H, seed + 10, 0.2F);
+        sh_dn = DeviceSyntheticBank::create(ctx, dn_q, QuantLayout::RowSplit, 1, H, I, seed + 11, 0.2F);
+    }
+
+    std::uint64_t seq = 0;
+    std::vector<std::uint16_t> h_x(static_cast<std::size_t>(T) * H);
+    for (auto& v : h_x) {
+        v = float_to_bf16_bits_rn(test_util::uniform_f32(seq++, seed + 3, -0.7F, 0.7F));
+    }
+
+    std::vector<std::int32_t> h_ids(static_cast<std::size_t>(T) * K);
+    std::vector<float> h_wts(static_cast<std::size_t>(T) * K);
+    for (std::int32_t t = 0; t < T; ++t) {
+        float sum = 0.0F;
+        for (std::int32_t j = 0; j < K; ++j) {
+            h_ids[t * K + j] = (t * 5 + j * 3) % E;
+            h_wts[t * K + j] = 0.2F + 0.1F * static_cast<float>(j % 4);
+            sum += h_wts[t * K + j];
+        }
+        for (std::int32_t j = 0; j < K; ++j) { h_wts[t * K + j] /= sum; }
+    }
+
+    std::vector<std::uint32_t> h_mask(E, 0U);
+    if (subset_kind == ExpertSubsetKind::BucketMask32) {
+        for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 2 == 0) ? 0x0000FFFFU : 0xFFFF0000U; }
+    } else {
+        for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 3 == 0) ? 1U : 0U; }
+    }
+    std::vector<float> h_sh_coeff(T, 0.8F);
+
+    DeviceBuffer d_x(ctx.device_id(), h_x.size() * 2);
+    DeviceBuffer d_ids(ctx.device_id(), h_ids.size() * 4);
+    DeviceBuffer d_wts(ctx.device_id(), h_wts.size() * 4);
+    DeviceBuffer d_mask(ctx.device_id(), h_mask.size() * 4);
+    DeviceBuffer d_hits(ctx.device_id(), static_cast<std::size_t>(E) * 4);
+    DeviceBuffer d_shc(ctx.device_id(), h_sh_coeff.size() * 4);
+    DeviceBuffer d_out(ctx.device_id(), static_cast<std::size_t>(T) * H * dtype_size(out_dtype));
+
+    CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ids.data(), h_ids.data(), d_ids.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_wts.data(), h_wts.data(), d_wts.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_mask.data(), h_mask.data(), d_mask.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_hits.data(), 0, d_hits.size()));
+    CUDA_CHECK(cudaMemcpy(d_shc.data(), h_sh_coeff.data(), d_shc.size(), cudaMemcpyHostToDevice));
+
+    std::vector<double> h_res_f64(static_cast<std::size_t>(T) * H, 0.0);
+    std::vector<std::uint16_t> h_res_bf16(h_res_f64.size(), 0);
+    std::vector<float> h_res_fp32(h_res_f64.size(), 0.0F);
+    if (epilogue == MoeEpilogue::AddResidual) {
+        if (out_dtype == DType::BF16) {
+            for (std::size_t i = 0; i < h_res_bf16.size(); ++i) {
+                h_res_bf16[i] = float_to_bf16_bits_rn(test_util::uniform_f32(seq++, seed + 99, -0.4F, 0.4F));
+                h_res_f64[i]  = static_cast<double>(bf16_bits_to_float(h_res_bf16[i]));
+            }
+            CUDA_CHECK(cudaMemcpy(d_out.data(), h_res_bf16.data(), d_out.size(), cudaMemcpyHostToDevice));
+        } else {
+            for (std::size_t i = 0; i < h_res_fp32.size(); ++i) {
+                h_res_fp32[i] = test_util::uniform_f32(seq++, seed + 99, -0.4F, 0.4F);
+                h_res_f64[i]  = static_cast<double>(h_res_fp32[i]);
+            }
+            CUDA_CHECK(cudaMemcpy(d_out.data(), h_res_fp32.data(), d_out.size(), cudaMemcpyHostToDevice));
+        }
+    }
+
+    RoutedMoeSpec spec{};
+    spec.experts            = E;
+    spec.top_k              = K;
+    spec.ffn.hidden         = H;
+    spec.ffn.intermediate   = I;
+    spec.ffn.gate_up_qtype  = gu_q;
+    spec.ffn.down_qtype     = dn_q;
+    spec.ffn.gate_up_layout = QuantLayout::RowSplit;
+    spec.ffn.down_layout    = QuantLayout::RowSplit;
+    spec.ffn.activation     = act;
+
+    SharedExpertSpec sh_spec{};
+    SharedExpertTerm sh_term{};
+    if (with_shared) {
+        sh_spec.kind            = SharedExpertKind::Scaled;
+        sh_spec.ffn             = spec.ffn;
+        sh_term.kind            = SharedExpertKind::Scaled;
+        sh_term.weights.gate_up = sh_gu.dev_single_weight;
+        sh_term.weights.down    = sh_dn.dev_single_weight;
+        sh_term.coefficients    = make_dev_tensor(d_shc, DType::FP32, {T});
+    }
+
+    ExpertBankDeviceView bank{};
+    bank.gate_up     = gu_bank.dev_matrix_view;
+    bank.down        = dn_bank.dev_matrix_view;
+    bank.count       = static_cast<std::uint32_t>(E);
+    bank.memory_kind = MemoryKind::Device;
+    bank.device_id   = ctx.device_id();
+
+    MoeExpertsView experts{};
+    experts.bank = bank;
+
+    Tensor t_x   = make_dev_tensor(d_x, DType::BF16, {H, T});
+    Tensor t_out = make_dev_tensor(d_out, out_dtype, {H, T});
+    ExpertRoutes routes{make_dev_tensor(d_ids, DType::I32, {K, T}),
+                        make_dev_tensor(d_wts, DType::FP32, {K, T})};
+    ExpertSubset subset{subset_kind,
+                        (subset_kind == ExpertSubsetKind::MaskOnes ||
+                         subset_kind == ExpertSubsetKind::MaskZeros ||
+                         subset_kind == ExpertSubsetKind::BucketMask32)
+                            ? make_dev_tensor(d_mask, DType::U32, {E})
+                            : Tensor{}};
+
+    MoeExecOptions opts{};
+    opts.hit_counter = MoeHitCounter{reinterpret_cast<std::uint32_t*>(d_hits.data()), nullptr, 0U};
+
+    const std::size_t ws_bytes =
+        routed_moe_workspace_capacity_bytes(spec, sh_spec, subset_kind, out_dtype, epilogue, 1, T);
+    DeviceBuffer d_ws(ctx.device_id(), std::max<std::size_t>(ws_bytes, 256));
+    WorkspaceArena ws(d_ws.span());
+    auto exec = ctx.compute_view();
+
+    if (test_graph) {
+        cudaGraph_t graph     = nullptr;
+        cudaGraphExec_t gexec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeRelaxed));
+        routed_moe(t_x, spec, experts, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
+        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphLaunch(gexec, exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaGraphExecDestroy(gexec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    } else {
+        routed_moe(t_x, spec, experts, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    }
+
+    HostMoeBankRef hbank{&gu_bank.host.parent, &dn_bank.host.parent,
+                         with_indexed_absent ? h_perm.data() : nullptr, static_cast<std::uint32_t>(E)};
+    HostSharedExpertRef hsh{with_shared ? SharedExpertKind::Scaled : SharedExpertKind::None,
+                            with_shared ? &sh_gu.host.parent : nullptr,
+                            with_shared ? &sh_dn.host.parent : nullptr,
+                            with_shared ? h_sh_coeff.data() : nullptr, act};
+
+    std::vector<double> ref_out;
+    std::vector<std::uint32_t> ref_hits;
+    reference_routed_moe_f64(h_x.data(), T, spec, hbank, h_ids.data(), h_wts.data(), subset_kind,
+                             h_mask.data(), hsh, epilogue,
+                             epilogue == MoeEpilogue::AddResidual ? h_res_f64.data() : nullptr,
+                             nullptr, 1, static_cast<std::uint32_t>(T), 0U, ref_out, &ref_hits);
+
+    CompareMetrics m{};
+    std::vector<std::uint16_t> gpu_bf16;
+    if (out_dtype == DType::BF16) {
+        gpu_bf16.resize(ref_out.size());
+        CUDA_CHECK(cudaMemcpy(gpu_bf16.data(), d_out.data(), d_out.size(), cudaMemcpyDeviceToHost));
+        m = compare_f64_vs_bf16(ref_out, gpu_bf16);
+    } else {
+        std::vector<float> got(ref_out.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), d_out.size(), cudaMemcpyDeviceToHost));
+        m = compare_f64_vs_fp32(ref_out, got);
+    }
+
+    CHECK(m.nonfinite == 0);
+    INFO("seed=" << seed << " T=" << T << " I=" << I << " gu=" << int(gu_q) << " dn=" << int(dn_q) << " cos=" << m.cosine << " rel_l2=" << m.rel_l2);
+    CHECK(m.cosine > 0.999);
+    CHECK(m.rel_l2 < 2.5e-2);
+
+    if (subset_kind != ExpertSubsetKind::None) {
+        std::vector<std::uint32_t> got_hits(E);
+        CUDA_CHECK(cudaMemcpy(got_hits.data(), d_hits.data(), d_hits.size(), cudaMemcpyDeviceToHost));
+        int hdiff = 0;
+        for (std::int32_t e = 0; e < E; ++e) {
+            if (got_hits[e] != ref_hits[e]) { ++hdiff; }
+        }
+        CHECK(hdiff == 0);
+    }
+
+    // Optional GPU vs CPU offload direct cross-check!
+    if (check_cpu_match && !with_shared && !with_indexed_absent && out_dtype == DType::BF16) {
+        const std::size_t cws_cap = cpu_routed_moe_workspace_capacity_bytes(spec, subset_kind, 1, T);
+        std::vector<std::byte> cws_buf(std::max<std::size_t>(cws_cap, 256));
+        WorkspaceArena cws(MemorySpan{cws_buf.data(), cws_buf.size(), MemoryKind::Cpu, -1});
+        std::vector<float> cpu_out(ref_out.size(), 0.0F);
+        Tensor cx(MemorySpan{reinterpret_cast<std::byte*>(h_x.data()), h_x.size() * 2, MemoryKind::Cpu, -1},
+                  DType::BF16, {H, T});
+        Tensor co(MemorySpan{reinterpret_cast<std::byte*>(cpu_out.data()), cpu_out.size() * 4, MemoryKind::Cpu, -1},
+                  DType::FP32, {H, T});
+        ExpertRoutes cr{
+            Tensor(MemorySpan{reinterpret_cast<std::byte*>(h_ids.data()), h_ids.size() * 4, MemoryKind::Cpu, -1},
+                   DType::I32, {K, T}),
+            Tensor(MemorySpan{reinterpret_cast<std::byte*>(h_wts.data()), h_wts.size() * 4, MemoryKind::Cpu, -1},
+                   DType::FP32, {K, T}),
+        };
+        ExpertSubset cs{
+            subset_kind,
+            (subset_kind == ExpertSubsetKind::MaskOnes || subset_kind == ExpertSubsetKind::MaskZeros ||
+             subset_kind == ExpertSubsetKind::BucketMask32)
+                ? Tensor(MemorySpan{reinterpret_cast<std::byte*>(h_mask.data()), h_mask.size() * 4, MemoryKind::Cpu, -1},
+                         DType::U32, {E})
+                : Tensor{},
+        };
+        TaskPoolOptions tp_opts{};
+        tp_opts.threads        = 4;
+        tp_opts.queue_capacity = 64;
+        TaskPool pool(tp_opts);
+        cpu_routed_moe(cx, spec, CpuMoeExpertsView{gu_bank.host_bank_view(), dn_bank.host_bank_view()},
+                       cr, cs, co, cws, CpuExecutionView{&pool, 4});
+        pool.shutdown();
+
+        std::vector<double> cpu_f64(cpu_out.size());
+        for (std::size_t i = 0; i < cpu_out.size(); ++i) {
+            cpu_f64[i] = static_cast<double>(cpu_out[i]) +
+                         (epilogue == MoeEpilogue::AddResidual ? h_res_f64[i] : 0.0);
+        }
+        const auto cross = compare_f64_vs_bf16(cpu_f64, gpu_bf16);
+        CHECK(cross.nonfinite == 0);
+        CHECK(cross.cosine > 0.999);
+        CHECK(cross.rel_l2 < 2.5e-2);
+    }
+}
+
+} // namespace
+
+TEST_CASE("GPU Groupwise-Int (Q4/Q5/Q6/Q8 & Mixed) MoE and GPU-vs-CPU Offload cross-check") {
+    DeviceContext ctx(0);
+
+    // 1. Q4 + Q4: Decode T=1 + Grouped T=20 + Atomic T=72 + Shared + Graph
+    run_int_gpu_case(ctx, 256, 128, 8, 2, 1, QType::Q4_G64_FP16, QType::Q4_G64_FP16,
+                     {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All, MoeEpilogue::Write,
+                     DType::BF16, true, false, false, false, 101);
+    run_int_gpu_case(ctx, 256, 128, 8, 2, 4, QType::Q4_G64_FP16, QType::Q5_G64_FP16,
+                     {MoeActivationKind::SwiGlu}, ExpertSubsetKind::MaskOnes,
+                     MoeEpilogue::AddResidual, DType::BF16, false, false, true, true, 102);
+    run_int_gpu_case(ctx, 256, 320, 8, 2, 20, QType::Q4_G64_FP16, QType::Q6_G64_FP16,
+                     {MoeActivationKind::ClampedSwiGlu, 7.0F}, ExpertSubsetKind::All,
+                     MoeEpilogue::Write, DType::BF16, true, false, false, false, 103);
+    run_int_gpu_case(ctx, 256, 320, 8, 2, 4, QType::Q4_G64_FP16, QType::Q6_G64_FP16,
+                     {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All,
+                     MoeEpilogue::Write, DType::BF16, false, false, false, true, 1031);
+    run_int_gpu_case(ctx, 256, 128, 8, 2, 72, QType::Q5_G64_FP16, QType::Q5_G64_FP16,
+                     {MoeActivationKind::SoftcappedSwiGlu, 0.0F, 15.0F, 15.0F},
+                     ExpertSubsetKind::BucketMask32, MoeEpilogue::AddResidual, DType::FP32, false,
+                     true, false, false, 104);
+    run_int_gpu_case(ctx, 256, 128, 8, 2, 20, QType::Q6_G64_FP16, QType::Q8_G32_FP16,
+                     {MoeActivationKind::GeGlu}, ExpertSubsetKind::MaskZeros, MoeEpilogue::Write,
+                     DType::BF16, false, false, false, true, 105);
+    run_int_gpu_case(ctx, 256, 128, 8, 2, 4, QType::Q8_G32_FP16, QType::Q8_G32_FP16,
+                     {MoeActivationKind::Relu2}, ExpertSubsetKind::All, MoeEpilogue::Write,
+                     DType::BF16, true, false, false, false, 106);
+}

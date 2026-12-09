@@ -3,6 +3,7 @@ include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/base/sources.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/sources.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/sources.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/sources.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/sources.cmake")
 
 ninfer_add_ops_domain(
   NAME base
@@ -23,6 +24,12 @@ ninfer_add_ops_domain(
   NON_RDC_SOURCES ${NINFER_SM12X_LINEAR_ATTENTION_NON_RDC_SOURCES}
   HOST_SOURCES linear_attention/entry.cpp)
 
+ninfer_add_ops_domain(
+  NAME moe
+  NON_RDC_SOURCES ${NINFER_SM12X_MOE_NON_RDC_SOURCES}
+  HOST_SOURCES moe/entry.cpp)
+target_link_libraries(ninfer_ops_moe PUBLIC ninfer_ops_moe_cpu)
+
 ninfer_finalize_ops_target(
-  DOMAINS ninfer_ops_base ninfer_ops_linear ninfer_ops_attention ninfer_ops_linear_attention
+  DOMAINS ninfer_ops_base ninfer_ops_linear ninfer_ops_attention ninfer_ops_linear_attention ninfer_ops_moe
   WEIGHT_PREPARER_SOURCE weight_preparer.cpp)

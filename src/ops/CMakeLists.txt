@@ -4,7 +4,9 @@ add_library(ninfer_ops_common STATIC
   common/base/operands.cpp
   common/attention/operands.cpp
   common/linear_attention/operands.cpp
-  common/linear_attention/replay_layout.cpp)
+  common/linear_attention/replay_layout.cpp
+  common/moe/operands.cpp
+  common/moe/planner.cpp)
 target_include_directories(ninfer_ops_common
   PUBLIC "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(ninfer_ops_common
@@ -16,10 +18,33 @@ add_library(ninfer_ops_test_support STATIC
   common/testing/linear/reference.cpp
   common/testing/base/reference.cpp
   common/testing/attention/reference.cpp
-  common/testing/linear_attention/reference.cpp)
+  common/testing/linear_attention/reference.cpp
+  common/testing/moe/reference.cpp)
 target_link_libraries(ninfer_ops_test_support
   PUBLIC ninfer_ops_common)
 ninfer_apply_warnings(ninfer_ops_test_support)
+
+
+# Pure-CPU MoE Offload engine (runtime AVX2/AVX512 dispatch on x86-64, portable fallback on ARM64).
+add_library(ninfer_ops_moe_cpu STATIC
+  cpu/moe/dispatch.cpp
+  cpu/moe/scalar_kernels.cpp
+  cpu/moe/avx2_kernels.cpp
+  cpu/moe/avx512_kernels.cpp
+  cpu/moe/avx512_bf16_kernels.cpp)
+target_include_directories(ninfer_ops_moe_cpu
+  PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(ninfer_ops_moe_cpu
+  PUBLIC ninfer_ops_common ninfer_base)
+ninfer_apply_warnings(ninfer_ops_moe_cpu)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  set_source_files_properties(cpu/moe/avx2_kernels.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(cpu/moe/avx512_kernels.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mf16c")
+  set_source_files_properties(cpu/moe/avx512_bf16_kernels.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512bf16;-mf16c")
+endif()
 
 if(NINFER_HAS_GPU)
   set(NINFER_OPS_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}")

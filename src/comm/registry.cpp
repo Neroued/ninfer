@@ -134,7 +134,11 @@ struct MoeBackendRegistry::Impl {
     std::vector<std::shared_ptr<MoeBackendPlugin>> plugins;
 };
 
-MoeBackendRegistry::MoeBackendRegistry() : impl_(std::make_unique<Impl>()) {}
+MoeBackendRegistry::MoeBackendRegistry() : impl_(std::make_unique<Impl>()) {
+#if NINFER_HAS_GPU
+    register_plugin(make_local_resident_moe_plugin());
+#endif
+}
 MoeBackendRegistry::~MoeBackendRegistry() = default;
 
 MoeBackendRegistry& MoeBackendRegistry::instance() {

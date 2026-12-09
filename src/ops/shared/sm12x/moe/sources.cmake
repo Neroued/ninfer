@@ -1,0 +1,16 @@
+set(NINFER_SM12X_MOE_NON_RDC_SOURCES
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/core/grouping.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/core/epilogue.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/routing/router_kernels.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/routing/token_packet.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/bf16/bf16_moe.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/nvfp4/nvfp4_quant.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/nvfp4/nvfp4_decode.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/nvfp4/nvfp4_grouped_mma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/nvfp4/nvfp4_tma_mma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/fp8/fp8_decode.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/fp8/fp8_grouped_mma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/fp8/fp8_tma_mma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/groupwise_int/int_decode.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/groupwise_int/int_grouped.cu"
+)

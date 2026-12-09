@@ -80,3 +80,5 @@ ninfer_add_unit_test(test_linear_common SOURCES test_linear_common.cpp LIBS ninf
 ninfer_add_unit_test(test_base_common SOURCES test_base_common.cpp LIBS ninfer_ops_test_support)
 
 ninfer_add_unit_test(test_attention_common SOURCES test_attention_common.cpp LIBS ninfer_ops_test_support)
+
+ninfer_add_unit_test(test_linear_attention_common SOURCES test_linear_attention_common.cpp LIBS ninfer_ops_test_support)

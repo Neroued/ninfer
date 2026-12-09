@@ -42,7 +42,8 @@ struct ThresholdSelection {
     struct Storage {
         union {
             typename MaxSort::TempStorage maxima;
-            typename SmallSort::TempStorage small;
+            // rpcndr.h defines `small` as a macro on Windows.
+            typename SmallSort::TempStorage smallwarp;
             typename FinalSort::TempStorage final;
             Key warp_maxima[Threads / 32];
         } sort;
@@ -126,7 +127,7 @@ struct ThresholdSelection {
         const int count = storage.count;
         if (count <= 32) {
             Key keys[1]{tid < count ? (current ? storage.scratch : storage.candidates)[tid] : 0};
-            SmallSort(storage.sort.small).Sort(keys, ScoreIdOrderGreater{});
+            SmallSort(storage.sort.smallwarp).Sort(keys, ScoreIdOrderGreater{});
             if (tid < cap) output[tid] = keys[0];
         } else {
             Key keys[4];

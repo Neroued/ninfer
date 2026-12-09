@@ -12,6 +12,10 @@
 namespace ninfer::models::moe::offload {
 
 struct Plan;
+// Resolve the friendship to this namespace's LayerGraphExecutable (graph.h); the
+// same name also exists in models::moe (schedule.h) and MSVC binds the unqualified
+// friend to a different entity without this declaration.
+class LayerGraphExecutable;
 
 // A layer snapshot shared by CPU and GPU. Updates and consumers use one compute stream.
 class Partition {

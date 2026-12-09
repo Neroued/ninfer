@@ -86,14 +86,31 @@ void launch_nvfp4_a4_tma_split_linear(const Nvfp4A4Operands& p, Nvfp4A4Workspace
     constexpr int shared_bytes =
         sizeof(Nvfp4A4TmaSharedStorage<Schedule, Nvfp4IdentityRows, Nvfp4A4PartialStore>);
     (void)common::prepare_shared<shared_bytes, kernel, true>();
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned descriptor set as a by-value kernel parameter (C2719)
+    // and cannot launch through the constexpr pointer captured by this lambda (C2326).
+    Descriptors* device_descriptors = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_descriptors, sizeof(Descriptors), stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_descriptors, &descriptors, sizeof(Descriptors),
+                               cudaMemcpyHostToDevice, stream));
+#endif
     const auto plane_elements = static_cast<std::int64_t>(p.rows) * p.tokens;
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const dim3 grid(p.rows / Schedule::kBlockRows,
                         common::div_up(count, Schedule::kBlockTokens), parts);
+#if defined(_MSC_VER)
+        nvfp4_a4_tma_kernel<Schedule, Nvfp4A4PartialStore, Nvfp4A4PartialOutput,
+                            Nvfp4IdentityRows, Descriptors>
+            <<<grid, Schedule::kThreads, shared_bytes, stream>>>(
+                device_descriptors, p.alpha, Nvfp4A4PartialStore{},
+                Nvfp4A4PartialOutput{workspace.partials, p.tokens}, offset + count, p.rows, p.k,
+                offset);
+#else
         kernel<<<grid, Schedule::kThreads, shared_bytes, stream>>>(
             descriptors, p.alpha, Nvfp4A4PartialStore{},
             Nvfp4A4PartialOutput{workspace.partials, p.tokens}, offset + count, p.rows, p.k,
             offset);
+#endif
         CUDA_CHECK(cudaGetLastError());
         const auto elements = static_cast<std::int64_t>(p.rows) * count;
         const auto blocks   = static_cast<unsigned>((elements + 1023) / 1024);
@@ -102,6 +119,9 @@ void launch_nvfp4_a4_tma_split_linear(const Nvfp4A4Operands& p, Nvfp4A4Workspace
                                          static_cast<std::int64_t>(offset) * p.rows, elements);
         CUDA_CHECK(cudaGetLastError());
     });
+#if defined(_MSC_VER)
+    CUDA_CHECK(cudaFreeAsync(device_descriptors, stream));
+#endif
 }
 
 } // namespace ninfer::ops::detail

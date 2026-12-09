@@ -40,6 +40,11 @@ public:
 private:
     std::filesystem::path path_;
     FileView view_;
+#ifdef _WIN32
+    // Windows HANDLE. The Linux build stores its descriptor in view_.descriptor instead;
+    // handles are pointer-sized and cannot travel through that int field.
+    void* handle_ = nullptr;
+#endif
 };
 
 struct DirectReadWindow {
@@ -53,5 +58,13 @@ struct DirectReadWindow {
 [[nodiscard]] DirectReadWindow direct_read_window(FileView file, std::uint64_t offset,
                                                   std::size_t bytes);
 void validate_direct_read(FileView file, std::uint64_t offset, std::span<std::byte> destination);
+
+#ifdef _WIN32
+// Windows direct-mode files register their HANDLE against their placeholder
+// descriptor (read_queue_win.cpp owns the table); an int cannot carry a HANDLE.
+void register_direct_file_handle(int descriptor, void* handle);
+void unregister_direct_file_handle(int descriptor);
+[[nodiscard]] void* resolve_direct_file_handle(int descriptor);
+#endif
 
 } // namespace ninfer::io

@@ -70,6 +70,16 @@
         "NINFER_BUILD_ENGINE": "OFF",
         "NINFER_BUILD_APPS": "OFF"
       }
+    },
+    {
+      "name": "windows-vcpkg",
+      "displayName": "Windows (MSVC, vcpkg-managed dependencies)",
+      "inherits": "product",
+      "binaryDir": "${sourceDir}/build-win",
+      "cacheVariables": {
+        "NINFER_TARGET": "rtx5090",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+      }
     }
   ],
   "buildPresets": [
@@ -96,6 +106,10 @@
     {
       "name": "dgx-spark-dev",
       "configurePreset": "dgx-spark-dev"
+    },
+    {
+      "name": "windows-vcpkg",
+      "configurePreset": "windows-vcpkg"
     }
   ],
   "testPresets": [

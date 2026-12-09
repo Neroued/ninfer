@@ -96,6 +96,15 @@ void launch_cluster_down(Fp8A8Operands a, EncodeDownOutput output, cudaStream_t 
     cudaLaunchAttribute attr{};
     attr.id             = cudaLaunchAttributeClusterDimension;
     attr.val.clusterDim = {Groups, 1, 1};
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows; the descriptor
+    // set stays constant for every token slice of this launch, so stage it once.
+    Fp8TmaDescriptors* device_maps = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Fp8TmaDescriptors), stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Fp8TmaDescriptors),
+                               cudaMemcpyHostToDevice, stream));
+#endif
     common::for_each_token_slice(a.tokens, S::kBlockTokens, [&](int offset, int count) {
         const auto submit = [&]<bool Full>() {
             constexpr auto kernel = fp8_a8_tma_mma_kernel<S, Full, EncodeDownOutput, EncodeDown>;
@@ -107,14 +116,25 @@ void launch_cluster_down(Fp8A8Operands a, EncodeDownOutput output, cudaStream_t 
             cfg.stream           = stream;
             cfg.attrs            = &attr;
             cfg.numAttrs         = 1;
+#if defined(_MSC_VER)
+            // cudaLaunchKernelEx deduces its CallArgs from the kernel signature, so the
+            // staged pointer replaces the by-value descriptor argument directly.
+            CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, device_maps, a, output, EncodeDown{},
+                                          Fp8IdentityRows{}, offset, count, Fp8TmaSplitKPlan{},
+                                          static_cast<float*>(nullptr)));
+#else
             CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, maps, a, output, EncodeDown{},
                                           Fp8IdentityRows{}, offset, count, Fp8TmaSplitKPlan{},
                                           static_cast<float*>(nullptr)));
+#endif
         };
         if (count % S::kBlockTokens == 0)
             submit.template operator()<true>();
         else
             submit.template operator()<false>();
     });
+#if defined(_MSC_VER)
+    CUDA_CHECK(cudaFreeAsync(device_maps, stream));
+#endif
 }
 } // namespace ninfer::ops::detail::hc::mix::fp8

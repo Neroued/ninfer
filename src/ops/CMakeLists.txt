@@ -1,5 +1,10 @@
 # Compile policy is owned here; each semantic family explicitly contributes sources.
-add_library(ninfer_ops SHARED)
+# Upstream builds a shared library; Windows keeps the static layout (no export shells).
+if(WIN32)
+  add_library(ninfer_ops STATIC)
+else()
+  add_library(ninfer_ops SHARED)
+endif()
 ninfer_internal_includes(ninfer_ops)
 ninfer_cuda_library(ninfer_ops)
 target_link_libraries(ninfer_ops PUBLIC ninfer_core PRIVATE ninfer_ops_non_rdc)

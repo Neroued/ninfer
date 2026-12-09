@@ -12,6 +12,29 @@ struct LaunchConfig {
     dim3 block;
     std::size_t dynamic_smem_bytes = 0;
     cudaStream_t stream            = nullptr;
+
+    // Callers pass grid/block extents as plain int or unsigned; aggregate
+    // initialization into dim3/unsigned members is a narrowing conversion that
+    // MSVC rejects (C2397/C2398). Mixed arithmetic overloads absorb the caller
+    // side expressions without touching call sites.
+    constexpr LaunchConfig(dim3 g, dim3 b, std::size_t smem, cudaStream_t s) noexcept
+        : grid(g), block(b), dynamic_smem_bytes(smem), stream(s) {}
+    constexpr LaunchConfig(int g, int b, std::size_t smem, cudaStream_t s) noexcept
+        : grid(static_cast<unsigned>(g)), block(static_cast<unsigned>(b)), dynamic_smem_bytes(smem),
+          stream(s) {}
+    constexpr LaunchConfig(unsigned g, unsigned b, std::size_t smem, cudaStream_t s) noexcept
+        : grid(g), block(b), dynamic_smem_bytes(smem), stream(s) {}
+    constexpr LaunchConfig(int g, unsigned b, std::size_t smem, cudaStream_t s) noexcept
+        : grid(static_cast<unsigned>(g)), block(b), dynamic_smem_bytes(smem), stream(s) {}
+    constexpr LaunchConfig(unsigned g, int b, std::size_t smem, cudaStream_t s) noexcept
+        : grid(g), block(static_cast<unsigned>(b)), dynamic_smem_bytes(smem), stream(s) {}
+    constexpr LaunchConfig(int g, dim3 b, std::size_t smem, cudaStream_t s) noexcept
+        : grid(static_cast<unsigned>(g)), block(b), dynamic_smem_bytes(smem), stream(s) {}
+    constexpr LaunchConfig(dim3 g, int b, std::size_t smem, cudaStream_t s) noexcept
+        : grid(g), block(static_cast<unsigned>(b)), dynamic_smem_bytes(smem), stream(s) {}
+    constexpr LaunchConfig()            = default;
+    constexpr LaunchConfig(const LaunchConfig&)            = default;
+    constexpr LaunchConfig& operator=(const LaunchConfig&) = default;
 };
 
 // Launches a consumer kernel as a programmatic dependent of the immediately preceding producer

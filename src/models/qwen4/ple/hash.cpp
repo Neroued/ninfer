@@ -1,10 +1,39 @@
 #include "models/qwen4/ple/hash.h"
 
+#include "core/math_util.h"
+
+#if defined(_MSC_VER)
+#include <intrin.h> // __umulh
+#endif
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
 
 namespace ninfer::models::qwen4::ple {
+namespace {
+
+// floor(2^64 / v) and the high half of a 64x64 product, computed with the u128
+// limb helpers on MSVC and native __uint128_t elsewhere.
+#if defined(_MSC_VER)
+inline std::uint64_t reciprocal_2_64_over(std::uint64_t v) {
+    // 2^64 / v: the quotient fits uint64 for v >= 1 (v == 1 short-circuits).
+    // Long division: the dividend's high limb is 1, so the quotient cannot exceed
+    // uint64; compute bit by bit is unnecessary - (2^64 - v) / v + 1 rearranges it
+    // into an exact 64-bit division because (2^64 - v) < 2^64.
+    return v <= 1 ? ~std::uint64_t{0} : (UINT64_MAX - v) / v + 1;
+}
+inline std::uint64_t high_product(std::uint64_t a, std::uint64_t b) { return __umulh(a, b); }
+#else
+inline std::uint64_t reciprocal_2_64_over(std::uint64_t v) {
+    return static_cast<std::uint64_t>((__uint128_t{1} << 64) / v);
+}
+inline std::uint64_t high_product(std::uint64_t a, std::uint64_t b) {
+    return static_cast<std::uint64_t>((__uint128_t{a} * b) >> 64);
+}
+#endif
+
+} // namespace
 
 TokenHasher::TokenHasher(const HashControls& controls) {
     std::copy(controls.multipliers.begin(), controls.multipliers.end(), multipliers_.begin());
@@ -17,7 +46,7 @@ TokenHasher::TokenHasher(const HashControls& controls) {
         const auto vocab = static_cast<std::uint64_t>(controls.vocab_sizes[h]);
         // floor(2^64 / vocab) underestimates the unsigned quotient by at most one.
         heads_[h] = {vocab,
-                     vocab == 1 ? 0 : static_cast<std::uint64_t>((__uint128_t{1} << 64) / vocab),
+                     vocab == 1 ? 0 : reciprocal_2_64_over(vocab),
                      static_cast<std::uint32_t>(controls.offsets[h])};
     }
 }
@@ -41,8 +70,7 @@ void TokenHasher::hash(std::span<const std::int32_t> ids, std::array<std::int32_
             const auto& head     = heads_[h];
             std::uint64_t index  = 0;
             if (head.vocab != 1) {
-                const auto quotient =
-                    static_cast<std::uint64_t>((__uint128_t{magnitude} * head.reciprocal) >> 64);
+                const auto quotient = high_product(magnitude, head.reciprocal);
                 index = magnitude - quotient * head.vocab;
                 if (index >= head.vocab) index -= head.vocab;
                 if (negative && index) index = head.vocab - index;

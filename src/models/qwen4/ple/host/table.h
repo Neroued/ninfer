@@ -5,6 +5,9 @@
 
 #include <cstdlib>
 #include <memory>
+#ifdef _WIN32
+#include <malloc.h> // _aligned_free
+#endif
 
 namespace ninfer::models::qwen4::ple::host {
 
@@ -38,7 +41,14 @@ private:
 
     struct Shard {
         struct Free {
-            void operator()(std::byte* ptr) const noexcept { std::free(ptr); }
+            void operator()(std::byte* ptr) const noexcept {
+#ifdef _WIN32
+                // Pairs with _aligned_malloc in table.cpp; std::free invalid on Win32.
+                ::_aligned_free(ptr);
+#else
+                std::free(ptr);
+#endif
+            }
         };
 
         std::unique_ptr<std::byte, Free> rows;

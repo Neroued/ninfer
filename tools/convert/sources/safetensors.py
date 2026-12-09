@@ -149,8 +149,16 @@ class SafetensorsSource:
         fd = self._file(info.file)
         offset = info.offset + begin * word_bytes
         raw = bytearray(count)
-        if os.preadv(fd, [raw], offset) != count:
-            raise ValueError(f"{name}: short source read")
+        if hasattr(os, "preadv"):
+            if os.preadv(fd, [raw], offset) != count:
+                raise ValueError(f"{name}: short source read")
+        else:
+            # Windows has no os.preadv/pread; a private handle per read keeps
+            # concurrent readers independent of the shared fd's file position.
+            with open(info.file, "rb", buffering=0) as handle:
+                handle.seek(offset)
+                if handle.readinto(raw) != count:
+                    raise ValueError(f"{name}: short source read")
         self.bytes_read += count
         discard_cached_pages(fd, offset, count)
         return torch.frombuffer(raw, dtype=dtype)

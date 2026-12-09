@@ -44,6 +44,10 @@ if(WIN32)
   add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>)
   add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+  # The heavily templated engine and model translation units exceed the default
+  # number of COFF object-file sections on MSVC (C1128).
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
+  add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
 endif()
 
 if(CMAKE_GENERATOR MATCHES "Ninja")

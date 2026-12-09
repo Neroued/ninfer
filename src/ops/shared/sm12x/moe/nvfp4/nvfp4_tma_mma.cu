@@ -39,19 +39,6 @@ __device__ __forceinline__ int tma_swizzle_64b(int row, int byte_col) noexcept {
     return row * kCodeBytes + (byte_col ^ (((row >> 1) & 3) << 4));
 }
 
-__device__ __forceinline__ void red_global_add_v4(float* out, float x, float y, float z, float w) {
-    asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1, %2, %3, %4};"
-                 :
-                 : "l"(out), "f"(x), "f"(y), "f"(z), "f"(w)
-                 : "memory");
-}
-
-__device__ __forceinline__ std::uint32_t resolve_physical_slot(const ExpertMatrixDeviceView& bank,
-                                                               std::int32_t expert) {
-    if (expert < 0) { return bank.physical_count; }
-    return bank.expert_indices ? bank.expert_indices[expert] : static_cast<std::uint32_t>(expert);
-}
-
 struct Nvfp4ProductGroup {
     uint2 codes;
     std::uint8_t scale;
@@ -683,7 +670,7 @@ bool matrix_tma_affine(const ExpertMatrixDeviceView& mat, int k_dim) noexcept {
 
 int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                           std::int32_t preq_scale_tile_tokens, std::int32_t tokens,
-                          bool use_atomic, int sm_count) noexcept {
+                          bool use_atomic, bool enable_swizzled_tma) noexcept {
     if (!use_atomic || preq_scale_tile_tokens != 0) { return 0; }
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
@@ -695,11 +682,9 @@ int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView&
     const std::int64_t avg_load =
         (static_cast<std::int64_t>(tokens) * spec.top_k) / std::max<std::int32_t>(1, spec.experts);
     if (any_csf) { return (avg_load >= 24) ? 128 : 0; }
-    // On high-SM GPUs (e.g., 170-SM SM120a), 64/128-col pure TMA saturates GDDR7 BW.
-    // On small-SM GPUs (<= 64 SMs, e.g. 48-SM GB10), KStep=256 grouped_mma achieves
-    // 2-3 CTAs/SM with L2 evict_first, float4 atomics, and zero extra gather pass.
-    if (sm_count > 64 && avg_load >= 48) { return 128; }
-    if (sm_count > 64 && avg_load >= 2) { return 64; }
+    if (!enable_swizzled_tma) { return 0; }
+    if (avg_load >= 48) { return 128; }
+    if (avg_load >= 2) { return 64; }
     return 0;
 }
 

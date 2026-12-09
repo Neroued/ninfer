@@ -360,4 +360,28 @@ TEST_CASE("GPU fused_moe, MoeTokenPacket end-to-end, and LocalResidentMoeBackend
     CHECK(mp.nonfinite == 0);
     CHECK(mp.rel_l2 < 1.5e-2);
     CHECK(mp.cosine > 0.9998);
+
+    // 4. P0 regression: fused_moe(subset=None) with has_shared_gate=true + Scaled shared using EXACT workspace!
+    {
+        const std::size_t exact_none_ws = fused_moe_workspace_capacity_bytes(
+            fspec, ExpertSubsetKind::None, DType::BF16, MoeEpilogue::Write, 1, T);
+        DeviceBuffer d_ws_none(ctx.device_id(), exact_none_ws);
+        WorkspaceArena none_arena(d_ws_none.span());
+        FusedMoeWeights fw{};
+        fw.routing = *din.routing_weights;
+        fw.routed  = {bank, {}};
+        fw.shared  = *din.shared_weights;
+        fused_moe(t_x, fspec, fw, ExpertSubset{ExpertSubsetKind::None, {}}, MoeEpilogue::Write,
+                  t_out, none_arena, exec);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), H * T * 2, cudaMemcpyDeviceToHost));
+        std::vector<double> ref_none;
+        reference_routed_moe_f64(h_x.data(), T, fspec.routed, hbank, ref_ids.data(), ref_wts.data(),
+                                 ExpertSubsetKind::None, nullptr, hsh, MoeEpilogue::Write, nullptr,
+                                 nullptr, 1, static_cast<std::uint32_t>(T), 0U, ref_none, nullptr);
+        const auto mn = compare_f64_vs_bf16(ref_none, got);
+        CHECK(mn.nonfinite == 0);
+        CHECK(mn.rel_l2 < 1.5e-2);
+        CHECK(mn.cosine > 0.9998);
+    }
 }

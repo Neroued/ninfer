@@ -42,7 +42,8 @@ void launch_nvfp4_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
                                 MoeHitCounter hit_counter, const __nv_bfloat16* shared_out,
                                 const float* shared_coeff, const void* residual, void* out,
                                 DType out_dtype, MoeEpilogue epilogue, float* mid_fp32,
-                                int sm_count, cudaStream_t stream);
+                                bool enable_decode_pdl, bool compact_sm_schedule,
+                                cudaStream_t stream);
 
 // Medium / Large-M Persistent Grouped NVFP4 MMA (m16n8k64.mxf4nvf4).
 // Consumes either BF16 x (quantizing inline) OR pre-quantized (preq_codes, preq_scales, preq_scale_stride).
@@ -56,13 +57,14 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                               const __nv_bfloat16* shared_out, const float* shared_coeff,
                               const void* residual, void* out, DType out_dtype,
                               MoeEpilogue epilogue, const Nvfp4MoeScratch& scratch, int sm_count,
-                              std::size_t l2_bytes, int queued_ctas_per_sm, int tile_n,
+                              std::size_t l2_bytes, int grouped_waves_per_sm,
+                              bool enable_swizzled_tma, bool compact_sm_schedule, int tile_n,
                               bool use_atomic, cudaStream_t stream);
 
 // Warp-specialized SM120 TMA NVFP4 / NVFP4_MUL Grouped MMA (GateUp + Down, Swizzled & Csf32).
 int select_nvfp4_tma_cols(const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                           std::int32_t preq_scale_tile_tokens, std::int32_t tokens,
-                          bool use_atomic, int sm_count) noexcept;
+                          bool use_atomic, bool enable_swizzled_tma) noexcept;
 
 void launch_nvfp4_tma_grouped_pair(const std::uint8_t* in_codes, const std::uint8_t* in_scales,
                                    std::int32_t in_scale_stride, float in_quant_div,
@@ -76,7 +78,7 @@ void launch_nvfp4_shared_expert(const __nv_bfloat16* x, std::int32_t tokens,
                                 const MoeFfnSpec& spec, const SharedExpertWeights& weights,
                                 DeviceValidity validity, float* mid_fp32, std::uint8_t* in_codes,
                                 std::uint8_t* in_scales, std::uint8_t* mid_codes,
-                                std::uint8_t* mid_scales, __nv_bfloat16* out_bf16, int sm_count,
+                                std::uint8_t* mid_scales, __nv_bfloat16* out_bf16,
                                 int small_t_limit, cudaStream_t stream);
 
 void launch_nvfp4_shared_decode_internal(const __nv_bfloat16* x, std::int32_t tokens,

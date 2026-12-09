@@ -28,18 +28,6 @@ struct IntMmaTraits {
 
 constexpr int kMaxPreloadScaleGroups = 64;
 
-__device__ __forceinline__ void red_global_add_f32(float* ptr, float val) {
-    asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" : : "l"(ptr), "f"(val) : "memory");
-}
-
-__device__ __forceinline__ void red_global_add_v4(float* ptr, float v0, float v1, float v2,
-                                                  float v3) {
-    asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1,%2,%3,%4};"
-                 :
-                 : "l"(ptr), "f"(v0), "f"(v1), "f"(v2), "f"(v3)
-                 : "memory");
-}
-
 template <QType Q, int Stages, int BK = 64>
 struct HighPlaneSmem {
     static constexpr int kBytes = IntMmaTraits<Q, BK>::kHighBytesBK > 0
@@ -1614,8 +1602,8 @@ void launch_int_grouped_mma(const __nv_bfloat16* x, std::int32_t tokens, const R
                             DeviceValidity validity, MoeHitCounter hit_counter,
                             const __nv_bfloat16* shared_out, const float* shared_coeff,
                             const void* residual, void* out, DType out_dtype, MoeEpilogue epilogue,
-                            const IntMoeScratch& scratch, int sm_count, std::size_t l2_bytes,
-                            int queued_ctas_per_sm, int tile_n, bool use_atomic,
+                            const IntMoeScratch& scratch, int sm_count, int grouped_waves_per_sm,
+                            bool compact_sm_schedule, int tile_n, bool use_atomic,
                             cudaStream_t stream) {
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
@@ -1629,14 +1617,13 @@ void launch_int_grouped_mma(const __nv_bfloat16* x, std::int32_t tokens, const R
                         hit_counter, scratch.grp, stream);
 
     const int max_jobs    = (tokens * K) / tn + spec.experts;
-    const int block_cap   = sm_count * std::max(queued_ctas_per_sm, 32);
+    const int block_cap   = sm_count * std::max(grouped_waves_per_sm, 1);
     const int gate_blocks = std::max(1, std::min(max_jobs * ((I + 31) / 32), block_cap));
     const int down_blocks = std::max(1, std::min(max_jobs * ((H + 63) / 64), block_cap));
 
-    (void)l2_bytes;
     const std::size_t gu_sr = scale_sr_bytes(spec.ffn.gate_up_qtype, H);
     const std::size_t dn_sr = scale_sr_bytes(spec.ffn.down_qtype, I);
-    const bool small_sm     = (sm_count <= 64);
+    const bool small_sm     = compact_sm_schedule;
     const bool gu_bk128 =
         (spec.ffn.gate_up_qtype != QType::Q8_G32_FP16) && ((H % 128) == 0) && small_sm;
     const bool dn_bk128 =

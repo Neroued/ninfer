@@ -7,6 +7,7 @@
 #include "ops/shared/cuda/primitives/quant/fp8.cuh"
 #include "ops/shared/cuda/primitives/reduce.cuh"
 #include "ops/shared/sm12x/moe/core/activation.cuh"
+#include "ops/shared/sm12x/moe/core/epilogue.cuh"
 #include "ops/shared/sm12x/moe/core/expert_access.cuh"
 
 namespace ninfer::ops::sm12x::moe {
@@ -29,17 +30,6 @@ __device__ __forceinline__ float dot16_fp8_f32_arr(uint4 c, const float (&xv)[16
     s += dot4_fp8_f32(c.z, xv[8], xv[9], xv[10], xv[11]);
     s += dot4_fp8_f32(c.w, xv[12], xv[13], xv[14], xv[15]);
     return s;
-}
-
-__device__ __forceinline__ void load_f32x16(const float* src, float (&xv)[16]) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float4 v = common::load_vec<float4>(src + i * 4);
-        xv[i * 4 + 0]  = v.x;
-        xv[i * 4 + 1]  = v.y;
-        xv[i * 4 + 2]  = v.z;
-        xv[i * 4 + 3]  = v.w;
-    }
 }
 
 template <Fp8ScaleMode Mode>
@@ -159,30 +149,6 @@ __device__ __forceinline__ void dot_two_rows_bf16_smem(const std::byte* codes,
     }
     out0 = a0;
     out1 = a1;
-}
-
-__device__ __forceinline__ void store_epilogue_elem(std::int64_t idx, float val,
-                                                    const __nv_bfloat16* shared_out,
-                                                    const float* shared_coeff, std::int32_t t,
-                                                    const void* residual, void* out,
-                                                    DType out_dtype, MoeEpilogue epilogue) {
-    if (shared_out) {
-        const float sh = __bfloat162float(shared_out[idx]);
-        val += shared_coeff ? (sh * shared_coeff[t]) : sh;
-    }
-    if (epilogue == MoeEpilogue::AddResidual) {
-        const void* rptr = residual ? residual : out;
-        if (out_dtype == DType::BF16) {
-            val += __bfloat162float(static_cast<const __nv_bfloat16*>(rptr)[idx]);
-        } else {
-            val += static_cast<const float*>(rptr)[idx];
-        }
-    }
-    if (out_dtype == DType::BF16) {
-        static_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16_rn(val);
-    } else {
-        static_cast<float*>(out)[idx] = val;
-    }
 }
 
 template <Fp8ScaleMode Mode, class Act>

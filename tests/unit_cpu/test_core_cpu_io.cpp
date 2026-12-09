@@ -233,3 +233,34 @@ TEST_CASE("Memory subspans retain locality and reject out-of-bounds ranges") {
     CHECK_THROWS_AS((void)source.subspan(1, std::numeric_limits<std::size_t>::max()),
                     std::out_of_range);
 }
+
+
+TEST_CASE("TaskPool::run_team handles rapid variable worker counts without double-exec or races") {
+    TaskPoolOptions opts{};
+    opts.threads        = 8;
+    opts.queue_capacity = 16;
+    TaskPool pool(opts);
+    constexpr std::uint32_t kPattern[] = {2U, 8U, 3U, 9U, 1U, 5U, 8U, 2U, 7U, 4U, 9U, 2U};
+    for (int iter = 0; iter < 200; ++iter) {
+        const std::uint32_t req = kPattern[iter % (sizeof(kPattern) / sizeof(kPattern[0]))];
+        struct State {
+            std::atomic<std::uint32_t> mask{0U};
+            std::atomic<std::uint32_t> calls{0U};
+            std::uint32_t expected_size = 0U;
+        } st;
+        st.expected_size = req;
+        pool.run_team(
+            req,
+            [](void* raw, std::uint32_t rank, std::uint32_t team_size) noexcept {
+                auto& state = *static_cast<State*>(raw);
+                if (team_size == state.expected_size && rank < 32U) {
+                    state.mask.fetch_or(1U << rank, std::memory_order_relaxed);
+                }
+                state.calls.fetch_add(1U, std::memory_order_relaxed);
+            },
+            &st);
+        CHECK(st.calls.load(std::memory_order_acquire) == req);
+        CHECK(st.mask.load(std::memory_order_acquire) == ((1U << req) - 1U));
+    }
+    pool.shutdown();
+}

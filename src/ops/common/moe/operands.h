@@ -9,6 +9,24 @@
 
 namespace ninfer::ops::common {
 
+[[nodiscard]] inline bool is_moe_nvfp4_qtype(QType q) noexcept {
+    return q == QType::NVFP4 || q == QType::NVFP4_MUL;
+}
+
+[[nodiscard]] inline bool is_moe_fp8_non_mx_qtype(QType q) noexcept {
+    return q == QType::FP8_E4M3FN_BLOCK128X128_BF16 || q == QType::FP8_E4M3FN_BLOCK128X128_FP32 ||
+           q == QType::FP8_E4M3FN_BLOCK64X64_BF16 || q == QType::FP8_E4M3FN_ROW_BF16;
+}
+
+[[nodiscard]] inline bool is_moe_fp8_family_qtype(QType q) noexcept {
+    return is_moe_fp8_non_mx_qtype(q) || q == QType::MXFP8;
+}
+
+[[nodiscard]] inline bool is_moe_int_qtype(QType q) noexcept {
+    return q == QType::Q4_G64_FP16 || q == QType::Q5_G64_FP16 || q == QType::Q6_G64_FP16 ||
+           q == QType::Q8_G32_FP16;
+}
+
 [[nodiscard]] inline std::size_t moe_align_up(std::size_t n, std::size_t align) noexcept {
     return (n + align - 1) & ~(align - 1);
 }

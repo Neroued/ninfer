@@ -2,9 +2,6 @@
 
 #include "ninfer/core/weight.h"
 #include "ninfer/core/weight_bank.h"
-#include "ops/common/quant/nvfp4.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
 
 #include <cstdint>
 

@@ -6,6 +6,7 @@
 #include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/shared/cuda/primitives/quant/fp8.cuh"
 #include "ops/shared/sm12x/moe/core/activation.cuh"
+#include "ops/shared/sm12x/moe/core/epilogue.cuh"
 #include "ops/shared/sm12x/moe/core/expert_access.cuh"
 #include "ops/shared/sm12x/primitives/mma.cuh"
 #include "ops/shared/sm12x/primitives/pipeline.cuh"
@@ -32,28 +33,6 @@ struct alignas(128) Fp8TmaMaps {
 
 __device__ __forceinline__ int tma_swizzle_128b(int row, int col_bytes) noexcept {
     return row * kTmaKStep + (col_bytes ^ ((row & 7) << 4));
-}
-
-__device__ __forceinline__ void red_global_add_v4(float* out, float x, float y, float z, float w) {
-    asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1, %2, %3, %4};"
-                 :
-                 : "l"(out), "f"(x), "f"(y), "f"(z), "f"(w)
-                 : "memory");
-}
-
-__device__ __forceinline__ void bulk_load_global(void* dst, const void* src, int bytes,
-                                                 std::uint64_t* barrier) {
-    asm volatile(
-        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-        :
-        : "r"(common::smem_addr(dst)), "l"(src), "r"(bytes), "r"(common::smem_addr(barrier))
-        : "memory");
-}
-
-__device__ __forceinline__ std::uint32_t resolve_physical_slot(const ExpertMatrixDeviceView& bank,
-                                                               std::int32_t expert) {
-    if (expert < 0) { return bank.physical_count; }
-    return bank.expert_indices ? bank.expert_indices[expert] : static_cast<std::uint32_t>(expert);
 }
 
 // Parameterized Warp-Specialized TMA Shared Memory Layout:
@@ -230,7 +209,7 @@ void mxfp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMat
                     if (kt == 0) {
 #pragma unroll
                         for (int b = 0; b < S::kBranches; ++b) {
-                            bulk_load_global(
+                            common::bulk_load_global(
                                 bulk_w_scales + b * bulk_branch_bytes,
                                 w_scale_base +
                                     static_cast<std::int64_t>(row_begin + b * rows) * s_stride,

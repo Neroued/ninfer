@@ -103,7 +103,7 @@ using DotGateUpFn = void (*)(const CpuMoeMatrixView& mat, const float* const* x_
                              float* const* mid_cols) noexcept;
 
 using DotGateUpBf16Fn = void (*)(const CpuMoeMatrixView& mat, const std::uint16_t* const* x_bf16,
-                                 const float* const* x_f32, const bool* bf16_safe, int cols,
+                                 const float* const* x_f32, const std::uint8_t* bf16_safe, int cols,
                                  int row0, int row_end, int intermediate,
                                  const MoeActivationSpec& act, float* const* mid_cols) noexcept;
 

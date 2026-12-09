@@ -17,18 +17,6 @@
 namespace ninfer::ops::sm12x::moe {
 namespace {
 
-__device__ __forceinline__ void red_global_add_f32(float* addr, float val) {
-    asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" : : "l"(addr), "f"(val) : "memory");
-}
-
-__device__ __forceinline__ void red_global_add_v4(float* addr, float v0, float v1, float v2,
-                                                  float v3) {
-    asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1,%2,%3,%4};"
-                 :
-                 : "l"(addr), "f"(v0), "f"(v1), "f"(v2), "f"(v3)
-                 : "memory");
-}
-
 template <int KStep>
 __device__ __forceinline__ int swizzle_k(int row, int byte_col) {
     // 64B row stride (KStep=128) already toggles the high bank bit across adjacent rows;
@@ -766,7 +754,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                               const __nv_bfloat16* shared_out, const float* shared_coeff,
                               const void* residual, void* out, DType out_dtype,
                               MoeEpilogue epilogue, const Nvfp4MoeScratch& scratch, int sm_count,
-                              std::size_t l2_bytes, int queued_ctas_per_sm, int tile_n,
+                              std::size_t l2_bytes, int grouped_waves_per_sm,
+                              bool enable_swizzled_tma, bool compact_sm_schedule, int tile_n,
                               bool use_atomic, cudaStream_t stream) {
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
@@ -774,7 +763,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const std::int32_t E = spec.experts;
 
     const int tma_cols = select_nvfp4_tma_cols(spec, experts.bank, preq_scale_tile_tokens,
-                                               tokens, use_atomic, sm_count);
+                                               tokens, use_atomic, enable_swizzled_tma);
     const bool use_tma = (tma_cols > 0);
     const int eff_tile_n =
         use_tma ? tma_cols
@@ -796,7 +785,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                                           : 1.0F);
 
     const bool fuse_zero_in_quant =
-        (!use_tma) && use_atomic && (sm_count <= 64) && (!in_codes || !in_scales);
+        (!use_tma) && use_atomic && compact_sm_schedule && (!in_codes || !in_scales);
     if (!in_codes || !in_scales) {
         in_scale_stride = ((H >> 4) + 7) & ~7;
         launch_nvfp4_quantize_input(x_bf16, tokens, H, in_quant_div, validity, scratch.in_codes,
@@ -817,7 +806,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                                       mid_scale_stride, tokens, spec, experts, scratch,
                                       tma_cols, sm_count, l2_bytes, stream);
     } else {
-        const bool small_sm   = (sm_count <= 64);
+        const bool small_sm   = compact_sm_schedule;
         const std::int64_t avg_load =
             (static_cast<std::int64_t>(tokens) * K) / std::max<std::int32_t>(1, E);
         const int max_jobs    = (tokens * K) / eff_tile_n + E;
@@ -836,7 +825,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
             }
         }
 
-        int gu_cap = std::max(sm_count * std::max(queued_ctas_per_sm, 32), 64);
+        int gu_cap = std::max(sm_count * std::max(grouped_waves_per_sm, 1), 64);
         int dn_cap = gu_cap;
         if (small_sm) {
             if (eff_tile_n >= 64) {
@@ -934,7 +923,7 @@ void launch_nvfp4_shared_expert(const __nv_bfloat16* x, std::int32_t tokens,
                                 DeviceValidity validity, float* mid_fp32, std::uint8_t* in_codes,
                                 std::uint8_t* in_scales, std::uint8_t* mid_codes,
                                 std::uint8_t* mid_scales, __nv_bfloat16* out_bf16,
-                                int /*sm_count*/, int small_t_limit, cudaStream_t stream) {
+                                int small_t_limit, cudaStream_t stream) {
     const std::int32_t H = spec.hidden;
     const std::int32_t I = spec.intermediate;
     const auto gu_view   = single_weight_as_expert_view(weights.gate_up);

@@ -414,4 +414,118 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
     CHECK(ma.rel_l2 < 1e-4);
     CHECK(mp.nonfinite == 0);
     CHECK(mp.rel_l2 < 1e-4);
+
+    // P0 regression: MoeTokenPacket with non-unit calibration.gate_up_scalar + SharedExpert using EXACT workspace.
+    {
+        auto cal_experts                       = experts;
+        cal_experts.calibration.gate_up_scalar = 2.5F;
+        auto d_sgu = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1,
+                                                 2 * I, H, 7711, 0.25F);
+        auto d_sdn = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1,
+                                                 H, I, 7712, 0.25F);
+        SharedExpertSpec sh_spec{};
+        sh_spec.kind             = SharedExpertKind::Unscaled;
+        sh_spec.ffn.hidden       = H;
+        sh_spec.ffn.intermediate = I;
+        sh_spec.ffn.activation   = mspec.ffn.activation;
+        SharedExpertTerm sh_term{SharedExpertKind::Unscaled,
+                                 {d_sgu.dev_single_weight, d_sdn.dev_single_weight},
+                                 Tensor{}};
+
+        const std::size_t exact_ws = routed_moe_workspace_capacity_bytes(
+            mspec, sh_spec, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, 1, T);
+        DeviceBuffer d_exact_ws(ctx.device_id(), exact_ws);
+        WorkspaceArena exact_arena(d_exact_ws.span());
+
+        DeviceBuffer d_ref_cal(ctx.device_id(), h_x.size() * 2);
+        DeviceBuffer d_pkt_cal(ctx.device_id(), h_x.size() * 2);
+        Tensor t_ref_cal = make_dev_tensor(d_ref_cal, DType::BF16, {H, T});
+        Tensor t_pkt_cal = make_dev_tensor(d_pkt_cal, DType::BF16, {H, T});
+
+        // (a) Without shared expert: MoeTokenPacket with gate_up_scalar=2.5 must match unit-packed ref bit-tightly!
+        routed_moe(tpkt, mspec, cal_experts, ExpertSubset{}, SharedExpertTerm{}, MoeEpilogue::Write,
+                   t_pkt_cal, exact_arena, exec);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        std::vector<std::uint16_t> h_pc(h_x.size());
+        CUDA_CHECK(cudaMemcpy(h_pc.data(), d_pkt_cal.data(), d_pkt_cal.size(), cudaMemcpyDeviceToHost));
+        const auto mp_cal = compare_f64_vs_bf16(ref_d, h_pc);
+        CHECK(mp_cal.nonfinite == 0);
+        CHECK(mp_cal.rel_l2 < 1e-4);
+
+        // (b) With BF16 SharedExpert + non-unit calibration + EXACT workspace (tests simultaneous BF16+A4 staging).
+        routed_moe(t_x, mspec, cal_experts, routes, ExpertSubset{}, sh_term, MoeEpilogue::Write,
+                   t_ref_cal, exact_arena, exec);
+        routed_moe(tpkt, mspec, cal_experts, ExpertSubset{}, sh_term, MoeEpilogue::Write,
+                   t_pkt_cal, exact_arena, exec);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+
+        std::vector<std::uint16_t> h_rc(h_x.size());
+        CUDA_CHECK(cudaMemcpy(h_rc.data(), d_ref_cal.data(), d_ref_cal.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_pc.data(), d_pkt_cal.data(), d_pkt_cal.size(), cudaMemcpyDeviceToHost));
+        std::vector<double> rc_d(h_rc.size());
+        for (std::size_t i = 0; i < h_rc.size(); ++i) {
+            rc_d[i] = static_cast<double>(bf16_bits_to_float(h_rc[i]));
+        }
+        const auto mcal = compare_f64_vs_bf16(rc_d, h_pc);
+        CHECK(mcal.nonfinite == 0);
+        CHECK(mcal.cosine > 0.980);
+        CHECK(mcal.rel_l2 < 0.20);
+    }
+
+    // P0 regression: ActivationPolicy::A16Only with T=40 (>32) using EXACT workspace.
+    {
+        constexpr std::int32_t T40  = 40;
+        RoutedMoeSpec a16_spec      = mspec;
+        a16_spec.ffn.gate_up_policy = ActivationPolicy::A16Only;
+        a16_spec.ffn.down_policy    = ActivationPolicy::A16Only;
+
+        const std::size_t exact_ws = routed_moe_workspace_capacity_bytes(
+            a16_spec, SharedExpertSpec{}, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, 1,
+            T40);
+        DeviceBuffer d_ws40(ctx.device_id(), exact_ws);
+        WorkspaceArena arena40(d_ws40.span());
+
+        std::uint64_t s40 = 0;
+        std::vector<std::uint16_t> hx40(static_cast<std::size_t>(H) * T40);
+        for (auto& v : hx40) {
+            v = float_to_bf16_bits_rn(test_util::uniform_f32(s40++, 7721, -0.7F, 0.7F));
+        }
+        std::vector<std::int32_t> hids40(static_cast<std::size_t>(K) * T40);
+        std::vector<float> hwts40(static_cast<std::size_t>(K) * T40);
+        for (std::int32_t t = 0; t < T40; ++t) {
+            for (std::int32_t j = 0; j < K; ++j) {
+                hids40[static_cast<std::size_t>(t) * K + j] = (t * 3 + j * 2) % E;
+                hwts40[static_cast<std::size_t>(t) * K + j] = (j == 0) ? 0.6F : 0.4F;
+            }
+        }
+        DeviceBuffer dx40(ctx.device_id(), hx40.size() * 2);
+        DeviceBuffer did40(ctx.device_id(), hids40.size() * 4);
+        DeviceBuffer dwt40(ctx.device_id(), hwts40.size() * 4);
+        DeviceBuffer dout40(ctx.device_id(), hx40.size() * 2);
+        CUDA_CHECK(cudaMemcpy(dx40.data(), hx40.data(), dx40.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(did40.data(), hids40.data(), did40.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dwt40.data(), hwts40.data(), dwt40.size(), cudaMemcpyHostToDevice));
+
+        Tensor tx40   = make_dev_tensor(dx40, DType::BF16, {H, T40});
+        Tensor tout40 = make_dev_tensor(dout40, DType::BF16, {H, T40});
+        ExpertRoutes rt40{make_dev_tensor(did40, DType::I32, {K, T40}),
+                          make_dev_tensor(dwt40, DType::FP32, {K, T40})};
+        routed_moe(tx40, a16_spec, experts, rt40, ExpertSubset{}, SharedExpertTerm{},
+                   MoeEpilogue::Write, tout40, arena40, exec);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+
+        std::vector<std::uint16_t> got40(hx40.size());
+        CUDA_CHECK(cudaMemcpy(got40.data(), dout40.data(), dout40.size(), cudaMemcpyDeviceToHost));
+        std::vector<double> ref40;
+        HostMoeBankRef hbank{&gu_bank.host.parent, &dn_bank.host.parent, nullptr,
+                             static_cast<std::uint32_t>(E)};
+        reference_routed_moe_f64(hx40.data(), T40, a16_spec, hbank, hids40.data(), hwts40.data(),
+                                 ExpertSubsetKind::All, nullptr, HostSharedExpertRef{},
+                                 MoeEpilogue::Write, nullptr, nullptr, 1,
+                                 static_cast<std::uint32_t>(T40), 0U, ref40, nullptr);
+        const auto m40 = compare_f64_vs_bf16(ref40, got40);
+        CHECK(m40.nonfinite == 0);
+        CHECK(m40.cosine > 0.9995);
+        CHECK(m40.rel_l2 < 0.015);
+    }
 }

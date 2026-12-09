@@ -2,6 +2,7 @@
 
 #include "runtime/contract/recovery.h"
 #include "runtime/engine/context_cache/context_cost.h"
+#include "core/math_util.h"
 
 #include <algorithm>
 #include <limits>
@@ -870,21 +871,50 @@ private:
 
     std::uint64_t floor_q32(std::uint64_t coeff, std::uint64_t units) const noexcept {
         if (!coeff || !units) return 0;
+#if defined(_MSC_VER)
+        // MSVC has no __int128: (coeff * units) >> 32 with saturation. The saturation
+        // bound is 2^96 - 1, so a limb product (high, low) is at or beyond it exactly
+        // when the high limb has bits above bit 31 set.
+        std::uint64_t high = 0;
+        const std::uint64_t low = core::u128_mul(coeff, units, &high);
+        if (high >> 32U) return std::numeric_limits<std::uint64_t>::max();
+        // (high * 2^64 + low) >> 32 == (high << 32) | (low >> 32)
+        const std::uint64_t scaled = (high << 32U) | (low >> 32U);
+        if (scaled < std::numeric_limits<std::uint64_t>::max()) return scaled;
+        return scaled; // equal to max: still max
+#else
         const unsigned __int128 product = static_cast<unsigned __int128>(coeff) * units;
         const unsigned __int128 max_scaled =
             static_cast<unsigned __int128>(std::numeric_limits<std::uint64_t>::max()) << 32U;
         if (product >= max_scaled) return std::numeric_limits<std::uint64_t>::max();
         return static_cast<std::uint64_t>(product >> 32U);
+#endif
     }
 
     std::uint64_t min_prefill_saving(std::uint32_t f1, std::uint32_t f2) const noexcept {
         if (f2 <= f1) return 0;
-        const std::uint64_t dt        = static_cast<std::uint64_t>(f2 - f1);
+        const std::uint64_t dt = static_cast<std::uint64_t>(f2 - f1);
+#if defined(_MSC_VER)
+        // dp = dt * f1 + dt * (dt + 1) / 2 (the closed-form token-pair count).
+        // Saturate beyond uint64 like the u128 code below.
+        std::uint64_t a_high = 0, b_high = 0;
+        const auto a = core::u128_mul(dt, f1, &a_high);
+        const auto triangle_up = dt & 1U ? dt * (dt + 1U) / 2U : (dt / 2U) * (dt + 1U);
+        const auto b = core::u128_mul(triangle_up, 1U, &b_high);
+        std::uint64_t dp = a;
+        if (a_high || b_high) {
+            dp = std::numeric_limits<std::uint64_t>::max();
+        } else {
+            dp += b;
+            if (dp < b) dp = std::numeric_limits<std::uint64_t>::max();
+        }
+#else
         const unsigned __int128 dp128 = static_cast<unsigned __int128>(dt) * f1 +
                                         static_cast<unsigned __int128>(dt) * (dt + 1U) / 2U;
         const std::uint64_t dp = dp128 > std::numeric_limits<std::uint64_t>::max()
                                      ? std::numeric_limits<std::uint64_t>::max()
                                      : static_cast<std::uint64_t>(dp128);
+#endif
         return add_recovery_cost(floor_q32(costs_.prefill.token_ns_q32, dt),
                                  floor_q32(costs_.prefill.attention_pair_ns_q32, dp));
     }

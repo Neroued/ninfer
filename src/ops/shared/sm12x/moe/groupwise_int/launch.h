@@ -36,8 +36,8 @@ void launch_int_grouped_mma(const __nv_bfloat16* x, std::int32_t tokens, const R
                             DeviceValidity validity, MoeHitCounter hit_counter,
                             const __nv_bfloat16* shared_out, const float* shared_coeff,
                             const void* residual, void* out, DType out_dtype, MoeEpilogue epilogue,
-                            const IntMoeScratch& scratch, int sm_count, std::size_t l2_bytes,
-                            int queued_ctas_per_sm, int tile_n, bool use_atomic,
+                            const IntMoeScratch& scratch, int sm_count, int grouped_waves_per_sm,
+                            bool compact_sm_schedule, int tile_n, bool use_atomic,
                             cudaStream_t stream);
 
 void launch_int_shared_expert(const __nv_bfloat16* x, std::int32_t tokens, const MoeFfnSpec& spec,

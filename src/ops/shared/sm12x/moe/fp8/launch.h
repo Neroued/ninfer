@@ -62,7 +62,7 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
                             DeviceValidity validity, MoeHitCounter hit_counter,
                             const __nv_bfloat16* shared_out, const float* shared_coeff,
                             const void* residual, void* out, DType out_dtype, MoeEpilogue epilogue,
-                            const Fp8MoeScratch& scratch, int sm_count, int queued_ctas_per_sm,
+                            const Fp8MoeScratch& scratch, int sm_count, int grouped_waves_per_sm,
                             int tile_n, bool use_atomic, cudaStream_t stream);
 
 // Dense FP8 / MXFP8 Shared Expert (all 5 scale modes).

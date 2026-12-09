@@ -35,6 +35,7 @@ struct TaskPool::Impl {
         if (this->options.threads == 0 || this->options.queue_capacity == 0)
             throw std::invalid_argument("task pool requires nonzero threads and queue capacity");
         queue.resize(this->options.queue_capacity);
+        team_slots = std::make_unique<WorkerTeamSlot[]>(this->options.threads);
         if (!this->options.worker_cpus.empty() &&
             this->options.worker_cpus.size() != this->options.threads) {
             throw std::invalid_argument("task pool worker_cpus size must match threads");
@@ -99,9 +100,13 @@ struct TaskPool::Impl {
         const std::uint32_t pool_participants = nworkers - 1U;
         team_fn                               = fn;
         team_arg                              = arg;
-        team_size.store(nworkers, std::memory_order_relaxed);
+        team_size                             = nworkers;
         team_done.store(0U, std::memory_order_relaxed);
-        team_epoch.fetch_add(1U, std::memory_order_seq_cst);
+        // Signal ONLY participating ranks [0, pool_participants). Non-participating workers never
+        // observe this epoch or read team_fn/team_arg/team_size, eliminating cross-call races.
+        for (std::uint32_t i = 0U; i < pool_participants; ++i) {
+            team_slots[i].epoch.fetch_add(1U, std::memory_order_seq_cst);
+        }
         if (sleeping.load(std::memory_order_seq_cst) > 0U) {
             {
                 std::lock_guard lk(mutex);
@@ -114,22 +119,20 @@ struct TaskPool::Impl {
 
     void worker_loop(std::uint32_t rank) noexcept {
         std::uint64_t seen_epoch = 0U;
+        auto& slot               = team_slots[rank];
         for (;;) {
             // 1. Check for pending SPMD team work without taking mutex.
-            const std::uint64_t ep = team_epoch.load(std::memory_order_acquire);
+            const std::uint64_t ep = slot.epoch.load(std::memory_order_acquire);
             if (ep != seen_epoch) {
-                seen_epoch               = ep;
-                const std::uint32_t tsz  = team_size.load(std::memory_order_relaxed);
-                const std::uint32_t trnk = rank + 1U;
-                if (trnk < tsz) {
-                    const TeamFn fn = team_fn;
-                    void* const arg = team_arg;
-                    fn(arg, trnk, tsz);
-                    team_done.fetch_add(1U, std::memory_order_release);
-                }
+                seen_epoch              = ep;
+                const TeamFn fn         = team_fn;
+                void* const arg         = team_arg;
+                const std::uint32_t tsz = team_size;
+                fn(arg, rank + 1U, tsz);
+                team_done.fetch_add(1U, std::memory_order_release);
                 // Brief spin-wait for back-to-back team bursts before parking on CV.
                 for (std::uint32_t s = 0U; s < kTeamIdleSpin; ++s) {
-                    if (team_epoch.load(std::memory_order_acquire) != seen_epoch ||
+                    if (slot.epoch.load(std::memory_order_acquire) != seen_epoch ||
                         queued_hint.load(std::memory_order_acquire) != 0U ||
                         closed_flag.load(std::memory_order_acquire)) {
                         break;
@@ -143,15 +146,15 @@ struct TaskPool::Impl {
             {
                 std::unique_lock lock(mutex);
                 if (queued == 0U && !closed &&
-                    team_epoch.load(std::memory_order_acquire) == seen_epoch) {
+                    slot.epoch.load(std::memory_order_acquire) == seen_epoch) {
                     sleeping.fetch_add(1U, std::memory_order_seq_cst);
                     available.wait(lock, [&] {
                         return closed || queued != 0U ||
-                               team_epoch.load(std::memory_order_seq_cst) != seen_epoch;
+                               slot.epoch.load(std::memory_order_seq_cst) != seen_epoch;
                     });
                     sleeping.fetch_sub(1U, std::memory_order_seq_cst);
                 }
-                if (team_epoch.load(std::memory_order_acquire) != seen_epoch) { continue; }
+                if (slot.epoch.load(std::memory_order_acquire) != seen_epoch) { continue; }
                 if (queued == 0U) {
                     if (closed) { return; }
                     continue;
@@ -184,11 +187,15 @@ struct TaskPool::Impl {
     bool closed = false;
     std::atomic<bool> closed_flag{false};
 
+    struct alignas(64) WorkerTeamSlot {
+        std::atomic<std::uint64_t> epoch{0U};
+    };
+
     std::mutex team_call_mu;
-    alignas(64) std::atomic<std::uint64_t> team_epoch{0};
+    std::unique_ptr<WorkerTeamSlot[]> team_slots;
     TeamFn team_fn          = nullptr;
     void* team_arg          = nullptr;
-    std::atomic<std::uint32_t> team_size{0U};
+    std::uint32_t team_size = 0U;
     alignas(64) std::atomic<std::uint32_t> team_done{0};
     alignas(64) std::atomic<std::uint32_t> sleeping{0};
 

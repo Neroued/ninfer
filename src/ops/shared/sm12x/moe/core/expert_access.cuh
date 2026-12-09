@@ -84,6 +84,12 @@ inline DeviceSubset make_device_subset(const ExpertSubset& subset,
 }
 
 #if defined(__CUDACC__)
+__device__ __forceinline__ std::uint32_t resolve_physical_slot(const ExpertMatrixDeviceView& bank,
+                                                               std::int32_t expert) noexcept {
+    if (expert < 0) { return bank.physical_count; }
+    return bank.expert_indices ? bank.expert_indices[expert] : static_cast<std::uint32_t>(expert);
+}
+
 struct ResolvedExpertMatrix {
     const std::byte* codes  = nullptr;
     const std::byte* high   = nullptr;

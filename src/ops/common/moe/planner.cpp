@@ -18,16 +18,31 @@ struct WorkspaceAccumulator {
     }
 };
 
-std::size_t shared_ffn_scratch_bytes(const SharedExpertSpec& shared, std::int32_t tokens) noexcept {
-    if (shared.kind == SharedExpertKind::None) { return 0; }
-    WorkspaceAccumulator acc;
-    // Intermediate activated hidden [I_s, T] in FP32 or BF16 + optional quantized input/mid + output [H, T]
-    acc.add(static_cast<std::size_t>(shared.ffn.intermediate) * tokens * sizeof(float));
-    acc.add(static_cast<std::size_t>(shared.ffn.hidden) * tokens * sizeof(std::uint16_t));
-    // Optional prequantized input/mid codes+scales
-    acc.add(static_cast<std::size_t>(shared.ffn.hidden) * tokens * 2);
-    acc.add(static_cast<std::size_t>(shared.ffn.intermediate) * tokens * 2);
-    return acc.bytes;
+struct SharedScratchBudget {
+    std::size_t output_bytes = 0; // Persists across routed stage for epilogue fusion
+    std::size_t temp_bytes   = 0; // Scoped inside eval_shared_expert_if_present (reclaimed before routed)
+};
+
+SharedScratchBudget shared_ffn_scratch_budget(const SharedExpertSpec& shared,
+                                              std::int32_t tokens) noexcept {
+    if (shared.kind == SharedExpertKind::None) { return {}; }
+    const auto T = static_cast<std::size_t>(tokens);
+    const auto H = static_cast<std::size_t>(shared.ffn.hidden);
+    const auto I = static_cast<std::size_t>(shared.ffn.intermediate);
+    WorkspaceAccumulator out_acc;
+    out_acc.add(H * T * sizeof(std::uint16_t));
+
+    // Temp scratch inside shared scope: either small-T mid_fp32 OR large-T quantized in/mid codes+scales.
+    WorkspaceAccumulator small_tmp;
+    small_tmp.add(I * T * sizeof(float));
+
+    WorkspaceAccumulator large_tmp;
+    large_tmp.add(H * T);                                 // in_codes (max 1B/elem for FP8/MXFP8)
+    large_tmp.add(T * ((H + 15) / 16) * sizeof(float));   // in_scales (worst case)
+    large_tmp.add(I * T * sizeof(std::uint16_t));         // mid_bf16 / mid_codes
+    large_tmp.add(T * ((I + 15) / 16) * sizeof(float));   // mid_scales (worst case)
+
+    return SharedScratchBudget{out_acc.bytes, std::max(small_tmp.bytes, large_tmp.bytes)};
 }
 
 } // namespace
@@ -66,15 +81,13 @@ MoeTokenPacketLayout compute_moe_token_packet_layout(std::int32_t hidden, std::i
 std::uint64_t select_moe_token_packet_tag(const RoutedMoeSpec& consumer) noexcept {
     const auto qt  = consumer.ffn.gate_up_qtype;
     const auto pol = consumer.ffn.gate_up_policy;
-    if ((qt == QType::FP8_E4M3FN_BLOCK128X128_BF16 || qt == QType::FP8_E4M3FN_BLOCK128X128_FP32 ||
-         qt == QType::FP8_E4M3FN_BLOCK64X64_BF16 || qt == QType::FP8_E4M3FN_ROW_BF16) &&
-        pol != ActivationPolicy::A16Only) {
+    if (is_moe_fp8_non_mx_qtype(qt) && pol != ActivationPolicy::A16Only) {
         return kMoePacketTagFp8Group128;
     }
     if (qt == QType::MXFP8 && pol != ActivationPolicy::A16Only) {
         return kMoePacketTagMxfp8;
     }
-    if ((qt == QType::NVFP4 || qt == QType::NVFP4_MUL) && pol == ActivationPolicy::AllowA4) {
+    if (is_moe_nvfp4_qtype(qt) && pol == ActivationPolicy::AllowA4) {
         return kMoePacketTagNvfp4;
     }
     return kMoePacketTagBf16;
@@ -132,8 +145,9 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
     validate_moe_output_epilogue(output_dtype, epilogue);
     validate_moe_token_interval(min_tokens, max_tokens);
 
+    const auto sh = shared_ffn_scratch_budget(shared, max_tokens);
     if (subset == ExpertSubsetKind::None) {
-        return shared_ffn_scratch_bytes(shared, max_tokens);
+        return sh.output_bytes + sh.temp_bytes;
     }
 
     const auto T = static_cast<std::size_t>(max_tokens);
@@ -143,62 +157,63 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
     const auto K = static_cast<std::size_t>(spec.top_k);
     const auto A = T * K; // max active assignments
 
-    WorkspaceAccumulator acc;
+    WorkspaceAccumulator routed_acc;
 
-    // 1. Grouping metadata: counts[E], offsets[E+1], cursors[E], assignments[A],
-    //    token_ids[A], weights[A], job_experts[max_jobs], job_col_starts[max_jobs],
-    //    job_col_counts[max_jobs], job_meta[16].
-    //    For TileN >= 16, max_jobs <= A / 16 + E + 16.
+    // 1. Grouping metadata: counts[E+1], offsets[E+1], cursors[E+1], sorted_{assign,tokens,weights}[A],
+    //    job_{experts,starts,counts}[max_jobs], meta[32].
     const std::size_t max_jobs = (A / 8) + E + 32;
-    acc.add((E + 1) * sizeof(std::int32_t)); // counts
-    acc.add((E + 1) * sizeof(std::int32_t)); // offsets
-    acc.add((E + 1) * sizeof(std::int32_t)); // cursors
-    acc.add(A * sizeof(std::int32_t));       // sorted_assign (orig k + t * K)
-    acc.add(A * sizeof(std::int32_t));       // sorted_tokens
-    acc.add(A * sizeof(float));              // sorted_weights
-    acc.add(max_jobs * sizeof(std::int32_t)); // job_experts
-    acc.add(max_jobs * sizeof(std::int32_t)); // job_starts
-    acc.add(max_jobs * sizeof(std::int32_t)); // job_counts
-    acc.add(32 * sizeof(std::int32_t));       // header counters (num_jobs, total_assign, min/max/active)
+    routed_acc.add((E + 1) * sizeof(std::int32_t));
+    routed_acc.add((E + 1) * sizeof(std::int32_t));
+    routed_acc.add((E + 1) * sizeof(std::int32_t));
+    routed_acc.add(A * sizeof(std::int32_t));
+    routed_acc.add(A * sizeof(std::int32_t));
+    routed_acc.add(A * sizeof(float));
+    routed_acc.add(max_jobs * sizeof(std::int32_t));
+    routed_acc.add(max_jobs * sizeof(std::int32_t));
+    routed_acc.add(max_jobs * sizeof(std::int32_t));
+    routed_acc.add(32 * sizeof(std::int32_t));
 
-    // 2. Unpacked routes & BF16/quantized input staging (covers MoeTokenPacket unpack + A8/A4 quant)
-    acc.add(A * sizeof(std::int32_t));               // optional unpacked route ids
-    acc.add(A * sizeof(float));                      // optional unpacked route weights
-    acc.add(T * H * sizeof(std::uint16_t));          // optional unpacked BF16 x (or A8/A4 input codes)
-    acc.add(T * ((H + 15) / 16) * sizeof(float));    // worst-case input scales (FP32 per-128 or E4M3 per-16)
-    if (spec.ffn.gate_up_qtype == QType::NVFP4 || spec.ffn.gate_up_qtype == QType::NVFP4_MUL) {
-        acc.add(A * (H / 2));                        // TMA sorted input NVFP4 codes
-        acc.add(A * moe_align_up((H + 15) / 16, 16));// TMA sorted input NVFP4 scales (16B aligned)
+    // 2. Unpacked routes & BF16/quantized input staging (covers MoeTokenPacket unpack + SharedExpert
+    //    simultaneous BF16 + quantized input staging, plus NVFP4 TMA sorted gather buffers).
+    routed_acc.add(A * sizeof(std::int32_t));            // optional unpacked route ids
+    routed_acc.add(A * sizeof(float));                   // optional unpacked route weights
+    routed_acc.add(T * H * sizeof(std::uint16_t));       // optional unpacked BF16 x (for shared / BF16 fallback)
+    if (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) || is_moe_fp8_family_qtype(spec.ffn.gate_up_qtype)) {
+        const std::size_t code_b = is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) ? (T * (H / 2)) : (T * H);
+        routed_acc.add(code_b);                          // quantized input codes
+        routed_acc.add(T * ((H + 15) / 16) * sizeof(float)); // worst-case input scales
+    }
+    if (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype)) {
+        routed_acc.add(A * (H / 2));                         // TMA sorted input NVFP4 codes
+        routed_acc.add(A * moe_align_up((H + 15) / 16, 16)); // TMA sorted input NVFP4 scales (16B aligned)
     }
 
-    // 3. Intermediate gate_up -> activation output [I, A] (BF16 or quantized codes + scales)
-    //    In A16/BF16/Q4-Q8 paths: BF16 [I, A] (or FP32 for small T <= 16 decode).
-    //    In A8/A4 grouped MMA paths: quantized codes [I, A] + scales.
-    const std::size_t mid_bf16  = A * I * sizeof(std::uint16_t);
-    const std::size_t mid_fp32_small = std::min<std::size_t>(T, 32) * K * I * sizeof(float);
-    acc.add(std::max(mid_bf16, mid_fp32_small));
-    acc.add(A * ((I + 15) / 16) * sizeof(float)); // worst-case mid scales
+    // 3. Intermediate gate_up -> activation output [I, A].
+    //    When A16Only is forced on NVFP4/FP8, direct-decode writes FP32 [I, A] for all T.
+    const bool forced_a16_fp32 =
+        (spec.ffn.gate_up_policy == ActivationPolicy::A16Only) &&
+        (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) || is_moe_fp8_family_qtype(spec.ffn.gate_up_qtype));
+    const std::size_t mid_bf16       = A * I * sizeof(std::uint16_t);
+    const std::size_t mid_fp32       = forced_a16_fp32 ? (A * I * sizeof(float))
+                                                       : (std::min<std::size_t>(T, 32) * K * I * sizeof(float));
+    routed_acc.add(std::max(mid_bf16, mid_fp32));
+    if (is_moe_nvfp4_qtype(spec.ffn.down_qtype) || is_moe_fp8_family_qtype(spec.ffn.down_qtype)) {
+        routed_acc.add(A * ((I + 15) / 16) * sizeof(float)); // worst-case mid scales
+    }
 
     // 4. Reduction / combine buffer:
-    //    Small/medium T: deterministic contributions [H, A] FP32 (up to T=64) or atomic routed_sum [H, T] FP32.
-    //    For groupwise-int when routed_sum exceeds half of L2, contiguous packed BF16 contributions
-    //    avoid scattered L2-thrashing atomics while cutting bandwidth 2x vs FP32 contributions.
+    //    Deterministic contributions [H, A] FP32 (T < atomic_t_thresh <= 64), atomic routed_sum [H, T] FP32,
+    //    or contiguous packed BF16 contributions when int routed_sum exceeds half of L2.
     const std::size_t det_contrib = std::min<std::size_t>(T, 64) * K * H * sizeof(float);
     const std::size_t atomic_sum  = T * H * sizeof(float);
-    const auto is_int_q = [](QType q) noexcept {
-        return q == QType::Q4_G64_FP16 || q == QType::Q5_G64_FP16 ||
-               q == QType::Q6_G64_FP16 || q == QType::Q8_G32_FP16;
-    };
     const bool need_packed_bf16 =
-        is_int_q(spec.ffn.down_qtype) && (hw.l2_bytes > 0U) && (atomic_sum > (hw.l2_bytes / 2U));
+        is_moe_int_qtype(spec.ffn.down_qtype) && (hw.l2_bytes > 0U) && (atomic_sum > (hw.l2_bytes / 2U));
     const std::size_t packed_bf16 =
         need_packed_bf16 ? (A * H * sizeof(std::uint16_t) + A * sizeof(std::int32_t) + kWsAlign) : 0U;
-    acc.add(std::max({det_contrib, atomic_sum, packed_bf16}));
+    routed_acc.add(std::max({det_contrib, atomic_sum, packed_bf16}));
 
-    // 5. Shared expert scratch (disjoint or sequential)
-    acc.add(shared_ffn_scratch_bytes(shared, max_tokens));
-
-    return acc.bytes;
+    // 5. Shared output persists alongside routed stage; shared temp scratch is scoped & reclaimed first.
+    return sh.output_bytes + std::max(sh.temp_bytes, routed_acc.bytes);
 }
 
 std::size_t plan_fused_moe_workspace_bytes(const FusedMoeSpec& spec, ExpertSubsetKind subset,
@@ -211,12 +226,20 @@ std::size_t plan_fused_moe_workspace_bytes(const FusedMoeSpec& spec, ExpertSubse
     validate_moe_token_interval(min_tokens, max_tokens);
 
     if (subset == ExpertSubsetKind::None) {
-        if (spec.shared.kind == SharedExpertKind::None) { return 0; }
+        if (spec.shared.kind == SharedExpertKind::None && !spec.routing.has_shared_gate) { return 0; }
         WorkspaceAccumulator acc;
+        std::size_t route_tmp = 0;
         if (spec.routing.has_shared_gate) {
-            acc.add(static_cast<std::size_t>(max_tokens) * sizeof(float));
+            acc.add(static_cast<std::size_t>(max_tokens) * sizeof(float)); // persistent shared_coeff
+            WorkspaceAccumulator r_acc;
+            const auto TK = static_cast<std::size_t>(max_tokens) * static_cast<std::size_t>(spec.routing.top_k);
+            r_acc.add(TK * sizeof(std::int32_t));
+            r_acc.add(TK * sizeof(float));
+            r_acc.add(plan_route_tokens_workspace_bytes(spec.routing, min_tokens, max_tokens));
+            route_tmp = r_acc.bytes;
         }
-        acc.add(shared_ffn_scratch_bytes(spec.shared, max_tokens));
+        const auto sh = shared_ffn_scratch_budget(spec.shared, max_tokens);
+        acc.add(std::max(route_tmp, sh.output_bytes + sh.temp_bytes));
         return acc.bytes;
     }
 
@@ -248,13 +271,28 @@ std::size_t plan_cpu_routed_moe_workspace_bytes(const RoutedMoeSpec& spec, Exper
     const auto I = static_cast<std::size_t>(spec.ffn.intermediate);
     const auto K = static_cast<std::size_t>(spec.top_k);
     const auto A = T * K;
+    const auto E = static_cast<std::size_t>(spec.experts);
+    // Max column-batched GateUp tasks: <= A + E (worst-case 1 task per active expert + A/4 batches).
+    const std::size_t max_tasks = A;
     WorkspaceAccumulator acc;
-    // FP32 converted input [H, T] + per-assignment intermediate [I, A] + output accum [H, T] + grouping
-    acc.add(T * H * sizeof(float));
-    acc.add(A * I * sizeof(float));
-    acc.add(T * H * sizeof(float));
-    acc.add(A * sizeof(std::int32_t) * 4);
-    acc.add(static_cast<std::size_t>(spec.experts + 1) * sizeof(std::int32_t) * 4);
+    acc.add(T * H * sizeof(float));                       // x_f32
+    acc.add(A * I * sizeof(float));                       // mid_f32
+    acc.add((E + 1) * sizeof(std::int32_t));              // counts
+    acc.add((E + 1) * sizeof(std::int32_t));              // offsets
+    acc.add((E + 1) * sizeof(std::int32_t));              // cursors
+    acc.add((E + 1) * sizeof(std::int32_t));              // active_exp
+    acc.add(A * sizeof(std::int32_t));                    // sorted_tok
+    acc.add(A * sizeof(float));                           // sorted_wt
+    // Zero-heap host descriptors: gu_mats[E], dn_mats[E] (<= 128B/view), valid[E]*2, task_{ae,c0,cn}, tok_safe[T]
+    constexpr std::size_t kMaxMatrixViewBytes = 128;
+    acc.add(E * kMaxMatrixViewBytes);                     // gu_mats
+    acc.add(E * kMaxMatrixViewBytes);                     // dn_mats
+    acc.add(E * sizeof(std::uint8_t));                    // gu_valid
+    acc.add(E * sizeof(std::uint8_t));                    // dn_valid
+    acc.add(max_tasks * sizeof(std::int32_t));            // task_ae
+    acc.add(max_tasks * sizeof(std::int32_t));            // task_c0
+    acc.add(max_tasks * sizeof(std::int32_t));            // task_cn
+    acc.add(T * sizeof(std::uint8_t));                    // tok_safe_u8
     return acc.bytes;
 }
 

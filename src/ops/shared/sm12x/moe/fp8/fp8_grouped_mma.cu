@@ -20,10 +20,6 @@ namespace {
 constexpr int kKStep  = 128;
 constexpr int kStages = 2;
 
-__device__ __forceinline__ void red_global_add_f32(float* ptr, float val) {
-    asm volatile("red.global.add.f32 [%0], %1;" : : "l"(ptr), "f"(val) : "memory");
-}
-
 __device__ __forceinline__ int swizzle_128b(int row, int byte_col) {
     return byte_col ^ ((row & 7) << 4);
 }
@@ -1235,7 +1231,7 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
                             DeviceValidity validity, MoeHitCounter hit_counter,
                             const __nv_bfloat16* shared_out, const float* shared_coeff,
                             const void* residual, void* out, DType out_dtype, MoeEpilogue epilogue,
-                            const Fp8MoeScratch& scratch, int sm_count, int queued_ctas_per_sm,
+                            const Fp8MoeScratch& scratch, int sm_count, int grouped_waves_per_sm,
                             int tile_n, bool use_atomic, cudaStream_t stream) {
     const std::int32_t H    = spec.ffn.hidden;
     const std::int32_t I    = spec.ffn.intermediate;
@@ -1266,7 +1262,7 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
     }
 
     const int max_jobs = (tokens * K) / eff_tile_n + E;
-    const int block_cap = std::max(sm_count * std::max(queued_ctas_per_sm, 32), 64);
+    const int block_cap = std::max(sm_count * std::max(grouped_waves_per_sm, 1), 64);
     const int gu_blocks = std::min(max_jobs * ((I + 63) / 64), block_cap);
     const int dn_blocks = std::min(max_jobs * ((H + 127) / 128), block_cap);
 

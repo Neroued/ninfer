@@ -220,7 +220,7 @@ void run_gate_up_bf16_cols(const CpuMoeMatrixView& mat, const std::uint16_t* con
 }
 
 void avx512_bf16_gate_up(const CpuMoeMatrixView& mat, const std::uint16_t* const* x_bf16,
-                         const float* const* x_f32, const bool* bf16_safe, int cols, int row0,
+                         const float* const* x_f32, const std::uint8_t* bf16_safe, int cols, int row0,
                          int row_end, int intermediate, const MoeActivationSpec& act,
                          float* const* mid_cols) noexcept {
     const bool supports_bf16 =
@@ -239,7 +239,7 @@ void avx512_bf16_gate_up(const CpuMoeMatrixView& mat, const std::uint16_t* const
         const int rem = cols - c0;
         const int cn  = (rem >= 4) ? 4 : ((rem >= 2) ? 2 : 1);
         bool all_safe = true;
-        for (int i = 0; i < cn; ++i) { all_safe &= bf16_safe[c0 + i]; }
+        for (int i = 0; i < cn; ++i) { all_safe &= (bf16_safe[c0 + i] != 0U); }
         if (!all_safe) {
             avx512_kernel_table().gate_up(mat, x_f32 + c0, cn, row0, row_end, intermediate, act,
                                           mid_cols + c0);

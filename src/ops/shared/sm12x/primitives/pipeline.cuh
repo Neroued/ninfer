@@ -123,6 +123,15 @@ __device__ __forceinline__ void cta_mbarrier_fence_init() {
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
 }
 
+__device__ __forceinline__ void bulk_load_global(void* dst, const void* src, int bytes,
+                                                 std::uint64_t* barrier) {
+    asm volatile(
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+        :
+        : "r"(smem_addr(dst)), "l"(src), "r"(bytes), "r"(smem_addr(barrier))
+        : "memory");
+}
+
 // The caller owns tensor-map geometry, shared layout, and mbarrier transaction accounting.
 __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap* map, int c0,
                                             int c1, std::uint64_t* barrier) {

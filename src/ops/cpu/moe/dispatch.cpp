@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -68,9 +69,7 @@ CpuMoeKernelTable active_kernel_table() noexcept {
 }
 
 bool is_supported_cpu_qtype(QType q) noexcept {
-    return q == QType::BF16 || q == QType::NVFP4 || q == QType::NVFP4_MUL ||
-           q == QType::Q4_G64_FP16 || q == QType::Q5_G64_FP16 || q == QType::Q6_G64_FP16 ||
-           q == QType::Q8_G32_FP16;
+    return q == QType::BF16 || common::is_moe_nvfp4_qtype(q) || common::is_moe_int_qtype(q);
 }
 
 bool host_subset_selects(const ExpertSubset& subset, std::int32_t e, std::int32_t t) noexcept {
@@ -145,7 +144,7 @@ struct CpuMoeTeamState {
     const CpuMoeExpertsView* experts = nullptr;
     const std::uint16_t* x_bf16      = nullptr;
     float* x_f32                     = nullptr;
-    const bool* tok_bf16_safe        = nullptr;
+    const std::uint8_t* tok_bf16_safe = nullptr;
     bool need_x_f32                  = false;
     float* mid_f32                   = nullptr;
     float* out_acc                   = nullptr;
@@ -221,7 +220,7 @@ void cpu_moe_team_entry(void* raw_arg, std::uint32_t rank, std::uint32_t team_si
             if (st.kernels->gate_up_bf16 != nullptr) {
                 const std::uint16_t* xb[4];
                 const float* xf[4];
-                bool safe[4];
+                std::uint8_t safe[4];
                 for (int c = 0; c < cn; ++c) {
                     const std::int32_t tok = st.sorted_tok[start + c];
                     xb[c]   = st.x_bf16 + static_cast<std::int64_t>(tok) * st.H;
@@ -408,54 +407,26 @@ void cpu_routed_moe(const Tensor& x_cpu, const RoutedMoeSpec& spec,
 
     const auto kernels = active_kernel_table();
 
-    // Stack-resident descriptors for common offload sizes (zero heap allocations on hot path).
-    constexpr std::int32_t kStackActive = 128;
-    constexpr std::int32_t kStackTasks  = 512;
-    constexpr std::int32_t kStackToks   = 256;
+    static_assert(sizeof(CpuMoeMatrixView) <= 128, "planner.cpp reserves 128B per CpuMoeMatrixView");
+    static_assert(std::is_trivially_destructible_v<CpuMoeMatrixView>);
 
-    CpuMoeMatrixView gu_mats_stack[kStackActive];
-    CpuMoeMatrixView dn_mats_stack[kStackActive];
-    std::uint8_t gu_valid_stack[kStackActive];
-    std::uint8_t dn_valid_stack[kStackActive];
-    std::vector<CpuMoeMatrixView> gu_mats_heap;
-    std::vector<CpuMoeMatrixView> dn_mats_heap;
-    std::vector<std::uint8_t> gu_valid_heap;
-    std::vector<std::uint8_t> dn_valid_heap;
-
-    CpuMoeMatrixView* gu_mats = gu_mats_stack;
-    CpuMoeMatrixView* dn_mats = dn_mats_stack;
-    std::uint8_t* gu_valid    = gu_valid_stack;
-    std::uint8_t* dn_valid    = dn_valid_stack;
-    if (num_active > kStackActive) {
-        gu_mats_heap.resize(static_cast<std::size_t>(num_active));
-        dn_mats_heap.resize(static_cast<std::size_t>(num_active));
-        gu_valid_heap.resize(static_cast<std::size_t>(num_active), 0U);
-        dn_valid_heap.resize(static_cast<std::size_t>(num_active), 0U);
-        gu_mats  = gu_mats_heap.data();
-        dn_mats  = dn_mats_heap.data();
-        gu_valid = gu_valid_heap.data();
-        dn_valid = dn_valid_heap.data();
-    }
-
-    const std::int32_t max_tasks = static_cast<std::int32_t>(A);
-    std::int32_t task_ae_stack[kStackTasks];
-    std::int32_t task_c0_stack[kStackTasks];
-    std::int32_t task_cn_stack[kStackTasks];
-    std::vector<std::int32_t> task_ae_heap;
-    std::vector<std::int32_t> task_c0_heap;
-    std::vector<std::int32_t> task_cn_heap;
-
-    std::int32_t* task_ae = task_ae_stack;
-    std::int32_t* task_c0 = task_c0_stack;
-    std::int32_t* task_cn = task_cn_stack;
-    if (max_tasks > kStackTasks) {
-        task_ae_heap.resize(static_cast<std::size_t>(max_tasks));
-        task_c0_heap.resize(static_cast<std::size_t>(max_tasks));
-        task_cn_heap.resize(static_cast<std::size_t>(max_tasks));
-        task_ae = task_ae_heap.data();
-        task_c0 = task_c0_heap.data();
-        task_cn = task_cn_heap.data();
-    }
+    // 100% arena-backed host descriptors (strictly zero hidden heap allocations at all T and E).
+    const auto active_n  = static_cast<std::size_t>(num_active);
+    const auto max_tasks = static_cast<std::size_t>(run);
+    auto* gu_mats        = reinterpret_cast<CpuMoeMatrixView*>(
+        workspace.alloc_bytes(active_n * sizeof(CpuMoeMatrixView)).data);
+    auto* dn_mats = reinterpret_cast<CpuMoeMatrixView*>(
+        workspace.alloc_bytes(active_n * sizeof(CpuMoeMatrixView)).data);
+    auto* gu_valid = reinterpret_cast<std::uint8_t*>(
+        workspace.alloc_bytes(active_n * sizeof(std::uint8_t)).data);
+    auto* dn_valid = reinterpret_cast<std::uint8_t*>(
+        workspace.alloc_bytes(active_n * sizeof(std::uint8_t)).data);
+    auto* task_ae = reinterpret_cast<std::int32_t*>(
+        workspace.alloc_bytes(max_tasks * sizeof(std::int32_t)).data);
+    auto* task_c0 = reinterpret_cast<std::int32_t*>(
+        workspace.alloc_bytes(max_tasks * sizeof(std::int32_t)).data);
+    auto* task_cn = reinterpret_cast<std::int32_t*>(
+        workspace.alloc_bytes(max_tasks * sizeof(std::int32_t)).data);
 
     std::int32_t num_tasks = 0;
     for (std::int32_t ae = 0; ae < num_active; ++ae) {
@@ -478,17 +449,12 @@ void cpu_routed_moe(const Tensor& x_cpu, const RoutedMoeSpec& spec,
     const bool gu_can_bf16 =
         (kernels.gate_up_bf16 != nullptr) && (kernels.bf16_safe != nullptr) &&
         ((spec.ffn.gate_up_qtype == QType::Q4_G64_FP16 && (H % 64) == 0) ||
-         ((spec.ffn.gate_up_qtype == QType::NVFP4 || spec.ffn.gate_up_qtype == QType::NVFP4_MUL) &&
+         (common::is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) &&
           experts.gate_up.layout.layout != QuantLayout::Csf32 && (H % 32) == 0) ||
          (spec.ffn.gate_up_qtype == QType::BF16 && (H % 32) == 0));
 
-    std::uint8_t tok_safe_stack[kStackToks];
-    std::vector<std::uint8_t> tok_safe_heap;
-    std::uint8_t* tok_safe_u8 = tok_safe_stack;
-    if (T > kStackToks) {
-        tok_safe_heap.resize(static_cast<std::size_t>(T), 0U);
-        tok_safe_u8 = tok_safe_heap.data();
-    }
+    auto* tok_safe_u8 = reinterpret_cast<std::uint8_t*>(
+        workspace.alloc_bytes(static_cast<std::size_t>(T) * sizeof(std::uint8_t)).data);
 
     bool need_x_f32 = !gu_can_bf16;
     if (gu_can_bf16) {
@@ -517,7 +483,7 @@ void cpu_routed_moe(const Tensor& x_cpu, const RoutedMoeSpec& spec,
     state.experts       = &experts;
     state.x_bf16        = x_bf16;
     state.x_f32         = x_f32;
-    state.tok_bf16_safe = reinterpret_cast<const bool*>(tok_safe_u8);
+    state.tok_bf16_safe = tok_safe_u8;
     state.need_x_f32    = need_x_f32;
     state.mid_f32       = mid_f32;
     state.out_acc       = out_acc;

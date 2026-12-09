@@ -7,6 +7,16 @@
 #include <array>
 #include <cuda_bf16.h>
 
+// rpcndr.h (pulled in through the CUDA NVTX/windows headers chain) defines `small`
+// as an MIDL storage macro, which rewrites the `small` member below into `char`.
+// Suspend it around this header; anything needing the MIDL macro restores it in its
+// own translation unit boundaries.
+#ifdef small
+#pragma push_macro("small")
+#undef small
+#define NINFER_RESTORE_SMALL_MACRO
+#endif
+
 namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
 
 using Shape       = SwiGLUH2048I512E256K8;
@@ -147,3 +157,8 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
                                   TokenValidity validity, CudaExecutionView execution);
 
 } // namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048
+
+#ifdef NINFER_RESTORE_SMALL_MACRO
+#pragma pop_macro("small")
+#undef NINFER_RESTORE_SMALL_MACRO
+#endif

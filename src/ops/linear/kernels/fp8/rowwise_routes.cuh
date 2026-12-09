@@ -141,10 +141,15 @@ struct Fp8RowwiseDispatch {
     }
 
 private:
+    static constexpr std::size_t route_count() { return std::size(Routes); }
+
     static Fp8A8Budget interval_budget(int first, int last) {
         int begin = std::max(first, FirstA8);
         Fp8A8Budget budget;
-        for (const auto& route : Routes) {
+        // Index traversal instead of range-for: MSVC cannot deduce the loop variable
+        // type when the array arrives through the reference NTTP (C3312).
+        for (std::size_t index = 0; index < route_count(); ++index) {
+            const Route& route = Routes[index];
             const int end = std::min(last, route.last);
             if (begin <= end) {
                 const auto candidate =
@@ -161,8 +166,8 @@ private:
     }
 
     static const Route& select(int tokens) {
-        for (const auto& route : Routes)
-            if (tokens <= route.last) return route;
+        for (std::size_t index = 0; index < route_count(); ++index)
+            if (tokens <= Routes[index].last) return Routes[index];
         throw std::logic_error("FP8 A8 routes do not cover the token extent");
     }
 

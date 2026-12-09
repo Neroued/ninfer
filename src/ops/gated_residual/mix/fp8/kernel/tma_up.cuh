@@ -19,8 +19,21 @@ struct TmaUpSchedule : S {
 // fits in two independent 128-byte stages, so neither stage is recycled.
 template <class G, class S, class Epilogue, bool FoldStreams = false>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void up_tma(
-    const __grid_constant__ Fp8TmaDescriptors maps, Fp8A8Operands a, UpOutput output, int offset,
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows.
+    const Fp8TmaDescriptors* maps,
+#else
+    const __grid_constant__ Fp8TmaDescriptors maps,
+#endif
+    Fp8A8Operands a, UpOutput output, int offset,
     int count) {
+#if defined(_MSC_VER)
+    const Fp8TmaDescriptors& descriptors = *maps;
+#define NINFER_UP_TMA_MAPS descriptors
+#else
+#define NINFER_UP_TMA_MAPS maps
+#endif
     constexpr int Rows = S::kBlockRows, Tokens = S::kBlockTokens, K = S::kBlockK;
     constexpr int F = Rows / G::kStreams;
     static_assert(K == 128 && G::kRank == 2 * K);
@@ -41,11 +54,12 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void up_tma(
 #pragma unroll
         for (int k = 0; k < S::kStages; ++k) {
             common::cta_mbarrier_arrive_expect_tx(barriers + k, (Rows + Tokens) * K);
-            common::tma_load_2d(shared + k * Tokens * K, &maps.activation, k * K, token,
-                                barriers + k);
+            common::tma_load_2d(shared + k * Tokens * K, &NINFER_UP_TMA_MAPS.activation, k * K,
+                                token, barriers + k);
 #pragma unroll
             for (int stream = 0; stream < G::kStreams; ++stream)
-                common::tma_load_2d(weights + (k * Rows + stream * F) * K, &maps.weight, k * K,
+                common::tma_load_2d(weights + (k * Rows + stream * F) * K,
+                                    &NINFER_UP_TMA_MAPS.weight, k * K,
                                     stream * G::kWidth + row_tile * F, barriers + k);
         }
     }
@@ -69,6 +83,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void up_tma(
         fp8_finish_mma_tile<S, false>(output, Epilogue{}, StreamRows<G, F>{}, shared, sum,
                                       a.x_scales, a.scales, first, token, a.rows, offset + count,
                                       warp, lane);
+#undef NINFER_UP_TMA_MAPS
 }
 
 template <class G, class S, class Epilogue, bool FoldStreams = false>
@@ -78,11 +93,27 @@ void launch_tma_up(Fp8A8Operands a, UpOutput output, cudaStream_t stream) {
         fp8_tma_map(a.codes, a.rows, a.k, S::kBlockRows / G::kStreams, S::kBlockK)};
     constexpr auto kernel = up_tma<G, S, Epilogue, FoldStreams>;
     const int bytes       = common::prepare_shared<S::kSharedBytes, kernel, true>();
+#if defined(_MSC_VER)
+    // MSVC cannot pass the over-aligned descriptors by value; stage them once and
+    // reference the kernel template directly (cudafe C2326 on captured pointers).
+    Fp8TmaDescriptors* device_maps = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Fp8TmaDescriptors), stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Fp8TmaDescriptors),
+                               cudaMemcpyHostToDevice, stream));
+#endif
     common::for_each_token_slice(a.tokens, S::kBlockTokens, [&](int offset, int count) {
         const int blocks = a.rows / S::kBlockRows * common::div_up(count, S::kBlockTokens);
+#if defined(_MSC_VER)
+        up_tma<G, S, Epilogue, FoldStreams>
+            <<<blocks, S::kThreads, bytes, stream>>>(device_maps, a, output, offset, count);
+#else
         kernel<<<blocks, S::kThreads, bytes, stream>>>(maps, a, output, offset, count);
+#endif
         CUDA_CHECK(cudaGetLastError());
     });
+#if defined(_MSC_VER)
+    CUDA_CHECK(cudaFreeAsync(device_maps, stream));
+#endif
 }
 
 } // namespace ninfer::ops::detail::hc::mix::fp8

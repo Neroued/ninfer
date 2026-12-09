@@ -1,81 +1,50 @@
+#include "comm/moe/moe_spec_helpers.h"
 #include "ninfer/comm/moe.h"
-
-#if NINFER_HAS_GPU
-#include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
-#include "ninfer/core/transfer.h"
-#include "ninfer/ops/elementwise.h"
+#include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/moe/moe.h"
-#endif
 
 #include <stdexcept>
 
 namespace ninfer::comm {
 namespace {
 
-#if NINFER_HAS_GPU
-ops::RoutedMoeSpec make_routed_spec(const MoeTopologySpec& s) {
-    ops::RoutedMoeSpec r{};
-    r.experts             = static_cast<std::int32_t>(s.num_global_experts);
-    r.top_k               = static_cast<std::int32_t>(s.top_k);
-    r.ffn.hidden          = static_cast<std::int32_t>(s.hidden_size);
-    r.ffn.intermediate    = static_cast<std::int32_t>(s.intermediate_size);
-    r.ffn.gate_up_qtype   = s.weight_qtype;
-    r.ffn.down_qtype      = s.down_weight_qtype;
-    r.ffn.gate_up_layout  = s.weight_layout;
-    r.ffn.down_layout     = s.down_weight_layout;
-    r.ffn.gate_up_policy  = s.gate_up_policy;
-    r.ffn.down_policy     = s.down_policy;
-    r.ffn.activation      = s.activation;
-    return r;
-}
-
-ops::FusedMoeSpec make_fused_spec(const MoeTopologySpec& s) {
-    ops::FusedMoeSpec f{};
-    f.routing = s.routing;
-    if (f.routing.hidden == 0) { f.routing.hidden = static_cast<std::int32_t>(s.hidden_size); }
-    if (f.routing.experts == 0) {
-        f.routing.experts = static_cast<std::int32_t>(s.num_global_experts);
-    }
-    if (f.routing.top_k == 0) { f.routing.top_k = static_cast<std::int32_t>(s.top_k); }
-    f.routed = make_routed_spec(s);
-    f.shared = s.shared;
-    return f;
-}
-#endif
+using namespace moe_detail;
 
 class LocalResidentMoeBackend final : public MoeBackend {
 public:
-    explicit LocalResidentMoeBackend(MoeTopologySpec spec) : spec_(std::move(spec)) {}
+    explicit LocalResidentMoeBackend(const MoeTopologySpec& spec) : spec_(spec) {}
 
     [[nodiscard]] std::string_view name() const noexcept override { return "local_resident"; }
 
     [[nodiscard]] std::size_t workspace_bytes(const MoeTopologySpec& spec) const override {
 #if NINFER_HAS_GPU
-        const auto min_t = static_cast<std::int32_t>(spec.min_tokens_per_step ? spec.min_tokens_per_step : 1U);
-        const auto max_t = static_cast<std::int32_t>(spec.max_tokens_per_step ? spec.max_tokens_per_step : 1U);
-        const auto fspec = make_fused_spec(spec);
-        std::size_t ws   = ops::fused_moe_workspace_capacity_bytes(
+        const auto [min_t, max_t] = token_range(spec);
+        const auto fspec          = make_fused_spec(spec);
+        const auto rspec          = make_routed_spec(spec);
+        const std::size_t fused_ws = ops::fused_moe_workspace_capacity_bytes(
             fspec, ops::ExpertSubsetKind::All, spec.output_dtype, spec.epilogue, min_t, max_t);
-        if (spec.etp_size > 1 && spec.epilogue == ops::MoeEpilogue::AddResidual) {
-            // Need temporary Write buffer for AllReduce before adding residual
-            ws += (static_cast<std::size_t>(max_t) * spec.hidden_size * dtype_size(spec.output_dtype) +
-                   255U) &
-                  ~std::size_t(255U);
+        const std::size_t routed_ws = ops::routed_moe_workspace_capacity_bytes(
+            rspec, spec.shared, ops::ExpertSubsetKind::All, spec.output_dtype, spec.epilogue,
+            min_t, max_t);
+        std::size_t total = std::max(fused_ws, routed_ws);
+        if (spec.etp_size > 1) {
+            total += align_up(static_cast<std::size_t>(spec.hidden_size) *
+                                  static_cast<std::size_t>(max_t) * dtype_size(spec.output_dtype),
+                              256U);
         }
-        return ws;
+        return align_up(total + 4096U, 256U);
 #else
         (void)spec;
-        throw std::runtime_error("LocalResidentMoeBackend requires a GPU build");
+        return 0;
 #endif
     }
 
     void prepare(const MoeTopologySpec& spec) override {
-        if (spec.ep_size != 1 || spec.host_offload_enabled) {
-            throw std::invalid_argument(
-                "LocalResidentMoeBackend only serves EP=1 resident (and ETP>=1) topologies");
+        if (spec.ep_size != 1) {
+            throw std::invalid_argument("LocalResidentMoeBackend requires ep_size == 1");
         }
-        if (spec.etp_size > 1 && !spec.etp_group) {
+        if (spec.etp_size > 1 && spec.etp_group == nullptr) {
             throw std::invalid_argument("LocalResidentMoeBackend requires etp_group when etp_size > 1");
         }
         spec_     = spec;
@@ -90,6 +59,9 @@ public:
         if (!prepared_) {
             throw std::logic_error("LocalResidentMoeBackend::dispatch_and_compute before prepare()");
         }
+        const std::uint32_t local_tokens = static_cast<std::uint32_t>(input.hidden.ne[1]);
+        if (local_tokens == 0U) { return MoeOverflowResult{false, 0}; }
+
         WorkspaceArena arena(workspace);
         const bool etp_reduce = (spec_.etp_size > 1 && spec_.etp_group != nullptr);
         const auto inner_ep   = etp_reduce ? ops::MoeEpilogue::Write : input.epilogue;
@@ -136,17 +108,12 @@ public:
             CollectiveCall call{Collective::AllReduce, target_out.dtype, elems, Reduction::Sum, 0};
             spec_.etp_group->enqueue(call, span, span, &exec);
             if (input.epilogue == ops::MoeEpilogue::AddResidual) {
-                const Tensor& res = input.exec_options.aux_residual ? *input.exec_options.aux_residual
-                                                                    : output;
-                if (res.data == output.data) {
-                    ops::residual_add(target_out, output, exec);
-                } else {
-                    ops::residual_add(res, target_out, exec);
-                    MemorySpan out_span{static_cast<std::byte*>(output.data),
-                                        elems * dtype_size(output.dtype), output.memory_kind,
-                                        output.device_id};
-                    copy_bytes_async(out_span, span, exec);
-                }
+                const void* aux_ptr =
+                    input.exec_options.aux_residual ? input.exec_options.aux_residual->data : nullptr;
+                ops::ep_add_shared_and_epilogue(target_out.data, nullptr, output.data,
+                                                spec_.hidden_size, local_tokens,
+                                                ops::MoeEpilogue::AddResidual, exec,
+                                                input.exec_options.validity, aux_ptr);
             }
         }
         return MoeOverflowResult{false, 0};
@@ -156,9 +123,7 @@ public:
 #endif
     }
 
-    void update_eplb(const MoeEplbTable& /*table*/, const ExecutionView& /*exec*/) override {
-        // EP=1 resident holds all experts locally; epoch update is a no-op.
-    }
+    void update_eplb(const MoeEplbTable& /*table*/, const ExecutionView& /*exec*/) override {}
 
 private:
     MoeTopologySpec spec_;

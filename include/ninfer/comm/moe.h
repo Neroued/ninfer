@@ -4,20 +4,25 @@
 #include "ninfer/context/types.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight_bank.h"
+#include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
 #include "ninfer/types.h"
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace ninfer {
+struct DeviceContext;
 class ExecutionView;
+class ExpertCache;
 } // namespace ninfer
 
 namespace ninfer::comm {
@@ -36,6 +41,7 @@ struct MoeTopologySpec {
     bool host_offload_enabled          = false;
     std::uint32_t max_tokens_per_step  = 0;
     std::uint32_t min_tokens_per_step  = 1;
+    std::uint32_t max_ep_recv_tokens   = 0; // 0 => auto (max_tokens_per_step * ep_size)
     DType activation_dtype             = DType::BF16;
     DType output_dtype                 = DType::BF16;
     QType weight_qtype                 = QType::BF16;
@@ -48,8 +54,13 @@ struct MoeTopologySpec {
     ops::MoeRoutingSpec routing{};
     ops::SharedExpertSpec shared{};
     ops::MoeEpilogue epilogue          = ops::MoeEpilogue::Write;
+    ops::EpWireFormat ep_wire_format   = ops::EpWireFormat::Bf16;
     CollectiveGroup* ep_group          = nullptr; // Required when ep_size > 1
     CollectiveGroup* etp_group         = nullptr; // Required when etp_size > 1
+    CollectiveGroup* shared_tp_group   = nullptr; // Optional: reduces TP-sharded shared expert
+    const DeviceContext* device_context = nullptr; // Optional: enables aux overlap stream & events
+    ExpertCache* expert_cache          = nullptr; // Required when host_offload_enabled == true
+    ops::CpuExecutionView cpu_exec{};             // Optional CPU thread pool for offload misses
 };
 
 // Group-consistent overflow indicator across all EP participants.
@@ -74,6 +85,15 @@ struct MoeDispatchInput {
     ops::MoeExecOptions exec_options{};
     std::uint32_t active_tokens            = 0;
     std::uint64_t eplb_epoch               = 0;
+    // Host-offload inputs (consumed only by LocalOffloadMoeBackend).
+    ExpertBankId offload_bank{};
+    std::optional<ops::CpuMoeExpertsView> host_experts;
+    std::span<const ExpertKey> offload_prefetch;
+    // Distributed EP token ownership (owned_count == UINT32_MAX => all hidden.ne[1]; 0 => ZeroSource).
+    std::uint32_t owned_begin              = 0;
+    std::uint32_t owned_count              = UINT32_MAX;
+    bool ep_input_replicated               = false; // True for TP+EP without SP/ADP (same tokens across EP)
+    bool graph_capture_mode                = false; // Suppresses host-syncing overflow readbacks
 };
 
 // Dynamic EPLB placement update table (no fixed peer/expert upper bound).
@@ -91,8 +111,9 @@ struct MoeEplbTable {
 // Unified semantic MoE execution backend consumed by all model layers (Qwen3.5/Qwen4/Inkling2/GLM).
 // Implementations:
 //   - LocalResidentMoeBackend  (EP=1 resident, or EP=1 & ETP>1 + AllReduce)
-//   - LocalOffloadMoeBackend   (EP=1 + ExpertCache + HostTransferPacer)
-//   - DistributedEpMoeBackend  (EP>1 VarlenA2A / PackedAgRs / two-level supernode A2A+GEMM)
+//   - LocalOffloadMoeBackend   (EP=1 + ExpertCache + HostTransferPacer + cpu_routed_moe)
+//   - EpVarlenA2aMoeBackend    (EP>1 VarlenA2A: BF16/FP8-g128, Shared overlap, ZeroSource, 2D ETP)
+//   - EpDenseAgRsMoeBackend    (EP>1 DenseAgRs: MoeTokenPacket AG/RS or replicated single-AR)
 class MoeBackend {
 public:
     virtual ~MoeBackend() = default;
@@ -108,6 +129,12 @@ public:
                                                    const ExecutionView& exec) = 0;
 
     virtual void update_eplb(const MoeEplbTable& table, const ExecutionView& exec) = 0;
+
+    // Non-capturing post-step overflow query (useful after CUDA Graph replay).
+    [[nodiscard]] virtual MoeOverflowResult
+    check_last_overflow(const ExecutionView& /*exec*/) const {
+        return {};
+    }
 };
 
 class MoeBackendPlugin {
@@ -138,7 +165,10 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Built-in single-GPU resident (EP=1, ETP>=1) plugin factory (implemented when GPU ops are built).
+// Built-in MoE plugin factories (wired per-target in src/comm/targets/${NINFER_TARGET}/register.cpp).
 [[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_local_resident_moe_plugin();
+[[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_local_offload_moe_plugin();
+[[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_ep_varlen_a2a_moe_plugin();
+[[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_ep_dense_agrs_moe_plugin();
 
 } // namespace ninfer::comm

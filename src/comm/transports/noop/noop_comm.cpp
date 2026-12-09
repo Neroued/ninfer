@@ -1,3 +1,4 @@
+#include "comm/internal_plugins.h"
 #include "ninfer/comm/collective.h"
 #include "ninfer/core/transfer.h"
 
@@ -31,10 +32,11 @@ public:
     [[nodiscard]] model::GroupFabricProfile fabric_profile() const noexcept override {
         return description_.fabric;
     }
+
     [[nodiscard]] SymmetricWindowHandle register_window(MemorySpan local_span) override {
         validate_memory_span(local_span);
         const auto id = next_window_id_.fetch_add(1, std::memory_order_relaxed);
-        return SymmetricWindowHandle{id, local_span};
+        return SymmetricWindowHandle{id, local_span, nullptr};
     }
 
     void unregister_window(SymmetricWindowHandle /*handle*/) noexcept override {}
@@ -83,14 +85,27 @@ public:
     }
 
     void variable_all_to_all(const DeviceVarlenAllToAll& /*desc*/, const ExecutionView* /*exec*/,
-                             CommExecutionHint /*hint*/) override {
-        // Single-rank variable All-to-All has no remote peers; local copy (if any) belongs to caller.
-    }
+                             CommExecutionHint /*hint*/) override {}
 
 private:
     model::GroupDescription description_;
     Locality locality_;
     std::atomic<std::uint64_t> next_window_id_{1};
+};
+
+class NoopCommPlugin final : public CommBackendPlugin {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override { return "noop"; }
+
+    [[nodiscard]] int priority(const CommGroupCreateParams& params) const noexcept override {
+        if (params.description.members.size() > 1) { return -1; }
+        return 1000;
+    }
+
+    [[nodiscard]] std::unique_ptr<CollectiveGroup>
+    create_group(const CommGroupCreateParams& params) const override {
+        return make_noop_collective_group(params.description, params.locality);
+    }
 };
 
 } // namespace
@@ -99,5 +114,11 @@ std::unique_ptr<CollectiveGroup>
 make_noop_collective_group(const model::GroupDescription& description, Locality locality) {
     return std::make_unique<NoopCollectiveGroup>(description, locality);
 }
+
+namespace detail {
+std::shared_ptr<CommBackendPlugin> make_noop_comm_plugin() {
+    return std::make_shared<NoopCommPlugin>();
+}
+} // namespace detail
 
 } // namespace ninfer::comm

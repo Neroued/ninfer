@@ -66,15 +66,15 @@ TEST_CASE(
     {
         ParallelConfig cfg;
         cfg.dp_size     = 8;
-        cfg.cp_size     = 2;
+        cfg.pcp_size     = 2;
         cfg.ep_size     = 16;
         const auto topo = build_topology(cfg);
         CHECK(topo.world_size() == 16);
         CHECK(topo.domains.size() == 1);
         CHECK(topo.domains[0].coupled_ep);
         CHECK(topo.replicas[3].ranks == std::vector<RankId>{6, 7});
-        CHECK(topo.rank(6).cp == ParallelCoordinate{0, 2});
-        CHECK(topo.rank(7).cp == ParallelCoordinate{1, 2});
+        CHECK(topo.rank(6).pcp == ParallelCoordinate{0, 2});
+        CHECK(topo.rank(7).pcp == ParallelCoordinate{1, 2});
         CHECK(topo.digest == topo.recompute_digest());
         CHECK(topo.digest != ninfer::Hash128{});
     }
@@ -250,10 +250,10 @@ TEST_CASE("TopologyRemapCompiler precompiles PP4->EP8, TP2->TP4, and CP4->CP1 tr
     // 2. Heterogeneous CP4 + TP2 -> CP1 + TP4 head resharding + block rotation remap.
     {
         ParallelConfig p_cfg;
-        p_cfg.cp_size = 4;
+        p_cfg.pcp_size = 4;
         p_cfg.tp_size = 2;
         ParallelConfig d_cfg;
-        d_cfg.cp_size = 1;
+        d_cfg.pcp_size = 1;
         d_cfg.tp_size = 4;
 
         // 4 layers, 8 global KV heads, 16 KiB per (layer, head).
@@ -290,7 +290,7 @@ TEST_CASE("ExecutionTopology covers 144-die supernode EP16+DCP and EP48 configs"
     {
         ParallelConfig cfg;
         cfg.dp_size          = 9;
-        cfg.cp_size          = 4;
+        cfg.pcp_size          = 4;
         cfg.tp_size          = 4;
         cfg.ep_size          = 16;
         cfg.ranks_per_node   = 16;
@@ -756,3 +756,178 @@ TEST_CASE("TopologyRemapCompiler slices unequal compound planes, enforces semant
 }
 
 } // namespace
+
+
+TEST_CASE("Two-Tier 9-Axis Parallelism (PCP vs DCP, ADP, ETP) and D9 4/8/16-rank compound invariants") {
+    // 1. 2x Spark PCP2 x TP1 (world=2, kv_cp=2, zero FFN TP)
+    {
+        ParallelConfig cfg;
+        cfg.pcp_size = 2;
+        cfg.tp_size  = 1;
+        const auto topo = build_topology(cfg);
+        CHECK(topo.world_size() == 2);
+        CHECK(topo.config.resolved_kv_cp() == 2);
+        CHECK(topo.rank(0).pcp == ParallelCoordinate{0, 2});
+        CHECK(topo.rank(1).pcp == ParallelCoordinate{1, 2});
+        CHECK(topo.rank(0).dcp == ParallelCoordinate{0, 1});
+        CHECK(topo.rank(0).kv_cp == ParallelCoordinate{0, 2});
+        CHECK(topo.rank(1).kv_cp == ParallelCoordinate{1, 2});
+        REQUIRE(topo.role_group("pcp", 0).has_value());
+        REQUIRE(topo.role_group("kv_cp", 0).has_value());
+        CHECK(*topo.role_group("pcp", 0) == *topo.role_group("kv_cp", 0));
+    }
+
+    // 2. 2x Spark PCP1 x TP2 + DCP2 (world=2, reuses TP2 ranks without multiplying world_size!)
+    {
+        ParallelConfig cfg;
+        cfg.pcp_size      = 1;
+        cfg.tp_size       = 2;
+        cfg.dcp_size      = 2;
+        cfg.ep_size       = 2;
+        cfg.vocab_tp_size = 2;
+        const auto topo   = build_topology(cfg);
+        CHECK(topo.world_size() == 2);
+        CHECK(topo.config.resolved_kv_cp() == 2);
+        CHECK(topo.config.resolved_etp() == 1);
+        CHECK(topo.rank(0).dcp == ParallelCoordinate{0, 2});
+        CHECK(topo.rank(1).dcp == ParallelCoordinate{1, 2});
+        CHECK(topo.rank(0).kv_cp == ParallelCoordinate{0, 2});
+        CHECK(topo.rank(1).kv_cp == ParallelCoordinate{1, 2});
+        REQUIRE(topo.role_group("dcp", 0).has_value());
+        REQUIRE(topo.role_group("kv_cp", 0).has_value());
+        CHECK(topo.group(*topo.role_group("kv_cp", 0)).members == std::vector<RankId>{0, 1});
+    }
+
+    // 3. 16-chip TG-V300 MLA 1M: PCP2 x TP8 + DCP8 -> world=16 (NOT 128!), kv_cp = 16!
+    {
+        ParallelConfig cfg;
+        cfg.pcp_size      = 2;
+        cfg.tp_size       = 8;
+        cfg.dcp_size      = 8;
+        cfg.ep_size       = 16;
+        cfg.vocab_tp_size = 16;
+        const auto topo   = build_topology(cfg);
+        CHECK(topo.world_size() == 16);
+        CHECK(topo.config.resolved_kv_cp() == 16);
+        CHECK(topo.rank(0).kv_cp == ParallelCoordinate{0, 16});
+        CHECK(topo.rank(7).kv_cp == ParallelCoordinate{7, 16});
+        CHECK(topo.rank(8).kv_cp == ParallelCoordinate{8, 16});
+        CHECK(topo.rank(15).kv_cp == ParallelCoordinate{15, 16});
+        REQUIRE(topo.role_group("kv_cp", 0).has_value());
+        CHECK(topo.group(*topo.role_group("kv_cp", 0)).members.size() == 16);
+    }
+
+    // 4. 8x GPU Qwen3.5-35B-A3B: TP8 + ADP4 -> attn_tp=2 (matches Hkv=2, 0 KV dup!) + EP8
+    {
+        ParallelConfig cfg;
+        cfg.tp_size       = 8;
+        cfg.adp_size      = 4;
+        cfg.ep_size       = 8;
+        cfg.vocab_tp_size = 8;
+        const auto topo   = build_topology(cfg);
+        CHECK(topo.world_size() == 8);
+        CHECK(topo.config.resolved_attn_tp() == 2);
+        CHECK(topo.rank(0).adp == ParallelCoordinate{0, 4});
+        CHECK(topo.rank(0).attn_tp == ParallelCoordinate{0, 2});
+        CHECK(topo.rank(1).adp == ParallelCoordinate{0, 4});
+        CHECK(topo.rank(1).attn_tp == ParallelCoordinate{1, 2});
+        CHECK(topo.rank(2).adp == ParallelCoordinate{1, 4});
+        CHECK(topo.rank(2).attn_tp == ParallelCoordinate{0, 2});
+        REQUIRE(topo.role_group("attn_tp", 2).has_value());
+        CHECK(topo.group(*topo.role_group("attn_tp", 2)).members == std::vector<RankId>{2, 3});
+        REQUIRE(topo.role_group("adp", 0).has_value());
+        CHECK(topo.group(*topo.role_group("adp", 0)).members == std::vector<RankId>{0, 2, 4, 6});
+    }
+
+    // 5. D9: 4-rank orthogonal 2D EP2 x ETP2 (TP4, EP2, ETP2) exact-once coverage on 256 experts!
+    {
+        ParallelConfig cfg;
+        cfg.tp_size       = 4;
+        cfg.ep_size       = 2;
+        cfg.etp_size      = 0; // auto => tp/ep = 2
+        cfg.vocab_tp_size = 0; // auto => tp = 4
+        const auto topo   = build_topology(cfg);
+        CHECK(topo.world_size() == 4);
+        CHECK(topo.config.resolved_etp() == 2);
+        CHECK(topo.config.resolved_vocab_tp() == 4);
+        // Ranks {0,1} -> ep=0, etp={0,1}; Ranks {2,3} -> ep=1, etp={0,1}
+        CHECK(topo.rank(0).ep == ParallelCoordinate{0, 2});
+        CHECK(topo.rank(0).etp == ParallelCoordinate{0, 2});
+        CHECK(topo.rank(1).ep == ParallelCoordinate{0, 2});
+        CHECK(topo.rank(1).etp == ParallelCoordinate{1, 2});
+        CHECK(topo.rank(2).ep == ParallelCoordinate{1, 2});
+        CHECK(topo.rank(2).etp == ParallelCoordinate{0, 2});
+        CHECK(topo.group(*topo.role_group("ep", 0)).members == std::vector<RankId>{0, 2});
+        CHECK(topo.group(*topo.role_group("ep", 1)).members == std::vector<RankId>{1, 3});
+        CHECK(topo.group(*topo.role_group("etp", 0)).members == std::vector<RankId>{0, 1});
+        CHECK(topo.group(*topo.role_group("etp", 2)).members == std::vector<RankId>{2, 3});
+
+        std::vector<WeightParamSpec> moe_params;
+        moe_params.push_back({0, "moe.gate_up", {256, 1024, 2048},
+                              {.kind              = ShardingKind::ExpertSharded,
+                               .fused_segments    = {512, 512},
+                               .num_experts       = 256,
+                               .expert_inner_kind = ShardingKind::FusedRowSharded,
+                               .expert_inner_axis = ParallelAxis::Etp,
+                               .align_multiple    = 128}});
+        moe_params.push_back({1, "moe.down", {256, 2048, 512},
+                              {.kind              = ShardingKind::ExpertSharded,
+                               .num_experts       = 256,
+                               .expert_inner_kind = ShardingKind::ColSharded,
+                               .expert_inner_axis = ParallelAxis::Etp,
+                               .align_multiple    = 128}});
+
+        const auto p0 = plan_rank_weights(moe_params, topo, 0);
+        const auto p1 = plan_rank_weights(moe_params, topo, 1);
+        const auto p2 = plan_rank_weights(moe_params, topo, 2);
+        const auto p3 = plan_rank_weights(moe_params, topo, 3);
+        CHECK(p0.assignments[0].expert_ids.size() == 128);
+        CHECK(p0.assignments[0].expert_ids.front() == 0);
+        CHECK(p0.assignments[0].expert_ids.back() == 127);
+        CHECK(p0.assignments[0].local_shape == std::vector<std::uint64_t>{128, 512, 2048});
+        CHECK(p0.assignments[0].inner_axis_slices ==
+              std::vector<SliceRange>{{0, 256}, {512, 768}});
+        CHECK(p1.assignments[0].expert_ids == p0.assignments[0].expert_ids);
+        CHECK(p1.assignments[0].inner_axis_slices ==
+              std::vector<SliceRange>{{256, 512}, {768, 1024}});
+        CHECK(p2.assignments[0].expert_ids.front() == 128);
+        CHECK(p2.assignments[0].expert_ids.back() == 255);
+        CHECK(p3.assignments[1].local_shape == std::vector<std::uint64_t>{128, 2048, 256});
+        CHECK(p3.assignments[1].inner_axis_slices == std::vector<SliceRange>{{256, 512}});
+    }
+
+    // 6. D9: 8-rank coupled DP2 x TP4 with 2D EP4 x ETP2
+    {
+        ParallelConfig cfg;
+        cfg.dp_size  = 2;
+        cfg.tp_size  = 4;
+        cfg.ep_size  = 4;
+        cfg.etp_size = 2;
+        const auto topo = build_topology(cfg);
+        CHECK(topo.world_size() == 8);
+        CHECK(topo.domains.size() == 1);
+        CHECK(topo.domains[0].coupled_ep);
+        CHECK(topo.group(*topo.role_group("ep", 0)).members == std::vector<RankId>{0, 2, 4, 6});
+        CHECK(topo.group(*topo.role_group("etp", 0)).members == std::vector<RankId>{0, 1});
+    }
+
+    // 7. Invalid Tier-2 combinations must fail fast.
+    {
+        ParallelConfig bad_adp;
+        bad_adp.tp_size  = 4;
+        bad_adp.adp_size = 3;
+        CHECK_THROWS_AS((void)build_topology(bad_adp), std::invalid_argument);
+
+        ParallelConfig bad_dcp;
+        bad_dcp.tp_size  = 4;
+        bad_dcp.adp_size = 2; // attn_tp = 2
+        bad_dcp.dcp_size = 4; // cannot exceed attn_tp
+        CHECK_THROWS_AS((void)build_topology(bad_dcp), std::invalid_argument);
+
+        ParallelConfig bad_etp;
+        bad_etp.tp_size  = 2;
+        bad_etp.ep_size  = 2;
+        bad_etp.etp_size = 2; // ep*etp = 4 > world=2
+        CHECK_THROWS_AS((void)build_topology(bad_etp), std::invalid_argument);
+    }
+}

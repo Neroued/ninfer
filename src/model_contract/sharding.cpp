@@ -307,11 +307,13 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
         const auto ep                = id.ep;
         out.ownership                = WeightOwnership::Expert;
         const bool is_2d_expert      = (rule.expert_inner_kind != ShardingKind::Replicated);
+        const bool orthogonal_etp    = (rule.expert_inner_axis == ParallelAxis::Etp);
         const auto inner_coord0      = id.coordinate(rule.expert_inner_axis);
         const std::uint32_t inner_sz = is_2d_expert ? inner_coord0.size : 1U;
+        const bool coupled_2d_inner  = is_2d_expert && !orthogonal_etp && inner_sz > 1U;
 
         std::vector<std::uint32_t> ep_to_inner;
-        if (is_2d_expert && inner_sz > 1U) {
+        if (coupled_2d_inner) {
             ep_to_inner.assign(ep.size, std::numeric_limits<std::uint32_t>::max());
             for (const auto& peer : topo.ranks) {
                 if (peer.pp.rank == id.pp.rank &&
@@ -344,13 +346,13 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
                         throw std::invalid_argument(
                             "ExpertSharded duplicate ep_rank in expert_replicas: " + param.name);
                     }
-                    if (is_2d_expert && inner_sz > 1U) {
+                    if (coupled_2d_inner) {
                         const std::uint32_t ic = ep_to_inner[ep_rank];
                         if (ic < inner_sz) ++inner_coverage[ic];
                     }
                     if (ep_rank == ep.rank) out.expert_ids.push_back(e);
                 }
-                if (is_2d_expert && inner_sz > 1U) {
+                if (coupled_2d_inner) {
                     const std::uint32_t mult = inner_coverage[0];
                     if (mult == 0) {
                         throw std::invalid_argument(
@@ -366,7 +368,7 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
                     }
                 }
             }
-        } else if (is_2d_expert && inner_sz > 1U) {
+        } else if (coupled_2d_inner) {
             if ((ep.size % inner_sz) != 0) {
                 throw std::invalid_argument(
                     "2D ExpertSharded requires ep_size divisible by inner axis size: " +

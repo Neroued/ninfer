@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace ninfer::model {
@@ -77,27 +78,37 @@ ParallelCoordinate RankIdentity::coordinate(ParallelAxis axis) const noexcept {
         return dp;
     case ParallelAxis::Pp:
         return pp;
+    case ParallelAxis::Pcp:
+        return pcp;
     case ParallelAxis::Tp:
         return tp;
-    case ParallelAxis::Cp:
-        return cp;
+    case ParallelAxis::Adp:
+        return adp;
+    case ParallelAxis::AttnTp:
+        return attn_tp;
+    case ParallelAxis::Dcp:
+        return dcp;
+    case ParallelAxis::KvCp:
+        return kv_cp;
     case ParallelAxis::Sp:
         return sp;
     case ParallelAxis::Ep:
         return ep;
+    case ParallelAxis::Etp:
+        return etp;
     case ParallelAxis::VocabTp:
         return vocab_tp;
     }
     return {};
 }
 
-RankId ReplicaTopology::global_rank(std::uint32_t pp_rank, std::uint32_t cp_rank,
+RankId ReplicaTopology::global_rank(std::uint32_t pp_rank, std::uint32_t pcp_rank,
                                     std::uint32_t tp_rank) const {
-    if (pp_rank >= pp_size || cp_rank >= cp_size || tp_rank >= tp_size) {
+    if (pp_rank >= pp_size || pcp_rank >= pcp_size || tp_rank >= tp_size) {
         throw std::out_of_range("ReplicaTopology::global_rank coordinate out of range");
     }
     const std::size_t idx =
-        (static_cast<std::size_t>(pp_rank) * cp_size + cp_rank) * tp_size + tp_rank;
+        (static_cast<std::size_t>(pp_rank) * pcp_size + pcp_rank) * tp_size + tp_rank;
     return ranks.at(idx);
 }
 
@@ -129,9 +140,7 @@ const ExecutionDomainTopology& ExecutionTopology::domain(std::uint32_t domain_id
     return domains[domain_id];
 }
 
-std::uint32_t ExecutionTopology::replica_of(RankId id) const {
-    return rank(id).dp.rank;
-}
+std::uint32_t ExecutionTopology::replica_of(RankId id) const { return rank(id).dp.rank; }
 
 std::uint32_t ExecutionTopology::domain_of_rank(RankId id) const {
     return replica(replica_of(id)).domain_id;
@@ -147,8 +156,8 @@ std::optional<GroupId> ExecutionTopology::role_group(std::string_view role,
                                                      RankId rank) const noexcept {
     for (const auto& rg : roles) {
         if (rg.role != role) continue;
-        const auto& members = groups[rg.group].members;
-        if (std::ranges::find(members, rank) != members.end()) return rg.group;
+        const auto& g = groups[rg.group];
+        if (std::ranges::find(g.members, rank) != g.members.end()) return g.id;
     }
     return std::nullopt;
 }
@@ -163,7 +172,7 @@ std::vector<GroupId> ExecutionTopology::groups_for_rank(RankId rank) const {
 
 Hash128 ExecutionTopology::recompute_digest() const noexcept {
     Hasher128 h(0x4e494e4645525450ULL); // "NINFERTP"
-    hash_u64(h, 2);
+    hash_u64(h, 3);                     // schema v3: two-tier 9-axis (PCP vs DCP, ADP, ETP)
     hash_u64(h, static_cast<std::uint64_t>(config.mtp_expert_policy));
     hash_u64(h, ranks.size());
     for (const auto& r : ranks) {
@@ -176,10 +185,15 @@ Hash128 ExecutionTopology::recompute_digest() const noexcept {
         hash_u64(h, r.locality.numa_node);
         hash_coord(h, r.dp);
         hash_coord(h, r.pp);
+        hash_coord(h, r.pcp);
         hash_coord(h, r.tp);
-        hash_coord(h, r.cp);
+        hash_coord(h, r.adp);
+        hash_coord(h, r.attn_tp);
+        hash_coord(h, r.dcp);
+        hash_coord(h, r.kv_cp);
         hash_coord(h, r.sp);
         hash_coord(h, r.ep);
+        hash_coord(h, r.etp);
         hash_coord(h, r.vocab_tp);
     }
     hash_u64(h, replicas.size());
@@ -210,13 +224,23 @@ Hash128 ExecutionTopology::recompute_digest() const noexcept {
     return h.finish();
 }
 
-ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions group_opts) {
-    if (cfg.dp_size == 0 || cfg.pp_size == 0 || cfg.tp_size == 0 || cfg.cp_size == 0 ||
-        cfg.sp_size == 0 || cfg.ep_size == 0 || cfg.vocab_tp_size == 0) {
-        throw std::invalid_argument("ParallelConfig all axis sizes must be positive");
+ExecutionTopology build_topology(const ParallelConfig& raw_cfg, StandardGroupOptions group_opts) {
+    ParallelConfig cfg = raw_cfg;
+
+    if (cfg.dp_size == 0 || cfg.pp_size == 0 || cfg.pcp_size == 0 || cfg.tp_size == 0 ||
+        cfg.adp_size == 0 || cfg.dcp_size == 0 || cfg.sp_size == 0 || cfg.ep_size == 0) {
+        throw std::invalid_argument("ParallelConfig all explicit axis sizes must be positive");
     }
 
-    const std::uint64_t stage_replica_ranks = static_cast<std::uint64_t>(cfg.tp_size) * cfg.cp_size;
+    const std::uint32_t etp_size      = cfg.resolved_etp();
+    const std::uint32_t vocab_tp_size = cfg.resolved_vocab_tp();
+    if (etp_size == 0 || vocab_tp_size == 0) {
+        throw std::invalid_argument("ParallelConfig resolved etp_size/vocab_tp_size must be positive");
+    }
+    cfg.etp_size      = etp_size;
+    cfg.vocab_tp_size = vocab_tp_size;
+
+    const std::uint64_t stage_replica_ranks = static_cast<std::uint64_t>(cfg.tp_size) * cfg.pcp_size;
     const std::uint64_t stage_world_ranks   = stage_replica_ranks * cfg.dp_size;
     const std::uint64_t world_size_u64      = stage_world_ranks * cfg.pp_size;
     if (world_size_u64 > 1'000'000ULL) {
@@ -224,44 +248,59 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
     }
     const std::uint32_t world_size = static_cast<std::uint32_t>(world_size_u64);
 
+    // Tier 2 attention / KV divisibility checks.
+    if ((cfg.tp_size % cfg.adp_size) != 0) {
+        throw std::invalid_argument("ParallelConfig adp_size must divide tp_size");
+    }
+    const std::uint32_t attn_tp_size = cfg.tp_size / cfg.adp_size;
+    if ((attn_tp_size % cfg.dcp_size) != 0) {
+        throw std::invalid_argument("ParallelConfig dcp_size must divide attn_tp_size (tp_size / adp_size)");
+    }
+    const std::uint32_t kv_cp_size = cfg.pcp_size * cfg.dcp_size;
+
     if ((stage_replica_ranks % cfg.sp_size) != 0) {
-        throw std::invalid_argument("ParallelConfig sp_size must divide tp_size * cp_size");
-    }
-    if ((stage_world_ranks % cfg.ep_size) != 0) {
-        throw std::invalid_argument(
-            "ParallelConfig ep_size must divide dp_size * tp_size * cp_size");
-    }
-    if ((stage_world_ranks % cfg.vocab_tp_size) != 0) {
-        throw std::invalid_argument(
-            "ParallelConfig vocab_tp_size must divide dp_size * tp_size * cp_size");
+        throw std::invalid_argument("ParallelConfig sp_size must divide pcp_size * tp_size");
     }
 
-    // Strict coupled-domain alignment: ep_size / vocab_tp_size cannot straddle fractional replicas.
-    const bool coupled_ep    = cfg.ep_size > stage_replica_ranks;
-    const bool coupled_vocab = cfg.vocab_tp_size > stage_replica_ranks;
-    if (coupled_ep) {
-        if ((cfg.ep_size % stage_replica_ranks) != 0) {
-            throw std::invalid_argument(
-                "ParallelConfig coupled ep_size must be a multiple of tp_size * cp_size");
-        }
-    } else if ((stage_replica_ranks % cfg.ep_size) != 0) {
+    // Tier 2 MoE 2D (ep x etp) divisibility & coupled-domain alignment checks.
+    if (etp_size > cfg.tp_size || (cfg.tp_size % etp_size) != 0) {
+        throw std::invalid_argument("ParallelConfig etp_size must divide tp_size");
+    }
+    const std::uint64_t ep_grid = static_cast<std::uint64_t>(cfg.ep_size) * etp_size;
+    if (ep_grid > stage_world_ranks || (stage_world_ranks % ep_grid) != 0) {
         throw std::invalid_argument(
-            "ParallelConfig intra-replica ep_size must divide tp_size * cp_size");
+            "ParallelConfig ep_size * etp_size must divide dp_size * pcp_size * tp_size");
+    }
+    if ((stage_world_ranks % vocab_tp_size) != 0) {
+        throw std::invalid_argument(
+            "ParallelConfig vocab_tp_size must divide dp_size * pcp_size * tp_size");
+    }
+
+    const bool coupled_ep    = ep_grid > stage_replica_ranks;
+    const bool coupled_vocab = vocab_tp_size > stage_replica_ranks;
+    if (coupled_ep) {
+        if ((ep_grid % stage_replica_ranks) != 0) {
+            throw std::invalid_argument(
+                "ParallelConfig coupled ep_size * etp_size must be a multiple of pcp_size * tp_size");
+        }
+    } else if ((stage_replica_ranks % ep_grid) != 0) {
+        throw std::invalid_argument(
+            "ParallelConfig intra-replica ep_size * etp_size must divide pcp_size * tp_size");
     }
     if (coupled_vocab) {
-        if ((cfg.vocab_tp_size % stage_replica_ranks) != 0) {
+        if ((vocab_tp_size % stage_replica_ranks) != 0) {
             throw std::invalid_argument(
-                "ParallelConfig coupled vocab_tp_size must be a multiple of tp_size * cp_size");
+                "ParallelConfig coupled vocab_tp_size must be a multiple of pcp_size * tp_size");
         }
-    } else if ((stage_replica_ranks % cfg.vocab_tp_size) != 0) {
+    } else if ((stage_replica_ranks % vocab_tp_size) != 0) {
         throw std::invalid_argument(
-            "ParallelConfig intra-replica vocab_tp_size must divide tp_size * cp_size");
+            "ParallelConfig intra-replica vocab_tp_size must divide pcp_size * tp_size");
     }
 
     const std::uint32_t ep_replicas =
-        coupled_ep ? static_cast<std::uint32_t>(cfg.ep_size / stage_replica_ranks) : 1U;
+        coupled_ep ? static_cast<std::uint32_t>(ep_grid / stage_replica_ranks) : 1U;
     const std::uint32_t vocab_replicas =
-        coupled_vocab ? static_cast<std::uint32_t>(cfg.vocab_tp_size / stage_replica_ranks) : 1U;
+        coupled_vocab ? static_cast<std::uint32_t>(vocab_tp_size / stage_replica_ranks) : 1U;
     const std::uint64_t lcm_replicas = std::lcm<std::uint64_t>(ep_replicas, vocab_replicas);
     if (lcm_replicas > cfg.dp_size || (cfg.dp_size % lcm_replicas) != 0) {
         throw std::invalid_argument(
@@ -280,7 +319,7 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
         if (cfg.stage_layers.size() != cfg.pp_size) {
             throw std::invalid_argument("ParallelConfig stage_layers length must equal pp_size");
         }
-        std::uint32_t expected_begin = cfg.stage_layers.front().begin;
+        std::uint32_t expected_begin = 0;
         for (const auto& sl : cfg.stage_layers) {
             if (sl.size() == 0 || sl.begin != expected_begin) {
                 throw std::invalid_argument(
@@ -290,59 +329,70 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
         }
     }
 
+    const std::uint32_t rpn = std::max(1U, cfg.ranks_per_node);
+    const std::uint32_t rpc = std::max(rpn, cfg.ranks_per_clique);
+
     ExecutionTopology topo;
     topo.config = cfg;
     topo.ranks.resize(world_size);
 
-    const std::uint32_t rpn = cfg.ranks_per_node == 0 ? 1 : cfg.ranks_per_node;
-    const std::uint32_t rpc = cfg.ranks_per_clique == 0 ? rpn : cfg.ranks_per_clique;
-    const std::uint32_t domain_stage_ranks =
-        replicas_per_domain * static_cast<std::uint32_t>(stage_replica_ranks);
-
-    // Unified domain-outermost rank layout:
-    //   rank = (((domain * pp_size + pp) * replicas_per_domain + local_dp) * cp_size + cp) * tp_size + tp
-    // - Decoupled DP (replicas_per_domain == 1): dp is outermost -> each replica's pp*cp*tp stays
-    //   contiguous on the same node.
-    // - Coupled EP/VocabTP: each execution domain is contiguous, and within each (domain, pp) stage
-    //   all coupled EP/VocabTP peers are contiguous.
-    const auto rank_of = [&](std::uint32_t pp, std::uint32_t dp, std::uint32_t cp,
-                             std::uint32_t tp) noexcept -> RankId {
+    // Canonical rank ordering:
+    //   rank = (((domain * pp_size + pp) * replicas_per_domain + local_dp) * pcp_size + pcp) * tp_size + tp
+    // Decoupled DP keeps each replica's PP/PCP/TP ranks contiguous inside a physical node/clique,
+    // while coupled DPxEP keeps same-stage coupled replicas contiguous for intra-node EP collectives.
+    const auto rank_of = [&](std::uint32_t pp, std::uint32_t dp, std::uint32_t pcp,
+                             std::uint32_t tp) -> RankId {
         const std::uint32_t dom      = dp / replicas_per_domain;
         const std::uint32_t local_dp = dp % replicas_per_domain;
         return static_cast<RankId>(
-            (((dom * cfg.pp_size + pp) * replicas_per_domain + local_dp) * cfg.cp_size + cp) *
+            (((dom * cfg.pp_size + pp) * replicas_per_domain + local_dp) * cfg.pcp_size + pcp) *
                 cfg.tp_size +
             tp);
     };
 
+    const std::uint32_t domain_stage_ranks =
+        static_cast<std::uint32_t>(replicas_per_domain * stage_replica_ranks);
+
     for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
         for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
-            const std::uint32_t dom      = dp / replicas_per_domain;
             const std::uint32_t local_dp = dp % replicas_per_domain;
-            for (std::uint32_t cp = 0; cp < cfg.cp_size; ++cp) {
+            for (std::uint32_t pcp = 0; pcp < cfg.pcp_size; ++pcp) {
                 for (std::uint32_t tp = 0; tp < cfg.tp_size; ++tp) {
-                    const RankId r                    = rank_of(pp, dp, cp, tp);
-                    const std::uint32_t replica_local = cp * cfg.tp_size + tp;
+                    const RankId r = rank_of(pp, dp, pcp, tp);
+                    const std::uint32_t replica_local = pcp * cfg.tp_size + tp;
                     const std::uint32_t domain_local =
                         local_dp * static_cast<std::uint32_t>(stage_replica_ranks) + replica_local;
+
+                    const std::uint32_t adp_rank     = tp / attn_tp_size;
+                    const std::uint32_t attn_tp_rank = tp % attn_tp_size;
+                    const std::uint32_t dcp_rank     = attn_tp_rank % cfg.dcp_size;
+                    const std::uint32_t kv_cp_rank   = pcp * cfg.dcp_size + dcp_rank;
+                    const std::uint32_t etp_rank     = domain_local % etp_size;
+                    const std::uint32_t ep_rank      = (domain_local / etp_size) % cfg.ep_size;
 
                     RankIdentity id;
                     id.rank       = r;
                     id.local_rank = r % rpn;
                     id.device_id =
-                        cfg.rank_device_ids.empty() ? id.local_rank : cfg.rank_device_ids[r];
+                        cfg.rank_device_ids.empty() ? (r % rpn) : cfg.rank_device_ids[r];
+                    if (cfg.rank_localities.empty()) {
+                        const std::uint32_t dom = dp / replicas_per_domain;
+                        id.locality = Locality{r / rpn, dom, r / rpc, 0};
+                    } else {
+                        id.locality = cfg.rank_localities[r];
+                    }
                     id.dp       = {dp, cfg.dp_size};
                     id.pp       = {pp, cfg.pp_size};
+                    id.pcp      = {pcp, cfg.pcp_size};
                     id.tp       = {tp, cfg.tp_size};
-                    id.cp       = {cp, cfg.cp_size};
+                    id.adp      = {adp_rank, cfg.adp_size};
+                    id.attn_tp  = {attn_tp_rank, attn_tp_size};
+                    id.dcp      = {dcp_rank, cfg.dcp_size};
+                    id.kv_cp    = {kv_cp_rank, kv_cp_size};
                     id.sp       = {replica_local % cfg.sp_size, cfg.sp_size};
-                    id.ep       = {domain_local % cfg.ep_size, cfg.ep_size};
-                    id.vocab_tp = {domain_local % cfg.vocab_tp_size, cfg.vocab_tp_size};
-                    if (!cfg.rank_localities.empty()) {
-                        id.locality = cfg.rank_localities[r];
-                    } else {
-                        id.locality = Locality{r / rpn, dom, r / rpc, 0};
-                    }
+                    id.ep       = {ep_rank, cfg.ep_size};
+                    id.etp      = {etp_rank, etp_size};
+                    id.vocab_tp = {domain_local % vocab_tp_size, vocab_tp_size};
                     topo.ranks[r] = id;
                 }
             }
@@ -360,26 +410,6 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
         }
     }
 
-    topo.replicas.resize(cfg.dp_size);
-    for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
-        auto& rep        = topo.replicas[dp];
-        rep.replica_id   = dp;
-        rep.domain_id    = dp / replicas_per_domain;
-        rep.pp_size      = cfg.pp_size;
-        rep.tp_size      = cfg.tp_size;
-        rep.cp_size      = cfg.cp_size;
-        rep.stage_layers = cfg.stage_layers;
-        rep.ranks.reserve(static_cast<std::size_t>(cfg.pp_size) * cfg.cp_size * cfg.tp_size);
-        for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
-            for (std::uint32_t cp = 0; cp < cfg.cp_size; ++cp) {
-                for (std::uint32_t tp = 0; tp < cfg.tp_size; ++tp) {
-                    rep.ranks.push_back(rank_of(pp, dp, cp, tp));
-                }
-            }
-        }
-        rep.output_rank = rank_of(cfg.pp_size - 1, dp, 0, 0);
-    }
-
     topo.domains.resize(num_domains);
     for (std::uint32_t d = 0; d < num_domains; ++d) {
         auto& dom         = topo.domains[d];
@@ -387,14 +417,36 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
         dom.coupled_ep    = coupled_ep;
         dom.coupled_vocab = coupled_vocab;
         for (std::uint32_t k = 0; k < replicas_per_domain; ++k) {
-            const std::uint32_t rep_id = d * replicas_per_domain + k;
-            dom.replica_ids.push_back(rep_id);
-            for (RankId r : topo.replicas[rep_id].ranks) dom.ranks.push_back(r);
+            dom.replica_ids.push_back(d * replicas_per_domain + k);
         }
-        std::ranges::sort(dom.ranks);
+        const std::uint32_t base = d * cfg.pp_size * domain_stage_ranks;
+        const std::uint32_t cnt  = cfg.pp_size * domain_stage_ranks;
+        dom.ranks.reserve(cnt);
+        for (std::uint32_t i = 0; i < cnt; ++i) dom.ranks.push_back(base + i);
     }
 
-    // Attach standard stream-isolated communication groups (digest computed once at end).
+    topo.replicas.resize(cfg.dp_size);
+    for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
+        auto& rep        = topo.replicas[dp];
+        rep.replica_id   = dp;
+        rep.domain_id    = dp / replicas_per_domain;
+        rep.pp_size      = cfg.pp_size;
+        rep.pcp_size     = cfg.pcp_size;
+        rep.tp_size      = cfg.tp_size;
+        rep.dcp_size     = cfg.dcp_size;
+        rep.kv_cp_size   = kv_cp_size;
+        rep.stage_layers = cfg.stage_layers;
+        rep.ranks.reserve(static_cast<std::size_t>(cfg.pp_size) * cfg.pcp_size * cfg.tp_size);
+        for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
+            for (std::uint32_t pcp = 0; pcp < cfg.pcp_size; ++pcp) {
+                for (std::uint32_t tp = 0; tp < cfg.tp_size; ++tp) {
+                    rep.ranks.push_back(rank_of(pp, dp, pcp, tp));
+                }
+            }
+        }
+        rep.output_rank = rank_of(cfg.pp_size - 1, dp, 0, 0);
+    }
+
     const auto add_std_role = [&](std::string role, std::vector<RankId> members, GroupUsage usage,
                                   StreamDomain domain) {
         (void)add_role_impl(topo, std::move(role), std::move(members), usage, domain,
@@ -404,11 +456,11 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
     if (group_opts.include_tp && cfg.tp_size > 1) {
         for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
             for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
-                for (std::uint32_t cp = 0; cp < cfg.cp_size; ++cp) {
+                for (std::uint32_t pcp = 0; pcp < cfg.pcp_size; ++pcp) {
                     std::vector<RankId> members;
                     members.reserve(cfg.tp_size);
                     for (std::uint32_t tp = 0; tp < cfg.tp_size; ++tp) {
-                        members.push_back(rank_of(pp, dp, cp, tp));
+                        members.push_back(rank_of(pp, dp, pcp, tp));
                     }
                     add_std_role("tp", std::move(members), GroupUsage::General,
                                  StreamDomain::Compute);
@@ -417,17 +469,99 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
         }
     }
 
-    if (group_opts.include_cp && cfg.cp_size > 1) {
+    if (group_opts.include_attn_tp && attn_tp_size > 1) {
+        for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
+            for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
+                for (std::uint32_t pcp = 0; pcp < cfg.pcp_size; ++pcp) {
+                    for (std::uint32_t adp = 0; adp < cfg.adp_size; ++adp) {
+                        std::vector<RankId> members;
+                        members.reserve(attn_tp_size);
+                        for (std::uint32_t a = 0; a < attn_tp_size; ++a) {
+                            members.push_back(rank_of(pp, dp, pcp, adp * attn_tp_size + a));
+                        }
+                        add_std_role("attn_tp", std::move(members), GroupUsage::General,
+                                     StreamDomain::Compute);
+                    }
+                }
+            }
+        }
+    }
+
+    if (group_opts.include_adp && cfg.adp_size > 1) {
+        for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
+            for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
+                for (std::uint32_t pcp = 0; pcp < cfg.pcp_size; ++pcp) {
+                    for (std::uint32_t a = 0; a < attn_tp_size; ++a) {
+                        std::vector<RankId> members;
+                        members.reserve(cfg.adp_size);
+                        for (std::uint32_t adp = 0; adp < cfg.adp_size; ++adp) {
+                            members.push_back(rank_of(pp, dp, pcp, adp * attn_tp_size + a));
+                        }
+                        add_std_role("adp", std::move(members), GroupUsage::General,
+                                     StreamDomain::Compute);
+                    }
+                }
+            }
+        }
+    }
+
+    if (group_opts.include_pcp && cfg.pcp_size > 1) {
         for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
             for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
                 for (std::uint32_t tp = 0; tp < cfg.tp_size; ++tp) {
                     std::vector<RankId> members;
-                    members.reserve(cfg.cp_size);
-                    for (std::uint32_t cp = 0; cp < cfg.cp_size; ++cp) {
-                        members.push_back(rank_of(pp, dp, cp, tp));
+                    members.reserve(cfg.pcp_size);
+                    for (std::uint32_t pcp = 0; pcp < cfg.pcp_size; ++pcp) {
+                        members.push_back(rank_of(pp, dp, pcp, tp));
                     }
-                    add_std_role("cp", std::move(members), GroupUsage::General,
+                    add_std_role("pcp", std::move(members), GroupUsage::General,
                                  StreamDomain::Compute);
+                }
+            }
+        }
+    }
+
+    if (group_opts.include_dcp && cfg.dcp_size > 1) {
+        const std::uint32_t dcp_groups_per_lane = attn_tp_size / cfg.dcp_size;
+        for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
+            for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
+                for (std::uint32_t pcp = 0; pcp < cfg.pcp_size; ++pcp) {
+                    for (std::uint32_t adp = 0; adp < cfg.adp_size; ++adp) {
+                        for (std::uint32_t g = 0; g < dcp_groups_per_lane; ++g) {
+                            std::vector<RankId> members;
+                            members.reserve(cfg.dcp_size);
+                            for (std::uint32_t d = 0; d < cfg.dcp_size; ++d) {
+                                const std::uint32_t tp =
+                                    adp * attn_tp_size + g * cfg.dcp_size + d;
+                                members.push_back(rank_of(pp, dp, pcp, tp));
+                            }
+                            add_std_role("dcp", std::move(members), GroupUsage::General,
+                                         StreamDomain::Compute);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (group_opts.include_kv_cp && kv_cp_size > 1) {
+        const std::uint32_t dcp_groups_per_lane = attn_tp_size / cfg.dcp_size;
+        for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
+            for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
+                for (std::uint32_t adp = 0; adp < cfg.adp_size; ++adp) {
+                    for (std::uint32_t g = 0; g < dcp_groups_per_lane; ++g) {
+                        std::vector<RankId> members;
+                        members.reserve(kv_cp_size);
+                        for (std::uint32_t pcp = 0; pcp < cfg.pcp_size; ++pcp) {
+                            for (std::uint32_t d = 0; d < cfg.dcp_size; ++d) {
+                                const std::uint32_t tp =
+                                    adp * attn_tp_size + g * cfg.dcp_size + d;
+                                members.push_back(rank_of(pp, dp, pcp, tp));
+                            }
+                        }
+                        add_std_role("kv_cp", std::move(members), GroupUsage::General,
+                                     StreamDomain::Compute);
+                    }
                 }
             }
         }
@@ -452,33 +586,61 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
         }
     }
 
+    const std::uint32_t ep_grids_per_dom_stage =
+        static_cast<std::uint32_t>(domain_stage_ranks / ep_grid);
+
     if (group_opts.include_ep && cfg.ep_size > 1) {
-        const std::uint32_t ep_groups_per_dom_stage = domain_stage_ranks / cfg.ep_size;
         for (std::uint32_t d = 0; d < num_domains; ++d) {
             for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
                 const std::uint32_t stage_base = (d * cfg.pp_size + pp) * domain_stage_ranks;
-                for (std::uint32_t g = 0; g < ep_groups_per_dom_stage; ++g) {
-                    std::vector<RankId> members;
-                    members.reserve(cfg.ep_size);
-                    const std::uint32_t base = stage_base + g * cfg.ep_size;
-                    for (std::uint32_t i = 0; i < cfg.ep_size; ++i) members.push_back(base + i);
-                    add_std_role("ep", std::move(members), GroupUsage::General,
-                                 StreamDomain::Compute);
+                for (std::uint32_t g = 0; g < ep_grids_per_dom_stage; ++g) {
+                    const std::uint32_t grid_base =
+                        stage_base + g * static_cast<std::uint32_t>(ep_grid);
+                    for (std::uint32_t et = 0; et < etp_size; ++et) {
+                        std::vector<RankId> members;
+                        members.reserve(cfg.ep_size);
+                        for (std::uint32_t ep = 0; ep < cfg.ep_size; ++ep) {
+                            members.push_back(grid_base + ep * etp_size + et);
+                        }
+                        add_std_role("ep", std::move(members), GroupUsage::General,
+                                     StreamDomain::Compute);
+                    }
                 }
             }
         }
     }
 
-    if (group_opts.include_vocab_tp && cfg.vocab_tp_size > 1) {
-        const std::uint32_t v_groups_per_dom_stage = domain_stage_ranks / cfg.vocab_tp_size;
+    if (group_opts.include_etp && etp_size > 1) {
+        for (std::uint32_t d = 0; d < num_domains; ++d) {
+            for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
+                const std::uint32_t stage_base = (d * cfg.pp_size + pp) * domain_stage_ranks;
+                for (std::uint32_t g = 0; g < ep_grids_per_dom_stage; ++g) {
+                    const std::uint32_t grid_base =
+                        stage_base + g * static_cast<std::uint32_t>(ep_grid);
+                    for (std::uint32_t ep = 0; ep < cfg.ep_size; ++ep) {
+                        std::vector<RankId> members;
+                        members.reserve(etp_size);
+                        for (std::uint32_t et = 0; et < etp_size; ++et) {
+                            members.push_back(grid_base + ep * etp_size + et);
+                        }
+                        add_std_role("etp", std::move(members), GroupUsage::General,
+                                     StreamDomain::Compute);
+                    }
+                }
+            }
+        }
+    }
+
+    if (group_opts.include_vocab_tp && vocab_tp_size > 1) {
+        const std::uint32_t v_groups_per_dom_stage = domain_stage_ranks / vocab_tp_size;
         for (std::uint32_t d = 0; d < num_domains; ++d) {
             for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
                 const std::uint32_t stage_base = (d * cfg.pp_size + pp) * domain_stage_ranks;
                 for (std::uint32_t g = 0; g < v_groups_per_dom_stage; ++g) {
                     std::vector<RankId> members;
-                    members.reserve(cfg.vocab_tp_size);
-                    const std::uint32_t base = stage_base + g * cfg.vocab_tp_size;
-                    for (std::uint32_t i = 0; i < cfg.vocab_tp_size; ++i) {
+                    members.reserve(vocab_tp_size);
+                    const std::uint32_t base = stage_base + g * vocab_tp_size;
+                    for (std::uint32_t i = 0; i < vocab_tp_size; ++i) {
                         members.push_back(base + i);
                     }
                     add_std_role("vocab_tp", std::move(members), GroupUsage::General,
@@ -502,9 +664,9 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
             const std::string role =
                 "pp_stage_" + std::to_string(pp) + "_to_" + std::to_string(pp + 1);
             for (std::uint32_t dp = 0; dp < cfg.dp_size; ++dp) {
-                for (std::uint32_t cp = 0; cp < cfg.cp_size; ++cp) {
+                for (std::uint32_t pcp = 0; pcp < cfg.pcp_size; ++pcp) {
                     for (std::uint32_t tp = 0; tp < cfg.tp_size; ++tp) {
-                        add_std_role(role, {rank_of(pp, dp, cp, tp), rank_of(pp + 1, dp, cp, tp)},
+                        add_std_role(role, {rank_of(pp, dp, pcp, tp), rank_of(pp + 1, dp, pcp, tp)},
                                      GroupUsage::PeerExchange, StreamDomain::Pipeline);
                     }
                 }
@@ -513,17 +675,21 @@ ExecutionTopology build_topology(const ParallelConfig& cfg, StandardGroupOptions
     }
 
     if (group_opts.include_eplb_transfer && cfg.ep_size > 1) {
-        const std::uint32_t ep_groups_per_dom_stage = domain_stage_ranks / cfg.ep_size;
         for (std::uint32_t d = 0; d < num_domains; ++d) {
             for (std::uint32_t pp = 0; pp < cfg.pp_size; ++pp) {
                 const std::uint32_t stage_base = (d * cfg.pp_size + pp) * domain_stage_ranks;
-                for (std::uint32_t g = 0; g < ep_groups_per_dom_stage; ++g) {
-                    std::vector<RankId> members;
-                    members.reserve(cfg.ep_size);
-                    const std::uint32_t base = stage_base + g * cfg.ep_size;
-                    for (std::uint32_t i = 0; i < cfg.ep_size; ++i) members.push_back(base + i);
-                    add_std_role("eplb_transfer", std::move(members), GroupUsage::General,
-                                 StreamDomain::Transfer);
+                for (std::uint32_t g = 0; g < ep_grids_per_dom_stage; ++g) {
+                    const std::uint32_t grid_base =
+                        stage_base + g * static_cast<std::uint32_t>(ep_grid);
+                    for (std::uint32_t et = 0; et < etp_size; ++et) {
+                        std::vector<RankId> members;
+                        members.reserve(cfg.ep_size);
+                        for (std::uint32_t ep = 0; ep < cfg.ep_size; ++ep) {
+                            members.push_back(grid_base + ep * etp_size + et);
+                        }
+                        add_std_role("eplb_transfer", std::move(members), GroupUsage::PeerExchange,
+                                     StreamDomain::Transfer);
+                    }
                 }
             }
         }

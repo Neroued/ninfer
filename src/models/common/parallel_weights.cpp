@@ -1,0 +1,214 @@
+#include "models/common/parallel_weights.h"
+
+#include "ninfer/ops/weight_preparer.h"
+
+#include <algorithm>
+#include <climits>
+#include <stdexcept>
+
+namespace ninfer::models::common {
+namespace {
+
+std::uint64_t geometry_total_rows(const WeightGeometry& geom) noexcept {
+    if (geom.shape.empty()) { return 0U; }
+    if (geom.shape.size() == 1U) { return geom.shape[0]; }
+    std::uint64_t rows = 1U;
+    for (std::size_t i = 0; i + 1U < geom.shape.size(); ++i) { rows *= geom.shape[i]; }
+    return rows;
+}
+
+} // namespace
+
+void ParallelWeightLoader::load(const artifact::Reader& reader,
+                                const model::ExecutionTopology& topology, model::RankId rank_id,
+                                std::span<const model::WeightParamSpec> params,
+                                MemoryKind target_memory, std::int32_t device_id,
+                                const ExecutionView* upload_exec, artifact::HostAccess host_access,
+                                const artifact::MaterializeOptions& options) {
+    entries_.clear();
+    physical_groups_.clear();
+    expert_index_buffers_.clear();
+    omitted_count_ = 0;
+
+    rank_plan_ = model::plan_rank_weights(params, topology, rank_id);
+
+    const auto tensor_plan = artifact::build_rank_tensor_requests(
+        reader, rank_plan_, target_memory, device_id, host_access);
+    omitted_count_ = tensor_plan.omitted_count;
+
+    auto mat_plan = artifact::plan_materialization(reader, tensor_plan.requests);
+
+    std::unique_ptr<artifact::WeightStoragePreparer> default_preparer;
+    artifact::MaterializeOptions resolved = options;
+    if (resolved.storage_preparer == nullptr && is_device_memory(target_memory)) {
+        default_preparer          = ops::make_weight_preparer();
+        resolved.storage_preparer = default_preparer.get();
+    }
+
+    // Record physical object_id grouping from artifact directory bindings.
+    const auto& dir = reader.directory();
+    std::unordered_map<std::string, std::string> param_to_obj;
+    param_to_obj.reserve(dir.bindings.size());
+    for (const auto& [bname, binding] : dir.bindings) {
+        if (!binding.parts.empty()) {
+            const auto& obj = dir.object(binding.parts[0].object);
+            param_to_obj.emplace(bname, std::visit([](const auto& o) { return o.id; }, obj));
+        }
+    }
+
+    std::unordered_map<std::string, std::vector<std::uint64_t>> param_global_shapes;
+    param_global_shapes.reserve(params.size());
+    for (const auto& p : params) { param_global_shapes.emplace(p.name, p.global_shape); }
+
+    std::vector<artifact::StorageId> req_storage = mat_plan.requests;
+    materialized_ = artifact::materialize(reader, std::move(mat_plan), upload_exec, resolved);
+
+    for (std::size_t i = 0; i < rank_plan_.assignments.size(); ++i) {
+        const auto& a = rank_plan_.assignments[i];
+        ParamEntry e{};
+        e.assignment_index = i;
+        e.memory_kind      = target_memory;
+        e.device_id        = device_id;
+        if (auto sit = param_global_shapes.find(a.name); sit != param_global_shapes.end()) {
+            e.global_shape = sit->second;
+        }
+        if (const auto req_idx = tensor_plan.assignment_request_index[i]; req_idx.has_value()) {
+            e.storage_id = req_storage[*req_idx];
+        }
+        if (auto it = param_to_obj.find(a.name); it != param_to_obj.end()) {
+            e.physical_object_id = it->second;
+            physical_groups_[e.physical_object_id].push_back(a.name);
+        }
+        entries_.emplace(a.name, std::move(e));
+    }
+}
+
+const ParallelWeightLoader::ParamEntry& ParallelWeightLoader::lookup(std::string_view name) const {
+    auto it = entries_.find(std::string(name));
+    if (it == entries_.end()) {
+        throw std::out_of_range("ParallelWeightLoader: unknown parameter " + std::string(name));
+    }
+    return it->second;
+}
+
+bool ParallelWeightLoader::owns(std::string_view name) const noexcept {
+    auto it = entries_.find(std::string(name));
+    if (it == entries_.end()) { return false; }
+    return it->second.storage_id.has_value();
+}
+
+const model::RankWeightAssignment& ParallelWeightLoader::assignment(std::string_view name) const {
+    return rank_plan_.assignments[lookup(name).assignment_index];
+}
+
+const WeightParent& ParallelWeightLoader::parent(std::string_view name) const {
+    const auto& e = lookup(name);
+    if (!e.storage_id.has_value()) {
+        throw std::logic_error("ParallelWeightLoader: parameter is Omitted on this rank: " +
+                               std::string(name));
+    }
+    return materialized_.parent(*e.storage_id, e.memory_kind, e.device_id);
+}
+
+bool ParallelWeightLoader::has_device(std::string_view name) const noexcept {
+    auto it = entries_.find(std::string(name));
+    if (it == entries_.end() || !it->second.storage_id.has_value()) { return false; }
+    return is_device_memory(it->second.memory_kind);
+}
+
+Weight ParallelWeightLoader::bind_weight(std::string_view name, float input_scale) const {
+    const auto& p = parent(name);
+    WeightView view{};
+    view.shape = p.geometry.shape;
+    view.parts.push_back(WeightRegion{&p, 0U, geometry_total_rows(p.geometry)});
+    return native_weight(view, input_scale);
+}
+
+Weight ParallelWeightLoader::bind_weight_row_slice(std::string_view name, std::uint64_t row_begin,
+                                                   std::uint64_t rows, float input_scale) const {
+    const auto& p            = parent(name);
+    const std::uint64_t tot  = geometry_total_rows(p.geometry);
+    if (row_begin + rows > tot) {
+        throw std::out_of_range("ParallelWeightLoader::bind_weight_row_slice out of bounds: " +
+                                std::string(name));
+    }
+    WeightView view{};
+    view.shape = p.geometry.shape;
+    if (!view.shape.empty()) { view.shape[0] = rows; }
+    view.parts.push_back(WeightRegion{&p, row_begin, row_begin + rows});
+    return native_weight(view, input_scale);
+}
+
+Tensor ParallelWeightLoader::bind_tensor(std::string_view name) const {
+    return as_dense(bind_weight(name));
+}
+
+ExpertBankDeviceView ParallelWeightLoader::bind_expert_bank(std::string_view gate_up_name,
+                                                            std::string_view down_name) {
+    const auto& gu_entry  = lookup(gate_up_name);
+    const auto& gu_assign = rank_plan_.assignments[gu_entry.assignment_index];
+    const auto& dn_assign = assignment(down_name);
+    const auto& gu_p      = parent(gate_up_name);
+    const auto& dn_p      = parent(down_name);
+
+    const std::uint32_t local_count =
+        static_cast<std::uint32_t>(gu_p.geometry.shape.empty() ? 0U : gu_p.geometry.shape[0]);
+    const std::uint64_t gu_rows =
+        gu_p.geometry.shape.size() >= 2 ? gu_p.geometry.shape[1] : geometry_total_rows(gu_p.geometry);
+    const std::uint64_t dn_rows =
+        dn_p.geometry.shape.size() >= 2 ? dn_p.geometry.shape[1] : geometry_total_rows(dn_p.geometry);
+
+    const auto gu_layout =
+        describe_weight_bank(gu_p.geometry, WeightBankRegion{0U, local_count, gu_rows, gu_rows});
+    const auto dn_layout =
+        describe_weight_bank(dn_p.geometry, WeightBankRegion{0U, local_count, dn_rows, dn_rows});
+    ExpertBankDeviceView bank =
+        device_expert_bank(bind_weight_bank(gu_p, gu_layout), bind_weight_bank(dn_p, dn_layout));
+
+    if (gu_assign.ownership == model::WeightOwnership::Expert && !gu_assign.expert_ids.empty()) {
+        const std::uint32_t global_experts =
+            static_cast<std::uint32_t>(gu_entry.global_shape.empty() ? local_count
+                                                                     : gu_entry.global_shape[0]);
+        if (gu_assign.expert_ids != dn_assign.expert_ids) {
+            throw std::invalid_argument(
+                "ParallelWeightLoader::bind_expert_bank: gate_up/down expert_ids mismatch");
+        }
+        bool identity = (global_experts == local_count);
+        if (identity) {
+            for (std::uint32_t i = 0; i < local_count; ++i) {
+                if (gu_assign.expert_ids[i] != i) {
+                    identity = false;
+                    break;
+                }
+            }
+        }
+        bank.count                  = global_experts;
+        bank.gate_up.physical_count = local_count;
+        bank.down.physical_count    = local_count;
+        if (!identity) {
+            std::vector<std::uint32_t> idx(global_experts, UINT32_MAX);
+            for (std::uint32_t slot = 0; slot < local_count; ++slot) {
+                const std::uint32_t logical = gu_assign.expert_ids[slot];
+                if (logical < global_experts) { idx[logical] = slot; }
+            }
+            DeviceBuffer dev_idx(gu_p.device_id, idx.size() * sizeof(std::uint32_t));
+            dev_idx.copy_from_host(idx.data(), dev_idx.size());
+            const auto* dev_ptr         = reinterpret_cast<const std::uint32_t*>(dev_idx.data());
+            bank.gate_up.expert_indices = dev_ptr;
+            bank.down.expert_indices    = dev_ptr;
+            expert_index_buffers_.push_back(std::move(dev_idx));
+        }
+    }
+    return bank;
+}
+
+std::vector<std::string>
+ParallelWeightLoader::physical_group_members(std::string_view name) const {
+    const auto& e = lookup(name);
+    if (e.physical_object_id.empty()) { return {std::string(name)}; }
+    auto it = physical_groups_.find(e.physical_object_id);
+    if (it == physical_groups_.end()) { return {std::string(name)}; }
+    return it->second;
+}
+
+} // namespace ninfer::models::common

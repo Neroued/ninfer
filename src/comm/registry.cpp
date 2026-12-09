@@ -1,3 +1,4 @@
+#include "comm/internal_plugins.h"
 #include "ninfer/comm/collective.h"
 #include "ninfer/comm/moe.h"
 #include "ninfer/comm/transfer.h"
@@ -5,7 +6,8 @@
 #include <algorithm>
 #include <mutex>
 #include <stdexcept>
-#include <unordered_map>
+#include <string>
+#include <vector>
 
 namespace ninfer::comm {
 
@@ -45,25 +47,6 @@ void merge_group_requirements(std::vector<GroupRequirements>& target, GroupRequi
     }
 }
 
-namespace {
-
-class NoopCommPlugin final : public CommBackendPlugin {
-public:
-    [[nodiscard]] std::string_view name() const noexcept override { return "noop"; }
-
-    [[nodiscard]] int priority(const CommGroupCreateParams& params) const noexcept override {
-        if (params.description.members.size() > 1) { return -1; }
-        return params.policy == CommunicationPolicy::Noop ? 1000 : 100;
-    }
-
-    [[nodiscard]] std::unique_ptr<CollectiveGroup>
-    create_group(const CommGroupCreateParams& params) const override {
-        return make_noop_collective_group(params.description, params.locality);
-    }
-};
-
-} // namespace
-
 // --- CommBackendRegistry ---
 
 struct CommBackendRegistry::Impl {
@@ -77,9 +60,7 @@ CommBackendRegistry::~CommBackendRegistry() = default;
 CommBackendRegistry& CommBackendRegistry::instance() {
     static CommBackendRegistry reg;
     static std::once_flag init_once;
-    std::call_once(init_once, [] {
-        reg.register_plugin(std::make_shared<NoopCommPlugin>());
-    });
+    std::call_once(init_once, [] { detail::register_target_comm_plugins(reg); });
     return reg;
 }
 
@@ -107,6 +88,14 @@ std::shared_ptr<CommBackendPlugin> CommBackendRegistry::find(std::string_view na
 std::shared_ptr<CommBackendPlugin>
 CommBackendRegistry::select(const CommGroupCreateParams& params) const {
     std::lock_guard<std::mutex> lock(impl_->mu);
+    if (params.policy.mode == CommSelectionMode::Explicit) {
+        for (const auto& p : impl_->plugins) {
+            if (p->name() == params.policy.backend_name) {
+                return p->priority(params) >= 0 ? p : nullptr;
+            }
+        }
+        return {};
+    }
     std::shared_ptr<CommBackendPlugin> best;
     int best_prio = -1;
     for (const auto& p : impl_->plugins) {
@@ -134,15 +123,13 @@ struct MoeBackendRegistry::Impl {
     std::vector<std::shared_ptr<MoeBackendPlugin>> plugins;
 };
 
-MoeBackendRegistry::MoeBackendRegistry() : impl_(std::make_unique<Impl>()) {
-#if NINFER_HAS_GPU
-    register_plugin(make_local_resident_moe_plugin());
-#endif
-}
+MoeBackendRegistry::MoeBackendRegistry() : impl_(std::make_unique<Impl>()) {}
 MoeBackendRegistry::~MoeBackendRegistry() = default;
 
 MoeBackendRegistry& MoeBackendRegistry::instance() {
     static MoeBackendRegistry reg;
+    static std::once_flag init_once;
+    std::call_once(init_once, [] { detail::register_target_moe_plugins(reg); });
     return reg;
 }
 

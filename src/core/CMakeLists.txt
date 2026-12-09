@@ -40,6 +40,7 @@ if(NINFER_HAS_GPU)
     device/transfer.cu
     device/decode_graph.cpp
     device/decode_graph.cu
+    device/graph.cpp
     device/expert_cache.cpp
     device/context_bridge.cu)
   target_link_libraries(ninfer_device

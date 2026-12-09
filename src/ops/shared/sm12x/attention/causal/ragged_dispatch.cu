@@ -264,6 +264,7 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
     const bool tier1_math = (mod.logit_softcap == 0.0F && mod.sinks == nullptr);
     const bool tier1_ok =
         tier1_math && !v_ops.kv.host_direct && v_ops.kv.cp_size <= 1U &&
+        v_ops.kv.block_tokens >= 64U &&
         sm12x_has_tier1_causal_mma(geom, v_ops.kv.codec);
     const int sms = sm_count > 0 ? sm_count : 128;
     const bool is_mxfp8 = common::is_mxfp8_kv_codec(v_ops.kv.codec);

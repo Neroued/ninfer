@@ -21,4 +21,5 @@ set(NINFER_SM12X_ATTENTION_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/causal/k8v4_grouped.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/causal/k8v4_tiled.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/causal/ragged_dispatch.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/attention/lse_merge.cu"
 )

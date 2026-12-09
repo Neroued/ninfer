@@ -16,12 +16,19 @@ using RankId  = std::uint32_t;
 using GroupId = std::uint32_t;
 
 enum class ParallelAxis : std::uint8_t {
+    // Tier 1: Physical grid axes (world_size = dp * pp * pcp * tp)
     Dp,
     Pp,
+    Pcp,
     Tp,
-    Cp,
+    // Tier 2: Stage-internal subsystem views (reuse existing ranks; never multiply world_size)
+    Adp,
+    AttnTp,
+    Dcp,
+    KvCp,
     Sp,
     Ep,
+    Etp,
     VocabTp,
 };
 
@@ -89,12 +96,19 @@ struct RankIdentity {
     std::uint32_t local_rank = 0;
     std::uint32_t device_id  = 0;
     Locality locality{};
+    // Tier 1 physical grid coordinates
     ParallelCoordinate dp;
     ParallelCoordinate pp;
+    ParallelCoordinate pcp;
     ParallelCoordinate tp;
-    ParallelCoordinate cp;
+    // Tier 2 stage-internal subsystem coordinates
+    ParallelCoordinate adp;
+    ParallelCoordinate attn_tp;
+    ParallelCoordinate dcp;
+    ParallelCoordinate kv_cp;
     ParallelCoordinate sp;
     ParallelCoordinate ep;
+    ParallelCoordinate etp;
     ParallelCoordinate vocab_tp;
 
     [[nodiscard]] ParallelCoordinate coordinate(ParallelAxis axis) const noexcept;
@@ -105,13 +119,15 @@ struct ReplicaTopology {
     std::uint32_t replica_id = 0;
     std::uint32_t domain_id  = 0;
     std::uint32_t pp_size    = 1;
+    std::uint32_t pcp_size   = 1;
     std::uint32_t tp_size    = 1;
-    std::uint32_t cp_size    = 1;
+    std::uint32_t dcp_size   = 1;
+    std::uint32_t kv_cp_size = 1;
     std::vector<RankId> ranks;
     RankId output_rank = 0;
     std::vector<StageLayerRange> stage_layers;
 
-    [[nodiscard]] RankId global_rank(std::uint32_t pp_rank, std::uint32_t cp_rank,
+    [[nodiscard]] RankId global_rank(std::uint32_t pp_rank, std::uint32_t pcp_rank,
                                      std::uint32_t tp_rank) const;
     [[nodiscard]] bool contains(RankId rank) const noexcept;
     friend bool operator==(const ReplicaTopology&, const ReplicaTopology&) = default;
@@ -130,30 +146,67 @@ struct ExecutionDomainTopology {
                            const ExecutionDomainTopology&) = default;
 };
 
+// Two-Tier Orthogonal Parallelism Configuration:
+//   Tier 1 (Physical Grid): world_size = dp_size * pp_size * pcp_size * tp_size
+//   Tier 2 (Stage Views):   reuse ranks inside a stage without multiplying world_size:
+//     - adp_size | tp_size      => attn_tp_size = tp_size / adp_size
+//     - dcp_size | attn_tp_size => kv_cp_size   = pcp_size * dcp_size
+//     - sp_size  | (pcp * tp)
+//     - (ep_size, etp_size): 2D MoE grid (etp_size == 0 => auto)
+//     - vocab_tp_size (0 => tp_size)
 struct ParallelConfig {
-    std::uint32_t dp_size          = 1;
-    std::uint32_t pp_size          = 1;
-    std::uint32_t tp_size          = 1;
-    std::uint32_t cp_size          = 1;
-    std::uint32_t sp_size          = 1;
-    std::uint32_t ep_size          = 1;
-    std::uint32_t vocab_tp_size    = 1;
-    std::uint32_t ranks_per_node   = 8;
-    std::uint32_t ranks_per_clique = 8;
+    // Tier 1: Physical grid
+    std::uint32_t dp_size  = 1;
+    std::uint32_t pp_size  = 1;
+    std::uint32_t pcp_size = 1;
+    std::uint32_t tp_size  = 1;
+
+    // Tier 2: Stage-internal subsystem views
+    std::uint32_t adp_size      = 1;
+    std::uint32_t dcp_size      = 1;
+    std::uint32_t sp_size       = 1;
+    std::uint32_t ep_size       = 1;
+    std::uint32_t etp_size      = 0; // 0 = auto: (ep<=tp && tp%ep==0) ? tp/ep : 1
+    std::uint32_t vocab_tp_size = 1; // 0 = auto: tp_size
+
+    // Physical placement & stage layout
+    std::uint32_t ranks_per_node      = 8;
+    std::uint32_t ranks_per_clique    = 8;
     MtpExpertPolicy mtp_expert_policy = MtpExpertPolicy::CoLocatedWithLastStage;
-    // Optional explicit per-rank physical locality (length == world_size when provided).
     std::vector<Locality> rank_localities;
-    // Optional explicit per-rank physical device id (length == world_size when provided).
     std::vector<std::uint32_t> rank_device_ids;
-    // Optional explicit per-PP-stage layer assignment (length == pp_size when provided).
     std::vector<StageLayerRange> stage_layers;
+
+    [[nodiscard]] constexpr std::uint32_t resolved_attn_tp() const noexcept {
+        return adp_size ? (tp_size / adp_size) : 0U;
+    }
+
+    [[nodiscard]] constexpr std::uint32_t resolved_kv_cp() const noexcept {
+        return pcp_size * dcp_size;
+    }
+
+    [[nodiscard]] constexpr std::uint32_t resolved_etp() const noexcept {
+        if (etp_size != 0U) return etp_size;
+        if (ep_size == 0U || tp_size == 0U) return 0U;
+        if (ep_size <= tp_size && (tp_size % ep_size) == 0U) return tp_size / ep_size;
+        return 1U;
+    }
+
+    [[nodiscard]] constexpr std::uint32_t resolved_vocab_tp() const noexcept {
+        return vocab_tp_size != 0U ? vocab_tp_size : tp_size;
+    }
 };
 
 struct StandardGroupOptions {
     bool include_tp            = true;
-    bool include_cp            = true;
+    bool include_attn_tp       = true;
+    bool include_adp           = true;
+    bool include_pcp           = true;
+    bool include_dcp           = true;
+    bool include_kv_cp         = true;
     bool include_sp            = true;
     bool include_ep            = true;
+    bool include_etp           = true;
     bool include_vocab_tp      = true;
     bool include_transfer      = true;
     bool include_pipeline      = true;

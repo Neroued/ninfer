@@ -3,6 +3,8 @@
 #include "ninfer/model/topology.h"
 #include "ninfer/types.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -28,11 +30,21 @@ enum class Collective : std::uint8_t {
     AllToAll,
 };
 
-enum class CommunicationPolicy : std::uint8_t {
-    Auto,
-    NativeOnly,
-    NcclOnly,
-    Noop,
+enum class CommSelectionMode : std::uint8_t {
+    Auto,     // Select highest-priority applicable target plugin for (Group, Locality, Requirements)
+    Explicit, // Exact match by plugin name (e.g. "noop", "nccl", "roce_verbs", "ivcore30_ll256", "ixccl")
+};
+
+struct CommSelectionPolicy {
+    CommSelectionMode mode = CommSelectionMode::Auto;
+    std::string backend_name; // Required when mode == Explicit
+
+    [[nodiscard]] static CommSelectionPolicy auto_select() { return {}; }
+    [[nodiscard]] static CommSelectionPolicy explicit_backend(std::string name) {
+        return {CommSelectionMode::Explicit, std::move(name)};
+    }
+
+    friend bool operator==(const CommSelectionPolicy&, const CommSelectionPolicy&) = default;
 };
 
 struct CollectiveCall {
@@ -111,18 +123,21 @@ struct DeviceVarlenAllToAll {
 struct SymmetricWindowHandle {
     std::uint64_t id = 0;
     MemorySpan local_span;
+    // Optional GPU-addressable pointer when local_span is HostPinned mapped into device VA.
+    void* device_alias = nullptr;
 
     [[nodiscard]] explicit operator bool() const noexcept { return id != 0; }
     friend bool operator==(const SymmetricWindowHandle& a, const SymmetricWindowHandle& b) noexcept {
         return a.id == b.id && a.local_span.data == b.local_span.data &&
                a.local_span.bytes == b.local_span.bytes && a.local_span.kind == b.local_span.kind &&
-               a.local_span.device_id == b.local_span.device_id;
+               a.local_span.device_id == b.local_span.device_id && a.device_alias == b.device_alias;
     }
 };
 
 struct CommExecutionHint {
     std::uint64_t epoch = 0;
     bool graph_captured = false;
+    bool pdl_dependent  = true; // Allow SM12x PDL overlap with immediately preceding compute kernel
 };
 
 struct GroupRequirements {
@@ -140,7 +155,9 @@ struct GroupRequirements {
 
 void merge_group_requirements(std::vector<GroupRequirements>& target, GroupRequirements req);
 
-// Abstract L1 collective/P2P group implemented by noop, NCCL, IXCCL, native RDMA, or supernode plugins.
+// Abstract L1 collective/P2P group implemented by noop, NCCL, RoCE verbs, IXCCL, or supernode plugins.
+// Never exposes hardware capability queries (supports_*()); upfront GroupRequirements + prepare/connect
+// validate every contract at startup.
 class CollectiveGroup {
 public:
     virtual ~CollectiveGroup() = default;
@@ -152,6 +169,16 @@ public:
     [[nodiscard]] virtual StreamDomain stream_domain() const noexcept             = 0;
     [[nodiscard]] virtual Locality locality() const noexcept                      = 0;
     [[nodiscard]] virtual model::GroupFabricProfile fabric_profile() const noexcept = 0;
+
+    // Two-phase multi-rank connection lifecycle (no-op for single-rank noop groups).
+    [[nodiscard]] virtual std::vector<std::byte> local_endpoint() { return {}; }
+    virtual void connect(std::span<const std::vector<std::byte>> /*peer_endpoints*/,
+                         std::chrono::steady_clock::time_point /*deadline*/) {}
+    virtual void warmup(const ExecutionView* /*exec*/) {}
+    virtual void set_active(bool /*active*/) noexcept {}
+    virtual void check() {}
+    virtual void abort() noexcept {}
+    virtual void close(std::chrono::steady_clock::time_point /*deadline*/) {}
 
     [[nodiscard]] virtual SymmetricWindowHandle register_window(MemorySpan local_span) = 0;
     virtual void unregister_window(SymmetricWindowHandle handle) noexcept              = 0;
@@ -207,9 +234,11 @@ private:
 struct CommGroupCreateParams {
     model::GroupDescription description;
     std::uint32_t local_group_rank        = 0;
+    std::int32_t device_id                = 0;
     Locality locality{};
     const GroupRequirements* requirements = nullptr;
-    CommunicationPolicy policy            = CommunicationPolicy::Auto;
+    CommSelectionPolicy policy            = CommSelectionPolicy::auto_select();
+    std::shared_ptr<std::atomic<bool>> stop;
 };
 
 class CommBackendPlugin {
@@ -223,6 +252,7 @@ public:
     create_group(const CommGroupCreateParams& params) const = 0;
 };
 
+// Open plugin registry; built-in target plugins register at initialization.
 class CommBackendRegistry {
 public:
     CommBackendRegistry();
@@ -241,8 +271,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Built-in single-rank (world_size == 1) CollectiveGroup: zero-overhead no-op in-place
-// or direct local copy when out-of-place.
+// Single-rank zero-overhead built-in collective group (always available, including cpu-only).
 [[nodiscard]] std::unique_ptr<CollectiveGroup>
 make_noop_collective_group(const model::GroupDescription& description, Locality locality = {});
 

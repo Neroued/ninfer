@@ -56,3 +56,9 @@ ninfer_add_ops_test(test_ops_moe_fp8 moe/test_moe_fp8.cu
 
 ninfer_add_ops_test(test_ops_moe_int_and_cpu moe/test_moe_int_and_cpu.cu
   LIBS ninfer_ops_moe)
+
+ninfer_add_ops_test(test_ops_attention_lse_merge attention/test_attention_lse_merge.cu
+  LIBS ninfer_ops_attention)
+
+ninfer_add_ops_test(test_ops_moe_ep_wire moe/test_moe_ep_wire.cu
+  LIBS ninfer_ops_moe)

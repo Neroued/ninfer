@@ -1,0 +1,523 @@
+#include "ops/common/moe/operands.h"
+
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace ninfer::ops::common {
+namespace {
+
+bool is_aligned_ptr(const void* ptr, std::size_t align) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(ptr) % align) == 0;
+}
+
+bool is_contiguous_2d(const Tensor& t, std::int32_t d0, std::int32_t d1, DType dtype) noexcept {
+    return t.data != nullptr && t.dtype == dtype && t.ne[0] == d0 && t.ne[1] == d1 &&
+           t.ne[2] == 1 && t.ne[3] == 1 && t.is_contiguous();
+}
+
+bool is_contiguous_1d(const Tensor& t, std::int32_t d0, DType dtype) noexcept {
+    return t.data != nullptr && t.dtype == dtype && t.ne[0] == d0 && t.ne[1] == 1 &&
+           t.ne[2] == 1 && t.ne[3] == 1 && t.is_contiguous();
+}
+
+void check_tensor_mem(const Tensor& t, bool require_device, std::int32_t device_id,
+                      const char* label) {
+    if (require_device) {
+        if (!is_device_memory(t.memory_kind) || (device_id >= 0 && t.device_id != device_id)) {
+            throw std::invalid_argument(std::string(label) + ": must reside on execution device");
+        }
+    } else {
+        if (!is_host_accessible(t.memory_kind)) {
+            throw std::invalid_argument(std::string(label) + ": must be host-accessible");
+        }
+    }
+}
+
+void check_weight_matches_spec(const Weight& w, QType qtype, QuantLayout layout,
+                               std::int32_t expected_n, std::int32_t expected_k,
+                               std::int32_t device_id, const char* label) {
+    if (!w.qdata && !w.payload) {
+        throw std::invalid_argument(std::string(label) + ": weight payload is null");
+    }
+    if (!is_device_memory(w.memory_kind) || (device_id >= 0 && w.device_id != device_id)) {
+        throw std::invalid_argument(std::string(label) + ": weight must reside on execution device");
+    }
+    if (w.qtype != qtype || w.layout != layout) {
+        throw std::invalid_argument(std::string(label) + ": weight format/layout disagrees with spec");
+    }
+    if (w.n != expected_n || w.k != expected_k) {
+        throw std::invalid_argument(std::string(label) + ": weight dimensions disagree with spec");
+    }
+}
+
+} // namespace
+
+bool is_valid_moe_weight_format(QType qtype, QuantLayout layout) noexcept {
+    switch (qtype) {
+    case QType::BF16:
+        return layout == QuantLayout::Contiguous;
+    case QType::NVFP4:
+        return layout == QuantLayout::BlockScaleK16M128x4 ||
+               layout == QuantLayout::BatchedBlockScaleK16M128x4;
+    case QType::NVFP4_MUL:
+        return layout == QuantLayout::BlockScaleK16M128x4 ||
+               layout == QuantLayout::BatchedBlockScaleK16M128x4 ||
+               layout == QuantLayout::Csf32;
+    case QType::FP8_E4M3FN_BLOCK128X128_BF16:
+    case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+        return layout == QuantLayout::BlockScaleM128K128;
+    case QType::FP8_E4M3FN_BLOCK64X64_BF16:
+        return layout == QuantLayout::BlockScaleM64K64;
+    case QType::FP8_E4M3FN_ROW_BF16:
+        return layout == QuantLayout::RowScale;
+    case QType::MXFP8:
+        return layout == QuantLayout::RowGroupScale;
+    case QType::Q4_G64_FP16:
+    case QType::Q5_G64_FP16:
+    case QType::Q6_G64_FP16:
+    case QType::Q8_G32_FP16:
+        return layout == QuantLayout::RowSplit;
+    default:
+        return false;
+    }
+}
+
+std::int32_t moe_weight_k_alignment(QType qtype, QuantLayout layout) noexcept {
+    switch (qtype) {
+    case QType::BF16:
+        return 16;
+    case QType::NVFP4:
+    case QType::NVFP4_MUL:
+        return layout == QuantLayout::Csf32 ? 64 : 64;
+    case QType::FP8_E4M3FN_BLOCK128X128_BF16:
+        return 128;
+    case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+        return 16;
+    case QType::FP8_E4M3FN_BLOCK64X64_BF16:
+        return 64;
+    case QType::FP8_E4M3FN_ROW_BF16:
+        return 32;
+    case QType::MXFP8:
+        return 32;
+    case QType::Q4_G64_FP16:
+    case QType::Q5_G64_FP16:
+    case QType::Q6_G64_FP16:
+        return 64;
+    case QType::Q8_G32_FP16:
+        return 32;
+    default:
+        return 1;
+    }
+}
+
+std::int32_t moe_weight_n_alignment(QType qtype, QuantLayout layout) noexcept {
+    switch (qtype) {
+    case QType::BF16:
+        return 16;
+    case QType::NVFP4:
+    case QType::NVFP4_MUL:
+        return layout == QuantLayout::Csf32 ? 32 : 128;
+    case QType::FP8_E4M3FN_BLOCK128X128_BF16:
+    case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+        return 128;
+    case QType::FP8_E4M3FN_BLOCK64X64_BF16:
+        return 64;
+    case QType::FP8_E4M3FN_ROW_BF16:
+    case QType::MXFP8:
+    case QType::Q4_G64_FP16:
+    case QType::Q5_G64_FP16:
+    case QType::Q6_G64_FP16:
+    case QType::Q8_G32_FP16:
+        return 16;
+    default:
+        return 1;
+    }
+}
+
+double moe_weight_bytes_per_element(QType qtype, QuantLayout layout) noexcept {
+    switch (qtype) {
+    case QType::BF16:
+        return 2.0;
+    case QType::NVFP4:
+    case QType::NVFP4_MUL:
+        return layout == QuantLayout::Csf32 ? (0.5 + 0.5 / 16.0) : (0.5 + 1.0 / 16.0);
+    case QType::FP8_E4M3FN_BLOCK128X128_BF16:
+        return 1.0 + 2.0 / 16384.0;
+    case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+        return 1.0 + 4.0 / 16384.0;
+    case QType::FP8_E4M3FN_BLOCK64X64_BF16:
+        return 1.0 + 2.0 / 4096.0;
+    case QType::FP8_E4M3FN_ROW_BF16:
+        return 1.0;
+    case QType::MXFP8:
+        return 1.0 + 1.0 / 32.0;
+    case QType::Q4_G64_FP16:
+        return 0.5 + 2.0 / 64.0;
+    case QType::Q5_G64_FP16:
+        return 0.625 + 2.0 / 64.0;
+    case QType::Q6_G64_FP16:
+        return 0.75 + 2.0 / 64.0;
+    case QType::Q8_G32_FP16:
+        return 1.0 + 2.0 / 32.0;
+    default:
+        return 2.0;
+    }
+}
+
+void validate_moe_activation(const MoeActivationSpec& spec) {
+    switch (spec.kind) {
+    case MoeActivationKind::SwiGlu:
+    case MoeActivationKind::GeGlu:
+    case MoeActivationKind::Relu2:
+        return;
+    case MoeActivationKind::ClampedSwiGlu:
+        if (!std::isfinite(spec.clamp_limit) || spec.clamp_limit <= 0.0F) {
+            throw std::invalid_argument("ClampedSwiGlu requires finite positive clamp_limit");
+        }
+        return;
+    case MoeActivationKind::SoftcappedSwiGlu:
+        if (!std::isfinite(spec.gate_softcap) || spec.gate_softcap <= 0.0F ||
+            !std::isfinite(spec.up_softcap) || spec.up_softcap <= 0.0F) {
+            throw std::invalid_argument(
+                "SoftcappedSwiGlu requires finite positive gate_softcap and up_softcap");
+        }
+        return;
+    }
+    throw std::invalid_argument("unsupported MoeActivationKind");
+}
+
+void validate_moe_routing_spec(const MoeRoutingSpec& spec) {
+    if (spec.hidden <= 0 || (spec.hidden % 16) != 0) {
+        throw std::invalid_argument("moe routing: hidden must be positive and multiple of 16");
+    }
+    if (spec.experts <= 0) {
+        throw std::invalid_argument("moe routing: experts must be positive");
+    }
+    if (spec.top_k <= 0 || spec.top_k > spec.experts) {
+        throw std::invalid_argument("moe routing: top_k must be in [1, experts]");
+    }
+    switch (spec.kind) {
+    case MoeRoutingKind::TopKSoftmax:
+        return;
+    case MoeRoutingKind::TopKSigmoid:
+        if (spec.has_shared_gate) {
+            throw std::invalid_argument("TopKSigmoid does not support control shared_gate row");
+        }
+        if (!std::isfinite(spec.scaling_factor) || spec.scaling_factor <= 0.0F ||
+            !std::isfinite(spec.normalization_epsilon) || spec.normalization_epsilon < 0.0F) {
+            throw std::invalid_argument("TopKSigmoid requires valid scaling_factor and epsilon");
+        }
+        return;
+    case MoeRoutingKind::GroupLimitedTopK:
+        if (spec.has_shared_gate) {
+            throw std::invalid_argument("GroupLimitedTopK does not support control shared_gate row");
+        }
+        if (!std::isfinite(spec.scaling_factor) || spec.scaling_factor <= 0.0F ||
+            !std::isfinite(spec.normalization_epsilon) || spec.normalization_epsilon < 0.0F) {
+            throw std::invalid_argument("GroupLimitedTopK requires valid scaling_factor and epsilon");
+        }
+        if (spec.num_groups <= 0 || (spec.experts % spec.num_groups) != 0 ||
+            spec.top_k_groups <= 0 || spec.top_k_groups > spec.num_groups) {
+            throw std::invalid_argument("GroupLimitedTopK: invalid num_groups / top_k_groups");
+        }
+        if (spec.top_k > spec.top_k_groups * (spec.experts / spec.num_groups)) {
+            throw std::invalid_argument(
+                "GroupLimitedTopK: top_k exceeds experts available in top_k_groups");
+        }
+        return;
+    }
+    throw std::invalid_argument("unsupported MoeRoutingKind");
+}
+
+void validate_moe_ffn_spec(const MoeFfnSpec& spec, const char* context) {
+    validate_moe_activation(spec.activation);
+    if (spec.hidden <= 0 || spec.intermediate <= 0) {
+        throw std::invalid_argument(std::string(context) + ": hidden and intermediate must be positive");
+    }
+    if (!is_valid_moe_weight_format(spec.gate_up_qtype, spec.gate_up_layout)) {
+        throw std::invalid_argument(std::string(context) + ": unsupported gate_up QType/QuantLayout");
+    }
+    if (!is_valid_moe_weight_format(spec.down_qtype, spec.down_layout)) {
+        throw std::invalid_argument(std::string(context) + ": unsupported down QType/QuantLayout");
+    }
+    const auto gu_k_align = moe_weight_k_alignment(spec.gate_up_qtype, spec.gate_up_layout);
+    const auto gu_n_align = moe_weight_n_alignment(spec.gate_up_qtype, spec.gate_up_layout);
+    const auto dn_k_align = moe_weight_k_alignment(spec.down_qtype, spec.down_layout);
+    const auto dn_n_align = moe_weight_n_alignment(spec.down_qtype, spec.down_layout);
+    if ((spec.hidden % gu_k_align) != 0 || (spec.hidden % dn_n_align) != 0 || (spec.hidden % 16) != 0) {
+        throw std::invalid_argument(std::string(context) + ": hidden does not satisfy format alignment");
+    }
+    // gate_up has 2 * I rows and H cols; down has H rows and I cols (supports ETP2 I=320 with 2*I=640).
+    if (((2 * spec.intermediate) % gu_n_align) != 0 || (spec.intermediate % dn_k_align) != 0 ||
+        (spec.intermediate % 16) != 0) {
+        throw std::invalid_argument(
+            std::string(context) + ": intermediate does not satisfy format alignment");
+    }
+}
+
+void validate_routed_moe_spec(const RoutedMoeSpec& spec) {
+    validate_moe_ffn_spec(spec.ffn, "routed_moe");
+    if (spec.experts <= 0) {
+        throw std::invalid_argument("routed_moe: experts must be positive");
+    }
+    if (spec.top_k <= 0 || spec.top_k > spec.experts) {
+        throw std::invalid_argument("routed_moe: top_k must be in [1, experts]");
+    }
+}
+
+void validate_shared_expert_spec(const SharedExpertSpec& spec, std::int32_t expected_hidden) {
+    if (spec.kind == SharedExpertKind::None) { return; }
+    if (spec.kind != SharedExpertKind::Unscaled && spec.kind != SharedExpertKind::Scaled) {
+        throw std::invalid_argument("unsupported SharedExpertKind");
+    }
+    validate_moe_ffn_spec(spec.ffn, "shared_expert");
+    if (spec.ffn.hidden != expected_hidden) {
+        throw std::invalid_argument("shared_expert: hidden disagrees with routed hidden");
+    }
+}
+
+void validate_fused_moe_spec(const FusedMoeSpec& spec) {
+    validate_moe_routing_spec(spec.routing);
+    validate_routed_moe_spec(spec.routed);
+    if (spec.routing.hidden != spec.routed.ffn.hidden ||
+        spec.routing.experts != spec.routed.experts ||
+        spec.routing.top_k != spec.routed.top_k) {
+        throw std::invalid_argument("fused_moe: routing and routed geometry disagree");
+    }
+    validate_shared_expert_spec(spec.shared, spec.routed.ffn.hidden);
+    if (spec.shared.kind == SharedExpertKind::Scaled && !spec.routing.has_shared_gate) {
+        throw std::invalid_argument("fused_moe: Scaled shared expert requires routing.has_shared_gate");
+    }
+    if (spec.shared.kind != SharedExpertKind::Scaled && spec.routing.has_shared_gate) {
+        throw std::invalid_argument("fused_moe: routing.has_shared_gate requires Scaled shared expert");
+    }
+}
+
+void validate_moe_token_interval(std::int32_t min_tokens, std::int32_t max_tokens) {
+    if (min_tokens <= 0 || max_tokens < min_tokens) {
+        throw std::invalid_argument("moe: token interval requires 0 < min_tokens <= max_tokens");
+    }
+}
+
+void validate_moe_output_epilogue(DType output_dtype, MoeEpilogue epilogue) {
+    if (output_dtype != DType::BF16 && output_dtype != DType::FP32) {
+        throw std::invalid_argument("moe: output_dtype must be BF16 or FP32");
+    }
+    if (epilogue != MoeEpilogue::Write && epilogue != MoeEpilogue::AddResidual) {
+        throw std::invalid_argument("moe: unsupported MoeEpilogue");
+    }
+}
+
+void validate_moe_subset_kind(ExpertSubsetKind kind) {
+    switch (kind) {
+    case ExpertSubsetKind::All:
+    case ExpertSubsetKind::None:
+    case ExpertSubsetKind::MaskOnes:
+    case ExpertSubsetKind::MaskZeros:
+    case ExpertSubsetKind::BucketMask32:
+        return;
+    }
+    throw std::invalid_argument("moe: unsupported ExpertSubsetKind");
+}
+
+void validate_moe_validity(const MoeTokenValidity& validity, std::int32_t tokens,
+                           bool require_device, std::int32_t device_id) {
+    if (validity.valid_columns.data == nullptr) { return; }
+    if (validity.tokens_per_row <= 0 || (tokens % validity.tokens_per_row) != 0) {
+        throw std::invalid_argument("moe validity: tokens must be a multiple of tokens_per_row > 0");
+    }
+    const std::int32_t rows = tokens / validity.tokens_per_row;
+    if (!is_contiguous_1d(validity.valid_columns, rows, DType::I32)) {
+        throw std::invalid_argument("moe validity: valid_columns must be contiguous I32 [P]");
+    }
+    check_tensor_mem(validity.valid_columns, require_device, device_id, "moe validity");
+}
+
+void validate_moe_subset(const ExpertSubset& subset, std::int32_t experts,
+                         bool require_device, std::int32_t device_id) {
+    validate_moe_subset_kind(subset.kind);
+    if (subset.kind == ExpertSubsetKind::All || subset.kind == ExpertSubsetKind::None) { return; }
+    const bool valid_dtype = (subset.mask.dtype == DType::I32 || subset.mask.dtype == DType::U32);
+    if (!subset.mask.data || !valid_dtype || subset.mask.ne[0] != experts ||
+        subset.mask.ne[1] != 1 || subset.mask.ne[2] != 1 || subset.mask.ne[3] != 1 ||
+        !subset.mask.is_contiguous()) {
+        throw std::invalid_argument("moe subset: mask must be contiguous I32/U32 [E]");
+    }
+    if (!is_aligned_ptr(subset.mask.data, 4)) {
+        throw std::invalid_argument("moe subset: mask must be 4-byte aligned");
+    }
+    check_tensor_mem(subset.mask, require_device, device_id, "moe subset mask");
+}
+
+void validate_moe_routes(const ExpertRoutes& routes, std::int32_t top_k, std::int32_t tokens,
+                         bool require_device, std::int32_t device_id) {
+    if (!is_contiguous_2d(routes.ids, top_k, tokens, DType::I32)) {
+        throw std::invalid_argument("moe routes: ids must be contiguous I32 [K, T]");
+    }
+    if (!is_contiguous_2d(routes.coefficients, top_k, tokens, DType::FP32)) {
+        throw std::invalid_argument("moe routes: coefficients must be contiguous FP32 [K, T]");
+    }
+    check_tensor_mem(routes.ids, require_device, device_id, "moe routes.ids");
+    check_tensor_mem(routes.coefficients, require_device, device_id, "moe routes.coefficients");
+}
+
+void validate_moe_hit_counter(const MoeHitCounter& counter, std::int32_t experts) {
+    if (!counter.base) { return; }
+    if (counter.bank_dev != nullptr && counter.bank_stride < static_cast<std::uint32_t>(experts)) {
+        throw std::invalid_argument("moe hit_counter: bank_stride must be >= experts");
+    }
+}
+
+void validate_routing_tensors(const Tensor& x, const MoeRoutingSpec& spec,
+                              const MoeRoutingInputs& weights, const ExpertRoutes* routes,
+                              const Tensor* shared_coefficients, std::int32_t device_id,
+                              const MoeExecOptions& opts) {
+    validate_moe_routing_spec(spec);
+    if (!x.data || x.dtype != DType::BF16 || x.ne[0] != spec.hidden || x.ne[1] <= 0 ||
+        x.ne[2] != 1 || x.ne[3] != 1 || !x.is_contiguous()) {
+        throw std::invalid_argument("moe routing: x must be contiguous BF16 [H, T], T > 0");
+    }
+    if (!is_aligned_ptr(x.data, 16)) {
+        throw std::invalid_argument("moe routing: x must be 16-byte aligned");
+    }
+    check_tensor_mem(x, true, device_id, "moe routing x");
+
+    const std::int32_t expected_rows =
+        spec.experts + ((spec.kind == MoeRoutingKind::TopKSoftmax && spec.has_shared_gate) ? 1 : 0);
+    check_weight_matches_spec(weights.control, QType::BF16, QuantLayout::Contiguous, expected_rows,
+                              spec.hidden, device_id, "moe routing control");
+
+    if (spec.kind == MoeRoutingKind::TopKSigmoid || spec.kind == MoeRoutingKind::GroupLimitedTopK) {
+        if (!is_contiguous_1d(weights.correction_bias, spec.experts, DType::FP32)) {
+            throw std::invalid_argument(
+                "moe routing: correction_bias must be contiguous FP32 [E]");
+        }
+        check_tensor_mem(weights.correction_bias, true, device_id, "moe routing correction_bias");
+    }
+
+    const std::int32_t tokens = x.ne[1];
+    validate_moe_validity(opts.validity, tokens, true, device_id);
+    if (routes) {
+        validate_moe_routes(*routes, spec.top_k, tokens, true, device_id);
+    }
+    if (spec.has_shared_gate) {
+        if (!shared_coefficients || !is_contiguous_1d(*shared_coefficients, tokens, DType::FP32)) {
+            throw std::invalid_argument(
+                "moe routing: has_shared_gate requires contiguous FP32 [T] shared_coefficients");
+        }
+        check_tensor_mem(*shared_coefficients, true, device_id, "moe routing shared_coefficients");
+    }
+}
+
+void validate_moe_experts_device(const MoeExpertsView& experts, const RoutedMoeSpec& spec,
+                                 ExpertSubsetKind subset, std::int32_t device_id) {
+    if (subset == ExpertSubsetKind::None) { return; }
+    const auto& b = experts.bank;
+    if (!is_device_memory(b.memory_kind) || (device_id >= 0 && b.device_id != device_id)) {
+        throw std::invalid_argument("routed_moe: expert bank must reside on execution device");
+    }
+    if (b.count < static_cast<std::uint32_t>(spec.experts)) {
+        throw std::invalid_argument("routed_moe: expert bank count < spec.experts");
+    }
+    if (b.gate_up.format != spec.ffn.gate_up_qtype || b.gate_up.layout != spec.ffn.gate_up_layout) {
+        throw std::invalid_argument("routed_moe: gate_up bank format/layout disagrees with spec");
+    }
+    if (b.down.format != spec.ffn.down_qtype || b.down.layout != spec.ffn.down_layout) {
+        throw std::invalid_argument("routed_moe: down bank format/layout disagrees with spec");
+    }
+    if (!b.gate_up.codes || !b.down.codes) {
+        throw std::invalid_argument("routed_moe: expert bank codes pointer is null");
+    }
+}
+
+void validate_moe_experts_cpu(const CpuMoeExpertsView& experts, const RoutedMoeSpec& spec,
+                              ExpertSubsetKind subset) {
+    if (subset == ExpertSubsetKind::None) { return; }
+    if (!experts.gate_up.parent || !experts.down.parent) {
+        throw std::invalid_argument("cpu_routed_moe: weight bank parent is null");
+    }
+    if (!is_host_accessible(experts.gate_up.parent->memory_kind) ||
+        !is_host_accessible(experts.down.parent->memory_kind)) {
+        throw std::invalid_argument("cpu_routed_moe: weight banks must be host-accessible");
+    }
+    const auto& gu = experts.gate_up.layout;
+    const auto& dn = experts.down.layout;
+    if (gu.region.count < static_cast<std::uint32_t>(spec.experts) ||
+        dn.region.count < static_cast<std::uint32_t>(spec.experts)) {
+        throw std::invalid_argument("cpu_routed_moe: weight bank count < spec.experts");
+    }
+    if (gu.format != spec.ffn.gate_up_qtype || gu.layout != spec.ffn.gate_up_layout ||
+        dn.format != spec.ffn.down_qtype || dn.layout != spec.ffn.down_layout) {
+        throw std::invalid_argument("cpu_routed_moe: weight bank format/layout disagrees with spec");
+    }
+    if (gu.region.rows != static_cast<std::uint64_t>(2) * spec.ffn.intermediate ||
+        gu.columns != static_cast<std::uint64_t>(spec.ffn.hidden) ||
+        dn.region.rows != static_cast<std::uint64_t>(spec.ffn.hidden) ||
+        dn.columns != static_cast<std::uint64_t>(spec.ffn.intermediate)) {
+        throw std::invalid_argument("cpu_routed_moe: weight bank geometry disagrees with spec");
+    }
+}
+
+void validate_shared_expert_term(const SharedExpertTerm& term, const SharedExpertSpec& spec,
+                                 std::int32_t tokens, std::int32_t device_id) {
+    if (term.kind != spec.kind) {
+        throw std::invalid_argument("moe: SharedExpertTerm kind disagrees with SharedExpertSpec");
+    }
+    if (term.kind == SharedExpertKind::None) { return; }
+    check_weight_matches_spec(term.weights.gate_up, spec.ffn.gate_up_qtype, spec.ffn.gate_up_layout,
+                              2 * spec.ffn.intermediate, spec.ffn.hidden, device_id,
+                              "shared_expert gate_up");
+    check_weight_matches_spec(term.weights.down, spec.ffn.down_qtype, spec.ffn.down_layout,
+                              spec.ffn.hidden, spec.ffn.intermediate, device_id,
+                              "shared_expert down");
+    if (term.kind == SharedExpertKind::Scaled) {
+        if (!is_contiguous_1d(term.coefficients, tokens, DType::FP32)) {
+            throw std::invalid_argument(
+                "moe: Scaled shared expert requires contiguous FP32 [T] coefficients");
+        }
+        check_tensor_mem(term.coefficients, true, device_id, "shared_expert coefficients");
+    }
+}
+
+void validate_moe_io_tensors(const Tensor* x_bf16, std::int32_t hidden, std::int32_t tokens,
+                             DType output_dtype, MoeEpilogue epilogue, const Tensor& out,
+                             const MoeExecOptions& opts, bool require_device,
+                             std::int32_t device_id) {
+    validate_moe_output_epilogue(output_dtype, epilogue);
+    if (tokens <= 0) {
+        throw std::invalid_argument("moe: tokens must be positive");
+    }
+    if (x_bf16) {
+        if (!is_contiguous_2d(*x_bf16, hidden, tokens, DType::BF16)) {
+            throw std::invalid_argument("moe: x must be contiguous BF16 [H, T]");
+        }
+        if (require_device && !is_aligned_ptr(x_bf16->data, 16)) {
+            throw std::invalid_argument("moe: x must be 16-byte aligned");
+        }
+        check_tensor_mem(*x_bf16, require_device, device_id, "moe x");
+    }
+    if (!is_contiguous_2d(out, hidden, tokens, output_dtype)) {
+        throw std::invalid_argument("moe: out shape or dtype disagrees with spec");
+    }
+    if (require_device && !is_aligned_ptr(out.data, 16)) {
+        throw std::invalid_argument("moe: out must be 16-byte aligned");
+    }
+    check_tensor_mem(out, require_device, device_id, "moe out");
+    if (opts.aux_residual) {
+        if (epilogue != MoeEpilogue::AddResidual) {
+            throw std::invalid_argument("moe: aux_residual is only valid with MoeEpilogue::AddResidual");
+        }
+        if (!is_contiguous_2d(*opts.aux_residual, hidden, tokens, output_dtype)) {
+            throw std::invalid_argument("moe: aux_residual must match out shape and dtype");
+        }
+        if (require_device && !is_aligned_ptr(opts.aux_residual->data, 16)) {
+            throw std::invalid_argument("moe: aux_residual must be 16-byte aligned");
+        }
+        check_tensor_mem(*opts.aux_residual, require_device, device_id, "moe aux_residual");
+    }
+    validate_moe_validity(opts.validity, tokens, require_device, device_id);
+}
+
+} // namespace ninfer::ops::common

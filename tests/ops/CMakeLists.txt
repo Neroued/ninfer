@@ -41,3 +41,18 @@ ninfer_add_ops_test(test_ops_linear_attention_gdn linear_attention/test_gdn.cu
 
 ninfer_add_ops_test(test_ops_linear_attention_kda linear_attention/test_kda.cu
   LIBS ninfer_ops_linear_attention)
+
+ninfer_add_ops_test(test_ops_moe_routing moe/test_moe_routing.cu
+  LIBS ninfer_ops_moe)
+
+ninfer_add_ops_test(test_ops_moe_bf16_backend moe/test_moe_bf16_backend.cu
+  LIBS ninfer_ops_moe ninfer_comm)
+
+ninfer_add_ops_test(test_ops_moe_nvfp4 moe/test_moe_nvfp4.cu
+  LIBS ninfer_ops_moe ninfer_ops_linear)
+
+ninfer_add_ops_test(test_ops_moe_fp8 moe/test_moe_fp8.cu
+  LIBS ninfer_ops_moe ninfer_ops_linear)
+
+ninfer_add_ops_test(test_ops_moe_int_and_cpu moe/test_moe_int_and_cpu.cu
+  LIBS ninfer_ops_moe)

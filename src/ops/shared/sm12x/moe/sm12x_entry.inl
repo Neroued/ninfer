@@ -1,0 +1,797 @@
+#pragma once
+
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/ops/moe/moe.h"
+#include "ninfer/ops/moe/routing.h"
+#include "ninfer/ops/moe/types.h"
+#include "ops/common/activation_packet_encoding.h"
+#include "ops/common/moe/operands.h"
+#include "ops/common/moe/planner.h"
+#include "ops/shared/sm12x/moe/bf16/launch.h"
+#include "ops/shared/sm12x/moe/nvfp4/launch.h"
+#include "ops/shared/sm12x/moe/fp8/launch.h"
+#include "ops/shared/sm12x/moe/groupwise_int/launch.h"
+#include "ops/shared/sm12x/moe/core/epilogue.cuh"
+#include "ops/shared/sm12x/moe/core/expert_access.cuh"
+#include "ops/shared/sm12x/moe/core/grouping.cuh"
+#include "ops/shared/sm12x/moe/routing/launch.h"
+#include "ops/shared/sm12x/moe/sm12x_dispatch.h"
+
+#include <cuda_bf16.h>
+#include <stdexcept>
+
+namespace ninfer::ops {
+namespace {
+
+using sm12x::moe::Bf16MoeScratch;
+using sm12x::moe::GroupedRoutingBuffers;
+using sm12x::moe::Fp8MoeScratch;
+using sm12x::moe::IntMoeScratch;
+using sm12x::moe::Nvfp4MoeScratch;
+
+struct PreQuantizedInput {
+    std::uint32_t kind        = 0;
+    const std::uint8_t* codes = nullptr;
+    const void* scales        = nullptr;
+    std::int32_t scale_stride      = 0;
+    std::int32_t scale_tile_tokens = 0;
+    std::int32_t fp8_group_k       = 0;
+    float nvfp4_divisor            = 1.0F;
+};
+
+[[nodiscard]] inline bool is_nvfp4_qtype(QType q) noexcept {
+    return q == QType::NVFP4 || q == QType::NVFP4_MUL;
+}
+
+[[nodiscard]] inline bool is_fp8_non_mx_qtype(QType q) noexcept {
+    return q == QType::FP8_E4M3FN_BLOCK128X128_BF16 || q == QType::FP8_E4M3FN_BLOCK128X128_FP32 ||
+           q == QType::FP8_E4M3FN_BLOCK64X64_BF16 || q == QType::FP8_E4M3FN_ROW_BF16;
+}
+
+[[nodiscard]] inline bool is_fp8_family_qtype(QType q) noexcept {
+    return is_fp8_non_mx_qtype(q) || q == QType::MXFP8;
+}
+
+[[nodiscard]] inline bool is_groupwise_int_qtype(QType q) noexcept {
+    return q == QType::Q4_G64_FP16 || q == QType::Q5_G64_FP16 || q == QType::Q6_G64_FP16 ||
+           q == QType::Q8_G32_FP16;
+}
+
+[[nodiscard]] inline int choose_nvfp4_tile_n(std::int32_t tokens, std::int32_t top_k,
+                                             std::int32_t experts) noexcept {
+    const std::int64_t avg =
+        (static_cast<std::int64_t>(tokens) * top_k) / std::max<std::int64_t>(experts, 1);
+    if (avg >= 48) { return 128; }
+    if (avg >= 16) { return 64; }
+    if (avg >= 4) { return 32; }
+    if (avg >= 1) { return 16; }
+    return 8;
+}
+
+GroupedRoutingBuffers alloc_grouping_buffers(WorkspaceArena& ws, std::int32_t tokens,
+                                             std::int32_t experts, std::int32_t top_k) {
+    const auto A        = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(top_k);
+    const auto max_jobs = (A / 8) + static_cast<std::size_t>(experts) + 32;
+    GroupedRoutingBuffers g{};
+    g.counts         = reinterpret_cast<std::int32_t*>(ws.alloc_bytes((experts + 1) * sizeof(std::int32_t)).data);
+    g.offsets        = reinterpret_cast<std::int32_t*>(ws.alloc_bytes((experts + 1) * sizeof(std::int32_t)).data);
+    g.cursors        = reinterpret_cast<std::int32_t*>(ws.alloc_bytes((experts + 1) * sizeof(std::int32_t)).data);
+    g.sorted_assign  = reinterpret_cast<std::int32_t*>(ws.alloc_bytes(A * sizeof(std::int32_t)).data);
+    g.sorted_tokens  = reinterpret_cast<std::int32_t*>(ws.alloc_bytes(A * sizeof(std::int32_t)).data);
+    g.sorted_weights = reinterpret_cast<float*>(ws.alloc_bytes(A * sizeof(float)).data);
+    g.job_experts    = reinterpret_cast<std::int32_t*>(ws.alloc_bytes(max_jobs * sizeof(std::int32_t)).data);
+    g.job_starts     = reinterpret_cast<std::int32_t*>(ws.alloc_bytes(max_jobs * sizeof(std::int32_t)).data);
+    g.job_counts     = reinterpret_cast<std::int32_t*>(ws.alloc_bytes(max_jobs * sizeof(std::int32_t)).data);
+    g.meta           = reinterpret_cast<std::int32_t*>(ws.alloc_bytes(32 * sizeof(std::int32_t)).data);
+    return g;
+}
+
+const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, std::int32_t tokens,
+                                                   const SharedExpertSpec& spec,
+                                                   const SharedExpertTerm& term,
+                                                   sm12x::moe::DeviceValidity validity,
+                                                   WorkspaceArena& ws,
+                                                   const ExecutionView& exec) {
+    if (term.kind == SharedExpertKind::None) { return nullptr; }
+    auto* shared_out = reinterpret_cast<__nv_bfloat16*>(
+        ws.alloc_bytes(static_cast<std::size_t>(tokens) * spec.ffn.hidden * sizeof(std::uint16_t))
+            .data);
+    if (spec.ffn.gate_up_qtype == QType::BF16 && spec.ffn.down_qtype == QType::BF16) {
+        auto* mid = reinterpret_cast<__nv_bfloat16*>(
+            ws.alloc_bytes(static_cast<std::size_t>(tokens) * spec.ffn.intermediate *
+                           sizeof(std::uint16_t))
+                .data);
+        sm12x::moe::launch_bf16_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity, mid,
+                                              shared_out, exec.stream());
+        return shared_out;
+    }
+    if (is_nvfp4_qtype(spec.ffn.gate_up_qtype) && is_nvfp4_qtype(spec.ffn.down_qtype)) {
+        const auto& pol     = sm12x::moe::target_moe_policy();
+        const std::size_t T = static_cast<std::size_t>(tokens);
+        const std::size_t H = static_cast<std::size_t>(spec.ffn.hidden);
+        const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
+        if (tokens <= pol.nvfp4_small_t_limit) {
+            auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
+            sm12x::moe::launch_nvfp4_shared_expert(
+                x_bf16, tokens, spec.ffn, term.weights, validity, mid_fp32, nullptr, nullptr,
+                nullptr, nullptr, shared_out, exec.multiprocessor_count(),
+                pol.nvfp4_small_t_limit, exec.stream());
+        } else {
+            const std::size_t in_ss  = ((H >> 4) + 7U) & ~7U;
+            const std::size_t mid_ss = ((I >> 4) + 7U) & ~7U;
+            auto* in_codes  = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * (H >> 1)).data);
+            auto* in_scales = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * in_ss).data);
+            auto* mid_codes = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * (I >> 1)).data);
+            auto* mid_scales = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * mid_ss).data);
+            sm12x::moe::launch_nvfp4_shared_expert(
+                x_bf16, tokens, spec.ffn, term.weights, validity, nullptr, in_codes, in_scales,
+                mid_codes, mid_scales, shared_out, exec.multiprocessor_count(),
+                pol.nvfp4_small_t_limit, exec.stream());
+        }
+        return shared_out;
+    }
+    if ((is_fp8_non_mx_qtype(spec.ffn.gate_up_qtype) && is_fp8_non_mx_qtype(spec.ffn.down_qtype)) ||
+        (spec.ffn.gate_up_qtype == QType::MXFP8 && spec.ffn.down_qtype == QType::MXFP8)) {
+        const auto& pol     = sm12x::moe::target_moe_policy();
+        const std::size_t T = static_cast<std::size_t>(tokens);
+        const std::size_t H = static_cast<std::size_t>(spec.ffn.hidden);
+        const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
+        const bool is_mx    = (spec.ffn.gate_up_qtype == QType::MXFP8);
+        if (tokens <= pol.fp8_small_t_limit) {
+            auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
+            sm12x::moe::launch_fp8_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
+                                                 mid_fp32, nullptr, nullptr, nullptr, nullptr,
+                                                 shared_out, pol.fp8_small_t_limit, exec.stream());
+        } else {
+            auto* in_codes = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * H).data);
+            void* in_scales = ws.alloc_bytes(
+                is_mx ? (T * (H >> 5)) : (T * (H >> 6) * sizeof(float))).data;
+            auto* mid_codes = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * I).data);
+            void* mid_scales = ws.alloc_bytes(
+                is_mx ? (T * (I >> 5)) : (T * (I >> 6) * sizeof(float))).data;
+            sm12x::moe::launch_fp8_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
+                                                 nullptr, in_codes, in_scales, mid_codes,
+                                                 mid_scales, shared_out, pol.fp8_small_t_limit,
+                                                 exec.stream());
+        }
+        return shared_out;
+    }
+    if (is_groupwise_int_qtype(spec.ffn.gate_up_qtype) &&
+        is_groupwise_int_qtype(spec.ffn.down_qtype)) {
+        const auto& pol     = sm12x::moe::target_moe_policy();
+        const std::size_t T = static_cast<std::size_t>(tokens);
+        const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
+        if (tokens <= pol.int_small_t_limit) {
+            auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
+            sm12x::moe::launch_int_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
+                                                 mid_fp32, nullptr, shared_out,
+                                                 pol.int_small_t_limit, exec.stream());
+        } else {
+            auto* mid_bf16 = reinterpret_cast<__nv_bfloat16*>(
+                ws.alloc_bytes(T * I * sizeof(std::uint16_t)).data);
+            sm12x::moe::launch_int_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
+                                                 nullptr, mid_bf16, shared_out,
+                                                 pol.int_small_t_limit, exec.stream());
+        }
+        return shared_out;
+    }
+    throw std::runtime_error("routed_moe: unsupported shared expert weight format");
+}
+
+void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
+                              const RoutedMoeSpec& spec, const MoeExpertsView& experts,
+                              const std::int32_t* route_ids, const float* route_weights,
+                              ExpertSubset subset, const SharedExpertSpec& shared_spec,
+                              const SharedExpertTerm& shared, MoeEpilogue epilogue, Tensor& out,
+                              WorkspaceArena& ws, const ExecutionView& exec,
+                              const MoeExecOptions& opts, PreQuantizedInput preq = {}) {
+    const auto& pol     = sm12x::moe::target_moe_policy();
+    const auto validity = sm12x::moe::make_device_validity(opts);
+    const auto dsubset  = sm12x::moe::make_device_subset(subset, opts.global_token_offset);
+    const auto* shared_out =
+        eval_shared_expert_if_present(x_bf16, tokens, shared_spec, shared, validity, ws, exec);
+    const float* shared_coeff =
+        (shared.kind == SharedExpertKind::Scaled)
+            ? static_cast<const float*>(shared.coefficients.data)
+            : nullptr;
+    const void* res_ptr = opts.aux_residual ? opts.aux_residual->data : nullptr;
+
+    if (subset.kind == ExpertSubsetKind::None) {
+        sm12x::moe::launch_epilogue_only(shared_out, shared_coeff, res_ptr, out.data, out.dtype,
+                                         epilogue, validity, spec.ffn.hidden, tokens,
+                                         exec.stream());
+        return;
+    }
+
+    if (spec.ffn.gate_up_qtype == QType::BF16 && spec.ffn.down_qtype == QType::BF16) {
+        const auto A = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(spec.top_k);
+        Bf16MoeScratch sc{};
+        sc.mid_bf16 = reinterpret_cast<__nv_bfloat16*>(
+            ws.alloc_bytes(A * static_cast<std::size_t>(spec.ffn.intermediate) *
+                           sizeof(std::uint16_t))
+                .data);
+        const bool use_atomic = (tokens >= pol.atomic_t_thresh && tokens > pol.bf16_small_t_limit);
+        if (use_atomic) {
+            sc.routed_sum = reinterpret_cast<float*>(
+                ws.alloc_bytes(static_cast<std::size_t>(tokens) * spec.ffn.hidden * sizeof(float))
+                    .data);
+        } else {
+            sc.contributions = reinterpret_cast<float*>(
+                ws.alloc_bytes(A * static_cast<std::size_t>(spec.ffn.hidden) * sizeof(float)).data);
+        }
+        if (tokens > pol.bf16_small_t_limit) {
+            sc.grp = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+        }
+        const int tile_n =
+            (tokens >= pol.large_t_thresh) ? pol.grouped_tile_n_large : pol.grouped_tile_n_medium;
+        sm12x::moe::launch_bf16_routed_moe(
+            x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
+            opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
+            exec.multiprocessor_count(), pol.bf16_small_t_limit, pol.atomic_t_thresh, tile_n,
+            exec.stream());
+        return;
+    }
+
+    if (is_nvfp4_qtype(spec.ffn.gate_up_qtype) && is_nvfp4_qtype(spec.ffn.down_qtype)) {
+        const auto A = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(spec.top_k);
+        const bool has_preq_a4 =
+            (preq.kind == common::kPktTagNvfp4RowMajor && preq.codes && preq.scales);
+        const bool force_a16 = (spec.ffn.gate_up_policy == ActivationPolicy::A16Only);
+        const bool use_direct_a16 =
+            (x_bf16 != nullptr) &&
+            (force_a16 || (!has_preq_a4 && tokens <= pol.nvfp4_small_t_limit));
+
+        if (use_direct_a16) {
+            auto* mid_fp32 = reinterpret_cast<float*>(
+                ws.alloc_bytes(A * static_cast<std::size_t>(spec.ffn.intermediate) * sizeof(float))
+                    .data);
+            sm12x::moe::launch_nvfp4_direct_decode(
+                x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
+                opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
+                mid_fp32, exec.multiprocessor_count(), exec.stream());
+            return;
+        }
+
+        Nvfp4MoeScratch sc{};
+        sc.grp = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+        const std::size_t H = static_cast<std::size_t>(spec.ffn.hidden);
+        const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
+        if (!has_preq_a4) {
+            const std::size_t in_ss = ((H >> 4) + 7U) & ~7U;
+            sc.in_codes  = reinterpret_cast<std::uint8_t*>(
+                ws.alloc_bytes(static_cast<std::size_t>(tokens) * (H >> 1)).data);
+            sc.in_scales = reinterpret_cast<std::uint8_t*>(
+                ws.alloc_bytes(static_cast<std::size_t>(tokens) * in_ss).data);
+        }
+        const std::size_t mid_ss = ((I >> 4) + 15U) & ~15U;
+        sc.mid_codes  = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (I >> 1)).data);
+        sc.mid_scales = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * mid_ss).data);
+
+        const bool use_atomic = (tokens >= pol.atomic_t_thresh);
+        if (sm12x::moe::select_nvfp4_tma_cols(spec, experts.bank,
+                                                  has_preq_a4 ? preq.scale_tile_tokens : 0, tokens,
+                                                  use_atomic, exec.multiprocessor_count()) > 0) {
+            const std::size_t g_ss = ((H >> 4) + 15U) & ~15U;
+            sc.gathered_codes =
+                reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (H >> 1)).data);
+            sc.gathered_scales =
+                reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * g_ss).data);
+        }
+        if (use_atomic) {
+            sc.routed_sum = reinterpret_cast<float*>(
+                ws.alloc_bytes(static_cast<std::size_t>(tokens) * H * sizeof(float)).data);
+        } else {
+            sc.contributions = reinterpret_cast<float*>(ws.alloc_bytes(A * H * sizeof(float)).data);
+        }
+        const int tile_n = choose_nvfp4_tile_n(tokens, spec.top_k, spec.experts);
+        sm12x::moe::launch_nvfp4_grouped_mma(
+            x_bf16, has_preq_a4 ? preq.codes : nullptr,
+            has_preq_a4 ? static_cast<const std::uint8_t*>(preq.scales) : nullptr,
+            has_preq_a4 ? preq.scale_stride : 0, has_preq_a4 ? preq.scale_tile_tokens : 0, has_preq_a4 ? preq.nvfp4_divisor : 1.0F, tokens,
+            spec, experts, route_ids, route_weights, dsubset, validity, opts.hit_counter,
+            shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
+            exec.multiprocessor_count(), pol.hw.l2_bytes, pol.queued_ctas_per_sm, tile_n, use_atomic, exec.stream());
+        return;
+    }
+
+    if ((is_fp8_non_mx_qtype(spec.ffn.gate_up_qtype) && is_fp8_non_mx_qtype(spec.ffn.down_qtype)) ||
+        (spec.ffn.gate_up_qtype == QType::MXFP8 && spec.ffn.down_qtype == QType::MXFP8)) {
+        const auto A     = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(spec.top_k);
+        const bool is_mx = (spec.ffn.gate_up_qtype == QType::MXFP8);
+        const bool has_preq_a8 =
+            (preq.codes != nullptr && preq.scales != nullptr) &&
+            (is_mx ? (preq.kind == common::kPktTagMxfp8A8)
+                   : (preq.kind == common::kPktTagFp8BlockA8 || preq.kind == common::kPktTagFp8RowA8));
+        const bool force_a16 = (spec.ffn.gate_up_policy == ActivationPolicy::A16Only);
+        const int eff_fp8_limit = is_mx ? std::min(pol.fp8_small_t_limit, 2) : pol.fp8_small_t_limit;
+        const bool use_direct_a16 =
+            (x_bf16 != nullptr) &&
+            (force_a16 || (!has_preq_a8 && tokens <= eff_fp8_limit));
+
+        if (use_direct_a16) {
+            auto* mid_fp32 = reinterpret_cast<float*>(
+                ws.alloc_bytes(A * static_cast<std::size_t>(spec.ffn.intermediate) * sizeof(float))
+                    .data);
+            sm12x::moe::launch_fp8_direct_decode(
+                x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
+                opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
+                mid_fp32, exec.stream());
+            return;
+        }
+
+        Fp8MoeScratch sc{};
+        sc.grp = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+        const std::size_t H = static_cast<std::size_t>(spec.ffn.hidden);
+        const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
+        if (!has_preq_a8) {
+            sc.in_codes = reinterpret_cast<std::uint8_t*>(
+                ws.alloc_bytes(static_cast<std::size_t>(tokens) * H).data);
+            sc.in_scales = ws.alloc_bytes(
+                is_mx ? (static_cast<std::size_t>(tokens) * (H >> 5))
+                      : (static_cast<std::size_t>(tokens) * (H >> 6) * sizeof(float))).data;
+        }
+        sc.mid_codes = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * I).data);
+        sc.mid_scales = ws.alloc_bytes(
+            is_mx ? (A * (I >> 5)) : (A * (I >> 6) * sizeof(float))).data;
+
+        const bool use_atomic = (tokens >= pol.atomic_t_thresh);
+        if (use_atomic) {
+            sc.routed_sum = reinterpret_cast<float*>(
+                ws.alloc_bytes(static_cast<std::size_t>(tokens) * H * sizeof(float)).data);
+        } else {
+            sc.contributions = reinterpret_cast<float*>(ws.alloc_bytes(A * H * sizeof(float)).data);
+        }
+        const int tile_n = std::max(16, choose_nvfp4_tile_n(tokens, spec.top_k, spec.experts));
+        sm12x::moe::launch_fp8_grouped_mma(
+            x_bf16, has_preq_a8 ? preq.codes : nullptr, has_preq_a8 ? preq.scales : nullptr,
+            has_preq_a8 ? preq.fp8_group_k : 0, tokens, spec, experts, route_ids, route_weights,
+            dsubset, validity, opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data,
+            out.dtype, epilogue, sc, exec.multiprocessor_count(), pol.queued_ctas_per_sm, tile_n,
+            use_atomic, exec.stream());
+        return;
+    }
+
+    if (is_groupwise_int_qtype(spec.ffn.gate_up_qtype) &&
+        is_groupwise_int_qtype(spec.ffn.down_qtype)) {
+        const auto A = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(spec.top_k);
+        if (tokens <= pol.int_small_t_limit) {
+            auto* mid_fp32 = reinterpret_cast<float*>(
+                ws.alloc_bytes(A * static_cast<std::size_t>(spec.ffn.intermediate) * sizeof(float))
+                    .data);
+            sm12x::moe::launch_int_direct_decode(
+                x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
+                opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
+                mid_fp32, exec.stream());
+            return;
+        }
+        IntMoeScratch sc{};
+        sc.grp = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+        const std::size_t H = static_cast<std::size_t>(spec.ffn.hidden);
+        const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
+        sc.mid_bf16 = reinterpret_cast<__nv_bfloat16*>(
+            ws.alloc_bytes(A * I * sizeof(std::uint16_t)).data);
+        const bool use_atomic = (tokens >= pol.atomic_t_thresh);
+        const std::size_t sum_bytes = static_cast<std::size_t>(tokens) * H * sizeof(float);
+        const bool use_packed_bf16 =
+            use_atomic && (pol.hw.l2_bytes > 0U) && (sum_bytes > (pol.hw.l2_bytes / 2U));
+        if (use_packed_bf16) {
+            sc.packed_contrib = reinterpret_cast<__nv_bfloat16*>(
+                ws.alloc_bytes(A * H * sizeof(std::uint16_t)).data);
+            sc.grp.assign_to_packed = reinterpret_cast<std::int32_t*>(
+                ws.alloc_bytes(A * sizeof(std::int32_t)).data);
+        } else if (use_atomic) {
+            sc.routed_sum = reinterpret_cast<float*>(ws.alloc_bytes(sum_bytes).data);
+        } else {
+            sc.contributions = reinterpret_cast<float*>(ws.alloc_bytes(A * H * sizeof(float)).data);
+        }
+        const int tile_n =
+            (tokens >= pol.large_t_thresh) ? pol.grouped_tile_n_large : pol.grouped_tile_n_medium;
+        sm12x::moe::launch_int_grouped_mma(
+            x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
+            opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
+            exec.multiprocessor_count(), pol.hw.l2_bytes, pol.queued_ctas_per_sm, tile_n,
+            use_atomic, exec.stream());
+        return;
+    }
+
+    throw std::runtime_error("routed_moe: unsupported expert weight format combination");
+}
+
+SharedExpertSpec infer_shared_spec(const SharedExpertTerm& term, std::int32_t hidden,
+                                   const MoeActivationSpec& default_act) {
+    SharedExpertSpec s{};
+    s.kind = term.kind;
+    if (term.kind != SharedExpertKind::None) {
+        s.ffn.hidden         = hidden;
+        s.ffn.intermediate   = term.weights.down.k;
+        s.ffn.gate_up_qtype  = term.weights.gate_up.qtype;
+        s.ffn.down_qtype     = term.weights.down.qtype;
+        s.ffn.gate_up_layout = term.weights.gate_up.layout;
+        s.ffn.down_layout    = term.weights.down.layout;
+        s.ffn.activation     = default_act;
+    }
+    return s;
+}
+
+} // namespace
+
+std::size_t route_tokens_workspace_capacity_bytes(const MoeRoutingSpec& spec,
+                                                  std::int32_t min_tokens,
+                                                  std::int32_t max_tokens) {
+    return common::plan_route_tokens_workspace_bytes(spec, min_tokens, max_tokens);
+}
+
+void route_tokens(const Tensor& x, const MoeRoutingSpec& spec, const MoeRoutingInputs& weights,
+                  ExpertRoutes& routes, Tensor* shared_coefficients, WorkspaceArena& workspace,
+                  const ExecutionView& exec, const MoeExecOptions& opts) {
+    if (!exec.valid()) { throw std::invalid_argument("route_tokens: invalid ExecutionView"); }
+    common::validate_routing_tensors(x, spec, weights, &routes, shared_coefficients,
+                                     exec.device_id(), opts);
+    auto scope           = workspace.scope();
+    const std::int32_t T = x.ne[1];
+    const auto ctrl_rows =
+        spec.experts + ((spec.kind == MoeRoutingKind::TopKSoftmax && spec.has_shared_gate) ? 1 : 0);
+    const auto padded_rows = common::moe_align_up(static_cast<std::size_t>(ctrl_rows), 16);
+    auto* scores           = reinterpret_cast<float*>(
+        workspace.alloc_bytes(padded_rows * static_cast<std::size_t>(T) * sizeof(float)).data);
+    const auto* ctrl_ptr =
+        static_cast<const __nv_bfloat16*>(weights.control.qdata ? weights.control.qdata
+                                                                : weights.control.payload);
+    const float* bias_ptr =
+        weights.correction_bias.data ? static_cast<const float*>(weights.correction_bias.data)
+                                     : nullptr;
+    float* sh_ptr =
+        (spec.has_shared_gate && shared_coefficients)
+            ? static_cast<float*>(shared_coefficients->data)
+            : nullptr;
+    sm12x::moe::launch_route_tokens(
+        static_cast<const __nv_bfloat16*>(x.data), T, spec, ctrl_ptr, bias_ptr,
+        static_cast<std::int32_t*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
+        sh_ptr, sm12x::moe::make_device_validity(opts), opts.read_ahead, opts.read_ahead_bytes,
+        scores, exec.multiprocessor_count(), false, exec.stream());
+}
+
+MoeTokenPacketPlan plan_moe_token_packet(const MoeRoutingSpec& routing,
+                                         const RoutedMoeSpec& consumer, std::int32_t min_tokens,
+                                         std::int32_t max_tokens) {
+    return common::plan_moe_token_packet_common(routing, consumer, min_tokens, max_tokens);
+}
+
+void route_and_pack_tokens(const Tensor& x, const MoeRoutingSpec& routing,
+                           const MoeRoutingInputs& weights, const MoeTokenPacketPlan& plan,
+                           MoeTokenPacket& out_packet, Tensor* shared_coefficients,
+                           WorkspaceArena& workspace, const ExecutionView& exec,
+                           const MoeExecOptions& opts) {
+    if (!exec.valid()) {
+        throw std::invalid_argument("route_and_pack_tokens: invalid ExecutionView");
+    }
+    common::validate_routing_tensors(x, routing, weights, nullptr, shared_coefficients,
+                                     exec.device_id(), opts);
+    const std::int32_t T = x.ne[1];
+    const auto layout =
+        common::compute_moe_token_packet_layout(routing.hidden, routing.top_k,
+                                                plan.opaque_encoding_tag);
+    if (layout.bytes_per_token != plan.bytes_per_token) {
+        throw std::invalid_argument("route_and_pack_tokens: plan disagrees with routing geometry");
+    }
+    if (out_packet.opaque_storage.bytes < layout.bytes_per_token * static_cast<std::size_t>(T) ||
+        !out_packet.opaque_storage.data || !is_device_memory(out_packet.opaque_storage.kind)) {
+        throw std::invalid_argument(
+            "route_and_pack_tokens: out_packet.opaque_storage is missing or too small");
+    }
+
+    auto scope = workspace.scope();
+    const auto ids_t =
+        workspace.alloc_tensor(DType::I32, {routing.top_k, T});
+    const auto wts_t =
+        workspace.alloc_tensor(DType::FP32, {routing.top_k, T});
+    ExpertRoutes tmp_routes{ids_t, wts_t};
+    route_tokens(x, routing, weights, tmp_routes, shared_coefficients, workspace, exec, opts);
+
+    sm12x::moe::launch_pack_token_packet(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::int32_t*>(ids_t.data),
+        static_cast<const float*>(wts_t.data), T, routing.hidden, routing.top_k, layout, 1.0F,
+        sm12x::moe::make_device_validity(opts), out_packet.opaque_storage.data, exec.stream());
+
+    out_packet.bytes_per_token     = layout.bytes_per_token;
+    out_packet.opaque_encoding_tag = layout.tag;
+    out_packet.hidden              = routing.hidden;
+    out_packet.top_k               = routing.top_k;
+    out_packet.tokens              = T;
+}
+
+std::size_t routed_moe_workspace_capacity_bytes(const RoutedMoeSpec& spec,
+                                                const SharedExpertSpec& shared,
+                                                ExpertSubsetKind subset, DType output_dtype,
+                                                MoeEpilogue epilogue, std::int32_t min_tokens,
+                                                std::int32_t max_tokens) {
+    return common::plan_routed_moe_workspace_bytes(spec, shared, subset, output_dtype, epilogue,
+                                                   min_tokens, max_tokens,
+                                                   sm12x::moe::target_moe_policy().hw);
+}
+
+void routed_moe(const Tensor& x, const RoutedMoeSpec& spec, const MoeExpertsView& experts,
+                const ExpertRoutes& routes, ExpertSubset subset, const SharedExpertTerm& shared,
+                MoeEpilogue epilogue, Tensor& out, WorkspaceArena& workspace,
+                const ExecutionView& exec, const MoeExecOptions& opts) {
+    if (!exec.valid()) { throw std::invalid_argument("routed_moe: invalid ExecutionView"); }
+    common::validate_routed_moe_spec(spec);
+    const std::int32_t T = x.ne[1];
+    common::validate_moe_io_tensors(&x, spec.ffn.hidden, T, out.dtype, epilogue, out, opts, true,
+                                    exec.device_id());
+    common::validate_moe_subset(subset, spec.experts, true, exec.device_id());
+    common::validate_moe_hit_counter(opts.hit_counter, spec.experts);
+    if (subset.kind != ExpertSubsetKind::None) {
+        common::validate_moe_routes(routes, spec.top_k, T, true, exec.device_id());
+    }
+    common::validate_moe_experts_device(experts, spec, subset.kind, exec.device_id());
+    const auto shared_spec = infer_shared_spec(shared, spec.ffn.hidden, spec.ffn.activation);
+    common::validate_shared_expert_spec(shared_spec, spec.ffn.hidden);
+    common::validate_shared_expert_term(shared, shared_spec, T, exec.device_id());
+
+    auto scope = workspace.scope();
+    dispatch_routed_moe_core(
+        static_cast<const __nv_bfloat16*>(x.data), T, spec, experts,
+        subset.kind != ExpertSubsetKind::None ? static_cast<const std::int32_t*>(routes.ids.data)
+                                              : nullptr,
+        subset.kind != ExpertSubsetKind::None ? static_cast<const float*>(routes.coefficients.data)
+                                              : nullptr,
+        subset, shared_spec, shared, epilogue, out, workspace, exec, opts);
+}
+
+void routed_moe(const ActivationPacket& x, const RoutedMoeSpec& spec,
+                const MoeExpertsView& experts, const ExpertRoutes& routes, ExpertSubset subset,
+                const SharedExpertTerm& shared, MoeEpilogue epilogue, Tensor& out,
+                WorkspaceArena& workspace, const ExecutionView& exec, const MoeExecOptions& opts) {
+    if (!exec.valid()) { throw std::invalid_argument("routed_moe(packet): invalid ExecutionView"); }
+    common::validate_routed_moe_spec(spec);
+    if (x.k != spec.ffn.hidden || x.tokens <= 0) {
+        throw std::invalid_argument("routed_moe(packet): ActivationPacket geometry disagrees");
+    }
+    const std::int32_t T     = x.tokens;
+    const std::uint32_t kind = common::packet_tag_kind(x.opaque_encoding_tag);
+    PreQuantizedInput preq{};
+    if (x.opaque_storage.data != nullptr && common::is_nvfp4_packet_kind(kind) &&
+        is_nvfp4_qtype(spec.ffn.gate_up_qtype) && is_nvfp4_qtype(spec.ffn.down_qtype)) {
+        const auto rt_kind = common::resolve_runtime_nvfp4_packet_kind(kind, T, x.k);
+        const auto sub     = common::compute_packet_subbuffers(rt_kind, T, x.k);
+        if (x.opaque_storage.bytes >= sub.quant_bytes) {
+            preq.kind              = common::kPktTagNvfp4RowMajor;
+            preq.codes             = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.code_offset;
+            preq.scales            = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.scale_offset;
+            preq.scale_stride      = x.k >> 4;
+            preq.scale_tile_tokens = (rt_kind == common::kPktTagNvfp4Tiled256)
+                                         ? 256
+                                         : (rt_kind == common::kPktTagNvfp4Tiled128 ? 128 : 0);
+            preq.nvfp4_divisor     = common::packet_tag_scale(x.opaque_encoding_tag);
+        }
+    } else if (x.opaque_storage.data != nullptr &&
+               (kind == common::kPktTagFp8BlockA8 || kind == common::kPktTagFp8RowA8) &&
+               is_fp8_non_mx_qtype(spec.ffn.gate_up_qtype) &&
+               is_fp8_non_mx_qtype(spec.ffn.down_qtype)) {
+        const auto sub = common::compute_packet_subbuffers(kind, T, x.k);
+        if (x.opaque_storage.bytes >= sub.quant_bytes) {
+            preq.kind        = kind;
+            preq.codes       = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.code_offset;
+            preq.scales      = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.scale_offset;
+            preq.fp8_group_k = (kind == common::kPktTagFp8BlockA8) ? 128 : 0;
+        }
+    } else if (x.opaque_storage.data != nullptr && kind == common::kPktTagMxfp8A8 &&
+               spec.ffn.gate_up_qtype == QType::MXFP8 && spec.ffn.down_qtype == QType::MXFP8) {
+        const auto sub = common::compute_packet_subbuffers(kind, T, x.k);
+        if (x.opaque_storage.bytes >= sub.quant_bytes) {
+            preq.kind        = common::kPktTagMxfp8A8;
+            preq.codes       = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.code_offset;
+            preq.scales      = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.scale_offset;
+            preq.fp8_group_k = 32;
+        }
+    }
+    if (preq.codes != nullptr && (shared.kind == SharedExpertKind::None || x.bf16_view.data != nullptr)) {
+        common::validate_moe_io_tensors(x.bf16_view.data ? &x.bf16_view : nullptr, spec.ffn.hidden,
+                                        T, out.dtype, epilogue, out, opts, true, exec.device_id());
+        common::validate_moe_subset(subset, spec.experts, true, exec.device_id());
+        common::validate_moe_hit_counter(opts.hit_counter, spec.experts);
+        if (subset.kind != ExpertSubsetKind::None) {
+            common::validate_moe_routes(routes, spec.top_k, T, true, exec.device_id());
+        }
+        common::validate_moe_experts_device(experts, spec, subset.kind, exec.device_id());
+        const auto shared_spec = infer_shared_spec(shared, spec.ffn.hidden, spec.ffn.activation);
+        common::validate_shared_expert_spec(shared_spec, spec.ffn.hidden);
+        common::validate_shared_expert_term(shared, shared_spec, T, exec.device_id());
+        auto scope = workspace.scope();
+        dispatch_routed_moe_core(
+            x.bf16_view.data ? static_cast<const __nv_bfloat16*>(x.bf16_view.data) : nullptr, T,
+            spec, experts,
+            subset.kind != ExpertSubsetKind::None
+                ? static_cast<const std::int32_t*>(routes.ids.data)
+                : nullptr,
+            subset.kind != ExpertSubsetKind::None
+                ? static_cast<const float*>(routes.coefficients.data)
+                : nullptr,
+            subset, shared_spec, shared, epilogue, out, workspace, exec, opts, preq);
+        return;
+    }
+    if (x.bf16_view.data != nullptr) {
+        routed_moe(x.bf16_view, spec, experts, routes, subset, shared, epilogue, out, workspace,
+                   exec, opts);
+        return;
+    }
+    throw std::invalid_argument(
+        "routed_moe(ActivationPacket): incompatible opaque_encoding_tag without BF16 fallback");
+}
+
+void routed_moe(const MoeTokenPacket& packet, const RoutedMoeSpec& spec,
+                const MoeExpertsView& experts, ExpertSubset subset, const SharedExpertTerm& shared,
+                MoeEpilogue epilogue, Tensor& out, WorkspaceArena& workspace,
+                const ExecutionView& exec, const MoeExecOptions& opts) {
+    if (!exec.valid()) {
+        throw std::invalid_argument("routed_moe(MoeTokenPacket): invalid ExecutionView");
+    }
+    common::validate_routed_moe_spec(spec);
+    if (packet.hidden != spec.ffn.hidden || packet.top_k != spec.top_k || packet.tokens <= 0 ||
+        !packet.opaque_storage.data) {
+        throw std::invalid_argument("routed_moe(MoeTokenPacket): packet geometry disagrees");
+    }
+    const std::int32_t T = packet.tokens;
+    const auto layout =
+        common::compute_moe_token_packet_layout(packet.hidden, packet.top_k,
+                                                packet.opaque_encoding_tag);
+    if (layout.bytes_per_token != packet.bytes_per_token ||
+        packet.opaque_storage.bytes < layout.bytes_per_token * static_cast<std::size_t>(T)) {
+        throw std::invalid_argument("routed_moe(MoeTokenPacket): corrupt packet layout/size");
+    }
+    common::validate_moe_io_tensors(nullptr, spec.ffn.hidden, T, out.dtype, epilogue, out, opts,
+                                    true, exec.device_id());
+    common::validate_moe_subset(subset, spec.experts, true, exec.device_id());
+    common::validate_moe_hit_counter(opts.hit_counter, spec.experts);
+    common::validate_moe_experts_device(experts, spec, subset.kind, exec.device_id());
+    const auto shared_spec = infer_shared_spec(shared, spec.ffn.hidden, spec.ffn.activation);
+    common::validate_shared_expert_spec(shared_spec, spec.ffn.hidden);
+    common::validate_shared_expert_term(shared, shared_spec, T, exec.device_id());
+
+    auto scope = workspace.scope();
+    auto* ids  = reinterpret_cast<std::int32_t*>(
+        workspace.alloc_bytes(static_cast<std::size_t>(T) * spec.top_k * sizeof(std::int32_t)).data);
+    auto* wts = reinterpret_cast<float*>(
+        workspace.alloc_bytes(static_cast<std::size_t>(T) * spec.top_k * sizeof(float)).data);
+    const float nvfp4_div =
+        experts.calibration.gate_up_scalar > 0.0F ? experts.calibration.gate_up_scalar : 1.0F;
+    const bool direct_nvfp4_pkt =
+        (layout.tag == common::kMoePacketTagNvfp4) &&
+        is_nvfp4_qtype(spec.ffn.gate_up_qtype) && is_nvfp4_qtype(spec.ffn.down_qtype);
+    const bool direct_fp8_pkt =
+        (layout.tag == common::kMoePacketTagFp8Group128) &&
+        is_fp8_non_mx_qtype(spec.ffn.gate_up_qtype) && is_fp8_non_mx_qtype(spec.ffn.down_qtype);
+    const bool direct_mxfp8_pkt =
+        (layout.tag == common::kMoePacketTagMxfp8) &&
+        spec.ffn.gate_up_qtype == QType::MXFP8 && spec.ffn.down_qtype == QType::MXFP8;
+    const bool any_direct = direct_nvfp4_pkt || direct_fp8_pkt || direct_mxfp8_pkt;
+    const bool need_bf16  = !any_direct || (shared.kind != SharedExpertKind::None);
+    __nv_bfloat16* x_bf16 = need_bf16
+        ? reinterpret_cast<__nv_bfloat16*>(
+              workspace.alloc_bytes(static_cast<std::size_t>(T) * spec.ffn.hidden *
+                                    sizeof(std::uint16_t))
+                  .data)
+        : nullptr;
+    PreQuantizedInput preq{};
+    std::uint8_t* qcodes = nullptr;
+    void* qscales        = nullptr;
+    const std::size_t H  = static_cast<std::size_t>(spec.ffn.hidden);
+    if (direct_nvfp4_pkt) {
+        qcodes  = reinterpret_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(T) * (H >> 1)).data);
+        qscales = workspace.alloc_bytes(static_cast<std::size_t>(T) * (H >> 4)).data;
+        preq.kind          = common::kPktTagNvfp4RowMajor;
+        preq.codes         = qcodes;
+        preq.scales        = qscales;
+        preq.scale_stride  = spec.ffn.hidden >> 4;
+        preq.nvfp4_divisor = nvfp4_div;
+    } else if (direct_fp8_pkt) {
+        qcodes  = reinterpret_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(T) * H).data);
+        qscales = workspace.alloc_bytes(static_cast<std::size_t>(T) * (H >> 7) * sizeof(float)).data;
+        preq.kind        = common::kPktTagFp8BlockA8;
+        preq.codes       = qcodes;
+        preq.scales      = qscales;
+        preq.fp8_group_k = 128;
+    } else if (direct_mxfp8_pkt) {
+        qcodes  = reinterpret_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(T) * H).data);
+        qscales = workspace.alloc_bytes(static_cast<std::size_t>(T) * (H >> 5)).data;
+        preq.kind        = common::kPktTagMxfp8A8;
+        preq.codes       = qcodes;
+        preq.scales      = qscales;
+        preq.fp8_group_k = 32;
+    }
+    sm12x::moe::launch_unpack_token_packet(packet.opaque_storage.data, T, spec.ffn.hidden,
+                                           spec.top_k, layout, nvfp4_div, ids, wts, x_bf16, qcodes,
+                                           qscales, exec.stream());
+
+    dispatch_routed_moe_core(x_bf16, T, spec, experts, ids, wts, subset, shared_spec, shared,
+                             epilogue, out, workspace, exec, opts, preq);
+}
+
+std::size_t fused_moe_workspace_capacity_bytes(const FusedMoeSpec& spec, ExpertSubsetKind subset,
+                                               DType output_dtype, MoeEpilogue epilogue,
+                                               std::int32_t min_tokens, std::int32_t max_tokens) {
+    return common::plan_fused_moe_workspace_bytes(spec, subset, output_dtype, epilogue, min_tokens,
+                                                  max_tokens, sm12x::moe::target_moe_policy().hw);
+}
+
+void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights& weights,
+               ExpertSubset subset, MoeEpilogue epilogue, Tensor& out, WorkspaceArena& workspace,
+               const ExecutionView& exec, const MoeExecOptions& opts) {
+    if (!exec.valid()) { throw std::invalid_argument("fused_moe: invalid ExecutionView"); }
+    common::validate_fused_moe_spec(spec);
+    const std::int32_t T = x.ne[1];
+    common::validate_moe_io_tensors(&x, spec.routed.ffn.hidden, T, out.dtype, epilogue, out, opts,
+                                    true, exec.device_id());
+    common::validate_moe_subset(subset, spec.routed.experts, true, exec.device_id());
+    common::validate_moe_hit_counter(opts.hit_counter, spec.routed.experts);
+    common::validate_moe_experts_device(weights.routed, spec.routed, subset.kind, exec.device_id());
+
+    auto scope = workspace.scope();
+
+    Tensor shared_coeff_t{};
+    if (spec.routing.has_shared_gate) {
+        shared_coeff_t = workspace.alloc_tensor(DType::FP32, {T});
+    }
+
+    if (subset.kind == ExpertSubsetKind::None) {
+        if (spec.routing.has_shared_gate) {
+            // Compute shared gate only via route_tokens (or lightweight gate row)
+            auto ids_t = workspace.alloc_tensor(DType::I32, {spec.routing.top_k, T});
+            auto wts_t = workspace.alloc_tensor(DType::FP32, {spec.routing.top_k, T});
+            ExpertRoutes dummy{ids_t, wts_t};
+            route_tokens(x, spec.routing, weights.routing, dummy, &shared_coeff_t, workspace, exec,
+                         opts);
+        }
+        SharedExpertTerm sh_term{spec.shared.kind, weights.shared, shared_coeff_t};
+        common::validate_shared_expert_term(sh_term, spec.shared, T, exec.device_id());
+        dispatch_routed_moe_core(static_cast<const __nv_bfloat16*>(x.data), T, spec.routed,
+                                 weights.routed, nullptr, nullptr, subset, spec.shared, sh_term,
+                                 epilogue, out, workspace, exec, opts);
+        return;
+    }
+
+    auto ids_t = workspace.alloc_tensor(DType::I32, {spec.routing.top_k, T});
+    auto wts_t = workspace.alloc_tensor(DType::FP32, {spec.routing.top_k, T});
+    ExpertRoutes routes{ids_t, wts_t};
+
+    // Route with PDL trigger into downstream MoE experts!
+    {
+        auto rscope = workspace.scope();
+        common::validate_routing_tensors(x, spec.routing, weights.routing, &routes,
+                                         spec.routing.has_shared_gate ? &shared_coeff_t : nullptr,
+                                         exec.device_id(), opts);
+        const auto ctrl_rows =
+            spec.routing.experts +
+            ((spec.routing.kind == MoeRoutingKind::TopKSoftmax && spec.routing.has_shared_gate) ? 1
+                                                                                                : 0);
+        const auto padded_rows = common::moe_align_up(static_cast<std::size_t>(ctrl_rows), 16);
+        auto* scores           = reinterpret_cast<float*>(
+            workspace.alloc_bytes(padded_rows * static_cast<std::size_t>(T) * sizeof(float)).data);
+        const auto* ctrl_ptr = static_cast<const __nv_bfloat16*>(
+            weights.routing.control.qdata ? weights.routing.control.qdata
+                                          : weights.routing.control.payload);
+        const float* bias_ptr = weights.routing.correction_bias.data
+                                    ? static_cast<const float*>(weights.routing.correction_bias.data)
+                                    : nullptr;
+        float* sh_ptr = spec.routing.has_shared_gate
+                            ? static_cast<float*>(shared_coeff_t.data)
+                            : nullptr;
+        sm12x::moe::launch_route_tokens(
+            static_cast<const __nv_bfloat16*>(x.data), T, spec.routing, ctrl_ptr, bias_ptr,
+            static_cast<std::int32_t*>(routes.ids.data),
+            static_cast<float*>(routes.coefficients.data), sh_ptr,
+            sm12x::moe::make_device_validity(opts), opts.read_ahead, opts.read_ahead_bytes, scores,
+            exec.multiprocessor_count(), true, exec.stream());
+    }
+
+    SharedExpertTerm sh_term{spec.shared.kind, weights.shared, shared_coeff_t};
+    common::validate_shared_expert_term(sh_term, spec.shared, T, exec.device_id());
+    dispatch_routed_moe_core(static_cast<const __nv_bfloat16*>(x.data), T, spec.routed,
+                             weights.routed, static_cast<const std::int32_t*>(routes.ids.data),
+                             static_cast<const float*>(routes.coefficients.data), subset,
+                             spec.shared, sh_term, epilogue, out, workspace, exec, opts);
+}
+
+} // namespace ninfer::ops

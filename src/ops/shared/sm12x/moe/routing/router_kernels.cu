@@ -1,0 +1,567 @@
+#include "ops/shared/sm12x/moe/routing/launch.h"
+
+#include "ninfer/core/pdl.cuh"
+#include "ops/common/moe/operands.h"
+#include "ops/shared/cuda/primitives/convert.cuh"
+#include "ops/shared/cuda/primitives/launch.h"
+#include "ops/shared/cuda/primitives/math.cuh"
+#include "ops/shared/cuda/primitives/memory.cuh"
+#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "ops/shared/sm12x/primitives/mma.cuh"
+#include "ops/shared/sm12x/primitives/pipeline.cuh"
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+
+namespace ninfer::ops::sm12x::moe {
+namespace {
+
+__device__ __forceinline__ float dot8_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b) {
+    const uint4 av  = common::load_vec<uint4>(a);
+    const uint4 bv  = common::load_vec<uint4>(b);
+    const float2 a0 = common::bf16x2_bits_to_float2(av.x);
+    const float2 a1 = common::bf16x2_bits_to_float2(av.y);
+    const float2 a2 = common::bf16x2_bits_to_float2(av.z);
+    const float2 a3 = common::bf16x2_bits_to_float2(av.w);
+    const float2 b0 = common::bf16x2_bits_to_float2(bv.x);
+    const float2 b1 = common::bf16x2_bits_to_float2(bv.y);
+    const float2 b2 = common::bf16x2_bits_to_float2(bv.z);
+    const float2 b3 = common::bf16x2_bits_to_float2(bv.w);
+    float s         = fmaf(a0.x, b0.x, 0.0F);
+    s               = fmaf(a0.y, b0.y, s);
+    s               = fmaf(a1.x, b1.x, s);
+    s               = fmaf(a1.y, b1.y, s);
+    s               = fmaf(a2.x, b2.x, s);
+    s               = fmaf(a2.y, b2.y, s);
+    s               = fmaf(a3.x, b3.x, s);
+    return fmaf(a3.y, b3.y, s);
+}
+
+// Ultra-low-latency T=1 Router GEMV: 8 warps = 256 threads/CTA, 1 CTA per control row.
+// Fires pdl::trigger_dependents() early so Stage 2 TopK launch latency overlaps GEMV.
+__global__ void router_gemv_t1_kernel(const __nv_bfloat16* __restrict__ x,
+                                      const __nv_bfloat16* __restrict__ control,
+                                      float* __restrict__ scores, std::int32_t ctrl_rows,
+                                      std::int32_t hidden, const void* read_ahead,
+                                      std::size_t read_ahead_bytes) {
+    constexpr int kWarps = 8;
+    __shared__ float s_part[kWarps];
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+
+    const int row  = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= ctrl_rows) { return; }
+
+    const __nv_bfloat16* wrow = control + static_cast<std::int64_t>(row) * hidden;
+    float sum                 = 0.0F;
+    for (int k = threadIdx.x * 8; k < hidden; k += 256 * 8) {
+        sum += dot8_bf16(wrow + k, x + k);
+    }
+    sum = common::warp_reduce_sum(sum);
+    if (lane == 0) { s_part[warp] = sum; }
+    __syncthreads();
+    if (warp == 0) {
+        const float v = common::warp_reduce_sum<kWarps>(lane < kWarps ? s_part[lane] : 0.0F);
+        if (lane == 0) { scores[row] = v; }
+    }
+    if (read_ahead && read_ahead_bytes > 0) {
+        common::prefetch_l2(read_ahead, read_ahead_bytes,
+                            (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) *
+                                128ULL);
+    }
+}
+
+// Small-batch (T = 2..4) Token-Tile Router: reads each control row ONCE across all T tokens.
+template <int MaxT>
+__global__ void router_token_tile_kernel(const __nv_bfloat16* __restrict__ x,
+                                         const __nv_bfloat16* __restrict__ control,
+                                         float* __restrict__ scores, std::int32_t ctrl_rows,
+                                         std::int32_t padded_rows, std::int32_t hidden,
+                                         std::int32_t tokens) {
+    constexpr int kWarps = 8;
+    __shared__ float s_part[kWarps][MaxT];
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+
+    const int row  = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= ctrl_rows) { return; }
+
+    const __nv_bfloat16* wrow = control + static_cast<std::int64_t>(row) * hidden;
+    float acc[MaxT];
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) { acc[t] = 0.0F; }
+
+    for (int k = threadIdx.x * 8; k < hidden; k += 256 * 8) {
+        const uint4 wv  = common::load_vec<uint4>(wrow + k);
+        const float2 w0 = common::bf16x2_bits_to_float2(wv.x);
+        const float2 w1 = common::bf16x2_bits_to_float2(wv.y);
+        const float2 w2 = common::bf16x2_bits_to_float2(wv.z);
+        const float2 w3 = common::bf16x2_bits_to_float2(wv.w);
+#pragma unroll
+        for (int t = 0; t < MaxT; ++t) {
+            if (t < tokens) {
+                const uint4 xv =
+                    common::load_vec<uint4>(x + static_cast<std::int64_t>(t) * hidden + k);
+                const float2 x0 = common::bf16x2_bits_to_float2(xv.x);
+                const float2 x1 = common::bf16x2_bits_to_float2(xv.y);
+                const float2 x2 = common::bf16x2_bits_to_float2(xv.z);
+                const float2 x3 = common::bf16x2_bits_to_float2(xv.w);
+                float s         = acc[t];
+                s               = fmaf(w0.x, x0.x, s);
+                s               = fmaf(w0.y, x0.y, s);
+                s               = fmaf(w1.x, x1.x, s);
+                s               = fmaf(w1.y, x1.y, s);
+                s               = fmaf(w2.x, x2.x, s);
+                s               = fmaf(w2.y, x2.y, s);
+                s               = fmaf(w3.x, x3.x, s);
+                s               = fmaf(w3.y, x3.y, s);
+                acc[t]          = s;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MaxT; ++t) {
+        const float s = common::warp_reduce_sum(acc[t]);
+        if (lane == 0) { s_part[warp][t] = s; }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < tokens) {
+        float s = 0.0F;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) { s += s_part[w][lane]; }
+        scores[static_cast<std::int64_t>(lane) * padded_rows + row] = s;
+    }
+}
+
+// General High-Occupancy BF16 Tensor Core Router MMA:
+//   - BM=16, BN=64, BK=64, 256 threads (WarpRows=1, WarpCols=8): maximizes SM waves for T=5..512!
+//   - BM=64, BN=64, BK=64, 128 threads (WarpRows=2, WarpCols=2): maximizes reuse for T>512!
+// Zero shape hardcoding: handles any hidden % 64 == 0 (and arbitrary ctrl_rows, tokens).
+template <int BM, int BN = 64>
+__global__ __launch_bounds__(BM == 16 ? 256 : 128, 2) void router_bf16_mma_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
+    float* __restrict__ scores, std::int32_t ctrl_rows, std::int32_t padded_rows,
+    std::int32_t hidden, std::int32_t tokens) {
+    static_assert(BM == 16 || BM == 64);
+    constexpr int BK       = 64;
+    constexpr int kStages  = 2;
+    constexpr int kThreads = (BM == 16) ? 256 : 128;
+    constexpr int kWRows   = (BM == 16) ? 1 : 2;
+    constexpr int kWCols   = (kThreads / 32) / kWRows;
+    constexpr int kMT      = BM / (16 * kWRows);
+    constexpr int kNT      = BN / (8 * kWCols);
+
+    __shared__ __align__(16) __nv_bfloat16 sW[kStages][BM * BK];
+    __shared__ __align__(16) __nv_bfloat16 sX[kStages][BN * BK];
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int row0   = static_cast<int>(blockIdx.x) * BM;
+    const int token0 = static_cast<int>(blockIdx.y) * BN;
+
+    const int wm = warp % kWRows;
+    const int wn = warp / kWRows;
+    float acc[kMT][kNT][4] = {};
+
+    const int k_tiles = hidden / BK;
+
+    auto stage_inputs = [&](int stage, int kt) {
+        const int k0 = kt * BK;
+        for (int item = tid; item < BM * (BK / 8); item += kThreads) {
+            const int r   = item >> 3;
+            const int k8  = item & 7;
+            const int rr  = row0 + r;
+            auto* dst     = &sW[stage][r * BK + common::swizzle_xor_64(r, k8 * 8)];
+            const auto* s = control + static_cast<std::int64_t>(rr < ctrl_rows ? rr : 0) * hidden +
+                            k0 + k8 * 8;
+            common::cp_async_zfill<16, Cache::cg>(dst, s, (rr < ctrl_rows) ? 16 : 0);
+        }
+        for (int item = tid; item < BN * (BK / 8); item += kThreads) {
+            const int c   = item >> 3;
+            const int k8  = item & 7;
+            const int tt  = token0 + c;
+            auto* dst     = &sX[stage][c * BK + common::swizzle_xor_64(c, k8 * 8)];
+            const auto* s = x + static_cast<std::int64_t>(tt < tokens ? tt : 0) * hidden + k0 +
+                            k8 * 8;
+            common::cp_async_zfill<16, Cache::cg>(dst, s, (tt < tokens) ? 16 : 0);
+        }
+    };
+
+#pragma unroll
+    for (int st = 0; st < kStages; ++st) {
+        if (st < k_tiles) { stage_inputs(st, st); }
+        common::cp_commit();
+    }
+
+    const int a_mat    = lane >> 3;
+    const int a_rin    = lane & 7;
+    const int a_rowoff = a_rin + ((a_mat & 1) << 3);
+    const int a_coloff = (a_mat >> 1) << 3;
+    const int b_rin    = lane & 7;
+    const int b_koff   = ((lane >> 3) & 1) << 3;
+
+#pragma unroll 1
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const int stage = kt & 1;
+        common::cp_wait<kStages - 1>();
+        __syncthreads();
+
+#pragma unroll
+        for (int ki = 0; ki < BK / 16; ++ki) {
+            unsigned af[kMT][4];
+#pragma unroll
+            for (int m = 0; m < kMT; ++m) {
+                const int r = (wm * kMT + m) * 16 + a_rowoff;
+                const int c = ki * 16 + a_coloff;
+                common::ldmatrix_x4(af[m][0], af[m][1], af[m][2], af[m][3],
+                                    common::smem_addr(&sW[stage][r * BK + common::swizzle_xor_64(r, c)]));
+            }
+#pragma unroll
+            for (int n = 0; n < kNT; ++n) {
+                unsigned bf[2];
+                const int r = (wn * kNT + n) * 8 + b_rin;
+                const int c = ki * 16 + b_koff;
+                common::ldmatrix_x2(bf[0], bf[1],
+                                    common::smem_addr(&sX[stage][r * BK + common::swizzle_xor_64(r, c)]));
+#pragma unroll
+                for (int m = 0; m < kMT; ++m) {
+                    common::mma_bf16(acc[m][n][0], acc[m][n][1], acc[m][n][2], acc[m][n][3],
+                                     af[m][0], af[m][1], af[m][2], af[m][3], bf[0], bf[1]);
+                }
+            }
+        }
+
+        __syncthreads();
+        const int next = kt + kStages;
+        if (next < k_tiles) { stage_inputs(stage, next); }
+        common::cp_commit();
+    }
+    common::cp_wait<0>();
+
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
+#pragma unroll
+        for (int n = 0; n < kNT; ++n) {
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                const int row = row0 + (wm * kMT + m) * 16 + (lane >> 2) + (v >> 1) * 8;
+                const int col = token0 + (wn * kNT + n) * 8 + (lane & 3) * 2 + (v & 1);
+                if (row < ctrl_rows && col < tokens) {
+                    scores[static_cast<std::int64_t>(col) * padded_rows + row] = acc[m][n][v];
+                }
+            }
+        }
+    }
+}
+
+// Warp-level argmax with deterministic tie-break by lower global expert ID.
+__device__ __forceinline__ void warp_argmax_tiebreak(float& val, int& id) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFU, val, off);
+        const int oi   = __shfl_xor_sync(0xFFFFFFFFU, id, off);
+        if (ov > val || (ov == val && oi < id)) {
+            val = ov;
+            id  = oi;
+        }
+    }
+}
+
+// Stage 2: Warp-Per-Token Zero-Barrier TopK Selection (4 tokens/CTA = 128 threads).
+// Handles arbitrary E (register-cached fast path up to E <= 512, streaming fallback for E > 512),
+// arbitrary top_k <= 32, and all 3 policies: TopKSoftmax, TopKSigmoid, GroupLimitedTopK.
+template <MoeRoutingKind Kind>
+__global__ void topk_select_warp_kernel(
+    const float* __restrict__ scores, const float* __restrict__ correction_bias,
+    std::int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
+    float* __restrict__ out_shared_gate, std::int32_t experts, std::int32_t padded_rows,
+    std::int32_t top_k, std::int32_t tokens, bool has_shared_gate, bool renormalize,
+    float scaling_factor, float eps, std::int32_t num_groups, std::int32_t top_k_groups,
+    DeviceValidity validity, bool trigger_pdl) {
+    if (trigger_pdl && threadIdx.x == 0) { pdl::trigger_dependents(); }
+    pdl::wait_for_dependencies();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t    = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (t >= tokens) { return; }
+
+    auto* dst_ids = out_ids + static_cast<std::int64_t>(t) * top_k;
+    auto* dst_wts = out_weights + static_cast<std::int64_t>(t) * top_k;
+
+    if (!validity.is_valid(t, tokens)) {
+        for (int k = lane; k < top_k; k += 32) {
+            dst_ids[k] = -1;
+            dst_wts[k] = 0.0F;
+        }
+        if (lane == 0 && has_shared_gate && out_shared_gate) { out_shared_gate[t] = 0.0F; }
+        return;
+    }
+
+    const float* row = scores + static_cast<std::int64_t>(t) * padded_rows;
+    if (lane == 0 && Kind == MoeRoutingKind::TopKSoftmax && has_shared_gate && out_shared_gate) {
+        const float sl     = row[experts];
+        out_shared_gate[t] = 1.0F / (1.0F + __expf(-sl));
+    }
+
+    // Register-resident cache for E <= 512 (16 entries/lane); avoids re-reading HBM across K rounds!
+    constexpr int kRegCap = 16;
+    const bool use_reg    = (experts <= 32 * kRegCap);
+    float r_score[kRegCap];
+    float r_raw[kRegCap];
+
+    // For GroupLimitedTopK: find active group bitmask (supports up to 32 groups cleanly, or general fallback)
+    std::uint32_t active_grp_mask = 0xFFFFFFFFU;
+    if constexpr (Kind == MoeRoutingKind::GroupLimitedTopK) {
+        const int gsize = experts / num_groups;
+        // Compute top-2 score sum per group (up to 32 groups in warp lanes; for >32 groups fall back)
+        if (num_groups <= 32) {
+            float gscore = -FLT_MAX;
+            if (lane < num_groups) {
+                const int g0 = lane * gsize;
+                float m1 = -FLT_MAX, m2 = -FLT_MAX;
+                for (int i = 0; i < gsize; ++i) {
+                    const int e   = g0 + i;
+                    const float s = (1.0F / (1.0F + __expf(-row[e]))) +
+                                    (correction_bias ? correction_bias[e] : 0.0F);
+                    if (s > m1) {
+                        m2 = m1;
+                        m1 = s;
+                    } else if (s > m2) {
+                        m2 = s;
+                    }
+                }
+                gscore = m1 + ((gsize >= 2) ? m2 : 0.0F);
+            }
+            active_grp_mask = 0U;
+            for (int kg = 0; kg < top_k_groups; ++kg) {
+                float bv = (lane < num_groups && !(active_grp_mask & (1U << lane))) ? gscore : -FLT_MAX;
+                int bi   = (lane < num_groups) ? lane : INT_MAX;
+                warp_argmax_tiebreak(bv, bi);
+                if (bi >= 0 && bi < num_groups) { active_grp_mask |= (1U << bi); }
+            }
+        }
+    }
+
+    if (use_reg) {
+        const int gsize = (Kind == MoeRoutingKind::GroupLimitedTopK) ? (experts / num_groups) : 1;
+#pragma unroll
+        for (int i = 0; i < kRegCap; ++i) {
+            const int e = i * 32 + lane;
+            if (e < experts) {
+                const float l = row[e];
+                if constexpr (Kind == MoeRoutingKind::TopKSoftmax) {
+                    r_raw[i]   = l;
+                    r_score[i] = l;
+                } else {
+                    const float sig = 1.0F / (1.0F + __expf(-l));
+                    r_raw[i]        = sig;
+                    float sc        = sig + (correction_bias ? correction_bias[e] : 0.0F);
+                    if constexpr (Kind == MoeRoutingKind::GroupLimitedTopK) {
+                        if (num_groups <= 32) {
+                            const int g = e / gsize;
+                            if (!(active_grp_mask & (1U << g))) { sc = -FLT_MAX; }
+                        }
+                    }
+                    r_score[i] = sc;
+                }
+            } else {
+                r_raw[i]   = 0.0F;
+                r_score[i] = -FLT_MAX;
+            }
+        }
+    }
+
+    // Selected top-K stored across lanes 0..top_k-1 (1 value per lane, top_k <= 32!)
+    int my_sel_id    = -1;
+    float my_sel_raw = 0.0F;
+
+    // Track selected IDs in a small array only for the streaming (E > 512) fallback
+    int fallback_ids[32];
+
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -FLT_MAX;
+        int best_id  = INT_MAX;
+        int best_slot = -1;
+
+        if (use_reg) {
+#pragma unroll
+            for (int i = 0; i < kRegCap; ++i) {
+                const int e = i * 32 + lane;
+                if (e < experts) {
+                    const float sc = r_score[i];
+                    if (sc > best_v || (sc == best_v && e < best_id)) {
+                        best_v    = sc;
+                        best_id   = e;
+                        best_slot = i;
+                    }
+                }
+            }
+        } else {
+            const int gsize = (Kind == MoeRoutingKind::GroupLimitedTopK) ? (experts / num_groups) : 1;
+            for (int e = lane; e < experts; e += 32) {
+                bool taken = false;
+                for (int p = 0; p < k; ++p) {
+                    if (fallback_ids[p] == e) {
+                        taken = true;
+                        break;
+                    }
+                }
+                if (taken) { continue; }
+                const float l = row[e];
+                float sc      = l;
+                if constexpr (Kind != MoeRoutingKind::TopKSoftmax) {
+                    const float sig = 1.0F / (1.0F + __expf(-l));
+                    sc              = sig + (correction_bias ? correction_bias[e] : 0.0F);
+                    if constexpr (Kind == MoeRoutingKind::GroupLimitedTopK) {
+                        if (num_groups <= 32 && !(active_grp_mask & (1U << (e / gsize)))) {
+                            continue;
+                        }
+                    }
+                }
+                if (sc > best_v || (sc == best_v && e < best_id)) {
+                    best_v  = sc;
+                    best_id = e;
+                }
+            }
+        }
+
+        float win_v = best_v;
+        int win_id  = best_id;
+        warp_argmax_tiebreak(win_v, win_id);
+
+        if (!use_reg) { fallback_ids[k] = win_id; }
+
+        // Broadcast winner's raw value (logit for Softmax, sigmoid for Sigmoid/Group)
+        float win_raw = 0.0F;
+        if (use_reg) {
+            if (best_id == win_id && best_slot >= 0) {
+                win_raw            = r_raw[best_slot];
+                r_score[best_slot] = -FLT_MAX; // mask out for subsequent iterations
+            }
+            win_raw = __shfl_sync(0xFFFFFFFFU, win_raw, win_id & 31);
+        } else {
+            const float l = row[win_id];
+            win_raw       = (Kind == MoeRoutingKind::TopKSoftmax) ? l : (1.0F / (1.0F + __expf(-l)));
+        }
+
+        if (lane == k) {
+            my_sel_id  = win_id;
+            my_sel_raw = win_raw;
+        }
+    }
+
+    // Normalize & publish directly from lanes 0..top_k-1 (zero barriers!)
+    if constexpr (Kind == MoeRoutingKind::TopKSoftmax) {
+        if (renormalize) {
+            const float m = __shfl_sync(0xFFFFFFFFU, my_sel_raw, 0);
+            const float ex = (lane < top_k) ? __expf(my_sel_raw - m) : 0.0F;
+            const float denom = __shfl_sync(0xFFFFFFFFU, common::warp_reduce_sum(ex), 0);
+            if (lane < top_k) {
+                dst_ids[lane] = my_sel_id;
+                dst_wts[lane] = ex / denom;
+            }
+        } else {
+            // Full-E softmax denominator
+            float lmax = -FLT_MAX;
+            if (use_reg) {
+#pragma unroll
+                for (int i = 0; i < kRegCap; ++i) {
+                    if (i * 32 + lane < experts) { lmax = fmaxf(lmax, r_raw[i]); }
+                }
+            } else {
+                for (int e = lane; e < experts; e += 32) { lmax = fmaxf(lmax, row[e]); }
+            }
+            const float m = __shfl_sync(0xFFFFFFFFU, common::warp_max(lmax), 0);
+            float lsum    = 0.0F;
+            if (use_reg) {
+#pragma unroll
+                for (int i = 0; i < kRegCap; ++i) {
+                    if (i * 32 + lane < experts) { lsum += __expf(r_raw[i] - m); }
+                }
+            } else {
+                for (int e = lane; e < experts; e += 32) { lsum += __expf(row[e] - m); }
+            }
+            const float denom = __shfl_sync(0xFFFFFFFFU, common::warp_reduce_sum(lsum), 0);
+            if (lane < top_k) {
+                dst_ids[lane] = my_sel_id;
+                dst_wts[lane] = __expf(my_sel_raw - m) / denom;
+            }
+        }
+    } else {
+        const float sum = __shfl_sync(0xFFFFFFFFU, common::warp_reduce_sum((lane < top_k) ? my_sel_raw : 0.0F), 0);
+        const float inv = scaling_factor / (sum + eps);
+        if (lane < top_k) {
+            dst_ids[lane] = my_sel_id;
+            dst_wts[lane] = my_sel_raw * inv;
+        }
+    }
+}
+
+} // namespace
+
+void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeRoutingSpec& spec,
+                         const __nv_bfloat16* control, const float* correction_bias,
+                         std::int32_t* out_ids, float* out_weights, float* out_shared_gate,
+                         DeviceValidity validity, const void* read_ahead,
+                         std::size_t read_ahead_bytes, float* scratch_scores, int sm_count,
+                         bool trigger_pdl, cudaStream_t stream) {
+    const std::int32_t ctrl_rows =
+        spec.experts + ((spec.kind == MoeRoutingKind::TopKSoftmax && spec.has_shared_gate) ? 1 : 0);
+    const std::int32_t padded_rows =
+        static_cast<std::int32_t>(common::moe_align_up(static_cast<std::size_t>(ctrl_rows), 16));
+
+    // Stage 1: Compute exact FP32 logits into scratch_scores[tokens, padded_rows]
+    if (tokens == 1) {
+        router_gemv_t1_kernel<<<ctrl_rows, 256, 0, stream>>>(
+            x, control, scratch_scores, ctrl_rows, spec.hidden, read_ahead, read_ahead_bytes);
+    } else if (tokens <= 4) {
+        router_token_tile_kernel<4><<<ctrl_rows, 256, 0, stream>>>(
+            x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
+    } else if (tokens <= 512 &&
+               ((ctrl_rows + 63) / 64) * ((tokens + 63) / 64) < sm_count) {
+        // High-SM-utilization BM=16, BN=64, BK=64 Tensor Core MMA when 64x64 underfills SMs
+        const dim3 grid((ctrl_rows + 15) / 16, (tokens + 63) / 64);
+        router_bf16_mma_kernel<16, 64><<<grid, 256, 0, stream>>>(
+            x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
+    } else {
+        // High-reuse BM=64, BN=64, BK=64 Tensor Core MMA for large prefill batches
+        const dim3 grid((ctrl_rows + 63) / 64, (tokens + 63) / 64);
+        router_bf16_mma_kernel<64, 64><<<grid, 128, 0, stream>>>(
+            x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    // Stage 2: PDL-chained Warp-Per-Token TopK Selection (4 tokens/CTA, zero barriers)
+    const dim3 sel_grid((tokens + 3) / 4);
+    auto launch_topk = [&]<MoeRoutingKind K>() {
+        if (tokens <= 4) {
+            CUDA_CHECK(pdl::launch_dependent(
+                pdl::LaunchConfig{sel_grid, dim3(128), 0, stream}, topk_select_warp_kernel<K>,
+                scratch_scores, correction_bias, out_ids, out_weights, out_shared_gate, spec.experts,
+                padded_rows, spec.top_k, tokens, spec.has_shared_gate, spec.renormalize,
+                spec.scaling_factor, spec.normalization_epsilon, spec.num_groups, spec.top_k_groups,
+                validity, trigger_pdl));
+        } else {
+            topk_select_warp_kernel<K><<<sel_grid, 128, 0, stream>>>(
+                scratch_scores, correction_bias, out_ids, out_weights, out_shared_gate, spec.experts,
+                padded_rows, spec.top_k, tokens, spec.has_shared_gate, spec.renormalize,
+                spec.scaling_factor, spec.normalization_epsilon, spec.num_groups, spec.top_k_groups,
+                validity, trigger_pdl);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+    if (spec.kind == MoeRoutingKind::TopKSoftmax) {
+        launch_topk.template operator()<MoeRoutingKind::TopKSoftmax>();
+    } else if (spec.kind == MoeRoutingKind::TopKSigmoid) {
+        launch_topk.template operator()<MoeRoutingKind::TopKSigmoid>();
+    } else {
+        launch_topk.template operator()<MoeRoutingKind::GroupLimitedTopK>();
+    }
+}
+
+} // namespace ninfer::ops::sm12x::moe

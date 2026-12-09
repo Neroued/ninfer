@@ -1,0 +1,363 @@
+#include "moe_test_helpers.cuh"
+#include "ninfer/comm/moe.h"
+#include "ninfer/ops/moe/moe.h"
+#include "ninfer/ops/moe/routing.h"
+
+#include <doctest.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+using namespace ninfer;
+using namespace ninfer::ops;
+using namespace ninfer::ops::common;
+using namespace ninfer::test::moe_util;
+
+namespace {
+
+void run_bf16_routed_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32_t E,
+                          std::int32_t K, std::int32_t T, MoeActivationSpec act,
+                          ExpertSubsetKind subset_kind, SharedExpertKind shared_kind,
+                          DType out_dtype, MoeEpilogue epilogue, bool use_active_dev,
+                          bool use_expert_indices, bool test_packet, bool test_graph,
+                          std::uint64_t seed) {
+    RoutedMoeSpec spec{};
+    spec.experts            = E;
+    spec.top_k              = K;
+    spec.ffn.hidden         = H;
+    spec.ffn.intermediate   = I;
+    spec.ffn.gate_up_qtype  = QType::BF16;
+    spec.ffn.down_qtype     = QType::BF16;
+    spec.ffn.gate_up_layout = QuantLayout::Contiguous;
+    spec.ffn.down_layout    = QuantLayout::Contiguous;
+    spec.ffn.activation     = act;
+
+    SharedExpertSpec sh_spec{};
+    sh_spec.kind = shared_kind;
+    if (shared_kind != SharedExpertKind::None) {
+        sh_spec.ffn = spec.ffn;
+    }
+
+    auto d_gu = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, E, 2 * I, H, seed + 1);
+    auto d_dn = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, E, H, I, seed + 2);
+
+    DeviceSyntheticBank d_sh_gu, d_sh_dn;
+    if (shared_kind != SharedExpertKind::None) {
+        d_sh_gu = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, 2 * I, H, seed + 3);
+        d_sh_dn = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, H, I, seed + 4);
+    }
+
+    // Optional logical->physical permutation
+    std::vector<std::uint32_t> h_perm(E);
+    for (int e = 0; e < E; ++e) h_perm[e] = static_cast<std::uint32_t>((e * 7 + 3) % E);
+    DeviceBuffer d_perm;
+    if (use_expert_indices) {
+        d_perm = DeviceBuffer(ctx.device_id(), h_perm.size() * 4);
+        CUDA_CHECK(cudaMemcpy(d_perm.data(), h_perm.data(), h_perm.size() * 4, cudaMemcpyHostToDevice));
+        d_gu.dev_matrix_view.expert_indices = reinterpret_cast<const std::uint32_t*>(d_perm.data());
+        d_dn.dev_matrix_view.expert_indices = reinterpret_cast<const std::uint32_t*>(d_perm.data());
+    }
+
+    ExpertBankDeviceView bank{};
+    bank.gate_up     = d_gu.dev_matrix_view;
+    bank.down        = d_dn.dev_matrix_view;
+    bank.count       = static_cast<std::uint32_t>(E);
+    bank.memory_kind = MemoryKind::Device;
+    bank.device_id   = ctx.device_id();
+
+    std::uint64_t seq = 0;
+    std::vector<std::uint16_t> h_x(static_cast<std::size_t>(H) * T);
+    for (auto& v : h_x) v = float_to_bf16_bits_rn(test_util::uniform_f32(seq++, seed + 10, -0.5F, 0.5F));
+
+    // Deterministic distinct route IDs per token
+    std::vector<std::int32_t> h_ids(static_cast<std::size_t>(K) * T);
+    std::vector<float> h_wts(static_cast<std::size_t>(K) * T);
+    for (int t = 0; t < T; ++t) {
+        float sum = 0.0F;
+        for (int k = 0; k < K; ++k) {
+            h_ids[t * K + k] = (t * 5 + k * 3) % E;
+            h_wts[t * K + k] = 0.1F + 0.05F * static_cast<float>(k + 1);
+            sum += h_wts[t * K + k];
+        }
+        for (int k = 0; k < K; ++k) h_wts[t * K + k] /= sum;
+    }
+
+    std::vector<float> h_sh_coeff(T);
+    for (int t = 0; t < T; ++t) h_sh_coeff[t] = 0.25F + 0.05F * static_cast<float>(t % 7);
+
+    std::vector<std::uint32_t> h_mask(E, 0U);
+    if (subset_kind == ExpertSubsetKind::MaskOnes || subset_kind == ExpertSubsetKind::MaskZeros) {
+        for (int e = 0; e < E; ++e) h_mask[e] = (e % 2 == 0) ? 1U : 0U;
+    } else if (subset_kind == ExpertSubsetKind::BucketMask32) {
+        for (int e = 0; e < E; ++e) h_mask[e] = (e % 2 == 0) ? 0x0000FFFFU : 0xFFFF0000U;
+    }
+
+    const std::uint32_t live_t = use_active_dev ? static_cast<std::uint32_t>(std::max(1, T / 2))
+                                                : static_cast<std::uint32_t>(T);
+
+    DeviceBuffer d_x(ctx.device_id(), h_x.size() * 2);
+    DeviceBuffer d_ids(ctx.device_id(), h_ids.size() * 4);
+    DeviceBuffer d_wts(ctx.device_id(), h_wts.size() * 4);
+    DeviceBuffer d_shc(ctx.device_id(), h_sh_coeff.size() * 4);
+    DeviceBuffer d_mask(ctx.device_id(), h_mask.size() * 4);
+    DeviceBuffer d_active(ctx.device_id(), sizeof(std::uint32_t));
+    DeviceBuffer d_hits(ctx.device_id(), static_cast<std::size_t>(E) * 2 * sizeof(std::uint32_t));
+    DeviceBuffer d_bank_dev(ctx.device_id(), sizeof(std::uint32_t));
+    CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ids.data(), h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_wts.data(), h_wts.data(), h_wts.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_shc.data(), h_sh_coeff.data(), h_sh_coeff.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_mask.data(), h_mask.data(), h_mask.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_active.data(), &live_t, sizeof(std::uint32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_hits.data(), 0, d_hits.size()));
+    const std::uint32_t hit_bank = 1U;
+    CUDA_CHECK(cudaMemcpy(d_bank_dev.data(), &hit_bank, sizeof(std::uint32_t), cudaMemcpyHostToDevice));
+
+    const std::size_t out_bytes = static_cast<std::size_t>(H) * T * dtype_size(out_dtype);
+    DeviceBuffer d_out(ctx.device_id(), out_bytes);
+    std::vector<double> h_res_f64(static_cast<std::size_t>(H) * T, 0.0);
+    if (epilogue == MoeEpilogue::AddResidual) {
+        if (out_dtype == DType::BF16) {
+            std::vector<std::uint16_t> h_res(h_res_f64.size());
+            for (std::size_t i = 0; i < h_res.size(); ++i) {
+                h_res[i]     = float_to_bf16_bits_rn(test_util::uniform_f32(seq++, seed + 99, -0.3F, 0.3F));
+                h_res_f64[i] = static_cast<double>(bf16_bits_to_float(h_res[i]));
+            }
+            CUDA_CHECK(cudaMemcpy(d_out.data(), h_res.data(), out_bytes, cudaMemcpyHostToDevice));
+        } else {
+            std::vector<float> h_res(h_res_f64.size());
+            for (std::size_t i = 0; i < h_res.size(); ++i) {
+                h_res[i]     = test_util::uniform_f32(seq++, seed + 99, -0.3F, 0.3F);
+                h_res_f64[i] = static_cast<double>(h_res[i]);
+            }
+            CUDA_CHECK(cudaMemcpy(d_out.data(), h_res.data(), out_bytes, cudaMemcpyHostToDevice));
+        }
+    }
+
+    Tensor t_x   = make_dev_tensor(d_x, DType::BF16, {H, T});
+    Tensor t_out = make_dev_tensor(d_out, out_dtype, {H, T});
+    ExpertRoutes routes{
+        make_dev_tensor(d_ids, DType::I32, {K, T}),
+        make_dev_tensor(d_wts, DType::FP32, {K, T}),
+    };
+    ExpertSubset subset{
+        subset_kind,
+        (subset_kind == ExpertSubsetKind::All || subset_kind == ExpertSubsetKind::None)
+            ? Tensor{}
+            : make_dev_tensor(d_mask, DType::U32, {E}),
+    };
+    SharedExpertTerm sh_term{};
+    sh_term.kind = shared_kind;
+    if (shared_kind != SharedExpertKind::None) {
+        sh_term.weights = {d_sh_gu.dev_single_weight, d_sh_dn.dev_single_weight};
+        if (shared_kind == SharedExpertKind::Scaled) {
+            sh_term.coefficients =
+                make_dev_tensor(d_shc, DType::FP32, {T});
+        }
+    }
+
+    MoeExecOptions opts{};
+    if (use_active_dev) { opts.active_tokens_dev = reinterpret_cast<const std::uint32_t*>(d_active.data()); }
+    opts.global_token_offset = 17U;
+    if (subset_kind != ExpertSubsetKind::None && !test_graph) {
+        opts.hit_counter = {reinterpret_cast<std::uint32_t*>(d_hits.data()),
+                            reinterpret_cast<const std::uint32_t*>(d_bank_dev.data()),
+                            static_cast<std::uint32_t>(E)};
+    }
+
+    const std::size_t ws_bytes =
+        routed_moe_workspace_capacity_bytes(spec, sh_spec, subset_kind, out_dtype, epilogue, 1, T);
+    DeviceBuffer d_ws(ctx.device_id(), std::max<std::size_t>(ws_bytes, 256));
+    WorkspaceArena ws(d_ws.span());
+    auto exec = ctx.compute_view();
+
+    (void)test_packet;
+
+    if (test_graph) {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t gexec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeRelaxed));
+        routed_moe(t_x, spec, {bank, {}}, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
+        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphLaunch(gexec, exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaGraphExecDestroy(gexec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    } else {
+        routed_moe(t_x, spec, {bank, {}}, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    }
+
+    HostMoeBankRef hbank{&d_gu.host.parent, &d_dn.host.parent,
+                         use_expert_indices ? h_perm.data() : nullptr, static_cast<std::uint32_t>(E)};
+    HostSharedExpertRef hsh{shared_kind, shared_kind != SharedExpertKind::None ? &d_sh_gu.host.parent : nullptr,
+                            shared_kind != SharedExpertKind::None ? &d_sh_dn.host.parent : nullptr,
+                            shared_kind == SharedExpertKind::Scaled ? h_sh_coeff.data() : nullptr, act};
+
+    std::vector<double> ref_out;
+    std::vector<std::uint32_t> ref_hits;
+    reference_routed_moe_f64(h_x.data(), T, spec, hbank, h_ids.data(), h_wts.data(), subset_kind,
+                             h_mask.data(), hsh, epilogue,
+                             epilogue == MoeEpilogue::AddResidual ? h_res_f64.data() : nullptr,
+                             nullptr, 1, live_t, opts.global_token_offset, ref_out,
+                             opts.hit_counter.base ? &ref_hits : nullptr);
+
+    if (out_dtype == DType::BF16) {
+        std::vector<std::uint16_t> got(ref_out.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), out_bytes, cudaMemcpyDeviceToHost));
+        const auto m = compare_f64_vs_bf16(ref_out, got);
+        CHECK(m.nonfinite == 0);
+        CHECK(m.rel_l2 < 1.5e-2);
+        CHECK(m.cosine > 0.9998);
+    } else {
+        std::vector<float> got(ref_out.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), out_bytes, cudaMemcpyDeviceToHost));
+        const auto m = compare_f64_vs_fp32(ref_out, got);
+        CHECK(m.nonfinite == 0);
+        CHECK(m.rel_l2 < 5e-3);
+        CHECK(m.cosine > 0.9999);
+    }
+
+    if (opts.hit_counter.base) {
+        std::vector<std::uint32_t> got_hits(static_cast<std::size_t>(E) * 2);
+        CUDA_CHECK(cudaMemcpy(got_hits.data(), d_hits.data(), got_hits.size() * 4, cudaMemcpyDeviceToHost));
+        int diff = 0;
+        for (int e = 0; e < E; ++e) {
+            if (got_hits[e] != 0U) ++diff;             // bank 0 untouched
+            if (got_hits[E + e] != ref_hits[e]) ++diff; // bank 1 exact match
+        }
+        CHECK(diff == 0);
+    }
+}
+
+} // namespace
+
+TEST_CASE("GPU BF16 routed_moe covers all activations, subsets, BucketMask32, active_tokens_dev, HitCounter, Shared, Graph") {
+    DeviceContext ctx(0);
+    // Small-T direct-route (T=1, 4) & Medium-T grouped deterministic (T=20) & Large-T atomic (T=72)
+    run_bf16_routed_case(ctx, 128, 64, 16, 4, 1, {MoeActivationKind::SwiGlu},
+                         ExpertSubsetKind::All, SharedExpertKind::Scaled, DType::BF16,
+                         MoeEpilogue::AddResidual, false, false, false, false, 101);
+    run_bf16_routed_case(ctx, 128, 64, 16, 4, 4, {MoeActivationKind::ClampedSwiGlu, 0.5F},
+                         ExpertSubsetKind::MaskOnes, SharedExpertKind::Unscaled, DType::FP32,
+                         MoeEpilogue::Write, true, true, false, true, 102);
+    run_bf16_routed_case(ctx, 128, 64, 16, 4, 20, {MoeActivationKind::SoftcappedSwiGlu, 0.0F, 1.5F, 1.5F},
+                         ExpertSubsetKind::BucketMask32, SharedExpertKind::None, DType::BF16,
+                         MoeEpilogue::AddResidual, true, true, false, false, 103);
+    run_bf16_routed_case(ctx, 128, 64, 16, 4, 72, {MoeActivationKind::GeGlu},
+                         ExpertSubsetKind::MaskZeros, SharedExpertKind::Scaled, DType::BF16,
+                         MoeEpilogue::Write, false, false, false, true, 104);
+    run_bf16_routed_case(ctx, 128, 64, 16, 4, 6, {MoeActivationKind::Relu2},
+                         ExpertSubsetKind::None, SharedExpertKind::Unscaled, DType::BF16,
+                         MoeEpilogue::AddResidual, false, false, false, false, 105);
+}
+
+TEST_CASE("GPU fused_moe, MoeTokenPacket end-to-end, and LocalResidentMoeBackend registry integration") {
+    DeviceContext ctx(0);
+    constexpr std::int32_t H = 128, I = 64, E = 16, K = 4, T = 12;
+
+    FusedMoeSpec fspec{};
+    fspec.routing            = {H, E, K, MoeRoutingKind::TopKSoftmax, true, true, 1.0F, 1e-20F, 1, 1};
+    fspec.routed.experts     = E;
+    fspec.routed.top_k       = K;
+    fspec.routed.ffn         = {H, I, QType::BF16, QType::BF16, QuantLayout::Contiguous,
+                                QuantLayout::Contiguous, ActivationPolicy::A16Only,
+                                ActivationPolicy::A16Only, {MoeActivationKind::SwiGlu}};
+    fspec.shared.kind        = SharedExpertKind::Scaled;
+    fspec.shared.ffn         = fspec.routed.ffn;
+
+    auto d_ctrl = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E + 1, H, 501, 0.3F);
+    auto d_gu   = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, E, 2 * I, H, 502);
+    auto d_dn   = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, E, H, I, 503);
+    auto d_sgu  = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, 2 * I, H, 504);
+    auto d_sdn  = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, H, I, 505);
+
+    std::uint64_t seq = 0;
+    std::vector<std::uint16_t> h_x(H * T);
+    for (auto& v : h_x) v = float_to_bf16_bits_rn(test_util::uniform_f32(seq++, 510, -0.5F, 0.5F));
+    DeviceBuffer d_x(ctx.device_id(), h_x.size() * 2);
+    CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+    Tensor t_x = make_dev_tensor(d_x, DType::BF16, {H, T});
+
+    ExpertBankDeviceView bank{d_gu.dev_matrix_view, d_dn.dev_matrix_view, E, MemoryKind::Device, ctx.device_id()};
+
+    // 1. Reference via FP64 route + routed_moe
+    std::vector<std::int32_t> ref_ids;
+    std::vector<float> ref_wts, ref_sh;
+    reference_route_tokens_f64(h_x.data(), T, fspec.routing,
+                               reinterpret_cast<const std::uint16_t*>(d_ctrl.host.storage.data()),
+                               nullptr, nullptr, 1, T, ref_ids, ref_wts, &ref_sh);
+    std::vector<double> ref_out;
+    HostMoeBankRef hbank{&d_gu.host.parent, &d_dn.host.parent, nullptr, E};
+    HostSharedExpertRef hsh{SharedExpertKind::Scaled, &d_sgu.host.parent, &d_sdn.host.parent,
+                            ref_sh.data(), fspec.shared.ffn.activation};
+    reference_routed_moe_f64(h_x.data(), T, fspec.routed, hbank, ref_ids.data(), ref_wts.data(),
+                             ExpertSubsetKind::All, nullptr, hsh, MoeEpilogue::Write, nullptr,
+                             nullptr, 1, T, 0, ref_out);
+
+    // 2. Run through comm::MoeBackendRegistry -> LocalResidentMoeBackend!
+    comm::MoeTopologySpec topo{};
+    topo.num_global_experts  = E;
+    topo.top_k               = K;
+    topo.hidden_size         = H;
+    topo.intermediate_size   = I;
+    topo.ep_size             = 1;
+    topo.etp_size            = 1;
+    topo.max_tokens_per_step = T;
+    topo.routing             = fspec.routing;
+    topo.shared              = fspec.shared;
+    topo.epilogue            = MoeEpilogue::Write;
+
+    auto plugin = comm::MoeBackendRegistry::instance().select(topo);
+    REQUIRE(plugin != nullptr);
+    CHECK(plugin->name() == "local_resident");
+    auto backend = plugin->create(topo);
+    backend->prepare(topo);
+
+    const std::size_t ws_bytes = backend->workspace_bytes(topo);
+    DeviceBuffer d_ws(ctx.device_id(), ws_bytes);
+    DeviceBuffer d_out(ctx.device_id(), H * T * 2);
+    Tensor t_out = make_dev_tensor(d_out, DType::BF16, {H, T});
+
+    comm::MoeDispatchInput din{};
+    din.hidden          = t_x;
+    din.routing_weights = MoeRoutingInputs{d_ctrl.dev_single_weight, Tensor{}};
+    din.shared_weights  = SharedExpertWeights{d_sgu.dev_single_weight, d_sdn.dev_single_weight};
+    din.epilogue        = MoeEpilogue::Write;
+    din.active_tokens   = T;
+
+    auto exec = ctx.compute_view();
+    const auto ovf = backend->dispatch_and_compute(din, bank, t_out, d_ws.span(), exec);
+    CHECK(!ovf.overflowed);
+    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+
+    std::vector<std::uint16_t> got(H * T);
+    CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), H * T * 2, cudaMemcpyDeviceToHost));
+    const auto m = compare_f64_vs_bf16(ref_out, got);
+    CHECK(m.nonfinite == 0);
+    CHECK(m.rel_l2 < 1.5e-2);
+    CHECK(m.cosine > 0.9998);
+
+    // 3. Test route_and_pack_tokens -> routed_moe(MoeTokenPacket) round-trip!
+    const auto pkt_plan = plan_moe_token_packet(fspec.routing, fspec.routed, 1, T);
+    DeviceBuffer d_pkt(ctx.device_id(), pkt_plan.bytes_per_token * T);
+    DeviceBuffer d_shc(ctx.device_id(), T * 4);
+    Tensor t_shc = make_dev_tensor(d_shc, DType::FP32, {T});
+    MoeTokenPacket pkt{};
+    pkt.opaque_storage = d_pkt.span();
+
+    WorkspaceArena arena(d_ws.span());
+    route_and_pack_tokens(t_x, fspec.routing, *din.routing_weights, pkt_plan, pkt, &t_shc, arena, exec);
+    SharedExpertTerm sh_term{SharedExpertKind::Scaled, *din.shared_weights, t_shc};
+    routed_moe(pkt, fspec.routed, {bank, {}}, ExpertSubset{ExpertSubsetKind::All, {}}, sh_term,
+               MoeEpilogue::Write, t_out, arena, exec);
+    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+
+    CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), H * T * 2, cudaMemcpyDeviceToHost));
+    const auto mp = compare_f64_vs_bf16(ref_out, got);
+    CHECK(mp.nonfinite == 0);
+    CHECK(mp.rel_l2 < 1.5e-2);
+    CHECK(mp.cosine > 0.9998);
+}

@@ -4,6 +4,8 @@
 #include "ninfer/context/types.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight_bank.h"
+#include "ninfer/ops/moe/routing.h"
+#include "ninfer/ops/moe/types.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -20,19 +22,7 @@ class ExecutionView;
 
 namespace ninfer::comm {
 
-enum class MoeActivation : std::uint8_t {
-    SwiGlu,
-    GeGlu,
-    Relu2,
-};
-
-enum class MoeRoutingPolicy : std::uint8_t {
-    TopKSoftmax,
-    TopKSigmoid,
-    GroupLimitedTopK,
-};
-
-// Topology and execution contract for unified single-GPU and distributed MoE backends.
+// Unified topology and math contract for single-GPU resident, host-offload, and distributed MoE.
 // Zero hardcoded peer limits (scales uniformly from 1 GPU to 144-die supernodes).
 struct MoeTopologySpec {
     std::uint32_t num_global_experts   = 0;
@@ -45,11 +35,19 @@ struct MoeTopologySpec {
     std::uint32_t etp_size             = 1;
     bool host_offload_enabled          = false;
     std::uint32_t max_tokens_per_step  = 0;
+    std::uint32_t min_tokens_per_step  = 1;
     DType activation_dtype             = DType::BF16;
+    DType output_dtype                 = DType::BF16;
     QType weight_qtype                 = QType::BF16;
+    QType down_weight_qtype            = QType::BF16; // Defaults to weight_qtype when left equal
     QuantLayout weight_layout          = QuantLayout::Contiguous;
-    MoeActivation activation           = MoeActivation::SwiGlu;
-    MoeRoutingPolicy routing_policy    = MoeRoutingPolicy::TopKSoftmax;
+    QuantLayout down_weight_layout     = QuantLayout::Contiguous;
+    ops::ActivationPolicy gate_up_policy = ops::ActivationPolicy::A16Only;
+    ops::ActivationPolicy down_policy    = ops::ActivationPolicy::A16Only;
+    ops::MoeActivationSpec activation{};
+    ops::MoeRoutingSpec routing{};
+    ops::SharedExpertSpec shared{};
+    ops::MoeEpilogue epilogue          = ops::MoeEpilogue::Write;
     CollectiveGroup* ep_group          = nullptr; // Required when ep_size > 1
     CollectiveGroup* etp_group         = nullptr; // Required when etp_size > 1
 };
@@ -63,12 +61,18 @@ struct MoeOverflowResult {
 };
 
 struct MoeDispatchInput {
-    Tensor hidden; // [tokens, hidden_size]
-    std::optional<Tensor> router_logits;
-    std::optional<Tensor> topk_ids;     // [tokens, top_k] I32
-    std::optional<Tensor> topk_weights; // [tokens, top_k] FP32 or BF16
+    Tensor hidden; // [hidden_size, tokens]
+    // Either provide router weights (for fused/internal routing) OR precomputed topk_ids/topk_weights.
+    std::optional<ops::MoeRoutingInputs> routing_weights;
+    std::optional<Tensor> topk_ids;            // [top_k, tokens] I32
+    std::optional<Tensor> topk_weights;        // [top_k, tokens] FP32
+    std::optional<Tensor> shared_coefficients; // [tokens] FP32 (when precomputed + Scaled shared)
+    std::optional<ops::SharedExpertWeights> shared_weights;
+    ops::ExpertActivationCalibration calibration{};
+    ops::ExpertSubset subset{};
+    ops::MoeEpilogue epilogue              = ops::MoeEpilogue::Write;
+    ops::MoeExecOptions exec_options{};
     std::uint32_t active_tokens            = 0;
-    const std::uint32_t* active_tokens_dev = nullptr; // Optional device scalar for Graph replay
     std::uint64_t eplb_epoch               = 0;
 };
 
@@ -88,7 +92,7 @@ struct MoeEplbTable {
 // Implementations:
 //   - LocalResidentMoeBackend  (EP=1 resident, or EP=1 & ETP>1 + AllReduce)
 //   - LocalOffloadMoeBackend   (EP=1 + ExpertCache + HostTransferPacer)
-//   - DistributedEpMoeBackend  (EP>1 VarlenA2A / PackedFp8AgRs / two-level supernode A2A+GEMM)
+//   - DistributedEpMoeBackend  (EP>1 VarlenA2A / PackedAgRs / two-level supernode A2A+GEMM)
 class MoeBackend {
 public:
     virtual ~MoeBackend() = default;
@@ -125,12 +129,16 @@ public:
 
     void register_plugin(std::shared_ptr<MoeBackendPlugin> plugin);
     [[nodiscard]] std::shared_ptr<MoeBackendPlugin> find(std::string_view name) const;
-    [[nodiscard]] std::shared_ptr<MoeBackendPlugin> select(const MoeTopologySpec& spec) const;
+    [[nodiscard]] std::shared_ptr<MoeBackendPlugin>
+    select(const MoeTopologySpec& spec) const;
     [[nodiscard]] std::vector<std::string> list_names() const;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Built-in single-GPU resident (EP=1, ETP>=1) plugin factory (implemented when GPU ops are built).
+[[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_local_resident_moe_plugin();
 
 } // namespace ninfer::comm

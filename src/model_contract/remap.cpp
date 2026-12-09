@@ -451,8 +451,8 @@ TopologyRemapPlan compile_topology_remap(const EndpointContextDesc& src,
     }
 
     const auto& src_rep        = src.topology.replica(options.src_replica_id);
-    const std::uint32_t src_cp = src.topology.config.cp_size;
-    const std::uint32_t dst_cp = dst.topology.config.cp_size;
+    const std::uint32_t src_cp = src.topology.config.resolved_kv_cp();
+    const std::uint32_t dst_cp = dst.topology.config.resolved_kv_cp();
     if (options.fixed_src_cp_rank >= src_cp) {
         throw std::out_of_range("TopologyRemapCompiler fixed_src_cp_rank out of range");
     }
@@ -532,7 +532,7 @@ TopologyRemapPlan compile_topology_remap(const EndpointContextDesc& src,
             }
 
             for (std::uint32_t phase = 0; phase < plan.paged_cp_period_; ++phase) {
-                if ((phase % dst_cp) != did.cp.rank) continue;
+                if ((phase % dst_cp) != did.kv_cp.rank) continue;
                 const std::uint32_t wanted_src_cp = phase % src_cp;
                 auto& bucket =
                     plan.paged_slices_[static_cast<std::size_t>(dr) * plan.paged_cp_period_ + phase];
@@ -570,7 +570,7 @@ TopologyRemapPlan compile_topology_remap(const EndpointContextDesc& src,
 
                         for (RankId sr : src_rep.ranks) {
                             const auto& sid = src.topology.rank(sr);
-                            if (sid.cp.rank != wanted_src_cp) continue;
+                            if (sid.kv_cp.rank != wanted_src_cp) continue;
                             if (!is_canonical_tp_source(sid, s_global_h, s_tp)) continue;
                             const auto s_span =
                                 rank_span_for_plane(src.topology, sr, sp, s_pl, s_tp, s_global_h);
@@ -587,7 +587,7 @@ TopologyRemapPlan compile_topology_remap(const EndpointContextDesc& src,
 
                     for (RankId sr : src_rep.ranks) {
                         const auto& sid = src.topology.rank(sr);
-                        if (sid.cp.rank != wanted_src_cp) continue;
+                        if (sid.kv_cp.rank != wanted_src_cp) continue;
                         if (!is_canonical_tp_source(sid, s_pl.global_kv_heads, s_pl.tp_sharded)) {
                             continue;
                         }
@@ -662,7 +662,7 @@ TopologyRemapPlan compile_topology_remap(const EndpointContextDesc& src,
 
                     for (RankId sr : src_rep.ranks) {
                         const auto& sid = src.topology.rank(sr);
-                        if (sid.cp.rank != options.fixed_src_cp_rank) continue;
+                        if (sid.kv_cp.rank != options.fixed_src_cp_rank) continue;
                         if (!is_canonical_tp_source(sid, s_pl.global_kv_heads, s_tp)) continue;
                         const auto s_span = rank_span_for_state_field(
                             src.topology, sr, sf, s_pl, s_tp, s_pl.global_kv_heads);
@@ -680,7 +680,7 @@ TopologyRemapPlan compile_topology_remap(const EndpointContextDesc& src,
 
                 for (RankId sr : src_rep.ranks) {
                     const auto& sid = src.topology.rank(sr);
-                    if (sid.cp.rank != options.fixed_src_cp_rank) continue;
+                    if (sid.kv_cp.rank != options.fixed_src_cp_rank) continue;
                     if (!is_canonical_tp_source(sid, s_pl.global_kv_heads, s_pl.tp_sharded)) {
                         continue;
                     }

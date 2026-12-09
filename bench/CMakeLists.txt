@@ -49,3 +49,29 @@ target_link_libraries(ninfer_bench_moe PRIVATE
   ninfer_device)
 ninfer_cuda_library(ninfer_bench_moe)
 ninfer_apply_warnings(ninfer_bench_moe)
+
+add_executable(ninfer_bench_comm
+  comm/ninfer_bench_comm.cpp)
+target_link_libraries(ninfer_bench_comm PRIVATE
+  ninfer_comm
+  ninfer_ops_base
+  ninfer_device)
+ninfer_apply_warnings(ninfer_bench_comm)
+
+add_executable(ninfer_test_moe_dist
+  comm/ninfer_test_moe_dist.cpp)
+target_link_libraries(ninfer_test_moe_dist PRIVATE
+  ninfer_comm
+  ninfer_ops_moe
+  ninfer_ops_base
+  ninfer_device)
+ninfer_apply_warnings(ninfer_test_moe_dist)
+
+add_executable(ninfer_test_l2_runtime_dist
+  comm/ninfer_test_l2_runtime_dist.cpp)
+target_link_libraries(ninfer_test_l2_runtime_dist PRIVATE
+  ninfer_models_common
+  ninfer_distributed
+  ninfer_comm
+  ninfer_device)
+ninfer_apply_warnings(ninfer_test_l2_runtime_dist)

@@ -1,0 +1,95 @@
+#pragma once
+
+#include "comm/transports/roce_verbs/protocol.h"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace ninfer::comm::roce {
+
+struct Port {
+    std::string device;
+    std::uint8_t port       = 0;
+    std::uint32_t gid_index = 0;
+    std::uint32_t network   = 0;
+    std::uint32_t mask      = 0;
+    std::array<std::byte, 16> gid{};
+};
+
+[[nodiscard]] std::vector<Port> discover_ports();
+
+struct RegisteredWindowInfo {
+    std::uint32_t id     = 0;
+    const std::byte* host_begin = nullptr;
+    const std::byte* gpu_begin  = nullptr;
+    std::size_t bytes    = 0;
+    bool zero_copy       = false;
+};
+
+class Link {
+public:
+    Link(std::int32_t device_id, model::GroupId group_id, unsigned rank, unsigned capacity,
+         unsigned slots, unsigned lanes, bool enable_direct_windows, std::span<const Port> ports);
+    ~Link();
+
+    Link(const Link&)            = delete;
+    Link& operator=(const Link&) = delete;
+
+    [[nodiscard]] std::vector<std::byte> local_endpoint() const;
+    void connect(std::span<const std::byte> remote_endpoint);
+
+    // C3: Collective symmetric window registration (must be called in matching order on both ranks
+    // after connect() and progress thread start).
+    [[nodiscard]] SymmetricWindowHandle register_window(MemorySpan local_span);
+    void unregister_window(SymmetricWindowHandle handle) noexcept;
+    [[nodiscard]] bool lookup_window(const void* ptr, std::size_t bytes,
+                                     std::uint32_t& out_win_id,
+                                     std::uint64_t& out_offset) const noexcept;
+
+    [[nodiscard]] DeviceView device_view() const noexcept;
+    [[nodiscard]] unsigned rails() const noexcept;
+    [[nodiscard]] bool is_connected() const noexcept;
+
+    // Invoked strictly by the single dedicated RoceProgressEngine thread (never calls CUDA).
+    void progress();
+    [[nodiscard]] bool pending() const noexcept;
+    void signal_abort() noexcept;
+    void close() noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// C5: Dedicated high-frequency pinned progress engine with lock-free active spin before idle park.
+class RoceProgressEngine {
+public:
+    explicit RoceProgressEngine(std::shared_ptr<std::atomic<bool>> stop);
+    ~RoceProgressEngine();
+
+    RoceProgressEngine(const RoceProgressEngine&)            = delete;
+    RoceProgressEngine& operator=(const RoceProgressEngine&) = delete;
+
+    void attach(Link& link);
+    void detach(Link& link) noexcept;
+    void ensure_started();
+    void set_active(bool active) noexcept;
+    void wake() noexcept;
+    void check();
+    void stop() noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Process-wide shared progress engine for roce_verbs links.
+[[nodiscard]] RoceProgressEngine& shared_progress_engine();
+
+} // namespace ninfer::comm::roce

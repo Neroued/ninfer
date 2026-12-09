@@ -251,7 +251,7 @@ struct EngineCore::Impl {
                                            ? config.model_spec.max_batch_size
                                            : config.scheduler.max_batch_size);
 
-        const std::uint32_t cp_sz = std::max(1U, config.topology.config.cp_size);
+        const std::uint32_t cp_sz = std::max(1U, config.topology.config.resolved_kv_cp());
         replicas.reserve(dom.replica_ids.size());
         for (std::uint32_t i = 0; i < dom.replica_ids.size(); ++i) {
             const std::uint32_t rid = dom.replica_ids[i];

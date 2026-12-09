@@ -36,3 +36,9 @@ ninfer_add_gpu_test(test_rung0_e2e
   LIBS ninfer_device ninfer_comm ninfer_engine ninfer_frontends ninfer_serve
   TIMEOUT 180
 )
+
+ninfer_add_gpu_test(test_moe_local_offload
+  SOURCES test_moe_local_offload.cu
+  LIBS ninfer_device ninfer_comm ninfer_ops_moe ninfer_ops_base
+  TIMEOUT 180
+)

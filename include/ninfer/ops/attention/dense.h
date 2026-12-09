@@ -109,4 +109,18 @@ void context_query_attention(const Tensor& q, const Tensor& query_k, const Tenso
                              WorkspaceArena& workspace, Tensor& out, const ExecutionView& exec,
                              AttentionMathOptions opts = {}, bool causal = false);
 
+
+// ============================================================================
+// 4. Online Log-Sum-Exp Merge across kv_cp = pcp * dcp Attention Ranks
+// ============================================================================
+// Merges rank-major gathered partial attention outputs and natural-log LSE values:
+// - partial_outs: contiguous Device BF16 [D, Hq, T, R]
+// - partial_lses: contiguous Device FP32 [Hq, T, R] (-inf for ranks with zero attended keys)
+// - out:          contiguous Device BF16 [D, Hq, T] (or [D, Hq, W, B] with W*B == T)
+// - output_gate:  optional Device BF16 [D, Hq, T] fused in-register as out *= sigmoid(output_gate)
+// - lse_out:      optional Device FP32 [Hq, T] merged natural-log LSE (-inf if all ranks empty)
+void attention_lse_merge(const Tensor& partial_outs, const Tensor& partial_lses, Tensor& out,
+                         const ExecutionView& exec, const Tensor* output_gate = nullptr,
+                         Tensor* lse_out = nullptr);
+
 } // namespace ninfer::ops

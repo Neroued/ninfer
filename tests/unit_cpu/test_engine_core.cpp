@@ -1306,7 +1306,7 @@ TEST_CASE("Overlap=1 rollback restores StateImage and CP>1 populates per-CP patc
     store.release_sequence(seq);
 
     ParallelConfig pcfg;
-    pcfg.cp_size = 2;
+    pcfg.pcp_size = 2;
     EngineConfig ecfg;
     ecfg.topology                          = build_topology(pcfg);
     ecfg.model_spec.context_schema         = make_kv_only_schema(16, 65536);

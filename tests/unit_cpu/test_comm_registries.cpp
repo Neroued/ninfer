@@ -124,3 +124,29 @@ TEST_CASE("TransferPeerKey incarnation epoch and CompletedTransfer quarantine se
     CHECK_FALSE(failed_ambiguous.ok);
     CHECK_FALSE(failed_ambiguous.remote_retired);
 }
+
+#include "ninfer/comm/pipeline_link.h"
+
+TEST_CASE("CommBackendRegistry Auto vs Explicit selection policy and PpStageLink CPU contract") {
+    ninfer::comm::CommGroupCreateParams params;
+    params.description.id            = 11;
+    params.description.members       = {0};
+    params.description.stream_domain = ninfer::StreamDomain::Pipeline;
+    params.policy                    = ninfer::comm::CommSelectionPolicy::explicit_backend("noop");
+
+    auto plugin = ninfer::comm::CommBackendRegistry::instance().select(params);
+    REQUIRE(plugin != nullptr);
+    CHECK(plugin->name() == "noop");
+
+    params.policy = ninfer::comm::CommSelectionPolicy::explicit_backend("nonexistent_fabric");
+    CHECK(ninfer::comm::CommBackendRegistry::instance().select(params) == nullptr);
+
+    params.policy = ninfer::comm::CommSelectionPolicy::auto_select();
+    auto group    = ninfer::comm::CommBackendRegistry::instance().select(params)->create_group(params);
+    ninfer::comm::PpStageLink link(*group, 0, 1024, 4, nullptr);
+    CHECK(link.peer_rank() == 0);
+    CHECK(link.num_slots() == 4);
+    CHECK(link.slot_bytes() == 1024);
+    CHECK(link.send_slot_span(0).bytes == 1024);
+    CHECK(link.recv_slot_span(3).bytes == 1024);
+}

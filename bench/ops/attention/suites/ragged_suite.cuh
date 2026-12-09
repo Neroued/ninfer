@@ -118,7 +118,7 @@ inline void run_ragged_suite(const DeviceContext& dev, const bench::HardwareRoof
                                      static_cast<double>(q_el) * 4.0 +
                                      static_cast<double>(kv_el) * 4.0 +
                                      static_cast<double>(N) * g.kv_heads * kvb;
-            const double peak_tf = effective_peak_tflops(hw, codec, false);
+            const double peak_tf = effective_peak_tflops(hw, codec, max_w > 16);
             auto rec = evaluate_roofline(hw, "ragged", "", sc.name, fname, N, S, max_w, max_end,
                                          use_graph, cfg.cold_cache, ts, flops, min_bytes, peak_tf);
             print_record(rec);

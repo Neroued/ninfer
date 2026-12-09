@@ -250,9 +250,8 @@ void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     auto ws_span = workspace.alloc_bytes(req_ws, common::kAttentionWorkspaceAlign);
     sm12x_attn::launch_causal_ragged_attention(
         q, k, v, batch, geometry, val, sm12x_attn::make_paged_kv_desc(track, val.kv),
-        sm12x_attn::make_device_modifiers(opts, val.scale), exec.multiprocessor_count(),
-        target_attention::kPolicy.max_splits_per_seq, ws_span.data, ws_span.bytes, out,
-        exec.stream());
+        sm12x_attn::make_device_modifiers(opts, val.scale), target_attention::kPolicy,
+        exec.multiprocessor_count(), ws_span.data, ws_span.bytes, out, exec.stream());
 }
 
 // ============================================================================

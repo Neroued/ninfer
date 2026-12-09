@@ -52,6 +52,6 @@ void launch_cyclic_swa_blockwide(const ContextSwaLaunchArgs& args,
                                  const CyclicRingDeviceDesc& ring, cudaStream_t stream);
 
 void launch_context_swa_reduce(const ContextSwaLaunchArgs& args, std::int32_t q_tiles_per_head,
-                               std::int32_t rows_per_qtile, cudaStream_t stream);
+                               std::int32_t rows_per_qtile, bool log2_max, cudaStream_t stream);
 
 } // namespace ninfer::ops::sm12x_attn

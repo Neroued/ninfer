@@ -74,8 +74,8 @@ int main(int argc, char** argv) {
                 prop.name.c_str(), hw.name, prop.compute_capability_major,
                 prop.compute_capability_minor, dev.multiprocessor_count(),
                 static_cast<double>(l2_bytes) / (1024.0 * 1024.0));
-    std::printf("Roofline Ceilings: BW=%.1f GB/s | BF16=%.1f TFLOPS | MXFP8=%.1f TFLOPS | Hybrid(MXFP8+FP16)=%.1f TFLOPS\n",
-                hw.sustained_read_gbs, hw.bf16_f32_tflops, hw.mxfp8_f32_tflops,
+    std::printf("Roofline Ceilings: BW_Spec=%.1f GB/s (Copy=%.1f) | BF16=%.1f TFLOPS | MXFP8=%.1f TFLOPS | Hybrid(MXFP8+FP16)=%.1f TFLOPS\n",
+                hw.dram_spec_gbs, hw.sustained_read_gbs, hw.bf16_f32_tflops, hw.mxfp8_f32_tflops,
                 effective_peak_tflops(hw, ops::common::KvCodecKind::Fp8G128, true));
     std::printf("Config: suite=%s format=%s profile=%s cold_cache=%d graph=%s warmup=%d repeat=%d\n\n",
                 cfg.suite.c_str(), cfg.format.c_str(), cfg.profile.c_str(),

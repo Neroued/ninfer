@@ -568,6 +568,106 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
         }
     }
 
+    // 3b. Heterogeneous Multi-Split Ragged Short-Only Batch (exercises causal_stateless_merge_kernel
+    //     in ragged mode with seq_len < max_seqlen and num_splits > 1 across all 5 KV formats!)
+    {
+        const AttentionHeadGeometry g{256, 24, 4};
+        const std::vector<AttentionKvFormat> fmts{
+            make_kv_format_bf16(),      make_kv_format_int8_g64(),
+            make_kv_format_fp8_g128(),  make_kv_format_nvfp4_g16(),
+            make_kv_format_k8v4(),
+        };
+        const std::vector<std::int32_t> h_lens{1024, 512, 2048, 1024};
+        const std::vector<std::int32_t> q_lens{8, 4, 1, 1};
+        const std::int32_t S = 4;
+        for (const auto& fmt : fmts) {
+            auto kv = make_paged_kv(dev, g, fmt, S, 36);
+            std::vector<std::vector<double>> dk_ref, dv_ref;
+            populate_history_via_kv_append(dev, kv.track, g, fmt, h_lens, dk_ref, dv_ref, 951);
+
+            std::vector<std::int32_t> cu{0}, tbl{0, 1, 2, 3}, pos;
+            std::int32_t max_q = 0;
+            for (std::int32_t s = 0; s < S; ++s) {
+                cu.push_back(cu.back() + q_lens[s]);
+                max_q = std::max(max_q, q_lens[s]);
+                for (std::int32_t i = 0; i < q_lens[s]; ++i) { pos.push_back(h_lens[s] + i); }
+            }
+            const std::int32_t N = cu.back();
+            std::vector<std::uint16_t> hq(static_cast<std::size_t>(N) * g.query_heads * g.head_dim);
+            std::vector<std::uint16_t> hk(static_cast<std::size_t>(N) * g.kv_heads * g.head_dim);
+            std::vector<std::uint16_t> hv(static_cast<std::size_t>(N) * g.kv_heads * g.head_dim);
+            for (std::size_t i = 0; i < hq.size(); ++i)
+                hq[i] = float_to_bf16_bits_rn(uniform_f32(i, 960, -0.5F, 0.5F));
+            for (std::size_t i = 0; i < hk.size(); ++i) {
+                hk[i] = float_to_bf16_bits_rn(uniform_f32(i, 961, -0.5F, 0.5F));
+                hv[i] = float_to_bf16_bits_rn(uniform_f32(i, 962, -0.5F, 0.5F));
+            }
+            auto dq   = upload_bf16(dev, {g.head_dim, g.query_heads, N}, hq);
+            auto dk   = upload_bf16(dev, {g.head_dim, g.kv_heads, N}, hk);
+            auto dv   = upload_bf16(dev, {g.head_dim, g.kv_heads, N}, hv);
+            auto dcu  = upload_i32(dev, {S + 1}, cu);
+            auto dtbl = upload_i32(dev, {S}, tbl);
+            auto dpos = upload_i32(dev, {N}, pos);
+            RaggedBatchView rb{dcu.tensor, dtbl.tensor, dpos.tensor, S, N, max_q};
+
+            CanaryDeviceBuffer out_canary(dev.device_id(), hq.size() * 2);
+            Tensor dout(out_canary.span(), DType::BF16, {g.head_dim, g.query_heads, N});
+            const std::size_t ws_bytes = causal_paged_attention_ragged_workspace_capacity_bytes(
+                g, fmt, 1, N, 1, S, dev.multiprocessor_count());
+            DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
+            WorkspaceArena ws(ws_buf.span());
+            AttentionMathOptions opts{};
+            opts.hadamard_k = fmt.hadamard_k;
+            opts.hadamard_v = fmt.hadamard_v;
+            causal_paged_attention(dq.tensor, dk.tensor, dv.tensor, rb, g, kv.track, 0, ws, dout,
+                                   exec, opts);
+            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CHECK(out_canary.verify_guards());
+
+            std::vector<std::uint16_t> got(hq.size());
+            d2h_sync(got.data(), dout.data, got.size() * 2);
+            std::vector<double> tmp;
+            for (std::int32_t s = 0; s < S; ++s) {
+                const std::int32_t L = h_lens[s], Q = q_lens[s], base = cu[s];
+                dk_ref[s].resize(static_cast<std::size_t>(L + Q) * g.kv_heads * g.head_dim);
+                dv_ref[s].resize(static_cast<std::size_t>(L + Q) * g.kv_heads * g.head_dim);
+                for (std::int32_t i = 0; i < Q; ++i) {
+                    for (std::int32_t h = 0; h < g.kv_heads; ++h) {
+                        const std::size_t src =
+                            (static_cast<std::size_t>(base + i) * g.kv_heads + h) * g.head_dim;
+                        const std::size_t dst =
+                            (static_cast<std::size_t>(L + i) * g.kv_heads + h) * g.head_dim;
+                        reference_kv_codec_roundtrip_f64(
+                            std::span<const std::uint16_t>(hk.data() + src, g.head_dim), fmt.k_quant,
+                            DType::BF16, fmt.hadamard_k, tmp);
+                        std::copy(tmp.begin(), tmp.end(),
+                                  dk_ref[s].begin() + static_cast<std::ptrdiff_t>(dst));
+                        reference_kv_codec_roundtrip_f64(
+                            std::span<const std::uint16_t>(hv.data() + src, g.head_dim), fmt.v_quant,
+                            fmt.v_unquantized_dtype, fmt.hadamard_v, tmp);
+                        std::copy(tmp.begin(), tmp.end(),
+                                  dv_ref[s].begin() + static_cast<std::ptrdiff_t>(dst));
+                    }
+                }
+                const std::size_t qb = static_cast<std::size_t>(base) * g.query_heads * g.head_dim;
+                const std::size_t qn = static_cast<std::size_t>(Q) * g.query_heads * g.head_dim;
+                ReferenceAttentionModifiers rmods{};
+                rmods.hadamard_k = fmt.hadamard_k;
+                rmods.hadamard_v = fmt.hadamard_v;
+                std::vector<double> ref_out;
+                reference_causal_sequence_f64(
+                    std::span<const std::uint16_t>(hq.data() + qb, qn),
+                    std::span<const std::int32_t>(pos.data() + base, Q), Q, dk_ref[s], dv_ref[s],
+                    L + Q, g, fmt.block_tokens, 0, 1, rmods, ref_out);
+                std::vector<std::uint16_t> got_s(got.begin() + static_cast<std::ptrdiff_t>(qb),
+                                                 got.begin() + static_cast<std::ptrdiff_t>(qb + qn));
+                const auto err = compare_bf16_vs_f64(got_s, ref_out);
+                CHECK(err.max_abs < 2.2e-2);
+                CHECK(err.rel_l2 < 1.2e-2);
+            }
+        }
+    }
+
     // 4. Single-Graph Context-Length Invariance: ONE captured CUDA Graph replays across
     //    L = {16, 16, 16, 16} -> {4096, 64, 0(empty), 2048} -> {128, 4096, 1024, 512}
     //    with ZERO graph patching and ZERO recapture!

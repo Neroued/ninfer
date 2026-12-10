@@ -245,12 +245,18 @@ void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uin
         const std::uint32_t row_pages = aux_pool.max_logical_pages();
         dedup_index_.clear();
         std::size_t unique_count = 0;
+        const std::uint32_t cp_div = std::max(1U, aux_pool.plan().cp_size);
         for (const auto& w : patch.device_page_writes) {
             auto tbl_span = aux_pool.device_page_table_span(w.track_id);
-            if (w.table_row >= aux_pool.max_active_seqs() || w.logical_page >= row_pages) {
+            std::uint32_t local_p = (cp_div > 1U) ? (w.logical_page / cp_div) : w.logical_page;
+            const std::uint32_t swa_b = (w.track_id < aux_pool.plan().track_swa_blocks.size())
+                                            ? aux_pool.plan().track_swa_blocks[w.track_id]
+                                            : 0U;
+            if (swa_b > 0U) { local_p %= swa_b; }
+            if (w.table_row >= aux_pool.max_active_seqs() || local_p >= row_pages) {
                 throw std::out_of_range("DevicePageTable write out of bounds");
             }
-            const std::uint32_t flat_idx = w.table_row * row_pages + w.logical_page;
+            const std::uint32_t flat_idx = w.table_row * row_pages + local_p;
             const std::uint64_t key =
                 (static_cast<std::uint64_t>(w.track_id) << 32) | static_cast<std::uint64_t>(flat_idx);
             const DevicePageScatterEntry entry{
@@ -280,12 +286,18 @@ void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uin
     }
 
     // 3. HostDirect page table writes (CPU-side table).
+    const std::uint32_t h_cp_div = std::max(1U, aux_pool.plan().cp_size);
     for (const auto& hw : patch.host_page_writes) {
         auto row_span = aux_pool.host_page_table_row(hw.track_id, hw.table_row);
-        if (hw.logical_page >= row_span.size()) {
+        std::uint32_t local_p = (h_cp_div > 1U) ? (hw.logical_page / h_cp_div) : hw.logical_page;
+        const std::uint32_t swa_b = (hw.track_id < aux_pool.plan().track_swa_blocks.size())
+                                        ? aux_pool.plan().track_swa_blocks[hw.track_id]
+                                        : 0U;
+        if (swa_b > 0U) { local_p %= swa_b; }
+        if (local_p >= row_span.size()) {
             throw std::out_of_range("HostPageTable write out of bounds");
         }
-        row_span[hw.logical_page] = hw.host_byte_offset;
+        row_span[local_p] = hw.host_byte_offset;
         ++stats_.host_page_writes;
     }
 
@@ -344,11 +356,18 @@ GpuExecutionBackend::~GpuExecutionBackend() {
 }
 
 void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envelope) {
-    if (envelope.replica_commands.size() != 1) {
-        throw std::invalid_argument(
-            "Single-GPU GpuExecutionBackend expects exactly 1 replica_command per envelope");
+    if (envelope.replica_commands.empty()) {
+        throw std::invalid_argument("GpuExecutionBackend expects at least 1 replica_command");
     }
-    const auto& cmd = envelope.replica_commands[0];
+    const model::StepCommand* cmd_ptr = nullptr;
+    for (const auto& rc : envelope.replica_commands) {
+        if (rc.replica_id == config_.local_replica_id) {
+            cmd_ptr = &rc;
+            break;
+        }
+    }
+    if (cmd_ptr == nullptr) { cmd_ptr = &envelope.replica_commands[0]; }
+    const auto& cmd = *cmd_ptr;
     if (cmd.flight_slot >= flights_.size()) {
         throw std::out_of_range("StepCommand flight_slot exceeds GpuExecutionBackend capacity");
     }
@@ -363,20 +382,26 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
     flight.tokens_emitted   = false;
     flight.retired_emitted  = false;
     flight.decision_emitted = false;
+    const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
     flight.is_empty_step =
-        (cmd.mode == model::StepMode::Idle || cmd.mode == model::StepMode::ZeroSource ||
-         cmd.work.empty());
+        (cmd.mode == model::StepMode::Idle ||
+         (is_zero_src && !config_.execute_zero_source) ||
+         (!is_zero_src && cmd.work.empty()));
     ++stats_.envelopes_submitted;
 
     const auto compute_view = device_ctx_.compute_view();
 
-    // Always apply context_patch (even on ZeroSource if waterline RelocatePage is present).
-    patch_applier_.apply(cmd.context_patch, cmd.flight_slot, compute_view, device_arena_,
+    const context::ContextStepPatch& active_patch =
+        (config_.local_cp_rank < cmd.cp_context_patches.size())
+            ? cmd.cp_context_patches[config_.local_cp_rank]
+            : cmd.context_patch;
+    // Always apply active_patch (even on ZeroSource if waterline RelocatePage is present).
+    patch_applier_.apply(active_patch, cmd.flight_slot, compute_view, device_arena_,
                          host_arena_, aux_pool_, config_.state_image_bytes,
                          flight.resolved_states);
 
+    if (is_zero_src) { ++stats_.zero_source_steps; }
     if (flight.is_empty_step) {
-        if (cmd.mode == model::StepMode::ZeroSource) { ++stats_.zero_source_steps; }
         flight.tokens_event.record(compute_view);
         flight.retire_event.record(compute_view);
         return;
@@ -394,6 +419,7 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
         flight.resolved_states,
         flight.output_staging.span(),
         &flight.tokens_event,
+        &envelope,
     };
     const bool recorded_early = executor_.execute_step(step_ctx);
     if (!recorded_early) { flight.tokens_event.record(compute_view); }

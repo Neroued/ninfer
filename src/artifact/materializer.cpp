@@ -310,18 +310,25 @@ MaterializedArtifact& MaterializedArtifact::operator=(MaterializedArtifact&& oth
     return *this;
 }
 
-MappedHostView MaterializedArtifact::host_transfer_view(ObjectHandle handle) const {
+MappedHostView MaterializedArtifact::host_transfer_view(StorageId id) const {
 #if NINFER_HAS_GPU
-    const auto& parent    = host_parent(handle);
+    const auto& p         = parent(id, MemoryKind::Cpu, -1);
     const auto registered = device_state_ ? device_state_->host_registration.view() : MappedHostView{};
     if (!registered.host.bytes) { return {}; }
-    const auto offset = static_cast<std::size_t>(parent.data - registered.host.data);
+    const auto offset = static_cast<std::size_t>(p.data - registered.host.data);
     if (offset >= registered.host.bytes) { return {}; }
-    return registered.subspan(offset, static_cast<std::size_t>(parent.geometry.bytes));
+    return registered.subspan(offset, static_cast<std::size_t>(p.geometry.bytes));
 #else
-    (void)handle;
+    (void)id;
     return {};
 #endif
+}
+
+MappedHostView MaterializedArtifact::host_transfer_view(ObjectHandle handle) const {
+    if (handle.index >= object_storage_.size() || !object_storage_[handle.index]) {
+        throw ArtifactError("object has no Host weight backing");
+    }
+    return host_transfer_view(*object_storage_[handle.index]);
 }
 
 const WeightParent& MaterializedArtifact::device_parent(ObjectHandle handle) const {

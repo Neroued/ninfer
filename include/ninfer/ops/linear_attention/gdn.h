@@ -134,12 +134,14 @@ void gdn_norm_control_proj(const Tensor& x, const Tensor& norm_weight, float eps
                            const Tensor& a_weight, const Tensor& b_weight, const Tensor& a_log,
                            const Tensor& dt_bias, Tensor& normalized_out,
                            GdnControlOutputs control_out, WorkspaceArena& workspace,
-                           const ExecutionView& exec, bool unit_offset = true);
+                           const ExecutionView& exec, bool unit_offset = true,
+                           const Tensor* residual = nullptr, Tensor* residual_out = nullptr);
 
 void gdn_norm_control_proj(const Tensor& x, const Tensor& norm_weight, float epsilon,
                            const Tensor& ab_weight, const Tensor& a_log, const Tensor& dt_bias,
                            Tensor& normalized_out, GdnControlOutputs control_out,
                            WorkspaceArena& workspace, const ExecutionView& exec,
-                           bool unit_offset = true);
+                           bool unit_offset = true, const Tensor* residual = nullptr,
+                           Tensor* residual_out = nullptr);
 
 } // namespace ninfer::ops

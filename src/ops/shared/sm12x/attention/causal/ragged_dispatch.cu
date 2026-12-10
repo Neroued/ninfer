@@ -150,6 +150,7 @@ __global__ void causal_ragged_general_kernel(
             for (int c = 0; c < 8; ++c) { s_tmp[warp * 256 + c * 32 + lane] = kv[c]; }
             __syncwarp();
             for (int i = 0; i < 8; ++i) { dot = fmaf(qv[i], s_tmp[warp * 256 + lane * 8 + i], dot); }
+            __syncwarp();
         } else {
             for (int c = 0; c < 8; ++c) { dot = fmaf(qv[c], kv[c], dot); }
         }
@@ -263,7 +264,9 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
     // All SM12x Tier-1 causal kernels and merge kernels natively support output_gate & lse_out.
     const bool tier1_math = (mod.logit_softcap == 0.0F && mod.sinks == nullptr);
     const bool tier1_ok =
-        tier1_math && !v_ops.kv.host_direct && v_ops.kv.cp_size <= 1U &&
+        tier1_math && !v_ops.kv.host_direct &&
+        (v_ops.kv.cp_size <= 1U || v_ops.kv.codec == common::KvCodecKind::Int8G64 ||
+         v_ops.kv.codec == common::KvCodecKind::Fp8G128) &&
         v_ops.kv.block_tokens >= 64U &&
         sm12x_has_tier1_causal_mma(geom, v_ops.kv.codec);
     const int sms = sm_count > 0 ? sm_count : 128;

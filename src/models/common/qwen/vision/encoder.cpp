@@ -1,0 +1,418 @@
+#include "models/common/qwen/vision/encoder.h"
+
+#include "ninfer/core/transfer.h"
+#include "ninfer/ops/attention/dense.h"
+#include "ninfer/ops/elementwise.h"
+#include "ninfer/ops/embedding.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_split.h"
+#include "ninfer/ops/normalization.h"
+#include "ninfer/ops/rope.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace ninfer::models::qwen::vision {
+namespace {
+
+ops::ActivationPolicy resolve_policy(const artifact::Reader& reader, std::string_view param,
+                                     QType qtype) {
+    for (const auto& [key, use] : reader.directory().uses) {
+        if (key.first == param && use.activation_policy.has_value()) {
+            switch (*use.activation_policy) {
+            case artifact::ActivationPolicy::A16Only: return ops::ActivationPolicy::A16Only;
+            case artifact::ActivationPolicy::AllowA8: return ops::ActivationPolicy::AllowA8;
+            case artifact::ActivationPolicy::AllowA4: return ops::ActivationPolicy::AllowA4;
+            }
+        }
+    }
+    return qtype == QType::BF16 ? ops::ActivationPolicy::A16Only : ops::ActivationPolicy::A16Only;
+}
+
+std::string layer_prefix(std::uint32_t l) {
+    return "vision/layers/" + std::to_string(l) + "/";
+}
+
+} // namespace
+
+void register_vision_weight_specs(const artifact::Reader& reader, const VisionConfig& cfg,
+                                  std::vector<model::WeightParamSpec>& out_specs,
+                                  artifact::CompositeBindingMap& out_composites) {
+    const auto H  = static_cast<std::uint64_t>(cfg.hidden_size);
+    const auto I  = static_cast<std::uint64_t>(cfg.intermediate_size);
+    const auto PW = cfg.patch_width();
+    const auto MW = cfg.merger_width();
+    const auto OH = static_cast<std::uint64_t>(cfg.output_hidden_size);
+    const auto NPE = static_cast<std::uint64_t>(cfg.num_position_embeddings);
+
+    auto add = [&](std::string name, std::vector<std::uint64_t> shape) {
+        model::WeightParamSpec spec{};
+        spec.param_id     = static_cast<std::uint32_t>(out_specs.size());
+        spec.name         = std::move(name);
+        spec.global_shape = std::move(shape);
+        spec.rule = model::ShardingRule{.kind = model::ShardingKind::StageOwned, .inner_kind = model::ShardingKind::Replicated, .stage_role = model::StageRole::Vision};
+        out_specs.push_back(std::move(spec));
+    };
+
+    add("vision/patch_embedding", {H, PW});
+    add("vision/patch_embedding_bias", {H});
+    add("vision/position_embedding", {NPE, H});
+
+    for (std::uint32_t l = 0; l < cfg.depth; ++l) {
+        const std::string p = layer_prefix(l);
+        add(p + "norm1_weight", {H});
+        add(p + "norm1_bias", {H});
+        add(p + "norm2_weight", {H});
+        add(p + "norm2_bias", {H});
+
+        const std::string qkv_name      = p + "attention/qkv";
+        const std::string qkv_bias_name = p + "attention/qkv_bias";
+        const std::string q_s = p + "attention/query", k_s = p + "attention/key",
+                          v_s = p + "attention/value";
+        const std::string qb_s = p + "attention/query_bias", kb_s = p + "attention/key_bias",
+                          vb_s = p + "attention/value_bias";
+        const std::array<std::string_view, 3> qkv_parts{q_s, k_s, v_s};
+        const std::array<std::string_view, 3> qkvb_parts{qb_s, kb_s, vb_s};
+        out_composites.emplace(qkv_name, artifact::concat_bindings(reader, qkv_parts));
+        out_composites.emplace(qkv_bias_name, artifact::concat_bindings(reader, qkvb_parts));
+        add(qkv_name, {3 * H, H});
+        add(qkv_bias_name, {3 * H});
+
+        add(p + "attention/output", {H, H});
+        add(p + "attention/output_bias", {H});
+        add(p + "mlp/fc1", {I, H});
+        add(p + "mlp/fc1_bias", {I});
+        add(p + "mlp/fc2", {H, I});
+        add(p + "mlp/fc2_bias", {H});
+    }
+
+    add("vision/merger/norm_weight", {H});
+    add("vision/merger/norm_bias", {H});
+    add("vision/merger/fc1", {MW, MW});
+    add("vision/merger/fc1_bias", {MW});
+    add("vision/merger/fc2", {OH, MW});
+    add("vision/merger/fc2_bias", {OH});
+}
+
+VisionWeights bind_vision_weights(const artifact::Reader& reader,
+                                  const common::ParallelWeightLoader& loader,
+                                  const VisionConfig& cfg) {
+    VisionWeights w{};
+    w.patch_embedding      = loader.bind_weight("vision/patch_embedding");
+    w.patch_embedding_bias = loader.bind_tensor("vision/patch_embedding_bias");
+    w.position_embedding   = loader.bind_tensor("vision/position_embedding")
+                               .reshape({static_cast<std::int32_t>(cfg.hidden_size),
+                                         static_cast<std::int32_t>(cfg.num_position_embeddings)});
+    w.patch_policy = resolve_policy(reader, "vision/patch_embedding", w.patch_embedding.qtype);
+
+    w.layers.resize(cfg.depth);
+    for (std::uint32_t l = 0; l < cfg.depth; ++l) {
+        const std::string p = layer_prefix(l);
+        auto& blk           = w.layers[l];
+        blk.norm1_weight    = loader.bind_tensor(p + "norm1_weight");
+        blk.norm1_bias      = loader.bind_tensor(p + "norm1_bias");
+        blk.norm2_weight    = loader.bind_tensor(p + "norm2_weight");
+        blk.norm2_bias      = loader.bind_tensor(p + "norm2_bias");
+        blk.qkv             = loader.bind_weight(p + "attention/qkv");
+        blk.qkv_bias        = loader.bind_tensor(p + "attention/qkv_bias");
+        blk.output          = loader.bind_weight(p + "attention/output");
+        blk.output_bias     = loader.bind_tensor(p + "attention/output_bias");
+        blk.fc1             = loader.bind_weight(p + "mlp/fc1");
+        blk.fc1_bias        = loader.bind_tensor(p + "mlp/fc1_bias");
+        blk.fc2             = loader.bind_weight(p + "mlp/fc2");
+        blk.fc2_bias        = loader.bind_tensor(p + "mlp/fc2_bias");
+
+        blk.qkv_policy    = resolve_policy(reader, p + "attention/query", blk.qkv.qtype);
+        blk.output_policy = resolve_policy(reader, p + "attention/output", blk.output.qtype);
+        blk.fc1_policy    = resolve_policy(reader, p + "mlp/fc1", blk.fc1.qtype);
+        blk.fc2_policy    = resolve_policy(reader, p + "mlp/fc2", blk.fc2.qtype);
+    }
+
+    w.merger_norm_weight = loader.bind_tensor("vision/merger/norm_weight");
+    w.merger_norm_bias   = loader.bind_tensor("vision/merger/norm_bias");
+    w.merger_fc1         = loader.bind_weight("vision/merger/fc1");
+    w.merger_fc1_bias    = loader.bind_tensor("vision/merger/fc1_bias");
+    w.merger_fc2         = loader.bind_weight("vision/merger/fc2");
+    w.merger_fc2_bias    = loader.bind_tensor("vision/merger/fc2_bias");
+    w.merger_fc1_policy  = resolve_policy(reader, "vision/merger/fc1", w.merger_fc1.qtype);
+    w.merger_fc2_policy  = resolve_policy(reader, "vision/merger/fc2", w.merger_fc2.qtype);
+    return w;
+}
+
+QwenVisionEncoder::QwenVisionEncoder(VisionConfig config, VisionWeights weights)
+    : config_(config), weights_(std::move(weights)) {}
+
+std::size_t QwenVisionEncoder::workspace_bytes(std::uint32_t max_features) const {
+    if (max_features == 0) { return 0; }
+    const std::int32_t m2      = static_cast<std::int32_t>(config_.spatial_merge_size * config_.spatial_merge_size);
+    const std::int32_t tokens  = static_cast<std::int32_t>(max_features);
+    const std::int32_t patches = tokens * m2;
+    const std::int32_t H       = static_cast<std::int32_t>(config_.hidden_size);
+    const std::int32_t I       = static_cast<std::int32_t>(config_.intermediate_size);
+    const std::int32_t PW      = static_cast<std::int32_t>(config_.patch_width());
+    const std::int32_t MW      = static_cast<std::int32_t>(config_.merger_width());
+
+    auto lin_cap = [](const Weight& w, ops::ActivationPolicy pol, std::int32_t min_t,
+                      std::int32_t max_t) {
+        return ops::linear_workspace_capacity_bytes(w.qtype, w.layout, w.n, w.k, pol, min_t, max_t);
+    };
+
+    SizingArena sizing;
+    (void)sizing.alloc_tensor(DType::BF16, {H, patches});       // x
+    (void)sizing.alloc_tensor(DType::I32, {patches, 2});        // position_ids
+    (void)sizing.alloc_tensor(DType::I32, {tokens + 1});        // cu_seqlens
+    {
+        auto stem = sizing.scope();
+        (void)sizing.alloc_tensor(DType::BF16, {PW, patches});  // patch_bf16
+        (void)sizing.alloc_tensor(DType::I32, {4, patches});    // pos_indices
+        (void)sizing.alloc_tensor(DType::FP32, {4, patches});   // pos_weights
+        (void)sizing.alloc_bytes(std::max<std::size_t>(
+            256, lin_cap(weights_.patch_embedding, weights_.patch_policy, m2, patches)));
+    }
+
+    const ops::AttentionHeadGeometry geom{
+        static_cast<std::int32_t>(config_.head_dim()),
+        static_cast<std::int32_t>(config_.num_heads),
+        static_cast<std::int32_t>(config_.num_heads),
+    };
+    const std::size_t attn_ws =
+        ops::packed_attention_workspace_capacity_bytes(geom, m2, patches, 1, tokens, false);
+
+    std::size_t max_qkv_ws = 0, max_out_ws = 0, max_fc1_ws = 0, max_fc2_ws = 0;
+    const std::array<std::int32_t, 3> qkv_segs{H, H, H};
+    for (const auto& blk : weights_.layers) {
+        max_qkv_ws = std::max(
+            max_qkv_ws,
+            ops::linear_split_workspace_capacity_bytes(blk.qkv.qtype, blk.qkv.layout, qkv_segs,
+                                                       blk.qkv.k, blk.qkv_policy, m2, patches, true));
+        max_out_ws = std::max(max_out_ws, lin_cap(blk.output, blk.output_policy, m2, patches));
+        max_fc1_ws = std::max(max_fc1_ws, lin_cap(blk.fc1, blk.fc1_policy, m2, patches));
+        max_fc2_ws = std::max(max_fc2_ws, lin_cap(blk.fc2, blk.fc2_policy, m2, patches));
+    }
+    {
+        auto attn_scope = sizing.scope();
+        (void)sizing.alloc_tensor(DType::BF16, {H, patches});     // attended
+        {
+            auto qkv_scope = sizing.scope();
+            (void)sizing.alloc_tensor(DType::BF16, {H, patches}); // q
+            (void)sizing.alloc_tensor(DType::BF16, {H, patches}); // k
+            (void)sizing.alloc_tensor(DType::BF16, {H, patches}); // v
+            (void)sizing.alloc_tensor(DType::BF16, {H, patches});     // h
+            (void)sizing.alloc_bytes(std::max<std::size_t>(256, max_qkv_ws));
+        }
+        (void)sizing.alloc_bytes(std::max<std::size_t>(256, attn_ws));
+        (void)sizing.alloc_tensor(DType::BF16, {H, patches});     // projected
+        (void)sizing.alloc_bytes(std::max<std::size_t>(256, max_out_ws));
+    }
+    {
+        auto mlp_scope = sizing.scope();
+        (void)sizing.alloc_tensor(DType::BF16, {I, patches});     // up
+        (void)sizing.alloc_tensor(DType::BF16, {H, patches});     // h / down
+        (void)sizing.alloc_bytes(std::max<std::size_t>(256, std::max(max_fc1_ws, max_fc2_ws)));
+    }
+    {
+        auto merger_scope = sizing.scope();
+        (void)sizing.alloc_tensor(DType::BF16, {H, patches});     // normalized
+        (void)sizing.alloc_tensor(DType::BF16, {MW, tokens});     // merger_hidden
+        (void)sizing.alloc_bytes(std::max<std::size_t>(
+            256, std::max(lin_cap(weights_.merger_fc1, weights_.merger_fc1_policy, 1, tokens),
+                          lin_cap(weights_.merger_fc2, weights_.merger_fc2_policy, 1, tokens))));
+    }
+    return sizing.peak_bytes(256);
+}
+
+void QwenVisionEncoder::encode(const VisionEncoderBatch& batch, Tensor& output,
+                               WorkspaceArena& workspace, const ExecutionView& exec) const {
+    if (batch.features == 0 || batch.patches == 0 || batch.cu_seqlens.size() < 2) {
+        throw std::invalid_argument("QwenVisionEncoder::encode: empty batch");
+    }
+    const std::int32_t patches = static_cast<std::int32_t>(batch.patches);
+    const std::int32_t tokens  = static_cast<std::int32_t>(batch.features);
+    const std::int32_t H       = static_cast<std::int32_t>(config_.hidden_size);
+    const std::int32_t I       = static_cast<std::int32_t>(config_.intermediate_size);
+    const std::int32_t PW      = static_cast<std::int32_t>(config_.patch_width());
+    const std::int32_t MW      = static_cast<std::int32_t>(config_.merger_width());
+    const std::int32_t n_heads = static_cast<std::int32_t>(config_.num_heads);
+    const std::int32_t d_head  = static_cast<std::int32_t>(config_.head_dim());
+    const std::int32_t n_segs  = static_cast<std::int32_t>(batch.cu_seqlens.size()) - 1;
+
+    if (output.dtype != DType::BF16 || output.ne[0] != static_cast<std::int32_t>(config_.output_hidden_size) ||
+        output.ne[1] != tokens || !output.is_contiguous()) {
+        throw std::invalid_argument("QwenVisionEncoder::encode: output must be contiguous BF16 [out_H, features]");
+    }
+
+    const std::int32_t seg_len0 = batch.cu_seqlens[1] - batch.cu_seqlens[0];
+    bool equal_segments         = true;
+    for (std::size_t i = 2; i < batch.cu_seqlens.size(); ++i) {
+        if (batch.cu_seqlens[i] - batch.cu_seqlens[i - 1] != seg_len0) {
+            equal_segments = false;
+            break;
+        }
+    }
+
+    auto outer_scope = workspace.scope();
+    Tensor x            = workspace.alloc_tensor(DType::BF16, {H, patches});
+    Tensor position_ids = workspace.alloc_tensor(DType::I32, {patches, 2});
+    Tensor cu_seqlens   = workspace.alloc_tensor(DType::I32, {n_segs + 1});
+
+    copy_bytes(MemorySpan{static_cast<std::byte*>(position_ids.data), position_ids.bytes(), MemoryKind::Device, exec.device_id()}, ConstMemorySpan{reinterpret_cast<const std::byte*>(batch.positions.data()), position_ids.bytes(), MemoryKind::Cpu, -1}, exec);
+    copy_bytes(MemorySpan{static_cast<std::byte*>(cu_seqlens.data), cu_seqlens.bytes(), MemoryKind::Device, exec.device_id()}, ConstMemorySpan{reinterpret_cast<const std::byte*>(batch.cu_seqlens.data()), cu_seqlens.bytes(), MemoryKind::Cpu, -1}, exec);
+
+    // 1. Patch embedding + bias + 2D bilinear position embedding
+    {
+        auto stem_scope     = workspace.scope();
+        Tensor patch_bf16   = workspace.alloc_tensor(DType::BF16, {PW, patches});
+        Tensor pos_indices  = workspace.alloc_tensor(DType::I32, {4, patches});
+        Tensor pos_weights  = workspace.alloc_tensor(DType::FP32, {4, patches});
+        copy_bytes(MemorySpan{static_cast<std::byte*>(patch_bf16.data), patch_bf16.bytes(), MemoryKind::Device, exec.device_id()}, ConstMemorySpan{reinterpret_cast<const std::byte*>(batch.patches_bf16.data()), patch_bf16.bytes(), MemoryKind::Cpu, -1}, exec);
+        copy_bytes(MemorySpan{static_cast<std::byte*>(pos_indices.data), pos_indices.bytes(), MemoryKind::Device, exec.device_id()}, ConstMemorySpan{reinterpret_cast<const std::byte*>(batch.position_indices.data()), pos_indices.bytes(), MemoryKind::Cpu, -1}, exec);
+        copy_bytes(MemorySpan{static_cast<std::byte*>(pos_weights.data), pos_weights.bytes(), MemoryKind::Device, exec.device_id()}, ConstMemorySpan{reinterpret_cast<const std::byte*>(batch.position_weights.data()), pos_weights.bytes(), MemoryKind::Cpu, -1}, exec);
+
+        const std::size_t ws_sz = std::max<std::size_t>(
+            256, ops::linear_workspace_capacity_bytes(
+                     weights_.patch_embedding.qtype, weights_.patch_embedding.layout,
+                     weights_.patch_embedding.n, weights_.patch_embedding.k, weights_.patch_policy,
+                     patches, patches));
+        WorkspaceArena lin_ws = workspace.sub_arena(ws_sz);
+        ops::linear(patch_bf16, weights_.patch_embedding, x, weights_.patch_policy, lin_ws, exec);
+        ops::add_bias(weights_.patch_embedding_bias, x, exec);
+        ops::embedding_interpolate_add(weights_.position_embedding, pos_indices, pos_weights, x, exec);
+    }
+
+    const ops::AttentionHeadGeometry geom{d_head, n_heads, n_heads};
+    const ops::AttentionMathOptions attn_opts{.scale = 1.0F / std::sqrt(static_cast<float>(d_head))};
+    const ops::RopeSpec rope_spec{
+        .layout             = ops::RopeLayout::SplitHalf,
+        .rotary_dim         = d_head,
+        .theta              = 10'000.0F,
+        .vision_2d_swap_axes = false,
+    };
+
+    // 2. 27-layer ViT backbone
+    for (std::size_t l = 0; l < weights_.layers.size(); ++l) {
+        const auto& blk = weights_.layers[l];
+        {
+            auto attn_scope = workspace.scope();
+            Tensor attended = workspace.alloc_tensor(DType::BF16, {H, patches});
+            {
+                auto qkv_scope = workspace.scope();
+                Tensor q_flat  = workspace.alloc_tensor(DType::BF16, {H, patches});
+                Tensor k_flat  = workspace.alloc_tensor(DType::BF16, {H, patches});
+                Tensor v_flat  = workspace.alloc_tensor(DType::BF16, {H, patches});
+                {
+                    auto norm_scope = workspace.scope();
+                    Tensor h        = workspace.alloc_tensor(DType::BF16, {H, patches});
+                    ops::layer_norm(x, blk.norm1_weight, &blk.norm1_bias, h, exec,
+                                    ops::LayerNormOptions{.epsilon = 1.0e-6F});
+                    const std::array<std::int32_t, 3> qkv_segs{H, H, H};
+                    const std::size_t ws_sz = std::max<std::size_t>(
+                        256, ops::linear_split_workspace_capacity_bytes(
+                                 blk.qkv.qtype, blk.qkv.layout, qkv_segs, blk.qkv.k,
+                                 blk.qkv_policy, patches, patches, true));
+                    WorkspaceArena lin_ws = workspace.sub_arena(ws_sz);
+                    const std::array<ops::SplitOutputSlice, 3> slices{{
+                        {q_flat, 0, H},
+                        {k_flat, 0, H},
+                        {v_flat, 0, H},
+                    }};
+                    ops::linear_split(h, blk.qkv, slices, blk.qkv_policy, lin_ws, exec,
+                                      &blk.qkv_bias);
+                }
+                Tensor q = q_flat.view({d_head, n_heads, patches});
+                Tensor k = k_flat.view({d_head, n_heads, patches});
+                Tensor v = v_flat.view({d_head, n_heads, patches});
+                ops::rope(position_ids, rope_spec, q, k, exec);
+
+                Tensor attended_heads = attended.view({d_head, n_heads, patches});
+                if (equal_segments) {
+                    ops::packed_attention(q, k, v, seg_len0, geom, attended_heads, exec, attn_opts,
+                                          /*causal=*/false);
+                } else {
+                    const std::size_t aws = ops::packed_attention_workspace_capacity_bytes(
+                        geom, patches, patches, n_segs, n_segs, false);
+                    WorkspaceArena attn_ws = workspace.sub_arena(std::max<std::size_t>(256, aws));
+                    ops::packed_attention(q, k, v, cu_seqlens, geom, attn_ws, attended_heads, exec,
+                                          attn_opts, /*causal=*/false);
+                }
+            }
+            Tensor projected = workspace.alloc_tensor(DType::BF16, {H, patches});
+            const std::size_t ows = std::max<std::size_t>(
+                256, ops::linear_workspace_capacity_bytes(blk.output.qtype, blk.output.layout,
+                                                          blk.output.n, blk.output.k,
+                                                          blk.output_policy, patches, patches));
+            WorkspaceArena out_ws = workspace.sub_arena(ows);
+            ops::linear(attended, blk.output, projected, blk.output_policy, out_ws, exec);
+            ops::add_bias(blk.output_bias, projected, exec);
+            ops::residual_add(projected, x, exec);
+        }
+        {
+            auto mlp_scope = workspace.scope();
+            Tensor up      = workspace.alloc_tensor(DType::BF16, {I, patches});
+            Tensor h_down  = workspace.alloc_tensor(DType::BF16, {H, patches});
+            ops::layer_norm(x, blk.norm2_weight, &blk.norm2_bias, h_down, exec,
+                            ops::LayerNormOptions{.epsilon = 1.0e-6F});
+            {
+                auto fc1_scope = workspace.scope();
+                const std::size_t w1 = std::max<std::size_t>(
+                    256, ops::linear_workspace_capacity_bytes(blk.fc1.qtype, blk.fc1.layout,
+                                                              blk.fc1.n, blk.fc1.k, blk.fc1_policy,
+                                                              patches, patches));
+                WorkspaceArena ws1 = workspace.sub_arena(w1);
+                ops::linear(h_down, blk.fc1, up, blk.fc1_policy, ws1, exec);
+            }
+            ops::add_bias(blk.fc1_bias, up, exec);
+            ops::gelu(up, up, ops::GeluMode::Tanh, exec);
+            {
+                auto fc2_scope = workspace.scope();
+                const std::size_t w2 = std::max<std::size_t>(
+                    256, ops::linear_workspace_capacity_bytes(blk.fc2.qtype, blk.fc2.layout,
+                                                              blk.fc2.n, blk.fc2.k, blk.fc2_policy,
+                                                              patches, patches));
+                WorkspaceArena ws2 = workspace.sub_arena(w2);
+                ops::linear(up, blk.fc2, h_down, blk.fc2_policy, ws2, exec);
+            }
+            ops::add_bias(blk.fc2_bias, h_down, exec);
+            ops::residual_add(h_down, x, exec);
+        }
+    }
+
+    // 3. Spatial Merger: LayerNorm -> reshape [H * merge^2, tokens] -> FC1 + bias + Exact GELU -> FC2 + bias
+    {
+        auto merger_scope = workspace.scope();
+        Tensor normalized = workspace.alloc_tensor(DType::BF16, {H, patches});
+        ops::layer_norm(x, weights_.merger_norm_weight, &weights_.merger_norm_bias, normalized,
+                        exec, ops::LayerNormOptions{.epsilon = 1.0e-6F});
+        Tensor merged        = normalized.reshape({MW, tokens});
+        Tensor merger_hidden = workspace.alloc_tensor(DType::BF16, {MW, tokens});
+        {
+            auto m1_scope = workspace.scope();
+            const std::size_t w1 = std::max<std::size_t>(
+                256, ops::linear_workspace_capacity_bytes(
+                         weights_.merger_fc1.qtype, weights_.merger_fc1.layout,
+                         weights_.merger_fc1.n, weights_.merger_fc1.k, weights_.merger_fc1_policy,
+                         tokens, tokens));
+            WorkspaceArena ws1 = workspace.sub_arena(w1);
+            ops::linear(merged, weights_.merger_fc1, merger_hidden, weights_.merger_fc1_policy, ws1,
+                        exec);
+        }
+        ops::add_bias(weights_.merger_fc1_bias, merger_hidden, exec);
+        ops::gelu(merger_hidden, merger_hidden, ops::GeluMode::Exact, exec);
+        {
+            auto m2_scope = workspace.scope();
+            const std::size_t w2 = std::max<std::size_t>(
+                256, ops::linear_workspace_capacity_bytes(
+                         weights_.merger_fc2.qtype, weights_.merger_fc2.layout,
+                         weights_.merger_fc2.n, weights_.merger_fc2.k, weights_.merger_fc2_policy,
+                         tokens, tokens));
+            WorkspaceArena ws2 = workspace.sub_arena(w2);
+            ops::linear(merger_hidden, weights_.merger_fc2, output, weights_.merger_fc2_policy, ws2,
+                        exec);
+        }
+        ops::add_bias(weights_.merger_fc2_bias, output, exec);
+    }
+}
+
+} // namespace ninfer::models::qwen::vision

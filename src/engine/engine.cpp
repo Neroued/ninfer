@@ -70,10 +70,22 @@ void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_
 
     env.is_hybrid_step = any_decode_mode && any_prefill_mode;
     if (coupled_domain && env.is_hybrid_step) {
-        // Hybrid coupled steps must run eager across all coupled peers (F6).
+        // Hybrid coupled steps must run eager and non-speculative (W=1) across all coupled peers
+        // so Prefill and Decode replicas follow an identical collective sequence without deadlocking.
+        domain_verify_width = 1U;
         for (auto& cmd : env.replica_commands) {
             cmd.use_graph         = false;
             cmd.graph_bucket_rows = 0;
+            if (cmd.mode == model::StepMode::SpeculativeVerify) {
+                cmd.mode         = model::StepMode::Decode;
+                cmd.verify_width = 1U;
+                for (auto& w : cmd.work) {
+                    if (w.kind == model::SequenceWorkKind::SpecVerify) {
+                        w.kind         = model::SequenceWorkKind::Decode;
+                        w.draft_budget = 0U;
+                    }
+                }
+            }
         }
     }
 
@@ -138,6 +150,8 @@ struct EngineCore::Impl {
         std::vector<TokenId> tokens;
         std::uint32_t prompt_len = 0;
         std::vector<context::MultimodalTag> mm_tags;
+        std::vector<model::MultimodalSliceRef> multimodal_slices;
+        model::MRopeDelta mrope{};
         std::uint32_t max_output_tokens = 0;
         model::SamplingConfig sampling{};
         std::uint64_t lora_id = 0;
@@ -405,14 +419,22 @@ struct EngineCore::Impl {
         }
     }
 
+    static void advance_all_cp_epochs(ReplicaState& rep) {
+        for (auto& st : rep.cp_stores) {
+            (void)st->advance_completed_epochs(rep.completed_epochs);
+        }
+    }
+
     std::size_t try_evict_cold(ReplicaState& rep, std::size_t target_bytes,
                                std::span<const context::NodeId> excluded_nodes = {},
                                context::StorageTier tier = context::StorageTier::Device) {
         if (target_bytes == 0) target_bytes = context::kChunkBytes;
-        const std::size_t freed = rep.store->evict_to_free(
-            tier, target_bytes, excluded_nodes,
-            current_compute_fence(rep.completed_epochs.compute_epoch));
-        (void)rep.store->advance_completed_epochs(rep.completed_epochs);
+        const auto fence = current_compute_fence(rep.completed_epochs.compute_epoch);
+        const std::size_t freed = rep.store->evict_to_free(tier, target_bytes, excluded_nodes, fence);
+        for (std::size_t c = 1; c < rep.cp_stores.size(); ++c) {
+            (void)rep.cp_stores[c]->evict_to_free(tier, target_bytes, {}, fence);
+        }
+        advance_all_cp_epochs(rep);
         return freed;
     }
 
@@ -534,7 +556,7 @@ struct EngineCore::Impl {
         if (role == ServingRole::DecodeOnly) {
             finish_request_by_id(victim_id, FinishReason::Error, fence_step,
                                  "DecodeOnly KV cache capacity exhausted during preemption");
-            (void)rep.store->advance_completed_epochs(rep.completed_epochs);
+            advance_all_cp_epochs(rep);
             return victim_id;
         }
 
@@ -552,7 +574,7 @@ struct EngineCore::Impl {
             }
         }
         victim->cp_seq_ids.clear();
-        (void)rep.store->advance_completed_epochs(rep.completed_epochs);
+        advance_all_cp_epochs(rep);
 
         // Clear imported_from_pd so recovery properly recomputes prompt+generated prefix KV!
         victim->imported_from_pd       = false;
@@ -595,20 +617,28 @@ struct EngineCore::Impl {
 
                     const auto pub = rep.store->publish_full_block(
                         req.seq_id, b, req.last_prefix_key, fence, &rep.pending_patch);
-                    ++req.published_blocks;
-
-                    // E4: Publish durable StateImage ONLY when this block ends at the EXACT
-                    // completed token frontier represented by the sequence's StateImage and no
-                    // in-place successor is concurrently mutating it!
                     const bool exact_state_frontier =
                         ((b + 1U) * block_tokens == req.kv_computed_tokens) &&
                         (req.in_flight_count == 0);
                     const bool interval_hit = config.checkpoint_interval_blocks > 0 &&
                                               ((b + 1U) % config.checkpoint_interval_blocks == 0);
-                    if (has_durable_fixed_state && exact_state_frontier &&
-                        (interval_hit || pub.wants_checkpoint)) {
+                    const bool do_ckpt = has_durable_fixed_state && exact_state_frontier &&
+                                         (interval_hit || pub.wants_checkpoint);
+                    if (do_ckpt) {
                         (void)rep.store->publish_state_checkpoint(req.seq_id, pub.node_id, fence);
                     }
+                    for (std::size_t c = 1; c < rep.cp_stores.size() && c <= req.cp_seq_ids.size(); ++c) {
+                        if (req.cp_seq_ids[c - 1] != context::kInvalidId) {
+                            const auto cpub = rep.cp_stores[c]->publish_full_block(
+                                req.cp_seq_ids[c - 1], b, req.last_prefix_key, fence,
+                                &rep.cp_pending_patches[c]);
+                            if (do_ckpt) {
+                                (void)rep.cp_stores[c]->publish_state_checkpoint(
+                                    req.cp_seq_ids[c - 1], cpub.node_id, fence);
+                            }
+                        }
+                    }
+                    ++req.published_blocks;
                 }
             }
         }
@@ -619,6 +649,12 @@ struct EngineCore::Impl {
                 if (tl.spec.sliding_window_blocks > 0) {
                     (void)rep.store->release_prefix_window(req.seq_id, tl.track_id,
                                                            req.kv_computed_tokens, fence);
+                    for (std::size_t c = 1; c < rep.cp_stores.size() && c <= req.cp_seq_ids.size(); ++c) {
+                        if (req.cp_seq_ids[c - 1] != context::kInvalidId) {
+                            (void)rep.cp_stores[c]->release_prefix_window(
+                                req.cp_seq_ids[c - 1], tl.track_id, req.kv_computed_tokens, fence);
+                        }
+                    }
                 }
             }
         }
@@ -775,6 +811,7 @@ struct EngineCore::Impl {
                                 : RequestPhase::Decoding;
             } else {
                 req.kv_computed_tokens = match.matched_blocks * block_tokens;
+                stats.reused_prompt_tokens += req.kv_computed_tokens;
                 req.phase = (req.kv_computed_tokens < req.total_tokens() ||
                              req.replay_tokens_pending > 0)
                                 ? RequestPhase::Prefilling
@@ -947,7 +984,7 @@ struct EngineCore::Impl {
             ++stats.steps_completed;
 
             for (auto& rep : replicas) {
-                (void)rep.store->advance_completed_epochs(rep.completed_epochs);
+                advance_all_cp_epochs(rep);
             }
 
             if (finished_flight->discard_on_complete) {
@@ -1001,7 +1038,7 @@ struct EngineCore::Impl {
                 finish_request_by_id(id, FinishReason::Cancelled,
                                      safe_fence_for_replica(rep.replica_id));
             }
-            (void)rep.store->advance_completed_epochs(rep.completed_epochs);
+            advance_all_cp_epochs(rep);
         }
     }
 
@@ -1064,6 +1101,7 @@ struct EngineCore::Impl {
 
                 // Branch strictly on per-sequence SequenceWorkKind (supports MixedPacked!).
                 if (w.kind == model::SequenceWorkKind::Prefill) {
+                    stats.computed_prefill_tokens += w.token_count;
                     if (req.replay_tokens_pending > 0) {
                         // E6: ExactBoundedReplay suffix step reconstructs state against bound KV.
                         req.replay_tokens_pending =
@@ -1151,6 +1189,7 @@ struct EngineCore::Impl {
                 if (so_it == out_map.end()) continue;
                 const auto& so = *so_it->second;
 
+                stats.decode_rounds += 1;
                 const bool had_uncomputed_tail = (req.total_tokens() > req.kv_computed_tokens);
                 if (w.kind == model::SequenceWorkKind::SpecVerify) {
                     stats.speculative_drafts_proposed += so.proposed_drafts;
@@ -1210,6 +1249,7 @@ struct EngineCore::Impl {
                         current_compute_fence(safe_fence_for_replica(rep.replica_id)));
                 }
 
+                stats.committed_decode_tokens += committed_tokens.size();
                 if (!committed_tokens.empty()) {
                     RequestDeltaEvent ev;
                     ev.request_id = req.id;
@@ -1245,7 +1285,7 @@ struct EngineCore::Impl {
         }
 
         for (auto& rep : replicas) {
-            (void)rep.store->advance_completed_epochs(rep.completed_epochs);
+            advance_all_cp_epochs(rep);
         }
     }
 
@@ -1346,6 +1386,13 @@ struct EngineCore::Impl {
                         std::min<std::uint32_t>(begin + w_cur.token_count, req_cur.total_tokens());
                     w_cur.input_tokens.assign(req_cur.tokens.begin() + begin,
                                               req_cur.tokens.begin() + end);
+                    w_cur.multimodal_slices.clear();
+                    for (const auto& sl : req_cur.multimodal_slices) {
+                        const std::uint32_t sl_end = sl.token_position + sl.token_count;
+                        if (sl_end > begin && sl.token_position < end) {
+                            w_cur.multimodal_slices.push_back(sl);
+                        }
+                    }
                     w_cur.use_gpu_prev_token = false;
                 } else if (is_overlap_second) {
                     // Overlap Depth=1 step k+1 consumes step k's GPU-resident sampled token!
@@ -1355,6 +1402,7 @@ struct EngineCore::Impl {
                     w_cur.use_gpu_prev_token = false;
                     if (!req_cur.tokens.empty()) w_cur.input_tokens = {req_cur.tokens.back()};
                 }
+                w_cur.mrope = req_cur.mrope;
 
                 ++wi;
             }
@@ -1600,6 +1648,17 @@ struct EngineCore::Impl {
 
                     auto& req_ok = requests.at(rid);
                     auto& w_ok   = cmd.work[wi];
+                    for (std::size_t c = 1; c < rep.cp_stores.size() && c <= req_ok.cp_seq_ids.size(); ++c) {
+                        if (req_ok.cp_seq_ids[c - 1] != context::kInvalidId &&
+                            c < cmd.cp_context_patches.size()) {
+                            (void)rep.cp_stores[c]->prepare_step(
+                                req_ok.cp_seq_ids[c - 1],
+                                std::span<const std::uint32_t>(target_blocks.data(),
+                                                               target_blocks.size()),
+                                /*checkpoint_this_step=*/false, cmd.cp_context_patches[c],
+                                step_fence, env.step_id, spec_state_cow);
+                        }
+                    }
                     w_ok.table_row = rep.store->table_row(req_ok.seq_id);
                     if (cmd.context_patch.state_bindings.size() > sb_idx) {
                         const auto& sb        = cmd.context_patch.state_bindings.back();
@@ -1745,9 +1804,11 @@ struct EngineCore::Impl {
                 s.max_output_tokens      = req.max_output_tokens;
                 s.generated_tokens       = req.generated_count();
                 s.table_row              = req.table_row;
-                s.draft_budget           = req.spec_state.current_budget;
-                s.high_priority_recovery = req.high_priority_recovery;
                 s.has_grammar            = (req.grammar != nullptr);
+                s.draft_budget           = (s.has_grammar && !config.model_spec.speculative_grammar_decisions)
+                                               ? 0U
+                                               : req.spec_state.current_budget;
+                s.high_priority_recovery = req.high_priority_recovery;
                 candidates.push_back(s);
             }
 
@@ -1879,6 +1940,8 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     rec.prompt_len        = static_cast<std::uint32_t>(spec.prompt_tokens.size());
     rec.tokens            = std::move(spec.prompt_tokens);
     rec.mm_tags           = std::move(spec.mm_tags);
+    rec.multimodal_slices = std::move(spec.multimodal_slices);
+    rec.mrope             = spec.mrope;
     rec.max_output_tokens = spec.max_output_tokens;
     rec.sampling          = std::move(spec.sampling);
     rec.lora_id           = spec.lora_id;
@@ -1918,7 +1981,7 @@ bool EngineCore::cancel(model::RequestId request_id) {
     if (req.in_flight_count == 0) {
         impl_->finish_request_by_id(request_id, FinishReason::Cancelled,
                                     impl_->safe_fence_for_replica(rep.replica_id));
-        (void)rep.store->advance_completed_epochs(impl_->completed_epochs);
+        Impl::advance_all_cp_epochs(rep);
         return true;
     }
 

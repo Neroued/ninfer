@@ -430,28 +430,34 @@ void gdn_norm_control_proj(const Tensor& x, const Tensor& norm_weight, float eps
                            const Tensor& a_weight, const Tensor& b_weight, const Tensor& a_log,
                            const Tensor& dt_bias, Tensor& normalized_out,
                            GdnControlOutputs control_out, WorkspaceArena& /*workspace*/,
-                           const ExecutionView& exec, bool unit_offset) {
+                           const ExecutionView& exec, bool unit_offset, const Tensor* residual,
+                           Tensor* residual_out) {
     const auto v = common::validate_gdn_control_proj(x, &norm_weight, epsilon, a_weight, b_weight,
                                                      a_log, dt_bias, &normalized_out, control_out,
                                                      unit_offset, exec.device_id(),
-                                                     "gdn_norm_control_proj");
+                                                     "gdn_norm_control_proj", residual,
+                                                     residual_out);
     sm12x_la::launch_gdn_control_proj(x.data, norm_weight.data, a_weight.data, b_weight.data,
                                       static_cast<const float*>(a_log.data),
                                       static_cast<const float*>(dt_bias.data), normalized_out.data,
                                       static_cast<float*>(control_out.g.data),
-                                      static_cast<float*>(control_out.beta.data), v, target_linear_attention::kPolicy, exec.stream());
+                                      static_cast<float*>(control_out.beta.data), v,
+                                      target_linear_attention::kPolicy, exec.stream(),
+                                      residual ? residual->data : nullptr,
+                                      residual_out ? residual_out->data : nullptr);
 }
 
 void gdn_norm_control_proj(const Tensor& x, const Tensor& norm_weight, float epsilon,
                            const Tensor& ab_weight, const Tensor& a_log, const Tensor& dt_bias,
                            Tensor& normalized_out, GdnControlOutputs control_out,
-                           WorkspaceArena& workspace, const ExecutionView& exec, bool unit_offset) {
+                           WorkspaceArena& workspace, const ExecutionView& exec, bool unit_offset,
+                           const Tensor* residual, Tensor* residual_out) {
     Tensor a_w, b_w;
     split_combined_ab_weight(ab_weight, static_cast<std::int32_t>(a_log.ne[0]),
                              static_cast<std::int32_t>(x.ne[0]), a_w, b_w,
                              "gdn_norm_control_proj(combined)");
     gdn_norm_control_proj(x, norm_weight, epsilon, a_w, b_w, a_log, dt_bias, normalized_out,
-                          control_out, workspace, exec, unit_offset);
+                          control_out, workspace, exec, unit_offset, residual, residual_out);
 }
 
 std::size_t kda_workspace_capacity_bytes(LinearAttentionGeometry geometry, std::int32_t min_tokens,

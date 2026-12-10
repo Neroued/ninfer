@@ -1,3 +1,4 @@
+#include <mutex>
 #pragma once
 
 #include "ninfer/core/device.h"
@@ -163,18 +164,44 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
     throw std::runtime_error("routed_moe: unsupported shared expert weight format");
 }
 
+struct SharedAuxStreamPool {
+    struct Entry {
+        cudaStream_t stream = nullptr;
+        cudaEvent_t fork_ev = nullptr;
+        cudaEvent_t join_ev = nullptr;
+    };
+    static Entry& for_device(std::int32_t dev) {
+        static std::mutex mu;
+        static Entry entries[16]{};
+        const int idx = (dev >= 0 && dev < 16) ? dev : 0;
+        if (entries[idx].stream == nullptr) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (entries[idx].stream == nullptr) {
+                CUDA_CHECK(cudaSetDevice(idx));
+                CUDA_CHECK(cudaStreamCreateWithFlags(&entries[idx].stream, cudaStreamNonBlocking));
+                CUDA_CHECK(cudaEventCreateWithFlags(&entries[idx].fork_ev, cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&entries[idx].join_ev, cudaEventDisableTiming));
+            }
+        }
+        return entries[idx];
+    }
+};
+
 void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
                               const RoutedMoeSpec& spec, const MoeExpertsView& experts,
                               const std::int32_t* route_ids, const float* route_weights,
                               ExpertSubset subset, const SharedExpertSpec& shared_spec,
                               const SharedExpertTerm& shared, MoeEpilogue epilogue, Tensor& out,
                               WorkspaceArena& ws, const ExecutionView& exec,
-                              const MoeExecOptions& opts, PreQuantizedInput preq = {}) {
+                              const MoeExecOptions& opts, PreQuantizedInput preq = {},
+                              const __nv_bfloat16* precomputed_shared_out = nullptr) {
     const auto& pol     = sm12x::moe::target_moe_policy();
     const auto validity = sm12x::moe::make_device_validity(opts);
     const auto dsubset  = sm12x::moe::make_device_subset(subset, opts.global_token_offset);
     const auto* shared_out =
-        eval_shared_expert_if_present(x_bf16, tokens, shared_spec, shared, validity, ws, exec);
+        precomputed_shared_out != nullptr
+            ? precomputed_shared_out
+            : eval_shared_expert_if_present(x_bf16, tokens, shared_spec, shared, validity, ws, exec);
     const float* shared_coeff =
         (shared.kind == SharedExpertKind::Scaled)
             ? static_cast<const float*>(shared.coefficients.data)
@@ -749,17 +776,49 @@ void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights&
     auto wts_t = workspace.alloc_tensor(DType::FP32, {spec.routing.top_k, T});
     ExpertRoutes routes{ids_t, wts_t};
 
-    // Route with PDL trigger into downstream MoE experts.
-    run_route_tokens_impl(x, spec.routing, weights.routing, routes,
-                          spec.routing.has_shared_gate ? &shared_coeff_t : nullptr, workspace, exec,
-                          opts, true);
-
     SharedExpertTerm sh_term{spec.shared.kind, weights.shared, shared_coeff_t};
     common::validate_shared_expert_term(sh_term, spec.shared, T, exec.device_id());
+
+    // Overlap shared expert with router + topk_select ONLY for T <= 4 where router/topk underfill SMs!
+    // At T >= 5, router_token_tile<8> fills all SMs and serial execution avoids SM/L2 contention.
+    const __nv_bfloat16* pre_shared_out = nullptr;
+    const auto& pol                     = sm12x::moe::target_moe_policy();
+    const bool overlap_shared =
+        (spec.shared.kind != SharedExpertKind::None) && (T <= 4) && (T <= pol.int_small_t_limit) &&
+        common::is_moe_int_qtype(spec.shared.ffn.gate_up_qtype) &&
+        common::is_moe_int_qtype(spec.shared.ffn.down_qtype);
+    if (overlap_shared) {
+        auto& aux = SharedAuxStreamPool::for_device(exec.device_id());
+        CUDA_CHECK(cudaEventRecord(aux.fork_ev, exec.stream()));
+        CUDA_CHECK(cudaStreamWaitEvent(aux.stream, aux.fork_ev, 0));
+        const auto validity  = sm12x::moe::make_device_validity(opts);
+        const std::size_t Tu = static_cast<std::size_t>(T);
+        const std::size_t Hu = static_cast<std::size_t>(spec.shared.ffn.hidden);
+        const std::size_t Iu = static_cast<std::size_t>(spec.shared.ffn.intermediate);
+        auto* sh_out         = reinterpret_cast<__nv_bfloat16*>(
+            workspace.alloc_bytes(Tu * Hu * sizeof(std::uint16_t)).data);
+        auto* sh_mid = reinterpret_cast<float*>(workspace.alloc_bytes(Tu * Iu * sizeof(float)).data);
+        sm12x::moe::launch_int_shared_expert(static_cast<const __nv_bfloat16*>(x.data), T,
+                                             spec.shared.ffn, sh_term.weights, validity, sh_mid,
+                                             nullptr, sh_out, pol.int_small_t_limit, aux.stream);
+        CUDA_CHECK(cudaEventRecord(aux.join_ev, aux.stream));
+        pre_shared_out = sh_out;
+
+        run_route_tokens_impl(x, spec.routing, weights.routing, routes,
+                              spec.routing.has_shared_gate ? &shared_coeff_t : nullptr, workspace,
+                              exec, opts, true);
+        CUDA_CHECK(cudaStreamWaitEvent(exec.stream(), aux.join_ev, 0));
+    } else {
+        run_route_tokens_impl(x, spec.routing, weights.routing, routes,
+                              spec.routing.has_shared_gate ? &shared_coeff_t : nullptr, workspace,
+                              exec, opts, true);
+    }
+
     dispatch_routed_moe_core(static_cast<const __nv_bfloat16*>(x.data), T, spec.routed,
                              weights.routed, static_cast<const std::int32_t*>(routes.ids.data),
                              static_cast<const float*>(routes.coefficients.data), subset,
-                             spec.shared, sh_term, epilogue, out, workspace, exec, opts);
+                             spec.shared, sh_term, epilogue, out, workspace, exec, opts, {},
+                             pre_shared_out);
 }
 
 } // namespace ninfer::ops

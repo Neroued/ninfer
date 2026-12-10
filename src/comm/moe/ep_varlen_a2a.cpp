@@ -153,6 +153,8 @@ public:
             overflow_event_ = CompletionEvent(*spec_.device_context);
             if (spec_.shared.kind != ops::SharedExpertKind::None) {
                 shared_stream_.emplace(*spec_.device_context);
+                shared_view_.emplace(spec_.device_context->borrowed_view(
+                    shared_stream_->stream(), StreamDomain::Compute));
                 shared_fork_ev_ = CompletionEvent(*spec_.device_context);
                 shared_join_ev_ = CompletionEvent(*spec_.device_context);
             }
@@ -250,10 +252,8 @@ public:
             MemorySpan sh_ws_span = arena.alloc_bytes(shared_ws_bytes_);
             WorkspaceArena sh_arena(sh_ws_span);
 
-            if (shared_stream_.has_value() && spec_.device_context != nullptr &&
-                spec_.shared_tp_group == nullptr) {
-                ExecutionView sh_view = spec_.device_context->borrowed_view(
-                    shared_stream_->stream(), StreamDomain::Compute);
+            if (shared_view_.has_value() && spec_.shared_tp_group == nullptr) {
+                const ExecutionView& sh_view = *shared_view_;
                 shared_fork_ev_.record(exec);
                 shared_fork_ev_.wait(sh_view);
                 ops::routed_moe(input.hidden, rspec, exp_view, routes,
@@ -544,6 +544,7 @@ private:
     mutable std::optional<DeviceContext> owned_dev_ctx_;
     mutable CompletionEvent overflow_event_;
     std::optional<DeviceStream> shared_stream_;
+    std::optional<ExecutionView> shared_view_;
     CompletionEvent shared_fork_ev_;
     CompletionEvent shared_join_ev_;
 #endif

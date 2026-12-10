@@ -71,6 +71,8 @@ struct RequestSpec {
     std::uint64_t namespace_id  = 0;
     std::vector<TokenId> prompt_tokens{};
     std::vector<context::MultimodalTag> mm_tags{};
+    std::vector<model::MultimodalSliceRef> multimodal_slices{};
+    model::MRopeDelta mrope{};
     std::uint32_t max_output_tokens = 128;
     model::SamplingConfig sampling{};
     std::uint64_t lora_id = 0;
@@ -149,6 +151,10 @@ struct EngineStats {
     std::uint64_t preemptions                 = 0;
     std::uint64_t hybrid_domain_steps         = 0;
     std::uint64_t zero_source_commands        = 0;
+    std::uint64_t computed_prefill_tokens     = 0;
+    std::uint64_t committed_decode_tokens     = 0;
+    std::uint64_t reused_prompt_tokens        = 0;
+    std::uint64_t decode_rounds               = 0;
     std::uint64_t weight_epoch                = 0;
     bool healthy                              = true;
 };

@@ -180,6 +180,7 @@ __global__ void causal_general_batched_kernel(CausalBatchedLaunchArgs args, int 
                 q_reg[c] = s_qrot[warp * 256 + c * 32 + lane];
                 o_reg[c] = 0.0F;
             }
+            __syncwarp();
         } else {
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
@@ -236,6 +237,7 @@ __global__ void causal_general_batched_kernel(CausalBatchedLaunchArgs args, int 
                 float tmp[8];
 #pragma unroll
                 for (int i = 0; i < 8; ++i) { tmp[i] = s_qrot[warp * 256 + lane * 8 + i]; }
+                __syncwarp();
                 hadamard_d256_warp_contiguous(tmp, lane);
                 if (gptr != nullptr) {
 #pragma unroll

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/core/pdl.cuh"
+
 #include "ninfer/core/device.h"
 #include "ops/shared/cuda/primitives/memory.cuh"
 #include "ops/shared/sm12x/primitives/pipeline.cuh"
@@ -207,6 +209,7 @@ nvfp4_a16_gemv_rt_kernel(const __nv_bfloat16* __restrict__ x,
         for (int c = 0; c < Schedule::kAccumulatorChains; ++c) { s += acc[r][c]; }
         totals[r] = common::warp_reduce_sum(s);
     }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if (lane == 0) {
 #pragma unroll
         for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
@@ -321,6 +324,7 @@ nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
             totals[r][t] = common::warp_reduce_sum(s);
         }
     }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if (lane == 0) {
 #pragma unroll
         for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {

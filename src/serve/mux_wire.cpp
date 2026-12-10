@@ -82,6 +82,13 @@ public:
         u32(static_cast<std::uint32_t>(c->choices.size()));
         for (const auto& ch : c->choices) str(ch);
     }
+    void media_refs(std::span<const protocol::MediaRef> v) {
+        u32(static_cast<std::uint32_t>(v.size()));
+        for (const auto& m : v) {
+            str(m.kind);
+            str(m.uri);
+        }
+    }
     std::vector<std::byte> take() { return std::move(buf_); }
 
 private:
@@ -150,6 +157,20 @@ public:
         std::vector<std::uint64_t> out;
         out.reserve(n);
         for (std::uint32_t i = 0; i < n; ++i) out.push_back(u64());
+        return out;
+    }
+    [[nodiscard]] bool has_more() const noexcept { return pos_ < data_.size(); }
+    std::vector<protocol::MediaRef> media_refs() {
+        const std::uint32_t n = u32();
+        require_array(n, 8);
+        std::vector<protocol::MediaRef> out;
+        out.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            protocol::MediaRef m;
+            m.kind = str();
+            m.uri  = str();
+            out.push_back(std::move(m));
+        }
         return out;
     }
     std::vector<context::MultimodalTag> mm_tags() {
@@ -227,6 +248,8 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     w.u64(m.lora_id);
     w.u64(m.decode_instance_id);
     w.u64(m.decode_epoch);
+    w.media_refs(m.media_refs);
+    w.str(m.rendered_prompt);
     return w.take();
 }
 
@@ -245,6 +268,10 @@ MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
     m.lora_id            = r.u64();
     m.decode_instance_id = r.u64();
     m.decode_epoch       = r.u64();
+    if (r.has_more()) {
+        m.media_refs      = r.media_refs();
+        m.rendered_prompt = r.str();
+    }
     return m;
 }
 
@@ -295,6 +322,8 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     w.u64(m.lora_id);
     w.u8(m.first_token.has_value() ? 1U : 0U);
     if (m.first_token.has_value()) w.i32(*m.first_token);
+    w.media_refs(m.media_refs);
+    w.str(m.rendered_prompt);
     return w.take();
 }
 
@@ -317,6 +346,10 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
     m.exported_node_ids   = r.u64_vec();
     m.lora_id             = r.u64();
     if (r.u8() != 0) m.first_token = r.i32();
+    if (r.has_more()) {
+        m.media_refs      = r.media_refs();
+        m.rendered_prompt = r.str();
+    }
     return m;
 }
 
@@ -407,6 +440,10 @@ std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     w.u32(m.locality.numa_node);
     w.u32(m.coupled_ep_domain_id);
     w.u32(m.block_tokens);
+    w.str(m.tokenizer_json);
+    w.str(m.tokenizer_config_json);
+    w.str(m.chat_template_jinja);
+    w.tokens(m.eos_token_ids);
     return w.take();
 }
 
@@ -425,6 +462,12 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
     m.locality.numa_node   = r.u32();
     m.coupled_ep_domain_id = r.u32();
     m.block_tokens         = r.u32();
+    if (r.has_more()) {
+        m.tokenizer_json        = r.str();
+        m.tokenizer_config_json = r.str();
+        m.chat_template_jinja   = r.str();
+        m.eos_token_ids         = r.tokens();
+    }
     return m;
 }
 

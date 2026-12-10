@@ -234,8 +234,13 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
                         static_cast<std::uint32_t>(key) >> args.paged.page_shift;
                     const std::uint32_t tip =
                         static_cast<std::uint32_t>(key) & args.paged.page_mask;
+                    const bool cp_ok = (args.paged.cp_size <= 1U) ||
+                                       ((lp % args.paged.cp_size) == args.paged.cp_rank);
+                    const std::uint32_t local_lp =
+                        (args.paged.cp_size > 1U) ? (lp / args.paged.cp_size) : lp;
                     const std::uint64_t poff =
-                        resolve_local_page_offset<false, PagedSwa>(args.paged, table_row, lp);
+                        cp_ok ? resolve_local_page_offset<false, PagedSwa>(args.paged, table_row, local_lp)
+                              : context::kInvalidByteOffset;
                     if (poff != context::kInvalidByteOffset) {
                         std::uint8_t* page_ptr = args.paged.arena_base + poff;
                         const std::int64_t in_off =
@@ -372,7 +377,9 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
         const std::uint32_t tip = static_cast<std::uint32_t>(k0) & args.paged.page_mask;
         if (lp != cached_lp) {
             cached_lp   = lp;
-            cached_poff = resolve_local_page_offset<false, PagedSwa>(args.paged, table_row, lp);
+            const std::uint32_t local_lp =
+                (args.paged.cp_size > 1U) ? (lp / args.paged.cp_size) : lp;
+            cached_poff = resolve_local_page_offset<false, PagedSwa>(args.paged, table_row, local_lp);
         }
         const std::uint8_t* page_ptr = args.paged.arena_base + cached_poff;
         const std::int8_t* kp =
@@ -422,8 +429,18 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
         common::cp_commit();
     };
 
-    if (key_blocks > 0) {
-        issue_kv_tile(split_lo);
+    auto next_owned_kb = [&](int start_kb) -> int {
+        if (args.paged.cp_size <= 1U) { return start_kb; }
+        for (int kb = start_kb; kb < key_blocks; ++kb) {
+            const std::uint32_t lp =
+                static_cast<std::uint32_t>(split_lo + kb * Bc) >> args.paged.page_shift;
+            if ((lp % args.paged.cp_size) == args.paged.cp_rank) { return kb; }
+        }
+        return key_blocks;
+    };
+    const int first_kb = next_owned_kb(0);
+    if (first_kb < key_blocks) {
+        issue_kv_tile(split_lo + first_kb * Bc);
         common::cp_wait<0>();
         __syncthreads();
     }
@@ -435,8 +452,9 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
     }
     OnlineSoftmaxRow state0, state1;
 
-    for (int kb = 0; kb < key_blocks; ++kb) {
-        const int k0 = split_lo + kb * Bc;
+    for (int kb = first_kb; kb < key_blocks;) {
+        const int next_kb = next_owned_kb(kb + 1);
+        const int k0      = split_lo + kb * Bc;
 
         if (warp < RowTiles) {
             if (warp < live_row_tiles) {
@@ -577,7 +595,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
         __syncthreads();
 
         // Issue NEXT K/V tile NOW (overlapping 100% with D-split PV MMA!)
-        if (kb + 1 < key_blocks) { issue_kv_tile(k0 + Bc); }
+        if (next_kb < key_blocks) { issue_kv_tile(split_lo + next_kb * Bc); }
 
         if (c_tile < live_row_tiles) {
         const float a0 = alpha_s[c_row_base + gid];
@@ -621,10 +639,11 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void int8_grouped_mma_kernel
         }
         }
 
-        if (kb + 1 < key_blocks) {
+        if (next_kb < key_blocks) {
             common::cp_wait<0>();
             __syncthreads();
         }
+        kb = next_kb;
     }
 
     // 5. Epilogue

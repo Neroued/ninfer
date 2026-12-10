@@ -1,0 +1,87 @@
+#pragma once
+
+#include "models/common/qwen/vision/config.h"
+#include "ninfer/media/decode.h"
+
+#include <cstdint>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::models::qwen::vision {
+
+enum class MediaModality : std::uint8_t {
+    Image = 1,
+    Video = 2,
+};
+
+struct VisionGrid {
+    std::int32_t temporal = 1;
+    std::int32_t height   = 0; // In patches (divisible by spatial_merge_size)
+    std::int32_t width    = 0; // In patches (divisible by spatial_merge_size)
+
+    [[nodiscard]] std::uint32_t patches_per_frame() const noexcept {
+        return static_cast<std::uint32_t>(height * width);
+    }
+    [[nodiscard]] std::uint32_t total_patches() const noexcept {
+        return static_cast<std::uint32_t>(temporal) * patches_per_frame();
+    }
+};
+
+struct PreparedVisionItem {
+    MediaModality modality = MediaModality::Image;
+    VisionGrid grid{};
+    std::uint32_t patch_count        = 0;
+    std::uint32_t feature_count      = 0; // total_patches / (merge * merge)
+    std::uint32_t features_per_patch = 0; // 3 * temporal_patch * patch * patch (1536)
+    std::vector<std::uint16_t> patches_bf16;
+};
+
+struct VisionEncoderBatch {
+    std::vector<std::uint16_t> patches_bf16;    // [patches, features_per_patch]
+    std::vector<std::int32_t> positions;        // Axis-major [patches, 2]: all y then all x
+    std::vector<std::int32_t> position_indices; // [4, patches] (4 corners per patch)
+    std::vector<float> position_weights;        // [4, patches]
+    std::vector<std::int32_t> cu_seqlens;       // [num_frames + 1]
+    std::uint32_t patches  = 0;
+    std::uint32_t features = 0;
+};
+
+struct MediaTokenRun {
+    std::uint32_t token_begin = 0;
+    std::uint32_t token_count = 0;
+    std::uint32_t item_index  = 0;
+    std::uint32_t frame_index = 0;
+};
+
+struct MropePositions {
+    // Axis-major [3, seq_len]: [temporal..., height..., width...].
+    std::vector<std::int32_t> positions;
+    std::int32_t rope_delta = 0;
+};
+
+// Decodes a data: URI (base64), file:// URI, or local filesystem path to raw bytes.
+[[nodiscard]] std::vector<std::uint8_t> decode_media_uri(std::string_view uri,
+                                                         std::size_t max_bytes = 256ULL << 20);
+
+[[nodiscard]] PreparedVisionItem
+preprocess_image_bytes(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
+                       const VisionPreprocessorOptions& opts = {},
+                       const media::decode::Policy& policy   = {});
+
+[[nodiscard]] PreparedVisionItem
+preprocess_video_bytes(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
+                       const VisionPreprocessorOptions& opts = {},
+                       const media::decode::Policy& policy   = {});
+
+// Builds one or more bounded VisionEncoderBatches whose feature counts each fit <= max_features_per_batch.
+[[nodiscard]] std::vector<VisionEncoderBatch>
+build_encoder_batches(std::span<const PreparedVisionItem> items, const VisionConfig& cfg,
+                      std::uint32_t max_features_per_batch = 16384);
+
+// Computes exact Qwen3.5 3D M-RoPE positions [3, seq_len] and rope_delta.
+[[nodiscard]] MropePositions
+compute_mrope_positions(std::uint32_t seq_len, std::span<const PreparedVisionItem> items,
+                        std::span<const MediaTokenRun> runs, const VisionConfig& cfg);
+
+} // namespace ninfer::models::qwen::vision

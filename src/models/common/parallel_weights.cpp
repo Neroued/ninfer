@@ -24,7 +24,8 @@ void ParallelWeightLoader::load(const artifact::Reader& reader,
                                 std::span<const model::WeightParamSpec> params,
                                 MemoryKind target_memory, std::int32_t device_id,
                                 const ExecutionView* upload_exec, artifact::HostAccess host_access,
-                                const artifact::MaterializeOptions& options) {
+                                const artifact::MaterializeOptions& options,
+                                const artifact::CompositeBindingMap* composite_bindings) {
     entries_.clear();
     physical_groups_.clear();
     expert_index_buffers_.clear();
@@ -32,8 +33,13 @@ void ParallelWeightLoader::load(const artifact::Reader& reader,
 
     rank_plan_ = model::plan_rank_weights(params, topology, rank_id);
 
+    std::unordered_map<std::string, artifact::Shape> logical_shapes;
+    logical_shapes.reserve(params.size());
+    for (const auto& p : params) { logical_shapes.emplace(p.name, p.global_shape); }
+
     const auto tensor_plan = artifact::build_rank_tensor_requests(
-        reader, rank_plan_, target_memory, device_id, host_access);
+        reader, rank_plan_, target_memory, device_id, host_access, composite_bindings,
+        &logical_shapes);
     omitted_count_ = tensor_plan.omitted_count;
 
     auto mat_plan = artifact::plan_materialization(reader, tensor_plan.requests);
@@ -53,6 +59,14 @@ void ParallelWeightLoader::load(const artifact::Reader& reader,
         if (!binding.parts.empty()) {
             const auto& obj = dir.object(binding.parts[0].object);
             param_to_obj.emplace(bname, std::visit([](const auto& o) { return o.id; }, obj));
+        }
+    }
+    if (composite_bindings != nullptr) {
+        for (const auto& [bname, binding] : *composite_bindings) {
+            if (!binding.parts.empty()) {
+                const auto& obj = dir.object(binding.parts[0].object);
+                param_to_obj[bname] = std::visit([](const auto& o) { return o.id; }, obj);
+            }
         }
     }
 
@@ -120,7 +134,7 @@ Weight ParallelWeightLoader::bind_weight(std::string_view name, float input_scal
     const auto& p = parent(name);
     WeightView view{};
     view.shape = p.geometry.shape;
-    view.parts.push_back(WeightRegion{&p, 0U, geometry_total_rows(p.geometry)});
+    view.parts.push_back(WeightRegion{&p, 0U, p.geometry.elements});
     return native_weight(view, input_scale);
 }
 
@@ -132,15 +146,30 @@ Weight ParallelWeightLoader::bind_weight_row_slice(std::string_view name, std::u
         throw std::out_of_range("ParallelWeightLoader::bind_weight_row_slice out of bounds: " +
                                 std::string(name));
     }
+    const std::uint64_t cols =
+        p.geometry.shape.size() >= 2U ? p.geometry.shape.back() : std::uint64_t{1};
     WeightView view{};
     view.shape = p.geometry.shape;
     if (!view.shape.empty()) { view.shape[0] = rows; }
-    view.parts.push_back(WeightRegion{&p, row_begin, row_begin + rows});
+    view.parts.push_back(WeightRegion{&p, row_begin * cols, (row_begin + rows) * cols});
     return native_weight(view, input_scale);
 }
 
 Tensor ParallelWeightLoader::bind_tensor(std::string_view name) const {
-    return as_dense(bind_weight(name));
+    const auto& p = parent(name);
+    WeightView view{};
+    view.shape = p.geometry.shape;
+    view.parts.push_back(WeightRegion{&p, 0U, p.geometry.elements});
+    const auto& sh = p.geometry.shape;
+    auto i32       = [](std::uint64_t v) { return static_cast<std::int32_t>(v); };
+    if (sh.size() == 1U) { return weight_tensor(view, {i32(sh[0])}); }
+    if (sh.size() == 2U) { return weight_tensor(view, {i32(sh[1]), i32(sh[0])}); }
+    if (sh.size() == 3U) { return weight_tensor(view, {i32(sh[2]), i32(sh[1]), i32(sh[0])}); }
+    if (sh.size() == 4U) {
+        return weight_tensor(view, {i32(sh[3]), i32(sh[2]), i32(sh[1]), i32(sh[0])});
+    }
+    throw std::invalid_argument("ParallelWeightLoader::bind_tensor: unsupported rank for " +
+                                std::string(name));
 }
 
 ExpertBankDeviceView ParallelWeightLoader::bind_expert_bank(std::string_view gate_up_name,
@@ -151,12 +180,21 @@ ExpertBankDeviceView ParallelWeightLoader::bind_expert_bank(std::string_view gat
     const auto& gu_p      = parent(gate_up_name);
     const auto& dn_p      = parent(down_name);
 
-    const std::uint32_t local_count =
-        static_cast<std::uint32_t>(gu_p.geometry.shape.empty() ? 0U : gu_p.geometry.shape[0]);
+    const auto& gu_lshape = gu_assign.local_shape;
+    const auto& dn_lshape = dn_assign.local_shape;
+    const std::uint32_t local_count = static_cast<std::uint32_t>(
+        gu_lshape.size() >= 3 ? gu_lshape[0]
+                              : (gu_p.geometry.shape.empty() ? 0U : gu_p.geometry.shape[0]));
     const std::uint64_t gu_rows =
-        gu_p.geometry.shape.size() >= 2 ? gu_p.geometry.shape[1] : geometry_total_rows(gu_p.geometry);
+        gu_lshape.size() >= 3
+            ? gu_lshape[1]
+            : (gu_p.geometry.shape.size() >= 2 ? gu_p.geometry.shape[1]
+                                               : geometry_total_rows(gu_p.geometry));
     const std::uint64_t dn_rows =
-        dn_p.geometry.shape.size() >= 2 ? dn_p.geometry.shape[1] : geometry_total_rows(dn_p.geometry);
+        dn_lshape.size() >= 3
+            ? dn_lshape[1]
+            : (dn_p.geometry.shape.size() >= 2 ? dn_p.geometry.shape[1]
+                                               : geometry_total_rows(dn_p.geometry));
 
     const auto gu_layout =
         describe_weight_bank(gu_p.geometry, WeightBankRegion{0U, local_count, gu_rows, gu_rows});
@@ -209,6 +247,16 @@ ParallelWeightLoader::physical_group_members(std::string_view name) const {
     auto it = physical_groups_.find(e.physical_object_id);
     if (it == physical_groups_.end()) { return {std::string(name)}; }
     return it->second;
+}
+
+
+MappedHostView ParallelWeightLoader::host_transfer_view(std::string_view param_name) const {
+    const auto& e = lookup(param_name);
+    if (!e.storage_id.has_value()) {
+        throw std::logic_error("ParallelWeightLoader: parameter is omitted on this rank: " +
+                               std::string(param_name));
+    }
+    return materialized_.host_transfer_view(*e.storage_id);
 }
 
 } // namespace ninfer::models::common

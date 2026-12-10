@@ -124,6 +124,7 @@ FixedAuxPoolPlan plan_fixed_aux_pool(const FixedAuxPoolSpec& spec) {
     FixedAuxPoolPlan plan;
     plan.max_active_seqs   = spec.max_active_seqs;
     plan.max_logical_pages = spec.max_logical_pages;
+    plan.cp_size           = std::max(1U, spec.cp_size);
 
     LayoutBuilder dev_builder;
     LayoutBuilder host_builder;
@@ -133,11 +134,13 @@ FixedAuxPoolPlan plan_fixed_aux_pool(const FixedAuxPoolSpec& spec) {
     const std::size_t num_tracks = spec.schema.paged_tracks.size();
     plan.device_page_tables.resize(num_tracks);
     plan.host_page_tables.resize(num_tracks);
+    plan.track_swa_blocks.resize(num_tracks, 0U);
 
     const std::size_t entries_per_table =
         checked_mul(spec.max_active_seqs, spec.max_logical_pages, "page table entries");
     for (std::size_t i = 0; i < num_tracks; ++i) {
         const auto& track = spec.schema.paged_tracks[i];
+        plan.track_swa_blocks[i] = track.spec.sliding_window_blocks;
         if (track.spec.residency == context::TrackResidency::DeviceResident) {
             const std::size_t bytes =
                 checked_mul(entries_per_table, sizeof(context::PageOffset256), "device page table");

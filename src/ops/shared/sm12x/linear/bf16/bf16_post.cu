@@ -12,6 +12,33 @@ namespace {
 // Standalone Post-Projection SwiGLU & Candidates Reduction Kernels
 // (Used when direct fused epilogue is unavailable or for non-aligned half_n)
 // ============================================================================
+__global__ void swiglu_from_gate_up_bf16_vec8_kernel(const __nv_bfloat16* __restrict__ gate_up,
+                                                            __nv_bfloat16* __restrict__ out,
+                                                            std::int32_t half_n, std::int32_t tokens,
+                                                            float clamp_limit) {
+    const std::int32_t vec_n = half_n >> 3;
+    const std::int32_t vi    = static_cast<std::int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int32_t t     = static_cast<std::int32_t>(blockIdx.y);
+    if (vi >= vec_n || t >= tokens) { return; }
+    const std::int64_t g_off = (static_cast<std::int64_t>(t) * (2 * half_n) + (vi << 3)) >> 3;
+    const std::int64_t u_off = g_off + vec_n;
+    const std::int64_t o_off = static_cast<std::int64_t>(t) * vec_n + vi;
+    const uint4 gv           = reinterpret_cast<const uint4*>(gate_up)[g_off];
+    const uint4 uv           = reinterpret_cast<const uint4*>(gate_up)[u_off];
+    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
+    const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
+    uint4 ov;
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 gf = __bfloat1622float2(g2[i]);
+        const float2 uf = __bfloat1622float2(u2[i]);
+        o2[i] = __floats2bfloat162_rn(swiglu_scalar(gf.x, uf.x, clamp_limit),
+                                      swiglu_scalar(gf.y, uf.y, clamp_limit));
+    }
+    reinterpret_cast<uint4*>(out)[o_off] = ov;
+}
+
 __global__ void swiglu_from_gate_up_bf16_kernel(const __nv_bfloat16* __restrict__ gate_up,
                                                        __nv_bfloat16* __restrict__ out,
                                                        std::int32_t half_n, std::int32_t tokens,
@@ -221,6 +248,14 @@ namespace ninfer::ops::sm12x::bf16 {
 void launch_bf16_swiglu_post(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
                              std::int32_t half_n, std::int32_t tokens, float clamp_limit,
                              cudaStream_t stream) {
+    if ((half_n & 7) == 0 && tokens > 0 && tokens <= 65535) {
+        const std::int32_t vec_n = half_n >> 3;
+        const dim3 grid(static_cast<unsigned>((vec_n + 255) / 256), static_cast<unsigned>(tokens));
+        swiglu_from_gate_up_bf16_vec8_kernel<<<grid, 256, 0, stream>>>(gate_up, out, half_n, tokens,
+                                                                       clamp_limit);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const std::int64_t total = static_cast<std::int64_t>(half_n) * tokens;
     const unsigned blocks =
         static_cast<unsigned>(std::min<std::int64_t>((total + 255) / 256, 65535));
@@ -239,22 +274,24 @@ void launch_bf16_candidates_post(const __nv_bfloat16* logits, std::int64_t* out_
         spec.row_to_global_ids ? static_cast<const std::int32_t*>(spec.row_to_global_ids->data)
                                : nullptr;
     const unsigned grid = static_cast<unsigned>(tokens);
-    if (spec.kind == CandidateKind::Top1 || spec.kind == CandidateKind::Top1WithLse) {
+    if (spec.kind == CandidateKind::Top1WithLse ||
+        (spec.kind == CandidateKind::Top1 && !(stage1_partials && rows > 4096))) {
         candidates_top1_lse_from_bf16_kernel<<<grid, 512, 0, stream>>>(
             logits, out_keys, rows, tokens, spec.token_begin, domain, id_map,
             spec.kind == CandidateKind::Top1WithLse);
     } else if (stage1_partials && rows > 4096) {
+        const std::int32_t eff_k  = (spec.kind == CandidateKind::Top1) ? 1 : spec.k;
         const std::int32_t chunks = (rows + 2047) / 2048;
         common::for_each_token_slice(tokens, 1, [&](int offset, int count) {
             const auto token_offset = static_cast<std::int64_t>(offset);
             const dim3 g1(static_cast<unsigned>(chunks), static_cast<unsigned>(count));
             candidates_topk_stage1_bf16_kernel<<<g1, 256, 0, stream>>>(
-                logits + token_offset * rows, stage1_partials + token_offset * chunks * spec.k,
-                rows, count, spec.k, chunks, spec.token_begin, domain, id_map);
+                logits + token_offset * rows, stage1_partials + token_offset * chunks * eff_k,
+                rows, count, eff_k, chunks, spec.token_begin, domain, id_map);
             CUDA_CHECK(cudaGetLastError());
         });
         candidates_topk_stage2_merge_kernel<<<grid, 512, 0, stream>>>(
-            stage1_partials, out_keys, chunks * spec.k, tokens, spec.k);
+            stage1_partials, out_keys, chunks * eff_k, tokens, eff_k);
     } else {
         candidates_topk_from_bf16_kernel<<<grid, 512, 0, stream>>>(
             logits, out_keys, rows, tokens, spec.k, spec.token_begin, domain, id_map);

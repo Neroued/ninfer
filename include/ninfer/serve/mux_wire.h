@@ -2,6 +2,7 @@
 
 #include "ninfer/context/store.h"
 #include "ninfer/hash.h"
+#include "ninfer/protocol/types.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/router/replica_router.h"
 #include "ninfer/text/constraint.h"
@@ -30,6 +31,8 @@ struct MuxPrefillRequest {
     std::uint64_t lora_id            = 0;
     std::uint64_t decode_instance_id = 0;
     std::uint64_t decode_epoch       = 1;
+    std::vector<protocol::MediaRef> media_refs{};
+    std::string rendered_prompt;
 };
 
 struct MuxPrefillManifest {
@@ -60,6 +63,8 @@ struct MuxDecodeRequest {
     std::vector<std::uint64_t> exported_node_ids{};
     std::uint64_t lora_id = 0;
     std::optional<TokenId> first_token{};
+    std::vector<protocol::MediaRef> media_refs{};
+    std::string rendered_prompt;
 };
 
 struct MuxTokenChunk {
@@ -97,6 +102,10 @@ struct MuxHello {
     Locality locality{};
     std::uint32_t coupled_ep_domain_id = 0;
     std::uint32_t block_tokens         = 16;
+    std::string tokenizer_json;
+    std::string tokenizer_config_json;
+    std::string chat_template_jinja;
+    std::vector<TokenId> eos_token_ids{};
 };
 
 struct MuxTelemetryDelta {

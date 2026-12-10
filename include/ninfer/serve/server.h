@@ -7,6 +7,7 @@
 #include "ninfer/protocol/types.h"
 
 #include <chrono>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -26,6 +27,17 @@ struct ServingConfig {
     std::uint32_t telemetry_interval_ms   = 200;
     net::HttpServerConfig http{};
     engine::EngineConfig engine{};
+    // Optional pure-CPU tokenizer/template metadata announced to ninfer-router in MuxHello.
+    struct FrontendBootstrap {
+        std::string tokenizer_json;
+        std::string tokenizer_config_json;
+        std::string chat_template_jinja;
+        std::vector<TokenId> eos_token_ids{};
+    } frontend_bootstrap{};
+    // Optional pure-CPU multimodal preprocessor hook (populated by GPU serving binary; null in router).
+    std::function<void(const protocol::CanonicalRequest&, frontend::PreparedPrompt&,
+                       engine::RequestSpec&)>
+        multimodal_hook{};
 };
 
 // Complete single-binary inference server (ninfer-serve):

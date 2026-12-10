@@ -108,4 +108,23 @@ void device_lookahead_publish_and_advance(
     std::int64_t* state_src_offsets, std::int64_t* state_dst_offsets, std::int32_t* egress_ids,
     std::uint32_t* egress_steps, std::uint32_t batch_rows, const ExecutionView& exec);
 
+
+// Graph-safe Overlap=1 input resolution:
+//   out_tokens[b] = use_gpu_prev[b] ? last_tokens_by_row[table_rows[b]] : host_tokens[b]
+void resolve_prev_tokens(const Tensor& host_tokens, const Tensor& last_tokens_by_row,
+                         const Tensor& table_rows, const Tensor& use_gpu_prev, Tensor& out_tokens,
+                         const ExecutionView& exec);
+
+// Graph-safe step token commit (Decode W=1 or SpeculativeVerify W>=2):
+//   For each live row b (live_rows[b] != 0):
+//     cnt = licensed_counts.data ? licensed_counts[b] : 1
+//     last_tokens_by_row[table_rows[b]] = licensed_tokens[cnt - 1, b]
+//     optional commit_col_out[b]   = cnt - 1 (inactive => -1)
+//     optional accept_count_out[b] = max(0, cnt - 1) (inactive => 0)
+//     optional token_counts[tok, table_rows[b]] += 1 for j in [0, cnt)
+void commit_row_tokens(const Tensor& licensed_tokens, const Tensor& licensed_counts,
+                       const Tensor& table_rows, const Tensor& live_rows,
+                       Tensor& last_tokens_by_row, Tensor token_counts, Tensor commit_col_out,
+                       Tensor accept_count_out, const ExecutionView& exec);
+
 } // namespace ninfer::ops

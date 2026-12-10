@@ -45,7 +45,8 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
     const __nv_bfloat16* __restrict__ aw, const __nv_bfloat16* __restrict__ bw,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
     __nv_bfloat16* __restrict__ h_out, float* __restrict__ g_out, float* __restrict__ beta_out,
-    std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens, float eps) {
+    std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens, float eps,
+    const __nv_bfloat16* __restrict__ res = nullptr, __nv_bfloat16* __restrict__ res_out = nullptr) {
     constexpr int kWarps = Threads / 32;
     const int tid        = static_cast<int>(threadIdx.x);
     const int lane       = tid & 31;
@@ -71,7 +72,19 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
 #pragma unroll
             for (int t = 0; t < Tile; ++t) {
                 if (first + t >= tokens) { continue; }
-                const uint4 xv     = common::load_vec<uint4>(x + static_cast<std::int64_t>(first + t) * D64 + base);
+                const std::int64_t off = static_cast<std::int64_t>(first + t) * D64 + base;
+                uint4 xv               = common::load_vec<uint4>(x + off);
+                if (res != nullptr) {
+                    const uint4 rv     = common::load_vec<uint4>(res + off);
+                    unsigned* xw       = reinterpret_cast<unsigned*>(&xv);
+                    const unsigned* rp = reinterpret_cast<const unsigned*>(&rv);
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const float2 xf = common::bf16x2_bits_to_float2(xw[p]);
+                        const float2 rf = common::bf16x2_bits_to_float2(rp[p]);
+                        xw[p]           = common::pack_bf16x2(xf.x + rf.x, xf.y + rf.y);
+                    }
+                }
                 const unsigned* xp = reinterpret_cast<const unsigned*>(&xv);
 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
@@ -99,7 +112,11 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
 #pragma unroll
             for (int t = 0; t < Tile; ++t) {
                 if (first + t >= tokens) { continue; }
-                const float v = __bfloat162float(x[static_cast<std::int64_t>(first + t) * D64 + k]);
+                const std::int64_t idx = static_cast<std::int64_t>(first + t) * D64 + k;
+                float v                = __bfloat162float(x[idx]);
+                if (res != nullptr) {
+                    v = __bfloat162float(__float2bfloat16_rn(v + __bfloat162float(res[idx])));
+                }
                 const float z = v * s;
                 aa[t] = fmaf(a, z, aa[t]);
                 bb[t] = fmaf(b, z, bb[t]);
@@ -142,12 +159,16 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
     __syncthreads();
 
     // Disjoint pair-aligned slices across all `heads` CTAs avoid a separate RMSNorm launch!
+    // Caller guarantees `res_out` does not alias `x` or `res` here, so writing both `h_out` and
+    // `res_out` in disjoint 1/H slices is 100% race-free.
     if ((hidden_dim & 1) == 0) {
         const int total_pairs    = hidden_dim >> 1;
         const int pairs_per_head = (total_pairs + heads - 1) / heads;
         const int p_begin        = head * pairs_per_head;
         const int p_end          = min(total_pairs, p_begin + pairs_per_head);
         const auto* x2           = reinterpret_cast<const __nv_bfloat162*>(x);
+        const auto* r2           = reinterpret_cast<const __nv_bfloat162*>(res);
+        auto* ro2                = reinterpret_cast<__nv_bfloat162*>(res_out);
         const auto* nw2          = reinterpret_cast<const __nv_bfloat162*>(nw);
         auto* h2                 = reinterpret_cast<__nv_bfloat162*>(h_out);
         for (int pair = p_begin + tid; pair < p_end; pair += Threads) {
@@ -159,7 +180,13 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
                 if (first + t < tokens) {
                     const std::int64_t i =
                         static_cast<std::int64_t>(first + t) * total_pairs + pair;
-                    const float2 v = __bfloat1622float2(x2[i]);
+                    float2 v = __bfloat1622float2(x2[i]);
+                    if (r2 != nullptr) {
+                        const float2 rf        = __bfloat1622float2(r2[i]);
+                        const __nv_bfloat162 s = __floats2bfloat162_rn(v.x + rf.x, v.y + rf.y);
+                        if (ro2 != nullptr) { ro2[i] = s; }
+                        v = __bfloat1622float2(s);
+                    }
                     const float iv = inverse[t];
                     h2[i]          = __floats2bfloat162_rn(v.x * iv * s0, v.y * iv * s1);
                 }
@@ -176,7 +203,14 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_simt_kernel(
             for (int t = 0; t < Tile; ++t) {
                 if (first + t < tokens) {
                     const std::int64_t i = static_cast<std::int64_t>(first + t) * D64 + k;
-                    h_out[i]             = __float2bfloat16_rn(__bfloat162float(x[i]) * inverse[t] * s);
+                    float xv             = __bfloat162float(x[i]);
+                    if (res != nullptr) {
+                        const __nv_bfloat16 sum =
+                            __float2bfloat16_rn(xv + __bfloat162float(res[i]));
+                        if (res_out != nullptr) { res_out[i] = sum; }
+                        xv = __bfloat162float(sum);
+                    }
+                    h_out[i] = __float2bfloat16_rn(xv * inverse[t] * s);
                 }
             }
         }
@@ -275,7 +309,8 @@ template <bool UnitOffset, bool ZeroCtrl>
 __global__ __launch_bounds__(256, 4) void gdn_rmsnorm_large_m_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ nw,
     __nv_bfloat16* __restrict__ h_out, float* __restrict__ g_out, float* __restrict__ beta_out,
-    std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens, float eps) {
+    std::int32_t heads, std::int32_t hidden_dim, std::int32_t tokens, float eps,
+    const __nv_bfloat16* residual = nullptr, __nv_bfloat16* residual_out = nullptr) {
     constexpr int kThreads = 256;
     constexpr int kWarps   = kThreads / 32;
     const int tid          = static_cast<int>(threadIdx.x);
@@ -294,6 +329,8 @@ __global__ __launch_bounds__(256, 4) void gdn_rmsnorm_large_m_kernel(
 
     const std::int64_t D64 = static_cast<std::int64_t>(hidden_dim);
     const auto* x_row      = x + static_cast<std::int64_t>(tok) * D64;
+    const auto* res_row    = residual ? (residual + static_cast<std::int64_t>(tok) * D64) : nullptr;
+    auto* res_out_row      = residual_out ? (residual_out + static_cast<std::int64_t>(tok) * D64) : nullptr;
     auto* h_row            = h_out + static_cast<std::int64_t>(tok) * D64;
 
     __shared__ float sm_red[kWarps];
@@ -312,6 +349,18 @@ __global__ __launch_bounds__(256, 4) void gdn_rmsnorm_large_m_kernel(
                 asm volatile("ld.global.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                              : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                              : "l"(x_row + base));
+                if (res_row != nullptr) {
+                    const uint4 rv    = common::load_vec<uint4>(res_row + base);
+                    unsigned* vp      = reinterpret_cast<unsigned*>(&v);
+                    const unsigned* rp = reinterpret_cast<const unsigned*>(&rv);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float2 xf = common::bf16x2_bits_to_float2(vp[k]);
+                        const float2 rf = common::bf16x2_bits_to_float2(rp[k]);
+                        vp[k]           = common::pack_bf16x2(xf.x + rf.x, xf.y + rf.y);
+                    }
+                    if (res_out_row != nullptr) { common::store_vec(res_out_row + base, v); }
+                }
                 xc[c]             = v;
                 const unsigned* p = reinterpret_cast<const unsigned*>(&xc[c]);
 #pragma unroll
@@ -356,8 +405,13 @@ __global__ __launch_bounds__(256, 4) void gdn_rmsnorm_large_m_kernel(
     } else {
         float sum_sq = 0.0F;
         for (int i = tid; i < hidden_dim; i += kThreads) {
-            const float v = __bfloat162float(x_row[i]);
-            sum_sq        = fmaf(v, v, sum_sq);
+            float v = __bfloat162float(x_row[i]);
+            if (res_row != nullptr) {
+                const __nv_bfloat16 sb = __float2bfloat16_rn(v + __bfloat162float(res_row[i]));
+                if (res_out_row != nullptr) { res_out_row[i] = sb; }
+                v = __bfloat162float(sb);
+            }
+            sum_sq = fmaf(v, v, sum_sq);
         }
         sum_sq = common::warp_reduce_sum(sum_sq);
         if (lane == 0) { sm_red[warp] = sum_sq; }
@@ -370,7 +424,12 @@ __global__ __launch_bounds__(256, 4) void gdn_rmsnorm_large_m_kernel(
         __syncthreads();
         const float inv = sm_inv;
         for (int i = tid; i < hidden_dim; i += kThreads) {
-            const float xv = __bfloat162float(x_row[i]);
+            float xv = __bfloat162float(x_row[i]);
+            if (res_row != nullptr) {
+                xv = (res_out_row != nullptr)
+                         ? __bfloat162float(res_out_row[i])
+                         : __bfloat162float(__float2bfloat16_rn(xv + __bfloat162float(res_row[i])));
+            }
             const float wv = __bfloat162float(nw[i]);
             const float g  = UnitOffset ? (1.0F + wv) : wv;
             h_row[i]       = __float2bfloat16(xv * inv * g);
@@ -956,16 +1015,22 @@ void launch_gdn_control(const void* a, const void* b, const float* a_log, const 
 void launch_gdn_control_proj(const void* x, const void* norm_weight, const void* a_weight,
                              const void* b_weight, const float* a_log, const float* dt_bias,
                              void* normalized_out, float* g_out, float* beta_out,
-                             const common::ValidatedGdnControlProj& v, const TargetPolicy& policy,
-                             cudaStream_t stream) {
+                             const common::ValidatedGdnControlProj& v_in, const TargetPolicy& policy,
+                             cudaStream_t stream, const void* residual, void* residual_out) {
+    auto v           = v_in;
     const auto* x_p  = static_cast<const __nv_bfloat16*>(x);
     const auto* nw_p = static_cast<const __nv_bfloat16*>(norm_weight);
     const auto* aw_p = static_cast<const __nv_bfloat16*>(a_weight);
     const auto* bw_p = static_cast<const __nv_bfloat16*>(b_weight);
     auto* no_p       = static_cast<__nv_bfloat16*>(normalized_out);
 
+    const auto* res_p = static_cast<const __nv_bfloat16*>(residual);
+    auto* res_out_p   = static_cast<__nv_bfloat16*>(residual_out);
+    const bool simt_res_ok =
+        (res_p == nullptr) || (res_out_p == nullptr) || (res_out_p != x_p && res_out_p != res_p);
+
     // 1A. Single-launch Fused SIMT Norm + Control for small/medium M (M <= 32)
-    if (v.with_norm && v.tokens <= 32) {
+    if (v.with_norm && v.tokens <= 32 && simt_res_ok) {
         const auto run_simt = [&]<bool UnitOffset>() {
             const auto go = [&]<int Tile, int Threads>() {
                 const dim3 grid(static_cast<unsigned>(v.value_heads),
@@ -973,7 +1038,7 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
                 gdn_norm_control_simt_kernel<UnitOffset, Tile, Threads>
                     <<<grid, Threads, 0, stream>>>(x_p, nw_p, aw_p, bw_p, a_log, dt_bias, no_p,
                                                    g_out, beta_out, v.value_heads, v.hidden_dim,
-                                                   v.tokens, v.epsilon);
+                                                   v.tokens, v.epsilon, res_p, res_out_p);
             };
             const bool wide_k = (v.hidden_dim >= 4096);
             if (v.tokens <= 2) {
@@ -992,6 +1057,28 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
         else run_simt.template operator()<false>();
         CUDA_CHECK(cudaGetLastError());
         return;
+    }
+
+    // For M <= 8 (or odd-K M <= 32) with in-place residual_out (aliasing x/residual),
+    // run 1-CTA/token norm first so 1B Split-AB GEMV consumes `no_p` with zero alias races.
+    if (v.with_norm && !simt_res_ok &&
+        (v.tokens <= 8 || (v.tokens <= 32 && (v.hidden_dim & 63) != 0))) {
+        if (v.unit_offset) {
+            gdn_rmsnorm_large_m_kernel<true, false>
+                <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
+                    x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
+                    v.epsilon, res_p, res_out_p);
+        } else {
+            gdn_rmsnorm_large_m_kernel<false, false>
+                <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
+                    x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
+                    v.epsilon, res_p, res_out_p);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        x_p         = no_p;
+        v.with_norm = false;
+        res_p       = nullptr;
+        res_out_p   = nullptr;
     }
 
     // 1B. Single-launch Split-AB Tiled GEMV for !with_norm && small M (M <= 8, or odd-K M <= 32)
@@ -1021,12 +1108,12 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
                 gdn_rmsnorm_large_m_kernel<true, false>
                     <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
                         x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                        v.epsilon);
+                        v.epsilon, res_p, res_out_p);
             } else {
                 gdn_rmsnorm_large_m_kernel<false, false>
                     <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
                         x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                        v.epsilon);
+                        v.epsilon, res_p, res_out_p);
             }
             CUDA_CHECK(cudaGetLastError());
             proj_in = no_p;
@@ -1099,24 +1186,24 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
                     gdn_rmsnorm_large_m_kernel<true, true>
                         <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
                             x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                            v.epsilon);
+                            v.epsilon, res_p, res_out_p);
                 } else {
                     gdn_rmsnorm_large_m_kernel<true, false>
                         <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
                             x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                            v.epsilon);
+                            v.epsilon, res_p, res_out_p);
                 }
             } else {
                 if (is_split) {
                     gdn_rmsnorm_large_m_kernel<false, true>
                         <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
                             x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                            v.epsilon);
+                            v.epsilon, res_p, res_out_p);
                 } else {
                     gdn_rmsnorm_large_m_kernel<false, false>
                         <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
                             x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                            v.epsilon);
+                            v.epsilon, res_p, res_out_p);
                 }
             }
             CUDA_CHECK(cudaGetLastError());
@@ -1189,12 +1276,12 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
             gdn_rmsnorm_large_m_kernel<true, false>
                 <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
                     x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                    v.epsilon);
+                    v.epsilon, res_p, res_out_p);
         } else {
             gdn_rmsnorm_large_m_kernel<false, false>
                 <<<dim3(static_cast<unsigned>(v.tokens)), 256, 0, stream>>>(
                     x_p, nw_p, no_p, g_out, beta_out, v.value_heads, v.hidden_dim, v.tokens,
-                    v.epsilon);
+                    v.epsilon, res_p, res_out_p);
         }
         CUDA_CHECK(cudaGetLastError());
         proj_in = no_p;

@@ -181,7 +181,9 @@ void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     // All SM12x Tier-1 causal kernels and merge kernels natively support output_gate & lse_out.
     // Only softcap, sinks, HostDirect, or CP striping require the Tier-2 general kernel.
     const bool tier1_math = (opts.logit_softcap == 0.0F && opts.sinks == nullptr);
-    const bool use_tier1  = tier1_math && !val.kv.host_direct && val.kv.cp_size <= 1U &&
+    const bool use_tier1  = tier1_math && !val.kv.host_direct &&
+                           (val.kv.cp_size <= 1U || val.kv.codec == common::KvCodecKind::Int8G64 ||
+                            val.kv.codec == common::KvCodecKind::Fp8G128) &&
                            val.kv.block_tokens >= 64U &&
                            sm12x_attn::sm12x_has_tier1_causal_mma(geometry, val.kv.codec);
     const auto plan = common::plan_causal_batched(

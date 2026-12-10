@@ -496,6 +496,77 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
             max_cp_err = std::max(max_cp_err, std::fabs(comb_out[i] - full_ref_out[i]));
         }
         CHECK(max_cp_err < 1e-2);
+
+        // 2b. Tier-1 INT8 & FP8 Context Parallelism (cp_size = 2) with ContextStore kInvalidRaw unowned slots!
+        for (int codec_i = 0; codec_i < 2; ++codec_i) {
+            const AttentionHeadGeometry gc{256, 8, 2};
+            const auto fmtc = (codec_i == 0) ? make_kv_format_int8_g64() : make_kv_format_fp8_g128();
+            const std::int32_t Lc = 320, Wc = 128; // 7 pages of 64 tokens -> tests multi-page CP striping!
+            std::vector<std::uint16_t> hqc(static_cast<std::size_t>(Wc) * gc.query_heads * gc.head_dim);
+            std::vector<std::uint16_t> hkc(static_cast<std::size_t>(Lc + Wc) * gc.kv_heads * gc.head_dim);
+            std::vector<std::uint16_t> hvc(static_cast<std::size_t>(Lc + Wc) * gc.kv_heads * gc.head_dim);
+            for (std::size_t i = 0; i < hqc.size(); ++i) hqc[i] = float_to_bf16_bits_rn(uniform_f32(i, 901 + codec_i * 7, -0.4F, 0.4F));
+            for (std::size_t i = 0; i < hkc.size(); ++i) {
+                hkc[i] = float_to_bf16_bits_rn(uniform_f32(i, 902 + codec_i * 7, -0.4F, 0.4F));
+                hvc[i] = float_to_bf16_bits_rn(uniform_f32(i, 903 + codec_i * 7, -0.4F, 0.4F));
+            }
+            std::vector<std::int32_t> qposc(Wc), all_posc(Lc + Wc);
+            for (int i = 0; i < Wc; ++i) qposc[i] = Lc + i;
+            for (int i = 0; i < Lc + Wc; ++i) all_posc[i] = i;
+            auto dqc = upload_bf16(dev, {gc.head_dim, gc.query_heads, Wc}, hqc);
+            auto dkc = upload_bf16(dev, {gc.head_dim, gc.kv_heads, Lc + Wc}, hkc);
+            auto dvc = upload_bf16(dev, {gc.head_dim, gc.kv_heads, Lc + Wc}, hvc);
+            auto dtblc = upload_i32(dev, {1}, {0});
+            auto dcu_all = upload_i32(dev, {2}, {0, Lc + Wc});
+            auto dpos_all = upload_i32(dev, {Lc + Wc}, all_posc);
+            auto dcu_q = upload_i32(dev, {2}, {0, Wc});
+            auto dpos_q = upload_i32(dev, {Wc}, qposc);
+            RaggedBatchView rb_all{dcu_all.tensor, dtblc.tensor, dpos_all.tensor, 1, Lc + Wc, Lc + Wc};
+            RaggedBatchView rb_q{dcu_q.tensor, dtblc.tensor, dpos_q.tensor, 1, Wc, Wc};
+            const std::size_t wsc = causal_paged_attention_ragged_workspace_capacity_bytes(
+                gc, fmtc, Wc, Wc, 1, 1, dev.multiprocessor_count());
+            DeviceBuffer wsb(dev.device_id(), std::max<std::size_t>(wsc, 4096));
+            WorkspaceArena wsa(wsb.span());
+
+            auto kv_ref = make_paged_kv(dev, gc, fmtc, 1, 12, 0, 0, 1U);
+            kv_cache_append(dkc.tensor, dvc.tensor, kv_ref.track, 0, rb_all, exec, {false, false, true});
+            DeviceBuffer ref_ob(dev.device_id(), hqc.size() * 2);
+            Tensor ref_ot(ref_ob.span(), DType::BF16, {gc.head_dim, gc.query_heads, Wc});
+            { auto sc = wsa.scope(); causal_paged_attention(dqc.tensor, Tensor{}, Tensor{}, rb_q, gc, kv_ref.track, 0, wsa, ref_ot, exec, {}); }
+            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            std::vector<std::uint16_t> href(hqc.size());
+            d2h_sync(href.data(), ref_ot.data, href.size() * 2);
+
+            std::vector<std::vector<double>> ro(2), rl(2);
+            for (std::uint32_t r = 0; r < 2U; ++r) {
+                // Compact CP page table: 7 logical pages / cp_size=2 -> 4 local pages (max_pages=6 < 7!)
+                auto kv_r = make_paged_kv(dev, gc, fmtc, 1, 6, 0, r, 2U);
+                kv_cache_append(dkc.tensor, dvc.tensor, kv_r.track, 0, rb_all, exec, {false, false, true});
+                DeviceBuffer ob(dev.device_id(), hqc.size() * 2);
+                DeviceBuffer lb(dev.device_id(), static_cast<std::size_t>(Wc) * gc.query_heads * sizeof(float));
+                Tensor ot(ob.span(), DType::BF16, {gc.head_dim, gc.query_heads, Wc});
+                Tensor lt(lb.span(), DType::FP32, {gc.query_heads, Wc});
+                AttentionMathOptions ao{};
+                ao.lse_out = &lt;
+                { auto sc = wsa.scope(); causal_paged_attention(dqc.tensor, Tensor{}, Tensor{}, rb_q, gc, kv_r.track, 0, wsa, ot, exec, ao); }
+                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                std::vector<std::uint16_t> ho(hqc.size());
+                std::vector<float> hl(static_cast<std::size_t>(Wc) * gc.query_heads);
+                d2h_sync(ho.data(), ot.data, ho.size() * 2);
+                d2h_sync(hl.data(), lt.data, hl.size() * sizeof(float));
+                ro[r].resize(ho.size());
+                rl[r].resize(hl.size());
+                for (std::size_t i = 0; i < ho.size(); ++i) ro[r][i] = bf16_bits_to_float(ho[i]);
+                for (std::size_t i = 0; i < hl.size(); ++i) rl[r][i] = hl[i];
+            }
+            std::vector<double> comb_o, comb_l;
+            reference_combine_cp_ranks_f64(ro, rl, gc.head_dim, Wc * gc.query_heads, comb_o, &comb_l);
+            double max_e = 0.0;
+            for (std::size_t i = 0; i < href.size(); ++i) {
+                max_e = std::max(max_e, std::fabs(comb_o[i] - static_cast<double>(bf16_bits_to_float(href[i]))));
+            }
+            CHECK(max_e < 1e-2);
+        }
     }
 
     // 3. Ragged Mixed Batch (W = {1, 8, 96, 160} simultaneously with mixed histories!)

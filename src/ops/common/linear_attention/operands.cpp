@@ -908,7 +908,8 @@ validate_gdn_control_proj(const Tensor& x, const Tensor* norm_weight, float epsi
                           const Tensor& a_weight, const Tensor& b_weight, const Tensor& a_log,
                           const Tensor& dt_bias, const Tensor* normalized_out,
                           const GdnControlOutputs& out, bool unit_offset, std::int32_t exec_device,
-                          const char* op_name) {
+                          const char* op_name, const Tensor* residual,
+                          const Tensor* residual_out) {
     check_contiguous_dtype(x, DType::BF16, "x", exec_device, op_name, false);
     check_contiguous_dtype(a_weight, DType::BF16, "a_weight", exec_device, op_name, false);
     check_contiguous_dtype(b_weight, DType::BF16, "b_weight", exec_device, op_name, false);
@@ -959,13 +960,42 @@ validate_gdn_control_proj(const Tensor& x, const Tensor* norm_weight, float epsi
                              &out.beta},
                             op_name);
     }
+    const bool has_residual = residual != nullptr || residual_out != nullptr;
+    if (has_residual) {
+        if (!with_norm) {
+            throw std::invalid_argument(std::string(op_name) +
+                                        ": residual fusion requires norm_weight/normalized_out");
+        }
+        if (residual == nullptr) {
+            throw std::invalid_argument(std::string(op_name) +
+                                        ": residual_out requires residual");
+        }
+        check_contiguous_dtype(*residual, DType::BF16, "residual", exec_device, op_name, false);
+        check_shape_eq(*residual, {k, tokens, 1, 1}, "residual", op_name);
+        check_aligned(*residual, (k % 8 == 0) ? 16U : 2U, "residual", op_name);
+        check_disjoint_list(*normalized_out, "normalized_out", {residual, residual_out}, op_name);
+        if (residual_out != nullptr) {
+            check_contiguous_dtype(*residual_out, DType::BF16, "residual_out", exec_device,
+                                   op_name, false);
+            check_shape_eq(*residual_out, {k, tokens, 1, 1}, "residual_out", op_name);
+            check_aligned(*residual_out, (k % 8 == 0) ? 16U : 2U, "residual_out", op_name);
+            check_disjoint_list(*residual_out, "residual_out",
+                                {norm_weight, &a_weight, &b_weight, &a_log, &dt_bias, &out.g,
+                                 &out.beta, normalized_out},
+                                op_name);
+        }
+    }
     check_disjoint(out.g, out.beta, "out.g/beta", op_name);
-    check_disjoint_list(out.g, "out.g", {&x, norm_weight, &a_weight, &b_weight, &a_log, &dt_bias},
+    check_disjoint_list(out.g, "out.g",
+                        {&x, norm_weight, &a_weight, &b_weight, &a_log, &dt_bias, residual,
+                         residual_out},
                         op_name);
     check_disjoint_list(out.beta, "out.beta",
-                        {&x, norm_weight, &a_weight, &b_weight, &a_log, &dt_bias}, op_name);
+                        {&x, norm_weight, &a_weight, &b_weight, &a_log, &dt_bias, residual,
+                         residual_out},
+                        op_name);
 
-    return {heads, k, tokens, with_norm, unit_offset, epsilon};
+    return {heads, k, tokens, with_norm, unit_offset, has_residual, epsilon};
 }
 
 } // namespace ninfer::ops::common

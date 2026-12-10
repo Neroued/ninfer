@@ -1,6 +1,7 @@
 #include "models/common/stage_program.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace ninfer::models::common {
@@ -71,7 +72,8 @@ void StageProgramRuntime::recv_from_prev_stage(std::uint64_t microbatch_id, Tens
     if (is_first_stage()) { return; }
     const std::uint32_t slot =
         static_cast<std::uint32_t>(microbatch_id % pp_.prev_link->num_slots());
-    pp_.prev_link->receive_direct(slot, hidden_dst.memory_span(), pipeline_exec, compute_exec);
+    const std::array<MemorySpan, 1> fields{hidden_dst.memory_span()};
+    pp_.prev_link->receive_packed(slot, fields, pipeline_exec, compute_exec);
 }
 
 void StageProgramRuntime::send_to_next_stage(std::uint64_t microbatch_id, const Tensor& hidden_src,
@@ -80,7 +82,8 @@ void StageProgramRuntime::send_to_next_stage(std::uint64_t microbatch_id, const 
     if (is_last_stage()) { return; }
     const std::uint32_t slot =
         static_cast<std::uint32_t>(microbatch_id % pp_.next_link->num_slots());
-    pp_.next_link->send_direct(slot, hidden_src.const_memory_span(), compute_exec, pipeline_exec);
+    const std::array<ConstMemorySpan, 1> fields{hidden_src.const_memory_span()};
+    pp_.next_link->send_packed(slot, fields, compute_exec, pipeline_exec);
 }
 
 void StageProgramRuntime::recv_from_prev_stage_multi(std::uint64_t microbatch_id,

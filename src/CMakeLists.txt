@@ -1,5 +1,6 @@
 add_subdirectory(core)
 add_subdirectory(text)
+add_subdirectory(media)
 add_subdirectory(context)
 add_subdirectory(model_contract)
 add_subdirectory(artifact)

@@ -9,6 +9,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -28,9 +32,17 @@ struct RankTensorPlan {
 
 // Compiles a complete RankWeightPlan into deduplicable TensorRequests ready for plan_materialization().
 // Omitted parameters are skipped cleanly with zero disk reads and zero backing allocation.
+// Concatenates sibling bindings in order, coalescing adjacent ranges on the same physical object.
+[[nodiscard]] Binding concat_bindings(const Reader& reader,
+                                      std::span<const std::string_view> names);
+
+using CompositeBindingMap = std::unordered_map<std::string, Binding>;
+
 [[nodiscard]] RankTensorPlan
 build_rank_tensor_requests(const Reader& reader, const model::RankWeightPlan& rank_plan,
                            MemoryKind target_memory_kind, std::int32_t device_id = -1,
-                           HostAccess host_access = HostAccess::CpuOnly);
+                           HostAccess host_access = HostAccess::CpuOnly,
+                           const CompositeBindingMap* composite_bindings = nullptr,
+                           const std::unordered_map<std::string, Shape>* logical_shapes = nullptr);
 
 } // namespace ninfer::artifact

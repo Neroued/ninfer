@@ -143,7 +143,15 @@ std::optional<EncodedTensor> compile_rank_assignment(const Reader& reader,
         } else {
             throw ArtifactError(parameter.name + ": unsupported slice_axis for tensor rank");
         }
-        return slice_tensor(reader, assignment.local_shape, slices);
+        // Physical quantized expert bank storage in v3 artifacts may be 2D [E*M, K];
+        // match the source object rank when constructing the sliced EncodedTensor while
+        // preserving 3D logical assignment.local_shape for ExpertBankDeviceView binding.
+        Shape slice_shape = assignment.local_shape;
+        if (!slices.empty() && slice_shape.size() == 3U &&
+            reader.geometry(slices[0].object).shape.size() == 2U) {
+            slice_shape = {slice_shape[0] * slice_shape[1], slice_shape[2]};
+        }
+        return slice_tensor(reader, slice_shape, slices);
     }
 
     if (assignment.ownership == model::WeightOwnership::Expert) {
@@ -193,16 +201,50 @@ std::optional<EncodedTensor> compile_rank_assignment(const Reader& reader,
                 }
             }
         }
-        return slice_tensor(reader, assignment.local_shape, slices);
+        Shape slice_shape = assignment.local_shape;
+        if (!slices.empty() && slice_shape.size() == 3U &&
+            reader.geometry(slices[0].object).shape.size() == 2U) {
+            slice_shape = {slice_shape[0] * slice_shape[1], slice_shape[2]};
+        }
+        return slice_tensor(reader, slice_shape, slices);
     }
 
     throw ArtifactError(parameter.name + ": unknown WeightOwnership");
 }
 
-RankTensorPlan build_rank_tensor_requests(const Reader& reader,
-                                          const model::RankWeightPlan& rank_plan,
-                                          MemoryKind target_memory_kind, std::int32_t device_id,
-                                          HostAccess host_access) {
+Binding concat_bindings(const Reader& reader, std::span<const std::string_view> names) {
+    if (names.empty()) { throw ArtifactError("concat_bindings: empty binding list"); }
+    Binding merged{};
+    for (std::string_view name : names) {
+        const auto it = reader.directory().bindings.find(name);
+        if (it == reader.directory().bindings.end()) {
+            throw ArtifactError("concat_bindings: missing binding " + std::string(name));
+        }
+        for (const Part& p : it->second.parts) {
+            if (!merged.parts.empty() && merged.parts.back().object == p.object &&
+                merged.parts.back().end == p.begin) {
+                merged.parts.back().end = p.end;
+            } else {
+                merged.parts.push_back(p);
+            }
+            merged.elements += (p.end - p.begin);
+        }
+    }
+    if (merged.parts.size() == 1U) {
+        const auto& g          = reader.geometry(merged.parts[0].object);
+        const auto total_elems = weight_element_count(g.shape);
+        if (merged.parts[0].begin == 0U && merged.parts[0].end == total_elems) {
+            merged.whole_object = true;
+        }
+    }
+    return merged;
+}
+
+RankTensorPlan build_rank_tensor_requests(
+    const Reader& reader, const model::RankWeightPlan& rank_plan, MemoryKind target_memory_kind,
+    std::int32_t device_id, HostAccess host_access,
+    const CompositeBindingMap* composite_bindings,
+    const std::unordered_map<std::string, Shape>* logical_shapes) {
     RankTensorPlan out;
     out.assignment_request_index.resize(rank_plan.assignments.size());
     for (std::size_t i = 0; i < rank_plan.assignments.size(); ++i) {
@@ -211,19 +253,36 @@ RankTensorPlan build_rank_tensor_requests(const Reader& reader,
             ++out.omitted_count;
             continue;
         }
-        const auto found = reader.directory().bindings.find(assignment.name);
-        if (found == reader.directory().bindings.end()) {
-            throw ArtifactError("missing binding for planned parameter " + assignment.name);
+        const Binding* binding_ptr = nullptr;
+        if (composite_bindings != nullptr) {
+            if (auto cit = composite_bindings->find(assignment.name);
+                cit != composite_bindings->end()) {
+                binding_ptr = &cit->second;
+            }
         }
-        const auto& binding = found->second;
+        if (binding_ptr == nullptr) {
+            const auto found = reader.directory().bindings.find(assignment.name);
+            if (found == reader.directory().bindings.end()) {
+                throw ArtifactError("missing binding for planned parameter " + assignment.name);
+            }
+            binding_ptr = &found->second;
+        }
+        const auto& binding = *binding_ptr;
         Shape global_shape;
-        if (binding.whole_object) {
-            global_shape = reader.directory().tensor(binding.parts.at(0).object).shape;
-        } else {
-            // Reconstruct global shape from first part columns and total binding elements.
-            const auto& first_g = reader.geometry(binding.parts.at(0).object);
-            const auto cols     = first_g.shape.empty() ? std::uint64_t{1} : first_g.shape.back();
-            global_shape        = {binding.elements / cols, cols};
+        if (logical_shapes != nullptr) {
+            if (auto sit = logical_shapes->find(assignment.name);
+                sit != logical_shapes->end() && !sit->second.empty()) {
+                global_shape = sit->second;
+            }
+        }
+        if (global_shape.empty()) {
+            if (binding.whole_object) {
+                global_shape = reader.directory().tensor(binding.parts.at(0).object).shape;
+            } else {
+                const auto& first_g = reader.geometry(binding.parts.at(0).object);
+                const auto cols = first_g.shape.empty() ? std::uint64_t{1} : first_g.shape.back();
+                global_shape    = {binding.elements / cols, cols};
+            }
         }
         ParameterReference param{assignment.name, std::move(global_shape), binding};
         auto encoded = compile_rank_assignment(reader, param, assignment);

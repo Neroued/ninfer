@@ -23,6 +23,7 @@ struct CoupledVocabConfig {
     std::int32_t shard_rows       = 0; // Local LM head output rows (V_local)
     std::uint32_t vtp_rank        = 0;
     std::uint32_t vtp_size        = 1;
+    std::uint32_t vtp_replicas    = 1; // > 1 when VTP spans multiple DP replicas
     std::int32_t hidden_size      = 0;
     std::int32_t max_batch        = 1;
     std::int32_t max_width        = 1;
@@ -71,7 +72,8 @@ public:
                            Tensor& licensed_tokens, Tensor& licensed_counts,
                            WorkspaceArena& workspace, const ExecutionView& exec,
                            const Tensor* candidate_ids_sparse = nullptr,
-                           const Tensor* proposal_q_sparse    = nullptr) const;
+                           const Tensor* proposal_q_sparse    = nullptr,
+                           bool use_fast_greedy_path          = false) const;
 
     [[nodiscard]] const CoupledVocabConfig& config() const noexcept { return cfg_; }
 

@@ -67,5 +67,6 @@ if(NINFER_GPU_BACKEND STREQUAL "CUDA")
 endif()
 
 find_package(JPEG REQUIRED)
+find_package(PNG REQUIRED)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
   libavformat libavcodec libavutil libswscale)

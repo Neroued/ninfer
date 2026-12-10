@@ -5,7 +5,7 @@ if(NINFER_HAS_GPU)
 endif()
 
 add_executable(test_media_decode media/test_media_decode.cpp)
-target_link_libraries(test_media_decode PRIVATE ninfer_media JPEG::JPEG ninfer::doctest)
+target_link_libraries(test_media_decode PRIVATE ninfer_media JPEG::JPEG PNG::PNG ninfer::doctest)
 ninfer_apply_warnings(test_media_decode)
 add_test(NAME test_media_decode COMMAND test_media_decode)
 

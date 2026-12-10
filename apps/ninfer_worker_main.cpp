@@ -103,6 +103,20 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
     };
 
         auto instance = ninfer::runtime::load_model_instance(opts);
+        if (opts.enable_warmup) {
+            const auto wrep =
+                instance->warmup(ninfer::model::ModelWarmupOptions{.enabled = true});
+            ninfer::log::info("ninfer-worker",
+                              "rank " + std::to_string(opts.rank) + " warmup completed in " +
+                                  std::to_string(static_cast<std::int64_t>(wrep.total_ms)) +
+                                  " ms (prefill=" +
+                                  std::to_string(static_cast<std::int64_t>(wrep.prefill_ms)) +
+                                  " ms, graphs=" + std::to_string(wrep.graphs_captured) + "/" +
+                                  std::to_string(static_cast<std::int64_t>(wrep.decode_graph_ms)) +
+                                  " ms, vision=" +
+                                  std::to_string(static_cast<std::int64_t>(wrep.vision_ms)) +
+                                  " ms)");
+        }
         ninfer::log::info("ninfer-worker",
                           "rank " + std::to_string(opts.rank) + " loaded " +
                               instance->descriptor().architecture + " and entering control loop");

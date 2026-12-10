@@ -56,7 +56,10 @@ struct ModelLoadOptions {
     bool use_indexed_proposal          = true;
     bool enable_vision                 = true;
     std::size_t media_cache_bytes      = std::size_t{512} << 20;
+    // 0 = physical auto-sizing (shared LLM workspace + paged output window); >0 = explicit cap.
+    std::size_t vision_memory_budget_bytes = 0;
     bool enable_graph                  = true;
+    bool enable_warmup                 = true;
     bool enable_prefix_cache           = true;
     bool enable_decode_overlap         = true;
     std::size_t expert_cache_bytes     = 0;
@@ -89,6 +92,7 @@ struct ModelRuntimeDescriptor {
     RankId rank                         = 0;
     std::size_t weight_arena_bytes      = 0;
     std::size_t workspace_arena_bytes   = 0;
+    std::size_t vision_output_bytes     = 0;
     std::size_t zone3_device_bytes      = 0;
     std::size_t zone3_host_bytes        = 0;
     bool shared_physical_memory         = false;
@@ -102,6 +106,22 @@ struct ModelRuntimeDescriptor {
     bool enable_prefix_cache            = true;
     bool enable_decode_overlap          = false;
     ModelTextResources text_resources;
+};
+
+struct ModelWarmupOptions {
+    bool enabled       = true;
+    bool prefill       = true;
+    bool decode_graphs = true;
+    bool vision        = true;
+    bool speculative   = true;
+};
+
+struct ModelWarmupReport {
+    double total_ms               = 0.0;
+    double prefill_ms             = 0.0;
+    double decode_graph_ms        = 0.0;
+    double vision_ms              = 0.0;
+    std::uint32_t graphs_captured = 0;
 };
 
 // Pure-L2 model instance abstraction hiding model-specific implementation from L4/L5/apps.
@@ -118,6 +138,13 @@ public:
     }
     [[nodiscard]] virtual ArenaBacking* device_arena() noexcept { return nullptr; }
     [[nodiscard]] virtual ArenaBacking* host_arena() noexcept { return nullptr; }
+
+    // Model-agnostic startup warmup (Prefill + Decode/Spec Graphs + Vision) with zero state residue.
+    // Must be called in lockstep across all ranks after load_model_instance() and before serving.
+    [[nodiscard]] virtual ModelWarmupReport warmup(const ModelWarmupOptions& opts = {}) {
+        (void)opts;
+        return {};
+    }
 
     [[nodiscard]] virtual std::uint64_t graph_body_hits() const noexcept { return 0; }
     [[nodiscard]] virtual std::uint64_t graph_body_misses() const noexcept { return 0; }

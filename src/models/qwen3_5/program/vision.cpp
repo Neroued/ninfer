@@ -1,30 +1,46 @@
 #include "qwen3_5/program/internal.h"
 
-#include "ninfer/core/transfer.h"
 #include "common/qwen/vision/media_cache.h"
+#include "ninfer/core/transfer.h"
+#include "ninfer/error.h"
+#include "ninfer/hash.h"
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace ninfer::models::qwen3_5 {
 
-std::uint64_t VisionItemStore::insert(VisionEncodedCacheEntry entry) {
+namespace {
+
+Hash128 resolve_slice_vision_key(const model::MultimodalSliceRef& sl) noexcept {
+    if (sl.cache_key.lo != 0U || sl.cache_key.hi != 0U) { return sl.cache_key; }
+    return Hash128{sl.media_handle, static_cast<std::uint64_t>(sl.temporal_index)};
+}
+
+} // namespace
+
+std::uint64_t VisionItemStore::insert(VisionHostEntry entry) {
     std::lock_guard lk(mu_);
     const std::uint64_t h = next_handle_++;
     entries_.emplace(h, std::move(entry));
     return h;
 }
 
-VisionEncodedCacheEntry* VisionItemStore::find(std::uint64_t handle) {
+VisionHostEntry* VisionItemStore::find(std::uint64_t handle) {
     std::lock_guard lk(mu_);
     auto it = entries_.find(handle);
     return it == entries_.end() ? nullptr : &it->second;
 }
 
 void VisionItemStore::associate_sequence(context::SequenceId seq_id, std::uint64_t handle) {
+    if (handle == 0U) { return; }
     std::lock_guard lk(mu_);
-    seq_handles_[seq_id].push_back(handle);
+    auto& vec = seq_handles_[seq_id];
+    if (std::find(vec.begin(), vec.end(), handle) == vec.end()) {
+        vec.push_back(handle);
+    }
 }
 
 void VisionItemStore::release_sequence(context::SequenceId seq_id) {
@@ -48,10 +64,10 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     if (any_mrope && N > 0) {
         h_pos_3d.resize(static_cast<std::size_t>(N) * 3U, 0);
         for (std::int32_t s = 0; s < S; ++s) {
-            const auto& w       = cmd.work[active_indices[static_cast<std::size_t>(s)]];
+            const auto& w         = cmd.work[active_indices[static_cast<std::size_t>(s)]];
             const std::int32_t b0 = h_cu[static_cast<std::size_t>(s)];
             const std::int32_t n  = h_cu[static_cast<std::size_t>(s + 1)] - b0;
-            const VisionEncodedCacheEntry* mrope_src = nullptr;
+            const VisionHostEntry* mrope_src = nullptr;
             if (!w.multimodal_slices.empty()) {
                 for (const auto& sl : w.multimodal_slices) {
                     if (auto* ent = st.vision_store.find(sl.media_handle);
@@ -80,19 +96,29 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
         }
     }
 
-    // Encode any Vision slices intersecting this Prefill chunk (Stage 0 only).
-    // Under TP/PCP > 1, st.config.rank 0 encodes and broadcasts vis_feats_t to peer Stage-0 ranks!
+    // Encode any Vision slices intersecting this Prefill chunk into Stage-0 VisionOutputPool.
+    // Under TP/PCP > 1, Stage-0 producer (tp.rank==0 && pcp.rank==0) encodes/gathers and broadcasts vis_feats_t.
     Tensor vis_feats_t{};
-    Tensor vis_cols_t{};
     std::vector<std::int32_t> h_vis_cols;
     if (!adp_zero_local && st.weights.owns_embedding && st.model_cfg.vision.has_value()) {
-        const bool is_vis_producer = (rid.tp.rank == 0U && rid.pcp.rank == 0U);
-        struct VisCopy {
-            const DeviceBuffer* src = nullptr;
-            std::uint32_t src_col   = 0;
-            std::uint32_t count     = 0;
+        const bool is_vis_producer =
+            (rid.tp.rank == 0U && rid.pcp.rank == 0U && st.vision_encoder != nullptr &&
+             st.vision_output_pool.has_value());
+        struct VisGatherCopy {
+            std::vector<std::uint32_t> blocks;
+            std::uint32_t src_col = 0;
+            std::uint32_t count   = 0;
         };
-        std::vector<VisCopy> vcopies;
+        struct VisEncodeMiss {
+            qwen::vision::VisionEncoderBatch batch;
+            std::vector<std::uint32_t> blocks;
+            std::uint32_t feature_count = 0;
+            std::size_t staging_bytes   = 0;
+        };
+        std::vector<VisGatherCopy> vcopies;
+        std::vector<VisEncodeMiss> misses;
+        std::size_t total_staging_bytes = 0U;
+
         for (std::int32_t s = 0; s < S; ++s) {
             const auto& w             = cmd.work[active_indices[static_cast<std::size_t>(s)]];
             const std::int32_t b0     = h_cu[static_cast<std::size_t>(s)];
@@ -108,52 +134,98 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                 for (std::uint32_t k = 0; k < cnt; ++k) {
                     h_vis_cols.push_back(b0 + static_cast<std::int32_t>((ov_beg - c_beg) + k));
                 }
-                if (is_vis_producer && st.vision_encoder != nullptr) {
-                    auto* ent = st.vision_store.find(sl.media_handle);
-                    if (ent == nullptr) { continue; }
+                if (is_vis_producer) {
                     st.vision_store.associate_sequence(w.seq_id, sl.media_handle);
-                    if (!ent->encoded) {
-                        auto batches = qwen::vision::build_encoder_batches(
-                            std::span<const qwen::vision::PreparedVisionItem>(ent->item.get(), 1),
-                            *st.model_cfg.vision);
-                        ent->gpu_features = DeviceBuffer(
-                            st.config.device_id,
-                            static_cast<std::size_t>(H) * ent->item->feature_count * 2U);
-                        std::size_t feat_off = 0;
-                        for (const auto& vb : batches) {
-                            auto vsc = ws.scope();
-                            Tensor dst_t(
-                                ent->gpu_features.span().subspan(
-                                    feat_off * static_cast<std::size_t>(H) * 2U,
-                                    static_cast<std::size_t>(vb.features) * H * 2U),
-                                DType::BF16, {H, static_cast<std::int32_t>(vb.features)});
-                            st.vision_encoder->encode(vb, dst_t, ws, exec);
-                            feat_off += vb.features;
+                    const Hash128 key = resolve_slice_vision_key(sl);
+                    auto acq          = st.vision_output_pool->acquire_or_lookup(key, sl.token_count);
+                    if (!acq.cache_hit) {
+                        auto* ent = st.vision_store.find(sl.media_handle);
+                        if (ent == nullptr || ent->item == nullptr) {
+                            throw std::runtime_error(
+                                "Qwen35 vision cache miss without resident host VisionHostEntry");
                         }
-                        ent->encoded = true;
+                        auto vb = qwen::vision::build_unit_encoder_batch(
+                            *ent->item, sl.temporal_index, *st.model_cfg.vision);
+                        const std::size_t req_stage =
+                            align_up(st.vision_encoder->staging_bytes(vb.patches, 1U), 256U);
+                        total_staging_bytes += req_stage;
+                        misses.push_back(VisEncodeMiss{
+                            .batch         = std::move(vb),
+                            .blocks        = acq.blocks,
+                            .feature_count = sl.token_count,
+                            .staging_bytes = req_stage,
+                        });
                     }
-                    vcopies.push_back({&ent->gpu_features, ov_beg - sl.token_position, cnt});
+                    vcopies.push_back(VisGatherCopy{
+                        .blocks  = std::move(acq.blocks),
+                        .src_col = ov_beg - sl.token_position,
+                        .count   = cnt,
+                    });
                 }
             }
         }
+
+        // 1. Encode all cache misses inside a temporary ws scope using disjoint per-unit pinned staging
+        //    (zero host-device sync, zero DMA aliasing), then scatter async D2D into paged pool blocks.
+        if (is_vis_producer && !misses.empty()) {
+            auto& slot_stage = st.slot_vision_staging_pinned[cmd.flight_slot];
+            if (slot_stage.size() < total_staging_bytes) {
+                slot_stage = PinnedHostBuffer(total_staging_bytes);
+            }
+            const std::size_t feat_bytes = static_cast<std::size_t>(H) * 2U;
+            const std::uint32_t blk_f    = st.vision_output_pool->block_features();
+            std::size_t stage_off        = 0U;
+            auto enc_scope               = ws.scope();
+            for (const auto& m : misses) {
+                auto unit_scope = ws.scope();
+                Tensor unit_out =
+                    ws.alloc_tensor(DType::BF16, {H, static_cast<std::int32_t>(m.feature_count)});
+                MemorySpan stage_sp = slot_stage.span().subspan(stage_off, m.staging_bytes);
+                stage_off += m.staging_bytes;
+                st.vision_encoder->encode(m.batch, unit_out, ws, stage_sp, exec);
+
+                std::uint32_t rem   = m.feature_count;
+                std::uint32_t src_f = 0U;
+                for (std::uint32_t bi = 0U; bi < m.blocks.size() && rem > 0U; ++bi) {
+                    const std::uint32_t take = std::min(rem, blk_f);
+                    const std::size_t bytes  = static_cast<std::size_t>(take) * feat_bytes;
+                    copy_bytes_async(
+                        st.vision_output_pool->block_span(m.blocks[bi]).subspan(0U, bytes),
+                        unit_out.const_memory_span().subspan(
+                            static_cast<std::size_t>(src_f) * feat_bytes, bytes),
+                        exec);
+                    src_f += take;
+                    rem -= take;
+                }
+            }
+        }
+
+        // 2. Gather overlapping features from paged VisionOutputPool blocks into vis_feats_t (async D2D).
         if (!h_vis_cols.empty()) {
             const std::int32_t vf_n = static_cast<std::int32_t>(h_vis_cols.size());
-            vis_feats_t = ws.alloc_tensor(DType::BF16, {H, vf_n});
-            vis_cols_t  = ws.alloc_tensor(DType::I32, {vf_n});
+            vis_feats_t             = ws.alloc_tensor(DType::BF16, {H, vf_n});
             if (is_vis_producer) {
-                std::size_t dst_col = 0;
+                const std::size_t feat_bytes = static_cast<std::size_t>(H) * 2U;
+                const std::uint32_t blk_f    = st.vision_output_pool->block_features();
+                std::uint32_t dst_col        = 0U;
                 for (const auto& vc : vcopies) {
-                    const std::size_t bytes =
-                        static_cast<std::size_t>(vc.count) * static_cast<std::size_t>(H) * 2U;
-                    copy_bytes_async(
-                        vis_feats_t.memory_span().subspan(
-                            dst_col * static_cast<std::size_t>(H) * 2U, bytes),
-                        vc.src->span().subspan(
-                            static_cast<std::size_t>(vc.src_col) * static_cast<std::size_t>(H) *
-                                2U,
-                            bytes),
-                        exec);
-                    dst_col += vc.count;
+                    std::uint32_t cur_src = vc.src_col;
+                    std::uint32_t rem     = vc.count;
+                    while (rem > 0U) {
+                        const std::uint32_t bi     = cur_src / blk_f;
+                        const std::uint32_t in_blk = cur_src % blk_f;
+                        const std::uint32_t take   = std::min(rem, blk_f - in_blk);
+                        const std::size_t bytes    = static_cast<std::size_t>(take) * feat_bytes;
+                        copy_bytes_async(
+                            vis_feats_t.memory_span().subspan(
+                                static_cast<std::size_t>(dst_col) * feat_bytes, bytes),
+                            st.vision_output_pool->const_block_span(vc.blocks[bi])
+                                .subspan(static_cast<std::size_t>(in_blk) * feat_bytes, bytes),
+                            exec);
+                        cur_src += take;
+                        dst_col += take;
+                        rem -= take;
+                    }
                 }
             }
             if (st.comm_bindings.tp_group != nullptr && !use_adp) {
@@ -162,18 +234,13 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
             if (st.comm_bindings.pcp_group != nullptr) {
                 group_broadcast(st.comm_bindings.pcp_group, vis_feats_t, 0U, exec);
             }
-            copy_bytes(vis_cols_t.memory_span(),
-                       ConstMemorySpan(reinterpret_cast<const std::byte*>(h_vis_cols.data()),
-                                       h_vis_cols.size() * sizeof(std::int32_t),
-                                       MemoryKind::Cpu),
-                       exec);
         }
     }
 
     VisionPrefillArtifacts out{};
     out.h_pos_3d    = std::move(h_pos_3d);
     out.vis_feats_t = vis_feats_t;
-    out.vis_cols_t  = vis_cols_t;
+    out.h_vis_cols  = std::move(h_vis_cols);
     return out;
 }
 
@@ -185,7 +252,8 @@ public:
                                  const Qwen35ContextLayout& ctx_layout,
                                  std::shared_ptr<const text::Tokenizer> tok,
                                  VisionItemStore& vision_store,
-                                 std::size_t media_cache_bytes)
+                                 std::size_t media_cache_bytes,
+                                 std::uint32_t max_vision_unit_tokens)
         : model_cfg_(model_cfg),
           ctx_layout_(ctx_layout),
           tok_(std::move(tok)),
@@ -194,7 +262,8 @@ public:
           options_hash_(model_cfg.vision.has_value()
                             ? qwen::vision::hash_vision_options(*model_cfg.vision,
                                                                 model_cfg.vision_preprocessor)
-                            : Hash128{}) {
+                            : Hash128{}),
+          max_unit_tokens_(max_vision_unit_tokens) {
         auto resolve_tok = [&](std::string_view str, TokenId fallback) -> TokenId {
             const auto ids = tok_->encode(str);
             return ids.size() == 1U ? ids[0] : fallback;
@@ -208,6 +277,7 @@ public:
         if (!model_cfg_.vision.has_value() || input.media.empty()) { return result; }
         const auto& vcfg  = *model_cfg_.vision;
         const auto& vopts = model_cfg_.vision_preprocessor;
+        const std::uint32_t m2 = vcfg.spatial_merge_size * vcfg.spatial_merge_size;
 
         // 1. Fetch or build preprocessed BF16 patches via bounded LRU + Singleflight cache.
         std::vector<std::shared_ptr<const qwen::vision::PreparedVisionItem>> items;
@@ -223,6 +293,17 @@ public:
                 }
                 return qwen::vision::preprocess_image_bytes(raw_bytes, vcfg, vopts);
             });
+            const std::uint32_t frame_features = item->grid.patches_per_frame() / m2;
+            if (max_unit_tokens_ > 0U && frame_features > max_unit_tokens_) {
+                throw RequestError(
+                    RequestErrorKind::MediaBudgetExceeded,
+                    "MediaBudgetExceeded: single vision unit requires " +
+                        std::to_string(frame_features) +
+                        " tokens, exceeding max_vision_unit_tokens=" +
+                        std::to_string(max_unit_tokens_) +
+                        " (use a smaller resolution or increase --vision-memory-budget)",
+                    {}, RequestErrorSource::Frontend);
+            }
             items.push_back(std::move(item));
         }
 
@@ -240,8 +321,8 @@ public:
                 const auto p_vid = src.find(kVid, pos);
                 const auto p     = std::min(p_img, p_vid);
                 if (p == std::string_view::npos) break;
-                const bool is_vid        = (p == p_vid && p != p_img);
-                const std::size_t plen   = is_vid ? kVid.size() : kImg.size();
+                const bool is_vid      = (p == p_vid && p != p_img);
+                const std::size_t plen = is_vid ? kVid.size() : kImg.size();
                 if (!text::overlaps(input.literal_spans, p, p + plen)) {
                     placeholders.push_back(model::MediaPlaceholder{
                         p, p + plen, placeholders.size(), is_vid});
@@ -273,7 +354,6 @@ public:
             const std::string_view seg =
                 input.rendered_prompt.substr(seg_begin, seg_end - seg_begin);
 
-            // Slice & shift literal_spans into segment-local coordinates.
             std::vector<text::ByteSpan> seg_lits;
             for (const auto& sp : input.literal_spans) {
                 if (sp.end <= seg_begin) continue;
@@ -283,7 +363,6 @@ public:
                 if (b < e) seg_lits.push_back(text::ByteSpan{b, e});
             }
 
-            // Collect semantic byte boundaries that fall inside [seg_begin, seg_end].
             std::vector<std::size_t> seg_sem_indices;
             std::vector<std::size_t> seg_sem_offsets;
             for (std::size_t si = 0; si < input.semantic_byte_boundaries.size(); ++si) {
@@ -325,22 +404,41 @@ public:
             }
             encode_segment(cursor, ph.byte_begin);
 
-            const auto& item             = *items[ph.media_index];
-            const std::uint32_t pad_beg  = static_cast<std::uint32_t>(expanded.size());
+            const auto& item            = *items[ph.media_index];
+            const std::uint32_t pad_beg = static_cast<std::uint32_t>(expanded.size());
             const TokenId pad_tok =
                 (item.modality == qwen::vision::MediaModality::Video) ? vid_pad_id_ : img_pad_id_;
             expanded.insert(expanded.end(), item.feature_count, pad_tok);
 
-            runs.push_back({pad_beg, item.feature_count,
-                            static_cast<std::uint32_t>(ph.media_index), 0U});
-            slices.push_back(model::MultimodalSliceRef{
-                .media_handle   = 0,
-                .token_position = pad_beg,
-                .token_count    = item.feature_count,
-                .grid_t         = static_cast<std::uint32_t>(item.grid.temporal),
-                .grid_h         = static_cast<std::uint32_t>(item.grid.height),
-                .grid_w         = static_cast<std::uint32_t>(item.grid.width),
-            });
+            const std::uint32_t num_frames =
+                static_cast<std::uint32_t>(std::max<std::int32_t>(1, item.grid.temporal));
+            const std::uint32_t frame_features = item.grid.patches_per_frame() / m2;
+            const auto mod_u32                 = static_cast<std::uint32_t>(item.modality);
+            for (std::uint32_t t = 0U; t < num_frames; ++t) {
+                const std::uint32_t unit_beg = pad_beg + t * frame_features;
+                Hasher128 kh;
+                kh.update(std::string_view("qwen35.vis.unit.v1"));
+                kh.update_value(input.media[ph.media_index].content_hash.lo);
+                kh.update_value(input.media[ph.media_index].content_hash.hi);
+                kh.update_value(mod_u32);
+                kh.update_value(options_hash_.lo);
+                kh.update_value(options_hash_.hi);
+                kh.update_value(t);
+                const Hash128 unit_key = kh.finish();
+
+                runs.push_back({unit_beg, frame_features,
+                                static_cast<std::uint32_t>(ph.media_index), t});
+                slices.push_back(model::MultimodalSliceRef{
+                    .media_handle   = 0,
+                    .cache_key      = unit_key,
+                    .temporal_index = t,
+                    .token_position = unit_beg,
+                    .token_count    = frame_features,
+                    .grid_t         = 1U,
+                    .grid_h         = static_cast<std::uint32_t>(item.grid.height),
+                    .grid_w         = static_cast<std::uint32_t>(item.grid.width),
+                });
+            }
             tags.push_back(context::MultimodalTag{pad_beg / bt,
                                                   input.media[ph.media_index].content_hash});
             cursor = ph.byte_end;
@@ -369,7 +467,7 @@ public:
 
         for (std::size_t i = 0; i < slices.size(); ++i) {
             const std::size_t mi = runs[i].item_index;
-            VisionEncodedCacheEntry ent{};
+            VisionHostEntry ent{};
             ent.item = items[mi];
             if (i == 0U) {
                 ent.mrope_positions = mrope.positions;
@@ -392,8 +490,9 @@ private:
     VisionItemStore& vision_store_;
     qwen::vision::MediaPreprocessCache media_cache_;
     Hash128 options_hash_{};
-    TokenId img_pad_id_ = 248056;
-    TokenId vid_pad_id_ = 248057;
+    std::uint32_t max_unit_tokens_ = 0U;
+    TokenId img_pad_id_            = 248056;
+    TokenId vid_pad_id_            = 248057;
 };
 
 } // namespace
@@ -403,9 +502,11 @@ make_qwen35_multimodal_preprocessor(const Qwen35Config& model_cfg,
                                     const Qwen35ContextLayout& ctx_layout,
                                     std::shared_ptr<const text::Tokenizer> tok,
                                     VisionItemStore& vision_store,
-                                    std::size_t media_cache_bytes) {
+                                    std::size_t media_cache_bytes,
+                                    std::uint32_t max_vision_unit_tokens) {
     return std::make_unique<Qwen35MultimodalPreprocessor>(model_cfg, ctx_layout, std::move(tok),
-                                                          vision_store, media_cache_bytes);
+                                                          vision_store, media_cache_bytes,
+                                                          max_vision_unit_tokens);
 }
 
 } // namespace ninfer::models::qwen3_5

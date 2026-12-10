@@ -298,13 +298,19 @@ ThreeZoneMemoryBudget plan_three_zone_memory(const MemoryBudgetInputs& inputs) {
     const std::size_t z2_workspace =
         align_up(inputs.zone2_workspace_bytes, 256, "zone2 workspace");
     const std::size_t z2_aux = align_up(inputs.zone2_fixed_aux_bytes, 256, "zone2 fixed aux");
-    const std::size_t z2_total = checked_add(z2_workspace, z2_aux, "zone2 total");
+    const std::size_t z2_vis =
+        align_up(inputs.zone2_vision_output_bytes, 256, "zone2 vision output");
+    const std::size_t z2_total =
+        checked_add(checked_add(z2_workspace, z2_aux, "zone2 ws+aux"), z2_vis, "zone2 total");
+    const std::size_t reserve_total =
+        checked_add(inputs.safety_margin_bytes, inputs.graph_driver_reserve_bytes,
+                    "safety+graph reserve");
     const std::size_t fixed_required =
         checked_add(checked_add(inputs.zone1_weight_bytes, z2_total, "zone1+zone2"),
-                    inputs.safety_margin_bytes, "fixed memory budget");
+                    reserve_total, "fixed memory budget");
 
     if (fixed_required > effective)
-        throw std::runtime_error("Zone 1 weights + Zone 2 ExecutionArena + safety margin exceed "
+        throw std::runtime_error("Zone 1 weights + Zone 2 ExecutionArena + safety/graph reserve exceed "
                                  "effective usable GPU memory");
 
     const std::size_t raw_zone3 = effective - fixed_required;
@@ -315,13 +321,15 @@ ThreeZoneMemoryBudget plan_three_zone_memory(const MemoryBudgetInputs& inputs) {
         (capped_zone3 / context::kChunkBytes) * context::kChunkBytes;
 
     ThreeZoneMemoryBudget out;
-    out.effective_usable_bytes = effective;
-    out.zone1_weight_bytes     = inputs.zone1_weight_bytes;
-    out.zone2_workspace_bytes  = z2_workspace;
-    out.zone2_fixed_aux_bytes  = z2_aux;
-    out.zone2_total_bytes      = z2_total;
-    out.zone3_device_bytes     = aligned_zone3;
-    out.unallocated_tail_bytes = raw_zone3 - aligned_zone3;
+    out.effective_usable_bytes     = effective;
+    out.zone1_weight_bytes         = inputs.zone1_weight_bytes;
+    out.zone2_workspace_bytes      = z2_workspace;
+    out.zone2_fixed_aux_bytes      = z2_aux;
+    out.zone2_vision_output_bytes  = z2_vis;
+    out.graph_driver_reserve_bytes = inputs.graph_driver_reserve_bytes;
+    out.zone2_total_bytes          = z2_total;
+    out.zone3_device_bytes         = aligned_zone3;
+    out.unallocated_tail_bytes     = raw_zone3 - aligned_zone3;
     return out;
 }
 

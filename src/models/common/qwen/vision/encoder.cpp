@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -224,8 +225,28 @@ std::size_t QwenVisionEncoder::workspace_bytes(std::uint32_t max_features) const
     return sizing.peak_bytes(256);
 }
 
+namespace {
+std::size_t align_up_sz(std::size_t n, std::size_t a) noexcept { return (n + a - 1U) & ~(a - 1U); }
+} // namespace
+
+std::size_t QwenVisionEncoder::staging_bytes(std::uint32_t max_patches,
+                                             std::uint32_t max_segments) const noexcept {
+    if (max_patches == 0U) { return 256U; }
+    const std::size_t p  = static_cast<std::size_t>(max_patches);
+    const std::size_t ns = static_cast<std::size_t>(std::max<std::uint32_t>(1U, max_segments));
+    const std::size_t pw = static_cast<std::size_t>(config_.patch_width());
+    std::size_t cur      = 0U;
+    cur                  = align_up_sz(cur, 64U) + p * 2U * sizeof(std::int32_t);      // position_ids
+    cur                  = align_up_sz(cur, 64U) + (ns + 1U) * sizeof(std::int32_t); // cu_seqlens
+    cur                  = align_up_sz(cur, 64U) + p * pw * sizeof(std::uint16_t);   // patch_bf16
+    cur                  = align_up_sz(cur, 64U) + p * 4U * sizeof(std::int32_t);    // pos_indices
+    cur                  = align_up_sz(cur, 64U) + p * 4U * sizeof(float);           // pos_weights
+    return align_up_sz(cur, 256U);
+}
+
 void QwenVisionEncoder::encode(const VisionEncoderBatch& batch, Tensor& output,
-                               WorkspaceArena& workspace, const ExecutionView& exec) const {
+                               WorkspaceArena& workspace, MemorySpan pinned_staging,
+                               const ExecutionView& exec) const {
     if (batch.features == 0 || batch.patches == 0 || batch.cu_seqlens.size() < 2) {
         throw std::invalid_argument("QwenVisionEncoder::encode: empty batch");
     }
@@ -243,6 +264,55 @@ void QwenVisionEncoder::encode(const VisionEncoderBatch& batch, Tensor& output,
         output.ne[1] != tokens || !output.is_contiguous()) {
         throw std::invalid_argument("QwenVisionEncoder::encode: output must be contiguous BF16 [out_H, features]");
     }
+    const std::size_t req_staging =
+        staging_bytes(batch.patches, static_cast<std::uint32_t>(n_segs));
+    if (pinned_staging.kind != MemoryKind::HostPinned || pinned_staging.data == nullptr ||
+        pinned_staging.bytes < req_staging) {
+        throw std::invalid_argument("QwenVisionEncoder::encode: pinned_staging must be HostPinned with >= staging_bytes()");
+    }
+    const std::size_t expected_patch_elems =
+        static_cast<std::size_t>(patches) * static_cast<std::size_t>(PW);
+    std::size_t total_patch_elems = 0U;
+    for (const auto& sp : batch.patch_spans) { total_patch_elems += sp.size(); }
+    if (total_patch_elems != expected_patch_elems) {
+        throw std::invalid_argument("QwenVisionEncoder::encode: patch_spans element count mismatch");
+    }
+
+    // Pack all host inputs into caller's per-flight-slot HostPinned staging (zero sync H2D).
+    auto* pbase     = pinned_staging.data;
+    std::size_t cur = 0U;
+    auto stage_raw  = [&](const void* src, std::size_t bytes) -> ConstMemorySpan {
+        cur                   = align_up_sz(cur, 64U);
+        const std::size_t off = cur;
+        if (bytes > 0U) { std::memcpy(pbase + off, src, bytes); }
+        cur += bytes;
+        return ConstMemorySpan{pbase + off, bytes, MemoryKind::HostPinned, pinned_staging.device_id};
+    };
+    const std::size_t pos_bytes =
+        static_cast<std::size_t>(patches) * 2U * sizeof(std::int32_t);
+    const std::size_t cu_bytes =
+        static_cast<std::size_t>(n_segs + 1) * sizeof(std::int32_t);
+    const std::size_t patch_bytes = expected_patch_elems * sizeof(std::uint16_t);
+    const std::size_t pidx_bytes  = static_cast<std::size_t>(patches) * 4U * sizeof(std::int32_t);
+    const std::size_t pwgt_bytes  = static_cast<std::size_t>(patches) * 4U * sizeof(float);
+
+    const ConstMemorySpan s_pos = stage_raw(batch.positions.data(), pos_bytes);
+    const ConstMemorySpan s_cu  = stage_raw(batch.cu_seqlens.data(), cu_bytes);
+    cur                         = align_up_sz(cur, 64U);
+    const std::size_t patch_off = cur;
+    std::byte* patch_dst        = pbase + patch_off;
+    for (const auto& sp : batch.patch_spans) {
+        const std::size_t b = sp.size() * sizeof(std::uint16_t);
+        if (b > 0U) {
+            std::memcpy(patch_dst, sp.data(), b);
+            patch_dst += b;
+        }
+    }
+    cur += patch_bytes;
+    const ConstMemorySpan s_patch{pbase + patch_off, patch_bytes, MemoryKind::HostPinned,
+                                  pinned_staging.device_id};
+    const ConstMemorySpan s_pidx = stage_raw(batch.position_indices.data(), pidx_bytes);
+    const ConstMemorySpan s_pwgt = stage_raw(batch.position_weights.data(), pwgt_bytes);
 
     const std::int32_t seg_len0 = batch.cu_seqlens[1] - batch.cu_seqlens[0];
     bool equal_segments         = true;
@@ -258,8 +328,8 @@ void QwenVisionEncoder::encode(const VisionEncoderBatch& batch, Tensor& output,
     Tensor position_ids = workspace.alloc_tensor(DType::I32, {patches, 2});
     Tensor cu_seqlens   = workspace.alloc_tensor(DType::I32, {n_segs + 1});
 
-    copy_bytes(MemorySpan{static_cast<std::byte*>(position_ids.data), position_ids.bytes(), MemoryKind::Device, exec.device_id()}, ConstMemorySpan{reinterpret_cast<const std::byte*>(batch.positions.data()), position_ids.bytes(), MemoryKind::Cpu, -1}, exec);
-    copy_bytes(MemorySpan{static_cast<std::byte*>(cu_seqlens.data), cu_seqlens.bytes(), MemoryKind::Device, exec.device_id()}, ConstMemorySpan{reinterpret_cast<const std::byte*>(batch.cu_seqlens.data()), cu_seqlens.bytes(), MemoryKind::Cpu, -1}, exec);
+    copy_bytes_async(position_ids.memory_span(), s_pos, exec);
+    copy_bytes_async(cu_seqlens.memory_span(), s_cu, exec);
 
     // 1. Patch embedding + bias + 2D bilinear position embedding
     {
@@ -267,9 +337,9 @@ void QwenVisionEncoder::encode(const VisionEncoderBatch& batch, Tensor& output,
         Tensor patch_bf16   = workspace.alloc_tensor(DType::BF16, {PW, patches});
         Tensor pos_indices  = workspace.alloc_tensor(DType::I32, {4, patches});
         Tensor pos_weights  = workspace.alloc_tensor(DType::FP32, {4, patches});
-        copy_bytes(MemorySpan{static_cast<std::byte*>(patch_bf16.data), patch_bf16.bytes(), MemoryKind::Device, exec.device_id()}, ConstMemorySpan{reinterpret_cast<const std::byte*>(batch.patches_bf16.data()), patch_bf16.bytes(), MemoryKind::Cpu, -1}, exec);
-        copy_bytes(MemorySpan{static_cast<std::byte*>(pos_indices.data), pos_indices.bytes(), MemoryKind::Device, exec.device_id()}, ConstMemorySpan{reinterpret_cast<const std::byte*>(batch.position_indices.data()), pos_indices.bytes(), MemoryKind::Cpu, -1}, exec);
-        copy_bytes(MemorySpan{static_cast<std::byte*>(pos_weights.data), pos_weights.bytes(), MemoryKind::Device, exec.device_id()}, ConstMemorySpan{reinterpret_cast<const std::byte*>(batch.position_weights.data()), pos_weights.bytes(), MemoryKind::Cpu, -1}, exec);
+        copy_bytes_async(patch_bf16.memory_span(), s_patch, exec);
+        copy_bytes_async(pos_indices.memory_span(), s_pidx, exec);
+        copy_bytes_async(pos_weights.memory_span(), s_pwgt, exec);
 
         const std::size_t ws_sz = std::max<std::size_t>(
             256, ops::linear_workspace_capacity_bytes(

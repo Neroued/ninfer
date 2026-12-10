@@ -144,7 +144,11 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     if (opt.draft_tokens > 0U) { push("--draft-tokens", std::to_string(opt.draft_tokens)); }
     push("--proposal-head", opt.use_indexed_proposal ? "optimized" : "full");
     push("--vision", opt.enable_vision ? "1" : "0");
+    if (opt.vision_memory_budget_bytes > 0U) {
+        push("--vision-memory-budget", std::to_string(opt.vision_memory_budget_bytes));
+    }
     push("--graph", opt.enable_graph ? "1" : "0");
+    push("--warmup", opt.enable_warmup ? "1" : "0");
     push("--prefix-reuse", opt.enable_prefix_cache ? "1" : "0");
     push("--overlap", opt.enable_decode_overlap ? "1" : "0");
     if (opt.expert_cache_bytes > 0U) {
@@ -518,6 +522,19 @@ struct DistributedExecutionDriver::Impl {
             owned_local_instance         = model_loader(opt0);
             if (!owned_local_instance) {
                 throw std::runtime_error("DistributedExecutionDriver: model_loader returned null");
+            }
+            if (opt0.enable_warmup) {
+                const auto wrep =
+                    owned_local_instance->warmup(model::ModelWarmupOptions{.enabled = true});
+                log::info("dist_driver",
+                          "rank 0 warmup completed in " +
+                              std::to_string(static_cast<std::int64_t>(wrep.total_ms)) +
+                              " ms (prefill=" +
+                              std::to_string(static_cast<std::int64_t>(wrep.prefill_ms)) +
+                              " ms, graphs=" + std::to_string(wrep.graphs_captured) + "/" +
+                              std::to_string(static_cast<std::int64_t>(wrep.decode_graph_ms)) +
+                              " ms, vision=" +
+                              std::to_string(static_cast<std::int64_t>(wrep.vision_ms)) + " ms)");
             }
             local_backend = &owned_local_instance->execution_backend();
 

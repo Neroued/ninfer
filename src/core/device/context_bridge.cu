@@ -401,6 +401,9 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
                          host_arena_, aux_pool_, config_.state_image_bytes,
                          flight.resolved_states);
 
+    if (!cmd.released_vision_keys.empty()) {
+        executor_.on_release_vision_keys(cmd.released_vision_keys);
+    }
     if (is_zero_src) { ++stats_.zero_source_steps; }
     if (flight.is_empty_step) {
         flight.tokens_event.record(compute_view);

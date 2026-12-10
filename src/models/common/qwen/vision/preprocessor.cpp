@@ -303,6 +303,70 @@ PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
     return item;
 }
 
+VisionEncoderBatch
+build_unit_encoder_batch(const PreparedVisionItem& item, std::uint32_t temporal_index,
+                         const VisionConfig& cfg) {
+    if (temporal_index >= static_cast<std::uint32_t>(std::max<std::int32_t>(0, item.grid.temporal))) {
+        throw std::out_of_range("build_unit_encoder_batch: temporal_index out of range");
+    }
+    const auto merge          = static_cast<std::int32_t>(cfg.spatial_merge_size);
+    const auto side           = static_cast<std::int32_t>(cfg.position_grid_side);
+    const auto m2             = static_cast<std::uint32_t>(merge * merge);
+    const std::uint32_t fp    = item.grid.patches_per_frame();
+    const std::uint32_t ffeat = fp / m2;
+    if (ffeat == 0U || fp % m2 != 0U) {
+        throw std::invalid_argument("VisionItem grid is incompatible with spatial_merge_size");
+    }
+    const std::size_t src_off = static_cast<std::size_t>(temporal_index) * fp * item.features_per_patch;
+    const std::size_t src_cnt = static_cast<std::size_t>(fp) * item.features_per_patch;
+    if (src_off + src_cnt > item.patches_bf16.size()) {
+        throw std::out_of_range("build_unit_encoder_batch: patches_bf16 slice out of range");
+    }
+
+    VisionEncoderBatch out{};
+    out.patch_spans.emplace_back(item.patches_bf16.data() + src_off, src_cnt);
+    out.positions.resize(static_cast<std::size_t>(fp) * 2U);
+    out.position_indices.reserve(static_cast<std::size_t>(fp) * 4U);
+    out.position_weights.reserve(static_cast<std::size_t>(fp) * 4U);
+    out.cu_seqlens = {0, static_cast<std::int32_t>(fp)};
+    out.patches    = fp;
+    out.features   = ffeat;
+
+    const std::int32_t h = item.grid.height;
+    const std::int32_t w = item.grid.width;
+    std::size_t pidx     = 0;
+    for (std::int32_t by = 0; by < h / merge; ++by) {
+        for (std::int32_t bx = 0; bx < w / merge; ++bx) {
+            for (std::int32_t iy = 0; iy < merge; ++iy) {
+                for (std::int32_t ix = 0; ix < merge; ++ix) {
+                    const std::int32_t y  = by * merge + iy;
+                    const std::int32_t x  = bx * merge + ix;
+                    out.positions[pidx]   = y;
+                    out.positions[fp + pidx] = x;
+                    ++pidx;
+                    const float yf        = interp_coord(y, h, side);
+                    const float xf        = interp_coord(x, w, side);
+                    const std::int32_t y0 = static_cast<std::int32_t>(yf);
+                    const std::int32_t x0 = static_cast<std::int32_t>(xf);
+                    const std::int32_t y1 = std::min(y0 + 1, side - 1);
+                    const std::int32_t x1 = std::min(x0 + 1, side - 1);
+                    const float wy        = yf - static_cast<float>(y0);
+                    const float wx        = xf - static_cast<float>(x0);
+                    out.position_indices.push_back(y0 * side + x0);
+                    out.position_indices.push_back(y0 * side + x1);
+                    out.position_indices.push_back(y1 * side + x0);
+                    out.position_indices.push_back(y1 * side + x1);
+                    out.position_weights.push_back((1.0F - wy) * (1.0F - wx));
+                    out.position_weights.push_back((1.0F - wy) * wx);
+                    out.position_weights.push_back(wy * (1.0F - wx));
+                    out.position_weights.push_back(wy * wx);
+                }
+            }
+        }
+    }
+    return out;
+}
+
 std::vector<VisionEncoderBatch>
 build_encoder_batches(std::span<const PreparedVisionItem> items, const VisionConfig& cfg,
                       std::uint32_t max_features_per_batch) {
@@ -346,10 +410,7 @@ build_encoder_batches(std::span<const PreparedVisionItem> items, const VisionCon
                 static_cast<std::size_t>(t) * frame_patches * item.features_per_patch;
             const std::size_t src_cnt =
                 static_cast<std::size_t>(frame_patches) * item.features_per_patch;
-            cur.patches_bf16.insert(cur.patches_bf16.end(),
-                                    item.patches_bf16.begin() + static_cast<std::ptrdiff_t>(src_off),
-                                    item.patches_bf16.begin() +
-                                        static_cast<std::ptrdiff_t>(src_off + src_cnt));
+            cur.patch_spans.emplace_back(item.patches_bf16.data() + src_off, src_cnt);
             for (std::int32_t by = 0; by < h / merge; ++by) {
                 for (std::int32_t bx = 0; bx < w / merge; ++bx) {
                     for (std::int32_t iy = 0; iy < merge; ++iy) {

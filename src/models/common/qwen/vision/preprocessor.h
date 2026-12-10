@@ -38,7 +38,8 @@ struct PreparedVisionItem {
 };
 
 struct VisionEncoderBatch {
-    std::vector<std::uint16_t> patches_bf16;    // [patches, features_per_patch]
+    // Non-owning views into PreparedVisionItem::patches_bf16 (caller keeps items alive during encode).
+    std::vector<std::span<const std::uint16_t>> patch_spans;
     std::vector<std::int32_t> positions;        // Axis-major [patches, 2]: all y then all x
     std::vector<std::int32_t> position_indices; // [4, patches] (4 corners per patch)
     std::vector<float> position_weights;        // [4, patches]
@@ -74,7 +75,12 @@ preprocess_video_bytes(std::span<const std::uint8_t> bytes, const VisionConfig& 
                        const VisionPreprocessorOptions& opts = {},
                        const media::decode::Policy& policy   = {});
 
-// Builds one or more bounded VisionEncoderBatches whose feature counts each fit <= max_features_per_batch.
+// Builds a zero-copy VisionEncoderBatch for one temporal unit (frame-pair) of `item`.
+[[nodiscard]] VisionEncoderBatch
+build_unit_encoder_batch(const PreparedVisionItem& item, std::uint32_t temporal_index,
+                         const VisionConfig& cfg);
+
+// Builds one or more bounded zero-copy VisionEncoderBatches whose feature counts each fit <= max_features_per_batch.
 [[nodiscard]] std::vector<VisionEncoderBatch>
 build_encoder_batches(std::span<const PreparedVisionItem> items, const VisionConfig& cfg,
                       std::uint32_t max_features_per_batch = 16384);

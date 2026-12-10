@@ -160,7 +160,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     vcfg.vtp_group = comm_bindings.vtp_group;
     vocab_exec     = std::make_unique<common::CoupledVocabExecutor>(vcfg);
 
-    // 6. Allocate Zone 2 (FixedAuxPool + WorkspaceArena + Graph I/O + ReplaySSM)
+    // 6. Allocate Zone 2 (FixedAuxPool + Graph I/O + ReplaySSM + Stage-0 VisionOutputPool + WorkspaceArena)
+    if (rid.pp.size > 1U || rid.adp.size > 1U) { config.enable_graph = false; }
+    max_flight_slots = std::max<std::uint32_t>(4U, rid.pp.size + 2U);
+
     const std::uint32_t max_seqs =
         std::max<std::uint32_t>(config.max_batch_size * 2U, 16U);
     const std::uint32_t max_pages =
@@ -177,17 +180,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     aux_dev                    = DeviceBuffer(config.device_id, std::max<std::size_t>(256, aux_plan.device_bytes));
     aux_pool                   = FixedAuxPool(aux_plan, aux_dev.span());
     initialize_fixed_aux_page_tables(aux_pool, upload_exec);
-
-    std::size_t ws_bytes = text_exec->workspace_bytes(max_tok, max_b);
-    if (mtp_exec) { ws_bytes = std::max(ws_bytes, mtp_exec->workspace_bytes(max_tok, max_b)); }
-    if (dflash_exec) {
-        ws_bytes = std::max(ws_bytes, dflash_exec->workspace_bytes(max_tok, max_b));
-    }
-    if (vision_encoder) { ws_bytes = std::max(ws_bytes, vision_encoder->workspace_bytes(4096)); }
-    ws_bytes = std::max(ws_bytes, common::CoupledVocabExecutor::workspace_bytes(vcfg));
-    ws_bytes = align_up(ws_bytes + (std::size_t{16} << 20), 256U);
-    ws_dev   = DeviceBuffer(config.device_id, ws_bytes);
-    ws_arena = WorkspaceArena(ws_dev.span());
 
     if (max_w > 1 && ctx_layout.local_gdn_layers > 0U) {
         ops::LinearReplayRecordSpec rspec{};
@@ -219,8 +211,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     meta_layout = StepMetaLayout::build(max_b, max_w,
                                         static_cast<std::int32_t>(model_cfg.text.vocab_size));
     fixed_meta_dev = DeviceBuffer(config.device_id, meta_layout.total_bytes);
-    slot_meta_pinned.reserve(kMaxFlightSlots);
-    for (std::uint32_t i = 0; i < kMaxFlightSlots; ++i) {
+    slot_meta_pinned.reserve(max_flight_slots);
+    for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
         slot_meta_pinned.emplace_back(meta_layout.total_bytes);
     }
 
@@ -228,43 +220,138 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         model_cfg, max_b, max_w, mtp_exec != nullptr, dflash_exec != nullptr);
     graph_scratch_dev = DeviceBuffer(config.device_id, gscratch_bytes);
 
+    // Covers tokens, 1D/3D pos, cu_seqlens, rows, state offsets, vision cols, MTP arrays, and sampling meta.
     const std::size_t rmeta_bytes =
-        align_up(static_cast<std::size_t>(max_tok) * 6U * sizeof(std::int32_t) +
-                     static_cast<std::size_t>(max_seqs) * 32U + 4096U,
+        align_up(static_cast<std::size_t>(max_tok) * 8U * sizeof(std::int32_t) +
+                     static_cast<std::size_t>(max_seqs + 2U) * 16U * sizeof(std::int32_t) + 4096U,
                  256U);
-    ragged_meta_dev    = DeviceBuffer(config.device_id, rmeta_bytes);
-    slot_ragged_meta_pinned.reserve(kMaxFlightSlots);
-    for (std::uint32_t i = 0; i < kMaxFlightSlots; ++i) {
+    ragged_meta_dev = DeviceBuffer(config.device_id, rmeta_bytes);
+    slot_ragged_meta_pinned.reserve(max_flight_slots);
+    for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
         slot_ragged_meta_pinned.emplace_back(rmeta_bytes);
     }
 
     dev_ctx.synchronize(StreamDomain::Compute);
 
-    // 7. Zone 3 deterministic memory budget (honors DGX Spark shared_physical_memory!)
-    const auto mem_snap = device_memory_snapshot(config.device_id);
-    const auto& props   = dev_ctx.properties();
-    MemoryBudgetInputs mbi{};
-    // Since Zone 1 + Zone 2 are already resident, free_bytes is exact remaining VRAM!
-    mbi.total_usable_bytes     = mem_snap.available_bytes();
-    mbi.zone1_weight_bytes     = 0;
-    mbi.zone2_workspace_bytes  = 0;
-    mbi.zone2_fixed_aux_bytes  = 0;
-    // Keep generous WDDM/CUDA-graph headroom on discrete GPUs (>=20 GiB -> 1.5 GiB reserve)
-    // so resident weights never silently spill over PCIe into shared system RAM.
+    // Pure LLM Zone 2 workspace requirement (shared with Stage-0 ViT activations).
+    std::size_t llm_ws_bytes = text_exec->workspace_bytes(max_tok, max_b);
+    if (mtp_exec) { llm_ws_bytes = std::max(llm_ws_bytes, mtp_exec->workspace_bytes(max_tok, max_b)); }
+    if (dflash_exec) {
+        llm_ws_bytes = std::max(llm_ws_bytes, dflash_exec->workspace_bytes(max_tok, max_b));
+    }
+    llm_ws_bytes = std::max(llm_ws_bytes, common::CoupledVocabExecutor::workspace_bytes(vcfg));
+    llm_ws_bytes = align_up(llm_ws_bytes + (std::size_t{16} << 20), 256U);
+
+    // Explicit driver reserve for startup graph pre-capture so warmup never eats safety headroom.
+    std::size_t graph_driver_reserve_bytes = 0U;
+    if (config.enable_graph) {
+        const std::array<std::uint32_t, 7> base_buckets{1, 2, 4, 8, 16, 32, 64};
+        std::size_t n_buckets = 0U;
+        for (auto b : base_buckets) {
+            if (b <= config.max_batch_size) { ++n_buckets; }
+        }
+        n_buckets = std::max<std::size_t>(1U, n_buckets);
+        const std::size_t graphs_per_bucket =
+            2U * ((enable_mtp || enable_dflash) ? 2U : 1U);
+        graph_driver_reserve_bytes = n_buckets * graphs_per_bucket * (std::size_t{8} << 20);
+    }
+
+    const auto& props = dev_ctx.properties();
     const std::size_t discrete_safety =
         (props.total_global_mem >= (std::size_t{20} << 30)) ? (std::size_t{1536} << 20)
                                                             : (std::size_t{512} << 20);
-    mbi.safety_margin_bytes    = props.shared_physical_memory ? (std::size_t{2} << 30)
-                                                              : discrete_safety;
-    mbi.shared_physical_memory = props.shared_physical_memory;
-    mbi.shared_os_cpu_reserve  = std::size_t{10} << 30; // Keep 10 GiB headroom on Spark!
+    const std::size_t safety_margin_bytes =
+        props.shared_physical_memory ? (std::size_t{2} << 30) : discrete_safety;
+    const std::size_t shared_os_cpu_reserve = std::size_t{10} << 30; // Keep 10 GiB headroom on Spark!
 
-    // Compute optional explicit cap from kv_capacity_tokens
     const std::size_t main_page_bytes =
         ctx_layout.compiled.paged_tracks[ctx_layout.main_kv_track_id].record_bytes;
     const std::size_t est_states = std::min<std::size_t>(static_cast<std::size_t>(max_b), 8U) + 2U;
     const std::size_t state_slab_bytes =
         align_up(ctx_layout.compiled.device_state_bytes * est_states, context::kChunkBytes);
+
+    // Physics-derived Stage-0 VisionOutputPool sizing (only on Stage-0 producer when vision is enabled).
+    std::size_t ws_bytes = llm_ws_bytes;
+    const bool is_vis_producer =
+        (weights.owns_embedding && rid.tp.rank == 0U && rid.pcp.rank == 0U &&
+         vision_encoder != nullptr && config.enable_vision && model_cfg.vision.has_value());
+    if (is_vis_producer) {
+        const auto mem_snap_pre = device_memory_snapshot(config.device_id);
+        const std::size_t min_reserved =
+            llm_ws_bytes + safety_margin_bytes + graph_driver_reserve_bytes +
+            (props.shared_physical_memory ? shared_os_cpu_reserve : 0U) + state_slab_bytes +
+            context::kChunkBytes * 4U;
+        const std::size_t avail_for_vision =
+            mem_snap_pre.available_bytes() > min_reserved
+                ? (mem_snap_pre.available_bytes() - min_reserved)
+                : 0U;
+
+        const auto& vcfg_m = *model_cfg.vision;
+        const std::size_t bytes_per_feature =
+            static_cast<std::size_t>(model_cfg.text.hidden_size) * 2U;
+        const std::uint64_t pm =
+            static_cast<std::uint64_t>(vcfg_m.patch_size) * vcfg_m.spatial_merge_size;
+        const std::uint64_t px_per_feat = std::max<std::uint64_t>(1ULL, pm * pm);
+        const std::uint32_t model_max_unit_features = static_cast<std::uint32_t>(
+            std::max<std::uint64_t>(1ULL, model_cfg.vision_preprocessor.image_max_pixels / px_per_feat));
+
+        vision::VisionPoolPlanInputs vpin{};
+        vpin.llm_workspace_bytes     = llm_ws_bytes;
+        vpin.available_output_bytes  = avail_for_vision;
+        vpin.explicit_budget_bytes   = config.vision_memory_budget_bytes;
+        vpin.bytes_per_feature       = bytes_per_feature;
+        vpin.block_features          = 64U;
+        vpin.model_max_unit_features = model_max_unit_features;
+        vpin.max_context_tokens      = config.max_context_tokens;
+        vpin.max_prefill_tokens      = config.max_prefill_tokens;
+
+        auto query_vis_ws = [&](std::uint32_t f) -> std::size_t {
+            return vision_encoder->workspace_bytes(f) +
+                   align_up(static_cast<std::size_t>(f) * bytes_per_feature, 256U);
+        };
+        vision_pool_plan  = vision::plan_vision_pool_capacity(vpin, query_vis_ws);
+        vision_output_dev = DeviceBuffer(config.device_id, vision_pool_plan.output_bytes);
+        vision_output_pool.emplace(
+            vision::VisionOutputPoolConfig{bytes_per_feature, vision_pool_plan.block_features,
+                                           vision_pool_plan.pool_blocks},
+            vision_output_dev.span());
+
+        const std::uint32_t m2 = vcfg_m.spatial_merge_size * vcfg_m.spatial_merge_size;
+        const std::uint32_t init_stage_feats =
+            std::max<std::uint32_t>(1U, std::min<std::uint32_t>(vision_pool_plan.max_unit_features, 1024U));
+        const std::size_t init_stage_bytes =
+            vision_encoder->staging_bytes(init_stage_feats * m2, 1U);
+        slot_vision_staging_pinned.reserve(max_flight_slots);
+        for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
+            slot_vision_staging_pinned.emplace_back(init_stage_bytes);
+        }
+
+        ws_bytes = align_up(
+            std::max(llm_ws_bytes, vision_pool_plan.workspace_bytes + (std::size_t{4} << 20)), 256U);
+    }
+
+    ws_dev   = DeviceBuffer(config.device_id, ws_bytes);
+    ws_arena = WorkspaceArena(ws_dev.span());
+    dev_ctx.synchronize(StreamDomain::Compute);
+
+    // 7. Zone 3 deterministic memory budget (honors DGX Spark shared_physical_memory!)
+    const auto mem_snap = device_memory_snapshot(config.device_id);
+    MemoryBudgetInputs mbi{};
+    // Zone 1 + Zone 2 (ws_dev, aux_dev, vision_output_dev) are already resident; add them back into
+    // total_usable_bytes so ThreeZoneMemoryBudget reports exact Zone 1/2/3 breakdown and subtracts cleanly.
+    mbi.zone1_weight_bytes         = weights.device_weight_bytes();
+    mbi.zone2_workspace_bytes      = ws_dev.size();
+    mbi.zone2_fixed_aux_bytes      = aux_dev.size();
+    mbi.zone2_vision_output_bytes  = vision_output_dev.size();
+    mbi.total_usable_bytes         = mem_snap.available_bytes() + mbi.zone1_weight_bytes +
+                                     mbi.zone2_workspace_bytes + mbi.zone2_fixed_aux_bytes +
+                                     mbi.zone2_vision_output_bytes;
+    mbi.safety_margin_bytes        = safety_margin_bytes;
+    mbi.graph_driver_reserve_bytes = graph_driver_reserve_bytes;
+    mbi.shared_physical_memory     = props.shared_physical_memory;
+    mbi.shared_os_cpu_reserve      = shared_os_cpu_reserve;
+
+    // Compute optional explicit cap from kv_capacity_tokens
     if (config.kv_capacity_tokens > 0U) {
         const std::size_t req_blocks =
             (config.kv_capacity_tokens + ctx_layout.compiled.block_tokens - 1U) /
@@ -337,7 +424,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     step_executor   = std::make_unique<Qwen35StepExecutor>(*this);
 
     GpuExecutionBackendConfig gcfg{};
-    gcfg.max_flight_slots        = kMaxFlightSlots;
+    gcfg.max_flight_slots        = max_flight_slots;
     gcfg.output_staging_bytes    = align_up(static_cast<std::size_t>(max_b) *
                                                 static_cast<std::size_t>(max_w + 1) *
                                                 sizeof(std::int32_t) +
@@ -359,7 +446,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
               "loaded " + config.artifact_path + " (rank=" + std::to_string(config.rank) + "/" +
                   std::to_string(topo.world_size()) + ", weights=" +
                   std::to_string(weights.device_weight_bytes() >> 20) + " MiB, ws=" +
-                  std::to_string(ws_bytes >> 20) + " MiB, zone3=" +
+                  std::to_string(ws_bytes >> 20) + " MiB, vis_pool=" +
+                  std::to_string(vision_output_dev.size() >> 20) + " MiB/" +
+                  std::to_string(vision_pool_plan.pool_tokens) + "tok (max_unit=" +
+                  std::to_string(vision_pool_plan.max_unit_features) + "), zone3=" +
                   std::to_string(mem_budget.zone3_device_bytes >> 20) + " MiB, kv_cap~=" +
                   std::to_string(actual_kv_capacity_tokens) + " tok, spec=" +
                   std::to_string(static_cast<int>(config.speculative)) + " K=" +

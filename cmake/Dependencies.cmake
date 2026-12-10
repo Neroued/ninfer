@@ -58,7 +58,7 @@ target_include_directories(ninfer::unordered_dense SYSTEM INTERFACE
 
 add_library(ninfer_internal_containers INTERFACE)
 target_include_directories(ninfer_internal_containers INTERFACE
-  "${PROJECT_SOURCE_DIR}/src/internal"
+  "${PROJECT_SOURCE_DIR}/src/core/internal"
 )
 target_link_libraries(ninfer_internal_containers INTERFACE ninfer::unordered_dense)
 

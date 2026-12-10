@@ -13,10 +13,36 @@
 
 namespace ninfer::models::qwen3_5 {
 
-Qwen35InstanceState::Qwen35InstanceState(const Qwen35ProgramConfig& cfg_in)
-    : config(cfg_in),
-      topo(model::build_topology(cfg_in.parallel)),
-      dev_ctx(cfg_in.device_id) {
+namespace {
+
+KvQuantMode to_qwen_kv_quant(model::KvQuantKind k) noexcept {
+    switch (k) {
+        case model::KvQuantKind::Bf16: return KvQuantMode::Bf16;
+        case model::KvQuantKind::Int8G64: return KvQuantMode::Int8G64;
+        case model::KvQuantKind::Fp8G128: return KvQuantMode::Fp8G128;
+        case model::KvQuantKind::Nvfp4G16: return KvQuantMode::Nvfp4G16;
+        case model::KvQuantKind::K8V4: return KvQuantMode::K8V4;
+    }
+    return KvQuantMode::Int8G64;
+}
+
+ops::EpWireFormat to_ep_wire(std::string_view s) {
+    if (s == "fp8" || s == "FP8") return ops::EpWireFormat::Fp8E4m3;
+    if (s.empty() || s == "bf16" || s == "BF16") return ops::EpWireFormat::Bf16;
+    throw std::invalid_argument("unknown ep_wire_format: " + std::string(s));
+}
+
+} // namespace
+
+Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
+    : config(std::move(opt)),
+      kv_quant(to_qwen_kv_quant(config.kv_quant)),
+      comm_policy((config.comm_backend.empty() || config.comm_backend == "auto")
+                      ? comm::CommSelectionPolicy::auto_select()
+                      : comm::CommSelectionPolicy::explicit_backend(config.comm_backend)),
+      ep_wire_format(to_ep_wire(config.ep_wire_format)),
+      topo(model::build_topology(config.parallel)),
+      dev_ctx(config.device_id) {
     if (config.artifact_path.empty()) {
         throw std::invalid_argument("Qwen35Instance: artifact_path is empty");
     }
@@ -75,7 +101,7 @@ Qwen35InstanceState::Qwen35InstanceState(const Qwen35ProgramConfig& cfg_in)
     // 3. Build L3 ContextSchema
     ContextBuildOptions copts{};
     copts.model_id        = config.model_id;
-    copts.kv_quant        = config.kv_quant;
+    copts.kv_quant        = kv_quant;
     copts.block_tokens    = 64U;
     copts.gdn_state_dtype = config.gdn_state_dtype;
     copts.enable_mtp      = enable_mtp;
@@ -262,12 +288,12 @@ Qwen35InstanceState::Qwen35InstanceState(const Qwen35ProgramConfig& cfg_in)
     mem_budget = plan_three_zone_memory(mbi);
     // Under multi-rank execution, agree on min(zone3_device_bytes) across all ranks so
     // EngineCore (on Rank 0) never allocates offsets past a peer rank's arena!
-    if (topo.world_size() > 1U && config.endpoint_exchanger != nullptr) {
+    if (topo.world_size() > 1U && static_cast<bool>(config.endpoint_exchange)) {
         std::vector<std::byte> my_b(sizeof(std::uint64_t));
         const std::uint64_t z3_u64 = static_cast<std::uint64_t>(mem_budget.zone3_device_bytes);
         std::memcpy(my_b.data(), &z3_u64, sizeof(z3_u64));
         constexpr model::GroupId kZone3SyncGroupId = 0xFFFFFFFEU;
-        auto all_b = config.endpoint_exchanger->exchange(
+        auto all_b = config.endpoint_exchange(
             kZone3SyncGroupId, topo.world_size(), config.rank, my_b, 30000);
         std::uint64_t min_z3 = z3_u64;
         for (const auto& b : all_b) {
@@ -307,13 +333,8 @@ Qwen35InstanceState::Qwen35InstanceState(const Qwen35ProgramConfig& cfg_in)
         static_cast<std::uint32_t>(approx_blocks * ctx_layout.compiled.block_tokens);
 
     // 8. Wire Qwen35StepExecutor + GpuExecutionBackend
-    step_executor = std::make_unique<Qwen35StepExecutor>(
-        config, model_cfg, ctx_layout, weights, topo, config.rank, dev_ctx, comm_bindings,
-        *text_exec, mtp_exec.get(),
-        dflash_exec.get(), *vocab_exec, vision_encoder.get(), vision_store, graph_suite,
-        replay_layout, replay_backing, last_tokens_dev, token_counts_dev, row_penalties_zeroed,
-        meta_layout, slot_meta_pinned, fixed_meta_dev, graph_scratch_dev, ragged_meta_dev,
-        slot_ragged_meta_pinned, static_cast<std::int32_t>(max_seqs));
+    max_active_seqs = static_cast<std::int32_t>(max_seqs);
+    step_executor   = std::make_unique<Qwen35StepExecutor>(*this);
 
     GpuExecutionBackendConfig gcfg{};
     gcfg.max_flight_slots        = kMaxFlightSlots;
@@ -358,8 +379,8 @@ Qwen35InstanceState::~Qwen35InstanceState() {
 void Qwen35InstanceState::init_comm_groups() {
     const auto& rid = topo.rank(config.rank);
     if (topo.world_size() <= 1U) { return; }
-    if (config.endpoint_exchanger == nullptr) {
-        throw std::invalid_argument("Qwen35Instance: world_size > 1 requires EndpointExchanger");
+    if (!config.endpoint_exchange) {
+        throw std::invalid_argument("Qwen35Instance: world_size > 1 requires endpoint_exchange callback");
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     std::unordered_map<model::GroupId, comm::CollectiveGroup*> by_id;
@@ -378,7 +399,7 @@ void Qwen35InstanceState::init_comm_groups() {
         params.local_group_rank = lrank;
         params.device_id        = config.device_id;
         params.locality         = rid.locality;
-        params.policy           = config.comm_policy;
+        params.policy           = comm_policy;
         params.stop             = comm_stop;
 
         auto plugin = comm::CommBackendRegistry::instance().select(params);
@@ -388,7 +409,7 @@ void Qwen35InstanceState::init_comm_groups() {
         }
         auto grp   = plugin->create_group(params);
         auto ep    = grp->local_endpoint();
-        auto peers = config.endpoint_exchanger->exchange(
+        auto peers = config.endpoint_exchange(
             desc.id, static_cast<std::uint32_t>(desc.members.size()), lrank, ep, 30000);
         grp->connect(peers, deadline);
         const auto view = dev_ctx.view(desc.stream_domain);
@@ -496,10 +517,10 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
         }
         const auto mspec = make_qwen35_moe_topology_spec(
             model_cfg, mw, rid, comm_bindings, max_tok, offload_moe, &dev_ctx,
-            expert_cache.get(), config.ep_wire_format);
+            expert_cache.get(), ep_wire_format);
         std::shared_ptr<comm::MoeBackendPlugin> plugin;
-        if (!config.moe_backend_name.empty() && config.moe_backend_name != "auto") {
-            plugin = comm::MoeBackendRegistry::instance().find(config.moe_backend_name);
+        if (!config.moe_backend.empty() && config.moe_backend != "auto") {
+            plugin = comm::MoeBackendRegistry::instance().find(config.moe_backend);
         } else {
             plugin = comm::MoeBackendRegistry::instance().select(mspec);
         }

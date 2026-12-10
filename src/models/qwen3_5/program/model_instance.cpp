@@ -10,60 +10,6 @@
 
 namespace ninfer::models::qwen3_5 {
 
-namespace {
-
-KvQuantMode to_qwen_kv_quant(model::KvQuantKind k) noexcept {
-    switch (k) {
-        case model::KvQuantKind::Bf16: return KvQuantMode::Bf16;
-        case model::KvQuantKind::Int8G64: return KvQuantMode::Int8G64;
-        case model::KvQuantKind::Fp8G128: return KvQuantMode::Fp8G128;
-        case model::KvQuantKind::Nvfp4G16: return KvQuantMode::Nvfp4G16;
-        case model::KvQuantKind::K8V4: return KvQuantMode::K8V4;
-    }
-    return KvQuantMode::Int8G64;
-}
-
-ops::EpWireFormat to_ep_wire(std::string_view s) {
-    if (s == "fp8" || s == "FP8") return ops::EpWireFormat::Fp8E4m3;
-    if (s.empty() || s == "bf16" || s == "BF16") return ops::EpWireFormat::Bf16;
-    throw std::invalid_argument("unknown ep_wire_format: " + std::string(s));
-}
-
-} // namespace
-
-Qwen35ProgramConfig Qwen35ProgramConfig::from_load_options(const model::ModelLoadOptions& opt) {
-    Qwen35ProgramConfig cfg{};
-    cfg.artifact_path          = opt.artifact_path;
-    cfg.model_id               = opt.model_id.empty() ? "qwen3_5" : opt.model_id;
-    cfg.device_id              = opt.device_id;
-    cfg.parallel               = opt.parallel;
-    cfg.rank                   = opt.rank;
-    cfg.kv_quant               = to_qwen_kv_quant(opt.kv_quant);
-    cfg.gdn_state_dtype        = opt.gdn_state_dtype;
-    cfg.max_context_tokens     = opt.max_context_tokens;
-    cfg.max_batch_size         = opt.max_batch_size;
-    cfg.max_prefill_tokens     = opt.max_prefill_tokens;
-    cfg.kv_capacity_tokens     = opt.kv_capacity_tokens;
-    cfg.speculative            = opt.speculative;
-    cfg.draft_tokens           = opt.draft_tokens;
-    cfg.use_indexed_proposal   = opt.use_indexed_proposal;
-    cfg.enable_vision          = opt.enable_vision;
-    cfg.enable_graph           = opt.enable_graph;
-    cfg.enable_prefix_cache    = opt.enable_prefix_cache;
-    cfg.enable_decode_overlap  = opt.enable_decode_overlap;
-    cfg.expert_cache_bytes     = opt.expert_cache_bytes;
-    cfg.max_zone3_device_bytes = opt.max_zone3_device_bytes;
-    cfg.host_arena_bytes       = opt.host_arena_bytes;
-    cfg.comm_policy =
-        (opt.comm_backend.empty() || opt.comm_backend == "auto")
-            ? comm::CommSelectionPolicy::auto_select()
-            : comm::CommSelectionPolicy::explicit_backend(opt.comm_backend);
-    cfg.moe_backend_name   = opt.moe_backend.empty() ? "auto" : opt.moe_backend;
-    cfg.ep_wire_format     = to_ep_wire(opt.ep_wire_format);
-    cfg.endpoint_exchanger = opt.endpoint_exchanger;
-    return cfg;
-}
-
 void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     const auto& rid = topo.rank(config.rank);
     if (rid.pp.size > 1U || rid.adp.size > 1U) { config.enable_graph = false; }
@@ -144,8 +90,8 @@ namespace {
 
 class Qwen35ModelInstance final : public model::ModelInstance {
 public:
-    explicit Qwen35ModelInstance(Qwen35ProgramConfig cfg)
-        : state_(std::make_unique<Qwen35InstanceState>(std::move(cfg))) {}
+    explicit Qwen35ModelInstance(model::ModelLoadOptions opt)
+        : state_(std::make_unique<Qwen35InstanceState>(std::move(opt))) {}
 
     model::ExecutionBackend& execution_backend() noexcept override { return *state_->gpu_backend; }
     const model::ExecutionBackend& execution_backend() const noexcept override {
@@ -189,9 +135,10 @@ public:
 
 std::unique_ptr<model::ModelInstance>
 create_qwen3_5_instance(const model::ModelLoadOptions& options) {
-    auto cfg = Qwen35ProgramConfig::from_load_options(options);
-    normalize_qwen35_parallel_config(cfg.artifact_path, cfg.parallel);
-    return std::make_unique<Qwen35ModelInstance>(std::move(cfg));
+    auto opt = options;
+    if (opt.model_id.empty()) { opt.model_id = "qwen3_5"; }
+    normalize_qwen35_parallel_config(opt.artifact_path, opt.parallel);
+    return std::make_unique<Qwen35ModelInstance>(std::move(opt));
 }
 
 void register_qwen3_5_model() {

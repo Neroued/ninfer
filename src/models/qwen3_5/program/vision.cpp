@@ -41,7 +41,7 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     const auto& cmd  = ctx.command;
     const auto& exec = ctx.compute_stream;
     auto& ws         = ctx.workspace;
-    const auto& rid  = topo.rank(rank);
+    const auto& rid  = st.topo.rank(st.config.rank);
 
     std::vector<std::int32_t> h_pos_3d;
     if (any_mrope && N > 0) {
@@ -53,7 +53,7 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
             const VisionEncodedCacheEntry* mrope_src = nullptr;
             if (!w.multimodal_slices.empty()) {
                 for (const auto& sl : w.multimodal_slices) {
-                    if (auto* ent = vision_store.find(sl.media_handle);
+                    if (auto* ent = st.vision_store.find(sl.media_handle);
                         ent != nullptr && !ent->mrope_positions.empty()) {
                         mrope_src = ent;
                         break;
@@ -80,11 +80,11 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     }
 
     // Encode any Vision slices intersecting this Prefill chunk (Stage 0 only).
-    // Under TP/PCP > 1, rank 0 encodes and broadcasts vis_feats_t to peer Stage-0 ranks!
+    // Under TP/PCP > 1, st.config.rank 0 encodes and broadcasts vis_feats_t to peer Stage-0 ranks!
     Tensor vis_feats_t{};
     Tensor vis_cols_t{};
     std::vector<std::int32_t> h_vis_cols;
-    if (!adp_zero_local && weights.owns_embedding && cfg.vision.has_value()) {
+    if (!adp_zero_local && st.weights.owns_embedding && st.model_cfg.vision.has_value()) {
         const bool is_vis_producer = (rid.tp.rank == 0U && rid.pcp.rank == 0U);
         struct VisCopy {
             const DeviceBuffer* src = nullptr;
@@ -107,16 +107,16 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                 for (std::uint32_t k = 0; k < cnt; ++k) {
                     h_vis_cols.push_back(b0 + static_cast<std::int32_t>((ov_beg - c_beg) + k));
                 }
-                if (is_vis_producer && vision_encoder != nullptr) {
-                    auto* ent = vision_store.find(sl.media_handle);
+                if (is_vis_producer && st.vision_encoder != nullptr) {
+                    auto* ent = st.vision_store.find(sl.media_handle);
                     if (ent == nullptr) { continue; }
-                    vision_store.associate_sequence(w.seq_id, sl.media_handle);
+                    st.vision_store.associate_sequence(w.seq_id, sl.media_handle);
                     if (!ent->encoded) {
                         auto batches = qwen::vision::build_encoder_batches(
                             std::span<const qwen::vision::PreparedVisionItem>(&ent->item, 1),
-                            *cfg.vision);
+                            *st.model_cfg.vision);
                         ent->gpu_features = DeviceBuffer(
-                            bcfg.device_id,
+                            st.config.device_id,
                             static_cast<std::size_t>(H) * ent->item.feature_count * 2U);
                         std::size_t feat_off = 0;
                         for (const auto& vb : batches) {
@@ -126,7 +126,7 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                                     feat_off * static_cast<std::size_t>(H) * 2U,
                                     static_cast<std::size_t>(vb.features) * H * 2U),
                                 DType::BF16, {H, static_cast<std::int32_t>(vb.features)});
-                            vision_encoder->encode(vb, dst_t, ws, exec);
+                            st.vision_encoder->encode(vb, dst_t, ws, exec);
                             feat_off += vb.features;
                         }
                         ent->encoded = true;
@@ -155,11 +155,11 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                     dst_col += vc.count;
                 }
             }
-            if (comm_bindings.tp_group != nullptr && !use_adp) {
-                group_broadcast(comm_bindings.tp_group, vis_feats_t, 0U, exec);
+            if (st.comm_bindings.tp_group != nullptr && !use_adp) {
+                group_broadcast(st.comm_bindings.tp_group, vis_feats_t, 0U, exec);
             }
-            if (comm_bindings.pcp_group != nullptr) {
-                group_broadcast(comm_bindings.pcp_group, vis_feats_t, 0U, exec);
+            if (st.comm_bindings.pcp_group != nullptr) {
+                group_broadcast(st.comm_bindings.pcp_group, vis_feats_t, 0U, exec);
             }
             copy_bytes(vis_cols_t.memory_span(),
                        ConstMemorySpan(reinterpret_cast<const std::byte*>(h_vis_cols.data()),

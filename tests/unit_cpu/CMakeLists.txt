@@ -36,7 +36,7 @@ ninfer_add_unit_test(test_model_contract
 
 ninfer_add_unit_test(test_engine
   SOURCES test_engine_core.cpp test_engine_control_bus.cpp
-  LIBS ninfer_base ninfer_context ninfer_grammar ninfer_model_contract ninfer_engine ninfer_engine_net
+  LIBS ninfer_base ninfer_context ninfer_grammar ninfer_model_contract ninfer_engine ninfer_distributed
 )
 
 ninfer_add_unit_test(test_net_protocol

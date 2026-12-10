@@ -8,7 +8,7 @@ add_library(ninfer_serve STATIC
   server.cpp
 )
 target_link_libraries(ninfer_serve
-  PUBLIC ninfer_base ninfer_mux_wire ninfer_net ninfer_protocol ninfer_frontends ninfer_engine ninfer_engine_net
+  PUBLIC ninfer_base ninfer_mux_wire ninfer_net ninfer_protocol ninfer_frontends ninfer_engine
   PRIVATE ninfer_internal_containers
 )
 ninfer_apply_warnings(ninfer_serve)

@@ -1,6 +1,6 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/reduction.h"
 #include "ninfer/ops/sampling.h"
@@ -146,7 +146,7 @@ TEST_CASE("reduction: target_logprobs + distributed vocabulary_logprob_stats/red
             Tensor t_tgt(d_tgt.span(), DType::I32, {cols});
             Tensor t_out(d_out.span(), DType::FP32, {cols});
 
-            capture_and_replay_graph(exec.stream(), [&]() {
+            capture_and_replay_graph(cuda_stream_of(exec), [&]() {
                 target_logprobs(t_logits, t_tgt, valid_v, t_out, exec);
             });
             CHECK(d_out.verify_guards());
@@ -217,7 +217,7 @@ TEST_CASE("reduction: target_logprobs + distributed vocabulary_logprob_stats/red
                         DType::FP32, {3, cols});
             vocabulary_logprob_stats(t_l, t_tgt, begin, domain, t_sr, ws, exec);
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_stats_all.verify_guards());
 
         // Check empty shard (rank 3: begin=27000 >= domain=25000) wrote (-inf, 0, 0)
@@ -239,7 +239,7 @@ TEST_CASE("reduction: target_logprobs + distributed vocabulary_logprob_stats/red
         Tensor t_all(d_stats_all.span(), DType::FP32, {3, cols, ranks});
         Tensor t_out(d_out.span(), DType::FP32, {cols});
         reduce_vocabulary_logprobs(t_all, t_out, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_out.verify_guards());
 
         std::vector<float> got(cols);
@@ -366,7 +366,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
                                                                                  : d_cfgs1.data()),
                                   {}, {}, CandidateFormat::KeysWithLse, t_out, ws, exec);
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_cands.verify_guards());
 
         // Now sample from gathered 2-rank candidates with live_rows = {1, 1, 0}
@@ -379,7 +379,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         Tensor t_sampled(d_sampled.span(), DType::I32, {batch});
         Tensor t_top1p(d_top1p.span(), DType::FP32, {batch});
 
-        capture_and_replay_graph(exec.stream(), [&]() {
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
             sample_vocabulary_candidates(t_all,
                                          reinterpret_cast<const SamplingConfig*>(d_cfgs0.data()),
                                          Tensor(d_lpos.span(), DType::I32, {batch}),
@@ -479,7 +479,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
 
         accept_vocabulary_candidates(tk, reinterpret_cast<const SamplingConfig*>(dc.data()), td, te,
                                      tp, tlt, tlc, {}, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_ltok.verify_guards());
         CHECK(d_lcnt.verify_guards());
 
@@ -513,7 +513,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
             tk, reinterpret_cast<const SamplingConfig*>(dc.data()), td,
             Tensor(dcid.span(), DType::I32, {16, d, batch}),
             Tensor(dpq.span(), DType::FP32, {16, d, batch}), te, tp, tlt, tlc, {}, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_ltok.verify_guards());
         CUDA_CHECK(cudaMemcpy(got_cnt.data(), tlc.data, batch * 4, cudaMemcpyDeviceToHost));
         CHECK(got_cnt[0] == 3);
@@ -565,7 +565,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         Tensor tconf(d_conf.span(), DType::FP32, {steps, batch});
         WorkspaceArena ws{};
 
-        capture_and_replay_graph(exec.stream(), [&]() {
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
             candidate_selector_path(
                 Tensor(dgk.span(), DType::I64, {16, steps, batch, ranks}),
                 Tensor(dh.span(), DType::BF16, {256, steps, batch}),
@@ -631,7 +631,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         h2d_sync(di.data(), h_ids.data(), h_ids.size() * 4);
         Tensor tc(dc.span(), DType::I32, {32});
         increment_token_counts(Tensor(di.span(), DType::I32, {5}), tc, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dc.verify_guards());
         std::vector<std::int32_t> got(32);
         CUDA_CHECK(cudaMemcpy(got.data(), tc.data, 32 * 4, cudaMemcpyDeviceToHost));
@@ -653,7 +653,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         increment_token_counts_batch(Tensor(dbi.span(), DType::I32, {3, 2}),
                                      Tensor(dbl.span(), DType::I32, {2}),
                                      Tensor(dbs.span(), DType::I32, {2}), tbc, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dbc.verify_guards());
         std::vector<std::int32_t> got_b(32);
         CUDA_CHECK(cudaMemcpy(got_b.data(), tbc.data, 32 * 4, cudaMemcpyDeviceToHost));
@@ -714,7 +714,7 @@ TEST_CASE("sequence: causal_pairs (batched+ragged), verify, ar_round (K=10), mas
             Tensor(o_rope.span(), DType::I32, {p, axes, c}),
         };
         prepare_causal_pairs(in, out, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(o_hid.verify_guards());
         CHECK(o_ids.verify_guards());
         CHECK(o_pos.verify_guards());
@@ -760,7 +760,7 @@ TEST_CASE("sequence: causal_pairs (batched+ragged), verify, ar_round (K=10), mas
         rout.ids       = Tensor(ri.span(), DType::I32, {4});
         rout.positions = Tensor(rp.span(), DType::I32, {4});
         prepare_causal_pairs(rin, rout, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(rh.verify_guards());
         std::vector<std::int32_t> rg_ids(4);
         CUDA_CHECK(cudaMemcpy(rg_ids.data(), rout.ids.data, 16, cudaMemcpyDeviceToHost));
@@ -800,7 +800,7 @@ TEST_CASE("sequence: causal_pairs (batched+ragged), verify, ar_round (K=10), mas
             Tensor(da.span(), DType::I32, {b}), Tensor(dfr.span(), DType::I32, {b}),
             Tensor(dbud.span(), DType::I32, {b}), Tensor(dlic.span(), DType::I32, {b}),
             Tensor(drd.span(), DType::I32, {b}), t_align, t_ne, t_arp, t_arr, t_arv, 100, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_align.verify_guards());
         CHECK(d_ne.verify_guards());
         std::vector<std::int32_t> gne(b);
@@ -818,7 +818,7 @@ TEST_CASE("sequence: causal_pairs (batched+ragged), verify, ar_round (K=10), mas
         Tensor tmi(dmi.span(), DType::I32, {w24, b}), tmp(dmp.span(), DType::I32, {w24, b});
         prepare_masked_block(Tensor(dna.span(), DType::I32, {b}), Tensor(dfr.span(), DType::I32, {b}),
                              Tensor(dmv.span(), DType::I32, {b}), 777, tmi, tmp, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dmi.verify_guards());
         std::vector<std::int32_t> gmi(w24 * b), gmp(w24 * b);
         CUDA_CHECK(cudaMemcpy(gmi.data(), tmi.data, w24 * b * 4, cudaMemcpyDeviceToHost));
@@ -859,7 +859,7 @@ TEST_CASE("sequence: causal_pairs (batched+ragged), verify, ar_round (K=10), mas
 
         cudaGraph_t g{};
         cudaGraphExec_t ge{};
-        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+        CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
         device_lookahead_publish_and_advance(
             ctrl, reinterpret_cast<const std::int32_t*>(dsid.data()),
             reinterpret_cast<const std::int32_t*>(dlv.data()),
@@ -872,13 +872,13 @@ TEST_CASE("sequence: causal_pairs (batched+ragged), verify, ar_round (K=10), mas
             reinterpret_cast<std::int64_t*>(ddst.data()),
             reinterpret_cast<std::int32_t*>(degi.data()),
             reinterpret_cast<std::uint32_t*>(degs.data()), B, exec);
-        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &g));
+        CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &g));
         CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
         // Replay 3 times: cursor 0->1->0->1, step 0->1->2->3
         for (int step = 0; step < 3; ++step) {
-            CUDA_CHECK(cudaGraphLaunch(ge, exec.stream()));
+            CUDA_CHECK(cudaGraphLaunch(ge, cuda_stream_of(exec)));
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CUDA_CHECK(cudaGraphExecDestroy(ge));
         CUDA_CHECK(cudaGraphDestroy(g));
         CHECK(d_ctrl.verify_guards());

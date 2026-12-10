@@ -1,8 +1,8 @@
-#include "ops/common/testing/moe/reference.h"
+#include "common/testing/moe/reference.h"
 
-#include "ops/common/moe/bucket_hash.h"
-#include "ops/common/quant/csf32.h"
-#include "ops/common/quant/nvfp4.h"
+#include "common/moe/bucket_hash.h"
+#include "common/quant/csf32.h"
+#include "common/quant/nvfp4.h"
 
 #include <algorithm>
 #include <cmath>

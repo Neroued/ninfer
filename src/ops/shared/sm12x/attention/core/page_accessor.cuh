@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ninfer/context/types.h"
-#include "ops/common/attention/operands.h"
+#include "common/attention/operands.h"
 
 #include <cstddef>
 #include <cstdint>

@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/q6/q6_mma_launch.cuh"
+#include "shared/sm12x/linear/q6/q6_mma_launch.cuh"
 
 namespace ninfer::ops::sm12x::q6 {
 

@@ -1,4 +1,4 @@
-#include "models/common/parallel_weights.h"
+#include "common/parallel_weights.h"
 
 #include "ninfer/ops/weight_preparer.h"
 

@@ -1,7 +1,7 @@
-#include "ops/common/testing/linear/reference.h"
+#include "common/testing/linear/reference.h"
 
-#include "ops/common/numeric/math.h"
-#include "ops/common/quant/nvfp4.h"
+#include "common/numeric/math.h"
+#include "common/quant/nvfp4.h"
 
 #include <algorithm>
 #include <bit>

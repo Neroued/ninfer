@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
+#include "shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
 
 namespace ninfer::ops::sm12x::fp8_native {
 using namespace ninfer::ops::sm12x::fp8_row;

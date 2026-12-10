@@ -1,15 +1,16 @@
+#include "cuda_bridge.h"
 #pragma once
 
-#include "ninfer/core/pdl.cuh"
+#include "pdl.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_common/native_schedule.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/fp8_common/native_schedule.cuh"
 
 #include <type_traits>
 #include <utility>

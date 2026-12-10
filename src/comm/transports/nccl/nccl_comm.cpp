@@ -1,6 +1,6 @@
 #include "comm/internal_plugins.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 
 #include <cuda_runtime.h>
 #include <nccl.h>
@@ -131,7 +131,7 @@ public:
         DeviceBuffer dst(device_id_, bytes);
         src.fill(0);
         dst.fill(0);
-        auto stream = exec->stream();
+        auto stream = cuda_stream_of(*exec);
         // Prime collective and P2P paths so subsequent CUDA Graph capture has zero lazy allocs.
         if (description_.usage == model::GroupUsage::PeerExchange) {
             const std::uint32_t peer = (rank_ + 1U) % static_cast<std::uint32_t>(world);
@@ -200,7 +200,7 @@ public:
         const void* src_ptr = resolve_gpu_ptr(source);
         void* dst_ptr       = resolve_gpu_ptr_mut(destination);
         const auto nccl_dt  = to_nccl_dtype(call.dtype);
-        auto stream         = exec->stream();
+        auto stream         = cuda_stream_of(*exec);
         const auto world    = description_.members.size();
 
         switch (call.operation) {
@@ -249,7 +249,7 @@ public:
             throw std::invalid_argument("NcclCollectiveGroup::exchange requires ExecutionView");
         }
         if (transfers.empty()) { return; }
-        auto stream = exec->stream();
+        auto stream = cuda_stream_of(*exec);
         check_nccl(ncclGroupStart(), "NCCL exchange group start");
         for (const auto& xfer : transfers) {
             if (xfer.peer >= description_.members.size()) {
@@ -276,7 +276,7 @@ public:
         if (exec == nullptr || !exec->valid()) {
             throw std::invalid_argument("NcclCollectiveGroup::variable_all_to_all requires ExecutionView");
         }
-        auto stream             = exec->stream();
+        auto stream             = cuda_stream_of(*exec);
         const std::size_t world = description_.members.size();
         // 1. Exchange send_bytes_dev[0..world-1] across all ranks via NCCL AllGather.
         wait_op(ncclAllGather(desc.send_bytes_dev, varlen_all_counts_.data(), world, ncclUint64,

@@ -1,4 +1,4 @@
-#include "models/common/qwen/vision/preprocessor.h"
+#include "common/qwen/vision/preprocessor.h"
 
 #include "ninfer/media/image_transform.h"
 

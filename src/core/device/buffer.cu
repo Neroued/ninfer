@@ -1,5 +1,5 @@
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 
 #include <cstdio>
 #include <cstring>

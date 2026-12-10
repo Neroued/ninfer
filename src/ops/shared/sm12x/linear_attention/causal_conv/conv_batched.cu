@@ -1,10 +1,11 @@
-#include "ops/shared/sm12x/linear_attention/causal_conv/launch.h"
-#include "ninfer/core/pdl.cuh"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/cuda/primitives/math.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/linear_attention/core/state_io.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/linear_attention/causal_conv/launch.h"
+#include "pdl.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/cuda/primitives/math.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/linear_attention/core/state_io.cuh"
 
 #include <cuda_bf16.h>
 #include <cstdint>

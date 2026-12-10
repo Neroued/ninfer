@@ -1,9 +1,10 @@
+#include "cuda_bridge.h"
 #pragma once
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
-#include "ops/shared/sm12x/linear/epilogue/output.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "shared/sm12x/linear/epilogue/output.cuh"
 
 #include <cuda_bf16.h>
 #include <cmath>

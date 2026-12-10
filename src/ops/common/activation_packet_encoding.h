@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ninfer/core/tensor.h"
-#include "ops/common/numeric/math.h"
+#include "common/numeric/math.h"
 
 #include <bit>
 #include <cstddef>

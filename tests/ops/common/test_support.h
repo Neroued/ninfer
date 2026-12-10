@@ -1,9 +1,9 @@
 #pragma once
 
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
-#include "ops/common/testing/linear/reference.h"
-#include "ops/common/testing/prng.h"
+#include "cuda_bridge.h"
+#include "common/testing/linear/reference.h"
+#include "common/testing/prng.h"
 
 #include <cuda_runtime.h>
 #include <doctest.h>

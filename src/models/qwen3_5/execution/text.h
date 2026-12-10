@@ -1,9 +1,9 @@
 #pragma once
 
-#include "models/common/stage_program.h"
-#include "models/qwen3_5/config.h"
-#include "models/qwen3_5/context_schema.h"
-#include "models/qwen3_5/weights.h"
+#include "common/stage_program.h"
+#include "qwen3_5/config.h"
+#include "qwen3_5/context_schema.h"
+#include "qwen3_5/weights.h"
 #include "ninfer/comm/collective.h"
 #include "ninfer/comm/moe.h"
 #include "ninfer/core/execution_arena.h"

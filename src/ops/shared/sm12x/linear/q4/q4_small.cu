@@ -1,6 +1,6 @@
-#include "ops/shared/sm12x/linear/q4/q4_gemv_launch.cuh"
-#include "ops/shared/sm12x/linear/q4/q4_simt_launch.cuh"
-#include "ops/shared/sm12x/linear/row_split/row_split_direct_simt.cuh"
+#include "shared/sm12x/linear/q4/q4_gemv_launch.cuh"
+#include "shared/sm12x/linear/q4/q4_simt_launch.cuh"
+#include "shared/sm12x/linear/row_split/row_split_direct_simt.cuh"
 
 namespace ninfer::ops::sm12x::q4 {
 

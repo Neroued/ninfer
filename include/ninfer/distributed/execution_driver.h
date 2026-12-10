@@ -1,0 +1,113 @@
+#pragma once
+
+#include "ninfer/distributed/deployment.h"
+#include "ninfer/engine/control_bus.h"
+#include "ninfer/model/contract.h"
+#include "ninfer/model/registry.h"
+#include "ninfer/model/topology.h"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace ninfer::distributed {
+
+// Control-plane framing opcodes shared between DistributedExecutionDriver and rank-worker loops.
+enum class ControlOp : std::uint8_t {
+    Envelope        = 0x01,
+    DecisionBatch   = 0x02,
+    RefitWeights    = 0x03,
+    EplbUpdate      = 0x04,
+    ReleaseSequence = 0x05,
+    Shutdown        = 0xFF,
+};
+
+enum class WorkerAckOp : std::uint8_t {
+    StepOutcome    = 0x01,
+    DecisionNeeded = 0x02,
+    WorkerError    = 0x03,
+    Ready          = 0x04,
+};
+
+struct ExternalNodeProxySpec {
+    std::uint32_t node_id = 1;
+    std::string host;
+    std::uint16_t port = 29501;
+    std::vector<std::uint32_t> global_ranks; // Empty -> assigned sequentially across nodes
+};
+
+struct DistributedDriverConfig {
+    model::ModelLoadOptions rank0_options{};
+    std::string bootstrap_bind_host = "0.0.0.0";
+    std::string bootstrap_host      = "127.0.0.1";
+    std::uint16_t bootstrap_port    = 29500;
+    std::uint16_t control_mux_port  = 29501;
+    int connect_timeout_ms          = 120000;
+    std::string worker_binary; // Path to ninfer-worker (defaults to sibling of /proc/self/exe)
+    std::optional<DeploymentConfig> deployment;
+    std::vector<ExternalNodeProxySpec> external_node_proxies;
+    std::vector<std::uint32_t> local_device_ids; // Optional device IDs for Node 0 ranks
+};
+
+using ModelLoaderFn =
+    std::function<std::unique_ptr<model::ModelInstance>(const model::ModelLoadOptions&)>;
+
+// Serializes ModelLoadOptions into canonical ninfer-worker CLI flags for local/SSH worker launch.
+[[nodiscard]] std::vector<std::string>
+build_worker_model_args(const model::ModelLoadOptions& options, const std::string& bootstrap_host,
+                        std::uint16_t bootstrap_port, int connect_timeout_ms);
+
+// Unified, 100% model-agnostic two-tier L4 distributed ExecutionBackend:
+//   - Rank 0 executes in-process
+//   - Local Node 0 sibling ranks execute over ShmControlBus (memfd + SPSC + eventfd)
+//   - Remote nodes connect via 1 persistent 12B MuxSession per node -> NodeProxy -> local SHM
+class DistributedExecutionDriver final : public model::ExecutionBackend {
+public:
+    // Production constructor supporting Mode A (single-node SHM), Mode B (--deployment TOML),
+    // and Mode C (--node-proxy external daemons).
+    DistributedExecutionDriver(DistributedDriverConfig config, ModelLoaderFn model_loader);
+
+    // Dependency-injected constructor for deterministic pure-CPU / ASan unit tests over any
+    // ControlBus (ShmControlBus or HierarchicalControlBus + NodeProxy + Mux).
+    DistributedExecutionDriver(model::ExecutionTopology topology,
+                               model::ExecutionBackend& local_backend, engine::ControlBus& bus,
+                               std::vector<std::uint32_t> worker_ranks);
+
+    ~DistributedExecutionDriver() override;
+
+    DistributedExecutionDriver(const DistributedExecutionDriver&)            = delete;
+    DistributedExecutionDriver& operator=(const DistributedExecutionDriver&) = delete;
+
+    void submit_envelope(const model::CollectiveEnvelope& envelope) override;
+    [[nodiscard]] std::vector<model::DecisionNeeded> poll_decisions(std::uint64_t now_ns) override;
+    void submit_decisions(const model::DecisionBatch& batch) override;
+    [[nodiscard]] std::vector<model::StepOutcome> poll_outcomes(std::uint64_t now_ns) override;
+    void on_refit_weights(std::uint64_t new_weight_epoch) override;
+    void on_eplb_update(std::uint64_t new_eplb_epoch,
+                        std::span<const std::vector<std::uint32_t>> expert_to_ranks) override;
+    void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
+
+    [[nodiscard]] model::ModelInstance* local_instance() noexcept;
+    [[nodiscard]] const model::ModelInstance* local_instance() const noexcept;
+    [[nodiscard]] const model::ExecutionTopology& topology() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Model-agnostic worker event loop attached to an inherited ShmControlWorker.
+// Emits WorkerAckOp::Ready upon entry, services envelopes/decisions/control ops until Shutdown
+// or leader disconnect, and reports exceptions immediately via WorkerAckOp::WorkerError.
+int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionBackend& backend,
+                         const std::atomic<bool>& stop_flag);
+
+// Helper used by ninfer-worker to report a startup/initialization error before entering the loop.
+void send_worker_startup_error(engine::ShmControlWorker& shm_worker, std::string_view message);
+
+} // namespace ninfer::distributed

@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #include "moe_test_helpers.cuh"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
@@ -78,17 +79,17 @@ void check_routing_case(DeviceContext& ctx, const MoeRoutingSpec& spec, std::int
     if (test_graph) {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t gexec = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeRelaxed));
+        CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeRelaxed));
         route_tokens(t_x, spec, inputs, routes, spec.has_shared_gate ? &t_sh : nullptr, ws, exec, opts);
-        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+        CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
         CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
-        CUDA_CHECK(cudaGraphLaunch(gexec, exec.stream()));
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CUDA_CHECK(cudaGraphExecDestroy(gexec));
         CUDA_CHECK(cudaGraphDestroy(graph));
     } else {
         route_tokens(t_x, spec, inputs, routes, spec.has_shared_gate ? &t_sh : nullptr, ws, exec, opts);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     }
 
     std::vector<std::int32_t> got_ids(static_cast<std::size_t>(K) * T);

@@ -2,9 +2,9 @@
 
 #include "ninfer/core/weight_bank.h"
 #include "ninfer/ops/moe/types.h"
-#include "ops/common/moe/bucket_hash.h"
+#include "common/moe/bucket_hash.h"
 #if defined(__CUDACC__)
-#include "ops/shared/cuda/primitives/quant/csf32.cuh"
+#include "shared/cuda/primitives/quant/csf32.cuh"
 #endif
 
 #include <climits>

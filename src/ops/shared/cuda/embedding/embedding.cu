@@ -1,10 +1,10 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/ops/embedding.h"
-#include "ops/common/base/operands.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
-#include "ops/shared/cuda/primitives/quant/integer.cuh"
+#include "common/base/operands.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/quant/integer.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -332,30 +332,30 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, const Execut
             const int vecs_per_row   = d / 8;
             const std::int64_t total = static_cast<std::int64_t>(tokens) * vecs_per_row;
             if (opts.scale == 1.0F && !opts.add_to) {
-                embed_bf16_vec8_kernel<true, false><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+                embed_bf16_vec8_kernel<true, false><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                     id_p, static_cast<const uint4*>(table.qdata), static_cast<uint4*>(out.data),
                     opts.vocab_begin, table.n, vecs_per_row, tokens, 1.0F);
             } else if (opts.scale == 1.0F && opts.add_to) {
-                embed_bf16_vec8_kernel<true, true><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+                embed_bf16_vec8_kernel<true, true><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                     id_p, static_cast<const uint4*>(table.qdata), static_cast<uint4*>(out.data),
                     opts.vocab_begin, table.n, vecs_per_row, tokens, 1.0F);
             } else if (!opts.add_to) {
-                embed_bf16_vec8_kernel<false, false><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+                embed_bf16_vec8_kernel<false, false><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                     id_p, static_cast<const uint4*>(table.qdata), static_cast<uint4*>(out.data),
                     opts.vocab_begin, table.n, vecs_per_row, tokens, opts.scale);
             } else {
-                embed_bf16_vec8_kernel<false, true><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+                embed_bf16_vec8_kernel<false, true><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                     id_p, static_cast<const uint4*>(table.qdata), static_cast<uint4*>(out.data),
                     opts.vocab_begin, table.n, vecs_per_row, tokens, opts.scale);
             }
         } else {
             const std::int64_t total = static_cast<std::int64_t>(tokens) * d;
             if (opts.add_to) {
-                embed_bf16_scalar_kernel<true><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+                embed_bf16_scalar_kernel<true><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                     id_p, static_cast<const __nv_bfloat16*>(table.qdata), out_p, opts.vocab_begin,
                     table.n, d, tokens, opts.scale);
             } else {
-                embed_bf16_scalar_kernel<false><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+                embed_bf16_scalar_kernel<false><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                     id_p, static_cast<const __nv_bfloat16*>(table.qdata), out_p, opts.vocab_begin,
                     table.n, d, tokens, opts.scale);
             }
@@ -363,12 +363,12 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, const Execut
     } else if (table.qtype == QType::Q8_G32_FP16) {
         const std::int64_t chunks = static_cast<std::int64_t>(tokens) * (d / 8);
         if (opts.add_to) {
-            embed_q8_vec8_kernel<true><<<grid_for_1d(chunks), 256, 0, exec.stream()>>>(
+            embed_q8_vec8_kernel<true><<<grid_for_1d(chunks), 256, 0, cuda_stream_of(exec)>>>(
                 id_p, static_cast<const std::uint8_t*>(table.qdata),
                 static_cast<const std::uint8_t*>(table.scales), out_p, opts.vocab_begin, table.n, d,
                 padded, tokens, opts.scale);
         } else {
-            embed_q8_vec8_kernel<false><<<grid_for_1d(chunks), 256, 0, exec.stream()>>>(
+            embed_q8_vec8_kernel<false><<<grid_for_1d(chunks), 256, 0, cuda_stream_of(exec)>>>(
                 id_p, static_cast<const std::uint8_t*>(table.qdata),
                 static_cast<const std::uint8_t*>(table.scales), out_p, opts.vocab_begin, table.n, d,
                 padded, tokens, opts.scale);
@@ -376,13 +376,13 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, const Execut
     } else if (table.qtype == QType::Q6_G64_FP16) {
         const std::int64_t chunks = static_cast<std::int64_t>(tokens) * (d / 8);
         if (opts.add_to) {
-            embed_q6_vec8_kernel<true><<<grid_for_1d(chunks), 256, 0, exec.stream()>>>(
+            embed_q6_vec8_kernel<true><<<grid_for_1d(chunks), 256, 0, cuda_stream_of(exec)>>>(
                 id_p, static_cast<const std::uint8_t*>(table.qdata),
                 static_cast<const std::uint8_t*>(table.qhigh),
                 static_cast<const std::uint8_t*>(table.scales), out_p, opts.vocab_begin, table.n, d,
                 padded, tokens, opts.scale);
         } else {
-            embed_q6_vec8_kernel<false><<<grid_for_1d(chunks), 256, 0, exec.stream()>>>(
+            embed_q6_vec8_kernel<false><<<grid_for_1d(chunks), 256, 0, cuda_stream_of(exec)>>>(
                 id_p, static_cast<const std::uint8_t*>(table.qdata),
                 static_cast<const std::uint8_t*>(table.qhigh),
                 static_cast<const std::uint8_t*>(table.scales), out_p, opts.vocab_begin, table.n, d,
@@ -394,12 +394,12 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, const Execut
         if (vec8) {
             const std::int64_t chunks = static_cast<std::int64_t>(tokens) * (d / 8);
             if (opts.add_to) {
-                embed_fp8_row_vec8_kernel<true><<<grid_for_1d(chunks), 256, 0, exec.stream()>>>(
+                embed_fp8_row_vec8_kernel<true><<<grid_for_1d(chunks), 256, 0, cuda_stream_of(exec)>>>(
                     id_p, static_cast<const std::uint8_t*>(table.qdata),
                     static_cast<const __nv_bfloat16*>(table.scales), out_p, opts.vocab_begin,
                     table.n, d, tokens, opts.scale);
             } else {
-                embed_fp8_row_vec8_kernel<false><<<grid_for_1d(chunks), 256, 0, exec.stream()>>>(
+                embed_fp8_row_vec8_kernel<false><<<grid_for_1d(chunks), 256, 0, cuda_stream_of(exec)>>>(
                     id_p, static_cast<const std::uint8_t*>(table.qdata),
                     static_cast<const __nv_bfloat16*>(table.scales), out_p, opts.vocab_begin,
                     table.n, d, tokens, opts.scale);
@@ -407,12 +407,12 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, const Execut
         } else {
             const std::int64_t total = static_cast<std::int64_t>(tokens) * d;
             if (opts.add_to) {
-                embed_fp8_row_kernel<true><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+                embed_fp8_row_kernel<true><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                     id_p, static_cast<const std::uint8_t*>(table.qdata),
                     static_cast<const __nv_bfloat16*>(table.scales), out_p, opts.vocab_begin,
                     table.n, d, tokens, opts.scale);
             } else {
-                embed_fp8_row_kernel<false><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+                embed_fp8_row_kernel<false><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                     id_p, static_cast<const std::uint8_t*>(table.qdata),
                     static_cast<const __nv_bfloat16*>(table.scales), out_p, opts.vocab_begin,
                     table.n, d, tokens, opts.scale);
@@ -433,12 +433,12 @@ void embedding_interpolate_add(const Tensor& table, const Tensor& indices, const
     if (d == 0 || points == 0) { return; }
     if ((d % 8) == 0 && common::is_aligned_ptr(table.data, 16) && common::is_aligned_ptr(x.data, 16)) {
         const std::int64_t total = static_cast<std::int64_t>(points) * (d / 8);
-        embed_interp_add_vec8_kernel<<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+        embed_interp_add_vec8_kernel<<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const uint4*>(table.data), static_cast<const std::int32_t*>(indices.data),
             static_cast<const float*>(weights.data), static_cast<uint4*>(x.data), d / 8, points);
     } else {
         const std::int64_t total = static_cast<std::int64_t>(points) * d;
-        embed_interp_add_scalar_kernel<<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+        embed_interp_add_scalar_kernel<<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(table.data),
             static_cast<const std::int32_t*>(indices.data),
             static_cast<const float*>(weights.data), static_cast<__nv_bfloat16*>(x.data), d, points);

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ops/common/linear_attention/planner.h"
-#include "ops/common/target_hardware.h"
+#include "common/linear_attention/planner.h"
+#include "common/target_hardware.h"
 
 #include <cstddef>
 #include <cstdint>

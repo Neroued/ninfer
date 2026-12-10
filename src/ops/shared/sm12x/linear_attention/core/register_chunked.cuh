@@ -1,14 +1,14 @@
 #pragma once
 
-#include "ninfer/core/pdl.cuh"
-#include "ops/common/linear_attention/operands.h"
-#include "ops/common/linear_attention/planner.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/linear_attention/core/ragged_index.cuh"
-#include "ops/shared/sm12x/linear_attention/core/state_io.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "pdl.cuh"
+#include "common/linear_attention/operands.h"
+#include "common/linear_attention/planner.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/linear_attention/core/ragged_index.cuh"
+#include "shared/sm12x/linear_attention/core/state_io.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
 #include <cuda_bf16.h>
 #include <cstdint>

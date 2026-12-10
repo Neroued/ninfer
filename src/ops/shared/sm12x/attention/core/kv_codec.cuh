@@ -1,15 +1,15 @@
 #pragma once
 
-#include "ops/common/attention/operands.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
-#include "ops/shared/cuda/primitives/quant/integer.cuh"
-#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/sm12x/attention/core/hadamard.cuh"
-#include "ops/shared/sm12x/attention/core/page_accessor.cuh"
-#include "ops/shared/sm12x/attention/core/softmax.cuh"
+#include "common/attention/operands.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/quant/integer.cuh"
+#include "shared/cuda/primitives/quant/nvfp4.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/sm12x/attention/core/hadamard.cuh"
+#include "shared/sm12x/attention/core/page_accessor.cuh"
+#include "shared/sm12x/attention/core/softmax.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

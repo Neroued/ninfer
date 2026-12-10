@@ -2,10 +2,10 @@
 
 #include "ninfer/core/weight_bank.h"
 #include "ninfer/core/weight_view.h"
-#include "ops/common/quant/csf32.h"
-#include "ops/common/quant/nvfp4.h"
-#include "ops/common/testing/linear/reference.h"
-#include "ops/common/testing/prng.h"
+#include "common/quant/csf32.h"
+#include "common/quant/nvfp4.h"
+#include "common/testing/linear/reference.h"
+#include "common/testing/prng.h"
 
 #include <algorithm>
 #include <array>

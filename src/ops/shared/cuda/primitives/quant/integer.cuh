@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/convert.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

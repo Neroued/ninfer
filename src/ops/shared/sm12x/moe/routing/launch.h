@@ -3,8 +3,8 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
-#include "ops/common/moe/planner.h"
-#include "ops/shared/sm12x/moe/core/expert_access.cuh"
+#include "common/moe/planner.h"
+#include "shared/sm12x/moe/core/expert_access.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

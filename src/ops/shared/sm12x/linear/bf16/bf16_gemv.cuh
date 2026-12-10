@@ -1,13 +1,13 @@
 #pragma once
 
-#include "ninfer/core/device.h"
-#include "ninfer/core/pdl.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/sm12x/linear/core/spec.cuh"
-#include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "cuda_bridge.h"
+#include "pdl.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "common/numeric/math.h"
+#include "shared/sm12x/linear/core/spec.cuh"
+#include "shared/sm12x/linear/epilogue/epilogue.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

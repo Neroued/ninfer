@@ -1,4 +1,5 @@
-#include "ops/shared/sm12x/attention/causal/bf16_tiled.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/attention/causal/bf16_tiled.cuh"
 
 namespace ninfer::ops::sm12x_attn {
 

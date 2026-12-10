@@ -1,15 +1,15 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/cuda/primitives/convert.cuh"
 
 // Reusable row-scaled FP8 CUDA-core mainloop for a compile-time number of BF16 activation
 // columns. A CTA owns one row tile and one compile-time token tile, reusing each decoded weight
 // pair across that token tile before advancing K. Output, epilogue, and row policies let fused
 // consumers retain their observable semantics without duplicating the contraction.
 
-#include "ops/shared/sm12x/linear/fp8_row/fp8_a16_gemv.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_a16_gemv.cuh"
 
 #include <cuda_bf16.h>
 

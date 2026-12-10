@@ -1,8 +1,8 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/ops/moe/ep_wire.h"
-#include "ops/common/moe/bucket_hash.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
+#include "common/moe/bucket_hash.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -658,7 +658,7 @@ void ep_prepare_dispatch(const void* x_bf16, const std::int32_t* route_ids,
     if (!meta.valid() || ep_rank >= meta.ep_size) {
         throw std::invalid_argument("ep_prepare_dispatch: invalid meta or ep_rank");
     }
-    const auto stream = exec.stream();
+    const auto stream = cuda_stream_of(exec);
     if (owned_count == 0U) {
         const std::uint32_t blocks = (meta.ep_size + 255U) / 256U;
         init_dispatch_meta_kernel<<<blocks, 256U, 0, stream>>>(meta);
@@ -719,7 +719,7 @@ void ep_unpack_recv(const void* recv_buf, std::size_t peer_stride, const EpDispa
     if (!meta.valid() || recv_buf == nullptr || hidden == 0U) {
         throw std::invalid_argument("ep_unpack_recv: invalid arguments");
     }
-    const auto stream       = exec.stream();
+    const auto stream       = cuda_stream_of(exec);
     const std::size_t tok_w = ep_wire_token_bytes(hidden, wire_format);
     const auto* recv_b      = static_cast<const std::byte*>(recv_buf);
 
@@ -780,7 +780,7 @@ void ep_combine_outputs(const void* shared_out_bf16, const void* local_partial_b
         valid_columns  = static_cast<const std::int32_t*>(validity.valid_columns.data);
         tokens_per_row = static_cast<std::uint32_t>(validity.tokens_per_row);
     }
-    combine_outputs_bf16_device_kernel<<<local_tokens, 256U, 0, exec.stream()>>>(
+    combine_outputs_bf16_device_kernel<<<local_tokens, 256U, 0, cuda_stream_of(exec)>>>(
         static_cast<const __nv_bfloat16*>(shared_out_bf16),
         static_cast<const __nv_bfloat16*>(local_partial_bf16), meta,
         static_cast<const std::byte*>(recv_buf), peer_stride, peer_token_index,
@@ -812,7 +812,7 @@ void ep_add_shared_and_epilogue(const void* routed_bf16, const void* shared_out_
         valid_columns  = static_cast<const std::int32_t*>(validity.valid_columns.data);
         tokens_per_row = static_cast<std::uint32_t>(validity.tokens_per_row);
     }
-    add_shared_and_epilogue_bf16_kernel<<<local_tokens, 256U, 0, exec.stream()>>>(
+    add_shared_and_epilogue_bf16_kernel<<<local_tokens, 256U, 0, cuda_stream_of(exec)>>>(
         static_cast<const __nv_bfloat16*>(routed_bf16),
         static_cast<const __nv_bfloat16*>(shared_out_bf16),
         static_cast<__nv_bfloat16*>(output_bf16),

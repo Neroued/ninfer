@@ -1,14 +1,14 @@
 #pragma once
 
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/ops/activation_packet.h"
-#include "ops/common/activation_packet_encoding.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
-#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "common/activation_packet_encoding.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/quant/nvfp4.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>

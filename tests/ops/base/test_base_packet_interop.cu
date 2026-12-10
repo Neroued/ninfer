@@ -1,13 +1,13 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/normalization.h"
-#include "ops/common/testing/base/reference.h"
-#include "ops/shared/cuda/testing/linear_weight_factory.h"
+#include "common/testing/base/reference.h"
+#include "shared/cuda/testing/linear_weight_factory.h"
 
 #include <doctest.h>
 
@@ -94,7 +94,7 @@ TEST_CASE("Fused rmsnorm_to_packet, gated_rmsnorm_to_packet, and silu_mul_to_pac
         CHECK(pkt.bf16_view.data == nullptr);
         ws.reset();
         linear(pkt, wb.weight, tout, pc.policy, ws, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_out.verify_guards());
 
         std::vector<std::uint16_t> got_full(static_cast<std::size_t>(n) * t);
@@ -115,7 +115,7 @@ TEST_CASE("Fused rmsnorm_to_packet, gated_rmsnorm_to_packet, and silu_mul_to_pac
         CHECK(pkt.bf16_view.data == nullptr);
         ws.reset();
         linear(pkt, wb.weight, tout, pc.policy, ws, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_out.verify_guards());
 
         CUDA_CHECK(cudaMemcpy(got_full.data(), tout.data, got_full.size() * 2, cudaMemcpyDeviceToHost));

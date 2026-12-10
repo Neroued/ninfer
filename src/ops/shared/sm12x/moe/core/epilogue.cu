@@ -1,11 +1,12 @@
-#include "ops/shared/sm12x/moe/core/epilogue.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/moe/core/epilogue.cuh"
 
 #include <algorithm>
 
-#include "ninfer/core/pdl.cuh"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
+#include "pdl.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/cuda/primitives/memory.cuh"
 
 namespace ninfer::ops::sm12x::moe {
 namespace {

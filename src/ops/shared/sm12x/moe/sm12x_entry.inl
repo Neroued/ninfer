@@ -1,23 +1,23 @@
 #include <mutex>
 #pragma once
 
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
-#include "ops/common/activation_packet_encoding.h"
-#include "ops/common/moe/operands.h"
-#include "ops/common/moe/planner.h"
-#include "ops/shared/sm12x/moe/bf16/launch.h"
-#include "ops/shared/sm12x/moe/nvfp4/launch.h"
-#include "ops/shared/sm12x/moe/fp8/launch.h"
-#include "ops/shared/sm12x/moe/groupwise_int/launch.h"
-#include "ops/shared/sm12x/moe/core/epilogue.cuh"
-#include "ops/shared/sm12x/moe/core/expert_access.cuh"
-#include "ops/shared/sm12x/moe/core/grouping.cuh"
-#include "ops/shared/sm12x/moe/routing/launch.h"
-#include "ops/shared/sm12x/moe/sm12x_dispatch.h"
+#include "common/activation_packet_encoding.h"
+#include "common/moe/operands.h"
+#include "common/moe/planner.h"
+#include "shared/sm12x/moe/bf16/launch.h"
+#include "shared/sm12x/moe/nvfp4/launch.h"
+#include "shared/sm12x/moe/fp8/launch.h"
+#include "shared/sm12x/moe/groupwise_int/launch.h"
+#include "shared/sm12x/moe/core/epilogue.cuh"
+#include "shared/sm12x/moe/core/expert_access.cuh"
+#include "shared/sm12x/moe/core/grouping.cuh"
+#include "shared/sm12x/moe/routing/launch.h"
+#include "shared/sm12x/moe/sm12x_dispatch.h"
 
 #include <cuda_bf16.h>
 #include <stdexcept>
@@ -88,7 +88,7 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
                            sizeof(std::uint16_t))
                 .data);
         sm12x::moe::launch_bf16_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity, mid,
-                                              shared_out, exec.stream());
+                                              shared_out, cuda_stream_of(exec));
         return shared_out;
     }
     if (common::is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) && common::is_moe_nvfp4_qtype(spec.ffn.down_qtype)) {
@@ -101,7 +101,7 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
             sm12x::moe::launch_nvfp4_shared_expert(
                 x_bf16, tokens, spec.ffn, term.weights, validity, mid_fp32, nullptr, nullptr,
                 nullptr, nullptr, shared_out,
-                pol.nvfp4_small_t_limit, exec.stream());
+                pol.nvfp4_small_t_limit, cuda_stream_of(exec));
         } else {
             const std::size_t in_ss  = ((H >> 4) + 7U) & ~7U;
             const std::size_t mid_ss = ((I >> 4) + 7U) & ~7U;
@@ -112,7 +112,7 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
             sm12x::moe::launch_nvfp4_shared_expert(
                 x_bf16, tokens, spec.ffn, term.weights, validity, nullptr, in_codes, in_scales,
                 mid_codes, mid_scales, shared_out,
-                pol.nvfp4_small_t_limit, exec.stream());
+                pol.nvfp4_small_t_limit, cuda_stream_of(exec));
         }
         return shared_out;
     }
@@ -127,7 +127,7 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
             auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
             sm12x::moe::launch_fp8_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
                                                  mid_fp32, nullptr, nullptr, nullptr, nullptr,
-                                                 shared_out, pol.fp8_small_t_limit, exec.stream());
+                                                 shared_out, pol.fp8_small_t_limit, cuda_stream_of(exec));
         } else {
             auto* in_codes = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * H).data);
             void* in_scales = ws.alloc_bytes(
@@ -138,7 +138,7 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
             sm12x::moe::launch_fp8_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
                                                  nullptr, in_codes, in_scales, mid_codes,
                                                  mid_scales, shared_out, pol.fp8_small_t_limit,
-                                                 exec.stream());
+                                                 cuda_stream_of(exec));
         }
         return shared_out;
     }
@@ -151,13 +151,13 @@ const __nv_bfloat16* eval_shared_expert_if_present(const __nv_bfloat16* x_bf16, 
             auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
             sm12x::moe::launch_int_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
                                                  mid_fp32, nullptr, shared_out,
-                                                 pol.int_small_t_limit, exec.stream());
+                                                 pol.int_small_t_limit, cuda_stream_of(exec));
         } else {
             auto* mid_bf16 = reinterpret_cast<__nv_bfloat16*>(
                 ws.alloc_bytes(T * I * sizeof(std::uint16_t)).data);
             sm12x::moe::launch_int_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,
                                                  nullptr, mid_bf16, shared_out,
-                                                 pol.int_small_t_limit, exec.stream());
+                                                 pol.int_small_t_limit, cuda_stream_of(exec));
         }
         return shared_out;
     }
@@ -211,7 +211,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
     if (subset.kind == ExpertSubsetKind::None) {
         sm12x::moe::launch_epilogue_only(shared_out, shared_coeff, res_ptr, out.data, out.dtype,
                                          epilogue, validity, spec.ffn.hidden, tokens,
-                                         exec.stream());
+                                         cuda_stream_of(exec));
         return;
     }
 
@@ -240,7 +240,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
             opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
             exec.multiprocessor_count(), pol.bf16_small_t_limit, pol.atomic_t_thresh, tile_n,
-            exec.stream());
+            cuda_stream_of(exec));
         return;
     }
 
@@ -260,7 +260,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             sm12x::moe::launch_nvfp4_direct_decode(
                 x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
                 opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
-                mid_fp32, pol.enable_decode_pdl, pol.compact_sm_schedule, exec.stream());
+                mid_fp32, pol.enable_decode_pdl, pol.compact_sm_schedule, cuda_stream_of(exec));
             return;
         }
 
@@ -304,7 +304,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
             exec.multiprocessor_count(), pol.hw.l2_bytes, pol.grouped_waves_per_sm,
             pol.enable_nvfp4_swizzled_tma, pol.compact_sm_schedule, tile_n, use_atomic,
-            exec.stream());
+            cuda_stream_of(exec));
         return;
     }
 
@@ -329,7 +329,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             sm12x::moe::launch_fp8_direct_decode(
                 x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
                 opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
-                mid_fp32, exec.stream());
+                mid_fp32, cuda_stream_of(exec));
             return;
         }
 
@@ -361,7 +361,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             has_preq_a8 ? preq.fp8_group_k : 0, tokens, spec, experts, route_ids, route_weights,
             dsubset, validity, opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data,
             out.dtype, epilogue, sc, exec.multiprocessor_count(), pol.grouped_waves_per_sm, tile_n,
-            use_atomic, exec.stream());
+            use_atomic, cuda_stream_of(exec));
         return;
     }
 
@@ -375,7 +375,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             sm12x::moe::launch_int_direct_decode(
                 x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
                 opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
-                mid_fp32, exec.stream());
+                mid_fp32, cuda_stream_of(exec));
             return;
         }
         IntMoeScratch sc{};
@@ -404,7 +404,7 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
             opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
             exec.multiprocessor_count(), pol.grouped_waves_per_sm, pol.compact_sm_schedule,
-            tile_n, use_atomic, exec.stream());
+            tile_n, use_atomic, cuda_stream_of(exec));
         return;
     }
 
@@ -455,7 +455,7 @@ void run_route_tokens_impl(const Tensor& x, const MoeRoutingSpec& spec,
         static_cast<const __nv_bfloat16*>(x.data), T, spec, ctrl_ptr, bias_ptr,
         static_cast<std::int32_t*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
         sh_ptr, sm12x::moe::make_device_validity(opts), opts.read_ahead, opts.read_ahead_bytes,
-        scores, exec.multiprocessor_count(), trigger_pdl, exec.stream());
+        scores, exec.multiprocessor_count(), trigger_pdl, cuda_stream_of(exec));
 }
 
 SharedExpertSpec validate_routed_common(const Tensor* x_bf16, std::int32_t tokens,
@@ -534,7 +534,7 @@ void route_and_pack_tokens(const Tensor& x, const MoeRoutingSpec& routing,
     sm12x::moe::launch_pack_token_packet(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::int32_t*>(ids_t.data),
         static_cast<const float*>(wts_t.data), T, routing.hidden, routing.top_k, layout, 1.0F,
-        sm12x::moe::make_device_validity(opts), out_packet.opaque_storage.data, exec.stream());
+        sm12x::moe::make_device_validity(opts), out_packet.opaque_storage.data, cuda_stream_of(exec));
 
     out_packet.bytes_per_token     = layout.bytes_per_token;
     out_packet.opaque_encoding_tag = layout.tag;
@@ -723,7 +723,7 @@ void routed_moe(const MoeTokenPacket& packet, const RoutedMoeSpec& spec,
     }
     sm12x::moe::launch_unpack_token_packet(packet.opaque_storage.data, T, spec.ffn.hidden,
                                            spec.top_k, layout, nvfp4_div, ids, wts, x_bf16, qcodes,
-                                           qscales, exec.stream());
+                                           qscales, cuda_stream_of(exec));
 
     dispatch_routed_moe_core(x_bf16, T, spec, experts, ids, wts, subset, shared_spec, shared,
                              epilogue, out, workspace, exec, opts, preq);
@@ -789,7 +789,7 @@ void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights&
         common::is_moe_int_qtype(spec.shared.ffn.down_qtype);
     if (overlap_shared) {
         auto& aux = SharedAuxStreamPool::for_device(exec.device_id());
-        CUDA_CHECK(cudaEventRecord(aux.fork_ev, exec.stream()));
+        CUDA_CHECK(cudaEventRecord(aux.fork_ev, cuda_stream_of(exec)));
         CUDA_CHECK(cudaStreamWaitEvent(aux.stream, aux.fork_ev, 0));
         const auto validity  = sm12x::moe::make_device_validity(opts);
         const std::size_t Tu = static_cast<std::size_t>(T);
@@ -807,7 +807,7 @@ void fused_moe(const Tensor& x, const FusedMoeSpec& spec, const FusedMoeWeights&
         run_route_tokens_impl(x, spec.routing, weights.routing, routes,
                               spec.routing.has_shared_gate ? &shared_coeff_t : nullptr, workspace,
                               exec, opts, true);
-        CUDA_CHECK(cudaStreamWaitEvent(exec.stream(), aux.join_ev, 0));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_stream_of(exec), aux.join_ev, 0));
     } else {
         run_route_tokens_impl(x, spec.routing, weights.routing, routes,
                               spec.routing.has_shared_gate ? &shared_coeff_t : nullptr, workspace,

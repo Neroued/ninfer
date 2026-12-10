@@ -1,10 +1,10 @@
-#include "models/common/coupled_vocab.h"
-#include "models/common/decode_graph_suite.h"
-#include "models/common/stage_program.h"
+#include "common/coupled_vocab.h"
+#include "common/decode_graph_suite.h"
+#include "common/stage_program.h"
 #include "ninfer/comm/collective.h"
 #include "ninfer/comm/pipeline_link.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/distributed/bootstrap.h"
@@ -206,8 +206,8 @@ int main(int argc, char** argv) {
         vtp_group->warmup(&compute_exec);
         pp_group->warmup(&pipeline_exec);
         bcli.barrier(100, 10000);
-        CUDA_CHECK(cudaStreamSynchronize(compute_exec.stream()));
-        CUDA_CHECK(cudaStreamSynchronize(pipeline_exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(pipeline_exec)));
 
         if (rank == 0) {
             std::cout << "=== L2 Runtime Suite backend=" << vtp_group->backend_name() << " ===\n";
@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
             // 1a. Fast greedy unmasked path (linear_candidates Top1 -> 8 B/tok AllGather)
             ref_exec.propose_top1(t_h1, w_lm_full, t_pos, t_live, t_tok_ref, ws_ref, compute_exec);
             dist_exec.propose_top1(t_h1, w_lm_shard, t_pos, t_live, t_tok_dist, ws_dist, compute_exec);
-            CUDA_CHECK(cudaStreamSynchronize(compute_exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
             std::vector<std::int32_t> tok_r(B), tok_d(B);
             d_tok_ref.copy_to_host(tok_r.data(), d_tok_ref.size());
             d_tok_dist.copy_to_host(tok_d.data(), d_tok_dist.size());
@@ -405,7 +405,7 @@ int main(int argc, char** argv) {
             for (unsigned r = 0; r < graph_rounds; ++r) {
                 suite.run_or_capture(gkey, compute_exec, body_fn, head_fn);
             }
-            CUDA_CHECK(cudaStreamSynchronize(compute_exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
             if (suite.body_hits() < graph_rounds - 1 || suite.head_hits() < graph_rounds - 1) {
                 throw std::runtime_error("DecodeGraphSuite did not hit cache on replay");
             }
@@ -442,7 +442,7 @@ int main(int argc, char** argv) {
             const auto misses_before = suite.head_misses();
             suite.run_body(gkey, compute_exec, body_fn);
             suite.run_head(gkey, compute_exec, head_fn);
-            CUDA_CHECK(cudaStreamSynchronize(compute_exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
             if (suite.head_misses() != misses_before) {
                 throw std::runtime_error("DecodeGraphSuite recaptured unexpectedly");
             }
@@ -481,7 +481,7 @@ int main(int argc, char** argv) {
                         t_ext, t_pos, t_valw, t_live, t_lt_dist, t_lc_dist, ws_dist, compute_exec);
                 });
             }
-            CUDA_CHECK(cudaStreamSynchronize(compute_exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
             std::vector<std::int32_t> lt_r(W * B), lt_d(W * B), lc_r(B), lc_d(B);
             d_lic_tok_ref.copy_to_host(lt_r.data(), d_lic_tok_ref.size());
             d_lic_tok_dist.copy_to_host(lt_d.data(), d_lic_tok_dist.size());
@@ -530,7 +530,7 @@ int main(int argc, char** argv) {
                     stage.send_to_next_stage(m, t_src, compute_exec, pipeline_exec);
                     // Sync every kSlots microbatches to respect ring slot reuse.
                     if ((m + 1U) % kSlots == 0U) {
-                        CUDA_CHECK(cudaStreamSynchronize(pipeline_exec.stream()));
+                        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(pipeline_exec)));
                     }
                 } else {
                     MemorySpan rspan = link.recv_slot_span(slot);
@@ -538,7 +538,7 @@ int main(int argc, char** argv) {
                                  {512, static_cast<std::int32_t>(kSlotBytes / 1024U)});
                     stage.recv_from_prev_stage(m, t_dst, pipeline_exec, compute_exec);
                     copy_bytes_async(h_stage.span(), rspan, compute_exec);
-                    CUDA_CHECK(cudaStreamSynchronize(compute_exec.stream()));
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
                     const std::uint8_t exp = static_cast<std::uint8_t>((m * 37U + 13U) & 0xFFU);
                     const auto* got        = reinterpret_cast<const std::uint8_t*>(h_stage.data());
                     for (std::size_t idx : {std::size_t{0}, kSlotBytes / 3, kSlotBytes - 1}) {
@@ -549,8 +549,8 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            CUDA_CHECK(cudaStreamSynchronize(compute_exec.stream()));
-            CUDA_CHECK(cudaStreamSynchronize(pipeline_exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(pipeline_exec)));
             bcli.barrier(200, 10000);
             if (rank == 0) {
                 std::cout << "  PASS pp_stage_link_P_plus_2_dual_frontier microbatches=" << kMicros

@@ -1,7 +1,7 @@
 #include "comm/transports/roce_verbs/rdma.h"
 
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>

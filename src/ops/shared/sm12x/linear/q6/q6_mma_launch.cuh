@@ -2,15 +2,15 @@
 
 #include <type_traits>
 
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/common/linear/cost_model.h"
-#include "ops/common/numeric/math.h"
+#include "shared/cuda/primitives/launch.h"
+#include "common/linear/cost_model.h"
+#include "common/numeric/math.h"
 
-#include "ninfer/core/device.h"
-#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/q6/q6_operands.cuh"
-#include "ops/shared/sm12x/linear/q6/q6_a16_mma.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/q6/q6_operands.cuh"
+#include "shared/sm12x/linear/q6/q6_a16_mma.cuh"
 
 namespace ninfer::ops::sm12x::q6 {
 

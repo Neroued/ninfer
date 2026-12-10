@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/qwen3_5/config.h"
+#include "qwen3_5/config.h"
 #include "ninfer/context/schema.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/model/topology.h"

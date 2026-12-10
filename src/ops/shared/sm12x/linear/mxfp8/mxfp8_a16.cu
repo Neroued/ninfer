@@ -1,6 +1,6 @@
-#include "ops/shared/sm12x/linear/fp8_common/native_a16.cuh"
-#include "ops/shared/sm12x/linear/fp8_common/native_a16_sliced_k.cuh"
-#include "ops/shared/sm12x/linear/mxfp8/mxfp8_operands.cuh"
+#include "shared/sm12x/linear/fp8_common/native_a16.cuh"
+#include "shared/sm12x/linear/fp8_common/native_a16_sliced_k.cuh"
+#include "shared/sm12x/linear/mxfp8/mxfp8_operands.cuh"
 
 namespace ninfer::ops::sm12x::mxfp8 {
 

@@ -1,8 +1,9 @@
+#include "cuda_bridge.h"
 #pragma once
 
-#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
-#include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_a16_tma.cuh"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_tma.cuh"
 
 namespace ninfer::ops::sm12x::q8 {
 

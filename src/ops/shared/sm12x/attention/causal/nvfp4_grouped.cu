@@ -1,4 +1,5 @@
-#include "ops/shared/sm12x/attention/causal/nvfp4_grouped.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/attention/causal/nvfp4_grouped.cuh"
 
 namespace ninfer::ops::sm12x_attn {
 

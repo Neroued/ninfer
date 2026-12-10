@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/q6/q6_pool.cuh"
+#include "shared/sm12x/linear/q6/q6_pool.cuh"
 
 #include <array>
 #include <limits>

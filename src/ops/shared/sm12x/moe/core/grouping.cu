@@ -1,7 +1,8 @@
-#include "ops/shared/sm12x/moe/core/grouping.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/moe/core/grouping.cuh"
 
-#include "ninfer/core/pdl.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
+#include "pdl.cuh"
+#include "shared/cuda/primitives/launch.h"
 
 #include <climits>
 

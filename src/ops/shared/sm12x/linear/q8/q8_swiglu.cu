@@ -1,12 +1,13 @@
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_a16_gemv.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_a16_mma.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_a16_simt.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_a16_sliced_k_mma.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_a16_tma.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_a16_tma_k32.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_a16_tma_prefetch.cuh"
+#include "cuda_bridge.h"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_gemv.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_mma.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_simt.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_sliced_k_mma.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_tma.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_tma_k32.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_tma_prefetch.cuh"
 
 namespace ninfer::ops::sm12x::q8 {
 namespace {

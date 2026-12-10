@@ -1,7 +1,8 @@
+#include "cuda_bridge.h"
 #pragma once
 
-#include "ops/shared/sm12x/linear/q4/q4_operands.cuh"
-#include "ops/shared/sm12x/linear/row_split/row_split_tma_prefetch.cuh"
+#include "shared/sm12x/linear/q4/q4_operands.cuh"
+#include "shared/sm12x/linear/row_split/row_split_tma_prefetch.cuh"
 
 namespace ninfer::ops::sm12x::q4 {
 

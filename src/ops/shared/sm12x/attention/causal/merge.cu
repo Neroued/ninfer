@@ -1,6 +1,6 @@
-#include "ninfer/core/device.h"
-#include "ninfer/core/pdl.cuh"
-#include "ops/shared/sm12x/attention/causal/common_dev.cuh"
+#include "cuda_bridge.h"
+#include "pdl.cuh"
+#include "shared/sm12x/attention/causal/common_dev.cuh"
 
 namespace ninfer::ops::sm12x_attn {
 namespace {

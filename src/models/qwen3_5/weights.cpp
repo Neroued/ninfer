@@ -1,4 +1,4 @@
-#include "models/qwen3_5/weights.h"
+#include "qwen3_5/weights.h"
 
 #include "ninfer/artifact/binder.h"
 

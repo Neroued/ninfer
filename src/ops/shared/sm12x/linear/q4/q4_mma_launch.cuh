@@ -1,12 +1,12 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/common/numeric/math.h"
+#include "shared/cuda/primitives/launch.h"
+#include "common/numeric/math.h"
 
-#include "ninfer/core/device.h"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/q4/q4_operands.cuh"
-#include "ops/shared/sm12x/linear/q4/q4_a16_mma.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/q4/q4_operands.cuh"
+#include "shared/sm12x/linear/q4/q4_a16_mma.cuh"
 
 namespace ninfer::ops::sm12x::q4 {
 

@@ -1,7 +1,7 @@
-#include "ninfer/core/device.h"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/sm12x/linear/bf16/bf16_pool.cuh"
-#include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "cuda_bridge.h"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "shared/sm12x/linear/epilogue/epilogue.cuh"
 
 #include <algorithm>
 #include <climits>

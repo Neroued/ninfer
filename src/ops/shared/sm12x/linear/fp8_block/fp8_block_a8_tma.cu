@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/fp8_block/fp8_block_a8_tma.cuh"
+#include "shared/sm12x/linear/fp8_block/fp8_block_a8_tma.cuh"
 
 namespace ninfer::ops::sm12x::fp8_block {
 

@@ -1,4 +1,4 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 
 #include <fstream>
 #include <stdexcept>

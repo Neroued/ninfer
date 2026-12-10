@@ -1,5 +1,5 @@
-#include "ops/shared/sm12x/linear/q6/q6_simt_launch.cuh"
-#include "ops/shared/sm12x/linear/row_split/row_split_direct_simt.cuh"
+#include "shared/sm12x/linear/q6/q6_simt_launch.cuh"
+#include "shared/sm12x/linear/row_split/row_split_direct_simt.cuh"
 
 namespace ninfer::ops::sm12x::q6 {
 

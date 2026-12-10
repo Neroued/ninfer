@@ -2,9 +2,9 @@
 
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/types.h"
-#include "ops/common/linear/operands.h"
-#include "ops/common/numeric/math.h"
-#include "ops/common/target_hardware.h"
+#include "common/linear/operands.h"
+#include "common/numeric/math.h"
+#include "common/target_hardware.h"
 
 #include <algorithm>
 #include <cmath>

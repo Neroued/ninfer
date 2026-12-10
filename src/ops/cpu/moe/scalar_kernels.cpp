@@ -1,4 +1,4 @@
-#include "ops/cpu/moe/kernels.h"
+#include "cpu/moe/kernels.h"
 
 namespace ninfer::ops::cpu_moe {
 namespace {

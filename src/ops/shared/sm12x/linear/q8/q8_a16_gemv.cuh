@@ -1,12 +1,12 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_schedule.cuh"
-#include "ninfer/core/pdl.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_operands.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/q8/q8_schedule.cuh"
+#include "pdl.cuh"
+#include "shared/sm12x/linear/q8/q8_operands.cuh"
 
 namespace ninfer::ops::sm12x::q8 {
 template <class Schedule, bool FullRows, class Output, class Epilogue, bool Paired = false>

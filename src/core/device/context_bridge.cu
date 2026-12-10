@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/nvtx.h"
 
@@ -75,7 +76,7 @@ void initialize_fixed_aux_page_tables(FixedAuxPool& aux_pool, ExecutionView stre
         const unsigned threads = 256;
         const unsigned blocks  = static_cast<unsigned>(
             std::min<std::size_t>((count + threads - 1) / threads, 1024));
-        fill_u32_kernel<<<blocks, threads, 0, stream.stream()>>>(
+        fill_u32_kernel<<<blocks, threads, 0, cuda_stream_of(stream)>>>(
             reinterpret_cast<std::uint32_t*>(span.data), count,
             context::PageOffset256::kInvalidRaw);
         CUDA_CHECK(cudaGetLastError());
@@ -99,7 +100,7 @@ void zero_device_bytes_kernel_async(MemorySpan destination, ExecutionView stream
     const std::size_t work = (destination.bytes + 3) / 4;
     const unsigned blocks =
         static_cast<unsigned>(std::min<std::size_t>((work + threads - 1) / threads, 1024));
-    zero_bytes_kernel<<<blocks, threads, 0, stream.stream()>>>(destination.data, destination.bytes);
+    zero_bytes_kernel<<<blocks, threads, 0, cuda_stream_of(stream)>>>(destination.data, destination.bytes);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -278,7 +279,7 @@ void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uin
         const unsigned threads = 256;
         const unsigned blocks =
             static_cast<unsigned>((unique_count + threads - 1) / threads);
-        scatter_page_table_kernel<<<blocks, threads, 0, compute_stream.stream()>>>(
+        scatter_page_table_kernel<<<blocks, threads, 0, cuda_stream_of(compute_stream)>>>(
             reinterpret_cast<const DevicePageScatterEntry*>(slot.device_scatter.data()),
             static_cast<std::uint32_t>(unique_count));
         CUDA_CHECK(cudaGetLastError());

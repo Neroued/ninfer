@@ -1,13 +1,13 @@
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/attention/geometry.h"
 #include "ninfer/ops/attention/sliding_window.h"
-#include "ops/common/attention/operands.h"
-#include "ops/common/attention/partition.h"
-#include "ops/common/attention/planner.h"
-#include "ops/common/target_hardware.h"
-#include "ops/common/testing/attention/reference.h"
-#include "ops/common/testing/prng.h"
-#include "ops/targets/rtx5090/hw_profile.h"
+#include "common/attention/operands.h"
+#include "common/attention/partition.h"
+#include "common/attention/planner.h"
+#include "common/target_hardware.h"
+#include "common/testing/attention/reference.h"
+#include "common/testing/prng.h"
+#include "targets/rtx5090/hw_profile.h"
 
 #include <doctest.h>
 

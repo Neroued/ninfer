@@ -1,8 +1,8 @@
 #pragma once
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/integer.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/integer.cuh"
 
 namespace ninfer::ops::sm12x::q5 {
 

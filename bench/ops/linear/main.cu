@@ -1,6 +1,6 @@
 #include "ninfer/artifact/materializer.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "../common/bench_harness.h"
@@ -10,8 +10,8 @@
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
-#include "ops/common/linear/pool_diagnostics.h"
-#include "ops/shared/cuda/testing/linear_weight_factory.h"
+#include "common/linear/pool_diagnostics.h"
+#include "shared/cuda/testing/linear_weight_factory.h"
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -67,7 +67,7 @@ double measure_cublaslt_bf16(const DeviceContext& dev, const Tensor& x, const We
     double med_us = -1.0;
     if (st == CUBLAS_STATUS_SUCCESS && returned > 0) {
         const float alpha = 1.0F, beta = 0.0F;
-        const auto stream = dev.compute_view().stream();
+        const auto stream = ninfer::cuda_stream_of(dev.compute_view());
         auto stats        = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
                                        flush_buf, [&]() {
                                     cublasLtMatmul(handle, desc, &alpha, w.qdata, a_desc, x.data,

@@ -1,11 +1,11 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/decode_graph.h"
-#include "ninfer/core/device.h"
+#include "decode_graph.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/attention/dense.h"
-#include "ops/common/numeric/math.h"
-#include "ops/common/testing/prng.h"
+#include "common/numeric/math.h"
+#include "common/testing/prng.h"
 
 #include <doctest.h>
 
@@ -76,14 +76,14 @@ void verify_lse_merge_case(DeviceContext& ctx, std::int32_t D, std::int32_t Hq, 
     };
     if (test_graph) {
         DecodeGraphDefinition def;
-        def.capture(exec.stream(), [&]() { launch(); });
+        def.capture(cuda_stream_of(exec), [&]() { launch(); });
         DecodeGraphExecutable exe;
         exe.instantiate(def);
-        exe.launch(exec.stream());
+        exe.launch(cuda_stream_of(exec));
     } else {
         launch();
     }
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
     std::vector<std::uint16_t> h_out(total_rows * D);
     std::vector<float> h_lse(total_rows);
@@ -284,7 +284,7 @@ TEST_CASE("attention_lse_merge: exact equivalence with kv_cp=2 and kv_cp=4 causa
     ref_opts.output_gate = &t_gate;
     causal_paged_attention(t_qd, t_kd, t_vd, t_pd, t_vcd, t_rows, geom, kv_ref.track, 0, ws,
                            t_ref_d, exec, ref_opts);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     std::vector<std::uint16_t> h_ref(h_qd.size());
     d2h(h_ref.data(), d_ref_d.data(), d_ref_d.size());
 
@@ -321,7 +321,7 @@ TEST_CASE("attention_lse_merge: exact equivalence with kv_cp=2 and kv_cp=4 causa
         Tensor t_pl(d_pl.span(), DType::FP32, {geom.query_heads, T, static_cast<std::int32_t>(cp_size)});
         Tensor t_merged(d_merged.span(), DType::BF16, {geom.head_dim, geom.query_heads, verify_w, B});
         attention_lse_merge(t_po, t_pl, t_merged, exec, &t_gate);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::vector<std::uint16_t> h_got(h_qd.size());
         d2h(h_got.data(), d_merged.data(), d_merged.size());

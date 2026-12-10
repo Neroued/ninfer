@@ -1,6 +1,7 @@
+#include "cuda_bridge.h"
 #pragma once
 
-#include "ops/common/linear_attention/planner.h"
+#include "common/linear_attention/planner.h"
 
 #include <cuda_runtime.h>
 #include <cstdint>

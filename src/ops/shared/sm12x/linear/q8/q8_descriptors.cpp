@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/q8/q8_pool.cuh"
+#include "shared/sm12x/linear/q8/q8_pool.cuh"
 
 #include <array>
 

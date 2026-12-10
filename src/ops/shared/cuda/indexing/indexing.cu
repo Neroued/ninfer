@@ -1,7 +1,7 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/ops/indexing.h"
-#include "ops/common/base/operands.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
+#include "common/base/operands.h"
+#include "shared/cuda/primitives/memory.cuh"
 
 #include <algorithm>
 #include <array>
@@ -282,7 +282,7 @@ void scatter(const Tensor& source, const Tensor& indices, Tensor& destination,
     common::check_disjoint(indices, destination, "indices and destination", "scatter");
     const std::size_t row_bytes = static_cast<std::size_t>(source.ne[0]) * es;
     const unsigned blocks       = static_cast<unsigned>(std::min<int>(source.ne[1], 65535));
-    scatter_rows_kernel<<<blocks, 256, 0, exec.stream()>>>(
+    scatter_rows_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::uint8_t*>(source.data), source.nb[1],
         static_cast<const std::int32_t*>(indices.data),
         static_cast<std::uint8_t*>(destination.data), destination.nb[1], row_bytes, source.ne[1]);
@@ -317,7 +317,7 @@ void scatter_batch(const Tensor& source, const Tensor& lanes, const Tensor& vali
     const std::size_t row_bytes = static_cast<std::size_t>(source.ne[0]) * es;
     const int total             = source.ne[1] * source.ne[2];
     const unsigned blocks       = static_cast<unsigned>(std::min<int>(total, 65535));
-    scatter_batch_kernel<<<blocks, 256, 0, exec.stream()>>>(
+    scatter_batch_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::uint8_t*>(source.data), source.nb[1], source.nb[2],
         static_cast<const std::int32_t*>(lanes.data),
         static_cast<const std::int32_t*>(valid_columns.data),
@@ -344,7 +344,7 @@ void extract_features(const Tensor& source, std::int32_t feature_offset, Tensor&
     common::check_disjoint(source, destination, "source and destination", "extract_features");
     const std::size_t es = dtype_size(source.dtype);
     const unsigned blocks = static_cast<unsigned>(std::min<int>(source.ne[1], 65535));
-    extract_features_kernel<<<blocks, 256, 0, exec.stream()>>>(
+    extract_features_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::uint8_t*>(source.data), static_cast<std::size_t>(source.ne[0]) * es,
         static_cast<std::size_t>(feature_offset) * es,
         static_cast<std::uint8_t*>(destination.data),
@@ -373,7 +373,7 @@ void concat_features(const Tensor& first, const Tensor& second, Tensor& out,
     common::check_disjoint(second, out, "second and out", "concat_features");
     const std::size_t es  = dtype_size(first.dtype);
     const unsigned blocks = static_cast<unsigned>(std::min<int>(first.ne[1], 65535));
-    concat_features_kernel<<<blocks, 256, 0, exec.stream()>>>(
+    concat_features_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::uint8_t*>(first.data), static_cast<std::size_t>(first.ne[0]) * es,
         static_cast<const std::uint8_t*>(second.data), static_cast<std::size_t>(second.ne[0]) * es,
         static_cast<std::uint8_t*>(out.data), first.ne[1]);
@@ -427,7 +427,7 @@ void split_features(const Tensor& source, std::span<const Tensor> outputs,
         throw std::invalid_argument("split_features: sum of output widths must equal source.ne[0]");
     }
     const unsigned blocks = static_cast<unsigned>(std::min<int>(tokens, 65535));
-    split_features_kernel<<<blocks, 256, 0, exec.stream()>>>(
+    split_features_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::uint8_t*>(source.data), static_cast<std::size_t>(source.ne[0]) * es,
         desc, tokens);
     CUDA_CHECK(cudaGetLastError());
@@ -453,7 +453,7 @@ void gather_batch_columns(const Tensor& source, const Tensor& selectors, Tensor&
     common::check_disjoint(selectors, out, "selectors and out", "gather_batch_columns");
     const std::size_t es  = dtype_size(source.dtype);
     const unsigned blocks = static_cast<unsigned>(std::min<int>(source.ne[2], 65535));
-    gather_batch_columns_kernel<<<blocks, 256, 0, exec.stream()>>>(
+    gather_batch_columns_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::uint8_t*>(source.data), source.nb[1], source.nb[2],
         static_cast<const std::int32_t*>(selectors.data), static_cast<std::uint8_t*>(out.data),
         static_cast<std::size_t>(source.ne[0]) * es, source.ne[2]);
@@ -482,7 +482,7 @@ void gather_batch_rows(const Tensor& source, const Tensor& rows, Tensor& out,
                                     static_cast<std::size_t>(source.ne[1]) *
                                     dtype_size(source.dtype);
     const unsigned blocks = static_cast<unsigned>(std::min<int>(out.ne[2], 65535));
-    gather_batch_rows_kernel<<<blocks, 256, 0, exec.stream()>>>(
+    gather_batch_rows_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::uint8_t*>(source.data), slice_bytes,
         static_cast<const std::int32_t*>(rows.data), static_cast<std::uint8_t*>(out.data),
         out.ne[2]);
@@ -500,7 +500,7 @@ void remap_ids_inplace(Tensor& ids, const Tensor& id_map, const ExecutionView& e
         throw std::invalid_argument("remap_ids_inplace: ids and id_map must be 1D");
     }
     common::check_disjoint(ids, id_map, "ids and id_map", "remap_ids_inplace");
-    remap_ids_inplace_kernel<<<grid_for_1d(ids.ne[0]), 256, 0, exec.stream()>>>(
+    remap_ids_inplace_kernel<<<grid_for_1d(ids.ne[0]), 256, 0, cuda_stream_of(exec)>>>(
         static_cast<std::int32_t*>(ids.data), static_cast<const std::int32_t*>(id_map.data),
         ids.ne[0]);
     CUDA_CHECK(cudaGetLastError());
@@ -557,7 +557,7 @@ void gather_state_fields(std::span<const StateFieldGatherDesc> fields, const Exe
         max_batch = std::max(max_batch, batch);
     }
     const dim3 grid(static_cast<unsigned>(max_batch), static_cast<unsigned>(pack.count));
-    gather_state_fields_kernel<<<grid, 256, 0, exec.stream()>>>(pack);
+    gather_state_fields_kernel<<<grid, 256, 0, cuda_stream_of(exec)>>>(pack);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -605,7 +605,7 @@ void scatter_state_field(const Tensor& source, const StateImageBatchView& state,
         .batch      = batch,
     };
     const dim3 grid(static_cast<unsigned>(batch), 1);
-    scatter_state_fields_kernel<<<grid, 256, 0, exec.stream()>>>(pack);
+    scatter_state_fields_kernel<<<grid, 256, 0, cuda_stream_of(exec)>>>(pack);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -662,7 +662,7 @@ void scatter_state_fields(std::span<const StateFieldScatterDesc> fields, const E
         max_batch = std::max(max_batch, batch);
     }
     const dim3 grid(static_cast<unsigned>(max_batch), static_cast<unsigned>(pack.count));
-    scatter_state_fields_kernel<<<grid, 256, 0, exec.stream()>>>(pack);
+    scatter_state_fields_kernel<<<grid, 256, 0, cuda_stream_of(exec)>>>(pack);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -693,7 +693,7 @@ void scatter_ragged_last_columns(const Tensor& source, const RaggedBatchView& ra
     const std::size_t field_off =
         field.offset_bytes + static_cast<std::size_t>(layer) * field.layer_stride_bytes;
     const unsigned blocks = static_cast<unsigned>(std::min<int>(ragged.num_seqs, 65535));
-    scatter_ragged_last_columns_kernel<<<blocks, 256, 0, exec.stream()>>>(
+    scatter_ragged_last_columns_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::uint8_t*>(source.data), source.nb[1],
         static_cast<const std::int32_t*>(ragged.cu_seqlens.data),
         reinterpret_cast<std::uint8_t*>(state.arena_base.data),

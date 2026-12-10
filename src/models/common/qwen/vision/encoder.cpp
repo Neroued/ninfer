@@ -1,4 +1,4 @@
-#include "models/common/qwen/vision/encoder.h"
+#include "common/qwen/vision/encoder.h"
 
 #include "ninfer/core/transfer.h"
 #include "ninfer/ops/attention/dense.h"

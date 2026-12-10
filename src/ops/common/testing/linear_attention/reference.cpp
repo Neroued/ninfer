@@ -1,5 +1,5 @@
-#include "ops/common/testing/linear_attention/reference.h"
-#include "ops/common/testing/linear/reference.h"
+#include "common/testing/linear_attention/reference.h"
+#include "common/testing/linear/reference.h"
 
 #include <cmath>
 #include <cstddef>

@@ -1,5 +1,5 @@
-#include "ops/shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_template_launch.cuh"
+#include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_template_launch.cuh"
 
 namespace ninfer::ops::sm12x::fp8_row {
 

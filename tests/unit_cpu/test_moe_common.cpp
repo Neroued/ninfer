@@ -4,13 +4,13 @@
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
-#include "ops/common/moe/bucket_hash.h"
-#include "ops/common/moe/operands.h"
-#include "ops/common/moe/planner.h"
-#include "ops/common/quant/csf32.h"
-#include "ops/common/testing/moe/reference.h"
-#include "ops/common/testing/moe/weight_factory.h"
-#include "ops/common/testing/prng.h"
+#include "common/moe/bucket_hash.h"
+#include "common/moe/operands.h"
+#include "common/moe/planner.h"
+#include "common/quant/csf32.h"
+#include "common/testing/moe/reference.h"
+#include "common/testing/moe/weight_factory.h"
+#include "common/testing/prng.h"
 
 #include <doctest.h>
 

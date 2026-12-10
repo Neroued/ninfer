@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "shared/sm12x/linear/bf16/bf16_pool.cuh"
 
 #include <array>
 #include <limits>

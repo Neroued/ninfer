@@ -1,10 +1,10 @@
-#include "ninfer/core/device.h"
-#include "ninfer/core/pdl.cuh"
-#include "ops/common/attention/partition.h"
-#include "ops/shared/sm12x/attention/causal/launch.h"
-#include "ops/shared/sm12x/attention/core/kv_codec.cuh"
-#include "ops/shared/sm12x/attention/core/page_accessor.cuh"
-#include "ops/shared/sm12x/attention/core/softmax.cuh"
+#include "cuda_bridge.h"
+#include "pdl.cuh"
+#include "common/attention/partition.h"
+#include "shared/sm12x/attention/causal/launch.h"
+#include "shared/sm12x/attention/core/kv_codec.cuh"
+#include "shared/sm12x/attention/core/page_accessor.cuh"
+#include "shared/sm12x/attention/core/softmax.cuh"
 
 #include <algorithm>
 #include <cstdint>

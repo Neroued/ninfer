@@ -1,14 +1,14 @@
-#include "ops/shared/sm12x/moe/fp8/launch.h"
+#include "shared/sm12x/moe/fp8/launch.h"
 
-#include "ninfer/core/device.h"
-#include "ninfer/core/pdl.cuh"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/sm12x/moe/core/activation.cuh"
-#include "ops/shared/sm12x/moe/core/epilogue.cuh"
-#include "ops/shared/sm12x/moe/core/expert_access.cuh"
+#include "cuda_bridge.h"
+#include "pdl.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/sm12x/moe/core/activation.cuh"
+#include "shared/sm12x/moe/core/epilogue.cuh"
+#include "shared/sm12x/moe/core/expert_access.cuh"
 
 namespace ninfer::ops::sm12x::moe {
 namespace {

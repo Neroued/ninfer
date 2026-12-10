@@ -1,12 +1,12 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/attention/sliding_window.h"
-#include "ops/common/attention/operands.h"
-#include "ops/common/attention/planner.h"
-#include "ops/shared/sm12x/attention/causal/launch.h"
-#include "ops/shared/sm12x/attention/context_swa/launch.h"
-#include "ops/shared/sm12x/attention/packed/launch.h"
+#include "common/attention/operands.h"
+#include "common/attention/planner.h"
+#include "shared/sm12x/attention/causal/launch.h"
+#include "shared/sm12x/attention/context_swa/launch.h"
+#include "shared/sm12x/attention/packed/launch.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -52,16 +52,16 @@ void dense_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         const std::int32_t qtiles = tile == 1 ? desc.tokens : common::div_up(desc.tokens, tile);
         if (geometry.head_dim == 64) {
             sm12x_attn::launch_noncausal_d64(q, k, v, desc, geometry, nullptr, qtiles, 0, tile,
-                                             causal, lse, out, exec.stream());
+                                             causal, lse, out, cuda_stream_of(exec));
         } else {
             sm12x_attn::launch_noncausal_d72(q, k, v, desc, geometry, nullptr, qtiles, 0, tile,
-                                             causal, lse, out, exec.stream());
+                                             causal, lse, out, cuda_stream_of(exec));
         }
         return;
     }
     const std::int32_t qtiles = common::div_up(desc.tokens, 16);
     sm12x_attn::launch_noncausal_general(q, k, v, desc, geometry, nullptr, qtiles, 0, causal, opts,
-                                         out, exec.stream());
+                                         out, cuda_stream_of(exec));
 }
 
 std::size_t packed_attention_workspace_capacity_bytes(AttentionHeadGeometry geometry,
@@ -95,17 +95,17 @@ void packed_attention(const Tensor& q, const Tensor& k, const Tensor& v, const T
     auto* tiles = reinterpret_cast<sm12x_attn::PackedAttentionTile*>(tile_span.data);
     sm12x_attn::launch_prepare_packed_tiles(static_cast<const std::int32_t*>(cu_seqlens.data),
                                             segments, qrows, tiles, max_tiles, desc.tokens,
-                                            exec.stream());
+                                            cuda_stream_of(exec));
     float* lse = opts.lse_out != nullptr ? static_cast<float*>(opts.lse_out->data) : nullptr;
     if (use_mma64 && geometry.head_dim == 64) {
         sm12x_attn::launch_noncausal_d64(q, k, v, desc, geometry, tiles, max_tiles, 0, 64, causal,
-                                         lse, out, exec.stream());
+                                         lse, out, cuda_stream_of(exec));
     } else if (use_mma64 && geometry.head_dim == 72) {
         sm12x_attn::launch_noncausal_d72(q, k, v, desc, geometry, tiles, max_tiles, 0, 64, causal,
-                                         lse, out, exec.stream());
+                                         lse, out, cuda_stream_of(exec));
     } else {
         sm12x_attn::launch_noncausal_general(q, k, v, desc, geometry, tiles, max_tiles, 0, causal,
-                                             opts, out, exec.stream());
+                                             opts, out, cuda_stream_of(exec));
     }
 }
 
@@ -125,16 +125,16 @@ void packed_attention(const Tensor& q, const Tensor& k, const Tensor& v,
             tile == 1 ? desc.tokens : segments * common::div_up(segment_length, tile);
         if (geometry.head_dim == 64) {
             sm12x_attn::launch_noncausal_d64(q, k, v, desc, geometry, nullptr, qtiles,
-                                             segment_length, tile, causal, lse, out, exec.stream());
+                                             segment_length, tile, causal, lse, out, cuda_stream_of(exec));
         } else {
             sm12x_attn::launch_noncausal_d72(q, k, v, desc, geometry, nullptr, qtiles,
-                                             segment_length, tile, causal, lse, out, exec.stream());
+                                             segment_length, tile, causal, lse, out, cuda_stream_of(exec));
         }
         return;
     }
     const std::int32_t qtiles = segments * common::div_up(segment_length, 16);
     sm12x_attn::launch_noncausal_general(q, k, v, desc, geometry, nullptr, qtiles, segment_length,
-                                         causal, opts, out, exec.stream());
+                                         causal, opts, out, cuda_stream_of(exec));
 }
 
 // ============================================================================
@@ -224,26 +224,26 @@ void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     };
 
     if (plan.engine == common::CausalEngineKind::General) {
-        sm12x_attn::launch_causal_general_batched(args, exec.stream());
+        sm12x_attn::launch_causal_general_batched(args, cuda_stream_of(exec));
         return;
     }
     if (plan.engine == common::CausalEngineKind::TiledMma) {
         switch (val.kv.codec) {
         case common::KvCodecKind::Bf16F16:
-        case common::KvCodecKind::Bf16Bf16: sm12x_attn::launch_causal_bf16_tiled(args, exec.stream()); return;
-        case common::KvCodecKind::Int8G64: sm12x_attn::launch_causal_int8_tiled(args, exec.stream()); return;
-        case common::KvCodecKind::Fp8G128: sm12x_attn::launch_causal_fp8_tiled(args, exec.stream()); return;
-        case common::KvCodecKind::Nvfp4G16: sm12x_attn::launch_causal_nvfp4_tiled(args, exec.stream()); return;
-        case common::KvCodecKind::K8V4: sm12x_attn::launch_causal_k8v4_tiled(args, exec.stream()); return;
+        case common::KvCodecKind::Bf16Bf16: sm12x_attn::launch_causal_bf16_tiled(args, cuda_stream_of(exec)); return;
+        case common::KvCodecKind::Int8G64: sm12x_attn::launch_causal_int8_tiled(args, cuda_stream_of(exec)); return;
+        case common::KvCodecKind::Fp8G128: sm12x_attn::launch_causal_fp8_tiled(args, cuda_stream_of(exec)); return;
+        case common::KvCodecKind::Nvfp4G16: sm12x_attn::launch_causal_nvfp4_tiled(args, cuda_stream_of(exec)); return;
+        case common::KvCodecKind::K8V4: sm12x_attn::launch_causal_k8v4_tiled(args, cuda_stream_of(exec)); return;
         }
     }
     switch (val.kv.codec) {
     case common::KvCodecKind::Bf16F16:
-    case common::KvCodecKind::Bf16Bf16: sm12x_attn::launch_causal_bf16_grouped(args, exec.stream()); return;
-    case common::KvCodecKind::Int8G64: sm12x_attn::launch_causal_int8_grouped(args, exec.stream()); return;
-    case common::KvCodecKind::Fp8G128: sm12x_attn::launch_causal_fp8_grouped(args, exec.stream()); return;
-    case common::KvCodecKind::Nvfp4G16: sm12x_attn::launch_causal_nvfp4_grouped(args, exec.stream()); return;
-    case common::KvCodecKind::K8V4: sm12x_attn::launch_causal_k8v4_grouped(args, exec.stream()); return;
+    case common::KvCodecKind::Bf16Bf16: sm12x_attn::launch_causal_bf16_grouped(args, cuda_stream_of(exec)); return;
+    case common::KvCodecKind::Int8G64: sm12x_attn::launch_causal_int8_grouped(args, cuda_stream_of(exec)); return;
+    case common::KvCodecKind::Fp8G128: sm12x_attn::launch_causal_fp8_grouped(args, cuda_stream_of(exec)); return;
+    case common::KvCodecKind::Nvfp4G16: sm12x_attn::launch_causal_nvfp4_grouped(args, cuda_stream_of(exec)); return;
+    case common::KvCodecKind::K8V4: sm12x_attn::launch_causal_k8v4_grouped(args, cuda_stream_of(exec)); return;
     }
 }
 
@@ -264,7 +264,7 @@ void causal_paged_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     sm12x_attn::launch_causal_ragged_attention(
         q, k, v, batch, geometry, val, sm12x_attn::make_paged_kv_desc(track, val.kv),
         sm12x_attn::make_device_modifiers(opts, val.scale), target_attention::kPolicy,
-        exec.multiprocessor_count(), ws_span.data, ws_span.bytes, out, exec.stream());
+        exec.multiprocessor_count(), ws_span.data, ws_span.bytes, out, cuda_stream_of(exec));
 }
 
 // ============================================================================
@@ -333,7 +333,7 @@ void context_query_attention(const Tensor& q, const Tensor& query_k, const Tenso
         .partials            = partials,
         .mod                 = sm12x_attn::make_device_modifiers(opts, v.scale),
     };
-    sm12x_attn::launch_context_paged_attention(args, paged, causal, exec.stream());
+    sm12x_attn::launch_context_paged_attention(args, paged, causal, cuda_stream_of(exec));
 }
 
 // ============================================================================
@@ -403,13 +403,13 @@ void cyclic_sliding_window_attention(const Tensor& q, const Tensor& query_k, con
     };
     switch (mode) {
     case CyclicWindowMode::Symmetric:
-        sm12x_attn::launch_cyclic_swa_symmetric(args, ring, exec.stream());
+        sm12x_attn::launch_cyclic_swa_symmetric(args, ring, cuda_stream_of(exec));
         return;
     case CyclicWindowMode::Causal:
-        sm12x_attn::launch_cyclic_swa_causal(args, ring, exec.stream());
+        sm12x_attn::launch_cyclic_swa_causal(args, ring, cuda_stream_of(exec));
         return;
     case CyclicWindowMode::BlockWide:
-        sm12x_attn::launch_cyclic_swa_blockwide(args, ring, exec.stream());
+        sm12x_attn::launch_cyclic_swa_blockwide(args, ring, cuda_stream_of(exec));
         return;
     }
     throw std::invalid_argument("cyclic_sliding_window_attention: unknown CyclicWindowMode");

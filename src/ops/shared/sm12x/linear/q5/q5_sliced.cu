@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/q5/q5_sliced_k_launch.cuh"
+#include "shared/sm12x/linear/q5/q5_sliced_k_launch.cuh"
 
 namespace ninfer::ops::sm12x::q5 {
 

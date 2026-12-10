@@ -1,6 +1,7 @@
+#include "cuda_bridge.h"
 #pragma once
 
-#include "ninfer/core/pdl.cuh"
+#include "pdl.cuh"
 
 // Shared zero-SMEM direct-LDG decode GEMV/SIMT kernel for row-split Q4/Q5/Q6-G64-FP16.
 // Key properties:
@@ -11,12 +12,12 @@
 //   fmaf(dot, scale, acc) per 8-element chunk (eliminates 7 FMULs/8 weights for T=1!).
 // - Warp-convergent scale broadcast (__shfl_sync outside active predicate) safe for arbitrary K%8==0.
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/quant/integer.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/quant/integer.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

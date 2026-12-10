@@ -1,5 +1,6 @@
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/sm12x/linear/nvfp4/nvfp4_a16_mma.cuh"
+#include "cuda_bridge.h"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/sm12x/linear/nvfp4/nvfp4_a16_mma.cuh"
 
 namespace ninfer::ops::sm12x::nvfp4 {
 namespace {

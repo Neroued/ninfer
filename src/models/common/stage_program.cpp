@@ -1,4 +1,4 @@
-#include "models/common/stage_program.h"
+#include "common/stage_program.h"
 
 #include <algorithm>
 #include <array>

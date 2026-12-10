@@ -1,9 +1,9 @@
-#include "ops/shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
-#include "ops/shared/sm12x/linear/fp8_block/fp8_block_a16_tma.cuh"
-#include "ops/shared/sm12x/linear/fp8_block/fp8_block_a8_tma.cuh"
-#include "ops/shared/sm12x/linear/fp8_block/fp8_block_operands.cuh"
-#include "ops/shared/sm12x/linear/fp8_common/native_a16.cuh"
-#include "ops/shared/sm12x/linear/fp8_common/native_a16_sliced_k.cuh"
+#include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
+#include "shared/sm12x/linear/fp8_block/fp8_block_a16_tma.cuh"
+#include "shared/sm12x/linear/fp8_block/fp8_block_a8_tma.cuh"
+#include "shared/sm12x/linear/fp8_block/fp8_block_operands.cuh"
+#include "shared/sm12x/linear/fp8_common/native_a16.cuh"
+#include "shared/sm12x/linear/fp8_common/native_a16_sliced_k.cuh"
 
 namespace ninfer::ops::sm12x::fp8_block {
 

@@ -1,8 +1,8 @@
-#include "ninfer/core/device.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/sm12x/linear/fp8_block/fp8_block_pool.cuh"
+#include "cuda_bridge.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/sm12x/linear/fp8_block/fp8_block_pool.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>

@@ -1,14 +1,14 @@
 #pragma once
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
-#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/cuda/primitives/quant/integer.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/cuda/primitives/quant/integer.cuh"
 
 // Row/tokens tiled Q5 x BF16 MMA. Scaled weights are materialized as BF16;
 // accumulation is FP32. N/K/T stay runtime values and the launcher owns bounds.
-#include "ops/shared/sm12x/linear/q5/q5_schedule.cuh"
+#include "shared/sm12x/linear/q5/q5_schedule.cuh"
 
 namespace ninfer::ops::sm12x::q5 {
 

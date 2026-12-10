@@ -3,7 +3,7 @@
 #include "ninfer/comm/collective.h"
 #include "ninfer/comm/transfer.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/local_transfer_submitter.h"
@@ -37,7 +37,7 @@ TEST_CASE("NoopCollectiveGroup executes real GPU async copy when out-of-place") 
     ninfer::DeviceBuffer src(0, kCount * sizeof(std::uint32_t));
     ninfer::DeviceBuffer dst(0, kCount * sizeof(std::uint32_t));
     dst.fill(0);
-    fill_pattern_kernel<<<4, 64, 0, ctx.stream()>>>(reinterpret_cast<std::uint32_t*>(src.data()),
+    fill_pattern_kernel<<<4, 64, 0, cuda_stream_of(ctx)>>>(reinterpret_cast<std::uint32_t*>(src.data()),
                                                     static_cast<std::uint32_t>(kCount), 0x12345678u);
 
     ninfer::comm::CollectiveCall call{ninfer::comm::Collective::AllReduce, ninfer::DType::U32,
@@ -66,7 +66,7 @@ TEST_CASE("LocalCopyTransferSubmitter async DemoteD2H and PromoteH2D with HostTr
     const std::uint32_t words_per_page = static_cast<std::uint32_t>(kPageBytes / sizeof(std::uint32_t));
     for (std::uint32_t p = 0; p < 6; ++p) {
         auto* page_ptr = reinterpret_cast<std::uint32_t*>(dev_arena.data() + p * kPageBytes);
-        fill_pattern_kernel<<<(words_per_page + 255) / 256, 256, 0, ctx.stream()>>>(
+        fill_pattern_kernel<<<(words_per_page + 255) / 256, 256, 0, cuda_stream_of(ctx)>>>(
             page_ptr, words_per_page, 0xa5000000u + p * 17u);
     }
     ctx.synchronize();

@@ -1,17 +1,17 @@
 #pragma once
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/cuda/primitives/quant/nvfp4.cuh"
 
 // NVFP4 codes multiplied by their raw E4M3 G16 scales are exactly representable
 // in BF16. The matrix coefficient is applied to the complete FP32 reduction.
 // Activations remain the represented public BF16 inputs.
 
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/nvfp4/nvfp4_schedule.cuh"
-#include "ops/shared/sm12x/linear/nvfp4/nvfp4_operands.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/nvfp4/nvfp4_schedule.cuh"
+#include "shared/sm12x/linear/nvfp4/nvfp4_operands.cuh"
 
 #include <cuda_bf16.h>
 

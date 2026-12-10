@@ -1,4 +1,4 @@
-#include "ops/common/moe/operands.h"
+#include "common/moe/operands.h"
 
 #include <cmath>
 #include <cstdint>

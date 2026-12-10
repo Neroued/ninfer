@@ -1,8 +1,9 @@
+#include "cuda_bridge.h"
 #pragma once
 
-#include "ops/common/linear/cost_model.h"
-#include "ops/common/linear/split_plan.h"
-#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "common/linear/cost_model.h"
+#include "common/linear/split_plan.h"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

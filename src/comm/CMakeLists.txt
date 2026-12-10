@@ -15,6 +15,7 @@ target_link_libraries(ninfer_comm
   PUBLIC ninfer_base ninfer_context ninfer_weight_meta ninfer_model_contract
   PRIVATE
     $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_device>
+    $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_cuda_internal>
     $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_ops_moe>
     $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_ops_base>
     ${NINFER_COMM_TARGET_LIBS})

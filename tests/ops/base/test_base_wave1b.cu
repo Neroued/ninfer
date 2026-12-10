@@ -1,11 +1,11 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/kv_cache.h"
 #include "ninfer/ops/rope.h"
-#include "ops/common/testing/linear/reference.h"
-#include "ops/shared/cuda/testing/linear_weight_factory.h"
+#include "common/testing/linear/reference.h"
+#include "shared/cuda/testing/linear_weight_factory.h"
 
 #include <doctest.h>
 
@@ -366,7 +366,7 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
             spec.attention_scale = 1.15F;
             spec.inv_freq        = &tinv;
 
-            capture_and_replay_graph(exec.stream(), [&]() { rope(tpos, spec, tq, tk, exec); });
+            capture_and_replay_graph(cuda_stream_of(exec), [&]() { rope(tpos, spec, tq, tk, exec); });
             CHECK(d_q.verify_guards());
             CHECK(d_k.verify_guards());
 
@@ -411,7 +411,7 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
             spec.theta               = 10000.0F;
             spec.vision_2d_swap_axes = swap;
             rope(tpos, spec, tx, exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CHECK(d_x.verify_guards());
             std::vector<std::uint16_t> got(h_x.size());
             CUDA_CHECK(cudaMemcpy(got.data(), tx.data, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -444,7 +444,7 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
             spec.theta          = 1000000.0F;
             spec.mrope_sections = secs;
             rope(tpos, spec, tx, exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CHECK(d_x.verify_guards());
             std::vector<std::uint16_t> got(h_x.size());
             CUDA_CHECK(cudaMemcpy(got.data(), tx.data, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -486,7 +486,7 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
             RopeSpec spec{};
             spec.rotary_dim = (d >= 128) ? 64 : d;
             spec.layout     = (d == 320) ? RopeLayout::Interleaved : RopeLayout::SplitHalf;
-            capture_and_replay_graph(exec.stream(), [&]() {
+            capture_and_replay_graph(cuda_stream_of(exec), [&]() {
                 rmsnorm_rope(tpos, tqwb, tqwb, 1e-6F, spec, tq, tk, exec, true);
             });
             CHECK(d_q.verify_guards());
@@ -511,7 +511,7 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
             Tensor tk(d_k.span(), DType::BF16, {d, hk, t});
             RopeSpec spec{};
             rmsnorm_rope(tpos, tkwf, 1e-6F, spec, tk, exec, false);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CHECK(d_k.verify_guards());
             std::vector<std::uint16_t> got_k(h_k.size());
             CUDA_CHECK(cudaMemcpy(got_k.data(), tk.data, got_k.size() * 2, cudaMemcpyDeviceToHost));
@@ -623,7 +623,7 @@ TEST_CASE("kv_cache: paged all quant formats + Hadamard + SWA + CP + HostDirect 
         opts.hadamard_k     = c.hadamard;
         opts.hadamard_v     = c.hadamard;
         opts.store_v_as_f16 = c.v_f16;
-        capture_and_replay_graph(exec.stream(), [&]() {
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
             kv_cache_append(tk, tv, tr, layer_idx, batch, exec, opts);
         });
         CHECK(arena.verify_guards());
@@ -702,7 +702,7 @@ TEST_CASE("kv_cache: paged all quant formats + Hadamard + SWA + CP + HostDirect 
                                            1, bt, 2, d, h, context::KvQuantFormat::None,
                                            context::KvQuantFormat::None, 2, rank, 2);
             kv_cache_append(tk, tv, tr, 0, rb, exec, {.store_v_as_f16 = false});
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CHECK(arena.verify_guards());
             std::vector<std::uint8_t> ha(arena.payload_bytes);
             CUDA_CHECK(cudaMemcpy(ha.data(), arena.span().data, ha.size(), cudaMemcpyDeviceToHost));
@@ -761,7 +761,7 @@ TEST_CASE("kv_cache: paged all quant formats + Hadamard + SWA + CP + HostDirect 
                                        context::KvQuantFormat::None);
         Tensor tk(dk.span(), DType::BF16, {d, h, 3}), tv(dv.span(), DType::BF16, {d, h, 3});
         kv_cache_append(tk, tv, tr, 0, rb, exec, {.store_v_as_f16 = false});
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::vector<double> got_k;
         decode_paged_slot_f64(reinterpret_cast<const std::uint8_t*>(host_arena.data()) + 0, tr, 0,
@@ -809,7 +809,7 @@ TEST_CASE("kv_cache: paged all quant formats + Hadamard + SWA + CP + HostDirect 
         Tensor tc(dc.span(), DType::I32, {bs});
         Tensor trw(dr.span(), DType::I32, {bs});
 
-        capture_and_replay_graph(exec.stream(), [&]() {
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
             kv_cache_append_prefix(tk, tv, tp, tc, trw, KvPrefixEnvelope{0, 4}, tr, 0, exec,
                                    {.store_v_as_f16 = false});
         });
@@ -878,7 +878,7 @@ TEST_CASE("kv_cache: paged all quant formats + Hadamard + SWA + CP + HostDirect 
         RaggedBatchView rb{Tensor(dcu.span(), DType::I32, {2}), Tensor(drw.span(), DType::I32, {1}),
                            Tensor(dps.span(), DType::I32, {4}), 1, 4, 4};
         kv_cache_append_planes(inputs, tr, 0, rb, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(arena.verify_guards());
 
         std::vector<std::uint8_t> ha(arena.payload_bytes);
@@ -928,7 +928,7 @@ TEST_CASE("kv_cache: cyclic StateImage append and dynamic multi-layer context_kv
                            num_seqs, 4, 2};
         Tensor tk(dk.span(), DType::BF16, {d, hkv, 4}), tv(dv.span(), DType::BF16, {d, hkv, 4});
         kv_cache_append_cyclic(tk, tv, rb, state, kf, vf, 0, cap, pcap, exec, true);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(arena.verify_guards());
 
         std::vector<std::uint8_t> ha(arena.payload_bytes);
@@ -954,7 +954,7 @@ TEST_CASE("kv_cache: cyclic StateImage append and dynamic multi-layer context_kv
         kv_cache_append_cyclic_prefix(tkp, tvp, Tensor(dpp.span(), DType::I32, {2, 2}),
                                       Tensor(dpc.span(), DType::I32, {2}), KvPrefixEnvelope{0, 2},
                                       state, kf, vf, 0, cap, pcap, exec, false);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(arena.verify_guards());
     }
 
@@ -1037,7 +1037,7 @@ TEST_CASE("kv_cache: cyclic StateImage append and dynamic multi-layer context_kv
         Tensor t_cnt(d_cnt.span(), DType::I32, {num_seqs});
         WorkspaceArena ws{};
 
-        capture_and_replay_graph(exec.stream(), [&]() {
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
             context_kv_materialize(t_ctx, t_pos, t_cnt, KvPrefixEnvelope{0, 3}, layers, spec, ws,
                                    exec);
         });
@@ -1118,7 +1118,7 @@ TEST_CASE("kv_cache: cyclic StateImage append and dynamic multi-layer context_kv
         RaggedBatchView rbatch{Tensor(d_rcu.span(), DType::I32, {3}), {},
                                Tensor(d_rpos.span(), DType::I32, {5}), num_seqs, 5, 3};
         context_kv_materialize(t_rctx, rbatch, layers, spec, ws, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(arena.verify_guards());
     }
 }

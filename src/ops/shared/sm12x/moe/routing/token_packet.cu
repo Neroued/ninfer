@@ -1,11 +1,12 @@
-#include "ops/shared/sm12x/moe/routing/launch.h"
+#include "cuda_bridge.h"
+#include "shared/sm12x/moe/routing/launch.h"
 
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
-#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/quant/nvfp4.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
 
 #include <cuda_fp8.h>
 

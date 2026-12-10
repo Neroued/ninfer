@@ -2,6 +2,7 @@
 
 #include "ninfer/distributed/bootstrap.h"
 #include "ninfer/distributed/deployment.h"
+#include "ninfer/distributed/execution_driver.h"
 #include "ninfer/distributed/launcher.h"
 #include "ninfer/engine/control_bus.h"
 #include "ninfer/engine/mux_control_transport.h"
@@ -167,7 +168,7 @@ TEST_CASE("ProcessLauncher + ShmControlBus + NodeProxy SIGKILL fault injection &
     engine::ShmControlBus local_shm(local_cfg);
     ProcessLauncher local_launcher;
     const std::int32_t local_pid = local_launcher.launch_local_worker(
-        0, local_shm.take_worker_fds(0), {worker_bin.string(), "--mode", "shm-worker"});
+        0, local_shm.take_worker_fds(0), {worker_bin.string(), "--mode", "shm-echo"});
     REQUIRE(local_pid > 0);
 
     // 2. Spawn remote-simulated NodeProxy daemon managing global rank 1 over TCP Mux!
@@ -182,7 +183,7 @@ TEST_CASE("ProcessLauncher + ShmControlBus + NodeProxy SIGKILL fault injection &
         ::setpgid(0, 0);
         ::execl(worker_bin.c_str(), worker_bin.c_str(), "--mode", "node-proxy", "--node-id", "1",
                 "--bind", "127.0.0.1", "--port", "29577", "--ranks", "1", "--self-bin",
-                worker_bin.c_str(), static_cast<char*>(nullptr));
+                worker_bin.c_str(), "--echo-test", static_cast<char*>(nullptr));
         ::_exit(127);
     }
 
@@ -247,4 +248,217 @@ TEST_CASE("ProcessLauncher + ShmControlBus + NodeProxy SIGKILL fault injection &
         }
     }
     CHECK(shm_leftovers == 0);
+}
+
+TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, remote decisions, and failure") {
+    // PP2 topology: Rank 0 (stage 0, local in-process) + Rank 1 (stage 1, token authority over remote NodeProxy -> SHM!)
+    model::ParallelConfig pcfg{};
+    pcfg.pp_size      = 2;
+    pcfg.stage_layers = {{0, 16}, {16, 32}};
+    const auto topo   = model::build_topology(pcfg);
+    REQUIRE(topo.world_size() == 2U);
+
+    // Local Rank 0 stub backend: retires immediately with no tokens (not last PP stage).
+    class StubRankBackend final : public model::ExecutionBackend {
+    public:
+        explicit StubRankBackend(bool is_authority) : is_authority_(is_authority) {}
+
+        void submit_envelope(const model::CollectiveEnvelope& env) override {
+            if (is_authority_) {
+                model::DecisionNeeded dn{};
+                dn.step_id     = env.step_id;
+                dn.flight_slot = env.flight_slot;
+                dn.replica_id  = 0;
+                dn.stage       = model::DecisionStage::HeadSampling;
+                dn.requests.push_back({101U, 1U, {7, 8}});
+                decisions_.push_back(std::move(dn));
+                pending_env_.push_back(env);
+            } else {
+                model::StepOutcome o{};
+                o.step_id                        = env.step_id;
+                o.flight_slot                    = env.flight_slot;
+                o.replica_id                     = 0;
+                o.tokens_ready                   = false;
+                o.device_retired                 = true;
+                o.completed_epochs.compute_epoch = env.step_id;
+                outcomes_.push_back(std::move(o));
+            }
+        }
+
+        std::vector<model::DecisionNeeded> poll_decisions(std::uint64_t) override {
+            auto out = std::move(decisions_);
+            decisions_.clear();
+            return out;
+        }
+
+        void submit_decisions(const model::DecisionBatch& batch) override {
+            received_decisions.push_back(batch);
+            if (!is_authority_ || pending_env_.empty()) { return; }
+            const auto env = pending_env_.front();
+            pending_env_.erase(pending_env_.begin());
+            // Emit split outcomes: tokens_ready first, then device_retired!
+            model::StepOutcome tok{};
+            tok.step_id        = env.step_id;
+            tok.flight_slot    = env.flight_slot;
+            tok.replica_id     = 0;
+            tok.tokens_ready   = true;
+            tok.device_retired = false;
+            model::SequenceStepOutput so{};
+            so.request_id = 101U;
+            so.seq_id     = 1U;
+            so.generated_tokens.push_back(42);
+            tok.outputs.push_back(std::move(so));
+            outcomes_.push_back(std::move(tok));
+
+            model::StepOutcome ret{};
+            ret.step_id                        = env.step_id;
+            ret.flight_slot                    = env.flight_slot;
+            ret.replica_id                     = 0;
+            ret.tokens_ready                   = false;
+            ret.device_retired                 = true;
+            ret.completed_epochs.compute_epoch = env.step_id;
+            outcomes_.push_back(std::move(ret));
+        }
+
+        std::vector<model::StepOutcome> poll_outcomes(std::uint64_t) override {
+            auto out = std::move(outcomes_);
+            outcomes_.clear();
+            return out;
+        }
+
+        void on_refit_weights(std::uint64_t ep) override { last_refit_epoch = ep; }
+        void on_release_sequence(std::uint32_t, context::SequenceId sid) override {
+            last_released_seq = sid;
+        }
+
+        std::uint64_t last_refit_epoch = 0;
+        context::SequenceId last_released_seq = 0;
+        std::vector<model::DecisionBatch> received_decisions;
+
+    private:
+        bool is_authority_ = false;
+        std::vector<model::CollectiveEnvelope> pending_env_;
+        std::vector<model::DecisionNeeded> decisions_;
+        std::vector<model::StepOutcome> outcomes_;
+    };
+
+    // Wire two-tier control plane: Leader -> MuxSession -> NodeProxy -> ShmControlBus -> rank-worker thread
+    engine::ShmControlConfig scfg{};
+    scfg.rank_count = 1;
+    engine::ShmControlBus remote_shm(scfg);
+    auto rank1_fds = remote_shm.take_worker_fds(0);
+
+    engine::NodeProxy proxy(1, {1}, remote_shm);
+    net::HttpServerConfig hcfg{};
+    hcfg.bind_host  = "127.0.0.1";
+    hcfg.port       = 0;
+    hcfg.io_threads = 1;
+    std::shared_ptr<net::MuxSession> srv_sess;
+    net::HttpServer srv(
+        hcfg,
+        [](net::HttpRequest, std::shared_ptr<net::ResponseStream> s) {
+            s->send_response(net::HttpResponse{404, "text/plain", {}, "nope"});
+        },
+        [&](std::shared_ptr<net::MuxSession> s) {
+            net::MuxRemoteControlTransport::bind_proxy_session(proxy, s);
+            srv_sess = std::move(s);
+        });
+    srv.start();
+
+    StubRankBackend rank1_backend(true);
+    std::atomic<bool> stop_worker{false};
+    std::thread worker_thr([&]() {
+        engine::ShmControlWorker w(rank1_fds);
+        (void)run_rank_worker_loop(w, rank1_backend, stop_worker);
+    });
+
+    net::MuxClient mux_client(1);
+    auto cli_sess = mux_client.connect("127.0.0.1", srv.port(), "/internal/mux", {}, 2000);
+    net::MuxRemoteControlTransport remote_tx;
+    remote_tx.attach_node_session(1, cli_sess);
+    engine::HierarchicalControlBus hbus(2, nullptr, {}, &remote_tx, {{1, {1}}});
+
+    StubRankBackend rank0_backend(false);
+    DistributedExecutionDriver driver(topo, rank0_backend, hbus, {1});
+
+    // Submit 1 step -> expect remote DecisionNeeded -> reply DecisionBatch -> expect split tokens_ready + merged device_retired!
+    model::CollectiveEnvelope env{};
+    env.step_id     = 1;
+    env.flight_slot = 0;
+    model::StepCommand cmd{};
+    cmd.step_id    = 1;
+    cmd.replica_id = 0;
+    cmd.mode       = model::StepMode::Decode;
+    env.replica_commands.push_back(std::move(cmd));
+    driver.submit_envelope(env);
+
+    std::vector<model::DecisionNeeded> got_dn;
+    const auto dl1 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (got_dn.empty() && std::chrono::steady_clock::now() < dl1) {
+        got_dn = driver.poll_decisions(100);
+        if (got_dn.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(got_dn.size() == 1U);
+    CHECK(got_dn[0].step_id == 1U);
+    CHECK(got_dn[0].stage == model::DecisionStage::HeadSampling);
+
+    model::DecisionBatch db{};
+    db.step_id = 1;
+    db.stage   = model::DecisionStage::HeadSampling;
+    db.inputs.push_back({101U, 1U, true, false, {7}, {0xFFFFFFFFU}});
+    driver.submit_decisions(db);
+
+    bool saw_tokens  = false;
+    bool saw_retired = false;
+    const auto dl2   = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!(saw_tokens && saw_retired) && std::chrono::steady_clock::now() < dl2) {
+        for (const auto& o : driver.poll_outcomes(200)) {
+            REQUIRE(o.ok());
+            if (o.tokens_ready) {
+                saw_tokens = true;
+                REQUIRE(o.outputs.size() == 1U);
+                CHECK(o.outputs[0].generated_tokens[0] == 42);
+            }
+            if (o.device_retired) { saw_retired = true; }
+        }
+        if (!(saw_tokens && saw_retired)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    CHECK(saw_tokens);
+    CHECK(saw_retired);
+
+    // Control broadcast forwarding
+    driver.on_refit_weights(77U);
+    driver.on_release_sequence(0U, 999U);
+    const auto dl3 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((rank1_backend.last_refit_epoch != 77U || rank1_backend.last_released_seq != 999U) &&
+           std::chrono::steady_clock::now() < dl3) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(rank1_backend.last_refit_epoch == 77U);
+    CHECK(rank1_backend.last_released_seq == 999U);
+
+    // Failure propagation: kill remote worker -> Leader surfaces error outcome < 500ms!
+    const auto t_fail = std::chrono::steady_clock::now();
+    stop_worker.store(true, std::memory_order_release);
+    worker_thr.join();
+
+    bool saw_err   = false;
+    const auto dl4 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!saw_err && std::chrono::steady_clock::now() < dl4) {
+        for (const auto& o : driver.poll_outcomes(300)) {
+            if (!o.ok()) { saw_err = true; }
+        }
+        if (!saw_err) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(saw_err);
+    const auto fail_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t_fail)
+                             .count();
+    CHECK(fail_ms < 500);
+
+    cli_sess->close();
+    if (srv_sess) srv_sess->close();
+    srv.stop();
 }

@@ -1,15 +1,16 @@
+#include "cuda_bridge.h"
 #pragma once
 
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/common/numeric/math.h"
+#include "shared/sm12x/primitives/pipeline.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "common/numeric/math.h"
 
-#include "ops/shared/sm12x/linear/nvfp4/nvfp4_schedule.cuh"
-#include "ops/shared/sm12x/linear/nvfp4/nvfp4_operands.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/nvfp4/nvfp4_schedule.cuh"
+#include "shared/sm12x/linear/nvfp4/nvfp4_operands.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>

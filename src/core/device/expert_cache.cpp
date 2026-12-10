@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #include "ninfer/core/expert_cache.h"
 
 #include "ninfer/core/buffer.h"
@@ -19,11 +20,11 @@ void check_cuda_status(cudaError_t status) {
 }
 
 void outside_capture(ExecutionView execution) {
-    if (!execution.stream()) {
+    if (!execution.valid()) {
         throw std::invalid_argument("expert cache handoffs require an explicit CUDA stream");
     }
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    check_cuda_status(cudaStreamIsCapturing(execution.stream(), &status));
+    check_cuda_status(cudaStreamIsCapturing(cuda_stream_of(execution), &status));
     if (status != cudaStreamCaptureStatusNone) {
         throw std::logic_error("expert cache handoffs run outside CUDA Graph capture");
     }
@@ -288,9 +289,9 @@ struct ExpertCache::Impl {
     }
 
     ~Impl() {
-        (void)cudaStreamSynchronize(transfer.stream());
+        (void)cudaStreamSynchronize(cuda_stream_of(transfer));
         for (const auto& use : uses) {
-            if (use->execution) { (void)cudaStreamSynchronize(use->execution->stream()); }
+            if (use->execution) { (void)cudaStreamSynchronize(cuda_stream_of(*use->execution)); }
         }
         if (busy_callback && last_reported_busy) {
             busy_callback(false);
@@ -397,7 +398,7 @@ struct ExpertCache::Impl {
                                  [](const auto& r, auto idx) { return r.index < idx; });
             if (ref != use->entries.end() && ref->index == i &&
                 ref->generation == entry.generation) {
-                use->done.wait(transfer.stream());
+                use->done.wait(transfer);
                 use->wait_epoch = writer_epoch;
             }
         }
@@ -591,7 +592,7 @@ struct ExpertCache::Impl {
     void finish_upload(Slot& slot) {
         for (const auto i : completed) { mark_dirty(i); }
         publish(slot);
-        slot.done.record(transfer.stream());
+        slot.done.record(transfer);
         slot.pending = true;
         ++slot.generation;
         for (const auto i : completed) {
@@ -789,7 +790,7 @@ std::optional<ExpertCacheUse> ExpertCache::acquire(std::span<const ExpertKey> ke
                 auto& slot        = *state.slots[entry.ready_slot];
                 if (entry.ready_generation == slot.generation &&
                     slot.wait_epoch != state.acquire_epoch) {
-                    slot.done.wait(execution.stream());
+                    slot.done.wait(execution);
                     slot.wait_epoch = state.acquire_epoch;
                 }
             }
@@ -821,12 +822,12 @@ void ExpertCache::release(ExpertCacheUse token, ExecutionView execution) {
     auto& use = *state.uses.at(token.slot);
     if (!use.execution || use.generation != token.generation || use.released ||
         execution.device_id() != use.execution->device_id() ||
-        execution.stream() != use.execution->stream()) {
+        execution.native_stream() != use.execution->native_stream()) {
         throw std::invalid_argument("expert use must be released once on its consumer stream");
     }
     outside_capture(execution);
     try {
-        use.done.record(execution.stream());
+        use.done.record(execution);
     } catch (...) {
         state.failed = true;
         throw;

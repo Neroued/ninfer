@@ -4,9 +4,9 @@
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
-#include "ops/common/linear/cost_model.h"
-#include "ops/common/linear/operands.h"
-#include "ops/common/testing/linear/reference.h"
+#include "common/linear/cost_model.h"
+#include "common/linear/operands.h"
+#include "common/testing/linear/reference.h"
 
 #include <doctest.h>
 

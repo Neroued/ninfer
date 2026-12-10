@@ -1,14 +1,14 @@
 #pragma once
 
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/core/weight_bank.h"
-#include "ops/common/testing/linear/reference.h"
-#include "ops/common/testing/moe/reference.h"
-#include "ops/common/testing/moe/weight_factory.h"
-#include "ops/common/testing/prng.h"
+#include "common/testing/linear/reference.h"
+#include "common/testing/moe/reference.h"
+#include "common/testing/moe/weight_factory.h"
+#include "common/testing/prng.h"
 
 #include <cuda_runtime.h>
 

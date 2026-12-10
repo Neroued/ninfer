@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ops/shared/sm12x/moe/sm12x_dispatch.h"
-#include "ops/targets/spark/hw_profile.h"
+#include "shared/sm12x/moe/sm12x_dispatch.h"
+#include "targets/spark/hw_profile.h"
 
 namespace ninfer::ops::sm12x::moe {
 

@@ -3,7 +3,7 @@
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
-#include "ops/common/target_hardware.h"
+#include "common/target_hardware.h"
 
 #include <cstddef>
 #include <cstdint>

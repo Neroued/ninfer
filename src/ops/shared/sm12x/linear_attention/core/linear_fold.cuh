@@ -1,13 +1,13 @@
 #pragma once
 
 #include "ninfer/ops/linear_attention/types.h"
-#include "ops/common/linear_attention/operands.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/sm12x/linear_attention/core/state_io.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "common/linear_attention/operands.h"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/sm12x/linear_attention/core/state_io.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
 #include <cfloat>
 #include <cuda_bf16.h>

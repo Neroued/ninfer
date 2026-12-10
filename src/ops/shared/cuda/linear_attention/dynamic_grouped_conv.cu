@@ -1,7 +1,7 @@
 #include "ninfer/ops/linear_attention/causal_conv.h"
 
-#include "ninfer/core/device.h"
-#include "ninfer/core/pdl.cuh"
+#include "cuda_bridge.h"
+#include "pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -233,14 +233,14 @@ void dynamic_grouped_conv(const Tensor& x, const Tensor& base_kernel, const Tens
         if (aligned16) {
             if constexpr (Pdl) {
                 CUDA_CHECK(pdl::launch_dependent(
-                    {dim3(grid), dim3(256U), 0, exec.stream()},
+                    {dim3(grid), dim3(256U), 0, cuda_stream_of(exec)},
                     dynamic_grouped_conv_vec8_kernel<true, HasRes>,
                     static_cast<const __nv_bfloat16*>(x.data), base_side,
                     static_cast<const __nv_bfloat16*>(delta.data), res_ptr, val_ptr,
                     static_cast<__nv_bfloat16*>(out.data), H, W, B, G, opts.group_size,
                     delta_stride, delta_side_off));
             } else {
-                dynamic_grouped_conv_vec8_kernel<false, HasRes><<<grid, 256U, 0, exec.stream()>>>(
+                dynamic_grouped_conv_vec8_kernel<false, HasRes><<<grid, 256U, 0, cuda_stream_of(exec)>>>(
                     static_cast<const __nv_bfloat16*>(x.data), base_side,
                     static_cast<const __nv_bfloat16*>(delta.data), res_ptr, val_ptr,
                     static_cast<__nv_bfloat16*>(out.data), H, W, B, G, opts.group_size,
@@ -250,14 +250,14 @@ void dynamic_grouped_conv(const Tensor& x, const Tensor& base_kernel, const Tens
         } else {
             if constexpr (Pdl) {
                 CUDA_CHECK(pdl::launch_dependent(
-                    {dim3(grid), dim3(256U), 0, exec.stream()},
+                    {dim3(grid), dim3(256U), 0, cuda_stream_of(exec)},
                     dynamic_grouped_conv_scalar_kernel<true, HasRes>,
                     static_cast<const __nv_bfloat16*>(x.data), base_side,
                     static_cast<const __nv_bfloat16*>(delta.data), res_ptr, val_ptr,
                     static_cast<__nv_bfloat16*>(out.data), H, W, B, G, opts.group_size,
                     delta_stride, delta_side_off));
             } else {
-                dynamic_grouped_conv_scalar_kernel<false, HasRes><<<grid, 256U, 0, exec.stream()>>>(
+                dynamic_grouped_conv_scalar_kernel<false, HasRes><<<grid, 256U, 0, cuda_stream_of(exec)>>>(
                     static_cast<const __nv_bfloat16*>(x.data), base_side,
                     static_cast<const __nv_bfloat16*>(delta.data), res_ptr, val_ptr,
                     static_cast<__nv_bfloat16*>(out.data), H, W, B, G, opts.group_size,

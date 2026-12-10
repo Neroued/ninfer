@@ -14,7 +14,7 @@ function(ninfer_add_ops_domain)
       set(_kernel_lib "${_domain_lib}_kernels")
       add_library(${_kernel_lib} STATIC ${OPS_NON_RDC_SOURCES})
       target_link_libraries(${_kernel_lib}
-        PRIVATE ninfer_ops_common ninfer_device CUDA::cudart CUDA::cuda_driver ${OPS_EXTRA_PRIVATE_LIBS})
+        PRIVATE ninfer_ops_common ninfer_device ninfer_cuda_internal CUDA::cuda_driver ${OPS_EXTRA_PRIVATE_LIBS})
       ninfer_cuda_non_rdc_archive(${_kernel_lib})
       ninfer_apply_target_private_defines(${_kernel_lib})
       ninfer_apply_warnings(${_kernel_lib})
@@ -23,7 +23,7 @@ function(ninfer_add_ops_domain)
     add_library(${_domain_lib} STATIC ${OPS_HOST_SOURCES})
     target_link_libraries(${_domain_lib}
       PUBLIC ninfer_headers ninfer_device ninfer_artifact
-      PRIVATE ninfer_ops_common ${_kernel_lib} CUDA::cudart CUDA::cuda_driver ${OPS_EXTRA_PRIVATE_LIBS})
+      PRIVATE ninfer_ops_common ${_kernel_lib} ninfer_cuda_internal CUDA::cuda_driver ${OPS_EXTRA_PRIVATE_LIBS})
     ninfer_apply_target_private_defines(${_domain_lib})
     ninfer_apply_warnings(${_domain_lib})
   else()
@@ -33,7 +33,7 @@ function(ninfer_add_ops_domain)
     add_library(${_domain_lib} STATIC ${OPS_NON_RDC_SOURCES})
     target_link_libraries(${_domain_lib}
       PUBLIC ninfer_headers ninfer_device ninfer_artifact
-      PRIVATE ninfer_ops_common CUDA::cudart CUDA::cuda_driver ${OPS_EXTRA_PRIVATE_LIBS})
+      PRIVATE ninfer_ops_common ninfer_cuda_internal CUDA::cuda_driver ${OPS_EXTRA_PRIVATE_LIBS})
     ninfer_cuda_non_rdc_archive(${_domain_lib})
     ninfer_apply_target_private_defines(${_domain_lib})
     ninfer_apply_warnings(${_domain_lib})

@@ -1,4 +1,4 @@
-#include "ops/common/testing/base/reference.h"
+#include "common/testing/base/reference.h"
 
 #include <algorithm>
 #include <cmath>

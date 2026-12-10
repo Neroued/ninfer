@@ -1,4 +1,4 @@
-#include "models/qwen3_5/execution/mtp.h"
+#include "qwen3_5/execution/mtp.h"
 
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/transfer.h"

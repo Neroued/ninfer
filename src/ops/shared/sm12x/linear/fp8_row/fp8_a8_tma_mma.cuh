@@ -1,13 +1,14 @@
+#include "cuda_bridge.h"
 #pragma once
 
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/common/numeric/math.h"
+#include "shared/sm12x/primitives/pipeline.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "common/numeric/math.h"
 
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_a8_mma_common.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_a8_mma_common.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
 
 #include <cuda.h>
 #include <algorithm>

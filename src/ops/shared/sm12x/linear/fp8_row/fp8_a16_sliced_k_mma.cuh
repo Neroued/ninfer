@@ -1,9 +1,9 @@
 #pragma once
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
 
 // Small-T row-scaled E4M3 weight x BF16 activation Tensor Core mainloop.
 //
@@ -11,9 +11,9 @@
 // codes are widened exactly to BF16 MMA operands; the represented BF16 row multiplier is applied
 // once to the complete FP32 dot product. The public activation is never quantized.
 
-#include "ops/shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
+#include "shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
 
 #include <cuda_bf16.h>
 

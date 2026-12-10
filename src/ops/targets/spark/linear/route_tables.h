@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/shared/sm12x/linear/core/sm12x_dispatch.h"
+#include "shared/sm12x/linear/core/sm12x_dispatch.h"
 
 #include <array>
 #include <span>

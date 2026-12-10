@@ -1,6 +1,7 @@
-#include "ops/shared/sm12x/linear_attention/gdn/launch.h"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/sm12x/linear_attention/core/linear_fold.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/linear_attention/gdn/launch.h"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/sm12x/linear_attention/core/linear_fold.cuh"
 
 #include <algorithm>
 

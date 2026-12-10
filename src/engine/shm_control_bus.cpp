@@ -984,6 +984,50 @@ std::vector<WorkerAck> ShmControlBus::wait_acks(std::uint64_t step_seq, std::siz
     return take_target();
 }
 
+bool ShmControlBus::wait_any_ack_or_wake(int extra_wake_fd, int timeout_ms) {
+    if (!impl_->buffered_acks.empty()) return true;
+    const auto has_ring_ack = [&]() noexcept {
+        for (const auto& ch : impl_->channels) {
+            if (ch.hdr->w2c_write.load(std::memory_order_acquire) !=
+                ch.hdr->w2c_read.load(std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (has_ring_ack()) return true;
+
+    for (auto& ch : impl_->channels) {
+        ch.hdr->leader_sleeping.store(1U, std::memory_order_seq_cst);
+    }
+    if (has_ring_ack()) {
+        for (auto& ch : impl_->channels) {
+            ch.hdr->leader_sleeping.store(0U, std::memory_order_release);
+        }
+        return true;
+    }
+
+    const std::size_t n_ch = impl_->channels.size();
+    std::vector<pollfd> pfds;
+    pfds.reserve(n_ch * 2U + (extra_wake_fd >= 0 ? 1U : 0U));
+    for (std::uint32_t r = 0; r < n_ch; ++r) {
+        pfds.push_back({impl_->channels[r].w2c_efd, POLLIN, 0});
+        pfds.push_back({impl_->channels[r].leader_liveness_fd, POLLHUP | POLLERR | POLLRDHUP, 0});
+    }
+    if (extra_wake_fd >= 0) { pfds.push_back({extra_wake_fd, POLLIN, 0}); }
+
+    const int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), std::max(1, timeout_ms));
+    for (auto& ch : impl_->channels) {
+        ch.hdr->leader_sleeping.store(0U, std::memory_order_release);
+    }
+    if (rc > 0) {
+        for (std::uint32_t r = 0; r < n_ch; ++r) {
+            if (pfds[r * 2U].revents & POLLIN) drain_doorbell(impl_->channels[r].w2c_efd);
+        }
+    }
+    return rc > 0 || has_ring_ack();
+}
+
 bool ShmControlBus::peer_alive(std::uint32_t rank) const noexcept {
     if (rank >= impl_->channels.size()) return false;
     const auto& ch = impl_->channels[rank];
@@ -1027,6 +1071,10 @@ std::vector<WorkerAck> NodeProxy::poll_relayed_acks() {
         if (a.rank < global_ranks_.size()) a.rank = global_ranks_[a.rank];
     }
     return acks;
+}
+
+bool NodeProxy::wait_relayed_ack_or_wake(int extra_wake_fd, int timeout_ms) {
+    return local_shm_.wait_any_ack_or_wake(extra_wake_fd, timeout_ms);
 }
 
 bool NodeProxy::all_local_peers_alive() const noexcept {
@@ -1626,6 +1674,102 @@ model::StepOutcome decode_step_outcome(std::span<const std::byte> bytes) {
         out.outputs.push_back(std::move(so));
     }
     return out;
+}
+
+std::vector<std::byte> encode_decision_needed(const model::DecisionNeeded& dn) {
+    WireWriter w;
+    w.u32(kCtrlWireMagic);
+    w.u64(dn.step_id);
+    w.u32(dn.flight_slot);
+    w.u32(dn.replica_id);
+    w.u8(static_cast<std::uint8_t>(dn.stage));
+    w.u32(static_cast<std::uint32_t>(dn.requests.size()));
+    for (const auto& req : dn.requests) {
+        w.u64(req.request_id);
+        w.u64(req.seq_id);
+        w.u32(static_cast<std::uint32_t>(req.proposed_drafts.size()));
+        for (TokenId t : req.proposed_drafts) w.i32(t);
+    }
+    return std::move(w.buf);
+}
+
+model::DecisionNeeded decode_decision_needed(std::span<const std::byte> bytes) {
+    WireReader r{bytes, 0};
+    if (r.u32() != kCtrlWireMagic) {
+        throw std::runtime_error("decode_decision_needed invalid header");
+    }
+    model::DecisionNeeded dn{};
+    dn.step_id     = r.u64();
+    dn.flight_slot = r.u32();
+    dn.replica_id  = r.u32();
+    dn.stage       = static_cast<model::DecisionStage>(r.u8());
+    const std::uint32_t n_req = r.u32();
+    r.require(static_cast<std::size_t>(n_req) * 20U);
+    dn.requests.reserve(n_req);
+    for (std::uint32_t i = 0; i < n_req; ++i) {
+        model::SequenceDecisionRequest req{};
+        req.request_id = r.u64();
+        req.seq_id     = r.u64();
+        const std::uint32_t n_d = r.u32();
+        r.require(static_cast<std::size_t>(n_d) * 4U);
+        req.proposed_drafts.resize(n_d);
+        for (std::uint32_t k = 0; k < n_d; ++k) req.proposed_drafts[k] = r.i32();
+        dn.requests.push_back(std::move(req));
+    }
+    return dn;
+}
+
+std::vector<std::byte> encode_decision_batch(const model::DecisionBatch& batch) {
+    WireWriter w;
+    w.u32(kCtrlWireMagic);
+    w.u64(batch.step_id);
+    w.u32(batch.flight_slot);
+    w.u32(batch.replica_id);
+    w.u8(static_cast<std::uint8_t>(batch.stage));
+    w.u32(static_cast<std::uint32_t>(batch.inputs.size()));
+    for (const auto& inp : batch.inputs) {
+        w.u64(inp.request_id);
+        w.u64(inp.seq_id);
+        w.u8(inp.mask_active ? 1U : 0U);
+        w.u8(inp.dead_end ? 1U : 0U);
+        w.u32(static_cast<std::uint32_t>(inp.approved_drafts.size()));
+        for (TokenId t : inp.approved_drafts) w.i32(t);
+        w.u32(static_cast<std::uint32_t>(inp.grammar_mask.size()));
+        for (std::uint32_t m : inp.grammar_mask) w.u32(m);
+    }
+    return std::move(w.buf);
+}
+
+model::DecisionBatch decode_decision_batch(std::span<const std::byte> bytes) {
+    WireReader r{bytes, 0};
+    if (r.u32() != kCtrlWireMagic) {
+        throw std::runtime_error("decode_decision_batch invalid header");
+    }
+    model::DecisionBatch batch{};
+    batch.step_id     = r.u64();
+    batch.flight_slot = r.u32();
+    batch.replica_id  = r.u32();
+    batch.stage       = static_cast<model::DecisionStage>(r.u8());
+    const std::uint32_t n_inp = r.u32();
+    r.require(static_cast<std::size_t>(n_inp) * 26U);
+    batch.inputs.reserve(n_inp);
+    for (std::uint32_t i = 0; i < n_inp; ++i) {
+        model::SequenceDecisionInput inp{};
+        inp.request_id  = r.u64();
+        inp.seq_id      = r.u64();
+        inp.mask_active = r.u8() != 0;
+        inp.dead_end    = r.u8() != 0;
+        const std::uint32_t n_ad = r.u32();
+        r.require(static_cast<std::size_t>(n_ad) * 4U);
+        inp.approved_drafts.resize(n_ad);
+        for (std::uint32_t k = 0; k < n_ad; ++k) inp.approved_drafts[k] = r.i32();
+        const std::uint32_t n_gm = r.u32();
+        r.require(static_cast<std::size_t>(n_gm) * 4U);
+        inp.grammar_mask.resize(n_gm);
+        for (std::uint32_t k = 0; k < n_gm; ++k) inp.grammar_mask[k] = r.u32();
+        batch.inputs.push_back(std::move(inp));
+    }
+    return batch;
 }
 
 } // namespace ninfer::engine

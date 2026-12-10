@@ -6,7 +6,7 @@
 #include "ninfer/core/weight.h"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/linear/linear.h"
-#include "ops/common/linear/cost_model.h"
+#include "common/linear/cost_model.h"
 
 #include <atomic>
 #include <cstdint>

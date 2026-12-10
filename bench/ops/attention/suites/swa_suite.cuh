@@ -74,7 +74,7 @@ inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRooflin
         };
         for (const auto& [name, mode, B, Q, L, win] : cases) {
             DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(B) * rec_bytes);
-            fill_u32_pattern_kernel<<<2048, 256, 0, exec.stream()>>>(
+            fill_u32_pattern_kernel<<<2048, 256, 0, cuda_stream_of(exec)>>>(
                 reinterpret_cast<std::uint32_t*>(arena.data()),
                 (static_cast<std::size_t>(B) * rec_bytes) / 4U, 0x3c003c00U);
             std::vector<std::int64_t> offs(static_cast<std::size_t>(B));

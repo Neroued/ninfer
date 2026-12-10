@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ops/shared/sm12x/linear/bf16/bf16_pool.cuh"
-#include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "shared/sm12x/linear/epilogue/epilogue.cuh"
 
 namespace ninfer::ops::sm12x::bf16 {
 

@@ -2,7 +2,7 @@
 
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/types.h"
-#include "ops/common/linear/cost_model.h"
+#include "common/linear/cost_model.h"
 
 #include <cstdint>
 #include <span>

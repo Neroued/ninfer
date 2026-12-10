@@ -1,9 +1,9 @@
 #pragma once
 
 #include "ninfer/ops/linear_attention/kda.h"
-#include "ops/common/linear_attention/operands.h"
-#include "ops/common/linear_attention/planner.h"
-#include "ops/shared/sm12x/linear_attention/policy.h"
+#include "common/linear_attention/operands.h"
+#include "common/linear_attention/planner.h"
+#include "shared/sm12x/linear_attention/policy.h"
 
 #include <cuda_runtime.h>
 #include <cstddef>

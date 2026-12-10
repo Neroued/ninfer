@@ -1,19 +1,19 @@
-#include "ops/shared/sm12x/linear/core/sm12x_dispatch.h"
+#include "shared/sm12x/linear/core/sm12x_dispatch.h"
 
-#include "ops/common/activation_packet_encoding.h"
-#include "ops/common/linear/cost_model.h"
-#include "ops/common/linear/operands.h"
-#include "ops/common/linear/split_plan.h"
-#include "ops/shared/sm12x/linear/bf16/bf16_pool.cuh"
-#include "ops/shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_pool.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
-#include "ops/shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
-#include "ops/shared/sm12x/linear/fp8_block/fp8_block_pool.cuh"
-#include "ops/shared/sm12x/linear/q4/q4_pool.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_pool.cuh"
-#include "ops/shared/sm12x/linear/q6/q6_pool.cuh"
-#include "ops/shared/sm12x/linear/epilogue/swiglu_packet.h"
+#include "common/activation_packet_encoding.h"
+#include "common/linear/cost_model.h"
+#include "common/linear/operands.h"
+#include "common/linear/split_plan.h"
+#include "shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
+#include "shared/sm12x/linear/q8/q8_pool.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
+#include "shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
+#include "shared/sm12x/linear/fp8_block/fp8_block_pool.cuh"
+#include "shared/sm12x/linear/q4/q4_pool.cuh"
+#include "shared/sm12x/linear/q5/q5_pool.cuh"
+#include "shared/sm12x/linear/q6/q6_pool.cuh"
+#include "shared/sm12x/linear/epilogue/swiglu_packet.h"
 
 #include <algorithm>
 #include <bit>
@@ -249,7 +249,7 @@ void launch_bf16_kernel_by_id(const TargetLinearConfig& cfg, const common::Kerne
         .k              = k,
         .sched          = sched,
         .sm_count       = cfg.hw.sm_count,
-        .stream         = exec.stream(),
+        .stream         = cuda_stream_of(exec),
     };
 
     const bool ok = bf16::dispatch_bf16_gemv(desc.id, args) ||
@@ -331,7 +331,7 @@ void launch_nvfp4_kernel_by_id(const common::KernelDescriptor& desc, const commo
         .m               = w.n,
         .n               = n,
         .k               = w.k,
-        .stream          = exec.stream(),
+        .stream          = cuda_stream_of(exec),
         .raster          = rast,
     };
 
@@ -371,7 +371,7 @@ void launch_q8_kernel_by_id(const common::KernelDescriptor& desc, const common::
         .k              = w.k,
         .padded_k       = w.padded_shape[1],
         .tokens         = n,
-        .stream         = exec.stream(),
+        .stream         = cuda_stream_of(exec),
         .raster         = rast,
         .split_partials = partials,
         .sched          = sched,
@@ -429,7 +429,7 @@ void launch_fp8_row_kernel_by_id(const TargetLinearConfig& cfg,
         .n               = n,
         .k               = w.k,
         .sm_count        = cfg.hw.sm_count,
-        .stream          = exec.stream(),
+        .stream          = cuda_stream_of(exec),
         .raster          = rast,
     };
     const bool ok = fp8_row::dispatch_fp8_row_a16_small(desc.id, args) ||
@@ -484,7 +484,7 @@ void launch_mxfp8_kernel_by_id(const common::KernelDescriptor& desc, const commo
         .m               = w.n,
         .n               = n,
         .k               = w.k,
-        .stream          = exec.stream(),
+        .stream          = cuda_stream_of(exec),
         .split_partials  = partials,
         .sched           = sched,
     };
@@ -538,7 +538,7 @@ void launch_fp8_block_kernel_by_id(const common::KernelDescriptor& desc,
         .m               = w.n,
         .n               = n,
         .k               = w.k,
-        .stream          = exec.stream(),
+        .stream          = cuda_stream_of(exec),
         .a8_ws           = a8_ws,
         .a8_prequantized = prequant,
         .split_partials  = partials,
@@ -581,7 +581,7 @@ void launch_q4_kernel_by_id(const common::KernelDescriptor& desc, const common::
         .k              = w.k,
         .padded_k       = w.padded_shape[1],
         .tokens         = n,
-        .stream         = exec.stream(),
+        .stream         = cuda_stream_of(exec),
         .raster         = rast,
         .split_partials = partials,
         .sched          = sched,
@@ -623,7 +623,7 @@ void launch_q5_kernel_by_id(const common::KernelDescriptor& desc, const common::
         .k              = w.k,
         .padded_k       = w.padded_shape[1],
         .tokens         = n,
-        .stream         = exec.stream(),
+        .stream         = cuda_stream_of(exec),
         .raster         = rast,
         .split_partials = partials,
         .sched          = sched,
@@ -665,7 +665,7 @@ void launch_q6_kernel_by_id(const common::KernelDescriptor& desc, const common::
         .k              = w.k,
         .padded_k       = w.padded_shape[1],
         .tokens         = n,
-        .stream         = exec.stream(),
+        .stream         = cuda_stream_of(exec),
         .raster         = rast,
         .split_partials = partials,
         .sched          = sched,
@@ -1051,7 +1051,7 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         }
         const auto a4_ws = nvfp4::bind_nvfp4_a4_packet_storage(out.opaque_storage, tokens, k, layout);
         nvfp4::launch_nvfp4_a4_quantize(static_cast<const __nv_bfloat16*>(x.data), tokens, k, scale,
-                                        a4_ws, layout, exec.stream(), false);
+                                        a4_ws, layout, cuda_stream_of(exec), false);
         out.opaque_encoding_tag = encode_packet_tag(actual_kind, scale);
         if (!plan.requires_bf16) {
             out.bf16_view = plan.aliases_bf16 ? x : Tensor{};
@@ -1060,7 +1060,7 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         } else {
             auto bf16_span = out.opaque_storage.subspan(a4_bytes, bf16_bytes);
             CUDA_CHECK(cudaMemcpyAsync(bf16_span.data, x.data, bf16_bytes, cudaMemcpyDeviceToDevice,
-                                       exec.stream()));
+                                       cuda_stream_of(exec)));
             out.bf16_view = Tensor(bf16_span, DType::BF16, {k, tokens});
         }
         return;
@@ -1074,7 +1074,7 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         }
         const auto a8_ws = fp8_row::bind_fp8_a8_packet_storage(out.opaque_storage, tokens, k);
         fp8_row::launch_fp8_a8_quantize(static_cast<const __nv_bfloat16*>(x.data), tokens, k, a8_ws,
-                                        exec.stream());
+                                        cuda_stream_of(exec));
         if (!plan.requires_bf16) {
             out.bf16_view = plan.aliases_bf16 ? x : Tensor{};
         } else if (plan.aliases_bf16) {
@@ -1082,7 +1082,7 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         } else {
             auto bf16_span = out.opaque_storage.subspan(a8_bytes, bf16_bytes);
             CUDA_CHECK(cudaMemcpyAsync(bf16_span.data, x.data, bf16_bytes, cudaMemcpyDeviceToDevice,
-                                       exec.stream()));
+                                       cuda_stream_of(exec)));
             out.bf16_view = Tensor(bf16_span, DType::BF16, {k, tokens});
         }
         return;
@@ -1096,7 +1096,7 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         }
         const auto a8_ws = mxfp8::bind_mxfp8_a8_packet_storage(out.opaque_storage, tokens, k);
         mxfp8::launch_mxfp8_a8_quantize_bf16(static_cast<const __nv_bfloat16*>(x.data), k, tokens,
-                                             a8_ws, exec.stream());
+                                             a8_ws, cuda_stream_of(exec));
         if (!plan.requires_bf16) {
             out.bf16_view = plan.aliases_bf16 ? x : Tensor{};
         } else if (plan.aliases_bf16) {
@@ -1104,7 +1104,7 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         } else {
             auto bf16_span = out.opaque_storage.subspan(a8_bytes, bf16_bytes);
             CUDA_CHECK(cudaMemcpyAsync(bf16_span.data, x.data, bf16_bytes, cudaMemcpyDeviceToDevice,
-                                       exec.stream()));
+                                       cuda_stream_of(exec)));
             out.bf16_view = Tensor(bf16_span, DType::BF16, {k, tokens});
         }
         return;
@@ -1118,7 +1118,7 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         }
         const auto a8_ws = fp8_block::bind_fp8_block_a8_packet_storage(out.opaque_storage, tokens, k);
         fp8_block::launch_fp8_block_a8_quantize(static_cast<const __nv_bfloat16*>(x.data), tokens, k,
-                                                a8_ws, exec.stream());
+                                                a8_ws, cuda_stream_of(exec));
         if (!plan.requires_bf16) {
             out.bf16_view = plan.aliases_bf16 ? x : Tensor{};
         } else if (plan.aliases_bf16) {
@@ -1126,7 +1126,7 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         } else {
             auto bf16_span = out.opaque_storage.subspan(a8_bytes, bf16_bytes);
             CUDA_CHECK(cudaMemcpyAsync(bf16_span.data, x.data, bf16_bytes, cudaMemcpyDeviceToDevice,
-                                       exec.stream()));
+                                       cuda_stream_of(exec)));
             out.bf16_view = Tensor(bf16_span, DType::BF16, {k, tokens});
         }
         return;
@@ -1141,7 +1141,7 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig&, const Tensor& x,
         throw std::invalid_argument("prepare_activation_packet: insufficient opaque_storage");
     }
     CUDA_CHECK(cudaMemcpyAsync(out.opaque_storage.data, x.data, bytes, cudaMemcpyDeviceToDevice,
-                               exec.stream()));
+                               cuda_stream_of(exec)));
     out.bf16_view = Tensor(out.opaque_storage.subspan(0, bytes), DType::BF16, {k, tokens});
 }
 
@@ -1594,7 +1594,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const common::Ker
             .m               = w.n,
             .n               = t,
             .k               = w.k,
-            .stream          = exec.stream(),
+            .stream          = cuda_stream_of(exec),
             .raster          = rast,
         };
         return nvfp4::dispatch_nvfp4_swiglu(desc.id, args, clamp_limit, out_pkt);
@@ -1630,7 +1630,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const common::Ker
             .n               = t,
             .k               = w.k,
             .sm_count        = cfg.hw.sm_count,
-            .stream          = exec.stream(),
+            .stream          = cuda_stream_of(exec),
             .raster          = rast,
         };
         return fp8_row::dispatch_fp8_row_swiglu(desc.id, args, clamp_limit, out_pkt);
@@ -1660,7 +1660,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const common::Ker
             .m               = w.n,
             .n               = t,
             .k               = w.k,
-            .stream          = exec.stream(),
+            .stream          = cuda_stream_of(exec),
             .split_partials  = nullptr,
             .sched           = sched,
         };
@@ -1689,7 +1689,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const common::Ker
             .m               = w.n,
             .n               = t,
             .k               = w.k,
-            .stream          = exec.stream(),
+            .stream          = cuda_stream_of(exec),
             .a8_ws           = a8_ws,
             .a8_prequantized = prequant,
             .split_partials  = nullptr,
@@ -1709,7 +1709,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const common::Ker
             .k              = w.k,
             .padded_k       = w.padded_shape[1],
             .tokens         = t,
-            .stream         = exec.stream(),
+            .stream         = cuda_stream_of(exec),
             .raster         = rast,
             .split_partials = nullptr,
             .sched          = sched,
@@ -1729,7 +1729,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const common::Ker
             .k              = w.k,
             .padded_k       = w.padded_shape[1],
             .tokens         = t,
-            .stream         = exec.stream(),
+            .stream         = cuda_stream_of(exec),
             .raster         = rast,
             .split_partials = nullptr,
             .sched          = sched,
@@ -1750,7 +1750,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const common::Ker
             .k              = w.k,
             .padded_k       = w.padded_shape[1],
             .tokens         = t,
-            .stream         = exec.stream(),
+            .stream         = cuda_stream_of(exec),
             .raster         = rast,
             .split_partials = nullptr,
             .sched          = sched,
@@ -1771,7 +1771,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const common::Ker
             .k              = w.k,
             .padded_k       = w.padded_shape[1],
             .tokens         = t,
-            .stream         = exec.stream(),
+            .stream         = cuda_stream_of(exec),
             .raster         = rast,
             .split_partials = nullptr,
             .sched          = sched,
@@ -1799,7 +1799,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const common::Ker
             .k              = w.k,
             .sched          = sched,
             .sm_count       = cfg.hw.sm_count,
-            .stream         = exec.stream(),
+            .stream         = cuda_stream_of(exec),
         };
         return bf16::dispatch_bf16_swiglu_small(desc.id, args, clamp_limit) ||
                bf16::dispatch_bf16_swiglu_tma_a(desc.id, args, clamp_limit) ||
@@ -1926,7 +1926,7 @@ void execute_linear_swiglu_to_packet_common(const TargetLinearConfig& cfg,
                 policy, workspace, exec);
             bf16::launch_bf16_swiglu_post(static_cast<const __nv_bfloat16*>(tmp.data),
                                           static_cast<__nv_bfloat16*>(dst.data), half_n, t,
-                                          clamp_limit, exec.stream());
+                                          clamp_limit, cuda_stream_of(exec));
         }
         return;
     }
@@ -1992,7 +1992,7 @@ void execute_linear_swiglu_to_packet_common(const TargetLinearConfig& cfg,
             workspace, exec);
         bf16::launch_bf16_swiglu_post(static_cast<const __nv_bfloat16*>(tmp.data),
                                       static_cast<__nv_bfloat16*>(mid.data), half_n, t, clamp_limit,
-                                      exec.stream());
+                                      cuda_stream_of(exec));
     }
     sm12x_prepare_activation_packet(cfg, mid, out_plan, out_packet, workspace, exec);
 }
@@ -2076,7 +2076,7 @@ void sm12x_linear_swiglu(const TargetLinearConfig& cfg, const Tensor& x, const W
     sm12x_linear(cfg, x, gate_up_w, tmp, policy, workspace, exec, ep);
     bf16::launch_bf16_swiglu_post(static_cast<const __nv_bfloat16*>(tmp.data),
                                   static_cast<__nv_bfloat16*>(out.data), half_n, t, clamp_limit,
-                                  exec.stream());
+                                  cuda_stream_of(exec));
 }
 
 void sm12x_linear_swiglu_packet(const TargetLinearConfig& cfg, const ActivationPacket& x,
@@ -2100,7 +2100,7 @@ void sm12x_linear_swiglu_packet(const TargetLinearConfig& cfg, const ActivationP
     sm12x_linear_packet(cfg, x, gate_up_w, tmp, policy, workspace, exec, ep);
     bf16::launch_bf16_swiglu_post(static_cast<const __nv_bfloat16*>(tmp.data),
                                   static_cast<__nv_bfloat16*>(out.data), half_n, t, clamp_limit,
-                                  exec.stream());
+                                  cuda_stream_of(exec));
 }
 
 std::size_t sm12x_linear_swiglu_to_packet_workspace_bytes(
@@ -2249,7 +2249,7 @@ void sm12x_linear_candidates(const TargetLinearConfig& cfg, const Tensor& x, con
     }
     bf16::launch_bf16_candidates_post(static_cast<const __nv_bfloat16*>(logits_tmp.data),
                                       static_cast<std::int64_t*>(out_keys.data), partials, w.n, t,
-                                      spec, exec.stream());
+                                      spec, cuda_stream_of(exec));
 }
 
 void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const ActivationPacket& x,
@@ -2274,7 +2274,7 @@ void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const Activat
     }
     bf16::launch_bf16_candidates_post(static_cast<const __nv_bfloat16*>(logits_tmp.data),
                                       static_cast<std::int64_t*>(out_keys.data), partials, w.n, t,
-                                      spec, exec.stream());
+                                      spec, cuda_stream_of(exec));
 }
 
 std::vector<common::tuning::PoolCandidateInfo>

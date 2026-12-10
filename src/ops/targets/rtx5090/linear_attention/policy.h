@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../hw_profile.h"
-#include "ops/shared/sm12x/linear_attention/policy.h"
+#include "shared/sm12x/linear_attention/policy.h"
 
 namespace ninfer::ops::target_linear_attention {
 

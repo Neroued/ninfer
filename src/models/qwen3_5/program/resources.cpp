@@ -1,0 +1,530 @@
+#include "qwen3_5/program/internal.h"
+
+#include "ninfer/artifact/reader.h"
+#include "ninfer/core/log.h"
+#include "ninfer/core/transfer.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace ninfer::models::qwen3_5 {
+
+Qwen35InstanceState::Qwen35InstanceState(const Qwen35ProgramConfig& cfg_in)
+    : config(cfg_in),
+      topo(model::build_topology(cfg_in.parallel)),
+      dev_ctx(cfg_in.device_id) {
+    if (config.artifact_path.empty()) {
+        throw std::invalid_argument("Qwen35Instance: artifact_path is empty");
+    }
+    artifact::Reader reader(config.artifact_path);
+    if (!is_qwen3_5_artifact(reader)) {
+        throw std::invalid_argument("Qwen35Instance: artifact is not Qwen3.5");
+    }
+    model_cfg = parse_config(reader);
+
+    // Normalize speculative config against artifact capabilities
+    if (config.speculative == model::SpeculativeKind::Mtp && !model_cfg.mtp.present) {
+        log::warn("qwen3_5", "MTP requested but absent in artifact; falling back to None");
+        config.speculative  = model::SpeculativeKind::None;
+        config.draft_tokens = 0;
+    }
+    if (config.speculative == model::SpeculativeKind::DFlash && !model_cfg.dflash.present) {
+        log::warn("qwen3_5", "DFlash requested but absent in artifact; falling back to None");
+        config.speculative  = model::SpeculativeKind::None;
+        config.draft_tokens = 0;
+    }
+    if (config.speculative == model::SpeculativeKind::Mtp && config.draft_tokens == 0U) {
+        config.draft_tokens = 3U;
+    }
+    if (config.speculative == model::SpeculativeKind::DFlash && config.draft_tokens == 0U) {
+        config.draft_tokens = 7U;
+    }
+    if (config.speculative == model::SpeculativeKind::None) { config.draft_tokens = 0U; }
+
+    const auto& rid          = topo.rank(config.rank);
+    const bool enable_mtp    = (config.speculative == model::SpeculativeKind::Mtp);
+    const bool enable_dflash = (config.speculative == model::SpeculativeKind::DFlash);
+    const bool offload_moe   = (model_cfg.text.is_moe && config.expert_cache_bytes > 0U &&
+                                rid.ep.size == 1U);
+
+    // 1. Initialize multi-rank collectives (if world_size > 1)
+    init_comm_groups();
+
+    // 2. Load weights via ParallelWeightLoader
+    Qwen35LoadOptions lopts{};
+    lopts.load_vision         = config.enable_vision && model_cfg.vision.has_value();
+    lopts.load_mtp            = enable_mtp;
+    lopts.load_dflash         = enable_dflash;
+    lopts.load_proposal       = (enable_mtp || enable_dflash) && config.use_indexed_proposal &&
+                                model_cfg.text.has_indexed_proposal;
+    lopts.offload_moe_experts = offload_moe;
+
+    auto upload_exec = dev_ctx.compute_view();
+    weights = load_weights(reader, model_cfg, topo, config.rank, config.device_id, upload_exec,
+                           lopts);
+    dev_ctx.synchronize(StreamDomain::Compute);
+
+    tok = std::make_shared<text::Tokenizer>(
+        text::TokenizerResources{weights.resources.tokenizer_json,
+                                 weights.resources.tokenizer_config_json});
+
+    // 3. Build L3 ContextSchema
+    ContextBuildOptions copts{};
+    copts.model_id        = config.model_id;
+    copts.kv_quant        = config.kv_quant;
+    copts.block_tokens    = 64U;
+    copts.gdn_state_dtype = config.gdn_state_dtype;
+    copts.enable_mtp      = enable_mtp;
+    copts.enable_dflash   = enable_dflash;
+    ctx_layout            = build_context_layout(model_cfg, topo, config.rank, copts);
+
+    // 4. Optional ExpertCache + deduplicated MoE backends
+    const std::int32_t max_w =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(config.draft_tokens + 1U));
+    const std::int32_t max_b =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(config.max_batch_size));
+    const std::int32_t max_tok =
+        std::max<std::int32_t>(static_cast<std::int32_t>(config.max_prefill_tokens),
+                               max_b * max_w);
+
+    if (model_cfg.text.is_moe) {
+        if (offload_moe) { init_expert_cache(); }
+        init_moe_backends(max_tok, offload_moe);
+    }
+
+    // 5. Build executors
+    text_exec = std::make_unique<Qwen35TextExecutor>(model_cfg, ctx_layout, weights, topo,
+                                                     config.rank, comm_bindings, max_tok, max_b);
+    if (enable_mtp && weights.mtp.loaded) {
+        mtp_exec = std::make_unique<Qwen35MtpExecutor>(
+            model_cfg, ctx_layout, weights, topo, config.rank, comm_bindings, max_tok, max_b);
+    }
+    if (enable_dflash && weights.dflash.loaded) {
+        dflash_exec = std::make_unique<Qwen35DFlashExecutor>(
+            model_cfg, ctx_layout, weights, topo, config.rank, comm_bindings, max_tok, max_b);
+    }
+    if (weights.vision.has_value() && model_cfg.vision.has_value()) {
+        vision_encoder = std::make_unique<qwen::vision::QwenVisionEncoder>(
+            *model_cfg.vision, std::move(*weights.vision));
+    }
+
+    common::CoupledVocabConfig vcfg{};
+    vcfg.vocab_size  = static_cast<std::int32_t>(model_cfg.text.vocab_size);
+    vcfg.shard_begin = weights.vocab_shard_begin;
+    vcfg.shard_rows  = weights.owns_lm_head ? weights.vocab_shard_rows
+                                            : static_cast<std::int32_t>(model_cfg.text.vocab_size);
+    const std::uint32_t rep_stage = std::max(1U, rid.tp.size * rid.pcp.size);
+    vcfg.vtp_rank                 = rid.vocab_tp.rank;
+    vcfg.vtp_size                 = rid.vocab_tp.size;
+    vcfg.vtp_replicas =
+        (rid.vocab_tp.size > rep_stage) ? (rid.vocab_tp.size / rep_stage) : 1U;
+    vcfg.hidden_size = static_cast<std::int32_t>(model_cfg.text.hidden_size);
+    vcfg.max_batch   = max_b;
+    vcfg.max_width   = max_w;
+    vcfg.lm_head_qtype =
+        weights.owns_lm_head ? weights.output_head.weight.qtype : QType::BF16;
+    vcfg.lm_head_layout =
+        weights.owns_lm_head ? weights.output_head.weight.layout : QuantLayout::Contiguous;
+    vcfg.policy    = weights.owns_lm_head ? weights.output_head.policy
+                                          : ops::ActivationPolicy::A16Only;
+    vcfg.vtp_group = comm_bindings.vtp_group;
+    vocab_exec     = std::make_unique<common::CoupledVocabExecutor>(vcfg);
+
+    // 6. Allocate Zone 2 (FixedAuxPool + WorkspaceArena + Graph I/O + ReplaySSM)
+    const std::uint32_t max_seqs =
+        std::max<std::uint32_t>(config.max_batch_size * 2U, 16U);
+    const std::uint32_t max_pages =
+        (config.max_context_tokens + ctx_layout.compiled.block_tokens - 1U) /
+            ctx_layout.compiled.block_tokens +
+        2U;
+
+    FixedAuxPoolSpec aux_spec{};
+    aux_spec.schema            = ctx_layout.compiled;
+    aux_spec.max_active_seqs   = max_seqs;
+    aux_spec.max_logical_pages = max_pages;
+    aux_spec.cp_size           = topo.rank(config.rank).kv_cp.size;
+    const auto aux_plan        = plan_fixed_aux_pool(aux_spec);
+    aux_dev                    = DeviceBuffer(config.device_id, std::max<std::size_t>(256, aux_plan.device_bytes));
+    aux_pool                   = FixedAuxPool(aux_plan, aux_dev.span());
+    initialize_fixed_aux_page_tables(aux_pool, upload_exec);
+
+    std::size_t ws_bytes = text_exec->workspace_bytes(max_tok, max_b);
+    if (mtp_exec) { ws_bytes = std::max(ws_bytes, mtp_exec->workspace_bytes(max_tok, max_b)); }
+    if (dflash_exec) {
+        ws_bytes = std::max(ws_bytes, dflash_exec->workspace_bytes(max_tok, max_b));
+    }
+    if (vision_encoder) { ws_bytes = std::max(ws_bytes, vision_encoder->workspace_bytes(4096)); }
+    ws_bytes = std::max(ws_bytes, common::CoupledVocabExecutor::workspace_bytes(vcfg));
+    ws_bytes = align_up(ws_bytes + (std::size_t{16} << 20), 256U);
+    ws_dev   = DeviceBuffer(config.device_id, ws_bytes);
+    ws_arena = WorkspaceArena(ws_dev.span());
+
+    if (max_w > 1 && ctx_layout.local_gdn_layers > 0U) {
+        ops::LinearReplayRecordSpec rspec{};
+        rspec.kind            = ops::LinearReplayKind::Gdn;
+        rspec.layers          = static_cast<std::int32_t>(ctx_layout.local_gdn_layers);
+        rspec.record_capacity = max_b;
+        rspec.width           = max_w;
+        rspec.conv_channels   = static_cast<std::int32_t>(ctx_layout.local_gdn_conv_ch);
+        rspec.geometry        = ops::LinearAttentionGeometry{
+            static_cast<std::int32_t>(model_cfg.text.linear_key_head_dim),
+            static_cast<std::int32_t>(model_cfg.text.linear_value_head_dim),
+            static_cast<std::int32_t>(ctx_layout.local_gdn_key_heads),
+            static_cast<std::int32_t>(ctx_layout.local_gdn_value_heads),
+        };
+        rspec.normalize_qk = true;
+        replay_layout      = ops::plan_linear_replay_records(rspec);
+        replay_backing     = DeviceBuffer(config.device_id, replay_layout.total_bytes);
+    }
+
+    last_tokens_dev = DeviceBuffer(config.device_id, max_seqs * sizeof(std::int32_t));
+    zero_device_bytes_kernel_async(last_tokens_dev.span(), upload_exec);
+
+    const std::size_t tc_bytes =
+        static_cast<std::size_t>(model_cfg.text.vocab_size) * max_seqs * sizeof(std::int32_t);
+    token_counts_dev = DeviceBuffer(config.device_id, tc_bytes);
+    zero_device_bytes_kernel_async(token_counts_dev.span(), upload_exec);
+    row_penalties_zeroed.assign(max_seqs, true);
+
+    meta_layout = StepMetaLayout::build(max_b, max_w,
+                                        static_cast<std::int32_t>(model_cfg.text.vocab_size));
+    fixed_meta_dev = DeviceBuffer(config.device_id, meta_layout.total_bytes);
+    slot_meta_pinned.reserve(kMaxFlightSlots);
+    for (std::uint32_t i = 0; i < kMaxFlightSlots; ++i) {
+        slot_meta_pinned.emplace_back(meta_layout.total_bytes);
+    }
+
+    const std::size_t gscratch_bytes = Qwen35StepExecutor::required_graph_scratch_bytes(
+        model_cfg, max_b, max_w, mtp_exec != nullptr, dflash_exec != nullptr);
+    graph_scratch_dev = DeviceBuffer(config.device_id, gscratch_bytes);
+
+    const std::size_t rmeta_bytes =
+        align_up(static_cast<std::size_t>(max_tok) * 6U * sizeof(std::int32_t) +
+                     static_cast<std::size_t>(max_seqs) * 32U + 4096U,
+                 256U);
+    ragged_meta_dev    = DeviceBuffer(config.device_id, rmeta_bytes);
+    slot_ragged_meta_pinned.reserve(kMaxFlightSlots);
+    for (std::uint32_t i = 0; i < kMaxFlightSlots; ++i) {
+        slot_ragged_meta_pinned.emplace_back(rmeta_bytes);
+    }
+
+    dev_ctx.synchronize(StreamDomain::Compute);
+
+    // 7. Zone 3 deterministic memory budget (honors DGX Spark shared_physical_memory!)
+    const auto mem_snap = device_memory_snapshot(config.device_id);
+    const auto& props   = dev_ctx.properties();
+    MemoryBudgetInputs mbi{};
+    // Since Zone 1 + Zone 2 are already resident, free_bytes is exact remaining VRAM!
+    mbi.total_usable_bytes     = mem_snap.available_bytes();
+    mbi.zone1_weight_bytes     = 0;
+    mbi.zone2_workspace_bytes  = 0;
+    mbi.zone2_fixed_aux_bytes  = 0;
+    // Keep generous WDDM/CUDA-graph headroom on discrete GPUs (>=20 GiB -> 1.5 GiB reserve)
+    // so resident weights never silently spill over PCIe into shared system RAM.
+    const std::size_t discrete_safety =
+        (props.total_global_mem >= (std::size_t{20} << 30)) ? (std::size_t{1536} << 20)
+                                                            : (std::size_t{512} << 20);
+    mbi.safety_margin_bytes    = props.shared_physical_memory ? (std::size_t{2} << 30)
+                                                              : discrete_safety;
+    mbi.shared_physical_memory = props.shared_physical_memory;
+    mbi.shared_os_cpu_reserve  = std::size_t{10} << 30; // Keep 10 GiB headroom on Spark!
+
+    // Compute optional explicit cap from kv_capacity_tokens
+    const std::size_t main_page_bytes =
+        ctx_layout.compiled.paged_tracks[ctx_layout.main_kv_track_id].record_bytes;
+    const std::size_t est_states = std::min<std::size_t>(static_cast<std::size_t>(max_b), 8U) + 2U;
+    const std::size_t state_slab_bytes =
+        align_up(ctx_layout.compiled.device_state_bytes * est_states, context::kChunkBytes);
+    if (config.kv_capacity_tokens > 0U) {
+        const std::size_t req_blocks =
+            (config.kv_capacity_tokens + ctx_layout.compiled.block_tokens - 1U) /
+            ctx_layout.compiled.block_tokens;
+        const std::size_t per_blk_total =
+            main_page_bytes +
+            (ctx_layout.mtp_kv_track_id != UINT32_MAX
+                 ? ctx_layout.compiled.paged_tracks[ctx_layout.mtp_kv_track_id].record_bytes
+                 : 0U) +
+            (ctx_layout.dflash_full_kv_track_id != UINT32_MAX
+                 ? ctx_layout.compiled.paged_tracks[ctx_layout.dflash_full_kv_track_id]
+                       .record_bytes
+                 : 0U);
+        const std::size_t needed =
+            align_up(req_blocks * per_blk_total + state_slab_bytes + (std::size_t{16} << 20),
+                     context::kChunkBytes);
+        mbi.max_zone3_device_bytes = needed;
+    } else if (config.max_zone3_device_bytes > 0U) {
+        mbi.max_zone3_device_bytes = config.max_zone3_device_bytes;
+    }
+    mem_budget = plan_three_zone_memory(mbi);
+    // Under multi-rank execution, agree on min(zone3_device_bytes) across all ranks so
+    // EngineCore (on Rank 0) never allocates offsets past a peer rank's arena!
+    if (topo.world_size() > 1U && config.endpoint_exchanger != nullptr) {
+        std::vector<std::byte> my_b(sizeof(std::uint64_t));
+        const std::uint64_t z3_u64 = static_cast<std::uint64_t>(mem_budget.zone3_device_bytes);
+        std::memcpy(my_b.data(), &z3_u64, sizeof(z3_u64));
+        constexpr model::GroupId kZone3SyncGroupId = 0xFFFFFFFEU;
+        auto all_b = config.endpoint_exchanger->exchange(
+            kZone3SyncGroupId, topo.world_size(), config.rank, my_b, 30000);
+        std::uint64_t min_z3 = z3_u64;
+        for (const auto& b : all_b) {
+            if (b.size() >= sizeof(std::uint64_t)) {
+                std::uint64_t v = 0;
+                std::memcpy(&v, b.data(), sizeof(v));
+                min_z3 = std::min(min_z3, v);
+            }
+        }
+        mem_budget.zone3_device_bytes = static_cast<std::size_t>(min_z3);
+    }
+    if (mem_budget.zone3_device_bytes < context::kChunkBytes * 4U) {
+        throw std::runtime_error("Qwen35Instance: insufficient GPU memory for Zone 3 KV arena");
+    }
+    zone3_device_arena = ArenaBacking(MemoryKind::Device, config.device_id,
+                                      mem_budget.zone3_device_bytes,
+                                      ArenaBackingKind::DirectMalloc);
+    zero_device_bytes_kernel_async(zone3_device_arena.span(), upload_exec);
+    dev_ctx.synchronize(StreamDomain::Compute);
+
+    // Compute effective KV capacity tokens for logging
+    const std::size_t per_blk_all =
+        main_page_bytes +
+        (ctx_layout.mtp_kv_track_id != UINT32_MAX
+             ? ctx_layout.compiled.paged_tracks[ctx_layout.mtp_kv_track_id].record_bytes
+             : 0U) +
+        (ctx_layout.dflash_full_kv_track_id != UINT32_MAX
+             ? ctx_layout.compiled.paged_tracks[ctx_layout.dflash_full_kv_track_id].record_bytes
+             : 0U);
+    const std::size_t usable_kv_bytes =
+        mem_budget.zone3_device_bytes > state_slab_bytes
+            ? (mem_budget.zone3_device_bytes - state_slab_bytes)
+            : 0U;
+    const std::size_t approx_blocks =
+        per_blk_all > 0U ? (usable_kv_bytes / per_blk_all) : 0U;
+    actual_kv_capacity_tokens =
+        static_cast<std::uint32_t>(approx_blocks * ctx_layout.compiled.block_tokens);
+
+    // 8. Wire Qwen35StepExecutor + GpuExecutionBackend
+    step_executor = std::make_unique<Qwen35StepExecutor>(
+        config, model_cfg, ctx_layout, weights, topo, config.rank, dev_ctx, comm_bindings,
+        *text_exec, mtp_exec.get(),
+        dflash_exec.get(), *vocab_exec, vision_encoder.get(), vision_store, graph_suite,
+        replay_layout, replay_backing, last_tokens_dev, token_counts_dev, row_penalties_zeroed,
+        meta_layout, slot_meta_pinned, fixed_meta_dev, graph_scratch_dev, ragged_meta_dev,
+        slot_ragged_meta_pinned, static_cast<std::int32_t>(max_seqs));
+
+    GpuExecutionBackendConfig gcfg{};
+    gcfg.max_flight_slots        = kMaxFlightSlots;
+    gcfg.output_staging_bytes    = align_up(static_cast<std::size_t>(max_b) *
+                                                static_cast<std::size_t>(max_w + 1) *
+                                                sizeof(std::int32_t) +
+                                                4096U,
+                                            256U);
+    gcfg.scatter_capacity_per_slot = std::max<std::size_t>(8192U, max_pages * 4U);
+    gcfg.state_image_bytes       = ctx_layout.compiled.device_state_bytes;
+    gcfg.local_replica_id        = rid.dp.rank;
+    gcfg.local_cp_rank           = rid.kv_cp.rank;
+    gcfg.execute_zero_source     = (topo.world_size() > 1U);
+
+    gpu_backend = std::make_unique<GpuExecutionBackend>(
+        dev_ctx, zone3_device_arena, nullptr, aux_pool, ws_arena, *step_executor, gcfg);
+
+    // 9. Populate EngineConfig for L4 EngineCore / ServingRuntime
+    build_runtime_descriptor(max_seqs);
+
+    log::info("qwen3_5",
+              "loaded " + config.artifact_path + " (rank=" + std::to_string(config.rank) + "/" +
+                  std::to_string(topo.world_size()) + ", weights=" +
+                  std::to_string(weights.device_weight_bytes() >> 20) + " MiB, ws=" +
+                  std::to_string(ws_bytes >> 20) + " MiB, zone3=" +
+                  std::to_string(mem_budget.zone3_device_bytes >> 20) + " MiB, kv_cap~=" +
+                  std::to_string(actual_kv_capacity_tokens) + " tok, spec=" +
+                  std::to_string(static_cast<int>(config.speculative)) + " K=" +
+                  std::to_string(config.draft_tokens) + ", graph=" +
+                  (config.enable_graph ? "on" : "off") + ")");
+}
+
+Qwen35InstanceState::~Qwen35InstanceState() {
+    comm_stop->store(true, std::memory_order_release);
+    gpu_backend.reset();
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (auto& g : comm_groups) {
+        if (g) { g->close(dl); }
+    }
+}
+
+void Qwen35InstanceState::init_comm_groups() {
+    const auto& rid = topo.rank(config.rank);
+    if (topo.world_size() <= 1U) { return; }
+    if (config.endpoint_exchanger == nullptr) {
+        throw std::invalid_argument("Qwen35Instance: world_size > 1 requires EndpointExchanger");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    std::unordered_map<model::GroupId, comm::CollectiveGroup*> by_id;
+
+    auto get_role_group = [&](std::string_view role) -> comm::CollectiveGroup* {
+        const auto gid_opt = topo.role_group(role, config.rank);
+        if (!gid_opt.has_value()) { return nullptr; }
+        const model::GroupId gid = *gid_opt;
+        if (auto it = by_id.find(gid); it != by_id.end()) { return it->second; }
+        const auto& desc = topo.group(gid);
+        if (desc.members.size() <= 1U) { return nullptr; }
+        const std::uint32_t lrank = desc.index(config.rank);
+
+        comm::CommGroupCreateParams params{};
+        params.description      = desc;
+        params.local_group_rank = lrank;
+        params.device_id        = config.device_id;
+        params.locality         = rid.locality;
+        params.policy           = config.comm_policy;
+        params.stop             = comm_stop;
+
+        auto plugin = comm::CommBackendRegistry::instance().select(params);
+        if (!plugin) {
+            throw std::runtime_error("Qwen35Instance: no comm plugin for role " +
+                                     std::string(role));
+        }
+        auto grp   = plugin->create_group(params);
+        auto ep    = grp->local_endpoint();
+        auto peers = config.endpoint_exchanger->exchange(
+            desc.id, static_cast<std::uint32_t>(desc.members.size()), lrank, ep, 30000);
+        grp->connect(peers, deadline);
+        const auto view = dev_ctx.view(desc.stream_domain);
+        grp->warmup(&view);
+        auto* raw = grp.get();
+        comm_groups.push_back(std::move(grp));
+        by_id.emplace(gid, raw);
+        return raw;
+    };
+
+    comm_bindings.tp_group      = get_role_group("tp");
+    comm_bindings.attn_tp_group = get_role_group("attn_tp");
+    comm_bindings.adp_group     = get_role_group("adp");
+    comm_bindings.pcp_group     = get_role_group("pcp");
+    comm_bindings.dcp_group     = get_role_group("dcp");
+    comm_bindings.kv_cp_group   = get_role_group("kv_cp");
+    comm_bindings.sp_group      = get_role_group("sp");
+    comm_bindings.ep_group      = get_role_group("ep");
+    comm_bindings.etp_group     = get_role_group("etp");
+    comm_bindings.vtp_group     = get_role_group("vocab_tp");
+
+    comm::CollectiveGroup* pp_prev_grp = nullptr;
+    comm::CollectiveGroup* pp_next_grp = nullptr;
+    if (rid.pp.rank > 0U) {
+        const std::string r = "pp_stage_" + std::to_string(rid.pp.rank - 1U) + "_to_" +
+                              std::to_string(rid.pp.rank);
+        pp_prev_grp = get_role_group(r);
+    }
+    if (rid.pp.rank + 1U < rid.pp.size) {
+        const std::string r = "pp_stage_" + std::to_string(rid.pp.rank) + "_to_" +
+                              std::to_string(rid.pp.rank + 1U);
+        pp_next_grp = get_role_group(r);
+    }
+    comm_bindings.pp_prev_group = pp_prev_grp;
+    comm_bindings.pp_next_group = pp_next_grp;
+
+    if (rid.pp.size > 1U) {
+        pipeline_exec_storage.emplace(dev_ctx.view(StreamDomain::Pipeline));
+        comm_bindings.pipeline_exec = &*pipeline_exec_storage;
+        const std::size_t slot_bytes =
+            align_up(static_cast<std::size_t>(model_cfg.text.hidden_size) *
+                         static_cast<std::size_t>(std::max(config.max_prefill_tokens,
+                                                           config.max_batch_size * 8U)) *
+                         2U,
+                     4096U);
+        if (pp_prev_grp != nullptr) {
+            pp_prev_link = std::make_unique<comm::PpStageLink>(
+                *pp_prev_grp, 0U, slot_bytes, comm::PpStageLink::kDefaultSlots, &dev_ctx);
+        }
+        if (pp_next_grp != nullptr) {
+            pp_next_link = std::make_unique<comm::PpStageLink>(
+                *pp_next_grp, 1U, slot_bytes, comm::PpStageLink::kDefaultSlots, &dev_ctx);
+        }
+        common::PipelineStageBindings pb{};
+        pb.pp_rank   = rid.pp.rank;
+        pb.pp_size   = rid.pp.size;
+        pb.prev_link = pp_prev_link.get();
+        pb.next_link = pp_next_link.get();
+        stage_rt     = std::make_unique<common::StageProgramRuntime>(
+            common::StageScheduleKind::PipelineDualFrontier, pb);
+        comm_bindings.stage_rt = stage_rt.get();
+    }
+}
+
+
+void Qwen35InstanceState::init_expert_cache() {
+    offload_sources.clear();
+    auto add_bank = [&](const std::string& prefix, const MoeFfnWeights& mw) {
+        if (!mw.host_experts.has_value()) { return; }
+        ExpertBankSource src{};
+        src.gate_up        = mw.host_experts->gate_up;
+        src.down           = mw.host_experts->down;
+        src.gate_up_upload =
+            weights.host_expert_loader.host_transfer_view(prefix + "moe/experts/gate_up");
+        src.down_upload =
+            weights.host_expert_loader.host_transfer_view(prefix + "moe/experts/down");
+        offload_sources.push_back(src);
+    };
+    for (const auto& lw : weights.layers) {
+        add_bank("text/layers/" + std::to_string(lw.global_layer_idx) + "/", lw.moe);
+    }
+    if (weights.mtp.loaded) { add_bank("mtp/layers/0/", weights.mtp.moe); }
+    ExpertCacheConfig ecfg{};
+    ecfg.capacity_bytes = config.expert_cache_bytes;
+    const auto reqs     = describe_expert_cache(offload_sources, ecfg);
+    expert_cache        = std::make_unique<ExpertCache>(offload_sources, reqs, dev_ctx,
+                                                        dev_ctx.transfer_view());
+}
+
+
+void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_moe) {
+    const auto& rid = topo.rank(config.rank);
+    std::vector<std::pair<std::array<int, 6>, comm::MoeBackend*>> cache;
+    auto get_or_make = [&](const MoeFfnWeights& mw) -> comm::MoeBackend* {
+        const std::array<int, 6> key{
+            static_cast<int>(mw.device_experts.gate_up.format),
+            static_cast<int>(mw.device_experts.gate_up.layout),
+            static_cast<int>(mw.device_experts.down.format),
+            static_cast<int>(mw.device_experts.down.layout),
+            static_cast<int>(mw.shared_gate_up.weight.qtype),
+            static_cast<int>(mw.shared_down.weight.qtype),
+        };
+        for (const auto& kv : cache) {
+            if (kv.first == key) { return kv.second; }
+        }
+        const auto mspec = make_qwen35_moe_topology_spec(
+            model_cfg, mw, rid, comm_bindings, max_tok, offload_moe, &dev_ctx,
+            expert_cache.get(), config.ep_wire_format);
+        std::shared_ptr<comm::MoeBackendPlugin> plugin;
+        if (!config.moe_backend_name.empty() && config.moe_backend_name != "auto") {
+            plugin = comm::MoeBackendRegistry::instance().find(config.moe_backend_name);
+        } else {
+            plugin = comm::MoeBackendRegistry::instance().select(mspec);
+        }
+        if (!plugin) {
+            throw std::runtime_error("Qwen35Backend: no matching MoeBackend plugin");
+        }
+        auto ptr = plugin->create(mspec);
+        ptr->prepare(mspec);
+        auto* raw = ptr.get();
+        moe_pool.push_back(std::move(ptr));
+        cache.push_back({key, raw});
+        return raw;
+    };
+
+    comm_bindings.layer_moe_backends.resize(weights.layers.size(), nullptr);
+    for (std::size_t i = 0; i < weights.layers.size(); ++i) {
+        comm_bindings.layer_moe_backends[i] = get_or_make(weights.layers[i].moe);
+    }
+    if (!comm_bindings.layer_moe_backends.empty()) {
+        comm_bindings.moe_backend = comm_bindings.layer_moe_backends[0];
+    }
+    if (weights.mtp.loaded) {
+        comm_bindings.mtp_moe_backend = get_or_make(weights.mtp.moe);
+    }
+}
+
+
+} // namespace ninfer::models::qwen3_5

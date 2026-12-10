@@ -1,12 +1,12 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/decode_graph.h"
-#include "ninfer/core/device.h"
+#include "decode_graph.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/kv_cache.h"
-#include "ops/common/testing/attention/reference.h"
-#include "ops/common/testing/prng.h"
+#include "common/testing/attention/reference.h"
+#include "common/testing/prng.h"
 
 #include <doctest.h>
 
@@ -198,7 +198,7 @@ void populate_history_via_kv_append(const DeviceContext& dev, const PagedKvTrack
         auto dpos = upload_i32(dev, {c_N}, c_pos);
         RaggedBatchView rb{dcu.tensor, dtbl.tensor, dpos.tensor, c_seqs, c_N, c_max_l};
         kv_cache_append(dk.tensor, dv.tensor, track, 0, rb, exec, aopts);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     }
 
     std::vector<double> tmp;
@@ -342,7 +342,7 @@ void run_causal_batched_case(const DeviceContext& dev, AttentionHeadGeometry g,
                            fused_append ? dv.tensor : empty_t, dpos.tensor,
                            masked ? dval.tensor : empty_t, dtbl.tensor, g, kv.track, 0, ws, dout,
                            exec, opts);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CHECK(out_canary.verify_guards());
 
     std::vector<std::uint16_t> got(q_el);
@@ -479,7 +479,7 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
             opts.lse_out = &tlse;
             causal_paged_attention(dq.tensor, Tensor{}, Tensor{}, dpos.tensor, Tensor{}, dtbl.tensor,
                                    g, kv_r.track, 0, ws, tout, exec, opts);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             std::vector<std::uint16_t> ho(hq.size());
             std::vector<float> hl(static_cast<std::size_t>(W) * g.query_heads);
             d2h_sync(ho.data(), tout.data, ho.size() * 2);
@@ -533,7 +533,7 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
             DeviceBuffer ref_ob(dev.device_id(), hqc.size() * 2);
             Tensor ref_ot(ref_ob.span(), DType::BF16, {gc.head_dim, gc.query_heads, Wc});
             { auto sc = wsa.scope(); causal_paged_attention(dqc.tensor, Tensor{}, Tensor{}, rb_q, gc, kv_ref.track, 0, wsa, ref_ot, exec, {}); }
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             std::vector<std::uint16_t> href(hqc.size());
             d2h_sync(href.data(), ref_ot.data, href.size() * 2);
 
@@ -549,7 +549,7 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
                 AttentionMathOptions ao{};
                 ao.lse_out = &lt;
                 { auto sc = wsa.scope(); causal_paged_attention(dqc.tensor, Tensor{}, Tensor{}, rb_q, gc, kv_r.track, 0, wsa, ot, exec, ao); }
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 std::vector<std::uint16_t> ho(hqc.size());
                 std::vector<float> hl(static_cast<std::size_t>(Wc) * gc.query_heads);
                 d2h_sync(ho.data(), ot.data, ho.size() * 2);
@@ -615,7 +615,7 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
         opts.hadamard_k = fmt.hadamard_k;
         opts.hadamard_v = fmt.hadamard_v;
         causal_paged_attention(dq.tensor, dk.tensor, dv.tensor, rb, g, kv.track, 0, ws, dout, exec, opts);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(out_canary.verify_guards());
 
         std::vector<std::uint16_t> got(hq.size());
@@ -706,7 +706,7 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
             opts.hadamard_v = fmt.hadamard_v;
             causal_paged_attention(dq.tensor, dk.tensor, dv.tensor, rb, g, kv.track, 0, ws, dout,
                                    exec, opts);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CHECK(out_canary.verify_guards());
 
             std::vector<std::uint16_t> got(hq.size());
@@ -784,7 +784,7 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
         WorkspaceArena ws(ws_buf.span());
 
         DecodeGraphDefinition def;
-        def.capture(exec.stream(), [&] {
+        def.capture(cuda_stream_of(exec), [&] {
             causal_paged_attention(dq.tensor, Tensor{}, Tensor{}, dpos.tensor, dval.tensor,
                                    dtbl.tensor, g, kv.track, 0, ws, dout, exec, {});
         });
@@ -812,8 +812,8 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
             }
             h2d_sync(dpos.tensor.data, hpos.data(), hpos.size() * sizeof(std::int32_t));
             h2d_sync(dval.tensor.data, v_steps[step].data(), B * sizeof(std::int32_t));
-            gexec.launch(exec.stream());
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            gexec.launch(cuda_stream_of(exec));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CHECK(out_canary.verify_guards());
 
             std::vector<std::uint16_t> got(q_el);
@@ -912,7 +912,7 @@ TEST_CASE("causal_paged_attention Paged Causal SWA, Ragged Mixed Batch, CP/LSE c
             opts.output_gate = &dg.tensor;
             causal_paged_attention(dq.tensor, dk.tensor, dv.tensor, rb, g256, kv.track, 0, ws, dout,
                                    exec, opts);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CHECK(out_c.verify_guards());
 
             std::vector<std::uint16_t> got(hq.size());

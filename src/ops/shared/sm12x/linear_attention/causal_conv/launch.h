@@ -1,8 +1,8 @@
 #pragma once
 
 #include "ninfer/ops/linear_attention/causal_conv.h"
-#include "ops/common/linear_attention/operands.h"
-#include "ops/shared/sm12x/linear_attention/policy.h"
+#include "common/linear_attention/operands.h"
+#include "shared/sm12x/linear_attention/policy.h"
 
 #include <cuda_runtime.h>
 #include <cstdint>

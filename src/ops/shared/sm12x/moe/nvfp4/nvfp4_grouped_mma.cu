@@ -1,15 +1,15 @@
-#include "ops/shared/sm12x/moe/nvfp4/launch.h"
+#include "shared/sm12x/moe/nvfp4/launch.h"
 
-#include "ninfer/core/device.h"
-#include "ops/common/quant/nvfp4.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/csf32.cuh"
-#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
-#include "ops/shared/sm12x/moe/core/activation.cuh"
-#include "ops/shared/sm12x/moe/core/epilogue.cuh"
-#include "ops/shared/sm12x/moe/core/expert_access.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "cuda_bridge.h"
+#include "common/quant/nvfp4.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/csf32.cuh"
+#include "shared/cuda/primitives/quant/nvfp4.cuh"
+#include "shared/sm12x/moe/core/activation.cuh"
+#include "shared/sm12x/moe/core/epilogue.cuh"
+#include "shared/sm12x/moe/core/expert_access.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
 #include <algorithm>
 #include <cstdint>

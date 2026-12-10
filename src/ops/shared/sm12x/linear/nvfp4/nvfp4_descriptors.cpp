@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
+#include "shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
 
 #include <array>
 

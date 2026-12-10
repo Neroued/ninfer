@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/model/contract.h"
 #include "ninfer/model/topology.h"
 
 #include <cstddef>
@@ -38,10 +39,10 @@ private:
 };
 
 // Per-rank TCP rendezvous client connecting to BootstrapCoordinator.
-class BootstrapClient {
+class BootstrapClient final : public model::EndpointExchanger {
 public:
     BootstrapClient();
-    ~BootstrapClient();
+    ~BootstrapClient() override;
 
     BootstrapClient(const BootstrapClient&)            = delete;
     BootstrapClient& operator=(const BootstrapClient&) = delete;
@@ -57,6 +58,13 @@ public:
                              std::uint32_t local_group_rank,
                              std::span<const std::byte> local_endpoint,
                              int timeout_ms = 30000);
+
+    [[nodiscard]] std::vector<std::vector<std::byte>>
+    exchange(std::uint32_t group_id, std::uint32_t group_size, std::uint32_t local_group_rank,
+             std::span<const std::byte> local_endpoint, int timeout_ms = 30000) override {
+        return exchange_group_endpoints(static_cast<model::GroupId>(group_id), group_size,
+                                        local_group_rank, local_endpoint, timeout_ms);
+    }
 
     // World-wide synchronization barrier.
     void barrier(std::uint64_t tag, int timeout_ms = 30000);

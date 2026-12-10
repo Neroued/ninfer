@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/common/linear/cost_model.h"
+#include "common/linear/cost_model.h"
 
 #include <array>
 #include <cstdint>

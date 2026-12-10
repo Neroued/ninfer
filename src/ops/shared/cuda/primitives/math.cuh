@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/common/numeric/math.h"
+#include "common/numeric/math.h"
 
 #include <cuda_runtime.h>
 

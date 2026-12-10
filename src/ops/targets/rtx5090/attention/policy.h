@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/common/attention/planner.h"
+#include "common/attention/planner.h"
 
 namespace ninfer::ops::target_attention {
 

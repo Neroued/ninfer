@@ -127,19 +127,19 @@ inline void run_decode_suite(const DeviceContext& dev, const bench::HardwareRoof
             ws.reset();
             causal_paged_attention(dq, empty_t, empty_t, dpos.tensor, empty_t, dtbl.tensor, g,
                                    kv.track, 0, ws, dout, exec, {});
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
-            CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
             ws.reset();
             causal_paged_attention(dq, empty_t, empty_t, dpos.tensor, empty_t, dtbl.tensor, g,
                                    kv.track, 0, ws, dout, exec, {});
-            CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+            CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
             CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
 
             for (std::int32_t L : {1024, 4096, 16384, 65536, 131072}) {
                 dpos.buf.copy_from_host(&L, sizeof(L));
                 auto ts = bench::measure_op(dev, false, cfg.cold_cache, cfg.warmup, cfg.repeat,
                                             flush_bytes, flush_buf,
-                                            [&]() { CUDA_CHECK(cudaGraphLaunch(gexec, exec.stream())); });
+                                            [&]() { CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec))); });
                 const double flops = 4.0 * g.query_heads * g.head_dim * static_cast<double>(L + 1);
                 const double min_bytes = static_cast<double>(L + 1) * g.kv_heads * kvb +
                                          static_cast<double>((L + 64) / 64) * 4.0 + q_el * 4.0;

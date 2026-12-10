@@ -1,5 +1,5 @@
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/ops/linear/linear.h"
@@ -7,7 +7,7 @@
 #include "ninfer/ops/linear_attention/gdn.h"
 #include "ninfer/ops/linear_attention/kda.h"
 #include "ninfer/ops/weight_preparer.h"
-#include "ops/shared/cuda/testing/linear_weight_factory.h"
+#include "shared/cuda/testing/linear_weight_factory.h"
 #include "../common/bench_harness.h"
 
 #include <cuda_runtime.h>
@@ -798,7 +798,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
         const WeightParent wp{weight_geometry(pc.qtype, wb.weight.layout, wshape), wspan.kind,
                               wspan.device_id, wspan.data, {}};
         preparer->prepare_device_weight(wp, wspan, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         const int max_m = 512;
         DeviceBuffer x(dev.device_id(), static_cast<std::size_t>(pc.K) * max_m * 2ULL);

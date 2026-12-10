@@ -1,4 +1,4 @@
-#include "models/common/coupled_vocab.h"
+#include "common/coupled_vocab.h"
 
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_candidates.h"

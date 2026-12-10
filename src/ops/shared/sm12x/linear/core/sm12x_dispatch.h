@@ -9,8 +9,8 @@
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
-#include "ops/common/linear/pool_diagnostics.h"
-#include "ops/shared/sm12x/linear/core/tier2_table.h"
+#include "common/linear/pool_diagnostics.h"
+#include "shared/sm12x/linear/core/tier2_table.h"
 
 #include <cstddef>
 #include <cstdint>

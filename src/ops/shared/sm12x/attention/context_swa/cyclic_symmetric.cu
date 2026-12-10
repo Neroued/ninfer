@@ -1,4 +1,5 @@
-#include "ops/shared/sm12x/attention/context_swa/context_query_mma.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/attention/context_swa/context_query_mma.cuh"
 
 namespace ninfer::ops::sm12x_attn {
 

@@ -1,11 +1,11 @@
-#include "ops/shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_a16_tma_prefetch.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_gemv_launch.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_mma_launch.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_pool.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_simt_launch.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_sliced_k_launch.cuh"
-#include "ops/shared/sm12x/linear/row_split/row_split_direct_simt.cuh"
+#include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
+#include "shared/sm12x/linear/q5/q5_a16_tma_prefetch.cuh"
+#include "shared/sm12x/linear/q5/q5_gemv_launch.cuh"
+#include "shared/sm12x/linear/q5/q5_mma_launch.cuh"
+#include "shared/sm12x/linear/q5/q5_pool.cuh"
+#include "shared/sm12x/linear/q5/q5_simt_launch.cuh"
+#include "shared/sm12x/linear/q5/q5_sliced_k_launch.cuh"
+#include "shared/sm12x/linear/row_split/row_split_direct_simt.cuh"
 
 namespace ninfer::ops::sm12x::q5 {
 

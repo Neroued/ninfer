@@ -1,8 +1,8 @@
 #pragma once
 
-#include "models/common/parallel_weights.h"
-#include "models/common/qwen/vision/config.h"
-#include "models/common/qwen/vision/preprocessor.h"
+#include "common/parallel_weights.h"
+#include "common/qwen/vision/config.h"
+#include "common/qwen/vision/preprocessor.h"
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"

@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #pragma once
 
 // High-throughput mbarrier A8 FP8 TMA MMA kernel for FP8_E4M3FN_BLOCK128X128_FP32.
@@ -8,16 +9,16 @@
 // - Lean scalar prologue (zero RuntimeTileSchedule struct bloat) preserving optimal ptxas scheduling,
 //   supporting all 4 raster orders (RowFast / TokenFast / GroupedRows / GroupedTokens) + Uniform & TailWave Split-K.
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
-#include "ops/shared/sm12x/linear/fp8_block/fp8_block_operands.cuh"
-#include "ops/shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "common/numeric/math.h"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "shared/sm12x/linear/fp8_block/fp8_block_operands.cuh"
+#include "shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>

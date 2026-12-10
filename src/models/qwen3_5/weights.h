@@ -1,9 +1,9 @@
 #pragma once
 
-#include "models/common/parallel_weights.h"
-#include "models/common/qwen/vision/encoder.h"
-#include "models/qwen3_5/config.h"
-#include "models/qwen3_5/sharding.h"
+#include "common/parallel_weights.h"
+#include "common/qwen/vision/encoder.h"
+#include "qwen3_5/config.h"
+#include "qwen3_5/sharding.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"

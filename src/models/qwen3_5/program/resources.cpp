@@ -99,8 +99,16 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         std::max<std::int32_t>(1, static_cast<std::int32_t>(config.draft_tokens + 1U));
     const std::int32_t max_b =
         std::max<std::int32_t>(1, static_cast<std::int32_t>(config.max_batch_size));
+    if (rid.adp.size > 64U) {
+        throw std::invalid_argument("Qwen35Instance: adp_size exceeds supported limit (64)");
+    }
     const std::int32_t adp_mult = std::max<std::int32_t>(1, static_cast<std::int32_t>(rid.adp.size));
     max_graph_batch             = max_b * adp_mult;
+    if (rid.adp.size > 1U && max_graph_batch > kMaxAdpStackBatch) {
+        throw std::invalid_argument(
+            "Qwen35Instance: max_batch_size * adp_size exceeds kMaxAdpStackBatch (" +
+            std::to_string(kMaxAdpStackBatch) + ")");
+    }
     max_ragged_graph_tokens =
         (config.enable_graph && !offload_moe && rid.adp.size == 1U)
             ? std::min<std::int32_t>(static_cast<std::int32_t>(config.max_prefill_tokens), 1024)
@@ -232,12 +240,17 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     zero_device_bytes_kernel_async(token_counts_dev.span(), upload_exec);
     row_penalties_zeroed.assign(max_seqs, true);
 
+    // P0-2: Under cross_rep (DP>1 && VTP>1), AllToAll(logits) delivers all G vocab shards of
+    // this replica's batch to this rank, so local grammar masks MUST cover the full vocabulary!
+    const bool need_full_vocab_mask =
+        !weights.owns_lm_head || (vcfg.vtp_replicas > 1U && vcfg.vtp_size > 1U);
+    const std::int32_t eff_shard_begin = need_full_vocab_mask ? 0 : weights.vocab_shard_begin;
     const std::int32_t eff_shard_rows =
-        weights.owns_lm_head ? weights.vocab_shard_rows
-                             : static_cast<std::int32_t>(model_cfg.text.vocab_size);
+        need_full_vocab_mask ? static_cast<std::int32_t>(model_cfg.text.vocab_size)
+                             : weights.vocab_shard_rows;
     meta_layout = StepMetaLayout::build(max_graph_batch, max_w,
                                         static_cast<std::int32_t>(model_cfg.text.vocab_size),
-                                        weights.vocab_shard_begin, eff_shard_rows);
+                                        eff_shard_begin, eff_shard_rows);
     fixed_meta_dev = DeviceBuffer(config.device_id, meta_layout.total_bytes);
     zero_device_bytes_kernel_async(fixed_meta_dev.span(), upload_exec);
 
@@ -295,15 +308,25 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     // Explicit driver reserve for startup graph pre-capture (shared heavy body + light heads + ragged buckets).
     std::size_t graph_driver_reserve_bytes = 0U;
     if (config.enable_graph) {
-        const auto fine_buckets = common::make_fine_graph_buckets(config.max_batch_size);
-        const auto rag_buckets  = common::make_ragged_token_buckets(
+        const auto dec_buckets = offload_moe
+                                     ? common::make_offload_graph_buckets(config.max_batch_size)
+                                     : common::make_fine_graph_buckets(config.max_batch_size);
+        const auto rag_buckets = common::make_ragged_token_buckets(
             static_cast<std::uint32_t>(std::max<std::int32_t>(0, max_ragged_graph_tokens)));
-        const std::size_t n_buckets = std::max<std::size_t>(1U, fine_buckets.size());
+        const std::size_t n_buckets        = std::max<std::size_t>(1U, dec_buckets.size());
         const std::size_t heavy_per_bucket = (enable_mtp || enable_dflash) ? 2U : 1U;
-        const std::size_t heavy_graphs     = n_buckets * heavy_per_bucket + rag_buckets.size();
-        // ~6 MiB per heavy trunk graph + ~2 MiB per bucket for lightweight head/proposal/decision graphs.
-        graph_driver_reserve_bytes =
-            heavy_graphs * (std::size_t{6} << 20) + n_buckets * (std::size_t{2} << 20);
+        if (offload_moe) {
+            const std::size_t seg_graphs =
+                n_buckets * heavy_per_bucket * std::max<std::size_t>(1U, weights.layers.size());
+            // ~512 KiB per per-layer offload pre-MoE graph + ~2 MiB per bucket for heads/decisions.
+            graph_driver_reserve_bytes =
+                seg_graphs * (std::size_t{512} << 10) + n_buckets * (std::size_t{2} << 20);
+        } else {
+            const std::size_t heavy_graphs = n_buckets * heavy_per_bucket + rag_buckets.size();
+            // ~6 MiB per heavy trunk graph + ~2 MiB per bucket for lightweight head/proposal/decision graphs.
+            graph_driver_reserve_bytes =
+                heavy_graphs * (std::size_t{6} << 20) + n_buckets * (std::size_t{2} << 20);
+        }
     }
 
     const auto& props = dev_ctx.properties();

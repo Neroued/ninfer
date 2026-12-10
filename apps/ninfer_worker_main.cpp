@@ -104,6 +104,7 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
 
         auto instance = ninfer::runtime::load_model_instance(opts);
         if (opts.enable_warmup) {
+            client.barrier(0x5741524DU, std::max(connect_timeout_ms, 120000));
             const auto wrep =
                 instance->warmup(ninfer::model::ModelWarmupOptions{.enabled = true});
             ninfer::log::info("ninfer-worker",
@@ -122,7 +123,7 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
                               instance->descriptor().architecture + " and entering control loop");
 
         const int rc = ninfer::distributed::run_rank_worker_loop(
-            shm_worker, instance->execution_backend(), g_stop);
+            shm_worker, instance->execution_backend(), g_stop, &instance->descriptor());
         instance.reset();
         client.close();
         return rc;
@@ -152,8 +153,18 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
             "node-proxy requires --artifact <path> (or explicit --echo-test for pure-CPU tests)");
     }
 
-    ninfer::engine::ShmControlConfig scfg{};
-    scfg.rank_count = static_cast<std::uint32_t>(global_ranks.size());
+    const std::uint32_t max_w = std::max<std::uint32_t>(1U, model_opts.draft_tokens + 1U);
+    const std::uint32_t eff_vtp_div =
+        (model_opts.parallel.dp_size <= 1U && model_opts.parallel.vocab_tp_size > 1U)
+            ? model_opts.parallel.vocab_tp_size
+            : 1U;
+    const ninfer::engine::ShmControlConfig scfg =
+        echo_test
+            ? ninfer::engine::ShmControlConfig{.rank_count = static_cast<std::uint32_t>(global_ranks.size())}
+            : ninfer::engine::recommended_shm_control_config(
+                  static_cast<std::uint32_t>(global_ranks.size()),
+                  std::max<std::uint32_t>(1U, model_opts.max_batch_size), max_w, 262144U,
+                  eff_vtp_div);
     ninfer::engine::ShmControlBus local_shm(scfg);
     ninfer::distributed::ProcessLauncher launcher;
 

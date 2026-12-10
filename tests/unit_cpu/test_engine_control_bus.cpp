@@ -408,7 +408,14 @@ TEST_CASE("ControlBus CollectiveEnvelope and StepOutcome binary codec round-trip
     out.tokens_ready                    = true;
     out.device_retired                  = false;
     out.completed_epochs.compute_epoch  = 42;
-    out.outputs.push_back(ninfer::model::SequenceStepOutput{99, 12, {77, 78}, 3, 2, false, {}, -0.5f, {}});
+    ninfer::model::SequenceStepOutput so{};
+    so.request_id       = 99;
+    so.seq_id           = 12;
+    so.generated_tokens = {77, 78};
+    so.proposed_drafts  = 3;
+    so.accepted_drafts  = 2;
+    so.token_logprobs.push_back(ninfer::model::TokenLogprob{77, -0.5f, {{77, -0.5f}, {78, -1.2f}}});
+    out.outputs.push_back(std::move(so));
     const auto owire = encode_step_outcome(out);
     const auto odec  = decode_step_outcome(owire);
     CHECK(odec.step_id == 42);
@@ -416,7 +423,9 @@ TEST_CASE("ControlBus CollectiveEnvelope and StepOutcome binary codec round-trip
     CHECK_FALSE(odec.device_retired);
     REQUIRE(odec.outputs.size() == 1);
     CHECK(odec.outputs[0].generated_tokens == ninfer::SmallVector<ninfer::TokenId, 8>{77, 78});
-    CHECK(odec.outputs[0].sampled_logprob.has_value());
+    REQUIRE(odec.outputs[0].token_logprobs.size() == 1);
+    CHECK(odec.outputs[0].token_logprobs[0].logprob == doctest::Approx(-0.5f));
+    REQUIRE(odec.outputs[0].token_logprobs[0].top_logprobs.size() == 2);
 
     // Truncated wire throws cleanly instead of UB.
     CHECK_THROWS_AS((void)decode_collective_envelope(std::span<const std::byte>(wire.data(), 10)),
@@ -573,15 +582,15 @@ TEST_CASE("ControlBus wire codec round-trips full ContextStepPatch, CP patches, 
     so.seq_id           = 12;
     so.generated_tokens = {42};
     so.target_top1_prob = 0.875f;
-    so.top_logprobs.push_back(std::pair<TokenId, float>{42, -0.1335f});
+    so.token_logprobs.push_back(TokenLogprob{42, -0.1335f, {{42, -0.1335f}}});
     out.outputs.push_back(std::move(so));
 
     const auto out_wire = encode_step_outcome(out);
     const auto out_dec  = decode_step_outcome(out_wire);
     REQUIRE(out_dec.outputs.size() == 1);
     CHECK(out_dec.outputs[0].target_top1_prob == doctest::Approx(0.875f));
-    REQUIRE(out_dec.outputs[0].top_logprobs.size() == 1);
-    CHECK(out_dec.outputs[0].top_logprobs[0].first == 42);
+    REQUIRE(out_dec.outputs[0].token_logprobs.size() == 1);
+    CHECK(out_dec.outputs[0].token_logprobs[0].token_id == 42);
 }
 
 TEST_CASE("ShmControlBus empty-ring wrap record never deadlocks") {
@@ -606,6 +615,54 @@ TEST_CASE("ShmControlBus empty-ring wrap record never deadlocks") {
         auto acks = bus.wait_acks(seq, 1, 500);
         REQUIRE(acks.size() == 1);
     }
+}
+
+TEST_CASE("ShmControlBus recommended_shm_control_config & grammar_mask_word_begin wire roundtrip") {
+    // DFlash2 K=7 (W=8), B=64, V=248320 => ~15.88 MiB full-vocab mask must fit cleanly.
+    const auto cfg_full = recommended_shm_control_config(2, 64, 8, 248320, 1);
+    CHECK(cfg_full.ring_capacity_bytes >= (std::size_t{32} << 20));
+    CHECK(cfg_full.max_broadcast_bytes >= (std::size_t{16} << 20));
+
+    // VTP=2 halves per-rank delta size cleanly.
+    const auto cfg_vtp2 = recommended_shm_control_config(2, 64, 8, 248320, 2);
+    CHECK(cfg_vtp2.ring_capacity_bytes >= (std::size_t{16} << 20));
+    CHECK(cfg_vtp2.ring_capacity_bytes <= cfg_full.ring_capacity_bytes);
+
+    // Pre-sharded grammar_mask_word_begin survives CollectiveEnvelope & DecisionBatch codecs.
+    ninfer::model::CollectiveEnvelope env;
+    env.step_id = 99;
+    ninfer::model::StepCommand cmd;
+    cmd.step_id = 99;
+    cmd.mode    = ninfer::model::StepMode::Decode;
+    ninfer::model::SequenceStepWork sw;
+    sw.request_id              = 1;
+    sw.seq_id                  = 1;
+    sw.has_grammar_mask        = true;
+    sw.grammar_mask_word_begin = 3876U;
+    sw.grammar_mask            = {0xDEADBEEFU, 0xCAFEBABEU};
+    cmd.work.push_back(std::move(sw));
+    env.replica_commands.push_back(std::move(cmd));
+
+    const auto dec_env = decode_collective_envelope(encode_collective_envelope(env));
+    REQUIRE(dec_env.replica_commands.size() == 1);
+    REQUIRE(dec_env.replica_commands[0].work.size() == 1);
+    CHECK(dec_env.replica_commands[0].work[0].grammar_mask_word_begin == 3876U);
+    CHECK(dec_env.replica_commands[0].work[0].grammar_mask ==
+          std::vector<std::uint32_t>{0xDEADBEEFU, 0xCAFEBABEU});
+
+    ninfer::model::DecisionBatch db;
+    db.step_id = 100;
+    ninfer::model::SequenceDecisionInput inp;
+    inp.request_id              = 1;
+    inp.seq_id                  = 1;
+    inp.mask_active             = true;
+    inp.grammar_mask_word_begin = 3876U;
+    inp.grammar_mask            = {0x12345678U};
+    db.inputs.push_back(std::move(inp));
+    const auto dec_db = decode_decision_batch(encode_decision_batch(db));
+    REQUIRE(dec_db.inputs.size() == 1);
+    CHECK(dec_db.inputs[0].grammar_mask_word_begin == 3876U);
+    CHECK(dec_db.inputs[0].grammar_mask == std::vector<std::uint32_t>{0x12345678U});
 }
 
 } // namespace

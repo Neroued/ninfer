@@ -111,8 +111,9 @@ struct SequenceStepWork {
     SamplingConfig sampling{};
     std::uint64_t lora_id           = 0;
     std::vector<TokenId> input_tokens;
-    std::vector<TokenId> draft_tokens;       // Populated in SpeculativeVerify stage
-    std::vector<std::uint32_t> grammar_mask; // Optional packed bitmask for K+1 positions
+    std::vector<TokenId> draft_tokens;          // Populated in SpeculativeVerify stage
+    std::uint32_t grammar_mask_word_begin = 0;  // 0 = full vocab; >0 = pre-sharded word offset
+    std::vector<std::uint32_t> grammar_mask;    // Optional packed bitmask for K+1 positions
     std::vector<MultimodalSliceRef> multimodal_slices;
     MRopeDelta mrope{};
     std::vector<TokenId> ple_token_ids; // Optional per-layer-embedding token ids
@@ -190,6 +191,7 @@ struct SequenceDecisionInput {
     bool mask_active           = false;
     bool dead_end              = false;
     std::vector<TokenId> approved_drafts;
+    std::uint32_t grammar_mask_word_begin = 0; // 0 = full vocab; >0 = pre-sharded word offset
     std::vector<std::uint32_t> grammar_mask;
 };
 
@@ -217,8 +219,6 @@ struct SequenceStepOutput {
     std::uint32_t accepted_drafts = 0;
     bool hit_eos                  = false;
     std::optional<float> target_top1_prob;
-    std::optional<float> sampled_logprob;
-    std::vector<std::pair<TokenId, float>> top_logprobs;
     // Per-generated-token exact tau=1.0 logprobs (1-to-1 with generated_tokens when return_logprobs=true).
     std::vector<TokenLogprob> token_logprobs{};
 };

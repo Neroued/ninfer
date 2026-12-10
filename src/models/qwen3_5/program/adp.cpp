@@ -78,6 +78,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     }
 
     bool any_pen = false, any_ms = false, any_lp = false;
+    std::int32_t max_top_lp_k = 0;
     std::size_t compact_words = 0;
     for (std::int32_t i = 0; i < B_all; ++i) {
         const auto& w       = cmd.work[static_cast<std::size_t>(i)];
@@ -103,10 +104,10 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
             h_emben[s * W + j] = 1;
         }
         if (!split_head_decision) {
-            h_scfg[s] = build_row_sampling(w, any_pen, any_ms, any_lp, exec);
+            h_scfg[s] = build_row_sampling(w, any_pen, any_ms, any_lp, max_top_lp_k, exec);
             if (!any_spec_grammar && w.has_grammar_mask && !w.grammar_mask.empty()) {
                 (void)pack_compact_grammar_mask_row(h_scfg[s], w.grammar_mask, 1 + k_bud, h_gmask,
-                                                    compact_words);
+                                                    compact_words, w.grammar_mask_word_begin);
                 any_ms = true;
             }
         }
@@ -132,6 +133,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
     out.any_pen             = any_pen;
     out.any_ms              = any_ms;
     out.any_lp              = any_lp;
+    out.max_top_lp_k        = max_top_lp_k;
     out.any_spec_grammar    = any_spec_grammar;
     out.split_head_decision = split_head_decision;
     out.use_graph           = use_graph;
@@ -621,7 +623,8 @@ void Qwen35StepExecutor::run_adp_spec_target(const model::StepCommand& cmd,
 }
 
 void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                               const ExecutionView& exec) {
+                                               const ExecutionView& exec,
+                                               bool capture_verify_head_only) {
     const auto& rid          = st.topo.rank(st.config.rank);
     const std::int32_t H     = b.H;
     const std::int32_t Bs    = b.B_slot;
@@ -783,6 +786,7 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
             run_verify_head();
         }
     }
+    if (capture_verify_head_only) { return; }
 
     pp_ctrl_broadcast_backward(lic_cnt_loc, exec);
 
@@ -803,71 +807,9 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
 
 StepSubmitStatus Qwen35StepExecutor::execute_adp_batched_step(const GpuStepContext& ctx,
                                                               bool is_spec) {
-    const auto& cmd  = ctx.command;
-    const auto& exec = ctx.compute_stream;
-    auto& ws         = ctx.workspace;
-    const auto& rid  = st.topo.rank(st.config.rank);
-    if (cmd.work.empty()) { return StepSubmitStatus::Completed; }
-
+    if (ctx.command.work.empty()) { return StepSubmitStatus::Completed; }
     const auto b = pack_adp_batched_step(ctx, is_spec);
-
-    if (!b.is_spec) {
-        run_adp_decode_body(cmd, b, ws, exec);
-        if (b.split_head_decision) {
-            pending_decisions[cmd.flight_slot] = PendingDecisionState{
-                .active    = true,
-                .step_id   = cmd.step_id,
-                .stage     = model::DecisionStage::HeadSampling,
-                .binding   = b,
-                .sync_info = EnvelopeSyncInfo{},
-            };
-            return StepSubmitStatus::AwaitingDecision;
-        }
-        run_adp_decode_head(b, ws, exec);
-        slot_had_output[cmd.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);
-        enqueue_batched_output_d2h(b, ctx.output_staging, exec);
-        return StepSubmitStatus::Completed;
-    }
-
-    run_adp_spec_proposal(cmd, b, ws, exec);
-
-    if (b.any_spec_grammar && is_token_authority() && b.B > 0 && b.W > 1) {
-        const std::size_t draft_bytes = static_cast<std::size_t>(b.W - 1) *
-                                        static_cast<std::size_t>(b.B) * sizeof(std::int32_t);
-        copy_bytes_async(st.slot_draft_readback_pinned[cmd.flight_slot].span().subspan(0, draft_bytes),
-                         g_drafts.const_memory_span().subspan(0, draft_bytes), exec);
-        st.proposal_ready_events[cmd.flight_slot].record(exec);
-    }
-
-    if (rid.pp.size > 1U && b.W > 1) {
-        const std::size_t lane_slot_off = static_cast<std::size_t>(b.adp_plan.adp_rank) *
-                                          static_cast<std::size_t>(b.B_slot);
-        const std::int32_t K = b.W - 1;
-        Tensor drafts_loc(
-            g_drafts.memory_span().subspan(
-                lane_slot_off * static_cast<std::size_t>(K) * 4U,
-                static_cast<std::size_t>(b.B_slot) * static_cast<std::size_t>(K) * 4U),
-            DType::I32, {K, b.B_slot});
-        pp_ctrl_broadcast_backward(drafts_loc, exec);
-    }
-
-    run_adp_spec_target(cmd, b, ws, exec);
-
-    if (b.any_spec_grammar) {
-        pending_decisions[cmd.flight_slot] = PendingDecisionState{
-            .active    = true,
-            .step_id   = cmd.step_id,
-            .stage     = model::DecisionStage::DraftProposal,
-            .binding   = b,
-            .sync_info = EnvelopeSyncInfo{},
-        };
-        return StepSubmitStatus::AwaitingDecision;
-    }
-
-    run_adp_spec_decision(b, ws, exec);
-    slot_had_output[cmd.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);
-    enqueue_batched_output_d2h(b, ctx.output_staging, exec);
-    return StepSubmitStatus::Completed;
+    return run_batched_step_pipeline(ctx, EnvelopeSyncInfo{}, b);
 }
 
 } // namespace ninfer::models::qwen3_5

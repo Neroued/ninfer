@@ -547,4 +547,37 @@ TEST_CASE("protocol: OpenAI Chat and Completions logprobs JSON & SSE serializati
     CHECK(sdoc.root().find("choices").at(0).find("logprobs").find("content").at(0).find("token").try_string().value() == "Hi");
 }
 
+TEST_CASE("protocol: sanitize_utf8_lossy emits canonical U+FFFD (EF BF BD) for split/invalid bytes") {
+    // Valid ASCII + CJK + 4-byte emoji pass through untouched.
+    const std::string valid_utf8 = "Hello \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80";
+    CHECK(sanitize_utf8_lossy(valid_utf8) == valid_utf8);
+
+    // Truncated CJK token (first 2 bytes of 3-byte UTF-8 U+4E2D) -> 2 valid U+FFFD sequences (EF BF BD).
+    const std::string partial_cjk("\xE4\xB8", 2);
+    const std::string sanitized = sanitize_utf8_lossy(partial_cjk);
+    CHECK(sanitized == std::string("\xEF\xBF\xBD\xEF\xBF\xBD", 6));
+
+    // Overlong 3-byte (E0 80 80) and UTF-16 surrogate (ED A0 80) must be replaced.
+    const std::string overlong("\xE0\x80\x80", 3);
+    CHECK(sanitize_utf8_lossy(overlong) == std::string("\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD", 9));
+    const std::string surrogate("\xED\xA0\x80", 3);
+    CHECK(sanitize_utf8_lossy(surrogate) == std::string("\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD", 9));
+
+    // Must round-trip through JSON codec cleanly when attached to logprobs.
+    TokenLogprobEntry e;
+    e.token   = sanitized;
+    e.logprob = -0.5f;
+    e.bytes   = {0xE4U, 0xB8U};
+    CanonicalCompletion comp;
+    comp.response_id   = "cmpl-utf8";
+    comp.model         = "qwen35";
+    comp.created_ts    = 1700000000;
+    comp.content       = "ok";
+    comp.finish_reason = "stop";
+    comp.logprobs      = {e};
+    const auto doc     = ninfer::json::Doc::parse(encode_openai_chat_response(comp));
+    CHECK(doc.root().find("choices").at(0).find("logprobs").find("content").at(0).find("token").try_string().value() ==
+          sanitized);
+}
+
 } // namespace

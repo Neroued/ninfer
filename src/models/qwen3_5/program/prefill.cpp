@@ -27,20 +27,27 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
         return 1;
     };
 
-    // ADP sequence-owner partitioning: each ADP lane executes attention/GDN ONLY on owned seq_ids!
-    const bool use_adp = (rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr);
-    std::vector<std::size_t> active_indices;
+    // P1-1: Reuse pre-allocated host scratch vectors (0 heap allocations per steady-state step).
+    auto& rs                       = ragged_scratch;
+    const bool use_adp             = (rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr);
+    auto& active_indices           = rs.active_indices;
+    active_indices.clear();
     std::int32_t adp_n_slot        = 0;
     std::int32_t adp_samp_slot     = 0;
     std::int32_t adp_max_mtp_pairs = 0;
-    std::vector<std::int32_t> adp_per_lane_n;
-    std::vector<std::size_t> global_samp_work_idx;
-    std::vector<std::int32_t> global_samp_owner;
-    std::vector<std::int32_t> global_samp_local_ord;
+    auto& adp_per_lane_n           = rs.adp_per_lane_n;
+    auto& global_samp_work_idx     = rs.global_samp_work_idx;
+    auto& global_samp_owner        = rs.global_samp_owner;
+    auto& global_samp_local_ord    = rs.global_samp_local_ord;
+    global_samp_work_idx.clear();
+    global_samp_owner.clear();
+    global_samp_local_ord.clear();
     if (use_adp) {
         adp_per_lane_n.assign(rid.adp.size, 0);
-        std::vector<std::int32_t> per_lane_s(rid.adp.size, 0);
-        std::vector<std::int32_t> per_lane_mtp(rid.adp.size, 0);
+        auto& per_lane_s   = rs.per_lane_s;
+        auto& per_lane_mtp = rs.per_lane_mtp;
+        per_lane_s.assign(rid.adp.size, 0);
+        per_lane_mtp.assign(rid.adp.size, 0);
         for (std::size_t idx = 0; idx < cmd.work.size(); ++idx) {
             const auto& w          = cmd.work[idx];
             const std::uint32_t ow = static_cast<std::uint32_t>(w.seq_id % rid.adp.size);
@@ -66,19 +73,30 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     }
     const std::int32_t S = static_cast<std::int32_t>(active_indices.size());
 
-    std::vector<std::int32_t> h_tokens;
-    std::vector<std::int32_t> h_pos_1d;
-    std::vector<std::int32_t> h_cu(static_cast<std::size_t>(S + 1), 0);
-    std::vector<std::int32_t> h_rows(static_cast<std::size_t>(S), 0);
-    std::vector<std::int64_t> h_src_st(static_cast<std::size_t>(S),
-                                       static_cast<std::int64_t>(context::kInvalidByteOffset));
-    std::vector<std::int64_t> h_dst_st(static_cast<std::size_t>(S),
-                                       static_cast<std::int64_t>(context::kInvalidByteOffset));
-    std::vector<std::int32_t> h_sample_cols;
-    std::vector<std::int32_t> h_sample_rows;
-    std::vector<std::int32_t> h_sample_pos;
-    std::vector<std::int32_t> h_sample_live;
-    std::vector<std::size_t> h_sample_work_idx;
+    auto& h_tokens          = rs.h_tokens;
+    auto& h_pos_1d          = rs.h_pos_1d;
+    auto& h_cu              = rs.h_cu;
+    auto& h_rows            = rs.h_rows;
+    auto& h_src_st          = rs.h_src_st;
+    auto& h_dst_st          = rs.h_dst_st;
+    auto& h_sample_cols     = rs.h_sample_cols;
+    auto& h_sample_rows     = rs.h_sample_rows;
+    auto& h_sample_pos      = rs.h_sample_pos;
+    auto& h_sample_live     = rs.h_sample_live;
+    auto& h_sample_work_idx = rs.h_sample_work_idx;
+    h_tokens.clear();
+    h_pos_1d.clear();
+    h_cu.assign(static_cast<std::size_t>(S + 1), 0);
+    h_rows.assign(static_cast<std::size_t>(S), 0);
+    h_src_st.assign(static_cast<std::size_t>(S),
+                    static_cast<std::int64_t>(context::kInvalidByteOffset));
+    h_dst_st.assign(static_cast<std::size_t>(S),
+                    static_cast<std::int64_t>(context::kInvalidByteOffset));
+    h_sample_cols.clear();
+    h_sample_rows.clear();
+    h_sample_pos.clear();
+    h_sample_live.clear();
+    h_sample_work_idx.clear();
 
     bool any_mrope = false;
     for (const auto& w : cmd.work) {
@@ -148,9 +166,12 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     const std::int32_t S_graph  = st.ragged_graph_layout.max_seqs;
 
     // Precompute all host metadata arrays (MTP + sampling) so EVERYTHING uploads in ONE async H2D.
-    std::vector<std::int32_t> h_skip_first(static_cast<std::size_t>(S), 1);
-    std::vector<std::int32_t> h_prev_active(static_cast<std::size_t>(S), 0);
-    std::vector<std::int32_t> h_pair_cu(static_cast<std::size_t>(S + 1), 0);
+    auto& h_skip_first  = rs.h_skip_first;
+    auto& h_prev_active = rs.h_prev_active;
+    auto& h_pair_cu     = rs.h_pair_cu;
+    h_skip_first.assign(static_cast<std::size_t>(S), 1);
+    h_prev_active.assign(static_cast<std::size_t>(S), 0);
+    h_pair_cu.assign(static_cast<std::size_t>(S + 1), 0);
     std::int32_t n_pairs         = 0;
     std::int32_t pair_max_seqlen = 0;
     const bool has_mtp_local =
@@ -175,7 +196,8 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             }
         }
     }
-    std::vector<std::int32_t> h_mtp_ones;
+    auto& h_mtp_ones = rs.h_mtp_ones;
+    h_mtp_ones.clear();
     if (n_pairs > 0) { h_mtp_ones.assign(static_cast<std::size_t>(n_pairs), 1); }
 
     const std::int32_t B_samp_glob = static_cast<std::int32_t>(global_samp_work_idx.size());
@@ -183,11 +205,19 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     const std::int32_t B_samp_eff =
         (si.coupled && vtp_replicas > 1U) ? std::max(B_samp, si.max_samp) : B_samp;
 
-    std::vector<std::int32_t> g_rows, g_pos, g_live;
+    auto& g_rows              = rs.g_rows;
+    auto& g_pos               = rs.g_pos;
+    auto& g_live              = rs.g_live;
+    auto& adp_gather_src_cols = rs.adp_gather_src_cols;
+    g_rows.clear();
+    g_pos.clear();
+    g_live.clear();
+    adp_gather_src_cols.clear();
     if (st.weights.owns_lm_head && use_adp && B_samp_glob > 0 && adp_samp_slot > 0) {
         g_rows.assign(static_cast<std::size_t>(B_samp_glob), 0);
         g_pos.assign(static_cast<std::size_t>(B_samp_glob), 0);
         g_live.assign(static_cast<std::size_t>(B_samp_glob), 1);
+        adp_gather_src_cols.resize(static_cast<std::size_t>(B_samp_glob));
         for (std::int32_t bi = 0; bi < B_samp_glob; ++bi) {
             const auto& w = cmd.work[global_samp_work_idx[static_cast<std::size_t>(bi)]];
             const bool is_dec_row = (w.kind != model::SequenceWorkKind::Prefill);
@@ -197,8 +227,15 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             g_rows[static_cast<std::size_t>(bi)] = static_cast<std::int32_t>(w.table_row);
             g_pos[static_cast<std::size_t>(bi)] =
                 static_cast<std::int32_t>(w.token_offset) + n - 1 + pd;
+            adp_gather_src_cols[static_cast<std::size_t>(bi)] =
+                global_samp_owner[static_cast<std::size_t>(bi)] * adp_samp_slot +
+                global_samp_local_ord[static_cast<std::size_t>(bi)];
+        }
+        if (B_samp > 0 && B_samp < adp_samp_slot) {
+            h_sample_cols.resize(static_cast<std::size_t>(adp_samp_slot), -1);
         }
     } else if (st.weights.owns_lm_head && !use_adp && B_samp_eff > B_samp) {
+        h_sample_cols.resize(static_cast<std::size_t>(B_samp_eff), -1);
         h_sample_rows.resize(static_cast<std::size_t>(B_samp_eff), 0);
         h_sample_pos.resize(static_cast<std::size_t>(B_samp_eff), 0);
         h_sample_live.resize(static_cast<std::size_t>(B_samp_eff), 0);
@@ -256,7 +293,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     std::size_t tok_off = 0U, p1d_off = 0U, p3d_off = 0U, cu_off = 0U, row_off = 0U;
     std::size_t sst_off = 0U, dst_off = 0U, vcol_off = 0U;
     std::size_t mtp_act_off = 0U, mtp_skip_off = 0U, mtp_pcu_off = 0U, mtp_ones_off = 0U;
-    std::size_t srows_off = 0U, spos_off = 0U, slive_off = 0U;
+    std::size_t srows_off = 0U, spos_off = 0U, slive_off = 0U, scols_off = 0U, sgcols_off = 0U;
 
     if (!adp_zero_local) {
         tok_off = pack(h_tokens.data(), h_tokens.size() * sizeof(std::int32_t));
@@ -288,15 +325,23 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
         }
     }
     if (st.weights.owns_lm_head && use_adp && B_samp_glob > 0 && adp_samp_slot > 0) {
-        srows_off = pack(g_rows.data(), g_rows.size() * sizeof(std::int32_t));
-        spos_off  = pack(g_pos.data(), g_pos.size() * sizeof(std::int32_t));
-        slive_off = pack(g_live.data(), g_live.size() * sizeof(std::int32_t));
+        srows_off  = pack(g_rows.data(), g_rows.size() * sizeof(std::int32_t));
+        spos_off   = pack(g_pos.data(), g_pos.size() * sizeof(std::int32_t));
+        slive_off  = pack(g_live.data(), g_live.size() * sizeof(std::int32_t));
+        sgcols_off = pack(adp_gather_src_cols.data(),
+                          adp_gather_src_cols.size() * sizeof(std::int32_t));
+        if (B_samp > 0) {
+            scols_off = pack(h_sample_cols.data(),
+                             static_cast<std::size_t>(adp_samp_slot) * sizeof(std::int32_t));
+        }
     } else if (st.weights.owns_lm_head && !use_adp && B_samp_eff > 0) {
         srows_off = pack(h_sample_rows.data(),
                          static_cast<std::size_t>(B_samp_eff) * sizeof(std::int32_t));
         spos_off  = pack(h_sample_pos.data(),
                          static_cast<std::size_t>(B_samp_eff) * sizeof(std::int32_t));
         slive_off = pack(h_sample_live.data(),
+                         static_cast<std::size_t>(B_samp_eff) * sizeof(std::int32_t));
+        scols_off = pack(h_sample_cols.data(),
                          static_cast<std::size_t>(B_samp_eff) * sizeof(std::int32_t));
     }
     if (cur > 0U) {
@@ -506,7 +551,8 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
         }
 
         if (!st.weights.owns_lm_head) {
-            slot_had_output[cmd.flight_slot] = false;
+            slot_had_output[cmd.flight_slot]    = false;
+            slot_output_layout[cmd.flight_slot] = OutputStagingLayout{};
             return StepSubmitStatus::Completed;
         }
 
@@ -575,7 +621,8 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     }
 
     if (!st.weights.owns_lm_head) {
-        slot_had_output[cmd.flight_slot] = false;
+        slot_had_output[cmd.flight_slot]    = false;
+        slot_output_layout[cmd.flight_slot] = OutputStagingLayout{};
         return StepSubmitStatus::Completed;
     }
 
@@ -614,8 +661,16 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             const std::int32_t nr = adp_per_lane_n[r];
             if (nr <= 0) { continue; }
             auto lsc = ws.scope();
-            std::vector<std::int32_t> l_cu(1, 0), l_rows, l_pos;
-            std::vector<std::int64_t> l_sst, l_dst;
+            auto& l_cu   = rs.l_cu;
+            auto& l_rows = rs.l_rows;
+            auto& l_pos  = rs.l_pos;
+            auto& l_sst  = rs.l_sst;
+            auto& l_dst  = rs.l_dst;
+            l_cu.assign(1U, 0);
+            l_rows.clear();
+            l_pos.clear();
+            l_sst.clear();
+            l_dst.clear();
             std::int32_t l_max_len = 0;
             for (const auto& w : cmd.work) {
                 if (static_cast<std::uint32_t>(w.seq_id % rid.adp.size) != r) { continue; }
@@ -693,15 +748,16 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
         auto* scfgs = reinterpret_cast<ops::SamplingConfig*>(pin + st.meta_layout.sampling_cfgs_off);
         auto* gmask = reinterpret_cast<std::uint32_t*>(pin + st.meta_layout.grammar_masks_off);
         bool any_pen = false, any_ms = false, any_lp = false;
+        std::int32_t max_top_lp_k = 0;
         std::size_t compact_words = 0;
 
         for (std::int32_t bi = 0; bi < B_eff; ++bi) {
             if (bi < B_out) {
                 const auto& w = cmd.work[samp_work_indices[static_cast<std::size_t>(bi)]];
-                scfgs[bi]     = build_row_sampling(w, any_pen, any_ms, any_lp, exec);
+                scfgs[bi]     = build_row_sampling(w, any_pen, any_ms, any_lp, max_top_lp_k, exec);
                 if (w.has_grammar_mask && !w.grammar_mask.empty()) {
                     (void)pack_compact_grammar_mask_row(scfgs[bi], w.grammar_mask, 1, gmask,
-                                                        compact_words);
+                                                        compact_words, w.grammar_mask_word_begin);
                     any_ms = true;
                 }
             } else {
@@ -731,7 +787,8 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             static_cast<const std::byte*>(st.fixed_meta_dev.data()) +
             st.meta_layout.sampling_cfgs_off);
         Tensor sout_t = ws.alloc_tensor(DType::I32, {B_eff});
-        const auto lp = make_batched_logprob_outputs(B_eff, 1, any_lp);
+        const std::int32_t eff_top_lp_k = any_lp ? max_top_lp_k : 0;
+        const auto lp = make_batched_logprob_outputs(B_eff, 1, any_lp, eff_top_lp_k);
         st.vocab_exec->sample_step(samp_h, st.weights.output_head.weight,
                                    (any_ms || any_lp) ? sc_dev : nullptr, spos_t, slive_t,
                                    Tensor{}, Tensor{}, !(any_ms || any_lp),
@@ -747,8 +804,8 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
             ops::commit_row_tokens(sout_t, Tensor{}, srows_t, slive_t, ltok_t, tcnt_t, Tensor{},
                                    Tensor{}, exec);
 
-            const auto sl = OutputStagingLayout::compute(B_out, 1, false, any_lp,
-                                                         any_lp ? kMaxTopLogprobs : 0);
+            const auto sl = OutputStagingLayout::compute(B_out, 1, false, any_lp, eff_top_lp_k);
+            slot_output_layout[cmd.flight_slot] = sl;
             copy_bytes_async(ctx.output_staging.subspan(sl.tok_off, sl.tok_bytes),
                              sout_t.const_memory_span().subspan(0, sl.tok_bytes), exec);
             if (sl.has_logprobs) {
@@ -768,34 +825,32 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     };
 
     // Sample tokens for rows with w.sample == true (Prefill final chunks + MixedPacked Decode rows)
-    const std::size_t col_bytes = static_cast<std::size_t>(H) * 2U;
+    // P1-2: Single batched GPU gather_batch_rows replaces O(B) host copy_bytes_async loops!
     if (use_adp) {
         slot_had_output[cmd.flight_slot] = (B_samp_glob > 0);
+        if (B_samp_glob <= 0) { slot_output_layout[cmd.flight_slot] = OutputStagingLayout{}; }
         if (B_samp_glob > 0 && adp_samp_slot > 0) {
             auto ssc        = ws.scope();
             Tensor samp_loc = ws.alloc_tensor(DType::BF16, {H, adp_samp_slot});
-            zero_device_bytes_kernel_async(samp_loc.memory_span(), exec);
-            for (std::size_t bi = 0; bi < h_sample_cols.size(); ++bi) {
-                copy_bytes_async(
-                    samp_loc.memory_span().subspan(bi * col_bytes, col_bytes),
-                    norm_h.const_memory_span().subspan(
-                        static_cast<std::size_t>(h_sample_cols[bi]) * col_bytes, col_bytes),
-                    exec);
+            if (B_samp > 0 && !adp_zero_local) {
+                Tensor norm_3d(norm_h.memory_span(), DType::BF16, {H, 1, N});
+                Tensor sloc_3d(samp_loc.memory_span(), DType::BF16, {H, 1, adp_samp_slot});
+                Tensor scols_t = rdev(scols_off, DType::I32, {adp_samp_slot});
+                ops::gather_batch_rows(norm_3d, scols_t, sloc_3d, exec);
+            } else {
+                zero_device_bytes_kernel_async(samp_loc.memory_span(), exec);
             }
-            Tensor samp_all = ws.alloc_tensor(
-                DType::BF16, {H, adp_samp_slot * static_cast<std::int32_t>(rid.adp.size)});
+            const std::int32_t total_adp_slots =
+                adp_samp_slot * static_cast<std::int32_t>(rid.adp.size);
+            Tensor samp_all = ws.alloc_tensor(DType::BF16, {H, total_adp_slots});
             group_all_gather(st.comm_bindings.adp_group, samp_loc, samp_all, exec);
 
-            Tensor samp_h = ws.alloc_tensor(DType::BF16, {H, B_samp_glob});
-            for (std::int32_t bi = 0; bi < B_samp_glob; ++bi) {
-                const std::size_t src_col =
-                    static_cast<std::size_t>(global_samp_owner[static_cast<std::size_t>(bi)]) *
-                        static_cast<std::size_t>(adp_samp_slot) +
-                    static_cast<std::size_t>(global_samp_local_ord[static_cast<std::size_t>(bi)]);
-                copy_bytes_async(
-                    samp_h.memory_span().subspan(static_cast<std::size_t>(bi) * col_bytes, col_bytes),
-                    samp_all.const_memory_span().subspan(src_col * col_bytes, col_bytes), exec);
-            }
+            Tensor samp_h   = ws.alloc_tensor(DType::BF16, {H, B_samp_glob});
+            Tensor sall_3d(samp_all.memory_span(), DType::BF16, {H, 1, total_adp_slots});
+            Tensor sh_3d(samp_h.memory_span(), DType::BF16, {H, 1, B_samp_glob});
+            Tensor sgcols_t = rdev(sgcols_off, DType::I32, {B_samp_glob});
+            ops::gather_batch_rows(sall_3d, sgcols_t, sh_3d, exec);
+
             Tensor srows_t = rdev(srows_off, DType::I32, {B_samp_glob});
             Tensor spos_t  = rdev(spos_off, DType::I32, {B_samp_glob});
             Tensor slive_t = rdev(slive_off, DType::I32, {B_samp_glob});
@@ -806,20 +861,20 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     }
 
     slot_had_output[cmd.flight_slot] = (B_samp > 0);
+    if (B_samp <= 0) { slot_output_layout[cmd.flight_slot] = OutputStagingLayout{}; }
     if (B_samp_eff > 0) {
         auto ssc       = ws.scope();
         Tensor samp_h  = ws.alloc_tensor(DType::BF16, {H, B_samp_eff});
         Tensor srows_t = rdev(srows_off, DType::I32, {B_samp_eff});
         Tensor spos_t  = rdev(spos_off, DType::I32, {B_samp_eff});
         Tensor slive_t = rdev(slive_off, DType::I32, {B_samp_eff});
-        if (B_samp_eff > B_samp) { zero_device_bytes_kernel_async(samp_h.memory_span(), exec); }
-        for (std::int32_t bi = 0; bi < B_samp; ++bi) {
-            copy_bytes_async(
-                samp_h.memory_span().subspan(static_cast<std::size_t>(bi) * col_bytes, col_bytes),
-                norm_h.const_memory_span().subspan(
-                    static_cast<std::size_t>(h_sample_cols[static_cast<std::size_t>(bi)]) * col_bytes,
-                    col_bytes),
-                exec);
+        if (B_samp > 0) {
+            Tensor norm_3d(norm_h.memory_span(), DType::BF16, {H, 1, N});
+            Tensor sh_3d(samp_h.memory_span(), DType::BF16, {H, 1, B_samp_eff});
+            Tensor scols_t = rdev(scols_off, DType::I32, {B_samp_eff});
+            ops::gather_batch_rows(norm_3d, scols_t, sh_3d, exec);
+        } else {
+            zero_device_bytes_kernel_async(samp_h.memory_span(), exec);
         }
         sample_and_stage(samp_h, srows_t, spos_t, slive_t, B_samp, B_samp_eff, h_sample_work_idx);
     }

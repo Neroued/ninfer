@@ -262,7 +262,8 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
 }
 
 void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                                 const ExecutionView& exec) {
+                                                 const ExecutionView& exec,
+                                                 bool capture_verify_head_only) {
     const auto& rid      = st.topo.rank(st.config.rank);
     const std::int32_t B = b.B;
     const std::int32_t W = b.W;
@@ -440,6 +441,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             run_verify_head();
         }
     }
+    if (capture_verify_head_only) { return; }
 
     pp_ctrl_broadcast_backward(lic_cnt, exec);
 

@@ -27,6 +27,19 @@ std::vector<std::uint32_t> make_fine_graph_buckets(std::uint32_t max_batch) {
     return buckets;
 }
 
+std::vector<std::uint32_t> make_offload_graph_buckets(std::uint32_t max_batch) {
+    std::vector<std::uint32_t> buckets;
+    if (max_batch == 0U) { return buckets; }
+    for (std::uint32_t b = 1U; b <= max_batch; b <<= 1U) {
+        buckets.push_back(b);
+        if (b > (UINT32_MAX >> 1U)) { break; }
+    }
+    if (buckets.empty() || buckets.back() < max_batch) {
+        buckets.push_back(max_batch);
+    }
+    return buckets;
+}
+
 std::vector<std::uint32_t> make_ragged_token_buckets(std::uint32_t max_prefill_tokens) {
     constexpr std::array<std::uint32_t, 5> kBase{64U, 128U, 256U, 512U, 1024U};
     std::vector<std::uint32_t> out;

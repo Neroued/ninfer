@@ -1260,3 +1260,92 @@ TEST_CASE("indexing: concat_outer_to_inner and extract_inner_slice (BF16 & FP32)
                     CHECK(h_dst[(c * T + t) * Chunk + d] == h_src[(c * T + t) * Full + Off + d]);
     }
 }
+
+TEST_CASE("wave1c: all-zero grammar mask degrades safely without device trap") {
+    using namespace ninfer;
+    using namespace ninfer::ops;
+
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) { return; }
+    DeviceContext ctx(0);
+    const auto exec  = ctx.compute_view();
+    const int dev0   = ctx.device_id();
+
+    constexpr int V  = 256;
+    constexpr int B  = 1;
+    constexpr int W  = 2;
+    constexpr int MW = (V + 31) / 32;
+
+    std::vector<std::uint16_t> h_logits(V * W * B, 0x3C00U); // valid BF16 logits
+    std::vector<std::uint32_t> h_zero_mask(MW * W, 0U);      // all tokens masked out
+    std::vector<int> h_pos{0};
+    std::vector<int> h_live{1};
+    std::vector<int> h_ext{1};
+    std::vector<int> h_drafts{5};
+
+    DeviceBuffer d_logits(dev0, h_logits.size() * 2);
+    DeviceBuffer d_mask(dev0, h_zero_mask.size() * 4);
+    DeviceBuffer d_pos(dev0, 4);
+    DeviceBuffer d_live(dev0, 4);
+    DeviceBuffer d_ext(dev0, 4);
+    DeviceBuffer d_drafts(dev0, 4);
+    DeviceBuffer d_cfg(dev0, sizeof(SamplingConfig));
+    DeviceBuffer d_out(dev0, 4);
+    DeviceBuffer d_lic(dev0, W * 4);
+    DeviceBuffer d_cnt(dev0, 4);
+    DeviceBuffer d_cands(dev0, static_cast<std::size_t>(kSamplerCandidateCap + 1) * W * B * 8);
+    DeviceBuffer d_ws(dev0, std::size_t{4} << 20);
+    WorkspaceArena ws(d_ws.span());
+
+    h2d_sync(d_logits.data(), h_logits.data(), h_logits.size() * 2);
+    h2d_sync(d_mask.data(), h_zero_mask.data(), h_zero_mask.size() * 4);
+    h2d_sync(d_pos.data(), h_pos.data(), 4);
+    h2d_sync(d_live.data(), h_live.data(), 4);
+    h2d_sync(d_ext.data(), h_ext.data(), 4);
+    h2d_sync(d_drafts.data(), h_drafts.data(), 4);
+
+    SamplingConfig sc{};
+    sc.temperature      = 0.7F;
+    sc.top_p            = 0.9F;
+    sc.mask.words       = reinterpret_cast<const std::uint32_t*>(d_mask.data());
+    sc.mask.stride      = MW;
+    sc.mask.vocab_begin = 0;
+    h2d_sync(d_cfg.data(), &sc, sizeof(sc));
+
+    Tensor t_logits_1 = wrap_dev(d_logits.data(), V * 2, DType::BF16, {V, 1, B, 1}, dev0);
+    Tensor t_cands_1  = wrap_dev(d_cands.data(), static_cast<std::size_t>(kSamplerCandidateCap) * 8,
+                                 DType::I64, {kSamplerCandidateCap, 1, B, 1}, dev0);
+    Tensor t_pos      = wrap_dev(d_pos.data(), 4, DType::I32, {B, 1, 1, 1}, dev0);
+    Tensor t_live     = wrap_dev(d_live.data(), 4, DType::I32, {B, 1, 1, 1}, dev0);
+    Tensor t_out      = wrap_dev(d_out.data(), 4, DType::I32, {B, 1, 1, 1}, dev0);
+    const auto* cfg_p = reinterpret_cast<const SamplingConfig*>(d_cfg.data());
+
+    vocabulary_candidates(t_logits_1, 0, V, cfg_p, Tensor{}, Tensor{}, CandidateFormat::Keys,
+                          t_cands_1, ws, exec);
+    sample_vocabulary_candidates(t_cands_1.reshape({kSamplerCandidateCap, 1, B, 1}), cfg_p, t_pos,
+                                 kSamplePurposeDecode, t_out, Tensor{}, t_live, exec);
+    int got_tok = 999;
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+    CUDA_CHECK(cudaMemcpy(&got_tok, d_out.data(), 4, cudaMemcpyDeviceToHost));
+    CHECK(got_tok == -1);
+
+    // Speculative accept with all-zero mask also exits cleanly (counts == 0, licensed[0] == -1).
+    Tensor t_logits_w = wrap_dev(d_logits.data(), V * W * 2, DType::BF16, {V, W, B, 1}, dev0);
+    Tensor t_cands_w  = wrap_dev(d_cands.data(), static_cast<std::size_t>(kSamplerCandidateCap) * W * 8,
+                                 DType::I64, {kSamplerCandidateCap, W, B, 1}, dev0);
+    Tensor t_drafts   = wrap_dev(d_drafts.data(), 4, DType::I32, {1, B, 1, 1}, dev0);
+    Tensor t_ext      = wrap_dev(d_ext.data(), 4, DType::I32, {B, 1, 1, 1}, dev0);
+    Tensor t_lic      = wrap_dev(d_lic.data(), W * 4, DType::I32, {W, B, 1, 1}, dev0);
+    Tensor t_cnt      = wrap_dev(d_cnt.data(), 4, DType::I32, {B, 1, 1, 1}, dev0);
+
+    vocabulary_candidates(t_logits_w, 0, V, cfg_p, Tensor{}, t_drafts, CandidateFormat::Keys,
+                          t_cands_w, ws, exec);
+    accept_vocabulary_candidates(t_cands_w.reshape({kSamplerCandidateCap, W, B, 1}), cfg_p, t_drafts,
+                                 t_ext, t_pos, t_lic, t_cnt, t_live, exec);
+    int got_cnt = 999, got_lic[W]{999, 999};
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+    CUDA_CHECK(cudaMemcpy(&got_cnt, d_cnt.data(), 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_lic, d_lic.data(), W * 4, cudaMemcpyDeviceToHost));
+    CHECK(got_cnt == 0);
+    CHECK(got_lic[0] == -1);
+}

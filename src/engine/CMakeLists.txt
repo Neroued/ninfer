@@ -5,6 +5,7 @@ add_library(ninfer_engine STATIC
   background.cpp
   runtime.cpp
   shm_control_bus.cpp
+  control_wire.cpp
 )
 target_link_libraries(ninfer_engine
   PUBLIC ninfer_base ninfer_context ninfer_grammar ninfer_model_contract

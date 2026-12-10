@@ -41,6 +41,7 @@ struct InFlightStep {
     bool optimistic                   = false;
     bool discard_on_complete          = false;
     bool tokens_committed             = false;
+    std::uint32_t pending_decisions   = 0;
     SpeculativeStage spec_stage       = SpeculativeStage::Idle;
     std::vector<model::StepOutcome> collected_outcomes{};
 };
@@ -69,8 +70,12 @@ public:
     [[nodiscard]] std::uint32_t allocate_slot() const;
 
     void register_submit(model::CollectiveEnvelope envelope, std::uint64_t submitted_ns,
-                         bool optimistic             = false,
-                         SpeculativeStage spec_stage = SpeculativeStage::Idle);
+                         bool optimistic                 = false,
+                         SpeculativeStage spec_stage     = SpeculativeStage::Idle,
+                         std::uint32_t pending_decisions = 0);
+
+    void complete_pending_decision(model::StepId step_id) noexcept;
+    [[nodiscard]] bool has_pending_decision() const noexcept;
 
     // Returns the highest in-flight step_id touching replica_id, REGARDLESS of discard_on_complete.
     // Must be used as the minimum retirement fence whenever releasing/truncating GPU state.

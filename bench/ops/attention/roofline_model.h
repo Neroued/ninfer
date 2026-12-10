@@ -2,7 +2,7 @@
 
 #include "../common/bench_harness.h"
 #include "ninfer/ops/attention/geometry.h"
-#include "ops/common/attention/operands.h"
+#include "common/attention/operands.h"
 
 #include <algorithm>
 #include <cmath>

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_block/fp8_block_pool.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/fp8_block/fp8_block_pool.cuh"
 
 #include <cuda_bf16.h>
 #include <cstdint>

@@ -1,12 +1,12 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/normalization.h"
-#include "ops/common/testing/base/reference.h"
-#include "ops/shared/cuda/testing/linear_weight_factory.h"
+#include "common/testing/base/reference.h"
+#include "shared/cuda/testing/linear_weight_factory.h"
 
 #include <cuda_fp16.h>
 #include <doctest.h>
@@ -45,7 +45,7 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
 
         // 1. residual_add with scale = 0.75
         residual_add(ty, tx, exec, 0.75F);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_x.verify_guards());
         std::vector<std::uint16_t> got(n);
         CUDA_CHECK(cudaMemcpy(got.data(), tx.data, n * 2, cudaMemcpyDeviceToHost));
@@ -56,7 +56,7 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
         // 2. add_bias
         h2d_sync(tx.data, h_x.data(), n * 2);
         add_bias(tb, tx, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CUDA_CHECK(cudaMemcpy(got.data(), tx.data, n * 2, cudaMemcpyDeviceToHost));
         ref.resize(n);
         for (int ti = 0; ti < t; ++ti) {
@@ -72,7 +72,7 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
         CanaryDeviceBuffer d_out(dev0, n * 2);
         Tensor tout(d_out.span(), DType::BF16, {d, t});
         h2d_sync(tx.data, h_x.data(), n * 2);
-        capture_and_replay_graph(exec.stream(), [&]() { silu_mul(tx, ty, tout, exec, 2.0F); });
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() { silu_mul(tx, ty, tout, exec, 2.0F); });
         CHECK(d_out.verify_guards());
         CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
         reference_silu_mul_f64(h_x, h_y, 2.0F, ref);
@@ -81,7 +81,7 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
         // 4. sigmoid_mul
         h2d_sync(tx.data, h_x.data(), n * 2);
         sigmoid_mul(ty, tx, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CUDA_CHECK(cudaMemcpy(got.data(), tx.data, n * 2, cudaMemcpyDeviceToHost));
         reference_sigmoid_mul_f64(h_y, h_x, ref);
         CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
@@ -90,7 +90,7 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
         for (const auto mode : {GeluMode::Exact, GeluMode::Tanh}) {
             h2d_sync(tx.data, h_x.data(), n * 2);
             gelu(tx, tx, mode, exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CUDA_CHECK(cudaMemcpy(got.data(), tx.data, n * 2, cudaMemcpyDeviceToHost));
             reference_gelu_f64(h_x, mode, ref);
             CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
@@ -99,7 +99,7 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
         // 6. logit_softcap (BF16 in-place + FP32 out-of-place)
         h2d_sync(tx.data, h_x.data(), n * 2);
         logit_softcap(tx, 3.0F, tx, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CUDA_CHECK(cudaMemcpy(got.data(), tx.data, n * 2, cudaMemcpyDeviceToHost));
         std::vector<double> hx_d(n);
         for (std::size_t i = 0; i < n; ++i) hx_d[i] = bf16_bits_to_float(h_x[i]);
@@ -116,7 +116,7 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
         cast(tf32, tout, exec);
         cast(tout, tf16, exec);
         cast(tf16, tf32_back, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         std::vector<float> got_f32(n);
         CUDA_CHECK(cudaMemcpy(got_f32.data(), tf32_back.data, n * 4, cudaMemcpyDeviceToHost));
         std::vector<double> ref_f64(n);
@@ -144,7 +144,7 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
         Tensor td(dd.span(), DType::BF16, {d, t});
         Tensor tvc(dvc.span(), DType::I32, {p});
         sum_contributions(contribs, &tr, td, tvc, tpr, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dd.verify_guards());
         std::vector<std::uint16_t> got(d * t);
         CUDA_CHECK(cudaMemcpy(got.data(), td.data, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -177,7 +177,7 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
         increment_i64_scalar(s64, exec);   // s64 = 1
         fill_i32_positions(pos, 10, exec);
         offset_i32_positions(pos, s2, pos, exec); // 25..40
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         std::int32_t h_s2 = 0;
         std::int64_t h_64 = 0;
         std::vector<std::int32_t> h_pos(16);
@@ -216,7 +216,7 @@ TEST_CASE("embedding: BF16, Q8_G32_FP16, Q6_G64_FP16, FP8_ROW with vocab_begin, 
 
         const EmbeddingOptions opts{.vocab_begin = 100, .scale = 1.5F, .add_to = true};
         embedding(tids, wb.weight, tout, exec, opts);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_out.verify_guards());
 
         std::vector<std::uint16_t> got(static_cast<std::size_t>(d) * tokens);
@@ -257,7 +257,7 @@ TEST_CASE("embedding: BF16, Q8_G32_FP16, Q6_G64_FP16, FP8_ROW with vocab_begin, 
         Tensor tt(dt.span(), DType::BF16, {d_v, rows_v}), ti_t(di.span(), DType::I32, {4, pts}),
             tw(dw.span(), DType::FP32, {4, pts}), tx(dx.span(), DType::BF16, {d_v, pts});
         embedding_interpolate_add(tt, ti_t, tw, tx, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dx.verify_guards());
         std::vector<std::uint16_t> got(h_x.size());
         CUDA_CHECK(cudaMemcpy(got.data(), tx.data, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -297,7 +297,7 @@ TEST_CASE("indexing: dtype-generic scatter/gather/concat/split/extract/remap & L
         const Tensor outs[] = {ts1, ts2};
         split_features(tcat, outs, exec);
         extract_features(tcat, d1, text, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dcat.verify_guards());
         CHECK(ds1.verify_guards());
         CHECK(ds2.verify_guards());
@@ -355,7 +355,7 @@ TEST_CASE("indexing: dtype-generic scatter/gather/concat/split/extract/remap & L
         Tensor tout(d_out.span(), DType::FP32, {d, batch});
 
         scatter_state_field(tsrc, state, field, /*layer=*/1, Tensor{}, exec);
-        capture_and_replay_graph(exec.stream(), [&]() {
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
             gather_state_field(state, field, /*layer=*/1, tact, tout, exec);
         });
         CHECK(d_out.verify_guards());
@@ -409,7 +409,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
                                   .residual_out = &trout,
                                   .inv_rms_out  = &tinv};
         rmsnorm(tx, tw, tout, exec, opts);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dout.verify_guards());
         CHECK(drout.verify_guards());
         CHECK(dinv.verify_guards());
@@ -430,7 +430,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         // SiLU & Sigmoid gated_rmsnorm
         for (const auto gk : {NormGateKind::SiLU, NormGateKind::Sigmoid}) {
             gated_rmsnorm(tx, tw, tg, tout, gk, exec, {.epsilon = 1e-6F, .unit_offset = false});
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
             reference_rmsnorm_f64(h_x, w_f64, d, rows, 1e-6F, false, {}, h_g, true, gk, ref);
             CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
@@ -459,7 +459,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
 
         layer_norm(tx, tw, &tb, tout, exec,
                    {.epsilon = 1e-5F, .residual = &tr, .residual_gamma = &tg, .residual_out = &trout});
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dout.verify_guards());
         CHECK(drout.verify_guards());
         std::vector<std::uint16_t> got(n), got_r(n);
@@ -472,7 +472,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         CHECK(compare_bf16_vs_f64(got_r, ref_r).max_abs < 1e-5);
 
         l2norm(tx, 1e-6F, tout, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
         reference_l2norm_f64(h_x, d, rows, 1e-6F, ref);
         CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
@@ -496,7 +496,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
             tew(dew.span(), DType::BF16, {d}), thw(dhw.span(), DType::BF16, {d}),
             ten(den.span(), DType::I32, {m}), tout(dout.span(), DType::BF16, {2 * d, m});
         paired_rmsnorm_concat(te, th, tew, thw, ten, 1e-6F, tout, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dout.verify_guards());
         std::vector<std::uint16_t> got(2 * d * m);
         CUDA_CHECK(cudaMemcpy(got.data(), tout.data, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -526,7 +526,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         Tensor tin(din.span(), DType::BF16, {d, w_dim, b}), tw(dw.span(), DType::BF16, {d}),
             tout(dout.span(), DType::BF16, {d, g * b});
         rmsnorm_pack_tail(tin, tw, 1e-6F, tout, exec, false);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dout.verify_guards());
         std::vector<std::uint16_t> got(d * g * b);
         CUDA_CHECK(cudaMemcpy(got.data(), tout.data, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -553,7 +553,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         Tensor tg(dg.span(), DType::BF16, {d_loc, m, ranks}), tgam(dgam.span(), DType::BF16, {d_full}),
             tout(dout.span(), DType::BF16, {d_full, m});
         rmsnorm_gathered_features(tg, tgam, 1e-6F, tout, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dout.verify_guards());
         std::vector<std::uint16_t> got(d_full * m), flat(d_full * m);
         CUDA_CHECK(cudaMemcpy(got.data(), tout.data, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -580,7 +580,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         Tensor tin(din.span(), DType::BF16, {d, k_taps, m}), tal(dal.span(), DType::FP32, {k_taps}),
             tw(dw.span(), DType::BF16, {d}), tout(dout.span(), DType::BF16, {d, m});
         weighted_sum_rmsnorm(tin, tal, tw, 1e-6F, tout, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dout.verify_guards());
         std::vector<std::uint16_t> got(d * m);
         CUDA_CHECK(cudaMemcpy(got.data(), tout.data, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -622,7 +622,7 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
             twa(dwa.span(), DType::BF16, {d}), twb(dwb.span(), DType::BF16, {d}),
             ten(den.span(), DType::I32, {m}), tout(dout.span(), DType::BF16, {2 * d, m});
         paired_rmsnorm_concat(ta, tb, twa, twb, ten, 1e-6F, tout, exec, unit_off);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(dout.verify_guards());
         std::vector<std::uint16_t> got(2 * d * m);
         CUDA_CHECK(cudaMemcpy(got.data(), tout.data, got.size() * 2, cudaMemcpyDeviceToHost));

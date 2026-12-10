@@ -1,11 +1,11 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/common/numeric/math.h"
-#include "ninfer/core/device.h"
-#include "ops/shared/sm12x/linear/q5/q5_a16_simt.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_a16_direct_simt.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_operands.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "common/numeric/math.h"
+#include "cuda_bridge.h"
+#include "shared/sm12x/linear/q5/q5_a16_simt.cuh"
+#include "shared/sm12x/linear/q5/q5_a16_direct_simt.cuh"
+#include "shared/sm12x/linear/q5/q5_operands.cuh"
 
 namespace ninfer::ops::sm12x::q5 {
 template <class Schedule, bool Full, bool FullK, bool TriggerPdl, bool JoinPdl, bool Dependent,

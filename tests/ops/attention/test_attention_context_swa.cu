@@ -1,12 +1,12 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/decode_graph.h"
-#include "ninfer/core/device.h"
+#include "decode_graph.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/attention/sliding_window.h"
-#include "ops/common/testing/attention/reference.h"
-#include "ops/common/testing/prng.h"
+#include "common/testing/attention/reference.h"
+#include "common/testing/prng.h"
 
 #include <doctest.h>
 
@@ -175,7 +175,7 @@ void run_cyclic_swa_case(const DeviceContext& dev, AttentionHeadGeometry g, std:
 
     cyclic_sliding_window_attention(dq.tensor, dqk.tensor, dqv.tensor, anchor, dval.tensor, g,
                                     window, mode, ring, ws, dout, exec, opts);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CHECK(out_canary.verify_guards());
 
     std::vector<std::uint16_t> got(q_el);
@@ -329,7 +329,7 @@ TEST_CASE("context_query_attention matches FP64 with 4B PageOffset256 and single
     // Capture ONE single CUDA Graph 鈥?replay across wildly varying context lengths (0 -> 4096)
     // with ZERO graph patching and ZERO recapture!
     DecodeGraphDefinition def;
-    def.capture(exec.stream(), [&] {
+    def.capture(cuda_stream_of(exec), [&] {
         context_query_attention(dq.tensor, dqk.tensor, dqv.tensor, dlens.tensor, dval.tensor,
                                 dtbl.tensor, g, track, 0, ws, dout, exec, {}, false);
     });
@@ -352,8 +352,8 @@ TEST_CASE("context_query_attention matches FP64 with 4B PageOffset256 and single
     for (std::size_t step = 0; step < len_steps.size(); ++step) {
         h2d_sync(dlens.tensor.data, len_steps[step].data(), B * sizeof(std::int32_t));
         h2d_sync(dval.tensor.data, val_steps[step].data(), B * sizeof(std::int32_t));
-        graph_exec.launch(exec.stream());
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        graph_exec.launch(cuda_stream_of(exec));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(out_canary.verify_guards());
 
         std::vector<std::uint16_t> got(q_el);

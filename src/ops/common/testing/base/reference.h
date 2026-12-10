@@ -2,7 +2,7 @@
 
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/normalization.h"
-#include "ops/common/testing/linear/reference.h"
+#include "common/testing/linear/reference.h"
 
 #include <cstdint>
 #include <span>

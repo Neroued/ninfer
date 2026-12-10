@@ -1,5 +1,5 @@
-#include "ops/shared/sm12x/linear/q8/q8_a16_tma_k32.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_a16_tma_prefetch.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_tma_k32.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_tma_prefetch.cuh"
 
 namespace ninfer::ops::sm12x::q8 {
 

@@ -1,14 +1,14 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/kv_cache.h"
-#include "ops/common/base/operands.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
-#include "ops/shared/cuda/primitives/quant/integer.cuh"
-#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "common/base/operands.h"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/quant/integer.cuh"
+#include "shared/cuda/primitives/quant/nvfp4.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -751,7 +751,7 @@ void kv_cache_append_planes(std::span<const KvPlaneInput> inputs, const PagedKvT
 
     const std::int64_t total_units = static_cast<std::int64_t>(batch.total_tokens) * max_heads;
     const unsigned blocks          = static_cast<unsigned>((total_units + 7) / 8);
-    kv_append_planes_ragged_kernel<<<blocks, 256, 0, exec.stream()>>>(
+    kv_append_planes_ragged_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         pack, tr, static_cast<const std::int32_t*>(batch.cu_seqlens.data),
         static_cast<const std::int32_t*>(batch.table_rows.data),
         static_cast<const std::int32_t*>(batch.positions.data), batch.num_seqs, batch.total_tokens,
@@ -821,7 +821,7 @@ void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& posi
     const int max_c = static_cast<int>(envelope.max_count);
     const dim3 grid(static_cast<unsigned>((max_c * k.ne[1] + 7) / 8),
                     static_cast<unsigned>(k.ne[3]));
-    kv_append_prefix_paged_kernel<<<grid, 256, 0, exec.stream()>>>(
+    kv_append_prefix_paged_kernel<<<grid, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const __nv_bfloat16*>(k.data), static_cast<const __nv_bfloat16*>(v.data), kt, vt,
         tr, static_cast<const std::int32_t*>(positions.data),
         static_cast<const std::int32_t*>(counts.data),
@@ -862,7 +862,7 @@ void kv_cache_append_cyclic(const Tensor& k, const Tensor& v, const RaggedBatchV
                                        exec.device_id(), "kv_cache_append_cyclic");
     const std::int64_t total_units = static_cast<std::int64_t>(batch.total_tokens) * k.ne[1];
     const unsigned blocks          = static_cast<unsigned>((total_units + 7) / 8);
-    kv_append_cyclic_ragged_kernel<<<blocks, 256, 0, exec.stream()>>>(
+    kv_append_cyclic_ragged_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const __nv_bfloat16*>(k.data), static_cast<const __nv_bfloat16*>(v.data),
         static_cast<const std::int32_t*>(batch.cu_seqlens.data),
         static_cast<const std::int32_t*>(batch.positions.data),
@@ -912,7 +912,7 @@ void kv_cache_append_cyclic_prefix(const Tensor& k, const Tensor& v, const Tenso
     const int max_c = static_cast<int>(envelope.max_count);
     const dim3 grid(static_cast<unsigned>((max_c * k.ne[1] + 7) / 8),
                     static_cast<unsigned>(k.ne[3]));
-    kv_append_cyclic_prefix_kernel<<<grid, 256, 0, exec.stream()>>>(
+    kv_append_cyclic_prefix_kernel<<<grid, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const __nv_bfloat16*>(k.data), static_cast<const __nv_bfloat16*>(v.data),
         static_cast<const std::int32_t*>(positions.data),
         static_cast<const std::int32_t*>(counts.data),
@@ -1010,7 +1010,7 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
         const bool fp32_nw = ly.key_norm_weight.dtype == DType::FP32;
 
         auto launch = [&]<QType QT, bool FW>() {
-            context_kv_materialize_layer_kernel<QT, FW><<<grid, 256, smem_b, exec.stream()>>>(
+            context_kv_materialize_layer_kernel<QT, FW><<<grid, 256, smem_b, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(context.data), positions_ptr, cu_seqlens_ptr,
                 counts_ptr, num_seqs, width, max_count, total_tokens, is_ragged, ly.key_weight.qdata,
                 ly.key_weight.scales, wk_ph, ly.value_weight.qdata, ly.value_weight.scales, wv_ph,

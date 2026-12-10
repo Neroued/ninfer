@@ -1,9 +1,9 @@
 #pragma once
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
 
 // Q8G32 RowSplit K-split MMA contraction.
 //
@@ -13,9 +13,9 @@
 // the CTA reduces FP32 partials in shared memory. Output owns physical row/token addressing; an
 // optional caller epilogue may instead consume the FP32 tile.
 
-#include "ops/shared/sm12x/linear/q8/q8_schedule.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_operands.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/q8/q8_schedule.cuh"
+#include "shared/sm12x/linear/q8/q8_operands.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

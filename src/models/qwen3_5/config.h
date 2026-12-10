@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/common/qwen/vision/config.h"
+#include "common/qwen/vision/config.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/types.h"
 

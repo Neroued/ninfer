@@ -1,4 +1,4 @@
-#include "models/qwen3_5/config.h"
+#include "qwen3_5/config.h"
 
 #include "ninfer/artifact/schema.h"
 #include "ninfer/json/json.h"

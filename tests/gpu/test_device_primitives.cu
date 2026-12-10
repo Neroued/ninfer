@@ -1,11 +1,11 @@
 #include <doctest.h>
 
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/decode_graph.h"
-#include "ninfer/core/device.h"
+#include "decode_graph.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/expert_cache.h"
-#include "ninfer/core/pdl.cuh"
+#include "pdl.cuh"
 #include "ninfer/core/transfer.h"
 
 #include <algorithm>
@@ -69,7 +69,7 @@ TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
     CHECK(pipe_view.valid());
     CHECK(pipe_view.domain() == ninfer::StreamDomain::Pipeline);
     CHECK(ctx.has_stream(ninfer::StreamDomain::Pipeline));
-    CHECK(ctx.stream(ninfer::StreamDomain::Pipeline) == pipe_view.stream());
+    CHECK(cuda_stream_of(ctx, ninfer::StreamDomain::Pipeline) == cuda_stream_of(pipe_view));
 
     auto comm_view = ctx.view(ninfer::StreamDomain::Comm);
     CHECK(comm_view.valid());
@@ -77,8 +77,8 @@ TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
     CHECK(ctx.has_stream(ninfer::StreamDomain::Comm));
 
     ninfer::DeviceStream extra(ctx);
-    auto borrowed = ctx.borrowed_view(extra.stream(), ninfer::StreamDomain::Compute);
-    CHECK(borrowed.stream() == extra.stream());
+    auto borrowed = ctx.borrowed_view(extra, ninfer::StreamDomain::Compute);
+    CHECK(borrowed.native_stream() == extra.native_stream());
 
     auto env = ninfer::query_device_environment(0);
     CHECK_FALSE(env.gpu_name.empty());
@@ -106,7 +106,7 @@ TEST_CASE("DeviceContext streams, events, timer, and memory snapshot") {
     ninfer::EventTimer timer(ctx);
     ninfer::CompletionEvent ev(ctx);
     timer.start();
-    add_const_kernel<<<1, 64, 0, ctx.stream()>>>(reinterpret_cast<std::uint32_t*>(buf.data()), 64,
+    add_const_kernel<<<1, 64, 0, cuda_stream_of(ctx)>>>(reinterpret_cast<std::uint32_t*>(buf.data()), 64,
                                                  7u);
     ev.record(ctx.compute_view());
     ev.wait(ctx.transfer_view());
@@ -220,23 +220,23 @@ TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, a
     {
         ninfer::DecodeGraphSection leaf_section;
         ninfer::DecodeGraphDefinition def;
-        def.capture(ctx.stream(), [&] {
-            add_const_kernel<<<1, kN, 0, ctx.stream()>>>(
+        def.capture(cuda_stream_of(ctx), [&] {
+            add_const_kernel<<<1, kN, 0, cuda_stream_of(ctx)>>>(
                 reinterpret_cast<std::uint32_t*>(dev_a.data()), kN, 1u);
-            leaf_section.capture(ctx.stream(), [&] {
-                add_const_kernel<<<1, kN, 0, ctx.stream()>>>(
+            leaf_section.capture(cuda_stream_of(ctx), [&] {
+                add_const_kernel<<<1, kN, 0, cuda_stream_of(ctx)>>>(
                     reinterpret_cast<std::uint32_t*>(dev_a.data()), kN, 10u);
             });
         });
         ninfer::DecodeGraphExecutable exec;
         exec.instantiate(def);
-        exec.upload(ctx.stream());
+        exec.upload(cuda_stream_of(ctx));
 
         std::uint32_t expected = 0;
         for (int iter = 0; iter < 64; ++iter) {
             const bool enable_leaf = (iter % 2) == 0;
             leaf_section.set_enabled(exec, enable_leaf);
-            exec.launch(ctx.stream());
+            exec.launch(cuda_stream_of(ctx));
             expected += enable_leaf ? 11u : 1u;
         }
         ctx.synchronize();
@@ -252,10 +252,10 @@ TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, a
         ninfer::DecodeGraphSection bad_section;
         CHECK_THROWS_AS(
             [&] {
-                ninfer::DecodeGraphCapture cap(ctx.stream());
-                bad_section.capture(ctx.stream(), [&] {
+                ninfer::DecodeGraphCapture cap(cuda_stream_of(ctx));
+                bad_section.capture(cuda_stream_of(ctx), [&] {
                     CUDA_CHECK(cudaMemsetAsync(dev_a.data(), 0, kN * sizeof(std::uint32_t),
-                                               ctx.stream()));
+                                               cuda_stream_of(ctx)));
                 });
                 (void)cap.finish();
             }(),
@@ -271,25 +271,25 @@ TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, a
         std::uint32_t n     = kN;
         std::uint32_t delta = 5u;
         void* args[]        = {&ptr, &n, &delta};
-        def.capture(ctx.stream(), [&] {
-            coop_section.capture(ctx.stream(), [&] {
+        def.capture(cuda_stream_of(ctx), [&] {
+            coop_section.capture(cuda_stream_of(ctx), [&] {
                 CUDA_CHECK(cudaLaunchCooperativeKernel(
                     reinterpret_cast<const void*>(cooperative_add_kernel), dim3(1), dim3(kN), args,
-                    0, ctx.stream()));
+                    0, cuda_stream_of(ctx)));
             });
         });
         ninfer::DecodeGraphExecutable exec;
         exec.instantiate(def);
 
         coop_section.set_enabled(exec, false);
-        exec.launch(ctx.stream());
+        exec.launch(cuda_stream_of(ctx));
         ctx.synchronize();
         std::vector<std::uint32_t> out(kN, 99);
         dev_a.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
         for (auto v : out) { CHECK(v == 0u); }
 
         coop_section.set_enabled(exec, true);
-        exec.launch(ctx.stream());
+        exec.launch(cuda_stream_of(ctx));
         ctx.synchronize();
         dev_a.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
         for (auto v : out) { CHECK(v == 5u); }
@@ -304,10 +304,10 @@ TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, a
 
         ninfer::DecodeGraphKernelSlice slice;
         ninfer::DecodeGraphDefinition def;
-        def.capture(ctx.stream(), [&] {
-            slice.capture(ctx.stream(), [&] {
-                pdl_producer_kernel<<<1, kN, 0, ctx.stream()>>>(a_ptr, kN, 10u);
-                ninfer::pdl::LaunchConfig cfg{dim3(1), dim3(kN), 0, ctx.stream()};
+        def.capture(cuda_stream_of(ctx), [&] {
+            slice.capture(cuda_stream_of(ctx), [&] {
+                pdl_producer_kernel<<<1, kN, 0, cuda_stream_of(ctx)>>>(a_ptr, kN, 10u);
+                ninfer::pdl::LaunchConfig cfg{dim3(1), dim3(kN), 0, cuda_stream_of(ctx)};
                 CUDA_CHECK(ninfer::pdl::launch_dependent(cfg, pdl_consumer_kernel,
                                                          static_cast<const std::uint32_t*>(a_ptr),
                                                          b_ptr, kN, std::uint32_t{2}));
@@ -317,7 +317,7 @@ TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, a
 
         ninfer::DecodeGraphExecutable exec;
         exec.instantiate(def);
-        exec.launch(ctx.stream());
+        exec.launch(cuda_stream_of(ctx));
         ctx.synchronize();
 
         std::vector<std::uint32_t> out(kN, 0);
@@ -326,15 +326,15 @@ TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, a
 
         // Hot-patch the PDL slice with base=100, scale=3 without re-instantiating the graph.
         ninfer::DecodeGraphKernelPatch patch;
-        patch.capture(ctx.stream(), [&] {
-            pdl_producer_kernel<<<1, kN, 0, ctx.stream()>>>(a_ptr, kN, 100u);
-            ninfer::pdl::LaunchConfig cfg{dim3(1), dim3(kN), 0, ctx.stream()};
+        patch.capture(cuda_stream_of(ctx), [&] {
+            pdl_producer_kernel<<<1, kN, 0, cuda_stream_of(ctx)>>>(a_ptr, kN, 100u);
+            ninfer::pdl::LaunchConfig cfg{dim3(1), dim3(kN), 0, cuda_stream_of(ctx)};
             CUDA_CHECK(ninfer::pdl::launch_dependent(cfg, pdl_consumer_kernel,
                                                      static_cast<const std::uint32_t*>(a_ptr),
                                                      b_ptr, kN, std::uint32_t{3}));
         });
         exec.update_slice(slice, patch);
-        exec.launch(ctx.stream());
+        exec.launch(cuda_stream_of(ctx));
         ctx.synchronize();
 
         dev_b.copy_to_host(out.data(), kN * sizeof(std::uint32_t));
@@ -347,19 +347,19 @@ TEST_CASE("DecodeGraph 64x leaf disable, memset rejection, cooperative toggle, a
         ninfer::CompletionEvent prod_done(ctx);
         ninfer::CompletionEvent graph_done(ctx);
         ninfer::DecodeGraphDefinition def;
-        def.capture(ctx.stream(), [&] {
-            prod_done.wait_external(ctx.stream());
-            add_const_kernel<<<1, kN, 0, ctx.stream()>>>(
+        def.capture(cuda_stream_of(ctx), [&] {
+            prod_done.wait_external(ctx.compute_view());
+            add_const_kernel<<<1, kN, 0, cuda_stream_of(ctx)>>>(
                 reinterpret_cast<std::uint32_t*>(dev_a.data()), kN, 4u);
-            graph_done.record_external(ctx.stream());
+            graph_done.record_external(ctx.compute_view());
         });
         ninfer::DecodeGraphExecutable exec;
         exec.instantiate(def);
 
-        add_const_kernel<<<1, kN, 0, ctx.transfer_stream()>>>(
+        add_const_kernel<<<1, kN, 0, cuda_stream_of(ctx.transfer_view())>>>(
             reinterpret_cast<std::uint32_t*>(dev_a.data()), kN, 3u);
         prod_done.record(ctx.transfer_view());
-        exec.launch(ctx.stream());
+        exec.launch(cuda_stream_of(ctx));
         graph_done.synchronize();
 
         std::vector<std::uint32_t> out(kN, 0);
@@ -448,7 +448,7 @@ TEST_CASE("ExpertCache host offload lifecycle, GPU readback, and busy callback")
 
     const auto& dev_view = cache.view({0});
     ninfer::DeviceBuffer verify_buf(0, words_per_expert * sizeof(std::uint32_t));
-    verify_cached_expert_kernel<<<(words_per_expert + 63) / 64, 64, 0, ctx.stream()>>>(
+    verify_cached_expert_kernel<<<(words_per_expert + 63) / 64, 64, 0, cuda_stream_of(ctx)>>>(
         dev_view.gate_up.codes, dev_view.gate_up.offsets, 3u, words_per_expert,
         reinterpret_cast<std::uint32_t*>(verify_buf.data()));
     cache.release(*use, ctx.compute_view());

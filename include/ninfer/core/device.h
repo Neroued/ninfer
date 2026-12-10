@@ -2,8 +2,6 @@
 
 #include "ninfer/types.h"
 
-#include <cuda_runtime.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -68,31 +66,31 @@ struct DeviceProperties {
     bool shared_physical_memory  = false;
 };
 
-void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
+class DeviceStream;
 
-#define CUDA_CHECK(expr) ::ninfer::cuda_check((expr), #expr, __FILE__, __LINE__)
-
-// Borrowed execution stream view. Its stream, domain, and device facts come from one owner.
+// Platform-agnostic borrowed execution stream view.
+// Opaque native_stream() is unwrapped strictly inside L1 GPU implementations.
 class ExecutionView {
 public:
     ExecutionView() noexcept = default;
 
     [[nodiscard]] std::int32_t device_id() const noexcept { return device_id_; }
-    [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
+    [[nodiscard]] void* native_stream() const noexcept { return native_stream_; }
     [[nodiscard]] StreamDomain domain() const noexcept { return domain_; }
     [[nodiscard]] int multiprocessor_count() const noexcept { return multiprocessor_count_; }
-    [[nodiscard]] bool valid() const noexcept { return device_id_ >= 0 && stream_ != nullptr; }
+    [[nodiscard]] bool valid() const noexcept { return device_id_ >= 0 && native_stream_ != nullptr; }
 
 private:
     friend struct DeviceContext;
+    friend class DeviceStream;
 
-    ExecutionView(std::int32_t device_id, cudaStream_t stream, StreamDomain domain,
+    ExecutionView(std::int32_t device_id, void* native_stream, StreamDomain domain,
                   int multiprocessor_count) noexcept
-        : device_id_(device_id), stream_(stream), domain_(domain),
+        : device_id_(device_id), native_stream_(native_stream), domain_(domain),
           multiprocessor_count_(multiprocessor_count) {}
 
     std::int32_t device_id_   = -1;
-    cudaStream_t stream_      = nullptr;
+    void* native_stream_      = nullptr;
     StreamDomain domain_      = StreamDomain::Compute;
     int multiprocessor_count_ = 0;
 };
@@ -118,11 +116,10 @@ struct DeviceContext {
     [[nodiscard]] std::size_t total_vram() const noexcept;
     [[nodiscard]] const char* sync_mode() const;
     [[nodiscard]] const DeviceProperties& properties() const noexcept { return properties_; }
-    [[nodiscard]] const cudaDeviceProp& raw_properties() const noexcept { return raw_props_; }
 
     [[nodiscard]] bool has_stream(StreamDomain domain) const noexcept;
-    [[nodiscard]] cudaStream_t stream(StreamDomain domain = StreamDomain::Compute) const;
-    [[nodiscard]] cudaStream_t transfer_stream() const noexcept { return transfer_stream_; }
+    [[nodiscard]] void* native_stream(StreamDomain domain = StreamDomain::Compute) const;
+    [[nodiscard]] void* transfer_native_stream() const noexcept { return transfer_stream_; }
 
     [[nodiscard]] ExecutionView compute_view() const noexcept;
     [[nodiscard]] ExecutionView execution_view() const noexcept { return compute_view(); }
@@ -130,22 +127,23 @@ struct DeviceContext {
     [[nodiscard]] ExecutionView view(StreamDomain domain) const;
 
     // Admit a non-capturing borrowed stream belonging to this device.
-    [[nodiscard]] ExecutionView borrowed_view(cudaStream_t borrowed_stream,
+    [[nodiscard]] ExecutionView borrowed_view(const DeviceStream& borrowed_stream,
                                               StreamDomain domain = StreamDomain::Compute) const;
+    [[nodiscard]] ExecutionView borrowed_view_native(void* borrowed_stream,
+                                                     StreamDomain domain = StreamDomain::Compute) const;
 
     // Waits for the specified domain stream (no-op if lazy domain was never created).
     void synchronize(StreamDomain domain = StreamDomain::Compute) const;
 
 private:
     std::int32_t device_id_       = -1;
-    cudaStream_t compute_stream_  = nullptr;
-    cudaStream_t transfer_stream_ = nullptr;
-    mutable cudaStream_t pipeline_stream_ = nullptr;
-    mutable cudaStream_t comm_stream_     = nullptr;
+    void* compute_stream_         = nullptr;
+    void* transfer_stream_        = nullptr;
+    mutable void* pipeline_stream_ = nullptr;
+    mutable void* comm_stream_     = nullptr;
     mutable std::unique_ptr<std::mutex> lazy_mu_;
     int high_priority_            = 0;
     int low_priority_             = 0;
-    cudaDeviceProp raw_props_{};
     DeviceProperties properties_{};
 };
 
@@ -174,18 +172,22 @@ public:
     DeviceStream(DeviceStream&& other) noexcept;
     DeviceStream& operator=(DeviceStream&& other) noexcept;
 
-    [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
+    [[nodiscard]] void* native_stream() const noexcept { return stream_; }
     [[nodiscard]] std::int32_t device_id() const noexcept { return device_id_; }
+    [[nodiscard]] ExecutionView view(StreamDomain domain = StreamDomain::Compute) const noexcept {
+        return {device_id_, stream_, domain, multiprocessor_count_};
+    }
 
 private:
-    std::int32_t device_id_ = -1;
-    cudaStream_t stream_    = nullptr;
+    std::int32_t device_id_   = -1;
+    int multiprocessor_count_ = 0;
+    void* stream_             = nullptr;
 };
 
 class EventTimer {
 public:
     explicit EventTimer(const DeviceContext& ctx);
-    EventTimer(const DeviceContext& ctx, cudaStream_t stream);
+    EventTimer(const DeviceContext& ctx, ExecutionView view);
     ~EventTimer();
 
     EventTimer(const EventTimer&)            = delete;
@@ -201,9 +203,9 @@ public:
     float stop_ms();
 
 private:
-    cudaStream_t stream_ = nullptr;
-    cudaEvent_t start_   = nullptr;
-    cudaEvent_t stop_    = nullptr;
+    void* stream_ = nullptr;
+    void* start_  = nullptr;
+    void* stop_   = nullptr;
 };
 
 // Reusable non-timing event for asynchronous control transactions and stream ordering.
@@ -218,23 +220,19 @@ public:
     CompletionEvent(CompletionEvent&& other) noexcept;
     CompletionEvent& operator=(CompletionEvent&& other) noexcept;
 
-    void record(cudaStream_t stream);
-    void record(ExecutionView view) { record(view.stream()); }
-    void record_external(cudaStream_t stream);
-    void record_external(ExecutionView view) { record_external(view.stream()); }
+    void record(ExecutionView view);
+    void record_external(ExecutionView view);
 
-    void wait(cudaStream_t stream) const;
-    void wait(ExecutionView view) const { wait(view.stream()); }
-    void wait_external(cudaStream_t stream) const;
-    void wait_external(ExecutionView view) const { wait_external(view.stream()); }
+    void wait(ExecutionView view) const;
+    void wait_external(ExecutionView view) const;
 
     [[nodiscard]] bool ready() const;
     void synchronize() const;
-    [[nodiscard]] cudaEvent_t raw() const noexcept { return event_; }
+    [[nodiscard]] void* native_event() const noexcept { return event_; }
     [[nodiscard]] explicit operator bool() const noexcept { return event_ != nullptr; }
 
 private:
-    cudaEvent_t event_ = nullptr;
+    void* event_ = nullptr;
 };
 
 } // namespace ninfer

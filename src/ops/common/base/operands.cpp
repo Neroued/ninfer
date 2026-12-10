@@ -1,4 +1,4 @@
-#include "ops/common/base/operands.h"
+#include "common/base/operands.h"
 
 #include <cmath>
 #include <cstdint>

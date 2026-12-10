@@ -1,0 +1,147 @@
+#pragma once
+
+#include "ninfer/model/contract.h"
+#include "ninfer/model/multimodal.h"
+#include "ninfer/model/topology.h"
+#include "ninfer/types.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer {
+class ArenaBacking;
+} // namespace ninfer
+
+namespace ninfer::model {
+
+enum class KvQuantKind : std::uint8_t {
+    Bf16     = 0,
+    Int8G64  = 1,
+    Fp8G128  = 2,
+    Nvfp4G16 = 3,
+    K8V4     = 4,
+};
+
+enum class SpeculativeKind : std::uint8_t {
+    None   = 0,
+    Mtp    = 1,
+    DFlash = 2,
+};
+
+[[nodiscard]] KvQuantKind parse_kv_quant_kind(std::string_view s);
+[[nodiscard]] SpeculativeKind parse_speculative_kind(std::string_view s);
+[[nodiscard]] std::string_view kv_quant_kind_name(KvQuantKind kind) noexcept;
+[[nodiscard]] std::string_view speculative_kind_name(SpeculativeKind kind) noexcept;
+
+// Model-agnostic load configuration passed from thin runtime assembly into L2 ModelRegistry.
+struct ModelLoadOptions {
+    std::string artifact_path;
+    std::string model_id;
+    std::int32_t device_id             = 0;
+    ParallelConfig parallel{};
+    RankId rank                        = 0;
+    KvQuantKind kv_quant               = KvQuantKind::Int8G64;
+    DType gdn_state_dtype              = DType::FP32;
+    std::uint32_t max_context_tokens   = 131072;
+    std::uint32_t max_batch_size       = 64;
+    std::uint32_t max_prefill_tokens   = 1024;
+    std::uint32_t kv_capacity_tokens   = 0; // 0 = auto fill remaining Zone 3 VRAM
+    SpeculativeKind speculative        = SpeculativeKind::None;
+    std::uint32_t draft_tokens         = 0;
+    bool use_indexed_proposal          = true;
+    bool enable_vision                 = true;
+    bool enable_graph                  = true;
+    bool enable_prefix_cache           = true;
+    bool enable_decode_overlap         = true;
+    std::size_t expert_cache_bytes     = 0;
+    std::size_t max_zone3_device_bytes = 0;
+    std::size_t host_arena_bytes       = 0;
+    std::string comm_backend           = "auto";
+    std::string moe_backend            = "auto";
+    std::string ep_wire_format         = "bf16";
+    EndpointExchanger* endpoint_exchanger = nullptr;
+};
+
+struct ModelTextResources {
+    std::string tokenizer_json;
+    std::string tokenizer_config_json;
+    std::string chat_template_jinja;
+    std::vector<TokenId> eos_token_ids;
+};
+
+// Pure-L2 runtime descriptor published by an initialized ModelInstance for upper-layer assembly.
+struct ModelRuntimeDescriptor {
+    std::string architecture;
+    std::string frontend_family; // e.g. "qwen", "generic"
+    std::string model_id;
+    ModelSpec model_spec;
+    ExecutionTopology topology;
+    RankId rank                         = 0;
+    std::size_t weight_arena_bytes      = 0;
+    std::size_t workspace_arena_bytes   = 0;
+    std::size_t zone3_device_bytes      = 0;
+    std::size_t zone3_host_bytes        = 0;
+    bool shared_physical_memory         = false;
+    std::uint32_t max_active_seqs       = 64;
+    std::uint32_t max_prefill_tokens    = 1024;
+    std::uint32_t kv_capacity_tokens    = 0;
+    bool owns_lm_head                   = true;
+    bool graph_enabled                  = false;
+    bool speculative_enabled            = false;
+    std::uint32_t draft_tokens          = 0;
+    bool enable_prefix_cache            = true;
+    bool enable_decode_overlap          = false;
+    ModelTextResources text_resources;
+};
+
+// Pure-L2 model instance abstraction hiding model-specific implementation from L4/L5/apps.
+class ModelInstance {
+public:
+    virtual ~ModelInstance() = default;
+
+    [[nodiscard]] virtual ExecutionBackend& execution_backend() noexcept             = 0;
+    [[nodiscard]] virtual const ExecutionBackend& execution_backend() const noexcept = 0;
+    [[nodiscard]] virtual const ModelRuntimeDescriptor& descriptor() const noexcept  = 0;
+
+    [[nodiscard]] virtual MultimodalPreprocessor* multimodal_preprocessor() noexcept {
+        return nullptr;
+    }
+    [[nodiscard]] virtual ArenaBacking* device_arena() noexcept { return nullptr; }
+    [[nodiscard]] virtual ArenaBacking* host_arena() noexcept { return nullptr; }
+
+    [[nodiscard]] virtual std::uint64_t graph_body_hits() const noexcept { return 0; }
+    [[nodiscard]] virtual std::uint64_t graph_body_misses() const noexcept { return 0; }
+};
+
+class ModelFactory {
+public:
+    virtual ~ModelFactory() = default;
+
+    [[nodiscard]] virtual std::string_view architecture() const noexcept = 0;
+
+    // Populates default balanced PP stage_layers or model-specific parallel constraints.
+    virtual void normalize_parallel_config(const std::string& artifact_path,
+                                           ParallelConfig& parallel) const = 0;
+
+    [[nodiscard]] virtual std::unique_ptr<ModelInstance>
+    create(const ModelLoadOptions& options) const = 0;
+};
+
+// Global registry mapping .ninfer architecture names (e.g. "qwen3_5") to L2 ModelFactory instances.
+class ModelRegistry {
+public:
+    static ModelRegistry& instance();
+
+    void register_factory(std::unique_ptr<ModelFactory> factory);
+    [[nodiscard]] const ModelFactory* find(std::string_view architecture) const noexcept;
+    [[nodiscard]] std::vector<std::string> registered_architectures() const;
+
+private:
+    ModelRegistry() = default;
+};
+
+} // namespace ninfer::model

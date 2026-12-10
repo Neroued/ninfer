@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #include "moe_test_helpers.cuh"
 #include "ninfer/comm/moe.h"
 #include "ninfer/ops/moe/moe.h"
@@ -177,17 +178,17 @@ void run_bf16_routed_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, st
     if (test_graph) {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t gexec = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeRelaxed));
+        CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeRelaxed));
         routed_moe(t_x, spec, {bank, {}}, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
-        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+        CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
         CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
-        CUDA_CHECK(cudaGraphLaunch(gexec, exec.stream()));
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CUDA_CHECK(cudaGraphExecDestroy(gexec));
         CUDA_CHECK(cudaGraphDestroy(graph));
     } else {
         routed_moe(t_x, spec, {bank, {}}, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     }
 
     HostMoeBankRef hbank{&d_gu.host.parent, &d_dn.host.parent,
@@ -331,7 +332,7 @@ TEST_CASE("GPU fused_moe, MoeTokenPacket end-to-end, and LocalResidentMoeBackend
     auto exec = ctx.compute_view();
     const auto ovf = backend->dispatch_and_compute(din, bank, t_out, d_ws.span(), exec);
     CHECK(!ovf.overflowed);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
     std::vector<std::uint16_t> got(H * T);
     CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), H * T * 2, cudaMemcpyDeviceToHost));
@@ -353,7 +354,7 @@ TEST_CASE("GPU fused_moe, MoeTokenPacket end-to-end, and LocalResidentMoeBackend
     SharedExpertTerm sh_term{SharedExpertKind::Scaled, *din.shared_weights, t_shc};
     routed_moe(pkt, fspec.routed, {bank, {}}, ExpertSubset{ExpertSubsetKind::All, {}}, sh_term,
                MoeEpilogue::Write, t_out, arena, exec);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
     CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), H * T * 2, cudaMemcpyDeviceToHost));
     const auto mp = compare_f64_vs_bf16(ref_out, got);
@@ -373,7 +374,7 @@ TEST_CASE("GPU fused_moe, MoeTokenPacket end-to-end, and LocalResidentMoeBackend
         fw.shared  = *din.shared_weights;
         fused_moe(t_x, fspec, fw, ExpertSubset{ExpertSubsetKind::None, {}}, MoeEpilogue::Write,
                   t_out, none_arena, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), H * T * 2, cudaMemcpyDeviceToHost));
         std::vector<double> ref_none;
         reference_routed_moe_f64(h_x.data(), T, fspec.routed, hbank, ref_ids.data(), ref_wts.data(),

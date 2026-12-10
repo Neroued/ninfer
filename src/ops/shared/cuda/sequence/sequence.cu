@@ -1,8 +1,8 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/ops/sequence.h"
-#include "ops/common/base/operands.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/launch.h"
+#include "common/base/operands.h"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/launch.h"
 
 #include <cuda_runtime.h>
 
@@ -438,7 +438,7 @@ void prepare_causal_pairs(const CausalPairInputs& in, const CausalPairOutputs& o
             sl.skip += offset;
         }
         pair_kernel<<<dim3(static_cast<unsigned>(p), static_cast<unsigned>(count)), 128, 0,
-                      exec.stream()>>>(sl);
+                      cuda_stream_of(exec)>>>(sl);
     });
     CUDA_CHECK(cudaGetLastError());
 }
@@ -524,7 +524,7 @@ void prepare_causal_pairs(const RaggedCausalPairInputs& in, const RaggedCausalPa
         axes,
     };
     common::for_each_token_slice(n_out, 1, [&](int offset, int count) {
-        ragged_pair_kernel<<<dim3(static_cast<unsigned>(count), 1), 128, 0, exec.stream()>>>(
+        ragged_pair_kernel<<<dim3(static_cast<unsigned>(count), 1), 128, 0, cuda_stream_of(exec)>>>(
             args, offset);
     });
     CUDA_CHECK(cudaGetLastError());
@@ -562,7 +562,7 @@ void prepare_verify_impl(const Tensor& anchors, const Tensor& drafts,
         const std::int64_t begin = static_cast<std::int64_t>(offset) * w;
         const dim3 grid(static_cast<unsigned>(common::div_up(w, kBlock)),
                         static_cast<unsigned>(count));
-        prepare_verify_kernel<<<grid, kBlock, 0, exec.stream()>>>(
+        prepare_verify_kernel<<<grid, kBlock, 0, cuda_stream_of(exec)>>>(
             static_cast<const std::int32_t*>(anchors.data) + offset,
             static_cast<const std::int32_t*>(drafts.data) +
                 static_cast<std::int64_t>(offset) * (drafts.nb[1] / 4),
@@ -642,7 +642,7 @@ void prepare_autoregressive_round(const Tensor& verify_ids, const Tensor& next_a
     common::for_each_token_slice(B, 1, [&](int offset, int count) {
         const dim3 grid(static_cast<unsigned>(common::div_up(T, kBlock)),
                         static_cast<unsigned>(count));
-        prepare_autoregressive_round_kernel<<<grid, kBlock, 0, exec.stream()>>>(
+        prepare_autoregressive_round_kernel<<<grid, kBlock, 0, cuda_stream_of(exec)>>>(
             static_cast<const std::int32_t*>(verify_ids.data) +
                 static_cast<std::int64_t>(offset) * T,
             static_cast<const std::int32_t*>(next_anchors.data) + offset,
@@ -682,7 +682,7 @@ void prepare_masked_block(const Tensor& anchors, const Tensor& lengths, const Te
     }
     common::check_disjoint(ids, positions, "ids and positions", op);
     const unsigned threads = w <= 32 ? 32U : (w <= 128 ? 128U : 256U);
-    prepare_masked_block_kernel<<<static_cast<unsigned>(b), threads, 0, exec.stream()>>>(
+    prepare_masked_block_kernel<<<static_cast<unsigned>(b), threads, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::int32_t*>(anchors.data),
         static_cast<const std::int32_t*>(lengths.data),
         static_cast<const std::int32_t*>(valid_columns.data), mask_id,
@@ -721,7 +721,7 @@ void prepare_ragged_prefix(const Tensor& source, const Tensor& lanes, const Tens
     common::for_each_token_slice(b, 1, [&](int offset, int count) {
         const dim3 grid(static_cast<unsigned>(w), static_cast<unsigned>(count),
                         static_cast<unsigned>(std::min(tiles, 65535)));
-        prepare_ragged_prefix_kernel<<<grid, kRaggedPrefixBlock, 0, exec.stream()>>>(
+        prepare_ragged_prefix_kernel<<<grid, kRaggedPrefixBlock, 0, cuda_stream_of(exec)>>>(
             static_cast<const uint4*>(source.data),
             static_cast<const std::int32_t*>(lanes.data) + offset,
             static_cast<const std::int32_t*>(starts.data) + offset,
@@ -744,7 +744,7 @@ void device_lookahead_init(LookaheadDeviceControl* ctrl, const std::int64_t* sta
     }
     constexpr std::uint32_t kThreads = 256U;
     const std::uint32_t blocks       = (batch_rows + kThreads - 1U) / kThreads;
-    device_lookahead_init_kernel<<<blocks, kThreads, 0, exec.stream()>>>(
+    device_lookahead_init_kernel<<<blocks, kThreads, 0, cuda_stream_of(exec)>>>(
         ctrl, state_slot_a, state_slot_b, state_src_offsets, state_dst_offsets, batch_rows,
         max_context);
     CUDA_CHECK(cudaGetLastError());
@@ -760,7 +760,7 @@ void device_lookahead_publish_and_advance(
         throw std::invalid_argument("device_lookahead_publish_and_advance: invalid arguments");
     }
     const std::uint32_t threads = batch_rows <= 64U ? 64U : (batch_rows <= 256U ? 256U : 512U);
-    device_lookahead_publish_and_advance_kernel<<<1, threads, 0, exec.stream()>>>(
+    device_lookahead_publish_and_advance_kernel<<<1, threads, 0, cuda_stream_of(exec)>>>(
         ctrl, sampled_ids, live_rows, state_slot_a, state_slot_b, input_ids, positions,
         rope_positions, rope_axes, state_src_offsets, state_dst_offsets, egress_ids, egress_steps,
         batch_rows);
@@ -832,7 +832,7 @@ void resolve_prev_tokens(const Tensor& host_tokens, const Tensor& last_tokens_by
     const std::int32_t max_rows = last_tokens_by_row.ne[0];
     if (batch <= 0) { return; }
     const unsigned blocks = static_cast<unsigned>((batch + 63) / 64);
-    resolve_prev_tokens_kernel<<<blocks, 64, 0, exec.stream()>>>(
+    resolve_prev_tokens_kernel<<<blocks, 64, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::int32_t*>(host_tokens.data),
         static_cast<const std::int32_t*>(last_tokens_by_row.data),
         static_cast<const std::int32_t*>(table_rows.data),
@@ -856,7 +856,7 @@ void commit_row_tokens(const Tensor& licensed_tokens, const Tensor& licensed_cou
     const std::int32_t max_rows   = last_tokens_by_row.ne[0];
     const std::int32_t vocab_size = token_counts.data != nullptr ? token_counts.ne[0] : 0;
     const unsigned blocks         = static_cast<unsigned>((batch + 63) / 64);
-    commit_row_tokens_kernel<<<blocks, 64, 0, exec.stream()>>>(
+    commit_row_tokens_kernel<<<blocks, 64, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::int32_t*>(licensed_tokens.data),
         static_cast<const std::int32_t*>(licensed_counts.data),
         static_cast<const std::int32_t*>(table_rows.data),

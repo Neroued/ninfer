@@ -1,9 +1,9 @@
 #pragma once
 
-#include "ops/common/numeric/math.h"
-#include "ninfer/core/device.h"
-#include "ops/shared/sm12x/linear/q4/q4_a16_gemv.cuh"
-#include "ops/shared/sm12x/linear/q4/q4_operands.cuh"
+#include "common/numeric/math.h"
+#include "cuda_bridge.h"
+#include "shared/sm12x/linear/q4/q4_a16_gemv.cuh"
+#include "shared/sm12x/linear/q4/q4_operands.cuh"
 
 namespace ninfer::ops::sm12x::q4 {
 template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool Dependent = false,

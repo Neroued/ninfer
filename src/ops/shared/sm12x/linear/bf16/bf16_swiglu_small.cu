@@ -1,8 +1,8 @@
-#include "ops/shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
-#include "ops/shared/sm12x/linear/bf16/bf16_cpasync_mma.cuh"
-#include "ops/shared/sm12x/linear/bf16/bf16_gemv.cuh"
-#include "ops/shared/sm12x/linear/bf16/bf16_pool.cuh"
-#include "ops/shared/sm12x/linear/bf16/bf16_sliced_k.cuh"
+#include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
+#include "shared/sm12x/linear/bf16/bf16_cpasync_mma.cuh"
+#include "shared/sm12x/linear/bf16/bf16_gemv.cuh"
+#include "shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "shared/sm12x/linear/bf16/bf16_sliced_k.cuh"
 
 namespace ninfer::ops::sm12x::bf16 {
 

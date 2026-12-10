@@ -8,7 +8,7 @@ add_library(ninfer_ops_common STATIC
   common/moe/operands.cpp
   common/moe/planner.cpp)
 target_include_directories(ninfer_ops_common
-  PUBLIC "${PROJECT_SOURCE_DIR}/src")
+  PUBLIC "${PROJECT_SOURCE_DIR}/src/ops")
 target_link_libraries(ninfer_ops_common
   PUBLIC ninfer_headers ninfer_weight_meta ninfer_artifact)
 ninfer_apply_warnings(ninfer_ops_common)
@@ -33,7 +33,7 @@ add_library(ninfer_ops_moe_cpu STATIC
   cpu/moe/avx512_kernels.cpp
   cpu/moe/avx512_bf16_kernels.cpp)
 target_include_directories(ninfer_ops_moe_cpu
-  PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  PRIVATE "${PROJECT_SOURCE_DIR}/src/ops")
 target_link_libraries(ninfer_ops_moe_cpu
   PUBLIC ninfer_ops_common ninfer_base)
 ninfer_apply_warnings(ninfer_ops_moe_cpu)

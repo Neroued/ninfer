@@ -145,7 +145,7 @@ void PpStageLink::send_direct(std::uint32_t slot, ConstMemorySpan payload,
     if (slot >= impl_->slots) { throw std::out_of_range("PpStageLink::send_direct slot"); }
     if (payload.bytes == 0) { return; }
 #if NINFER_HAS_GPU
-    if (impl_->device_id >= 0 && compute_exec.stream() != pipeline_exec.stream()) {
+    if (impl_->device_id >= 0 && compute_exec.native_stream() != pipeline_exec.native_stream()) {
         impl_->send_ready_events[slot].record(compute_exec);
         impl_->send_ready_events[slot].wait(pipeline_exec);
     }
@@ -164,7 +164,7 @@ void PpStageLink::receive_direct(std::uint32_t slot, MemorySpan payload,
     const PeerTransfer xfer{impl_->peer, {}, payload};
     impl_->group.exchange(std::span<const PeerTransfer>{&xfer, 1}, &pipeline_exec, hint);
 #if NINFER_HAS_GPU
-    if (impl_->device_id >= 0 && compute_exec.stream() != pipeline_exec.stream()) {
+    if (impl_->device_id >= 0 && compute_exec.native_stream() != pipeline_exec.native_stream()) {
         impl_->recv_done_events[slot].record(pipeline_exec);
         impl_->recv_done_events[slot].wait(compute_exec);
     }

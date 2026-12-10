@@ -1,0 +1,88 @@
+#include "ninfer/model/registry.h"
+
+#include <mutex>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace ninfer::model {
+namespace {
+
+struct RegistryState {
+    mutable std::mutex mu;
+    std::unordered_map<std::string, std::unique_ptr<ModelFactory>> factories;
+};
+
+RegistryState& state() {
+    static RegistryState s;
+    return s;
+}
+
+} // namespace
+
+KvQuantKind parse_kv_quant_kind(std::string_view s) {
+    if (s == "bf16" || s == "BF16") return KvQuantKind::Bf16;
+    if (s == "int8" || s == "int8_g64" || s == "INT8") return KvQuantKind::Int8G64;
+    if (s == "fp8" || s == "fp8_g128" || s == "FP8") return KvQuantKind::Fp8G128;
+    if (s == "nvfp4" || s == "NVFP4") return KvQuantKind::Nvfp4G16;
+    if (s == "k8v4" || s == "K8V4") return KvQuantKind::K8V4;
+    throw std::invalid_argument("unknown kv_quant: " + std::string(s));
+}
+
+SpeculativeKind parse_speculative_kind(std::string_view s) {
+    if (s == "none" || s == "off" || s == "0" || s == "mtp0") return SpeculativeKind::None;
+    if (s == "mtp" || s == "mtp3") return SpeculativeKind::Mtp;
+    if (s == "dflash" || s == "dflash1" || s == "dflash2") return SpeculativeKind::DFlash;
+    throw std::invalid_argument("unknown speculative mode: " + std::string(s));
+}
+
+std::string_view kv_quant_kind_name(KvQuantKind kind) noexcept {
+    switch (kind) {
+        case KvQuantKind::Bf16: return "bf16";
+        case KvQuantKind::Int8G64: return "int8";
+        case KvQuantKind::Fp8G128: return "fp8";
+        case KvQuantKind::Nvfp4G16: return "nvfp4";
+        case KvQuantKind::K8V4: return "k8v4";
+    }
+    return "int8";
+}
+
+std::string_view speculative_kind_name(SpeculativeKind kind) noexcept {
+    switch (kind) {
+        case SpeculativeKind::None: return "none";
+        case SpeculativeKind::Mtp: return "mtp";
+        case SpeculativeKind::DFlash: return "dflash";
+    }
+    return "none";
+}
+
+ModelRegistry& ModelRegistry::instance() {
+    static ModelRegistry reg;
+    return reg;
+}
+
+void ModelRegistry::register_factory(std::unique_ptr<ModelFactory> factory) {
+    if (!factory) { throw std::invalid_argument("ModelRegistry: null factory"); }
+    const std::string key(factory->architecture());
+    if (key.empty()) { throw std::invalid_argument("ModelRegistry: empty architecture"); }
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.factories[key] = std::move(factory);
+}
+
+const ModelFactory* ModelRegistry::find(std::string_view architecture) const noexcept {
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    const auto it = st.factories.find(std::string(architecture));
+    return (it == st.factories.end()) ? nullptr : it->second.get();
+}
+
+std::vector<std::string> ModelRegistry::registered_architectures() const {
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    std::vector<std::string> out;
+    out.reserve(st.factories.size());
+    for (const auto& [k, _] : st.factories) { out.push_back(k); }
+    return out;
+}
+
+} // namespace ninfer::model

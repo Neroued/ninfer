@@ -1,6 +1,6 @@
 #include "../common/bench_harness.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/task_pool.h"
@@ -10,9 +10,9 @@
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
-#include "ops/common/moe/operands.h"
-#include "ops/common/quant/csf32.h"
-#include "ops/common/testing/moe/weight_factory.h"
+#include "common/moe/operands.h"
+#include "common/quant/csf32.h"
+#include "common/testing/moe/weight_factory.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -90,7 +90,7 @@ MoeHwRoofline detect_moe_roofline(const DeviceContext& dev) {
     DeviceBuffer a(dev.device_id(), kBytes), b(dev.device_id(), kBytes);
     CUDA_CHECK(cudaMemset(a.data(), 0x5A, kBytes));
     CUDA_CHECK(cudaMemset(b.data(), 0x00, kBytes));
-    const auto stream      = dev.compute_view().stream();
+    const auto stream      = ninfer::cuda_stream_of(dev.compute_view());
     const std::size_t vecs = kBytes / sizeof(uint4);
     for (int i = 0; i < 3; ++i) {
         bw_probe_kernel<<<1024, 256, 0, stream>>>(

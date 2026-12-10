@@ -1,13 +1,13 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/common/numeric/math.h"
-#include "ninfer/core/device.h"
-#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_operands.cuh"
-#include "ops/shared/sm12x/linear/q5/q5_a16_sliced_k_mma.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "common/numeric/math.h"
+#include "cuda_bridge.h"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "shared/sm12x/linear/q5/q5_operands.cuh"
+#include "shared/sm12x/linear/q5/q5_a16_sliced_k_mma.cuh"
 
 #include <algorithm>
 

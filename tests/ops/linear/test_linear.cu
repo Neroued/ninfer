@@ -1,6 +1,6 @@
 #include "ninfer/artifact/materializer.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/ops/activation_packet.h"
@@ -8,10 +8,10 @@
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
-#include "ops/common/testing/linear/reference.h"
+#include "common/testing/linear/reference.h"
 #include "../common/test_support.h"
 #include "ninfer/ops/weight_preparer.h"
-#include "ops/shared/cuda/testing/linear_weight_factory.h"
+#include "shared/cuda/testing/linear_weight_factory.h"
 
 #include <doctest.h>
 
@@ -111,17 +111,17 @@ void verify_bf16_linear_case(std::int32_t n, std::int32_t k, std::int32_t tokens
     if (test_graph && !in_place_residual) {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t graph_exec = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+        CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
         linear(x_t, wb.weight, out_t, ActivationPolicy::A16Only, ws, exec, ep);
-        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+        CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
         CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
 
         // Mutate input X completely and replay captured graph
         auto h_x2 = make_host_bf16(h_x.size(), 0x9999ULL ^ tokens);
         CUDA_CHECK(cudaMemcpyAsync(d_x_buf.span().data, h_x2.data(), h_x2.size() * 2,
-                                   cudaMemcpyHostToDevice, exec.stream()));
+                                   cudaMemcpyHostToDevice, cuda_stream_of(exec)));
     CUDA_CHECK(cudaStreamSynchronize(nullptr));
-        CUDA_CHECK(cudaGraphLaunch(graph_exec, exec.stream()));
+        CUDA_CHECK(cudaGraphLaunch(graph_exec, cuda_stream_of(exec)));
         dev.synchronize();
 
         CUDA_CHECK(cudaMemcpy(h_got.data(), d_out_buf.span().data, h_got.size() * 2,
@@ -378,7 +378,7 @@ TEST_CASE("NVFP4 and NVFP4_MUL cover A16Only, AllowA4, all 4 epilogues, Split, S
         }
         auto h_x = make_host_bf16(static_cast<std::size_t>(sc.k) * sc.t, 0x882ULL ^ sc.t);
         DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
-        CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice, exec.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice, cuda_stream_of(exec)));
         Tensor x_t(d_x.span(), DType::BF16, {sc.k, sc.t});
 
         std::vector<double> ref;
@@ -410,9 +410,9 @@ TEST_CASE("NVFP4 and NVFP4_MUL cover A16Only, AllowA4, all 4 epilogues, Split, S
     DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
     DeviceBuffer d_b(dev.device_id(), h_b.size() * 2);
     DeviceBuffer d_r(dev.device_id(), h_r.size() * 2);
-    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice, exec.stream()));
-    CUDA_CHECK(cudaMemcpyAsync(d_b.data(), h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice, exec.stream()));
-    CUDA_CHECK(cudaMemcpyAsync(d_r.data(), h_r.data(), h_r.size() * 2, cudaMemcpyHostToDevice, exec.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice, cuda_stream_of(exec)));
+    CUDA_CHECK(cudaMemcpyAsync(d_b.data(), h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice, cuda_stream_of(exec)));
+    CUDA_CHECK(cudaMemcpyAsync(d_r.data(), h_r.data(), h_r.size() * 2, cudaMemcpyHostToDevice, cuda_stream_of(exec)));
     Tensor x_t(d_x.span(), DType::BF16, {k, t});
     Tensor b_t(d_b.span(), DType::BF16, {n});
     Tensor r_t(d_r.span(), DType::BF16, {n, t});
@@ -488,15 +488,15 @@ TEST_CASE("NVFP4 and NVFP4_MUL cover A16Only, AllowA4, all 4 epilogues, Split, S
     // CUDA Graph capture + mutated input replay for NVFP4 AllowA4!
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
-    CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+    CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
     prepare_activation_packet(x_t, plan, pkt, prep_ws, exec);
     linear(pkt, wb1.weight, out1_t, ActivationPolicy::AllowA4, ws, exec, {&b_t, &r_t});
-    CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+    CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
 
     auto h_x2 = make_host_bf16(static_cast<std::size_t>(k) * t, 0xBEEFULL);
-    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice, exec.stream()));
-    CUDA_CHECK(cudaGraphLaunch(graph_exec, exec.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice, cuda_stream_of(exec)));
+    CUDA_CHECK(cudaGraphLaunch(graph_exec, cuda_stream_of(exec)));
     dev.synchronize();
     CUDA_CHECK(cudaMemcpy(got1.data(), d_out1.span().data, got1.size() * 2, cudaMemcpyDeviceToHost));
     reference_linear_f64(wb1.host_view, h_x2.data(), t, h_b.data(), h_r.data(), {}, ref1);
@@ -619,14 +619,14 @@ TEST_CASE("Q8_G32_FP16 linear engine: epilogues, odd shapes, split, swiglu, grap
     Tensor out_t(d_out.span(), DType::BF16, {n, t});
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
-    CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+    CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
     linear(x_t, wb.weight, out_t, ActivationPolicy::A16Only, ws, exec, {&b_t, &r_t});
-    CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+    CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
 
     auto h_x2 = make_host_bf16(static_cast<std::size_t>(k) * t, 0x8999ULL);
-    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice, exec.stream()));
-    CUDA_CHECK(cudaGraphLaunch(graph_exec, exec.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice, cuda_stream_of(exec)));
+    CUDA_CHECK(cudaGraphLaunch(graph_exec, cuda_stream_of(exec)));
     dev.synchronize();
     CHECK(d_out.verify_guards());
     std::vector<std::uint16_t> got_g(static_cast<std::size_t>(n) * t);
@@ -739,14 +739,14 @@ TEST_CASE("FP8_E4M3FN_ROW_BF16 linear engine: A16 & A8, ActivationPacket 1->N, S
     // CUDA Graph capture + mutated replay
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t gexec = nullptr;
-    CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+    CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
     prepare_activation_packet(x_t, plan, pkt, prep_ws, exec);
     linear(pkt, wb1.weight, out_t, ActivationPolicy::AllowA8, ws, exec, {&b_t, &r_t});
-    CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+    CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
     CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
     auto h_x2 = make_host_bf16(static_cast<std::size_t>(k) * t, 0xF8CCULL);
-    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice, exec.stream()));
-    CUDA_CHECK(cudaGraphLaunch(gexec, exec.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice, cuda_stream_of(exec)));
+    CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));
     dev.synchronize();
     CUDA_CHECK(cudaMemcpy(g1.data(), d_out.span().data, g1.size() * 2, cudaMemcpyDeviceToHost));
     reference_linear_f64(wb1.host_view, h_x2.data(), t, h_b.data(), h_r.data(), {}, ref1);
@@ -819,14 +819,14 @@ TEST_CASE("MXFP8 linear engine: A16 & A8, ActivationPacket 1->N, Split, SwiGLU, 
 
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t gexec = nullptr;
-    CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+    CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
     prepare_activation_packet(x_t, plan, pkt, prep_ws, exec);
     linear(pkt, wb.weight, out_t, ActivationPolicy::AllowA8, ws, exec, {});
-    CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+    CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
     CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
     auto h_x2 = make_host_bf16(static_cast<std::size_t>(k) * t, 0xA8BBULL);
-    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice, exec.stream()));
-    CUDA_CHECK(cudaGraphLaunch(gexec, exec.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice, cuda_stream_of(exec)));
+    CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));
     dev.synchronize();
     CHECK(pkt_buf.verify_guards());
     CHECK(d_out.verify_guards());
@@ -933,15 +933,15 @@ TEST_CASE("FP8_E4M3FN_BLOCK128X128_FP32 linear engine: epilogues, Split, SwiGLU,
 
         cudaGraph_t pgraph     = nullptr;
         cudaGraphExec_t pgexec = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+        CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
         prepare_activation_packet(x_t, plan, pkt, prep_ws, exec);
         linear(pkt, wb.weight, pout_t, ActivationPolicy::AllowA8, a8_ws, exec, {});
-        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &pgraph));
+        CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &pgraph));
         CUDA_CHECK(cudaGraphInstantiate(&pgexec, pgraph, nullptr, nullptr, 0));
         auto h_x2 = make_host_bf16(static_cast<std::size_t>(k) * t, 0xFB88ULL);
         CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice,
-                                   exec.stream()));
-        CUDA_CHECK(cudaGraphLaunch(pgexec, exec.stream()));
+                                   cuda_stream_of(exec)));
+        CUDA_CHECK(cudaGraphLaunch(pgexec, cuda_stream_of(exec)));
         dev.synchronize();
         CHECK(pkt_buf.verify_guards());
         CHECK(a8_ws_buf.verify_guards());
@@ -1041,13 +1041,13 @@ TEST_CASE("Q4_G64_FP16, Q5_G64_FP16, Q6_G64_FP16 independent engines: epilogues,
         Tensor out_t(d_out.span(), DType::BF16, {n, t});
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t gexec = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+        CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
         linear(x_t, wb.weight, out_t, ActivationPolicy::A16Only, ws, exec, {&b_t, nullptr});
-        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+        CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
         CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
         auto h_x2 = make_host_bf16(static_cast<std::size_t>(k) * t, 0x4699ULL);
-        CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice, exec.stream()));
-        CUDA_CHECK(cudaGraphLaunch(gexec, exec.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x2.data(), h_x2.size() * 2, cudaMemcpyHostToDevice, cuda_stream_of(exec)));
+        CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));
         dev.synchronize();
         std::vector<std::uint16_t> gg(static_cast<std::size_t>(n) * t);
         CUDA_CHECK(cudaMemcpy(gg.data(), d_out.span().data, gg.size() * 2, cudaMemcpyDeviceToHost));
@@ -1079,7 +1079,7 @@ TEST_CASE("linear_candidates 2-stage parallel TopK (N=8192 > 4096, K=16 and K=64
         DeviceBuffer d_logits(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
         Tensor logits_t(d_logits.span(), DType::BF16, {n, t});
         linear(x_t, wb.weight, logits_t, ActivationPolicy::A16Only, lws, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         std::vector<__nv_bfloat16> h_logits(static_cast<std::size_t>(n) * t);
         CUDA_CHECK(cudaMemcpy(h_logits.data(), d_logits.data(), h_logits.size() * 2,
                               cudaMemcpyDeviceToHost));
@@ -1093,7 +1093,7 @@ TEST_CASE("linear_candidates 2-stage parallel TopK (N=8192 > 4096, K=16 and K=64
             DeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(topk) * t * sizeof(std::int64_t));
             Tensor out_t(d_out.span(), DType::I64, {topk, t});
             linear_candidates(x_t, wb.weight, out_t, spec, ActivationPolicy::A16Only, ws, exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             std::vector<std::int64_t> h_out(static_cast<std::size_t>(topk) * t);
             CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.data(), h_out.size() * sizeof(std::int64_t),
                                   cudaMemcpyDeviceToHost));
@@ -1150,7 +1150,7 @@ TEST_CASE("Linear handles odd dimensions and executes within its queried workspa
 
         const auto h_x = make_host_bf16(static_cast<std::size_t>(sc.k) * sc.tokens, 0x1222ULL);
         DeviceBuffer d_x(dev.device_id(), h_x.size() * sizeof(h_x[0]));
-        CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice, exec.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice, cuda_stream_of(exec)));
         Tensor x(d_x.span(), DType::BF16, {sc.k, sc.tokens});
 
         const auto capacity = linear_workspace_capacity_bytes(
@@ -1214,7 +1214,7 @@ TEST_CASE("NVFP4 requantizes packets when the activation scales differ") {
         h_x[i] = (splitmix64(i ^ 0x1225ULL) & 1U) != 0 ? positive : negative;
     }
     DeviceBuffer d_x(dev.device_id(), h_x.size() * sizeof(h_x[0]));
-    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice, exec.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice, cuda_stream_of(exec)));
     Tensor x(d_x.span(), DType::BF16, {k, t});
 
     const ActivationConsumerDesc consumer{QType::NVFP4, wb.weight.layout, policy, k, 0x1p-18F};
@@ -1259,7 +1259,7 @@ TEST_CASE("Candidate keys and log-sum-exp agree on NaNs, signed zero and infinit
     auto wb = make_test_weight(dev, qtype, n, k, 0x1226ULL);
     const std::array<std::uint16_t, k> h_x{};
     DeviceBuffer d_x(dev.device_id(), sizeof(h_x));
-    CUDA_CHECK(cudaMemsetAsync(d_x.data(), 0, d_x.size(), exec.stream()));
+    CUDA_CHECK(cudaMemsetAsync(d_x.data(), 0, d_x.size(), cuda_stream_of(exec)));
     const Tensor x(d_x.span(), DType::BF16, {k, t});
 
     std::array<std::uint16_t, n> h_bias{};
@@ -1287,7 +1287,7 @@ TEST_CASE("Candidate keys and log-sum-exp agree on NaNs, signed zero and infinit
         for (const auto& values : biases) {
             std::transform(values.begin(), values.end(), h_bias.begin(), float_to_bf16_bits_rn);
             CUDA_CHECK(cudaMemcpyAsync(d_bias.data(), h_bias.data(), d_bias.size(), cudaMemcpyHostToDevice,
-                                       exec.stream()));
+                                       cuda_stream_of(exec)));
             linear_candidates(x, wb.weight, out, spec, policy, ws, exec, &bias);
             dev.synchronize();
             CUDA_CHECK(cudaMemcpy(got.data(), d_out.data(), d_out.size(), cudaMemcpyDeviceToHost));
@@ -1364,7 +1364,7 @@ TEST_CASE("ActivationPacket requires_bf16=false executes cleanly with empty bf16
     Tensor out_t(d_out.span(), DType::BF16, {n, t});
     ws.reset();
     linear(pkt, wb.weight, out_t, ActivationPolicy::AllowA8, ws, exec);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CHECK(d_out.verify_guards());
 
     std::vector<std::uint16_t> got_full(static_cast<std::size_t>(n) * t);
@@ -1438,7 +1438,7 @@ TEST_CASE("Fused linear_swiglu covers all 10 QTypes, odd fallback, Split-K, and 
             CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(sp.half_n) * t * 2);
             Tensor out_t(d_out.span(), DType::BF16, {sp.half_n, t});
 
-            CUDA_CHECK(cudaMemsetAsync(d_ws.span().data, 0xCD, d_ws.span().bytes, exec.stream()));
+            CUDA_CHECK(cudaMemsetAsync(d_ws.span().data, 0xCD, d_ws.span().bytes, cuda_stream_of(exec)));
             WorkspaceArena ws(d_ws.span());
             linear_swiglu(x_t, wb.weight, out_t, sp.policy, ws, exec, general ? &b_t : nullptr,
                           clamp);
@@ -1564,8 +1564,8 @@ TEST_CASE("linear_swiglu_to_packet covers NVFP4 cross-layout, MXFP8, BF16, 2-hop
         CanaryDeviceBuffer d_ip(dev.device_id(), std::max<std::size_t>(in_plan.packet_bytes, 4096));
         CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(out_n) * t * 2);
         Tensor out_t(d_out.span(), DType::BF16, {out_n, t});
-        CUDA_CHECK(cudaMemsetAsync(d_ws.span().data, 0xCD, d_ws.span().bytes, exec.stream()));
-        CUDA_CHECK(cudaMemsetAsync(d_mp.span().data, 0xCD, d_mp.span().bytes, exec.stream()));
+        CUDA_CHECK(cudaMemsetAsync(d_ws.span().data, 0xCD, d_ws.span().bytes, cuda_stream_of(exec)));
+        CUDA_CHECK(cudaMemsetAsync(d_mp.span().data, 0xCD, d_mp.span().bytes, cuda_stream_of(exec)));
 
         const float clamp = use_bias_clamp ? 3.0F : 0.0F;
         ActivationPacket in_pkt{};
@@ -1595,11 +1595,11 @@ TEST_CASE("linear_swiglu_to_packet covers NVFP4 cross-layout, MXFP8, BF16, 2-hop
         if (test_graph) {
             cudaGraph_t g{};
             cudaGraphExec_t ge{};
-            CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+            CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
             run_chain(mid_pkt);
-            CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &g));
+            CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &g));
             CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
-            CUDA_CHECK(cudaGraphLaunch(ge, exec.stream()));
+            CUDA_CHECK(cudaGraphLaunch(ge, cuda_stream_of(exec)));
             dev.synchronize();
             CUDA_CHECK(cudaGraphExecDestroy(ge));
             CUDA_CHECK(cudaGraphDestroy(g));

@@ -2,10 +2,10 @@
 #include "ninfer/core/task_pool.h"
 #include "ninfer/core/weight_view.h"
 #include "ninfer/ops/moe/moe.h"
-#include "ops/common/moe/bucket_hash.h"
-#include "ops/common/moe/operands.h"
-#include "ops/common/moe/planner.h"
-#include "ops/cpu/moe/kernels.h"
+#include "common/moe/bucket_hash.h"
+#include "common/moe/operands.h"
+#include "common/moe/planner.h"
+#include "cpu/moe/kernels.h"
 
 #include <algorithm>
 #include <atomic>

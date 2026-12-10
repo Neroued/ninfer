@@ -1,12 +1,13 @@
-#include "ops/shared/sm12x/linear_attention/gdn/launch.h"
-#include "ninfer/core/pdl.cuh"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/sm12x/linear_attention/core/state_io.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/linear_attention/gdn/launch.h"
+#include "pdl.cuh"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/sm12x/linear_attention/core/state_io.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
 #include <algorithm>
 #include <cuda_bf16.h>

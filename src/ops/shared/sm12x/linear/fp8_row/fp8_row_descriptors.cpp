@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
 
 #include <array>
 #include <limits>

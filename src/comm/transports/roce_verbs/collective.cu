@@ -1,7 +1,7 @@
 #include "comm/transports/roce_verbs/protocol.h"
 
-#include "ninfer/core/device.h"
-#include "ninfer/core/pdl.cuh"
+#include "cuda_bridge.h"
+#include "pdl.cuh"
 
 #include <cuda/atomic>
 #include <cuda_bf16.h>
@@ -712,7 +712,7 @@ void launch_small(const Operation& op, const ExecutionView& exec) {
     const bool reduces = op.kind == static_cast<unsigned>(Collective::AllReduce) ||
                          op.kind == static_cast<unsigned>(Collective::ReduceScatter);
     dispatch_dtype(op, reduces, [&]<class T, bool R>() {
-        dispatch_small_typed<T, R>(op, exec.stream());
+        dispatch_small_typed<T, R>(op, cuda_stream_of(exec));
     });
 }
 
@@ -720,7 +720,7 @@ void launch_bulk(const Operation& op, const ExecutionView& exec) {
     const bool reduces = op.kind == static_cast<unsigned>(Collective::AllReduce) ||
                          op.kind == static_cast<unsigned>(Collective::ReduceScatter);
     dispatch_dtype(op, reduces, [&]<class T, bool R>() {
-        dispatch_bulk_typed<T, R>(op, exec.stream());
+        dispatch_bulk_typed<T, R>(op, cuda_stream_of(exec));
     });
 }
 
@@ -728,10 +728,10 @@ void launch_direct(const DirectOperation& op, const ExecutionView& exec) {
     const unsigned grid_x  = (op.local_dst != nullptr && op.local_copy_bytes > 0U) ? 16U : 1U;
     const unsigned threads = grid_x > 1U ? 512U : 256U;
     if (op.pdl_dependent) {
-        const ninfer::pdl::LaunchConfig cfg{dim3(grid_x), dim3(threads), 0, exec.stream()};
+        const ninfer::pdl::LaunchConfig cfg{dim3(grid_x), dim3(threads), 0, cuda_stream_of(exec)};
         CUDA_CHECK(ninfer::pdl::launch_dependent(cfg, direct_transfer_kernel<true>, op));
     } else {
-        direct_transfer_kernel<false><<<grid_x, threads, 0, exec.stream()>>>(op);
+        direct_transfer_kernel<false><<<grid_x, threads, 0, cuda_stream_of(exec)>>>(op);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -741,7 +741,7 @@ void launch_varlen(const VarlenOperation& op, const ExecutionView& exec) {
     void* args[]        = {const_cast<VarlenOperation*>(&op)};
     const unsigned grid = 2U * op.view.lanes;
     CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<void*>(fn), dim3(grid), dim3(512U),
-                                           args, 0, exec.stream()));
+                                           args, 0, cuda_stream_of(exec)));
     CUDA_CHECK(cudaGetLastError());
 }
 

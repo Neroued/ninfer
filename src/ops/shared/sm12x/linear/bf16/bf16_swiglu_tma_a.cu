@@ -1,6 +1,6 @@
-#include "ops/shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
-#include "ops/shared/sm12x/linear/bf16/bf16_pool.cuh"
-#include "ops/shared/sm12x/linear/bf16/bf16_tma_mma.cuh"
+#include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
+#include "shared/sm12x/linear/bf16/bf16_pool.cuh"
+#include "shared/sm12x/linear/bf16/bf16_tma_mma.cuh"
 
 namespace ninfer::ops::sm12x::bf16 {
 

@@ -1,10 +1,10 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/sampling.h"
-#include "ops/common/base/operands.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "common/base/operands.h"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
 
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/warp/warp_merge_sort.cuh>
@@ -1644,7 +1644,7 @@ void select_candidates_impl(const Tensor& logits, int token_begin, int token_dom
     const int* valid_ptr = static_cast<const int*>(valid_columns.data);
     const auto draft_r   = make_token_rows(drafts);
     const bool fp32      = logits.dtype == DType::FP32;
-    const auto stream    = exec.stream();
+    const auto stream    = cuda_stream_of(exec);
 
     for (std::int64_t offset = 0; offset < columns; offset += kColumnSlab) {
         const int width = static_cast<int>(std::min<std::int64_t>(columns - offset, kColumnSlab));
@@ -1755,7 +1755,7 @@ void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* 
             merged_ids->ne[1] != steps || merged_ids->ne[2] != batch) {
             throw std::invalid_argument("candidate_selector_path: gathered keys/candidate_ids mismatch");
         }
-        candidate_selector_path_kernel<true><<<static_cast<unsigned>(batch), 128, 0, exec.stream()>>>(
+        candidate_selector_path_kernel<true><<<static_cast<unsigned>(batch), 128, 0, cuda_stream_of(exec)>>>(
             static_cast<const unsigned long long*>(keys->data), nullptr, nullptr,
             static_cast<const __nv_bfloat16*>(projected_hidden.data),
             static_cast<const int*>(anchors.data),
@@ -1773,7 +1773,7 @@ void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* 
             in_unary->ne[0] != kPathCands || in_unary->ne[1] != steps || in_unary->ne[2] != batch) {
             throw std::invalid_argument("candidate_selector_path: candidate_ids/unary_scores mismatch");
         }
-        candidate_selector_path_kernel<false><<<static_cast<unsigned>(batch), 128, 0, exec.stream()>>>(
+        candidate_selector_path_kernel<false><<<static_cast<unsigned>(batch), 128, 0, cuda_stream_of(exec)>>>(
             nullptr, static_cast<const int*>(in_ids->data),
             static_cast<const float*>(in_unary->data),
             static_cast<const __nv_bfloat16*>(projected_hidden.data),
@@ -1854,12 +1854,12 @@ void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig
     check_live_rows(live_rows, batch, dev, kOp);
 
     if (has_lse) {
-        sample_kernel<true><<<static_cast<unsigned>(batch), 32, 0, exec.stream()>>>(
+        sample_kernel<true><<<static_cast<unsigned>(batch), 32, 0, cuda_stream_of(exec)>>>(
             static_cast<const unsigned long long*>(candidates.data), cap, batch, ranks, configs,
             static_cast<const int*>(logical_positions.data), purpose, static_cast<int*>(output.data),
             static_cast<const int*>(live_rows.data), static_cast<float*>(top1_probabilities.data));
     } else {
-        sample_kernel<false><<<static_cast<unsigned>(batch), 32, 0, exec.stream()>>>(
+        sample_kernel<false><<<static_cast<unsigned>(batch), 32, 0, cuda_stream_of(exec)>>>(
             static_cast<const unsigned long long*>(candidates.data), cap, batch, ranks, configs,
             static_cast<const int*>(logical_positions.data), purpose, static_cast<int*>(output.data),
             static_cast<const int*>(live_rows.data), nullptr);
@@ -1900,7 +1900,7 @@ void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* conf
     }
     check_live_rows(live_rows, batch, dev, kOp);
 
-    accept_kernel<<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0, exec.stream()>>>(
+    accept_kernel<<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0, cuda_stream_of(exec)>>>(
         static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
         make_token_rows(drafts), static_cast<const int*>(current_extents.data),
         static_cast<const int*>(base_positions.data), static_cast<int*>(licensed_tokens.data),
@@ -1949,7 +1949,7 @@ void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfi
     check_live_rows(live_rows, batch, dev, kOp);
 
     accept_sparse_kernel<<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0,
-                           exec.stream()>>>(
+                           cuda_stream_of(exec)>>>(
         static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
         make_token_rows(drafts), make_sparse_proposal(candidate_ids, proposal_q),
         static_cast<const int*>(current_extents.data), static_cast<const int*>(base_positions.data),
@@ -2031,7 +2031,7 @@ void increment_token_counts(const Tensor& token_ids, Tensor& token_counts,
         throw std::invalid_argument("increment_token_counts: vectors must be non-empty 1D");
     }
     const int n = token_ids.ne[0];
-    increment_token_counts_kernel<<<static_cast<unsigned>(div_up(n, 256)), 256, 0, exec.stream()>>>(
+    increment_token_counts_kernel<<<static_cast<unsigned>(div_up(n, 256)), 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::int32_t*>(token_ids.data), n,
         static_cast<std::int32_t*>(token_counts.data));
     CUDA_CHECK(cudaGetLastError());
@@ -2053,7 +2053,7 @@ void increment_token_counts_batch(const Tensor& token_ids, const Tensor& valid_c
         token_counts.nb[1] < static_cast<std::int64_t>(v) * 4 || (token_counts.nb[1] % 4) != 0) {
         throw std::invalid_argument("increment_token_counts_batch: invalid tensor shape/stride");
     }
-    increment_prefix_counts_kernel<<<static_cast<unsigned>(b), 128, 0, exec.stream()>>>(
+    increment_prefix_counts_kernel<<<static_cast<unsigned>(b), 128, 0, cuda_stream_of(exec)>>>(
         static_cast<const int*>(token_ids.data), static_cast<const int*>(valid_columns.data),
         static_cast<const int*>(slots.data), static_cast<int*>(token_counts.data), t,
         token_counts.nb[1] / 4);

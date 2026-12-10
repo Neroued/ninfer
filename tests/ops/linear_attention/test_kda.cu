@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #include "ninfer/ops/linear_attention/causal_conv.h"
 #include "ninfer/ops/linear_attention/kda.h"
 #include "test_helpers.cuh"
@@ -97,7 +98,7 @@ TEST_CASE("KDA direct: recurrent & Register-Direct chunked (FP32 & BF16 state, a
         kimi_delta_attention(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor, dal.tensor,
                              ddt.tensor, tc.g, dsi.tensor, so_arg, ws, dout, exec,
                              KdaOptions{.lower_bound = tc.lb, .scale = 0.0F, .normalize_qk = tc.norm_qk});
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(out_c.verify_guards());
 
         auto got_out = download_vec<std::uint16_t>(dout.data, ref_out.size());
@@ -161,7 +162,7 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
         auto dout = alloc_tensor(dev, DType::BF16, {128, g.value_heads, W, B});
         WorkspaceArena ws{};
         auto view = arena.rec_view(0, B);
-        capture_and_replay_graph(exec.stream(), [&] {
+        capture_and_replay_graph(cuda_stream_of(exec), [&] {
             kimi_delta_attention(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor, dal.tensor,
                                  ddt.tensor, dval.tensor, g, view, ws, dout.tensor, exec);
         });
@@ -240,7 +241,7 @@ TEST_CASE("KDA batched L3 StateImage & pure-Device ragged mixed batch (FP32 & BF
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
         WorkspaceArena ws(ws_buf.span());
         RaggedBatchView rb{.cu_seqlens = dcu.tensor, .table_rows = {}, .positions = {}, .num_seqs = S, .total_tokens = N, .max_seqlen = 1200};
-        capture_and_replay_graph(exec.stream(), [&] {
+        capture_and_replay_graph(cuda_stream_of(exec), [&] {
             ws.reset();
             kimi_delta_attention(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor, dal.tensor,
                                  ddt.tensor, rb, g, arena.rec_view(0, S), ws, dout.tensor, exec);
@@ -387,7 +388,7 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
                 dvalid.tensor, g, arena.rec_view(l, B), sub_rec, dout.tensor, exec,
                 KdaOptions{.lower_bound = -5.0F, .scale = 0.0F, .normalize_qk = cfg.norm_qk});
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         auto all_v = arena.all_layers_view(B, cfg.conv_c > 0);
         if (cfg.host_fold) {
@@ -403,11 +404,11 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
             kimi_delta_attention_replay_fold(rec_view, all_v, hrows, exec, row_begin);
         } else {
             auto dcommit = upload_i32(dev, {B}, commit);
-            capture_and_replay_graph(exec.stream(), [&] {
+            capture_and_replay_graph(cuda_stream_of(exec), [&] {
                 kimi_delta_attention_replay_fold(rec_view, all_v, dcommit.tensor, exec, row_begin);
             });
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         const float scale = 1.0F / std::sqrt(128.0F);
         for (int l = 0; l < L; ++l) {

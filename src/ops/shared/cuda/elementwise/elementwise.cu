@@ -1,13 +1,13 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/ops/elementwise.h"
-#include "ops/common/base/operands.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/cuda/primitives/math.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/packet_emit.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "common/base/operands.h"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/cuda/primitives/math.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/packet_emit.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -685,14 +685,14 @@ void residual_add(const Tensor& y, Tensor& x, const ExecutionView& exec, float s
     if ((n % 8) == 0 && common::is_aligned_ptr(y.data, 16) && common::is_aligned_ptr(x.data, 16)) {
         const std::int64_t vecs = n / 8;
         if (scale == 1.0F) {
-            residual_add_vec8_kernel<true><<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+            residual_add_vec8_kernel<true><<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const uint4*>(y.data), static_cast<uint4*>(x.data), vecs, 1.0F);
         } else {
-            residual_add_vec8_kernel<false><<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+            residual_add_vec8_kernel<false><<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const uint4*>(y.data), static_cast<uint4*>(x.data), vecs, scale);
         }
     } else {
-        residual_add_scalar_kernel<<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+        residual_add_scalar_kernel<<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(y.data), static_cast<__nv_bfloat16*>(x.data), n, scale);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -713,22 +713,22 @@ void scaled_residual_add(const Tensor& residual, const Tensor& update, const Ten
     if (can_vec) {
         const std::int64_t vecs = n / 8;
         if (fp32_gamma) {
-            scaled_residual_add_vec8_kernel<true><<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+            scaled_residual_add_vec8_kernel<true><<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const uint4*>(residual.data), static_cast<const uint4*>(update.data),
                 gamma.data, static_cast<uint4*>(residual_out.data), d / 8, vecs);
         } else {
-            scaled_residual_add_vec8_kernel<false><<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+            scaled_residual_add_vec8_kernel<false><<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const uint4*>(residual.data), static_cast<const uint4*>(update.data),
                 gamma.data, static_cast<uint4*>(residual_out.data), d / 8, vecs);
         }
     } else {
         if (fp32_gamma) {
-            scaled_residual_add_scalar_kernel<true><<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+            scaled_residual_add_scalar_kernel<true><<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(residual.data),
                 static_cast<const __nv_bfloat16*>(update.data), gamma.data,
                 static_cast<__nv_bfloat16*>(residual_out.data), d, n);
         } else {
-            scaled_residual_add_scalar_kernel<false><<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+            scaled_residual_add_scalar_kernel<false><<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(residual.data),
                 static_cast<const __nv_bfloat16*>(update.data), gamma.data,
                 static_cast<__nv_bfloat16*>(residual_out.data), d, n);
@@ -745,10 +745,10 @@ void add_bias(const Tensor& bias, Tensor& x, const ExecutionView& exec) {
     const int d = x.ne[0];
     if ((d % 8) == 0 && common::is_aligned_ptr(bias.data, 16) && common::is_aligned_ptr(x.data, 16)) {
         const std::int64_t vecs = n / 8;
-        add_bias_vec8_kernel<<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+        add_bias_vec8_kernel<<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const uint4*>(bias.data), static_cast<uint4*>(x.data), d / 8, vecs);
     } else {
-        add_bias_scalar_kernel<<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+        add_bias_scalar_kernel<<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(bias.data), static_cast<__nv_bfloat16*>(x.data), d, n);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -764,7 +764,7 @@ void silu_mul(const Tensor& gate, const Tensor& up, Tensor& out, const Execution
         common::is_aligned_ptr(gate.data, 16) && common::is_aligned_ptr(up.data, 16) &&
         common::is_aligned_ptr(out.data, 16)) {
         const std::int64_t vecs = n / 8;
-        silu_mul_vec8_kernel<<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+        silu_mul_vec8_kernel<<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const uint4*>(gate.data), static_cast<const uint4*>(up.data),
             static_cast<uint4*>(out.data), vecs, clamp_limit);
     } else {
@@ -773,7 +773,7 @@ void silu_mul(const Tensor& gate, const Tensor& up, Tensor& out, const Execution
             gs.ne[i] = gate.ne[i]; gs.nb[i] = gate.nb[i];
             us.ne[i] = up.ne[i];   us.nb[i] = up.nb[i];
         }
-        silu_mul_strided_kernel<<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+        silu_mul_strided_kernel<<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const std::uint8_t*>(gate.data), gs,
             static_cast<const std::uint8_t*>(up.data), us,
             static_cast<__nv_bfloat16*>(out.data), n, clamp_limit);
@@ -812,11 +812,11 @@ void silu_mul_to_packet(const Tensor& gate, const Tensor& up, const ActivationPa
 
     if (tgt.runtime_kind == common::kPktTagFp8RowA8) {
         if (write_bf16) {
-            silu_mul_to_fp8_row_kernel<true><<<static_cast<unsigned>(tokens), 256, 0, exec.stream()>>>(
+            silu_mul_to_fp8_row_kernel<true><<<static_cast<unsigned>(tokens), 256, 0, cuda_stream_of(exec)>>>(
                 gp, gcs, up_p, ucs, tgt.codes, static_cast<float*>(tgt.scales), tgt.bf16_out, k,
                 opts.clamp_limit);
         } else {
-            silu_mul_to_fp8_row_kernel<false><<<static_cast<unsigned>(tokens), 256, 0, exec.stream()>>>(
+            silu_mul_to_fp8_row_kernel<false><<<static_cast<unsigned>(tokens), 256, 0, cuda_stream_of(exec)>>>(
                 gp, gcs, up_p, ucs, tgt.codes, static_cast<float*>(tgt.scales), nullptr, k,
                 opts.clamp_limit);
         }
@@ -824,11 +824,11 @@ void silu_mul_to_packet(const Tensor& gate, const Tensor& up, const ActivationPa
         const int total_groups = (k / 32) * tokens;
         const unsigned blocks  = static_cast<unsigned>(common::div_up(total_groups, 64));
         if (write_bf16) {
-            silu_mul_to_mxfp8_kernel<true><<<blocks, 256, 0, exec.stream()>>>(
+            silu_mul_to_mxfp8_kernel<true><<<blocks, 256, 0, cuda_stream_of(exec)>>>(
                 gp, gcs, up_p, ucs, tgt.codes, static_cast<std::uint8_t*>(tgt.scales), tgt.bf16_out,
                 k, total_groups, opts.clamp_limit);
         } else {
-            silu_mul_to_mxfp8_kernel<false><<<blocks, 256, 0, exec.stream()>>>(
+            silu_mul_to_mxfp8_kernel<false><<<blocks, 256, 0, cuda_stream_of(exec)>>>(
                 gp, gcs, up_p, ucs, tgt.codes, static_cast<std::uint8_t*>(tgt.scales), nullptr, k,
                 total_groups, opts.clamp_limit);
         }
@@ -836,11 +836,11 @@ void silu_mul_to_packet(const Tensor& gate, const Tensor& up, const ActivationPa
         common::for_each_token_slice(tokens, 16, [&](int offset, int count) {
             const dim3 grid(static_cast<unsigned>(k / 128), static_cast<unsigned>((count + 15) / 16));
             if (write_bf16) {
-                silu_mul_to_fp8_block_kernel<true><<<grid, 256, 0, exec.stream()>>>(
+                silu_mul_to_fp8_block_kernel<true><<<grid, 256, 0, cuda_stream_of(exec)>>>(
                     gp, gcs, up_p, ucs, tgt.codes, static_cast<float*>(tgt.scales), tgt.bf16_out,
                     count, k, tokens, offset, opts.clamp_limit);
             } else {
-                silu_mul_to_fp8_block_kernel<false><<<grid, 256, 0, exec.stream()>>>(
+                silu_mul_to_fp8_block_kernel<false><<<grid, 256, 0, cuda_stream_of(exec)>>>(
                     gp, gcs, up_p, ucs, tgt.codes, static_cast<float*>(tgt.scales), nullptr, count,
                     k, tokens, offset, opts.clamp_limit);
             }
@@ -850,11 +850,11 @@ void silu_mul_to_packet(const Tensor& gate, const Tensor& up, const ActivationPa
         const unsigned blocks    = static_cast<unsigned>((tasks + 255) / 256);
         auto launch_nvfp4        = [&]<int TileT>() {
             if (write_bf16) {
-                silu_mul_to_nvfp4_kernel<TileT, true><<<blocks, 256, 0, exec.stream()>>>(
+                silu_mul_to_nvfp4_kernel<TileT, true><<<blocks, 256, 0, cuda_stream_of(exec)>>>(
                     gp, gcs, up_p, ucs, tgt.codes, static_cast<std::uint8_t*>(tgt.scales),
                     tgt.bf16_out, k, tokens, tgt.nvfp4_input_scale, opts.clamp_limit);
             } else {
-                silu_mul_to_nvfp4_kernel<TileT, false><<<blocks, 256, 0, exec.stream()>>>(
+                silu_mul_to_nvfp4_kernel<TileT, false><<<blocks, 256, 0, cuda_stream_of(exec)>>>(
                     gp, gcs, up_p, ucs, tgt.codes, static_cast<std::uint8_t*>(tgt.scales), nullptr,
                     k, tokens, tgt.nvfp4_input_scale, opts.clamp_limit);
             }
@@ -863,7 +863,7 @@ void silu_mul_to_packet(const Tensor& gate, const Tensor& up, const ActivationPa
         else if (tgt.runtime_kind == common::kPktTagNvfp4Tiled256) launch_nvfp4.template operator()<256>();
         else launch_nvfp4.template operator()<1>();
         cuda_detail::zero_nvfp4_pad_scales(tgt.runtime_kind, static_cast<std::uint8_t*>(tgt.scales),
-                                           tokens, tgt.padded_tokens, k, exec.stream());
+                                           tokens, tgt.padded_tokens, k, cuda_stream_of(exec));
     } else {
         throw std::invalid_argument("silu_mul_to_packet: unknown ActivationPacket encoding tag");
     }
@@ -877,10 +877,10 @@ void sigmoid_mul(const Tensor& gate, Tensor& x, const ExecutionView& exec) {
     if (n == 0) { return; }
     if ((n % 8) == 0 && common::is_aligned_ptr(gate.data, 16) && common::is_aligned_ptr(x.data, 16)) {
         const std::int64_t vecs = n / 8;
-        sigmoid_mul_vec8_kernel<<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+        sigmoid_mul_vec8_kernel<<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const uint4*>(gate.data), static_cast<uint4*>(x.data), vecs);
     } else {
-        sigmoid_mul_scalar_kernel<<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+        sigmoid_mul_scalar_kernel<<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(x.data), n);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -896,18 +896,18 @@ void gelu(const Tensor& x, Tensor& out, GeluMode mode, const ExecutionView& exec
     if (vec8) {
         const std::int64_t vecs = n / 8;
         if (mode == GeluMode::Exact) {
-            gelu_vec8_kernel<GeluMode::Exact><<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+            gelu_vec8_kernel<GeluMode::Exact><<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const uint4*>(x.data), static_cast<uint4*>(out.data), vecs);
         } else {
-            gelu_vec8_kernel<GeluMode::Tanh><<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+            gelu_vec8_kernel<GeluMode::Tanh><<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const uint4*>(x.data), static_cast<uint4*>(out.data), vecs);
         }
     } else {
         if (mode == GeluMode::Exact) {
-            gelu_scalar_kernel<GeluMode::Exact><<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+            gelu_scalar_kernel<GeluMode::Exact><<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data), n);
         } else {
-            gelu_scalar_kernel<GeluMode::Tanh><<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+            gelu_scalar_kernel<GeluMode::Tanh><<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data), n);
         }
     }
@@ -923,22 +923,22 @@ void logit_softcap(const Tensor& x, float softcap, Tensor& out, const ExecutionV
     if (x.dtype == DType::BF16) {
         if ((n % 8) == 0 && common::is_aligned_ptr(x.data, 16) && common::is_aligned_ptr(out.data, 16)) {
             const std::int64_t vecs = n / 8;
-            logit_softcap_bf16_vec8_kernel<<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+            logit_softcap_bf16_vec8_kernel<<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const uint4*>(x.data), static_cast<uint4*>(out.data), vecs, softcap,
                 inv_s);
         } else {
-            logit_softcap_bf16_scalar_kernel<<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+            logit_softcap_bf16_scalar_kernel<<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data), n,
                 softcap, inv_s);
         }
     } else {
         if ((n % 4) == 0 && common::is_aligned_ptr(x.data, 16) && common::is_aligned_ptr(out.data, 16)) {
             const std::int64_t vecs = n / 4;
-            logit_softcap_f32_vec4_kernel<<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+            logit_softcap_f32_vec4_kernel<<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const float4*>(x.data), static_cast<float4*>(out.data), vecs, softcap,
                 inv_s);
         } else {
-            logit_softcap_f32_scalar_kernel<<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+            logit_softcap_f32_scalar_kernel<<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const float*>(x.data), static_cast<float*>(out.data), n, softcap, inv_s);
         }
     }
@@ -953,22 +953,22 @@ void cast(const Tensor& src, Tensor& dst, const ExecutionView& exec) {
     if (src.dtype == dst.dtype) {
         CUDA_CHECK(cudaMemcpyAsync(dst.data, src.data,
                                    static_cast<std::size_t>(n) * dtype_size(src.dtype),
-                                   cudaMemcpyDeviceToDevice, exec.stream()));
+                                   cudaMemcpyDeviceToDevice, cuda_stream_of(exec)));
         return;
     }
     if (src.dtype == DType::FP32 && dst.dtype == DType::BF16 && (n % 4) == 0 &&
         common::is_aligned_ptr(src.data, 16) && common::is_aligned_ptr(dst.data, 8)) {
         const std::int64_t vecs = n / 4;
-        cast_f32_to_bf16_vec4_kernel<<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+        cast_f32_to_bf16_vec4_kernel<<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const float4*>(src.data), static_cast<uint2*>(dst.data), vecs);
     } else if (src.dtype == DType::BF16 && dst.dtype == DType::FP32 && (n % 4) == 0 &&
                common::is_aligned_ptr(src.data, 8) && common::is_aligned_ptr(dst.data, 16)) {
         const std::int64_t vecs = n / 4;
-        cast_bf16_to_f32_vec4_kernel<<<grid_for_1d(vecs), 256, 0, exec.stream()>>>(
+        cast_bf16_to_f32_vec4_kernel<<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const uint2*>(src.data), static_cast<float4*>(dst.data), vecs);
     } else {
         auto launch = [&]<class S, class D>() {
-            cast_kernel<S, D><<<grid_for_1d(n), 256, 0, exec.stream()>>>(
+            cast_kernel<S, D><<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const S*>(src.data), static_cast<D*>(dst.data), n);
         };
         if (src.dtype == DType::FP32 && dst.dtype == DType::BF16) launch.template operator()<float, __nv_bfloat16>();
@@ -998,19 +998,19 @@ void sum_contributions(std::span<const Tensor> contributions, const Tensor* resi
                                : nullptr;
     auto dispatch        = [&]<int C>() {
         if (res_ptr && mask_ptr) {
-            sum_contributions_kernel<C, true, true><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+            sum_contributions_kernel<C, true, true><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                 ptrs, res_ptr, static_cast<__nv_bfloat16*>(destination.data), mask_ptr,
                 destination.ne[0], tokens_per_row, total);
         } else if (res_ptr) {
-            sum_contributions_kernel<C, true, false><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+            sum_contributions_kernel<C, true, false><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                 ptrs, res_ptr, static_cast<__nv_bfloat16*>(destination.data), nullptr,
                 destination.ne[0], tokens_per_row, total);
         } else if (mask_ptr) {
-            sum_contributions_kernel<C, false, true><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+            sum_contributions_kernel<C, false, true><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                 ptrs, nullptr, static_cast<__nv_bfloat16*>(destination.data), mask_ptr,
                 destination.ne[0], tokens_per_row, total);
         } else {
-            sum_contributions_kernel<C, false, false><<<grid_for_1d(total), 256, 0, exec.stream()>>>(
+            sum_contributions_kernel<C, false, false><<<grid_for_1d(total), 256, 0, cuda_stream_of(exec)>>>(
                 ptrs, nullptr, static_cast<__nv_bfloat16*>(destination.data), nullptr,
                 destination.ne[0], tokens_per_row, total);
         }
@@ -1032,7 +1032,7 @@ void set_i32_scalar(Tensor& destination, std::int32_t value, const ExecutionView
     if (common::tensor_numel(destination) != 1) {
         throw std::invalid_argument("set_i32_scalar: requires 1 element");
     }
-    set_i32_scalar_kernel<<<1, 1, 0, exec.stream()>>>(
+    set_i32_scalar_kernel<<<1, 1, 0, cuda_stream_of(exec)>>>(
         static_cast<std::int32_t*>(destination.data), value);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1047,7 +1047,7 @@ void assign_i32_scalar(const Tensor& source, Tensor& destination, const Executio
         throw std::invalid_argument("assign_i32_scalar: requires 1 element");
     }
     common::check_disjoint(source, destination, "source and destination", "assign_i32_scalar");
-    assign_i32_scalar_kernel<<<1, 1, 0, exec.stream()>>>(
+    assign_i32_scalar_kernel<<<1, 1, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::int32_t*>(source.data),
         static_cast<std::int32_t*>(destination.data));
     CUDA_CHECK(cudaGetLastError());
@@ -1066,7 +1066,7 @@ void add_i32_scalars(const Tensor& lhs, const Tensor& rhs, Tensor& destination,
     }
     common::check_disjoint(lhs, destination, "lhs and destination", "add_i32_scalars");
     common::check_disjoint(rhs, destination, "rhs and destination", "add_i32_scalars");
-    add_i32_scalars_kernel<<<1, 1, 0, exec.stream()>>>(
+    add_i32_scalars_kernel<<<1, 1, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::int32_t*>(lhs.data), static_cast<const std::int32_t*>(rhs.data),
         static_cast<std::int32_t*>(destination.data));
     CUDA_CHECK(cudaGetLastError());
@@ -1079,7 +1079,7 @@ void increment_i32_scalar(Tensor& scalar, const ExecutionView& exec) {
     if (common::tensor_numel(scalar) != 1) {
         throw std::invalid_argument("increment_i32_scalar: requires 1 element");
     }
-    inc_i32_scalar_kernel<<<1, 1, 0, exec.stream()>>>(static_cast<std::int32_t*>(scalar.data));
+    inc_i32_scalar_kernel<<<1, 1, 0, cuda_stream_of(exec)>>>(static_cast<std::int32_t*>(scalar.data));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1090,7 +1090,7 @@ void increment_i64_scalar(Tensor& scalar, const ExecutionView& exec) {
     if (common::tensor_numel(scalar) != 1) {
         throw std::invalid_argument("increment_i64_scalar: requires 1 element");
     }
-    inc_i64_scalar_kernel<<<1, 1, 0, exec.stream()>>>(static_cast<std::int64_t*>(scalar.data));
+    inc_i64_scalar_kernel<<<1, 1, 0, cuda_stream_of(exec)>>>(static_cast<std::int64_t*>(scalar.data));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1104,7 +1104,7 @@ void fill_i32_positions(Tensor& positions, std::int32_t start, const ExecutionVi
     if (start < 0 || static_cast<std::int64_t>(start) + positions.ne[0] > std::numeric_limits<std::int32_t>::max()) {
         throw std::invalid_argument("fill_i32_positions: start + T overflows I32");
     }
-    fill_i32_positions_kernel<<<grid_for_1d(positions.ne[0]), 256, 0, exec.stream()>>>(
+    fill_i32_positions_kernel<<<grid_for_1d(positions.ne[0]), 256, 0, cuda_stream_of(exec)>>>(
         static_cast<std::int32_t*>(positions.data), start, positions.ne[0]);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1125,7 +1125,7 @@ void offset_i32_positions(const Tensor& source, const Tensor& delta, Tensor& des
     common::check_disjoint_or_exact_alias(source, destination, "source and destination",
                                           "offset_i32_positions");
     common::check_disjoint(delta, destination, "delta and destination", "offset_i32_positions");
-    offset_i32_positions_kernel<<<grid_for_1d(source.ne[0]), 256, 0, exec.stream()>>>(
+    offset_i32_positions_kernel<<<grid_for_1d(source.ne[0]), 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::int32_t*>(source.data),
         static_cast<const std::int32_t*>(delta.data),
         static_cast<std::int32_t*>(destination.data), source.ne[0]);

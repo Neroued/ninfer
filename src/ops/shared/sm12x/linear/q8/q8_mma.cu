@@ -1,6 +1,7 @@
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/sm12x/linear/q8/q8_a16_mma.cuh"
+#include "cuda_bridge.h"
+#include "shared/cuda/primitives/launch.h"
+#include "common/numeric/math.h"
+#include "shared/sm12x/linear/q8/q8_a16_mma.cuh"
 
 namespace ninfer::ops::sm12x::q8 {
 namespace {

@@ -7,7 +7,7 @@
 #include "ninfer/core/transfer.h"
 
 #if NINFER_HAS_GPU
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #endif
 
 #include <algorithm>
@@ -125,7 +125,7 @@ public:
 
     void record([[maybe_unused]] const ExecutionView& execution) {
 #if NINFER_HAS_GPU
-        const auto err = cudaEventRecord(event_, execution.stream());
+        const auto err = cudaEventRecord(event_, cuda_stream_of(execution));
         if (err != cudaSuccess) {
             throw ArtifactError(std::string("record weight staging completion: ") +
                                 cudaGetErrorString(err));
@@ -573,7 +573,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     }
 
 #if NINFER_HAS_GPU
-    TransferCompletion completion{use_gpu ? execution->stream() : nullptr, use_gpu};
+    TransferCompletion completion{use_gpu ? cuda_stream_of(*execution) : nullptr, use_gpu};
 #endif
 
     std::size_t next_slot        = 0;

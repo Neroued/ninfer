@@ -3,8 +3,8 @@
 #include "ninfer/core/weight.h"
 #include "ninfer/core/weight_bank.h"
 #include "ninfer/ops/moe/types.h"
-#include "ops/shared/sm12x/moe/core/expert_access.cuh"
-#include "ops/shared/sm12x/moe/core/grouping.cuh"
+#include "shared/sm12x/moe/core/expert_access.cuh"
+#include "shared/sm12x/moe/core/grouping.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

@@ -1,8 +1,8 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/cuda/primitives/convert.cuh"
 
 // Reusable row-scaled FP8 T=1 CUDA-core mainloop. Each warp owns contiguous output rows and reads
 // naturally aligned E4M3 code packs. The persistent codes are decoded exactly, multiplied by the
@@ -10,9 +10,9 @@
 // owning BF16 row multiplier. Output owns the physical row mapping so fused projections reuse the
 // same weight/decode mainloop without materializing a packed parent output.
 
-#include "ops/shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
+#include "shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>

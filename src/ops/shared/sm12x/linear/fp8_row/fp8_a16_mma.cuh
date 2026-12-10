@@ -1,9 +1,9 @@
 #pragma once
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
 
 // Large-T row-scaled E4M3 weight x BF16 activation Tensor Core GEMM.
 //
@@ -13,9 +13,9 @@
 // remain BF16. Tensor Cores accumulate the complete K reduction in FP32, then the represented BF16
 // row scale is applied once before BF16 output storage.
 
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
-#include "ops/shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
 
 #include <cuda_bf16.h>
 

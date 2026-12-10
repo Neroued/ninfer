@@ -1,4 +1,4 @@
-#include "models/common/decode_graph_suite.h"
+#include "common/decode_graph_suite.h"
 
 namespace ninfer::models::common {
 

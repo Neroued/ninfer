@@ -1,9 +1,9 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/ops/rope.h"
-#include "ops/common/base/operands.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "common/base/operands.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
 
 #include <cuda_bf16.h>
 
@@ -522,7 +522,7 @@ void rope_impl(const Tensor& positions, const RopeSpec& spec, Tensor& q, Tensor*
     if (p.half_r <= 128) {
         const int groups = (hq + hk + 7) / 8;
         const unsigned blocks = static_cast<unsigned>(p.tokens * groups);
-        rope_shared_phase_kernel<<<blocks, 256, 0, exec.stream()>>>(
+        rope_shared_phase_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<__nv_bfloat16*>(q.data), q_str, hq,
             k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k_str, hk, groups, p);
     } else {
@@ -530,7 +530,7 @@ void rope_impl(const Tensor& positions, const RopeSpec& spec, Tensor& q, Tensor*
             static_cast<std::int64_t>(p.tokens) * (hq + hk) * p.half_r;
         const unsigned blocks =
             static_cast<unsigned>(std::min<std::int64_t>((total_pairs + 255) / 256, 65535));
-        rope_generic_kernel<<<blocks, 256, 0, exec.stream()>>>(
+        rope_generic_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<__nv_bfloat16*>(q.data), q_str, hq,
             k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k_str, hk, p);
     }
@@ -571,13 +571,13 @@ void rmsnorm_rope_impl(const Tensor& positions, const Tensor& qw, const Tensor* 
         if (p.head_dim <= 256) {
             const int groups      = (hq + hk + 7) / 8;
             const unsigned blocks = static_cast<unsigned>(p.tokens * groups);
-            rmsnorm_rope_shared_kernel<FW><<<blocks, 256, 0, exec.stream()>>>(
+            rmsnorm_rope_shared_kernel<FW><<<blocks, 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<__nv_bfloat16*>(q.data), q_str, hq, qw.data,
                 k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k_str, hk,
                 kw ? kw->data : nullptr, groups, epsilon, unit_offset, p);
         } else {
             const unsigned blocks = static_cast<unsigned>(std::min<std::int64_t>(total_rows, 65535));
-            rmsnorm_rope_generic_kernel<FW><<<blocks, 256, 0, exec.stream()>>>(
+            rmsnorm_rope_generic_kernel<FW><<<blocks, 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<__nv_bfloat16*>(q.data), q_str, hq, qw.data,
                 k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k_str, hk,
                 kw ? kw->data : nullptr, epsilon, unit_offset, p);

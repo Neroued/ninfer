@@ -1,5 +1,5 @@
 #include "ninfer/ops/linear_attention/types.h"
-#include "ops/common/linear_attention/operands.h"
+#include "common/linear_attention/operands.h"
 
 #include <cstdint>
 #include <limits>

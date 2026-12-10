@@ -1,10 +1,10 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/attention/dense.h"
-#include "ops/common/testing/attention/reference.h"
-#include "ops/common/testing/prng.h"
+#include "common/testing/attention/reference.h"
+#include "common/testing/prng.h"
 
 #include <doctest.h>
 
@@ -119,7 +119,7 @@ void run_packed_case(const DeviceContext& dev, AttentionHeadGeometry g,
         packed_attention(dq.tensor, dk.tensor, dv.tensor, dcu.tensor, g, ws, dout, exec, opts,
                          causal);
     }
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CHECK(out_canary.verify_guards());
 
     std::vector<double> ref_out, ref_lse;

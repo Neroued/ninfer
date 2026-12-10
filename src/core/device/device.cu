@@ -1,4 +1,4 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -42,16 +42,16 @@ void log_cuda_error(const char* op, cudaError_t err) noexcept {
     }
 }
 
-void destroy_stream(cudaStream_t& stream) noexcept {
+void destroy_stream(void*& stream) noexcept {
     if (stream != nullptr) {
-        log_cuda_error("cudaStreamDestroy", cudaStreamDestroy(stream));
+        log_cuda_error("cudaStreamDestroy", cudaStreamDestroy(static_cast<cudaStream_t>(stream)));
         stream = nullptr;
     }
 }
 
-void destroy_event(cudaEvent_t& event) noexcept {
+void destroy_event(void*& event) noexcept {
     if (event != nullptr) {
-        log_cuda_error("cudaEventDestroy", cudaEventDestroy(event));
+        log_cuda_error("cudaEventDestroy", cudaEventDestroy(static_cast<cudaEvent_t>(event)));
         event = nullptr;
     }
 }
@@ -71,13 +71,13 @@ std::string cuda_uuid_string(const cudaUUID_t& uuid) {
     return out;
 }
 
-cudaStream_t create_stream_with_priority(int priority, const char* label) {
-    cudaStream_t s   = nullptr;
-    cudaError_t err  = cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, priority);
+void* create_stream_with_priority(int priority, const char* label) {
+    cudaStream_t s  = nullptr;
+    cudaError_t err = cudaStreamCreateWithPriority(&s, cudaStreamNonBlocking, priority);
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message(label, err));
     }
-    return s;
+    return static_cast<void*>(s);
 }
 
 } // namespace
@@ -111,23 +111,22 @@ DeviceContext::DeviceContext(std::int32_t device_id)
     if (err != cudaSuccess && err != cudaErrorSetOnActiveProcess) {
         throw std::runtime_error(cuda_error_message("cudaSetDeviceFlags failed", err));
     }
-    if (err == cudaErrorSetOnActiveProcess) {
-        (void)cudaGetLastError();
-    }
+    if (err == cudaErrorSetOnActiveProcess) { (void)cudaGetLastError(); }
 
-    err = cudaGetDeviceProperties(&raw_props_, device_id);
+    cudaDeviceProp raw_props{};
+    err = cudaGetDeviceProperties(&raw_props, device_id);
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaGetDeviceProperties failed", err));
     }
 
     properties_.device_id                = device_id;
-    properties_.name                     = raw_props_.name;
-    properties_.uuid                     = cuda_uuid_string(raw_props_.uuid);
-    properties_.compute_capability_major = raw_props_.major;
-    properties_.compute_capability_minor = raw_props_.minor;
-    properties_.multiprocessor_count     = raw_props_.multiProcessorCount;
-    properties_.warp_size                = raw_props_.warpSize;
-    properties_.total_global_mem         = raw_props_.totalGlobalMem;
+    properties_.name                     = raw_props.name;
+    properties_.uuid                     = cuda_uuid_string(raw_props.uuid);
+    properties_.compute_capability_major = raw_props.major;
+    properties_.compute_capability_minor = raw_props.minor;
+    properties_.multiprocessor_count     = raw_props.multiProcessorCount;
+    properties_.warp_size                = raw_props.warpSize;
+    properties_.total_global_mem         = raw_props.totalGlobalMem;
 #if defined(NINFER_TARGET_SPARK)
     properties_.shared_physical_memory = true;
 #else
@@ -171,7 +170,6 @@ DeviceContext::DeviceContext(DeviceContext&& other) noexcept
       lazy_mu_(std::move(other.lazy_mu_)),
       high_priority_(other.high_priority_),
       low_priority_(other.low_priority_),
-      raw_props_(other.raw_props_),
       properties_(std::move(other.properties_)) {}
 
 DeviceContext& DeviceContext::operator=(DeviceContext&& other) noexcept {
@@ -192,7 +190,6 @@ DeviceContext& DeviceContext::operator=(DeviceContext&& other) noexcept {
     lazy_mu_         = std::move(other.lazy_mu_);
     high_priority_   = other.high_priority_;
     low_priority_    = other.low_priority_;
-    raw_props_       = other.raw_props_;
     properties_      = std::move(other.properties_);
     return *this;
 }
@@ -209,14 +206,14 @@ void DeviceContext::bind_to_current_thread_noexcept() const noexcept {
 }
 
 int DeviceContext::compute_capability() const noexcept {
-    return raw_props_.major * 10 + raw_props_.minor;
+    return properties_.compute_capability_major * 10 + properties_.compute_capability_minor;
 }
 
 int DeviceContext::multiprocessor_count() const noexcept {
-    return raw_props_.multiProcessorCount;
+    return properties_.multiprocessor_count;
 }
 
-std::size_t DeviceContext::total_vram() const noexcept { return raw_props_.totalGlobalMem; }
+std::size_t DeviceContext::total_vram() const noexcept { return properties_.total_global_mem; }
 
 const char* DeviceContext::sync_mode() const {
     bind_to_current_thread();
@@ -249,7 +246,7 @@ bool DeviceContext::has_stream(StreamDomain domain) const noexcept {
     return false;
 }
 
-cudaStream_t DeviceContext::stream(StreamDomain domain) const {
+void* DeviceContext::native_stream(StreamDomain domain) const {
     switch (domain) {
     case StreamDomain::Compute:  return compute_stream_;
     case StreamDomain::Transfer: return transfer_stream_;
@@ -284,11 +281,17 @@ ExecutionView DeviceContext::transfer_view() const noexcept {
 }
 
 ExecutionView DeviceContext::view(StreamDomain domain) const {
-    return {device_id_, stream(domain), domain, multiprocessor_count()};
+    return {device_id_, native_stream(domain), domain, multiprocessor_count()};
 }
 
-ExecutionView DeviceContext::borrowed_view(cudaStream_t borrowed_stream,
+ExecutionView DeviceContext::borrowed_view(const DeviceStream& borrowed_stream,
                                            StreamDomain domain) const {
+    return borrowed_view_native(borrowed_stream.native_stream(), domain);
+}
+
+ExecutionView DeviceContext::borrowed_view_native(void* borrowed_stream_raw,
+                                                  StreamDomain domain) const {
+    auto borrowed_stream = static_cast<cudaStream_t>(borrowed_stream_raw);
     DeviceScope scope(device_id_);
     cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
     const auto capture_error               = cudaStreamIsCapturing(borrowed_stream, &capture_status);
@@ -309,12 +312,12 @@ ExecutionView DeviceContext::borrowed_view(cudaStream_t borrowed_stream,
             throw std::invalid_argument("stream belongs to another device");
         }
     }
-    return {device_id_, borrowed_stream, domain, multiprocessor_count()};
+    return {device_id_, borrowed_stream_raw, domain, multiprocessor_count()};
 }
 
 void DeviceContext::synchronize(StreamDomain domain) const {
     if (!has_stream(domain)) { return; }
-    CUDA_CHECK(cudaStreamSynchronize(stream(domain)));
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(native_stream(domain))));
 }
 
 DeviceScope::DeviceScope(std::int32_t device_id) {
@@ -333,12 +336,15 @@ DeviceScope::~DeviceScope() {
     if (changed_) { log_cuda_error("restore CUDA device", cudaSetDevice(previous_)); }
 }
 
-DeviceStream::DeviceStream(const DeviceContext& device) : device_id_(device.device_id()) {
+DeviceStream::DeviceStream(const DeviceContext& device)
+    : device_id_(device.device_id()), multiprocessor_count_(device.multiprocessor_count()) {
     DeviceScope scope(device_id_);
-    const auto error = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
+    cudaStream_t s   = nullptr;
+    const auto error = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
     if (error != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaStreamCreateWithFlags failed", error));
     }
+    stream_ = static_cast<void*>(s);
 }
 
 DeviceStream::~DeviceStream() {
@@ -353,6 +359,7 @@ DeviceStream::~DeviceStream() {
 
 DeviceStream::DeviceStream(DeviceStream&& other) noexcept
     : device_id_(std::exchange(other.device_id_, -1)),
+      multiprocessor_count_(std::exchange(other.multiprocessor_count_, 0)),
       stream_(std::exchange(other.stream_, nullptr)) {}
 
 DeviceStream& DeviceStream::operator=(DeviceStream&& other) noexcept {
@@ -365,31 +372,34 @@ DeviceStream& DeviceStream::operator=(DeviceStream&& other) noexcept {
                 std::fprintf(stderr, "CUDA stream cleanup failed: %s\n", error.what());
             }
         }
-        device_id_ = std::exchange(other.device_id_, -1);
-        stream_    = std::exchange(other.stream_, nullptr);
+        device_id_            = std::exchange(other.device_id_, -1);
+        multiprocessor_count_ = std::exchange(other.multiprocessor_count_, 0);
+        stream_               = std::exchange(other.stream_, nullptr);
     }
     return *this;
 }
 
-EventTimer::EventTimer(const DeviceContext& ctx) : EventTimer(ctx, ctx.stream()) {}
+EventTimer::EventTimer(const DeviceContext& ctx) : EventTimer(ctx, ctx.compute_view()) {}
 
-EventTimer::EventTimer(const DeviceContext& ctx, cudaStream_t stream) : stream_(stream) {
-    if (stream == nullptr) { throw std::invalid_argument("CUDA timer stream is null"); }
+EventTimer::EventTimer(const DeviceContext& ctx, ExecutionView view)
+    : stream_(view.native_stream()) {
+    if (stream_ == nullptr) { throw std::invalid_argument("CUDA timer stream is null"); }
     ctx.bind_to_current_thread();
 
-    cudaEvent_t s = nullptr;
-    cudaEvent_t e = nullptr;
+    cudaEvent_t s   = nullptr;
+    cudaEvent_t e   = nullptr;
     cudaError_t err = cudaEventCreate(&s);
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventCreate(start) failed", err));
     }
     err = cudaEventCreate(&e);
     if (err != cudaSuccess) {
-        destroy_event(s);
+        void* sv = static_cast<void*>(s);
+        destroy_event(sv);
         throw std::runtime_error(cuda_error_message("cudaEventCreate(stop) failed", err));
     }
-    start_ = s;
-    stop_  = e;
+    start_ = static_cast<void*>(s);
+    stop_  = static_cast<void*>(e);
 }
 
 EventTimer::~EventTimer() {
@@ -413,33 +423,44 @@ EventTimer& EventTimer::operator=(EventTimer&& other) noexcept {
     return *this;
 }
 
-void EventTimer::start() { CUDA_CHECK(cudaEventRecord(start_, stream_)); }
-void EventTimer::record_stop() { CUDA_CHECK(cudaEventRecord(stop_, stream_)); }
+void EventTimer::start() {
+    CUDA_CHECK(cudaEventRecord(static_cast<cudaEvent_t>(start_), static_cast<cudaStream_t>(stream_)));
+}
+void EventTimer::record_stop() {
+    CUDA_CHECK(cudaEventRecord(static_cast<cudaEvent_t>(stop_), static_cast<cudaStream_t>(stream_)));
+}
 void EventTimer::start_external() {
-    CUDA_CHECK(cudaEventRecordWithFlags(start_, stream_, cudaEventRecordExternal));
+    CUDA_CHECK(cudaEventRecordWithFlags(static_cast<cudaEvent_t>(start_),
+                                        static_cast<cudaStream_t>(stream_),
+                                        cudaEventRecordExternal));
 }
 void EventTimer::record_stop_external() {
-    CUDA_CHECK(cudaEventRecordWithFlags(stop_, stream_, cudaEventRecordExternal));
+    CUDA_CHECK(cudaEventRecordWithFlags(static_cast<cudaEvent_t>(stop_),
+                                        static_cast<cudaStream_t>(stream_),
+                                        cudaEventRecordExternal));
 }
 
 float EventTimer::elapsed_ms() const {
     float ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, start_, stop_));
+    CUDA_CHECK(cudaEventElapsedTime(&ms, static_cast<cudaEvent_t>(start_),
+                                    static_cast<cudaEvent_t>(stop_)));
     return ms;
 }
 
 float EventTimer::stop_ms() {
     record_stop();
-    CUDA_CHECK(cudaEventSynchronize(stop_));
+    CUDA_CHECK(cudaEventSynchronize(static_cast<cudaEvent_t>(stop_)));
     return elapsed_ms();
 }
 
 CompletionEvent::CompletionEvent(const DeviceContext& ctx) {
     ctx.bind_to_current_thread();
-    const cudaError_t err = cudaEventCreateWithFlags(&event_, cudaEventDisableTiming);
+    cudaEvent_t ev        = nullptr;
+    const cudaError_t err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventCreateWithFlags failed", err));
     }
+    event_ = static_cast<void*>(ev);
 }
 
 CompletionEvent::~CompletionEvent() { destroy_event(event_); }
@@ -455,41 +476,43 @@ CompletionEvent& CompletionEvent::operator=(CompletionEvent&& other) noexcept {
     return *this;
 }
 
-void CompletionEvent::record(cudaStream_t stream) {
-    if (event_ == nullptr || stream == nullptr) {
+void CompletionEvent::record(ExecutionView view) {
+    if (event_ == nullptr || !view.valid()) {
         throw std::logic_error("CompletionEvent is not recordable");
     }
-    const auto status = cudaEventRecord(event_, stream);
+    const auto status = cudaEventRecord(static_cast<cudaEvent_t>(event_), cuda_stream_of(view));
     if (status != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventRecord failed", status));
     }
 }
 
-void CompletionEvent::record_external(cudaStream_t stream) {
-    if (event_ == nullptr || stream == nullptr) {
+void CompletionEvent::record_external(ExecutionView view) {
+    if (event_ == nullptr || !view.valid()) {
         throw std::logic_error("CompletionEvent is not recordable");
     }
-    const auto status = cudaEventRecordWithFlags(event_, stream, cudaEventRecordExternal);
+    const auto status = cudaEventRecordWithFlags(static_cast<cudaEvent_t>(event_),
+                                                 cuda_stream_of(view), cudaEventRecordExternal);
     if (status != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventRecordWithFlags failed", status));
     }
 }
 
-void CompletionEvent::wait(cudaStream_t stream) const {
-    if (event_ == nullptr || stream == nullptr) {
+void CompletionEvent::wait(ExecutionView view) const {
+    if (event_ == nullptr || !view.valid()) {
         throw std::logic_error("CompletionEvent is not waitable");
     }
-    const auto status = cudaStreamWaitEvent(stream, event_, 0);
+    const auto status = cudaStreamWaitEvent(cuda_stream_of(view), static_cast<cudaEvent_t>(event_), 0);
     if (status != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaStreamWaitEvent failed", status));
     }
 }
 
-void CompletionEvent::wait_external(cudaStream_t stream) const {
-    if (event_ == nullptr || stream == nullptr) {
+void CompletionEvent::wait_external(ExecutionView view) const {
+    if (event_ == nullptr || !view.valid()) {
         throw std::logic_error("CompletionEvent is not waitable");
     }
-    const auto status = cudaStreamWaitEvent(stream, event_, cudaEventWaitExternal);
+    const auto status = cudaStreamWaitEvent(cuda_stream_of(view), static_cast<cudaEvent_t>(event_),
+                                            cudaEventWaitExternal);
     if (status != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaStreamWaitEvent external failed", status));
     }
@@ -497,7 +520,7 @@ void CompletionEvent::wait_external(cudaStream_t stream) const {
 
 bool CompletionEvent::ready() const {
     if (event_ == nullptr) { throw std::logic_error("CompletionEvent is empty"); }
-    const cudaError_t status = cudaEventQuery(event_);
+    const cudaError_t status = cudaEventQuery(static_cast<cudaEvent_t>(event_));
     if (status == cudaSuccess) { return true; }
     if (status == cudaErrorNotReady) { return false; }
     throw std::runtime_error(cuda_error_message("cudaEventQuery failed", status));
@@ -505,14 +528,14 @@ bool CompletionEvent::ready() const {
 
 void CompletionEvent::synchronize() const {
     if (event_ == nullptr) { throw std::logic_error("CompletionEvent is empty"); }
-    const auto status = cudaEventSynchronize(event_);
+    const cudaError_t status = cudaEventSynchronize(static_cast<cudaEvent_t>(event_));
     if (status != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventSynchronize failed", status));
     }
 }
 
 DeviceEnvironmentInfo query_device_environment(std::int32_t device_id) {
-    DeviceEnvironmentInfo info;
+    DeviceEnvironmentInfo info{};
     info.device_id            = device_id;
     info.cuda_compile_version = cuda_version_string(CUDART_VERSION);
 

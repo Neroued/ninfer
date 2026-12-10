@@ -2,8 +2,8 @@
 
 #include "ninfer/core/tensor.h"
 #include "ninfer/ops/attention/geometry.h"
-#include "ops/common/attention/operands.h"
-#include "ops/common/attention/planner.h"
+#include "common/attention/operands.h"
+#include "common/attention/planner.h"
 
 #include <cuda_runtime.h>
 

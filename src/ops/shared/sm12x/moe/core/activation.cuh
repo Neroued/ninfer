@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ninfer/ops/moe/types.h"
-#include "ops/shared/cuda/primitives/math.cuh"
+#include "shared/cuda/primitives/math.cuh"
 
 #include <cfloat>
 #include <cmath>

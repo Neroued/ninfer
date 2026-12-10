@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -104,7 +104,7 @@ inline HardwareRoofline detect_roofline(const DeviceContext& dev) {
 inline void wake_gpu_clocks(const DeviceContext& dev, std::uint64_t* flush_ptr,
                             std::size_t flush_bytes) {
     if (!flush_ptr || flush_bytes < 64) { return; }
-    const auto wake_stream = dev.compute_view().stream();
+    const auto wake_stream = ninfer::cuda_stream_of(dev.compute_view());
     constexpr std::size_t kSinkVecs = 1024;
     if (flush_bytes <= kSinkVecs * sizeof(uint4)) { return; }
     const auto* vec_base   = reinterpret_cast<const uint4*>(flush_ptr) + kSinkVecs;
@@ -121,7 +121,7 @@ template <class LaunchFn>
 inline TimingStats measure_op(const DeviceContext& dev, bool use_graph, bool cold_cache,
                               int warmup, int repeat, std::size_t flush_bytes,
                               std::uint64_t* flush_buf, LaunchFn&& fn) {
-    const auto stream          = dev.compute_view().stream();
+    const auto stream          = ninfer::cuda_stream_of(dev.compute_view());
     cudaGraph_t graph          = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
 
@@ -198,7 +198,7 @@ inline TimingStats measure_op_body(const DeviceContext& dev, bool use_graph, boo
         return measure_op(dev, false, cold_cache, warmup, repeat, flush_bytes, flush_buf,
                           std::forward<LaunchFn>(fn));
     }
-    const auto stream          = dev.compute_view().stream();
+    const auto stream          = ninfer::cuda_stream_of(dev.compute_view());
     cudaEvent_t ev_start       = nullptr;
     cudaEvent_t ev_stop        = nullptr;
     cudaGraph_t graph          = nullptr;

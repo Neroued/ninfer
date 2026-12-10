@@ -1,5 +1,5 @@
-#include "ops/shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
-#include "ops/shared/sm12x/linear/mxfp8/mxfp8_a8_tma.cuh"
+#include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
+#include "shared/sm12x/linear/mxfp8/mxfp8_a8_tma.cuh"
 
 namespace ninfer::ops::sm12x::mxfp8 {
 

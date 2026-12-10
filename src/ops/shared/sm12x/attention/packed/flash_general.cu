@@ -1,4 +1,5 @@
-#include "ops/shared/sm12x/attention/packed/flash_kernel.cuh"
+#include "cuda_bridge.h"
+#include "shared/sm12x/attention/packed/flash_kernel.cuh"
 
 namespace ninfer::ops::sm12x_attn {
 namespace {

@@ -1,15 +1,15 @@
 #pragma once
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
 
 // Q8G32 RowSplit medium-T split-K MMA core. K-split warps share one 16-row
 // weight tile while N-groups cover disjoint column ranges. Output owns the
 // physical direct-write policy.
 
-#include "ops/shared/sm12x/linear/q8/q8_a16_sliced_k_mma.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_sliced_k_mma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

@@ -1,6 +1,6 @@
-#include "ops/common/attention/operands.h"
+#include "common/attention/operands.h"
 
-#include "ops/common/base/operands.h"
+#include "common/base/operands.h"
 
 #include <bit>
 #include <cmath>

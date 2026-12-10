@@ -7,7 +7,7 @@
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
-#include "ops/common/linear/split_plan.h"
+#include "common/linear/split_plan.h"
 
 #include <cstdint>
 #include <span>

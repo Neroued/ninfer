@@ -1,13 +1,13 @@
 #pragma once
 
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
-#include "ops/common/testing/linear/reference.h"
-#include "ops/common/testing/prng.h"
-#include "ops/common/numeric/math.h"
-#include "ops/common/quant/nvfp4.h"
+#include "common/testing/linear/reference.h"
+#include "common/testing/prng.h"
+#include "common/numeric/math.h"
+#include "common/quant/nvfp4.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

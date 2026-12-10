@@ -1,17 +1,17 @@
 #pragma once
 
-#include "ninfer/core/device.h"
-#include "ninfer/core/pdl.cuh"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/math.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/sm12x/attention/context_swa/launch.h"
-#include "ops/shared/sm12x/attention/core/page_accessor.cuh"
-#include "ops/shared/sm12x/attention/core/softmax.cuh"
-#include "ops/shared/sm12x/attention/core/split_pool_dev.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "cuda_bridge.h"
+#include "pdl.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/math.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/sm12x/attention/context_swa/launch.h"
+#include "shared/sm12x/attention/core/page_accessor.cuh"
+#include "shared/sm12x/attention/core/softmax.cuh"
+#include "shared/sm12x/attention/core/split_pool_dev.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

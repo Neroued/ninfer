@@ -3,10 +3,10 @@
 #include "ninfer/core/layout.h"
 #include "ninfer/ops/attention/geometry.h"
 #include "ninfer/ops/attention/sliding_window.h"
-#include "ops/common/attention/operands.h"
-#include "ops/common/attention/partition.h"
-#include "ops/common/numeric/math.h"
-#include "ops/common/target_hardware.h"
+#include "common/attention/operands.h"
+#include "common/attention/partition.h"
+#include "common/numeric/math.h"
+#include "common/target_hardware.h"
 
 #include <algorithm>
 #include <array>

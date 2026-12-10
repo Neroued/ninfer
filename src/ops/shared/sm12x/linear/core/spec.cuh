@@ -1,8 +1,8 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/common/linear/cost_model.h"
-#include "ops/common/numeric/math.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "common/linear/cost_model.h"
+#include "common/numeric/math.h"
 
 #include <cstdint>
 

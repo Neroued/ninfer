@@ -1,11 +1,12 @@
+#include "cuda_bridge.h"
 #pragma once
-#include "ops/shared/sm12x/linear/mxfp8/mxfp8_operands.cuh"
+#include "shared/sm12x/linear/mxfp8/mxfp8_operands.cuh"
 
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
-#include "ops/shared/sm12x/linear/fp8_common/native_common.cuh"
-#include "ops/shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/sm12x/linear/fp8_common/native_common.cuh"
+#include "shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
 #include <type_traits>
 
 namespace ninfer::ops::sm12x::mxfp8 {

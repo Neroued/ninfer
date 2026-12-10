@@ -1,12 +1,12 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/cuda/primitives/convert.cuh"
 
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
-#include "ops/shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
+#include "shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
 
 namespace ninfer::ops::sm12x::fp8_row {
 

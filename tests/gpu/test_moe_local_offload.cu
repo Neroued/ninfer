@@ -2,7 +2,7 @@
 
 #include "ninfer/comm/moe.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/expert_cache.h"
 #include "ninfer/core/task_pool.h"
@@ -223,7 +223,7 @@ TEST_CASE("LocalOffloadMoeBackend hybrid GPU+CPU, cold CPU, and pure GPU paging 
     din.offload_bank            = ExpertBankId{0};
 
     resident->dispatch_and_compute(din, resident_bank, t_out_ref, ws_ref.span(), exec);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     std::vector<std::uint16_t> ref_bf16(H * T);
     d_out_ref.copy_to_host(ref_bf16.data(), d_out_ref.size());
 
@@ -240,7 +240,7 @@ TEST_CASE("LocalOffloadMoeBackend hybrid GPU+CPU, cold CPU, and pure GPU paging 
     DeviceBuffer ws_off(0, offload->workspace_bytes(off_spec));
 
     auto check_close = [&](const char* label) {
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         std::vector<std::uint16_t> got_bf16(H * T);
         d_out_off.copy_to_host(got_bf16.data(), d_out_off.size());
         float max_abs = 0.0F;

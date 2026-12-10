@@ -1,8 +1,10 @@
 #include "ninfer/engine/mux_control_transport.h"
 
+#include <sys/eventfd.h>
+#include <unistd.h>
+
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -40,9 +42,21 @@ void append_bytes(std::vector<std::byte>& out, std::span<const std::byte> data) 
     out.insert(out.end(), data.begin(), data.end());
 }
 
+void ring_efd(int efd) noexcept {
+    if (efd < 0) return;
+    const std::uint64_t one = 1;
+    while (::write(efd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+}
+
+void drain_efd(int efd) noexcept {
+    if (efd < 0) return;
+    std::uint64_t v = 0;
+    while (::read(efd, &v, sizeof(v)) > 0 || errno == EINTR) {}
+}
+
 } // namespace
 
-// ---------- MuxRemoteControlTransport (Step 3 <-> Step 4 bridge) ----------
+// ---------- MuxRemoteControlTransport (Two-Tier Node-level Mux bridge) ----------
 
 struct MuxRemoteControlTransport::NodeLink {
     std::shared_ptr<MuxSession> session;
@@ -89,28 +103,33 @@ void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
                                                    std::shared_ptr<MuxSession> session) {
     if (!session) throw std::invalid_argument("bind_proxy_session null session");
 
-    // Asynchronous relay decouples SHM ACK collection from the Asio I/O thread completely
-    // (zero I/O blocking and zero lost ACKs on slow steps > 500 ms).
+    // Eventfd-driven asynchronous relay decouples SHM fan-out and arbitrary multi-ACK collection
+    // (Ready, DecisionNeeded, split tokens_ready + device_retired, WorkerError) from Asio I/O
+    // with <5 us wakeup latency and zero busy-spin.
     struct ProxyRelay {
         engine::NodeProxy& proxy;
         std::weak_ptr<MuxSession> weak_sess;
         std::atomic<bool> stop{false};
-        std::atomic<std::uint64_t> pending_acks{0};
+        int wake_efd = -1;
         std::mutex mu;
-        std::condition_variable cv;
         std::deque<engine::NodeEnvelope> pending_envelopes;
         std::thread relay_thread;
 
         ProxyRelay(engine::NodeProxy& p, std::weak_ptr<MuxSession> ws)
             : proxy(p), weak_sess(std::move(ws)) {
+            wake_efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            if (wake_efd < 0) throw std::runtime_error("ProxyRelay: eventfd() failed");
             relay_thread = std::thread([this]() { run(); });
         }
 
-        ~ProxyRelay() { shutdown(); }
+        ~ProxyRelay() {
+            shutdown();
+            if (wake_efd >= 0) ::close(wake_efd);
+        }
 
         void shutdown() {
             stop.store(true, std::memory_order_release);
-            cv.notify_all();
+            ring_efd(wake_efd);
             if (relay_thread.joinable()) relay_thread.join();
         }
 
@@ -119,7 +138,7 @@ void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
                 std::lock_guard lk(mu);
                 pending_envelopes.push_back(std::move(env));
             }
-            cv.notify_one();
+            ring_efd(wake_efd);
         }
 
         void run() {
@@ -127,25 +146,24 @@ void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
                 auto s = weak_sess.lock();
                 if (!s || !s->alive()) break;
 
-                // B3: Dispatch SHM fan-out off the Asio I/O strand so slow workers never stall
-                // heartbeats or control-plane reads!
+                bool did_work = false;
+
                 std::deque<engine::NodeEnvelope> batch;
                 {
                     std::lock_guard lk(mu);
                     batch.swap(pending_envelopes);
                 }
                 if (!batch.empty()) {
+                    did_work = true;
                     for (auto& env : batch) {
                         if (stop.load(std::memory_order_acquire)) break;
                         proxy.on_node_envelope(env);
-                        pending_acks.fetch_add(proxy.global_ranks().size(),
-                                               std::memory_order_release);
                     }
-                    continue;
                 }
 
                 const auto acks = proxy.poll_relayed_acks();
                 if (!acks.empty()) {
+                    did_work = true;
                     for (const auto& ack : acks) {
                         std::vector<std::byte> out;
                         out.reserve(20 + ack.payload.size());
@@ -159,22 +177,20 @@ void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
                             stop.store(true, std::memory_order_release);
                             break;
                         }
-                        std::uint64_t cur = pending_acks.load(std::memory_order_relaxed);
-                        while (cur > 0 && !pending_acks.compare_exchange_weak(cur, cur - 1)) {}
                     }
-                    continue;
                 }
 
-                if (pending_acks.load(std::memory_order_acquire) > 0) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
-                } else {
-                    std::unique_lock lk(mu);
-                    cv.wait_for(lk, std::chrono::milliseconds(5), [this]() {
-                        return stop.load(std::memory_order_acquire) ||
-                               !pending_envelopes.empty() ||
-                               pending_acks.load(std::memory_order_acquire) > 0;
-                    });
+                if (did_work) continue;
+
+                // If any local worker died after draining final ACKs (e.g. WorkerError),
+                // close the Mux session immediately so Leader fails fast without hanging!
+                if (!proxy.all_local_peers_alive()) {
+                    s->close();
+                    break;
                 }
+
+                (void)proxy.wait_relayed_ack_or_wake(wake_efd, 10);
+                drain_efd(wake_efd);
             }
         }
     };
@@ -215,7 +231,10 @@ void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
             }
             relay->enqueue_broadcast(std::move(env));
         },
-        [relay](std::string) { relay->stop.store(true, std::memory_order_release); relay->cv.notify_all(); });
+        [relay](std::string) {
+            relay->stop.store(true, std::memory_order_release);
+            ring_efd(relay->wake_efd);
+        });
     session->start();
 }
 
@@ -236,8 +255,6 @@ void MuxRemoteControlTransport::send_to_node(std::uint32_t node_id, std::uint64_
         append_bytes(wire, rd.payload);
     }
     if (!nodes_[node_id]->session->send_frame(0, MuxTag::ControlBroadcast, wire)) {
-        // Queue exhaustion or dead link: close session to trigger fast collective abort rather
-        // than silently skipping a node and deadlocking peers in the next collective!
         nodes_[node_id]->session->close();
     }
 }

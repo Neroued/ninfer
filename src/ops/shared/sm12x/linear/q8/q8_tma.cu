@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/q8/q8_a16_tma.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_tma.cuh"
 
 namespace ninfer::ops::sm12x::q8 {
 

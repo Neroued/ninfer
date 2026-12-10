@@ -1,5 +1,5 @@
-#include "ninfer/core/decode_graph.h"
-#include "ninfer/core/device.h"
+#include "decode_graph.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/nvtx.h"
 
 #include <algorithm>

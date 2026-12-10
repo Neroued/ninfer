@@ -1,7 +1,8 @@
 add_library(ninfer_distributed STATIC
   deployment.cpp
   bootstrap.cpp
-  launcher.cpp)
+  launcher.cpp
+  execution_driver.cpp)
 target_include_directories(ninfer_distributed
   PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(ninfer_distributed

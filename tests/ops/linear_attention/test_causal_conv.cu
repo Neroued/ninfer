@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #include "ninfer/ops/linear_attention/causal_conv.h"
 #include "test_helpers.cuh"
 
@@ -73,7 +74,7 @@ TEST_CASE("causal_conv1d_silu direct: aligned & odd C, BF16/FP32 weight, silu on
                                      static_cast<std::size_t>(tc.C) * tc.T * sizeof(std::uint16_t));
             Tensor dout(out_c.span(), DType::BF16, {tc.C, tc.T});
             causal_conv1d_silu(dx.tensor, dw.tensor, state_in_arg, state_out_arg, dout, exec, opts);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CHECK(out_c.verify_guards());
 
             auto got_out = download_vec<std::uint16_t>(dout.data, static_cast<std::size_t>(tc.C) * tc.T);
@@ -86,7 +87,7 @@ TEST_CASE("causal_conv1d_silu direct: aligned & odd C, BF16/FP32 weight, silu on
             auto o2 = alloc_tensor(dev, DType::BF16, {tc.c2, tc.T});
             causal_conv1d_silu(dx.tensor, dw.tensor, state_in_arg, state_out_arg,
                                CausalConvSplitOutputs{o0.tensor, o1.tensor, o2.tensor}, exec, opts);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
             auto g0 = download_vec<std::uint16_t>(o0.tensor.data, static_cast<std::size_t>(tc.c0) * tc.T);
             auto g1 = download_vec<std::uint16_t>(o1.tensor.data, static_cast<std::size_t>(tc.c1) * tc.T);
@@ -142,7 +143,7 @@ TEST_CASE("causal_conv1d_silu batched & record: valid_columns, CoW, zero-init, r
     auto dro  = alloc_tensor(dev, DType::BF16, {C, W, B});
     causal_conv1d_silu_record(dx.tensor, dw.tensor, arena.conv_view(1, B), dv.tensor, drec.tensor,
                               dro.tensor, exec);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
     auto got_rec = download_vec<std::uint16_t>(drec.tensor.data, static_cast<std::size_t>(C) * W * B);
     auto got_ro  = download_vec<std::uint16_t>(dro.tensor.data, static_cast<std::size_t>(C) * W * B);
@@ -154,7 +155,7 @@ TEST_CASE("causal_conv1d_silu batched & record: valid_columns, CoW, zero-init, r
     // 2. Test Batched update via CUDA Graph capture & replay
     auto dout = alloc_tensor(dev, DType::BF16, {C, W, B});
     auto view = arena.conv_view(1, B);
-    capture_and_replay_graph(exec.stream(), [&] {
+    capture_and_replay_graph(cuda_stream_of(exec), [&] {
         causal_conv1d_silu(dx.tensor, dw.tensor, view, dv.tensor, dout.tensor, exec);
     });
 
@@ -231,7 +232,7 @@ TEST_CASE("causal_conv1d_silu ragged: empty + short + long segments, split, CoW,
     RaggedBatchView rb{.cu_seqlens = dcu.tensor, .table_rows = {}, .positions = {}, .num_seqs = S, .total_tokens = N, .max_seqlen = 130};
     causal_conv1d_silu(dx.tensor, dw.tensor, rb, arena.conv_view(0, S),
                        CausalConvSplitOutputs{o0.tensor, o1.tensor, o2.tensor}, exec);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
     auto g0 = download_vec<std::uint16_t>(o0.tensor.data, static_cast<std::size_t>(128) * N);
     auto g1 = download_vec<std::uint16_t>(o1.tensor.data, static_cast<std::size_t>(128) * N);
@@ -358,17 +359,17 @@ TEST_CASE("dynamic_grouped_conv side 0/1, residual in/out-of-place, valid_column
         if (use_graph) {
             cudaGraph_t graph{};
             cudaGraphExec_t graph_exec{};
-            CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeGlobal));
+            CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeGlobal));
             dynamic_grouped_conv(dx.tensor, dbase.tensor, ddel.tensor, out_ref, exec, opts);
-            CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+            CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
             CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
-            CUDA_CHECK(cudaGraphLaunch(graph_exec, exec.stream()));
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaGraphLaunch(graph_exec, cuda_stream_of(exec)));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
             CUDA_CHECK(cudaGraphDestroy(graph));
         } else {
             dynamic_grouped_conv(dx.tensor, dbase.tensor, ddel.tensor, out_ref, exec, opts);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         }
 
         auto got = download_vec<std::uint16_t>(out_ref.data, static_cast<std::size_t>(H) * W * B);

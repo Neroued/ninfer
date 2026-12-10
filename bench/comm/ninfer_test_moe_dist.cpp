@@ -1,8 +1,8 @@
 #include "ninfer/comm/collective.h"
 #include "ninfer/comm/moe.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/decode_graph.h"
-#include "ninfer/core/device.h"
+#include "decode_graph.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/weight_bank.h"
 
 #include <arpa/inet.h>
@@ -342,7 +342,7 @@ int main(int argc, char** argv) {
         eps[1U - rank] = remote_ep;
         group->connect(eps, std::chrono::steady_clock::now() + std::chrono::seconds(30));
         group->warmup(&exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         // Shared deterministic MoE test problem (identical weights on both ranks).
         constexpr std::uint32_t E   = 16;
@@ -469,7 +469,7 @@ int main(int argc, char** argv) {
         ref_in.hidden                    = t_x_rep;
         ref_in.exec_options.aux_residual = &t_res_rep;
         ref_be->dispatch_and_compute(ref_in, full_bank.view, t_out_ref_rep, ref_ws.span(), exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::vector<std::uint16_t> h_ref(H * T), h_ref_rep(H * T), h_got(H * T);
         d_out_ref.copy_to_host(h_ref.data(), d_out_ref.size());
@@ -509,7 +509,7 @@ int main(int argc, char** argv) {
 
             d_out_got.fill(0);
             be->dispatch_and_compute(din, ep_bank.view, t_out_got, ws.span(), exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             d_out_got.copy_to_host(h_got.data(), d_out_got.size());
             check_bf16_close(h_ref, h_got, 2.5e-2F, 0.9999F, "ep_varlen_a2a_bf16_eager", rank);
 
@@ -518,14 +518,14 @@ int main(int argc, char** argv) {
                 din.graph_capture_mode = true;
                 DecodeGraphDefinition gdef;
                 DecodeGraphExecutable gexec;
-                gdef.capture(exec.stream(), [&]() {
+                gdef.capture(cuda_stream_of(exec), [&]() {
                     be->dispatch_and_compute(din, ep_bank.view, t_out_got, ws.span(), exec);
                 });
                 gexec.instantiate(gdef);
                 for (unsigned r = 0; r < graph_iters; ++r) {
-                    gexec.launch(exec.stream());
+                    gexec.launch(cuda_stream_of(exec));
                 }
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 d_out_got.copy_to_host(h_got.data(), d_out_got.size());
                 check_bf16_close(h_ref, h_got, 2.5e-2F, 0.9999F,
                                  "ep_varlen_a2a_bf16_graph_x" + std::to_string(graph_iters), rank);
@@ -541,7 +541,7 @@ int main(int argc, char** argv) {
                 }
                 d_out_got.fill(0);
                 be->dispatch_and_compute(z_in, ep_bank.view, t_out_got, ws.span(), exec);
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 if (rank == 0) {
                     d_out_got.copy_to_host(h_got.data(), d_out_got.size());
                     check_bf16_close(h_ref, h_got, 2.5e-2F, 0.9999F, "ep_varlen_a2a_zerosource",
@@ -561,7 +561,7 @@ int main(int argc, char** argv) {
 
                 d_out_got.fill(0);
                 be->dispatch_and_compute(rep_in, ep_bank.view, t_out_got, ws.span(), exec);
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 d_out_got.copy_to_host(h_got.data(), d_out_got.size());
                 check_bf16_close(h_ref_rep, h_got, 3.0e-2F, 0.9998F,
                                  "ep_varlen_a2a_replicated_T8", rank);
@@ -572,7 +572,7 @@ int main(int argc, char** argv) {
                 rep_in.exec_options.aux_residual = &t_res1;
                 d_out_got.fill(0);
                 be->dispatch_and_compute(rep_in, ep_bank.view, t_out1, ws.span(), exec);
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 std::vector<std::uint16_t> h_got1(H);
                 d_out_got.copy_to_host(h_got1.data(), H * sizeof(std::uint16_t));
                 check_bf16_close(h_ref1, h_got1, 3.0e-2F, 0.9998F,
@@ -591,7 +591,7 @@ int main(int argc, char** argv) {
 
                 d_out_got.fill(0);
                 be->dispatch_and_compute(eplb_in, eplb_bank.view, t_out_got, ws.span(), exec);
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 d_out_got.copy_to_host(h_got.data(), d_out_got.size());
                 check_bf16_close(h_ref, h_got, 2.5e-2F, 0.9999F, "ep_varlen_a2a_eplb_replicated",
                                  rank);
@@ -619,7 +619,7 @@ int main(int argc, char** argv) {
 
             d_out_got.fill(0);
             be->dispatch_and_compute(din, ep_bank.view, t_out_got, ws.span(), exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             d_out_got.copy_to_host(h_got.data(), d_out_got.size());
             check_bf16_close(h_ref, h_got, 8.0e-2F, 0.9990F, "ep_varlen_a2a_fp8g128_eager", rank);
 
@@ -627,12 +627,12 @@ int main(int argc, char** argv) {
                 din.graph_capture_mode = true;
                 DecodeGraphDefinition gdef;
                 DecodeGraphExecutable gexec;
-                gdef.capture(exec.stream(), [&]() {
+                gdef.capture(cuda_stream_of(exec), [&]() {
                     be->dispatch_and_compute(din, ep_bank.view, t_out_got, ws.span(), exec);
                 });
                 gexec.instantiate(gdef);
-                for (unsigned r = 0; r < graph_iters; ++r) { gexec.launch(exec.stream()); }
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                for (unsigned r = 0; r < graph_iters; ++r) { gexec.launch(cuda_stream_of(exec)); }
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 d_out_got.copy_to_host(h_got.data(), d_out_got.size());
                 check_bf16_close(h_ref, h_got, 8.0e-2F, 0.9990F,
                                  "ep_varlen_a2a_fp8g128_graph", rank);
@@ -660,7 +660,7 @@ int main(int argc, char** argv) {
 
             d_out_got.fill(0);
             be->dispatch_and_compute(din, ep_bank.view, t_out_got, ws.span(), exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             d_out_got.copy_to_host(h_got.data(), d_out_got.size());
             check_bf16_close(h_ref, h_got, 3.0e-2F, 0.9998F, "ep_dense_agrs_partitioned_eager",
                              rank);
@@ -669,12 +669,12 @@ int main(int argc, char** argv) {
                 din.graph_capture_mode = true;
                 DecodeGraphDefinition gdef;
                 DecodeGraphExecutable gexec;
-                gdef.capture(exec.stream(), [&]() {
+                gdef.capture(cuda_stream_of(exec), [&]() {
                     be->dispatch_and_compute(din, ep_bank.view, t_out_got, ws.span(), exec);
                 });
                 gexec.instantiate(gdef);
-                for (unsigned r = 0; r < graph_iters; ++r) { gexec.launch(exec.stream()); }
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                for (unsigned r = 0; r < graph_iters; ++r) { gexec.launch(cuda_stream_of(exec)); }
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 d_out_got.copy_to_host(h_got.data(), d_out_got.size());
                 check_bf16_close(h_ref, h_got, 3.0e-2F, 0.9998F, "ep_dense_agrs_partitioned_graph",
                                  rank);
@@ -688,7 +688,7 @@ int main(int argc, char** argv) {
             rep_in.graph_capture_mode        = false;
             d_out_got.fill(0);
             be->dispatch_and_compute(rep_in, ep_bank.view, t_out_got, ws.span(), exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             d_out_got.copy_to_host(h_got.data(), d_out_got.size());
             check_bf16_close(h_ref_rep, h_got, 3.0e-2F, 0.9998F, "ep_dense_agrs_replicated_1AR",
                              rank);
@@ -698,7 +698,7 @@ int main(int argc, char** argv) {
             din.graph_capture_mode = false;
             d_out_got.fill(0);
             be->dispatch_and_compute(din, eplb_bank.view, t_out_got, ws.span(), exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             d_out_got.copy_to_host(h_got.data(), d_out_got.size());
             check_bf16_close(h_ref, h_got, 3.0e-2F, 0.9998F, "ep_dense_agrs_eplb_bucketmask32",
                              rank);
@@ -752,18 +752,18 @@ int main(int argc, char** argv) {
 
             d_out_got.fill(0);
             be->dispatch_and_compute(din, etp_bank.view, t_out_got, ws.span(), exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             d_out_got.copy_to_host(h_got.data(), d_out_got.size());
             check_bf16_close(h_ref_rep, h_got, 3.0e-2F, 0.9998F, "local_resident_etp2_eager", rank);
 
             DecodeGraphDefinition gdef;
             DecodeGraphExecutable gexec;
-            gdef.capture(exec.stream(), [&]() {
+            gdef.capture(cuda_stream_of(exec), [&]() {
                 be->dispatch_and_compute(din, etp_bank.view, t_out_got, ws.span(), exec);
             });
             gexec.instantiate(gdef);
-            for (unsigned r = 0; r < graph_iters; ++r) { gexec.launch(exec.stream()); }
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            for (unsigned r = 0; r < graph_iters; ++r) { gexec.launch(cuda_stream_of(exec)); }
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             d_out_got.copy_to_host(h_got.data(), d_out_got.size());
             check_bf16_close(h_ref_rep, h_got, 3.0e-2F, 0.9998F, "local_resident_etp2_graph", rank);
         }

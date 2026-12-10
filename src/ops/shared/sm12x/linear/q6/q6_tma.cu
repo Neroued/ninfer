@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/q6/q6_a16_tma_prefetch.cuh"
+#include "shared/sm12x/linear/q6/q6_a16_tma_prefetch.cuh"
 
 namespace ninfer::ops::sm12x::q6 {
 

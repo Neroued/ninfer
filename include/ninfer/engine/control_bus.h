@@ -71,9 +71,9 @@ void send_shm_rank_fds(int unix_sock_fd, const ShmRankFds& fds, int timeout_ms =
 
 struct ShmControlConfig {
     std::uint32_t rank_count          = 1;
-    std::size_t ring_capacity_bytes   = 262144;
+    std::size_t ring_capacity_bytes   = (std::size_t{2} << 20);
     std::uint32_t broadcast_slots     = 64;
-    std::uint32_t max_broadcast_bytes = 262144;
+    std::uint32_t max_broadcast_bytes = (std::uint32_t{4} << 20);
     std::uint32_t spin_iters          = 2000;
 };
 
@@ -125,6 +125,10 @@ public:
     [[nodiscard]] std::vector<WorkerAck> poll_acks() override;
     [[nodiscard]] std::vector<WorkerAck>
     wait_acks(std::uint64_t step_seq, std::size_t expected_count, int timeout_ms) override;
+    // Waits via eventfd/poll until any worker ACK arrives, a peer disconnects, or extra_wake_fd
+    // becomes readable (zero busy-spin, <5 us wakeup for multi-ACK split outcomes & decisions).
+    [[nodiscard]] bool wait_any_ack_or_wake(int extra_wake_fd, int timeout_ms);
+
     [[nodiscard]] bool peer_alive(std::uint32_t rank) const noexcept override;
     [[nodiscard]] std::uint32_t rank_count() const noexcept override;
 
@@ -161,6 +165,7 @@ public:
 
     void on_node_envelope(const NodeEnvelope& env);
     [[nodiscard]] std::vector<WorkerAck> poll_relayed_acks();
+    [[nodiscard]] bool wait_relayed_ack_or_wake(int extra_wake_fd, int timeout_ms);
     [[nodiscard]] bool all_local_peers_alive() const noexcept;
 
     [[nodiscard]] std::uint32_t node_id() const noexcept { return node_id_; }
@@ -243,5 +248,15 @@ decode_collective_envelope(std::span<const std::byte> bytes);
 encode_step_outcome(const model::StepOutcome& outcome);
 [[nodiscard]] model::StepOutcome
 decode_step_outcome(std::span<const std::byte> bytes);
+
+[[nodiscard]] std::vector<std::byte>
+encode_decision_needed(const model::DecisionNeeded& dn);
+[[nodiscard]] model::DecisionNeeded
+decode_decision_needed(std::span<const std::byte> bytes);
+
+[[nodiscard]] std::vector<std::byte>
+encode_decision_batch(const model::DecisionBatch& batch);
+[[nodiscard]] model::DecisionBatch
+decode_decision_batch(std::span<const std::byte> bytes);
 
 } // namespace ninfer::engine

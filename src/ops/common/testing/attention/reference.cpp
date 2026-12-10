@@ -1,6 +1,6 @@
-#include "ops/common/testing/attention/reference.h"
+#include "common/testing/attention/reference.h"
 
-#include "ops/common/quant/nvfp4.h"
+#include "common/quant/nvfp4.h"
 
 #include <algorithm>
 #include <bit>

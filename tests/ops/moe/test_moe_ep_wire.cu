@@ -1,11 +1,11 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/decode_graph.h"
-#include "ninfer/core/device.h"
+#include "decode_graph.h"
+#include "cuda_bridge.h"
 #include "ninfer/ops/moe/ep_wire.h"
-#include "ops/common/moe/bucket_hash.h"
-#include "ops/common/numeric/math.h"
-#include "ops/common/testing/prng.h"
+#include "common/moe/bucket_hash.h"
+#include "common/numeric/math.h"
+#include "common/testing/prng.h"
 
 #include <doctest.h>
 
@@ -222,14 +222,14 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
 
         if (test_graph && r == 0U) {
             DecodeGraphDefinition def;
-            def.capture(exec.stream(), [&]() { launch_prep(); });
+            def.capture(cuda_stream_of(exec), [&]() { launch_prep(); });
             DecodeGraphExecutable exe;
             exe.instantiate(def);
-            exe.launch(exec.stream());
+            exe.launch(cuda_stream_of(exec));
         } else {
             launch_prep();
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         rs.host_send_bytes.resize(ep_size);
         d2h(rs.host_send_bytes.data(), rs.meta.dispatch_send_bytes, ep_size * sizeof(std::uint64_t));
@@ -264,14 +264,14 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
         };
         if (test_graph && r == 0U) {
             DecodeGraphDefinition def;
-            def.capture(exec.stream(), [&]() { launch_unpack(); });
+            def.capture(cuda_stream_of(exec), [&]() { launch_unpack(); });
             DecodeGraphExecutable exe;
             exe.instantiate(def);
-            exe.launch(exec.stream());
+            exe.launch(cuda_stream_of(exec));
         } else {
             launch_unpack();
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::uint32_t live = 0U, overflow = 99U;
         d2h(&live, rs.meta.live_recv_tokens, sizeof(std::uint32_t));
@@ -349,7 +349,7 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
                            rs.d_out.data(), hidden, rs.T, 0U, rs.T, r,
                            add_residual ? MoeEpilogue::AddResidual : MoeEpilogue::Write, exec, val,
                            aux_ptr);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::vector<std::uint16_t> h_out(std::size_t(rs.T) * hidden);
         d2h(h_out.data(), rs.d_out.data(), h_out.size() * 2U);
@@ -477,7 +477,7 @@ TEST_CASE("ep_wire: trap-free recv_cap overflow clamping and ep_add_shared_and_e
                    reinterpret_cast<std::uint32_t*>(d_cursor.data()), d_x_recv.data(),
                    reinterpret_cast<std::int32_t*>(d_r_ids.data()),
                    reinterpret_cast<float*>(d_r_wts.data()), exec, EpWireFormat::Bf16);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
     std::uint32_t live = 0U, overflow = 0U;
     d2h(&live, meta.live_recv_tokens, 4);
@@ -503,7 +503,7 @@ TEST_CASE("ep_wire: trap-free recv_cap overflow clamping and ep_add_shared_and_e
     MoeTokenValidity val{Tensor(d_vc.span(), DType::I32, {2}), 2};
     ep_add_shared_and_epilogue(d_routed.data(), d_shared.data(), d_out.data(), hidden, 4,
                                MoeEpilogue::AddResidual, exec, val, d_aux.data());
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     std::vector<std::uint16_t> h_out(4 * hidden);
     d2h(h_out.data(), d_out.data(), h_out.size() * 2);
     CHECK(bf16_bits_to_float(h_out[0 * hidden]) == doctest::Approx(3.75F).epsilon(0.01));

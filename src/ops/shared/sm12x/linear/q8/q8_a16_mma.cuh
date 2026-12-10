@@ -1,9 +1,9 @@
 #pragma once
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
 
 // Q8G32 RowSplit x BF16 Tensor Core GEMM.
 //
@@ -13,9 +13,9 @@
 // shared tile; x uses a two-stage cp.async pipeline. Tensor Cores execute
 // m16n8k16 BF16 MMA with FP32 accumulation.
 
-#include "ops/shared/sm12x/linear/q8/q8_schedule.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_operands.cuh"
-#include "ops/shared/sm12x/linear/q8/q8_operands.cuh"
+#include "shared/sm12x/linear/q8/q8_schedule.cuh"
+#include "shared/sm12x/linear/q8/q8_operands.cuh"
+#include "shared/sm12x/linear/q8/q8_operands.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

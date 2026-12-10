@@ -1,7 +1,7 @@
 #include "ninfer/core/graph.h"
 
-#include "ninfer/core/decode_graph.h"
-#include "ninfer/core/device.h"
+#include "decode_graph.h"
+#include "cuda_bridge.h"
 
 #include <stdexcept>
 
@@ -20,7 +20,7 @@ ExecutionGraph& ExecutionGraph::operator=(ExecutionGraph&&) noexcept = default;
 void ExecutionGraph::capture(const ExecutionView& exec, const std::function<void()>& body) {
     if (!exec.valid()) { throw std::invalid_argument("ExecutionGraph::capture: invalid ExecutionView"); }
     if (!impl_) { impl_ = std::make_unique<Impl>(); }
-    impl_->def.capture(exec.stream(), body);
+    impl_->def.capture(cuda_stream_of(exec), body);
     impl_->exec.instantiate(impl_->def);
 }
 
@@ -29,7 +29,7 @@ void ExecutionGraph::launch(const ExecutionView& exec) const {
     if (!impl_ || !impl_->exec.ready()) {
         throw std::logic_error("ExecutionGraph::launch called before capture()");
     }
-    impl_->exec.launch(exec.stream());
+    impl_->exec.launch(cuda_stream_of(exec));
 }
 
 bool ExecutionGraph::ready() const noexcept { return impl_ && impl_->exec.ready(); }

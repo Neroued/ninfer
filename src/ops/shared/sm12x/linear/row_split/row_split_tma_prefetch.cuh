@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #pragma once
 
 // Unified native row-split TMA Prefetch MMA kernel for Q4_G64_FP16, Q5_G64_FP16,
@@ -6,14 +7,14 @@
 // scales (and high bits for Q5/Q6) stay in registers while only the current decoded
 // BF16 weight tile lives in shared memory.
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "common/numeric/math.h"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/epilogue/epilogue.cuh"
 
 #include <cuda.h>
 #include <cuda_fp16.h>

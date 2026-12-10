@@ -1,5 +1,5 @@
 #include "ninfer/core/transfer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 
 #include <stdexcept>
 #include <string>
@@ -52,7 +52,7 @@ void enqueue(MemorySpan destination, ConstMemorySpan source, cudaMemcpyKind kind
         return;
     }
     const auto error =
-        cudaMemcpyAsync(destination.data, source.data, source.bytes, kind, execution.stream());
+        cudaMemcpyAsync(destination.data, source.data, source.bytes, kind, cuda_stream_of(execution));
     if (error != cudaSuccess) {
         throw std::runtime_error(std::string("CUDA copy: ") + cudaGetErrorString(error));
     }
@@ -90,7 +90,7 @@ void fill_bytes_async(MemorySpan destination, int byte_value, ExecutionView exec
     if (destination.bytes == 0) { return; }
     DeviceScope scope(execution.device_id());
     const auto error = cudaMemsetAsync(destination.data, byte_value, destination.bytes,
-                                       execution.stream());
+                                       cuda_stream_of(execution));
     if (error != cudaSuccess) {
         throw std::runtime_error(std::string("CUDA fill: ") + cudaGetErrorString(error));
     }
@@ -121,14 +121,14 @@ void copy_rows_async(MemorySpan destination, std::size_t destination_pitch, Cons
     }
     DeviceScope scope(execution.device_id());
     CUDA_CHECK(cudaMemcpy2DAsync(destination.data, destination_pitch, source.data, source_pitch,
-                                 width, rows, kind, execution.stream()));
+                                 width, rows, kind, cuda_stream_of(execution)));
 }
 
 void copy_bytes(MemorySpan destination, ConstMemorySpan source, ExecutionView execution) {
     const auto kind = validate_copy(destination, source, execution.device_id(), false);
     DeviceScope scope(execution.device_id());
     enqueue(destination, source, kind, execution);
-    const auto error = cudaStreamSynchronize(execution.stream());
+    const auto error = cudaStreamSynchronize(cuda_stream_of(execution));
     if (error != cudaSuccess) {
         throw std::runtime_error(std::string("CUDA copy completion: ") + cudaGetErrorString(error));
     }
@@ -148,7 +148,7 @@ void copy_host_2d_async(MemorySpan destination, std::size_t destination_pitch,
     DeviceScope scope(execution.device_id());
     check_copy(cudaMemcpy2DAsync(destination.data, destination_pitch, source.host.data,
                                  source_pitch, width, rows, cudaMemcpyHostToDevice,
-                                 execution.stream()));
+                                 cuda_stream_of(execution)));
 }
 
 CopyBatch::CopyBatch(std::int32_t device_id, std::size_t capacity)
@@ -203,7 +203,7 @@ bool CopyBatch::try_append(MemorySpan destination, ConstMemorySpan source) {
 }
 
 void CopyBatch::submit(ExecutionView execution) const {
-    if (execution.device_id() != device_id_ || !execution.stream()) {
+    if (execution.device_id() != device_id_ || !cuda_stream_of(execution)) {
         throw std::invalid_argument("CopyBatch requires its device and an explicit stream");
     }
     if (count_ == 0) { return; }
@@ -217,7 +217,7 @@ void CopyBatch::submit(ExecutionView execution) const {
     attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     std::size_t first         = 0;
     CUDA_CHECK(cudaMemcpyBatchAsync(destinations_.data(), sources_.data(), sizes_.data(), count_,
-                                    &attributes, &first, 1, execution.stream()));
+                                    &attributes, &first, 1, cuda_stream_of(execution)));
 #else
     for (std::size_t i = 0; i < count_; ++i) {
         copy_bytes_async(destination_spans_[i], source_spans_[i], execution);
@@ -247,7 +247,7 @@ void HostCopyBatch::append(MemorySpan destination, MappedHostView source) {
 }
 
 void HostCopyBatch::submit(ExecutionView execution) const {
-    if (execution.device_id() != device_id_ || !execution.stream()) {
+    if (execution.device_id() != device_id_ || !cuda_stream_of(execution)) {
         throw std::invalid_argument("HostCopyBatch requires its device and an explicit stream");
     }
     if (count_ == 0) { return; }
@@ -257,11 +257,11 @@ void HostCopyBatch::submit(ExecutionView execution) const {
     attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     std::size_t first         = 0;
     check_copy(cudaMemcpyBatchAsync(destinations_.data(), sources_.data(), sizes_.data(), count_,
-                                    &attributes, &first, 1, execution.stream()));
+                                    &attributes, &first, 1, cuda_stream_of(execution)));
 #else
     for (std::size_t i = 0; i < count_; ++i) {
         check_copy(cudaMemcpyAsync(destinations_[i], sources_[i], sizes_[i],
-                                   cudaMemcpyHostToDevice, execution.stream()));
+                                   cudaMemcpyHostToDevice, cuda_stream_of(execution)));
     }
 #endif
 }

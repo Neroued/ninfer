@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #include "moe_test_helpers.cuh"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/moe/moe.h"
@@ -183,17 +184,17 @@ void run_nvfp4_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int
     if (test_graph) {
         cudaGraph_t graph     = nullptr;
         cudaGraphExec_t gexec = nullptr;
-        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeRelaxed));
+        CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeRelaxed));
         routed_moe(t_x, spec, experts, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
-        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+        CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
         CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
-        CUDA_CHECK(cudaGraphLaunch(gexec, exec.stream()));
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CUDA_CHECK(cudaGraphExecDestroy(gexec));
         CUDA_CHECK(cudaGraphDestroy(graph));
     } else {
         routed_moe(t_x, spec, experts, routes, subset, sh_term, epilogue, t_out, ws, exec, opts);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     }
 
     // Independent FP64 Host Reference
@@ -397,7 +398,7 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
     route_and_pack_tokens(t_x, rspec, r_in, tplan, tpkt, nullptr, ws, exec);
     routed_moe(tpkt, mspec, experts, ExpertSubset{}, SharedExpertTerm{}, MoeEpilogue::Write,
                t_out_pkt, ws, exec);
-    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
     std::vector<std::uint16_t> h_ref(h_x.size()), h_act(h_x.size()), h_pkt(h_x.size());
     CUDA_CHECK(cudaMemcpy(h_ref.data(), d_out_ref.data(), d_out_ref.size(), cudaMemcpyDeviceToHost));
@@ -445,7 +446,7 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
         // (a) Without shared expert: MoeTokenPacket with gate_up_scalar=2.5 must match unit-packed ref bit-tightly!
         routed_moe(tpkt, mspec, cal_experts, ExpertSubset{}, SharedExpertTerm{}, MoeEpilogue::Write,
                    t_pkt_cal, exact_arena, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         std::vector<std::uint16_t> h_pc(h_x.size());
         CUDA_CHECK(cudaMemcpy(h_pc.data(), d_pkt_cal.data(), d_pkt_cal.size(), cudaMemcpyDeviceToHost));
         const auto mp_cal = compare_f64_vs_bf16(ref_d, h_pc);
@@ -457,7 +458,7 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
                    t_ref_cal, exact_arena, exec);
         routed_moe(tpkt, mspec, cal_experts, ExpertSubset{}, sh_term, MoeEpilogue::Write,
                    t_pkt_cal, exact_arena, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::vector<std::uint16_t> h_rc(h_x.size());
         CUDA_CHECK(cudaMemcpy(h_rc.data(), d_ref_cal.data(), d_ref_cal.size(), cudaMemcpyDeviceToHost));
@@ -512,7 +513,7 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
                           make_dev_tensor(dwt40, DType::FP32, {K, T40})};
         routed_moe(tx40, a16_spec, experts, rt40, ExpertSubset{}, SharedExpertTerm{},
                    MoeEpilogue::Write, tout40, arena40, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::vector<std::uint16_t> got40(hx40.size());
         CUDA_CHECK(cudaMemcpy(got40.data(), dout40.data(), dout40.size(), cudaMemcpyDeviceToHost));

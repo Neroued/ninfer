@@ -1,14 +1,14 @@
 #pragma once
 
-#include "ninfer/core/pdl.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "pdl.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/quant/integer.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/quant/integer.cuh"
 
-#include "ops/shared/sm12x/linear/q6/q6_schedule.cuh"
+#include "shared/sm12x/linear/q6/q6_schedule.cuh"
 
 namespace ninfer::ops::sm12x::q6 {
 

@@ -1,11 +1,11 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/ops/normalization.h"
-#include "ops/common/base/operands.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/packet_emit.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "common/base/operands.h"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/packet_emit.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -896,7 +896,7 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
         const bool fp32_w = weight.dtype == DType::FP32;
         auto launch_h = [&]<int PM, int HV>() {
             head_rmsnorm_to_packet_kernel<PM, GateMode, HV>
-                <<<static_cast<unsigned>(tokens), 256, 0, exec.stream()>>>(
+                <<<static_cast<unsigned>(tokens), 256, 0, cuda_stream_of(exec)>>>(
                     static_cast<const uint4*>(x.data), weight.data,
                     GateMode != 0 ? static_cast<const uint4*>(gate->data) : nullptr, tgt.codes,
                     tgt.scales, reinterpret_cast<uint4*>(tgt.bf16_out), k, tokens, opts.epsilon,
@@ -919,7 +919,7 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
         if (common::is_nvfp4_packet_kind(tgt.runtime_kind)) {
             cuda_detail::zero_nvfp4_pad_scales(tgt.runtime_kind,
                                                static_cast<std::uint8_t*>(tgt.scales), tokens,
-                                               tgt.padded_tokens, k, exec.stream());
+                                               tgt.padded_tokens, k, cuda_stream_of(exec));
         }
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -927,7 +927,7 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
 
     auto launch = [&]<int PM, bool WB, bool UO, bool FW, bool HR, bool SI>() {
         rmsnorm_to_packet_kernel<PM, WB, UO, FW, HR, GateMode, SI>
-            <<<static_cast<unsigned>(tokens), 256, 0, exec.stream()>>>(
+            <<<static_cast<unsigned>(tokens), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const uint4*>(x.data), weight.data,
                 HR ? static_cast<const uint4*>(opts.residual->data) : nullptr,
                 HR ? static_cast<uint4*>(opts.residual_out->data) : nullptr,
@@ -972,7 +972,7 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
     }
     if (common::is_nvfp4_packet_kind(tgt.runtime_kind)) {
         cuda_detail::zero_nvfp4_pad_scales(tgt.runtime_kind, static_cast<std::uint8_t*>(tgt.scales),
-                                           tokens, tgt.padded_tokens, k, exec.stream());
+                                           tokens, tgt.padded_tokens, k, cuda_stream_of(exec));
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1252,18 +1252,18 @@ void rmsnorm(const Tensor& x, const Tensor& weight, Tensor& out, const Execution
         if (has_res && save_inv) {
             dispatch_rmsnorm_impl<UO, FW, true, 0, true>(x, weight, opts.residual, opts.residual_out,
                                                          nullptr, out, opts.inv_rms_out, opts.epsilon,
-                                                         exec.stream());
+                                                         cuda_stream_of(exec));
         } else if (has_res) {
             dispatch_rmsnorm_impl<UO, FW, true, 0, false>(x, weight, opts.residual, opts.residual_out,
                                                           nullptr, out, nullptr, opts.epsilon,
-                                                          exec.stream());
+                                                          cuda_stream_of(exec));
         } else if (save_inv) {
             dispatch_rmsnorm_impl<UO, FW, false, 0, true>(x, weight, nullptr, nullptr, nullptr, out,
                                                           opts.inv_rms_out, opts.epsilon,
-                                                          exec.stream());
+                                                          cuda_stream_of(exec));
         } else {
             dispatch_rmsnorm_impl<UO, FW, false, 0, false>(x, weight, nullptr, nullptr, nullptr, out,
-                                                           nullptr, opts.epsilon, exec.stream());
+                                                           nullptr, opts.epsilon, cuda_stream_of(exec));
         }
     };
     if (opts.unit_offset) {
@@ -1295,18 +1295,18 @@ void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& gate, Te
         if (has_res && save_inv) {
             dispatch_rmsnorm_impl<UO, FW, true, GM, true>(x, weight, opts.residual, opts.residual_out,
                                                           &gate, out, opts.inv_rms_out, opts.epsilon,
-                                                          exec.stream());
+                                                          cuda_stream_of(exec));
         } else if (has_res) {
             dispatch_rmsnorm_impl<UO, FW, true, GM, false>(x, weight, opts.residual, opts.residual_out,
                                                            &gate, out, nullptr, opts.epsilon,
-                                                           exec.stream());
+                                                           cuda_stream_of(exec));
         } else if (save_inv) {
             dispatch_rmsnorm_impl<UO, FW, false, GM, true>(x, weight, nullptr, nullptr, &gate, out,
                                                            opts.inv_rms_out, opts.epsilon,
-                                                           exec.stream());
+                                                           cuda_stream_of(exec));
         } else {
             dispatch_rmsnorm_impl<UO, FW, false, GM, false>(x, weight, nullptr, nullptr, &gate, out,
-                                                            nullptr, opts.epsilon, exec.stream());
+                                                            nullptr, opts.epsilon, cuda_stream_of(exec));
         }
     };
     auto dispatch_gm = [&]<int GM>() {
@@ -1353,7 +1353,7 @@ void layer_norm(const Tensor& x, const Tensor& weight, const Tensor* bias, Tenso
     const bool fp32_g   = has_g && opts.residual_gamma->dtype == DType::FP32;
 
     auto launch = [&]<bool FW, bool HB, bool FB, bool HR, bool HG, bool FG>() {
-        layer_norm_kernel<FW, HB, FB, HR, HG, FG><<<grid, 256, 0, exec.stream()>>>(
+        layer_norm_kernel<FW, HB, FB, HR, HG, FG><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(x.data), weight.data, HB ? bias->data : nullptr,
             HR ? static_cast<const __nv_bfloat16*>(opts.residual->data) : nullptr,
             HG ? opts.residual_gamma->data : nullptr,
@@ -1385,12 +1385,12 @@ void l2norm(const Tensor& x, float epsilon, Tensor& out, const ExecutionView& ex
     if (d <= 256 && (d % 2) == 0 && common::is_aligned_ptr(x.data, 4) &&
         common::is_aligned_ptr(out.data, 4)) {
         const unsigned blocks = static_cast<unsigned>((rows + 3) / 4);
-        l2norm_warp_bf16x2_kernel<<<blocks, 128, 0, exec.stream()>>>(
+        l2norm_warp_bf16x2_kernel<<<blocks, 128, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat162*>(x.data), static_cast<__nv_bfloat162*>(out.data), d,
             rows, epsilon);
     } else {
         const unsigned grid = static_cast<unsigned>(std::min<std::int64_t>(rows, 65535));
-        l2norm_generic_kernel<<<grid, 256, 0, exec.stream()>>>(
+        l2norm_generic_kernel<<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data), d,
             rows, epsilon);
     }
@@ -1426,19 +1426,19 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, float epsilon,
     const unsigned grid = static_cast<unsigned>(std::min<std::int64_t>(static_cast<std::int64_t>(g) * b, 65535));
     const bool fp32_w   = weight.dtype == DType::FP32;
     if (unit_offset && fp32_w) {
-        rmsnorm_pack_tail_kernel<true, true><<<grid, 256, 0, exec.stream()>>>(
+        rmsnorm_pack_tail_kernel<true, true><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(input.data), weight.data,
             static_cast<__nv_bfloat16*>(output.data), d, w, g, b, epsilon);
     } else if (unit_offset) {
-        rmsnorm_pack_tail_kernel<true, false><<<grid, 256, 0, exec.stream()>>>(
+        rmsnorm_pack_tail_kernel<true, false><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(input.data), weight.data,
             static_cast<__nv_bfloat16*>(output.data), d, w, g, b, epsilon);
     } else if (fp32_w) {
-        rmsnorm_pack_tail_kernel<false, true><<<grid, 256, 0, exec.stream()>>>(
+        rmsnorm_pack_tail_kernel<false, true><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(input.data), weight.data,
             static_cast<__nv_bfloat16*>(output.data), d, w, g, b, epsilon);
     } else {
-        rmsnorm_pack_tail_kernel<false, false><<<grid, 256, 0, exec.stream()>>>(
+        rmsnorm_pack_tail_kernel<false, false><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(input.data), weight.data,
             static_cast<__nv_bfloat16*>(output.data), d, w, g, b, epsilon);
     }
@@ -1489,13 +1489,13 @@ void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
     const bool hw_f32   = hidden_weight.dtype == DType::FP32;
     auto run = [&]<bool Fp32EW, bool Fp32HW>() {
         if (unit_offset) {
-            paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, true><<<grid, 256, 0, exec.stream()>>>(
+            paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, true><<<grid, 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(embedding.data),
                 static_cast<const __nv_bfloat16*>(hidden.data), embedding_weight.data,
                 hidden_weight.data, static_cast<const std::int32_t*>(embedding_enabled.data),
                 static_cast<__nv_bfloat16*>(out.data), d, m, epsilon);
         } else {
-            paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, false><<<grid, 256, 0, exec.stream()>>>(
+            paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, false><<<grid, 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(embedding.data),
                 static_cast<const __nv_bfloat16*>(hidden.data), embedding_weight.data,
                 hidden_weight.data, static_cast<const std::int32_t*>(embedding_enabled.data),
@@ -1535,11 +1535,11 @@ void rmsnorm_gathered_features(const Tensor& gathered, const Tensor& gamma, floa
     common::check_disjoint(gamma, out, "gamma and out", "rmsnorm_gathered_features");
     const unsigned grid = static_cast<unsigned>(std::min<int>(m, 65535));
     if (gamma.dtype == DType::FP32) {
-        rmsnorm_gathered_features_kernel<true><<<grid, 256, 0, exec.stream()>>>(
+        rmsnorm_gathered_features_kernel<true><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(gathered.data), gamma.data,
             static_cast<__nv_bfloat16*>(out.data), d_local, m, ranks, epsilon);
     } else {
-        rmsnorm_gathered_features_kernel<false><<<grid, 256, 0, exec.stream()>>>(
+        rmsnorm_gathered_features_kernel<false><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(gathered.data), gamma.data,
             static_cast<__nv_bfloat16*>(out.data), d_local, m, ranks, epsilon);
     }
@@ -1577,19 +1577,19 @@ void weighted_sum_rmsnorm(const Tensor& inputs, const Tensor& alphas, const Tens
     const bool a_f32    = alphas.dtype == DType::FP32;
     const bool w_f32    = weight.dtype == DType::FP32;
     if (a_f32 && w_f32) {
-        weighted_sum_rmsnorm_kernel<true, true><<<grid, 256, 0, exec.stream()>>>(
+        weighted_sum_rmsnorm_kernel<true, true><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(inputs.data), alphas.data, weight.data,
             static_cast<__nv_bfloat16*>(out.data), d, k, m, epsilon);
     } else if (a_f32) {
-        weighted_sum_rmsnorm_kernel<true, false><<<grid, 256, 0, exec.stream()>>>(
+        weighted_sum_rmsnorm_kernel<true, false><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(inputs.data), alphas.data, weight.data,
             static_cast<__nv_bfloat16*>(out.data), d, k, m, epsilon);
     } else if (w_f32) {
-        weighted_sum_rmsnorm_kernel<false, true><<<grid, 256, 0, exec.stream()>>>(
+        weighted_sum_rmsnorm_kernel<false, true><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(inputs.data), alphas.data, weight.data,
             static_cast<__nv_bfloat16*>(out.data), d, k, m, epsilon);
     } else {
-        weighted_sum_rmsnorm_kernel<false, false><<<grid, 256, 0, exec.stream()>>>(
+        weighted_sum_rmsnorm_kernel<false, false><<<grid, 256, 0, cuda_stream_of(exec)>>>(
             static_cast<const __nv_bfloat16*>(inputs.data), alphas.data, weight.data,
             static_cast<__nv_bfloat16*>(out.data), d, k, m, epsilon);
     }

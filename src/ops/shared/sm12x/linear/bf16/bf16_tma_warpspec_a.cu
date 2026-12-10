@@ -1,5 +1,5 @@
-#include "ops/shared/sm12x/linear/bf16/bf16_dispatch_helper.cuh"
-#include "ops/shared/sm12x/linear/bf16/bf16_tma_mma.cuh"
+#include "shared/sm12x/linear/bf16/bf16_dispatch_helper.cuh"
+#include "shared/sm12x/linear/bf16/bf16_tma_mma.cuh"
 
 namespace ninfer::ops::sm12x::bf16 {
 

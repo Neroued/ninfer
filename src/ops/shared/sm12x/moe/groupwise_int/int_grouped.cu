@@ -1,13 +1,14 @@
-#include "ops/shared/sm12x/moe/groupwise_int/launch.h"
+#include "cuda_bridge.h"
+#include "shared/sm12x/moe/groupwise_int/launch.h"
 
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/integer.cuh"
-#include "ops/shared/sm12x/moe/core/activation.cuh"
-#include "ops/shared/sm12x/moe/core/epilogue.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/integer.cuh"
+#include "shared/sm12x/moe/core/activation.cuh"
+#include "shared/sm12x/moe/core/epilogue.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
 #include <cuda_fp16.h>
 

@@ -1,8 +1,8 @@
 #include "ninfer/comm/collective.h"
 #include "ninfer/comm/pipeline_link.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/decode_graph.h"
-#include "ninfer/core/device.h"
+#include "decode_graph.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/ops/normalization.h"
 
@@ -235,7 +235,7 @@ void verify_all_ops(DeviceContext& dev, CollectiveGroup& group, std::uint32_t ra
         d_dst.fill(0);
         group.enqueue({Collective::AllReduce, DType::FP32, n, Reduction::Sum, 0},
                       d_src.span().subspan(0, bytes), d_dst.span().subspan(0, bytes), &exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         d_dst.copy_to_host(h_out.data(), bytes);
         check_eq(h_out, h_exp, "AllReduce-FP32");
     }
@@ -261,7 +261,7 @@ void verify_all_ops(DeviceContext& dev, CollectiveGroup& group, std::uint32_t ra
                 d_dst.fill(0);
             }
             group.enqueue({Collective::AllGather, DType::FP32, n, Reduction::Sum, 0}, src_s, dst_s, &exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             if (pinned) { std::memcpy(h_out.data(), p_dst.data(), bytes * 2); }
             else { d_dst.copy_to_host(h_out.data(), bytes * 2); }
             check_eq(h_out, h_exp_ag, pinned ? "AllGather-C3-ZeroCopy" : "AllGather-Device");
@@ -272,7 +272,7 @@ void verify_all_ops(DeviceContext& dev, CollectiveGroup& group, std::uint32_t ra
             if (pinned) { std::memset(p_dst.data(), 0, bytes); } else { d_dst.fill(0); }
             group.enqueue({Collective::Broadcast, DType::FP32, n, Reduction::Sum, 0},
                           src_s, dst_s.subspan(0, bytes), &exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             if (pinned) { std::memcpy(h_bcast.data(), p_dst.data(), bytes); }
             else { d_dst.copy_to_host(h_bcast.data(), bytes); }
             check_eq(h_bcast, h_exp_bc, pinned ? "Broadcast-C3-ZeroCopy" : "Broadcast-Device");
@@ -285,7 +285,7 @@ void verify_all_ops(DeviceContext& dev, CollectiveGroup& group, std::uint32_t ra
             if (pinned) { std::memset(p_dst.data(), 0, bytes); } else { d_dst.fill(0); }
             const PeerTransfer xfer{1U - rank, src_s, dst_s.subspan(0, bytes)};
             group.exchange(std::span<const PeerTransfer>{&xfer, 1}, &exec);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             if (pinned) { std::memcpy(h_peer.data(), p_dst.data(), bytes); }
             else { d_dst.copy_to_host(h_peer.data(), bytes); }
             check_eq(h_peer, h_exp_peer, pinned ? "Peer-C3-ZeroCopy" : "Peer-Device");
@@ -308,8 +308,8 @@ void verify_all_ops(DeviceContext& dev, CollectiveGroup& group, std::uint32_t ra
             const MemorySpan f{d_dst.span().subspan(0, slot_b)};
             pplink.receive_packed(0, std::span<const MemorySpan>{&f, 1}, pipe, exec);
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
-        CUDA_CHECK(cudaStreamSynchronize(pipe.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(pipe)));
         if (rank == 1) {
             d_dst.copy_to_host(h_out.data(), slot_b);
             check_eq(h_out, h_in, "PpStageLink");
@@ -348,7 +348,7 @@ void verify_all_ops(DeviceContext& dev, CollectiveGroup& group, std::uint32_t ra
         desc.max_peer_send_bytes    = stride;
         desc.max_peer_receive_bytes = stride;
         group.variable_all_to_all(desc, &exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::uint64_t got_rb[2]{0, 0};
         v_rb.copy_to_host(got_rb, sizeof(got_rb));
@@ -365,7 +365,7 @@ void verify_all_ops(DeviceContext& dev, CollectiveGroup& group, std::uint32_t ra
     // 5. 1000-round CUDA Graph capture & replay stability test (mixing 10KB C1 + 256KB C3!)
     {
         DecodeGraphDefinition def;
-        def.capture(exec.stream(), [&]() {
+        def.capture(cuda_stream_of(exec), [&]() {
             group.enqueue({Collective::AllReduce, DType::BF16, 5120, Reduction::Sum, 0},
                           d_src.span().subspan(0, 10240), d_dst.span().subspan(0, 10240), &exec,
                           CommExecutionHint{0, true, true});
@@ -376,8 +376,8 @@ void verify_all_ops(DeviceContext& dev, CollectiveGroup& group, std::uint32_t ra
         });
         DecodeGraphExecutable gexec;
         gexec.instantiate(def);
-        for (unsigned r = 0; r < graph_rounds; ++r) { gexec.launch(exec.stream()); }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        for (unsigned r = 0; r < graph_rounds; ++r) { gexec.launch(cuda_stream_of(exec)); }
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         group.check();
     }
 
@@ -522,20 +522,20 @@ int main(int argc, char** argv) {
 
             // Prime + capture if graph mode.
             run_one(false);
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
             DeviceBuffer fence_buf(dev.device_id(), 8);
             fence_buf.fill(0);
-            EventTimer timer(dev, exec.stream());
+            EventTimer timer(dev, exec);
             DecodeGraphDefinition gdef;
             DecodeGraphExecutable gexec;
             // Prime fence & target op on stream before capture (exact match to v1 collective.cpp).
             group->enqueue({Collective::AllReduce, DType::U64, 1, Reduction::Max, 0},
                            fence_buf.span(), fence_buf.span(), &exec,
                            CommExecutionHint{0, false, false});
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             if (o.mode == "graph") {
-                gdef.capture(exec.stream(), [&]() {
+                gdef.capture(cuda_stream_of(exec), [&]() {
                     run_one(true);
                     group->enqueue({Collective::AllReduce, DType::U64, 1, Reduction::Max, 0},
                                    fence_buf.span(), fence_buf.span(), &exec,
@@ -545,15 +545,15 @@ int main(int argc, char** argv) {
                     timer.record_stop_external();
                 });
                 gexec.instantiate(gdef);
-                gexec.launch(exec.stream());
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                gexec.launch(cuda_stream_of(exec));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             }
 
             std::vector<double> local_us(o.samples, 0.0);
             for (unsigned s = 0; s < o.samples; ++s) {
                 if (o.mode == "graph") {
-                    gexec.launch(exec.stream());
-                    CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                    gexec.launch(cuda_stream_of(exec));
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                     local_us[s] =
                         (static_cast<double>(timer.elapsed_ms()) * 1000.0) / static_cast<double>(o.chain);
                 } else {

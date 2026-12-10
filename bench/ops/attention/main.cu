@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #include "suites/context_suite.cuh"
 #include "suites/decode_suite.cuh"
 #include "suites/prefill_suite.cuh"

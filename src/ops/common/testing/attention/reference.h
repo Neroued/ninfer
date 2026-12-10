@@ -2,8 +2,8 @@
 
 #include "ninfer/ops/attention/geometry.h"
 #include "ninfer/ops/attention/sliding_window.h"
-#include "ops/common/attention/operands.h"
-#include "ops/common/testing/linear/reference.h"
+#include "common/attention/operands.h"
+#include "common/testing/linear/reference.h"
 
 #include <cstdint>
 #include <span>

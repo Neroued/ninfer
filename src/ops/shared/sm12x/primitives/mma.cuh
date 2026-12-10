@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/memory.cuh"
 
 namespace ninfer::ops::common {
 

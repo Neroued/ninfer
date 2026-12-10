@@ -1,3 +1,4 @@
+#include "cuda_bridge.h"
 #include <cuda_bf16.h>
 #include "ninfer/ops/linear_attention/causal_conv.h"
 #include "ninfer/ops/linear_attention/gdn.h"
@@ -109,7 +110,7 @@ TEST_CASE("GDN direct: recurrent & L2-windowed chunked (FP32 & BF16 state, alias
 
         gated_delta_net(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor, tc.g, dsi.tensor,
                         so_arg, ws, dout, exec, GdnOptions{.scale = 0.0F, .normalize_qk = tc.norm_qk});
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(out_c.verify_guards());
 
         auto got_out = download_vec<std::uint16_t>(dout.data, ref_out.size());
@@ -173,7 +174,7 @@ TEST_CASE("GDN batched L3 StateImage: decode & verify, FP32/BF16, CoW/alias/zero
         WorkspaceArena ws(ws_buf.span());
         auto view = arena.rec_view(1, B);
 
-        capture_and_replay_graph(exec.stream(), [&] {
+        capture_and_replay_graph(cuda_stream_of(exec), [&] {
             gated_delta_net(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor, dval.tensor, g,
                             view, ws, dout.tensor, exec);
         });
@@ -248,7 +249,7 @@ TEST_CASE("GDN pure-Device ragged: zero-ws short, mixed empty + short + multi-wi
         RaggedBatchView rb{.cu_seqlens = dcu.tensor, .table_rows = {}, .positions = {}, .num_seqs = 4, .total_tokens = 4, .max_seqlen = 1};
         gated_delta_net(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor, rb, g,
                         arena.rec_view(0, 4), empty_ws, dout.tensor, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     }
 
     // 2. Mixed empty + short + multi-window long segments (BF16 ping-pong carry + FP32)
@@ -296,7 +297,7 @@ TEST_CASE("GDN pure-Device ragged: zero-ws short, mixed empty + short + multi-wi
         WorkspaceArena ws(ws_buf.span());
         RaggedBatchView rb{.cu_seqlens = dcu.tensor, .table_rows = {}, .positions = {}, .num_seqs = S, .total_tokens = N, .max_seqlen = 1600};
 
-        capture_and_replay_graph(exec.stream(), [&] {
+        capture_and_replay_graph(cuda_stream_of(exec), [&] {
             ws.reset();
             gated_delta_net(dq.tensor, dk.tensor, dv.tensor, dg.tensor, db.tensor, rb, g,
                             arena.rec_view(0, S), ws, dout.tensor, exec);
@@ -457,7 +458,7 @@ TEST_CASE("GDN ReplaySSM: multi-layer record + device/host fold, conv tail3, ext
                                           dout.tensor, exec,
                                           GdnOptions{.scale = 0.0F, .normalize_qk = cfg.norm_qk});
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         // Verify record left source state strictly untouched
         for (int l = 0; l < L; ++l) {
@@ -482,11 +483,11 @@ TEST_CASE("GDN ReplaySSM: multi-layer record + device/host fold, conv tail3, ext
             gated_delta_net_replay_fold(rec_view, all_v, hrows, exec, row_begin);
         } else {
             auto dcommit = upload_i32(dev, {B}, commit);
-            capture_and_replay_graph(exec.stream(), [&] {
+            capture_and_replay_graph(cuda_stream_of(exec), [&] {
                 gated_delta_net_replay_fold(rec_view, all_v, dcommit.tensor, exec, row_begin);
             });
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         const float scale = 1.0F / std::sqrt(128.0F);
         for (int l = 0; l < L; ++l) {
@@ -567,7 +568,7 @@ TEST_CASE("GDN control, control_proj & norm_control_proj (paired & combined, sma
         auto dg  = alloc_tensor(dev, DType::FP32, {H, M});
         auto dbe = alloc_tensor(dev, DType::FP32, {H, M});
         gdn_control(da.tensor, db.tensor, dal.tensor, ddt.tensor, {dg.tensor, dbe.tensor}, exec);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(compare_f32_vs_f64(download_vec<float>(dg.tensor.data, H * M), ref_g).rel_l2 < 1.0e-5);
         CHECK(compare_f32_vs_f64(download_vec<float>(dbe.tensor.data, H * M), ref_b).rel_l2 < 1.0e-5);
     }
@@ -625,7 +626,7 @@ TEST_CASE("GDN control, control_proj & norm_control_proj (paired & combined, sma
                                          {dg.tensor, dbe.tensor}, ws, exec);
                     }
                 }
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 CHECK(compare_f32_vs_f64(download_vec<float>(dg.tensor.data, H * M), ref_g).rel_l2 < 8.0e-3);
                 CHECK(compare_f32_vs_f64(download_vec<float>(dbe.tensor.data, H * M), ref_b).rel_l2 < 8.0e-3);
                 if (with_norm) {
@@ -718,7 +719,7 @@ TEST_CASE("GDN norm_control_proj fused pre-residual (out-of-place, in-place, nul
                 gdn_norm_control_proj(dx.tensor, dnw.tensor, eps, dabw.tensor, dal.tensor,
                                       ddt.tensor, dno.tensor, {dg.tensor, dbe.tensor}, ws, exec,
                                       unit_off, &dres.tensor, res_out_ptr);
-                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                 CHECK(compare_f32_vs_f64(download_vec<float>(dg.tensor.data, H * M), ref_g).rel_l2 < 8.0e-3);
                 CHECK(compare_f32_vs_f64(download_vec<float>(dbe.tensor.data, H * M), ref_b).rel_l2 < 8.0e-3);
                 CHECK(compare_bf16_vs_f64(download_vec<std::uint16_t>(dno.tensor.data, K * M), ref_norm).rel_l2 < 5.0e-3);

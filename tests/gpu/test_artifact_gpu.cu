@@ -6,7 +6,7 @@
 #include "ninfer/artifact/materializer.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/artifact/sharding_adapter.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/hash.h"
 #include "ninfer/model/sharding.h"
@@ -51,7 +51,7 @@ struct TestStoragePreparer final : ninfer::artifact::WeightStoragePreparer {
         call_count.fetch_add(1, std::memory_order_relaxed);
         seen_bytes.push_back(parent.geometry.bytes);
         if (mutable_device_bytes.bytes > 0) {
-            stamp_first_byte_kernel<<<1, 1, 0, upload_stream.stream()>>>(mutable_device_bytes.data);
+            stamp_first_byte_kernel<<<1, 1, 0, cuda_stream_of(upload_stream)>>>(mutable_device_bytes.data);
             CUDA_CHECK(cudaGetLastError());
         }
     }

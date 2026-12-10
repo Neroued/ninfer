@@ -154,7 +154,7 @@ public:
             if (spec_.shared.kind != ops::SharedExpertKind::None) {
                 shared_stream_.emplace(*spec_.device_context);
                 shared_view_.emplace(spec_.device_context->borrowed_view(
-                    shared_stream_->stream(), StreamDomain::Compute));
+                    *shared_stream_, StreamDomain::Compute));
                 shared_fork_ev_ = CompletionEvent(*spec_.device_context);
                 shared_join_ev_ = CompletionEvent(*spec_.device_context);
             }

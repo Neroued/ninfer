@@ -1,5 +1,5 @@
-#include "ops/common/moe/planner.h"
-#include "ops/common/moe/operands.h"
+#include "common/moe/planner.h"
+#include "common/moe/operands.h"
 
 #include <algorithm>
 #include <stdexcept>

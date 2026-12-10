@@ -1,4 +1,4 @@
-#include "ops/common/linear/operands.h"
+#include "common/linear/operands.h"
 
 #include <cmath>
 #include <stdexcept>

@@ -4,7 +4,7 @@
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
-#include "ops/common/testing/linear/reference.h"
+#include "common/testing/linear/reference.h"
 
 #include <cstdint>
 #include <span>

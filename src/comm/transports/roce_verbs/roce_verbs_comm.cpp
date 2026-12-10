@@ -1,7 +1,7 @@
 #include "comm/internal_plugins.h"
 #include "comm/transports/roce_verbs/rdma.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/transfer.h"
 
 #include <cuda_runtime.h>
@@ -142,7 +142,7 @@ public:
             enqueue(call, src.span().subspan(0, bytes), dst.span().subspan(0, bytes), exec,
                     CommExecutionHint{0, false, false});
         }
-        CUDA_CHECK(cudaStreamSynchronize(exec->stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(*exec)));
         check();
     }
 

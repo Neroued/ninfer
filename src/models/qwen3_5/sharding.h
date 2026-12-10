@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/qwen3_5/config.h"
+#include "qwen3_5/config.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/artifact/sharding_adapter.h"
 #include "ninfer/model/sharding.h"

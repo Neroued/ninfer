@@ -1,5 +1,5 @@
-#include "ops/common/linear_attention/operands.h"
-#include "ops/common/base/operands.h"
+#include "common/linear_attention/operands.h"
+#include "common/base/operands.h"
 
 #include <cmath>
 #include <limits>

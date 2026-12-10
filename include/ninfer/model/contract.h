@@ -5,6 +5,7 @@
 #include "ninfer/core/small_vector.h"
 #include "ninfer/types.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -253,6 +254,16 @@ public:
         (void)replica_id;
         (void)seq_id;
     }
+};
+
+// Narrow rendezvous boundary inverting L2 -> L4 (BootstrapClient) dependency.
+class EndpointExchanger {
+public:
+    virtual ~EndpointExchanger() = default;
+
+    [[nodiscard]] virtual std::vector<std::vector<std::byte>>
+    exchange(std::uint32_t group_id, std::uint32_t group_size, std::uint32_t local_group_rank,
+             std::span<const std::byte> local_endpoint, int timeout_ms = 30000) = 0;
 };
 
 } // namespace ninfer::model

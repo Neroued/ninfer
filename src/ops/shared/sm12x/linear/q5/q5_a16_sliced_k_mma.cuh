@@ -1,10 +1,10 @@
 #pragma once
-#include "ops/shared/sm12x/primitives/pipeline.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/sm12x/primitives/mma.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/primitives/mma.cuh"
 
-#include "ops/shared/sm12x/linear/q5/q5_schedule.cuh"
+#include "shared/sm12x/linear/q5/q5_schedule.cuh"
 
 namespace ninfer::ops::sm12x::q5 {
 

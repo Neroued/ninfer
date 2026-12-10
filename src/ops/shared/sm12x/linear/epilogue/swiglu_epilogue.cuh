@@ -1,16 +1,16 @@
 #pragma once
 
-#include "ninfer/core/device.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/fp8.cuh"
-#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
-#include "ops/shared/sm12x/linear/core/tile_scheduler.cuh"
-#include "ops/shared/sm12x/linear/epilogue/compat.cuh"
-#include "ops/shared/sm12x/linear/epilogue/epilogue.cuh"
-#include "ops/shared/sm12x/linear/epilogue/swiglu_packet.h"
-#include "ops/shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
+#include "cuda_bridge.h"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/quant/nvfp4.cuh"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "shared/sm12x/linear/epilogue/swiglu_packet.h"
+#include "shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
 
 #include <cuda_bf16.h>
 #include <algorithm>

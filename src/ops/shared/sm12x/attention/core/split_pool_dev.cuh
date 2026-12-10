@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/common/attention/partition.h"
+#include "common/attention/partition.h"
 
 #include <cuda_runtime.h>
 

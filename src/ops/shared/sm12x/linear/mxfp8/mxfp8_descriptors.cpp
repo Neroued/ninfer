@@ -1,4 +1,4 @@
-#include "ops/shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
+#include "shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
 
 #include <array>
 #include <limits>

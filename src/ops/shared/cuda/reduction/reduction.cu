@@ -1,10 +1,10 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/reduction.h"
-#include "ops/common/base/operands.h"
-#include "ops/common/numeric/math.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "common/base/operands.h"
+#include "common/numeric/math.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
 
 #include <cuda_bf16.h>
 #include <math_constants.h>
@@ -224,21 +224,21 @@ void target_logprobs(const Tensor& logits, const Tensor& target_ids, std::int32_
     const bool wide = valid_rows >= 65536;
     if (fp32) {
         if (wide) {
-            target_logprobs_kernel<true, 1024><<<static_cast<unsigned>(cols), 1024, 0, exec.stream()>>>(
+            target_logprobs_kernel<true, 1024><<<static_cast<unsigned>(cols), 1024, 0, cuda_stream_of(exec)>>>(
                 logits.data, static_cast<const std::int32_t*>(target_ids.data),
                 static_cast<float*>(output.data), valid_rows, logits.ne[0]);
         } else {
-            target_logprobs_kernel<true, 256><<<static_cast<unsigned>(cols), 256, 0, exec.stream()>>>(
+            target_logprobs_kernel<true, 256><<<static_cast<unsigned>(cols), 256, 0, cuda_stream_of(exec)>>>(
                 logits.data, static_cast<const std::int32_t*>(target_ids.data),
                 static_cast<float*>(output.data), valid_rows, logits.ne[0]);
         }
     } else {
         if (wide) {
-            target_logprobs_kernel<false, 1024><<<static_cast<unsigned>(cols), 1024, 0, exec.stream()>>>(
+            target_logprobs_kernel<false, 1024><<<static_cast<unsigned>(cols), 1024, 0, cuda_stream_of(exec)>>>(
                 logits.data, static_cast<const std::int32_t*>(target_ids.data),
                 static_cast<float*>(output.data), valid_rows, logits.ne[0]);
         } else {
-            target_logprobs_kernel<false, 256><<<static_cast<unsigned>(cols), 256, 0, exec.stream()>>>(
+            target_logprobs_kernel<false, 256><<<static_cast<unsigned>(cols), 256, 0, cuda_stream_of(exec)>>>(
                 logits.data, static_cast<const std::int32_t*>(target_ids.data),
                 static_cast<float*>(output.data), valid_rows, logits.ne[0]);
         }
@@ -310,15 +310,15 @@ void vocabulary_logprob_stats(const Tensor& logits, const Tensor& target_ids,
         if (fp32) {
             vocab_stats_partial_kernel<true>
                 <<<dim3(static_cast<unsigned>(pieces), static_cast<unsigned>(width)), kStatsBlock, 0,
-                   exec.stream()>>>(l_ptr, t_ptr, rows, live, token_begin, pieces, tiles);
+                   cuda_stream_of(exec)>>>(l_ptr, t_ptr, rows, live, token_begin, pieces, tiles);
         } else {
             vocab_stats_partial_kernel<false>
                 <<<dim3(static_cast<unsigned>(pieces), static_cast<unsigned>(width)), kStatsBlock, 0,
-                   exec.stream()>>>(l_ptr, t_ptr, rows, live, token_begin, pieces, tiles);
+                   cuda_stream_of(exec)>>>(l_ptr, t_ptr, rows, live, token_begin, pieces, tiles);
         }
         if (pieces > 1) {
             merge_logprob_stats_kernel<false>
-                <<<static_cast<unsigned>((width + 3) / 4), 128, 0, exec.stream()>>>(
+                <<<static_cast<unsigned>((width + 3) / 4), 128, 0, cuda_stream_of(exec)>>>(
                     tiles, result, pieces, 3, static_cast<std::int64_t>(pieces) * 3, width);
         }
     }
@@ -341,7 +341,7 @@ void reduce_vocabulary_logprobs(const Tensor& stats, Tensor& output, const Execu
     }
     common::check_disjoint(stats, output, "stats and output", "reduce_vocabulary_logprobs");
     merge_logprob_stats_kernel<true>
-        <<<static_cast<unsigned>((cols + 3) / 4), 128, 0, exec.stream()>>>(
+        <<<static_cast<unsigned>((cols + 3) / 4), 128, 0, cuda_stream_of(exec)>>>(
             static_cast<const float*>(stats.data), static_cast<float*>(output.data), ranks,
             static_cast<std::int64_t>(cols) * 3, 3, cols);
     CUDA_CHECK(cudaGetLastError());

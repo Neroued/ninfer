@@ -6,9 +6,9 @@
 #include <cuda_fp16.h>
 
 #if defined(__CUDACC__)
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/math.cuh"
-#include "ops/shared/cuda/primitives/reduce.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/math.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
 #include <math_constants.h>
 #endif
 

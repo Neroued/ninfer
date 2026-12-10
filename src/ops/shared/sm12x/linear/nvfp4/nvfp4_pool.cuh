@@ -1,12 +1,13 @@
+#include "cuda_bridge.h"
 #pragma once
 
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/common/linear/cost_model.h"
-#include "ops/common/linear/split_plan.h"
-#include "ops/common/numeric/math.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "common/linear/cost_model.h"
+#include "common/linear/split_plan.h"
+#include "common/numeric/math.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

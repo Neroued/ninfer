@@ -1,13 +1,13 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/linear_attention/causal_conv.h"
 #include "ninfer/ops/linear_attention/gdn.h"
 #include "ninfer/ops/linear_attention/kda.h"
-#include "ops/common/linear_attention/operands.h"
-#include "ops/common/linear_attention/planner.h"
-#include "ops/shared/sm12x/linear_attention/causal_conv/launch.h"
-#include "ops/shared/sm12x/linear_attention/gdn/launch.h"
-#include "ops/shared/sm12x/linear_attention/kda/launch.h"
+#include "common/linear_attention/operands.h"
+#include "common/linear_attention/planner.h"
+#include "shared/sm12x/linear_attention/causal_conv/launch.h"
+#include "shared/sm12x/linear_attention/gdn/launch.h"
+#include "shared/sm12x/linear_attention/kda/launch.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -88,7 +88,7 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& sta
         x, weight, state_in, state_out, &out, nullptr, opts, exec.device_id(),
         "causal_conv1d_silu");
     sm12x_la::launch_causal_conv_direct(x.data, weight.data, state_in.data, state_out.data,
-                                        make_conv_out_desc(out), v, target_linear_attention::kPolicy, exec.stream());
+                                        make_conv_out_desc(out), v, target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& state_in,
@@ -98,7 +98,7 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& sta
         x, weight, state_in, state_out, nullptr, &outputs, opts, exec.device_id(),
         "causal_conv1d_silu(split)");
     sm12x_la::launch_causal_conv_direct(x.data, weight.data, state_in.data, state_out.data,
-                                        make_conv_out_desc(outputs), v, target_linear_attention::kPolicy, exec.stream());
+                                        make_conv_out_desc(outputs), v, target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const LinearStateView& state,
@@ -112,7 +112,7 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const LinearState
         static_cast<const std::int64_t*>(state.state.src_offsets.data),
         static_cast<const std::int64_t*>(state.state.dst_offsets.data),
         static_cast<const std::int32_t*>(valid_columns.data), nullptr, make_conv_out_desc(out), v,
-        exec.stream());
+        cuda_stream_of(exec));
 }
 
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const LinearStateView& state,
@@ -126,7 +126,7 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const LinearState
         static_cast<const std::int64_t*>(state.state.src_offsets.data),
         static_cast<const std::int64_t*>(state.state.dst_offsets.data),
         static_cast<const std::int32_t*>(valid_columns.data), nullptr, make_conv_out_desc(outputs),
-        v, exec.stream());
+        v, cuda_stream_of(exec));
 }
 
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const RaggedBatchView& batch,
@@ -139,7 +139,7 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const RaggedBatch
         x.data, weight.data, static_cast<const std::int32_t*>(batch.cu_seqlens.data),
         state.state.arena_base.data, static_cast<const std::int64_t*>(state.state.src_offsets.data),
         static_cast<const std::int64_t*>(state.state.dst_offsets.data), make_conv_out_desc(out), v,
-        target_linear_attention::kPolicy, exec.stream());
+        target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const RaggedBatchView& batch,
@@ -152,7 +152,7 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const RaggedBatch
         x.data, weight.data, static_cast<const std::int32_t*>(batch.cu_seqlens.data),
         state.state.arena_base.data, static_cast<const std::int64_t*>(state.state.src_offsets.data),
         static_cast<const std::int64_t*>(state.state.dst_offsets.data), make_conv_out_desc(outputs),
-        v, target_linear_attention::kPolicy, exec.stream());
+        v, target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void causal_conv1d_silu_record(const Tensor& x, const Tensor& weight, const LinearStateView& state,
@@ -165,7 +165,7 @@ void causal_conv1d_silu_record(const Tensor& x, const Tensor& weight, const Line
         x.data, weight.data, state.state.arena_base.data,
         static_cast<const std::int64_t*>(state.state.src_offsets.data), nullptr,
         static_cast<const std::int32_t*>(valid_columns.data), conv_record.data,
-        make_conv_out_desc(out), v, exec.stream());
+        make_conv_out_desc(out), v, cuda_stream_of(exec));
 }
 
 void causal_conv1d_silu_record(const Tensor& x, const Tensor& weight, const LinearStateView& state,
@@ -179,7 +179,7 @@ void causal_conv1d_silu_record(const Tensor& x, const Tensor& weight, const Line
         x.data, weight.data, state.state.arena_base.data,
         static_cast<const std::int64_t*>(state.state.src_offsets.data), nullptr,
         static_cast<const std::int32_t*>(valid_columns.data), conv_record.data,
-        make_conv_out_desc(outputs), v, exec.stream());
+        make_conv_out_desc(outputs), v, cuda_stream_of(exec));
 }
 
 std::size_t gdn_workspace_capacity_bytes(LinearAttentionGeometry geometry, std::int32_t min_tokens,
@@ -231,11 +231,11 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     const auto ws_plan = common::plan_linear_chunk_workspace(
         LinearReplayKind::Gdn, val.geometry, val.width, 1, false, val.state_dtype, pol.gdn_chunk);
     if (!ws_plan.needs_chunked) {
-        sm12x_la::launch_gdn_recurrent_direct(kargs, pol, exec.stream());
+        sm12x_la::launch_gdn_recurrent_direct(kargs, pol, cuda_stream_of(exec));
         return;
     }
     const auto scratch = workspace.alloc_bytes(ws_plan.total_bytes, 256);
-    sm12x_la::launch_gdn_chunked_single(kargs, ws_plan, scratch, pol, exec.stream());
+    sm12x_la::launch_gdn_chunked_single(kargs, ws_plan, scratch, pol, cuda_stream_of(exec));
 }
 
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
@@ -269,7 +269,7 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
         val.scale,
         val.normalize_qk,
     };
-    sm12x_la::launch_gdn_recurrent_batched(kargs, target_linear_attention::kPolicy, exec.stream());
+    sm12x_la::launch_gdn_recurrent_batched(kargs, target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
@@ -309,11 +309,11 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
         pol.gdn_chunk);
     if (!ws_plan.needs_chunked) {
         sm12x_la::launch_gdn_recurrent_ragged_short(kargs, cu, nullptr, nullptr, val.batch, pol,
-                                                    exec.stream());
+                                                    cuda_stream_of(exec));
         return;
     }
     const auto scratch = workspace.alloc_bytes(ws_plan.total_bytes, 256);
-    sm12x_la::launch_gdn_chunked_ragged(kargs, cu, ws_plan, scratch, pol, exec.stream());
+    sm12x_la::launch_gdn_chunked_ragged(kargs, cu, ws_plan, scratch, pol, cuda_stream_of(exec));
 }
 
 void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -353,7 +353,7 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
     sm12x_la::launch_gdn_replay_record(kargs, planes.key.data,
                                        static_cast<float*>(planes.delta.data),
                                        static_cast<float*>(planes.alpha.data),
-                                       target_linear_attention::kPolicy, exec.stream());
+                                       target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void gated_delta_net_replay_fold(const LinearReplayRecordView& records,
@@ -366,7 +366,7 @@ void gated_delta_net_replay_fold(const LinearReplayRecordView& records,
     require_sm12x_head_dim_128(v.geometry, "gated_delta_net_replay_fold");
     sm12x_la::launch_gdn_replay_fold_device(records, states,
                                             static_cast<const std::int32_t*>(commit_columns.data),
-                                            v, target_linear_attention::kPolicy, exec.stream());
+                                            v, target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void gated_delta_net_replay_fold(const LinearReplayRecordView& records,
@@ -378,7 +378,7 @@ void gated_delta_net_replay_fold(const LinearReplayRecordView& records,
         "gated_delta_net_replay_fold(host)");
     require_sm12x_head_dim_128(v.geometry, "gated_delta_net_replay_fold(host)");
     sm12x_la::launch_gdn_replay_fold_host(records, states, rows, v,
-                                          target_linear_attention::kPolicy, exec.stream());
+                                          target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void gdn_control(const Tensor& a, const Tensor& b, const Tensor& a_log, const Tensor& dt_bias,
@@ -389,7 +389,7 @@ void gdn_control(const Tensor& a, const Tensor& b, const Tensor& a_log, const Te
                                  static_cast<const float*>(dt_bias.data),
                                  static_cast<float*>(out.g.data),
                                  static_cast<float*>(out.beta.data),
-                                 static_cast<std::int32_t>(a.ne[0]), tokens, exec.stream());
+                                 static_cast<std::int32_t>(a.ne[0]), tokens, cuda_stream_of(exec));
 }
 
 std::size_t gdn_control_proj_workspace_capacity_bytes(std::int32_t value_heads,
@@ -413,7 +413,7 @@ void gdn_control_proj(const Tensor& x, const Tensor& a_weight, const Tensor& b_w
                                       static_cast<const float*>(a_log.data),
                                       static_cast<const float*>(dt_bias.data), nullptr,
                                       static_cast<float*>(out.g.data),
-                                      static_cast<float*>(out.beta.data), v, target_linear_attention::kPolicy, exec.stream());
+                                      static_cast<float*>(out.beta.data), v, target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void gdn_control_proj(const Tensor& x, const Tensor& ab_weight, const Tensor& a_log,
@@ -442,7 +442,7 @@ void gdn_norm_control_proj(const Tensor& x, const Tensor& norm_weight, float eps
                                       static_cast<const float*>(dt_bias.data), normalized_out.data,
                                       static_cast<float*>(control_out.g.data),
                                       static_cast<float*>(control_out.beta.data), v,
-                                      target_linear_attention::kPolicy, exec.stream(),
+                                      target_linear_attention::kPolicy, cuda_stream_of(exec),
                                       residual ? residual->data : nullptr,
                                       residual_out ? residual_out->data : nullptr);
 }
@@ -514,11 +514,11 @@ void kimi_delta_attention(const Tensor& q, const Tensor& k, const Tensor& v, con
     const auto ws_plan = common::plan_linear_chunk_workspace(
         LinearReplayKind::Kda, val.geometry, val.width, 1, false, val.state_dtype, pol.kda_chunk);
     if (!ws_plan.needs_chunked) {
-        sm12x_la::launch_kda_recurrent_direct(kargs, pol, exec.stream());
+        sm12x_la::launch_kda_recurrent_direct(kargs, pol, cuda_stream_of(exec));
         return;
     }
     const auto scratch = workspace.alloc_bytes(ws_plan.total_bytes, 256);
-    sm12x_la::launch_kda_chunked_single(kargs, ws_plan, scratch, pol, exec.stream());
+    sm12x_la::launch_kda_chunked_single(kargs, ws_plan, scratch, pol, cuda_stream_of(exec));
 }
 
 void kimi_delta_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
@@ -556,7 +556,7 @@ void kimi_delta_attention(const Tensor& q, const Tensor& k, const Tensor& v, con
         val.scale,
         val.normalize_qk,
     };
-    sm12x_la::launch_kda_recurrent_batched(kargs, target_linear_attention::kPolicy, exec.stream());
+    sm12x_la::launch_kda_recurrent_batched(kargs, target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void kimi_delta_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
@@ -600,11 +600,11 @@ void kimi_delta_attention(const Tensor& q, const Tensor& k, const Tensor& v, con
         pol.kda_chunk);
     if (!ws_plan.needs_chunked) {
         sm12x_la::launch_kda_recurrent_ragged_short(kargs, cu, nullptr, nullptr, val.batch, pol,
-                                                    exec.stream());
+                                                    cuda_stream_of(exec));
         return;
     }
     const auto scratch = workspace.alloc_bytes(ws_plan.total_bytes, 256);
-    sm12x_la::launch_kda_chunked_ragged(kargs, cu, ws_plan, scratch, pol, exec.stream());
+    sm12x_la::launch_kda_chunked_ragged(kargs, cu, ws_plan, scratch, pol, cuda_stream_of(exec));
 }
 
 void kimi_delta_attention_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -648,7 +648,7 @@ void kimi_delta_attention_replay_record(const Tensor& q, const Tensor& k, const 
     sm12x_la::launch_kda_replay_record(kargs, planes.key.data,
                                        static_cast<float*>(planes.delta.data),
                                        static_cast<float*>(planes.alpha.data),
-                                       target_linear_attention::kPolicy, exec.stream());
+                                       target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void kimi_delta_attention_replay_fold(const LinearReplayRecordView& records,
@@ -661,7 +661,7 @@ void kimi_delta_attention_replay_fold(const LinearReplayRecordView& records,
     require_sm12x_head_dim_128(v.geometry, "kimi_delta_attention_replay_fold");
     sm12x_la::launch_kda_replay_fold_device(records, states,
                                             static_cast<const std::int32_t*>(commit_columns.data),
-                                            v, target_linear_attention::kPolicy, exec.stream());
+                                            v, target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 void kimi_delta_attention_replay_fold(const LinearReplayRecordView& records,
@@ -673,7 +673,7 @@ void kimi_delta_attention_replay_fold(const LinearReplayRecordView& records,
         "kimi_delta_attention_replay_fold(host)");
     require_sm12x_head_dim_128(v.geometry, "kimi_delta_attention_replay_fold(host)");
     sm12x_la::launch_kda_replay_fold_host(records, states, rows, v,
-                                          target_linear_attention::kPolicy, exec.stream());
+                                          target_linear_attention::kPolicy, cuda_stream_of(exec));
 }
 
 } // namespace ninfer::ops

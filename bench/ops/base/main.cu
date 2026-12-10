@@ -1,6 +1,6 @@
 #include "../common/bench_harness.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/elementwise.h"
@@ -12,7 +12,7 @@
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sequence.h"
-#include "ops/shared/cuda/testing/linear_weight_factory.h"
+#include "shared/cuda/testing/linear_weight_factory.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -86,13 +86,13 @@ int main(int argc, char** argv) {
              {4096, 1}, {4096, 16}, {4096, 128}, {4096, 1024}, {5120, 1024}, {20480, 1024}}) {
         const std::size_t n = static_cast<std::size_t>(d) * t;
         DeviceBuffer dx(dev0, n * 2), dy(dev0, n * 2), dr(dev0, n * 2), dw(dev0, std::size_t(d) * 2);
-        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dx.data()), n, 1, -1.0F, 1.0F);
-        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dr.data()), n, 2, -1.0F, 1.0F);
-        fill_bf16_uniform_kernel<<<64, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<64, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dw.data()), d, 3, 0.5F, 1.5F);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         Tensor tx(dx.span(), DType::BF16, {d, t});
         Tensor ty(dy.span(), DType::BF16, {d, t});
@@ -116,11 +116,11 @@ int main(int argc, char** argv) {
         const int d = 4096, t = 1024, n_out = 4096;
         const std::size_t n = static_cast<std::size_t>(d) * t;
         DeviceBuffer dx(dev0, n * 2), dy(dev0, n * 2), dw(dev0, d * 2);
-        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dx.data()), n, 11, -1.0F, 1.0F);
-        fill_bf16_uniform_kernel<<<64, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<64, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dw.data()), d, 12, 0.5F, 1.5F);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         Tensor tx(dx.span(), DType::BF16, {d, t}), ty(dy.span(), DType::BF16, {d, t}),
             tw(dw.span(), DType::BF16, {d});
 
@@ -166,11 +166,11 @@ int main(int argc, char** argv) {
         const int d = 14336, t = 1024;
         const std::size_t n = static_cast<std::size_t>(d) * t;
         DeviceBuffer da(dev0, n * 2), db(dev0, n * 2), dc(dev0, n * 2);
-        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(da.data()), n, 21, -1.0F, 1.0F);
-        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(db.data()), n, 22, -1.0F, 1.0F);
-        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         Tensor ta(da.span(), DType::BF16, {d, t}), tb(db.span(), DType::BF16, {d, t}),
             tc(dc.span(), DType::BF16, {d, t});
 
@@ -234,13 +234,13 @@ int main(int argc, char** argv) {
         const std::size_t nq = std::size_t(d) * hq * t, nk = std::size_t(d) * hk * t;
         DeviceBuffer dq(dev0, nq * 2), dk(dev0, nk * 2), dp(dev0, t * 4), dqw(dev0, d * 2),
             dkw(dev0, d * 2);
-        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dq.data()), nq, 41, -1.0F, 1.0F);
-        fill_bf16_uniform_kernel<<<128, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<128, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dk.data()), nk, 42, -1.0F, 1.0F);
-        fill_bf16_uniform_kernel<<<4, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<4, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dqw.data()), d, 43, 0.5F, 1.5F);
-        fill_bf16_uniform_kernel<<<4, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<4, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dkw.data()), d, 44, 0.5F, 1.5F);
         std::vector<std::int32_t> hp(t);
         for (int i = 0; i < t; ++i) hp[i] = i;
@@ -263,9 +263,9 @@ int main(int argc, char** argv) {
         const std::size_t n = std::size_t(d) * hkv * t;
         DeviceBuffer dk(dev0, n * 2), dv(dev0, n * 2), dcu(dev0, 8), drw(dev0, 4), dp(dev0, t * 4),
             dpt(dev0, pages * 4);
-        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dk.data()), n, 51, -1.0F, 1.0F);
-        fill_bf16_uniform_kernel<<<256, 256, 0, exec.stream()>>>(
+        fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
             reinterpret_cast<__nv_bfloat16*>(dv.data()), n, 52, -1.0F, 1.0F);
         const std::int32_t hcu[2] = {0, t}, hrw[1] = {0};
         std::vector<std::int32_t> hp(t);
@@ -342,14 +342,14 @@ int main(int argc, char** argv) {
             const std::size_t n = std::size_t(vocab) * b;
             DeviceBuffer dl(dev0, n * 2), dcfgs(dev0, b * sizeof(SamplingConfig)),
                 dout_g(dev0, std::size_t(b) * 8), dout_k(dev0, std::size_t(20) * b * 8);
-            fill_bf16_uniform_kernel<<<512, 256, 0, exec.stream()>>>(
+            fill_bf16_uniform_kernel<<<512, 256, 0, cuda_stream_of(exec)>>>(
                 reinterpret_cast<__nv_bfloat16*>(dl.data()), n, 61 + b, -8.0F, 8.0F);
             std::vector<SamplingConfig> hcfgs(b);
             for (int i = 0; i < b; ++i) {
                 hcfgs[i] = {0.8F, 20, 0.95F, 0.0F, 0.0F, 0.0F, 42ULL + i, nullptr, {}};
             }
             CUDA_CHECK(cudaMemcpy(dcfgs.data(), hcfgs.data(), b * sizeof(SamplingConfig), cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
-            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
             const std::size_t ws_cap = vocabulary_candidates_workspace_capacity_bytes(
                 vocab, b, 20, CandidateFormat::Keys);

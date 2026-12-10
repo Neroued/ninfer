@@ -1,6 +1,7 @@
-#include "ninfer/core/pdl.cuh"
-#include "ops/shared/cuda/primitives/launch.h"
-#include "ops/shared/sm12x/linear/nvfp4/nvfp4_a4_mma.cuh"
+#include "cuda_bridge.h"
+#include "pdl.cuh"
+#include "shared/cuda/primitives/launch.h"
+#include "shared/sm12x/linear/nvfp4/nvfp4_a4_mma.cuh"
 
 namespace ninfer::ops::sm12x::nvfp4 {
 namespace {

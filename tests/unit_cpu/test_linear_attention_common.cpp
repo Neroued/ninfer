@@ -2,10 +2,10 @@
 #include "ninfer/ops/linear_attention/gdn.h"
 #include "ninfer/ops/linear_attention/kda.h"
 #include "ninfer/ops/linear_attention/types.h"
-#include "ops/common/linear_attention/operands.h"
-#include "ops/common/linear_attention/planner.h"
-#include "ops/common/testing/linear/reference.h"
-#include "ops/common/testing/linear_attention/reference.h"
+#include "common/linear_attention/operands.h"
+#include "common/linear_attention/planner.h"
+#include "common/testing/linear/reference.h"
+#include "common/testing/linear_attention/reference.h"
 
 #include <doctest.h>
 

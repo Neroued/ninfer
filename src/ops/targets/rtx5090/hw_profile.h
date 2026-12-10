@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/common/target_hardware.h"
+#include "common/target_hardware.h"
 
 namespace ninfer::ops::target_hw {
 

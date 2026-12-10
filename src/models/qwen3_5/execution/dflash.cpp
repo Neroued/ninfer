@@ -1,4 +1,4 @@
-#include "models/qwen3_5/execution/dflash.h"
+#include "qwen3_5/execution/dflash.h"
 
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/attention/sliding_window.h"

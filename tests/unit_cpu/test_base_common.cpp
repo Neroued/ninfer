@@ -7,8 +7,8 @@
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sequence.h"
-#include "ops/common/base/operands.h"
-#include "ops/common/testing/base/reference.h"
+#include "common/base/operands.h"
+#include "common/testing/base/reference.h"
 
 #include <doctest.h>
 

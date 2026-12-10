@@ -3,7 +3,7 @@
 #include "roofline_model.h"
 #include "../common/bench_harness.h"
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/attention/sliding_window.h"
@@ -65,7 +65,7 @@ inline void fill_bf16_fast(const DeviceContext& dev, void* ptr, std::size_t coun
                            std::uint64_t seed) {
     const unsigned blocks =
         static_cast<unsigned>(std::min<std::size_t>((count + 255) / 256, 4096));
-    bench::fill_bf16_uniform_kernel<<<blocks, 256, 0, dev.compute_view().stream()>>>(
+    bench::fill_bf16_uniform_kernel<<<blocks, 256, 0, ninfer::cuda_stream_of(dev.compute_view())>>>(
         static_cast<__nv_bfloat16*>(ptr), count, seed, -0.5F, 0.5F);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -135,7 +135,7 @@ struct BenchPagedKv {
                 ? 0x7c7c7c7cU
                 : (fmt.v_quant == context::KvQuantFormat::Int8Group64F16 ? 0x3c3c3c3cU : 0x38383838U);
         const std::size_t u32s = total_bytes / 4U;
-        fill_u32_pattern_kernel<<<4096, 256, 0, dev.compute_view().stream()>>>(
+        fill_u32_pattern_kernel<<<4096, 256, 0, ninfer::cuda_stream_of(dev.compute_view())>>>(
             reinterpret_cast<std::uint32_t*>(arena.data()), u32s, data_pat);
         if (has_sc && (ksc_pat != data_pat || vsc_pat != data_pat)) {
             // Fast 1-kernel per-page scale plane fill
@@ -147,7 +147,7 @@ struct BenchPagedKv {
                 // Strided fill across pages using cudaMemset2DAsync (hardware copy engine, <0.2ms!)
                 CUDA_CHECK(cudaMemset2DAsync(arena.data() + off, pbytes,
                                              static_cast<int>(sp & 0xffU), len, total_pages,
-                                             dev.compute_view().stream()));
+                                             ninfer::cuda_stream_of(dev.compute_view())));
             }
         }
         CUDA_CHECK(cudaGetLastError());
@@ -189,7 +189,7 @@ struct BenchPagedKv {
             tr.planes[3] = {k_bytes + v_bytes + ks_bytes, vs_bytes, DType::U8, fmt.v_quant, 1,
                             static_cast<std::uint32_t>(g.kv_heads), 1, 1};
         }
-        CUDA_CHECK(cudaStreamSynchronize(dev.compute_view().stream()));
+        CUDA_CHECK(cudaStreamSynchronize(ninfer::cuda_stream_of(dev.compute_view())));
         return {std::move(arena), std::move(pt_buf), tr, pbytes};
     }
 };

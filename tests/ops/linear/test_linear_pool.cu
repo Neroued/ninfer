@@ -1,6 +1,7 @@
+#include "cuda_bridge.h"
 #include "../common/test_support.h"
-#include "ops/shared/cuda/testing/linear_weight_factory.h"
-#include "ops/common/linear/pool_diagnostics.h"
+#include "shared/cuda/testing/linear_weight_factory.h"
+#include "common/linear/pool_diagnostics.h"
 
 using namespace ninfer;
 using namespace ninfer::ops;
@@ -140,7 +141,7 @@ void verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, Activatio
 
     const auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x666ULL ^ t);
     DeviceBuffer d_x(dev.device_id(), h_x.size() * sizeof(h_x[0]));
-    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice, exec.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice, cuda_stream_of(exec)));
     const Tensor x(d_x.span(), DType::BF16, {k, t});
     std::vector<double> ref;
     reference_linear_f64(wb.host_view, h_x.data(), t, nullptr, nullptr, {}, ref);

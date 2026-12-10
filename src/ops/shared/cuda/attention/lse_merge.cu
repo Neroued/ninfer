@@ -1,8 +1,8 @@
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/ops/attention/dense.h"
-#include "ops/shared/cuda/primitives/convert.cuh"
-#include "ops/shared/cuda/primitives/math.cuh"
-#include "ops/shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/math.cuh"
+#include "shared/cuda/primitives/memory.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -263,7 +263,7 @@ void attention_lse_merge(const Tensor& partial_outs, const Tensor& partial_lses,
     const std::int64_t total_rows = static_cast<std::int64_t>(Hq) * T;
     const unsigned grid_x =
         static_cast<unsigned>((total_rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
-    attention_lse_merge_kernel<<<grid_x, kWarpsPerBlock * 32, 0, exec.stream()>>>(
+    attention_lse_merge_kernel<<<grid_x, kWarpsPerBlock * 32, 0, cuda_stream_of(exec)>>>(
         static_cast<const __nv_bfloat16*>(partial_outs.data),
         static_cast<const float*>(partial_lses.data), gate_ptr,
         static_cast<__nv_bfloat16*>(out.data), lse_out_ptr, D, Hq, T, R);

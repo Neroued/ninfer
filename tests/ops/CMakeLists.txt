@@ -1,7 +1,7 @@
 function(ninfer_add_ops_test target source)
   cmake_parse_arguments(ARG "" "" "LIBS" ${ARGN})
   add_executable(${target} ../unit_cpu/main.cpp ${source})
-  target_link_libraries(${target} PRIVATE ${ARG_LIBS} ninfer_ops_test_support ninfer::doctest)
+  target_link_libraries(${target} PRIVATE ${ARG_LIBS} ninfer_ops_test_support ninfer_cuda_internal ninfer::doctest)
   ninfer_cuda_library(${target})
   ninfer_apply_warnings(${target})
   add_test(NAME ${target} COMMAND ${target})

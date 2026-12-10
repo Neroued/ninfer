@@ -1,7 +1,8 @@
+#include "cuda_bridge.h"
 #pragma once
 
 #include "ninfer/ops/moe/types.h"
-#include "ops/shared/sm12x/moe/core/expert_access.cuh"
+#include "shared/sm12x/moe/core/expert_access.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

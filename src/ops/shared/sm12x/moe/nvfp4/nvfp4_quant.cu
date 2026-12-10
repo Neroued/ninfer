@@ -1,8 +1,8 @@
-#include "ops/shared/sm12x/moe/nvfp4/launch.h"
+#include "shared/sm12x/moe/nvfp4/launch.h"
 
-#include "ninfer/core/device.h"
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/shared/cuda/primitives/quant/nvfp4.cuh"
+#include "cuda_bridge.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "shared/cuda/primitives/quant/nvfp4.cuh"
 
 namespace ninfer::ops::sm12x::moe {
 namespace {

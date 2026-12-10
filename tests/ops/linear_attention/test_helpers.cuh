@@ -1,14 +1,14 @@
 #pragma once
 
 #include "ninfer/core/buffer.h"
-#include "ninfer/core/device.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/ops/linear_attention/types.h"
 #include "ninfer/ops/views.h"
-#include "ops/common/testing/linear/reference.h"
-#include "ops/common/linear_attention/operands.h"
-#include "ops/common/testing/linear_attention/reference.h"
+#include "common/testing/linear/reference.h"
+#include "common/linear_attention/operands.h"
+#include "common/testing/linear_attention/reference.h"
 #include "../common/test_support.h"
 
 #include <cuda_runtime.h>

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ops/shared/cuda/primitives/memory.cuh"
-#include "ops/common/linear/split_plan.h"
+#include "shared/cuda/primitives/memory.cuh"
+#include "common/linear/split_plan.h"
 
 #include <cuda_bf16.h>
 #include <cstdint>

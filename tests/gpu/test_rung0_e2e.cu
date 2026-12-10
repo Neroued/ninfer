@@ -4,8 +4,8 @@
 #include "ninfer/context/schema.h"
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/context_bridge.h"
-#include "ninfer/core/decode_graph.h"
-#include "ninfer/core/device.h"
+#include "decode_graph.h"
+#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/engine/local_transfer_submitter.h"
@@ -278,8 +278,8 @@ public:
                 auto entry = std::make_unique<CapturedGraph>();
                 const unsigned threads = 64;
                 const unsigned blocks  = (launch_rows + threads - 1) / threads;
-                entry->def.capture(ctx.compute_stream.stream(), [&] {
-                    synthetic_kv_state_step_kernel<<<blocks, threads, 0, ctx.compute_stream.stream()>>>(
+                entry->def.capture(cuda_stream_of(ctx.compute_stream), [&] {
+                    synthetic_kv_state_step_kernel<<<blocks, threads, 0, cuda_stream_of(ctx.compute_stream)>>>(
                         reinterpret_cast<const SyntheticSeqDesc*>(slot.dev_descs.data()), launch_rows,
                         reinterpret_cast<const TokenId*>(slot.dev_tokens.data()),
                         const_cast<ArenaBacking&>(ctx.device_arena).data(),
@@ -287,8 +287,8 @@ public:
                         ctx.aux_pool.max_logical_pages(),
                         reinterpret_cast<TokenId*>(last_tok.data),
                         reinterpret_cast<SyntheticSeqOut*>(slot.dev_outputs.data()));
-                    entry->toggle_section.capture(ctx.compute_stream.stream(), [&] {
-                        graph_section_ping_kernel<<<1, 1, 0, ctx.compute_stream.stream()>>>(
+                    entry->toggle_section.capture(cuda_stream_of(ctx.compute_stream), [&] {
+                        graph_section_ping_kernel<<<1, 1, 0, cuda_stream_of(ctx.compute_stream)>>>(
                             reinterpret_cast<std::uint32_t*>(graph_ping_dev_.data()));
                     });
                     copy_bytes_async(ctx.output_staging.subspan(0, out_bytes),
@@ -296,18 +296,18 @@ public:
                                      ctx.compute_stream);
                 });
                 entry->exec.instantiate(entry->def);
-                entry->exec.upload(ctx.compute_stream.stream());
+                entry->exec.upload(cuda_stream_of(ctx.compute_stream));
                 it = graphs_.emplace(key, std::move(entry)).first;
                 ++graph_captures_;
             }
             const bool enable_ping = ((graph_replays_.load(std::memory_order_relaxed) % 2) == 0);
             it->second->toggle_section.set_enabled(it->second->exec, enable_ping);
-            it->second->exec.launch(ctx.compute_stream.stream());
+            it->second->exec.launch(cuda_stream_of(ctx.compute_stream));
             ++graph_replays_;
         } else {
             const unsigned threads = 64;
             const unsigned blocks  = (launch_rows + threads - 1) / threads;
-            synthetic_kv_state_step_kernel<<<blocks, threads, 0, ctx.compute_stream.stream()>>>(
+            synthetic_kv_state_step_kernel<<<blocks, threads, 0, cuda_stream_of(ctx.compute_stream)>>>(
                 reinterpret_cast<const SyntheticSeqDesc*>(slot.dev_descs.data()), launch_rows,
                 reinterpret_cast<const TokenId*>(slot.dev_tokens.data()),
                 const_cast<ArenaBacking&>(ctx.device_arena).data(),

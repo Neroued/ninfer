@@ -1,4 +1,4 @@
-#include "models/qwen3_5/context_schema.h"
+#include "qwen3_5/context_schema.h"
 
 #include <stdexcept>
 

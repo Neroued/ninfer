@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ops/common/linear/cost_model.h"
-#include "ops/common/numeric/math.h"
+#include "common/linear/cost_model.h"
+#include "common/numeric/math.h"
 
 #include <cuda_runtime.h>
 #include <algorithm>

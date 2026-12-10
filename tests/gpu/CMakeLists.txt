@@ -1,7 +1,7 @@
 function(ninfer_add_gpu_test name)
   cmake_parse_arguments(ARG "" "TIMEOUT" "SOURCES;LIBS;DEFS" ${ARGN})
   add_executable(${name} ../unit_cpu/main.cpp ${ARG_SOURCES})
-  target_link_libraries(${name} PRIVATE ${ARG_LIBS} ninfer::doctest)
+  target_link_libraries(${name} PRIVATE ${ARG_LIBS} ninfer_cuda_internal ninfer::doctest)
   if(ARG_DEFS)
     target_compile_definitions(${name} PRIVATE ${ARG_DEFS})
   endif()

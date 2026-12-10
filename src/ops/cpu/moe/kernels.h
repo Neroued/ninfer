@@ -2,8 +2,8 @@
 
 #include "ninfer/core/weight.h"
 #include "ninfer/ops/moe/types.h"
-#include "ops/common/quant/csf32.h"
-#include "ops/common/quant/nvfp4.h"
+#include "common/quant/csf32.h"
+#include "common/quant/nvfp4.h"
 
 #include <algorithm>
 #include <bit>

@@ -569,6 +569,7 @@ __global__ __launch_bounds__(128, 2) void gdn_recurrent_ragged_short_kernel(
         const std::int64_t head_elems = static_cast<std::int64_t>(head) * 128 * 128;
         const std::int64_t soff       = args.src_offsets[seg];
         const std::int64_t doff       = args.dst_offsets[seg];
+        if (!is_valid_state_offset(doff)) { continue; }
         const bool valid_src          = is_valid_state_offset(soff);
         const StateT* src_state       = valid_src
                                             ? (reinterpret_cast<const StateT*>(

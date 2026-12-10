@@ -130,6 +130,12 @@ public:
     [[nodiscard]] virtual std::unique_ptr<StreamingOutputDecoder>
     create_output_decoder(const protocol::CanonicalRequest& request,
                           const PreparedPrompt* prepared = nullptr) const = 0;
+
+    // Decodes a single token ID into its raw vocabulary bytes (for OpenAI logprobs token/bytes).
+    [[nodiscard]] virtual std::string decode_token_bytes(TokenId id) const {
+        if (id >= 0 && id < 256) { return std::string(1, static_cast<char>(id)); }
+        return {};
+    }
 };
 
 struct TextFrontendConfig {

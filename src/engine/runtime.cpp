@@ -1,3 +1,4 @@
+#include "ninfer/core/task_pool.h"
 #include "ninfer/engine/runtime.h"
 #include "flat_map.h"
 
@@ -140,6 +141,7 @@ struct EngineRuntime::Impl {
 
     EngineRuntimeConfig config;
     text::GrammarCompiler* grammar_compiler = nullptr;
+    std::unique_ptr<TaskPool> grammar_pool;
     std::unique_ptr<TransferDispatchMux> dispatch_mux;
     std::unique_ptr<TransferDispatchMux::View> pd_submitter_view;
     std::unique_ptr<TransferDispatchMux::View> bg_submitter_view;
@@ -182,12 +184,15 @@ struct EngineRuntime::Impl {
          TransferSubmitter* pd_submitter, StepObserver* observer)
         : config(std::move(cfg)),
           grammar_compiler(gc),
+          grammar_pool(gc ? std::make_unique<TaskPool>(TaskPoolOptions{
+                                std::clamp(std::thread::hardware_concurrency() / 4U, 2U, 4U), 64, {}, {}})
+                          : nullptr),
           dispatch_mux(pd_submitter ? std::make_unique<TransferDispatchMux>(pd_submitter) : nullptr),
           pd_submitter_view(dispatch_mux ? std::make_unique<TransferDispatchMux::View>(*dispatch_mux, true)
                                          : nullptr),
           bg_submitter_view(dispatch_mux ? std::make_unique<TransferDispatchMux::View>(*dispatch_mux, false)
                                          : nullptr),
-          core(config.engine, backend, gc, observer),
+          core(config.engine, backend, gc, observer, grammar_pool.get()),
           pd(pd_submitter_view.get(), config.pd),
           bg(config.pacer, bg_submitter_view.get()),
           cached_schema(core.context_store(0).schema()),

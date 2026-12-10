@@ -120,7 +120,7 @@ void zero_tail_cols(Tensor& mat_h_n, std::int32_t valid_cols, std::int32_t total
     zero_device_bytes_kernel_async(mat_h_n.memory_span().subspan(off, len), exec);
 }
 
-// Gather Q heads across dcp_group: [Hq*D, T] -> [Hq*dcp*D, T]
+// Gather Q heads across dcp_group: [Hq*D, T] -> [D, Hq*dcp, T] (single L1 layout kernel).
 Tensor dcp_all_gather_q(comm::CollectiveGroup* dcp_group, const Tensor& q_loc, std::int32_t Hq,
                         std::int32_t D, std::int32_t T, std::uint32_t dcp_size, WorkspaceArena& ws,
                         const ExecutionView& exec) {
@@ -129,53 +129,25 @@ Tensor dcp_all_gather_q(comm::CollectiveGroup* dcp_group, const Tensor& q_loc, s
     Tensor q_ag               = ws.alloc_tensor(DType::BF16, {Hq * D, T, dcp});
     group_all_gather(dcp_group, q_loc, q_ag, exec);
     if (T == 1) { return q_ag.view({D, Hq_dcp, 1}); }
-    Tensor q_out = ws.alloc_tensor(DType::BF16, {D, Hq_dcp, T});
-    const std::size_t chunk_w = static_cast<std::size_t>(Hq) * static_cast<std::size_t>(D) * 2U;
-    const std::size_t full_w  = static_cast<std::size_t>(Hq_dcp) * static_cast<std::size_t>(D) * 2U;
-    const std::size_t ag_rank_bytes = chunk_w * static_cast<std::size_t>(T);
-    for (std::int32_t r = 0; r < dcp; ++r) {
-        copy_rows_async(q_out.memory_span().subspan(static_cast<std::size_t>(r) * chunk_w,
-                                                    q_out.bytes() - static_cast<std::size_t>(r) * chunk_w),
-                        full_w,
-                        q_ag.const_memory_span().subspan(static_cast<std::size_t>(r) * ag_rank_bytes,
-                                                         ag_rank_bytes),
-                        chunk_w, chunk_w, static_cast<std::size_t>(T), exec);
-    }
-    return q_out;
+    Tensor q_out_flat = ws.alloc_tensor(DType::BF16, {Hq_dcp * D, T});
+    ops::concat_outer_to_inner(q_ag, q_out_flat, exec);
+    return q_out_flat.view({D, Hq_dcp, T});
 }
 
-// Extract local dcp_rank's Hq heads from [D, Hq*dcp, T, kv_cp] and [Hq*dcp, T, kv_cp]
+// Extract local dcp_rank's Hq heads from [D, Hq*dcp, T, kv_cp] and [Hq*dcp, T, kv_cp] (single L1 kernels).
 void dcp_extract_local_heads(const Tensor& g_outs_dcp, const Tensor& g_lses_dcp,
                              Tensor& g_outs_loc, Tensor& g_lses_loc, std::int32_t Hq,
                              std::int32_t D, std::int32_t T, std::uint32_t dcp_rank,
                              std::uint32_t dcp_size, std::uint32_t kv_cp,
                              const ExecutionView& exec) {
     const std::int32_t Hq_dcp = Hq * static_cast<std::int32_t>(dcp_size);
-    const std::size_t loc_ow  = static_cast<std::size_t>(Hq) * static_cast<std::size_t>(D) * 2U;
-    const std::size_t full_ow = static_cast<std::size_t>(Hq_dcp) * static_cast<std::size_t>(D) * 2U;
-    const std::size_t loc_lw  = static_cast<std::size_t>(Hq) * 4U;
-    const std::size_t full_lw = static_cast<std::size_t>(Hq_dcp) * 4U;
-
-    const std::size_t loc_o_slice  = loc_ow * static_cast<std::size_t>(T);
-    const std::size_t full_o_slice = full_ow * static_cast<std::size_t>(T);
-    const std::size_t loc_l_slice  = loc_lw * static_cast<std::size_t>(T);
-    const std::size_t full_l_slice = full_lw * static_cast<std::size_t>(T);
-
-    for (std::uint32_t c = 0; c < kv_cp; ++c) {
-        const std::size_t src_o_off =
-            static_cast<std::size_t>(c) * full_o_slice + static_cast<std::size_t>(dcp_rank) * loc_ow;
-        const std::size_t dst_o_off = static_cast<std::size_t>(c) * loc_o_slice;
-        copy_rows_async(g_outs_loc.memory_span().subspan(dst_o_off, loc_o_slice), loc_ow,
-                        g_outs_dcp.const_memory_span().subspan(src_o_off, g_outs_dcp.bytes() - src_o_off),
-                        full_ow, loc_ow, static_cast<std::size_t>(T), exec);
-
-        const std::size_t src_l_off =
-            static_cast<std::size_t>(c) * full_l_slice + static_cast<std::size_t>(dcp_rank) * loc_lw;
-        const std::size_t dst_l_off = static_cast<std::size_t>(c) * loc_l_slice;
-        copy_rows_async(g_lses_loc.memory_span().subspan(dst_l_off, loc_l_slice), loc_lw,
-                        g_lses_dcp.const_memory_span().subspan(src_l_off, g_lses_dcp.bytes() - src_l_off),
-                        full_lw, loc_lw, static_cast<std::size_t>(T), exec);
-    }
+    const std::int32_t cp_i   = static_cast<std::int32_t>(kv_cp);
+    const Tensor outs_src     = g_outs_dcp.view({Hq_dcp * D, T, cp_i});
+    Tensor outs_dst           = g_outs_loc.view({Hq * D, T, cp_i});
+    ops::extract_inner_slice(outs_src, static_cast<std::int32_t>(dcp_rank) * Hq * D, outs_dst, exec);
+    const Tensor lses_src     = g_lses_dcp.view({Hq_dcp, T, cp_i});
+    Tensor lses_dst           = g_lses_loc.view({Hq, T, cp_i});
+    ops::extract_inner_slice(lses_src, static_cast<std::int32_t>(dcp_rank) * Hq, lses_dst, exec);
 }
 
 } // namespace
@@ -1278,8 +1250,12 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
                           ? *raw_hidden_out
                           : workspace.alloc_tensor(DType::BF16, {H, N});
 
-    // Stage 0: Embedding (+ VTP + optional Vision feature column scatter)
-    if (w_.owns_embedding) {
+    // Stage 0: Embedding (+ VTP + optional Vision feature column scatter) or Pre-Graph external embed
+    if (in.external_embed_in.data != nullptr) {
+        copy_bytes_async(residual.memory_span(),
+                         in.external_embed_in.const_memory_span().subspan(0, residual.bytes()),
+                         exec);
+    } else if (w_.owns_embedding) {
         const bool distinct_vtp = (vtp_replicas_ > 1U || adp_size_ > 1U);
         if (distinct_vtp && vtp_size_ > 1U && comm_.vtp_group != nullptr && T_slot > N) {
             Tensor pad_ids = workspace.alloc_tensor(DType::I32, {T_slot});
@@ -1304,7 +1280,11 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
             in.vision_dst_cols.ne[0] > 0) {
             ops::scatter(in.vision_features, in.vision_dst_cols, residual, exec);
         }
-    } else if (comm_.stage_rt != nullptr && !comm_.stage_rt->is_first_stage()) {
+    } else if (in.external_pp_io && in.external_hidden_in.data != nullptr) {
+        copy_bytes_async(residual.memory_span(),
+                         in.external_hidden_in.const_memory_span().subspan(0, residual.bytes()),
+                         exec);
+    } else if (!in.external_pp_io && comm_.stage_rt != nullptr && !comm_.stage_rt->is_first_stage()) {
         const ExecutionView& p_exec = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
         comm_.stage_rt->recv_from_prev_stage(in.microbatch_id, residual, p_exec, exec);
     }
@@ -1351,7 +1331,10 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
                          exec);
     }
 
-    if (comm_.stage_rt != nullptr && !comm_.stage_rt->is_last_stage()) {
+    if (in.external_pp_io && in.external_hidden_out.data != nullptr) {
+        copy_bytes_async(in.external_hidden_out.memory_span().subspan(0, residual.bytes()),
+                         residual.const_memory_span(), exec);
+    } else if (!in.external_pp_io && comm_.stage_rt != nullptr && !comm_.stage_rt->is_last_stage()) {
         const ExecutionView& p_exec = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
         comm_.stage_rt->send_to_next_stage(in.microbatch_id, residual, exec, p_exec);
     }
@@ -1425,7 +1408,11 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
             vtp_embed_tokens(in.token_ids.view({T}), w_.token_embedding, w_.vocab_shard_begin,
                              residual, vtp_size_, distinct_vtp, comm_.vtp_group, workspace, exec);
         }
-    } else if (comm_.stage_rt != nullptr && !comm_.stage_rt->is_first_stage()) {
+    } else if (in.external_pp_io && in.external_hidden_in.data != nullptr) {
+        copy_bytes_async(residual.memory_span(),
+                         in.external_hidden_in.const_memory_span().subspan(0, residual.bytes()),
+                         exec);
+    } else if (!in.external_pp_io && comm_.stage_rt != nullptr && !comm_.stage_rt->is_first_stage()) {
         const ExecutionView& p_exec = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
         comm_.stage_rt->recv_from_prev_stage(in.microbatch_id, residual, p_exec, exec);
     }
@@ -1461,7 +1448,110 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
         common::TokenPartition::all_gather_uniform(active_res, residual, *comm_.sp_group, exec);
     }
 
-    if (comm_.stage_rt != nullptr && !comm_.stage_rt->is_last_stage()) {
+    if (in.external_pp_io && in.external_hidden_out.data != nullptr) {
+        copy_bytes_async(in.external_hidden_out.memory_span().subspan(0, residual.bytes()),
+                         residual.const_memory_span(), exec);
+    } else if (!in.external_pp_io && comm_.stage_rt != nullptr && !comm_.stage_rt->is_last_stage()) {
+        const ExecutionView& p_exec = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
+        comm_.stage_rt->send_to_next_stage(in.microbatch_id, residual, exec, p_exec);
+    }
+    if (w_.owns_lm_head) {
+        ops::rmsnorm(residual, w_.final_norm, norm_hidden_out, exec,
+                     ops::RmsNormOptions{.epsilon = cfg_.text.rms_norm_eps, .unit_offset = true});
+    }
+}
+
+void Qwen35TextExecutor::forward_batched_offload_segmented(
+    const BatchedTextStepInput& in, Tensor& norm_hidden_out,
+    common::DecodeGraphSuite& graph_suite, const common::DecodeGraphKey& base_key,
+    std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
+                       common::DecodeGraphKeyHash>& offload_stages,
+    WorkspaceArena& workspace, const ExecutionView& exec) const {
+    if (!cfg_.text.is_moe || ep_size_ > 1U || adp_size_ > 1U || sp_size_ > 1U || in.zero_source) {
+        BatchedTextStepInput eager_in = in;
+        eager_in.graph_capture_mode   = false;
+        forward_batched(eager_in, norm_hidden_out, workspace, exec);
+        return;
+    }
+    const std::int32_t W = in.token_ids.ne[0];
+    const std::int32_t B = in.token_ids.ne[1];
+    const std::int32_t T = W * B;
+    const std::int32_t H = static_cast<std::int32_t>(cfg_.text.hidden_size);
+    if (T <= 0) { return; }
+
+    auto outer      = workspace.scope();
+    Tensor residual = (in.residual_out.data != nullptr)
+                          ? in.residual_out
+                          : workspace.alloc_tensor(DType::BF16, {H, T});
+    if (w_.owns_embedding) {
+        vtp_embed_tokens(in.token_ids.view({T}), w_.token_embedding, w_.vocab_shard_begin,
+                         residual, vtp_size_, (vtp_replicas_ > 1U), comm_.vtp_group, workspace,
+                         exec);
+    } else if (in.external_pp_io && in.external_hidden_in.data != nullptr) {
+        copy_bytes_async(residual.memory_span(),
+                         in.external_hidden_in.const_memory_span().subspan(0, residual.bytes()),
+                         exec);
+    } else if (!in.external_pp_io && comm_.stage_rt != nullptr && !comm_.stage_rt->is_first_stage()) {
+        const ExecutionView& p_exec = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
+        comm_.stage_rt->recv_from_prev_stage(in.microbatch_id, residual, p_exec, exec);
+    }
+
+    const auto& tc = cfg_.text;
+    for (std::size_t i = 0; i < w_.layers.size(); ++i) {
+        const auto& lw = w_.layers[i];
+        auto* mb       = comm_.moe_backend_for_layer(i);
+        auto lsc       = workspace.scope();
+        // Fixed deterministic workspace offsets before capture so graph replay matches Phase 2!
+        Tensor hnorm            = workspace.alloc_tensor(DType::BF16, {H, T});
+        const MemorySpan moe_ws = workspace.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
+
+        comm::MoeDispatchInput din{};
+        din.hidden          = hnorm;
+        din.routing_weights = ops::MoeRoutingInputs{lw.moe.control, Tensor{}};
+        din.shared_weights =
+            ops::SharedExpertWeights{lw.moe.shared_gate_up.weight, lw.moe.shared_down.weight};
+        din.calibration = lw.moe.calibration;
+        din.epilogue    = ops::MoeEpilogue::AddResidual;
+        if (in.valid_columns.data != nullptr) {
+            din.exec_options.validity.valid_columns  = in.valid_columns;
+            din.exec_options.validity.tokens_per_row = W;
+        }
+        din.active_tokens       = static_cast<std::uint32_t>(T);
+        din.host_experts        = lw.moe.host_experts;
+        din.offload_bank        = ExpertBankId{lw.global_layer_idx};
+        din.owned_begin         = 0U;
+        din.owned_count         = UINT32_MAX;
+        din.ep_input_replicated = false;
+        din.graph_capture_mode  = false;
+
+        common::DecodeGraphKey lkey = base_key;
+        lkey.segment_index          = static_cast<std::int32_t>(i);
+        comm::MoeBackend::OffloadStageState stage{};
+        const bool captured = graph_suite.run_phase(lkey, exec, [&]() {
+            if (lw.kind == LayerKind::Gdn) {
+                run_layer_gdn_batched(i, local_gdn_ordinals_[i], residual, W, B, in, false,
+                                      workspace, exec);
+            } else {
+                run_layer_attn_batched(i, local_full_ordinals_[i], residual, W, B, in, false,
+                                       workspace, exec);
+            }
+            ops::rmsnorm(residual, lw.post_attention_norm, hnorm, exec,
+                         ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+            stage = mb->enqueue_route_and_stage(din, moe_ws, exec);
+        });
+        if (captured) {
+            offload_stages[lkey] = stage;
+        } else {
+            stage = offload_stages.at(lkey);
+        }
+        (void)mb->execute_routed_after_sync(din, stage, residual, moe_ws, exec);
+        maybe_capture_dflash(lw.global_layer_idx, residual, in.dflash_captures, T, exec);
+    }
+
+    if (in.external_pp_io && in.external_hidden_out.data != nullptr) {
+        copy_bytes_async(in.external_hidden_out.memory_span().subspan(0, residual.bytes()),
+                         residual.const_memory_span(), exec);
+    } else if (!in.external_pp_io && comm_.stage_rt != nullptr && !comm_.stage_rt->is_last_stage()) {
         const ExecutionView& p_exec = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
         comm_.stage_rt->send_to_next_stage(in.microbatch_id, residual, exec, p_exec);
     }

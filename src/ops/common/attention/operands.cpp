@@ -365,7 +365,7 @@ ValidatedCausalRaggedOperands validate_causal_paged_ragged(
     const Tensor& out, const AttentionMathOptions& opts, std::int32_t exec_device) {
     constexpr const char* kOp = "causal_paged_attention(ragged)";
     const float scale         = resolve_attention_scale(geometry, opts.scale, kOp);
-    require(batch.num_seqs >= 1 && batch.total_tokens >= 1 && batch.max_seqlen >= 1 &&
+    require(batch.num_seqs >= 1 && batch.total_tokens >= 1 && batch.max_seqlen >= 0 &&
                 batch.max_seqlen <= batch.total_tokens,
             kOp, "invalid RaggedBatchView counts");
     check_contiguous_dtype(batch.cu_seqlens, DType::I32, "batch.cu_seqlens", exec_device, kOp,

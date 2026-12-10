@@ -115,6 +115,7 @@ enum class FinishReason : std::uint8_t {
 struct RequestDeltaEvent {
     model::RequestId request_id = 0;
     SmallVector<TokenId, 8> new_tokens{};
+    std::vector<model::TokenLogprob> token_logprobs{};
     bool finished              = false;
     FinishReason finish_reason = FinishReason::None;
     std::string error{};

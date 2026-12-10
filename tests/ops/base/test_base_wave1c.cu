@@ -2,6 +2,7 @@
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
+#include "ninfer/ops/indexing.h"
 #include "ninfer/ops/reduction.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sequence.h"
@@ -898,5 +899,364 @@ TEST_CASE("sequence: causal_pairs (batched+ragged), verify, ar_round (K=10), mas
         CHECK(h_src == sb); // next_slot == 1 -> src = slot_b, dst = slot_a
         CHECK(h_dst == sa);
         CHECK(h_es == std::vector<std::uint32_t>{2U, 1U}); // slot 0 got step 2, slot 1 got step 1
+    }
+}
+
+
+namespace {
+Tensor wrap_dev(void* ptr, std::size_t bytes, DType dt, std::array<std::int32_t, 4> shape, int dev) {
+    return Tensor(MemorySpan{static_cast<std::byte*>(ptr), bytes, MemoryKind::Device, dev}, dt, {shape[0], shape[1], shape[2], shape[3]});
+}
+} // namespace
+
+TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_k-invariance/VTP/masked/SpecVerify)") {
+    DeviceContext ctx(0);
+    auto exec = ctx.compute_view();
+    const int dev0 = ctx.device_id();
+
+    // 1. Sample with R = 2 VocabTP shards, V = 6500 (non-multiple of tile), B = 3:
+    //    row 0: greedy T=0, logprob_top_k=5
+    //    row 1: stochastic T=0.8, top_k=2, top_p=0.9, logprob_top_k=5 (verifies top_k=2 invariance + top-5 logprobs!)
+    //    row 2: stochastic T=0.7, shard-local grammar mask + penalties, logprob_top_k=4
+    constexpr int V       = 6500;
+    constexpr int R       = 2;
+    constexpr int shard_v = V / R;
+    constexpr int B       = 3;
+    constexpr int cap     = kSamplerCandidateCap;
+    constexpr int k_lp    = 5;
+
+    std::vector<float> h_logits_f32(static_cast<std::size_t>(V) * B);
+    std::vector<std::uint16_t> h_logits_bf16(h_logits_f32.size());
+    std::uint32_t rng = 0x51a9e3U;
+    auto next_f = [&]() -> float {
+        rng = rng * 1664525U + 1013904223U;
+        return static_cast<float>(static_cast<std::int32_t>(rng >> 8) - (1 << 23)) /
+               static_cast<float>(1 << 21);
+    };
+    for (std::size_t i = 0; i < h_logits_f32.size(); ++i) {
+        h_logits_f32[i]  = next_f();
+        h_logits_bf16[i] = float_to_bf16_bits_rn(h_logits_f32[i]);
+    }
+    // Inject sharp known peaks across both shards so top-5 crosses shard boundary.
+    for (int b = 0; b < B; ++b) {
+        h_logits_f32[b * V + 17]   = 11.0F;
+        h_logits_f32[b * V + 3301] = 10.25F;
+        h_logits_f32[b * V + 509]  = 9.5F;
+        h_logits_f32[b * V + 6012] = 8.75F;
+        h_logits_f32[b * V + 2200] = 8.0F;
+        for (int tok : {17, 3301, 509, 6012, 2200}) {
+            h_logits_bf16[b * V + tok] = float_to_bf16_bits_rn(h_logits_f32[b * V + tok]);
+        }
+    }
+
+    // Grammar mask for row 2: allow tokens where (tok % 3 == 0) || tok in {17, 3301, 6012, 2200}
+    const int full_words = (V + 31) / 32;
+    std::vector<std::uint32_t> h_mask(static_cast<std::size_t>(full_words), 0U);
+    auto set_bit = [&](int tok) { h_mask[tok >> 5] |= (1U << (tok & 31)); };
+    for (int v = 0; v < V; ++v) {
+        if ((v % 3) == 0 || v == 17 || v == 3301 || v == 6012 || v == 2200) { set_bit(v); }
+    }
+    std::vector<std::int32_t> h_counts(V, 0);
+    h_counts[17]   = 2;
+    h_counts[3301] = 1;
+
+    DeviceBuffer d_counts(dev0, V * sizeof(std::int32_t));
+    h2d_sync(d_counts.data(), h_counts.data(), V * sizeof(std::int32_t));
+
+    // Per-shard masks sliced on 32-bit word boundary (matching G-02 compact shard packing)
+    std::array<DeviceBuffer, R> d_shard_masks{
+        DeviceBuffer(dev0, static_cast<std::size_t>(full_words) * 4),
+        DeviceBuffer(dev0, static_cast<std::size_t>(full_words) * 4),
+    };
+    std::array<int, R> shard_wb{}, shard_mw{};
+    for (int r = 0; r < R; ++r) {
+        const int tb = r * shard_v;
+        const int wb = tb / 32;
+        const int we = (tb + shard_v + 31) / 32;
+        shard_wb[r]  = wb;
+        shard_mw[r]  = we - wb;
+        h2d_sync(d_shard_masks[r].data(), h_mask.data() + wb, static_cast<std::size_t>(we - wb) * 4);
+    }
+
+    const std::size_t ws_bytes = vocabulary_candidates_workspace_capacity_bytes(
+        shard_v, B, cap, CandidateFormat::KeysWithLogprobLse);
+    DeviceBuffer d_ws(dev0, std::max<std::size_t>(ws_bytes, 4096));
+    WorkspaceArena ws(d_ws.span());
+
+    for (bool use_bf16 : {false, true}) {
+        const int width = cap + 1;
+        DeviceBuffer d_gathered(dev0, static_cast<std::size_t>(width) * B * R * sizeof(std::int64_t));
+        DeviceBuffer d_gathered_ref(dev0, static_cast<std::size_t>(cap) * B * R * sizeof(std::int64_t));
+        std::vector<SamplingConfig> cfgs_sample(B);
+
+        for (int r = 0; r < R; ++r) {
+            const int tb = r * shard_v;
+            std::vector<SamplingConfig> cfgs(B);
+            cfgs[0].temperature   = 0.0F;
+            cfgs[0].logprob_top_k = 5;
+
+            cfgs[1].temperature   = 0.8F;
+            cfgs[1].top_k         = 2;
+            cfgs[1].top_p         = 0.9F;
+            cfgs[1].seed          = 777ULL;
+            cfgs[1].logprob_top_k = 5;
+
+            cfgs[2].temperature       = 0.7F;
+            cfgs[2].top_k             = 10;
+            cfgs[2].presence_penalty  = 1.2F;
+            cfgs[2].frequency_penalty = 0.5F;
+            cfgs[2].seed              = 999ULL;
+            cfgs[2].token_counts      = reinterpret_cast<const std::int32_t*>(d_counts.data());
+            cfgs[2].mask              = SamplingMask{
+                reinterpret_cast<const std::uint32_t*>(d_shard_masks[r].data()), shard_mw[r],
+                shard_wb[r] * 32};
+            cfgs[2].logprob_top_k = 4;
+
+            if (r == 0) { cfgs_sample = cfgs; }
+            DeviceBuffer d_cfgs(dev0, B * sizeof(SamplingConfig));
+            h2d_sync(d_cfgs.data(), cfgs.data(), B * sizeof(SamplingConfig));
+
+            const std::size_t es = use_bf16 ? 2U : 4U;
+            DeviceBuffer d_shard(dev0, static_cast<std::size_t>(shard_v) * B * es);
+            for (int b = 0; b < B; ++b) {
+                const void* src = use_bf16
+                                      ? static_cast<const void*>(h_logits_bf16.data() + b * V + tb)
+                                      : static_cast<const void*>(h_logits_f32.data() + b * V + tb);
+                h2d_sync(d_shard.data() + static_cast<std::size_t>(b) * shard_v * es, src,
+                         static_cast<std::size_t>(shard_v) * es);
+            }
+            Tensor t_logits = wrap_dev(d_shard.data(), (static_cast<std::size_t>(shard_v) * (1) * (B) * (1)) * dtype_size(use_bf16 ? DType::BF16 : DType::FP32), use_bf16 ? DType::BF16 : DType::FP32, {shard_v, 1, B, 1}, dev0);
+            Tensor t_out = wrap_dev(d_gathered.data() + static_cast<std::size_t>(r) * width * B * sizeof(std::int64_t), (static_cast<std::size_t>(width) * (1) * (B) * (1)) * dtype_size(DType::I64), DType::I64, {width, 1, B, 1}, dev0);
+            vocabulary_candidates(t_logits, tb, V,
+                                  reinterpret_cast<const SamplingConfig*>(d_cfgs.data()), {}, {},
+                                  CandidateFormat::KeysWithLogprobLse, t_out, ws, exec);
+
+            Tensor t_out_ref = wrap_dev(d_gathered_ref.data() + static_cast<std::size_t>(r) * cap * B * sizeof(std::int64_t), (static_cast<std::size_t>(cap) * (1) * (B) * (1)) * dtype_size(DType::I64), DType::I64, {cap, 1, B, 1}, dev0);
+            vocabulary_candidates(t_logits, tb, V,
+                                  reinterpret_cast<const SamplingConfig*>(d_cfgs.data()), {}, {},
+                                  CandidateFormat::Keys, t_out_ref, ws, exec);
+        }
+
+        DeviceBuffer d_cfgs0(dev0, B * sizeof(SamplingConfig));
+        h2d_sync(d_cfgs0.data(), cfgs_sample.data(), B * sizeof(SamplingConfig));
+        std::vector<std::int32_t> h_pos{10, 20, 30};
+        DeviceBuffer d_pos(dev0, B * 4);
+        h2d_sync(d_pos.data(), h_pos.data(), B * 4);
+
+        DeviceBuffer d_tok(dev0, B * 4), d_tok_ref(dev0, B * 4);
+        DeviceBuffer d_slp(dev0, B * 4), d_tids(dev0, k_lp * B * 4), d_tlps(dev0, k_lp * B * 4);
+        Tensor t_all = wrap_dev(d_gathered.data(), (static_cast<std::size_t>(width) * (1) * (B) * (R)) * dtype_size(DType::I64), DType::I64, {width, 1, B, R}, dev0);
+        Tensor t_all_ref = wrap_dev(d_gathered_ref.data(), (static_cast<std::size_t>(cap) * (1) * (B) * (R)) * dtype_size(DType::I64), DType::I64, {cap, 1, B, R}, dev0);
+        Tensor t_pos     = wrap_dev(d_pos.data(), (static_cast<std::size_t>(B) * (1) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {B, 1, 1, 1}, dev0);
+        Tensor t_tok     = wrap_dev(d_tok.data(), (static_cast<std::size_t>(B) * (1) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {B, 1, 1, 1}, dev0);
+        Tensor t_tok_ref = wrap_dev(d_tok_ref.data(), (static_cast<std::size_t>(B) * (1) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {B, 1, 1, 1}, dev0);
+        LogprobOutputs lp_out{
+            wrap_dev(d_slp.data(), (static_cast<std::size_t>(B) * (1) * (1) * (1)) * dtype_size(DType::FP32), DType::FP32, {B, 1, 1, 1}, dev0),
+            wrap_dev(d_tids.data(), (static_cast<std::size_t>(k_lp) * (B) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {k_lp, B, 1, 1}, dev0),
+            wrap_dev(d_tlps.data(), (static_cast<std::size_t>(k_lp) * (B) * (1) * (1)) * dtype_size(DType::FP32), DType::FP32, {k_lp, B, 1, 1}, dev0),
+        };
+        sample_vocabulary_candidates(t_all, reinterpret_cast<const SamplingConfig*>(d_cfgs0.data()),
+                                     t_pos, kSamplePurposeDecode, t_tok, lp_out, {}, exec);
+        sample_vocabulary_candidates(t_all_ref,
+                                     reinterpret_cast<const SamplingConfig*>(d_cfgs0.data()), t_pos,
+                                     kSamplePurposeDecode, t_tok_ref, Tensor{}, {}, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+        std::vector<std::int32_t> h_tok(B), h_tok_ref(B), h_tids(k_lp * B);
+        std::vector<float> h_slp(B), h_tlps(k_lp * B);
+        CUDA_CHECK(cudaMemcpy(h_tok.data(), d_tok.data(), B * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_tok_ref.data(), d_tok_ref.data(), B * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_slp.data(), d_slp.data(), B * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_tids.data(), d_tids.data(), k_lp * B * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_tlps.data(), d_tlps.data(), k_lp * B * 4, cudaMemcpyDeviceToHost));
+
+        // Sampling invariance: turning on KeysWithLogprobLse must NEVER alter sampled token!
+        CHECK(h_tok == h_tok_ref);
+
+        // Verify against CPU FP64 exact log-softmax at tau = 1.0
+        for (int b = 0; b < B; ++b) {
+            std::vector<std::pair<double, int>> allowed;
+            allowed.reserve(V);
+            double max_s = -std::numeric_limits<double>::infinity();
+            for (int v = 0; v < V; ++v) {
+                if (b == 2 && ((h_mask[v >> 5] >> (v & 31)) & 1U) == 0U) { continue; }
+                double sc = use_bf16 ? static_cast<double>(bf16_bits_to_float(h_logits_bf16[b * V + v]))
+                                     : static_cast<double>(h_logits_f32[b * V + v]);
+                if (b == 2 && h_counts[v] > 0) {
+                    sc -= 1.2 + 0.5 * static_cast<double>(h_counts[v]);
+                }
+                max_s = std::max(max_s, sc);
+                allowed.emplace_back(sc, v);
+            }
+            double sum_exp = 0.0;
+            for (const auto& [sc, v] : allowed) { sum_exp += std::exp(sc - max_s); }
+            const double log_z = max_s + std::log(sum_exp);
+            std::sort(allowed.begin(), allowed.end(), [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+
+            // Check sampled_logprob
+            double expected_slp = 0.0;
+            for (const auto& [sc, v] : allowed) {
+                if (v == h_tok[b]) {
+                    expected_slp = sc - log_z;
+                    break;
+                }
+            }
+            CHECK(std::abs(static_cast<double>(h_slp[b]) - expected_slp) < 1e-4);
+
+            // Check top_logprobs (row 2 asked for 4 -> slot 4 must be -1 / -inf)
+            const int req_k = cfgs_sample[b].logprob_top_k;
+            for (int k = 0; k < k_lp; ++k) {
+                if (k < req_k) {
+                    CHECK(h_tids[b * k_lp + k] == allowed[k].second);
+                    CHECK(std::abs(static_cast<double>(h_tlps[b * k_lp + k]) -
+                                   (allowed[k].first - log_z)) < 1e-4);
+                } else {
+                    CHECK(h_tids[b * k_lp + k] == -1);
+                    CHECK(std::isinf(h_tlps[b * k_lp + k]));
+                }
+            }
+        }
+    }
+
+    // 2. Speculative accept_vocabulary_candidates with LogprobOutputs (W=4, B=2, R=2)
+    {
+        constexpr int W = 4;
+        constexpr int D = W - 1;
+        constexpr int Bs = 2;
+        constexpr int k_s = 3;
+        const int width = cap + 1;
+        std::vector<float> l_spec(static_cast<std::size_t>(V) * W * Bs, -2.0F);
+        for (int b = 0; b < Bs; ++b) {
+            for (int c = 0; c < W; ++c) {
+                const std::size_t off = (static_cast<std::size_t>(b) * W + c) * V;
+                l_spec[off + 100 + c]  = 8.0F;
+                l_spec[off + 4000 + c] = 7.0F;
+                l_spec[off + 200 + c]  = 6.0F;
+            }
+        }
+        // Row 0: greedy, draft 0 matches (100), draft 1 mismatches (999 != 101) -> accept 1 + correction = 2
+        // Row 1: greedy, all 3 drafts match (100,101,102) -> accept 3 + bonus = 4
+        std::vector<std::int32_t> h_drafts{100, 999, 102, 100, 101, 102};
+        std::vector<std::int32_t> h_ext{D, D};
+        std::vector<std::int32_t> h_pos{5, 9};
+        std::vector<SamplingConfig> cfgs(Bs);
+        for (int b = 0; b < Bs; ++b) {
+            cfgs[b].temperature   = 0.0F;
+            cfgs[b].logprob_top_k = k_s;
+        }
+        DeviceBuffer d_cfgs(dev0, Bs * sizeof(SamplingConfig));
+        h2d_sync(d_cfgs.data(), cfgs.data(), Bs * sizeof(SamplingConfig));
+        DeviceBuffer d_keys(dev0, static_cast<std::size_t>(width) * W * Bs * R * 8);
+        const std::size_t ws_s = vocabulary_candidates_workspace_capacity_bytes(
+            shard_v, W * Bs, cap, CandidateFormat::KeysWithLogprobLse);
+        DeviceBuffer d_wss(dev0, std::max<std::size_t>(ws_s, 4096));
+        WorkspaceArena wss(d_wss.span());
+        for (int r = 0; r < R; ++r) {
+            const int tb = r * shard_v;
+            DeviceBuffer d_sh(dev0, static_cast<std::size_t>(shard_v) * W * Bs * 4);
+            for (int col = 0; col < W * Bs; ++col) {
+                h2d_sync(d_sh.data() + static_cast<std::size_t>(col) * shard_v * 4,
+                         l_spec.data() + static_cast<std::size_t>(col) * V + tb, shard_v * 4);
+            }
+            Tensor t_l = wrap_dev(d_sh.data(), (static_cast<std::size_t>(shard_v) * (W) * (Bs) * (1)) * dtype_size(DType::FP32), DType::FP32, {shard_v, W, Bs, 1}, dev0);
+            Tensor t_o = wrap_dev(d_keys.data() + static_cast<std::size_t>(r) * width * W * Bs * 8, (static_cast<std::size_t>(width) * (W) * (Bs) * (1)) * dtype_size(DType::I64), DType::I64, {width, W, Bs, 1}, dev0);
+            vocabulary_candidates(t_l, tb, V, reinterpret_cast<const SamplingConfig*>(d_cfgs.data()),
+                                  {}, {}, CandidateFormat::KeysWithLogprobLse, t_o, wss, exec);
+        }
+        DeviceBuffer d_dr(dev0, D * Bs * 4), d_ex(dev0, Bs * 4), d_p(dev0, Bs * 4);
+        DeviceBuffer d_lt(dev0, W * Bs * 4), d_lc(dev0, Bs * 4);
+        DeviceBuffer d_slp(dev0, W * Bs * 4), d_ti(dev0, k_s * W * Bs * 4),
+            d_tl(dev0, k_s * W * Bs * 4);
+        h2d_sync(d_dr.data(), h_drafts.data(), D * Bs * 4);
+        h2d_sync(d_ex.data(), h_ext.data(), Bs * 4);
+        h2d_sync(d_p.data(), h_pos.data(), Bs * 4);
+        Tensor t_keys = wrap_dev(d_keys.data(), (static_cast<std::size_t>(width) * (W) * (Bs) * (R)) * dtype_size(DType::I64), DType::I64, {width, W, Bs, R}, dev0);
+        Tensor t_dr   = wrap_dev(d_dr.data(), (static_cast<std::size_t>(D) * (Bs) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {D, Bs, 1, 1}, dev0);
+        Tensor t_ex   = wrap_dev(d_ex.data(), (static_cast<std::size_t>(Bs) * (1) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {Bs, 1, 1, 1}, dev0);
+        Tensor t_p    = wrap_dev(d_p.data(), (static_cast<std::size_t>(Bs) * (1) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {Bs, 1, 1, 1}, dev0);
+        Tensor t_lt   = wrap_dev(d_lt.data(), (static_cast<std::size_t>(W) * (Bs) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {W, Bs, 1, 1}, dev0);
+        Tensor t_lc   = wrap_dev(d_lc.data(), (static_cast<std::size_t>(Bs) * (1) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {Bs, 1, 1, 1}, dev0);
+        LogprobOutputs lp{
+            wrap_dev(d_slp.data(), (static_cast<std::size_t>(W) * (Bs) * (1) * (1)) * dtype_size(DType::FP32), DType::FP32, {W, Bs, 1, 1}, dev0),
+            wrap_dev(d_ti.data(), (static_cast<std::size_t>(k_s) * (W) * (Bs) * (1)) * dtype_size(DType::I32), DType::I32, {k_s, W, Bs, 1}, dev0),
+            wrap_dev(d_tl.data(), (static_cast<std::size_t>(k_s) * (W) * (Bs) * (1)) * dtype_size(DType::FP32), DType::FP32, {k_s, W, Bs, 1}, dev0),
+        };
+        accept_vocabulary_candidates(t_keys, reinterpret_cast<const SamplingConfig*>(d_cfgs.data()),
+                                     t_dr, t_ex, t_p, t_lt, t_lc, lp, {}, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+        std::vector<std::int32_t> h_lc(Bs), h_lt(W * Bs), h_ti(k_s * W * Bs);
+        std::vector<float> h_slp(W * Bs), h_tl(k_s * W * Bs);
+        CUDA_CHECK(cudaMemcpy(h_lc.data(), d_lc.data(), Bs * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_lt.data(), d_lt.data(), W * Bs * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_slp.data(), d_slp.data(), W * Bs * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_ti.data(), d_ti.data(), k_s * W * Bs * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_tl.data(), d_tl.data(), k_s * W * Bs * 4, cudaMemcpyDeviceToHost));
+
+        CHECK(h_lc == std::vector<std::int32_t>{2, 4});
+        const double ref_lz =
+            8.0 + std::log(1.0 + std::exp(-1.0) + std::exp(-2.0) + (V - 3) * std::exp(-10.0));
+        // Row 0: cols 0,1 valid; cols 2,3 cleared
+        for (int c = 0; c < 2; ++c) {
+            CHECK(h_lt[c] == 100 + c);
+            CHECK(std::abs(h_slp[c] - (8.0 - ref_lz)) < 1e-4);
+            CHECK(h_ti[c * k_s + 0] == 100 + c);
+            CHECK(h_ti[c * k_s + 1] == 4000 + c);
+            CHECK(h_ti[c * k_s + 2] == 200 + c);
+        }
+        CHECK(std::isinf(h_slp[2]));
+        CHECK(h_ti[2 * k_s + 0] == -1);
+        // Row 1: all 4 cols valid
+        for (int c = 0; c < 4; ++c) {
+            CHECK(h_lt[W + c] == 100 + c);
+            CHECK(std::abs(h_slp[W + c] - (8.0 - ref_lz)) < 1e-4);
+        }
+    }
+}
+
+TEST_CASE("indexing: concat_outer_to_inner and extract_inner_slice (BF16 & FP32)") {
+    DeviceContext ctx(0);
+    auto exec      = ctx.compute_view();
+    const int dev0 = ctx.device_id();
+
+    // concat_outer_to_inner: [Chunk=13, T=7, R=4] -> [Chunk*R=52, T=7]
+    {
+        constexpr int C = 13, T = 7, R = 4;
+        std::vector<std::uint16_t> h_src(C * T * R), h_dst(C * R * T, 0);
+        for (int r = 0; r < R; ++r)
+            for (int t = 0; t < T; ++t)
+                for (int d = 0; d < C; ++d)
+                    h_src[(r * T + t) * C + d] = static_cast<std::uint16_t>((r << 10) | (t << 5) | d);
+        DeviceBuffer d_src(dev0, h_src.size() * 2), d_dst(dev0, h_dst.size() * 2);
+        h2d_sync(d_src.data(), h_src.data(), h_src.size() * 2);
+        Tensor ts = wrap_dev(d_src.data(), (static_cast<std::size_t>(C) * (T) * (R) * (1)) * dtype_size(DType::BF16), DType::BF16, {C, T, R, 1}, dev0);
+        Tensor td = wrap_dev(d_dst.data(), (static_cast<std::size_t>(C * R) * (T) * (1) * (1)) * dtype_size(DType::BF16), DType::BF16, {C * R, T, 1, 1}, dev0);
+        concat_outer_to_inner(ts, td, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        CUDA_CHECK(cudaMemcpy(h_dst.data(), d_dst.data(), h_dst.size() * 2, cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < R; ++r)
+                for (int d = 0; d < C; ++d)
+                    CHECK(h_dst[t * (C * R) + r * C + d] == h_src[(r * T + t) * C + d]);
+    }
+
+    // extract_inner_slice: [Full=48, T=5, C=3] offset=16 -> [Chunk=16, T=5, C=3]
+    {
+        constexpr int Full = 48, Chunk = 16, Off = 16, T = 5, C = 3;
+        std::vector<float> h_src(Full * T * C), h_dst(Chunk * T * C, 0.0F);
+        for (std::size_t i = 0; i < h_src.size(); ++i) { h_src[i] = static_cast<float>(i) * 0.25F; }
+        DeviceBuffer d_src(dev0, h_src.size() * 4), d_dst(dev0, h_dst.size() * 4);
+        h2d_sync(d_src.data(), h_src.data(), h_src.size() * 4);
+        Tensor ts = wrap_dev(d_src.data(), (static_cast<std::size_t>(Full) * (T) * (C) * (1)) * dtype_size(DType::FP32), DType::FP32, {Full, T, C, 1}, dev0);
+        Tensor td = wrap_dev(d_dst.data(), (static_cast<std::size_t>(Chunk) * (T) * (C) * (1)) * dtype_size(DType::FP32), DType::FP32, {Chunk, T, C, 1}, dev0);
+        extract_inner_slice(ts, Off, td, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        CUDA_CHECK(cudaMemcpy(h_dst.data(), d_dst.data(), h_dst.size() * 4, cudaMemcpyDeviceToHost));
+        for (int c = 0; c < C; ++c)
+            for (int t = 0; t < T; ++t)
+                for (int d = 0; d < Chunk; ++d)
+                    CHECK(h_dst[(c * T + t) * Chunk + d] == h_src[(c * T + t) * Full + Off + d]);
     }
 }

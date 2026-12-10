@@ -504,4 +504,47 @@ TEST_CASE("Stage 2 Protocol: orthogonal ToolChoice, strict, reasoning_effort, te
     }
 }
 
+
+TEST_CASE("protocol: OpenAI Chat and Completions logprobs JSON & SSE serialization") {
+    using namespace ninfer::protocol;
+    TokenLogprobEntry e;
+    e.token   = "Hi";
+    e.logprob = -0.125f;
+    e.bytes   = {72, 105};
+    e.top_logprobs.push_back(TopLogprobEntry{"Hi", -0.125f, {72, 105}});
+    e.top_logprobs.push_back(TopLogprobEntry{"Yo", -2.5f, {89, 111}});
+
+    CanonicalCompletion comp;
+    comp.response_id = "chatcmpl-lp";
+    comp.model       = "qwen35";
+    comp.created_ts  = 1700000000;
+    comp.content     = "Hi";
+    comp.logprobs    = {e};
+
+    const std::string chat_json = encode_openai_chat_response(comp);
+    const auto cdoc             = ninfer::json::Doc::parse(chat_json);
+    const auto lp_arr = cdoc.root().find("choices").at(0).find("logprobs").find("content");
+    REQUIRE(lp_arr.is_array());
+    CHECK(lp_arr.at(0).find("token").try_string().value() == "Hi");
+    CHECK(lp_arr.at(0).find("logprob").try_f64().value() == doctest::Approx(-0.125));
+    CHECK(lp_arr.at(0).find("bytes").at(0).try_u64().value() == 72U);
+    CHECK(lp_arr.at(0).find("top_logprobs").at(1).find("token").try_string().value() == "Yo");
+
+    const std::string text_json = encode_openai_completions_response(comp);
+    const auto tdoc             = ninfer::json::Doc::parse(text_json);
+    const auto tlp              = tdoc.root().find("choices").at(0).find("logprobs");
+    CHECK(tlp.find("tokens").at(0).try_string().value() == "Hi");
+    CHECK(tlp.find("token_logprobs").at(0).try_f64().value() == doctest::Approx(-0.125));
+    CHECK(tlp.find("top_logprobs").at(0).find("Yo").try_f64().value() == doctest::Approx(-2.5));
+
+    CanonicalStreamDelta d;
+    d.content_delta = "Hi";
+    d.logprobs      = {e};
+    std::string sse;
+    append_openai_chat_sse_chunk(sse, "chatcmpl-lp", "qwen35", 1700000000, d);
+    REQUIRE(sse.starts_with("data: "));
+    const auto sdoc = ninfer::json::Doc::parse(sse.substr(6, sse.size() - 8));
+    CHECK(sdoc.root().find("choices").at(0).find("logprobs").find("content").at(0).find("token").try_string().value() == "Hi");
+}
+
 } // namespace

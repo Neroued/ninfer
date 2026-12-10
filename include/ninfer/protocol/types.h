@@ -140,11 +140,25 @@ struct ToolCallDelta {
     bool is_end   = false;
 };
 
+struct TopLogprobEntry {
+    std::string token;
+    float logprob = 0.0f;
+    std::vector<std::uint8_t> bytes{};
+};
+
+struct TokenLogprobEntry {
+    std::string token;
+    float logprob = 0.0f;
+    std::vector<std::uint8_t> bytes{};
+    std::vector<TopLogprobEntry> top_logprobs{};
+};
+
 struct CanonicalStreamDelta {
     bool is_first_chunk = false;
     std::string content_delta;
     std::string reasoning_delta;
     std::optional<ToolCallDelta> tool_delta{};
+    std::vector<TokenLogprobEntry> logprobs{};
     std::optional<std::string> finish_reason{};
     std::optional<UsageStats> usage{};
 };
@@ -156,6 +170,7 @@ struct CanonicalCompletion {
     std::string content;
     std::string reasoning;
     std::vector<ToolCallRecord> tool_calls{};
+    std::vector<TokenLogprobEntry> logprobs{};
     std::string finish_reason = "stop";
     std::string stop_sequence{};
     UsageStats usage{};

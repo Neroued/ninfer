@@ -410,7 +410,8 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
     }
 
     const bool has_long  = (batch.max_seqlen == 0 || batch.max_seqlen > kRaggedShortCap);
-    const bool has_short = !has_long || (batch.num_seqs > 1 && batch.total_tokens > batch.max_seqlen);
+    const bool has_short = !has_long || batch.max_seqlen == 0 ||
+                           (batch.num_seqs > 1 && batch.total_tokens > batch.max_seqlen);
     const int max_other_seq =
         (has_long && batch.max_seqlen > 0 && batch.num_seqs >= 2)
             ? ((batch.total_tokens - batch.max_seqlen) - (batch.num_seqs - 2))

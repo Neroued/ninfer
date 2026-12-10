@@ -216,7 +216,7 @@ public:
         }
     }
 
-    bool execute_step(const GpuStepContext& ctx) override {
+    StepSubmitStatus execute_step(const GpuStepContext& ctx) override {
         auto& slot             = slots_.at(ctx.flight_slot);
         const auto& cmd        = ctx.command;
         const std::uint32_t n  = static_cast<std::uint32_t>(cmd.work.size());
@@ -319,7 +319,7 @@ public:
                              slot.dev_outputs.span().subspan(0, out_bytes), ctx.compute_stream);
             ++eager_steps_;
         }
-        return false; // Let GpuExecutionBackend record tokens_event and retire_event.
+        return StepSubmitStatus::Completed; // Let GpuExecutionBackend record tokens_event and retire_event.
     }
 
     std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand& command,

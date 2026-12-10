@@ -67,8 +67,12 @@ std::size_t CoupledVocabExecutor::workspace_bytes(const CoupledVocabConfig& cfg)
     const std::size_t lin_ws = ops::linear_workspace_capacity_bytes(
         cfg.lm_head_qtype, cfg.lm_head_layout, cfg.shard_rows, cfg.hidden_size, cfg.policy, 1,
         eff_cols);
-    const std::size_t vc_ws = ops::vocabulary_candidates_workspace_capacity_bytes(
-        cfg.shard_rows, max_cols, ops::kSamplerCandidateCap, ops::CandidateFormat::KeysWithLse);
+    const std::size_t vc_ws = std::max(
+        ops::vocabulary_candidates_workspace_capacity_bytes(
+            cfg.shard_rows, max_cols, ops::kSamplerCandidateCap, ops::CandidateFormat::KeysWithLse),
+        ops::vocabulary_candidates_workspace_capacity_bytes(
+            cfg.shard_rows, max_cols, ops::kSamplerCandidateCap,
+            ops::CandidateFormat::KeysWithLogprobLse));
     total += align_up(std::max({lc_ws, lin_ws, vc_ws}), 256U);
     return align_up(total + 4096U, 256U);
 }
@@ -79,15 +83,17 @@ void CoupledVocabExecutor::sample_step(const Tensor& hidden, const Weight& lm_he
                                        const Tensor& valid_columns, const Tensor& drafts,
                                        bool use_fast_greedy_path, std::int32_t purpose,
                                        Tensor& out_tokens, Tensor top1_probabilities,
-                                       WorkspaceArena& workspace, const ExecutionView& exec) const {
+                                       WorkspaceArena& workspace, const ExecutionView& exec,
+                                       const ops::LogprobOutputs* logprobs) const {
     const std::int32_t B = hidden.ne[1];
     if (B <= 0) { return; }
     auto scope = workspace.scope();
 
-    const bool need_lse     = (top1_probabilities.data != nullptr);
-    const bool cross_rep    = (cfg_.vtp_replicas > 1U && cfg_.vtp_size > 1U);
-    const std::int32_t G    = static_cast<std::int32_t>(cfg_.vtp_size);
-    const std::int32_t H    = hidden.ne[0];
+    const bool need_logprobs = (logprobs != nullptr && logprobs->enabled());
+    const bool need_lse      = need_logprobs || (top1_probabilities.data != nullptr);
+    const bool cross_rep     = (cfg_.vtp_replicas > 1U && cfg_.vtp_size > 1U);
+    const std::int32_t G     = static_cast<std::int32_t>(cfg_.vtp_size);
+    const std::int32_t H     = hidden.ne[0];
 
     if (use_fast_greedy_path && !need_lse) {
         ops::CandidateSpec cspec{};
@@ -131,9 +137,11 @@ void CoupledVocabExecutor::sample_step(const Tensor& hidden, const Weight& lm_he
     }
 
     const ops::CandidateFormat fmt =
-        need_lse ? ops::CandidateFormat::KeysWithLse : ops::CandidateFormat::Keys;
+        need_logprobs ? ops::CandidateFormat::KeysWithLogprobLse
+                      : (top1_probabilities.data != nullptr ? ops::CandidateFormat::KeysWithLse
+                                                            : ops::CandidateFormat::Keys);
     const std::int32_t k_rows =
-        ops::kSamplerCandidateCap + (fmt == ops::CandidateFormat::KeysWithLse ? 1 : 0);
+        ops::kSamplerCandidateCap + (fmt != ops::CandidateFormat::Keys ? 1 : 0);
 
     Tensor gathered_4d{};
     if (cross_rep) {
@@ -185,8 +193,13 @@ void CoupledVocabExecutor::sample_step(const Tensor& hidden, const Weight& lm_he
         }
     }
 
-    ops::sample_vocabulary_candidates(gathered_4d, configs_dev, logical_positions, purpose,
-                                      out_tokens, top1_probabilities, live_rows, exec);
+    if (need_logprobs) {
+        ops::sample_vocabulary_candidates(gathered_4d, configs_dev, logical_positions, purpose,
+                                          out_tokens, *logprobs, live_rows, exec);
+    } else {
+        ops::sample_vocabulary_candidates(gathered_4d, configs_dev, logical_positions, purpose,
+                                          out_tokens, top1_probabilities, live_rows, exec);
+    }
 }
 
 void CoupledVocabExecutor::propose_top1(const Tensor& hidden, const Weight& lm_head,
@@ -194,7 +207,7 @@ void CoupledVocabExecutor::propose_top1(const Tensor& hidden, const Weight& lm_h
                                         Tensor& out_tokens, WorkspaceArena& workspace,
                                         const ExecutionView& exec) const {
     sample_step(hidden, lm_head, nullptr, logical_positions, live_rows, Tensor{}, Tensor{}, true,
-                ops::kSamplePurposeDecode, out_tokens, Tensor{}, workspace, exec);
+                ops::kSamplePurposeDecode, out_tokens, Tensor{}, workspace, exec, nullptr);
 }
 
 void CoupledVocabExecutor::verify_and_accept(
@@ -203,19 +216,20 @@ void CoupledVocabExecutor::verify_and_accept(
     const Tensor& valid_columns, const Tensor& live_rows, Tensor& licensed_tokens,
     Tensor& licensed_counts, WorkspaceArena& workspace, const ExecutionView& exec,
     const Tensor* candidate_ids_sparse, const Tensor* proposal_q_sparse,
-    bool use_fast_greedy_path) const {
+    bool use_fast_greedy_path, const ops::LogprobOutputs* logprobs) const {
     const std::int32_t B = current_extents.ne[0];
     const std::int32_t T = hidden.ne[1];
     if (B <= 0 || T <= 0 || (T % B) != 0) {
         throw std::invalid_argument("CoupledVocabExecutor::verify_and_accept: invalid [W*B] shape");
     }
-    const std::int32_t W = T / B;
-    const std::int32_t H = hidden.ne[0];
-    const bool cross_rep = (cfg_.vtp_replicas > 1U && cfg_.vtp_size > 1U);
-    const std::int32_t G = static_cast<std::int32_t>(cfg_.vtp_size);
-    auto scope           = workspace.scope();
+    const std::int32_t W     = T / B;
+    const std::int32_t H     = hidden.ne[0];
+    const bool need_logprobs = (logprobs != nullptr && logprobs->enabled());
+    const bool cross_rep     = (cfg_.vtp_replicas > 1U && cfg_.vtp_size > 1U);
+    const std::int32_t G     = static_cast<std::int32_t>(cfg_.vtp_size);
+    auto scope               = workspace.scope();
 
-    if (use_fast_greedy_path) {
+    if (use_fast_greedy_path && !need_logprobs) {
         ops::CandidateSpec cspec{};
         cspec.kind         = ops::CandidateKind::Top1;
         cspec.k            = 1;
@@ -257,7 +271,9 @@ void CoupledVocabExecutor::verify_and_accept(
         return;
     }
 
-    const std::int32_t k_rows = ops::kSamplerCandidateCap;
+    const ops::CandidateFormat fmt =
+        need_logprobs ? ops::CandidateFormat::KeysWithLogprobLse : ops::CandidateFormat::Keys;
+    const std::int32_t k_rows = ops::kSamplerCandidateCap + (need_logprobs ? 1 : 0);
     Tensor gathered_4d{};
     if (cross_rep) {
         Tensor h_all = workspace.alloc_tensor(DType::BF16, {H, T * G});
@@ -287,7 +303,7 @@ void CoupledVocabExecutor::verify_and_accept(
                                                         c_chunk_bytes),
                       DType::I64, {k_rows, W, B});
             ops::vocabulary_candidates(sl, sb, cfg_.vocab_size, configs_dev, valid_columns, drafts,
-                                       ops::CandidateFormat::Keys, sc, workspace, exec);
+                                       fmt, sc, workspace, exec);
         }
     } else {
         Tensor local_logits_2d = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, T});
@@ -295,8 +311,7 @@ void CoupledVocabExecutor::verify_and_accept(
         Tensor local_logits_3d = local_logits_2d.reshape({cfg_.shard_rows, W, B});
         Tensor local_keys      = workspace.alloc_tensor(DType::I64, {k_rows, W, B});
         ops::vocabulary_candidates(local_logits_3d, cfg_.shard_begin, cfg_.vocab_size, configs_dev,
-                                   valid_columns, drafts, ops::CandidateFormat::Keys, local_keys,
-                                   workspace, exec);
+                                   valid_columns, drafts, fmt, local_keys, workspace, exec);
         if (cfg_.vtp_size > 1U) {
             gathered_4d = workspace.alloc_tensor(DType::I64, {k_rows, W, B, G});
             const std::size_t local_elems =
@@ -310,14 +325,26 @@ void CoupledVocabExecutor::verify_and_accept(
     }
 
     if (candidate_ids_sparse != nullptr && proposal_q_sparse != nullptr) {
-        ops::accept_vocabulary_candidates_sparse(gathered_4d, configs_dev, drafts,
-                                                 *candidate_ids_sparse, *proposal_q_sparse,
-                                                 current_extents, base_positions, licensed_tokens,
-                                                 licensed_counts, live_rows, exec);
+        if (need_logprobs) {
+            ops::accept_vocabulary_candidates_sparse(
+                gathered_4d, configs_dev, drafts, *candidate_ids_sparse, *proposal_q_sparse,
+                current_extents, base_positions, licensed_tokens, licensed_counts, *logprobs,
+                live_rows, exec);
+        } else {
+            ops::accept_vocabulary_candidates_sparse(
+                gathered_4d, configs_dev, drafts, *candidate_ids_sparse, *proposal_q_sparse,
+                current_extents, base_positions, licensed_tokens, licensed_counts, live_rows, exec);
+        }
     } else {
-        ops::accept_vocabulary_candidates(gathered_4d, configs_dev, drafts, current_extents,
-                                          base_positions, licensed_tokens, licensed_counts,
-                                          live_rows, exec);
+        if (need_logprobs) {
+            ops::accept_vocabulary_candidates(gathered_4d, configs_dev, drafts, current_extents,
+                                              base_positions, licensed_tokens, licensed_counts,
+                                              *logprobs, live_rows, exec);
+        } else {
+            ops::accept_vocabulary_candidates(gathered_4d, configs_dev, drafts, current_extents,
+                                              base_positions, licensed_tokens, licensed_counts,
+                                              live_rows, exec);
+        }
     }
 }
 

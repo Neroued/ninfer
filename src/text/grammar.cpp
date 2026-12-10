@@ -469,6 +469,14 @@ MaskFillResult GrammarSession::fill_masks_ex(std::span<const TokenId> drafts,
     }
     if (advanced) { impl_->matcher.Rollback(advanced); }
     if (impl_->state) impl_->state->discard();
+    std::uint32_t eff_drafts = static_cast<std::uint32_t>(advanced);
+    for (std::uint32_t d = 1; d <= eff_drafts; ++d) {
+        if ((result.dead_mask & (1u << d)) != 0u) {
+            eff_drafts = d - 1;
+            break;
+        }
+    }
+    result.valid_drafts = eff_drafts;
     return result;
 }
 

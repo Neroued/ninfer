@@ -198,7 +198,15 @@ struct DecisionBatch {
     std::uint32_t flight_slot = 0;
     std::uint32_t replica_id  = 0;
     DecisionStage stage       = DecisionStage::HeadSampling;
+    // True when an optimistic SplitHead step was invalidated by step k (EOS/cancel): skip HeadGraph.
+    bool abort_discard        = false;
     std::vector<SequenceDecisionInput> inputs;
+};
+
+struct TokenLogprob {
+    TokenId token_id = 0;
+    float logprob    = 0.0f;
+    std::vector<std::pair<TokenId, float>> top_logprobs{};
 };
 
 struct SequenceStepOutput {
@@ -211,6 +219,8 @@ struct SequenceStepOutput {
     std::optional<float> target_top1_prob;
     std::optional<float> sampled_logprob;
     std::vector<std::pair<TokenId, float>> top_logprobs;
+    // Per-generated-token exact tau=1.0 logprobs (1-to-1 with generated_tokens when return_logprobs=true).
+    std::vector<TokenLogprob> token_logprobs{};
 };
 
 struct StepOutcome {

@@ -1,6 +1,8 @@
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/runtime.h"
+#include "ninfer/core/task_pool.h"
 #include "ninfer/engine/engine.h"
+#include "ninfer/engine/control_bus.h"
 #include "ninfer/error.h"
 #include "ninfer/text/grammar.h"
 
@@ -89,6 +91,7 @@ public:
         CollectiveEnvelope env;
         std::uint64_t ready_tick = 0;
         bool awaiting_decision   = false;
+        bool aborted             = false;
     };
 
     std::uint64_t completion_delay_polls = 0;
@@ -111,36 +114,56 @@ public:
     std::deque<PendingStep> pending;
 
     std::vector<DecisionNeeded> pending_decisions;
+    std::vector<DecisionBatch> received_decisions;
+    std::uint32_t abort_discard_count = 0;
 
     void submit_envelope(const CollectiveEnvelope& envelope) override {
         submitted_envelopes.push_back(envelope);
-        PendingStep ps{envelope, poll_counter + completion_delay_polls, false};
+        PendingStep ps{envelope, poll_counter + completion_delay_polls, false, false};
         for (auto& cmd : ps.env.replica_commands) {
-            if (cmd.mode != StepMode::SpeculativeVerify || cmd.work.empty()) continue;
-            DecisionNeeded dn;
-            dn.step_id     = cmd.step_id;
-            dn.flight_slot = cmd.flight_slot;
-            dn.replica_id  = cmd.replica_id;
-            dn.stage       = DecisionStage::DraftProposal;
-            for (auto& w : cmd.work) {
-                if (w.draft_budget == 0) continue;
-                SequenceDecisionRequest req;
-                req.request_id = w.request_id;
-                req.seq_id     = w.seq_id;
-                const auto it  = scripted_drafts.find(w.request_id);
-                if (it != scripted_drafts.end()) {
-                    req.proposed_drafts = it->second;
-                    if (req.proposed_drafts.size() > w.draft_budget) {
-                        req.proposed_drafts.resize(w.draft_budget);
+            if (cmd.work.empty()) continue;
+            if (cmd.mode == StepMode::SpeculativeVerify) {
+                DecisionNeeded dn;
+                dn.step_id     = cmd.step_id;
+                dn.flight_slot = cmd.flight_slot;
+                dn.replica_id  = cmd.replica_id;
+                dn.stage       = DecisionStage::DraftProposal;
+                for (auto& w : cmd.work) {
+                    if (w.draft_budget == 0) continue;
+                    SequenceDecisionRequest req;
+                    req.request_id = w.request_id;
+                    req.seq_id     = w.seq_id;
+                    const auto it  = scripted_drafts.find(w.request_id);
+                    if (it != scripted_drafts.end()) {
+                        req.proposed_drafts = it->second;
+                        if (req.proposed_drafts.size() > w.draft_budget) {
+                            req.proposed_drafts.resize(w.draft_budget);
+                        }
+                    } else {
+                        req.proposed_drafts.resize(w.draft_budget, static_cast<TokenId>('?'));
                     }
-                } else {
-                    req.proposed_drafts.resize(w.draft_budget, static_cast<TokenId>('?'));
+                    dn.requests.push_back(std::move(req));
                 }
-                dn.requests.push_back(std::move(req));
-            }
-            if (!dn.requests.empty()) {
-                ps.awaiting_decision = true;
-                pending_decisions.push_back(std::move(dn));
+                if (!dn.requests.empty()) {
+                    ps.awaiting_decision = true;
+                    pending_decisions.push_back(std::move(dn));
+                }
+            } else if (cmd.mode == StepMode::Decode && cmd.split_head_decision) {
+                DecisionNeeded dn;
+                dn.step_id     = cmd.step_id;
+                dn.flight_slot = cmd.flight_slot;
+                dn.replica_id  = cmd.replica_id;
+                dn.stage       = DecisionStage::HeadSampling;
+                for (auto& w : cmd.work) {
+                    SequenceDecisionRequest req;
+                    req.request_id = w.request_id;
+                    req.seq_id     = w.seq_id;
+                    dn.requests.push_back(std::move(req));
+                }
+                if (!dn.requests.empty()) {
+                    ps.awaiting_decision = true;
+                    pending_decisions.push_back(std::move(dn));
+                }
             }
         }
         pending.push_back(std::move(ps));
@@ -153,18 +176,23 @@ public:
     }
 
     void submit_decisions(const DecisionBatch& batch) override {
+        received_decisions.push_back(batch);
+        if (batch.abort_discard) { ++abort_discard_count; }
         for (auto& ps : pending) {
             if (ps.env.step_id != batch.step_id) continue;
+            if (batch.abort_discard) {
+                ps.aborted           = true;
+                ps.awaiting_decision = false;
+                continue;
+            }
             for (auto& cmd : ps.env.replica_commands) {
                 if (cmd.replica_id != batch.replica_id) continue;
                 for (const auto& in : batch.inputs) {
                     for (auto& w : cmd.work) {
                         if (w.request_id != in.request_id) continue;
-                        w.draft_tokens = in.approved_drafts;
-                        if (!in.grammar_mask.empty()) {
-                            w.has_grammar_mask = true;
-                            w.grammar_mask     = in.grammar_mask;
-                        }
+                        w.draft_tokens     = in.approved_drafts;
+                        w.has_grammar_mask = in.mask_active && !in.grammar_mask.empty();
+                        w.grammar_mask     = in.grammar_mask;
                     }
                 }
             }
@@ -188,15 +216,30 @@ public:
                 out.completed_ns                   = now_ns;
                 out.completed_epochs.compute_epoch = cmd.step_id;
 
-                for (const auto& w : cmd.work) {
-                    if (w.kind == SequenceWorkKind::Prefill) {
-                        // Prefill doesn't emit tokens until Decode in this deterministic mock.
-                        continue;
+                if (!item.aborted) {
+                    for (const auto& w : cmd.work) {
+                        if (w.kind == SequenceWorkKind::Prefill) {
+                            // Prefill doesn't emit tokens until Decode in this deterministic mock.
+                            continue;
+                        }
+                        const StepMode eff_mode = (w.kind == SequenceWorkKind::SpecVerify)
+                                                      ? StepMode::SpeculativeVerify
+                                                      : StepMode::Decode;
+                        auto so = produce_output(eff_mode, w);
+                        if (w.sampling.return_logprobs) {
+                            for (TokenId tok : so.generated_tokens) {
+                                TokenLogprob tl;
+                                tl.token_id = tok;
+                                tl.logprob  = -0.25f;
+                                for (std::uint32_t k = 0; k < w.sampling.top_logprobs; ++k) {
+                                    tl.top_logprobs.emplace_back(tok + static_cast<TokenId>(k),
+                                                                 -0.25f - 0.5f * static_cast<float>(k));
+                                }
+                                so.token_logprobs.push_back(std::move(tl));
+                            }
+                        }
+                        out.outputs.push_back(std::move(so));
                     }
-                    const StepMode eff_mode = (w.kind == SequenceWorkKind::SpecVerify)
-                                                  ? StepMode::SpeculativeVerify
-                                                  : StepMode::Decode;
-                    out.outputs.push_back(produce_output(eff_mode, w));
                 }
                 ready.push_back(std::move(out));
             }
@@ -236,8 +279,9 @@ private:
         so.request_id = w.request_id;
         so.seq_id     = w.seq_id;
 
-        if (mode == StepMode::SpeculativeVerify && !w.draft_tokens.empty()) {
-            so.proposed_drafts          = static_cast<std::uint32_t>(w.draft_tokens.size());
+        if (mode == StepMode::SpeculativeVerify && (!w.draft_tokens.empty() || w.draft_budget > 0)) {
+            so.proposed_drafts = std::max<std::uint32_t>(
+                w.draft_budget, static_cast<std::uint32_t>(w.draft_tokens.size()));
             const std::size_t positions = w.draft_tokens.size() + 1;
             const std::size_t words_per_pos =
                 w.has_grammar_mask ? (w.grammar_mask.size() / positions) : 0;
@@ -427,7 +471,9 @@ TEST_CASE("EngineCore marks split_head_decision with real GrammarSession on cons
     cfg.context_config.device_arena_bytes   = 16ULL * 1024 * 1024;
 
     MockExecutionBackend backend;
-    EngineCore engine(cfg, backend, &compiler);
+    backend.completion_delay_polls = 2; // Allow Overlap Depth=1 to launch optimistic SplitHead k+1!
+    ninfer::TaskPool gpool(ninfer::TaskPoolOptions{2, 64, {}, {}});
+    EngineCore engine(cfg, backend, &compiler, nullptr, &gpool);
 
     RequestSpec req;
     req.prompt_tokens            = {65, 66, 67, 68};
@@ -438,7 +484,7 @@ TEST_CASE("EngineCore marks split_head_decision with real GrammarSession on cons
 
     std::string out_text;
     FinishReason reason = FinishReason::None;
-    for (int i = 0; i < 40 && reason == FinishReason::None; ++i) {
+    for (int i = 0; i < 80 && reason == FinishReason::None; ++i) {
         (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
         for (const auto& ev : engine.poll_events()) {
             for (TokenId tok : ev.new_tokens) out_text.push_back(static_cast<char>(tok));
@@ -451,6 +497,10 @@ TEST_CASE("EngineCore marks split_head_decision with real GrammarSession on cons
     const bool saw_split = std::ranges::any_of(backend.submitted_envelopes, [](const auto& env) {
         return !env.replica_commands.empty() && env.replica_commands[0].split_head_decision;
     });
+    // Drain the discarded optimistic SplitHead step k+1 before asserting sequence release.
+    for (int d = 0; d < 10 && engine.has_in_flight(); ++d) {
+        (void)engine.tick(static_cast<std::uint64_t>(100 + d) * 1'000'000ULL);
+    }
     CHECK(saw_split);
     CHECK(engine.context_store(0).sequence_count() == 0);
 }
@@ -1678,6 +1728,217 @@ TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-ima
         }
         CHECK(f_done);
         CHECK(saw_release_E);
+    }
+}
+
+
+TEST_CASE("Stage 3: SplitHead+Overlap rollback (abort_discard), penalty guard, 4-stage invalid-draft clamp, PP4 microbatch buckets, and logprobs wire") {
+    auto compiler = make_byte_grammar_compiler();
+
+    // 1. SplitHead + Overlap=1 with real XGrammar + TaskPool verifies abort_discard on EOS rollback!
+    {
+        auto schema = make_hybrid_schema(16, 65536, 65536);
+        EngineConfig cfg;
+        cfg.topology                          = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema         = schema;
+        cfg.model_spec.vocab_size             = 257;
+        cfg.model_spec.eos_token_ids          = {kByteEos};
+        cfg.enable_decode_overlap             = true;
+        cfg.context_config.device_arena_bytes = 16ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.completion_delay_polls = 2;
+        ninfer::TaskPool gpool(ninfer::TaskPoolOptions{2, 64, {}, {}});
+        EngineCore engine(cfg, backend, &compiler, nullptr, &gpool);
+
+        RequestSpec r1;
+        r1.prompt_tokens          = {65, 66};
+        r1.max_output_tokens      = 8;
+        r1.constraint             = OutputConstraint::choice({"ABCD", "WXYZ"});
+        r1.sampling.return_logprobs = true;
+        r1.sampling.top_logprobs    = 2;
+        const RequestId id1       = engine.submit(std::move(r1));
+        backend.grammar_targets[id1] = "ABCD";
+
+        std::string out_text;
+        std::size_t lp_count = 0;
+        FinishReason reason  = FinishReason::None;
+        for (int i = 0; i < 100 && reason == FinishReason::None; ++i) {
+            (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                for (TokenId tok : ev.new_tokens) out_text.push_back(static_cast<char>(tok));
+                lp_count += ev.token_logprobs.size();
+                if (ev.finished) reason = ev.finish_reason;
+            }
+        }
+        CHECK(out_text == "ABCD");
+        CHECK(reason == FinishReason::Eos);
+        CHECK(lp_count == 4U);
+        CHECK(backend.abort_discard_count >= 1U); // Optimistic k+1 after 'D' termination cleanly aborted!
+        CHECK(engine.stats().optimistic_rollbacks >= 1U);
+    }
+
+    // 2. P-02 Penalty rollback guard: presence_penalty != 0 prevents optimistic overlap k+1
+    {
+        auto schema = make_kv_only_schema(16, 65536);
+        EngineConfig cfg;
+        cfg.topology                          = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema         = schema;
+        cfg.model_spec.vocab_size             = 512;
+        cfg.model_spec.eos_token_ids          = {kByteEos};
+        cfg.enable_decode_overlap             = true;
+        cfg.context_config.device_arena_bytes = 16ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.completion_delay_polls = 3;
+        EngineCore engine(cfg, backend);
+
+        RequestSpec r;
+        r.prompt_tokens             = {10, 11};
+        r.max_output_tokens         = 3;
+        r.sampling.presence_penalty = 0.5f;
+        const RequestId id          = engine.submit(std::move(r));
+        backend.scripted_tokens[id] = {65, 66, kByteEos};
+
+        std::size_t max_in_flight = 0;
+        FinishReason reason       = FinishReason::None;
+        for (int i = 0; i < 60 && reason == FinishReason::None; ++i) {
+            (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
+            max_in_flight = std::max(max_in_flight, backend.pending.size());
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.finished) reason = ev.finish_reason;
+            }
+        }
+        CHECK(reason == FinishReason::Eos);
+        CHECK(max_in_flight == 1U);
+        CHECK(engine.stats().optimistic_rollbacks == 0U);
+    }
+
+    // 3. G-01 4-stage Speculative Grammar clamps invalid draft prefix (never passes unreachable tail!)
+    {
+        auto schema = make_kv_only_schema(16, 65536);
+        EngineConfig cfg;
+        cfg.topology                               = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema              = schema;
+        cfg.model_spec.vocab_size                  = 257;
+        cfg.model_spec.eos_token_ids               = {kByteEos};
+        cfg.model_spec.max_draft_tokens            = 3;
+        cfg.model_spec.speculative_grammar_decisions = true;
+        cfg.scheduler.speculative.enabled          = true;
+        cfg.scheduler.speculative.max_draft_tokens = 3;
+        cfg.context_config.device_arena_bytes      = 16ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        ninfer::TaskPool gpool(ninfer::TaskPoolOptions{2, 64, {}, {}});
+        EngineCore engine(cfg, backend, &compiler, nullptr, &gpool);
+
+        RequestSpec r;
+        r.prompt_tokens     = {65, 66};
+        r.max_output_tokens = 12;
+        r.constraint        = OutputConstraint::choice({"HELLO"});
+        const RequestId id  = engine.submit(std::move(r));
+        backend.grammar_targets[id] = "HELLO";
+        // Draft 0 ('H') is valid, Draft 1 ('Z') is INVALID -> must clamp approved_drafts to size 1!
+        backend.scripted_drafts[id] = {static_cast<TokenId>('H'), static_cast<TokenId>('Z'),
+                                       static_cast<TokenId>('L')};
+
+        std::string out_text;
+        FinishReason reason = FinishReason::None;
+        for (int i = 0; i < 80 && reason == FinishReason::None; ++i) {
+            (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                for (TokenId tok : ev.new_tokens) out_text.push_back(static_cast<char>(tok));
+                if (ev.finished) reason = ev.finish_reason;
+            }
+        }
+        CHECK(out_text == "HELLO");
+        CHECK(reason == FinishReason::Eos);
+        REQUIRE(!backend.received_decisions.empty());
+        const auto& first_dec = backend.received_decisions.front();
+        REQUIRE(first_dec.inputs.size() == 1U);
+        CHECK(!first_dec.inputs[0].dead_end);
+        CHECK(first_dec.inputs[0].approved_drafts.size() == 1U);
+        CHECK(first_dec.inputs[0].approved_drafts[0] == static_cast<TokenId>('H'));
+        const std::size_t expected_words = 2U * ((257U + 31U) / 32U);
+        CHECK(first_dec.inputs[0].grammar_mask.size() == expected_words);
+    }
+
+    // 4. P-03 PP=4 PipelineMicroBatch recomputes per-slice graph_bucket_rows & binds microbatch_id=flight_slot
+    {
+        ParallelConfig pcfg;
+        pcfg.pp_size = 4;
+        auto schema  = make_kv_only_schema(16, 65536);
+        EngineConfig cfg;
+        cfg.topology                          = build_topology(pcfg);
+        cfg.model_spec.context_schema         = schema;
+        cfg.model_spec.vocab_size             = 512;
+        cfg.model_spec.eos_token_ids          = {kByteEos};
+        cfg.model_spec.graph_buckets          = {1, 2, 3, 4, 6, 8};
+        cfg.context_config.device_arena_bytes = 32ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        backend.completion_delay_polls = 2;
+        EngineCore engine(cfg, backend);
+        CHECK(engine.flight_mode() == FlightMode::PipelineMicroBatch);
+
+        for (int i = 0; i < 6; ++i) {
+            RequestSpec r;
+            r.prompt_tokens     = {10, 11};
+            r.max_output_tokens = 2;
+            (void)engine.submit(std::move(r));
+        }
+        // Drive past prefill into decode microbatch slicing
+        for (int t = 0; t < 25; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t + 1) * 1'000'000ULL);
+        }
+        bool saw_sliced_decode = false;
+        for (const auto& env : backend.submitted_envelopes) {
+            for (const auto& cmd : env.replica_commands) {
+                if (cmd.mode == StepMode::Decode && !cmd.work.empty()) {
+                    CHECK(cmd.microbatch_id == cmd.flight_slot);
+                    CHECK(cmd.use_graph);
+                    CHECK(cmd.graph_bucket_rows ==
+                          StepScheduler::select_graph_bucket(
+                              static_cast<std::uint32_t>(cmd.work.size()),
+                              cfg.model_spec.graph_buckets));
+                    if (cmd.work.size() < 6U) { saw_sliced_decode = true; }
+                }
+            }
+        }
+        CHECK(saw_sliced_decode);
+    }
+
+    // 5. Wire round-trip for StepOutcome::token_logprobs & DecisionBatch::abort_discard
+    {
+        StepOutcome orig;
+        orig.step_id      = 42;
+        orig.flight_slot  = 3;
+        orig.replica_id   = 1;
+        orig.tokens_ready = true;
+        SequenceStepOutput so;
+        so.request_id       = 99;
+        so.seq_id           = 7;
+        so.generated_tokens = {11, 22};
+        so.token_logprobs   = {
+            TokenLogprob{11, -0.15f, {{11, -0.15f}, {33, -2.5f}}},
+            TokenLogprob{22, -0.45f, {{22, -0.45f}, {44, -1.8f}}},
+        };
+        orig.outputs.push_back(std::move(so));
+        const auto dec = decode_step_outcome(encode_step_outcome(orig));
+        REQUIRE(dec.outputs.size() == 1U);
+        REQUIRE(dec.outputs[0].token_logprobs.size() == 2U);
+        CHECK(dec.outputs[0].token_logprobs[0].token_id == 11);
+        CHECK(dec.outputs[0].token_logprobs[0].logprob == doctest::Approx(-0.15f));
+        REQUIRE(dec.outputs[0].token_logprobs[1].top_logprobs.size() == 2U);
+        CHECK(dec.outputs[0].token_logprobs[1].top_logprobs[1].first == 44);
+
+        DecisionBatch db;
+        db.step_id       = 77;
+        db.stage         = DecisionStage::HeadSampling;
+        db.abort_discard = true;
+        const auto db2   = decode_decision_batch(encode_decision_batch(db));
+        CHECK(db2.step_id == 77U);
+        CHECK(db2.abort_discard);
     }
 }
 

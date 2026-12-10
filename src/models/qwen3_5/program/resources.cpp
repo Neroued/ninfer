@@ -74,8 +74,40 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const auto& rid          = topo.rank(config.rank);
     const bool enable_mtp    = (config.speculative == model::SpeculativeKind::Mtp);
     const bool enable_dflash = (config.speculative == model::SpeculativeKind::DFlash);
-    const bool offload_moe   = (model_cfg.text.is_moe && config.expert_cache_bytes > 0U &&
-                                rid.ep.size == 1U);
+    offload_moe = (model_cfg.text.is_moe && config.expert_cache_bytes > 0U && rid.ep.size == 1U);
+
+    // P-06 fail-fast: PP > 1 + DFlash with target_layer_ids spanning earlier stages is unsupported
+    // because PpStageLink relays only the residual tensor across stages.
+    if (enable_dflash && rid.pp.size > 1U && model_cfg.dflash.present &&
+        !config.parallel.stage_layers.empty()) {
+        const auto& last_stage = config.parallel.stage_layers.back();
+        for (const std::uint32_t lid : model_cfg.dflash.target_layer_ids) {
+            if (lid < last_stage.begin || lid >= last_stage.end) {
+                throw std::invalid_argument(
+                    "Qwen35Instance: DFlash target_layer_ids span multiple PP stages (layer " +
+                    std::to_string(lid) + " outside last stage [" +
+                    std::to_string(last_stage.begin) + "," +
+                    std::to_string(last_stage.end) + ")); cross-stage DFlash is unsupported");
+            }
+        }
+    }
+
+    // P-03: Dynamic P+2 flight slots computed BEFORE init_comm_groups() so PpStageLink matches!
+    max_flight_slots = std::max<std::uint32_t>(4U, rid.pp.size + 2U);
+
+    const std::int32_t max_w =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(config.draft_tokens + 1U));
+    const std::int32_t max_b =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(config.max_batch_size));
+    const std::int32_t adp_mult = std::max<std::int32_t>(1, static_cast<std::int32_t>(rid.adp.size));
+    max_graph_batch             = max_b * adp_mult;
+    max_ragged_graph_tokens =
+        (config.enable_graph && !offload_moe && rid.adp.size == 1U)
+            ? std::min<std::int32_t>(static_cast<std::int32_t>(config.max_prefill_tokens), 1024)
+            : 0;
+    const std::int32_t max_tok =
+        std::max<std::int32_t>(static_cast<std::int32_t>(config.max_prefill_tokens),
+                               max_graph_batch * max_w);
 
     // 1. Initialize multi-rank collectives (if world_size > 1)
     init_comm_groups();
@@ -109,14 +141,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     ctx_layout            = build_context_layout(model_cfg, topo, config.rank, copts);
 
     // 4. Optional ExpertCache + deduplicated MoE backends
-    const std::int32_t max_w =
-        std::max<std::int32_t>(1, static_cast<std::int32_t>(config.draft_tokens + 1U));
-    const std::int32_t max_b =
-        std::max<std::int32_t>(1, static_cast<std::int32_t>(config.max_batch_size));
-    const std::int32_t max_tok =
-        std::max<std::int32_t>(static_cast<std::int32_t>(config.max_prefill_tokens),
-                               max_b * max_w);
-
     if (model_cfg.text.is_moe) {
         if (offload_moe) { init_expert_cache(); }
         init_moe_backends(max_tok, offload_moe);
@@ -124,14 +148,17 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
     // 5. Build executors
     text_exec = std::make_unique<Qwen35TextExecutor>(model_cfg, ctx_layout, weights, topo,
-                                                     config.rank, comm_bindings, max_tok, max_b);
+                                                     config.rank, comm_bindings, max_tok,
+                                                     max_graph_batch);
     if (enable_mtp && weights.mtp.loaded) {
         mtp_exec = std::make_unique<Qwen35MtpExecutor>(
-            model_cfg, ctx_layout, weights, topo, config.rank, comm_bindings, max_tok, max_b);
+            model_cfg, ctx_layout, weights, topo, config.rank, comm_bindings, max_tok,
+            max_graph_batch);
     }
     if (enable_dflash && weights.dflash.loaded) {
         dflash_exec = std::make_unique<Qwen35DFlashExecutor>(
-            model_cfg, ctx_layout, weights, topo, config.rank, comm_bindings, max_tok, max_b);
+            model_cfg, ctx_layout, weights, topo, config.rank, comm_bindings, max_tok,
+            max_graph_batch);
     }
     if (weights.vision.has_value() && model_cfg.vision.has_value()) {
         vision_encoder = std::make_unique<qwen::vision::QwenVisionEncoder>(
@@ -149,7 +176,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     vcfg.vtp_replicas =
         (rid.vocab_tp.size > rep_stage) ? (rid.vocab_tp.size / rep_stage) : 1U;
     vcfg.hidden_size = static_cast<std::int32_t>(model_cfg.text.hidden_size);
-    vcfg.max_batch   = max_b;
+    vcfg.max_batch   = max_graph_batch;
     vcfg.max_width   = max_w;
     vcfg.lm_head_qtype =
         weights.owns_lm_head ? weights.output_head.weight.qtype : QType::BF16;
@@ -161,9 +188,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     vocab_exec     = std::make_unique<common::CoupledVocabExecutor>(vcfg);
 
     // 6. Allocate Zone 2 (FixedAuxPool + Graph I/O + ReplaySSM + Stage-0 VisionOutputPool + WorkspaceArena)
-    if (rid.pp.size > 1U || rid.adp.size > 1U) { config.enable_graph = false; }
-    max_flight_slots = std::max<std::uint32_t>(4U, rid.pp.size + 2U);
-
     const std::uint32_t max_seqs =
         std::max<std::uint32_t>(config.max_batch_size * 2U, 16U);
     const std::uint32_t max_pages =
@@ -208,20 +232,43 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     zero_device_bytes_kernel_async(token_counts_dev.span(), upload_exec);
     row_penalties_zeroed.assign(max_seqs, true);
 
-    meta_layout = StepMetaLayout::build(max_b, max_w,
-                                        static_cast<std::int32_t>(model_cfg.text.vocab_size));
+    const std::int32_t eff_shard_rows =
+        weights.owns_lm_head ? weights.vocab_shard_rows
+                             : static_cast<std::int32_t>(model_cfg.text.vocab_size);
+    meta_layout = StepMetaLayout::build(max_graph_batch, max_w,
+                                        static_cast<std::int32_t>(model_cfg.text.vocab_size),
+                                        weights.vocab_shard_begin, eff_shard_rows);
     fixed_meta_dev = DeviceBuffer(config.device_id, meta_layout.total_bytes);
+    zero_device_bytes_kernel_async(fixed_meta_dev.span(), upload_exec);
+
+    const std::size_t draft_readback_bytes =
+        align_up(static_cast<std::size_t>(max_graph_batch) *
+                     static_cast<std::size_t>(std::max<std::int32_t>(1, max_w - 1)) *
+                     sizeof(std::int32_t) +
+                     64U,
+                 256U);
     slot_meta_pinned.reserve(max_flight_slots);
+    slot_decision_pinned.reserve(max_flight_slots);
+    slot_draft_readback_pinned.reserve(max_flight_slots);
+    proposal_ready_events.reserve(max_flight_slots);
     for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
         slot_meta_pinned.emplace_back(meta_layout.total_bytes);
+        slot_decision_pinned.emplace_back(meta_layout.decision_bytes);
+        slot_draft_readback_pinned.emplace_back(draft_readback_bytes);
+        proposal_ready_events.emplace_back(dev_ctx);
     }
 
     const std::size_t gscratch_bytes = Qwen35StepExecutor::required_graph_scratch_bytes(
-        model_cfg, max_b, max_w, mtp_exec != nullptr, dflash_exec != nullptr);
+        model_cfg, max_graph_batch, max_b, max_w, mtp_exec != nullptr, dflash_exec != nullptr,
+        rid.pp.size > 1U, rid.adp.size > 1U, max_ragged_graph_tokens);
     graph_scratch_dev = DeviceBuffer(config.device_id, gscratch_bytes);
+    zero_device_bytes_kernel_async(graph_scratch_dev.span(), upload_exec);
 
-    // Covers tokens, 1D/3D pos, cu_seqlens, rows, state offsets, vision cols, MTP arrays, and sampling meta.
+    // Covers fixed RaggedBodyGraph meta prefix + dynamic ragged/vision/MTP/sampling metadata.
+    ragged_graph_layout =
+        RaggedGraphMetaLayout::build(std::max<std::int32_t>(1, max_ragged_graph_tokens), max_b);
     const std::size_t rmeta_bytes =
+        ragged_graph_layout.total_bytes +
         align_up(static_cast<std::size_t>(max_tok) * 8U * sizeof(std::int32_t) +
                      static_cast<std::size_t>(max_seqs + 2U) * 16U * sizeof(std::int32_t) + 4096U,
                  256U);
@@ -234,26 +281,29 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     dev_ctx.synchronize(StreamDomain::Compute);
 
     // Pure LLM Zone 2 workspace requirement (shared with Stage-0 ViT activations).
-    std::size_t llm_ws_bytes = text_exec->workspace_bytes(max_tok, max_b);
-    if (mtp_exec) { llm_ws_bytes = std::max(llm_ws_bytes, mtp_exec->workspace_bytes(max_tok, max_b)); }
+    std::size_t llm_ws_bytes = text_exec->workspace_bytes(max_tok, max_graph_batch);
+    if (mtp_exec) {
+        llm_ws_bytes = std::max(llm_ws_bytes, mtp_exec->workspace_bytes(max_tok, max_graph_batch));
+    }
     if (dflash_exec) {
-        llm_ws_bytes = std::max(llm_ws_bytes, dflash_exec->workspace_bytes(max_tok, max_b));
+        llm_ws_bytes =
+            std::max(llm_ws_bytes, dflash_exec->workspace_bytes(max_tok, max_graph_batch));
     }
     llm_ws_bytes = std::max(llm_ws_bytes, common::CoupledVocabExecutor::workspace_bytes(vcfg));
     llm_ws_bytes = align_up(llm_ws_bytes + (std::size_t{16} << 20), 256U);
 
-    // Explicit driver reserve for startup graph pre-capture so warmup never eats safety headroom.
+    // Explicit driver reserve for startup graph pre-capture (shared heavy body + light heads + ragged buckets).
     std::size_t graph_driver_reserve_bytes = 0U;
     if (config.enable_graph) {
-        const std::array<std::uint32_t, 7> base_buckets{1, 2, 4, 8, 16, 32, 64};
-        std::size_t n_buckets = 0U;
-        for (auto b : base_buckets) {
-            if (b <= config.max_batch_size) { ++n_buckets; }
-        }
-        n_buckets = std::max<std::size_t>(1U, n_buckets);
-        const std::size_t graphs_per_bucket =
-            2U * ((enable_mtp || enable_dflash) ? 2U : 1U);
-        graph_driver_reserve_bytes = n_buckets * graphs_per_bucket * (std::size_t{8} << 20);
+        const auto fine_buckets = common::make_fine_graph_buckets(config.max_batch_size);
+        const auto rag_buckets  = common::make_ragged_token_buckets(
+            static_cast<std::uint32_t>(std::max<std::int32_t>(0, max_ragged_graph_tokens)));
+        const std::size_t n_buckets = std::max<std::size_t>(1U, fine_buckets.size());
+        const std::size_t heavy_per_bucket = (enable_mtp || enable_dflash) ? 2U : 1U;
+        const std::size_t heavy_graphs     = n_buckets * heavy_per_bucket + rag_buckets.size();
+        // ~6 MiB per heavy trunk graph + ~2 MiB per bucket for lightweight head/proposal/decision graphs.
+        graph_driver_reserve_bytes =
+            heavy_graphs * (std::size_t{6} << 20) + n_buckets * (std::size_t{2} << 20);
     }
 
     const auto& props = dev_ctx.properties();
@@ -337,8 +387,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     // 7. Zone 3 deterministic memory budget (honors DGX Spark shared_physical_memory!)
     const auto mem_snap = device_memory_snapshot(config.device_id);
     MemoryBudgetInputs mbi{};
-    // Zone 1 + Zone 2 (ws_dev, aux_dev, vision_output_dev) are already resident; add them back into
-    // total_usable_bytes so ThreeZoneMemoryBudget reports exact Zone 1/2/3 breakdown and subtracts cleanly.
     mbi.zone1_weight_bytes         = weights.device_weight_bytes();
     mbi.zone2_workspace_bytes      = ws_dev.size();
     mbi.zone2_fixed_aux_bytes      = aux_dev.size();
@@ -351,7 +399,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     mbi.shared_physical_memory     = props.shared_physical_memory;
     mbi.shared_os_cpu_reserve      = shared_os_cpu_reserve;
 
-    // Compute optional explicit cap from kv_capacity_tokens
     if (config.kv_capacity_tokens > 0U) {
         const std::size_t req_blocks =
             (config.kv_capacity_tokens + ctx_layout.compiled.block_tokens - 1U) /
@@ -373,8 +420,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         mbi.max_zone3_device_bytes = config.max_zone3_device_bytes;
     }
     mem_budget = plan_three_zone_memory(mbi);
-    // Under multi-rank execution, agree on min(zone3_device_bytes) across all ranks so
-    // EngineCore (on Rank 0) never allocates offsets past a peer rank's arena!
     if (topo.world_size() > 1U && static_cast<bool>(config.endpoint_exchange)) {
         std::vector<std::byte> my_b(sizeof(std::uint64_t));
         const std::uint64_t z3_u64 = static_cast<std::uint64_t>(mem_budget.zone3_device_bytes);
@@ -401,7 +446,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     zero_device_bytes_kernel_async(zone3_device_arena.span(), upload_exec);
     dev_ctx.synchronize(StreamDomain::Compute);
 
-    // Compute effective KV capacity tokens for logging
     const std::size_t per_blk_all =
         main_page_bytes +
         (ctx_layout.mtp_kv_track_id != UINT32_MAX
@@ -423,18 +467,16 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     max_active_seqs = static_cast<std::int32_t>(max_seqs);
     step_executor   = std::make_unique<Qwen35StepExecutor>(*this);
 
+    const auto max_staging =
+        OutputStagingLayout::compute(max_graph_batch, max_w, true, true, kMaxTopLogprobs);
     GpuExecutionBackendConfig gcfg{};
-    gcfg.max_flight_slots        = max_flight_slots;
-    gcfg.output_staging_bytes    = align_up(static_cast<std::size_t>(max_b) *
-                                                static_cast<std::size_t>(max_w + 1) *
-                                                sizeof(std::int32_t) +
-                                                4096U,
-                                            256U);
+    gcfg.max_flight_slots          = max_flight_slots;
+    gcfg.output_staging_bytes      = align_up(max_staging.total_bytes + 4096U, 256U);
     gcfg.scatter_capacity_per_slot = std::max<std::size_t>(8192U, max_pages * 4U);
-    gcfg.state_image_bytes       = ctx_layout.compiled.device_state_bytes;
-    gcfg.local_replica_id        = rid.dp.rank;
-    gcfg.local_cp_rank           = rid.kv_cp.rank;
-    gcfg.execute_zero_source     = (topo.world_size() > 1U);
+    gcfg.state_image_bytes         = ctx_layout.compiled.device_state_bytes;
+    gcfg.local_replica_id          = rid.dp.rank;
+    gcfg.local_cp_rank             = rid.kv_cp.rank;
+    gcfg.execute_zero_source       = (topo.world_size() > 1U);
 
     gpu_backend = std::make_unique<GpuExecutionBackend>(
         dev_ctx, zone3_device_arena, nullptr, aux_pool, ws_arena, *step_executor, gcfg);
@@ -454,7 +496,9 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                   std::to_string(actual_kv_capacity_tokens) + " tok, spec=" +
                   std::to_string(static_cast<int>(config.speculative)) + " K=" +
                   std::to_string(config.draft_tokens) + ", graph=" +
-                  (config.enable_graph ? "on" : "off") + ")");
+                  (config.enable_graph ? "on" : "off") + ", overlap=" +
+                  (runtime_desc.enable_decode_overlap ? "on" : "off") + ", offload_moe=" +
+                  (offload_moe ? "on" : "off") + ")");
 }
 
 Qwen35InstanceState::~Qwen35InstanceState() {
@@ -539,19 +583,19 @@ void Qwen35InstanceState::init_comm_groups() {
     if (rid.pp.size > 1U) {
         pipeline_exec_storage.emplace(dev_ctx.view(StreamDomain::Pipeline));
         comm_bindings.pipeline_exec = &*pipeline_exec_storage;
-        const std::size_t slot_bytes =
-            align_up(static_cast<std::size_t>(model_cfg.text.hidden_size) *
-                         static_cast<std::size_t>(std::max(config.max_prefill_tokens,
-                                                           config.max_batch_size * 8U)) *
-                         2U,
-                     4096U);
+        const std::size_t pp_max_toks = std::max<std::size_t>(
+            config.max_prefill_tokens,
+            static_cast<std::size_t>(max_graph_batch) *
+                static_cast<std::size_t>(std::max<std::uint32_t>(8U, config.draft_tokens + 1U)));
+        const std::size_t slot_bytes = align_up(
+            static_cast<std::size_t>(model_cfg.text.hidden_size) * pp_max_toks * 2U, 4096U);
         if (pp_prev_grp != nullptr) {
             pp_prev_link = std::make_unique<comm::PpStageLink>(
-                *pp_prev_grp, 0U, slot_bytes, comm::PpStageLink::kDefaultSlots, &dev_ctx);
+                *pp_prev_grp, 0U, slot_bytes, max_flight_slots, &dev_ctx);
         }
         if (pp_next_grp != nullptr) {
             pp_next_link = std::make_unique<comm::PpStageLink>(
-                *pp_next_grp, 1U, slot_bytes, comm::PpStageLink::kDefaultSlots, &dev_ctx);
+                *pp_next_grp, 1U, slot_bytes, max_flight_slots, &dev_ctx);
         }
         common::PipelineStageBindings pb{};
         pb.pp_rank   = rid.pp.rank;
@@ -563,7 +607,6 @@ void Qwen35InstanceState::init_comm_groups() {
         comm_bindings.stage_rt = stage_rt.get();
     }
 }
-
 
 void Qwen35InstanceState::init_expert_cache() {
     offload_sources.clear();
@@ -589,8 +632,7 @@ void Qwen35InstanceState::init_expert_cache() {
                                                         dev_ctx.transfer_view());
 }
 
-
-void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_moe) {
+void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_moe_flag) {
     const auto& rid = topo.rank(config.rank);
     std::vector<std::pair<std::array<int, 6>, comm::MoeBackend*>> cache;
     auto get_or_make = [&](const MoeFfnWeights& mw) -> comm::MoeBackend* {
@@ -606,8 +648,8 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
             if (kv.first == key) { return kv.second; }
         }
         const auto mspec = make_qwen35_moe_topology_spec(
-            model_cfg, mw, rid, comm_bindings, max_tok, offload_moe, &dev_ctx,
-            expert_cache.get(), ep_wire_format);
+            model_cfg, mw, rid, comm_bindings, max_tok, offload_moe_flag, &dev_ctx,
+            expert_cache.get(), ep_wire_format, config.host_offload_busy);
         std::shared_ptr<comm::MoeBackendPlugin> plugin;
         if (!config.moe_backend.empty() && config.moe_backend != "auto") {
             plugin = comm::MoeBackendRegistry::instance().find(config.moe_backend);
@@ -636,6 +678,5 @@ void Qwen35InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_m
         comm_bindings.mtp_moe_backend = get_or_make(weights.mtp.moe);
     }
 }
-
 
 } // namespace ninfer::models::qwen3_5

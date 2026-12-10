@@ -120,54 +120,53 @@ public:
 #endif
     }
 
-    MoeOverflowResult dispatch_and_compute(const MoeDispatchInput& input,
-                                           const ExpertBankDeviceView& /*layer_experts*/,
-                                           Tensor output, MemorySpan workspace,
-                                           const ExecutionView& exec) override {
+    OffloadStageState enqueue_route_and_stage(const MoeDispatchInput& input, MemorySpan workspace,
+                                              const ExecutionView& exec) override {
 #if NINFER_HAS_GPU
         if (!prepared_) {
-            throw std::logic_error("LocalOffloadMoeBackend::dispatch_and_compute before prepare()");
+            throw std::logic_error("LocalOffloadMoeBackend::enqueue_route_and_stage before prepare()");
         }
         const std::uint32_t local_tokens = static_cast<std::uint32_t>(input.hidden.ne[1]);
-        if (local_tokens == 0U) { return MoeOverflowResult{false, 0}; }
+        OffloadStageState stage{};
+        stage.local_tokens = local_tokens;
+        stage.hybrid_cpu   = input.host_experts.has_value();
+        if (local_tokens == 0U) { return stage; }
         if (local_tokens > static_cast<std::uint32_t>(token_range(spec_).second)) {
-            throw std::invalid_argument("LocalOffloadMoeBackend: token count exceeds max_tokens_per_step");
-        }
-        if (!route_ready_event_) {
-            owned_device_ctx_.emplace(exec.device_id());
-            route_ready_event_ = CompletionEvent(*owned_device_ctx_);
+            throw std::invalid_argument(
+                "LocalOffloadMoeBackend: token count exceeds max_tokens_per_step");
         }
 
         WorkspaceArena arena(workspace);
         const auto rtspec = make_routing_spec(spec_);
-        const auto rspec  = make_routed_spec(spec_);
 
         // 1. Compute or adopt top-k routes and optional shared gate coefficients on GPU.
-        ops::ExpertRoutes routes{};
-        Tensor shared_coeff{};
         if (input.routing_weights.has_value()) {
-            routes.ids          = alloc_2d(arena, DType::I32, spec_.top_k, local_tokens);
-            routes.coefficients = alloc_2d(arena, DType::FP32, spec_.top_k, local_tokens);
-            Tensor* sh_ptr      = nullptr;
+            stage.routes.ids          = alloc_2d(arena, DType::I32, spec_.top_k, local_tokens);
+            stage.routes.coefficients = alloc_2d(arena, DType::FP32, spec_.top_k, local_tokens);
+            Tensor* sh_ptr            = nullptr;
             if (spec_.shared.kind == ops::SharedExpertKind::Scaled) {
-                shared_coeff = alloc_1d(arena, DType::FP32, local_tokens);
-                sh_ptr       = &shared_coeff;
+                stage.shared_coeff = alloc_1d(arena, DType::FP32, local_tokens);
+                sh_ptr             = &stage.shared_coeff;
             }
-            ops::route_tokens(input.hidden, rtspec, *input.routing_weights, routes, sh_ptr, arena,
-                              exec, input.exec_options);
+            {
+                auto route_scope = arena.scope();
+                ops::route_tokens(input.hidden, rtspec, *input.routing_weights, stage.routes, sh_ptr,
+                                  arena, exec, input.exec_options);
+            }
         } else {
             if (!input.topk_ids.has_value() || !input.topk_weights.has_value()) {
                 throw std::invalid_argument(
                     "LocalOffloadMoeBackend requires routing_weights or topk_ids/topk_weights");
             }
-            routes.ids          = *input.topk_ids;
-            routes.coefficients = *input.topk_weights;
+            stage.routes.ids          = *input.topk_ids;
+            stage.routes.coefficients = *input.topk_weights;
             if (input.shared_coefficients.has_value()) {
-                shared_coeff = *input.shared_coefficients;
+                stage.shared_coeff = *input.shared_coefficients;
             }
         }
+        stage.workspace_used_bytes = align_up(arena.used_bytes(), 256U);
 
-        const bool hybrid_cpu = input.host_experts.has_value();
+        // Pure stream-capturable async D2H of routing IDs (+ weights & hidden in hybrid CPU mode).
         const std::size_t ids_bytes =
             static_cast<std::size_t>(local_tokens) * spec_.top_k * sizeof(std::int32_t);
         const std::size_t wts_bytes =
@@ -176,14 +175,16 @@ public:
             static_cast<std::size_t>(local_tokens) * spec_.hidden_size * sizeof(std::uint16_t);
 
         copy_bytes_async(MemorySpan{h_route_ids_.data(), ids_bytes, MemoryKind::HostPinned, -1},
-                         ConstMemorySpan{static_cast<const std::byte*>(routes.ids.data), ids_bytes,
-                                         routes.ids.memory_kind, routes.ids.device_id},
+                         ConstMemorySpan{static_cast<const std::byte*>(stage.routes.ids.data),
+                                         ids_bytes, stage.routes.ids.memory_kind,
+                                         stage.routes.ids.device_id},
                          exec);
-        if (hybrid_cpu) {
+        if (stage.hybrid_cpu) {
             copy_bytes_async(
                 MemorySpan{h_route_weights_.data(), wts_bytes, MemoryKind::HostPinned, -1},
-                ConstMemorySpan{static_cast<const std::byte*>(routes.coefficients.data), wts_bytes,
-                                routes.coefficients.memory_kind, routes.coefficients.device_id},
+                ConstMemorySpan{static_cast<const std::byte*>(stage.routes.coefficients.data),
+                                wts_bytes, stage.routes.coefficients.memory_kind,
+                                stage.routes.coefficients.device_id},
                 exec);
             copy_bytes_async(
                 MemorySpan{h_hidden_.data(), x_bytes, MemoryKind::HostPinned, -1},
@@ -191,8 +192,48 @@ public:
                                 input.hidden.memory_kind, input.hidden.device_id},
                 exec);
         }
+        return stage;
+#else
+        (void)input; (void)workspace; (void)exec;
+        throw std::runtime_error("LocalOffloadMoeBackend requires a GPU build");
+#endif
+    }
+
+    MoeOverflowResult execute_routed_after_sync(const MoeDispatchInput& input,
+                                                const OffloadStageState& stage, Tensor output,
+                                                MemorySpan workspace,
+                                                const ExecutionView& exec) override {
+#if NINFER_HAS_GPU
+        if (!prepared_) {
+            throw std::logic_error("LocalOffloadMoeBackend::execute_routed_after_sync before prepare()");
+        }
+        const std::uint32_t local_tokens = stage.local_tokens;
+        if (local_tokens == 0U) { return MoeOverflowResult{false, 0}; }
+        if (!route_ready_event_) {
+            owned_device_ctx_.emplace(exec.device_id());
+            route_ready_event_ = CompletionEvent(*owned_device_ctx_);
+        }
+
+        // Wait for Phase 1 async D2H (runs outside CUDA Graph capture).
         route_ready_event_.record(exec);
         route_ready_event_.synchronize();
+
+        // Notify L4 HostTransferPacer while host expert paging / CPU MoE is active.
+        struct ScopedOffloadBusy {
+            std::atomic<bool>* flag = nullptr;
+            explicit ScopedOffloadBusy(std::atomic<bool>* f) noexcept : flag(f) {
+                if (flag != nullptr) { flag->store(true, std::memory_order_release); }
+            }
+            ~ScopedOffloadBusy() {
+                if (flag != nullptr) { flag->store(false, std::memory_order_release); }
+            }
+        } busy_guard(spec_.host_offload_busy);
+
+        WorkspaceArena arena(workspace.subspan(stage.workspace_used_bytes, workspace.bytes - stage.workspace_used_bytes));
+        const auto rspec             = make_routed_spec(spec_);
+        const auto& routes           = stage.routes;
+        const auto& shared_coeff     = stage.shared_coeff;
+        const bool hybrid_cpu        = stage.hybrid_cpu;
 
         // 2. Deduplicate active experts and partition into GPU-resident vs CPU-miss.
         const std::size_t e_sz = spec_.num_global_experts;
@@ -350,9 +391,22 @@ public:
         }
         return MoeOverflowResult{false, 0};
 #else
-        (void)input; (void)output; (void)workspace; (void)exec;
+        (void)input; (void)stage; (void)output; (void)workspace; (void)exec;
         throw std::runtime_error("LocalOffloadMoeBackend requires a GPU build");
 #endif
+    }
+
+    MoeOverflowResult dispatch_and_compute(const MoeDispatchInput& input,
+                                           const ExpertBankDeviceView& /*layer_experts*/,
+                                           Tensor output, MemorySpan workspace,
+                                           const ExecutionView& exec) override {
+        if (input.graph_capture_mode) {
+            throw std::logic_error(
+                "LocalOffloadMoeBackend::dispatch_and_compute cannot run inside a single monolithic "
+                "CUDA Graph; use segmented enqueue_route_and_stage + execute_routed_after_sync");
+        }
+        const auto stage = enqueue_route_and_stage(input, workspace, exec);
+        return execute_routed_after_sync(input, stage, output, workspace, exec);
     }
 
     void update_eplb(const MoeEplbTable& /*table*/, const ExecutionView& /*exec*/) override {}

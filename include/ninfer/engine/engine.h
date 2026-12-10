@@ -20,7 +20,8 @@ namespace ninfer::engine {
 class EngineCore {
 public:
     EngineCore(EngineConfig config, model::ExecutionBackend& backend,
-               text::GrammarCompiler* grammar_compiler = nullptr, StepObserver* observer = nullptr);
+               text::GrammarCompiler* grammar_compiler = nullptr, StepObserver* observer = nullptr,
+               TaskPool* grammar_pool = nullptr);
     ~EngineCore();
 
     EngineCore(const EngineCore&)            = delete;

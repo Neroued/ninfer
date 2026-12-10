@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/decode_graph_suite.h"
 #include "common/stage_program.h"
 #include "qwen3_5/config.h"
 #include "qwen3_5/context_schema.h"
@@ -15,9 +16,11 @@
 #include "ninfer/ops/linear_attention/types.h"
 #include "ninfer/ops/views.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace ninfer {
@@ -129,7 +132,8 @@ inline comm::MoeTopologySpec make_qwen35_moe_topology_spec(
     const ParallelCommBindings& comm, std::int32_t max_tokens,
     bool host_offload = false, const DeviceContext* dev_ctx = nullptr,
     ExpertCache* expert_cache = nullptr,
-    ops::EpWireFormat wire_fmt = ops::EpWireFormat::Bf16) {
+    ops::EpWireFormat wire_fmt = ops::EpWireFormat::Bf16,
+    std::atomic<bool>* host_offload_busy = nullptr) {
     comm::MoeTopologySpec mspec{};
     mspec.num_global_experts   = cfg.text.num_experts;
     mspec.top_k                = cfg.text.num_experts_per_tok;
@@ -153,6 +157,7 @@ inline comm::MoeTopologySpec make_qwen35_moe_topology_spec(
     mspec.shared_tp_group      = (rid.ep.size > 1U ? comm.etp_group : comm.tp_group);
     mspec.device_context       = dev_ctx;
     mspec.expert_cache         = expert_cache;
+    mspec.host_offload_busy    = host_offload_busy;
 
     mspec.routing.kind            = ops::MoeRoutingKind::TopKSoftmax;
     mspec.routing.experts         = static_cast<std::int32_t>(cfg.text.num_experts);
@@ -185,6 +190,12 @@ struct RaggedTextStepInput {
     // Optional multimodal vision feature injection (scattered after embedding):
     Tensor vision_features; // Empty or Device BF16 [H, V_feat]
     Tensor vision_dst_cols; // Empty or Device I32 [V_feat]
+    // Optional pre-computed embeddings (Device BF16 [H, N]) for RaggedBodyGraph (Embed+Vision Pre-Graph):
+    Tensor external_embed_in;
+    // Optional PP > 1 Graph-boundary I/O buffers (PpStageLink stays outside CUDA Graph capture):
+    Tensor external_hidden_in;
+    Tensor external_hidden_out;
+    bool external_pp_io = false;
     // Optional DFlash target-layer feature capture (Device BF16 [NT * H, N]):
     Tensor dflash_captures;
     std::uint64_t microbatch_id = 0;
@@ -204,6 +215,10 @@ struct BatchedTextStepInput {
     const ops::LinearReplayRecordView* replay_records = nullptr;
     // Optional DFlash target-layer feature capture (Device BF16 [NT * H, W * B]):
     Tensor dflash_captures;
+    // Optional PP > 1 Graph-boundary I/O buffers (PpStageLink stays outside CUDA Graph capture):
+    Tensor external_hidden_in;
+    Tensor external_hidden_out;
+    bool external_pp_io = false;
     // Optional pre-norm final residual output (BF16 [H, W * B], for MTP/DFlash conditioning):
     Tensor residual_out;
     std::uint64_t microbatch_id = 0;
@@ -228,6 +243,13 @@ public:
 
     void forward_batched(const BatchedTextStepInput& in, Tensor& norm_hidden_out,
                          WorkspaceArena& workspace, const ExecutionView& exec) const;
+
+    void forward_batched_offload_segmented(
+        const BatchedTextStepInput& in, Tensor& norm_hidden_out,
+        common::DecodeGraphSuite& graph_suite, const common::DecodeGraphKey& base_key,
+        std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
+                           common::DecodeGraphKeyHash>& offload_stages,
+        WorkspaceArena& workspace, const ExecutionView& exec) const;
 
     void fold_speculative_state(const ops::LinearReplayRecordView& records,
                                 const ops::StateImageBatchView& state, const Tensor& commit_columns,

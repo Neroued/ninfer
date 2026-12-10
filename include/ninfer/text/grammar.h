@@ -66,6 +66,9 @@ struct MaskFillResult {
     std::uint32_t dead_mask = 0;
     // Bit p is 1 if position p actually restricts tokens (0 = all valid tokens allowed, skip mask!).
     std::uint32_t active_mask = 0;
+    // Longest prefix [0..valid_drafts) of proposed drafts that are allowed, accepted, and lead to
+    // non-dead subsequent positions. Safe upper bound for speculative verify extent (prevents GPU trap).
+    std::uint32_t valid_drafts = 0;
 };
 
 // One immutable vocabulary/compiler per model; one transactional matcher per request.

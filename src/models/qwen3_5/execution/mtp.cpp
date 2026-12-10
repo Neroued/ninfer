@@ -2,6 +2,7 @@
 
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/transfer.h"
+#include "ninfer/ops/indexing.h"
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/embedding.h"
@@ -28,17 +29,9 @@ Tensor mtp_dcp_gather_q(comm::CollectiveGroup* dcp_group, const Tensor& q_loc, s
     Tensor q_ag               = ws.alloc_tensor(DType::BF16, {Hq * D, T, dcp});
     group_all_gather(dcp_group, q_loc, q_ag, exec);
     if (T == 1) { return q_ag.view({D, Hq_dcp, 1}); }
-    Tensor q_out = ws.alloc_tensor(DType::BF16, {D, Hq_dcp, T});
-    const std::size_t cw = static_cast<std::size_t>(Hq) * static_cast<std::size_t>(D) * 2U;
-    const std::size_t fw = static_cast<std::size_t>(Hq_dcp) * static_cast<std::size_t>(D) * 2U;
-    const std::size_t rb = cw * static_cast<std::size_t>(T);
-    for (std::int32_t r = 0; r < dcp; ++r) {
-        copy_rows_async(q_out.memory_span().subspan(static_cast<std::size_t>(r) * cw,
-                                                    q_out.bytes() - static_cast<std::size_t>(r) * cw),
-                        fw, q_ag.const_memory_span().subspan(static_cast<std::size_t>(r) * rb, rb),
-                        cw, cw, static_cast<std::size_t>(T), exec);
-    }
-    return q_out;
+    Tensor q_out_flat = ws.alloc_tensor(DType::BF16, {Hq_dcp * D, T});
+    ops::concat_outer_to_inner(q_ag, q_out_flat, exec);
+    return q_out_flat.view({D, Hq_dcp, T});
 }
 
 void mtp_dcp_extract(const Tensor& g_outs_dcp, const Tensor& g_lses_dcp, Tensor& g_outs_loc,
@@ -46,24 +39,13 @@ void mtp_dcp_extract(const Tensor& g_outs_dcp, const Tensor& g_lses_dcp, Tensor&
                      std::uint32_t dcp_rank, std::uint32_t dcp_size, std::uint32_t kv_cp,
                      const ExecutionView& exec) {
     const std::int32_t Hq_dcp = Hq * static_cast<std::int32_t>(dcp_size);
-    const std::size_t low     = static_cast<std::size_t>(Hq) * static_cast<std::size_t>(D) * 2U;
-    const std::size_t fow     = static_cast<std::size_t>(Hq_dcp) * static_cast<std::size_t>(D) * 2U;
-    const std::size_t llw     = static_cast<std::size_t>(Hq) * 4U;
-    const std::size_t flw     = static_cast<std::size_t>(Hq_dcp) * 4U;
-    for (std::uint32_t c = 0; c < kv_cp; ++c) {
-        const std::size_t so =
-            static_cast<std::size_t>(c) * fow * T + static_cast<std::size_t>(dcp_rank) * low;
-        const std::size_t doff = static_cast<std::size_t>(c) * low * T;
-        copy_rows_async(g_outs_loc.memory_span().subspan(doff, low * T), low,
-                        g_outs_dcp.const_memory_span().subspan(so, g_outs_dcp.bytes() - so), fow,
-                        low, static_cast<std::size_t>(T), exec);
-        const std::size_t sl =
-            static_cast<std::size_t>(c) * flw * T + static_cast<std::size_t>(dcp_rank) * llw;
-        const std::size_t dloff = static_cast<std::size_t>(c) * llw * T;
-        copy_rows_async(g_lses_loc.memory_span().subspan(dloff, llw * T), llw,
-                        g_lses_dcp.const_memory_span().subspan(sl, g_lses_dcp.bytes() - sl), flw,
-                        llw, static_cast<std::size_t>(T), exec);
-    }
+    const std::int32_t cp_i   = static_cast<std::int32_t>(kv_cp);
+    const Tensor outs_src     = g_outs_dcp.view({Hq_dcp * D, T, cp_i});
+    Tensor outs_dst           = g_outs_loc.view({Hq * D, T, cp_i});
+    ops::extract_inner_slice(outs_src, static_cast<std::int32_t>(dcp_rank) * Hq * D, outs_dst, exec);
+    const Tensor lses_src     = g_lses_dcp.view({Hq_dcp, T, cp_i});
+    Tensor lses_dst           = g_lses_loc.view({Hq, T, cp_i});
+    ops::extract_inner_slice(lses_src, static_cast<std::int32_t>(dcp_rank) * Hq, lses_dst, exec);
 }
 
 } // namespace
@@ -84,6 +66,7 @@ Qwen35MtpExecutor::Qwen35MtpExecutor(const Qwen35Config& cfg, const Qwen35Contex
     ep_size_        = rid.ep.size;
     etp_size_       = rid.etp.size;
     adp_size_       = rid.adp.size;
+    adp_rank_       = rid.adp.rank;
     sp_size_        = rid.sp.size;
 
     const std::uint32_t rep_stage = std::max(1U, tp_size_ * rid.pcp.size);
@@ -137,12 +120,20 @@ std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
                             max_tokens));
     if (!tc.is_moe) {
         const std::int32_t local_I = static_cast<std::int32_t>(tc.intermediate_size / tp_size_);
-        (void)s.alloc_tensor(DType::BF16, {local_I, max_tokens});
+        const std::int32_t ffn_t =
+            max_tokens * static_cast<std::int32_t>(std::max<std::uint32_t>(1U, adp_size_));
+        if (adp_size_ > 1U) {
+            (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
+            (void)s.alloc_tensor(DType::BF16, {H, ffn_t});
+            (void)s.alloc_tensor(DType::BF16, {H, ffn_t});
+            (void)s.alloc_tensor(DType::BF16, {H, ffn_t});
+        }
+        (void)s.alloc_tensor(DType::BF16, {local_I, ffn_t});
         aux = std::max(aux, ops::linear_swiglu_workspace_capacity_bytes(
                                 w_.mtp.dense.gate_up.weight.qtype,
                                 w_.mtp.dense.gate_up.weight.layout, w_.mtp.dense.gate_up.weight.n,
                                 w_.mtp.dense.gate_up.weight.k, w_.mtp.dense.gate_up.policy, 1,
-                                max_tokens));
+                                ffn_t));
     }
     if (w_.proposal.loaded) {
         const ops::CandidateSpec cspec{ops::CandidateKind::Top1, 1, 0,
@@ -180,7 +171,46 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
 
     auto scope = ws.scope();
 
-    // ZeroSource under coupled DP2: participate in VTP embedding + EP MoE collectives only!
+    auto run_adp_dense_ffn = [&](Tensor* res_inout, std::int32_t n_tok, bool is_zsrc) {
+        auto afsc               = ws.scope();
+        const std::int32_t pad  = std::max(1, T_slot);
+        const std::int32_t adp  = static_cast<std::int32_t>(adp_size_);
+        const std::int32_t tall = pad * adp;
+        Tensor res_slot         = ws.alloc_tensor(DType::BF16, {H, pad});
+        if (!is_zsrc && res_inout != nullptr && n_tok > 0) {
+            const std::size_t copy_b = static_cast<std::size_t>(H) * n_tok * 2U;
+            copy_bytes_async(res_slot.memory_span().subspan(0, copy_b),
+                             res_inout->const_memory_span().subspan(0, copy_b), exec);
+            if (n_tok < pad) {
+                const std::size_t tail_b = static_cast<std::size_t>(H) * (pad - n_tok) * 2U;
+                zero_device_bytes_kernel_async(res_slot.memory_span().subspan(copy_b, tail_b), exec);
+            }
+        } else {
+            zero_device_bytes_kernel_async(res_slot.memory_span(), exec);
+        }
+        Tensor res_all = ws.alloc_tensor(DType::BF16, {H, tall});
+        group_all_gather(comm_.adp_group, res_slot, res_all, exec);
+
+        Tensor h_all = ws.alloc_tensor(DType::BF16, {H, tall});
+        ops::rmsnorm(res_all, m.post_attention_norm, h_all, exec,
+                     ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+        const std::int32_t local_I = static_cast<std::int32_t>(tc.intermediate_size / tp_size_);
+        Tensor mid_all             = ws.alloc_tensor(DType::BF16, {local_I, tall});
+        ops::linear_swiglu(h_all, m.dense.gate_up.weight, mid_all, m.dense.gate_up.policy, ws, exec);
+        Tensor proj_all = ws.alloc_tensor(DType::BF16, {H, tall});
+        ops::linear(mid_all, m.dense.down.weight, proj_all, m.dense.down.policy, ws, exec);
+        if (comm_.tp_group != nullptr) { group_all_reduce_sum(comm_.tp_group, proj_all, exec); }
+        if (!is_zsrc && res_inout != nullptr && n_tok > 0) {
+            const std::size_t my_off =
+                static_cast<std::size_t>(adp_rank_) * static_cast<std::size_t>(pad) * H * 2U;
+            Tensor proj_mine(
+                proj_all.memory_span().subspan(my_off, static_cast<std::size_t>(H) * n_tok * 2U),
+                DType::BF16, {H, n_tok});
+            ops::residual_add(proj_mine, *res_inout, exec);
+        }
+    };
+
+    // ZeroSource under coupled DP2 / ADP: participate in VTP embedding + ADP Dense FFN / EP MoE!
     if (zero_source) {
         const std::int32_t pad = std::max(1, T_slot);
         if (vtp_size_ > 1U && (vtp_replicas_ > 1U || adp_size_ > 1U) && comm_.vtp_group != nullptr) {
@@ -190,7 +220,9 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
             vtp_embed_tokens(z_ids, w_.mtp_token_embedding, w_.vocab_shard_begin, z_emb, vtp_size_,
                              true, comm_.vtp_group, ws, exec);
         }
-        if (tc.is_moe && ep_size_ > 1U) {
+        if (!tc.is_moe && adp_size_ > 1U && comm_.adp_group != nullptr) {
+            run_adp_dense_ffn(nullptr, 0, true);
+        } else if (tc.is_moe && ep_size_ > 1U) {
             Tensor z_h   = ws.alloc_tensor(DType::BF16, {H, pad});
             Tensor z_out = ws.alloc_tensor(DType::BF16, {H, pad});
             zero_device_bytes_kernel_async(z_h.memory_span(), exec);
@@ -381,7 +413,9 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
     }
 
     // Layer 0 FFN (Dense or MoE)
-    {
+    if (!tc.is_moe && adp_size_ > 1U && comm_.adp_group != nullptr) {
+        run_adp_dense_ffn(&residual, T, false);
+    } else {
         auto fsc = ws.scope();
         Tensor h = ws.alloc_tensor(DType::BF16, {H, T});
         ops::rmsnorm(residual, m.post_attention_norm, h, exec,

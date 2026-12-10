@@ -205,6 +205,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_adp_batched_step(const GpuStepContex
         out.df_full_ptr = &out.df_full_kv;
     }
 
+    out.spec_capture_targets = cmd.spec_capture_targets;
     out.ltok_t = Tensor(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
     out.tcnt_t = (out.spath != common::SamplingPathKind::FastGreedy)
                      ? Tensor(st.token_counts_dev.span(), DType::I32,
@@ -750,6 +751,39 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
         }
     };
 
+    if (!capture_verify_head_only && !b.spec_capture_targets.empty() && replay_ptr != nullptr) {
+        const std::int32_t lane_beg = b.adp_plan.adp_rank * Bs;
+        const std::int32_t lane_end = lane_beg + Bs;
+        for (const auto& sc : b.spec_capture_targets) {
+            if (sc.work_index >= b.adp_plan.work_to_slot.size()) { continue; }
+            const std::int32_t gslot = b.adp_plan.work_to_slot[sc.work_index];
+            if (gslot < lane_beg || gslot >= lane_end) { continue; }
+            const std::int32_t lrow = gslot - lane_beg;
+            const ops::LinearReplayFoldRow frow{
+                .source_offset      = static_cast<std::int64_t>(sc.src_state_offset),
+                .destination_offset = static_cast<std::int64_t>(sc.dst_state_offset),
+                .commit_columns     = static_cast<std::int32_t>(sc.cap_cols),
+            };
+            st.text_exec->fold_speculative_state_rows(
+                *replay_ptr, b.state_view_loc.arena_base,
+                std::span<const ops::LinearReplayFoldRow>(&frow, 1), exec, lrow);
+            if (st.mtp_exec != nullptr && st.weights.owns_lm_head &&
+                st.ctx_layout.continuation_field_idx != UINT32_MAX && sc.cap_cols >= 1U &&
+                sc.cap_cols <= static_cast<std::uint32_t>(W) && raw_loc.data != nullptr) {
+                const auto cfield = st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx);
+                const std::size_t col_b = static_cast<std::size_t>(H) * 2U;
+                const std::size_t src_off =
+                    (static_cast<std::size_t>(lrow) * static_cast<std::size_t>(W) +
+                     static_cast<std::size_t>(sc.cap_cols - 1U)) *
+                    col_b;
+                copy_bytes_async(
+                    b.state_view_loc.arena_base.subspan(sc.dst_state_offset + cfield.offset_bytes,
+                                                        col_b),
+                    raw_loc.const_memory_span().subspan(src_off, col_b), exec);
+            }
+        }
+    }
+
     if (rid.pp.size == 1U) {
         const common::DecodeGraphKey dec_key{
             static_cast<std::uint32_t>(Bs),
@@ -768,6 +802,45 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
             run_verify_head();
             run_fold_commit_align();
         }
+    if (!capture_verify_head_only && !b.spec_capture_targets.empty() && st.dflash_exec != nullptr &&
+        st.weights.owns_lm_head && st.ctx_layout.dflash_swa_k_field_idx != UINT32_MAX &&
+        st.ctx_layout.dflash_swa_v_field_idx != UINT32_MAX) {
+        const auto kf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_k_field_idx);
+        const auto vf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_v_field_idx);
+        const std::size_t k_bytes = static_cast<std::size_t>(kf.layers) * kf.layer_stride_bytes;
+        const std::size_t v_bytes = static_cast<std::size_t>(vf.layers) * vf.layer_stride_bytes;
+        const std::int32_t lane_beg = b.adp_plan.adp_rank * Bs;
+        const std::int32_t lane_end = lane_beg + Bs;
+        for (const auto& sc : b.spec_capture_targets) {
+            if (sc.work_index >= b.adp_plan.work_to_slot.size()) { continue; }
+            const std::int32_t gslot = b.adp_plan.work_to_slot[sc.work_index];
+            if (gslot < lane_beg || gslot >= lane_end) { continue; }
+            if (sc.live_state_offset == context::kInvalidByteOffset ||
+                sc.dst_state_offset == context::kInvalidByteOffset ||
+                sc.live_state_offset == sc.dst_state_offset) {
+                continue;
+            }
+            if (vf.offset_bytes >= kf.offset_bytes) {
+                const std::size_t span_bytes = (vf.offset_bytes - kf.offset_bytes) + v_bytes;
+                copy_bytes_async(
+                    b.state_view_loc.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes,
+                                                        span_bytes),
+                    b.state_view_loc.arena_base.subspan(sc.live_state_offset + kf.offset_bytes,
+                                                        span_bytes),
+                    exec);
+            } else {
+                copy_bytes_async(
+                    b.state_view_loc.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes, k_bytes),
+                    b.state_view_loc.arena_base.subspan(sc.live_state_offset + kf.offset_bytes, k_bytes),
+                    exec);
+                copy_bytes_async(
+                    b.state_view_loc.arena_base.subspan(sc.dst_state_offset + vf.offset_bytes, v_bytes),
+                    b.state_view_loc.arena_base.subspan(sc.live_state_offset + vf.offset_bytes, v_bytes),
+                    exec);
+            }
+        }
+    }
+
         return;
     }
 
@@ -803,6 +876,45 @@ void Qwen35StepExecutor::run_adp_spec_decision(const BatchedStepBinding& b, Work
     } else {
         run_fold_commit_align();
     }
+    if (!capture_verify_head_only && !b.spec_capture_targets.empty() && st.dflash_exec != nullptr &&
+        st.weights.owns_lm_head && st.ctx_layout.dflash_swa_k_field_idx != UINT32_MAX &&
+        st.ctx_layout.dflash_swa_v_field_idx != UINT32_MAX) {
+        const auto kf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_k_field_idx);
+        const auto vf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_v_field_idx);
+        const std::size_t k_bytes = static_cast<std::size_t>(kf.layers) * kf.layer_stride_bytes;
+        const std::size_t v_bytes = static_cast<std::size_t>(vf.layers) * vf.layer_stride_bytes;
+        const std::int32_t lane_beg = b.adp_plan.adp_rank * Bs;
+        const std::int32_t lane_end = lane_beg + Bs;
+        for (const auto& sc : b.spec_capture_targets) {
+            if (sc.work_index >= b.adp_plan.work_to_slot.size()) { continue; }
+            const std::int32_t gslot = b.adp_plan.work_to_slot[sc.work_index];
+            if (gslot < lane_beg || gslot >= lane_end) { continue; }
+            if (sc.live_state_offset == context::kInvalidByteOffset ||
+                sc.dst_state_offset == context::kInvalidByteOffset ||
+                sc.live_state_offset == sc.dst_state_offset) {
+                continue;
+            }
+            if (vf.offset_bytes >= kf.offset_bytes) {
+                const std::size_t span_bytes = (vf.offset_bytes - kf.offset_bytes) + v_bytes;
+                copy_bytes_async(
+                    b.state_view_loc.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes,
+                                                        span_bytes),
+                    b.state_view_loc.arena_base.subspan(sc.live_state_offset + kf.offset_bytes,
+                                                        span_bytes),
+                    exec);
+            } else {
+                copy_bytes_async(
+                    b.state_view_loc.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes, k_bytes),
+                    b.state_view_loc.arena_base.subspan(sc.live_state_offset + kf.offset_bytes, k_bytes),
+                    exec);
+                copy_bytes_async(
+                    b.state_view_loc.arena_base.subspan(sc.dst_state_offset + vf.offset_bytes, v_bytes),
+                    b.state_view_loc.arena_base.subspan(sc.live_state_offset + vf.offset_bytes, v_bytes),
+                    exec);
+            }
+        }
+    }
+
 }
 
 StepSubmitStatus Qwen35StepExecutor::execute_adp_batched_step(const GpuStepContext& ctx,

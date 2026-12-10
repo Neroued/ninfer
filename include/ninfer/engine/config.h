@@ -54,6 +54,34 @@ struct SchedulerPolicy {
     bool allow_coupled_hybrid_steps             = true;
 };
 
+struct SemanticCacheBoundary {
+    std::uint32_t token_offset = 0;
+    bool is_system_or_tools_end = false;
+};
+
+struct HybridCachePolicyConfig {
+    // 0 = auto-derived from physical state_slab_bytes / kv_block_bytes * 0.5 clamped [16, 64].
+    std::uint32_t sparse_stride_blocks    = 0;
+    // Adaptive rolling Turn-Tail anchor during Decode/Spec (0 = disabled).
+    // Captures latest complete block every N blocks when cached state stays below budget ratio,
+    // replacing previous temporary rolling slot (<=1 extra slot/active sequence).
+    std::uint32_t rolling_tail_blocks     = 4;
+    double rolling_state_budget_ratio     = 0.35;
+    // Dual-watermark async Host write-back demotion (active only when host_arena_bytes > 0).
+    double demote_high_watermark          = 0.78;
+    double demote_low_watermark           = 0.65;
+    double demote_urgent_drop_watermark   = 0.90;
+    std::uint32_t max_inflight_demotions  = 2;
+    std::size_t demote_batch_max_bytes    = std::size_t{160} << 20;
+    std::size_t demote_kv_batch_blocks    = 32;
+    // Cost-aware async Host promote gating (online EWMA H2D speed).
+    std::uint32_t min_host_promote_tokens = 256;
+    double max_promoting_arena_ratio      = 0.25;
+    double promote_benefit_margin         = 0.70;
+    double initial_h2d_bytes_per_ms       = 25.0 * 1024.0 * 1024.0;
+    double initial_prefill_tokens_per_ms  = 4.0;
+};
+
 struct EngineConfig {
     model::ExecutionTopology topology{};
     std::uint32_t domain_id = 0;
@@ -64,7 +92,9 @@ struct EngineConfig {
     std::uint64_t stall_timeout_ns           = 30'000'000'000ULL;
     bool enable_prefix_cache                 = true;
     bool enable_decode_overlap               = true;
-    std::uint32_t checkpoint_interval_blocks = 1;
+    // 0 = smart HybridCachePolicyConfig (recommended); >0 overrides sparse stride explicitly.
+    std::uint32_t checkpoint_interval_blocks = 0;
+    HybridCachePolicyConfig cache_policy{};
 };
 
 struct RequestSpec {
@@ -72,6 +102,8 @@ struct RequestSpec {
     std::uint64_t namespace_id  = 0;
     std::vector<TokenId> prompt_tokens{};
     std::vector<context::MultimodalTag> mm_tags{};
+    std::vector<SemanticCacheBoundary> semantic_boundaries{};
+    std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::vector<model::MultimodalSliceRef> multimodal_slices{};
     model::MRopeDelta mrope{};
     std::uint32_t max_output_tokens = 128;
@@ -95,6 +127,7 @@ struct RequestSpec {
 
 enum class RequestPhase : std::uint8_t {
     Queued,
+    Promoting,
     PreemptedRecovery,
     Prefilling,
     Decoding,
@@ -113,21 +146,23 @@ enum class FinishReason : std::uint8_t {
 };
 
 struct RequestDeltaEvent {
-    model::RequestId request_id = 0;
+    model::RequestId request_id        = 0;
     SmallVector<TokenId, 8> new_tokens{};
     std::vector<model::TokenLogprob> token_logprobs{};
-    bool finished              = false;
-    FinishReason finish_reason = FinishReason::None;
+    std::uint32_t cached_prompt_tokens = 0;
+    bool finished                      = false;
+    FinishReason finish_reason         = FinishReason::None;
     std::string error{};
 };
 
 struct RequestStatusView {
-    model::RequestId request_id    = 0;
-    std::uint32_t replica_id       = 0;
-    RequestPhase phase             = RequestPhase::Queued;
-    FinishReason finish_reason     = FinishReason::None;
-    std::uint32_t prompt_tokens    = 0;
-    std::uint32_t computed_tokens  = 0;
+    model::RequestId request_id        = 0;
+    std::uint32_t replica_id           = 0;
+    RequestPhase phase                 = RequestPhase::Queued;
+    FinishReason finish_reason         = FinishReason::None;
+    std::uint32_t prompt_tokens        = 0;
+    std::uint32_t cached_prompt_tokens = 0;
+    std::uint32_t computed_tokens      = 0;
     std::uint32_t generated_tokens = 0;
     std::uint32_t preemption_count = 0;
     bool high_priority_recovery    = false;
@@ -159,8 +194,18 @@ struct EngineStats {
     std::uint64_t committed_decode_tokens     = 0;
     std::uint64_t reused_prompt_tokens        = 0;
     std::uint64_t decode_rounds               = 0;
-    std::uint64_t weight_epoch                = 0;
-    bool healthy                              = true;
+    std::uint64_t weight_epoch                  = 0;
+    std::uint64_t checkpoints_published         = 0;
+    std::uint64_t overlap_checkpoints_captured  = 0;
+    std::uint64_t spec_checkpoints_captured     = 0;
+    std::uint64_t rolling_tail_captures         = 0;
+    std::uint64_t host_demotions_started        = 0;
+    std::uint64_t host_demotions_completed      = 0;
+    std::uint64_t host_promotions_started       = 0;
+    std::uint64_t host_promotions_completed     = 0;
+    std::uint64_t host_promotions_coalesced     = 0;
+    std::uint64_t host_promotions_skipped_cost  = 0;
+    bool healthy                                = true;
 };
 
 class StepObserver {

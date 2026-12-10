@@ -1,0 +1,483 @@
+#include "store_internal.h"
+
+namespace ninfer::context {
+
+std::vector<DemoteCandidate>
+ContextStore::Impl::pick_demote_candidates_impl(std::size_t max_bytes,
+                                                std::size_t max_kv_batch_blocks,
+                                                bool allow_cold_sparse_state) const {
+    std::vector<DemoteCandidate> out;
+    if (effective_host_bytes == 0 || max_bytes == 0) return out;
+
+    std::size_t accum = 0;
+
+    // 1. Prioritize high-value un-backed Device State checkpoints (SharedAnchor -> Warm -> Cold).
+    //    Single 60-148 MiB async D2H buys massive future HBM headroom at tiny PCIe cost.
+    const std::array<LruKind, 3> state_lists = {
+        LruKind::DevStateAnchor,
+        LruKind::DevStateWarm,
+        LruKind::DevStateCold,
+    };
+    for (const LruKind kind : state_lists) {
+        if (accum >= max_bytes) break;
+        const std::size_t slot = lru_slot_of(kind);
+        NodeId cur             = lrus[static_cast<std::size_t>(kind)].head();
+        std::size_t scanned    = 0;
+        while (cur != kInvalidId && accum < max_bytes && scanned < 16U) {
+            ++scanned;
+            const PrefixNode& n = nodes.at(cur);
+            if (n.device_checkpoint.valid() && !n.host_checkpoint.valid() &&
+                !n.migrating_state_to_host && !n.migrating_state_to_dev) {
+                const bool skip_sparse = !allow_cold_sparse_state &&
+                                         n.ckpt_tier == CheckpointTier::SparseStride &&
+                                         n.ckpt_hit_count == 0;
+                if (!skip_sparse) {
+                    const std::size_t b = n.device_checkpoint.bytes;
+                    if (out.empty() || accum + b <= max_bytes) {
+                        out.push_back(DemoteCandidate{
+                            .node_id = cur,
+                            .target  = MigrationTarget::StateCheckpoint,
+                            .tier    = n.ckpt_tier,
+                            .bytes   = b,
+                        });
+                        accum += b;
+                        if (out.size() >= 2U) break; // Keep each demote wave bounded
+                    }
+                }
+            }
+            cur = n.lru[slot].next;
+        }
+        if (!out.empty()) return out;
+    }
+
+    // 2. Otherwise batch consecutive un-backed live DeviceKv blocks along the coldest leaf's
+    //    ancestor chain (strictly skipping DeadTailKvDev so zombie KV is never copied to Host!).
+    if (max_kv_batch_blocks == 0) return out;
+    const std::size_t kv_slot = lru_slot_of(LruKind::DeviceKv);
+    NodeId leaf               = lrus[static_cast<std::size_t>(LruKind::DeviceKv)].head();
+    std::size_t leaves_checked = 0;
+    while (leaf != kInvalidId && out.empty() && leaves_checked < 8U) {
+        ++leaves_checked;
+        NodeId cur = leaf;
+        while (cur != kInvalidId && out.size() < max_kv_batch_blocks && accum < max_bytes) {
+            const auto it = nodes.find(cur);
+            if (it == nodes.end()) break;
+            const PrefixNode& n = it->second;
+            if (!n.migrating_kv_to_host && !n.migrating_kv_to_device && n.has_any_device_block()) {
+                std::size_t block_bytes = 0;
+                for (std::uint32_t t = 0; t < n.device_blocks.size(); ++t) {
+                    if (n.device_blocks[t].valid() && !n.host_blocks[t].valid()) {
+                        block_bytes += n.device_blocks[t].bytes;
+                    }
+                }
+                if (block_bytes > 0) {
+                    if (!out.empty() && accum + block_bytes > max_bytes) break;
+                    out.push_back(DemoteCandidate{
+                        .node_id = cur,
+                        .target  = MigrationTarget::PagedBlock,
+                        .tier    = n.ckpt_tier,
+                        .bytes   = block_bytes,
+                    });
+                    accum += block_bytes;
+                }
+            }
+            cur = n.parent_id;
+        }
+        leaf = nodes.at(leaf).lru[kv_slot].next;
+    }
+    return out;
+}
+
+std::vector<DemoteCandidate>
+ContextStore::pick_demote_candidates(std::size_t max_bytes, std::size_t max_kv_batch_blocks,
+                                     bool allow_cold_sparse_state) const {
+    return impl_->pick_demote_candidates_impl(max_bytes, max_kv_batch_blocks,
+                                              allow_cold_sparse_state);
+}
+
+ReaderLeaseId ContextStore::acquire_remote_reader(PeerId peer, StorageTier tier,
+                                                  std::span<const NodeId> node_ids) {
+    for (NodeId nid : node_ids) {
+        if (!impl_->nodes.contains(nid)) {
+            throw std::invalid_argument("ContextStore::acquire_remote_reader unknown node_id");
+        }
+    }
+    const ReaderLeaseId lid = impl_->next_lease_id++;
+    const std::size_t ti    = tier_idx(tier);
+    RemoteLease lease;
+    lease.id   = lid;
+    lease.peer = peer;
+    lease.tier = tier;
+    lease.node_ids.assign(node_ids.begin(), node_ids.end());
+    for (NodeId nid : lease.node_ids) {
+        auto& n = impl_->nodes.at(nid);
+        ++n.remote_readers[ti];
+        impl_->refresh_node(nid);
+    }
+    impl_->leases.emplace(lid, std::move(lease));
+    return lid;
+}
+
+void ContextStore::release_remote_reader(ReaderLeaseId lease_id, RetirementFence fence) {
+    const auto lit = impl_->leases.find(lease_id);
+    if (lit == impl_->leases.end()) return;
+    const RemoteLease lease = std::move(lit->second);
+    impl_->leases.erase(lit);
+    const std::uint32_t ti = static_cast<std::uint32_t>(tier_idx(lease.tier));
+    const DeferredRefKind kind =
+        lease.quarantined ? DeferredRefKind::QuarantinedReader : DeferredRefKind::RemoteReader;
+    for (NodeId nid : lease.node_ids) {
+        if (impl_->nodes.contains(nid)) { impl_->retire_node_ref(nid, kind, ti, fence); }
+    }
+}
+
+std::size_t ContextStore::quarantine_peer(PeerId peer) {
+    std::size_t affected = 0;
+    for (auto& [lid, lease] : impl_->leases) {
+        (void)lid;
+        if (lease.peer != peer || lease.quarantined) continue;
+        lease.quarantined    = true;
+        const std::size_t ti = tier_idx(lease.tier);
+        for (NodeId nid : lease.node_ids) {
+            auto nit = impl_->nodes.find(nid);
+            if (nit == impl_->nodes.end()) continue;
+            if (nit->second.remote_readers[ti] > 0) --nit->second.remote_readers[ti];
+            ++nit->second.quarantined_readers[ti];
+            impl_->refresh_node(nid);
+            ++affected;
+        }
+    }
+    return affected;
+}
+
+std::size_t ContextStore::release_quarantined_peer(PeerId peer, RetirementFence fence) {
+    std::vector<ReaderLeaseId> to_erase;
+    std::size_t released = 0;
+    for (const auto& [lid, lease] : impl_->leases) {
+        if (lease.peer == peer && lease.quarantined) to_erase.push_back(lid);
+    }
+    for (ReaderLeaseId lid : to_erase) {
+        const auto lit          = impl_->leases.find(lid);
+        const RemoteLease lease = std::move(lit->second);
+        impl_->leases.erase(lit);
+        const std::uint32_t ti = static_cast<std::uint32_t>(tier_idx(lease.tier));
+        for (NodeId nid : lease.node_ids) {
+            if (impl_->nodes.contains(nid)) {
+                impl_->retire_node_ref(nid, DeferredRefKind::QuarantinedReader, ti, fence);
+                ++released;
+            }
+        }
+    }
+    return released;
+}
+
+std::size_t ContextStore::advance_completed_epochs(CompletedEpochs completed) {
+    impl_->completed_epochs.compute_epoch =
+        std::max(impl_->completed_epochs.compute_epoch, completed.compute_epoch);
+    impl_->completed_epochs.pipeline_epoch =
+        std::max(impl_->completed_epochs.pipeline_epoch, completed.pipeline_epoch);
+    impl_->completed_epochs.transfer_epoch =
+        std::max(impl_->completed_epochs.transfer_epoch, completed.transfer_epoch);
+
+    std::vector<SlotRef> ready_slots;
+    std::vector<TableRow> ready_rows;
+    std::vector<RetiringNodeRef> ready_refs;
+    const std::size_t n =
+        impl_->retirement.drain_ready(impl_->completed_epochs, ready_slots, ready_rows, ready_refs);
+    for (const SlotRef s : ready_slots) impl_->free_slot_immediately(s);
+    for (const TableRow r : ready_rows) impl_->free_table_rows.push_back(r);
+    for (const auto& rr : ready_refs) {
+        impl_->apply_node_ref_release(rr.node_id, rr.kind, rr.index);
+    }
+    return n;
+}
+
+std::optional<MigrationPlan> ContextStore::begin_demote_to_host(NodeId node_id,
+                                                                MigrationTarget target) {
+    if (impl_->effective_host_bytes == 0) return std::nullopt;
+    auto nit = impl_->nodes.find(node_id);
+    if (nit == impl_->nodes.end()) return std::nullopt;
+    PrefixNode& n          = nit->second;
+    const std::uint32_t tc = impl_->schema.track_count();
+
+    MigrationPlan plan;
+    ActiveMigration mig;
+    mig.node_id = node_id;
+    mig.kind    = target;
+    mig.to_host = true;
+
+    if (target == MigrationTarget::PagedBlock) {
+        if (n.migrating_kv_to_host || n.migrating_kv_to_device || !n.has_any_device_block()) {
+            return std::nullopt;
+        }
+        mig.staged_blocks.resize(tc);
+        for (std::uint32_t t = 0; t < tc; ++t) {
+            if (!n.device_blocks[t].valid() || n.host_blocks[t].valid()) continue;
+            auto hs = impl_->alloc_track_slot_raw(StorageTier::Host, t);
+            if (!hs.has_value()) {
+                for (std::uint32_t k = 0; k < t; ++k) {
+                    impl_->free_slot_immediately(mig.staged_blocks[k]);
+                }
+                return std::nullopt;
+            }
+            mig.staged_blocks[t] = *hs;
+            plan.copies.push_back(TransferCopy{
+                StorageTier::Device,
+                StorageTier::Host,
+                t,
+                n.device_blocks[t].byte_offset,
+                hs->byte_offset,
+                hs->bytes,
+            });
+        }
+        if (plan.copies.empty()) return std::nullopt;
+        n.migrating_kv_to_host = true;
+    } else {
+        if (!impl_->schema.has_durable_state || n.migrating_state_to_host ||
+            n.migrating_state_to_dev || !n.device_checkpoint.valid() ||
+            n.host_checkpoint.valid()) {
+            return std::nullopt;
+        }
+        auto hs = impl_->alloc_state_slot_raw(StorageTier::Host);
+        if (!hs.has_value()) return std::nullopt;
+        mig.staged_state = *hs;
+        plan.copies.push_back(TransferCopy{
+            StorageTier::Device,
+            StorageTier::Host,
+            kStateTrackId,
+            n.device_checkpoint.byte_offset,
+            hs->byte_offset,
+            hs->bytes,
+        });
+        n.migrating_state_to_host = true;
+    }
+
+    mig.id  = impl_->next_migration_id++;
+    plan.id = mig.id;
+    impl_->migrations.emplace(mig.id, std::move(mig));
+    impl_->refresh_node(node_id);
+    return plan;
+}
+
+void ContextStore::complete_demote_to_host(MigrationId id, RetirementFence transfer_fence,
+                                           bool drop_device) {
+    const auto mit = impl_->migrations.find(id);
+    if (mit == impl_->migrations.end() || !mit->second.to_host) {
+        throw std::invalid_argument("ContextStore::complete_demote_to_host invalid migration id");
+    }
+    ActiveMigration mig = std::move(mit->second);
+    impl_->migrations.erase(mit);
+
+    auto nit = impl_->nodes.find(mig.node_id);
+    if (nit == impl_->nodes.end()) return;
+    PrefixNode& n = nit->second;
+
+    if (mig.kind == MigrationTarget::PagedBlock) {
+        n.migrating_kv_to_host = false;
+        for (std::uint32_t t = 0; t < mig.staged_blocks.size(); ++t) {
+            if (!mig.staged_blocks[t].valid()) continue;
+            if (n.host_blocks[t].valid()) {
+                impl_->retire_slot(mig.staged_blocks[t], transfer_fence);
+            } else {
+                n.host_blocks[t] = mig.staged_blocks[t];
+                impl_->register_slot_owner(
+                    mig.staged_blocks[t],
+                    SlotOwner{SlotOwner::Kind::NodeBlock, mig.node_id, n.depth});
+            }
+            if (drop_device && n.device_blocks[t].valid() && n.track_active_refs[t] == 0 &&
+                n.remote_readers[0] == 0 && n.quarantined_readers[0] == 0 &&
+                !n.migrating_kv_to_device) {
+                impl_->retire_slot(n.device_blocks[t], transfer_fence);
+                n.device_blocks[t] = SlotRef{};
+            }
+        }
+        // Strictly decoupled: NEVER touches n.device_checkpoint!
+        impl_->record_delta(PrefixDeltaKind::DemoteToHost, StorageTier::Host, n.key);
+    } else {
+        n.migrating_state_to_host = false;
+        if (mig.staged_state.valid()) {
+            if (n.host_checkpoint.valid()) {
+                impl_->retire_slot(mig.staged_state, transfer_fence);
+            } else {
+                n.host_checkpoint = mig.staged_state;
+            }
+        }
+        if (drop_device && n.device_checkpoint.valid() && n.state_active_refs == 0 &&
+            n.remote_readers[0] == 0 && n.quarantined_readers[0] == 0 &&
+            !n.migrating_state_to_dev) {
+            impl_->retire_slot(n.device_checkpoint, transfer_fence);
+            n.device_checkpoint = SlotRef{};
+        }
+    }
+    impl_->maybe_prune_empty_node(mig.node_id);
+}
+
+void ContextStore::abort_demote_to_host(MigrationId id) {
+    const auto mit = impl_->migrations.find(id);
+    if (mit == impl_->migrations.end() || !mit->second.to_host) return;
+    ActiveMigration mig = std::move(mit->second);
+    impl_->migrations.erase(mit);
+
+    for (const SlotRef s : mig.staged_blocks) impl_->free_slot_immediately(s);
+    impl_->free_slot_immediately(mig.staged_state);
+
+    auto nit = impl_->nodes.find(mig.node_id);
+    if (nit == impl_->nodes.end()) return;
+    if (mig.kind == MigrationTarget::PagedBlock) {
+        nit->second.migrating_kv_to_host = false;
+    } else {
+        nit->second.migrating_state_to_host = false;
+    }
+    impl_->refresh_node(mig.node_id);
+}
+
+std::optional<MigrationPlan> ContextStore::begin_promote_to_device(NodeId node_id,
+                                                                   MigrationTarget target) {
+    auto nit = impl_->nodes.find(node_id);
+    if (nit == impl_->nodes.end()) return std::nullopt;
+    PrefixNode& n          = nit->second;
+    const std::uint32_t tc = impl_->schema.track_count();
+
+    MigrationPlan plan;
+    ActiveMigration mig;
+    mig.node_id = node_id;
+    mig.kind    = target;
+    mig.to_host = false;
+
+    if (target == MigrationTarget::PagedBlock) {
+        if (n.migrating_kv_to_device || n.migrating_kv_to_host || !n.has_any_host_block()) {
+            return std::nullopt;
+        }
+        mig.staged_blocks.resize(tc);
+        for (std::uint32_t t = 0; t < tc; ++t) {
+            const auto& tspec = impl_->schema.paged_tracks[t].spec;
+            if (tspec.residency != TrackResidency::DeviceResident) continue;
+            if (!n.host_blocks[t].valid() || n.device_blocks[t].valid()) continue;
+            auto ds = impl_->alloc_track_slot_raw(StorageTier::Device, t);
+            if (!ds.has_value()) {
+                for (std::uint32_t k = 0; k < t; ++k) {
+                    impl_->free_slot_immediately(mig.staged_blocks[k]);
+                }
+                return std::nullopt;
+            }
+            mig.staged_blocks[t] = *ds;
+            plan.copies.push_back(TransferCopy{
+                StorageTier::Host,
+                StorageTier::Device,
+                t,
+                n.host_blocks[t].byte_offset,
+                ds->byte_offset,
+                ds->bytes,
+            });
+        }
+        if (plan.copies.empty()) return std::nullopt;
+        n.migrating_kv_to_device = true;
+    } else {
+        if (n.migrating_state_to_dev || n.migrating_state_to_host || !n.host_checkpoint.valid() ||
+            n.device_checkpoint.valid()) {
+            return std::nullopt;
+        }
+        auto ds = impl_->alloc_state_slot_raw(StorageTier::Device);
+        if (!ds.has_value()) return std::nullopt;
+        mig.staged_state = *ds;
+        plan.copies.push_back(TransferCopy{
+            StorageTier::Host,
+            StorageTier::Device,
+            kStateTrackId,
+            n.host_checkpoint.byte_offset,
+            ds->byte_offset,
+            ds->bytes,
+        });
+        n.migrating_state_to_dev = true;
+    }
+
+    mig.id  = impl_->next_migration_id++;
+    plan.id = mig.id;
+    impl_->migrations.emplace(mig.id, std::move(mig));
+    impl_->refresh_node(node_id);
+    return plan;
+}
+
+void ContextStore::complete_promote_to_device(MigrationId id, RetirementFence transfer_fence,
+                                              ContextStepPatch* patch) {
+    const auto mit = impl_->migrations.find(id);
+    if (mit == impl_->migrations.end() || mit->second.to_host) {
+        throw std::invalid_argument(
+            "ContextStore::complete_promote_to_device invalid migration id");
+    }
+    ActiveMigration mig = std::move(mit->second);
+    impl_->migrations.erase(mit);
+
+    auto nit = impl_->nodes.find(mig.node_id);
+    if (nit == impl_->nodes.end()) return;
+    PrefixNode& n = nit->second;
+
+    if (mig.kind == MigrationTarget::PagedBlock) {
+        n.migrating_kv_to_device = false;
+        for (std::uint32_t t = 0; t < mig.staged_blocks.size(); ++t) {
+            if (!mig.staged_blocks[t].valid()) continue;
+            if (n.device_blocks[t].valid()) {
+                impl_->retire_slot(mig.staged_blocks[t], transfer_fence);
+            } else {
+                n.device_blocks[t] = mig.staged_blocks[t];
+                impl_->register_slot_owner(
+                    mig.staged_blocks[t],
+                    SlotOwner{SlotOwner::Kind::NodeBlock, mig.node_id, n.depth});
+                if (patch) {
+                    impl_->notify_sequences_of_relocation(mig.node_id, t, n.depth,
+                                                          mig.staged_blocks[t], *patch);
+                }
+            }
+        }
+        impl_->record_delta(PrefixDeltaKind::PromoteToDevice, StorageTier::Device, n.key);
+    } else {
+        n.migrating_state_to_dev = false;
+        if (mig.staged_state.valid()) {
+            if (n.device_checkpoint.valid()) {
+                impl_->retire_slot(mig.staged_state, transfer_fence);
+            } else {
+                n.device_checkpoint = mig.staged_state;
+            }
+        }
+    }
+    impl_->refresh_node(mig.node_id);
+    impl_->touch_node_lrus(mig.node_id);
+}
+
+void ContextStore::abort_promote_to_device(MigrationId id) {
+    const auto mit = impl_->migrations.find(id);
+    if (mit == impl_->migrations.end() || mit->second.to_host) return;
+    ActiveMigration mig = std::move(mit->second);
+    impl_->migrations.erase(mit);
+
+    for (const SlotRef s : mig.staged_blocks) impl_->free_slot_immediately(s);
+    impl_->free_slot_immediately(mig.staged_state);
+
+    auto nit = impl_->nodes.find(mig.node_id);
+    if (nit == impl_->nodes.end()) return;
+    if (mig.kind == MigrationTarget::PagedBlock) {
+        nit->second.migrating_kv_to_device = false;
+    } else {
+        nit->second.migrating_state_to_dev = false;
+    }
+    impl_->refresh_node(mig.node_id);
+}
+
+std::optional<MigrationId>
+ContextStore::active_promote_migration(NodeId node_id, MigrationTarget target) const noexcept {
+    for (const auto& [mid, mig] : impl_->migrations) {
+        if (!mig.to_host && mig.node_id == node_id && mig.kind == target) { return mid; }
+    }
+    return std::nullopt;
+}
+
+bool ContextStore::node_has_device_data(NodeId node_id, MigrationTarget target) const noexcept {
+    const auto nit = impl_->nodes.find(node_id);
+    if (nit == impl_->nodes.end()) return false;
+    if (target == MigrationTarget::StateCheckpoint) {
+        return nit->second.device_checkpoint.valid();
+    }
+    return nit->second.has_any_device_block();
+}
+
+} // namespace ninfer::context

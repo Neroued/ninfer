@@ -1,7 +1,9 @@
 add_library(ninfer_engine STATIC
   scheduler.cpp
   flight.cpp
-  engine.cpp
+  engine_core.cpp
+  engine_admission.cpp
+  engine_cache_policy.cpp
   background.cpp
   runtime.cpp
   shm_control_bus.cpp

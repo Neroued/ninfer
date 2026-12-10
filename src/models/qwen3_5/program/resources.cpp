@@ -469,6 +469,43 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     zero_device_bytes_kernel_async(zone3_device_arena.span(), upload_exec);
     dev_ctx.synchronize(StreamDomain::Compute);
 
+    // Optional Zone 3 HostPinned arena (default 0; strictly forced 0 on unified memory).
+    std::size_t eff_host_arena_bytes = 0U;
+    if (config.host_arena_bytes > 0U) {
+        if (props.shared_physical_memory) {
+            log::warn("qwen3_5",
+                      "host_arena_bytes requested on unified-memory device "
+                      "(shared_physical_memory=true); forcing host_arena_bytes=0");
+        } else {
+            eff_host_arena_bytes =
+                (config.host_arena_bytes / context::kChunkBytes) * context::kChunkBytes;
+            if (eff_host_arena_bytes < context::kChunkBytes * 2U) {
+                eff_host_arena_bytes = 0U;
+            }
+        }
+    }
+    if (topo.world_size() > 1U && static_cast<bool>(config.endpoint_exchange)) {
+        std::vector<std::byte> my_hb(sizeof(std::uint64_t));
+        const std::uint64_t h_u64 = static_cast<std::uint64_t>(eff_host_arena_bytes);
+        std::memcpy(my_hb.data(), &h_u64, sizeof(h_u64));
+        constexpr model::GroupId kZone3HostSyncGroupId = 0xFFFFFFFDU;
+        auto all_hb = config.endpoint_exchange(
+            kZone3HostSyncGroupId, topo.world_size(), config.rank, my_hb, 30000);
+        std::uint64_t min_h = h_u64;
+        for (const auto& b : all_hb) {
+            if (b.size() >= sizeof(std::uint64_t)) {
+                std::uint64_t v = 0;
+                std::memcpy(&v, b.data(), sizeof(v));
+                min_h = std::min(min_h, v);
+            }
+        }
+        eff_host_arena_bytes = static_cast<std::size_t>(min_h);
+    }
+    if (eff_host_arena_bytes >= context::kChunkBytes * 2U) {
+        zone3_host_arena.emplace(MemoryKind::HostPinned, config.device_id, eff_host_arena_bytes,
+                                 ArenaBackingKind::DirectMalloc);
+    }
+
     const std::size_t per_blk_all =
         main_page_bytes +
         (ctx_layout.mtp_kv_track_id != UINT32_MAX
@@ -502,7 +539,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     gcfg.execute_zero_source       = (topo.world_size() > 1U);
 
     gpu_backend = std::make_unique<GpuExecutionBackend>(
-        dev_ctx, zone3_device_arena, nullptr, aux_pool, ws_arena, *step_executor, gcfg);
+        dev_ctx, zone3_device_arena, zone3_host_arena ? &*zone3_host_arena : nullptr, aux_pool,
+        ws_arena, *step_executor, gcfg);
 
     // 9. Populate EngineConfig for L4 EngineCore / ServingRuntime
     build_runtime_descriptor(max_seqs);
@@ -515,7 +553,9 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                   std::to_string(vision_output_dev.size() >> 20) + " MiB/" +
                   std::to_string(vision_pool_plan.pool_tokens) + "tok (max_unit=" +
                   std::to_string(vision_pool_plan.max_unit_features) + "), zone3=" +
-                  std::to_string(mem_budget.zone3_device_bytes >> 20) + " MiB, kv_cap~=" +
+                  std::to_string(mem_budget.zone3_device_bytes >> 20) + " MiB, host_zone3=" +
+                  std::to_string((zone3_host_arena ? zone3_host_arena->size() : 0U) >> 20) +
+                  " MiB, kv_cap~=" +
                   std::to_string(actual_kv_capacity_tokens) + " tok, spec=" +
                   std::to_string(static_cast<int>(config.speculative)) + " K=" +
                   std::to_string(config.draft_tokens) + ", graph=" +

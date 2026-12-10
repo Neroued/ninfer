@@ -136,6 +136,7 @@ struct RouterRuntime::Impl {
         bool headers_written               = false;
         bool finish_pending                = false;
         std::uint32_t completion_toks      = 0;
+        std::uint32_t cached_prompt_tokens = 0;
         std::deque<std::string> pending_writes;
         std::size_t pending_bytes          = 0;
         std::uint64_t backpressure_since_ns = 0;
@@ -737,6 +738,14 @@ struct RouterRuntime::Impl {
         }
         dreq.reasoning_close   = s->prepared.reasoning_close;
         dreq.continuation      = s->prepared.continuation;
+        if (s->prepared.media_refs.empty()) {
+            dreq.semantic_boundaries.reserve(s->prepared.semantic_boundaries.size());
+            for (const auto& sb : s->prepared.semantic_boundaries) {
+                dreq.semantic_boundaries.push_back(serve::MuxSemanticBoundary{
+                    sb.token_offset, sb.is_system_or_tools_end});
+            }
+            dreq.rewrite_recovery_frontier = s->prepared.rewrite_recovery_frontier;
+        }
         dreq.exported_node_ids = s->manifest.exported_node_ids;
 
         const auto tag = is_pd ? net::MuxTag::DecodeImportRequest : net::MuxTag::UnifiedRequest;
@@ -804,6 +813,14 @@ struct RouterRuntime::Impl {
         preq.mm_tags           = s->prepared.mm_tags;
         preq.reasoning_close   = s->prepared.reasoning_close;
         preq.continuation      = s->prepared.continuation;
+        if (s->prepared.media_refs.empty()) {
+            preq.semantic_boundaries.reserve(s->prepared.semantic_boundaries.size());
+            for (const auto& sb : s->prepared.semantic_boundaries) {
+                preq.semantic_boundaries.push_back(serve::MuxSemanticBoundary{
+                    sb.token_offset, sb.is_system_or_tools_end});
+            }
+            preq.rewrite_recovery_frontier = s->prepared.rewrite_recovery_frontier;
+        }
         if (!s->prepared.media_refs.empty()) {
             preq.media_refs      = s->prepared.media_refs;
             preq.rendered_prompt = s->prepared.rendered_prompt;
@@ -867,6 +884,9 @@ struct RouterRuntime::Impl {
             }
             try {
                 s->manifest = serve::decode_mux_prefill_manifest(frame.payload);
+                if (s->manifest.cached_prompt_tokens > 0U) {
+                    s->cached_prompt_tokens = s->manifest.cached_prompt_tokens;
+                }
             } catch (const std::exception& e) {
                 fail_session(s, 502, "bad_gateway", e.what(), false);
                 return;
@@ -920,7 +940,7 @@ struct RouterRuntime::Impl {
                 comp.reasoning     = s->decoder->accumulated_reasoning();
                 comp.tool_calls    = s->decoder->completed_tool_calls();
                 comp.finish_reason = fr;
-                comp.usage         = {s->prompt_tok_n, s->completion_toks, 0, 0};
+                comp.usage         = {s->prompt_tok_n, s->completion_toks, 0, s->cached_prompt_tokens};
                 if (s->creq.stream) {
                     if (!s->stream->is_cancelled()) {
                         std::string end_buf;
@@ -1046,10 +1066,13 @@ struct RouterRuntime::Impl {
             if (s->decoder->stopped_by_stop_string()) {
                 comp.stop_sequence = s->decoder->matched_stop_string();
             }
+            const std::uint32_t eff_cached =
+                end_info.cached_prompt_tokens > 0 ? end_info.cached_prompt_tokens
+                                                  : s->cached_prompt_tokens;
             comp.usage = {end_info.prompt_tokens > 0 ? end_info.prompt_tokens : s->prompt_tok_n,
                           end_info.completion_tokens > 0 ? end_info.completion_tokens
                                                          : s->completion_toks,
-                          0, 0};
+                          0, eff_cached};
 
             if (s->creq.api == protocol::ApiFormat::OpenAiResponses && s->creq.store_response) {
                 protocol::StoredResponseRecord rec;

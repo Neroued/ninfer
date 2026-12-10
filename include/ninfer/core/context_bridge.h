@@ -9,7 +9,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -208,6 +210,10 @@ public:
     void on_eplb_update(std::uint64_t new_eplb_epoch,
                         std::span<const std::vector<std::uint32_t>> expert_to_ranks) override;
     void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
+    [[nodiscard]] bool submit_arena_transfer(std::uint64_t transfer_id,
+                                             std::span<const context::TransferCopy> copies,
+                                             std::uint32_t replica_id = 0) override;
+    [[nodiscard]] std::vector<std::uint64_t> poll_arena_transfers() override;
 
     [[nodiscard]] const ContextPatchStats& patch_stats() const noexcept {
         return patch_applier_.stats();
@@ -242,9 +248,19 @@ private:
     GpuExecutionBackendConfig config_;
     ContextPatchApplier patch_applier_;
     std::vector<FlightState> flights_;
-    std::uint64_t next_submit_seq_          = 1;
+    struct PendingArenaTransfer {
+        std::uint64_t id = 0;
+        CompletionEvent event;
+    };
+
+    std::uint64_t next_submit_seq_            = 1;
     std::uint64_t last_retired_compute_epoch_ = 0;
     GpuBackendStats stats_{};
+
+    std::mutex arena_transfer_mu_;
+    CopyBatch arena_copy_batch_;
+    std::deque<PendingArenaTransfer> pending_arena_transfers_;
+    std::vector<CompletionEvent> free_transfer_events_;
 };
 
 } // namespace ninfer

@@ -185,6 +185,43 @@ struct StateGatherPack {
     int count = 0;
 };
 
+__global__ void copy_state_region_if_cow_kernel(std::uint8_t* arena_base,
+                                                const std::int64_t* src_offs,
+                                                const std::int64_t* dst_offs,
+                                                std::size_t region_off, std::size_t region_bytes,
+                                                int batch) {
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= batch) { return; }
+    const std::uint64_t src_off = static_cast<std::uint64_t>(src_offs[b]);
+    const std::uint64_t dst_off = static_cast<std::uint64_t>(dst_offs[b]);
+    if (src_off == context::kInvalidByteOffset || dst_off == context::kInvalidByteOffset ||
+        src_off == dst_off) {
+        return;
+    }
+    const std::uint8_t* src = arena_base + src_off + region_off;
+    std::uint8_t* dst       = arena_base + dst_off + region_off;
+    const std::size_t tid    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    const bool aligned16 =
+        ((reinterpret_cast<std::uintptr_t>(src) | reinterpret_cast<std::uintptr_t>(dst)) & 15U) == 0U;
+    if (aligned16) {
+        const std::size_t n16 = region_bytes / sizeof(uint4);
+        const auto* s4        = reinterpret_cast<const uint4*>(src);
+        auto* d4              = reinterpret_cast<uint4*>(dst);
+        for (std::size_t i = tid; i < n16; i += stride) {
+            d4[i] = s4[i];
+        }
+        const std::size_t tail = n16 * sizeof(uint4);
+        for (std::size_t i = tail + tid; i < region_bytes; i += stride) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (std::size_t i = tid; i < region_bytes; i += stride) {
+            dst[i] = src[i];
+        }
+    }
+}
+
 __global__ void gather_state_fields_kernel(StateGatherPack pack) {
     const int e_idx = static_cast<int>(blockIdx.y);
     const int b     = static_cast<int>(blockIdx.x);
@@ -782,6 +819,37 @@ void extract_inner_slice(const Tensor& source, std::int32_t inner_offset, Tensor
     extract_inner_slice_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const std::uint8_t*>(source.data), static_cast<std::uint8_t*>(destination.data),
         src_stride, dst_stride, off_bytes, total_cols);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void copy_state_region_if_cow(const StateImageBatchView& state, std::size_t region_offset_bytes,
+                              std::size_t region_bytes, const ExecutionView& exec) {
+    if (!exec.valid()) {
+        throw std::invalid_argument("copy_state_region_if_cow: invalid ExecutionView");
+    }
+    if (state.num_seqs <= 0 || region_bytes == 0U) { return; }
+    if (state.arena_base.data == nullptr || state.src_offsets.data == nullptr ||
+        state.dst_offsets.data == nullptr) {
+        throw std::invalid_argument("copy_state_region_if_cow: null arena or offsets");
+    }
+    common::check_contiguous_dtype(state.src_offsets, DType::I64, "state.src_offsets",
+                                   exec.device_id(), "copy_state_region_if_cow", false);
+    common::check_contiguous_dtype(state.dst_offsets, DType::I64, "state.dst_offsets",
+                                   exec.device_id(), "copy_state_region_if_cow", false);
+    if (state.src_offsets.ne[0] != state.num_seqs || state.dst_offsets.ne[0] != state.num_seqs) {
+        throw std::invalid_argument("copy_state_region_if_cow: offset vector length mismatch");
+    }
+    if (region_offset_bytes + region_bytes > state.image_bytes) {
+        throw std::invalid_argument("copy_state_region_if_cow: region exceeds image_bytes");
+    }
+    const unsigned blocks_x = static_cast<unsigned>(
+        std::min<std::size_t>(64U, std::max<std::size_t>(1U, (region_bytes + 65535U) / 65536U)));
+    const dim3 grid(blocks_x, static_cast<unsigned>(state.num_seqs));
+    copy_state_region_if_cow_kernel<<<grid, 256, 0, cuda_stream_of(exec)>>>(
+        reinterpret_cast<std::uint8_t*>(state.arena_base.data),
+        static_cast<const std::int64_t*>(state.src_offsets.data),
+        static_cast<const std::int64_t*>(state.dst_offsets.data), region_offset_bytes, region_bytes,
+        state.num_seqs);
     CUDA_CHECK(cudaGetLastError());
 }
 

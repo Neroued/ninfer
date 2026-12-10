@@ -6,18 +6,56 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 namespace ninfer::context {
 
+// 12 logical intrusive LRU buckets mapped onto 5 mutually exclusive per-node link slots
+// (0 extra link bytes per PrefixNode!):
+//   Slot 0: DeviceKv | DeadTailKvDev
+//   Slot 1: HostKv   | DeadTailKvHost
+//   Slot 2: DevStateBacked | DevStateCold | DevStateWarm | DevStateAnchor
+//   Slot 3: HostStateCold  | HostStateWarm | HostStateAnchor
+//   Slot 4: DeviceSwa
 enum class LruKind : std::uint8_t {
-    DeviceKv    = 0, // Evictable Device leaves (full tracks & any remaining windowed tracks)
-    HostKv      = 1, // Evictable Host leaves (demoted KV or HostDirect tracks)
-    DeviceState = 2, // Evictable Device StateImage checkpoints (decoupled from KV tree)
-    HostState   = 3, // Evictable Host StateImage checkpoints
-    DeviceSwa   = 4, // Unpinned Device windowed-SWA blocks (even on interior/active-full nodes)
-    Count       = 5,
+    DeviceKv        = 0,
+    DeadTailKvDev   = 1,
+    AnchorKvDev     = 2,
+    HostKv          = 3,
+    DeadTailKvHost  = 4,
+    AnchorKvHost    = 5,
+    DevStateBacked  = 6,
+    DevStateCold    = 7,
+    DevStateWarm    = 8,
+    DevStateAnchor  = 9,
+    HostStateCold   = 10,
+    HostStateWarm   = 11,
+    HostStateAnchor = 12,
+    DeviceSwa       = 13,
+    Count           = 14,
 };
+
+inline constexpr std::size_t kLruSlotCount = 5;
+inline constexpr std::uint8_t kNoLruKind   = 0xFFu;
+
+[[nodiscard]] constexpr std::size_t lru_slot_of(LruKind kind) noexcept {
+    switch (kind) {
+    case LruKind::DeviceKv:
+    case LruKind::DeadTailKvDev:
+    case LruKind::AnchorKvDev: return 0;
+    case LruKind::HostKv:
+    case LruKind::DeadTailKvHost:
+    case LruKind::AnchorKvHost: return 1;
+    case LruKind::DevStateBacked:
+    case LruKind::DevStateCold:
+    case LruKind::DevStateWarm:
+    case LruKind::DevStateAnchor: return 2;
+    case LruKind::HostStateCold:
+    case LruKind::HostStateWarm:
+    case LruKind::HostStateAnchor: return 3;
+    case LruKind::DeviceSwa: return 4;
+    default: return 0;
+    }
+}
 
 struct IntrusiveLruLinks {
     NodeId prev  = kInvalidId;
@@ -26,19 +64,24 @@ struct IntrusiveLruLinks {
 };
 
 struct PrefixNode {
-    NodeId id           = kInvalidId;
-    NodeId parent_id    = kInvalidId;
+    NodeId id                 = kInvalidId;
+    NodeId parent_id          = kInvalidId;
     PrefixKey key{};
-    std::uint32_t depth = 0; // 0-indexed logical block index
+    std::uint32_t depth       = 0; // 0-indexed logical block index
     std::uint32_t child_count = 0;
 
     // Per-track resident slots (size == track_count; invalid SlotRef means absent on that tier).
     SmallVector<SlotRef, 4> device_blocks;
     SmallVector<SlotRef, 4> host_blocks;
 
-    // Decoupled StateImage checkpoint slots (strictly independent of KV block demotion!).
+    // Decoupled StateImage checkpoint slots.
     SlotRef device_checkpoint{};
     SlotRef host_checkpoint{};
+
+    // Checkpoint retention metadata (O(1) tiered LRU classification, zero solver).
+    CheckpointTier ckpt_tier       = CheckpointTier::SparseStride;
+    std::uint16_t ckpt_hit_count   = 0;
+    std::uint64_t last_access_tick = 0;
 
     // Per-track active sequence pins (allows unpinning expired Paged SWA while Full KV stays live).
     SmallVector<std::uint32_t, 4> track_active_refs;
@@ -55,9 +98,7 @@ struct PrefixNode {
     bool migrating_state_to_host = false;
     bool migrating_state_to_dev  = false;
 
-    // Amortized O(1) per-tier KV subtree & pin propagation for exact leaf-to-root eviction
-    // decoupled across tiers (e.g. Device KV eviction independent of HostDirect/Host children)
-    // and exact O(1) interior-node evictable_bytes accounting.
+    // Amortized O(1) per-tier KV subtree & pin propagation for exact leaf-to-root eviction.
     std::uint32_t tier_kv_children[2]{0, 0};
     bool has_tier_subtree[2]{false, false};
     std::uint32_t pinned_children[2]{0, 0};
@@ -66,8 +107,10 @@ struct PrefixNode {
     // Set automatically when child_count reaches fork_checkpoint_threshold.
     bool wants_checkpoint = false;
 
-    // Intrusive O(1) links for all 5 decoupled LRU lists.
-    IntrusiveLruLinks lru[static_cast<std::size_t>(LruKind::Count)]{};
+    // Intrusive O(1) links across 5 mutually exclusive slots covering all 12 LRU buckets.
+    IntrusiveLruLinks lru[kLruSlotCount]{};
+    std::uint8_t lru_kind[kLruSlotCount]{kNoLruKind, kNoLruKind, kNoLruKind, kNoLruKind,
+                                         kNoLruKind};
 
     [[nodiscard]] bool has_any_device_block() const noexcept {
         for (const auto& s : device_blocks) {

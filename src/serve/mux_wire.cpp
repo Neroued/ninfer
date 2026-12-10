@@ -295,6 +295,13 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     w.str(m.rendered_prompt);
     w.literal_spans(m.literal_spans);
     w.media_placeholders(m.media_placeholders);
+    w.u32(static_cast<std::uint32_t>(m.semantic_boundaries.size()));
+    for (const auto& sb : m.semantic_boundaries) {
+        w.u32(sb.token_offset);
+        w.u8(sb.is_system_or_tools_end ? 1U : 0U);
+    }
+    w.u8(m.rewrite_recovery_frontier.has_value() ? 1U : 0U);
+    if (m.rewrite_recovery_frontier.has_value()) w.u32(*m.rewrite_recovery_frontier);
     return w.take();
 }
 
@@ -319,6 +326,17 @@ MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
         if (r.has_more()) {
             m.literal_spans      = r.literal_spans();
             m.media_placeholders = r.media_placeholders();
+            if (r.has_more()) {
+                const std::uint32_t n = r.u32();
+                r.require_array(n, 5);
+                m.semantic_boundaries.reserve(n);
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    const std::uint32_t off = r.u32();
+                    const bool is_sys       = r.u8() != 0;
+                    m.semantic_boundaries.push_back(MuxSemanticBoundary{off, is_sys});
+                }
+                if (r.u8() != 0) m.rewrite_recovery_frontier = r.u32();
+            }
         }
     }
     return m;
@@ -335,6 +353,7 @@ std::vector<std::byte> encode_mux_prefill_manifest(const MuxPrefillManifest& m) 
     if (m.first_token.has_value()) w.i32(*m.first_token);
     w.f64(m.prefill_ms);
     w.u8(m.hit_eos ? 1U : 0U);
+    w.u32(m.cached_prompt_tokens);
     return w.take();
 }
 
@@ -349,6 +368,7 @@ MuxPrefillManifest decode_mux_prefill_manifest(std::span<const std::byte> data) 
     if (r.u8() != 0) m.first_token = r.i32();
     m.prefill_ms = r.f64();
     m.hit_eos    = r.u8() != 0;
+    if (r.has_more()) m.cached_prompt_tokens = r.u32();
     return m;
 }
 
@@ -375,6 +395,13 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     w.str(m.rendered_prompt);
     w.literal_spans(m.literal_spans);
     w.media_placeholders(m.media_placeholders);
+    w.u32(static_cast<std::uint32_t>(m.semantic_boundaries.size()));
+    for (const auto& sb : m.semantic_boundaries) {
+        w.u32(sb.token_offset);
+        w.u8(sb.is_system_or_tools_end ? 1U : 0U);
+    }
+    w.u8(m.rewrite_recovery_frontier.has_value() ? 1U : 0U);
+    if (m.rewrite_recovery_frontier.has_value()) w.u32(*m.rewrite_recovery_frontier);
     return w.take();
 }
 
@@ -403,6 +430,17 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
         if (r.has_more()) {
             m.literal_spans      = r.literal_spans();
             m.media_placeholders = r.media_placeholders();
+            if (r.has_more()) {
+                const std::uint32_t n = r.u32();
+                r.require_array(n, 5);
+                m.semantic_boundaries.reserve(n);
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    const std::uint32_t off = r.u32();
+                    const bool is_sys       = r.u8() != 0;
+                    m.semantic_boundaries.push_back(MuxSemanticBoundary{off, is_sys});
+                }
+                if (r.u8() != 0) m.rewrite_recovery_frontier = r.u32();
+            }
         }
     }
     return m;
@@ -429,6 +467,7 @@ std::vector<std::byte> encode_mux_stream_end(const MuxStreamEnd& m) {
     w.str(m.finish_reason);
     w.u32(m.prompt_tokens);
     w.u32(m.completion_tokens);
+    w.u32(m.cached_prompt_tokens);
     return w.take();
 }
 
@@ -438,6 +477,7 @@ MuxStreamEnd decode_mux_stream_end(std::span<const std::byte> data) {
     m.finish_reason     = r.str();
     m.prompt_tokens     = r.u32();
     m.completion_tokens = r.u32();
+    if (r.has_more()) m.cached_prompt_tokens = r.u32();
     return m;
 }
 

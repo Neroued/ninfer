@@ -23,6 +23,16 @@ struct PrefixMatch {
     std::uint32_t host_only_blocks    = 0; // DeviceResident track blocks needing H2D promote
     std::uint32_t exact_replay_tokens = 0; // Non-zero only when matched_blocks > 0 & replay state
     bool wants_checkpoint_hint        = false;
+
+    // Cost-aware Host vs Device match breakdown:
+    //   device_only_blocks: deepest reusable match requiring 0 bytes of H2D promotion.
+    //   host_promote_bytes: exact total H2D bytes (Host KV blocks + Host StateImage) required for
+    //                       matched_blocks beyond what is already resident on Device.
+    //   fork_hint_blocks:   exact logical block indices along raw_kv_blocks needing a checkpoint.
+    std::uint32_t device_only_blocks = 0;
+    std::optional<NodeId> device_only_checkpoint_node;
+    std::size_t host_promote_bytes = 0;
+    std::vector<std::uint32_t> fork_hint_blocks;
 };
 
 struct AttachResult {
@@ -47,6 +57,13 @@ struct MigrationPlan {
     std::vector<TransferCopy> copies;
 };
 
+struct DemoteCandidate {
+    NodeId node_id         = kInvalidId;
+    MigrationTarget target = MigrationTarget::StateCheckpoint;
+    CheckpointTier tier    = CheckpointTier::SparseStride;
+    std::size_t bytes      = 0;
+};
+
 struct DeltaPollResult {
     std::vector<PrefixDelta> deltas;
     std::uint64_t next_seq_no = 0;
@@ -55,8 +72,10 @@ struct DeltaPollResult {
 
 // Pure-CPU L3 Unified Polymorphic Context Store.
 // Single contiguous VA dual-zone physical allocator (Low-end PagedTrack[] slabs + High-end uniform
-// StateImage pool), Radix prefix tree with decoupled 5-list O(1) LRUs, Paged SWA trailing-window
-// verification, HostDirect tracks, zero-copy CoW state checkpoints, incremental GPU step patches,
+// StateImage pool), Radix prefix tree with topology-consistent 5-Pass O(1) tiered LRU eviction
+// (DeadTailKv + Host-backed priority + soft State guardrail + age-balanced competition), Paged SWA
+// trailing-window verification, HostDirect tracks, zero-copy CoW state checkpoints (including
+// Overlap=1 CowFreezeSource and ReplaySSM spec checkpoint slots), incremental GPU step patches,
 // full-reader union delayed retirement with peer quarantine, and O(1) exact capacity accounting.
 class ContextStore {
 public:
@@ -87,39 +106,70 @@ public:
     attach_prefix(SequenceId seq, const PrefixMatch& match, ContextStepPatch* patch = nullptr);
 
     // Allocates any needed tail pages across all tracks and produces the sequence's StateBinding
-    // (src == dst for in-place decode; src != dst for zero-copy CoW from shared/published state).
+    // (src == dst for in-place decode; src != dst for zero-copy CoW from shared/published state or
+    // Overlap=1 CowFreezeSource). If CowFreezeSource cannot allocate a fresh slot without
+    // preemption, gracefully falls back to in-place Normal and sets *out_froze_source = false.
     [[nodiscard]] bool prepare_step(SequenceId seq,
                                     std::span<const std::uint32_t> target_track_blocks,
-                                    bool checkpoint_this_step, ContextStepPatch& patch,
+                                    StateStepAction state_action, ContextStepPatch& patch,
                                     RetirementFence relocate_fence = {},
                                     std::uint64_t step_id          = 0,
-                                    bool speculative_state_cow     = false);
+                                    bool speculative_state_cow     = false,
+                                    bool* out_froze_source         = nullptr);
 
     // Commits a prepared step: releases its borrowed checkpoint / PromoteH2D pin and retires
     // any saved speculative CoW source slot (matched by step_id when non-zero, or FIFO when 0).
     void commit_step(SequenceId seq, RetirementFence cow_retire_fence = {},
                      std::uint64_t step_id = 0);
 
-    // Rolls back a discarded optimistic step (e.g., Overlap=1 discard): retires the tentative
-    // destination StateImage slot and restores the pre-step StateImage slot/borrow cleanly!
+    // Rolls back a previously prepared speculative/optimistic step (matched by step_id when
+    // non-zero, or LIFO when 0), restoring the pre-step StateImage slot/borrow and retiring the
+    // tentative destination slot. Handles Overlap=1 CowFreezeSource rollback cleanly whether or
+    // not publish_frozen_checkpoint already committed the frozen source to a Radix node.
     bool rollback_step(SequenceId seq, RetirementFence discard_fence = {},
                        std::uint64_t step_id = 0);
 
-    // Single-track tail allocation helper (defaults to track 0).
-    [[nodiscard]] std::optional<SlotRef> allocate_tail_block(SequenceId seq,
-                                                             std::uint32_t track_id  = 0,
-                                                             ContextStepPatch* patch = nullptr);
+    // Single-track tail allocation helper (used for PD import staging or direct track growth).
+    [[nodiscard]] std::optional<SlotRef>
+    allocate_tail_block(SequenceId seq, std::uint32_t track_id = 0,
+                        ContextStepPatch* patch = nullptr);
 
-    // Publishes all tail tracks present at block_index into the Prefix tree.
-    [[nodiscard]] BlockPublishResult publish_full_block(SequenceId seq, std::uint32_t block_index,
-                                                        PrefixKey key,
-                                                        RetirementFence dedup_fence = {},
-                                                        ContextStepPatch* patch     = nullptr);
+    // Publishes one completed block across all tracks whose tail covers block_index.
+    [[nodiscard]] BlockPublishResult
+    publish_full_block(SequenceId seq, std::uint32_t block_index, PrefixKey key,
+                       RetirementFence dedup_fence = {}, ContextStepPatch* patch = nullptr);
 
-    // Zero-copy publishes the sequence's current state as an immutable checkpoint on node_id.
-    // Marks the active slot shared-immutable so subsequent steps automatically CoW (src != dst).
-    [[nodiscard]] bool publish_state_checkpoint(SequenceId seq, NodeId node_id,
-                                                RetirementFence replace_fence = {});
+    // Zero-copy publishes seq's current active StateImage as an immutable Device checkpoint on
+    // node_id (seq transitions to borrowing it and auto-CoWs on next prepare_step).
+    bool publish_state_checkpoint(SequenceId seq, NodeId node_id,
+                                  RetirementFence replace_fence = {},
+                                  CheckpointTier tier           = CheckpointTier::TurnAnchor);
+
+    // Zero-copy publishes the source slot frozen by prepare_step(CowFreezeSource, freeze_step_id)
+    // as an immutable Device checkpoint on node_id (used under Overlap=1 when step k commits
+    // while step k+1 is still in flight reading that frozen slot).
+    bool publish_frozen_checkpoint(SequenceId seq, std::uint64_t freeze_step_id, NodeId node_id,
+                                   RetirementFence replace_fence = {},
+                                   CheckpointTier tier           = CheckpointTier::TurnAnchor);
+
+    void discard_frozen_checkpoint(SequenceId seq, std::uint64_t freeze_step_id,
+                                   RetirementFence fence = {});
+
+    // Allocates an optional scratch StateImage slot for ReplaySSM cross-boundary fold capture.
+    // Returns nullopt silently when HBM cannot supply a slot (never triggers preemption).
+    [[nodiscard]] std::optional<std::uint64_t>
+    allocate_spec_checkpoint_slot(SequenceId seq, std::uint64_t step_id, ContextStepPatch& patch,
+                                  RetirementFence relocate_fence = {});
+
+    bool commit_spec_checkpoint_slot(SequenceId seq, std::uint64_t step_id, NodeId node_id,
+                                     RetirementFence replace_fence = {},
+                                     CheckpointTier tier           = CheckpointTier::TurnAnchor);
+
+    void release_spec_checkpoint_slot(SequenceId seq, std::uint64_t step_id,
+                                      RetirementFence fence = {});
+
+    // Explicitly drops one unpinned checkpoint on a node (used by Rolling Turn-Tail replacement).
+    bool evict_node_checkpoint(NodeId node_id, StorageTier tier, RetirementFence fence = {});
 
     // Releases expired sliding-window prefix blocks (< floor(frontier/block_tokens) - W_b) for
     // a Paged SWA track, returning the number of blocks unbound from the sequence.
@@ -142,6 +192,7 @@ public:
     [[nodiscard]] std::optional<SlotRef> sequence_block(SequenceId seq, std::uint32_t track_id,
                                                         std::uint32_t block_index) const;
     [[nodiscard]] std::optional<SlotRef> active_state(SequenceId seq) const;
+    [[nodiscard]] NodeId sequence_node_at(SequenceId seq, std::uint32_t block_index) const noexcept;
 
     // 3-level waterline retraction (trim high free -> evict tail cold -> bounded tail relocation).
     // Returns total bytes reclaimed into the shared waterline gap.
@@ -156,10 +207,16 @@ public:
     std::size_t release_quarantined_peer(PeerId peer, RetirementFence fence = {});
     std::size_t advance_completed_epochs(CompletedEpochs completed);
 
-    // Decoupled O(1) LRU eviction (StateImage first, then leaf-to-root KV respecting SWA tails).
+    // 5-Pass O(1) topology-consistent tiered LRU eviction.
     std::size_t evict_to_free(StorageTier tier, std::size_t target_bytes,
                               std::span<const NodeId> excluded_nodes = {},
                               RetirementFence fence                  = {});
+
+    // O(1) cold demotion candidate picker (high-value un-backed States first, then batched live KV;
+    // skips DeadTailKv so zombie KV is never copied to Host).
+    [[nodiscard]] std::vector<DemoteCandidate>
+    pick_demote_candidates(std::size_t max_bytes, std::size_t max_kv_batch_blocks = 32,
+                           bool allow_cold_sparse_state = true) const;
 
     // Asynchronous Host <-> Device tier migration (KV blocks and State checkpoints stay decoupled).
     [[nodiscard]] std::optional<MigrationPlan> begin_demote_to_host(NodeId node_id,
@@ -174,6 +231,11 @@ public:
                                     ContextStepPatch* patch = nullptr);
     void abort_promote_to_device(MigrationId id);
 
+    // Coalescing query for concurrent Promoting requests hitting the same Host node.
+    [[nodiscard]] std::optional<MigrationId>
+    active_promote_migration(NodeId node_id, MigrationTarget target) const noexcept;
+    [[nodiscard]] bool node_has_device_data(NodeId node_id, MigrationTarget target) const noexcept;
+
     // O(1) exact capacity telemetry, admission check, and incremental PrefixDelta sync.
     [[nodiscard]] TieredCapacity capacity() const;
     [[nodiscard]] bool can_admit(const AdmissionDemand& demand) const noexcept;
@@ -186,6 +248,8 @@ public:
                                                     StorageTier tier) const;
     [[nodiscard]] std::optional<SlotRef> node_checkpoint(NodeId node_id, StorageTier tier) const;
     [[nodiscard]] bool node_wants_checkpoint(NodeId node_id) const noexcept;
+    [[nodiscard]] CheckpointTier node_checkpoint_tier(NodeId node_id) const noexcept;
+    [[nodiscard]] std::uint16_t node_checkpoint_hits(NodeId node_id) const noexcept;
 
 private:
     struct Impl;

@@ -99,4 +99,11 @@ void scatter_ragged_last_columns(const Tensor& source, const RaggedBatchView& ra
 void gather_state_fields(std::span<const StateFieldGatherDesc> fields, const ExecutionView& exec);
 void scatter_state_fields(std::span<const StateFieldScatterDesc> fields, const ExecutionView& exec);
 
+// Graph-safe CoW copy inside L3 StateImageBatchView:
+// For each row b in [0, state.num_seqs), if src_offsets[b] != kInvalidByteOffset and
+// src_offsets[b] != dst_offsets[b], copies [region_offset_bytes, region_offset_bytes + region_bytes)
+// from src_offsets[b] to dst_offsets[b]. No-op when src == dst or src == invalid.
+void copy_state_region_if_cow(const StateImageBatchView& state, std::size_t region_offset_bytes,
+                              std::size_t region_bytes, const ExecutionView& exec);
+
 } // namespace ninfer::ops

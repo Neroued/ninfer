@@ -3,7 +3,9 @@ add_library(ninfer_context STATIC
   arena.cpp
   retirement.cpp
   radix_tree.cpp
-  store.cpp)
+  store_core.cpp
+  store_eviction.cpp
+  store_migration.cpp)
 target_link_libraries(ninfer_context
   PUBLIC ninfer_base
   PRIVATE ninfer_internal_containers)

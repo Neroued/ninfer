@@ -39,6 +39,11 @@ public:
             return mux_.submit_copies(transfer_id, copies);
         }
 
+        bool submit_copies_for_replica(std::uint64_t transfer_id, std::uint32_t replica_idx,
+                                       std::span<const context::TransferCopy> copies) override {
+            return mux_.submit_copies_for_replica(transfer_id, replica_idx, copies);
+        }
+
         std::vector<std::uint64_t> poll_completed() override {
             return mux_.poll_for(is_pd_);
         }
@@ -57,6 +62,13 @@ public:
         if (!inner_) return false;
         std::lock_guard lk(mu_);
         return inner_->submit_copies(id, copies);
+    }
+
+    bool submit_copies_for_replica(std::uint64_t id, std::uint32_t replica_idx,
+                                   std::span<const context::TransferCopy> copies) {
+        if (!inner_) return false;
+        std::lock_guard lk(mu_);
+        return inner_->submit_copies_for_replica(id, replica_idx, copies);
     }
 
     std::vector<std::uint64_t> poll_for(bool is_pd) {
@@ -528,12 +540,36 @@ struct EngineRuntime::Impl {
         return true;
     }
 
+    static constexpr std::uint64_t kCoreTransferIdBit = (std::uint64_t{1} << 62);
+
+    bool dispatch_core_host_transfers() {
+        auto pending = core.poll_pending_host_transfers();
+        if (pending.empty()) return false;
+        for (auto& tx : pending) {
+            BgTransferJob job;
+            job.kind        = tx.is_promote ? BgJobKind::PromoteCopy : BgJobKind::DemoteCopy;
+            job.job_id      = tx.transfer_id | kCoreTransferIdBit;
+            job.replica_idx = tx.replica_idx;
+            job.copies      = std::move(tx.copies);
+            job.total_bytes = tx.total_bytes;
+            if (!bg.enqueue(std::move(job))) {
+                core.on_host_transfer_completed(tx.transfer_id, false, 0);
+            }
+        }
+        return true;
+    }
+
     bool process_bg_completions() {
         bool any = false;
         BgEvent ev{};
         while (bg.poll_event(ev)) {
             any = true;
             if (ev.kind != BgEventKind::TransferCompleted) continue;
+            if ((ev.job_id & kCoreTransferIdBit) != 0ULL) {
+                const std::uint64_t core_tx_id = ev.job_id & ~kCoreTransferIdBit;
+                core.on_host_transfer_completed(core_tx_id, ev.ok, ev.elapsed_ns);
+                continue;
+            }
             if (ev.replica_idx >= core.replica_count()) continue;
             auto& store = core.context_store(ev.replica_idx);
             if (ev.job_kind == BgJobKind::DemoteCopy) {
@@ -657,6 +693,7 @@ struct EngineRuntime::Impl {
             }
 
             if (core.tick(now_ns)) progressed = true;
+            if (dispatch_core_host_transfers()) progressed = true;
             auto evs = core.poll_events();
             if (!evs.empty()) {
                 emit_events(std::move(evs));

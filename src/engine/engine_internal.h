@@ -1,0 +1,326 @@
+#pragma once
+
+#include "flat_map.h"
+#include "ninfer/core/log.h"
+#include "ninfer/engine/engine.h"
+#include "ninfer/error.h"
+#include "ninfer/hash.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace ninfer::engine {
+
+inline constexpr std::size_t kMaxCompletedHistory = 4096;
+
+[[nodiscard]] inline std::uint32_t ceil_blocks(std::uint32_t tokens,
+                                               std::uint32_t block_tokens) noexcept {
+    if (block_tokens == 0 || tokens == 0) return 0;
+    return (tokens + block_tokens - 1U) / block_tokens;
+}
+
+[[nodiscard]] inline std::uint32_t align_vision_tokens(std::uint32_t tokens,
+                                                       std::uint32_t block_tokens) noexcept {
+    if (tokens == 0) return 0;
+    const std::uint32_t bt = std::max<std::uint32_t>(1U, block_tokens);
+    return ((tokens + bt - 1U) / bt) * bt;
+}
+
+[[nodiscard]] inline Hash128 slice_vision_key(const model::MultimodalSliceRef& sl) noexcept {
+    if (sl.cache_key.lo != 0 || sl.cache_key.hi != 0) return sl.cache_key;
+    return Hash128{sl.media_handle, static_cast<std::uint64_t>(sl.temporal_index)};
+}
+
+[[nodiscard]] inline bool is_eos_token(TokenId tok, const model::ModelSpec& spec,
+                                       const model::SamplingConfig& sampling) noexcept {
+    if (sampling.ignore_eos) return false;
+    if (std::ranges::find(spec.eos_token_ids, tok) != spec.eos_token_ids.end()) return true;
+    return std::ranges::find(sampling.stop_token_ids, tok) != sampling.stop_token_ids.end();
+}
+
+inline void append_step_patch(context::ContextStepPatch& dst,
+                              const context::ContextStepPatch& src) {
+    dst.device_page_writes.insert(dst.device_page_writes.end(), src.device_page_writes.begin(),
+                                  src.device_page_writes.end());
+    dst.host_page_writes.insert(dst.host_page_writes.end(), src.host_page_writes.begin(),
+                                src.host_page_writes.end());
+    dst.state_bindings.insert(dst.state_bindings.end(), src.state_bindings.begin(),
+                              src.state_bindings.end());
+    dst.record_ops.insert(dst.record_ops.end(), src.record_ops.begin(), src.record_ops.end());
+}
+
+void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_domain) noexcept;
+
+struct PlannedCapture {
+    std::uint32_t block_index    = 0;
+    context::CheckpointTier tier = context::CheckpointTier::SparseStride;
+};
+
+struct PendingOverlapFreeze {
+    model::StepId freeze_step_id = 0; // step k+1 id that froze step k's source slot
+    std::uint32_t target_block   = 0;
+    context::CheckpointTier tier = context::CheckpointTier::TurnAnchor;
+    bool is_rolling              = false;
+};
+
+struct PendingSpecCapture {
+    model::StepId step_id        = 0;
+    std::uint32_t target_block   = 0;
+    std::uint32_t cap_tokens     = 0;
+    context::CheckpointTier tier = context::CheckpointTier::TurnAnchor;
+    bool is_rolling              = false;
+};
+
+struct ActiveHostTransfer {
+    std::uint64_t transfer_id    = 0;
+    bool is_promote              = false;
+    std::uint32_t replica_idx    = 0;
+    std::vector<context::MigrationId> migration_ids{};
+    std::size_t total_bytes      = 0;
+    bool drop_device_on_complete = false;
+};
+
+struct EngineCore::Impl {
+    struct RequestRecord {
+        model::RequestId id                 = 0;
+        std::uint32_t replica_id            = 0;
+        std::uint32_t local_replica_idx     = 0;
+        context::SequenceId seq_id          = context::kInvalidId;
+        SmallVector<context::SequenceId, 4> cp_seq_ids{};
+        std::uint64_t namespace_id          = 0;
+        std::uint64_t arrival_ns            = 0;
+        std::vector<TokenId> tokens;
+        std::uint32_t prompt_len            = 0;
+        std::uint32_t cached_prompt_tokens  = 0;
+        bool sent_cached_tokens_event       = false;
+        std::vector<context::MultimodalTag> mm_tags;
+        std::vector<model::MultimodalSliceRef> multimodal_slices;
+        std::vector<SemanticCacheBoundary> semantic_boundaries;
+        std::optional<std::uint32_t> rewrite_recovery_frontier;
+        FlatMap<std::size_t, Hash128> pinned_vision_slices;
+        model::MRopeDelta mrope{};
+        std::uint32_t max_output_tokens     = 0;
+        model::SamplingConfig sampling{};
+        std::uint64_t lora_id               = 0;
+        std::uint32_t kv_computed_tokens    = 0;
+        std::uint32_t replay_tokens_pending = 0;
+        std::uint32_t published_blocks      = 0;
+        context::PrefixKey last_prefix_key{};
+        context::TableRow table_row         = context::kInvalidIndex;
+        std::uint32_t preemption_count      = 0;
+        bool high_priority_recovery         = false;
+        bool cancel_requested               = false;
+        bool imported_from_pd               = false;
+        std::uint32_t pd_imported_tokens    = 0;
+        std::optional<TokenId> pd_first_token{};
+        RequestPhase phase                  = RequestPhase::Queued;
+        FinishReason finish_reason          = FinishReason::None;
+        std::string error;
+        std::unique_ptr<text::GrammarSession> grammar;
+        AdaptiveSpecState spec_state{};
+        std::uint32_t in_flight_count       = 0;
+        model::StepId deferred_release_fence = 0;
+        bool pending_constraint_dead_end    = false;
+
+        // Hybrid cache capture plan & in-flight capture bookkeeping:
+        std::vector<PlannedCapture> capture_plan{};
+        std::size_t next_capture_idx        = 0;
+        std::uint32_t last_ckpt_blocks      = 0; // Block count (1-based) of most recent checkpoint
+        context::NodeId rolling_tail_node   = context::kInvalidId;
+        std::optional<PendingOverlapFreeze> pending_overlap_freeze{};
+        std::optional<PendingSpecCapture> pending_spec_capture{};
+
+        // Async Host Promoting wait set (non-empty only while phase == RequestPhase::Promoting).
+        std::vector<context::MigrationId> waiting_migrations{};
+
+        [[nodiscard]] std::uint32_t total_tokens() const noexcept {
+            return static_cast<std::uint32_t>(tokens.size());
+        }
+
+        [[nodiscard]] std::uint32_t generated_count() const noexcept {
+            return tokens.size() > prompt_len
+                       ? static_cast<std::uint32_t>(tokens.size() - prompt_len)
+                       : 0U;
+        }
+    };
+
+    struct ReplicaState {
+        struct ActiveVisionPin {
+            std::uint32_t refcount       = 0;
+            std::uint32_t aligned_tokens = 0;
+        };
+        ReplicaState()                                   = default;
+        ReplicaState(const ReplicaState&)                = delete;
+        ReplicaState& operator=(const ReplicaState&)     = delete;
+        ReplicaState(ReplicaState&&) noexcept            = default;
+        ReplicaState& operator=(ReplicaState&&) noexcept = default;
+
+        std::uint32_t replica_id = 0;
+        std::vector<std::unique_ptr<context::ContextStore>> cp_stores;
+        context::ContextStore* store = nullptr; // Non-owning shortcut to cp_stores[0]
+        context::CompletedEpochs completed_epochs{};
+        context::ContextStepPatch pending_patch;
+        std::vector<context::ContextStepPatch> cp_pending_patches;
+        std::deque<model::RequestId> recovery_queue;
+        std::deque<model::RequestId> pending_queue;
+        std::vector<model::RequestId> promoting_ids;
+        std::vector<model::RequestId> active_ids;
+        FlatMap<Hash128, ActiveVisionPin> active_vision_pins;
+        std::uint32_t active_vision_tokens = 0;
+        std::vector<Hash128> pending_vision_releases;
+        bool prefill_frozen                = false;
+
+        // Per-replica Host Tier async state:
+        bool demote_active                   = false;
+        std::uint32_t inflight_demotions     = 0;
+        std::uint32_t inflight_promotions    = 0;
+        std::size_t promoting_reserved_bytes = 0;
+        std::uint32_t active_rolling_slots   = 0;
+    };
+
+    EngineConfig config;
+    model::ExecutionBackend& backend;
+    text::GrammarCompiler* grammar_compiler = nullptr;
+    StepObserver* observer                  = nullptr;
+    TaskPool* grammar_pool                  = nullptr;
+
+    StepScheduler scheduler;
+    DomainPlanner domain_planner;
+    FlightWindow flight_window;
+    StallWatchdog watchdog;
+
+    ServingRole role = ServingRole::Unified;
+    std::optional<ServingRole> pending_role;
+    bool paused                       = false;
+    bool coupled_domain               = false;
+    std::uint32_t pp_size             = 1;
+    std::uint32_t block_tokens        = 64;
+    std::uint32_t effective_max_batch = 64;
+    bool has_durable_fixed_state      = false;
+    bool use_speculative              = false;
+
+    std::vector<ReplicaState> replicas;
+    FlatMap<std::uint32_t, std::uint32_t> replica_id_to_local;
+    FlatMap<model::RequestId, RequestRecord> requests;
+    std::deque<model::RequestId> completed_order;
+    FlatMap<model::RequestId, RequestStatusView> completed_history;
+    FlatMap<model::RequestId, const model::SequenceStepOutput*> scratch_out_map;
+    std::deque<model::DecisionNeeded> pending_head_decisions;
+    std::vector<RequestDeltaEvent> events;
+
+    std::uint64_t next_request_id    = 1;
+    model::StepId next_step_id       = 1;
+    model::StepId last_submitted_step = 0;
+    std::uint32_t rr_replica_cursor  = 0;
+    std::uint64_t eplb_epoch         = 0;
+    std::uint64_t weight_epoch       = 0;
+    context::CompletedEpochs completed_epochs{};
+    EngineStats stats{};
+
+    // Host Tier async transfer queue + online EWMA bandwidth estimator.
+    std::uint64_t next_host_transfer_id = 1;
+    std::vector<PendingHostTransfer> outgoing_host_transfers;
+    FlatMap<std::uint64_t, ActiveHostTransfer> active_host_transfers;
+    // Maps in-flight promote MigrationId -> waiting Promoting request IDs (concurrent coalescing!).
+    FlatMap<context::MigrationId, std::vector<model::RequestId>> migration_waiters;
+    // Tracks which transfer owns each in-flight promote MigrationId (for reserved-bytes accounting).
+    FlatMap<context::MigrationId, std::size_t> promote_migration_bytes;
+    double ewma_h2d_bytes_per_ms      = 25.0 * 1024.0 * 1024.0;
+    double ewma_prefill_tokens_per_ms = 4.0;
+
+    Impl(EngineConfig cfg, model::ExecutionBackend& be, text::GrammarCompiler* gc,
+         StepObserver* obs, TaskPool* gpool);
+
+    // Core helpers (engine_core.cpp):
+    static std::uint32_t resolve_pp_size(const EngineConfig& cfg) noexcept {
+        return std::max(1U, cfg.topology.config.pp_size);
+    }
+    static void advance_all_cp_epochs(ReplicaState& rep) noexcept;
+    [[nodiscard]] std::uint32_t choose_replica(std::optional<std::uint32_t> target_replica) const;
+    void remove_active_id(ReplicaState& rep, model::RequestId id) noexcept;
+    void remove_promoting_id(ReplicaState& rep, model::RequestId id) noexcept;
+    [[nodiscard]] context::RetirementFence
+    current_compute_fence(model::StepId step_id) const noexcept;
+    [[nodiscard]] model::StepId safe_fence_for_replica(std::uint32_t replica_id) const noexcept;
+    [[nodiscard]] RequestStatusView make_status_view(const RequestRecord& r) const noexcept;
+    void record_completed_status(const RequestRecord& r);
+    void finalize_deferred_sequence_release(ReplicaState& rep, RequestRecord& req);
+    void finish_request_by_id(model::RequestId req_id, FinishReason reason,
+                              model::StepId fence_step, std::string error_msg = {});
+    [[nodiscard]] static bool patch_has_gpu_ops(const context::ContextStepPatch& p) noexcept;
+    [[nodiscard]] static bool patch_has_relocation_ops(const context::ContextStepPatch& p) noexcept;
+    [[nodiscard]] static bool
+    envelope_has_maintenance_ops(const model::CollectiveEnvelope& env) noexcept;
+    void dispatch_decision_batch(const model::DecisionNeeded& needed);
+    bool flush_pending_head_decisions();
+    bool poll_and_process_outcomes(std::uint64_t now_ns);
+    void handle_discarded_flight(const InFlightStep& flight);
+    void handle_committed_flight(const InFlightStep& flight);
+    void maybe_complete_role_switch();
+    bool prepare_and_launch_envelope(model::CollectiveEnvelope env, bool is_overlap_second,
+                                     std::uint64_t now_ns);
+    [[nodiscard]] std::uint32_t
+    count_envelope_pending_decisions(const model::CollectiveEnvelope& env) const noexcept;
+    [[nodiscard]] bool
+    envelope_will_pause_for_decision(const model::CollectiveEnvelope& env) const noexcept;
+    bool try_submit_next_step(std::uint64_t now_ns);
+
+    // Admission, vision pins, preemption & promoting (engine_admission.cpp):
+    void release_req_vision_slice(ReplicaState& rep, RequestRecord& req, std::size_t slice_idx,
+                                  bool emit_release);
+    void release_all_req_vision_pins(ReplicaState& rep, RequestRecord& req,
+                                     bool emit_release = true);
+    void release_consumed_req_vision_pins(ReplicaState& rep, RequestRecord& req);
+    std::size_t try_evict_cold(ReplicaState& rep, std::size_t target_bytes,
+                               std::span<const context::NodeId> excluded_nodes = {},
+                               context::StorageTier tier = context::StorageTier::Device);
+    bool ensure_tail_blocks(ReplicaState& rep, RequestRecord& req, std::uint32_t target_blocks,
+                            context::ContextStepPatch* dst_patch = nullptr,
+                            std::vector<context::ContextStepPatch>* dst_cp = nullptr);
+    std::optional<model::RequestId>
+    try_preempt_victim(ReplicaState& rep, model::RequestId protected_id,
+                       const FlatSet<model::RequestId>* protected_batch = nullptr,
+                       model::StepId min_fence_step                     = 0);
+    bool start_async_promote_for_request(ReplicaState& rep, RequestRecord& req,
+                                         const context::PrefixMatch& match);
+    bool finish_admitting_request(ReplicaState& rep, RequestRecord& req,
+                                  std::deque<model::RequestId>* source_queue);
+    bool admit_one_from_queue(ReplicaState& rep, std::deque<model::RequestId>& q);
+    void admit_requests();
+
+    // Hybrid cache policy, 4-path exact capture & Host Tier controller (engine_cache_policy.cpp):
+    [[nodiscard]] std::uint32_t effective_sparse_stride_blocks(const ReplicaState& rep) const noexcept;
+    void build_capture_plan(const ReplicaState& rep, RequestRecord& req,
+                            const context::PrefixMatch& match) const;
+    [[nodiscard]] std::uint32_t next_prefill_capture_token(const RequestRecord& req) const noexcept;
+    [[nodiscard]] std::optional<std::pair<context::CheckpointTier, bool>>
+    should_capture_decode_block(const ReplicaState& rep, const RequestRecord& req,
+                                std::uint32_t block_index) const noexcept;
+    void record_checkpoint_published(ReplicaState& rep, RequestRecord& req,
+                                     context::NodeId node_id, std::uint32_t block_index,
+                                     bool is_rolling, context::RetirementFence fence);
+    void publish_completed_blocks(ReplicaState& rep, RequestRecord& req,
+                                  model::StepId committed_step_id);
+    void capture_eos_checkpoint_if_aligned(ReplicaState& rep, RequestRecord& req,
+                                           context::RetirementFence fence);
+    void clear_rolling_tail_on_release(ReplicaState& rep, RequestRecord& req,
+                                       bool preserve_as_durable, context::RetirementFence fence);
+    [[nodiscard]] bool should_use_host_match(const ReplicaState& rep,
+                                             const context::PrefixMatch& match) const noexcept;
+    void maybe_schedule_host_demotions();
+    void handle_host_transfer_completed(std::uint64_t transfer_id, bool ok,
+                                        std::uint64_t elapsed_ns);
+};
+
+} // namespace ninfer::engine

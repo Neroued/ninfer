@@ -36,6 +36,8 @@ struct SchedulableSeq {
     bool is_decode_ready            = false;
     // Non-zero when ExactBoundedReplay must reconstruct state over [computed - replay, computed).
     std::uint32_t replay_tokens     = 0;
+    // Next planned Prefill checkpoint token boundary (aligned to k * block_tokens; 0 = none).
+    std::uint32_t next_capture_token = 0;
 
     [[nodiscard]] constexpr bool needs_prefill() const noexcept {
         return !is_decode_ready && (computed_tokens < total_tokens || replay_tokens > 0);

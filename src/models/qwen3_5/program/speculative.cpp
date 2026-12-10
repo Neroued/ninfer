@@ -386,6 +386,36 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         st.mtp_exec->forward_batched(ain, dummy_norm, nullptr, ws, exec);
     };
 
+    // ReplaySSM cross-boundary checkpoint capture BEFORE SpecDecision overwrites initial_state!
+    if (!capture_verify_head_only && !b.spec_capture_targets.empty() && replay_ptr != nullptr) {
+        for (const auto& sc : b.spec_capture_targets) {
+            const std::int32_t row_b = static_cast<std::int32_t>(sc.work_index);
+            if (row_b < 0 || row_b >= B) { continue; }
+            const ops::LinearReplayFoldRow frow{
+                .source_offset      = static_cast<std::int64_t>(sc.src_state_offset),
+                .destination_offset = static_cast<std::int64_t>(sc.dst_state_offset),
+                .commit_columns     = static_cast<std::int32_t>(sc.cap_cols),
+            };
+            st.text_exec->fold_speculative_state_rows(
+                *replay_ptr, b.state_view.arena_base,
+                std::span<const ops::LinearReplayFoldRow>(&frow, 1), exec, row_b);
+            if (st.mtp_exec != nullptr && st.weights.owns_lm_head &&
+                st.ctx_layout.continuation_field_idx != UINT32_MAX && sc.cap_cols >= 1U &&
+                sc.cap_cols <= static_cast<std::uint32_t>(W) && raw_wb.data != nullptr) {
+                const auto cfield = st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx);
+                const std::size_t col_b = static_cast<std::size_t>(H) * 2U;
+                const std::size_t src_off =
+                    (static_cast<std::size_t>(row_b) * static_cast<std::size_t>(W) +
+                     static_cast<std::size_t>(sc.cap_cols - 1U)) *
+                    col_b;
+                copy_bytes_async(
+                    b.state_view.arena_base.subspan(sc.dst_state_offset + cfield.offset_bytes,
+                                                    col_b),
+                    raw_wb.const_memory_span().subspan(src_off, col_b), exec);
+            }
+        }
+    }
+
     const bool mtp_offload = (st.offload_moe && st.mtp_exec != nullptr);
 
     if (rid.pp.size == 1U) {
@@ -422,6 +452,41 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             run_fold_and_commit();
             run_mtp_align(false);
         }
+    // Sync updated DFlash SWA ring into SpecCheckpointSlot after SpecDecision materializes accepted columns!
+    if (!capture_verify_head_only && !b.spec_capture_targets.empty() && st.dflash_exec != nullptr &&
+        st.weights.owns_lm_head && st.ctx_layout.dflash_swa_k_field_idx != UINT32_MAX &&
+        st.ctx_layout.dflash_swa_v_field_idx != UINT32_MAX) {
+        const auto kf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_k_field_idx);
+        const auto vf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_v_field_idx);
+        const std::size_t k_bytes = static_cast<std::size_t>(kf.layers) * kf.layer_stride_bytes;
+        const std::size_t v_bytes = static_cast<std::size_t>(vf.layers) * vf.layer_stride_bytes;
+        for (const auto& sc : b.spec_capture_targets) {
+            if (sc.live_state_offset == context::kInvalidByteOffset ||
+                sc.dst_state_offset == context::kInvalidByteOffset ||
+                sc.live_state_offset == sc.dst_state_offset) {
+                continue;
+            }
+            if (vf.offset_bytes >= kf.offset_bytes) {
+                const std::size_t span_bytes = (vf.offset_bytes - kf.offset_bytes) + v_bytes;
+                copy_bytes_async(
+                    b.state_view.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes,
+                                                    span_bytes),
+                    b.state_view.arena_base.subspan(sc.live_state_offset + kf.offset_bytes,
+                                                    span_bytes),
+                    exec);
+            } else {
+                copy_bytes_async(
+                    b.state_view.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes, k_bytes),
+                    b.state_view.arena_base.subspan(sc.live_state_offset + kf.offset_bytes, k_bytes),
+                    exec);
+                copy_bytes_async(
+                    b.state_view.arena_base.subspan(sc.dst_state_offset + vf.offset_bytes, v_bytes),
+                    b.state_view.arena_base.subspan(sc.live_state_offset + vf.offset_bytes, v_bytes),
+                    exec);
+            }
+        }
+    }
+
         return;
     }
 
@@ -473,6 +538,41 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         run_fold_and_commit();
         run_mtp_align(false);
     }
+    // Sync updated DFlash SWA ring into SpecCheckpointSlot after SpecDecision materializes accepted columns!
+    if (!capture_verify_head_only && !b.spec_capture_targets.empty() && st.dflash_exec != nullptr &&
+        st.weights.owns_lm_head && st.ctx_layout.dflash_swa_k_field_idx != UINT32_MAX &&
+        st.ctx_layout.dflash_swa_v_field_idx != UINT32_MAX) {
+        const auto kf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_k_field_idx);
+        const auto vf = st.ctx_layout.state_field(st.ctx_layout.dflash_swa_v_field_idx);
+        const std::size_t k_bytes = static_cast<std::size_t>(kf.layers) * kf.layer_stride_bytes;
+        const std::size_t v_bytes = static_cast<std::size_t>(vf.layers) * vf.layer_stride_bytes;
+        for (const auto& sc : b.spec_capture_targets) {
+            if (sc.live_state_offset == context::kInvalidByteOffset ||
+                sc.dst_state_offset == context::kInvalidByteOffset ||
+                sc.live_state_offset == sc.dst_state_offset) {
+                continue;
+            }
+            if (vf.offset_bytes >= kf.offset_bytes) {
+                const std::size_t span_bytes = (vf.offset_bytes - kf.offset_bytes) + v_bytes;
+                copy_bytes_async(
+                    b.state_view.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes,
+                                                    span_bytes),
+                    b.state_view.arena_base.subspan(sc.live_state_offset + kf.offset_bytes,
+                                                    span_bytes),
+                    exec);
+            } else {
+                copy_bytes_async(
+                    b.state_view.arena_base.subspan(sc.dst_state_offset + kf.offset_bytes, k_bytes),
+                    b.state_view.arena_base.subspan(sc.live_state_offset + kf.offset_bytes, k_bytes),
+                    exec);
+                copy_bytes_async(
+                    b.state_view.arena_base.subspan(sc.dst_state_offset + vf.offset_bytes, v_bytes),
+                    b.state_view.arena_base.subspan(sc.live_state_offset + vf.offset_bytes, v_bytes),
+                    exec);
+            }
+        }
+    }
+
 }
 
 } // namespace ninfer::models::qwen3_5

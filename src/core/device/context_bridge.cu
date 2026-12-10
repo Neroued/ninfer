@@ -336,7 +336,8 @@ GpuExecutionBackend::GpuExecutionBackend(DeviceContext& device_ctx,
       workspace_(workspace),
       executor_(executor),
       config_(config),
-      patch_applier_(device_ctx, config.max_flight_slots, config.scatter_capacity_per_slot) {
+      patch_applier_(device_ctx, config.max_flight_slots, config.scatter_capacity_per_slot),
+      arena_copy_batch_(device_ctx.device_id(), 512) {
     if (config_.max_flight_slots == 0 || config_.output_staging_bytes == 0) {
         throw std::invalid_argument("GpuExecutionBackend requires positive flight slots and staging");
     }
@@ -347,6 +348,15 @@ GpuExecutionBackend::GpuExecutionBackend(DeviceContext& device_ctx,
 }
 
 GpuExecutionBackend::~GpuExecutionBackend() {
+    {
+        std::lock_guard lk(arena_transfer_mu_);
+        if (!pending_arena_transfers_.empty()) {
+            try {
+                device_ctx_.synchronize(StreamDomain::Transfer);
+            } catch (...) {}
+            pending_arena_transfers_.clear();
+        }
+    }
     bool synced_stream = false;
     for (auto& f : flights_) {
         if (!f.active) { continue; }
@@ -572,6 +582,65 @@ void GpuExecutionBackend::on_eplb_update(
 void GpuExecutionBackend::on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) {
     ++stats_.sequences_released;
     executor_.on_release_sequence(replica_id, seq_id);
+}
+
+bool GpuExecutionBackend::submit_arena_transfer(std::uint64_t transfer_id,
+                                                std::span<const context::TransferCopy> copies,
+                                                std::uint32_t replica_id) {
+    if (replica_id != config_.local_replica_id) { return false; }
+    std::lock_guard lk(arena_transfer_mu_);
+    for (const auto& c : copies) {
+        if (c.bytes == 0U) { continue; }
+        if ((c.src_tier == context::StorageTier::Host || c.dst_tier == context::StorageTier::Host) &&
+            host_arena_ == nullptr) {
+            return false;
+        }
+    }
+    const auto tx_view = device_ctx_.transfer_view();
+    arena_copy_batch_.clear();
+    for (const auto& c : copies) {
+        if (c.bytes == 0U) { continue; }
+        const auto src_span =
+            resolve_arena_span(c.src_tier, c.src_offset, c.bytes, device_arena_, host_arena_);
+        const auto dst_span =
+            resolve_arena_span(c.dst_tier, c.dst_offset, c.bytes, device_arena_, host_arena_);
+        if (!arena_copy_batch_.try_append(dst_span, src_span)) {
+            arena_copy_batch_.submit(tx_view);
+            arena_copy_batch_.clear();
+            if (!arena_copy_batch_.try_append(dst_span, src_span)) {
+                copy_bytes_async(dst_span, src_span, tx_view);
+            }
+        }
+    }
+    if (arena_copy_batch_.size() > 0U) {
+        arena_copy_batch_.submit(tx_view);
+        arena_copy_batch_.clear();
+    }
+    CompletionEvent ev;
+    if (!free_transfer_events_.empty()) {
+        ev = std::move(free_transfer_events_.back());
+        free_transfer_events_.pop_back();
+    } else {
+        ev = CompletionEvent(device_ctx_);
+    }
+    ev.record(tx_view);
+    pending_arena_transfers_.push_back(PendingArenaTransfer{transfer_id, std::move(ev)});
+    return true;
+}
+
+std::vector<std::uint64_t> GpuExecutionBackend::poll_arena_transfers() {
+    std::vector<std::uint64_t> done;
+    std::lock_guard lk(arena_transfer_mu_);
+    while (!pending_arena_transfers_.empty()) {
+        if (!pending_arena_transfers_.front().event.ready()) { break; }
+        auto entry = std::move(pending_arena_transfers_.front());
+        pending_arena_transfers_.pop_front();
+        done.push_back(entry.id);
+        if (free_transfer_events_.size() < 64U) {
+            free_transfer_events_.push_back(std::move(entry.event));
+        }
+    }
+    return done;
 }
 
 } // namespace ninfer

@@ -34,6 +34,18 @@ void append_openai_chat_usage_chunk(std::string& out, std::string_view response_
     w.val_u64(usage.completion_tokens);
     w.key("total_tokens");
     w.val_u64(static_cast<std::uint64_t>(usage.prompt_tokens) + usage.completion_tokens);
+    w.key("prompt_tokens_details");
+    w.begin_obj();
+    w.key("cached_tokens");
+    w.val_u64(usage.cached_tokens);
+    w.end_obj();
+    if (usage.reasoning_tokens > 0U) {
+        w.key("completion_tokens_details");
+        w.begin_obj();
+        w.key("reasoning_tokens");
+        w.val_u64(usage.reasoning_tokens);
+        w.end_obj();
+    }
     w.end_obj();
     w.end_obj();
     out.append("\n\n");
@@ -47,7 +59,8 @@ SseStreamEmitter::SseStreamEmitter(ApiFormat api, std::string response_id, std::
       created_ts_(created_ts), include_usage_(include_usage),
       resp_msg_item_id_("msg_" + response_id_) {}
 
-void SseStreamEmitter::emit_start(std::string& out, std::uint32_t prompt_tokens) {
+void SseStreamEmitter::emit_start(std::string& out, std::uint32_t prompt_tokens,
+                                  std::uint32_t cached_tokens) {
     if (started_) return;
     started_ = true;
     switch (api_) {
@@ -56,7 +69,7 @@ void SseStreamEmitter::emit_start(std::string& out, std::uint32_t prompt_tokens)
         ++resp_seq_no_;
         break;
     case ApiFormat::AnthropicMessages:
-        append_anthropic_sse_start(out, response_id_, model_, prompt_tokens);
+        append_anthropic_sse_start(out, response_id_, model_, prompt_tokens, cached_tokens);
         break;
     case ApiFormat::OpenAiChat:
     case ApiFormat::OpenAiCompletions:
@@ -249,7 +262,7 @@ void SseStreamEmitter::emit_delta(std::string& out, const CanonicalStreamDelta& 
 
 void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& comp) {
     if (finished_) return;
-    if (!started_) emit_start(out, comp.usage.prompt_tokens);
+    if (!started_) emit_start(out, comp.usage.prompt_tokens, comp.usage.cached_tokens);
     finished_ = true;
 
     const std::string eff_finish =

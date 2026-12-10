@@ -4,10 +4,110 @@
 
 #include <toml.hpp>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <limits>
 #include <utility>
 
 namespace ninfer::config {
+
+std::string expand_env_vars(std::string_view input) {
+    if (input.find("${") == std::string_view::npos) { return std::string(input); }
+    std::string out;
+    out.reserve(input.size());
+    std::size_t i = 0;
+    while (i < input.size()) {
+        if (i + 1U < input.size() && input[i] == '$' && input[i + 1U] == '{') {
+            const std::size_t close = input.find('}', i + 2U);
+            if (close == std::string_view::npos) {
+                throw ConfigError("unterminated environment variable reference in '" +
+                                  std::string(input) + "'");
+            }
+            const std::string_view expr = input.substr(i + 2U, close - (i + 2U));
+            std::string_view var_name   = expr;
+            std::optional<std::string_view> fallback;
+            if (const std::size_t sep = expr.find(":-"); sep != std::string_view::npos) {
+                var_name = expr.substr(0U, sep);
+                fallback = expr.substr(sep + 2U);
+            }
+            if (var_name.empty()) {
+                throw ConfigError("empty environment variable name in '" + std::string(input) + "'");
+            }
+            const std::string key_str(var_name);
+            const char* val = std::getenv(key_str.c_str());
+            if (val != nullptr && val[0] != '\0') {
+                out.append(val);
+            } else if (fallback.has_value()) {
+                out.append(*fallback);
+            } else {
+                throw ConfigError("environment variable '" + key_str + "' is not set (referenced in '" +
+                                  std::string(input) + "')",
+                                  key_str);
+            }
+            i = close + 1U;
+            continue;
+        }
+        out.push_back(input[i++]);
+    }
+    return out;
+}
+
+std::size_t parse_byte_size(std::string_view text) {
+    auto trim = [](std::string_view sv) {
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+            sv.remove_prefix(1);
+        }
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+            sv.remove_suffix(1);
+        }
+        return sv;
+    };
+    const std::string_view s = trim(text);
+    if (s.empty()) { throw ConfigError("empty byte size string"); }
+    std::string lower;
+    lower.reserve(s.size());
+    for (char c : s) { lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c)))); }
+    if (lower == "auto") { return 0U; }
+
+    std::size_t num_end = 0;
+    while (num_end < lower.size() &&
+           std::isdigit(static_cast<unsigned char>(lower[num_end]))) {
+        ++num_end;
+    }
+    if (num_end == 0U) {
+        throw ConfigError("invalid byte size '" + std::string(text) + "'");
+    }
+    const std::string_view num_part = std::string_view(lower).substr(0U, num_end);
+    const std::string_view unit     = trim(std::string_view(lower).substr(num_end));
+
+    std::uint64_t base = 0;
+    try {
+        base = std::stoull(std::string(num_part));
+    } catch (...) {
+        throw ConfigError("byte size integer overflow in '" + std::string(text) + "'");
+    }
+
+    std::uint64_t mult = 1ULL;
+    if (unit.empty() || unit == "b") {
+        mult = 1ULL;
+    } else if (unit == "k" || unit == "kb" || unit == "kib") {
+        mult = 1ULL << 10;
+    } else if (unit == "m" || unit == "mb" || unit == "mib") {
+        mult = 1ULL << 20;
+    } else if (unit == "g" || unit == "gb" || unit == "gib") {
+        mult = 1ULL << 30;
+    } else if (unit == "t" || unit == "tb" || unit == "tib") {
+        mult = 1ULL << 40;
+    } else {
+        throw ConfigError("unknown byte size unit '" + std::string(unit) + "' in '" +
+                          std::string(text) + "'");
+    }
+    if (base > std::numeric_limits<std::size_t>::max() / mult) {
+        throw ConfigError("byte size overflow in '" + std::string(text) + "'");
+    }
+    return static_cast<std::size_t>(base * mult);
+}
 
 struct ConfigNode::Impl {
     std::shared_ptr<toml::table> root_owner;
@@ -37,11 +137,42 @@ bool ConfigNode::contains(std::string_view key) const noexcept {
     return impl_ && impl_->find(key) != nullptr;
 }
 
+std::string ConfigNode::path() const { return impl_ ? impl_->prefix : std::string{}; }
+
+std::vector<std::string> ConfigNode::keys() const {
+    std::vector<std::string> out;
+    if (!impl_ || !impl_->tbl) return out;
+    out.reserve(impl_->tbl->size());
+    for (const auto& [k, _] : *impl_->tbl) { out.emplace_back(k.str()); }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void ConfigNode::reject_unknown_keys(std::span<const std::string_view> allowed) const {
+    if (!impl_ || !impl_->tbl) return;
+    for (const auto& [k, _] : *impl_->tbl) {
+        const std::string_view ks = k.str();
+        const bool ok             = std::any_of(allowed.begin(), allowed.end(),
+                                                [&](std::string_view a) { return a == ks; });
+        if (!ok) {
+            std::string valid_list;
+            for (std::size_t i = 0; i < allowed.size(); ++i) {
+                if (i > 0U) valid_list += ", ";
+                valid_list.append(allowed[i]);
+            }
+            const std::string fk = impl_->full_key(ks);
+            throw ConfigError("unknown configuration key '" + fk + "' (allowed: " + valid_list +
+                              ")",
+                              fk);
+        }
+    }
+}
+
 std::optional<std::string> ConfigNode::try_string(std::string_view key) const {
     if (!impl_) return std::nullopt;
     const auto* n = impl_->find(key);
     if (!n) return std::nullopt;
-    if (const auto v = n->value<std::string>()) return *v;
+    if (const auto v = n->value<std::string>()) return expand_env_vars(*v);
     throw ConfigError("expected string for key '" + impl_->full_key(key) + "'",
                       impl_->full_key(key));
 }
@@ -114,6 +245,31 @@ bool ConfigNode::bool_or(std::string_view key, bool fallback) const {
     return fallback;
 }
 
+std::size_t ConfigNode::bytes_or(std::string_view key, std::size_t fallback) const {
+    if (!impl_) return fallback;
+    const auto* n = impl_->find(key);
+    if (!n) return fallback;
+    if (const auto iv = n->value<std::int64_t>()) {
+        if (*iv < 0) {
+            throw ConfigError("expected non-negative byte size for key '" + impl_->full_key(key) +
+                              "'",
+                              impl_->full_key(key));
+        }
+        return static_cast<std::size_t>(*iv);
+    }
+    if (const auto sv = n->value<std::string>()) {
+        try {
+            return parse_byte_size(expand_env_vars(*sv));
+        } catch (const ConfigError& e) {
+            throw ConfigError("invalid byte size for key '" + impl_->full_key(key) +
+                              "': " + e.what(),
+                              impl_->full_key(key));
+        }
+    }
+    throw ConfigError("expected integer or byte-size string for key '" + impl_->full_key(key) + "'",
+                      impl_->full_key(key));
+}
+
 ConfigNode ConfigNode::table(std::string_view key) const {
     if (!impl_) return ConfigNode{};
     const auto* n = impl_->find(key);
@@ -174,8 +330,73 @@ std::vector<std::string> ConfigNode::string_array(std::string_view key) const {
             throw ConfigError("expected string element in '" + impl_->full_key(key) + "'",
                               impl_->full_key(key));
         }
-        out.push_back(*v);
+        out.push_back(expand_env_vars(*v));
     }
+    return out;
+}
+
+std::vector<std::uint32_t> ConfigNode::u32_array(std::string_view key) const {
+    std::vector<std::uint32_t> out;
+    if (!impl_) return out;
+    const auto* n = impl_->find(key);
+    if (!n) return out;
+    const auto* arr = n->as_array();
+    if (!arr) {
+        throw ConfigError("expected integer array for key '" + impl_->full_key(key) + "'",
+                          impl_->full_key(key));
+    }
+    out.reserve(arr->size());
+    for (const auto& elem : *arr) {
+        if (const auto iv = elem.value<std::int64_t>()) {
+            if (*iv < 0 || *iv > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
+                throw ConfigError("uint32 out of range in '" + impl_->full_key(key) + "'",
+                                  impl_->full_key(key));
+            }
+            out.push_back(static_cast<std::uint32_t>(*iv));
+        } else if (const auto sv = elem.value<std::string>()) {
+            const std::string exp = expand_env_vars(*sv);
+            try {
+                std::size_t pos       = 0;
+                const unsigned long v = std::stoul(exp, &pos);
+                if (pos != exp.size() || v > std::numeric_limits<std::uint32_t>::max()) {
+                    throw std::out_of_range("bad u32");
+                }
+                out.push_back(static_cast<std::uint32_t>(v));
+            } catch (...) {
+                throw ConfigError("expected unsigned integer element in '" + impl_->full_key(key) +
+                                  "'",
+                                  impl_->full_key(key));
+            }
+        } else {
+            throw ConfigError("expected integer element in '" + impl_->full_key(key) + "'",
+                              impl_->full_key(key));
+        }
+    }
+    return out;
+}
+
+std::vector<std::pair<std::string, std::string>> ConfigNode::string_map(std::string_view key) const {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (!impl_) return out;
+    const auto* n = impl_->find(key);
+    if (!n) return out;
+    const auto* sub = n->as_table();
+    if (!sub) {
+        throw ConfigError("expected table for key '" + impl_->full_key(key) + "'",
+                          impl_->full_key(key));
+    }
+    out.reserve(sub->size());
+    for (const auto& [k, v] : *sub) {
+        const auto sv = v.value<std::string>();
+        if (!sv) {
+            throw ConfigError("expected string value for key '" + impl_->full_key(key) + "." +
+                              std::string(k.str()) + "'",
+                              impl_->full_key(key));
+        }
+        out.emplace_back(std::string(k.str()), expand_env_vars(*sv));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
     return out;
 }
 

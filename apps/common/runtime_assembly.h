@@ -3,9 +3,11 @@
 #include "ninfer/engine/config.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/model/registry.h"
+#include "ninfer/distributed/execution_driver.h"
 #include "ninfer/serve/server.h"
 #include "ninfer/text/grammar.h"
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -64,6 +66,27 @@ void populate_serving_frontend_bootstrap(const model::ModelRuntimeDescriptor& de
 [[nodiscard]] std::function<void(const protocol::CanonicalRequest&, frontend::PreparedPrompt&,
                                  engine::RequestSpec&)>
 build_multimodal_hook(model::ModelInstance& instance);
+
+// Unified serving configuration (single source of truth for TOML + CLI + --dry-run).
+struct ServeLaunchConfig {
+    serve::ServingConfig serving{};
+    distributed::DistributedDriverConfig driver{};
+    EngineRuntimeOverrides engine_overrides{};
+    FrontendRuntimeOptions frontend_options{};
+    std::string family_override;
+    std::string log_level = "info";
+    bool dry_run          = false;
+};
+
+// Parses unified serve.toml ([server]/[http], [model], [engine], [frontend], [parallel],
+// [cluster], [node_defaults], [[nodes]], optional topology_file) with strict unknown-key checks.
+void parse_serve_toml(std::string_view toml_text, ServeLaunchConfig& out,
+                      const std::filesystem::path& base_dir = {});
+void load_serve_toml(const std::filesystem::path& path, ServeLaunchConfig& out);
+
+// Formats a concise human-readable summary of the resolved config, topology, and node map.
+[[nodiscard]] std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
+                                                          const model::ExecutionTopology& topo);
 
 // Shared CLI parser for model/parallel flags across ninfer-serve and ninfer-worker.
 // Returns true if argv[i] (and its argument) was consumed.

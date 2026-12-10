@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
@@ -301,6 +302,64 @@ TEST_CASE("SmallVector push_back/assign/resize handle self-aliased elements safe
     v.resize(9, v.front());
     REQUIRE(v.size() == 9);
     for (const auto& s : v) CHECK(s == "beta_long_string_avoiding_sso_buffer");
+}
+
+
+TEST_CASE("ConfigNode strict schema validation, env expansion, u32 arrays, string maps, and byte sizes") {
+    ::setenv("NINFER_TEST_MODEL_DIR", "/nvme/models", 1);
+    ::unsetenv("NINFER_TEST_UNSET_VAR");
+
+    const auto root = ninfer::config::ConfigNode::parse_toml(R"(
+artifact = "${NINFER_TEST_MODEL_DIR}/qwen.ninfer"
+fallback = "${NINFER_TEST_UNSET_VAR:-/default/path}"
+devices_int = [0, 1, 6, 7]
+devices_str = ["2", "3"]
+cap_str = "6GiB"
+cap_auto = "auto"
+cap_int = 1048576
+
+[env]
+NCCL_IB_DISABLE = "1"
+MODEL_ROOT = "${NINFER_TEST_MODEL_DIR}"
+)");
+
+    const std::array<std::string_view, 8> allowed = {
+        "artifact", "fallback", "devices_int", "devices_str",
+        "cap_str", "cap_auto", "cap_int", "env",
+    };
+    CHECK_NOTHROW(root.reject_unknown_keys(allowed));
+    const std::array<std::string_view, 2> too_narrow = {"artifact", "fallback"};
+    CHECK_THROWS_AS(root.reject_unknown_keys(too_narrow), ninfer::ConfigError);
+
+    CHECK(root.string_or("artifact", "") == "/nvme/models/qwen.ninfer");
+    CHECK(root.string_or("fallback", "") == "/default/path");
+
+    const auto di = root.u32_array("devices_int");
+    REQUIRE(di.size() == 4U);
+    CHECK(di[0] == 0U);
+    CHECK(di[2] == 6U);
+    CHECK(di[3] == 7U);
+
+    const auto ds = root.u32_array("devices_str");
+    REQUIRE(ds.size() == 2U);
+    CHECK(ds[0] == 2U);
+    CHECK(ds[1] == 3U);
+
+    CHECK(root.bytes_or("cap_str", 0U) == (std::size_t{6} << 30U));
+    CHECK(root.bytes_or("cap_auto", 123U) == 0U);
+    CHECK(root.bytes_or("cap_int", 0U) == 1048576U);
+    CHECK(ninfer::config::parse_byte_size("512MiB") == (std::size_t{512} << 20U));
+    CHECK_THROWS_AS((void)ninfer::config::parse_byte_size("12XB"), ninfer::ConfigError);
+
+    const auto env_map = root.string_map("env");
+    REQUIRE(env_map.size() == 2U);
+    CHECK(env_map[0].first == "MODEL_ROOT");
+    CHECK(env_map[0].second == "/nvme/models");
+    CHECK(env_map[1].first == "NCCL_IB_DISABLE");
+    CHECK(env_map[1].second == "1");
+
+    CHECK_THROWS_AS((void)ninfer::config::expand_env_vars("${NINFER_TEST_UNSET_VAR}"), ninfer::ConfigError);
+    ::unsetenv("NINFER_TEST_MODEL_DIR");
 }
 
 } // namespace

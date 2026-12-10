@@ -25,7 +25,9 @@ void on_signal(int) { g_stop = 1; }
 ninfer::ServingRole parse_role(std::string_view r) {
     if (r == "prefill" || r == "PrefillOnly") return ninfer::ServingRole::PrefillOnly;
     if (r == "decode" || r == "DecodeOnly") return ninfer::ServingRole::DecodeOnly;
-    return ninfer::ServingRole::Unified;
+    if (r == "unified" || r == "Unified") return ninfer::ServingRole::Unified;
+    throw std::invalid_argument("invalid --role (expected unified | prefill | decode): " +
+                                std::string(r));
 }
 
 std::vector<std::uint32_t> parse_u32_csv(std::string_view s) {
@@ -66,9 +68,11 @@ ninfer::distributed::ExternalNodeProxySpec parse_node_proxy_spec(std::string_vie
 
 void print_usage() {
     std::fprintf(stdout,
-                 "Usage: ninfer-serve --artifact <path> [options]\n"
-                 "  --config <path>              Load TOML serving configuration file\n"
-                 "  --artifact <[id=]path>       Model .ninfer artifact path (required)\n"
+                 "Usage: ninfer-serve [--config <serve.toml>] [--artifact <path>] [options]\n"
+                 "  --config <path>              Load unified serve.toml configuration\n"
+                 "  --deployment <toml>          Optional standalone topology TOML (merged before CLI)\n"
+                 "  --dry-run                    Validate config, print effective topology, and exit\n"
+                 "  --artifact <[id=]path>       Model .ninfer artifact path\n"
                  "  --host <addr>                HTTP bind host (default: 0.0.0.0)\n"
                  "  --port <port>                HTTP bind port (default: 8000)\n"
                  "  --model <id>                 Served model identifier\n"
@@ -87,30 +91,32 @@ void print_usage() {
                  "  --draft-tokens <K>           Speculative draft tokens (default: 0/3/7)\n"
                  "  --proposal-head <mode>       full | optimized (default: optimized)\n"
                  "  --vision <0|1>               Enable multimodal vision encoder (default: 1)\n"
-                 "  --media-cache-mb <N>         CPU media preprocess LRU cache in MiB (default: 512, 0=off)\n"
+                 "  --media-cache <SZ>           CPU media preprocess LRU cache (e.g. 512MiB, 0=off)\n"
                  "  --vision-memory-budget <SZ>  Vision GPU budget (e.g. 64MiB/2GiB, default: auto)\n"
                  "  --default-chat-template-kwargs <json>  Default JSON kwargs for chat template\n"
                  "  --tool-strict-level <lvl>    auto | function | parameter (default: auto)\n"
                  "  --graph <0|1>                Enable CUDA/CoreX Graph decode/verify (default: 1)\n"
                  "  --warmup <0|1>               Enable startup Prefill/Graph/Vision warmup (default: 1)\n"
-                 "  --prefix-reuse <0|1>         Enable L3 prefix cache reuse (default: 1)\n"
-                 "  --overlap <0|1>              Enable Overlap=1 decode pipeline (default: 1)\n"
+                 "  --prefix-reuse <0|1>         Enable Radix prefix cache reuse (default: 1)\n"
+                 "  --overlap <0|1>              Enable non-speculative Decode Overlap=1 (default: 1)\n"
                  "  --batch-shape <policy>       graph-bucket | mixed-packed (default: graph-bucket)\n"
                  "  --spec-adaptive <0|1>        Enable adaptive speculative budget (default: 1)\n"
                  "  --spec-min-expand <f>        Adaptive spec expand EWMA threshold (default: 0.45)\n"
                  "  --spec-max-shrink <f>        Adaptive spec shrink EWMA threshold (default: 0.20)\n"
-                 "  --expert-cache-bytes <B>     Enable MoE host offload with GPU cache size\n"
+                 "  --expert-cache <SZ>          MoE host offload GPU cache (e.g. 6GiB; alias --expert-cache-bytes)\n"
+                 "  --max-zone3 <SZ>             Zone 3 KV arena cap (e.g. 24GiB; alias --max-zone3-bytes)\n"
                  "  --comm-backend <name>        auto | roce_verbs | nccl | noop\n"
                  "  --moe-backend <name>         auto | local_resident | ep_varlen_a2a | ep_dense_agrs\n"
                  "  --ep-wire <bf16|fp8>         EP dispatch wire format (default: bf16)\n"
                  "  --dp/pp/pcp/tp/adp/dcp/sp/ep/etp/vocab-tp <N>  Parallelism dimensions\n"
                  "  --stage-layers <b0:e0,...>   Explicit PP stage layer ranges\n"
-                 "  --deployment <toml>          Multi-node deployment TOML (SSH node-proxy launch)\n"
+                 "  --launcher <mode>            Cluster launcher: local | ssh | external\n"
+                 "  --expected-nodes <N>         External mode node count (dynamic Bootstrap rendezvous)\n"
                  "  --node-proxy <id>=<ip>:<p>[@r0,...]  Connect to pre-started remote node-proxy\n"
-                 "  --bootstrap-host <ip>        Leader IP advertised to remote workers\n"
+                 "  --bootstrap-host <ip|host>   Leader address advertised to remote workers\n"
                  "  --bootstrap-port <port>      Bootstrap rendezvous TCP port (default: 29500)\n"
                  "  --control-port <port>        Node-proxy control mux port (default: 29501)\n"
-                 "  --worker-bin <path>          Path to ninfer-worker binary\n"
+                 "  --worker-bin <path>          Default path to ninfer-worker binary\n"
                  "  --connect-timeout-ms <ms>    Distributed startup timeout (default: 120000)\n"
                  "  --rdma-dev <hcas>            Comma-separated RoCE HCAs\n"
                  "  --log-level <lvl>            trace|debug|info|warn|error\n");
@@ -121,18 +127,12 @@ void print_usage() {
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
-    ninfer::serve::ServingConfig cfg{};
-    cfg.http.bind_host = "0.0.0.0";
-    cfg.http.port      = 8000;
-    std::string family_override;
-    ninfer::runtime::FrontendRuntimeOptions fe_opts{};
+    ninfer::runtime::ServeLaunchConfig launch{};
+    launch.serving.http.bind_host = "0.0.0.0";
+    launch.serving.http.port      = 8000;
+
     std::string config_path;
     std::string deployment_path;
-    std::string log_level = "info";
-
-    ninfer::distributed::DistributedDriverConfig dcfg{};
-    dcfg.rank0_options.max_batch_size = 16;
-    ninfer::runtime::EngineRuntimeOverrides eng_overrides{};
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -141,32 +141,51 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--config" && i + 1 < argc) { config_path = argv[++i]; }
+        if (arg == "--deployment" && i + 1 < argc) { deployment_path = argv[++i]; }
     }
 
     try {
-        if (!config_path.empty()) {
-            const auto root         = ninfer::config::ConfigNode::load_file(config_path);
-            log_level               = root.string_or("log_level", log_level);
-            family_override         = root.string_or("family", family_override);
-            cfg.instance_id         = root.string_or("instance_id", cfg.instance_id);
-            cfg.numeric_instance_id = root.u64_or("numeric_instance_id", cfg.numeric_instance_id);
-            cfg.model_id            = root.string_or("model_id", cfg.model_id);
-            cfg.frontend_threads    = root.u32_or("frontend_threads", cfg.frontend_threads);
-            dcfg.rank0_options.artifact_path =
-                root.string_or("artifact", dcfg.rank0_options.artifact_path);
-            cfg.engine.initial_role = parse_role(root.string_or("role", "unified"));
-            const auto h = root.table("http");
-            if (h.valid()) {
-                cfg.http.bind_host  = h.string_or("bind_host", cfg.http.bind_host);
-                cfg.http.port       = static_cast<std::uint16_t>(h.u64_or("port", cfg.http.port));
-                cfg.http.io_threads = h.u32_or("io_threads", cfg.http.io_threads);
+        // Layer 1: Unified serve.toml
+        if (!config_path.empty()) { ninfer::runtime::load_serve_toml(config_path, launch); }
+
+        // Layer 2: Optional standalone deployment.toml (applied BEFORE CLI so CLI always wins!)
+        if (!deployment_path.empty()) {
+            auto dep                           = ninfer::distributed::load_deployment_toml(deployment_path);
+            launch.driver.rank0_options.parallel = dep.parallel;
+            if (!dep.comm_policy.backend_name.empty() &&
+                (launch.driver.rank0_options.comm_backend.empty() ||
+                 launch.driver.rank0_options.comm_backend == "auto")) {
+                launch.driver.rank0_options.comm_backend = dep.comm_policy.backend_name;
             }
+            if (!dep.master_host.empty()) { launch.driver.bootstrap_host = dep.master_host; }
+            if (!dep.bootstrap_bind_host.empty()) {
+                launch.driver.bootstrap_bind_host = dep.bootstrap_bind_host;
+            }
+            if (dep.bootstrap_port != 0U) { launch.driver.bootstrap_port = dep.bootstrap_port; }
+            if (dep.control_mux_port != 0U) {
+                launch.driver.control_mux_port = dep.control_mux_port;
+            }
+            if (dep.bootstrap_timeout_ms > 0U) {
+                launch.driver.connect_timeout_ms = static_cast<int>(dep.bootstrap_timeout_ms);
+            }
+            if (!dep.worker_binary.empty()) { launch.driver.worker_binary = dep.worker_binary; }
+            launch.driver.deployment = std::move(dep);
         }
+
+        // Layer 3: Explicit CLI flags (highest precedence — never clobbered by TOML)
+        auto& cfg           = launch.serving;
+        auto& dcfg          = launch.driver;
+        auto& eng_overrides = launch.engine_overrides;
+        auto& fe_opts       = launch.frontend_options;
 
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg = argv[i];
-            if (arg == "--config") {
+            if (arg == "--config" || arg == "--deployment") {
                 ++i;
+                continue;
+            }
+            if (arg == "--dry-run") {
+                launch.dry_run = true;
                 continue;
             }
             if (ninfer::runtime::parse_model_load_cli_arg(i, argc, argv, dcfg.rank0_options)) {
@@ -185,13 +204,13 @@ int main(int argc, char** argv) {
             } else if (arg == "--model") {
                 cfg.model_id = std::string(next());
             } else if (arg == "--family") {
-                family_override = std::string(next());
+                launch.family_override = std::string(next());
             } else if (arg == "--role") {
-                cfg.engine.initial_role = parse_role(next());
+                eng_overrides.initial_role = parse_role(next());
             } else if (arg == "--instance-id") {
                 cfg.instance_id = std::string(next());
             } else if (arg == "--log-level") {
-                log_level = std::string(next());
+                launch.log_level = std::string(next());
             } else if (arg == "--batch-shape") {
                 const auto v = next();
                 if (v == "graph-bucket" || v == "graph_bucket") {
@@ -209,20 +228,46 @@ int main(int argc, char** argv) {
                 eng_overrides.spec_max_accept_to_shrink = std::stod(std::string(next()));
             } else if (arg == "--local-devices") {
                 dcfg.local_device_ids = parse_u32_csv(next());
-            } else if (arg == "--deployment") {
-                deployment_path = std::string(next());
+            } else if (arg == "--launcher") {
+                if (!dcfg.deployment.has_value()) {
+                    dcfg.deployment = ninfer::distributed::DeploymentConfig{};
+                }
+                dcfg.deployment->launcher =
+                    ninfer::distributed::parse_cluster_launcher_kind(next());
+            } else if (arg == "--expected-nodes") {
+                if (!dcfg.deployment.has_value()) {
+                    dcfg.deployment = ninfer::distributed::DeploymentConfig{};
+                }
+                dcfg.deployment->expected_nodes =
+                    static_cast<std::uint32_t>(std::stoul(std::string(next())));
             } else if (arg == "--node-proxy") {
                 dcfg.external_node_proxies.push_back(parse_node_proxy_spec(next()));
             } else if (arg == "--bootstrap-host") {
                 dcfg.bootstrap_host = std::string(next());
+                if (dcfg.deployment.has_value()) {
+                    dcfg.deployment->master_host = dcfg.bootstrap_host;
+                }
             } else if (arg == "--bootstrap-port") {
                 dcfg.bootstrap_port = static_cast<std::uint16_t>(std::stoul(std::string(next())));
+                if (dcfg.deployment.has_value()) {
+                    dcfg.deployment->bootstrap_port = dcfg.bootstrap_port;
+                }
             } else if (arg == "--control-port") {
                 dcfg.control_mux_port = static_cast<std::uint16_t>(std::stoul(std::string(next())));
+                if (dcfg.deployment.has_value()) {
+                    dcfg.deployment->control_mux_port = dcfg.control_mux_port;
+                }
             } else if (arg == "--worker-bin") {
                 dcfg.worker_binary = std::string(next());
+                if (dcfg.deployment.has_value()) {
+                    dcfg.deployment->worker_binary = dcfg.worker_binary;
+                }
             } else if (arg == "--connect-timeout-ms") {
                 dcfg.connect_timeout_ms = std::stoi(std::string(next()));
+                if (dcfg.deployment.has_value()) {
+                    dcfg.deployment->bootstrap_timeout_ms =
+                        static_cast<std::uint32_t>(dcfg.connect_timeout_ms);
+                }
             } else if (arg == "--default-chat-template-kwargs") {
                 fe_opts.default_chat_template_kwargs_json = std::string(next());
             } else if (arg == "--tool-strict-level") {
@@ -242,35 +287,61 @@ int main(int argc, char** argv) {
             }
         }
 
-        ninfer::log::set_level(ninfer::log::parse_level(log_level));
+        ninfer::log::set_level(ninfer::log::parse_level(launch.log_level));
+        dcfg.log_level = launch.log_level;
 
+        // Resolve Node 0's effective local artifact path (per-node override takes precedence locally).
+        std::string node0_artifact = dcfg.rank0_options.artifact_path;
+        if (dcfg.deployment.has_value()) {
+            for (const auto& n : dcfg.deployment->nodes) {
+                if ((n.is_local || n.node_id == 0U) && !n.artifact_path.empty()) {
+                    node0_artifact = n.artifact_path;
+                    break;
+                }
+            }
+        }
+        if (node0_artifact.empty()) {
+            throw std::invalid_argument(
+                "ninfer-serve requires --artifact <path> (or [model].artifact / node[0].artifact)");
+        }
         if (dcfg.rank0_options.artifact_path.empty()) {
-            throw std::invalid_argument("ninfer-serve requires --artifact <path>");
+            dcfg.rank0_options.artifact_path = node0_artifact;
         }
         if (cfg.model_id == "default-model") {
             if (!dcfg.rank0_options.model_id.empty()) {
                 cfg.model_id = dcfg.rank0_options.model_id;
             } else {
-                cfg.model_id =
-                    std::filesystem::path(dcfg.rank0_options.artifact_path).stem().string();
+                cfg.model_id = std::filesystem::path(node0_artifact).stem().string();
             }
         }
         dcfg.rank0_options.model_id = cfg.model_id;
 
-        if (!deployment_path.empty()) {
-            dcfg.deployment            = ninfer::distributed::load_deployment_toml(deployment_path);
-            dcfg.rank0_options.parallel = dcfg.deployment->parallel;
-        }
-
-        ninfer::runtime::register_builtin_models();
-        ninfer::runtime::normalize_model_parallel_config(dcfg.rank0_options.artifact_path,
-                                                         dcfg.rank0_options.parallel);
+        // Sync final CLI-merged parallel config into DeploymentConfig before topology normalization.
         if (dcfg.deployment.has_value()) {
             dcfg.deployment->parallel = dcfg.rank0_options.parallel;
         }
 
-        const auto topo         = ninfer::model::build_topology(dcfg.rank0_options.parallel);
-        const auto initial_role = cfg.engine.initial_role;
+        ninfer::runtime::register_builtin_models();
+        if (std::filesystem::exists(node0_artifact)) {
+            ninfer::runtime::normalize_model_parallel_config(node0_artifact,
+                                                             dcfg.rank0_options.parallel);
+            if (dcfg.deployment.has_value()) {
+                dcfg.deployment->parallel = dcfg.rank0_options.parallel;
+            }
+        } else if (!launch.dry_run) {
+            throw std::runtime_error("artifact file does not exist: " + node0_artifact);
+        }
+
+        const auto topo = dcfg.deployment.has_value()
+                              ? ninfer::distributed::build_deployment_topology(*dcfg.deployment)
+                              : ninfer::model::build_topology(dcfg.rank0_options.parallel);
+
+        if (launch.dry_run) {
+            const std::string summary =
+                ninfer::runtime::format_effective_config_summary(launch, topo);
+            std::fwrite(summary.data(), 1, summary.size(), stdout);
+            return 0;
+        }
 
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
@@ -296,8 +367,20 @@ int main(int argc, char** argv) {
             exec_backend = dist_driver.get();
             local_inst   = dist_driver->local_instance();
         } else {
-            single_instance = ninfer::runtime::load_model_instance(dcfg.rank0_options);
-            if (dcfg.rank0_options.enable_warmup) {
+            auto single_opts          = dcfg.rank0_options;
+            single_opts.artifact_path = node0_artifact;
+            if (dcfg.deployment.has_value()) {
+                for (const auto& n : dcfg.deployment->nodes) {
+                    if (n.is_local || n.node_id == 0U) {
+                        for (const auto& [k, v] : n.effective_env()) {
+                            ::setenv(k.c_str(), v.c_str(), 1);
+                        }
+                        break;
+                    }
+                }
+            }
+            single_instance = ninfer::runtime::load_model_instance(single_opts);
+            if (single_opts.enable_warmup) {
                 const auto wrep =
                     single_instance->warmup(ninfer::model::ModelWarmupOptions{.enabled = true});
                 ninfer::log::info("ninfer-serve",
@@ -312,18 +395,18 @@ int main(int argc, char** argv) {
                                       std::to_string(static_cast<std::int64_t>(wrep.vision_ms)) +
                                       " ms)");
             }
-            exec_backend    = &single_instance->execution_backend();
-            local_inst      = single_instance.get();
+            exec_backend = &single_instance->execution_backend();
+            local_inst   = single_instance.get();
         }
 
         const auto& desc = local_inst->descriptor();
-        eng_overrides.initial_role = initial_role;
-        cfg.engine                 = ninfer::runtime::build_engine_config(desc, eng_overrides);
+        cfg.engine       = ninfer::runtime::build_engine_config(desc, eng_overrides);
         if (dcfg.rank0_options.enable_vision) {
             cfg.multimodal_hook = ninfer::runtime::build_multimodal_hook(*local_inst);
         }
         ninfer::runtime::populate_serving_frontend_bootstrap(desc, cfg);
-        auto fe      = ninfer::runtime::build_text_frontend(desc, cfg.model_id, family_override, fe_opts);
+        auto fe =
+            ninfer::runtime::build_text_frontend(desc, cfg.model_id, launch.family_override, fe_opts);
         auto grammar = ninfer::runtime::build_grammar_compiler(desc);
 
         ninfer::serve::ServingRuntime server(cfg, *exec_backend, std::move(fe), grammar.get());

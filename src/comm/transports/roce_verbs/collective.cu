@@ -234,7 +234,7 @@ __global__ void small_transfer_kernel(Operation op) {
     // 2. Overlapped local copy (e.g. AllGather own slice or Broadcast root out-of-place).
     if (op.local_copy != nullptr && op.local_copy_bytes > 0U) {
         const unsigned copy_lanes = gridDim.x;
-        const std::size_t chunk   = align_up(op.local_copy_bytes / copy_lanes, 16U);
+        const std::size_t chunk   = align_up((op.local_copy_bytes + copy_lanes - 1U) / copy_lanes, 16U);
         const std::size_t off     = std::size_t(lane) * chunk;
         if (off < op.local_copy_bytes) {
             const std::size_t len = (op.local_copy_bytes - off) < chunk
@@ -304,7 +304,7 @@ __global__ void bulk_transfer_kernel(Operation op) {
     unsigned tx_i = 0;
     unsigned rx_i = 0;
     while (tx_i < tx_steps || rx_i < rx_steps) {
-        // Pipeline up to 3 TX tiles ahead across our 4-slot ring so wire stays 100% saturated!
+        // Pipeline up to 2 TX tiles ahead across our 2-slot ring so wire stays saturated.
         while (tx_i < tx_steps && (tx_i <= rx_i + 1U || rx_i >= rx_steps)) {
             const std::size_t tile_idx = std::size_t(tx_i) * op.tx.lanes + lane;
             const std::size_t tx_off   = tile_idx * op.tx.tile_bytes;
@@ -346,7 +346,7 @@ __global__ void bulk_transfer_kernel(Operation op) {
 
         // Overlap local copy with in-flight NIC DMA right after priming TX queue!
         if (!local_copy_done) {
-            const std::size_t chunk = align_up(op.local_copy_bytes / gridDim.x, 16U);
+            const std::size_t chunk = align_up((op.local_copy_bytes + gridDim.x - 1U) / gridDim.x, 16U);
             const std::size_t off   = std::size_t(blockIdx.x) * chunk;
             if (off < op.local_copy_bytes) {
                 const std::size_t len = (op.local_copy_bytes - off) < chunk
@@ -679,10 +679,9 @@ void dispatch_bulk_typed(const Operation& op, cudaStream_t stream) {
     const bool split_peer = false;
     const unsigned blocks =
         split_peer ? (op.tx.lanes + op.rx.lanes) : std::max(op.tx.lanes, op.rx.lanes);
-    auto* fn     = bulk_transfer_kernel<T, Reduce>;
-    void* args[] = {const_cast<Operation*>(&op)};
-    CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<void*>(fn), dim3(blocks), dim3(512U),
-                                           args, 0, stream));
+    // Each lane CTA owns an independent TX/RX ring without inter-CTA sync; regular launch
+    // avoids cooperative launch overhead and GB10 cooperative-in-Graph restrictions.
+    bulk_transfer_kernel<T, Reduce><<<dim3(blocks), dim3(512U), 0, stream>>>(op);
     CUDA_CHECK(cudaGetLastError());
 }
 

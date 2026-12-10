@@ -88,7 +88,8 @@ public:
     void export_prefix_lease_async(std::uint64_t namespace_id, std::vector<TokenId> tokens,
                                    std::vector<context::MultimodalTag> mm_tags,
                                    context::PeerId decode_peer, std::uint64_t ttl_ns,
-                                   std::function<void(ExportedPrefixLease)> on_done);
+                                   std::function<void(ExportedPrefixLease)> on_done,
+                                   std::uint64_t lora_id = 0);
 
     void release_export_lease(std::uint64_t lease_id, context::RetirementFence fence = {});
     void on_peer_disconnected(context::PeerId peer);

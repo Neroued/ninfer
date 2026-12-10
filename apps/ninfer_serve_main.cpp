@@ -177,6 +177,7 @@ int main(int argc, char** argv) {
         auto& dcfg          = launch.driver;
         auto& eng_overrides = launch.engine_overrides;
         auto& fe_opts       = launch.frontend_options;
+        std::string cli_rdma_dev;
 
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg = argv[i];
@@ -186,6 +187,14 @@ int main(int argc, char** argv) {
             }
             if (arg == "--dry-run") {
                 launch.dry_run = true;
+                continue;
+            }
+            if (arg == "--rdma-dev") {
+                if (i + 1 >= argc) {
+                    throw std::invalid_argument("missing value for --rdma-dev");
+                }
+                cli_rdma_dev = argv[++i];
+                ::setenv("NINFER_ROCE_HCAS", cli_rdma_dev.c_str(), 1);
                 continue;
             }
             if (ninfer::runtime::parse_model_load_cli_arg(i, argc, argv, dcfg.rank0_options)) {
@@ -287,6 +296,12 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (!cli_rdma_dev.empty() && dcfg.deployment.has_value()) {
+            dcfg.deployment->node_defaults.roce_hcas = cli_rdma_dev;
+            for (auto& node : dcfg.deployment->nodes) {
+                node.roce_hcas = cli_rdma_dev;
+            }
+        }
         ninfer::log::set_level(ninfer::log::parse_level(launch.log_level));
         dcfg.log_level = launch.log_level;
 

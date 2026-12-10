@@ -282,7 +282,11 @@ std::optional<PdImportPhase> PdCoordinator::import_phase(std::uint64_t import_id
     return std::nullopt;
 }
 
-PdStats PdCoordinator::stats() const noexcept { return stats_; }
+PdStats PdCoordinator::stats() const noexcept {
+    PdStats s        = stats_;
+    s.active_imports = imports_.size();
+    return s;
+}
 
 AsyncBackgroundPlane::AsyncBackgroundPlane(HostTransferPacerConfig pacer_cfg,
                                            TransferSubmitter* io_submitter,

@@ -841,7 +841,10 @@ TEST_CASE("Rung 0 Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/PromoteH
     std::mutex b_mu;
     std::map<model::RequestId, std::string> b_out;
     std::map<model::RequestId, engine::FinishReason> b_done;
-    engine::EngineRuntime rtb(rcfg, hb.backend, nullptr, &hb.transfer_submitter);
+    auto rcfg_b = rcfg;
+    rcfg_b.engine.checkpoint_interval_blocks           = 4;  // Single durable checkpoint on leaf node 4
+    rcfg_b.engine.cache_policy.min_host_promote_tokens = 16; // Exercise H2D promote on 64-tok synthetic prompt
+    engine::EngineRuntime rtb(rcfg_b, hb.backend, nullptr, &hb.transfer_submitter);
     rtb.set_event_callback([&](std::vector<engine::RequestDeltaEvent> evs) {
         std::lock_guard lk(b_mu);
         for (const auto& ev : evs) {
@@ -904,7 +907,13 @@ TEST_CASE("Rung 0 Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/PromoteH
     s2.max_output_tokens = 12;
     const auto id2       = rtb.submit(std::move(s2));
     REQUIRE(wait_b(id2, 30000));
-    CHECK(hb.backend.patch_stats().promote_ops == 5);
+    // Stage 4 executes Host->Device promotions asynchronously on the background DMA engine
+    // (zero synchronous PromoteH2D stalls on the compute stream!).
+    CHECK(hb.dma_engine.completed_jobs() >= 6);
+    CHECK(hb.dma_engine.completed_bytes() == 2 * (4 * kKvPageBytes + kStateBytes));
+    const auto snap_b = rtb.snapshot();
+    CHECK(snap_b.engine_stats.host_promotions_completed >= 1);
+    CHECK(snap_b.engine_stats.reused_prompt_tokens >= 64);
     CHECK(hb.model.integrity_errors() == 0);
     {
         std::lock_guard lk(b_mu);

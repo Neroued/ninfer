@@ -124,7 +124,8 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
         client.connect(bootstrap_host, bootstrap_port, opts.rank, digest, connect_timeout_ms);
         opts.endpoint_exchange = [&](std::uint32_t gid, std::uint32_t gsz, std::uint32_t lrk,
                                      std::span<const std::byte> ep, int tms) {
-            return client.exchange_group_endpoints(gid, gsz, lrk, ep, tms);
+            return client.exchange_group_endpoints(
+                gid, gsz, lrk, ep, std::max(tms, connect_timeout_ms));
         };
 
         auto instance = ninfer::runtime::load_model_instance(opts);

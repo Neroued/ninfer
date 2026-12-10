@@ -114,6 +114,7 @@ struct PdStats {
     std::uint64_t active_export_leases    = 0;
     std::uint64_t expired_export_leases   = 0;
     std::uint64_t quarantined_peers       = 0;
+    std::uint64_t active_imports          = 0;
     std::uint64_t imports_started         = 0;
     std::uint64_t imports_ready           = 0;
     std::uint64_t imports_completed       = 0;

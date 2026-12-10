@@ -449,7 +449,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         std::memcpy(my_b.data(), &z3_u64, sizeof(z3_u64));
         constexpr model::GroupId kZone3SyncGroupId = 0xFFFFFFFEU;
         auto all_b = config.endpoint_exchange(
-            kZone3SyncGroupId, topo.world_size(), config.rank, my_b, 30000);
+            kZone3SyncGroupId, topo.world_size(), config.rank, my_b, 120000);
         std::uint64_t min_z3 = z3_u64;
         for (const auto& b : all_b) {
             if (b.size() >= sizeof(std::uint64_t)) {
@@ -490,7 +490,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         std::memcpy(my_hb.data(), &h_u64, sizeof(h_u64));
         constexpr model::GroupId kZone3HostSyncGroupId = 0xFFFFFFFDU;
         auto all_hb = config.endpoint_exchange(
-            kZone3HostSyncGroupId, topo.world_size(), config.rank, my_hb, 30000);
+            kZone3HostSyncGroupId, topo.world_size(), config.rank, my_hb, 120000);
         std::uint64_t min_h = h_u64;
         for (const auto& b : all_hb) {
             if (b.size() >= sizeof(std::uint64_t)) {
@@ -579,7 +579,7 @@ void Qwen35InstanceState::init_comm_groups() {
     if (!config.endpoint_exchange) {
         throw std::invalid_argument("Qwen35Instance: world_size > 1 requires endpoint_exchange callback");
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     std::unordered_map<model::GroupId, comm::CollectiveGroup*> by_id;
 
     auto get_role_group = [&](std::string_view role) -> comm::CollectiveGroup* {
@@ -607,7 +607,7 @@ void Qwen35InstanceState::init_comm_groups() {
         auto grp   = plugin->create_group(params);
         auto ep    = grp->local_endpoint();
         auto peers = config.endpoint_exchange(
-            desc.id, static_cast<std::uint32_t>(desc.members.size()), lrank, ep, 30000);
+            desc.id, static_cast<std::uint32_t>(desc.members.size()), lrank, ep, 120000);
         grp->connect(peers, deadline);
         const auto view = dev_ctx.view(desc.stream_domain);
         grp->warmup(&view);

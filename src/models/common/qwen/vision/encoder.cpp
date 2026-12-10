@@ -182,16 +182,41 @@ std::size_t QwenVisionEncoder::workspace_bytes(std::uint32_t max_features) const
     const std::size_t attn_ws =
         ops::packed_attention_workspace_capacity_bytes(geom, m2, patches, 1, tokens, false);
 
+    struct LinearShapeKey {
+        QType qtype;
+        QuantLayout layout;
+        std::int32_t n;
+        std::int32_t k;
+        ops::ActivationPolicy pol;
+        bool is_qkv;
+        bool operator==(const LinearShapeKey&) const noexcept = default;
+    };
+    std::vector<LinearShapeKey> seen_keys;
+    auto should_eval = [&](const Weight& w, ops::ActivationPolicy pol, bool is_qkv) {
+        const LinearShapeKey key{w.qtype, w.layout, w.n, w.k, pol, is_qkv};
+        if (std::ranges::find(seen_keys, key) != seen_keys.end()) { return false; }
+        seen_keys.push_back(key);
+        return true;
+    };
+
     std::size_t max_qkv_ws = 0, max_out_ws = 0, max_fc1_ws = 0, max_fc2_ws = 0;
     const std::array<std::int32_t, 3> qkv_segs{H, H, H};
     for (const auto& blk : weights_.layers) {
-        max_qkv_ws = std::max(
-            max_qkv_ws,
-            ops::linear_split_workspace_capacity_bytes(blk.qkv.qtype, blk.qkv.layout, qkv_segs,
-                                                       blk.qkv.k, blk.qkv_policy, m2, patches, true));
-        max_out_ws = std::max(max_out_ws, lin_cap(blk.output, blk.output_policy, m2, patches));
-        max_fc1_ws = std::max(max_fc1_ws, lin_cap(blk.fc1, blk.fc1_policy, m2, patches));
-        max_fc2_ws = std::max(max_fc2_ws, lin_cap(blk.fc2, blk.fc2_policy, m2, patches));
+        if (should_eval(blk.qkv, blk.qkv_policy, true)) {
+            max_qkv_ws = std::max(
+                max_qkv_ws,
+                ops::linear_split_workspace_capacity_bytes(blk.qkv.qtype, blk.qkv.layout, qkv_segs,
+                                                           blk.qkv.k, blk.qkv_policy, m2, patches, true));
+        }
+        if (should_eval(blk.output, blk.output_policy, false)) {
+            max_out_ws = std::max(max_out_ws, lin_cap(blk.output, blk.output_policy, m2, patches));
+        }
+        if (should_eval(blk.fc1, blk.fc1_policy, false)) {
+            max_fc1_ws = std::max(max_fc1_ws, lin_cap(blk.fc1, blk.fc1_policy, m2, patches));
+        }
+        if (should_eval(blk.fc2, blk.fc2_policy, false)) {
+            max_fc2_ws = std::max(max_fc2_ws, lin_cap(blk.fc2, blk.fc2_policy, m2, patches));
+        }
     }
     {
         auto attn_scope = sizing.scope();

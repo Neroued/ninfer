@@ -277,6 +277,7 @@ struct ServingRuntime::Impl {
         std::uint32_t stream_id = 0;
         std::shared_ptr<net::MuxSession> sess;
         std::uint64_t namespace_id = 0;
+        std::uint64_t lora_id      = 0;
         std::vector<TokenId> prompt_tokens;
         std::vector<context::MultimodalTag> mm_tags;
         context::PeerId decode_peer{};
@@ -290,6 +291,8 @@ struct ServingRuntime::Impl {
         enum class Kind : std::uint8_t {
             RegisterDirect,
             RegisterMux,
+            UpdateMuxPrompt,
+            UnregisterMux,
             EngineDeltas,
             PdImported,
             Writable,
@@ -303,6 +306,8 @@ struct ServingRuntime::Impl {
         std::uint64_t sess_id   = 0;
         std::shared_ptr<DirectRequestSession> direct_sess;
         std::shared_ptr<MuxRequestSession> mux_sess;
+        std::vector<TokenId> prompt_tokens;
+        std::vector<context::MultimodalTag> mm_tags;
         std::vector<engine::RequestDeltaEvent> deltas;
         std::vector<context::PrefixDelta> prefix_deltas;
         bool prefix_overflowed = false;
@@ -426,14 +431,24 @@ struct ServingRuntime::Impl {
         tel.active_requests = static_cast<std::uint32_t>(
             requests_active.load(std::memory_order_relaxed) +
             mux_requests_active.load(std::memory_order_relaxed));
+        tel.max_prefill_concurrency =
+            std::max<std::uint32_t>(1U, config.engine.scheduler.max_batch_size);
+        tel.queued_prefill_tokens  = snap.engine_stats.queued_prefill_tokens;
+        tel.importing_count        = static_cast<std::uint32_t>(snap.pd_stats.active_imports);
+        tel.max_concurrent_imports =
+            std::max<std::uint32_t>(8U, config.engine.scheduler.max_batch_size);
         tel.active_export_leases = static_cast<std::uint32_t>(snap.pd_stats.active_export_leases);
+        tel.max_export_leases =
+            std::max<std::uint32_t>(64U, config.engine.scheduler.max_batch_size * 2U);
         const std::size_t evictable = snap.kv_pressure.total_evictable_bytes;
         tel.device_avail_bytes =
             snap.kv_pressure.total_avail_bytes >= evictable
                 ? (snap.kv_pressure.total_avail_bytes - evictable)
                 : 0;
         tel.device_evictable_bytes = evictable;
-        tel.host_avail_bytes       = snap.kv_pressure.total_host_direct_avail_bytes;
+        tel.host_avail_bytes       = snap.kv_pressure.total_host_direct_avail_bytes > 0
+                                         ? snap.kv_pressure.total_host_direct_avail_bytes
+                                         : snap.kv_pressure.total_host_avail_bytes;
         tel.peak_kv_utilization    = snap.kv_pressure.peak_utilization;
         {
             std::uint64_t dec_units = 0, dec_busy_ns = 0;
@@ -788,7 +803,8 @@ struct ServingRuntime::Impl {
                                           net::kMuxFlagEndStream)) {
                         if (lease.lease_id != 0) engine_rt.release_export_lease(lease.lease_id);
                     }
-                });
+                },
+                ms->lora_id);
             return;
         }
 
@@ -858,6 +874,20 @@ struct ServingRuntime::Impl {
                     if (item.mux_sess) {
                         if (mux_requests.emplace(item.req_id, std::move(item.mux_sess)).second) {
                             mux_requests_active.fetch_add(1, std::memory_order_acq_rel);
+                        }
+                    }
+                    break;
+                case DeliveryItem::Kind::UpdateMuxPrompt:
+                    if (auto mit = mux_requests.find(item.req_id); mit != mux_requests.end()) {
+                        mit->second->prompt_tokens = std::move(item.prompt_tokens);
+                        mit->second->mm_tags       = std::move(item.mm_tags);
+                    }
+                    break;
+                case DeliveryItem::Kind::UnregisterMux:
+                    if (mux_requests.erase(item.req_id) > 0) {
+                        if (mux_requests_active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            std::lock_guard lk(mux_drain_mu);
+                            mux_drain_cv.notify_all();
                         }
                     }
                     break;
@@ -1417,6 +1447,7 @@ struct ServingRuntime::Impl {
             ms->stream_id                 = sid;
             ms->sess                      = sess;
             ms->namespace_id              = preq.namespace_id;
+            ms->lora_id                   = preq.lora_id;
             ms->prompt_tokens             = preq.tokens;
             ms->mm_tags                   = preq.mm_tags;
             ms->decode_peer               = context::PeerId{preq.decode_instance_id, preq.decode_epoch};
@@ -1473,24 +1504,41 @@ struct ServingRuntime::Impl {
                         static_cast<std::size_t>(mp.media_index),
                         mp.is_video});
                 }
-                auto rsp              = std::make_shared<engine::RequestSpec>(std::move(rspec));
-                TaskPool::Task task   = [this, sess, sid, req_id, prep = std::move(prep),
-                                         rsp = std::move(rsp)]() mutable {
+                auto rsp         = std::make_shared<engine::RequestSpec>(std::move(rspec));
+                auto cleanup_mux = [this, sess_id, sid, req_id]() {
+                    {
+                        std::lock_guard lk(mux_mu);
+                        mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
+                    }
+                    DeliveryItem unreg;
+                    unreg.kind   = DeliveryItem::Kind::UnregisterMux;
+                    unreg.req_id = req_id;
+                    push_delivery(std::move(unreg));
+                };
+                TaskPool::Task task = [this, sess, sid, req_id, cleanup_mux,
+                                       prep = std::move(prep), rsp = std::move(rsp)]() mutable {
                     try {
                         protocol::CanonicalRequest dummy_req{};
                         config.multimodal_hook(dummy_req, *prep, *rsp);
+                        DeliveryItem upd;
+                        upd.kind          = DeliveryItem::Kind::UpdateMuxPrompt;
+                        upd.req_id        = req_id;
+                        upd.prompt_tokens = prep->token_ids;
+                        upd.mm_tags       = prep->mm_tags;
+                        push_delivery(std::move(upd));
                         rsp->prompt_tokens = std::move(prep->token_ids);
                         rsp->mm_tags       = std::move(prep->mm_tags);
                         (void)engine_rt.submit(std::move(*rsp));
                     } catch (const std::exception& ex) {
+                        cleanup_mux();
                         (void)sess->send_frame(
                             sid, net::MuxTag::Error,
                             encode_mux_error(MuxErrorPayload{400, "invalid_request", ex.what()}),
                             net::kMuxFlagEndStream | net::kMuxFlagError);
-                        (void)req_id;
                     }
                 };
                 if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
+                    cleanup_mux();
                     (void)sess->send_frame(
                         sid, net::MuxTag::Error,
                         encode_mux_error(MuxErrorPayload{503, "overloaded", "multimodal queue full"}),
@@ -1528,7 +1576,9 @@ struct ServingRuntime::Impl {
             ms->stream_id     = sid;
             ms->sess          = sess;
             ms->namespace_id  = dreq.namespace_id;
+            ms->lora_id       = dreq.lora_id;
             ms->prompt_tokens = dreq.prompt_tokens;
+            ms->mm_tags       = dreq.mm_tags;
             ms->started_at    = std::chrono::steady_clock::now();
 
             {
@@ -1591,16 +1641,33 @@ struct ServingRuntime::Impl {
                         static_cast<std::size_t>(mp.media_index),
                         mp.is_video});
                 }
-                auto rsp              = std::make_shared<engine::RequestSpec>(std::move(rspec));
-                TaskPool::Task task   = [this, sess, sid, prep = std::move(prep),
-                                         rsp = std::move(rsp)]() mutable {
+                auto rsp         = std::make_shared<engine::RequestSpec>(std::move(rspec));
+                auto cleanup_mux = [this, sess_id, sid, req_id]() {
+                    {
+                        std::lock_guard lk(mux_mu);
+                        mux_stream_to_req.erase(MuxStreamKey{sess_id, sid});
+                    }
+                    DeliveryItem unreg;
+                    unreg.kind   = DeliveryItem::Kind::UnregisterMux;
+                    unreg.req_id = req_id;
+                    push_delivery(std::move(unreg));
+                };
+                TaskPool::Task task = [this, sess, sid, req_id, cleanup_mux,
+                                       prep = std::move(prep), rsp = std::move(rsp)]() mutable {
                     try {
                         protocol::CanonicalRequest dummy_req{};
                         config.multimodal_hook(dummy_req, *prep, *rsp);
+                        DeliveryItem upd;
+                        upd.kind          = DeliveryItem::Kind::UpdateMuxPrompt;
+                        upd.req_id        = req_id;
+                        upd.prompt_tokens = prep->token_ids;
+                        upd.mm_tags       = prep->mm_tags;
+                        push_delivery(std::move(upd));
                         rsp->prompt_tokens = std::move(prep->token_ids);
                         rsp->mm_tags       = std::move(prep->mm_tags);
                         (void)engine_rt.submit(std::move(*rsp));
                     } catch (const std::exception& ex) {
+                        cleanup_mux();
                         (void)sess->send_frame(
                             sid, net::MuxTag::Error,
                             encode_mux_error(MuxErrorPayload{400, "invalid_request", ex.what()}),
@@ -1608,6 +1675,7 @@ struct ServingRuntime::Impl {
                     }
                 };
                 if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
+                    cleanup_mux();
                     (void)sess->send_frame(
                         sid, net::MuxTag::Error,
                         encode_mux_error(MuxErrorPayload{503, "overloaded", "multimodal queue full"}),

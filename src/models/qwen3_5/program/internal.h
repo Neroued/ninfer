@@ -49,35 +49,7 @@ inline constexpr std::size_t align_up(std::size_t n, std::size_t a) noexcept {
 inline constexpr std::uint32_t kMaxFlightSlots = 4;
 inline constexpr std::int32_t kMaxGraphWidth   = 8;
 
-struct Qwen35ProgramConfig {
-    std::string artifact_path;
-    std::string model_id               = "qwen3_5";
-    std::int32_t device_id             = 0;
-    model::ParallelConfig parallel{};
-    model::RankId rank                 = 0;
-    KvQuantMode kv_quant               = KvQuantMode::Int8G64;
-    DType gdn_state_dtype              = DType::FP32;
-    std::uint32_t max_context_tokens   = 131072;
-    std::uint32_t max_batch_size       = 16;
-    std::uint32_t max_prefill_tokens   = 1024;
-    std::uint32_t kv_capacity_tokens   = 0;
-    model::SpeculativeKind speculative = model::SpeculativeKind::None;
-    std::uint32_t draft_tokens         = 0;
-    bool use_indexed_proposal          = true;
-    bool enable_vision                 = true;
-    bool enable_graph                  = true;
-    bool enable_prefix_cache           = true;
-    bool enable_decode_overlap         = true;
-    std::size_t expert_cache_bytes     = 0;
-    std::size_t max_zone3_device_bytes = 0;
-    std::size_t host_arena_bytes       = 0;
-    comm::CommSelectionPolicy comm_policy = comm::CommSelectionPolicy::auto_select();
-    std::string moe_backend_name       = "auto";
-    ops::EpWireFormat ep_wire_format   = ops::EpWireFormat::Bf16;
-    model::EndpointExchanger* endpoint_exchanger = nullptr;
-
-    [[nodiscard]] static Qwen35ProgramConfig from_load_options(const model::ModelLoadOptions& opt);
-};
+struct Qwen35InstanceState;
 
 struct VisionEncodedCacheEntry {
     qwen::vision::PreparedVisionItem item;
@@ -176,32 +148,7 @@ struct BatchedStepBinding {
 };
 
 struct Qwen35StepExecutor final : public GpuStepExecutor {
-    const Qwen35ProgramConfig& bcfg;
-    const Qwen35Config& cfg;
-    const Qwen35ContextLayout& ctx_layout;
-    const Qwen35Weights& weights;
-    const model::ExecutionTopology& topo;
-    model::RankId rank;
-    const DeviceContext& dev_ctx;
-    const ParallelCommBindings& comm_bindings;
-    const Qwen35TextExecutor& text_exec;
-    const Qwen35MtpExecutor* mtp_exec;
-    const Qwen35DFlashExecutor* dflash_exec;
-    const common::CoupledVocabExecutor& vocab_exec;
-    const qwen::vision::QwenVisionEncoder* vision_encoder;
-    VisionItemStore& vision_store;
-    common::DecodeGraphSuite& graph_suite;
-    const ops::LinearReplayRecordLayout& replay_layout;
-    DeviceBuffer& replay_backing;
-    DeviceBuffer& last_tokens_dev;
-    DeviceBuffer& token_counts_dev;
-    std::vector<bool>& row_penalties_zeroed;
-    StepMetaLayout meta_layout;
-    std::vector<PinnedHostBuffer>& slot_meta_pinned;
-    DeviceBuffer& fixed_meta_dev;
-    DeviceBuffer& graph_scratch_dev;
-    DeviceBuffer& ragged_meta_dev;
-    std::vector<PinnedHostBuffer>& slot_ragged_meta_pinned;
+    Qwen35InstanceState& st;
 
     Tensor g_resolved_tok;
     Tensor g_norm_h;
@@ -233,19 +180,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     CompletionEvent pp_ctrl_ev_b;
     std::array<bool, kMaxFlightSlots> slot_had_output{};
 
-    Qwen35StepExecutor(const Qwen35ProgramConfig& bc, const Qwen35Config& c,
-                       const Qwen35ContextLayout& cl, const Qwen35Weights& w,
-                       const model::ExecutionTopology& t, model::RankId r, const DeviceContext& dc,
-                       const ParallelCommBindings& cb, const Qwen35TextExecutor& te,
-                       const Qwen35MtpExecutor* me, const Qwen35DFlashExecutor* de,
-                       const common::CoupledVocabExecutor& ve,
-                       const qwen::vision::QwenVisionEncoder* v_enc, VisionItemStore& vs,
-                       common::DecodeGraphSuite& gs, const ops::LinearReplayRecordLayout& rl,
-                       DeviceBuffer& rb, DeviceBuffer& ltok, DeviceBuffer& tcnt,
-                       std::vector<bool>& rpz, StepMetaLayout ml,
-                       std::vector<PinnedHostBuffer>& smp, DeviceBuffer& fmd, DeviceBuffer& gsd,
-                       DeviceBuffer& rmd, std::vector<PinnedHostBuffer>& srmp,
-                       std::int32_t max_seqs);
+    explicit Qwen35StepExecutor(Qwen35InstanceState& state);
 
     [[nodiscard]] static std::size_t
     required_graph_scratch_bytes(const Qwen35Config& cfg, std::int32_t max_b, std::int32_t max_w,
@@ -287,7 +222,11 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
 };
 
 struct Qwen35InstanceState {
-    Qwen35ProgramConfig config;
+    model::ModelLoadOptions config;
+    KvQuantMode kv_quant                  = KvQuantMode::Int8G64;
+    comm::CommSelectionPolicy comm_policy = comm::CommSelectionPolicy::auto_select();
+    ops::EpWireFormat ep_wire_format      = ops::EpWireFormat::Bf16;
+    std::int32_t max_active_seqs          = 0;
     Qwen35Config model_cfg;
     model::ExecutionTopology topo;
     DeviceContext dev_ctx;
@@ -339,7 +278,7 @@ struct Qwen35InstanceState {
     model::ModelRuntimeDescriptor runtime_desc{};
     std::uint32_t actual_kv_capacity_tokens = 0;
 
-    explicit Qwen35InstanceState(const Qwen35ProgramConfig& cfg_in);
+    explicit Qwen35InstanceState(model::ModelLoadOptions opt);
     ~Qwen35InstanceState();
 
     void init_comm_groups();

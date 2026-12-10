@@ -16,7 +16,7 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
     const auto& cmd         = ctx.command;
     const auto& exec        = ctx.compute_stream;
     auto& ws                = ctx.workspace;
-    const auto& rid         = topo.rank(rank);
+    const auto& rid         = st.topo.rank(st.config.rank);
     const std::int32_t B    = b.B;
     const std::int32_t W    = b.W;
     const std::int32_t H    = b.H;
@@ -55,8 +55,8 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
 
     if (is_zero_src) {
         // Coupled DP2 ZeroSource SpecVerify mirror: exact same collectives, 0 active tokens!
-        if (bcfg.speculative == model::SpeculativeKind::Mtp && mtp_exec != nullptr &&
-            weights.owns_lm_head) {
+        if (st.config.speculative == model::SpeculativeKind::Mtp && st.mtp_exec != nullptr &&
+            st.weights.owns_lm_head) {
             Tensor z_norm = ws.alloc_tensor(DType::BF16, {H, B});
             Tensor z_out  = ws.alloc_tensor(DType::I32, {B});
             zero_device_bytes_kernel_async(z_norm.memory_span(), exec);
@@ -66,10 +66,10 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
                 min.graph_capture_mode = use_graph;
                 min.zero_source        = true;
                 Tensor dn{};
-                mtp_exec->forward_batched(min, dn, nullptr, ws, exec);
+                st.mtp_exec->forward_batched(min, dn, nullptr, ws, exec);
                 if (vtp_replicas > 1U) {
-                    mtp_exec->propose_top1(z_norm, vocab_exec, d_pos, d_live,
-                                           bcfg.use_indexed_proposal, z_out, ws, exec);
+                    st.mtp_exec->propose_top1(z_norm, (*st.vocab_exec), d_pos, d_live,
+                                           st.config.use_indexed_proposal, z_out, ws, exec);
                 }
             }
         }
@@ -79,28 +79,28 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
         bin.graph_capture_mode = use_graph;
         bin.zero_source        = true;
         Tensor dummy_n{};
-        text_exec.forward_batched(bin, dummy_n, ws, exec);
-        if (weights.owns_lm_head && vtp_replicas > 1U) {
+        st.text_exec->forward_batched(bin, dummy_n, ws, exec);
+        if (st.weights.owns_lm_head && vtp_replicas > 1U) {
             Tensor z_wb = ws.alloc_tensor(DType::BF16, {H, T});
             zero_device_bytes_kernel_async(z_wb.memory_span(), exec);
             Tensor z_lt(g_licensed_tokens.memory_span(), DType::I32, {W, B});
             Tensor z_lc(g_licensed_counts.memory_span(), DType::I32, {B});
-            vocab_exec.verify_and_accept(z_wb, weights.output_head.weight, d_scfg,
+            st.vocab_exec->verify_and_accept(z_wb, st.weights.output_head.weight, d_scfg,
                                          drafts_kb, d_ext, d_pos, d_vcol, d_live, z_lt,
                                          z_lc, ws, exec, nullptr, nullptr, !any_ms);
         }
-        if (bcfg.speculative == model::SpeculativeKind::Mtp && mtp_exec != nullptr &&
-            weights.owns_lm_head) {
+        if (st.config.speculative == model::SpeculativeKind::Mtp && st.mtp_exec != nullptr &&
+            st.weights.owns_lm_head) {
             MtpStepInput ain{};
             ain.slot_tokens        = K * B;
             ain.graph_capture_mode = use_graph;
             ain.zero_source        = true;
             Tensor dn{};
-            mtp_exec->forward_batched(ain, dn, nullptr, ws, exec);
+            st.mtp_exec->forward_batched(ain, dn, nullptr, ws, exec);
         }
     } else {
-    if (bcfg.speculative == model::SpeculativeKind::Mtp && mtp_exec != nullptr &&
-        weights.owns_lm_head) {
+    if (st.config.speculative == model::SpeculativeKind::Mtp && st.mtp_exec != nullptr &&
+        st.weights.owns_lm_head) {
         Tensor cond_a(g_mtp_prev_h.memory_span(), DType::BF16, {H, B});
         Tensor raw_a(g_mtp_raw_a.memory_span(), DType::BF16, {H, B});
         Tensor raw_b(g_mtp_raw_b.memory_span(), DType::BF16, {H, B});
@@ -109,7 +109,7 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
         Tensor pos_step(g_mtp_pos_cur.memory_span(), DType::I32, {B});
 
         ops::gather_state_field(
-            state_view, ctx_layout.state_field(ctx_layout.continuation_field_idx), 0,
+            state_view, st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx), 0,
             d_live, cond_a, exec);
 
         // Copy prev_pos into mutable pos_step; we also prepare all W verify positions after
@@ -137,9 +137,9 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
             min.zero_source        = is_zero_src;
 
             Tensor& next_raw = (d % 2 == 0) ? raw_a : raw_b;
-            mtp_exec->forward_batched(min, mnorm, &next_raw, ws, exec);
-            mtp_exec->propose_top1(mnorm, vocab_exec, min.positions.view({B}), d_live,
-                                   bcfg.use_indexed_proposal, step_tok, ws, exec);
+            st.mtp_exec->forward_batched(min, mnorm, &next_raw, ws, exec);
+            st.mtp_exec->propose_top1(mnorm, (*st.vocab_exec), min.positions.view({B}), d_live,
+                                   st.config.use_indexed_proposal, step_tok, ws, exec);
 
             // Scatter step_tok[b] into drafts_kb[d, b] (pitch = K * 4 bytes)
             copy_rows_async(
@@ -168,8 +168,8 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
                     exec);
             }
         }
-    } else if (bcfg.speculative == model::SpeculativeKind::DFlash && dflash_exec != nullptr &&
-               weights.owns_lm_head) {
+    } else if (st.config.speculative == model::SpeculativeKind::DFlash && st.dflash_exec != nullptr &&
+               st.weights.owns_lm_head) {
         DFlashProposeInput din{};
         din.anchors              = anc_b;
         din.frontiers            = d_pos;
@@ -179,21 +179,21 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
         din.state                = state_view;
         if (df_full_ptr != nullptr) { din.full_kv = df_full_kv; }
         din.block_width          = W;
-        din.use_indexed_proposal = bcfg.use_indexed_proposal;
+        din.use_indexed_proposal = st.config.use_indexed_proposal;
         din.sampling_configs     = d_scfg;
 
         DFlashProposeOutputs dout{};
         dout.drafts = drafts_kb;
-        if (cfg.dflash.is_v2) {
+        if (st.model_cfg.dflash.is_v2) {
             const std::int32_t topk =
-                static_cast<std::int32_t>(cfg.dflash.selector_top_k);
+                static_cast<std::int32_t>(st.model_cfg.dflash.selector_top_k);
             df2_cids_v         = Tensor(g_df2_cids.memory_span(), DType::I32, {topk, K, B});
             df2_pq_v           = Tensor(g_df2_pq.memory_span(), DType::FP32, {topk, K, B});
             dout.candidate_ids = df2_cids_v;
             dout.proposal_q    = df2_pq_v;
             dout.confidence    = Tensor(g_df2_conf.memory_span(), DType::FP32, {K, B});
         }
-        dflash_exec->propose_block(din, vocab_exec, dout, ws, exec);
+        st.dflash_exec->propose_block(din, (*st.vocab_exec), dout, ws, exec);
     }
 
     // Under PP > 1, broadcast proposed drafts_kb backward from Stage pp-1 to Stage 0!
@@ -208,17 +208,17 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
     Tensor norm_wb(g_norm_h.memory_span(), DType::BF16, {H, T});
     Tensor raw_wb(g_raw_h.memory_span(), DType::BF16, {H, T});
     Tensor dfc_wb{};
-    if (dflash_exec != nullptr && g_dflash_cap.data != nullptr) {
+    if (st.dflash_exec != nullptr && g_dflash_cap.data != nullptr) {
         const std::int32_t nt =
-            static_cast<std::int32_t>(cfg.dflash.target_layer_ids.size());
+            static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
         dfc_wb = Tensor(g_dflash_cap.memory_span(), DType::BF16, {nt * H, T});
     }
 
     ops::LinearReplayRecordView replay_view{};
     const ops::LinearReplayRecordView* replay_ptr = nullptr;
-    if (replay_layout.total_bytes > 0U && replay_backing.size() >= replay_layout.total_bytes) {
-        replay_view = ops::bind_linear_replay_records(replay_backing.span(),
-                                                      replay_layout.with_width(W));
+    if (st.replay_layout.total_bytes > 0U && st.replay_backing.size() >= st.replay_layout.total_bytes) {
+        replay_view = ops::bind_linear_replay_records(st.replay_backing.span(),
+                                                      st.replay_layout.with_width(W));
         replay_ptr  = &replay_view;
     }
 
@@ -231,17 +231,17 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
     bin.state              = state_view;
     bin.replay_records     = replay_ptr;
     bin.dflash_captures    = dfc_wb;
-    bin.residual_out       = (mtp_exec != nullptr) ? raw_wb : Tensor{};
+    bin.residual_out       = (st.mtp_exec != nullptr) ? raw_wb : Tensor{};
     bin.microbatch_id      = cmd.microbatch_id;
     bin.graph_capture_mode = use_graph;
     bin.zero_source        = is_zero_src;
-    text_exec.forward_batched(bin, norm_wb, ws, exec);
+    st.text_exec->forward_batched(bin, norm_wb, ws, exec);
 
     Tensor lic_tok(g_licensed_tokens.memory_span(), DType::I32, {W, B});
     Tensor lic_cnt(g_licensed_counts.memory_span(), DType::I32, {B});
-    if (weights.owns_lm_head) {
-        vocab_exec.verify_and_accept(
-            norm_wb, weights.output_head.weight, d_scfg, drafts_kb, d_ext, d_pos,
+    if (st.weights.owns_lm_head) {
+        st.vocab_exec->verify_and_accept(
+            norm_wb, st.weights.output_head.weight, d_scfg, drafts_kb, d_ext, d_pos,
             d_vcol, d_live, lic_tok, lic_cnt, ws, exec,
             (df2_cids_v.data != nullptr) ? &df2_cids_v : nullptr,
             (df2_pq_v.data != nullptr) ? &df2_pq_v : nullptr, !any_ms);
@@ -252,20 +252,20 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
 
     // Single-launch ReplaySSM fold for all local GDN layers on EVERY stage!
     if (replay_ptr != nullptr) {
-        text_exec.fold_speculative_state(*replay_ptr, state_view, lic_cnt, exec);
+        st.text_exec->fold_speculative_state(*replay_ptr, state_view, lic_cnt, exec);
     }
 
-    if (weights.owns_lm_head) {
+    if (st.weights.owns_lm_head) {
         Tensor commit_col(g_commit_col.memory_span(), DType::I32, {B});
         Tensor accept_cnt(g_accept_cnt.memory_span(), DType::I32, {B});
         ops::commit_row_tokens(lic_tok, lic_cnt, d_rows, d_live, ltok_t, tcnt_t,
                                commit_col, accept_cnt, exec);
 
-        if (mtp_exec != nullptr) {
+        if (st.mtp_exec != nullptr) {
             // Save continuation_hidden at column (licensed_count - 1)
             ops::scatter_state_batch_columns(
                 raw_wb.view({H, W, B}), commit_col, state_view,
-                ctx_layout.state_field(ctx_layout.continuation_field_idx), 0, exec);
+                st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx), 0, exec);
             // Exact 1-layer target-conditioned MTP KV alignment for accepted columns 0..a-1!
             // Note: raw_wb[:, 0..K-1, b] is target hidden for positions frontier..frontier+K-1
             // paired with drafts_kb[0..K-1, b] -> only columns < accept_cnt[b] write mtp_kv!
@@ -283,7 +283,7 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
                             static_cast<std::size_t>(K) * 4U,
                             static_cast<std::size_t>(B), exec);
 
-            Tensor emb_en_kb = meta_tensor(meta_layout.emb_enabled_off, DType::I32,
+            Tensor emb_en_kb = meta_tensor(st.meta_layout.emb_enabled_off, DType::I32,
                                            {K * B});
             MtpStepInput ain{};
             ain.token_ids          = drafts_kb;
@@ -296,11 +296,11 @@ void Qwen35StepExecutor::run_speculative_verify_body(const GpuStepContext& ctx,
             ain.graph_capture_mode = use_graph;
             ain.zero_source        = is_zero_src;
             Tensor dummy_norm{};
-            mtp_exec->forward_batched(ain, dummy_norm, nullptr, ws, exec);
+            st.mtp_exec->forward_batched(ain, dummy_norm, nullptr, ws, exec);
         }
 
-        if (dflash_exec != nullptr && dfc_wb.data != nullptr) {
-            dflash_exec->materialize_prefix(dfc_wb, v_pos, lic_cnt, d_rows, 0,
+        if (st.dflash_exec != nullptr && dfc_wb.data != nullptr) {
+            st.dflash_exec->materialize_prefix(dfc_wb, v_pos, lic_cnt, d_rows, 0,
                                             static_cast<std::uint32_t>(W), state_view,
                                             df_full_ptr, ws, exec);
         }

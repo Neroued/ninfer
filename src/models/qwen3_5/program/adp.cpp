@@ -14,8 +14,8 @@ bool Qwen35StepExecutor::execute_adp_decode(const GpuStepContext& ctx) {
     const auto& cmd      = ctx.command;
     const auto& exec     = ctx.compute_stream;
     auto& ws             = ctx.workspace;
-    const auto& rid      = topo.rank(rank);
-    const std::int32_t H = static_cast<std::int32_t>(cfg.text.hidden_size);
+    const auto& rid      = st.topo.rank(st.config.rank);
+    const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t B_all = static_cast<std::int32_t>(cmd.work.size());
     if (B_all <= 0) { return false; }
 
@@ -44,16 +44,16 @@ bool Qwen35StepExecutor::execute_adp_decode(const GpuStepContext& ctx) {
         bin.slot_tokens   = B_slot;
         bin.zero_source   = true;
         bin.microbatch_id = cmd.microbatch_id;
-        text_exec.forward_batched(bin, norm_loc, ws, exec);
+        st.text_exec->forward_batched(bin, norm_loc, ws, exec);
     } else {
-        auto* pin    = static_cast<std::byte*>(slot_meta_pinned[cmd.flight_slot].data());
-        auto* h_tok  = reinterpret_cast<std::int32_t*>(pin + meta_layout.tokens_off);
-        auto* h_pos  = reinterpret_cast<std::int32_t*>(pin + meta_layout.positions_off);
-        auto* h_rows = reinterpret_cast<std::int32_t*>(pin + meta_layout.table_rows_off);
-        auto* h_live = reinterpret_cast<std::int32_t*>(pin + meta_layout.live_rows_off);
-        auto* h_gpup = reinterpret_cast<std::int32_t*>(pin + meta_layout.use_gpu_prev_off);
-        auto* h_sst  = reinterpret_cast<std::int64_t*>(pin + meta_layout.state_src_off);
-        auto* h_dst  = reinterpret_cast<std::int64_t*>(pin + meta_layout.state_dst_off);
+        auto* pin    = static_cast<std::byte*>(st.slot_meta_pinned[cmd.flight_slot].data());
+        auto* h_tok  = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.tokens_off);
+        auto* h_pos  = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.positions_off);
+        auto* h_rows = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.table_rows_off);
+        auto* h_live = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.live_rows_off);
+        auto* h_gpup = reinterpret_cast<std::int32_t*>(pin + st.meta_layout.use_gpu_prev_off);
+        auto* h_sst  = reinterpret_cast<std::int64_t*>(pin + st.meta_layout.state_src_off);
+        auto* h_dst  = reinterpret_cast<std::int64_t*>(pin + st.meta_layout.state_dst_off);
         const std::int32_t fb_row = static_cast<std::int32_t>(cmd.work[owned[0]].table_row);
         const std::int64_t fb_dst = static_cast<std::int64_t>(cmd.work[owned[0]].dst_state_offset);
         for (std::int32_t b = 0; b < B_slot; ++b) {
@@ -80,18 +80,18 @@ bool Qwen35StepExecutor::execute_adp_decode(const GpuStepContext& ctx) {
                 h_dst[b]  = fb_dst;
             }
         }
-        copy_bytes_async(fixed_meta_dev.span().subspan(0, meta_layout.header_bytes),
-                         slot_meta_pinned[cmd.flight_slot].span().subspan(0, meta_layout.header_bytes),
+        copy_bytes_async(st.fixed_meta_dev.span().subspan(0, st.meta_layout.header_bytes),
+                         st.slot_meta_pinned[cmd.flight_slot].span().subspan(0, st.meta_layout.header_bytes),
                          exec);
-        Tensor d_tok  = meta_tensor(meta_layout.tokens_off, DType::I32, {B_slot});
-        Tensor d_pos  = meta_tensor(meta_layout.positions_off, DType::I32, {B_slot});
-        Tensor d_rows = meta_tensor(meta_layout.table_rows_off, DType::I32, {B_slot});
-        Tensor d_live = meta_tensor(meta_layout.live_rows_off, DType::I32, {B_slot});
-        Tensor d_gpup = meta_tensor(meta_layout.use_gpu_prev_off, DType::I32, {B_slot});
-        Tensor d_sst  = meta_tensor(meta_layout.state_src_off, DType::I64, {B_slot});
-        Tensor d_dst  = meta_tensor(meta_layout.state_dst_off, DType::I64, {B_slot});
+        Tensor d_tok  = meta_tensor(st.meta_layout.tokens_off, DType::I32, {B_slot});
+        Tensor d_pos  = meta_tensor(st.meta_layout.positions_off, DType::I32, {B_slot});
+        Tensor d_rows = meta_tensor(st.meta_layout.table_rows_off, DType::I32, {B_slot});
+        Tensor d_live = meta_tensor(st.meta_layout.live_rows_off, DType::I32, {B_slot});
+        Tensor d_gpup = meta_tensor(st.meta_layout.use_gpu_prev_off, DType::I32, {B_slot});
+        Tensor d_sst  = meta_tensor(st.meta_layout.state_src_off, DType::I64, {B_slot});
+        Tensor d_dst  = meta_tensor(st.meta_layout.state_dst_off, DType::I64, {B_slot});
 
-        Tensor ltok_t(last_tokens_dev.span(), DType::I32, {max_active_seqs});
+        Tensor ltok_t(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
         Tensor tok_b(g_resolved_tok.memory_span(), DType::I32, {B_slot});
         ops::resolve_prev_tokens(d_tok, ltok_t, d_rows, d_gpup, tok_b, exec);
 
@@ -99,9 +99,9 @@ bool Qwen35StepExecutor::execute_adp_decode(const GpuStepContext& ctx) {
         sv.arena_base  = arena_span(ctx.device_arena);
         sv.src_offsets = d_sst;
         sv.dst_offsets = d_dst;
-        sv.image_bytes = ctx_layout.compiled.device_state_bytes;
+        sv.image_bytes = st.ctx_layout.compiled.device_state_bytes;
         sv.num_seqs    = B_slot;
-        auto main_kv   = ctx_layout.bind_paged_track(ctx_layout.main_kv_track_id,
+        auto main_kv   = st.ctx_layout.bind_paged_track(st.ctx_layout.main_kv_track_id,
                                                      arena_span(ctx.device_arena), ctx.aux_pool,
                                                      local_cp_rank, local_cp_size);
         BatchedTextStepInput bin{};
@@ -113,13 +113,13 @@ bool Qwen35StepExecutor::execute_adp_decode(const GpuStepContext& ctx) {
         bin.state         = sv;
         bin.microbatch_id = cmd.microbatch_id;
         bin.slot_tokens   = B_slot;
-        text_exec.forward_batched(bin, norm_loc, ws, exec);
+        st.text_exec->forward_batched(bin, norm_loc, ws, exec);
     }
 
-    if (weights.owns_lm_head) {
+    if (st.weights.owns_lm_head) {
         Tensor norm_all = ws.alloc_tensor(
             DType::BF16, {H, B_slot * static_cast<std::int32_t>(rid.adp.size)});
-        group_all_gather(comm_bindings.adp_group, norm_loc, norm_all, exec);
+        group_all_gather(st.comm_bindings.adp_group, norm_loc, norm_all, exec);
 
         Tensor norm_glob = ws.alloc_tensor(DType::BF16, {H, B_all});
         const std::size_t col_bytes = static_cast<std::size_t>(H) * 2U;
@@ -153,9 +153,9 @@ bool Qwen35StepExecutor::execute_adp_decode(const GpuStepContext& ctx) {
                                    g_live.size() * 4U, MemoryKind::Cpu),
                    exec);
 
-        auto* pin   = static_cast<std::byte*>(slot_meta_pinned[cmd.flight_slot].data());
-        auto* scfgs = reinterpret_cast<ops::SamplingConfig*>(pin + meta_layout.sampling_cfgs_off);
-        auto* gmask = reinterpret_cast<std::uint32_t*>(pin + meta_layout.grammar_masks_off);
+        auto* pin   = static_cast<std::byte*>(st.slot_meta_pinned[cmd.flight_slot].data());
+        auto* scfgs = reinterpret_cast<ops::SamplingConfig*>(pin + st.meta_layout.sampling_cfgs_off);
+        auto* gmask = reinterpret_cast<std::uint32_t*>(pin + st.meta_layout.grammar_masks_off);
         bool any_pen = false, any_ms = false, any_gm = false;
         for (std::int32_t i = 0; i < B_all; ++i) {
             const auto& w = cmd.work[i];
@@ -163,38 +163,38 @@ bool Qwen35StepExecutor::execute_adp_decode(const GpuStepContext& ctx) {
             if (w.has_grammar_mask && !w.grammar_mask.empty()) {
                 any_gm = true;
                 const std::size_t rwo =
-                    static_cast<std::size_t>(i) * static_cast<std::size_t>(meta_layout.max_w) *
-                    static_cast<std::size_t>(meta_layout.mask_words);
+                    static_cast<std::size_t>(i) * static_cast<std::size_t>(st.meta_layout.max_w) *
+                    static_cast<std::size_t>(st.meta_layout.mask_words);
                 const std::size_t cp =
-                    std::min<std::size_t>(w.grammar_mask.size(), meta_layout.mask_words);
+                    std::min<std::size_t>(w.grammar_mask.size(), st.meta_layout.mask_words);
                 std::memcpy(gmask + rwo, w.grammar_mask.data(), cp * sizeof(std::uint32_t));
             }
         }
         const std::size_t sc_bytes = static_cast<std::size_t>(B_all) * sizeof(ops::SamplingConfig);
-        copy_bytes_async(fixed_meta_dev.span().subspan(meta_layout.sampling_cfgs_off, sc_bytes),
-                         slot_meta_pinned[cmd.flight_slot].span().subspan(
-                             meta_layout.sampling_cfgs_off, sc_bytes),
+        copy_bytes_async(st.fixed_meta_dev.span().subspan(st.meta_layout.sampling_cfgs_off, sc_bytes),
+                         st.slot_meta_pinned[cmd.flight_slot].span().subspan(
+                             st.meta_layout.sampling_cfgs_off, sc_bytes),
                          exec);
         if (any_gm) {
             const std::size_t gm_bytes =
-                static_cast<std::size_t>(B_all) * static_cast<std::size_t>(meta_layout.max_w) *
-                static_cast<std::size_t>(meta_layout.mask_words) * sizeof(std::uint32_t);
+                static_cast<std::size_t>(B_all) * static_cast<std::size_t>(st.meta_layout.max_w) *
+                static_cast<std::size_t>(st.meta_layout.mask_words) * sizeof(std::uint32_t);
             copy_bytes_async(
-                fixed_meta_dev.span().subspan(meta_layout.grammar_masks_off, gm_bytes),
-                slot_meta_pinned[cmd.flight_slot].span().subspan(
-                    meta_layout.grammar_masks_off, gm_bytes),
+                st.fixed_meta_dev.span().subspan(st.meta_layout.grammar_masks_off, gm_bytes),
+                st.slot_meta_pinned[cmd.flight_slot].span().subspan(
+                    st.meta_layout.grammar_masks_off, gm_bytes),
                 exec);
         }
         const auto* d_scfg = reinterpret_cast<const ops::SamplingConfig*>(
-            static_cast<const std::byte*>(fixed_meta_dev.data()) +
-            meta_layout.sampling_cfgs_off);
-        vocab_exec.sample_step(norm_glob, weights.output_head.weight, any_ms ? d_scfg : nullptr,
+            static_cast<const std::byte*>(st.fixed_meta_dev.data()) +
+            st.meta_layout.sampling_cfgs_off);
+        st.vocab_exec->sample_step(norm_glob, st.weights.output_head.weight, any_ms ? d_scfg : nullptr,
                                d_gpos, d_glive, Tensor{}, Tensor{}, !any_ms,
                                ops::kSamplePurposeDecode, d_gout, Tensor{}, ws, exec);
-        Tensor ltok_t(last_tokens_dev.span(), DType::I32, {max_active_seqs});
+        Tensor ltok_t(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
         Tensor tcnt_t = any_pen
-                            ? Tensor(token_counts_dev.span(), DType::I32,
-                                     {static_cast<std::int32_t>(cfg.text.vocab_size),
+                            ? Tensor(st.token_counts_dev.span(), DType::I32,
+                                     {static_cast<std::int32_t>(st.model_cfg.text.vocab_size),
                                       max_active_seqs})
                             : Tensor{};
         ops::commit_row_tokens(d_gout, Tensor{}, d_grows, d_glive, ltok_t, tcnt_t, Tensor{},
@@ -212,8 +212,8 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
     const auto& cmd          = ctx.command;
     const auto& exec         = ctx.compute_stream;
     auto& ws                 = ctx.workspace;
-    const auto& rid          = topo.rank(rank);
-    const std::int32_t H     = static_cast<std::int32_t>(cfg.text.hidden_size);
+    const auto& rid          = st.topo.rank(st.config.rank);
+    const std::int32_t H     = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t B_all = static_cast<std::int32_t>(cmd.work.size());
     const std::int32_t W     = static_cast<std::int32_t>(cmd.verify_width);
     const std::int32_t K     = W - 1;
@@ -329,7 +329,7 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
     Tensor d_lsst  = upload_i64(l_sst, {B_slot});
     Tensor d_ldst  = upload_i64(l_dst, {B_slot});
 
-    Tensor ltok_t(last_tokens_dev.span(), DType::I32, {max_active_seqs});
+    Tensor ltok_t(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
     Tensor anc_loc = ws.alloc_tensor(DType::I32, {B_slot});
     if (B_loc > 0) {
         ops::resolve_prev_tokens(d_ltok, ltok_t, d_lrows, d_lgpup, anc_loc, exec);
@@ -339,14 +339,14 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
     state_view_loc.arena_base  = arena_span(ctx.device_arena);
     state_view_loc.src_offsets = d_lsst;
     state_view_loc.dst_offsets = d_ldst;
-    state_view_loc.image_bytes = ctx_layout.compiled.device_state_bytes;
+    state_view_loc.image_bytes = st.ctx_layout.compiled.device_state_bytes;
     state_view_loc.num_seqs    = B_slot;
 
-    const auto main_kv = ctx_layout.bind_paged_track(
-        ctx_layout.main_kv_track_id, arena_span(ctx.device_arena), ctx.aux_pool,
+    const auto main_kv = st.ctx_layout.bind_paged_track(
+        st.ctx_layout.main_kv_track_id, arena_span(ctx.device_arena), ctx.aux_pool,
         local_cp_rank, local_cp_size);
-    const auto mtp_kv = ctx_layout.bind_paged_track(
-        ctx_layout.mtp_kv_track_id, arena_span(ctx.device_arena), ctx.aux_pool,
+    const auto mtp_kv = st.ctx_layout.bind_paged_track(
+        st.ctx_layout.mtp_kv_track_id, arena_span(ctx.device_arena), ctx.aux_pool,
         local_cp_rank, local_cp_size);
 
     // Step A: Autoregressive MTP3 Propose (d = 0..K-1) with ADP AllGather before vocab head!
@@ -364,7 +364,7 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
     Tensor step_tok_loc  = ws.alloc_tensor(DType::I32, {B_slot});
     if (B_loc > 0) {
         ops::gather_state_field(state_view_loc,
-                                ctx_layout.state_field(ctx_layout.continuation_field_idx), 0,
+                                st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx), 0,
                                 d_llive, cond_a, exec);
     }
 
@@ -391,9 +391,9 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
         min.slot_tokens       = B_slot;
         min.zero_source       = (B_loc == 0);
         Tensor& next_raw      = (d % 2 == 0) ? raw_a : raw_b;
-        mtp_exec->forward_batched(min, mnorm_loc, &next_raw, ws, exec);
+        st.mtp_exec->forward_batched(min, mnorm_loc, &next_raw, ws, exec);
 
-        group_all_gather(comm_bindings.adp_group, mnorm_loc, mnorm_all, exec);
+        group_all_gather(st.comm_bindings.adp_group, mnorm_loc, mnorm_all, exec);
         for (std::int32_t i = 0; i < B_all; ++i) {
             const std::size_t src_col =
                 static_cast<std::size_t>(global_owner[static_cast<std::size_t>(i)]) *
@@ -403,8 +403,8 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
                 mnorm_glob.memory_span().subspan(static_cast<std::size_t>(i) * col_bytes, col_bytes),
                 mnorm_all.const_memory_span().subspan(src_col * col_bytes, col_bytes), exec);
         }
-        mtp_exec->propose_top1(mnorm_glob, vocab_exec, d_gpos_d, d_glive,
-                               bcfg.use_indexed_proposal, step_tok_glob, ws, exec);
+        st.mtp_exec->propose_top1(mnorm_glob, (*st.vocab_exec), d_gpos_d, d_glive,
+                               st.config.use_indexed_proposal, step_tok_glob, ws, exec);
         copy_rows_async(drafts_glob.memory_span().subspan(static_cast<std::size_t>(d) * 4U,
                                                           drafts_glob.bytes() -
                                                               static_cast<std::size_t>(d) * 4U),
@@ -436,10 +436,10 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
 
     ops::LinearReplayRecordView replay_view{};
     const ops::LinearReplayRecordView* replay_ptr = nullptr;
-    if (B_loc > 0 && replay_layout.total_bytes > 0U &&
-        replay_backing.size() >= replay_layout.total_bytes) {
-        replay_view = ops::bind_linear_replay_records(replay_backing.span(),
-                                                      replay_layout.with_width(W));
+    if (B_loc > 0 && st.replay_layout.total_bytes > 0U &&
+        st.replay_backing.size() >= st.replay_layout.total_bytes) {
+        replay_view = ops::bind_linear_replay_records(st.replay_backing.span(),
+                                                      st.replay_layout.with_width(W));
         replay_ptr  = &replay_view;
     }
     BatchedTextStepInput bin{};
@@ -454,12 +454,12 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
     bin.slot_tokens    = T_slot;
     bin.microbatch_id  = cmd.microbatch_id;
     bin.zero_source    = (B_loc == 0);
-    text_exec.forward_batched(bin, norm_loc, ws, exec);
+    st.text_exec->forward_batched(bin, norm_loc, ws, exec);
 
     // Gather verified target hidden states across ADP group -> global verify_and_accept!
     Tensor norm_all = ws.alloc_tensor(
         DType::BF16, {H, T_slot * static_cast<std::int32_t>(rid.adp.size)});
-    group_all_gather(comm_bindings.adp_group, norm_loc, norm_all, exec);
+    group_all_gather(st.comm_bindings.adp_group, norm_loc, norm_all, exec);
     Tensor norm_glob            = ws.alloc_tensor(DType::BF16, {H, T_all});
     const std::size_t w_cbytes  = static_cast<std::size_t>(W) * col_bytes;
     for (std::int32_t i = 0; i < B_all; ++i) {
@@ -472,23 +472,23 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
             norm_all.const_memory_span().subspan(src_blk * w_cbytes, w_cbytes), exec);
     }
 
-    auto* pin    = static_cast<std::byte*>(slot_meta_pinned[cmd.flight_slot].data());
-    auto* scfgs  = reinterpret_cast<ops::SamplingConfig*>(pin + meta_layout.sampling_cfgs_off);
+    auto* pin    = static_cast<std::byte*>(st.slot_meta_pinned[cmd.flight_slot].data());
+    auto* scfgs  = reinterpret_cast<ops::SamplingConfig*>(pin + st.meta_layout.sampling_cfgs_off);
     bool any_pen = false, any_ms = false;
     for (std::int32_t i = 0; i < B_all; ++i) {
         scfgs[i] = build_row_sampling(cmd.work[i], i, W, any_pen, any_ms, exec);
     }
     const std::size_t sc_bytes = static_cast<std::size_t>(B_all) * sizeof(ops::SamplingConfig);
-    copy_bytes_async(fixed_meta_dev.span().subspan(meta_layout.sampling_cfgs_off, sc_bytes),
-                     slot_meta_pinned[cmd.flight_slot].span().subspan(
-                         meta_layout.sampling_cfgs_off, sc_bytes),
+    copy_bytes_async(st.fixed_meta_dev.span().subspan(st.meta_layout.sampling_cfgs_off, sc_bytes),
+                     st.slot_meta_pinned[cmd.flight_slot].span().subspan(
+                         st.meta_layout.sampling_cfgs_off, sc_bytes),
                      exec);
     const auto* d_scfg = reinterpret_cast<const ops::SamplingConfig*>(
-        static_cast<const std::byte*>(fixed_meta_dev.data()) + meta_layout.sampling_cfgs_off);
+        static_cast<const std::byte*>(st.fixed_meta_dev.data()) + st.meta_layout.sampling_cfgs_off);
 
     Tensor lic_tok_glob = ws.alloc_tensor(DType::I32, {W, B_all});
     Tensor lic_cnt_glob = ws.alloc_tensor(DType::I32, {B_all});
-    vocab_exec.verify_and_accept(norm_glob, weights.output_head.weight, d_scfg, drafts_glob,
+    st.vocab_exec->verify_and_accept(norm_glob, st.weights.output_head.weight, d_scfg, drafts_glob,
                                  d_gext, d_gpos, d_gvcol, d_glive, lic_tok_glob, lic_cnt_glob,
                                  ws, exec, nullptr, nullptr, !any_ms);
 
@@ -501,12 +501,12 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
                          lic_cnt_glob.const_memory_span().subspan(wi * 4U, 4U), exec);
     }
     if (B_loc > 0 && replay_ptr != nullptr) {
-        text_exec.fold_speculative_state(*replay_ptr, state_view_loc, lic_cnt_loc, exec);
+        st.text_exec->fold_speculative_state(*replay_ptr, state_view_loc, lic_cnt_loc, exec);
     }
 
     Tensor tcnt_t = any_pen
-                        ? Tensor(token_counts_dev.span(), DType::I32,
-                                 {static_cast<std::int32_t>(cfg.text.vocab_size), max_active_seqs})
+                        ? Tensor(st.token_counts_dev.span(), DType::I32,
+                                 {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs})
                         : Tensor{};
     Tensor commit_col_glob = ws.alloc_tensor(DType::I32, {B_all});
     Tensor accept_cnt_glob = ws.alloc_tensor(DType::I32, {B_all});
@@ -530,7 +530,7 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
     if (B_loc > 0) {
         ops::scatter_state_batch_columns(
             raw_loc.view({H, W, B_slot}), commit_col_loc, state_view_loc,
-            ctx_layout.state_field(ctx_layout.continuation_field_idx), 0, exec);
+            st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx), 0, exec);
         const std::size_t k_cb = static_cast<std::size_t>(K) * col_bytes;
         copy_rows_async(align_cond.memory_span(), k_cb, raw_loc.const_memory_span(), w_cbytes,
                         k_cb, static_cast<std::size_t>(B_slot), exec);
@@ -549,10 +549,10 @@ bool Qwen35StepExecutor::execute_adp_spec_decode(const GpuStepContext& ctx) {
     ain.slot_tokens       = K * B_slot;
     ain.zero_source       = (B_loc == 0);
     Tensor dummy_norm{};
-    mtp_exec->forward_batched(ain, dummy_norm, nullptr, ws, exec);
+    st.mtp_exec->forward_batched(ain, dummy_norm, nullptr, ws, exec);
 
-    slot_had_output[cmd.flight_slot] = (weights.owns_lm_head && B_all > 0);
-    if (weights.owns_lm_head && B_all > 0) {
+    slot_had_output[cmd.flight_slot] = (st.weights.owns_lm_head && B_all > 0);
+    if (st.weights.owns_lm_head && B_all > 0) {
         const std::size_t tok_bytes =
             static_cast<std::size_t>(W) * static_cast<std::size_t>(B_all) * sizeof(std::int32_t);
         const std::size_t cnt_bytes = static_cast<std::size_t>(B_all) * sizeof(std::int32_t);

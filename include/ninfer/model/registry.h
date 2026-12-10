@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -63,7 +64,11 @@ struct ModelLoadOptions {
     std::string comm_backend           = "auto";
     std::string moe_backend            = "auto";
     std::string ep_wire_format         = "bf16";
-    EndpointExchanger* endpoint_exchanger = nullptr;
+    // Optional rendezvous callback (group_id, group_size, local_rank, local_endpoint, timeout_ms)
+    // returning ordered peer endpoints [0..group_size-1]. Required when world_size > 1.
+    using EndpointExchangeFn = std::function<std::vector<std::vector<std::byte>>(
+        std::uint32_t, std::uint32_t, std::uint32_t, std::span<const std::byte>, int)>;
+    EndpointExchangeFn endpoint_exchange{};
 };
 
 struct ModelTextResources {

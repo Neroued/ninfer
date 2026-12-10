@@ -11,7 +11,7 @@
 namespace ninfer::net {
 
 // Bridge wiring L4 cross-node HierarchicalControlBus over 12B MuxSession frames.
-// Lives in ninfer_engine_net (NOT ninfer_net) so pure-CPU ninfer-router never links ninfer_engine.
+// Lives in ninfer_distributed (NOT ninfer_net) so pure-CPU ninfer-router never links ninfer_engine.
 class MuxRemoteControlTransport final : public engine::RemoteControlTransport {
 public:
     MuxRemoteControlTransport();

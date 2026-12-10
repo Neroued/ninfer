@@ -1,4 +1,4 @@
-#include "ninfer/engine/mux_control_transport.h"
+#include "ninfer/distributed/mux_control_transport.h"
 
 #include <sys/eventfd.h>
 #include <unistd.h>

@@ -41,7 +41,7 @@ ninfer_assert_no_compile_dependency(ninfer_qwen3_5
 
 ninfer_assert_no_link_dependency(ninfer_qwen3_5
   ninfer_engine
-  ninfer_engine_net
+ 
   ninfer_frontends
   ninfer_protocol
   ninfer_grammar

@@ -3,7 +3,7 @@
 #include "ninfer/core/log.h"
 #include "ninfer/distributed/bootstrap.h"
 #include "ninfer/distributed/launcher.h"
-#include "ninfer/engine/mux_control_transport.h"
+#include "ninfer/distributed/mux_control_transport.h"
 #include "ninfer/net/mux.h"
 
 #include <algorithm>
@@ -511,7 +511,10 @@ struct DistributedExecutionDriver::Impl {
             local_bootstrap.connect("127.0.0.1", actual_bp, 0U, topo_digest, cfg.connect_timeout_ms);
             model::ModelLoadOptions opt0 = cfg.rank0_options;
             opt0.rank                    = 0U;
-            opt0.endpoint_exchanger      = &local_bootstrap;
+            opt0.endpoint_exchange = [&](std::uint32_t gid, std::uint32_t gsz, std::uint32_t lrk,
+                            std::span<const std::byte> ep, int tms) {
+        return local_bootstrap.exchange_group_endpoints(gid, gsz, lrk, ep, tms);
+    };
             owned_local_instance         = model_loader(opt0);
             if (!owned_local_instance) {
                 throw std::runtime_error("DistributedExecutionDriver: model_loader returned null");

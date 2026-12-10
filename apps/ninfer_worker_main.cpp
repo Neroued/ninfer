@@ -4,9 +4,9 @@
 #include "ninfer/distributed/execution_driver.h"
 #include "ninfer/distributed/launcher.h"
 #include "ninfer/engine/control_bus.h"
-#include "ninfer/engine/mux_control_transport.h"
+#include "ninfer/distributed/mux_control_transport.h"
 #include "ninfer/net/http.h"
-#include "ninfer/runtime/assembly.h"
+#include "common/runtime_assembly.h"
 
 #include <atomic>
 #include <chrono>
@@ -97,7 +97,10 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
                               bootstrap_host + ":" + std::to_string(bootstrap_port));
 
         client.connect(bootstrap_host, bootstrap_port, opts.rank, digest, connect_timeout_ms);
-        opts.endpoint_exchanger = &client;
+        opts.endpoint_exchange = [&](std::uint32_t gid, std::uint32_t gsz, std::uint32_t lrk,
+                            std::span<const std::byte> ep, int tms) {
+        return client.exchange_group_endpoints(gid, gsz, lrk, ep, tms);
+    };
 
         auto instance = ninfer::runtime::load_model_instance(opts);
         ninfer::log::info("ninfer-worker",

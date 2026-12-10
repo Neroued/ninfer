@@ -2,7 +2,7 @@
 #include "ninfer/core/log.h"
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/distributed/execution_driver.h"
-#include "ninfer/runtime/assembly.h"
+#include "common/runtime_assembly.h"
 #include "ninfer/serve/server.h"
 
 #include <atomic>

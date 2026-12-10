@@ -1,5 +1,5 @@
 #include "ninfer/engine/control_bus.h"
-#include "ninfer/engine/mux_control_transport.h"
+#include "ninfer/distributed/mux_control_transport.h"
 #include "ninfer/net/http.h"
 
 #include <doctest.h>

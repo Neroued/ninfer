@@ -1,4 +1,4 @@
-#include "ninfer/runtime/assembly.h"
+#include "common/runtime_assembly.h"
 
 #include "ninfer/artifact/reader.h"
 #include "ninfer/text/tokenizer.h"

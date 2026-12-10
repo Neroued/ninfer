@@ -357,12 +357,12 @@ TEST_CASE(
     RequestSpec req_a;
     req_a.prompt_tokens     = std::vector<TokenId>(16, 7);
     req_a.max_output_tokens = 10;
-    const RequestId id_a    = engine.submit(req_a);
+    const RequestId id_a    = engine.submit(std::move(req_a));
 
     RequestSpec req_b;
     req_b.prompt_tokens     = std::vector<TokenId>(16, 9);
     req_b.max_output_tokens = 4;
-    const RequestId id_b    = engine.submit(req_b);
+    const RequestId id_b    = engine.submit(std::move(req_b));
 
     // Request A hits EOS on its 2nd decoded token while optimistic step k+1 for [A, B] is flying!
     backend.scripted_prompt_len[id_a] = 16;
@@ -432,7 +432,7 @@ TEST_CASE("EngineCore marks split_head_decision with real GrammarSession on cons
     req.prompt_tokens            = {65, 66, 67, 68};
     req.max_output_tokens        = 16;
     req.constraint               = OutputConstraint::choice({"YES", "NO"});
-    const RequestId rid          = engine.submit(req);
+    const RequestId rid          = engine.submit(std::move(req));
     backend.grammar_targets[rid] = "YES";
 
     std::string out_text;
@@ -477,7 +477,7 @@ TEST_CASE("EngineCore Speculative 4-stage + real XGrammar JSON Schema rolls back
     req.max_output_tokens = 32;
     req.constraint        = OutputConstraint::json_schema(
         R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})");
-    const RequestId rid = engine.submit(req);
+    const RequestId rid = engine.submit(std::move(req));
 
     // Target produces `{"ok":true}`, while drafts deliberately mismatch at index 1 to trigger
     // grammar lookahead + ContextStore::truncate_sequence() rollback!
@@ -525,7 +525,7 @@ TEST_CASE("EngineCore pp_size=4 runs P+2=6 concurrent pipeline micro-batches") {
         RequestSpec req;
         req.prompt_tokens     = std::vector<TokenId>(16, i + 1);
         req.max_output_tokens = 2;
-        (void)engine.submit(req);
+        (void)engine.submit(std::move(req));
     }
 
     // Pump 10 ticks while completions are held: exactly P+2 = 6 micro-batches enter flight!
@@ -577,7 +577,7 @@ TEST_CASE("EngineCore coupled DP8xEP8 runs hybrid steps, ZeroSource, CollectiveG
     r0.prompt_tokens     = std::vector<TokenId>(16, 1);
     r0.max_output_tokens = 6;
     r0.target_replica_id = 0;
-    (void)engine.submit(r0);
+    (void)engine.submit(std::move(r0));
 
     // Finish r0's prefill first so it's in Decode.
     for (int i = 0; i < 3; ++i) (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
@@ -587,7 +587,7 @@ TEST_CASE("EngineCore coupled DP8xEP8 runs hybrid steps, ZeroSource, CollectiveG
     r1.prompt_tokens     = std::vector<TokenId>(256, 2);
     r1.max_output_tokens = 2;
     r1.target_replica_id = 1;
-    (void)engine.submit(r1);
+    (void)engine.submit(std::move(r1));
 
     // Verify bottleneck pressure identifies Replica 1 (heaviest) rather than averaging across 8.
     (void)engine.tick(10'000'000ULL);
@@ -665,7 +665,7 @@ TEST_CASE("EngineCore triggers Recompute preemption under tight VRAM and recover
         req.max_output_tokens =
             34; // Requires 4 blocks total (prompt 16 + 34 = 50 tokens -> 4 blocks)
         req.arrival_ns     = static_cast<std::uint64_t>(i) * 1000ULL;
-        const RequestId id = engine.submit(req);
+        const RequestId id = engine.submit(std::move(req));
         ids.push_back(id);
         std::vector<TokenId> toks;
         for (int k = 0; k < 34; ++k) toks.push_back(static_cast<TokenId>(1000 * (i + 1) + k));
@@ -731,7 +731,7 @@ TEST_CASE("EngineCore supports hot ServingRole switch, pause/refit/resume, and S
     RequestSpec req;
     req.prompt_tokens     = std::vector<TokenId>(16, 3);
     req.max_output_tokens = 4;
-    const RequestId r1    = engine.submit(req);
+    const RequestId r1    = engine.submit(std::move(req));
 
     // Kick off PrefillOnly work, then request hot switch to Unified.
     backend.hold_completions = true;
@@ -767,7 +767,7 @@ TEST_CASE("EngineCore supports hot ServingRole switch, pause/refit/resume, and S
     RequestSpec req2;
     req2.prompt_tokens     = std::vector<TokenId>(16, 5);
     req2.max_output_tokens = 2;
-    (void)engine.submit(req2);
+    (void)engine.submit(std::move(req2));
     (void)engine.tick(50'000'000ULL);
     REQUIRE_FALSE(backend.submitted_envelopes.empty());
     CHECK(backend.submitted_envelopes.back().replica_commands[0].weight_epoch == 42);
@@ -955,7 +955,7 @@ TEST_CASE("EngineCore tick latency stays well under 0.5 ms/step at 64 concurrenc
         RequestSpec req;
         req.prompt_tokens     = std::vector<TokenId>(16, i + 1);
         req.max_output_tokens = 300;
-        (void)engine.submit(req);
+        (void)engine.submit(std::move(req));
     }
 
     // Complete initial prefill steps so all 64 sequences are in steady-state Decode.
@@ -1005,13 +1005,13 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         // Prompt exceeding max_context_tokens MUST throw on submit.
         RequestSpec too_long;
         too_long.prompt_tokens = std::vector<TokenId>(65, 1);
-        CHECK_THROWS_AS((void)engine.submit(too_long), std::invalid_argument);
+        CHECK_THROWS_AS((void)engine.submit(std::move(too_long)), std::invalid_argument);
 
         // Submit r1 and complete its prefill so it enters Decode.
         RequestSpec r1;
         r1.prompt_tokens     = {1, 2, 3, 4};
         r1.max_output_tokens = 3;
-        const auto id1       = engine.submit(r1);
+        const auto id1       = engine.submit(std::move(r1));
         (void)engine.tick(1'000'000ULL); // submits r1 Prefill
         (void)engine.tick(2'000'000ULL); // completes r1 Prefill -> Decoding
 
@@ -1019,7 +1019,7 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         RequestSpec r2;
         r2.prompt_tokens     = {5, 6, 7, 8};
         r2.max_output_tokens = 2;
-        const auto id2       = engine.submit(r2);
+        const auto id2       = engine.submit(std::move(r2));
         (void)engine.tick(3'000'000ULL); // submits MixedPacked!
 
         bool saw_mixed = false;
@@ -1050,7 +1050,7 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         RequestSpec r3;
         r3.prompt_tokens     = {1, 2, 3, 4, 9, 10, 11, 12};
         r3.max_output_tokens = 1;
-        const auto id3       = engine.submit(r3);
+        const auto id3       = engine.submit(std::move(r3));
         (void)engine.tick(50'000'000ULL);
         // Should NOT have reused epoch-0 cached block [1,2,3,4], so token_offset == 0!
         const auto& last_env = backend.submitted_envelopes.back();
@@ -1079,7 +1079,7 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
             RequestSpec req;
             req.prompt_tokens     = {1, 2, 3, 4};
             req.max_output_tokens = 2;
-            (void)engine.submit(req);
+            (void)engine.submit(std::move(req));
         }
         (void)engine.tick(1'000'000ULL);
         // Must have launched ALL 4 micro-batches in flight simultaneously (P+2 = 4 slots)!
@@ -1112,8 +1112,8 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         rb.prompt_tokens     = {5, 6, 7, 8};
         rb.max_output_tokens = 8;
         rb.target_replica_id = 1;
-        const auto ida = engine.submit(ra);
-        const auto idb = engine.submit(rb);
+        const auto ida = engine.submit(std::move(ra));
+        const auto idb = engine.submit(std::move(rb));
 
         // Finish prefill on both replicas so both enter Decode.
         for (int t = 1; t <= 6; ++t) (void)engine.tick(static_cast<std::uint64_t>(t) * 1'000'000ULL);
@@ -1179,7 +1179,7 @@ TEST_CASE("EngineRuntime provides thread-safe concurrent submit, cancel, snapsho
             RequestSpec req;
             req.prompt_tokens     = {1, 2, 3, 4};
             req.max_output_tokens = 4;
-            ids[static_cast<std::size_t>(i)] = runtime.submit(req);
+            ids[static_cast<std::size_t>(i)] = runtime.submit(std::move(req));
         }
     });
     std::thread s2([&]() {
@@ -1187,7 +1187,7 @@ TEST_CASE("EngineRuntime provides thread-safe concurrent submit, cancel, snapsho
             RequestSpec req;
             req.prompt_tokens     = {5, 6, 7, 8};
             req.max_output_tokens = 4;
-            ids[static_cast<std::size_t>(i)] = runtime.submit(req);
+            ids[static_cast<std::size_t>(i)] = runtime.submit(std::move(req));
             (void)runtime.snapshot();
         }
     });
@@ -1262,7 +1262,7 @@ TEST_CASE("Decode token_offset starts at exact prompt_len (0-based KV frontier) 
     RequestSpec spec;
     spec.prompt_tokens     = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     spec.max_output_tokens = 3;
-    (void)engine.submit(spec);
+    (void)engine.submit(std::move(spec));
 
     for (int i = 0; i < 10; ++i) { (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1000); }
 
@@ -1320,7 +1320,7 @@ TEST_CASE("Overlap=1 rollback restores StateImage and CP>1 populates per-CP patc
     RequestSpec req;
     req.prompt_tokens     = std::vector<TokenId>(32, 7);
     req.max_output_tokens = 2;
-    (void)engine.submit(req);
+    (void)engine.submit(std::move(req));
     (void)engine.tick(1000);
     REQUIRE(!backend.submitted_envelopes.empty());
     const auto& cmd0 = backend.submitted_envelopes[0].replica_commands[0];
@@ -1437,7 +1437,8 @@ TEST_CASE("Tight hybrid StateImage arena uses ZeroSource maintenance and preempt
     RequestSpec r1;
     r1.prompt_tokens     = p;
     r1.max_output_tokens = 4;
-    const RequestId id1  = engine.submit(r1);
+    const auto r1_tokens         = r1.prompt_tokens;
+    const RequestId id1  = engine.submit(std::move(r1));
     bool id1_done        = false;
     for (int step = 0; step < 500 && !id1_done; ++step) {
         (void)engine.tick(10'000'000ULL + static_cast<std::uint64_t>(step) * 1000ULL);
@@ -1463,9 +1464,11 @@ TEST_CASE("Tight hybrid StateImage arena uses ZeroSource maintenance and preempt
     }
 
     const std::size_t env_before = backend.submitted_envelopes.size();
-    RequestSpec r2               = r1;
+    RequestSpec r2;
+    r2.prompt_tokens             = r1_tokens;
+    r2.max_output_tokens         = 8;
     for (int j = 0; j < 16; ++j) r2.prompt_tokens.push_back(static_cast<TokenId>('a' + j));
-    const RequestId id2          = engine.submit(r2);
+    const RequestId id2          = engine.submit(std::move(r2));
     bool id2_done                = false;
     for (int step = 0; step < 500 && !id2_done; ++step) {
         (void)engine.tick(20'000'000ULL + static_cast<std::uint64_t>(step) * 1000ULL);

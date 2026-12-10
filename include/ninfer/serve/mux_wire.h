@@ -5,6 +5,7 @@
 #include "ninfer/protocol/types.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/router/replica_router.h"
+#include "ninfer/text/byte_span.h"
 #include "ninfer/text/constraint.h"
 #include "ninfer/core/small_vector.h"
 #include "ninfer/types.h"
@@ -17,6 +18,13 @@
 #include <vector>
 
 namespace ninfer::serve {
+
+struct MuxMediaPlaceholder {
+    std::uint64_t byte_begin  = 0;
+    std::uint64_t byte_end    = 0;
+    std::uint64_t media_index = 0;
+    bool is_video             = false;
+};
 
 struct MuxPrefillRequest {
     std::vector<TokenId> tokens{};
@@ -33,6 +41,8 @@ struct MuxPrefillRequest {
     std::uint64_t decode_epoch       = 1;
     std::vector<protocol::MediaRef> media_refs{};
     std::string rendered_prompt;
+    std::vector<text::ByteSpan> literal_spans{};
+    std::vector<MuxMediaPlaceholder> media_placeholders{};
 };
 
 struct MuxPrefillManifest {
@@ -65,6 +75,8 @@ struct MuxDecodeRequest {
     std::optional<TokenId> first_token{};
     std::vector<protocol::MediaRef> media_refs{};
     std::string rendered_prompt;
+    std::vector<text::ByteSpan> literal_spans{};
+    std::vector<MuxMediaPlaceholder> media_placeholders{};
 };
 
 struct MuxTokenChunk {

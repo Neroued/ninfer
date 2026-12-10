@@ -50,6 +50,11 @@ ninfer_add_unit_test(test_frontends
   DEFS NINFER_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
 )
 
+ninfer_add_unit_test(test_frontend_grammar
+  SOURCES test_frontend_grammar.cpp
+  LIBS ninfer_base ninfer_text ninfer_jinja ninfer_context ninfer_protocol ninfer_frontends ninfer_frontend_grammar ninfer_grammar ninfer_engine
+)
+
 ninfer_add_unit_test(test_router
   SOURCES test_replica_router.cpp
   LIBS ninfer_base ninfer_context ninfer_replica_router

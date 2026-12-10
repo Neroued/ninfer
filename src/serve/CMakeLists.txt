@@ -9,6 +9,6 @@ add_library(ninfer_serve STATIC
 )
 target_link_libraries(ninfer_serve
   PUBLIC ninfer_base ninfer_mux_wire ninfer_net ninfer_protocol ninfer_frontends ninfer_engine
-  PRIVATE ninfer_internal_containers
+  PRIVATE ninfer_internal_containers ninfer_frontend_grammar
 )
 ninfer_apply_warnings(ninfer_serve)

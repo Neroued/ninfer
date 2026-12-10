@@ -138,7 +138,8 @@ public:
     std::string_view family_name() const noexcept override { return "generic"; }
     std::string_view model_id() const noexcept override { return cfg_.model_id; }
 
-    PreparedPrompt prepare_prompt(const protocol::CanonicalRequest& request) const override {
+    PreparedPrompt prepare_prompt(const protocol::CanonicalRequest& request,
+                                  const PrepareOptions& /*options*/) const override {
         PreparedPrompt pp;
         pp.namespace_id = cfg_.cache_namespace_id;
         pp.constraint   = request.constraint;
@@ -224,7 +225,8 @@ public:
     }
 
     std::unique_ptr<StreamingOutputDecoder>
-    create_output_decoder(const protocol::CanonicalRequest& request) const override {
+    create_output_decoder(const protocol::CanonicalRequest& request,
+                          const PreparedPrompt* /*prepared*/) const override {
         return std::make_unique<GenericOutputDecoder>(cfg_.tokenizer, cfg_.eos_token_ids,
                                                       request.sampling.stop_strings);
     }

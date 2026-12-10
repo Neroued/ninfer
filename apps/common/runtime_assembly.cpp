@@ -138,7 +138,7 @@ engine::EngineConfig build_engine_config(const model::ModelRuntimeDescriptor& de
 
 std::unique_ptr<frontend::TextFrontend>
 build_text_frontend(const model::ModelRuntimeDescriptor& desc, std::string_view model_id_override,
-                    std::string_view family_override) {
+                    std::string_view family_override, const FrontendRuntimeOptions& opts) {
     auto tok = std::make_shared<text::Tokenizer>(
         text::TokenizerResources{desc.text_resources.tokenizer_json,
                                  desc.text_resources.tokenizer_config_json});
@@ -146,10 +146,12 @@ build_text_frontend(const model::ModelRuntimeDescriptor& desc, std::string_view 
     frontend::TextFrontendConfig fcfg{};
     fcfg.model_id =
         model_id_override.empty() ? desc.model_id : std::string(model_id_override);
-    fcfg.tokenizer            = std::move(tok);
-    fcfg.chat_template_source = desc.text_resources.chat_template_jinja;
-    fcfg.block_tokens         = desc.model_spec.context_schema.block_tokens;
-    fcfg.eos_token_ids        = desc.text_resources.eos_token_ids;
+    fcfg.tokenizer                         = std::move(tok);
+    fcfg.chat_template_source              = desc.text_resources.chat_template_jinja;
+    fcfg.default_chat_template_kwargs_json = opts.default_chat_template_kwargs_json;
+    fcfg.tool_strict_level                 = opts.tool_strict_level;
+    fcfg.block_tokens                      = desc.model_spec.context_schema.block_tokens;
+    fcfg.eos_token_ids                     = desc.text_resources.eos_token_ids;
 
     const std::string_view fam =
         family_override.empty() ? std::string_view(desc.frontend_family) : family_override;
@@ -202,9 +204,31 @@ build_multimodal_hook(model::ModelInstance& instance) {
                 .content_hash = frontend::hash_media_ref(ref),
             });
         }
-        auto res                = mm->expand(prepared.rendered_prompt, media);
+        std::vector<model::MediaPlaceholder> placeholders;
+        placeholders.reserve(prepared.media_placeholders.size());
+        for (const auto& mp : prepared.media_placeholders) {
+            placeholders.push_back(model::MediaPlaceholder{
+                mp.byte_begin, mp.byte_end, mp.media_index, mp.is_video});
+        }
+        model::MultimodalExpandInput exp_in{
+            .rendered_prompt          = prepared.rendered_prompt,
+            .media                    = media,
+            .literal_spans            = prepared.literal_spans,
+            .placeholders             = placeholders,
+            .semantic_byte_boundaries = prepared.semantic_byte_boundaries,
+        };
+        auto res                = mm->expand(exp_in);
         prepared.token_ids      = std::move(res.expanded_tokens);
         prepared.mm_tags        = std::move(res.mm_tags);
+        prepared.tokenized      = true;
+        prepared.semantic_boundaries.clear();
+        for (std::size_t j = 0;
+             j < res.semantic_token_boundaries.size() && j < prepared.semantic_boundary_roles.size();
+             ++j) {
+            const bool is_sys = (j == 0 && prepared.semantic_boundary_roles[j] == "system");
+            prepared.semantic_boundaries.push_back(frontend::SemanticBoundary{
+                res.semantic_token_boundaries[j], prepared.semantic_boundary_roles[j], is_sys});
+        }
         rspec.multimodal_slices = std::move(res.slices);
         rspec.mrope             = res.mrope;
     };
@@ -274,6 +298,11 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
     }
     if (arg == "--vision") {
         opt.enable_vision = parse_bool_flag(next());
+        return true;
+    }
+    if (arg == "--media-cache-mb") {
+        const auto mb         = static_cast<std::size_t>(std::stoull(std::string(next())));
+        opt.media_cache_bytes = mb << 20U;
         return true;
     }
     if (arg == "--graph" || arg == "--cuda-graph") {

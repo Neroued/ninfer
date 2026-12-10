@@ -1,6 +1,7 @@
 #include "qwen3_5/program/internal.h"
 
 #include "ninfer/core/transfer.h"
+#include "common/qwen/vision/media_cache.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -113,11 +114,11 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                     st.vision_store.associate_sequence(w.seq_id, sl.media_handle);
                     if (!ent->encoded) {
                         auto batches = qwen::vision::build_encoder_batches(
-                            std::span<const qwen::vision::PreparedVisionItem>(&ent->item, 1),
+                            std::span<const qwen::vision::PreparedVisionItem>(ent->item.get(), 1),
                             *st.model_cfg.vision);
                         ent->gpu_features = DeviceBuffer(
                             st.config.device_id,
-                            static_cast<std::size_t>(H) * ent->item.feature_count * 2U);
+                            static_cast<std::size_t>(H) * ent->item->feature_count * 2U);
                         std::size_t feat_off = 0;
                         for (const auto& vb : batches) {
                             auto vsc = ws.scope();
@@ -183,84 +184,193 @@ public:
     Qwen35MultimodalPreprocessor(const Qwen35Config& model_cfg,
                                  const Qwen35ContextLayout& ctx_layout,
                                  std::shared_ptr<const text::Tokenizer> tok,
-                                 VisionItemStore& vision_store)
+                                 VisionItemStore& vision_store,
+                                 std::size_t media_cache_bytes)
         : model_cfg_(model_cfg),
           ctx_layout_(ctx_layout),
           tok_(std::move(tok)),
-          vision_store_(vision_store) {
-        auto resolve_tok = [&](std::string_view s, TokenId fallback) -> TokenId {
-            const auto ids = tok_->encode(s);
+          vision_store_(vision_store),
+          media_cache_(media_cache_bytes),
+          options_hash_(model_cfg.vision.has_value()
+                            ? qwen::vision::hash_vision_options(*model_cfg.vision,
+                                                                model_cfg.vision_preprocessor)
+                            : Hash128{}) {
+        auto resolve_tok = [&](std::string_view str, TokenId fallback) -> TokenId {
+            const auto ids = tok_->encode(str);
             return ids.size() == 1U ? ids[0] : fallback;
         };
-        vis_start_id_ = resolve_tok("<|vision_start|>", 248053);
-        vis_end_id_   = resolve_tok("<|vision_end|>", 248054);
-        img_pad_id_   = resolve_tok("<|image_pad|>", 248056);
-        vid_pad_id_   = resolve_tok("<|video_pad|>", 248057);
+        img_pad_id_ = resolve_tok("<|image_pad|>", 248056);
+        vid_pad_id_ = resolve_tok("<|video_pad|>", 248057);
     }
 
-    model::MultimodalExpandResult expand(std::string_view rendered_prompt,
-                                         std::span<const model::MediaInput> media) override {
+    model::MultimodalExpandResult expand(const model::MultimodalExpandInput& input) override {
         model::MultimodalExpandResult result{};
-        if (!model_cfg_.vision.has_value() || media.empty()) { return result; }
+        if (!model_cfg_.vision.has_value() || input.media.empty()) { return result; }
         const auto& vcfg  = *model_cfg_.vision;
         const auto& vopts = model_cfg_.vision_preprocessor;
 
-        std::vector<qwen::vision::PreparedVisionItem> items;
-        items.reserve(media.size());
-        for (const auto& ref : media) {
-            const auto raw_bytes = qwen::vision::decode_media_uri(ref.uri);
-            if (ref.kind == "video") {
-                items.push_back(qwen::vision::preprocess_video_bytes(raw_bytes, vcfg, vopts));
-            } else {
-                items.push_back(qwen::vision::preprocess_image_bytes(raw_bytes, vcfg, vopts));
-            }
+        // 1. Fetch or build preprocessed BF16 patches via bounded LRU + Singleflight cache.
+        std::vector<std::shared_ptr<const qwen::vision::PreparedVisionItem>> items;
+        items.reserve(input.media.size());
+        for (const auto& ref : input.media) {
+            const auto modality = (ref.kind == "video") ? qwen::vision::MediaModality::Video
+                                                        : qwen::vision::MediaModality::Image;
+            const qwen::vision::MediaCacheKey key{ref.content_hash, modality, options_hash_};
+            auto item = media_cache_.get_or_build(key, [&]() -> qwen::vision::PreparedVisionItem {
+                const auto raw_bytes = qwen::vision::decode_media_uri(ref.uri);
+                if (modality == qwen::vision::MediaModality::Video) {
+                    return qwen::vision::preprocess_video_bytes(raw_bytes, vcfg, vopts);
+                }
+                return qwen::vision::preprocess_image_bytes(raw_bytes, vcfg, vopts);
+            });
+            items.push_back(std::move(item));
         }
 
+        // 2. Resolve template-level media placeholders (strictly outside literal_spans).
+        std::vector<model::MediaPlaceholder> placeholders;
+        if (!input.placeholders.empty()) {
+            placeholders.assign(input.placeholders.begin(), input.placeholders.end());
+        } else {
+            // Fallback for direct L2 callers: locate template-only <|image_pad|>/<|video_pad|>.
+            constexpr std::string_view kImg = "<|image_pad|>";
+            constexpr std::string_view kVid = "<|video_pad|>";
+            const std::string_view src      = input.rendered_prompt;
+            for (std::size_t pos = 0; pos < src.size() && placeholders.size() < input.media.size();) {
+                const auto p_img = src.find(kImg, pos);
+                const auto p_vid = src.find(kVid, pos);
+                const auto p     = std::min(p_img, p_vid);
+                if (p == std::string_view::npos) break;
+                const bool is_vid        = (p == p_vid && p != p_img);
+                const std::size_t plen   = is_vid ? kVid.size() : kImg.size();
+                if (!text::overlaps(input.literal_spans, p, p + plen)) {
+                    placeholders.push_back(model::MediaPlaceholder{
+                        p, p + plen, placeholders.size(), is_vid});
+                }
+                pos = p + plen;
+            }
+        }
+        if (placeholders.size() != input.media.size()) {
+            throw std::invalid_argument(
+                "multimodal expansion placeholder count does not match media input count");
+        }
+        std::sort(placeholders.begin(), placeholders.end(),
+                  [](const model::MediaPlaceholder& a, const model::MediaPlaceholder& b) {
+                      return a.byte_begin < b.byte_begin;
+                  });
+
+        // 3. Single-pass literal_spans-protected segmented tokenization + semantic boundary mapping.
+        const std::uint32_t bt = std::max(1U, ctx_layout_.compiled.block_tokens);
         std::vector<TokenId> expanded;
-        std::vector<qwen::vision::MediaTokenRun> runs;
-        std::vector<model::MultimodalSliceRef> slices;
         std::vector<context::MultimodalTag> tags;
-        const std::uint32_t bt = ctx_layout_.compiled.block_tokens;
+        std::vector<model::MultimodalSliceRef> slices;
+        std::vector<qwen::vision::MediaTokenRun> runs;
+        result.semantic_token_boundaries.assign(input.semantic_byte_boundaries.size(), 0U);
+        std::vector<bool> sem_resolved(input.semantic_byte_boundaries.size(), false);
+
+        auto encode_segment = [&](std::size_t seg_begin, std::size_t seg_end) {
+            const std::size_t base_tok = expanded.size();
+            if (seg_begin > seg_end || seg_end > input.rendered_prompt.size()) return;
+            const std::string_view seg =
+                input.rendered_prompt.substr(seg_begin, seg_end - seg_begin);
+
+            // Slice & shift literal_spans into segment-local coordinates.
+            std::vector<text::ByteSpan> seg_lits;
+            for (const auto& sp : input.literal_spans) {
+                if (sp.end <= seg_begin) continue;
+                if (sp.begin >= seg_end) break;
+                const std::size_t b = std::max(sp.begin, seg_begin) - seg_begin;
+                const std::size_t e = std::min(sp.end, seg_end) - seg_begin;
+                if (b < e) seg_lits.push_back(text::ByteSpan{b, e});
+            }
+
+            // Collect semantic byte boundaries that fall inside [seg_begin, seg_end].
+            std::vector<std::size_t> seg_sem_indices;
+            std::vector<std::size_t> seg_sem_offsets;
+            for (std::size_t si = 0; si < input.semantic_byte_boundaries.size(); ++si) {
+                if (sem_resolved[si]) continue;
+                const std::size_t sb = input.semantic_byte_boundaries[si];
+                if (sb >= seg_begin && sb <= seg_end) {
+                    seg_sem_indices.push_back(si);
+                    seg_sem_offsets.push_back(sb - seg_begin);
+                }
+            }
+
+            if (!seg.empty()) {
+                const auto bres =
+                    tok_->encode_with_boundaries(seg, seg_sem_offsets, {}, seg_lits);
+                expanded.insert(expanded.end(), bres.input_ids.begin(), bres.input_ids.end());
+                for (std::size_t k = 0; k < seg_sem_indices.size(); ++k) {
+                    const std::size_t rel_tok =
+                        (k < bres.boundaries.size())
+                            ? bres.boundaries[k].exact_frontier.value_or(
+                                  bres.boundaries[k].stable_frontier)
+                            : bres.input_ids.size();
+                    result.semantic_token_boundaries[seg_sem_indices[k]] =
+                        static_cast<std::uint32_t>(base_tok + rel_tok);
+                    sem_resolved[seg_sem_indices[k]] = true;
+                }
+            } else {
+                for (std::size_t si : seg_sem_indices) {
+                    result.semantic_token_boundaries[si] = static_cast<std::uint32_t>(base_tok);
+                    sem_resolved[si]                     = true;
+                }
+            }
+        };
 
         std::size_t cursor = 0;
-        for (std::size_t i = 0; i < items.size(); ++i) {
-            const std::string marker = "<|vision_" + std::to_string(i) + "|>";
-            const std::size_t pos    = rendered_prompt.find(marker, cursor);
-            if (pos == std::string_view::npos) { break; }
-            if (pos > cursor) {
-                const auto seg = tok_->encode(rendered_prompt.substr(cursor, pos - cursor));
-                expanded.insert(expanded.end(), seg.begin(), seg.end());
+        for (const auto& ph : placeholders) {
+            if (ph.byte_begin < cursor || ph.byte_end > input.rendered_prompt.size() ||
+                ph.media_index >= items.size()) {
+                throw std::invalid_argument("invalid multimodal placeholder byte range");
             }
-            expanded.push_back(vis_start_id_);
-            const std::uint32_t pad_begin = static_cast<std::uint32_t>(expanded.size());
-            const TokenId pad_tok =
-                (items[i].modality == qwen::vision::MediaModality::Video) ? vid_pad_id_
-                                                                          : img_pad_id_;
-            expanded.insert(expanded.end(), items[i].feature_count, pad_tok);
-            expanded.push_back(vis_end_id_);
+            encode_segment(cursor, ph.byte_begin);
 
-            runs.push_back({pad_begin, items[i].feature_count, static_cast<std::uint32_t>(i), 0U});
+            const auto& item             = *items[ph.media_index];
+            const std::uint32_t pad_beg  = static_cast<std::uint32_t>(expanded.size());
+            const TokenId pad_tok =
+                (item.modality == qwen::vision::MediaModality::Video) ? vid_pad_id_ : img_pad_id_;
+            expanded.insert(expanded.end(), item.feature_count, pad_tok);
+
+            runs.push_back({pad_beg, item.feature_count,
+                            static_cast<std::uint32_t>(ph.media_index), 0U});
             slices.push_back(model::MultimodalSliceRef{
                 .media_handle   = 0,
-                .token_position = pad_begin,
-                .token_count    = items[i].feature_count,
-                .grid_t         = static_cast<std::uint32_t>(items[i].grid.temporal),
-                .grid_h         = static_cast<std::uint32_t>(items[i].grid.height),
-                .grid_w         = static_cast<std::uint32_t>(items[i].grid.width),
+                .token_position = pad_beg,
+                .token_count    = item.feature_count,
+                .grid_t         = static_cast<std::uint32_t>(item.grid.temporal),
+                .grid_h         = static_cast<std::uint32_t>(item.grid.height),
+                .grid_w         = static_cast<std::uint32_t>(item.grid.width),
             });
-            tags.push_back(context::MultimodalTag{pad_begin / bt, media[i].content_hash});
-            cursor = pos + marker.size();
+            tags.push_back(context::MultimodalTag{pad_beg / bt,
+                                                  input.media[ph.media_index].content_hash});
+            cursor = ph.byte_end;
         }
-        if (cursor < rendered_prompt.size()) {
-            const auto seg = tok_->encode(rendered_prompt.substr(cursor));
-            expanded.insert(expanded.end(), seg.begin(), seg.end());
+        encode_segment(cursor, input.rendered_prompt.size());
+        for (std::size_t si = 0; si < sem_resolved.size(); ++si) {
+            if (!sem_resolved[si]) {
+                result.semantic_token_boundaries[si] = static_cast<std::uint32_t>(expanded.size());
+            }
         }
 
+        // 4. Compute 3D M-RoPE positions & attach zero-copy shared_ptr items to VisionItemStore.
+        std::vector<qwen::vision::PreparedVisionItem> grid_meta;
+        grid_meta.reserve(items.size());
+        for (const auto& sp : items) {
+            qwen::vision::PreparedVisionItem meta{};
+            meta.modality           = sp->modality;
+            meta.grid               = sp->grid;
+            meta.patch_count        = sp->patch_count;
+            meta.feature_count      = sp->feature_count;
+            meta.features_per_patch = sp->features_per_patch;
+            grid_meta.push_back(meta);
+        }
         const auto mrope = qwen::vision::compute_mrope_positions(
-            static_cast<std::uint32_t>(expanded.size()), items, runs, vcfg);
+            static_cast<std::uint32_t>(expanded.size()), grid_meta, runs, vcfg);
+
         for (std::size_t i = 0; i < slices.size(); ++i) {
+            const std::size_t mi = runs[i].item_index;
             VisionEncodedCacheEntry ent{};
-            ent.item = std::move(items[i]);
+            ent.item = items[mi];
             if (i == 0U) {
                 ent.mrope_positions = mrope.positions;
                 ent.seq_len         = static_cast<std::uint32_t>(expanded.size());
@@ -280,10 +390,10 @@ private:
     const Qwen35ContextLayout& ctx_layout_;
     std::shared_ptr<const text::Tokenizer> tok_;
     VisionItemStore& vision_store_;
-    TokenId vis_start_id_ = 248053;
-    TokenId vis_end_id_   = 248054;
-    TokenId img_pad_id_   = 248056;
-    TokenId vid_pad_id_   = 248057;
+    qwen::vision::MediaPreprocessCache media_cache_;
+    Hash128 options_hash_{};
+    TokenId img_pad_id_ = 248056;
+    TokenId vid_pad_id_ = 248057;
 };
 
 } // namespace
@@ -292,9 +402,10 @@ std::unique_ptr<model::MultimodalPreprocessor>
 make_qwen35_multimodal_preprocessor(const Qwen35Config& model_cfg,
                                     const Qwen35ContextLayout& ctx_layout,
                                     std::shared_ptr<const text::Tokenizer> tok,
-                                    VisionItemStore& vision_store) {
+                                    VisionItemStore& vision_store,
+                                    std::size_t media_cache_bytes) {
     return std::make_unique<Qwen35MultimodalPreprocessor>(model_cfg, ctx_layout, std::move(tok),
-                                                          vision_store);
+                                                          vision_store, media_cache_bytes);
 }
 
 } // namespace ninfer::models::qwen3_5

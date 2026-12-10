@@ -52,7 +52,7 @@ inline constexpr std::int32_t kMaxGraphWidth   = 8;
 struct Qwen35InstanceState;
 
 struct VisionEncodedCacheEntry {
-    qwen::vision::PreparedVisionItem item;
+    std::shared_ptr<const qwen::vision::PreparedVisionItem> item;
     std::vector<std::int32_t> mrope_positions; // Axis-major [3, seq_len] (attached to first handle)
     std::uint32_t seq_len = 0;
     DeviceBuffer gpu_features;                 // Lazy encoded [H, feature_count] BF16
@@ -291,6 +291,7 @@ struct Qwen35InstanceState {
 make_qwen35_multimodal_preprocessor(const Qwen35Config& model_cfg,
                                     const Qwen35ContextLayout& ctx_layout,
                                     std::shared_ptr<const text::Tokenizer> tok,
-                                    VisionItemStore& vision_store);
+                                    VisionItemStore& vision_store,
+                                    std::size_t media_cache_bytes = std::size_t{512} << 20);
 
 } // namespace ninfer::models::qwen3_5

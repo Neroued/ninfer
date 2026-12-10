@@ -2,8 +2,11 @@
 
 #include "ninfer/context/types.h"
 #include "ninfer/model/contract.h"
+#include "ninfer/text/byte_span.h"
 #include "ninfer/types.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,10 +20,29 @@ struct MediaInput {
     Hash128 content_hash{};
 };
 
+struct MediaPlaceholder {
+    std::size_t byte_begin  = 0; // Start of <|image_pad|> or <|video_pad|> inside rendered_prompt
+    std::size_t byte_end    = 0; // End of <|image_pad|> or <|video_pad|> inside rendered_prompt
+    std::size_t media_index = 0; // Index into MediaInput span
+    bool is_video           = false;
+};
+
+struct MultimodalExpandInput {
+    std::string_view rendered_prompt;
+    std::span<const MediaInput> media{};
+    // User-content literal spans from Jinja rendering; protected from added/special tokenization.
+    std::span<const text::ByteSpan> literal_spans{};
+    // Template-emitted pad placeholders in rendered_prompt (ignored if overlaps literal_spans).
+    std::span<const MediaPlaceholder> placeholders{};
+    // Optional message byte boundaries to map into expanded token offsets in the same single pass.
+    std::span<const std::size_t> semantic_byte_boundaries{};
+};
+
 struct MultimodalExpandResult {
     std::vector<TokenId> expanded_tokens;
     std::vector<context::MultimodalTag> mm_tags;
     std::vector<MultimodalSliceRef> slices;
+    std::vector<std::uint32_t> semantic_token_boundaries;
     MRopeDelta mrope{};
 };
 
@@ -30,7 +52,7 @@ public:
     virtual ~MultimodalPreprocessor() = default;
 
     [[nodiscard]] virtual MultimodalExpandResult
-    expand(std::string_view rendered_prompt, std::span<const MediaInput> media) = 0;
+    expand(const MultimodalExpandInput& input) = 0;
 };
 
 } // namespace ninfer::model

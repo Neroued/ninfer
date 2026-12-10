@@ -62,8 +62,8 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.text_resources.eos_token_ids         = model_cfg.eos_token_ids;
 
     if (model_cfg.vision.has_value()) {
-        mm_preprocessor = make_qwen35_multimodal_preprocessor(model_cfg, ctx_layout, tok,
-                                                              vision_store);
+        mm_preprocessor = make_qwen35_multimodal_preprocessor(
+            model_cfg, ctx_layout, tok, vision_store, config.media_cache_bytes);
     }
 }
 

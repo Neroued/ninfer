@@ -282,7 +282,7 @@ SseChatAccum parse_openai_chat_sse(const std::string& body) {
 } // namespace
 
 TEST_CASE("E2E: ninfer-serve direct 0-hop OpenAI Chat/Responses, Anthropic Messages, Metrics, Refit") {
-    ScriptedCpuBackend backend("<think>step1</think>\nHello from ninfer!");
+    ScriptedCpuBackend backend("step1</think>\n\nHello from ninfer!");
     frontend::TextFrontendConfig fcfg;
     fcfg.model_id = "qwen3-test";
     auto fe       = frontend::make_qwen_text_frontend(fcfg);
@@ -388,6 +388,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
 
     frontend::TextFrontendConfig fcfg;
     fcfg.model_id = "qwen3-pd";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
 
     serve::ServingRuntime prefill_worker(
         make_serve_cfg("prefill-0", 10, ninfer::ServingRole::PrefillOnly, "qwen3-pd"),
@@ -503,6 +504,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
 TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), Worker Crash (502 + DisconnectPeer), Upstream Timeout (504)") {
     frontend::TextFrontendConfig fcfg;
     fcfg.model_id = "qwen3-fault";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
 
     // Subtest A: Mid-stream client cancel sends TAG_CANCEL without tearing down Mux TCP connection.
     {
@@ -854,6 +856,7 @@ std::string make_byte_bpe_tokenizer_json() {
 TEST_CASE("E2E Stress: 16 concurrent streams (frontend_threads=2), 4-conn MuxPool zero corruption, and slow-reader isolation") {
     frontend::TextFrontendConfig fcfg;
     fcfg.model_id = "qwen3-stress";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
 
     PromptEchoCpuBackend worker_be(/*step_delay_ms=*/2);
     auto scfg             = make_serve_cfg("u-stress", 70, ninfer::ServingRole::Unified, "qwen3-stress");
@@ -997,6 +1000,7 @@ TEST_CASE("E2E: Real ByteLevel BPE UTF-8 CJK/emoji streaming, HTTP 400/500, real
             text::Tokenizer({make_byte_bpe_tokenizer_json(), "{}"}));
         frontend::TextFrontendConfig fcfg;
         fcfg.model_id      = "qwen-bpe";
+        fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
         fcfg.tokenizer     = tok;
         fcfg.eos_token_ids = {256};
 
@@ -1028,6 +1032,8 @@ TEST_CASE("E2E: Real ByteLevel BPE UTF-8 CJK/emoji streaming, HTTP 400/500, real
         ecfg.engine.model_spec.max_context_tokens = 16; // Prompt exceeds max_context_tokens -> EngineCore FinishReason::Error!
         frontend::TextFrontendConfig efcfg;
         efcfg.model_id = "qwen-err";
+        efcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
         serve::ServingRuntime err_srv(ecfg, err_be, frontend::make_qwen_text_frontend(efcfg));
         err_srv.start();
         const auto err_r = http_call(
@@ -1041,6 +1047,7 @@ TEST_CASE("E2E: Real ByteLevel BPE UTF-8 CJK/emoji streaming, HTTP 400/500, real
     {
         frontend::TextFrontendConfig fcfg;
         fcfg.model_id = "qwen3-pd-ctrl";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
 
         ScriptedCpuBackend p0_be("X");
         ScriptedCpuBackend p1_be("X");
@@ -1133,6 +1140,7 @@ TEST_CASE("E2E: Disaggregated PD max_tokens=1 finishes directly on Prefill & wor
 
     frontend::TextFrontendConfig fcfg;
     fcfg.model_id = "qwen3-pd-edge";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
 
     serve::ServingRuntime prefill_worker(
         make_serve_cfg("p-edge", 301, ninfer::ServingRole::PrefillOnly, "qwen3-pd-edge"),
@@ -1183,4 +1191,30 @@ TEST_CASE("E2E: Disaggregated PD max_tokens=1 finishes directly on Prefill & wor
     router.stop();
     decode_worker.stop();
     prefill_worker.stop();
+}
+
+TEST_CASE("E2E Stage 2: multimodal_hook defers tokenization and usage.prompt_tokens reflects expanded tokens") {
+    ScriptedCpuBackend backend("ok");
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id                          = "qwen3-mm";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
+    auto scfg = make_serve_cfg("u-mm", 91, ninfer::ServingRole::Unified, "qwen3-mm");
+    bool saw_deferred = false;
+    scfg.multimodal_hook = [&](const protocol::CanonicalRequest&,
+                               frontend::PreparedPrompt& prepared,
+                               engine::RequestSpec&) {
+        saw_deferred = !prepared.tokenized && prepared.token_ids.empty();
+        // Simulate single-pass expansion producing 123 tokens (much larger than unexpanded prompt).
+        prepared.token_ids.assign(123, static_cast<TokenId>('A'));
+        prepared.tokenized = true;
+    };
+    serve::ServingRuntime server(scfg, backend, frontend::make_qwen_text_frontend(fcfg));
+    server.start();
+    const auto r = http_call(
+        server.port(), "POST", "/v1/chat/completions",
+        R"({"model":"qwen3-mm","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///x.png"}},{"type":"text","text":"desc"}]}]})");
+    CHECK(r.status == 200);
+    CHECK(saw_deferred);
+    CHECK(r.body.find(R"("prompt_tokens":123)") != std::string::npos);
+    server.stop();
 }

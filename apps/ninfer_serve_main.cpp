@@ -87,6 +87,9 @@ void print_usage() {
                  "  --draft-tokens <K>           Speculative draft tokens (default: 0/3/7)\n"
                  "  --proposal-head <mode>       full | optimized (default: optimized)\n"
                  "  --vision <0|1>               Enable multimodal vision encoder (default: 1)\n"
+                 "  --media-cache-mb <N>         CPU media preprocess LRU cache in MiB (default: 512, 0=off)\n"
+                 "  --default-chat-template-kwargs <json>  Default JSON kwargs for chat template\n"
+                 "  --tool-strict-level <lvl>    auto | function | parameter (default: auto)\n"
                  "  --graph <0|1>                Enable CUDA/CoreX Graph decode/verify (default: 1)\n"
                  "  --prefix-reuse <0|1>         Enable L3 prefix cache reuse (default: 1)\n"
                  "  --overlap <0|1>              Enable Overlap=1 decode pipeline (default: 1)\n"
@@ -116,6 +119,7 @@ int main(int argc, char** argv) {
     cfg.http.bind_host = "0.0.0.0";
     cfg.http.port      = 8000;
     std::string family_override;
+    ninfer::runtime::FrontendRuntimeOptions fe_opts{};
     std::string config_path;
     std::string deployment_path;
     std::string log_level = "info";
@@ -197,6 +201,20 @@ int main(int argc, char** argv) {
                 dcfg.worker_binary = std::string(next());
             } else if (arg == "--connect-timeout-ms") {
                 dcfg.connect_timeout_ms = std::stoi(std::string(next()));
+            } else if (arg == "--default-chat-template-kwargs") {
+                fe_opts.default_chat_template_kwargs_json = std::string(next());
+            } else if (arg == "--tool-strict-level") {
+                const auto lvl = next();
+                if (lvl == "auto") {
+                    fe_opts.tool_strict_level = ninfer::protocol::ToolStrictLevel::Auto;
+                } else if (lvl == "function") {
+                    fe_opts.tool_strict_level = ninfer::protocol::ToolStrictLevel::Function;
+                } else if (lvl == "parameter") {
+                    fe_opts.tool_strict_level = ninfer::protocol::ToolStrictLevel::Parameter;
+                } else {
+                    throw std::invalid_argument(
+                        "--tool-strict-level must be auto, function, or parameter");
+                }
             } else {
                 throw std::invalid_argument("unknown argument: " + std::string(arg));
             }
@@ -260,7 +278,7 @@ int main(int argc, char** argv) {
             cfg.multimodal_hook = ninfer::runtime::build_multimodal_hook(*local_inst);
         }
         ninfer::runtime::populate_serving_frontend_bootstrap(desc, cfg);
-        auto fe      = ninfer::runtime::build_text_frontend(desc, cfg.model_id, family_override);
+        auto fe      = ninfer::runtime::build_text_frontend(desc, cfg.model_id, family_override, fe_opts);
         auto grammar = ninfer::runtime::build_grammar_compiler(desc);
 
         ninfer::serve::ServingRuntime server(cfg, *exec_backend, std::move(fe), grammar.get());

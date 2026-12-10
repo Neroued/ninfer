@@ -55,6 +55,7 @@ struct ModelLoadOptions {
     std::uint32_t draft_tokens         = 0;
     bool use_indexed_proposal          = true;
     bool enable_vision                 = true;
+    std::size_t media_cache_bytes      = std::size_t{512} << 20;
     bool enable_graph                  = true;
     bool enable_prefix_cache           = true;
     bool enable_decode_overlap         = true;

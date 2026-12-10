@@ -608,6 +608,7 @@ TEST_CASE("Rung 0 E2E: 32 concurrent HTTP/1.1 SSE requests, Prefix Cache + CoW, 
 
     frontend::TextFrontendConfig fcfg;
     fcfg.model_id = "rung0-synth";
+    fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
 
     // Build an independent frontend instance for CPU oracle prompt tokenization.
     auto oracle_fe = frontend::make_qwen_text_frontend(fcfg);
@@ -869,7 +870,7 @@ TEST_CASE("Rung 0 Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/PromoteH
     engine::RequestSpec s1;
     s1.prompt_tokens     = demote_prompt;
     s1.max_output_tokens = 4;
-    const auto id1       = rtb.submit(s1);
+    const auto id1       = rtb.submit(std::move(s1));
     REQUIRE(wait_b(id1, 30000));
 
     // Nodes 1..4 are the 4 published prefix blocks (node 4 is the leaf with the durable checkpoint).
@@ -901,7 +902,7 @@ TEST_CASE("Rung 0 Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/PromoteH
     engine::RequestSpec s2;
     s2.prompt_tokens     = extended_prompt;
     s2.max_output_tokens = 12;
-    const auto id2       = rtb.submit(s2);
+    const auto id2       = rtb.submit(std::move(s2));
     REQUIRE(wait_b(id2, 30000));
     CHECK(hb.backend.patch_stats().promote_ops == 5);
     CHECK(hb.model.integrity_errors() == 0);

@@ -9,10 +9,6 @@
 
 namespace ninfer::text {
 
-// Strict domain inspection and root resolution consume prepare_json_schema output.
-std::uint8_t schema_type_domain(json::Val schema, json::Val document);
-json::Val resolve_schema(json::Val schema, json::Val document);
-
 struct NormalizedSchema {
     json::MutDoc schema;
     std::vector<std::pair<std::string, std::string>> origins;

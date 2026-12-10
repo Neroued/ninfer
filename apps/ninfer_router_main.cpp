@@ -3,6 +3,7 @@
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/serve/router_server.h"
 
+#include <array>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -61,6 +62,7 @@ void print_usage() {
                  "  --worker id=host:port[:role]   Register worker endpoint (repeatable)\n"
                  "  --standby                      Start in Standby HA role\n"
                  "  --log-level <lvl>              trace | debug | info | warn | error\n"
+                 "  --dry-run                      Validate config and print summary\n"
                  "  --help                         Show this help message\n");
 }
 
@@ -75,6 +77,7 @@ int main(int argc, char** argv) {
     std::string family = "qwen";
     std::string config_path;
     std::string log_level = "info";
+    bool dry_run          = false;
     std::vector<ninfer::router::DiscoveredEndpoint> workers;
 
     for (int i = 1; i < argc; ++i) {
@@ -88,11 +91,25 @@ int main(int argc, char** argv) {
 
     try {
         if (!config_path.empty()) {
-            const auto root        = ninfer::config::ConfigNode::load_file(config_path);
-            log_level              = root.string_or("log_level", log_level);
-            family                 = root.string_or("family", family);
-            cfg.model_id           = root.string_or("model_id", cfg.model_id);
-            cfg.frontend_threads   = root.u32_or("frontend_threads", cfg.frontend_threads);
+            const auto root = ninfer::config::ConfigNode::load_file(config_path);
+            constexpr std::array<std::string_view, 11> kAllowedRoot = {
+                "log_level",
+                "family",
+                "model_id",
+                "frontend_threads",
+                "mux_connections_per_peer",
+                "upstream_timeout_ms",
+                "inter_token_timeout_ms",
+                "standby",
+                "http",
+                "server",
+                "workers",
+            };
+            root.reject_unknown_keys(kAllowedRoot);
+            log_level            = root.string_or("log_level", log_level);
+            family               = root.string_or("family", family);
+            cfg.model_id         = root.string_or("model_id", cfg.model_id);
+            cfg.frontend_threads = root.u32_or("frontend_threads", cfg.frontend_threads);
             cfg.mux_connections_per_peer =
                 root.u32_or("mux_connections_per_peer", cfg.mux_connections_per_peer);
             cfg.upstream_timeout_ms =
@@ -102,14 +119,21 @@ int main(int argc, char** argv) {
             if (root.bool_or("standby", false)) {
                 cfg.initial_ha_role = ninfer::router_service::RouterHaRole::Standby;
             }
-            const auto http_tbl = root.table("http");
-            if (http_tbl.valid()) {
-                cfg.http.bind_host = http_tbl.string_or("host", cfg.http.bind_host);
-                cfg.http.port =
-                    static_cast<std::uint16_t>(http_tbl.u32_or("port", cfg.http.port));
-                cfg.http.io_threads = http_tbl.u32_or("io_threads", cfg.http.io_threads);
-            }
+            auto parse_http = [&](const ninfer::config::ConfigNode& tbl) {
+                constexpr std::array<std::string_view, 4> kAllowedHttp = {
+                    "host", "bind_host", "port", "io_threads"};
+                tbl.reject_unknown_keys(kAllowedHttp);
+                cfg.http.bind_host = tbl.string_or("host", cfg.http.bind_host);
+                cfg.http.bind_host = tbl.string_or("bind_host", cfg.http.bind_host);
+                cfg.http.port      = static_cast<std::uint16_t>(tbl.u32_or("port", cfg.http.port));
+                cfg.http.io_threads = tbl.u32_or("io_threads", cfg.http.io_threads);
+            };
+            if (const auto http_tbl = root.table("http"); http_tbl.valid()) { parse_http(http_tbl); }
+            if (const auto srv_tbl = root.table("server"); srv_tbl.valid()) { parse_http(srv_tbl); }
             for (const auto& w : root.array_of_tables("workers")) {
+                constexpr std::array<std::string_view, 6> kAllowedWorker = {
+                    "instance_id", "host", "port", "role", "model_id", "incarnation_epoch"};
+                w.reject_unknown_keys(kAllowedWorker);
                 ninfer::router::DiscoveredEndpoint ep;
                 ep.instance_id       = w.string_or("instance_id", "");
                 ep.host              = w.string_or("host", "127.0.0.1");
@@ -138,12 +162,27 @@ int main(int argc, char** argv) {
                 cfg.initial_ha_role = ninfer::router_service::RouterHaRole::Standby;
             } else if (arg == "--log-level" && i + 1 < argc) {
                 log_level = argv[++i];
+            } else if (arg == "--dry-run") {
+                dry_run = true;
             } else if (arg == "--worker" && i + 1 < argc) {
                 workers.push_back(parse_worker_cli(argv[++i], cfg.model_id));
             }
         }
 
         ninfer::log::set_level(ninfer::log::parse_level(log_level));
+        if (dry_run) {
+            std::fprintf(stdout,
+                         "=== Effective ninfer-router Configuration ===\n"
+                         "  http:    %s:%u (io_threads=%u)\n"
+                         "  model:   %s (family=%s, ha=%s, workers=%zu)\n",
+                         cfg.http.bind_host.c_str(), cfg.http.port, cfg.http.io_threads,
+                         cfg.model_id.c_str(), family.c_str(),
+                         cfg.initial_ha_role == ninfer::router_service::RouterHaRole::Standby
+                             ? "standby"
+                             : "active",
+                         workers.size());
+            return 0;
+        }
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "ninfer-router config error: %s\n", ex.what());
         return 1;

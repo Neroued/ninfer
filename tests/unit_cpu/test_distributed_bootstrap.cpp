@@ -462,3 +462,190 @@ TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, re
     if (srv_sess) srv_sess->close();
     srv.stop();
 }
+
+TEST_CASE("Heterogeneous DeploymentConfig: node_defaults, per-node artifact/env/numa, stage_layer_counts, and strict keys") {
+    const std::string het_toml = R"(
+[cluster]
+launcher = "ssh"
+master_host = "192.168.1.50"
+bootstrap_port = 29510
+control_port = 29511
+comm_backend = "nccl"
+
+[parallel]
+dp = 1
+pp = 2
+tp = 1
+stage_layer_counts = [40, 24]
+
+[node_defaults]
+ssh_user = "neroued"
+env = { NCCL_IB_DISABLE = "1", COMMON = "yes" }
+
+[[nodes]]
+node_id = 0
+domain_id = 0
+clique_id = 0
+host = "192.168.1.10"
+devices = [0]
+numa_nodes = [0]
+artifact = "/home/neroued/ninfer/out/qwen3_6_27b_nvfp4.ninfer"
+worker_binary = "/home/neroued/ninfer-v2/build/rtx5090-release/apps/ninfer-worker"
+env = { NCCL_SOCKET_IFNAME = "eth0" }
+
+[[nodes]]
+node_id = 1
+domain_id = 0
+clique_id = 1
+host = "192.168.1.50"
+ssh_port = 2222
+control_port = 29611
+devices = [0]
+numa_nodes = [1]
+artifact = "/home/neroued/models/Qwen3.5-NInfer/qwen3_6_27b_nvfp4.ninfer"
+worker_binary = "/home/neroued/ninfer-v2/build/spark-release/apps/ninfer-worker"
+env = { NCCL_SOCKET_IFNAME = "enP7s7", COMMON = "override" }
+)";
+
+    const auto cfg = parse_deployment_toml(het_toml);
+    CHECK(cfg.launcher == ClusterLauncherKind::Ssh);
+    CHECK(cfg.master_host == "192.168.1.50");
+    CHECK(cfg.bootstrap_port == 29510U);
+    CHECK(cfg.control_mux_port == 29511U);
+    REQUIRE(cfg.parallel.stage_layers.size() == 2U);
+    CHECK(cfg.parallel.stage_layers[0].begin == 0U);
+    CHECK(cfg.parallel.stage_layers[0].end == 40U);
+    CHECK(cfg.parallel.stage_layers[1].begin == 40U);
+    CHECK(cfg.parallel.stage_layers[1].end == 64U);
+
+    REQUIRE(cfg.nodes.size() == 2U);
+    CHECK(cfg.nodes[0].artifact_path == "/home/neroued/ninfer/out/qwen3_6_27b_nvfp4.ninfer");
+    CHECK(cfg.nodes[1].artifact_path == "/home/neroued/models/Qwen3.5-NInfer/qwen3_6_27b_nvfp4.ninfer");
+    CHECK(cfg.nodes[1].ssh_user == "neroued");
+    CHECK(cfg.nodes[1].ssh_port == 2222U);
+    CHECK(cfg.nodes[1].control_port == 29611U);
+
+    const auto env1 = cfg.nodes[1].effective_env();
+    bool saw_ib = false, saw_common = false, saw_if = false;
+    for (const auto& [k, v] : env1) {
+        if (k == "NCCL_IB_DISABLE" && v == "1") saw_ib = true;
+        if (k == "COMMON" && v == "override") saw_common = true;
+        if (k == "NCCL_SOCKET_IFNAME" && v == "enP7s7") saw_if = true;
+    }
+    CHECK(saw_ib);
+    CHECK(saw_common);
+    CHECK(saw_if);
+
+    const auto topo = build_deployment_topology(cfg);
+    REQUIRE(topo.world_size() == 2U);
+    CHECK(topo.ranks[0].locality.numa_node == 0U);
+    CHECK(topo.ranks[1].locality.numa_node == 1U);
+
+    // Unknown key typo (e.g. [bootstrap] instead of [cluster]) must fail fast!
+    CHECK_THROWS(parse_deployment_toml(R"(
+[bootstrap]
+host = "192.168.1.50"
+)"));
+
+    // External K8s/Slurm dynamic rendezvous topology without static [[nodes]] IPs!
+    const auto ext_cfg = parse_deployment_toml(R"(
+[cluster]
+launcher = "external"
+master_host = "127.0.0.1"
+expected_nodes = 2
+
+[parallel]
+dp = 2
+ep = 16
+tp = 8
+
+[node_defaults]
+devices = [0, 1, 2, 3, 6, 7, 4, 5]
+numa_nodes = [0, 0, 0, 0, 1, 1, 1, 1]
+)");
+    CHECK(ext_cfg.launcher == ClusterLauncherKind::External);
+    CHECK(ext_cfg.expected_nodes == 2U);
+    const auto ext_topo = build_deployment_topology(ext_cfg);
+    REQUIRE(ext_topo.world_size() == 16U);
+    CHECK(ext_topo.ranks[4].device_id == 6U);
+    CHECK(ext_topo.ranks[4].locality.numa_node == 1U);
+    CHECK(ext_topo.ranks[8].locality.node_id == 1U);
+    CHECK(ext_topo.ranks[12].device_id == 6U);
+}
+
+TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & FetchRuntimeSpec") {
+    WorkerRuntimeSpec spec{};
+    spec.log_level                              = "debug";
+    spec.model_options.artifact_path            = "/global/model.ninfer";
+    spec.model_options.model_id                 = "qwen3_6_27b";
+    spec.model_options.kv_quant                 = model::KvQuantKind::Fp8G128;
+    spec.model_options.gdn_state_dtype          = DType::BF16;
+    spec.model_options.max_batch_size           = 32;
+    spec.model_options.speculative              = model::SpeculativeKind::Mtp;
+    spec.model_options.draft_tokens             = 3;
+    spec.model_options.expert_cache_bytes       = std::size_t{6} << 30U;
+    spec.model_options.vision_memory_budget_bytes = std::size_t{512} << 20U;
+    spec.model_options.parallel.pp_size         = 2;
+    spec.model_options.parallel.stage_layers    = {{0, 40}, {40, 64}};
+    spec.model_options.comm_backend             = "nccl";
+
+    const auto encoded = encode_worker_runtime_spec(spec);
+    const auto decoded = decode_worker_runtime_spec(encoded);
+    CHECK(decoded.log_level == "debug");
+    CHECK(decoded.model_options.artifact_path == "/global/model.ninfer");
+    CHECK(decoded.model_options.kv_quant == model::KvQuantKind::Fp8G128);
+    CHECK(decoded.model_options.gdn_state_dtype == DType::BF16);
+    CHECK(decoded.model_options.max_batch_size == 32U);
+    CHECK(decoded.model_options.speculative == model::SpeculativeKind::Mtp);
+    CHECK(decoded.model_options.draft_tokens == 3U);
+    CHECK(decoded.model_options.expert_cache_bytes == (std::size_t{6} << 30U));
+    CHECK(decoded.model_options.vision_memory_budget_bytes == (std::size_t{512} << 20U));
+    REQUIRE(decoded.model_options.parallel.stage_layers.size() == 2U);
+    CHECK(decoded.model_options.parallel.stage_layers[0].end == 40U);
+    CHECK(decoded.model_options.comm_backend == "nccl");
+
+    // BootstrapCoordinator authoritative spec push + dynamic IP NodeProxy registration
+    constexpr std::uint64_t kDigest = 0xCAFEBABE12345678ULL;
+    BootstrapCoordinator coord("127.0.0.1", 0, 2, kDigest);
+    coord.set_runtime_spec(encoded);
+    coord.set_node_proxy_plans({NodeProxyPlan{
+        .node_id           = 1U,
+        .global_ranks      = {1U},
+        .device_ids        = {0U},
+        .artifact_override = "/node1/local/model.ninfer",
+    }});
+    coord.start();
+    const std::uint16_t bp = coord.bound_port();
+
+    // 1. NodeProxy registers via hostname "localhost" with empty advertise_host -> resolved via getpeername!
+    const auto welcome = BootstrapClient::register_node_proxy(
+        "localhost", bp, NodeProxyRegistration{1U, "", 29777U, 1U}, 5000);
+    CHECK(welcome.node_id == 1U);
+    REQUIRE(welcome.global_ranks == std::vector<std::uint32_t>{1U});
+    CHECK(welcome.artifact_override == "/node1/local/model.ninfer");
+    CHECK(decode_worker_runtime_spec(welcome.runtime_spec_blob).model_options.model_id ==
+          "qwen3_6_27b");
+
+    const auto regs = coord.registered_node_proxies();
+    REQUIRE(regs.size() == 1U);
+    CHECK(regs[0].node_id == 1U);
+    CHECK(regs[0].host == "127.0.0.1");
+    CHECK(regs[0].mux_port == 29777U);
+
+    // 2. Rank worker fetches runtime spec + per-rank artifact override before Hello!
+    const auto fetched = BootstrapClient::fetch_runtime_spec("127.0.0.1", bp, 1U, 5000);
+    CHECK(fetched.artifact_override == "/node1/local/model.ninfer");
+    CHECK(decode_worker_runtime_spec(fetched.runtime_spec_blob).log_level == "debug");
+
+    // 3. Closing those aux connections must NOT abort subsequent rank Hello + Barrier!
+    BootstrapClient c0, c1;
+    c0.connect("127.0.0.1", bp, 0U, kDigest, 5000);
+    c1.connect("127.0.0.1", bp, 1U, kDigest, 5000);
+    std::thread t0([&]() { c0.barrier(123U, 5000); });
+    c1.barrier(123U, 5000);
+    t0.join();
+    CHECK_FALSE(coord.aborted());
+    c0.close();
+    c1.close();
+    coord.stop();
+}

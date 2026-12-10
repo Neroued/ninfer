@@ -3,17 +3,19 @@
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/distributed/execution_driver.h"
 #include "ninfer/distributed/launcher.h"
-#include "ninfer/engine/control_bus.h"
 #include "ninfer/distributed/mux_control_transport.h"
+#include "ninfer/engine/control_bus.h"
 #include "ninfer/net/http.h"
 #include "common/runtime_assembly.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -29,21 +31,24 @@ void on_sig(int) { g_stop.store(true, std::memory_order_release); }
 void print_usage() {
     std::fprintf(stdout,
                  "Usage: ninfer-worker --mode <rank-worker|node-proxy|shm-echo> [options]\n"
-                 "  --mode rank-worker   Attach to NINFER_SHM_SOCK_FD, load model shard, run loop\n"
-                 "  --mode node-proxy    Run NodeProxy mux server fanning out to local rank-workers\n"
-                 "  --mode shm-echo      Pure-CPU echo worker (explicit test mode only)\n"
-                 "  --node-id <id>       Node ID for node-proxy mode\n"
-                 "  --bind <ip>          Bind host for node-proxy mux server (default: 0.0.0.0)\n"
-                 "  --port <port>        Bind port for node-proxy mux server (default: 29501)\n"
-                 "  --ranks <r0,r1,...>  Comma-separated global ranks managed by this node-proxy\n"
-                 "  --devices <d0,...>   Optional local GPU device IDs matching --ranks\n"
-                 "  --rank <R>           Global rank index for rank-worker mode\n"
-                 "  --self-bin <path>    Worker executable path (default: argv[0])\n"
-                 "  --bootstrap-host <s> Leader bootstrap host IP\n"
-                 "  --bootstrap-port <p> Leader bootstrap port (default: 29500)\n"
+                 "  --mode rank-worker        Attach to NINFER_SHM_SOCK_FD, load shard, run loop\n"
+                 "  --mode node-proxy         Run NodeProxy mux server fanning out to local workers\n"
+                 "  --mode shm-echo           Pure-CPU echo worker (explicit test mode only)\n"
+                 "  --node-id <id>            Node ID for node-proxy mode\n"
+                 "  --bind <ip>               Bind host for node-proxy mux server (default: 0.0.0.0)\n"
+                 "  --port <port>             Bind port for node-proxy mux server (0=ephemeral, default: 29501)\n"
+                 "  --advertise-host <ip>     Optional IP advertised to Leader (default: auto TCP peer IP)\n"
+                 "  --ranks <r0,r1,...>       Optional explicit ranks (omit to fetch from Leader via Bootstrap)\n"
+                 "  --devices <d0,...>        Optional local GPU device IDs override\n"
+                 "  --rank <R>                Global rank index for rank-worker mode\n"
+                 "  --self-bin <path>         Worker executable path (default: argv[0])\n"
+                 "  --bootstrap-host <h>      Leader bootstrap host/IP\n"
+                 "  --bootstrap-port <p>      Leader bootstrap port (default: 29500)\n"
                  "  --connect-timeout-ms <ms> Bootstrap connect timeout (default: 120000)\n"
-                 "  --echo-test          Spawn shm-echo workers under node-proxy (pure-CPU tests)\n"
-                 "  --log-level <lvl>    trace|debug|info|warn|error\n");
+                 "  --fetch-spec <0|1>        Fetch authoritative WorkerRuntimeSpec from Leader\n"
+                 "  --artifact <path>         Optional node-local .ninfer path override\n"
+                 "  --echo-test               Spawn shm-echo workers under node-proxy (pure-CPU tests)\n"
+                 "  --log-level <lvl>         trace|debug|info|warn|error\n");
 }
 
 std::vector<std::uint32_t> parse_u32_csv(std::string_view s) {
@@ -74,13 +79,33 @@ int run_shm_echo() {
 }
 
 int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& bootstrap_host,
-                    std::uint16_t bootstrap_port, int connect_timeout_ms) {
+                    std::uint16_t bootstrap_port, int connect_timeout_ms, bool fetch_spec,
+                    const std::string& cli_artifact_override) {
     auto fds = ninfer::distributed::recv_inherited_shm_fds(10000);
     ninfer::engine::ShmControlWorker shm_worker(fds);
     ninfer::distributed::BootstrapClient client;
     try {
+        if (fetch_spec || opts.artifact_path.empty()) {
+            const auto rank_id = opts.rank;
+            const auto dev_id  = opts.device_id;
+            const auto fetched = ninfer::distributed::BootstrapClient::fetch_runtime_spec(
+                bootstrap_host, bootstrap_port, rank_id, connect_timeout_ms);
+            const auto spec =
+                ninfer::distributed::decode_worker_runtime_spec(fetched.runtime_spec_blob);
+            if (!spec.log_level.empty()) {
+                ninfer::log::set_level(ninfer::log::parse_level(spec.log_level));
+            }
+            opts           = spec.model_options;
+            opts.rank      = rank_id;
+            opts.device_id = dev_id;
+            if (!cli_artifact_override.empty()) {
+                opts.artifact_path = cli_artifact_override;
+            } else if (!fetched.artifact_override.empty()) {
+                opts.artifact_path = fetched.artifact_override;
+            }
+        }
         if (opts.artifact_path.empty()) {
-            throw std::invalid_argument("rank-worker requires --artifact <path>");
+            throw std::invalid_argument("rank-worker requires --artifact <path> or --fetch-spec 1");
         }
         ninfer::runtime::register_builtin_models();
         ninfer::runtime::normalize_model_parallel_config(opts.artifact_path, opts.parallel);
@@ -98,9 +123,9 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
 
         client.connect(bootstrap_host, bootstrap_port, opts.rank, digest, connect_timeout_ms);
         opts.endpoint_exchange = [&](std::uint32_t gid, std::uint32_t gsz, std::uint32_t lrk,
-                            std::span<const std::byte> ep, int tms) {
-        return client.exchange_group_endpoints(gid, gsz, lrk, ep, tms);
-    };
+                                     std::span<const std::byte> ep, int tms) {
+            return client.exchange_group_endpoints(gid, gsz, lrk, ep, tms);
+        };
 
         auto instance = ninfer::runtime::load_model_instance(opts);
         if (opts.enable_warmup) {
@@ -140,17 +165,80 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
 }
 
 int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uint16_t port,
-                   const std::vector<std::uint32_t>& global_ranks,
-                   const std::vector<std::uint32_t>& devices, const std::string& self_bin,
-                   bool echo_test, const ninfer::model::ModelLoadOptions& model_opts,
-                   const std::string& bootstrap_host, std::uint16_t bootstrap_port,
-                   int connect_timeout_ms) {
-    if (global_ranks.empty()) {
-        throw std::invalid_argument("node-proxy requires non-empty --ranks");
+                   const std::string& advertise_host, std::vector<std::uint32_t> global_ranks,
+                   std::vector<std::uint32_t> devices, const std::string& self_bin, bool echo_test,
+                   ninfer::model::ModelLoadOptions model_opts,
+                   const std::string& cli_artifact_override, const std::string& bootstrap_host,
+                   std::uint16_t bootstrap_port, int connect_timeout_ms) {
+    // Bind Mux HttpServer first so port=0 (ephemeral) resolves before Bootstrap registration.
+    ninfer::net::HttpServerConfig hcfg{};
+    hcfg.bind_host  = bind_host;
+    hcfg.port       = port;
+    hcfg.io_threads = 1;
+
+    std::mutex sess_mu;
+    ninfer::engine::NodeProxy* active_proxy = nullptr;
+    std::vector<std::shared_ptr<ninfer::net::MuxSession>> pending_sessions;
+    std::vector<std::shared_ptr<ninfer::net::MuxSession>> sessions;
+    bool leader_ever_connected = false;
+
+    ninfer::net::HttpServer srv(
+        hcfg,
+        [](ninfer::net::HttpRequest, std::shared_ptr<ninfer::net::ResponseStream> s) {
+            s->send_response(ninfer::net::HttpResponse{404, "text/plain", {}, "not found"});
+        },
+        [&](std::shared_ptr<ninfer::net::MuxSession> sess) {
+            std::lock_guard<std::mutex> lk(sess_mu);
+            leader_ever_connected = true;
+            sessions.push_back(sess);
+            if (active_proxy != nullptr) {
+                ninfer::net::MuxRemoteControlTransport::bind_proxy_session(*active_proxy,
+                                                                           std::move(sess));
+            } else {
+                pending_sessions.push_back(std::move(sess));
+            }
+        });
+    srv.start();
+    const std::uint16_t actual_mux_port = srv.port();
+
+    std::string effective_artifact = cli_artifact_override;
+    bool use_fetch_spec            = false;
+
+    // Authoritative Bootstrap registration (used by SSH Mode B and external K8s/Slurm Mode C).
+    if (!echo_test && global_ranks.empty()) {
+        ninfer::distributed::NodeProxyRegistration reg{};
+        reg.node_id            = node_id;
+        reg.advertise_host     = advertise_host;
+        reg.mux_port           = actual_mux_port;
+        reg.local_device_count = static_cast<std::uint32_t>(devices.size());
+        const auto welcome     = ninfer::distributed::BootstrapClient::register_node_proxy(
+            bootstrap_host, bootstrap_port, reg, connect_timeout_ms);
+        if (welcome.global_ranks.empty()) {
+            srv.stop();
+            throw std::runtime_error("node-proxy received empty rank assignment from Leader");
+        }
+        global_ranks = welcome.global_ranks;
+        if (devices.empty()) { devices = welcome.device_ids; }
+        if (effective_artifact.empty()) { effective_artifact = welcome.artifact_override; }
+        if (!welcome.runtime_spec_blob.empty()) {
+            const auto spec =
+                ninfer::distributed::decode_worker_runtime_spec(welcome.runtime_spec_blob);
+            if (!spec.log_level.empty()) {
+                ninfer::log::set_level(ninfer::log::parse_level(spec.log_level));
+            }
+            model_opts     = spec.model_options;
+            use_fetch_spec = true;
+        }
     }
-    if (!echo_test && model_opts.artifact_path.empty()) {
+
+    if (global_ranks.empty()) {
+        srv.stop();
+        throw std::invalid_argument("node-proxy requires --ranks or --bootstrap-host registration");
+    }
+    if (!echo_test && !use_fetch_spec && model_opts.artifact_path.empty()) {
+        srv.stop();
         throw std::invalid_argument(
-            "node-proxy requires --artifact <path> (or explicit --echo-test for pure-CPU tests)");
+            "node-proxy requires --artifact <path> (or Bootstrap WorkerRuntimeSpec / --echo-test)");
     }
 
     const std::uint32_t max_w = std::max<std::uint32_t>(1U, model_opts.draft_tokens + 1U);
@@ -160,7 +248,8 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
             : 1U;
     const ninfer::engine::ShmControlConfig scfg =
         echo_test
-            ? ninfer::engine::ShmControlConfig{.rank_count = static_cast<std::uint32_t>(global_ranks.size())}
+            ? ninfer::engine::ShmControlConfig{.rank_count =
+                                                   static_cast<std::uint32_t>(global_ranks.size())}
             : ninfer::engine::recommended_shm_control_config(
                   static_cast<std::uint32_t>(global_ranks.size()),
                   std::max<std::uint32_t>(1U, model_opts.max_batch_size), max_w, 262144U,
@@ -168,8 +257,8 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
     ninfer::engine::ShmControlBus local_shm(scfg);
     ninfer::distributed::ProcessLauncher launcher;
 
-    const auto model_args =
-        echo_test
+    const auto legacy_model_args =
+        (echo_test || use_fetch_spec)
             ? std::vector<std::string>{}
             : ninfer::distributed::build_worker_model_args(model_opts, bootstrap_host,
                                                            bootstrap_port, connect_timeout_ms);
@@ -189,53 +278,72 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
                     std::to_string(global_ranks[local_idx]),
                     "--device",
                     std::to_string(dev)};
-            argv.insert(argv.end(), model_args.begin(), model_args.end());
+            if (use_fetch_spec) {
+                argv.emplace_back("--bootstrap-host");
+                argv.push_back(bootstrap_host);
+                argv.emplace_back("--bootstrap-port");
+                argv.push_back(std::to_string(bootstrap_port));
+                argv.emplace_back("--connect-timeout-ms");
+                argv.push_back(std::to_string(connect_timeout_ms));
+                argv.emplace_back("--fetch-spec");
+                argv.emplace_back("1");
+                if (!effective_artifact.empty()) {
+                    argv.emplace_back("--artifact");
+                    argv.push_back(effective_artifact);
+                }
+            } else {
+                argv.insert(argv.end(), legacy_model_args.begin(), legacy_model_args.end());
+            }
         }
         launcher.launch_local_worker(global_ranks[local_idx], fds, argv);
     }
 
     ninfer::engine::NodeProxy proxy(node_id, global_ranks, local_shm);
-    ninfer::net::HttpServerConfig hcfg{};
-    hcfg.bind_host  = bind_host;
-    hcfg.port       = port;
-    hcfg.io_threads = 1;
+    {
+        std::lock_guard<std::mutex> lk(sess_mu);
+        active_proxy = &proxy;
+        for (auto& s : pending_sessions) {
+            ninfer::net::MuxRemoteControlTransport::bind_proxy_session(proxy, std::move(s));
+        }
+        pending_sessions.clear();
+    }
 
-    std::mutex sess_mu;
-    std::vector<std::shared_ptr<ninfer::net::MuxSession>> sessions;
-    ninfer::net::HttpServer srv(
-        hcfg,
-        [](ninfer::net::HttpRequest, std::shared_ptr<ninfer::net::ResponseStream> s) {
-            s->send_response(ninfer::net::HttpResponse{404, "text/plain", {}, "not found"});
-        },
-        [&](std::shared_ptr<ninfer::net::MuxSession> sess) {
-            ninfer::net::MuxRemoteControlTransport::bind_proxy_session(proxy, sess);
-            std::lock_guard<std::mutex> lk(sess_mu);
-            sessions.push_back(std::move(sess));
-        });
-    srv.start();
-    std::cout << "NODE_PROXY_READY node_id=" << node_id << " port=" << srv.port()
+    std::cout << "NODE_PROXY_READY node_id=" << node_id << " port=" << actual_mux_port
               << " workers=" << launcher.active_count()
               << " mode=" << (echo_test ? "echo-test" : "rank-worker") << "\n";
     std::cout.flush();
 
     while (!g_stop.load(std::memory_order_acquire)) {
         const auto dead = launcher.poll_exited();
-        if (!dead.empty() || !proxy.all_local_peers_alive()) {
-            // Brief flush window so ProxyRelay can deliver any final WorkerError ACK to Leader.
+        bool leader_lost = false;
+        {
+            std::lock_guard<std::mutex> lk(sess_mu);
+            if (leader_ever_connected && !sessions.empty()) {
+                const bool any_alive = std::any_of(sessions.begin(), sessions.end(),
+                                                   [](const auto& s) { return s && s->alive(); });
+                if (!any_alive) { leader_lost = true; }
+            }
+        }
+        if (!dead.empty() || !proxy.all_local_peers_alive() || leader_lost) {
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
             {
                 std::lock_guard<std::mutex> lk(sess_mu);
+                active_proxy = nullptr;
                 for (auto& s : sessions) {
                     if (s) { s->close(); }
                 }
             }
             launcher.teardown_all(2000);
             srv.stop();
-            return 2;
+            return leader_lost ? 0 : 2;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
 
+    {
+        std::lock_guard<std::mutex> lk(sess_mu);
+        active_proxy = nullptr;
+    }
     launcher.teardown_all(2000);
     srv.stop();
     return 0;
@@ -248,20 +356,22 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_sig);
     std::signal(SIGTERM, on_sig);
 
-    std::string mode           = "rank-worker";
-    std::uint32_t node_id      = 1;
-    std::string bind_host      = "0.0.0.0";
-    std::uint16_t port         = 29501;
-    std::string self_bin       = (argc > 0 && argv[0] != nullptr) ? argv[0] : "ninfer-worker";
-    std::string bootstrap_host = "127.0.0.1";
+    std::string mode             = "rank-worker";
+    std::uint32_t node_id        = 1;
+    std::string bind_host        = "0.0.0.0";
+    std::string advertise_host;
+    std::uint16_t port           = 29501;
+    std::string self_bin         = (argc > 0 && argv[0] != nullptr) ? argv[0] : "ninfer-worker";
+    std::string bootstrap_host   = "127.0.0.1";
     std::uint16_t bootstrap_port = 29500;
-    int connect_timeout_ms     = 120000;
-    bool echo_test             = false;
-    std::string log_level      = "info";
+    int connect_timeout_ms       = 120000;
+    bool echo_test               = false;
+    bool fetch_spec              = false;
+    std::string log_level        = "info";
+    std::string cli_artifact;
     std::vector<std::uint32_t> ranks;
     std::vector<std::uint32_t> devices;
     ninfer::model::ModelLoadOptions model_opts{};
-    model_opts.max_batch_size = 16;
 
     try {
         for (int i = 1; i < argc; ++i) {
@@ -270,6 +380,7 @@ int main(int argc, char** argv) {
                 print_usage();
                 return 0;
             }
+            if (a == "--artifact" && i + 1 < argc) { cli_artifact = argv[i + 1]; }
             if (ninfer::runtime::parse_model_load_cli_arg(i, argc, argv, model_opts)) { continue; }
             auto next = [&]() -> std::string {
                 if (i + 1 >= argc) {
@@ -283,6 +394,8 @@ int main(int argc, char** argv) {
                 node_id = static_cast<std::uint32_t>(std::stoul(next()));
             } else if (a == "--bind") {
                 bind_host = next();
+            } else if (a == "--advertise-host") {
+                advertise_host = next();
             } else if (a == "--port") {
                 port = static_cast<std::uint16_t>(std::stoul(next()));
             } else if (a == "--self-bin") {
@@ -301,6 +414,9 @@ int main(int argc, char** argv) {
                 bootstrap_port = static_cast<std::uint16_t>(std::stoul(next()));
             } else if (a == "--connect-timeout-ms") {
                 connect_timeout_ms = std::stoi(next());
+            } else if (a == "--fetch-spec") {
+                const auto v = next();
+                fetch_spec   = (v == "1" || v == "true" || v == "on");
             } else if (a == "--echo-test") {
                 echo_test = true;
             } else if (a == "--log-level") {
@@ -315,11 +431,12 @@ int main(int argc, char** argv) {
         if (mode == "shm-echo") { return run_shm_echo(); }
         if (mode == "rank-worker") {
             return run_rank_worker(std::move(model_opts), bootstrap_host, bootstrap_port,
-                                   connect_timeout_ms);
+                                   connect_timeout_ms, fetch_spec, cli_artifact);
         }
         if (mode == "node-proxy") {
-            return run_node_proxy(node_id, bind_host, port, ranks, devices, self_bin, echo_test,
-                                  model_opts, bootstrap_host, bootstrap_port, connect_timeout_ms);
+            return run_node_proxy(node_id, bind_host, port, advertise_host, std::move(ranks),
+                                  std::move(devices), self_bin, echo_test, std::move(model_opts),
+                                  cli_artifact, bootstrap_host, bootstrap_port, connect_timeout_ms);
         }
         std::cerr << "Unknown --mode: " << mode << "\n";
         return 1;

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -125,6 +126,141 @@ struct StepReplicaKeyHash {
 };
 
 } // namespace
+
+constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
+constexpr std::uint32_t kWorkerSpecVersion = 1U;
+
+std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
+    const auto& o = spec.model_options;
+    const auto& q = o.parallel;
+    std::vector<std::byte> buf;
+    buf.reserve(512U);
+    append_u32(buf, kWorkerSpecMagic);
+    append_u32(buf, kWorkerSpecVersion);
+    append_str(buf, spec.log_level);
+    append_str(buf, o.artifact_path);
+    append_str(buf, o.model_id);
+    append_u8(buf, static_cast<std::uint8_t>(o.kv_quant));
+    append_u8(buf, static_cast<std::uint8_t>(o.gdn_state_dtype));
+    append_u32(buf, o.max_context_tokens);
+    append_u32(buf, o.max_batch_size);
+    append_u32(buf, o.max_prefill_tokens);
+    append_u32(buf, o.kv_capacity_tokens);
+    append_u8(buf, static_cast<std::uint8_t>(o.speculative));
+    append_u32(buf, o.draft_tokens);
+    append_u8(buf, o.use_indexed_proposal ? 1U : 0U);
+    append_u8(buf, o.enable_vision ? 1U : 0U);
+    append_u64(buf, static_cast<std::uint64_t>(o.media_cache_bytes));
+    append_u64(buf, static_cast<std::uint64_t>(o.vision_memory_budget_bytes));
+    append_u8(buf, o.enable_graph ? 1U : 0U);
+    append_u8(buf, o.enable_warmup ? 1U : 0U);
+    append_u8(buf, o.enable_prefix_cache ? 1U : 0U);
+    append_u8(buf, o.enable_decode_overlap ? 1U : 0U);
+    append_u64(buf, static_cast<std::uint64_t>(o.expert_cache_bytes));
+    append_u64(buf, static_cast<std::uint64_t>(o.max_zone3_device_bytes));
+    append_u64(buf, static_cast<std::uint64_t>(o.host_arena_bytes));
+    append_str(buf, o.comm_backend);
+    append_str(buf, o.moe_backend);
+    append_str(buf, o.ep_wire_format);
+
+    append_u32(buf, q.dp_size);
+    append_u32(buf, q.pp_size);
+    append_u32(buf, q.pcp_size);
+    append_u32(buf, q.tp_size);
+    append_u32(buf, q.adp_size);
+    append_u32(buf, q.dcp_size);
+    append_u32(buf, q.sp_size);
+    append_u32(buf, q.ep_size);
+    append_u32(buf, q.etp_size);
+    append_u32(buf, q.vocab_tp_size);
+    append_u32(buf, q.ranks_per_node);
+    append_u32(buf, q.ranks_per_clique);
+
+    append_u32(buf, static_cast<std::uint32_t>(q.rank_localities.size()));
+    for (const auto& loc : q.rank_localities) {
+        append_u32(buf, loc.node_id);
+        append_u32(buf, loc.domain_id);
+        append_u32(buf, loc.clique_id);
+        append_u32(buf, loc.numa_node);
+    }
+    append_u32(buf, static_cast<std::uint32_t>(q.rank_device_ids.size()));
+    for (const auto d : q.rank_device_ids) { append_u32(buf, d); }
+    append_u32(buf, static_cast<std::uint32_t>(q.stage_layers.size()));
+    for (const auto& sl : q.stage_layers) {
+        append_u32(buf, sl.begin);
+        append_u32(buf, sl.end);
+    }
+    return buf;
+}
+
+WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
+    std::size_t pos = 0;
+    const std::uint32_t magic = read_u32(bytes, pos);
+    const std::uint32_t ver   = read_u32(bytes, pos);
+    if (magic != kWorkerSpecMagic || ver != kWorkerSpecVersion) {
+        throw std::runtime_error("WorkerRuntimeSpec: invalid magic/version");
+    }
+    WorkerRuntimeSpec spec{};
+    auto& o                    = spec.model_options;
+    auto& q                    = o.parallel;
+    spec.log_level             = read_str(bytes, pos);
+    o.artifact_path            = read_str(bytes, pos);
+    o.model_id                 = read_str(bytes, pos);
+    o.kv_quant                 = static_cast<model::KvQuantKind>(read_u8(bytes, pos));
+    o.gdn_state_dtype          = static_cast<DType>(read_u8(bytes, pos));
+    o.max_context_tokens       = read_u32(bytes, pos);
+    o.max_batch_size           = read_u32(bytes, pos);
+    o.max_prefill_tokens       = read_u32(bytes, pos);
+    o.kv_capacity_tokens       = read_u32(bytes, pos);
+    o.speculative              = static_cast<model::SpeculativeKind>(read_u8(bytes, pos));
+    o.draft_tokens             = read_u32(bytes, pos);
+    o.use_indexed_proposal     = (read_u8(bytes, pos) != 0U);
+    o.enable_vision            = (read_u8(bytes, pos) != 0U);
+    o.media_cache_bytes        = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.vision_memory_budget_bytes = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.enable_graph             = (read_u8(bytes, pos) != 0U);
+    o.enable_warmup            = (read_u8(bytes, pos) != 0U);
+    o.enable_prefix_cache      = (read_u8(bytes, pos) != 0U);
+    o.enable_decode_overlap    = (read_u8(bytes, pos) != 0U);
+    o.expert_cache_bytes       = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.max_zone3_device_bytes   = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.host_arena_bytes         = static_cast<std::size_t>(read_u64(bytes, pos));
+    o.comm_backend             = read_str(bytes, pos);
+    o.moe_backend              = read_str(bytes, pos);
+    o.ep_wire_format           = read_str(bytes, pos);
+
+    q.dp_size          = read_u32(bytes, pos);
+    q.pp_size          = read_u32(bytes, pos);
+    q.pcp_size         = read_u32(bytes, pos);
+    q.tp_size          = read_u32(bytes, pos);
+    q.adp_size         = read_u32(bytes, pos);
+    q.dcp_size         = read_u32(bytes, pos);
+    q.sp_size          = read_u32(bytes, pos);
+    q.ep_size          = read_u32(bytes, pos);
+    q.etp_size         = read_u32(bytes, pos);
+    q.vocab_tp_size    = read_u32(bytes, pos);
+    q.ranks_per_node   = read_u32(bytes, pos);
+    q.ranks_per_clique = read_u32(bytes, pos);
+
+    const std::uint32_t nloc = read_u32(bytes, pos);
+    q.rank_localities.resize(nloc);
+    for (std::uint32_t i = 0; i < nloc; ++i) {
+        q.rank_localities[i].node_id   = read_u32(bytes, pos);
+        q.rank_localities[i].domain_id = read_u32(bytes, pos);
+        q.rank_localities[i].clique_id = read_u32(bytes, pos);
+        q.rank_localities[i].numa_node = read_u32(bytes, pos);
+    }
+    const std::uint32_t ndev = read_u32(bytes, pos);
+    q.rank_device_ids.resize(ndev);
+    for (std::uint32_t i = 0; i < ndev; ++i) { q.rank_device_ids[i] = read_u32(bytes, pos); }
+    const std::uint32_t nsl = read_u32(bytes, pos);
+    q.stage_layers.resize(nsl);
+    for (std::uint32_t i = 0; i < nsl; ++i) {
+        q.stage_layers[i].begin = read_u32(bytes, pos);
+        q.stage_layers[i].end   = read_u32(bytes, pos);
+    }
+    return spec;
+}
 
 std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& opt,
                                                  const std::string& bootstrap_host,
@@ -302,22 +438,35 @@ struct DistributedExecutionDriver::Impl {
             throw std::invalid_argument("DistributedExecutionDriver Leader must be rank 0");
         }
 
-        // 1. Build ExecutionTopology
+        // 1. Build ExecutionTopology & apply deployment defaults (preserving explicit CLI overrides)
         if (cfg.deployment.has_value()) {
             DeploymentConfig dcfg = *cfg.deployment;
-            if (dcfg.parallel.stage_layers.empty() && !cfg.rank0_options.parallel.stage_layers.empty()) {
+            if (!cfg.rank0_options.parallel.stage_layers.empty()) {
                 dcfg.parallel.stage_layers = cfg.rank0_options.parallel.stage_layers;
             }
-            topo                  = build_deployment_topology(dcfg);
+            topo                       = build_deployment_topology(dcfg);
             cfg.rank0_options.parallel = topo.config;
-            if (cfg.rank0_options.comm_backend.empty() && !dcfg.comm_policy.backend_name.empty()) {
+            if ((cfg.rank0_options.comm_backend.empty() || cfg.rank0_options.comm_backend == "auto") &&
+                !dcfg.comm_policy.backend_name.empty()) {
                 cfg.rank0_options.comm_backend = dcfg.comm_policy.backend_name;
             }
-            if (!dcfg.master_host.empty()) { cfg.bootstrap_host = dcfg.master_host; }
-            if (dcfg.bootstrap_port != 0U) { cfg.bootstrap_port = dcfg.bootstrap_port; }
-            if (dcfg.control_mux_port != 0U) { cfg.control_mux_port = dcfg.control_mux_port; }
-            if (dcfg.bootstrap_timeout_ms > 0U) {
+            if (cfg.bootstrap_host == "127.0.0.1" && !dcfg.master_host.empty()) {
+                cfg.bootstrap_host = dcfg.master_host;
+            }
+            if (cfg.bootstrap_bind_host == "0.0.0.0" && !dcfg.bootstrap_bind_host.empty()) {
+                cfg.bootstrap_bind_host = dcfg.bootstrap_bind_host;
+            }
+            if (cfg.bootstrap_port == 29500U && dcfg.bootstrap_port != 0U) {
+                cfg.bootstrap_port = dcfg.bootstrap_port;
+            }
+            if (cfg.control_mux_port == 29501U && dcfg.control_mux_port != 0U) {
+                cfg.control_mux_port = dcfg.control_mux_port;
+            }
+            if (cfg.connect_timeout_ms == 120000 && dcfg.bootstrap_timeout_ms > 0U) {
                 cfg.connect_timeout_ms = static_cast<int>(dcfg.bootstrap_timeout_ms);
+            }
+            if (cfg.worker_binary.empty() && !dcfg.worker_binary.empty()) {
+                cfg.worker_binary = dcfg.worker_binary;
             }
         } else {
             topo = model::build_topology(cfg.rank0_options.parallel);
@@ -334,54 +483,117 @@ struct DistributedExecutionDriver::Impl {
         // 2. Partition ranks into Node 0 local workers vs remote NodeProxy nodes
         std::vector<std::uint32_t> local_ranks;
         std::vector<std::uint32_t> local_devs;
+        std::vector<std::pair<std::string, std::string>> node0_env;
+        std::string node0_artifact_override;
         struct RemoteNodePlan {
             std::uint32_t node_id = 0;
             std::string host;
             std::uint16_t port = 29501;
             std::vector<std::uint32_t> global_ranks;
             std::vector<std::uint32_t> device_ids;
+            std::string artifact_override;
             std::optional<NodeLaunchSpec> ssh_spec;
+            bool wait_bootstrap_registration = false;
         };
         std::vector<RemoteNodePlan> remote_plans;
 
         if (cfg.deployment.has_value()) {
-            const auto& dcfg = *cfg.deployment;
-            std::uint32_t cur_rank = 0;
-            for (const auto& node : dcfg.nodes) {
-                if (node.is_local || node.node_id == 0U) {
-                    for (std::size_t i = 0; i < node.device_ids.size(); ++i, ++cur_rank) {
-                        if (cur_rank == 0U) {
-                            cfg.rank0_options.device_id = static_cast<std::int32_t>(node.device_ids[i]);
-                        } else {
-                            local_ranks.push_back(cur_rank);
-                            local_devs.push_back(node.device_ids[i]);
+            const auto& dcfg    = *cfg.deployment;
+            const bool use_ssh  = (dcfg.launcher == ClusterLauncherKind::Ssh);
+            const bool external = (dcfg.launcher == ClusterLauncherKind::External);
+
+            if (!dcfg.nodes.empty()) {
+                std::uint32_t cur_rank = 0;
+                for (const auto& node : dcfg.nodes) {
+                    if (node.is_local || node.node_id == 0U) {
+                        node0_env = node.effective_env();
+                        if (!node.artifact_path.empty()) {
+                            node0_artifact_override = node.artifact_path;
                         }
+                        for (std::size_t i = 0; i < node.device_ids.size(); ++i, ++cur_rank) {
+                            if (cur_rank == 0U) {
+                                cfg.rank0_options.device_id =
+                                    static_cast<std::int32_t>(node.device_ids[i]);
+                            } else {
+                                local_ranks.push_back(cur_rank);
+                                local_devs.push_back(node.device_ids[i]);
+                            }
+                        }
+                    } else {
+                        RemoteNodePlan rp{};
+                        rp.node_id = node.node_id;
+                        rp.host    = node.host;
+                        rp.port    = (node.control_port != 0U) ? node.control_port
+                                                               : cfg.control_mux_port;
+                        rp.device_ids                  = node.device_ids;
+                        rp.artifact_override           = node.artifact_path;
+                        rp.wait_bootstrap_registration = true;
+                        if (use_ssh) { rp.ssh_spec = node; }
+                        for (std::size_t i = 0; i < node.device_ids.size(); ++i, ++cur_rank) {
+                            rp.global_ranks.push_back(cur_rank);
+                        }
+                        if (!rp.global_ranks.empty()) { remote_plans.push_back(std::move(rp)); }
                     }
-                } else {
+                }
+            } else if (external && dcfg.expected_nodes > 1U) {
+                const std::uint32_t gpus_per_node = world_size / dcfg.expected_nodes;
+                node0_env                         = dcfg.node_defaults.effective_env();
+                if (!dcfg.node_defaults.artifact_path.empty()) {
+                    node0_artifact_override = dcfg.node_defaults.artifact_path;
+                }
+                auto dev_for = [&](std::uint32_t li) -> std::uint32_t {
+                    return (li < dcfg.node_defaults.device_ids.size())
+                               ? dcfg.node_defaults.device_ids[li]
+                               : li;
+                };
+                cfg.rank0_options.device_id = static_cast<std::int32_t>(dev_for(0U));
+                for (std::uint32_t li = 1U; li < gpus_per_node; ++li) {
+                    local_ranks.push_back(li);
+                    local_devs.push_back(dev_for(li));
+                }
+                for (std::uint32_t nid = 1U; nid < dcfg.expected_nodes; ++nid) {
                     RemoteNodePlan rp{};
-                    rp.node_id    = node.node_id;
-                    rp.host       = node.host;
-                    rp.port       = cfg.control_mux_port;
-                    rp.device_ids = node.device_ids;
-                    rp.ssh_spec   = node;
-                    for (std::size_t i = 0; i < node.device_ids.size(); ++i, ++cur_rank) {
-                        rp.global_ranks.push_back(cur_rank);
+                    rp.node_id                     = nid;
+                    rp.port                        = cfg.control_mux_port;
+                    rp.artifact_override           = dcfg.node_defaults.artifact_path;
+                    rp.wait_bootstrap_registration = true;
+                    for (std::uint32_t li = 0U; li < gpus_per_node; ++li) {
+                        rp.global_ranks.push_back(nid * gpus_per_node + li);
+                        rp.device_ids.push_back(dev_for(li));
                     }
-                    if (!rp.global_ranks.empty()) { remote_plans.push_back(std::move(rp)); }
+                    remote_plans.push_back(std::move(rp));
+                }
+            } else {
+                // Single-node local multi-GPU deployment (no remote [[nodes]])
+                node0_env = dcfg.node_defaults.effective_env();
+                if (!dcfg.node_defaults.artifact_path.empty()) {
+                    node0_artifact_override = dcfg.node_defaults.artifact_path;
+                }
+                auto dev_for = [&](std::uint32_t r) -> std::uint32_t {
+                    if (r < cfg.local_device_ids.size()) { return cfg.local_device_ids[r]; }
+                    if (r < dcfg.node_defaults.device_ids.size()) {
+                        return dcfg.node_defaults.device_ids[r];
+                    }
+                    return r;
+                };
+                cfg.rank0_options.device_id = static_cast<std::int32_t>(dev_for(0U));
+                for (std::uint32_t r = 1U; r < world_size; ++r) {
+                    local_ranks.push_back(r);
+                    local_devs.push_back(dev_for(r));
                 }
             }
         } else if (!cfg.external_node_proxies.empty()) {
-            // Node 0 may host multiple local GPUs if --local-devices has > 1 entries
+            // Legacy Mode C: explicit --node-proxy id=host:port[@ranks]
             std::uint32_t next_unassigned = 1U;
             if (cfg.local_device_ids.size() > 1U) {
                 cfg.rank0_options.device_id = static_cast<std::int32_t>(cfg.local_device_ids[0]);
-                for (std::size_t i = 1U; i < cfg.local_device_ids.size() && next_unassigned < world_size;
+                for (std::size_t i = 1U;
+                     i < cfg.local_device_ids.size() && next_unassigned < world_size;
                      ++i, ++next_unassigned) {
                     local_ranks.push_back(next_unassigned);
                     local_devs.push_back(cfg.local_device_ids[i]);
                 }
             }
-            // Count proxies needing auto-assigned ranks
             std::unordered_set<std::uint32_t> explicit_ranks;
             std::size_t auto_proxies = 0U;
             for (const auto& ep : cfg.external_node_proxies) {
@@ -399,9 +611,10 @@ struct DistributedExecutionDriver::Impl {
             std::size_t auto_idx   = 0U;
             for (const auto& ep : cfg.external_node_proxies) {
                 RemoteNodePlan rp{};
-                rp.node_id = ep.node_id;
-                rp.host    = ep.host;
-                rp.port    = ep.port;
+                rp.node_id                     = ep.node_id;
+                rp.host                        = ep.host;
+                rp.port                        = ep.port;
+                rp.wait_bootstrap_registration = false;
                 if (!ep.global_ranks.empty()) {
                     rp.global_ranks = ep.global_ranks;
                 } else {
@@ -424,14 +637,19 @@ struct DistributedExecutionDriver::Impl {
             for (std::uint32_t r = 1U; r < world_size; ++r) {
                 local_ranks.push_back(r);
                 const std::uint32_t dev =
-                    (r < cfg.local_device_ids.size())
-                        ? cfg.local_device_ids[r]
-                        : static_cast<std::uint32_t>(cfg.rank0_options.device_id) + r;
+                    (r < cfg.local_device_ids.size()) ? cfg.local_device_ids[r] : r;
                 local_devs.push_back(dev);
             }
             if (!cfg.local_device_ids.empty()) {
                 cfg.rank0_options.device_id = static_cast<std::int32_t>(cfg.local_device_ids[0]);
             }
+        }
+
+        // Apply Node 0 local environment variables & optional per-node artifact override.
+        for (const auto& [k, v] : node0_env) { ::setenv(k.c_str(), v.c_str(), 1); }
+        const std::string global_artifact = cfg.rank0_options.artifact_path;
+        if (!node0_artifact_override.empty()) {
+            cfg.rank0_options.artifact_path = node0_artifact_override;
         }
 
         worker_ranks.clear();
@@ -446,10 +664,30 @@ struct DistributedExecutionDriver::Impl {
                 std::to_string(world_size));
         }
 
-        // 3. Start BootstrapCoordinator BEFORE launching workers or connecting Mux
+        // 3. Start BootstrapCoordinator with authoritative WorkerRuntimeSpec & NodeProxy plans
+        WorkerRuntimeSpec rspec{};
+        rspec.model_options               = cfg.rank0_options;
+        rspec.model_options.artifact_path = global_artifact;
+        rspec.log_level                   = cfg.log_level;
+
         const std::uint64_t topo_digest = topo.digest.lo ^ topo.digest.hi;
         coordinator = std::make_unique<BootstrapCoordinator>(
             cfg.bootstrap_bind_host, cfg.bootstrap_port, world_size, topo_digest);
+        coordinator->set_runtime_spec(encode_worker_runtime_spec(rspec));
+        if (!node0_artifact_override.empty()) {
+            for (const auto r : local_ranks) {
+                coordinator->set_rank_artifact_override(r, node0_artifact_override);
+            }
+        }
+        if (!remote_plans.empty()) {
+            std::vector<NodeProxyPlan> np_plans;
+            np_plans.reserve(remote_plans.size());
+            for (const auto& rp : remote_plans) {
+                np_plans.push_back(NodeProxyPlan{
+                    rp.node_id, rp.global_ranks, rp.device_ids, rp.artifact_override});
+            }
+            coordinator->set_node_proxy_plans(std::move(np_plans));
+        }
         coordinator->start();
         const std::uint16_t actual_bp = coordinator->bound_port();
 
@@ -460,7 +698,7 @@ struct DistributedExecutionDriver::Impl {
                       " remote_nodes=" + std::to_string(remote_plans.size()));
 
         try {
-            // 4. Spawn local Node 0 sibling ranks over ShmControlBus
+            // 4. Spawn local Node 0 sibling ranks over ShmControlBus (fetch authoritative spec)
             if (!local_ranks.empty()) {
                 const std::uint32_t max_w =
                     std::max<std::uint32_t>(1U, cfg.rank0_options.draft_tokens + 1U);
@@ -473,58 +711,105 @@ struct DistributedExecutionDriver::Impl {
                     std::max<std::uint32_t>(1U, cfg.rank0_options.max_batch_size), max_w, 262144U,
                     eff_vtp_div);
                 owned_local_shm = std::make_unique<engine::ShmControlBus>(scfg);
-                const auto base_args = build_worker_model_args(
-                    cfg.rank0_options, "127.0.0.1", actual_bp, cfg.connect_timeout_ms);
                 for (std::size_t i = 0; i < local_ranks.size(); ++i) {
-                    std::vector<std::string> argv{worker_bin,
-                                                  "--mode",
-                                                  "rank-worker",
-                                                  "--rank",
-                                                  std::to_string(local_ranks[i]),
-                                                  "--device",
-                                                  std::to_string(local_devs[i])};
-                    argv.insert(argv.end(), base_args.begin(), base_args.end());
+                    std::vector<std::string> argv{
+                        worker_bin,
+                        "--mode",
+                        "rank-worker",
+                        "--rank",
+                        std::to_string(local_ranks[i]),
+                        "--device",
+                        std::to_string(local_devs[i]),
+                        "--bootstrap-host",
+                        "127.0.0.1",
+                        "--bootstrap-port",
+                        std::to_string(actual_bp),
+                        "--connect-timeout-ms",
+                        std::to_string(cfg.connect_timeout_ms),
+                        "--fetch-spec",
+                        "1",
+                    };
                     launcher.launch_local_worker(
-                        local_ranks[i], owned_local_shm->take_worker_fds(static_cast<std::uint32_t>(i)),
-                        argv);
+                        local_ranks[i],
+                        owned_local_shm->take_worker_fds(static_cast<std::uint32_t>(i)), argv,
+                        node0_env);
                 }
             }
 
-            // 5. Launch SSH node-proxies (Mode B) & connect 1 persistent MuxSession per remote node
+            // 5. Launch SSH node-proxies (if ssh mode), wait for Bootstrap rendezvous (ssh/external),
+            //    and connect 1 persistent MuxSession per remote node.
             std::vector<engine::HierarchicalControlBus::RemoteNodeBinding> remote_bindings;
             if (!remote_plans.empty()) {
-                const auto base_args = build_worker_model_args(
-                    cfg.rank0_options, cfg.bootstrap_host, actual_bp, cfg.connect_timeout_ms);
+                std::size_t waiting_external = 0U;
                 for (const auto& rp : remote_plans) {
                     if (rp.ssh_spec.has_value()) {
                         const std::string rbin = rp.ssh_spec->worker_binary.empty()
                                                      ? worker_bin
                                                      : rp.ssh_spec->worker_binary;
                         std::ostringstream cmd;
-                        if (!rp.ssh_spec->roce_hcas.empty()) {
-                            cmd << "NINFER_ROCE_HCAS=" << shell_quote(rp.ssh_spec->roce_hcas) << ' ';
-                        }
-                        if (!rp.ssh_spec->nccl_socket_ifname.empty()) {
-                            cmd << "NCCL_SOCKET_IFNAME="
-                                << shell_quote(rp.ssh_spec->nccl_socket_ifname) << ' ';
+                        for (const auto& [ek, ev] : rp.ssh_spec->effective_env()) {
+                            cmd << ek << '=' << shell_quote(ev) << ' ';
                         }
                         cmd << shell_quote(rbin) << " --mode node-proxy"
                             << " --node-id " << rp.node_id << " --bind 0.0.0.0"
-                            << " --port " << rp.port << " --ranks "
-                            << join_u32_csv(rp.global_ranks);
-                        if (!rp.device_ids.empty()) {
-                            cmd << " --devices " << join_u32_csv(rp.device_ids);
-                        }
-                        cmd << " --self-bin " << shell_quote(rbin);
-                        for (const auto& a : base_args) { cmd << ' ' << shell_quote(a); }
+                            << " --port " << rp.port << " --self-bin " << shell_quote(rbin)
+                            << " --bootstrap-host " << shell_quote(cfg.bootstrap_host)
+                            << " --bootstrap-port " << actual_bp
+                            << " --connect-timeout-ms " << cfg.connect_timeout_ms;
                         (void)launcher.launch_remote_ssh(*rp.ssh_spec, cmd.str());
+                    } else if (rp.wait_bootstrap_registration) {
+                        ++waiting_external;
+                    }
+                }
+                if (waiting_external > 0U) {
+                    log::info("dist_driver",
+                              "waiting for " + std::to_string(waiting_external) +
+                                  " external node-proxy(s) to register on bootstrap=" +
+                                  cfg.bootstrap_host + ":" + std::to_string(actual_bp));
+                }
+
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(cfg.connect_timeout_ms);
+
+                // Resolve dynamic/registered remote (host, mux_port) for SSH & external proxies.
+                for (auto& rp : remote_plans) {
+                    if (!rp.wait_bootstrap_registration) { continue; }
+                    while (true) {
+                        const auto dead = launcher.poll_exited();
+                        if (!dead.empty()) {
+                            throw std::runtime_error(
+                                "DistributedExecutionDriver: child exited before node-proxy register: " +
+                                dead[0].label + " (status=" + std::to_string(dead[0].exit_status) +
+                                " sig=" + std::to_string(dead[0].term_signal) + ")");
+                        }
+                        if (coordinator->aborted()) {
+                            throw std::runtime_error(
+                                "DistributedExecutionDriver: bootstrap aborted while waiting for node " +
+                                std::to_string(rp.node_id) + ": " + coordinator->failure_reason());
+                        }
+                        const auto regs = coordinator->registered_node_proxies();
+                        bool found      = false;
+                        for (const auto& reg : regs) {
+                            if (reg.node_id == rp.node_id) {
+                                if (!reg.host.empty()) { rp.host = reg.host; }
+                                if (reg.mux_port != 0U) { rp.port = reg.mux_port; }
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (found) { break; }
+                        if (std::chrono::steady_clock::now() >= deadline) {
+                            throw std::runtime_error(
+                                "DistributedExecutionDriver: timed out waiting for node-proxy "
+                                "registration (node_id=" +
+                                std::to_string(rp.node_id) + ")");
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     }
                 }
 
                 owned_mux_client = std::make_unique<net::MuxClient>(1);
                 owned_remote_tx  = std::make_unique<net::MuxRemoteControlTransport>();
-                const auto deadline = std::chrono::steady_clock::now() +
-                                      std::chrono::milliseconds(cfg.connect_timeout_ms);
                 for (const auto& rp : remote_plans) {
                     std::shared_ptr<net::MuxSession> sess;
                     while (true) {

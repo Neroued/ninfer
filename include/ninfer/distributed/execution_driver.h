@@ -41,8 +41,18 @@ struct ExternalNodeProxySpec {
     std::vector<std::uint32_t> global_ranks; // Empty -> assigned sequentially across nodes
 };
 
+struct WorkerRuntimeSpec {
+    model::ModelLoadOptions model_options{};
+    std::string log_level = "info";
+};
+
+// Fixed-width little-endian wire codec for authoritative Leader -> Worker spec distribution.
+[[nodiscard]] std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec);
+[[nodiscard]] WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes);
+
 struct DistributedDriverConfig {
     model::ModelLoadOptions rank0_options{};
+    std::string log_level           = "info";
     std::string bootstrap_bind_host = "0.0.0.0";
     std::string bootstrap_host      = "127.0.0.1";
     std::uint16_t bootstrap_port    = 29500;
@@ -57,7 +67,7 @@ struct DistributedDriverConfig {
 using ModelLoaderFn =
     std::function<std::unique_ptr<model::ModelInstance>(const model::ModelLoadOptions&)>;
 
-// Serializes ModelLoadOptions into canonical ninfer-worker CLI flags for local/SSH worker launch.
+// Serializes ModelLoadOptions into canonical ninfer-worker CLI flags (retained for compat tools).
 [[nodiscard]] std::vector<std::string>
 build_worker_model_args(const model::ModelLoadOptions& options, const std::string& bootstrap_host,
                         std::uint16_t bootstrap_port, int connect_timeout_ms);

@@ -80,10 +80,15 @@ std::int32_t ProcessLauncher::launch_remote_ssh(const NodeLaunchSpec& node,
         "-o", "StrictHostKeyChecking=no",
         "-o", "ServerAliveInterval=5",
         "-o", "ServerAliveCountMax=3",
-        "-tt",
-        target,
-        remote_cmd,
+        "-T",
     };
+    if (node.ssh_port > 0U) {
+        argv.emplace_back("-p");
+        argv.push_back(std::to_string(node.ssh_port));
+    }
+    for (const auto& opt : node.ssh_options) { argv.push_back(opt); }
+    argv.push_back(target);
+    argv.push_back(remote_cmd);
 
     const pid_t pid = ::fork();
     if (pid < 0) { throw std::runtime_error("ProcessLauncher: fork() for ssh failed"); }

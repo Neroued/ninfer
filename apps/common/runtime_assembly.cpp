@@ -7,6 +7,11 @@
 #include "qwen3_5/program/register.h"
 #endif
 
+#include "ninfer/core/config.h"
+#include "ninfer/distributed/deployment.h"
+#include "ninfer/error.h"
+#include <array>
+#include <sstream>
 #include <cctype>
 #include <cstdlib>
 #include <mutex>
@@ -20,34 +25,6 @@ namespace {
 
 bool parse_bool_flag(std::string_view v) {
     return v == "1" || v == "true" || v == "on" || v == "yes";
-}
-
-std::size_t parse_byte_size(std::string_view v) {
-    if (v.empty() || v == "auto" || v == "0") { return 0U; }
-    std::size_t idx = 0U;
-    while (idx < v.size() && std::isdigit(static_cast<unsigned char>(v[idx])) != 0) { ++idx; }
-    if (idx == 0U) {
-        throw std::invalid_argument("invalid byte size: " + std::string(v));
-    }
-    const std::uint64_t num = std::stoull(std::string(v.substr(0U, idx)));
-    std::string suf;
-    suf.reserve(v.size() - idx);
-    for (std::size_t j = idx; j < v.size(); ++j) {
-        suf.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(v[j]))));
-    }
-    std::uint64_t mul = 1ULL;
-    if (suf.empty() || suf == "b") {
-        mul = 1ULL;
-    } else if (suf == "k" || suf == "kb" || suf == "kib") {
-        mul = 1ULL << 10U;
-    } else if (suf == "m" || suf == "mb" || suf == "mib") {
-        mul = 1ULL << 20U;
-    } else if (suf == "g" || suf == "gb" || suf == "gib") {
-        mul = 1ULL << 30U;
-    } else {
-        throw std::invalid_argument("unknown byte size suffix in: " + std::string(v));
-    }
-    return static_cast<std::size_t>(num * mul);
 }
 
 std::vector<model::StageLayerRange> parse_stage_layers(std::string_view s) {
@@ -340,8 +317,12 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.media_cache_bytes = mb << 20U;
         return true;
     }
+    if (arg == "--media-cache") {
+        opt.media_cache_bytes = config::parse_byte_size(next());
+        return true;
+    }
     if (arg == "--vision-memory-budget") {
-        opt.vision_memory_budget_bytes = parse_byte_size(next());
+        opt.vision_memory_budget_bytes = config::parse_byte_size(next());
         return true;
     }
     if (arg == "--graph" || arg == "--cuda-graph") {
@@ -360,12 +341,16 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.enable_decode_overlap = parse_bool_flag(next());
         return true;
     }
-    if (arg == "--expert-cache-bytes") {
-        opt.expert_cache_bytes = std::stoull(std::string(next()));
+    if (arg == "--expert-cache-bytes" || arg == "--expert-cache") {
+        opt.expert_cache_bytes = config::parse_byte_size(next());
         return true;
     }
-    if (arg == "--max-zone3-bytes") {
-        opt.max_zone3_device_bytes = std::stoull(std::string(next()));
+    if (arg == "--max-zone3-bytes" || arg == "--max-zone3") {
+        opt.max_zone3_device_bytes = config::parse_byte_size(next());
+        return true;
+    }
+    if (arg == "--host-arena") {
+        opt.host_arena_bytes = config::parse_byte_size(next());
         return true;
     }
     if (arg == "--comm-backend") {
@@ -478,6 +463,404 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         return true;
     }
     return false;
+}
+
+
+namespace {
+
+ServingRole parse_serving_role_str(std::string_view r) {
+    if (r == "prefill" || r == "PrefillOnly") return ServingRole::PrefillOnly;
+    if (r == "decode" || r == "DecodeOnly") return ServingRole::DecodeOnly;
+    if (r == "unified" || r == "Unified") return ServingRole::Unified;
+    throw ConfigError("invalid serving role '" + std::string(r) +
+                          "' (expected: unified | prefill | decode)",
+                      "role");
+}
+
+engine::BatchShapePolicy parse_batch_shape_str(std::string_view v) {
+    if (v == "graph-bucket" || v == "graph_bucket") {
+        return engine::BatchShapePolicy::GraphBucketFirst;
+    }
+    if (v == "mixed-packed" || v == "mixed_packed") {
+        return engine::BatchShapePolicy::MixedPacked;
+    }
+    throw ConfigError("invalid batch_shape '" + std::string(v) +
+                          "' (expected: graph-bucket | mixed-packed)",
+                      "engine.batch_shape");
+}
+
+protocol::ToolStrictLevel parse_tool_strict_str(std::string_view lvl) {
+    if (lvl == "auto") return protocol::ToolStrictLevel::Auto;
+    if (lvl == "function") return protocol::ToolStrictLevel::Function;
+    if (lvl == "parameter") return protocol::ToolStrictLevel::Parameter;
+    throw ConfigError("invalid tool_strict_level '" + std::string(lvl) +
+                          "' (expected: auto | function | parameter)",
+                      "frontend.tool_strict_level");
+}
+
+void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
+                      const std::filesystem::path& base_dir) {
+    constexpr std::array<std::string_view, 19> kAllowedRoot = {
+        "topology_file", "log_level",           "family",     "instance_id",
+        "numeric_instance_id", "model_id",      "frontend_threads", "artifact",
+        "role",          "server",              "http",       "model",
+        "engine",        "frontend",            "parallel",   "cluster",
+        "node_defaults", "nodes",               "comm_backend",
+    };
+    root.reject_unknown_keys(kAllowedRoot);
+
+    // Optional flat root keys (kept for concise single-node configs)
+    if (root.contains("log_level")) { out.log_level = root.string_or("log_level", out.log_level); }
+    if (root.contains("family")) {
+        out.family_override = root.string_or("family", out.family_override);
+    }
+    if (root.contains("instance_id")) {
+        out.serving.instance_id = root.string_or("instance_id", out.serving.instance_id);
+    }
+    if (root.contains("numeric_instance_id")) {
+        out.serving.numeric_instance_id =
+            root.u64_or("numeric_instance_id", out.serving.numeric_instance_id);
+    }
+    if (root.contains("model_id")) {
+        out.serving.model_id = root.string_or("model_id", out.serving.model_id);
+    }
+    if (root.contains("frontend_threads")) {
+        out.serving.frontend_threads =
+            root.u32_or("frontend_threads", out.serving.frontend_threads);
+    }
+    if (root.contains("artifact")) {
+        out.driver.rank0_options.artifact_path =
+            root.string_or("artifact", out.driver.rank0_options.artifact_path);
+    }
+    if (root.contains("role")) {
+        out.engine_overrides.initial_role =
+            parse_serving_role_str(root.string_or("role", "unified"));
+    }
+
+    // [http] / [server]
+    auto parse_server_table = [&](const config::ConfigNode& tbl) {
+        constexpr std::array<std::string_view, 10> kAllowedServer = {
+            "host",        "bind_host",           "port",     "io_threads",
+            "frontend_threads", "role",           "instance_id", "numeric_instance_id",
+            "log_level",   "family",
+        };
+        tbl.reject_unknown_keys(kAllowedServer);
+        if (tbl.contains("host")) {
+            out.serving.http.bind_host = tbl.string_or("host", out.serving.http.bind_host);
+        }
+        if (tbl.contains("bind_host")) {
+            out.serving.http.bind_host = tbl.string_or("bind_host", out.serving.http.bind_host);
+        }
+        if (tbl.contains("port")) {
+            out.serving.http.port =
+                static_cast<std::uint16_t>(tbl.u32_or("port", out.serving.http.port));
+        }
+        if (tbl.contains("io_threads")) {
+            out.serving.http.io_threads = tbl.u32_or("io_threads", out.serving.http.io_threads);
+        }
+        if (tbl.contains("frontend_threads")) {
+            out.serving.frontend_threads =
+                tbl.u32_or("frontend_threads", out.serving.frontend_threads);
+        }
+        if (tbl.contains("role")) {
+            out.engine_overrides.initial_role =
+                parse_serving_role_str(tbl.string_or("role", "unified"));
+        }
+        if (tbl.contains("instance_id")) {
+            out.serving.instance_id = tbl.string_or("instance_id", out.serving.instance_id);
+        }
+        if (tbl.contains("numeric_instance_id")) {
+            out.serving.numeric_instance_id =
+                tbl.u64_or("numeric_instance_id", out.serving.numeric_instance_id);
+        }
+        if (tbl.contains("log_level")) {
+            out.log_level = tbl.string_or("log_level", out.log_level);
+        }
+        if (tbl.contains("family")) {
+            out.family_override = tbl.string_or("family", out.family_override);
+        }
+    };
+    if (const auto ht = root.table("http"); ht.valid()) { parse_server_table(ht); }
+    if (const auto st = root.table("server"); st.valid()) { parse_server_table(st); }
+
+    // [model]
+    if (const auto mt = root.table("model"); mt.valid()) {
+        constexpr std::array<std::string_view, 21> kAllowedModel = {
+            "artifact",     "model_id",     "device",        "kv_quant",
+            "gdn_state_dtype", "kv_capacity", "max_context", "speculative",
+            "draft_tokens", "proposal_head", "vision",       "media_cache",
+            "media_cache_mb", "vision_memory_budget", "graph", "warmup",
+            "expert_cache", "max_zone3",    "host_arena",    "comm_backend",
+            "moe_backend",
+        };
+        constexpr std::array<std::string_view, 22> kAllowedModelFull = {
+            "artifact",       "model_id",     "device",        "kv_quant",
+            "gdn_state_dtype", "kv_capacity", "max_context",   "speculative",
+            "draft_tokens",   "proposal_head", "vision",       "media_cache",
+            "media_cache_mb", "vision_memory_budget", "graph", "warmup",
+            "expert_cache",   "max_zone3",    "host_arena",    "comm_backend",
+            "moe_backend",    "ep_wire",
+        };
+        (void)kAllowedModel;
+        mt.reject_unknown_keys(kAllowedModelFull);
+        auto& o = out.driver.rank0_options;
+        if (mt.contains("artifact")) { o.artifact_path = mt.string_or("artifact", o.artifact_path); }
+        if (mt.contains("model_id")) {
+            out.serving.model_id = mt.string_or("model_id", out.serving.model_id);
+            o.model_id           = out.serving.model_id;
+        }
+        if (mt.contains("device")) {
+            o.device_id = static_cast<std::int32_t>(mt.u32_or("device", static_cast<std::uint32_t>(o.device_id)));
+        }
+        if (mt.contains("kv_quant")) {
+            o.kv_quant = model::parse_kv_quant_kind(mt.string_or("kv_quant", "int8"));
+        }
+        if (mt.contains("gdn_state_dtype")) {
+            const auto s      = mt.string_or("gdn_state_dtype", "fp32");
+            o.gdn_state_dtype = (s == "bf16" || s == "BF16") ? DType::BF16 : DType::FP32;
+        }
+        if (mt.contains("kv_capacity")) {
+            if (const auto sv = mt.try_string("kv_capacity"); sv.has_value()) {
+                o.kv_capacity_tokens =
+                    (*sv == "auto") ? 0U : static_cast<std::uint32_t>(std::stoul(*sv));
+            } else {
+                o.kv_capacity_tokens = mt.u32_or("kv_capacity", o.kv_capacity_tokens);
+            }
+        }
+        if (mt.contains("max_context")) {
+            o.max_context_tokens = mt.u32_or("max_context", o.max_context_tokens);
+        }
+        if (mt.contains("speculative")) {
+            o.speculative = model::parse_speculative_kind(mt.string_or("speculative", "none"));
+        }
+        if (mt.contains("draft_tokens")) {
+            o.draft_tokens = mt.u32_or("draft_tokens", o.draft_tokens);
+        }
+        if (mt.contains("proposal_head")) {
+            o.use_indexed_proposal = (mt.string_or("proposal_head", "optimized") != "full");
+        }
+        if (mt.contains("vision")) { o.enable_vision = mt.bool_or("vision", o.enable_vision); }
+        if (mt.contains("media_cache_mb")) {
+            o.media_cache_bytes =
+                static_cast<std::size_t>(mt.u64_or("media_cache_mb", 512U)) << 20U;
+        }
+        if (mt.contains("media_cache")) {
+            o.media_cache_bytes = mt.bytes_or("media_cache", o.media_cache_bytes);
+        }
+        if (mt.contains("vision_memory_budget")) {
+            o.vision_memory_budget_bytes =
+                mt.bytes_or("vision_memory_budget", o.vision_memory_budget_bytes);
+        }
+        if (mt.contains("graph")) { o.enable_graph = mt.bool_or("graph", o.enable_graph); }
+        if (mt.contains("warmup")) { o.enable_warmup = mt.bool_or("warmup", o.enable_warmup); }
+        if (mt.contains("expert_cache")) {
+            o.expert_cache_bytes = mt.bytes_or("expert_cache", o.expert_cache_bytes);
+        }
+        if (mt.contains("max_zone3")) {
+            o.max_zone3_device_bytes = mt.bytes_or("max_zone3", o.max_zone3_device_bytes);
+        }
+        if (mt.contains("host_arena")) {
+            o.host_arena_bytes = mt.bytes_or("host_arena", o.host_arena_bytes);
+        }
+        if (mt.contains("comm_backend")) {
+            o.comm_backend = mt.string_or("comm_backend", o.comm_backend);
+        }
+        if (mt.contains("moe_backend")) {
+            o.moe_backend = mt.string_or("moe_backend", o.moe_backend);
+        }
+        if (mt.contains("ep_wire")) {
+            o.ep_wire_format = mt.string_or("ep_wire", o.ep_wire_format);
+        }
+    }
+
+    // [engine]
+    if (const auto et = root.table("engine"); et.valid()) {
+        constexpr std::array<std::string_view, 11> kAllowedEngine = {
+            "max_batch",     "max_context",  "prefill_chunk", "graph",
+            "warmup",        "prefix_cache", "overlap",       "batch_shape",
+            "spec_adaptive", "spec_min_expand", "spec_max_shrink",
+        };
+        et.reject_unknown_keys(kAllowedEngine);
+        auto& o = out.driver.rank0_options;
+        if (et.contains("max_batch")) { o.max_batch_size = et.u32_or("max_batch", o.max_batch_size); }
+        if (et.contains("max_context")) {
+            o.max_context_tokens = et.u32_or("max_context", o.max_context_tokens);
+        }
+        if (et.contains("prefill_chunk")) {
+            o.max_prefill_tokens = et.u32_or("prefill_chunk", o.max_prefill_tokens);
+        }
+        if (et.contains("graph")) { o.enable_graph = et.bool_or("graph", o.enable_graph); }
+        if (et.contains("warmup")) { o.enable_warmup = et.bool_or("warmup", o.enable_warmup); }
+        if (et.contains("prefix_cache")) {
+            o.enable_prefix_cache = et.bool_or("prefix_cache", o.enable_prefix_cache);
+        }
+        if (et.contains("overlap")) {
+            o.enable_decode_overlap = et.bool_or("overlap", o.enable_decode_overlap);
+        }
+        if (et.contains("batch_shape")) {
+            out.engine_overrides.batch_shape =
+                parse_batch_shape_str(et.string_or("batch_shape", "graph-bucket"));
+        }
+        if (et.contains("spec_adaptive")) {
+            out.engine_overrides.spec_adaptive =
+                et.bool_or("spec_adaptive", out.engine_overrides.spec_adaptive);
+        }
+        if (et.contains("spec_min_expand")) {
+            out.engine_overrides.spec_min_accept_to_expand =
+                et.f64_or("spec_min_expand", out.engine_overrides.spec_min_accept_to_expand);
+        }
+        if (et.contains("spec_max_shrink")) {
+            out.engine_overrides.spec_max_accept_to_shrink =
+                et.f64_or("spec_max_shrink", out.engine_overrides.spec_max_accept_to_shrink);
+        }
+    }
+
+    // [frontend]
+    if (const auto ft = root.table("frontend"); ft.valid()) {
+        constexpr std::array<std::string_view, 3> kAllowedFrontend = {
+            "family", "default_chat_template_kwargs", "tool_strict_level",
+        };
+        ft.reject_unknown_keys(kAllowedFrontend);
+        if (ft.contains("family")) {
+            out.family_override = ft.string_or("family", out.family_override);
+        }
+        if (ft.contains("default_chat_template_kwargs")) {
+            out.frontend_options.default_chat_template_kwargs_json = ft.string_or(
+                "default_chat_template_kwargs",
+                out.frontend_options.default_chat_template_kwargs_json);
+        }
+        if (ft.contains("tool_strict_level")) {
+            out.frontend_options.tool_strict_level =
+                parse_tool_strict_str(ft.string_or("tool_strict_level", "auto"));
+        }
+    }
+
+    // Optional distributed / topology sections ([cluster], [parallel], [node_defaults], [[nodes]], topology_file)
+    const bool has_dist_sections = root.contains("topology_file") || root.contains("cluster") ||
+                                   root.contains("node_defaults") || root.contains("nodes") ||
+                                   root.contains("parallel");
+    if (has_dist_sections) {
+        if (!out.driver.deployment.has_value()) {
+            out.driver.deployment = distributed::DeploymentConfig{};
+        }
+        auto& dcfg = *out.driver.deployment;
+        distributed::parse_deployment_sections(root, dcfg, base_dir, false);
+        out.driver.rank0_options.parallel = dcfg.parallel;
+        if (!dcfg.comm_policy.backend_name.empty() &&
+            (out.driver.rank0_options.comm_backend.empty() ||
+             out.driver.rank0_options.comm_backend == "auto")) {
+            out.driver.rank0_options.comm_backend = dcfg.comm_policy.backend_name;
+        }
+        if (!dcfg.master_host.empty()) { out.driver.bootstrap_host = dcfg.master_host; }
+        if (!dcfg.bootstrap_bind_host.empty()) {
+            out.driver.bootstrap_bind_host = dcfg.bootstrap_bind_host;
+        }
+        if (dcfg.bootstrap_port != 0U) { out.driver.bootstrap_port = dcfg.bootstrap_port; }
+        if (dcfg.control_mux_port != 0U) { out.driver.control_mux_port = dcfg.control_mux_port; }
+        if (dcfg.bootstrap_timeout_ms > 0U) {
+            out.driver.connect_timeout_ms = static_cast<int>(dcfg.bootstrap_timeout_ms);
+        }
+        if (!dcfg.worker_binary.empty()) { out.driver.worker_binary = dcfg.worker_binary; }
+    }
+}
+
+} // namespace
+
+void parse_serve_toml(std::string_view toml_text, ServeLaunchConfig& out,
+                      const std::filesystem::path& base_dir) {
+    const auto root = config::ConfigNode::parse_toml(toml_text);
+    parse_serve_root(root, out, base_dir);
+}
+
+void load_serve_toml(const std::filesystem::path& path, ServeLaunchConfig& out) {
+    const auto root = config::ConfigNode::load_file(path);
+    parse_serve_root(root, out, path.parent_path());
+}
+
+std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
+                                            const model::ExecutionTopology& topo) {
+    const auto& o = cfg.driver.rank0_options;
+    const auto& p = topo.config;
+    std::ostringstream oss;
+    oss << "=== Effective ninfer-serve Configuration ===\n";
+    oss << "  server:   " << cfg.serving.http.bind_host << ":" << cfg.serving.http.port
+        << "  role=" << (cfg.engine_overrides.initial_role == ServingRole::PrefillOnly
+                             ? "prefill"
+                             : (cfg.engine_overrides.initial_role == ServingRole::DecodeOnly
+                                    ? "decode"
+                                    : "unified"))
+        << "  log_level=" << cfg.log_level << "\n";
+    oss << "  model:    id=" << cfg.serving.model_id << "  artifact=" << o.artifact_path << "\n";
+    oss << "  quant:    kv=" << model::kv_quant_kind_name(o.kv_quant)
+        << "  gdn_state=" << (o.gdn_state_dtype == DType::BF16 ? "bf16" : "fp32")
+        << "  spec=" << model::speculative_kind_name(o.speculative) << "(K=" << o.draft_tokens
+        << ")"
+        << "  vision=" << (o.enable_vision ? "on" : "off") << "\n";
+    oss << "  engine:   max_batch=" << o.max_batch_size
+        << "  max_ctx=" << o.max_context_tokens << "  prefill_chunk=" << o.max_prefill_tokens
+        << "  graph=" << (o.enable_graph ? "on" : "off")
+        << "  warmup=" << (o.enable_warmup ? "on" : "off")
+        << "  overlap=" << (o.enable_decode_overlap ? "on" : "off")
+        << "  prefix_cache=" << (o.enable_prefix_cache ? "on" : "off") << "\n";
+    oss << "  parallel: world=" << topo.world_size() << "  dp=" << p.dp_size
+        << " pp=" << p.pp_size << " pcp=" << p.pcp_size << " tp=" << p.tp_size
+        << " adp=" << p.adp_size << " dcp=" << p.dcp_size << " sp=" << p.sp_size
+        << " ep=" << p.ep_size << " etp=" << p.etp_size << " vocab_tp=" << p.vocab_tp_size
+        << "  comm=" << o.comm_backend << "  moe=" << o.moe_backend << "\n";
+    if (!p.stage_layers.empty()) {
+        oss << "  stages:   ";
+        for (std::size_t i = 0; i < p.stage_layers.size(); ++i) {
+            if (i > 0U) oss << ", ";
+            oss << "S" << i << "=[" << p.stage_layers[i].begin << "," << p.stage_layers[i].end
+                << ")";
+        }
+        oss << "\n";
+    }
+    if (topo.world_size() > 1U) {
+        const auto lkind = cfg.driver.deployment.has_value()
+                               ? distributed::cluster_launcher_kind_name(cfg.driver.deployment->launcher)
+                               : (cfg.driver.external_node_proxies.empty() ? "local" : "external");
+        oss << "  cluster:  launcher=" << lkind
+            << "  bootstrap=" << cfg.driver.bootstrap_host << ":" << cfg.driver.bootstrap_port
+            << "  control_port=" << cfg.driver.control_mux_port << "\n";
+        if (cfg.driver.deployment.has_value() && !cfg.driver.deployment->nodes.empty()) {
+            for (const auto& n : cfg.driver.deployment->nodes) {
+                oss << "    node[" << n.node_id << "]: host=" << n.host
+                    << " clique=" << n.clique_id << " domain=" << n.domain_id
+                    << " local=" << (n.is_local ? "yes" : "no") << " devices=[";
+                for (std::size_t i = 0; i < n.device_ids.size(); ++i) {
+                    if (i > 0U) oss << ",";
+                    oss << n.device_ids[i];
+                }
+                oss << "]";
+                if (!n.numa_nodes.empty()) {
+                    oss << " numa=[";
+                    for (std::size_t i = 0; i < n.numa_nodes.size(); ++i) {
+                        if (i > 0U) oss << ",";
+                        oss << n.numa_nodes[i];
+                    }
+                    oss << "]";
+                }
+                if (!n.artifact_path.empty()) { oss << " artifact=" << n.artifact_path; }
+                if (!n.worker_binary.empty()) { oss << " bin=" << n.worker_binary; }
+                const auto eff_env = n.effective_env();
+                if (!eff_env.empty()) {
+                    oss << " env={";
+                    for (std::size_t i = 0; i < eff_env.size(); ++i) {
+                        if (i > 0U) oss << ", ";
+                        oss << eff_env[i].first << "=" << eff_env[i].second;
+                    }
+                    oss << "}";
+                }
+                oss << "\n";
+            }
+        } else if (cfg.driver.deployment.has_value() &&
+                   cfg.driver.deployment->expected_nodes > 0U) {
+            oss << "    external_rendezvous: expected_nodes="
+                << cfg.driver.deployment->expected_nodes << " (dynamic pod IP via Bootstrap)\n";
+        }
+    }
+    return oss.str();
 }
 
 } // namespace ninfer::runtime

@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -21,14 +22,18 @@ namespace ninfer::distributed {
 namespace {
 
 enum class MsgType : std::uint32_t {
-    Hello         = 1,
-    HelloOk       = 2,
-    ExchangeGroup = 3,
-    GroupReply    = 4,
-    BarrierReq    = 5,
-    BarrierReply  = 6,
-    Abort         = 7,
-    Error         = 8,
+    Hello             = 1,
+    HelloOk           = 2,
+    ExchangeGroup     = 3,
+    GroupReply        = 4,
+    BarrierReq        = 5,
+    BarrierReply      = 6,
+    Abort             = 7,
+    Error             = 8,
+    RegisterNodeProxy = 9,
+    NodeProxyWelcome  = 10,
+    FetchSpecReq      = 11,
+    FetchSpecReply    = 12,
 };
 
 struct FrameHdr {
@@ -115,6 +120,19 @@ void append_u64(std::vector<std::byte>& buf, std::uint64_t v) {
     std::memcpy(buf.data() + pos, &v, sizeof(v));
 }
 
+void append_str(std::vector<std::byte>& buf, std::string_view s) {
+    append_u32(buf, static_cast<std::uint32_t>(s.size()));
+    if (!s.empty()) {
+        const auto* p = reinterpret_cast<const std::byte*>(s.data());
+        buf.insert(buf.end(), p, p + s.size());
+    }
+}
+
+void append_bytes(std::vector<std::byte>& buf, std::span<const std::byte> b) {
+    append_u32(buf, static_cast<std::uint32_t>(b.size()));
+    if (!b.empty()) { buf.insert(buf.end(), b.begin(), b.end()); }
+}
+
 std::uint32_t read_u32(const std::byte* p, std::size_t& off, std::size_t total) {
     if (off + sizeof(std::uint32_t) > total) { throw std::runtime_error("bootstrap truncated u32"); }
     std::uint32_t v = 0;
@@ -131,6 +149,71 @@ std::uint64_t read_u64(const std::byte* p, std::size_t& off, std::size_t total) 
     return v;
 }
 
+std::string read_str(const std::byte* p, std::size_t& off, std::size_t total) {
+    const std::uint32_t n = read_u32(p, off, total);
+    if (off + n > total) { throw std::runtime_error("bootstrap truncated string"); }
+    std::string s(reinterpret_cast<const char*>(p + off), n);
+    off += n;
+    return s;
+}
+
+std::vector<std::byte> read_bytes(const std::byte* p, std::size_t& off, std::size_t total) {
+    const std::uint32_t n = read_u32(p, off, total);
+    if (off + n > total) { throw std::runtime_error("bootstrap truncated bytes"); }
+    std::vector<std::byte> out(p + off, p + off + n);
+    off += n;
+    return out;
+}
+
+std::string resolve_peer_ipv4(int fd) {
+    sockaddr_in addr{};
+    socklen_t alen = sizeof(addr);
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &alen) != 0) { return {}; }
+    char ip_buf[INET_ADDRSTRLEN]{};
+    if (::inet_ntop(AF_INET, &addr.sin_addr, ip_buf, sizeof(ip_buf)) == nullptr) { return {}; }
+    return std::string(ip_buf);
+}
+
+int connect_tcp_with_retry(const std::string& host, std::uint16_t port, int timeout_ms,
+                           const char* ctx_label) {
+    const auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const std::string port_s = std::to_string(port);
+    while (true) {
+        addrinfo hints{};
+        hints.ai_family   = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res     = nullptr;
+        const int gai     = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res);
+        if (gai != 0 || res == nullptr) {
+            if (std::chrono::steady_clock::now() >= end_t) {
+                throw std::runtime_error(std::string(ctx_label) + ": cannot resolve host '" + host +
+                                         "': " + ::gai_strerror(gai));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+        int fd = -1;
+        for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+            fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (fd < 0) { continue; }
+            if (::connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+                int one = 1;
+                ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                ::freeaddrinfo(res);
+                return fd;
+            }
+            ::close(fd);
+            fd = -1;
+        }
+        ::freeaddrinfo(res);
+        if (std::chrono::steady_clock::now() >= end_t) {
+            throw std::runtime_error(std::string(ctx_label) + ": connect timed out to " + host +
+                                     ":" + port_s);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -138,24 +221,29 @@ std::uint64_t read_u64(const std::byte* p, std::size_t& off, std::size_t total) 
 // ============================================================================
 struct BootstrapCoordinator::Impl {
     std::string bind_host;
-    std::uint16_t port           = 0;
-    std::uint16_t bound_port     = 0;
-    std::uint32_t world_size     = 1;
+    std::uint16_t req_port        = 0;
+    std::uint16_t bound_port      = 0;
+    std::uint32_t world_size      = 0;
     std::uint64_t expected_digest = 0;
 
     int listen_fd = -1;
+    std::thread worker;
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> aborted_flag{false};
     mutable std::mutex mu;
     std::string reason;
-    std::thread server_thread;
+
+    std::vector<std::byte> runtime_spec_blob;
+    std::unordered_map<std::uint32_t, NodeProxyPlan> node_plans;
+    std::unordered_map<std::uint32_t, std::string> rank_artifacts;
+    std::map<std::uint32_t, RegisteredNodeProxy> registered_proxies;
 
     struct Peer {
-        int fd                 = -1;
-        bool registered        = false;
-        std::uint32_t rank     = UINT32_MAX;
+        int fd            = -1;
+        bool registered   = false;
+        bool is_aux_client = false;
+        std::uint32_t rank = UINT32_MAX;
     };
-
     struct GroupGather {
         std::uint32_t group_size = 0;
         std::vector<bool> present;
@@ -194,6 +282,67 @@ struct BootstrapCoordinator::Impl {
         const auto* p   = payload.data();
         const auto sz   = payload.size();
 
+        if (type == MsgType::RegisterNodeProxy) {
+            peer.is_aux_client        = true;
+            const std::uint32_t nid   = read_u32(p, off, sz);
+            std::string adv_host      = read_str(p, off, sz);
+            const std::uint16_t mport = static_cast<std::uint16_t>(read_u32(p, off, sz));
+            (void)read_u32(p, off, sz); // local_device_count
+
+            NodeProxyPlan plan{};
+            std::vector<std::byte> spec_copy;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                const auto it = node_plans.find(nid);
+                if (it == node_plans.end()) {
+                    const std::string err = "bootstrap unknown node_id in RegisterNodeProxy: " +
+                                            std::to_string(nid);
+                    (void)send_frame(peer.fd, MsgType::Error, err.data(), err.size(), 1000);
+                    return;
+                }
+                plan      = it->second;
+                spec_copy = runtime_spec_blob;
+                if (adv_host.empty()) { adv_host = resolve_peer_ipv4(peer.fd); }
+                registered_proxies[nid] = RegisteredNodeProxy{
+                    nid, adv_host, mport, plan.global_ranks, plan.device_ids};
+            }
+
+            std::vector<std::byte> rep;
+            append_u32(rep, plan.node_id);
+            append_u32(rep, static_cast<std::uint32_t>(plan.global_ranks.size()));
+            for (auto r : plan.global_ranks) { append_u32(rep, r); }
+            append_u32(rep, static_cast<std::uint32_t>(plan.device_ids.size()));
+            for (auto d : plan.device_ids) { append_u32(rep, d); }
+            append_str(rep, plan.artifact_override);
+            append_bytes(rep, spec_copy);
+            (void)send_frame(peer.fd, MsgType::NodeProxyWelcome, rep.data(), rep.size(), 5000);
+            return;
+        }
+
+        if (type == MsgType::FetchSpecReq) {
+            peer.is_aux_client      = true;
+            const std::uint32_t rk  = read_u32(p, off, sz);
+            std::vector<std::byte> spec_copy;
+            std::string art_ovr;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                spec_copy = runtime_spec_blob;
+                if (const auto it = rank_artifacts.find(rk); it != rank_artifacts.end()) {
+                    art_ovr = it->second;
+                }
+            }
+            if (spec_copy.empty()) {
+                const std::string err = "bootstrap coordinator has no runtime_spec configured";
+                (void)send_frame(peer.fd, MsgType::Error, err.data(), err.size(), 1000);
+                return;
+            }
+            std::vector<std::byte> rep;
+            append_bytes(rep, spec_copy);
+            append_str(rep, art_ovr);
+            (void)send_frame(peer.fd, MsgType::FetchSpecReply, rep.data(), rep.size(), 5000);
+            return;
+        }
+
         if (type == MsgType::Hello) {
             const std::uint32_t rank   = read_u32(p, off, sz);
             const std::uint64_t digest = read_u64(p, off, sz);
@@ -217,10 +366,10 @@ struct BootstrapCoordinator::Impl {
         }
 
         if (type == MsgType::ExchangeGroup) {
-            const std::uint64_t gid        = read_u64(p, off, sz);
-            const std::uint32_t gsize      = read_u32(p, off, sz);
-            const std::uint32_t lrank      = read_u32(p, off, sz);
-            const std::uint32_t blob_len   = read_u32(p, off, sz);
+            const std::uint64_t gid      = read_u64(p, off, sz);
+            const std::uint32_t gsize    = read_u32(p, off, sz);
+            const std::uint32_t lrank    = read_u32(p, off, sz);
+            const std::uint32_t blob_len = read_u32(p, off, sz);
             if (gsize == 0 || lrank >= gsize || off + blob_len > sz) {
                 trigger_abort("bootstrap invalid ExchangeGroup payload");
                 return;
@@ -305,23 +454,26 @@ struct BootstrapCoordinator::Impl {
                             (void)send_frame(cfd, MsgType::Error, msg.data(), msg.size(), 200);
                             ::close(cfd);
                         } else {
-                            peers.push_back(Peer{cfd, false, UINT32_MAX});
+                            peers.push_back(Peer{cfd, false, false, UINT32_MAX});
                         }
                     }
                 }
                 idx = 1;
             }
 
-            for (std::size_t pi = 0; idx < pfds.size() && pi < peers.size(); ++idx, ++pi) {
-                if (pfds[idx].revents == 0) { continue; }
+            for (std::size_t pi = 0; idx < pfds.size() && pi < peers.size(); ++pi) {
+                if (peers[pi].fd < 0) { continue; }
+                const short rev = pfds[idx++].revents;
+                if (rev == 0) { continue; }
                 MsgType t{};
                 std::vector<std::byte> buf;
                 if (!recv_frame(peers[pi].fd, t, buf, 500)) {
+                    const bool aux                = peers[pi].is_aux_client;
                     const std::uint32_t dead_rank = peers[pi].rank;
                     ::close(peers[pi].fd);
                     peers[pi].fd = -1;
-                    // Only treat unexpected disconnect as failure when we aren't stopping normally.
-                    if (!stop_flag.load(std::memory_order_acquire) &&
+                    // Aux clients (RegisterNodeProxy / FetchSpecReq) close immediately after reply.
+                    if (!aux && !stop_flag.load(std::memory_order_acquire) &&
                         !aborted_flag.load(std::memory_order_acquire) &&
                         (!groups.empty() || !barriers.empty() || rank_to_fd.size() < world_size)) {
                         trigger_abort("bootstrap peer disconnected unexpectedly (rank " +
@@ -354,43 +506,81 @@ BootstrapCoordinator::BootstrapCoordinator(std::string bind_host, std::uint16_t 
                                            std::uint64_t expected_topology_digest)
     : impl_(std::make_unique<Impl>()) {
     impl_->bind_host       = std::move(bind_host);
-    impl_->port            = port;
+    impl_->req_port        = port;
     impl_->world_size      = world_size;
     impl_->expected_digest = expected_topology_digest;
 }
 
 BootstrapCoordinator::~BootstrapCoordinator() { stop(); }
 
+void BootstrapCoordinator::set_runtime_spec(std::vector<std::byte> spec_blob) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->runtime_spec_blob = std::move(spec_blob);
+}
+
+void BootstrapCoordinator::set_node_proxy_plans(std::vector<NodeProxyPlan> plans) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->node_plans.clear();
+    for (auto& pl : plans) {
+        if (!pl.artifact_override.empty()) {
+            for (const auto r : pl.global_ranks) { impl_->rank_artifacts[r] = pl.artifact_override; }
+        }
+        const std::uint32_t nid = pl.node_id;
+        impl_->node_plans[nid]  = std::move(pl);
+    }
+}
+
+void BootstrapCoordinator::set_rank_artifact_override(std::uint32_t global_rank,
+                                                      std::string artifact_path) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->rank_artifacts[global_rank] = std::move(artifact_path);
+}
+
 void BootstrapCoordinator::start() {
     const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { throw std::runtime_error("BootstrapCoordinator: socket() failed"); }
-    int yes = 1;
-    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    int one = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port   = htons(impl_->port);
-    if (impl_->bind_host.empty() || impl_->bind_host == "0.0.0.0" ||
-        ::inet_pton(AF_INET, impl_->bind_host.c_str(), &addr.sin_addr) != 1) {
-        addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port   = htons(impl_->req_port);
+    if (impl_->bind_host.empty() || impl_->bind_host == "0.0.0.0") {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (::inet_pton(AF_INET, impl_->bind_host.c_str(), &addr.sin_addr) != 1) {
+        ::close(srv);
+        throw std::invalid_argument("BootstrapCoordinator: invalid IPv4 bind_host: " +
+                                    impl_->bind_host);
     }
     if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::listen(srv, 64) != 0) {
+        ::listen(srv, 128) != 0) {
+        const int err = errno;
         ::close(srv);
         throw std::runtime_error("BootstrapCoordinator: bind/listen failed on " + impl_->bind_host +
-                                 ":" + std::to_string(impl_->port));
+                                 ":" + std::to_string(impl_->req_port) +
+                                 " (errno=" + std::to_string(err) + ")");
     }
-    socklen_t alen = sizeof(addr);
-    if (::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
-        impl_->bound_port = ntohs(addr.sin_port);
-    }
-    impl_->listen_fd     = srv;
-    impl_->server_thread = std::thread([this]() { impl_->run_loop(); });
+    sockaddr_in bound{};
+    socklen_t blen = sizeof(bound);
+    ::getsockname(srv, reinterpret_cast<sockaddr*>(&bound), &blen);
+    impl_->bound_port = ntohs(bound.sin_port);
+    impl_->listen_fd  = srv;
+    impl_->stop_flag.store(false, std::memory_order_release);
+    impl_->worker = std::thread([this]() { impl_->run_loop(); });
 }
 
 std::uint16_t BootstrapCoordinator::bound_port() const noexcept { return impl_->bound_port; }
 
+std::vector<RegisteredNodeProxy> BootstrapCoordinator::registered_node_proxies() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    std::vector<RegisteredNodeProxy> out;
+    out.reserve(impl_->registered_proxies.size());
+    for (const auto& [_, rp] : impl_->registered_proxies) { out.push_back(rp); }
+    return out;
+}
+
 void BootstrapCoordinator::abort_all() noexcept {
+    if (!impl_) { return; }
     impl_->aborted_flag.store(true, std::memory_order_release);
     stop();
 }
@@ -398,16 +588,15 @@ void BootstrapCoordinator::abort_all() noexcept {
 void BootstrapCoordinator::stop() noexcept {
     if (!impl_) { return; }
     impl_->stop_flag.store(true, std::memory_order_release);
-    if (impl_->server_thread.joinable()) { impl_->server_thread.join(); }
+    if (impl_->worker.joinable()) { impl_->worker.join(); }
     if (impl_->listen_fd >= 0) {
-        ::shutdown(impl_->listen_fd, SHUT_RDWR);
         ::close(impl_->listen_fd);
         impl_->listen_fd = -1;
     }
 }
 
 bool BootstrapCoordinator::aborted() const noexcept {
-    return impl_->aborted_flag.load(std::memory_order_acquire);
+    return impl_ && impl_->aborted_flag.load(std::memory_order_acquire);
 }
 
 std::string BootstrapCoordinator::failure_reason() const {
@@ -427,70 +616,129 @@ BootstrapClient::~BootstrapClient() { close(); }
 BootstrapClient::BootstrapClient(BootstrapClient&&) noexcept            = default;
 BootstrapClient& BootstrapClient::operator=(BootstrapClient&&) noexcept = default;
 
+NodeProxyWelcome BootstrapClient::register_node_proxy(const std::string& master_host,
+                                                      std::uint16_t port,
+                                                      const NodeProxyRegistration& reg,
+                                                      int timeout_ms) {
+    const int fd =
+        connect_tcp_with_retry(master_host, port, timeout_ms, "BootstrapClient::register_node_proxy");
+    try {
+        std::vector<std::byte> payload;
+        append_u32(payload, reg.node_id);
+        append_str(payload, reg.advertise_host);
+        append_u32(payload, static_cast<std::uint32_t>(reg.mux_port));
+        append_u32(payload, reg.local_device_count);
+        if (!send_frame(fd, MsgType::RegisterNodeProxy, payload.data(), payload.size(),
+                        timeout_ms)) {
+            throw std::runtime_error("BootstrapClient::register_node_proxy send failed");
+        }
+        MsgType rt{};
+        std::vector<std::byte> rep;
+        if (!recv_frame(fd, rt, rep, timeout_ms)) {
+            throw std::runtime_error("BootstrapClient::register_node_proxy recv failed");
+        }
+        ::close(fd);
+        if (rt == MsgType::Error) {
+            throw std::runtime_error(
+                std::string(reinterpret_cast<const char*>(rep.data()), rep.size()));
+        }
+        if (rt != MsgType::NodeProxyWelcome) {
+            throw std::runtime_error("BootstrapClient::register_node_proxy unexpected reply");
+        }
+        std::size_t off = 0;
+        const auto* p   = rep.data();
+        const auto sz   = rep.size();
+        NodeProxyWelcome w{};
+        w.node_id             = read_u32(p, off, sz);
+        const std::uint32_t nr = read_u32(p, off, sz);
+        w.global_ranks.resize(nr);
+        for (std::uint32_t i = 0; i < nr; ++i) { w.global_ranks[i] = read_u32(p, off, sz); }
+        const std::uint32_t nd = read_u32(p, off, sz);
+        w.device_ids.resize(nd);
+        for (std::uint32_t i = 0; i < nd; ++i) { w.device_ids[i] = read_u32(p, off, sz); }
+        w.artifact_override = read_str(p, off, sz);
+        w.runtime_spec_blob = read_bytes(p, off, sz);
+        return w;
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+}
+
+FetchedRuntimeSpec BootstrapClient::fetch_runtime_spec(const std::string& master_host,
+                                                       std::uint16_t port,
+                                                       std::uint32_t global_rank, int timeout_ms) {
+    const int fd =
+        connect_tcp_with_retry(master_host, port, timeout_ms, "BootstrapClient::fetch_runtime_spec");
+    try {
+        std::vector<std::byte> payload;
+        append_u32(payload, global_rank);
+        if (!send_frame(fd, MsgType::FetchSpecReq, payload.data(), payload.size(), timeout_ms)) {
+            throw std::runtime_error("BootstrapClient::fetch_runtime_spec send failed");
+        }
+        MsgType rt{};
+        std::vector<std::byte> rep;
+        if (!recv_frame(fd, rt, rep, timeout_ms)) {
+            throw std::runtime_error("BootstrapClient::fetch_runtime_spec recv failed");
+        }
+        ::close(fd);
+        if (rt == MsgType::Error) {
+            throw std::runtime_error(
+                std::string(reinterpret_cast<const char*>(rep.data()), rep.size()));
+        }
+        if (rt != MsgType::FetchSpecReply) {
+            throw std::runtime_error("BootstrapClient::fetch_runtime_spec unexpected reply");
+        }
+        std::size_t off = 0;
+        const auto* p   = rep.data();
+        const auto sz   = rep.size();
+        FetchedRuntimeSpec out{};
+        out.runtime_spec_blob = read_bytes(p, off, sz);
+        out.artifact_override = read_str(p, off, sz);
+        return out;
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+}
+
 void BootstrapClient::connect(const std::string& master_host, std::uint16_t port,
                               std::uint32_t global_rank, std::uint64_t topology_digest,
                               int timeout_ms) {
     close();
-    const auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    int fd           = -1;
-    while (true) {
-        fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) { throw std::runtime_error("BootstrapClient: socket() failed"); }
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port   = htons(port);
-        if (::inet_pton(AF_INET, master_host.c_str(), &addr.sin_addr) != 1) {
-            ::close(fd);
-            throw std::invalid_argument("BootstrapClient: invalid IPv4 master_host: " + master_host);
-        }
-        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-            int one = 1;
-            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-            break;
-        }
-        ::close(fd);
-        fd = -1;
-        if (std::chrono::steady_clock::now() >= end_t) {
-            throw std::runtime_error("BootstrapClient: connect timed out to " + master_host + ":" +
-                                     std::to_string(port));
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    }
+    const int fd = connect_tcp_with_retry(master_host, port, timeout_ms, "BootstrapClient");
+    impl_->fd    = fd;
 
     std::vector<std::byte> hello;
     append_u32(hello, global_rank);
     append_u64(hello, topology_digest);
-    if (!send_frame(fd, MsgType::Hello, hello.data(), hello.size(), timeout_ms)) {
-        ::close(fd);
+    if (!send_frame(impl_->fd, MsgType::Hello, hello.data(), hello.size(), timeout_ms)) {
+        close();
         throw std::runtime_error("BootstrapClient: failed to send Hello");
     }
-
-    MsgType reply_t{};
+    MsgType rt{};
     std::vector<std::byte> reply;
-    if (!recv_frame(fd, reply_t, reply, timeout_ms)) {
-        ::close(fd);
+    if (!recv_frame(impl_->fd, rt, reply, timeout_ms)) {
+        close();
         throw std::runtime_error("BootstrapClient: failed to receive HelloOk");
     }
-    if (reply_t == MsgType::Error) {
-        ::close(fd);
+    if (rt == MsgType::Error) {
+        close();
         throw std::runtime_error(
             std::string(reinterpret_cast<const char*>(reply.data()), reply.size()));
     }
-    if (reply_t != MsgType::HelloOk) {
-        ::close(fd);
+    if (rt != MsgType::HelloOk) {
+        close();
         throw std::runtime_error("BootstrapClient: unexpected Hello reply");
     }
-    impl_->fd = fd;
 }
 
-std::vector<std::vector<std::byte>>
-BootstrapClient::exchange_group_endpoints(model::GroupId group_id, std::uint32_t group_size,
-                                          std::uint32_t local_group_rank,
-                                          std::span<const std::byte> local_endpoint,
-                                          int timeout_ms) {
+std::vector<std::vector<std::byte>> BootstrapClient::exchange_group_endpoints(
+    model::GroupId group_id, std::uint32_t group_size, std::uint32_t local_group_rank,
+    std::span<const std::byte> local_endpoint, int timeout_ms) {
     if (impl_->fd < 0) { throw std::logic_error("BootstrapClient not connected"); }
     std::vector<std::byte> req;
-    append_u64(req, static_cast<std::uint64_t>(group_id));
+    append_u64(req, group_id);
     append_u32(req, group_size);
     append_u32(req, local_group_rank);
     append_u32(req, static_cast<std::uint32_t>(local_endpoint.size()));
@@ -499,7 +747,6 @@ BootstrapClient::exchange_group_endpoints(model::GroupId group_id, std::uint32_t
     if (!send_frame(impl_->fd, MsgType::ExchangeGroup, req.data(), req.size(), timeout_ms)) {
         throw std::runtime_error("BootstrapClient::exchange_group_endpoints send failed");
     }
-
     MsgType rt{};
     std::vector<std::byte> rep;
     if (!recv_frame(impl_->fd, rt, rep, timeout_ms)) {
@@ -510,14 +757,10 @@ BootstrapClient::exchange_group_endpoints(model::GroupId group_id, std::uint32_t
             std::string(reinterpret_cast<const char*>(rep.data()), rep.size()));
     }
     if (rt != MsgType::GroupReply) {
-        throw std::runtime_error("BootstrapClient: unexpected reply to ExchangeGroup");
+        throw std::runtime_error("BootstrapClient: unexpected GroupReply type");
     }
-
     std::size_t off         = 0;
     const std::uint32_t cnt = read_u32(rep.data(), off, rep.size());
-    if (cnt != group_size) {
-        throw std::runtime_error("BootstrapClient: GroupReply count mismatch");
-    }
     std::vector<std::vector<std::byte>> out(cnt);
     for (std::uint32_t r = 0; r < cnt; ++r) {
         const std::uint32_t len = read_u32(rep.data(), off, rep.size());

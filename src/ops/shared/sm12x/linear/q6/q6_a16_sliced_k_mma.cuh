@@ -28,13 +28,24 @@ __device__ __forceinline__ int q6_sliced_k_swizzle(int row, int col) {
     return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
 }
 
-template <class Schedule, bool Full, class Output, class Epilogue, bool SplitK = false>
+template <int RowsPerCta>
+struct Q6IdentityRows {
+    static constexpr bool kPaired          = false;
+    static constexpr int kOutputRowsPerCta = RowsPerCta;
+    [[nodiscard]] __host__ __device__ int output_rows(int rows) const { return rows; }
+    __device__ __forceinline__ int weight_row(int row_begin, int local_row) const {
+        return row_begin + local_row;
+    }
+};
+
+template <class Schedule, bool Full, class Output, class Epilogue,
+          class RowPolicy = Q6IdentityRows<Schedule::kBlockRows>, bool SplitK = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sliced_k_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales, Output output,
     Epilogue epilogue, int rows, int k, int tokens, int padded_k, int token_begin,
-    float* __restrict__ split_partials = nullptr, int total_tokens = 0) {
+    RowPolicy row_policy = {}, float* __restrict__ split_partials = nullptr, int total_tokens = 0) {
     constexpr int R  = Schedule::kBlockRows;
     constexpr int T  = Schedule::kBlockTokens;
     constexpr int W  = Schedule::kKWarps;
@@ -60,7 +71,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
     const int lane       = tid & 31;
     const int gid        = lane >> 2;
     const int lid        = lane & 3;
-    const int row_begin  = static_cast<int>(blockIdx.x) * R;
+    const int row_begin  = static_cast<int>(blockIdx.x) * RowPolicy::kOutputRowsPerCta;
     const int token0     = static_cast<int>(blockIdx.y) * T;
     const int groups     = k / 64;
     const int row_groups = padded_k / 64;
@@ -82,9 +93,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
             const int half   = item & 1;
             const int group  = (item >> 1) % W;
             const int row    = item / (W * 2);
-            const bool valid = Full || (row_begin + row < rows && first_group + group < groups);
+            const int wrow   = row_policy.weight_row(row_begin, row);
+            const bool valid = Full || (wrow < rows && first_group + group < groups);
             const std::int64_t index =
-                valid ? std::int64_t(row_begin + row) * row_groups + first_group + group : 0;
+                valid ? std::int64_t(wrow) * row_groups + first_group + group : 0;
             common::cp_async_zfill<16, Schedule::kWeightCache>(
                 &shared.staging.codes[slot][row][group][half * 16], codes + index * 32 + half * 16,
                 valid ? 16 : 0);
@@ -92,15 +104,17 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
         for (int item = tid; item < R * W; item += Schedule::kThreads) {
             const int group  = item % W;
             const int row    = item / W;
-            const bool valid = Full || (row_begin + row < rows && first_group + group < groups);
+            const int wrow   = row_policy.weight_row(row_begin, row);
+            const bool valid = Full || (wrow < rows && first_group + group < groups);
             const std::int64_t index =
-                valid ? std::int64_t(row_begin + row) * row_groups + first_group + group : 0;
+                valid ? std::int64_t(wrow) * row_groups + first_group + group : 0;
             common::cp_async_zfill<16, Schedule::kWeightCache>(
                 &shared.staging.high[slot][row][group][0], high + index * 16, valid ? 16 : 0);
         }
         if constexpr (Full) {
             for (int row = tid; row < R; row += Schedule::kThreads) {
-                const std::int64_t index = std::int64_t(row_begin + row) * row_groups + first_group;
+                const std::int64_t index =
+                    std::int64_t(row_policy.weight_row(row_begin, row)) * row_groups + first_group;
                 common::cp_async<W * 2>(&shared.staging.scales[slot][row][0], scales + index * 2);
             }
         } else {
@@ -108,9 +122,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
             for (int item = tid; item < R * (W / 2); item += Schedule::kThreads) {
                 const int row    = item / (W / 2);
                 const int pair   = (item % (W / 2)) * 2;
-                const bool valid = row_begin + row < rows && first_group + pair < groups;
+                const int wrow   = row_policy.weight_row(row_begin, row);
+                const bool valid = wrow < rows && first_group + pair < groups;
                 const std::int64_t index =
-                    valid ? std::int64_t(row_begin + row) * row_groups + first_group + pair : 0;
+                    valid ? std::int64_t(wrow) * row_groups + first_group + pair : 0;
                 common::cp_async_zfill<4>(&shared.staging.scales[slot][row][pair],
                                           scales + index * 2, valid ? 4 : 0);
             }
@@ -219,24 +234,41 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
                     sum.z += value.z;
                     sum.w += value.w;
                 }
-                const int r0     = row_begin + mi * 16 + gid;
-                const int t0     = token0 + ni * 8 + 2 * lid;
-                const auto store = [&](int row, int token, float value) {
-                    if (Full || (row < rows && token < tokens)) {
-                        const int global_token = token_begin + token;
-                        if constexpr (SplitK) {
-                            const std::int64_t split_base =
-                                static_cast<std::int64_t>(blockIdx.z) * static_cast<std::int64_t>(rows) * total_tokens;
-                            split_partials[split_base + static_cast<std::int64_t>(global_token) * rows + row] = value;
-                        } else {
-                            output.store(row, global_token, epilogue.apply(row, global_token, value));
+                constexpr bool kRowPaired = []() constexpr {
+                    if constexpr (requires { RowPolicy::kPaired; }) return RowPolicy::kPaired;
+                    else return false;
+                }();
+                const int r0        = row_begin + mi * (kRowPaired ? 8 : 16) + gid;
+                const int t0        = token0 + ni * 8 + 2 * lid;
+                const int token_end = token_begin + min(tokens, token0 + T);
+                if constexpr (!SplitK &&
+                              requires {
+                                  epilogue.store_fragment(output, r0, token_begin + t0, sum, rows,
+                                                          token_end);
+                              }) {
+                    epilogue.store_fragment(output, r0, token_begin + t0, sum, rows, token_end);
+                } else {
+                    const auto store = [&](int row, int token, float value) {
+                        if (Full || (row < rows && token < tokens)) {
+                            const int global_token = token_begin + token;
+                            if constexpr (SplitK) {
+                                const std::int64_t split_base =
+                                    static_cast<std::int64_t>(blockIdx.z) *
+                                    static_cast<std::int64_t>(rows) * total_tokens;
+                                split_partials[split_base +
+                                               static_cast<std::int64_t>(global_token) * rows +
+                                               row] = value;
+                            } else {
+                                output.store(row, global_token,
+                                             epilogue.apply(row, global_token, value));
+                            }
                         }
-                    }
-                };
-                store(r0, t0, sum.x);
-                store(r0, t0 + 1, sum.y);
-                store(r0 + 8, t0, sum.z);
-                store(r0 + 8, t0 + 1, sum.w);
+                    };
+                    store(r0, t0, sum.x);
+                    store(r0, t0 + 1, sum.y);
+                    store(r0 + 8, t0, sum.z);
+                    store(r0 + 8, t0 + 1, sum.w);
+                }
             }
         }
     }

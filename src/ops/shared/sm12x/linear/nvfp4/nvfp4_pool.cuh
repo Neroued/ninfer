@@ -21,6 +21,8 @@
 #include <span>
 #include <stdexcept>
 
+namespace ninfer::ops::sm12x { struct SwiGluPacketDesc; }
+
 namespace ninfer::ops::sm12x::nvfp4 {
 
 inline constexpr int kNvfp4ScaleTileGroups = 16;
@@ -218,6 +220,8 @@ bool dispatch_nvfp4_a16_small(std::uint32_t id, const Nvfp4LaunchArgs& a);
 bool dispatch_nvfp4_a16_mma(std::uint32_t id, const Nvfp4LaunchArgs& a);
 bool dispatch_nvfp4_a4_mma(std::uint32_t id, const Nvfp4LaunchArgs& a);
 bool dispatch_nvfp4_a4_tma(std::uint32_t id, const Nvfp4LaunchArgs& a);
+bool dispatch_nvfp4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float clamp_limit,
+                           const SwiGluPacketDesc* pkt);
 
 [[nodiscard]] std::span<const common::KernelDescriptor> default_nvfp4_descriptors() noexcept;
 

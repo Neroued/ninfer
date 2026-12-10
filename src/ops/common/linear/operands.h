@@ -47,6 +47,19 @@ void validate_linear_swiglu_packet_operands(const ActivationPacket& x, const Wei
                                             const Tensor& out, const Tensor* bias,
                                             float clamp_limit, std::int32_t exec_device);
 
+void validate_linear_swiglu_to_packet_operands(const Tensor& x, const Weight& gate_up_w,
+                                               const ActivationPacketPlan& out_plan,
+                                               const ActivationPacket& out_packet,
+                                               const Tensor* bias, float clamp_limit,
+                                               std::int32_t exec_device);
+
+void validate_linear_swiglu_packet_to_packet_operands(const ActivationPacket& x,
+                                                      const Weight& gate_up_w,
+                                                      const ActivationPacketPlan& out_plan,
+                                                      const ActivationPacket& out_packet,
+                                                      const Tensor* bias, float clamp_limit,
+                                                      std::int32_t exec_device);
+
 void validate_candidate_spec(const CandidateSpec& spec, std::int32_t n,
                              MemoryKind expected_memory, std::int32_t expected_device,
                              bool require_device_map = true);

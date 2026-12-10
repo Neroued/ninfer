@@ -14,6 +14,8 @@
 #include <span>
 #include <stdexcept>
 
+namespace ninfer::ops::sm12x { struct SwiGluPacketDesc; }
+
 namespace ninfer::ops::sm12x::fp8_block {
 
 struct Fp8BlockA8Workspace {
@@ -133,6 +135,8 @@ struct Fp8BlockLaunchArgs {
 bool dispatch_fp8_block_a16(std::uint32_t id, const Fp8BlockLaunchArgs& a);
 bool dispatch_fp8_block_tma(std::uint32_t id, const Fp8BlockLaunchArgs& a);
 bool dispatch_fp8_block_a8_tma(std::uint32_t id, const Fp8BlockLaunchArgs& a);
+bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, float clamp_limit,
+                               const SwiGluPacketDesc* pkt);
 
 [[nodiscard]] std::span<const common::KernelDescriptor> default_fp8_block_descriptors() noexcept;
 

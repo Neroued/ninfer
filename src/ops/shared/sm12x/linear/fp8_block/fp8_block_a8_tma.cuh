@@ -109,8 +109,19 @@ __device__ __forceinline__ void fp8_block_raster_coords(int linear, int row_tile
     }
 }
 
+template <class S, class Epilogue>
+inline constexpr int fp8_block_a8_barrier_offset = []() constexpr {
+    constexpr int ep = linear_epilogue_bytes<S, Epilogue>;
+    constexpr int sz = S::kCodeBytes > ep ? S::kCodeBytes : ep;
+    return ((sz + 127) / 128) * 128;
+}();
+
+template <class S, class Epilogue>
+inline constexpr int fp8_block_a8_shared_bytes =
+    fp8_block_a8_barrier_offset<S, Epilogue> + 2 * S::kStages * static_cast<int>(sizeof(std::uint64_t));
+
 // SplitMode: 0 = None, 1 = Uniform (NullSplitKTag dedup), 2 = TailWave (full->output, tail->compact partials)
-template <class S, bool Full, int SplitMode, class Output, class Epilogue>
+template <class S, bool Full, int SplitMode, class Output, class Epilogue, bool PairedRows = false>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_tma_kernel(
     const __grid_constant__ fp8_row::Fp8TmaDescriptors maps, Fp8BlockA8Operands p, Output output,
     Epilogue epilogue, float* __restrict__ split_partials, int raster_order, int group_size,
@@ -123,6 +134,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
     constexpr int MR   = S::kMmaRows;
     constexpr int RC   = S::kRowChunks;
     constexpr int MR_C = S::kChunkMmaRows;
+    static_assert(!PairedRows || (SplitMode == 0 && (BR == 64 || BR == 128 || (BR == 192 && RC == 2))));
 
     const int row_tiles   = Full ? (p.rows / BR) : common::div_up(p.rows, BR);
     const int token_tiles = Full ? (p.tokens / BT) : common::div_up(p.tokens, BT);
@@ -164,14 +176,15 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
     int row_tile = 0, token_tile = 0;
     fp8_block_raster_coords(linear_tile, row_tiles, token_tiles, raster_order, group_size,
                             row_tile, token_tile);
-    const int row_begin   = row_tile * BR;
+    const int row_begin   = row_tile * (PairedRows ? (BR / 2) : BR);
     const int token_begin = token_tile * BT;
     const int token_limit = p.tokens;
 
     extern __shared__ __align__(128) unsigned char shared_raw[];
     auto* act_smem = shared_raw;
     auto* wt_smem  = act_smem + ST * BT * BK;
-    auto* full     = reinterpret_cast<std::uint64_t*>(shared_raw + S::kBarrierOffset);
+    constexpr int kBarOff = PairedRows ? fp8_block_a8_barrier_offset<S, Epilogue> : S::kBarrierOffset;
+    auto* full     = reinterpret_cast<std::uint64_t*>(shared_raw + kBarOff);
     auto* empty    = full + ST;
 
     if (threadIdx.x == 0) {
@@ -190,8 +203,15 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
             common::cta_mbarrier_arrive_expect_tx(full + s, (BT + BR) * BK);
             common::tma_load_2d(act_smem + s * BT * BK, &maps.activation,
                                 (kt_begin + s) * BK, token_begin, full + s);
-            common::tma_load_2d(wt_smem + s * BR * BK, &maps.weight,
-                                (kt_begin + s) * BK, row_begin, full + s);
+            if constexpr (PairedRows) {
+                common::tma_load_2d(wt_smem + s * BR * BK, &maps.weight,
+                                    (kt_begin + s) * BK, row_begin, full + s);
+                common::tma_load_2d(wt_smem + s * BR * BK + (BR / 2) * BK, &maps.weight,
+                                    (kt_begin + s) * BK, row_begin + (p.rows >> 1), full + s);
+            } else {
+                common::tma_load_2d(wt_smem + s * BR * BK, &maps.weight,
+                                    (kt_begin + s) * BK, row_begin, full + s);
+            }
         }
     }
 
@@ -206,10 +226,22 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
     const int b_row_off  = lane & 7;
     const int b_col_byte = ((lane >> 3) & 1) * 16;
 
-    const int max_w_row_blk  = (p.rows - 1) >> 7;
-    const int raw_w_row_blk  = (row_begin + warp_row * S::kWarpRows) >> 7;
-    const int w_row_blk      = Full ? raw_w_row_blk : (raw_w_row_blk < max_w_row_blk ? raw_w_row_blk : max_w_row_blk);
-    const float* w_scale_row = p.w_scales + static_cast<std::int64_t>(w_row_blk) * k_blocks;
+    const int max_w_row_blk = (p.rows - 1) >> 7;
+    const auto phys_scale_blk = [&](int local_r) -> int {
+        const int half_n = p.rows >> 1;
+        const int pr = PairedRows
+                           ? (local_r < (BR / 2) ? (row_begin + local_r)
+                                                 : (row_begin + (local_r - BR / 2) + half_n))
+                           : (row_begin + local_r);
+        const int blk = pr >> 7;
+        return Full ? blk : (blk < max_w_row_blk ? blk : max_w_row_blk);
+    };
+    const int w_row_blk0      = phys_scale_blk(warp_row * S::kWarpRows);
+    const int w_row_blk1      = (PairedRows && BR == 192)
+                                    ? phys_scale_blk(warp_row * S::kWarpRows + S::kWarpRows / 2)
+                                    : w_row_blk0;
+    const float* w_scale_row0 = p.w_scales + static_cast<std::int64_t>(w_row_blk0) * k_blocks;
+    const float* w_scale_row1 = p.w_scales + static_cast<std::int64_t>(w_row_blk1) * k_blocks;
     const int tok_base       = token_begin + warp_token * S::kWarpTokens + (lane >> 2);
 
     float global_acc[MT][MR][4];
@@ -232,19 +264,20 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
         const std::uint8_t* a_stage = act_smem + stage * BT * BK;
         const std::uint8_t* b_stage = wt_smem + stage * BR * BK;
 
-        const float w_scale      = common::load_ldg<float>(w_scale_row + kt_global);
+        const float w_scale0     = common::load_ldg<float>(w_scale_row0 + kt_global);
+        const float w_scale1     = (PairedRows && BR == 192)
+                                       ? common::load_ldg<float>(w_scale_row1 + kt_global)
+                                       : w_scale0;
         const float* x_scale_col = p.x_scales + static_cast<std::int64_t>(kt_global) * p.tokens;
-        float s0[MT], s1[MT];
+        float x_sc0[MT], x_sc1[MT];
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             const int t0 = tok_base + mt * 16;
             const int t1 = t0 + 8;
-            const float x0 =
+            x_sc0[mt] =
                 (Full || t0 < token_limit) ? common::load_ldg<float>(x_scale_col + t0) : 0.0F;
-            const float x1 =
+            x_sc1[mt] =
                 (Full || t1 < token_limit) ? common::load_ldg<float>(x_scale_col + t1) : 0.0F;
-            s0[mt] = x0 * w_scale;
-            s1[mt] = x1 * w_scale;
         }
 
         common::cta_mbarrier_wait(full + stage, phase);
@@ -262,6 +295,13 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
 
 #pragma unroll
         for (int rc = 0; rc < RC; ++rc) {
+            const float w_scale = (PairedRows && BR == 192 && rc == 1) ? w_scale1 : w_scale0;
+            float s0[MT], s1[MT];
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                s0[mt] = x_sc0[mt] * w_scale;
+                s1[mt] = x_sc1[mt] * w_scale;
+            }
             const int mr_base = rc * MR_C;
 #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
@@ -319,8 +359,15 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
                     common::cta_mbarrier_arrive_expect_tx(full + stage, (BT + BR) * BK);
                     common::tma_load_2d(act_smem + stage * BT * BK, &maps.activation,
                                         (kt_global + ST) * BK, token_begin, full + stage);
-                    common::tma_load_2d(wt_smem + stage * BR * BK, &maps.weight,
-                                        (kt_global + ST) * BK, row_begin, full + stage);
+                    if constexpr (PairedRows) {
+                        common::tma_load_2d(wt_smem + stage * BR * BK, &maps.weight,
+                                            (kt_global + ST) * BK, row_begin, full + stage);
+                        common::tma_load_2d(wt_smem + stage * BR * BK + (BR / 2) * BK, &maps.weight,
+                                            (kt_global + ST) * BK, row_begin + (p.rows >> 1), full + stage);
+                    } else {
+                        common::tma_load_2d(wt_smem + stage * BR * BK, &maps.weight,
+                                            (kt_global + ST) * BK, row_begin, full + stage);
+                    }
                 }
             }
             {
@@ -387,38 +434,43 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a8_
                 return;
             }
         }
-        const auto tile_output = linear_output_tile<BR>(output, row_begin);
-        const auto store_pair  = [&](int r0, int tok, float v0, float v1) {
-            const float o0 = epilogue.apply(r0, tok, v0);
-            const float o1 = epilogue.apply(r0 + 1, tok, v1);
-            if constexpr (std::is_same_v<Output, ContiguousBf16Output>) {
-                *reinterpret_cast<__nv_bfloat162*>(tile_output.at(r0, tok)) =
-                    __floats2bfloat162_rn(o0, o1);
-            } else {
-                tile_output.store(r0, tok, o0);
-                tile_output.store(r0 + 1, tok, o1);
-            }
-        };
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            const int t0 = tok_base + mt * 16;
-            const int t1 = t0 + 8;
-#pragma unroll
-            for (int mr = 0; mr < MR; ++mr) {
-                const int r0 = row_begin + warp_row * S::kWarpRows + mr * 8 + ((lane & 3) << 1);
-                if (!Full && r0 >= p.rows) { continue; }
-                if (Full || t0 < token_limit) {
-                    store_pair(r0, t0, global_acc[mt][mr][0], global_acc[mt][mr][1]);
+        if constexpr (PairedRows) {
+            epilogue.template finish_tile<S, Full>(output, shared_raw, global_acc, row_begin,
+                                                   token_begin, p.rows, token_limit);
+        } else {
+            const auto tile_output = linear_output_tile<BR>(output, row_begin);
+            const auto store_pair  = [&](int r0, int tok, float v0, float v1) {
+                const float o0 = epilogue.apply(r0, tok, v0);
+                const float o1 = epilogue.apply(r0 + 1, tok, v1);
+                if constexpr (std::is_same_v<Output, ContiguousBf16Output>) {
+                    *reinterpret_cast<__nv_bfloat162*>(tile_output.at(r0, tok)) =
+                        __floats2bfloat162_rn(o0, o1);
+                } else {
+                    tile_output.store(r0, tok, o0);
+                    tile_output.store(r0 + 1, tok, o1);
                 }
-                if (Full || t1 < token_limit) {
-                    store_pair(r0, t1, global_acc[mt][mr][2], global_acc[mt][mr][3]);
+            };
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const int t0 = tok_base + mt * 16;
+                const int t1 = t0 + 8;
+#pragma unroll
+                for (int mr = 0; mr < MR; ++mr) {
+                    const int r0 = row_begin + warp_row * S::kWarpRows + mr * 8 + ((lane & 3) << 1);
+                    if (!Full && r0 >= p.rows) { continue; }
+                    if (Full || t0 < token_limit) {
+                        store_pair(r0, t0, global_acc[mt][mr][0], global_acc[mt][mr][1]);
+                    }
+                    if (Full || t1 < token_limit) {
+                        store_pair(r0, t1, global_acc[mt][mr][2], global_acc[mt][mr][3]);
+                    }
                 }
             }
         }
     }
 }
 
-template <class Schedule, class Output, class Epilogue>
+template <class Schedule, bool PairedRows = false, class Output, class Epilogue>
 void launch_fp8_block_a8_tma(const Fp8BlockA8Operands& p, Output output, Epilogue epilogue,
                              float* split_partials, const RuntimeTileSchedule& sched,
                              cudaStream_t stream) {
@@ -430,9 +482,16 @@ void launch_fp8_block_a8_tma(const Fp8BlockA8Operands& p, Output output, Epilogu
         throw std::invalid_argument("FP8_BLOCK A8 TMA: requires rows % 64 == 0 and K % 128 == 0");
     }
 
+    if constexpr (PairedRows) {
+        if ((p.rows % Schedule::kBlockRows) != 0) {
+            throw std::invalid_argument("FP8_BLOCK A8 TMA paired: requires rows % BlockRows == 0");
+        }
+    }
     const fp8_row::Fp8TmaDescriptors maps{
         fp8_row::fp8_tma_map(p.x_codes, p.tokens, p.k, Schedule::kBlockTokens, Schedule::kBlockK),
-        fp8_row::fp8_tma_map(p.w_codes, p.rows, p.k, Schedule::kBlockRows, Schedule::kBlockK),
+        fp8_row::fp8_tma_map(p.w_codes, p.rows, p.k,
+                             PairedRows ? (Schedule::kBlockRows / 2) : Schedule::kBlockRows,
+                             Schedule::kBlockK),
     };
 
     const bool full_tile =
@@ -460,6 +519,7 @@ void launch_fp8_block_a8_tma(const Fp8BlockA8Operands& p, Output output, Epilogu
     const int raster_order = static_cast<int>(eff_sched.raster_order);
     const int group_size   = std::max<int>(1, static_cast<int>(eff_sched.group_size));
 
+    if constexpr (!PairedRows) {
     if (eff_sched.split_k_mode == common::SplitKMode::Uniform && eff_sched.uniform_splits > 1) {
         const int eff_splits = std::min<int>(eff_sched.uniform_splits, k_blocks);
         const dim3 grid(static_cast<unsigned>(base_tiles), static_cast<unsigned>(eff_splits));
@@ -498,9 +558,23 @@ void launch_fp8_block_a8_tma(const Fp8BlockA8Operands& p, Output output, Epilogu
     } else {
         const unsigned grid = static_cast<unsigned>(base_tiles);
         const auto go = [&]<bool Full>(std::bool_constant<Full>) {
-            constexpr auto kernel = fp8_block_a8_tma_kernel<Schedule, Full, 0, Output, Epilogue>;
+            constexpr auto kernel = fp8_block_a8_tma_kernel<Schedule, Full, 0, Output, Epilogue, false>;
             constexpr int bytes   = Schedule::kSharedBytes;
             (void)common::prepare_shared<bytes, kernel>();
+            kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
+                maps, p, output, epilogue, nullptr, raster_order, group_size, 0, 0, 0);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if (full_tile) go(std::true_type{});
+        else go(std::false_type{});
+    }
+    } else {
+        const unsigned grid = static_cast<unsigned>(base_tiles);
+        const auto go = [&]<bool Full>(std::bool_constant<Full>) {
+            constexpr auto kernel = fp8_block_a8_tma_kernel<Schedule, Full, 0, Output, Epilogue, true>;
+            constexpr int bytes   = fp8_block_a8_shared_bytes<Schedule, Epilogue>;
+            static_assert(bytes <= 99 * 1024);
+            (void)common::prepare_shared<bytes, kernel, true>();
             kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
                 maps, p, output, epilogue, nullptr, raster_order, group_size, 0, 0, 0);
             CUDA_CHECK(cudaGetLastError());

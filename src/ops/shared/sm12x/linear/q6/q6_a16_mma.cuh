@@ -20,7 +20,7 @@ __device__ __forceinline__ int q6_mma_swizzle_k64(int row, int col) {
 }
 
 // clang-format off
-template <class Schedule, bool Full, class Output, class Epilogue>
+template <class Schedule, bool Full, class Output, class Epilogue, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm)
 void q6_a16_mma_kernel(
     const __nv_bfloat16* __restrict__ x,
@@ -47,13 +47,26 @@ void q6_a16_mma_kernel(
     constexpr int GPB    = Schedule::kGroupsPerK;
     constexpr int SB     = Schedule::kScaleBytes;
 
-    __shared__ __align__(16) __nv_bfloat16 As[BM * BK];
-    __shared__ __align__(16) __nv_bfloat16 Bs[BS][BN * BK];
-    __shared__ __align__(16)
-        std::uint8_t Cr[S][BM * GPB * common::Q6RowSplitStorage::kCodeBytesPerGroup];
-    __shared__ __align__(16)
-        std::uint8_t Hr[S][BM * GPB * common::Q6RowSplitStorage::kHighBytesPerGroup];
-    __shared__ __align__(16) std::uint8_t Sr[S][BM * GPB * SB];
+    constexpr int kEpBytes = []() constexpr {
+        if constexpr (Paired) return Epilogue::template kSharedBytes<Schedule>;
+        else return 1;
+    }();
+    union SharedUnion {
+        struct {
+            alignas(16) __nv_bfloat16 As[BM * BK];
+            alignas(16) __nv_bfloat16 Bs[BS][BN * BK];
+            alignas(16) std::uint8_t Cr[S][BM * GPB * common::Q6RowSplitStorage::kCodeBytesPerGroup];
+            alignas(16) std::uint8_t Hr[S][BM * GPB * common::Q6RowSplitStorage::kHighBytesPerGroup];
+            alignas(16) std::uint8_t Sr[S][BM * GPB * SB];
+        } st;
+        alignas(16) unsigned char ep_scratch[kEpBytes];
+    };
+    __shared__ SharedUnion smem;
+    auto& As = smem.st.As;
+    auto& Bs = smem.st.Bs;
+    auto& Cr = smem.st.Cr;
+    auto& Hr = smem.st.Hr;
+    auto& Sr = smem.st.Sr;
 
     const int groups_per_row = padded_k / common::Q6RowSplitStorage::kGroupK;
     const int tid            = static_cast<int>(threadIdx.x);
@@ -67,8 +80,19 @@ void q6_a16_mma_kernel(
     std::int32_t tile_m = 0;
     std::int32_t tile_n = 0;
     decode_raster_coords(sched, static_cast<std::int32_t>(blockIdx.x), tile_m, tile_n);
-    const int row0 = tile_m * BM;
-    const int col0 = tile_n * BN;
+    const int half_rows = rows >> 1;
+    const int row0      = tile_m * (Paired ? (BM / 2) : BM);
+    const int col0      = tile_n * BN;
+    const auto map_row  = [&](int local_row) -> int {
+        if constexpr (Paired) {
+            const int lr  = (local_row < BM / 2) ? local_row : (local_row - BM / 2);
+            const int out = row0 + lr;
+            if (!kFull && out >= half_rows) return rows;
+            return (local_row < BM / 2) ? out : (half_rows + out);
+        } else {
+            return row0 + local_row;
+        }
+    };
 
     float accum[MT][NT][4];
 #pragma unroll
@@ -122,7 +146,7 @@ void q6_a16_mma_kernel(
             const int half      = item & 1;
             const int local_row = row_group / GPB;
             const int group     = row_group - local_row * GPB;
-            const int row       = row0 + local_row;
+            const int row       = map_row(local_row);
             auto* dst =
                 &Cr[stage][row_group * common::Q6RowSplitStorage::kCodeBytesPerGroup + half * 16];
             if constexpr (kFull) {
@@ -148,7 +172,7 @@ void q6_a16_mma_kernel(
         for (int row_group = tid; row_group < BM * GPB; row_group += Schedule::kThreads) {
             const int local_row = row_group / GPB;
             const int group     = row_group - local_row * GPB;
-            const int row       = row0 + local_row;
+            const int row       = map_row(local_row);
             auto* dst = &Hr[stage][row_group * common::Q6RowSplitStorage::kHighBytesPerGroup];
             if constexpr (kFull) {
                 const std::int64_t group_index =
@@ -171,7 +195,7 @@ void q6_a16_mma_kernel(
         for (int row_group = tid; row_group < BM * GPB; row_group += Schedule::kThreads) {
             const int local_row   = row_group / GPB;
             const int group       = row_group - local_row * GPB;
-            const int row         = row0 + local_row;
+            const int row         = map_row(local_row);
             const int scale_group = group0 + group;
             auto* dst             = &Sr[stage][row_group * SB];
             if constexpr (kFull) {
@@ -366,16 +390,24 @@ void q6_a16_mma_kernel(
         }
     }
 
+    if constexpr (Paired) {
+        common::cp_wait<0>();
+        __syncthreads();
+        epilogue.template finish_tile<Schedule, Full>(output, smem.ep_scratch, accum, row0,
+                                                      token_begin + col0, rows, token_begin + cols);
+    } else {
 #pragma unroll
-    for (int mi = 0; mi < MT; ++mi) {
-        const int out_row0 = row0 + warp_row * WM + mi * 16 + mma_row;
+        for (int mi = 0; mi < MT; ++mi) {
+            const int out_row0 = row0 + warp_row * WM + mi * 16 + mma_row;
 #pragma unroll
-        for (int ni = 0; ni < NT; ++ni) {
-            const int token0 = col0 + warp_col * WN + ni * 8 + 2 * mma_col;
-            dispatch_store_mma_fragment<false, kFull, false>(
-                output, epilogue, out_row0, token_begin + token0,
-                make_float4(accum[mi][ni][0], accum[mi][ni][1], accum[mi][ni][2], accum[mi][ni][3]),
-                rows, token_begin + cols, 0);
+            for (int ni = 0; ni < NT; ++ni) {
+                const int token0 = col0 + warp_col * WN + ni * 8 + 2 * mma_col;
+                dispatch_store_mma_fragment<false, kFull, false>(
+                    output, epilogue, out_row0, token_begin + token0,
+                    make_float4(accum[mi][ni][0], accum[mi][ni][1], accum[mi][ni][2],
+                                accum[mi][ni][3]),
+                    rows, token_begin + cols, 0);
+            }
         }
     }
 }

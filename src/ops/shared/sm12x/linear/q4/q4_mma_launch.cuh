@@ -10,7 +10,7 @@
 
 namespace ninfer::ops::sm12x::q4 {
 
-template <class Schedule, class Output, class Epilogue = IdentityEpilogue>
+template <class Schedule, bool Paired = false, class Output, class Epilogue = IdentityEpilogue>
 void launch_q4_a16_mma(const Q4LinearOperands& operands, Output output, Epilogue epilogue,
                        cudaStream_t stream) {
     validate_q4_operands(operands);
@@ -20,7 +20,8 @@ void launch_q4_a16_mma(const Q4LinearOperands& operands, Output output, Epilogue
     common::for_each_token_slice(
         operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
             const dim3 grid(
-                static_cast<unsigned>(common::div_up(operands.rows, Schedule::kBlockRows)),
+                static_cast<unsigned>(Paired ? common::div_up(operands.rows / 2, Schedule::kBlockRows / 2)
+                                             : common::div_up(operands.rows, Schedule::kBlockRows)),
                 static_cast<unsigned>(common::div_up(count, Schedule::kBlockTokens)));
             const auto* x          = operands.x + static_cast<std::int64_t>(offset) * operands.k;
             const bool full_rows_k = operands.rows % Schedule::kBlockRows == 0 &&
@@ -28,7 +29,7 @@ void launch_q4_a16_mma(const Q4LinearOperands& operands, Output output, Epilogue
                                      operands.k % Schedule::kBlockK == 0;
             const bool full_tokens = count % Schedule::kBlockTokens == 0;
             const auto launch      = [&]<bool FullRowsK, bool FullTokens>() {
-                q4_a16_mma_kernel<Schedule, FullRowsK, Output, Epilogue, FullTokens>
+                q4_a16_mma_kernel<Schedule, FullRowsK, Output, Epilogue, FullTokens, Paired>
                     <<<grid, Schedule::kThreads, 0, stream>>>(
                         x, operands.codes, operands.scales, output, epilogue, operands.rows,
                         operands.k, count, operands.padded_k, offset);

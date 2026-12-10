@@ -19,13 +19,40 @@ __device__ __forceinline__ int bf16_cpasync_xor64_col(int row, int col) {
     return (col & ~63) + ((((col & 63) >> 3) ^ (row & 7)) << 3) + (col & 7);
 }
 
+template <GemmKernelSpec Spec, int ProdThreads = 0>
+struct Bf16SpecSchedule {
+    static constexpr int kBlockRows       = Spec.tile.m;
+    static constexpr int kBlockTokens     = Spec.tile.n;
+    static constexpr int kWarpRows        = Spec.warp.m;
+    static constexpr int kWarpTokens      = Spec.warp.n;
+    static constexpr int kMmaRows         = Spec.mma_m();
+    static constexpr int kMmaTokens       = Spec.mma_n();
+    static constexpr int kThreads         = Spec.threads();
+    static constexpr int kProducerThreads = ProdThreads;
+    static constexpr int kConsumerThreads = Spec.threads() - ProdThreads;
+    static constexpr int kMinBlocksPerSm  = Spec.pipe.min_blocks;
+    static constexpr bool kConsumerSubset = false;
+};
+
 template <GemmKernelSpec Spec>
 constexpr int bf16_cpasync_smem_bytes() {
     constexpr int kStageBytes = Spec.pipe.stages * (Spec.tile.m + Spec.tile.n) * Spec.tile.k * 2;
     return kStageBytes;
 }
 
-template <GemmKernelSpec Spec, bool FullM, bool FullN, bool FullK, class Output, class Epilogue>
+template <GemmKernelSpec Spec, class Epilogue, bool Paired>
+constexpr int bf16_cpasync_smem_bytes_paired() {
+    constexpr int sb = bf16_cpasync_smem_bytes<Spec>();
+    if constexpr (Paired) {
+        constexpr int eb = Epilogue::template kSharedBytes<Bf16SpecSchedule<Spec, 0>>;
+        return sb > eb ? sb : eb;
+    } else {
+        return sb;
+    }
+}
+
+template <GemmKernelSpec Spec, bool FullM, bool FullN, bool FullK, class Output, class Epilogue,
+          bool Paired = false>
 __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpasync_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, Output output,
     Epilogue epilogue, float* __restrict__ split_partials, RuntimeTileSchedule sched,
@@ -47,7 +74,8 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpa
     if (!tw.valid) { return; }
 
     const int k         = Spec.static_k > 0 ? Spec.static_k : runtime_k;
-    const int row0      = tw.tile_m * BM;
+    const int half_rows = rows >> 1;
+    const int row0      = tw.tile_m * (Paired ? (BM / 2) : BM);
     const int tok0      = tw.tile_n * BN;
     const int k_begin   = tw.k_tile_begin;
     const int k_count   = tw.k_tile_end - tw.k_tile_begin;
@@ -74,16 +102,18 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpa
         auto* bs     = b_base + stage * BN * BK;
         constexpr int kWVecs = BM * (BK / 8);
         for (int item = tid; item < kWVecs; item += kThreads) {
-            const int lr = item / (BK / 8);
-            const int k8 = (item - lr * (BK / 8)) * 8;
-            const int gr = row0 + lr;
-            const int kk = k0 + k8;
-            auto* dst    = as + lr * BK + bf16_cpasync_xor64_col(lr, k8);
+            const int lr     = item / (BK / 8);
+            const int k8     = (item - lr * (BK / 8)) * 8;
+            const int lr_out = Paired ? ((lr < BM / 2) ? lr : (lr - BM / 2)) : lr;
+            const int out_r  = row0 + lr_out;
+            const int gr     = Paired ? ((lr < BM / 2) ? out_r : (half_rows + out_r)) : out_r;
+            const int kk     = k0 + k8;
+            auto* dst        = as + lr * BK + bf16_cpasync_xor64_col(lr, k8);
             if constexpr (FullM && FullK) {
                 common::cp_async<16, Spec.weight_cache>(
                     dst, w + static_cast<std::int64_t>(gr) * k + kk);
             } else {
-                const bool ok_r = FullM || gr < rows;
+                const bool ok_r = FullM || (out_r < (Paired ? half_rows : rows));
                 const int valid = ok_r && (FullK || kk < k) ? (FullK ? 16 : min(8, k - kk) * 2) : 0;
                 if (valid == 16 && (reinterpret_cast<std::uintptr_t>(w + static_cast<std::int64_t>(gr) * k + kk) & 15U) == 0U) {
                     common::cp_async<16, Spec.weight_cache>(
@@ -190,63 +220,105 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpa
 
     const int gid = lane >> 2;
     const int lid = lane & 3;
-    if (tw.is_split_partial) {
-        if (sched.split_k_mode == common::SplitKMode::Uniform) {
-            UniformSplitKPartialOutput po{split_partials, rows, tokens, tw.partial_slot};
+    if constexpr (Paired) {
+        if (tw.is_split_partial) {
+            if (sched.split_k_mode == common::SplitKMode::Uniform) {
+                UniformSplitKPartialOutput po{split_partials, rows, tokens, tw.partial_slot};
 #pragma unroll
-            for (int mi = 0; mi < kMmaM; ++mi) {
-                const int gr = row0 + wm * WM + mi * 16 + gid;
+                for (int mi = 0; mi < kMmaM; ++mi) {
+                    const int lr = wm * WM + mi * 16 + gid;
+                    const int gr = (lr < BM / 2) ? (row0 + lr) : (half_rows + row0 + (lr - BM / 2));
 #pragma unroll
-                for (int ni = 0; ni < kMmaN; ++ni) {
-                    const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
-                    store_mma_fragment_scalar<FullM, FullN>(
-                        po, IdentityEpilogue{}, gr, gt,
-                        make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]),
-                        rows, tokens);
+                    for (int ni = 0; ni < kMmaN; ++ni) {
+                        const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
+                        store_mma_fragment_scalar<FullM, FullN>(
+                            po, IdentityEpilogue{}, gr, gt,
+                            make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2],
+                                        acc[mi][ni][3]),
+                            rows, tokens);
+                    }
                 }
-            }
-        } else {
-            TailWavePartialOutput po{split_partials, tw.partial_slot, BM, BN, row0, tok0};
-#pragma unroll
-            for (int mi = 0; mi < kMmaM; ++mi) {
-                const int gr = row0 + wm * WM + mi * 16 + gid;
-#pragma unroll
-                for (int ni = 0; ni < kMmaN; ++ni) {
-                    const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
-                    store_mma_fragment_scalar<FullM, FullN>(
-                        po, IdentityEpilogue{}, gr, gt,
-                        make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]),
-                        rows, tokens);
-                }
-            }
-        }
-        return;
-    }
-
-    // Direct writeback via warp-shuffle vector stores (Contiguous FullM) or scalar fallback.
-#pragma unroll
-    for (int mi = 0; mi < kMmaM; ++mi) {
-        const int gr = row0 + wm * WM + mi * 16 + gid;
-#pragma unroll
-        for (int ni = 0; ni < kMmaN; ++ni) {
-            const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
-            const float4 v =
-                make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]);
-            if constexpr (std::is_same_v<Output, ContiguousBf16Output> && FullM) {
-                store_mma_fragment_warp_bf16<false, false>(output, epilogue, gr, gt, v, rows, tokens);
             } else {
-                store_mma_fragment_scalar<FullM, FullN>(output, epilogue, gr, gt, v, rows, tokens);
+                TailWavePartialOutput po{split_partials, tw.partial_slot, BM, BN, row0, tok0};
+#pragma unroll
+                for (int mi = 0; mi < kMmaM; ++mi) {
+                    const int gr = row0 + wm * WM + mi * 16 + gid;
+#pragma unroll
+                    for (int ni = 0; ni < kMmaN; ++ni) {
+                        const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
+                        store_mma_fragment_scalar<FullM, FullN>(
+                            po, IdentityEpilogue{}, gr, gt,
+                            make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2],
+                                        acc[mi][ni][3]),
+                            rows, tokens);
+                    }
+                }
+            }
+            return;
+        }
+        common::cp_wait<0>();
+        __syncthreads();
+        epilogue.template finish_tile<Bf16SpecSchedule<Spec, 0>, FullM && FullN>(
+            output, smem_raw, acc, row0, tok0, rows, tokens);
+    } else {
+        if (tw.is_split_partial) {
+            if (sched.split_k_mode == common::SplitKMode::Uniform) {
+                UniformSplitKPartialOutput po{split_partials, rows, tokens, tw.partial_slot};
+#pragma unroll
+                for (int mi = 0; mi < kMmaM; ++mi) {
+                    const int gr = row0 + wm * WM + mi * 16 + gid;
+#pragma unroll
+                    for (int ni = 0; ni < kMmaN; ++ni) {
+                        const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
+                        store_mma_fragment_scalar<FullM, FullN>(
+                            po, IdentityEpilogue{}, gr, gt,
+                            make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]),
+                            rows, tokens);
+                    }
+                }
+            } else {
+                TailWavePartialOutput po{split_partials, tw.partial_slot, BM, BN, row0, tok0};
+#pragma unroll
+                for (int mi = 0; mi < kMmaM; ++mi) {
+                    const int gr = row0 + wm * WM + mi * 16 + gid;
+#pragma unroll
+                    for (int ni = 0; ni < kMmaN; ++ni) {
+                        const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
+                        store_mma_fragment_scalar<FullM, FullN>(
+                            po, IdentityEpilogue{}, gr, gt,
+                            make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]),
+                            rows, tokens);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Direct writeback via warp-shuffle vector stores (Contiguous FullM) or scalar fallback.
+#pragma unroll
+        for (int mi = 0; mi < kMmaM; ++mi) {
+            const int gr = row0 + wm * WM + mi * 16 + gid;
+#pragma unroll
+            for (int ni = 0; ni < kMmaN; ++ni) {
+                const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
+                const float4 v =
+                    make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]);
+                if constexpr (std::is_same_v<Output, ContiguousBf16Output> && FullM) {
+                    store_mma_fragment_warp_bf16<false, false>(output, epilogue, gr, gt, v, rows, tokens);
+                } else {
+                    store_mma_fragment_scalar<FullM, FullN>(output, epilogue, gr, gt, v, rows, tokens);
+                }
             }
         }
     }
 }
 
-template <GemmKernelSpec Spec, class Output, class Epilogue>
+template <GemmKernelSpec Spec, bool Paired = false, class Output, class Epilogue>
 inline void launch_bf16_cpasync_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, Output output,
                                     Epilogue epilogue, float* split_partials,
                                     const RuntimeTileSchedule& sched, std::int32_t m,
                                     std::int32_t k, std::int32_t n, cudaStream_t stream) {
-    constexpr int kSmem = bf16_cpasync_smem_bytes<Spec>();
+    constexpr int kSmem = bf16_cpasync_smem_bytes_paired<Spec, Epilogue, Paired>();
     const bool full_m   = (m % Spec.tile.m) == 0;
     const bool full_n   = (n % Spec.tile.n) == 0;
     const bool full_k   = (k % Spec.tile.k) == 0;
@@ -254,7 +326,8 @@ inline void launch_bf16_cpasync_mma(const __nv_bfloat16* x, const __nv_bfloat16*
     const dim3 block(static_cast<unsigned>(Spec.threads()), 1, 1);
 
     auto run = [&]<bool FM, bool FN, bool FK>() {
-        constexpr auto kernel = bf16_cpasync_mma_kernel<Spec, FM, FN, FK, Output, Epilogue>;
+        constexpr auto kernel =
+            bf16_cpasync_mma_kernel<Spec, FM, FN, FK, Output, Epilogue, Paired>;
         common::prepare_shared<kSmem, kernel>();
         kernel<<<grid, block, kSmem, stream>>>(x, w, output, epilogue, split_partials, sched, m, k, n);
         CUDA_CHECK(cudaGetLastError());
@@ -268,9 +341,14 @@ inline void launch_bf16_cpasync_mma(const __nv_bfloat16* x, const __nv_bfloat16*
     }
 
     if (sched.split_k_mode != common::SplitKMode::None) {
-        launch_split_k_reduce(sched, split_partials, m, n, Spec.tile.m, Spec.tile.n, output,
-                              epilogue, stream);
-        CUDA_CHECK(cudaGetLastError());
+        if constexpr (Paired) {
+            launch_split_k_swiglu_reduce(sched, split_partials, m / 2, n, Spec.tile.m, Spec.tile.n,
+                                         output.data, epilogue.product, stream);
+        } else {
+            launch_split_k_reduce(sched, split_partials, m, n, Spec.tile.m, Spec.tile.n, output,
+                                  epilogue, stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 }
 

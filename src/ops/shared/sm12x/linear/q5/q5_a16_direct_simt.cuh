@@ -14,17 +14,19 @@ namespace ninfer::ops::sm12x::q5 {
 // Direct global loads retain the split-2/split-4 SIMT dataflow. Each warp owns
 // contiguous 256-value phases; the CTA reduces K before invoking the epilogue.
 template <class Schedule, bool FullK, bool FullTokens, class Output, class Epilogue,
-          bool TriggerPdl = false, bool JoinPdl = false>
+          bool TriggerPdl = false, bool JoinPdl = false, bool Paired = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_direct_simt_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales, Output output,
     Epilogue epilogue, int rows, int k, int tokens, int padded_k, int token_begin) {
-    constexpr int R  = Schedule::kBlockRows;
-    constexpr int W  = Schedule::kWarpsPerRow;
-    constexpr int T  = Schedule::kBlockTokens;
-    constexpr int P  = Schedule::kPhasesPerWarp;
-    constexpr int BK = Schedule::kBlockK;
+    static_assert(!Paired || (Schedule::kBlockRows >= 2 && (Schedule::kBlockRows % 2) == 0));
+    constexpr int R      = Schedule::kBlockRows;
+    constexpr int kHalfR = Paired ? (R / 2) : R;
+    constexpr int W      = Schedule::kWarpsPerRow;
+    constexpr int T      = Schedule::kBlockTokens;
+    constexpr int P      = Schedule::kPhasesPerWarp;
+    constexpr int BK     = Schedule::kBlockK;
     if constexpr (TriggerPdl) {
         if (threadIdx.x == 0) pdl::trigger_dependents();
     }
@@ -33,16 +35,21 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_dir
     const int lane          = int(threadIdx.x) & 31;
     const int local_row     = warp / W;
     const int part          = warp % W;
-    const int row           = int(blockIdx.x) * R + local_row;
+    const int half_n        = rows >> 1;
+    const int out_row       = int(blockIdx.x) * kHalfR +
+                              (Paired ? (local_row < kHalfR ? local_row : local_row - kHalfR)
+                                      : local_row);
+    const int row           = Paired ? (local_row < kHalfR ? out_row : half_n + out_row) : out_row;
+    const bool row_ok       = Paired ? (out_row < half_n) : (row < rows);
     const int token0        = Schedule::kExactTokens ? 0 : int(blockIdx.y) * T;
     const int global_token0 = Schedule::kExactTokens ? 0 : token_begin + token0;
-    if constexpr (R == 1) {
-        if (row >= rows) return;
+    if constexpr (!Paired && R == 1) {
+        if (!row_ok) return;
     }
     const int active_tokens = FullTokens ? T : min(T, tokens - token0);
     const int logical_k     = Schedule::kStaticK ? Schedule::kStaticK : k;
     const int iterations    = (logical_k + BK - 1) / BK;
-    const auto group0       = std::int64_t(R == 1 || row < rows ? row : 0) * (padded_k / 64);
+    const auto group0       = std::int64_t((!Paired && R == 1) || row_ok ? row : 0) * (padded_k / 64);
     float acc[T]            = {};
     constexpr int kUnroll   = Schedule::kStaticK ? (Schedule::kStaticK + BK - 1) / BK : 1;
 #pragma unroll kUnroll
@@ -90,23 +97,38 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_dir
         if (lane == 0) partial[local_row][part][token] = sum;
     }
     __syncthreads();
-    constexpr bool kRowConsumer = requires {
-        epilogue.apply_row(output, row, global_token0, partial[local_row][0], active_tokens);
-    };
-    if (part == 0 && lane < active_tokens) {
-        float sum = partial[local_row][0][lane];
+    if constexpr (Paired) {
+        if (part == 0 && local_row < kHalfR && lane < active_tokens && row_ok) {
+            float gate_sum = partial[local_row][0][lane];
+            float up_sum   = partial[local_row + kHalfR][0][lane];
 #pragma unroll
-        for (int split = 1; split < W; ++split) sum += partial[local_row][split][lane];
-        if constexpr (kRowConsumer)
-            partial[local_row][0][lane] = sum;
-        else if (row < rows)
-            output.store(row, global_token0 + lane, epilogue.apply(row, global_token0 + lane, sum));
-    }
-    if constexpr (kRowConsumer) {
-        __syncthreads();
-        if (part == 0 && lane == 0 && row < rows)
-            linear_finish_row(output, epilogue, row, global_token0, partial[local_row][0],
-                              active_tokens);
+            for (int split = 1; split < W; ++split) {
+                gate_sum += partial[local_row][split][lane];
+                up_sum   += partial[local_row + kHalfR][split][lane];
+            }
+            output.store(out_row, global_token0 + lane,
+                         epilogue.apply_pair(out_row, global_token0 + lane, gate_sum, up_sum));
+        }
+    } else {
+        constexpr bool kRowConsumer = requires {
+            epilogue.apply_row(output, row, global_token0, partial[local_row][0], active_tokens);
+        };
+        if (part == 0 && lane < active_tokens) {
+            float sum = partial[local_row][0][lane];
+#pragma unroll
+            for (int split = 1; split < W; ++split) sum += partial[local_row][split][lane];
+            if constexpr (kRowConsumer)
+                partial[local_row][0][lane] = sum;
+            else if (row < rows)
+                output.store(row, global_token0 + lane,
+                             epilogue.apply(row, global_token0 + lane, sum));
+        }
+        if constexpr (kRowConsumer) {
+            __syncthreads();
+            if (part == 0 && lane == 0 && row < rows)
+                linear_finish_row(output, epilogue, row, global_token0, partial[local_row][0],
+                                  active_tokens);
+        }
     }
     if constexpr (JoinPdl) pdl::wait_for_dependencies();
 }

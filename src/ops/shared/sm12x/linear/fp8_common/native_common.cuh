@@ -16,7 +16,17 @@ native_fp8_finish(Output output, Epilogue epilogue, unsigned char* scratch,
                       epilogue.template finish_tile<S, Full>(output, scratch, acc, row_begin,
                                                              token_begin, rows, tokens);
                   }) {
-        __syncthreads();
+        constexpr bool kSubset = []() constexpr {
+            if constexpr (requires { S::kConsumerSubset; }) {
+                return S::kConsumerSubset;
+            }
+            return false;
+        }();
+        if constexpr (kSubset) {
+            asm volatile("bar.sync 1, %0;" ::"r"(S::kThreads) : "memory");
+        } else {
+            __syncthreads();
+        }
         epilogue.template finish_tile<S, Full>(output, scratch, acc, row_begin, token_begin, rows,
                                                tokens);
     } else {

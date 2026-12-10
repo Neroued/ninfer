@@ -1388,3 +1388,255 @@ TEST_CASE("ActivationPacket requires_bf16=false executes cleanly with empty bf16
     CHECK_THROWS_AS(linear(pkt, wb_bf16.weight, out_t, ActivationPolicy::A16Only, ws, exec),
                     std::invalid_argument);
 }
+
+TEST_CASE("Fused linear_swiglu covers all 10 QTypes, odd fallback, Split-K, and workspace bounds") {
+    auto& dev = gpu();
+    auto exec = dev.compute_view();
+
+    struct SwiGluSpec {
+        QType qtype;
+        ActivationPolicy policy;
+        std::int32_t half_n;
+        std::int32_t k;
+        double max_rel_l2;
+        bool check_odd;
+    };
+    const SwiGluSpec specs[] = {
+        {QType::BF16, ActivationPolicy::A16Only, 256, 512, 0.015, true},
+        {QType::Q4_G64_FP16, ActivationPolicy::A16Only, 256, 512, 0.025, true},
+        {QType::Q5_G64_FP16, ActivationPolicy::A16Only, 256, 512, 0.020, true},
+        {QType::Q6_G64_FP16, ActivationPolicy::A16Only, 256, 512, 0.020, true},
+        {QType::Q8_G32_FP16, ActivationPolicy::A16Only, 256, 512, 0.015, true},
+        {QType::FP8_E4M3FN_ROW_BF16, ActivationPolicy::AllowA8, 256, 512, 0.065, false},
+        {QType::MXFP8, ActivationPolicy::AllowA8, 256, 512, 0.055, false},
+        {QType::FP8_E4M3FN_BLOCK128X128_FP32, ActivationPolicy::AllowA8, 256, 512, 0.055, false},
+        {QType::NVFP4, ActivationPolicy::AllowA4, 512, 512, 0.18, false},
+        {QType::NVFP4_MUL, ActivationPolicy::AllowA4, 512, 512, 0.18, false},
+    };
+    const std::int32_t sample_rows[] = {0, 1, 15, 63, 127, 255};
+
+    for (const auto& sp : specs) {
+        const std::int32_t n = sp.half_n * 2;
+        auto wb = make_test_weight(dev, sp.qtype, n, sp.k,
+                                   0x5100ULL ^ static_cast<std::uint64_t>(sp.qtype), 0.12F);
+        auto h_b = make_host_bf16(static_cast<std::size_t>(n), 0x5200ULL, 0.25F);
+        DeviceBuffer d_b(dev.device_id(), h_b.size() * 2);
+        CUDA_CHECK(cudaMemcpy(d_b.data(), h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice));
+        Tensor b_t(d_b.span(), DType::BF16, {n});
+
+        const std::size_t ws_cap = linear_swiglu_workspace_capacity_bytes(
+            sp.qtype, wb.weight.layout, n, sp.k, sp.policy, 1, 300, true);
+        CanaryDeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
+
+        for (const std::int32_t t : {1, 33, 137, 300}) {
+            const bool general = (t == 33 || t == 137);
+            const float clamp  = general ? 3.5F : 0.0F;
+            auto h_x = make_host_bf16(static_cast<std::size_t>(sp.k) * t, 0x5300ULL ^ t, 0.35F);
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
+            CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+            Tensor x_t(d_x.span(), DType::BF16, {sp.k, t});
+            CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(sp.half_n) * t * 2);
+            Tensor out_t(d_out.span(), DType::BF16, {sp.half_n, t});
+
+            CUDA_CHECK(cudaMemsetAsync(d_ws.span().data, 0xCD, d_ws.span().bytes, exec.stream()));
+            WorkspaceArena ws(d_ws.span());
+            linear_swiglu(x_t, wb.weight, out_t, sp.policy, ws, exec, general ? &b_t : nullptr,
+                          clamp);
+            dev.synchronize();
+            CHECK(d_out.verify_guards());
+            CHECK(d_ws.verify_guards());
+
+            std::vector<std::uint16_t> got_full(static_cast<std::size_t>(sp.half_n) * t);
+            CUDA_CHECK(cudaMemcpy(got_full.data(), out_t.data, got_full.size() * 2,
+                                  cudaMemcpyDeviceToHost));
+            std::vector<std::uint16_t> got_sub(std::size(sample_rows) * static_cast<std::size_t>(t));
+            for (std::int32_t ti = 0; ti < t; ++ti) {
+                for (std::size_t ri = 0; ri < std::size(sample_rows); ++ri) {
+                    got_sub[static_cast<std::size_t>(ti) * std::size(sample_rows) + ri] =
+                        got_full[static_cast<std::size_t>(ti) * sp.half_n + sample_rows[ri]];
+                }
+            }
+            std::vector<double> ref;
+            reference_linear_swiglu_f64(wb.host_view, h_x.data(), t,
+                                        general ? h_b.data() : nullptr, clamp, sample_rows, ref);
+            CHECK(compare_bf16_vs_f64(got_sub, ref).rel_l2 < sp.max_rel_l2);
+        }
+
+        if (sp.check_odd) {
+            constexpr std::int32_t oh = 13, on = 26, ok = 256, ot = 17;
+            auto wbo = make_test_weight(dev, sp.qtype, on, ok, 0x5400ULL, 0.12F);
+            auto hxo = make_host_bf16(static_cast<std::size_t>(ok) * ot, 0x5401ULL, 0.35F);
+            DeviceBuffer dxo(dev.device_id(), hxo.size() * 2);
+            CUDA_CHECK(cudaMemcpy(dxo.data(), hxo.data(), hxo.size() * 2, cudaMemcpyHostToDevice));
+            Tensor xo(dxo.span(), DType::BF16, {ok, ot});
+            CanaryDeviceBuffer doo(dev.device_id(), static_cast<std::size_t>(oh) * ot * 2);
+            Tensor oo(doo.span(), DType::BF16, {oh, ot});
+            CanaryDeviceBuffer dwso(dev.device_id(),
+                                    std::max<std::size_t>(
+                                        linear_swiglu_workspace_capacity_bytes(
+                                            sp.qtype, wbo.weight.layout, on, ok, sp.policy, 1, ot),
+                                        4096));
+            WorkspaceArena wso(dwso.span());
+            linear_swiglu(xo, wbo.weight, oo, sp.policy, wso, exec);
+            dev.synchronize();
+            CHECK(doo.verify_guards());
+            std::vector<std::uint16_t> goto_v(static_cast<std::size_t>(oh) * ot);
+            CUDA_CHECK(cudaMemcpy(goto_v.data(), oo.data, goto_v.size() * 2, cudaMemcpyDeviceToHost));
+            std::vector<double> refo;
+            reference_linear_swiglu_f64(wbo.host_view, hxo.data(), ot, nullptr, 0.0F, {}, refo);
+            CHECK(compare_bf16_vs_f64(goto_v, refo).rel_l2 < sp.max_rel_l2);
+        }
+    }
+
+    // BF16 Split-K SwiGLU + fused workspace elimination bounds
+    {
+        constexpr std::int32_t half_n = 256, n = 512, k = 4096, t = 33;
+        auto wb  = make_test_weight(dev, QType::BF16, n, k, 0x5501ULL, 0.05F);
+        auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x5502ULL, 0.25F);
+        DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
+        CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+        Tensor x_t(d_x.span(), DType::BF16, {k, t});
+        CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(half_n) * t * 2);
+        Tensor out_t(d_out.span(), DType::BF16, {half_n, t});
+        CanaryDeviceBuffer d_ws(
+            dev.device_id(),
+            std::max<std::size_t>(linear_swiglu_workspace_capacity_bytes(
+                                      QType::BF16, QuantLayout::Contiguous, n, k,
+                                      ActivationPolicy::A16Only, 1, t),
+                                  4096));
+        WorkspaceArena ws(d_ws.span());
+        linear_swiglu(x_t, wb.weight, out_t, ActivationPolicy::A16Only, ws, exec);
+        dev.synchronize();
+        CHECK(d_out.verify_guards());
+        std::vector<std::uint16_t> got(static_cast<std::size_t>(half_n) * t);
+        CUDA_CHECK(cudaMemcpy(got.data(), out_t.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<double> ref;
+        reference_linear_swiglu_f64(wb.host_view, h_x.data(), t, nullptr, 0.0F, {}, ref);
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 0.02);
+
+        CHECK(linear_swiglu_workspace_capacity_bytes(QType::NVFP4, QuantLayout::BlockScaleK16M128x4,
+                                                     34816, 5120, ActivationPolicy::AllowA4, 1,
+                                                     1024) < (34816ULL * 1024ULL * 2ULL) / 4ULL);
+        CHECK(linear_swiglu_workspace_capacity_bytes(QType::BF16, QuantLayout::Contiguous, 20480,
+                                                     4096, ActivationPolicy::A16Only, 1, 2048) <
+              (20480ULL * 2048ULL * 2ULL) / 4ULL);
+    }
+}
+
+TEST_CASE("linear_swiglu_to_packet covers NVFP4 cross-layout, MXFP8, BF16, 2-hop packet chain, and CUDA Graph") {
+    auto& dev = gpu();
+    auto exec = dev.compute_view();
+
+    auto check_chain = [&](QType qtype, ActivationPolicy policy, std::int32_t half_n, std::int32_t t,
+                           bool use_in_pkt, bool use_bias_clamp, double tol, bool test_graph) {
+        constexpr std::int32_t k = 512, out_n = 512;
+        auto wb_gu = make_test_weight(dev, qtype, half_n * 2, k, 0x6100ULL ^ t, 0.12F);
+        auto wb_dn = make_test_weight(dev, qtype, out_n, half_n, 0x6200ULL ^ t, 0.12F);
+        auto h_x   = make_host_bf16(static_cast<std::size_t>(k) * t, 0x6300ULL ^ t, 0.35F);
+        auto h_b   = make_host_bf16(static_cast<std::size_t>(half_n * 2), 0x6400ULL ^ t, 0.20F);
+        DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
+        DeviceBuffer d_b(dev.device_id(), h_b.size() * 2);
+        CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_b.data(), h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice));
+        Tensor x_t(d_x.span(), DType::BF16, {k, t});
+        Tensor b_t(d_b.span(), DType::BF16, {half_n * 2});
+
+        const ActivationConsumerDesc dn_c[] = {
+            {qtype, wb_dn.weight.layout, policy, half_n,
+             wb_dn.weight.input_scale > 0.0F ? wb_dn.weight.input_scale : 1.0F, out_n}};
+        const ActivationConsumerDesc gu_c[] = {
+            {qtype, wb_gu.weight.layout, policy, k,
+             wb_gu.weight.input_scale > 0.0F ? wb_gu.weight.input_scale : 1.0F, half_n * 2}};
+        const ActivationPacketPlanOptions opts{.allow_alias_bf16 = false, .require_bf16 = false};
+        const auto mid_plan = plan_activation_packet(dn_c, t, t, opts);
+        const auto in_plan  = plan_activation_packet(gu_c, t, t, opts);
+
+        const std::size_t ws_cap = std::max({
+            linear_swiglu_to_packet_workspace_capacity_bytes(
+                qtype, wb_gu.weight.layout, half_n * 2, k, mid_plan, policy, t, t, use_bias_clamp),
+            linear_workspace_capacity_bytes(qtype, wb_dn.weight.layout, out_n, half_n, policy, t, t),
+            in_plan.prepare_scratch_bytes,
+            mid_plan.prepare_scratch_bytes,
+            std::size_t{4096},
+        });
+        CanaryDeviceBuffer d_ws(dev.device_id(), ws_cap);
+        CanaryDeviceBuffer d_mp(dev.device_id(), std::max<std::size_t>(mid_plan.packet_bytes, 4096));
+        CanaryDeviceBuffer d_ip(dev.device_id(), std::max<std::size_t>(in_plan.packet_bytes, 4096));
+        CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(out_n) * t * 2);
+        Tensor out_t(d_out.span(), DType::BF16, {out_n, t});
+        CUDA_CHECK(cudaMemsetAsync(d_ws.span().data, 0xCD, d_ws.span().bytes, exec.stream()));
+        CUDA_CHECK(cudaMemsetAsync(d_mp.span().data, 0xCD, d_mp.span().bytes, exec.stream()));
+
+        const float clamp = use_bias_clamp ? 3.0F : 0.0F;
+        ActivationPacket in_pkt{};
+        if (use_in_pkt) {
+            in_pkt.opaque_storage = d_ip.span();
+            WorkspaceArena ws(d_ws.span());
+            prepare_activation_packet(x_t, in_plan, in_pkt, ws, exec);
+        }
+
+        auto run_chain = [&](ActivationPacket& mp) {
+            {
+                WorkspaceArena ws(d_ws.span());
+                if (use_in_pkt) {
+                    linear_swiglu_to_packet(in_pkt, wb_gu.weight, mid_plan, mp, policy, ws, exec,
+                                            use_bias_clamp ? &b_t : nullptr, clamp);
+                } else {
+                    linear_swiglu_to_packet(x_t, wb_gu.weight, mid_plan, mp, policy, ws, exec,
+                                            use_bias_clamp ? &b_t : nullptr, clamp);
+                }
+            }
+            WorkspaceArena ws(d_ws.span());
+            linear(mp, wb_dn.weight, out_t, policy, ws, exec);
+        };
+
+        ActivationPacket mid_pkt{};
+        mid_pkt.opaque_storage = d_mp.span();
+        if (test_graph) {
+            cudaGraph_t g{};
+            cudaGraphExec_t ge{};
+            CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeThreadLocal));
+            run_chain(mid_pkt);
+            CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &g));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphLaunch(ge, exec.stream()));
+            dev.synchronize();
+            CUDA_CHECK(cudaGraphExecDestroy(ge));
+            CUDA_CHECK(cudaGraphDestroy(g));
+        } else {
+            run_chain(mid_pkt);
+            dev.synchronize();
+        }
+        if (!mid_plan.requires_bf16) { CHECK(mid_pkt.bf16_view.data == nullptr); }
+        CHECK(d_ws.verify_guards());
+        CHECK(d_mp.verify_guards());
+        CHECK(d_out.verify_guards());
+
+        std::vector<std::uint16_t> got_full(static_cast<std::size_t>(out_n) * t);
+        CUDA_CHECK(cudaMemcpy(got_full.data(), out_t.data, got_full.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<double> mid_f64;
+        reference_linear_swiglu_f64(wb_gu.host_view, h_x.data(), t,
+                                    use_bias_clamp ? h_b.data() : nullptr, clamp, {}, mid_f64);
+        std::vector<std::uint16_t> mid_bf16(mid_f64.size());
+        for (std::size_t i = 0; i < mid_f64.size(); ++i) {
+            mid_bf16[i] = float_to_bf16_bits_rn(static_cast<float>(mid_f64[i]));
+        }
+        const std::int32_t srows[] = {0, 17, 127, 255, out_n - 1};
+        std::vector<std::uint16_t> got_sub(std::size(srows) * static_cast<std::size_t>(t));
+        for (std::int32_t ti = 0; ti < t; ++ti) {
+            for (std::size_t ri = 0; ri < std::size(srows); ++ri) {
+                got_sub[static_cast<std::size_t>(ti) * std::size(srows) + ri] =
+                    got_full[static_cast<std::size_t>(ti) * out_n + srows[ri]];
+            }
+        }
+        std::vector<double> ref_out;
+        reference_linear_f64(wb_dn.host_view, mid_bf16.data(), t, nullptr, nullptr, srows, ref_out);
+        CHECK(compare_bf16_vs_f64(got_sub, ref_out).rel_l2 < tol);
+    };
+
+    check_chain(QType::NVFP4, ActivationPolicy::AllowA4, 512, 1, false, false, 0.20, false);
+    check_chain(QType::NVFP4, ActivationPolicy::AllowA4, 512, 137, true, false, 0.20, true);
+    check_chain(QType::NVFP4, ActivationPolicy::AllowA4, 512, 300, true, true, 0.20, true);
+    check_chain(QType::MXFP8, ActivationPolicy::AllowA8, 512, 137, true, true, 0.08, false);
+    check_chain(QType::BF16, ActivationPolicy::A16Only, 256, 33, false, true, 0.025, false);
+}

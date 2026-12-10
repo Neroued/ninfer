@@ -81,28 +81,56 @@ __device__ __forceinline__ void mac_bf16_vec(const Bf16VecPack<Values>& w,
 // Unified BF16 GEMV / SIMT kernel (T = 1..Spec.tile.n, handles arbitrary N, K, T).
 // For T=1 (Gemv) and T=2..4 (Simt): loads each weight pack ONCE and multiplies against
 // all ActiveTokens in registers, reducing K across k_warps in SMEM with 0 global workspace.
-template <GemmKernelSpec Spec, int ActiveTokens, bool FullK, class Output, class Epilogue>
+template <GemmKernelSpec Spec, int ActiveTokens, bool FullK, class Output, class Epilogue,
+          bool Paired = false>
 __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gemv_simt_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, Output output,
     Epilogue epilogue, std::int32_t rows, std::int32_t runtime_k, std::int32_t tokens,
     std::int32_t k_phase_stride) {
     static_assert(ActiveTokens >= 1 && ActiveTokens <= 4);
-    constexpr int kRowsPerWarp = Spec.rows_per_warp;
-    constexpr int kKWarps      = Spec.warp.k_warps;
-    constexpr int kRowGroups   = Spec.warps_m();
-    constexpr int kValues      = Spec.values_per_lane;
-    constexpr int kChains      = Spec.accum_chains;
-    constexpr int kStep        = 32 * kValues;
-    constexpr int kCtaKStep    = kKWarps * kStep;
+    static_assert(!Paired || (Spec.tile.m >= 2 && (Spec.tile.m % 2) == 0));
+    constexpr int kRowsPerWarp   = Spec.rows_per_warp;
+    constexpr int kKWarps        = Spec.warp.k_warps;
+    constexpr int kRowGroups     = Spec.warps_m();
+    constexpr int kValues        = Spec.values_per_lane;
+    constexpr int kChains        = Spec.accum_chains;
+    constexpr int kStep          = 32 * kValues;
+    constexpr int kCtaKStep      = kKWarps * kStep;
+    constexpr bool kPairedInWarp = Paired && (kRowsPerWarp >= 2);
+    constexpr int kHalfRPW       = kPairedInWarp ? (kRowsPerWarp / 2) : kRowsPerWarp;
+    constexpr int kHalfRG        = (Paired && !kPairedInWarp) ? (kRowGroups / 2) : kRowGroups;
 
-    const int k        = Spec.static_k > 0 ? Spec.static_k : runtime_k;
-    const int tid      = static_cast<int>(threadIdx.x);
-    const int warp     = tid >> 5;
-    const int lane     = tid & 31;
-    const int row_grp  = warp / kKWarps;
-    const int k_warp   = warp - row_grp * kKWarps;
-    const int row_base = static_cast<int>(blockIdx.x) * Spec.tile.m + row_grp * kRowsPerWarp;
-    const int tok_base = static_cast<int>(blockIdx.y) * ActiveTokens;
+    const int k          = Spec.static_k > 0 ? Spec.static_k : runtime_k;
+    const int half_rows  = rows >> 1;
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int row_grp    = warp / kKWarps;
+    const int k_warp     = warp - row_grp * kKWarps;
+    const int row_base   = [&]() {
+        if constexpr (kPairedInWarp) {
+            return static_cast<int>(blockIdx.x) * (Spec.tile.m / 2) + row_grp * kHalfRPW;
+        } else if constexpr (Paired) {
+            const int out_grp = (row_grp < kHalfRG) ? row_grp : (row_grp - kHalfRG);
+            return static_cast<int>(blockIdx.x) * kHalfRG + out_grp;
+        } else {
+            return static_cast<int>(blockIdx.x) * Spec.tile.m + row_grp * kRowsPerWarp;
+        }
+    }();
+    const auto map_weight_row = [&](int r, int& out_r) -> int {
+        if constexpr (kPairedInWarp) {
+            out_r = row_base + ((r < kHalfRPW) ? r : (r - kHalfRPW));
+            return (r < kHalfRPW) ? out_r : (half_rows + out_r);
+        } else if constexpr (Paired) {
+            out_r = row_base;
+            return (row_grp < kHalfRG) ? out_r : (half_rows + out_r);
+        } else {
+            out_r = row_base + r;
+            return out_r;
+        }
+    };
+    const int row_limit = Paired ? half_rows : rows;
+    const int tok_base  = static_cast<int>(blockIdx.y) * ActiveTokens;
 
     if constexpr (Spec.enable_pdl) {
         pdl::wait_for_dependencies();
@@ -142,8 +170,9 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
         }
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
-            const int gr = row_base + r;
-            if (gr < rows) {
+            int out_r    = 0;
+            const int gr = map_weight_row(r, out_r);
+            if (out_r < row_limit) {
                 const auto wv = load_bf16_vec<Spec.weight_cache, kValues>(
                     w + static_cast<std::int64_t>(gr) * k + col);
 #pragma unroll
@@ -167,8 +196,9 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
             }
 #pragma unroll
             for (int r = 0; r < kRowsPerWarp; ++r) {
-                const int gr = row_base + r;
-                if (gr < rows) {
+                int out_r    = 0;
+                const int gr = map_weight_row(r, out_r);
+                if (out_r < row_limit) {
                     const float wf = __bfloat162float(w[static_cast<std::int64_t>(gr) * k + col]);
 #pragma unroll
                     for (int t = 0; t < ActiveTokens; ++t) {
@@ -192,13 +222,30 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
         }
     }
 
-    if constexpr (kKWarps == 1) {
+    if constexpr (kKWarps == 1 && !Paired) {
         if (lane == 0) {
 #pragma unroll
             for (int r = 0; r < kRowsPerWarp; ++r) {
                 const int gr = row_base + r;
                 if (gr < rows) {
                     finish_scalar_row(output, epilogue, gr, tok_base, warp_sum[r], active_t);
+                }
+            }
+        }
+    } else if constexpr (kKWarps == 1 && kPairedInWarp) {
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < kHalfRPW; ++r) {
+                const int out_r = row_base + r;
+                if (out_r < half_rows) {
+#pragma unroll
+                    for (int t = 0; t < ActiveTokens; ++t) {
+                        if (t < active_t) {
+                            output.store(out_r, tok_base + t,
+                                         epilogue.apply_pair(out_r, tok_base + t, warp_sum[r][t],
+                                                             warp_sum[r + kHalfRPW][t]));
+                        }
+                    }
                 }
             }
         }
@@ -211,20 +258,49 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
                 for (int t = 0; t < ActiveTokens; ++t) smem[row_grp][k_warp][r][t] = warp_sum[r][t];
         }
         __syncthreads();
-        if (k_warp == 0 && lane == 0) {
+        if constexpr (Paired) {
+            if (k_warp == 0 && lane == 0 && (kPairedInWarp || row_grp < kHalfRG)) {
 #pragma unroll
-            for (int r = 0; r < kRowsPerWarp; ++r) {
-                const int gr = row_base + r;
-                if (gr < rows) {
-                    float final_v[ActiveTokens];
+                for (int r = 0; r < kHalfRPW; ++r) {
+                    const int out_r = row_base + r;
+                    if (out_r < half_rows) {
 #pragma unroll
-                    for (int t = 0; t < ActiveTokens; ++t) {
-                        float s = smem[row_grp][0][r][t];
+                        for (int t = 0; t < ActiveTokens; ++t) {
+                            if (t < active_t) {
+                                float g = smem[row_grp][0][r][t];
+                                float u = kPairedInWarp
+                                              ? smem[row_grp][0][r + kHalfRPW][t]
+                                              : smem[row_grp + kHalfRG][0][r][t];
 #pragma unroll
-                        for (int kw = 1; kw < kKWarps; ++kw) { s += smem[row_grp][kw][r][t]; }
-                        final_v[t] = s;
+                                for (int kw = 1; kw < kKWarps; ++kw) {
+                                    g += smem[row_grp][kw][r][t];
+                                    u += kPairedInWarp
+                                             ? smem[row_grp][kw][r + kHalfRPW][t]
+                                             : smem[row_grp + kHalfRG][kw][r][t];
+                                }
+                                output.store(out_r, tok_base + t,
+                                             epilogue.apply_pair(out_r, tok_base + t, g, u));
+                            }
+                        }
                     }
-                    finish_scalar_row(output, epilogue, gr, tok_base, final_v, active_t);
+                }
+            }
+        } else {
+            if (k_warp == 0 && lane == 0) {
+#pragma unroll
+                for (int r = 0; r < kRowsPerWarp; ++r) {
+                    const int gr = row_base + r;
+                    if (gr < rows) {
+                        float final_v[ActiveTokens];
+#pragma unroll
+                        for (int t = 0; t < ActiveTokens; ++t) {
+                            float s = smem[row_grp][0][r][t];
+#pragma unroll
+                            for (int kw = 1; kw < kKWarps; ++kw) { s += smem[row_grp][kw][r][t]; }
+                            final_v[t] = s;
+                        }
+                        finish_scalar_row(output, epilogue, gr, tok_base, final_v, active_t);
+                    }
                 }
             }
         }
@@ -235,13 +311,14 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
     }
 }
 
-template <GemmKernelSpec Spec, class Output, class Epilogue>
+template <GemmKernelSpec Spec, bool Paired = false, class Output, class Epilogue>
 inline void launch_bf16_gemv_simt(const __nv_bfloat16* x, const __nv_bfloat16* w, Output output,
                                   Epilogue epilogue, std::int32_t m, std::int32_t k, std::int32_t n,
                                   std::int32_t k_phase_stride, cudaStream_t stream) {
     constexpr int kTileN     = Spec.tile.n;
     constexpr int kCtaKStep  = Spec.warp.k_warps * 32 * Spec.values_per_lane;
-    const unsigned grid_m    = static_cast<unsigned>(common::div_up(m, Spec.tile.m));
+    const unsigned grid_m    = static_cast<unsigned>(
+        Paired ? common::div_up(m / 2, Spec.tile.m / 2) : common::div_up(m, Spec.tile.m));
     const unsigned grid_n    = static_cast<unsigned>(common::div_up(n, kTileN));
     const dim3 grid(grid_m, grid_n, 1);
     const dim3 block(static_cast<unsigned>(Spec.threads()), 1, 1);
@@ -250,19 +327,21 @@ inline void launch_bf16_gemv_simt(const __nv_bfloat16* x, const __nv_bfloat16* w
     if (full_k) {
         if constexpr (Spec.enable_pdl) {
             pdl::LaunchConfig cfg{grid, block, 0, stream};
-            CUDA_CHECK(pdl::launch_dependent(cfg, bf16_gemv_simt_kernel<Spec, kTileN, true, Output, Epilogue>,
-                               x, w, output, epilogue, m, k, n, k_phase_stride));
+            CUDA_CHECK(pdl::launch_dependent(
+                cfg, bf16_gemv_simt_kernel<Spec, kTileN, true, Output, Epilogue, Paired>,
+                x, w, output, epilogue, m, k, n, k_phase_stride));
         } else {
-            bf16_gemv_simt_kernel<Spec, kTileN, true, Output, Epilogue>
+            bf16_gemv_simt_kernel<Spec, kTileN, true, Output, Epilogue, Paired>
                 <<<grid, block, 0, stream>>>(x, w, output, epilogue, m, k, n, k_phase_stride);
         }
     } else {
         if constexpr (Spec.enable_pdl) {
             pdl::LaunchConfig cfg{grid, block, 0, stream};
-            CUDA_CHECK(pdl::launch_dependent(cfg, bf16_gemv_simt_kernel<Spec, kTileN, false, Output, Epilogue>,
-                               x, w, output, epilogue, m, k, n, k_phase_stride));
+            CUDA_CHECK(pdl::launch_dependent(
+                cfg, bf16_gemv_simt_kernel<Spec, kTileN, false, Output, Epilogue, Paired>,
+                x, w, output, epilogue, m, k, n, k_phase_stride));
         } else {
-            bf16_gemv_simt_kernel<Spec, kTileN, false, Output, Epilogue>
+            bf16_gemv_simt_kernel<Spec, kTileN, false, Output, Epilogue, Paired>
                 <<<grid, block, 0, stream>>>(x, w, output, epilogue, m, k, n, k_phase_stride);
         }
     }

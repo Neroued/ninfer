@@ -261,6 +261,96 @@ void validate_linear_swiglu_packet_operands(const ActivationPacket& x, const Wei
     validate_optional_bias(bias, gate_up_w.n, out.memory_kind, out.device_id, "linear_swiglu");
 }
 
+namespace {
+void validate_swiglu_out_packet(const ActivationPacketPlan& out_plan,
+                                const ActivationPacket& out_packet, std::int32_t half_n,
+                                std::int32_t tokens, std::int32_t exec_device,
+                                const char* op_name) {
+    if (out_packet.k != 0 && out_packet.k != half_n) {
+        throw std::invalid_argument(std::string(op_name) +
+                                    ": out_packet.k does not match gate_up_w.n/2");
+    }
+    if (out_packet.tokens != 0 && out_packet.tokens != tokens) {
+        throw std::invalid_argument(std::string(op_name) +
+                                    ": out_packet.tokens does not match input tokens");
+    }
+    if (out_packet.opaque_storage.data != nullptr) {
+        if (out_packet.opaque_storage.kind != MemoryKind::Device ||
+            out_packet.opaque_storage.device_id != exec_device) {
+            throw std::invalid_argument(std::string(op_name) +
+                                        ": out_packet opaque_storage device mismatch");
+        }
+    }
+    if (out_packet.bf16_view.data != nullptr) {
+        validate_bf16_matrix_2d(out_packet.bf16_view, "out_packet.bf16_view", op_name);
+        if (out_packet.bf16_view.ne[0] != half_n || out_packet.bf16_view.ne[1] != tokens ||
+            out_packet.bf16_view.device_id != exec_device) {
+            throw std::invalid_argument(std::string(op_name) +
+                                        ": out_packet.bf16_view shape/device mismatch");
+        }
+    } else if (out_plan.requires_bf16 && out_plan.aliases_bf16 &&
+               !out_packet.opaque_storage.data) {
+        throw std::invalid_argument(std::string(op_name) +
+                                    ": aliased BF16 out_packet requires bf16_view");
+    }
+}
+} // namespace
+
+void validate_linear_swiglu_to_packet_operands(const Tensor& x, const Weight& gate_up_w,
+                                               const ActivationPacketPlan& out_plan,
+                                               const ActivationPacket& out_packet,
+                                               const Tensor* bias, float clamp_limit,
+                                               std::int32_t exec_device) {
+    constexpr const char* kOp = "linear_swiglu_to_packet";
+    validate_bf16_matrix_2d(x, "x", kOp);
+    validate_device_weight_2d(gate_up_w, kOp);
+    if (x.device_id != exec_device || gate_up_w.device_id != exec_device) {
+        throw std::invalid_argument("linear_swiglu_to_packet: device mismatch");
+    }
+    if ((gate_up_w.n & 1) != 0) {
+        throw std::invalid_argument("linear_swiglu_to_packet: gate_up_w.n must be even");
+    }
+    if (x.ne[0] != gate_up_w.k) {
+        throw std::invalid_argument("linear_swiglu_to_packet: x.ne[0] != gate_up_w.k");
+    }
+    if (!std::isfinite(clamp_limit) || clamp_limit < 0.0F) {
+        throw std::invalid_argument("linear_swiglu_to_packet: clamp_limit must be finite and >= 0");
+    }
+    validate_optional_bias(bias, gate_up_w.n, MemoryKind::Device, exec_device, kOp);
+    validate_swiglu_out_packet(out_plan, out_packet, gate_up_w.n / 2, x.ne[1], exec_device, kOp);
+}
+
+void validate_linear_swiglu_packet_to_packet_operands(const ActivationPacket& x,
+                                                      const Weight& gate_up_w,
+                                                      const ActivationPacketPlan& out_plan,
+                                                      const ActivationPacket& out_packet,
+                                                      const Tensor* bias, float clamp_limit,
+                                                      std::int32_t exec_device) {
+    constexpr const char* kOp = "linear_swiglu_to_packet";
+    validate_device_weight_2d(gate_up_w, kOp);
+    if (gate_up_w.device_id != exec_device) {
+        throw std::invalid_argument("linear_swiglu_to_packet: weight device mismatch");
+    }
+    if ((gate_up_w.n & 1) != 0) {
+        throw std::invalid_argument("linear_swiglu_to_packet: gate_up_w.n must be even");
+    }
+    if (x.k != gate_up_w.k || x.tokens <= 0) {
+        throw std::invalid_argument("linear_swiglu_to_packet: input packet geometry mismatch");
+    }
+    if (x.bf16_view.data != nullptr) {
+        validate_bf16_matrix_2d(x.bf16_view, "x.bf16_view", kOp);
+        if (x.bf16_view.device_id != exec_device || x.bf16_view.ne[0] != x.k ||
+            x.bf16_view.ne[1] != x.tokens) {
+            throw std::invalid_argument("linear_swiglu_to_packet: x.bf16_view mismatch");
+        }
+    }
+    if (!std::isfinite(clamp_limit) || clamp_limit < 0.0F) {
+        throw std::invalid_argument("linear_swiglu_to_packet: clamp_limit must be finite and >= 0");
+    }
+    validate_optional_bias(bias, gate_up_w.n, MemoryKind::Device, exec_device, kOp);
+    validate_swiglu_out_packet(out_plan, out_packet, gate_up_w.n / 2, x.tokens, exec_device, kOp);
+}
+
 void validate_candidate_spec(const CandidateSpec& spec, std::int32_t n,
                              MemoryKind expected_memory, std::int32_t expected_device,
                              bool require_device_map) {

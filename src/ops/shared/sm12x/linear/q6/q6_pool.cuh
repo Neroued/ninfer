@@ -79,6 +79,7 @@ bool dispatch_q6_small(std::uint32_t id, const Q6LaunchArgs& a);
 bool dispatch_q6_sliced(std::uint32_t id, const Q6LaunchArgs& a);
 bool dispatch_q6_mma(std::uint32_t id, const Q6LaunchArgs& a);
 bool dispatch_q6_tma(std::uint32_t id, const Q6LaunchArgs& a);
+bool dispatch_q6_swiglu(std::uint32_t id, const Q6LaunchArgs& a, float clamp_limit);
 
 [[nodiscard]] std::span<const common::KernelDescriptor> default_q6_descriptors() noexcept;
 

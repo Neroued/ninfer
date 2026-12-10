@@ -115,6 +115,31 @@ void linear_swiglu(const ActivationPacket& x, const Weight& gate_up_w, Tensor& o
                                       bias, clamp_limit);
 }
 
+std::size_t linear_swiglu_to_packet_workspace_capacity_bytes(
+    QType qtype, QuantLayout layout, std::int32_t gate_up_rows, std::int32_t k,
+    const ActivationPacketPlan& out_plan, ActivationPolicy policy, std::int32_t min_tokens,
+    std::int32_t max_tokens, bool has_bias) {
+    return sm12x::sm12x_linear_swiglu_to_packet_workspace_bytes(
+        target_config(), qtype, layout, gate_up_rows, k, out_plan, policy, min_tokens, max_tokens,
+        has_bias);
+}
+
+void linear_swiglu_to_packet(const Tensor& x, const Weight& gate_up_w,
+                             const ActivationPacketPlan& out_plan, ActivationPacket& out_packet,
+                             ActivationPolicy policy, WorkspaceArena& workspace,
+                             const ExecutionView& exec, const Tensor* bias, float clamp_limit) {
+    sm12x::sm12x_linear_swiglu_to_packet(target_config(), x, gate_up_w, out_plan, out_packet,
+                                         policy, workspace, exec, bias, clamp_limit);
+}
+
+void linear_swiglu_to_packet(const ActivationPacket& x, const Weight& gate_up_w,
+                             const ActivationPacketPlan& out_plan, ActivationPacket& out_packet,
+                             ActivationPolicy policy, WorkspaceArena& workspace,
+                             const ExecutionView& exec, const Tensor* bias, float clamp_limit) {
+    sm12x::sm12x_linear_swiglu_packet_to_packet(target_config(), x, gate_up_w, out_plan, out_packet,
+                                                policy, workspace, exec, bias, clamp_limit);
+}
+
 std::size_t linear_candidates_workspace_capacity_bytes(QType qtype, QuantLayout layout,
                                                        std::int32_t n, std::int32_t k,
                                                        const CandidateSpec& spec,

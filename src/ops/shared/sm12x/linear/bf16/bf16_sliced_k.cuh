@@ -28,7 +28,8 @@ constexpr int bf16_sliced_k_smem_bytes() {
     return kStageBytes > kReduceBytes ? kStageBytes : kReduceBytes;
 }
 
-template <GemmKernelSpec Spec, bool FullM, bool FullN, bool FullK, class Output, class Epilogue>
+template <GemmKernelSpec Spec, bool FullM, bool FullN, bool FullK, class Output, class Epilogue,
+          bool Paired = false>
 __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sliced_k_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, Output output,
     Epilogue epilogue, RuntimeTileSchedule sched, std::int32_t rows, std::int32_t runtime_k,
@@ -49,8 +50,9 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sli
     if (!tw.valid) { return; }
 
     const int k         = Spec.static_k > 0 ? Spec.static_k : runtime_k;
+    const int half_rows = rows >> 1;
     const int k_groups  = common::div_up(k, kBlockK);
-    const int row0      = tw.tile_m * BM;
+    const int row0      = tw.tile_m * (Paired ? (BM / 2) : BM);
     const int tok0      = tw.tile_n * BN;
 
     extern __shared__ __align__(128) unsigned char smem_raw[];
@@ -87,14 +89,16 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sli
         for (int item = tid; item < kWVecs; item += kThreads) {
             const int lr  = item / (kBlockK / 8);
             const int k8  = (item - lr * (kBlockK / 8)) * 8;
-            const int gr  = row0 + lr;
-            const int kk  = k0 + k8;
-            auto* dst     = as + lr * kBlockK + bf16_xor64_col(lr, k8);
+            const int lr_out = Paired ? ((lr < BM / 2) ? lr : (lr - BM / 2)) : lr;
+            const int out_r  = row0 + lr_out;
+            const int gr     = Paired ? ((lr < BM / 2) ? out_r : (half_rows + out_r)) : out_r;
+            const int kk     = k0 + k8;
+            auto* dst        = as + lr * kBlockK + bf16_xor64_col(lr, k8);
             if constexpr (FullM && FullK) {
                 common::cp_async<16, Spec.weight_cache>(
                     dst, w + static_cast<std::int64_t>(gr) * k + kk);
             } else {
-                const bool ok_r = FullM || gr < rows;
+                const bool ok_r = FullM || (out_r < (Paired ? half_rows : rows));
                 const int valid = ok_r && (FullK || kk < k) ? (FullK ? 16 : min(8, k - kk) * 2) : 0;
                 common::cp_async_zfill<16, Spec.weight_cache>(
                     dst,
@@ -202,21 +206,44 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sli
     }
     __syncthreads();
 
-    for (int idx = tid; idx < kTileElems; idx += kThreads) {
-        const int lt = idx / BM;
-        const int lr = idx - lt * BM;
-        const int gr = row0 + lr;
-        const int gt = tok0 + lt;
-        if ((FullM || gr < rows) && (FullN || gt < tokens)) {
-            float sum = partial[idx];
+    if constexpr (Paired) {
+        constexpr int kHalfM    = BM / 2;
+        constexpr int kOutElems = kHalfM * BN;
+        for (int idx = tid; idx < kOutElems; idx += kThreads) {
+            const int lt = idx / kHalfM;
+            const int lr = idx - lt * kHalfM;
+            const int gr = row0 + lr;
+            const int gt = tok0 + lt;
+            if ((FullM || gr < half_rows) && (FullN || gt < tokens)) {
+                const int g_off = lt * BM + lr;
+                const int u_off = g_off + kHalfM;
+                float g_sum     = partial[g_off];
+                float u_sum     = partial[u_off];
 #pragma unroll
-            for (int kw = 1; kw < kKWarps; ++kw) { sum += partial[kw * kTileElems + idx]; }
-            output.store(gr, gt, epilogue.apply(gr, gt, sum));
+                for (int kw = 1; kw < kKWarps; ++kw) {
+                    g_sum += partial[kw * kTileElems + g_off];
+                    u_sum += partial[kw * kTileElems + u_off];
+                }
+                output.store(gr, gt, epilogue.apply_pair(gr, gt, g_sum, u_sum));
+            }
+        }
+    } else {
+        for (int idx = tid; idx < kTileElems; idx += kThreads) {
+            const int lt = idx / BM;
+            const int lr = idx - lt * BM;
+            const int gr = row0 + lr;
+            const int gt = tok0 + lt;
+            if ((FullM || gr < rows) && (FullN || gt < tokens)) {
+                float sum = partial[idx];
+#pragma unroll
+                for (int kw = 1; kw < kKWarps; ++kw) { sum += partial[kw * kTileElems + idx]; }
+                output.store(gr, gt, epilogue.apply(gr, gt, sum));
+            }
         }
     }
 }
 
-template <GemmKernelSpec Spec, class Output, class Epilogue>
+template <GemmKernelSpec Spec, bool Paired = false, class Output, class Epilogue>
 inline void launch_bf16_sliced_k_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, Output output,
                                      Epilogue epilogue, const RuntimeTileSchedule& sched,
                                      std::int32_t m, std::int32_t k, std::int32_t n,
@@ -230,7 +257,8 @@ inline void launch_bf16_sliced_k_mma(const __nv_bfloat16* x, const __nv_bfloat16
     const dim3 block(static_cast<unsigned>(Spec.threads()), 1, 1);
 
     auto run = [&]<bool FM, bool FN, bool FK>() {
-        constexpr auto kernel = bf16_sliced_k_mma_kernel<Spec, FM, FN, FK, Output, Epilogue>;
+        constexpr auto kernel =
+            bf16_sliced_k_mma_kernel<Spec, FM, FN, FK, Output, Epilogue, Paired>;
         common::prepare_shared<kSmem, kernel>();
         kernel<<<grid, block, kSmem, stream>>>(x, w, output, epilogue, sched, m, k, n);
         CUDA_CHECK(cudaGetLastError());

@@ -285,7 +285,7 @@ __device__ __forceinline__ float q4_gemv_dot_byte_sync(Q4GemvTileStorage<Schedul
 }
 
 template <class Schedule, class Output, class Epilogue, bool TriggerPdl = false,
-          bool JoinPdl = false>
+          bool JoinPdl = false, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_gemv_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue, std::int32_t rows,
@@ -316,11 +316,17 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         __syncthreads();
     }
 
-    const int lane        = static_cast<int>(threadIdx.x) & 31;
-    const int cta_warp    = static_cast<int>(threadIdx.x) >> 5;
-    const int row_in_cta  = cta_warp / kWarpsPerRow;
-    const int warp_in_row = cta_warp % kWarpsPerRow;
-    const int row         = static_cast<int>(blockIdx.x) * kBlockRows + row_in_cta;
+    static_assert(!Paired || (kBlockRows >= 2 && (kBlockRows % 2) == 0));
+    constexpr int kHalfRows = Paired ? (kBlockRows / 2) : kBlockRows;
+    const int lane          = static_cast<int>(threadIdx.x) & 31;
+    const int cta_warp      = static_cast<int>(threadIdx.x) >> 5;
+    const int row_in_cta    = cta_warp / kWarpsPerRow;
+    const int warp_in_row   = cta_warp % kWarpsPerRow;
+    const int half_n        = rows >> 1;
+    const int out_row       = static_cast<int>(blockIdx.x) * kHalfRows +
+                              (Paired ? (row_in_cta < kHalfRows ? row_in_cta : row_in_cta - kHalfRows)
+                                      : row_in_cta);
+    const int row           = Paired ? (row_in_cta < kHalfRows ? out_row : half_n + out_row) : out_row;
 
     const int groups_per_row = Schedule::kStaticGroupsPerRow > 0
                                    ? Schedule::kStaticGroupsPerRow
@@ -372,7 +378,20 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     }
 
     accumulator = common::warp_reduce_sum(accumulator);
-    if constexpr (kWarpsPerRow == 1) {
+    if constexpr (Paired) {
+        if (lane == 0) { row_partials[row_in_cta][warp_in_row] = accumulator; }
+        __syncthreads();
+        if (row_in_cta < kHalfRows && warp_in_row == 0 && lane == 0 && out_row < half_n) {
+            float gate_sum = 0.0f;
+            float up_sum   = 0.0f;
+#pragma unroll
+            for (int warp = 0; warp < kWarpsPerRow; ++warp) {
+                gate_sum += row_partials[row_in_cta][warp];
+                up_sum   += row_partials[row_in_cta + kHalfRows][warp];
+            }
+            output.store(out_row, 0, epilogue.apply_pair(out_row, 0, gate_sum, up_sum));
+        }
+    } else if constexpr (kWarpsPerRow == 1) {
         if (lane == 0 && row < rows) {
             const float values[1]{accumulator};
             linear_finish_row(output, epilogue, row, 0, values, 1);

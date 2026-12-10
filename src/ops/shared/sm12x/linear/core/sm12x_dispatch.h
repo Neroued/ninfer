@@ -72,6 +72,24 @@ void sm12x_linear_swiglu_packet(const TargetLinearConfig& cfg, const ActivationP
                                 WorkspaceArena& workspace, const ExecutionView& exec,
                                 const Tensor* bias, float clamp_limit);
 
+std::size_t sm12x_linear_swiglu_to_packet_workspace_bytes(
+    const TargetLinearConfig& cfg, QType qtype, QuantLayout layout, std::int32_t gate_up_rows,
+    std::int32_t k, const ActivationPacketPlan& out_plan, ActivationPolicy policy,
+    std::int32_t min_tokens, std::int32_t max_tokens, bool has_bias);
+
+void sm12x_linear_swiglu_to_packet(const TargetLinearConfig& cfg, const Tensor& x,
+                                   const Weight& gate_up_w, const ActivationPacketPlan& out_plan,
+                                   ActivationPacket& out_packet, ActivationPolicy policy,
+                                   WorkspaceArena& workspace, const ExecutionView& exec,
+                                   const Tensor* bias, float clamp_limit);
+
+void sm12x_linear_swiglu_packet_to_packet(const TargetLinearConfig& cfg, const ActivationPacket& x,
+                                          const Weight& gate_up_w,
+                                          const ActivationPacketPlan& out_plan,
+                                          ActivationPacket& out_packet, ActivationPolicy policy,
+                                          WorkspaceArena& workspace, const ExecutionView& exec,
+                                          const Tensor* bias, float clamp_limit);
+
 std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
                                                     QuantLayout layout, std::int32_t n,
                                                     std::int32_t k, const CandidateSpec& spec,

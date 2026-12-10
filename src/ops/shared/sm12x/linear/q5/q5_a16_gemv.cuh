@@ -14,7 +14,7 @@ namespace ninfer::ops::sm12x::q5 {
 // Byte-pair decoding with staged code/high/scale planes. Activation staging is
 // independent of the number of warps sharing each row.
 template <class Schedule, bool WideScales, class Output, class Epilogue, bool TriggerPdl = false,
-          bool JoinPdl = false>
+          bool JoinPdl = false, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_gemv_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales, Output output,
@@ -48,9 +48,15 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const auto* activation    = Schedule::kStageX ? shared_x : x;
     const int warp            = int(threadIdx.x) >> 5;
     const int lane            = int(threadIdx.x) & 31;
+    static_assert(!Paired || (R >= 2 && (R % 2) == 0));
+    constexpr int kHalfR      = Paired ? (R / 2) : R;
     const int local_row       = warp / W;
     const int split           = warp % W;
-    const int row             = int(blockIdx.x) * R + local_row;
+    const int half_n          = rows >> 1;
+    const int out_row         = int(blockIdx.x) * kHalfR +
+                                (Paired ? (local_row < kHalfR ? local_row : local_row - kHalfR)
+                                        : local_row);
+    const int row             = Paired ? (local_row < kHalfR ? out_row : half_n + out_row) : out_row;
     const int pairs           = logical_k / 128;
     const int group_begin     = (pairs * split / W) * 2;
     const int groups          = (pairs * (split + 1) / W) * 2 - group_begin;
@@ -119,18 +125,33 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         __syncwarp();
     }
     acc = common::warp_reduce_sum(acc);
-    if constexpr (W > 1) {
+    if constexpr (Paired) {
         if (lane == 0) shared.partial[local_row][split] = acc;
         __syncthreads();
-        if (split == 0) {
-            acc = shared.partial[local_row][0];
+        if (local_row < kHalfR && split == 0 && lane == 0 && out_row < half_n) {
+            float gate_sum = shared.partial[local_row][0];
+            float up_sum   = shared.partial[local_row + kHalfR][0];
 #pragma unroll
-            for (int part = 1; part < W; ++part) acc += shared.partial[local_row][part];
+            for (int part = 1; part < W; ++part) {
+                gate_sum += shared.partial[local_row][part];
+                up_sum   += shared.partial[local_row + kHalfR][part];
+            }
+            output.store(out_row, 0, epilogue.apply_pair(out_row, 0, gate_sum, up_sum));
         }
-    }
-    if (split == 0 && lane == 0 && row < rows) {
-        const float values[1]{acc};
-        linear_finish_row(output, epilogue, row, 0, values, 1);
+    } else {
+        if constexpr (W > 1) {
+            if (lane == 0) shared.partial[local_row][split] = acc;
+            __syncthreads();
+            if (split == 0) {
+                acc = shared.partial[local_row][0];
+#pragma unroll
+                for (int part = 1; part < W; ++part) acc += shared.partial[local_row][part];
+            }
+        }
+        if (split == 0 && lane == 0 && row < rows) {
+            const float values[1]{acc};
+            linear_finish_row(output, epilogue, row, 0, values, 1);
+        }
     }
     if constexpr (JoinPdl) pdl::wait_for_dependencies();
 }

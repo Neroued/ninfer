@@ -115,7 +115,7 @@ q8_simt_consume_stage(const __nv_bfloat16* __restrict__ x, std::int32_t k, int c
 // Warps split a row at scale-pair boundaries. With one warp per row the
 // original warp-local pipeline is retained and the CTA reduction compiles out.
 template <class Schedule, bool Full, bool FullK, class Output, class Epilogue,
-          bool TriggerPdl = false, bool JoinPdl = false>
+          bool TriggerPdl = false, bool JoinPdl = false, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_simt_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue, int rows, int k,
@@ -128,6 +128,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     constexpr int T = Schedule::kBlockTokens;
     constexpr int S = Schedule::kStages;
     constexpr int G = Schedule::kGroupsPerWarpStage;
+    static_assert(!Paired || (R % 2 == 0));
+    constexpr int kHalfR = R / 2;
 
     union SharedStorage {
         struct {
@@ -144,18 +146,23 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const int warp      = static_cast<int>(threadIdx.x) >> 5;
     const int local_row = warp / W;
     const int split     = warp % W;
-    const int row       = static_cast<int>(blockIdx.x) * R + local_row;
-    if constexpr (W == 1 && !Full) {
-        if (row >= rows) return;
+    const int half_rows = rows >> 1;
+    const int out_row   = Paired ? (static_cast<int>(blockIdx.x) * kHalfR +
+                                    (local_row < kHalfR ? local_row : local_row - kHalfR))
+                                 : (static_cast<int>(blockIdx.x) * R + local_row);
+    const int row       = Paired ? (out_row + (local_row >= kHalfR ? half_rows : 0)) : out_row;
+    const bool row_ok   = Paired ? (out_row < half_rows) : (row < rows);
+    if constexpr (!Paired && W == 1 && !Full) {
+        if (!row_ok) return;
     }
-    const int safe_row      = row < rows ? row : 0;
+    const int safe_row  = row_ok ? row : 0;
     int group_begin         = 0;
     const int vector_groups = k % 8 == 0 ? (k / 64) * 2 : 0;
     int groups              = vector_groups;
     if constexpr (W > 1) {
         const int pairs = vector_groups / 2;
         group_begin     = (pairs * split / W) * 2;
-        groups          = row < rows ? (pairs * (split + 1) / W) * 2 - group_begin : 0;
+        groups          = row_ok ? (pairs * (split + 1) / W) * 2 - group_begin : 0;
     }
     const int stages          = FullK ? groups / G : (groups + G - 1) / G;
     const int token0          = static_cast<int>(blockIdx.y) * T;
@@ -215,7 +222,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             }
         }
     }
-    if constexpr (W > 1) {
+    if constexpr (W > 1 || Paired) {
         common::cp_wait<0>();
         __syncthreads(); // All staged reads and asynchronous writes finish before reuse.
     }
@@ -223,11 +230,28 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 #pragma unroll
     for (int token = 0; token < T; ++token) {
         sums[token] = common::warp_reduce_sum(acc[token]);
-        if constexpr (W > 1) {
+        if constexpr (W > 1 || Paired) {
             if (lane == 0) shared.partial[local_row][split][token] = sums[token];
         }
     }
-    if constexpr (W > 1) {
+    if constexpr (Paired) {
+        __syncthreads();
+        if (split == 0 && lane == 0 && local_row < kHalfR && (Full || out_row < half_rows)) {
+#pragma unroll
+            for (int token = 0; token < T; ++token) {
+                if (token < active_tokens) {
+                    float g = shared.partial[local_row][0][token];
+                    float u = shared.partial[local_row + kHalfR][0][token];
+#pragma unroll
+                    for (int part = 1; part < W; ++part) {
+                        g += shared.partial[local_row][part][token];
+                        u += shared.partial[local_row + kHalfR][part][token];
+                    }
+                    epilogue.apply_pair(output, out_row, token_begin + token0 + token, g, u);
+                }
+            }
+        }
+    } else if constexpr (W > 1) {
         __syncthreads();
         if (split == 0 && lane == 0 && row < rows) {
 #pragma unroll

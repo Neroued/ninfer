@@ -86,6 +86,7 @@ template <class S>
 struct Mxfp8TmaConsumerSchedule : S {
     static constexpr int kThreads         = S::kConsumerThreads;
     static constexpr int kProducerThreads = 0;
+    static constexpr bool kConsumerSubset = true;
 };
 
 template <class S, class Rows>
@@ -558,6 +559,7 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
         effective_splits = std::min<int>(sched.uniform_splits, k_tiles);
     }
 
+    if constexpr (!Rows::kPaired) {
     if (effective_splits >= 2) {
         const auto launch_sk = [&]<bool Full>(std::bool_constant<Full>) {
             const int code_tokens =
@@ -616,6 +618,7 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    }
 
     auto dispatch_unsplit = [&](auto active_ep) {
         using ActiveEp = decltype(active_ep);
@@ -660,7 +663,9 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
         selected(std::false_type{});
     };
 
-    if ((p.rows & 15) == 0) {
+    if constexpr (Rows::kPaired) {
+        dispatch_unsplit(epilogue);
+    } else if ((p.rows & 15) == 0) {
         dispatch_unsplit(make_warp_fragment_store<true, true>(epilogue));
     } else {
         dispatch_unsplit(epilogue);

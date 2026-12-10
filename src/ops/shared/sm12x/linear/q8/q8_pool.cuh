@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <span>
 
+namespace ninfer::ops::sm12x { struct SwiGluPacketDesc; }
+
 namespace ninfer::ops::sm12x::q8 {
 
 // Stable Q8_G32_FP16 generic pool kernel IDs (3000..3099)
@@ -94,6 +96,8 @@ bool dispatch_q8_sliced(std::uint32_t id, const Q8LaunchArgs& a);
 bool dispatch_q8_mma(std::uint32_t id, const Q8LaunchArgs& a);
 bool dispatch_q8_tma(std::uint32_t id, const Q8LaunchArgs& a);
 bool dispatch_q8_tma_k32_pref(std::uint32_t id, const Q8LaunchArgs& a);
+bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_limit,
+                        const SwiGluPacketDesc* pkt);
 
 [[nodiscard]] std::span<const common::KernelDescriptor> default_q8_descriptors() noexcept;
 

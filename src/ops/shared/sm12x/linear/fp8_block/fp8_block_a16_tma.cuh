@@ -65,6 +65,7 @@ template <class S>
 struct Fp8BlockTmaConsumerSchedule : S {
     static constexpr int kThreads         = S::kConsumerThreads;
     static constexpr int kProducerThreads = 0;
+    static constexpr bool kConsumerSubset = true;
 };
 template <class S, class E>
 inline constexpr int fp8_block_tma_scratch_bytes = [] {
@@ -81,7 +82,7 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
                        int token_offset, int tile_idx, int first_k_tile, int tiles,
                        float* partials) {
     constexpr int BR = S::kBlockRows, BT = S::kBlockTokens, BK = S::kBlockK, ST = S::kStages;
-    static_assert(!PairedRows || (!Partial && S::kWarpsRows == 2));
+    static_assert(!PairedRows || (!Partial && (S::kWarpsRows % 2) == 0));
     extern __shared__ __align__(128) unsigned char raw[];
     auto* weights = raw;
     auto* inputs  = reinterpret_cast<__nv_bfloat16*>(raw + ST * BR * BK);
@@ -170,7 +171,7 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
             if ((kt + 1) % (128 / BK) == 0) {
                 // Each row warp stays within a represented N128 scale group. Paired
                 // tiles load the second half from its own physical row range.
-                const int scale_row = rb + (PairedRows && wr == 1 ? p.rows / 2 : 0);
+                const int scale_row = rb + (PairedRows && wr >= S::kWarpsRows / 2 ? p.rows / 2 : 0);
                 const float scale   = p.scales[std::int64_t(scale_row / 128) * (K / 128) +
                                              (kt + first_k_tile) * BK / 128];
 #pragma unroll

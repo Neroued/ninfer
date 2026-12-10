@@ -242,8 +242,8 @@ void verify_all_ops(DeviceContext& dev, CollectiveGroup& group, std::uint32_t ra
 
     // 2. AllGather, ReduceScatter, Broadcast, Peer, Send (including C3 zero-copy registered window!)
     for (bool pinned : {false, true}) {
-        for (std::size_t bytes : {std::size_t(256), std::size_t(16384), std::size_t(262144),
-                                  std::size_t(1048576)}) {
+        for (std::size_t bytes : {std::size_t(256), std::size_t(16388), std::size_t(40960),
+                                  std::size_t(262148), std::size_t(1048576)}) {
             const std::size_t n = bytes / 4;
             std::vector<float> h_in(n), h_out(n * 2, 0.0F), h_exp_ag(n * 2);
             for (std::size_t i = 0; i < n; ++i) {

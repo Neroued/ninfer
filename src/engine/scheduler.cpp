@@ -357,17 +357,34 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
         } else {
             auto cmd = build_decode_command(step_id, flight_slot, o, model_spec, policy, eplb_epoch,
                                             weight_epoch);
-            cmd.is_decode_step = true;
-            const std::uint32_t rows =
-                cmd.use_graph ? cmd.graph_bucket_rows : static_cast<std::uint32_t>(cmd.work.size());
-            cmd.collective.domain_max_tokens = rows * cmd.verify_width;
+            bool any_packed_prefill  = false;
+            std::uint32_t seq_tokens = 0;
+            for (const auto& w : cmd.work) {
+                if (w.kind == model::SequenceWorkKind::Prefill) {
+                    any_packed_prefill = true;
+                    seq_tokens += w.token_count;
+                } else {
+                    seq_tokens += cmd.verify_width;
+                }
+            }
+            if (any_packed_prefill) {
+                cmd.use_graph         = false;
+                cmd.graph_bucket_rows = 0;
+            }
+            env.is_hybrid_step = any_packed_prefill;
+            cmd.is_decode_step = !any_packed_prefill;
+            const std::uint32_t total_tokens =
+                (cmd.use_graph && !any_packed_prefill)
+                    ? (cmd.graph_bucket_rows * cmd.verify_width)
+                    : seq_tokens;
+            cmd.collective.domain_max_tokens = total_tokens;
             cmd.collective.verify_width      = cmd.verify_width;
             cmd.collective.mtp_rounds        = cmd.verify_width > 1 ? (cmd.verify_width - 1U) : 0U;
             cmd.collective.mtp_max_tokens    = cmd.collective.mtp_rounds;
-            cmd.collective.vocab_slot_cols   = cmd.collective.domain_max_tokens;
+            cmd.collective.vocab_slot_cols   = total_tokens;
             env.replica_commands.push_back(std::move(cmd));
             consecutive_prefill_steps_ = 0;
-            if (can_p) {
+            if (can_p && !any_packed_prefill) {
                 ++prefill_wait_steps_;
             } else {
                 prefill_wait_steps_ = 0;
@@ -518,6 +535,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     geom.domain_max_tokens = domain_max_tokens;
     geom.verify_width      = collective_verify_width;
     geom.mtp_rounds        = collective_verify_width > 1 ? (collective_verify_width - 1U) : 0U;
+    geom.mtp_max_tokens    = geom.mtp_rounds;
     geom.vocab_slot_cols   = domain_max_tokens;
 
     // Second pass: emit ZeroSource with aligned verify_width & shared CollectiveGeometry.

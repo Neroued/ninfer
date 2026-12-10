@@ -178,6 +178,7 @@ struct KvPressureSummary {
     std::size_t total_avail_bytes       = 0;
     std::size_t total_evictable_bytes         = 0;
     std::size_t total_retiring_bytes          = 0;
+    std::size_t total_host_avail_bytes        = 0;
     std::size_t total_host_direct_avail_bytes = 0;
 };
 
@@ -205,6 +206,7 @@ struct EngineStats {
     std::uint64_t host_promotions_completed     = 0;
     std::uint64_t host_promotions_coalesced     = 0;
     std::uint64_t host_promotions_skipped_cost  = 0;
+    std::uint64_t queued_prefill_tokens         = 0;
     bool healthy                                = true;
 };
 

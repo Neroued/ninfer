@@ -247,7 +247,7 @@ struct EngineCore::Impl {
         return std::max(1U, cfg.topology.config.pp_size);
     }
     static void advance_all_cp_epochs(ReplicaState& rep) noexcept;
-    [[nodiscard]] std::uint32_t choose_replica(std::optional<std::uint32_t> target_replica) const;
+    [[nodiscard]] std::uint32_t choose_replica(const RequestSpec& spec) const;
     void remove_active_id(ReplicaState& rep, model::RequestId id) noexcept;
     void remove_promoting_id(ReplicaState& rep, model::RequestId id) noexcept;
     [[nodiscard]] context::RetirementFence

@@ -122,6 +122,7 @@ struct EngineRuntime::Impl {
         model::RequestId req_id         = 0;
         ServingRole role                = ServingRole::Unified;
         std::uint64_t u64_arg           = 0;
+        std::uint64_t lora_id           = 0;
         std::uint64_t ttl_ns            = 0;
         std::uint32_t replica_idx       = 0;
         context::PeerId peer{};
@@ -391,7 +392,7 @@ struct EngineRuntime::Impl {
                     std::uint32_t best_r = 0;
                     context::PrefixMatch best_m{};
                     const std::uint64_t effective_ns = context::derive_prefix_namespace(
-                        cmd.u64_arg, core.stats().weight_epoch, 0);
+                        cmd.u64_arg, core.stats().weight_epoch, cmd.lora_id);
                     for (std::uint32_t r = 0; r < core.replica_count(); ++r) {
                         auto& st        = core.context_store(r);
                         const auto keys = st.compute_prefix_keys(effective_ns, cmd.tokens, cmd.mm_tags);
@@ -863,10 +864,12 @@ void EngineRuntime::export_prefix_lease_async(std::uint64_t namespace_id,
                                               std::vector<TokenId> tokens,
                                               std::vector<context::MultimodalTag> mm_tags,
                                               context::PeerId decode_peer, std::uint64_t ttl_ns,
-                                              std::function<void(ExportedPrefixLease)> on_done) {
+                                              std::function<void(ExportedPrefixLease)> on_done,
+                                              std::uint64_t lora_id) {
     Impl::Command cmd;
     cmd.kind      = Impl::CmdKind::ExportPrefixLeaseAsync;
     cmd.u64_arg   = namespace_id;
+    cmd.lora_id   = lora_id;
     cmd.tokens    = std::move(tokens);
     cmd.mm_tags   = std::move(mm_tags);
     cmd.peer      = decode_peer;

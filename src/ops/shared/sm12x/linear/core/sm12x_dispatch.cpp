@@ -1179,51 +1179,41 @@ std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qt
         for (auto t = first; t <= last; ++t) { consider(t); }
     };
 
-    if (max_tokens - min_tokens <= 1024) {
+    if (max_tokens - min_tokens <= 64) {
         scan(min_tokens, max_tokens);
         return peak;
     }
 
-    scan(min_tokens, static_cast<std::int64_t>(min_tokens) + 512);
-    scan(max_tokens - 512, max_tokens);
-    std::vector<std::int32_t> split_tile_widths;
-    for (const auto& d : pool) {
-        if (d.split_k_cap != common::SplitKCapability::None || d.fixed_split_k > 1 ||
-            d.internal_tail_split_k) {
-            split_tile_widths.push_back(d.bn);
-        }
-    }
-    std::sort(split_tile_widths.begin(), split_tile_widths.end());
-    const auto last = std::unique(split_tile_widths.begin(), split_tile_widths.end());
-    for (auto it = split_tile_widths.begin(); it != last; ++it) {
-        const std::int64_t bn = *it;
-        for (auto boundary = ((min_tokens - 1) / bn + 1) * bn;
-             boundary <= static_cast<std::int64_t>(max_tokens) + 1; boundary += bn) {
-            scan(boundary - 1, boundary + 1);
-        }
-    }
+    // Probe range endpoints and each eligible descriptor's critical regime boundaries in O(|pool|),
+    // then combine with the exact per-descriptor analytical upper bound below.
+    consider(min_tokens);
+    consider(max_tokens);
 
     // Packet sizes and fixed-partition workspace are monotonic in the token count.
     // Generic uniform Split-K fits below one wave, and tail-wave uses at most one
     // wave of tile-sized partials. Bound both independently of the selected routes.
     for (const auto& d : pool) {
         const auto first_t = std::max(min_tokens, d.min_tokens);
-        const auto last_t = std::min(max_tokens, d.max_tokens);
+        const auto last_t  = std::min(max_tokens, d.max_tokens);
         if (first_t > last_t || n % d.align_m != 0 || k % d.align_k != 0 || k > d.max_k ||
             !common::policy_allows_path(policy, d.act_path)) {
             continue;
         }
-        const auto packet_and_fixed = route_workspace_bytes(cfg, qtype, d, {}, {}, n, max_tokens,
-                                                            k, false);
-        const auto kt = common::div_up(k, d.bk);
-        const auto tm = common::div_up(n, d.bm);
+        consider(first_t);
+        consider(last_t);
+        const auto packet_and_fixed =
+            route_workspace_bytes(cfg, qtype, d, {}, {}, n, last_t, k, false);
+        const auto kt         = common::div_up(k, d.bk);
+        const auto tm         = common::div_up(n, d.bm);
         const auto wave_slots = common::kernel_wave_slots(cfg.hw, d);
-        std::size_t partials = 0;
+        std::size_t partials  = 0;
         if (d.split_k_cap == common::SplitKCapability::Uniform ||
             d.split_k_cap == common::SplitKCapability::Both) {
             const auto uniform_last_t =
                 std::min<std::int64_t>(last_t, static_cast<std::int64_t>((wave_slots - 1) / tm) * d.bn);
             if (uniform_last_t >= first_t) {
+                consider(uniform_last_t);
+                consider(uniform_last_t + 1);
                 for (const auto splits : common::kUniformSplitKParts) {
                     if (kt >= 2 * splits) {
                         partials = static_cast<std::size_t>(splits) * n * uniform_last_t * sizeof(float);
@@ -1234,6 +1224,9 @@ std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qt
         if ((d.split_k_cap == common::SplitKCapability::TailWave ||
              d.split_k_cap == common::SplitKCapability::Both) &&
             kt >= 2 && static_cast<std::int64_t>(tm) * common::div_up(last_t, d.bn) > wave_slots) {
+            const auto tail_start_t =
+                static_cast<std::int64_t>(common::div_up(wave_slots, tm)) * d.bn + 1;
+            consider(tail_start_t);
             partials = std::max(partials, static_cast<std::size_t>(wave_slots) * d.bm * d.bn *
                                               sizeof(float));
         }

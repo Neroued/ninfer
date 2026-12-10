@@ -860,9 +860,10 @@ struct DistributedExecutionDriver::Impl {
             model::ModelLoadOptions opt0 = cfg.rank0_options;
             opt0.rank                    = 0U;
             opt0.endpoint_exchange = [&](std::uint32_t gid, std::uint32_t gsz, std::uint32_t lrk,
-                            std::span<const std::byte> ep, int tms) {
-        return local_bootstrap.exchange_group_endpoints(gid, gsz, lrk, ep, tms);
-    };
+                                         std::span<const std::byte> ep, int tms) {
+                return local_bootstrap.exchange_group_endpoints(
+                    gid, gsz, lrk, ep, std::max(tms, cfg.connect_timeout_ms));
+            };
             owned_local_instance         = model_loader(opt0);
             if (!owned_local_instance) {
                 throw std::runtime_error("DistributedExecutionDriver: model_loader returned null");

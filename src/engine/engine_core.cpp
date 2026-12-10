@@ -159,25 +159,66 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
     }
 
 
-[[nodiscard]] std::uint32_t EngineCore::Impl::choose_replica(std::optional<std::uint32_t> target) const {
-        if (target.has_value()) {
-            const auto it = replica_id_to_local.find(*target);
+[[nodiscard]] std::uint32_t EngineCore::Impl::choose_replica(const RequestSpec& spec) const {
+        if (spec.target_replica_id.has_value()) {
+            const auto it = replica_id_to_local.find(*spec.target_replica_id);
             if (it == replica_id_to_local.end()) {
                 throw std::invalid_argument("RequestSpec target_replica_id not in engine domain");
             }
             return it->second;
         }
-        std::uint32_t best_idx = 0;
-        std::size_t best_load  = replicas[0].active_ids.size() + replicas[0].promoting_ids.size() +
-                                replicas[0].pending_queue.size() + replicas[0].recovery_queue.size();
-        for (std::uint32_t i = 1; i < replicas.size(); ++i) {
-            const std::size_t load = replicas[i].active_ids.size() +
-                                     replicas[i].promoting_ids.size() +
-                                     replicas[i].pending_queue.size() +
-                                     replicas[i].recovery_queue.size();
-            if (load < best_load) {
-                best_load = load;
-                best_idx  = i;
+        if (replicas.size() <= 1U) { return 0U; }
+
+        const std::size_t prompt_len = spec.prompt_tokens.size();
+        std::vector<context::PrefixKey> prefix_keys;
+        if (config.enable_prefix_cache && prompt_len > 0 && block_tokens > 0 &&
+            replicas[0].store != nullptr) {
+            const std::uint64_t eff_ns =
+                context::derive_prefix_namespace(spec.namespace_id, weight_epoch, spec.lora_id);
+            prefix_keys = replicas[0].store->compute_prefix_keys(eff_ns, spec.prompt_tokens,
+                                                                 spec.mm_tags);
+        }
+
+        // Accumulate remaining uncomputed prefill tokens per replica so heavy prefill stragglers
+        // are balanced alongside concurrency and local Radix prefix cache affinity.
+        std::vector<std::uint64_t> rem_prefill(replicas.size(), 0);
+        for (const auto& [rid, r] : requests) {
+            (void)rid;
+            if (r.phase == RequestPhase::Completed || r.phase == RequestPhase::Cancelled) continue;
+            if (r.local_replica_idx < rem_prefill.size() && r.prompt_len > r.kv_computed_tokens) {
+                rem_prefill[r.local_replica_idx] += (r.prompt_len - r.kv_computed_tokens);
+            }
+        }
+
+        const std::uint64_t req_weight = std::max<std::uint64_t>(1U, block_tokens);
+        std::uint32_t best_idx         = 0;
+        std::uint64_t best_score       = UINT64_MAX;
+        std::size_t best_load          = SIZE_MAX;
+
+        for (std::uint32_t i = 0; i < replicas.size(); ++i) {
+            const auto& rep = replicas[i];
+            const std::size_t req_load = rep.active_ids.size() + rep.promoting_ids.size() +
+                                         rep.pending_queue.size() + rep.recovery_queue.size();
+            std::uint64_t hit_credit = 0;
+            if (!prefix_keys.empty() && rep.store != nullptr) {
+                const auto m = rep.store->match_prefix(prefix_keys, true);
+                const std::uint64_t dev_hit =
+                    static_cast<std::uint64_t>(m.device_only_blocks) * block_tokens;
+                const std::uint64_t host_only =
+                    m.matched_blocks > m.device_only_blocks
+                        ? static_cast<std::uint64_t>(m.matched_blocks - m.device_only_blocks) *
+                              block_tokens / 2ULL
+                        : 0ULL;
+                hit_credit = std::min<std::uint64_t>(prompt_len, dev_hit + host_only);
+            }
+            const std::uint64_t new_prefill =
+                prompt_len > hit_credit ? (prompt_len - hit_credit) : 0ULL;
+            const std::uint64_t score =
+                rem_prefill[i] + new_prefill + static_cast<std::uint64_t>(req_load) * req_weight;
+            if (score < best_score || (score == best_score && req_load < best_load)) {
+                best_score = score;
+                best_load  = req_load;
+                best_idx   = i;
             }
         }
         return best_idx;
@@ -1628,17 +1669,19 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns) {
             return false;
         }
 
-        // PipelineMicroBatch (pp_size > 1): partition work across up to free_slots() micro-batches
-        // and submit ALL slices cleanly with incrementing step_id / flight_slot / microbatch_id!
-        // When a step requires an async decision pause (e.g. SpecVerify + grammar), serialize to 1
-        // slice so concurrent micro-batches cannot alias shared device meta/scratch buffers.
+        // PipelineMicroBatch (pp_size > 1): partition one wave across at most min(pp_size,
+        // free_slots()) micro-batches so every PP stage stays saturated without shredding Decode
+        // batches into extra weight-read passes (leaving the +2 headroom in P+2 for inter-wave
+        // overlap). Recompute aligned graph buckets & CollectiveGeometry for every slice.
         if (flight_window.mode() == FlightMode::PipelineMicroBatch &&
             !envelope_will_pause_for_decision(*env_opt)) {
+            const std::uint32_t wave_cap =
+                std::min<std::uint32_t>(pp_size, flight_window.free_slots());
             std::uint32_t max_slices = 1;
             for (const auto& cmd : env_opt->replica_commands) {
                 if (cmd.work.size() > 1) {
                     const auto s = static_cast<std::uint32_t>(
-                        std::min<std::size_t>(cmd.work.size(), flight_window.free_slots()));
+                        std::min<std::size_t>(cmd.work.size(), wave_cap));
                     max_slices = std::max(max_slices, s);
                 }
             }
@@ -1658,30 +1701,62 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns) {
                     mb_env.step_id                   = next_step_id;
                     mb_env.flight_slot               = flight_window.allocate_slot();
                     for (std::size_t ci = 0; ci < mb_env.replica_commands.size(); ++ci) {
-                        auto& cmd         = mb_env.replica_commands[ci];
-                        cmd.step_id       = mb_env.step_id;
-                        cmd.flight_slot   = mb_env.flight_slot;
-                        cmd.microbatch_id = mb_env.flight_slot;
+                        auto& cmd             = mb_env.replica_commands[ci];
+                        cmd.step_id           = mb_env.step_id;
+                        cmd.flight_slot       = mb_env.flight_slot;
+                        cmd.microbatch_id     = mb_env.flight_slot;
+                        cmd.use_graph         = false;
+                        cmd.graph_bucket_rows = 0;
                         if (mb < per_cmd_slices[ci].size()) {
                             cmd.work = std::move(per_cmd_slices[ci][mb]);
-                            if ((cmd.mode == model::StepMode::Decode ||
-                                 cmd.mode == model::StepMode::SpeculativeVerify) &&
-                                !cmd.work.empty() && !config.model_spec.graph_buckets.empty()) {
-                                const std::uint32_t mb_bucket = StepScheduler::select_graph_bucket(
-                                    static_cast<std::uint32_t>(cmd.work.size()),
-                                    config.model_spec.graph_buckets);
-                                cmd.use_graph         = (mb_bucket > 0);
-                                cmd.graph_bucket_rows = mb_bucket;
-                            }
                         } else {
                             cmd.work.clear();
-                            cmd.use_graph         = false;
-                            cmd.graph_bucket_rows = 0;
                             if (cmd.mode != model::StepMode::Idle) {
                                 cmd.mode = model::StepMode::ZeroSource;
                             }
                         }
                     }
+                    recompute_collective_geometry(mb_env, coupled_domain);
+
+                    if (!mb_env.is_hybrid_step && !config.model_spec.graph_buckets.empty()) {
+                        bool graph_ok                = true;
+                        std::uint32_t max_rows       = 0;
+                        std::uint32_t ref_width      = 0;
+                        bool any_spec                = false;
+                        for (const auto& cmd : mb_env.replica_commands) {
+                            if (cmd.work.empty()) continue;
+                            if (cmd.mode != model::StepMode::Decode &&
+                                cmd.mode != model::StepMode::SpeculativeVerify) {
+                                graph_ok = false;
+                                break;
+                            }
+                            if (cmd.mode == model::StepMode::SpeculativeVerify) any_spec = true;
+                            if (ref_width == 0) {
+                                ref_width = cmd.verify_width;
+                            } else if (coupled_domain && cmd.verify_width != ref_width) {
+                                graph_ok = false;
+                                break;
+                            }
+                            max_rows =
+                                std::max(max_rows, static_cast<std::uint32_t>(cmd.work.size()));
+                        }
+                        if (graph_ok && max_rows > 0) {
+                            const std::uint32_t mb_bucket = StepScheduler::select_graph_bucket(
+                                max_rows, config.model_spec.graph_buckets);
+                            if (mb_bucket > 0 &&
+                                (!coupled_domain || !any_spec ||
+                                 ref_width == mb_env.replica_commands[0].collective.verify_width)) {
+                                for (auto& cmd : mb_env.replica_commands) {
+                                    if (!cmd.work.empty()) {
+                                        cmd.use_graph         = true;
+                                        cmd.graph_bucket_rows = mb_bucket;
+                                    }
+                                }
+                                recompute_collective_geometry(mb_env, coupled_domain);
+                            }
+                        }
+                    }
+
                     if (prepare_and_launch_envelope(std::move(mb_env), false, now_ns)) {
                         any_launched = true;
                     }
@@ -1719,7 +1794,7 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     }
     if (id >= impl_->next_request_id) impl_->next_request_id = id + 1;
 
-    const std::uint32_t local_idx = impl_->choose_replica(spec.target_replica_id);
+    const std::uint32_t local_idx = impl_->choose_replica(spec);
     auto& rep                     = impl_->replicas[local_idx];
 
     Impl::RequestRecord rec;
@@ -1909,8 +1984,17 @@ void EngineCore::resume() { impl_->paused = false; }
 bool EngineCore::healthy() const noexcept { return impl_->watchdog.healthy(); }
 
 EngineStats EngineCore::stats() const noexcept {
-    EngineStats s = impl_->stats;
-    s.healthy     = impl_->watchdog.healthy();
+    EngineStats s           = impl_->stats;
+    s.healthy               = impl_->watchdog.healthy();
+    std::uint64_t queued_pt = 0;
+    for (const auto& [rid, r] : impl_->requests) {
+        (void)rid;
+        if (r.phase == RequestPhase::Completed || r.phase == RequestPhase::Cancelled) continue;
+        if (r.prompt_len > r.kv_computed_tokens) {
+            queued_pt += (r.prompt_len - r.kv_computed_tokens);
+        }
+    }
+    s.queued_prefill_tokens = queued_pt;
     return s;
 }
 
@@ -1925,6 +2009,7 @@ KvPressureSummary EngineCore::kv_pressure() const {
         out.total_avail_bytes += cap.avail_bytes;
         out.total_evictable_bytes += cap.evictable_bytes;
         out.total_retiring_bytes += cap.retiring_bytes;
+        out.total_host_avail_bytes += tiered.host.avail_bytes;
         if (rep.store->schema().has_host_direct_tracks) {
             out.total_host_direct_avail_bytes += tiered.host.avail_bytes;
         }

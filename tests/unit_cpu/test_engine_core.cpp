@@ -579,22 +579,36 @@ TEST_CASE("EngineCore pp_size=4 runs P+2=6 concurrent pipeline micro-batches") {
         (void)engine.submit(std::move(req));
     }
 
-    // Pump 10 ticks while completions are held: exactly P+2 = 6 micro-batches enter flight!
-    for (int i = 0; i < 10; ++i) {
+    // Wave 1 splits the 8 requests into exactly pp_size=4 balanced micro-batches (2 reqs each),
+    // saturating all 4 pipeline stages without shredding into 6 unbalanced micro-batches.
+    for (int i = 0; i < 5; ++i) {
+        (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
+    }
+    CHECK(backend.pending.size() == 4);
+
+    // Submitting 2 more requests while Wave 1 is held immediately utilizes the +2 inter-wave
+    // overlap headroom in FlightWindow (reaching full P+2 = 6 concurrent micro-batches in flight!).
+    for (int i = 0; i < 2; ++i) {
+        RequestSpec req;
+        req.prompt_tokens     = std::vector<TokenId>(16, 100 + i);
+        req.max_output_tokens = 2;
+        (void)engine.submit(std::move(req));
+    }
+    for (int i = 5; i < 10; ++i) {
         (void)engine.tick(static_cast<std::uint64_t>(i + 1) * 1'000'000ULL);
     }
     CHECK(backend.pending.size() == 6);
 
-    // Release completions and drain all 8 requests.
+    // Release completions and drain all 10 requests.
     backend.hold_completions = false;
     int done_count           = 0;
-    for (int i = 0; i < 120 && done_count < 8; ++i) {
+    for (int i = 0; i < 160 && done_count < 10; ++i) {
         (void)engine.tick(static_cast<std::uint64_t>(100 + i) * 1'000'000ULL);
         for (const auto& ev : engine.poll_events()) {
             if (ev.finished) ++done_count;
         }
     }
-    CHECK(done_count == 8);
+    CHECK(done_count == 10);
     CHECK(engine.context_store(0).sequence_count() == 0);
 }
 
@@ -1133,9 +1147,26 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
             (void)engine.submit(std::move(req));
         }
         (void)engine.tick(1'000'000ULL);
-        // Must have launched ALL 4 micro-batches in flight simultaneously (P+2 = 4 slots)!
-        CHECK(backend.submitted_envelopes.size() == 4);
+        // One wave caps at pp_size=2 balanced micro-batches (2 reqs each, avoiding 4x B=1 shredding),
+        // with exact per-slice CollectiveGeometry recomputed for each micro-batch!
+        REQUIRE(backend.submitted_envelopes.size() == 2);
         CHECK(backend.submitted_envelopes[0].replica_commands[0].microbatch_id == 0);
+        CHECK(backend.submitted_envelopes[1].replica_commands[0].microbatch_id == 1);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].work.size() == 2);
+        CHECK(backend.submitted_envelopes[1].replica_commands[0].work.size() == 2);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].collective.domain_max_tokens == 8);
+        CHECK(backend.submitted_envelopes[1].replica_commands[0].collective.domain_max_tokens == 8);
+
+        // Submitting 2 more requests while wave 1 is still in flight uses the +2 overlap slots (P+2=4)!
+        for (int i = 0; i < 2; ++i) {
+            RequestSpec req;
+            req.prompt_tokens     = {5, 6, 7, 8};
+            req.max_output_tokens = 2;
+            (void)engine.submit(std::move(req));
+        }
+        (void)engine.tick(2'000'000ULL);
+        REQUIRE(backend.submitted_envelopes.size() == 4);
+        CHECK(backend.submitted_envelopes[2].replica_commands[0].microbatch_id == 2);
         CHECK(backend.submitted_envelopes[3].replica_commands[0].microbatch_id == 3);
     }
 
@@ -2239,6 +2270,114 @@ TEST_CASE("Stage 4: CapturePlan semantic anchor, Overlap CowFreeze, SpecCaptureT
         (void)bg.pump_once(1000, false);
         REQUIRE(sub.order.size() == 1U);
         CHECK(sub.order[0] == 20U); // Promote jumped ahead of Demote!
+    }
+}
+
+TEST_CASE("Pre-PD scheduler and coupled-DP routing invariants") {
+    const auto schema = make_kv_only_schema(4, 4096);
+
+    SUBCASE("Single-replica MixedPacked computes hybrid geometry accurately") {
+        ModelSpec mspec;
+        mspec.context_schema = schema;
+        mspec.vocab_size     = 512;
+        mspec.graph_buckets  = {1, 2, 4};
+
+        SchedulerPolicy pol;
+        pol.batch_shape    = BatchShapePolicy::MixedPacked;
+        pol.max_batch_size = 8;
+
+        DomainPlanner planner;
+        std::vector<ReplicaOffer> offers(1);
+        auto& offer              = offers[0];
+        offer.replica_id         = 0;
+        offer.free_flight_slots  = 1;
+        offer.can_accept_decode  = true;
+        offer.can_accept_prefill = true;
+        offer.prefill_budget     = 16;
+
+        SchedulableSeq dc;
+        dc.request_id      = 1;
+        dc.table_row       = 0;
+        dc.computed_tokens = 8;
+        dc.total_tokens    = 8;
+        dc.is_decode_ready = true;
+        offer.decode_candidates.push_back(dc);
+
+        SchedulableSeq pc;
+        pc.request_id      = 2;
+        pc.table_row       = 1;
+        pc.computed_tokens = 0;
+        pc.total_tokens    = 12;
+        pc.is_decode_ready = false;
+        offer.prefill_candidates.push_back(pc);
+
+        auto env = planner.plan_step(1, 0, offers, mspec, pol, 0, 0, false);
+        REQUIRE(env.has_value());
+        REQUIRE(env->replica_commands.size() == 1U);
+        const auto& cmd = env->replica_commands[0];
+        CHECK(env->is_hybrid_step);
+        CHECK_FALSE(cmd.is_decode_step);
+        CHECK_FALSE(cmd.use_graph);
+        CHECK(cmd.collective.domain_max_tokens == 13U); // 1 decode + 12 packed prefill
+        CHECK(cmd.collective.vocab_slot_cols == 13U);
+        CHECK(planner.prefill_wait_steps() == 0U);
+    }
+
+    SUBCASE("Coupled-DP choose_replica balances prefill load and honors Radix prefix affinity") {
+        ParallelConfig pcfg;
+        pcfg.dp_size = 2;
+        pcfg.ep_size = 2;
+
+        EngineConfig cfg;
+        cfg.topology                          = build_topology(pcfg);
+        cfg.model_spec.context_schema         = schema;
+        cfg.model_spec.vocab_size             = 512;
+        cfg.model_spec.eos_token_ids          = {kByteEos};
+        cfg.enable_prefix_cache               = true;
+        cfg.context_config.device_arena_bytes = 4ULL * 1024 * 1024;
+
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+        std::uint64_t now_ns = 1'000'000ULL;
+        auto pump = [&](int steps) {
+            for (int i = 0; i < steps; ++i) {
+                now_ns += 1'000'000ULL;
+                (void)engine.tick(now_ns);
+            }
+        };
+
+        // Warm replica 0 with a 16-token prefix [10..25] and complete it so blocks are published.
+        RequestSpec warm;
+        warm.target_replica_id = 0;
+        warm.max_output_tokens = 1;
+        for (int t = 10; t < 26; ++t) warm.prompt_tokens.push_back(t);
+        const RequestId warm_id = engine.submit(std::move(warm));
+        CHECK(engine.stats().queued_prefill_tokens == 16U);
+        pump(30);
+        CHECK(engine.request_status(warm_id)->phase == RequestPhase::Completed);
+        CHECK(engine.stats().queued_prefill_tokens == 0U);
+
+        // Request sharing the 16-token prefix on an otherwise idle domain must route to replica 0!
+        RequestSpec hit_req;
+        hit_req.max_output_tokens = 1;
+        for (int t = 10; t < 30; ++t) hit_req.prompt_tokens.push_back(t);
+        const RequestId hit_id = engine.submit(std::move(hit_req));
+        CHECK(engine.request_status(hit_id)->replica_id == 0U);
+        pump(30);
+
+        // Now queue a heavy 128-token prefill on replica 0; a fresh cold request must choose replica 1!
+        RequestSpec heavy;
+        heavy.target_replica_id = 0;
+        heavy.max_output_tokens = 1;
+        heavy.prompt_tokens.assign(128, 77);
+        (void)engine.submit(std::move(heavy));
+        CHECK(engine.stats().queued_prefill_tokens == 128U);
+
+        RequestSpec cold;
+        cold.max_output_tokens = 1;
+        cold.prompt_tokens     = {100, 101, 102, 103, 104, 105, 106, 107};
+        const RequestId cold_id = engine.submit(std::move(cold));
+        CHECK(engine.request_status(cold_id)->replica_id == 1U);
     }
 }
 

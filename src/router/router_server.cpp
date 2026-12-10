@@ -218,9 +218,63 @@ struct RouterRuntime::Impl {
     std::vector<DeliveryEvent> delivery_drain_buf;
     std::thread delivery_thread;
 
+    struct PendingLeaseRelease {
+        std::shared_ptr<WorkerPeer> prefill_peer;
+        std::uint64_t lease_id    = 0;
+        std::uint32_t attempts    = 0;
+        std::uint64_t next_try_ns = 0;
+    };
+
     // Confined strictly to delivery_thread (ZERO locks needed!).
     FlatMap<std::uint64_t, std::shared_ptr<RoutedRequestSession>> active_sessions;
     FlatMap<SessionStreamKey, std::uint64_t, SessionStreamKeyHash> stream_to_req;
+    std::vector<PendingLeaseRelease> pending_lease_releases;
+
+    void send_or_enqueue_lease_release(const std::shared_ptr<WorkerPeer>& peer,
+                                       std::uint64_t lease_id) {
+        if (lease_id == 0 || !peer || !peer->pool) return;
+        const auto payload = serve::encode_mux_release_lease(serve::MuxReleaseLease{lease_id});
+        if (auto psess = peer->pool->pick_session()) {
+            if (psess->send_frame(0, net::MuxTag::ReleaseLease, payload)) { return; }
+        }
+        pending_lease_releases.push_back(
+            PendingLeaseRelease{peer, lease_id, 1U, steady_now_ns() + 50'000'000ULL});
+    }
+
+    void pump_pending_lease_releases(std::uint64_t now_ns) {
+        if (pending_lease_releases.empty()) return;
+        static constexpr std::uint64_t kBackoffMs[] = {50, 100, 200, 500, 1000, 2000};
+        std::size_t w = 0;
+        for (std::size_t i = 0; i < pending_lease_releases.size(); ++i) {
+            auto& item = pending_lease_releases[i];
+            if (!item.prefill_peer || !item.prefill_peer->pool) continue;
+            if (now_ns < item.next_try_ns) {
+                if (w != i) pending_lease_releases[w] = std::move(item);
+                ++w;
+                continue;
+            }
+            bool sent = false;
+            if (auto psess = item.prefill_peer->pool->pick_session()) {
+                sent = psess->send_frame(
+                    0, net::MuxTag::ReleaseLease,
+                    serve::encode_mux_release_lease(serve::MuxReleaseLease{item.lease_id}));
+            }
+            if (sent) continue;
+            if (item.attempts >= 6U) {
+                log::warn("router", "ReleaseLease retry exhausted for lease_id=" +
+                                        std::to_string(item.lease_id) + " on peer=" +
+                                        item.prefill_peer->ep.instance_id +
+                                        " (falling back to Prefill TTL)");
+                continue;
+            }
+            const std::uint64_t delay_ms = kBackoffMs[std::min<std::uint32_t>(item.attempts, 5U)];
+            ++item.attempts;
+            item.next_try_ns = now_ns + delay_ms * 1'000'000ULL;
+            if (w != i) pending_lease_releases[w] = std::move(item);
+            ++w;
+        }
+        pending_lease_releases.resize(w);
+    }
 
     Impl(RouterServerConfig cfg, std::unique_ptr<frontend::TextFrontend> fe)
         : config(std::move(cfg)),
@@ -549,14 +603,8 @@ struct RouterRuntime::Impl {
         // quarantine or TTL so Prefill HBM is never freed under an in-flight RDMA read!
         if (s.lease_reserved && !s.lease_released) {
             s.lease_released = true;
-            if (allow_normal_lease_release && s.manifest.export_lease_id != 0 && s.prefill_peer &&
-                s.prefill_peer->pool) {
-                if (auto psess = s.prefill_peer->pool->pick_session()) {
-                    (void)psess->send_frame(
-                        0, net::MuxTag::ReleaseLease,
-                        serve::encode_mux_release_lease(
-                            serve::MuxReleaseLease{s.manifest.export_lease_id}));
-                }
+            if (allow_normal_lease_release && s.manifest.export_lease_id != 0) {
+                send_or_enqueue_lease_release(s.prefill_peer, s.manifest.export_lease_id);
             }
             replica_router.release_export_lease(s.decision.prefill_slot);
             s.lease_reserved = false;
@@ -895,13 +943,8 @@ struct RouterRuntime::Impl {
                 s->manifest.hit_eos ||
                 (s->manifest.first_token.has_value() && s->creq.sampling.max_tokens <= 1);
             if (done_on_prefill) {
-                if (s->manifest.export_lease_id != 0 && s->prefill_peer && s->prefill_peer->pool) {
-                    if (auto psess = s->prefill_peer->pool->pick_session()) {
-                        (void)psess->send_frame(
-                            0, net::MuxTag::ReleaseLease,
-                            serve::encode_mux_release_lease(
-                                serve::MuxReleaseLease{s->manifest.export_lease_id}));
-                    }
+                if (s->manifest.export_lease_id != 0) {
+                    send_or_enqueue_lease_release(s->prefill_peer, s->manifest.export_lease_id);
                     s->lease_released = true;
                 }
                 if (s->manifest.first_token.has_value() && !s->manifest.hit_eos) {
@@ -983,13 +1026,8 @@ struct RouterRuntime::Impl {
                 replica_router.finish_decode_import(s->decision.decode_slot, s->import_bytes);
                 s->import_outstanding = false;
             }
-            if (s->manifest.export_lease_id != 0 && s->prefill_peer && s->prefill_peer->pool) {
-                if (auto psess = s->prefill_peer->pool->pick_session()) {
-                    (void)psess->send_frame(
-                        0, net::MuxTag::ReleaseLease,
-                        serve::encode_mux_release_lease(
-                            serve::MuxReleaseLease{s->manifest.export_lease_id}));
-                }
+            if (s->manifest.export_lease_id != 0) {
+                send_or_enqueue_lease_release(s->prefill_peer, s->manifest.export_lease_id);
                 s->lease_released = true;
                 if (s->lease_reserved) {
                     replica_router.release_export_lease(s->decision.prefill_slot);
@@ -1142,6 +1180,9 @@ struct RouterRuntime::Impl {
                     break;
                 }
                 case DeliveryEvent::Kind::WorkerDead: {
+                    std::erase_if(pending_lease_releases, [&](const PendingLeaseRelease& item) {
+                        return !item.prefill_peer || item.prefill_peer == ev.peer;
+                    });
                     std::vector<std::shared_ptr<RoutedRequestSession>> affected;
                     for (const auto& [rseq, s] : active_sessions) {
                         (void)rseq;
@@ -1182,6 +1223,8 @@ struct RouterRuntime::Impl {
                     break;
                 }
             }
+
+            pump_pending_lease_releases(now_ns);
 
             // Sweep upstream TTFT timeout, inter-token idle timeout, and slow-client write timeout.
             const std::uint64_t ttft_to_ns =

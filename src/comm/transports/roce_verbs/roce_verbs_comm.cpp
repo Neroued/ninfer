@@ -21,16 +21,23 @@ namespace {
 
 using namespace ninfer::comm::roce;
 
-StreamPlan plan_small_stream(std::size_t bytes, unsigned rails, std::size_t elem_align) {
+StreamPlan plan_small_stream(std::size_t bytes, unsigned lanes_avail, unsigned rails,
+                             unsigned capacity, std::size_t elem_align) {
     if (bytes == 0U) { return {0U, 0U, 0U}; }
-    if (bytes <= kSmallSingleRailBytes || rails <= 1U) {
+    if (bytes <= kSmallSingleRailBytes || rails <= 1U || lanes_avail <= 1U) {
+        if (bytes > capacity) {
+            throw std::logic_error("roce_verbs::plan_small_stream: payload exceeds single-lane capacity");
+        }
         return {1U, static_cast<unsigned>(bytes), 1U};
     }
-    const unsigned lanes = std::min<unsigned>(rails, kSmallLanes);
+    const unsigned lanes = std::min<unsigned>(std::min(rails, lanes_avail), kSmallLanes);
     const std::size_t unit = std::max<std::size_t>(16U, elem_align);
     const std::size_t half = align_up((bytes + lanes - 1U) / lanes, unit);
-    const unsigned tile    = static_cast<unsigned>(std::min<std::size_t>(kSmallRailCapacity, half));
+    const unsigned tile    = static_cast<unsigned>(std::min<std::size_t>(capacity, half));
     const unsigned tiles   = static_cast<unsigned>((bytes + tile - 1U) / tile);
+    if (tiles > lanes) {
+        throw std::logic_error("roce_verbs::plan_small_stream: payload exceeds small link capacity");
+    }
     return {std::min(lanes, tiles), tile, tiles};
 }
 
@@ -136,8 +143,9 @@ public:
         DeviceBuffer dst(device_id_, 256U << 10);
         src.fill(0);
         dst.fill(0);
-        // Prime both small (single-rail + dual-rail) and bulk paths cleanly.
-        for (std::size_t bytes : {std::size_t(256), std::size_t(10240), std::size_t(131072)}) {
+        // Prime small (single-rail + dual-rail), 32..64 KiB boundary, and bulk paths cleanly.
+        for (std::size_t bytes :
+             {std::size_t(256), std::size_t(10240), std::size_t(40960), std::size_t(131072)}) {
             CollectiveCall call{Collective::AllReduce, DType::BF16, bytes / 2U, Reduction::Sum, 0};
             enqueue(call, src.span().subspan(0, bytes), dst.span().subspan(0, bytes), exec,
                     CommExecutionHint{0, false, false});
@@ -183,6 +191,7 @@ public:
         if (exec == nullptr || !exec->valid()) {
             throw std::invalid_argument("roce_verbs::enqueue requires valid ExecutionView");
         }
+        shared_progress_engine().check();
         if (call.count == 0) { return; }
         const std::size_t elem_bytes = dtype_size(call.dtype);
         if (elem_bytes == 0) {
@@ -292,7 +301,7 @@ public:
             }
         }
 
-        const bool use_small = (max_bytes <= kSmallBytes);
+        const bool use_small = (max_bytes <= small_max_bytes());
         auto& link           = use_small ? *small_link_ : *bulk_link_;
         const auto dv        = link.device_view();
 
@@ -314,8 +323,8 @@ public:
         op.pdl_dependent    = hint.pdl_dependent;
 
         if (use_small) {
-            op.tx = plan_small_stream(tx_bytes, dv.rails, elem_bytes);
-            op.rx = plan_small_stream(rx_bytes, dv.rails, elem_bytes);
+            op.tx = plan_small_stream(tx_bytes, dv.lanes, dv.rails, dv.capacity, elem_bytes);
+            op.rx = plan_small_stream(rx_bytes, dv.lanes, dv.rails, dv.capacity, elem_bytes);
             launch_small(op, *exec);
         } else {
             op.tx = plan_bulk_stream(tx_bytes, dv.lanes, dv.capacity, elem_bytes);
@@ -329,6 +338,7 @@ public:
         if (exec == nullptr || !exec->valid()) {
             throw std::invalid_argument("roce_verbs::exchange requires valid ExecutionView");
         }
+        shared_progress_engine().check();
         if (transfers.empty()) { return; }
         const std::uint32_t remote = 1U - rank_;
         ConstMemorySpan send_span{};
@@ -372,7 +382,7 @@ public:
             }
         }
 
-        const bool use_small = (max_bytes <= kSmallBytes);
+        const bool use_small = (max_bytes <= small_max_bytes());
         auto& link           = use_small ? *small_link_ : *bulk_link_;
         const auto dv        = link.device_view();
 
@@ -388,8 +398,8 @@ public:
         op.pdl_dependent = hint.pdl_dependent;
 
         if (use_small) {
-            op.tx = plan_small_stream(tx_bytes, dv.rails, 1U);
-            op.rx = plan_small_stream(rx_bytes, dv.rails, 1U);
+            op.tx = plan_small_stream(tx_bytes, dv.lanes, dv.rails, dv.capacity, 1U);
+            op.rx = plan_small_stream(rx_bytes, dv.lanes, dv.rails, dv.capacity, 1U);
             launch_small(op, *exec);
         } else {
             op.tx = plan_bulk_stream(tx_bytes, dv.lanes, dv.capacity, 1U);
@@ -403,6 +413,7 @@ public:
         if (exec == nullptr || !exec->valid()) {
             throw std::invalid_argument("roce_verbs::variable_all_to_all requires ExecutionView");
         }
+        shared_progress_engine().check();
         const auto dv = bulk_link_->device_view();
         // When send_offsets_dev is null, caller uses fixed peer stride: offset = remote * stride.
         const std::uint32_t remote = 1U - rank_;
@@ -427,6 +438,14 @@ public:
     }
 
 private:
+    [[nodiscard]] std::size_t small_max_bytes() const noexcept {
+        const auto dv = small_link_->device_view();
+        if (dv.rails >= 2U && dv.lanes >= 2U) {
+            return std::min<std::size_t>(kSmallBytes, std::size_t(dv.lanes) * dv.capacity);
+        }
+        return static_cast<std::size_t>(dv.capacity);
+    }
+
     const std::byte* resolve_gpu_ptr(ConstMemorySpan span) const {
         if (span.kind == MemoryKind::HostPinned) {
             void* dev = nullptr;

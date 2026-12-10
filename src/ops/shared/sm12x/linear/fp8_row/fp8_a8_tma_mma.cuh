@@ -177,7 +177,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
         }
     }
     // All consumers must finish reading staged inputs before the epilogue reuses the storage.
-    __syncthreads();
+    asm volatile("bar.sync 1, %0;" ::"r"(Schedule::kThreads - Schedule::kProducerThreads) : "memory");
     fp8_finish_mma_tile<Schedule, FullTokens>(
         output, epilogue, row_policy, fp8_tma_shared, accumulators, operands.x_scales,
         operands.scales, row_begin, token_begin, operands.rows, token_offset + count, warp, lane);

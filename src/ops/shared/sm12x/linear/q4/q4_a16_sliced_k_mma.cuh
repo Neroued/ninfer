@@ -263,7 +263,11 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sli
                     sum.z += value.z;
                     sum.w += value.w;
                 }
-                const int r0        = row_begin + mi * 16 + gid;
+                constexpr bool kRowPaired = []() constexpr {
+                    if constexpr (requires { RowPolicy::kPaired; }) return RowPolicy::kPaired;
+                    else return false;
+                }();
+                const int r0        = row_begin + mi * (kRowPaired ? 8 : 16) + gid;
                 const int t0        = token0 + ni * 8 + 2 * lid;
                 const int token_end = token_begin + min(tokens, token0 + Schedule::kTokenCapacity);
                 if constexpr (SplitK) {

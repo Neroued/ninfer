@@ -13,6 +13,7 @@
 #include "ops/shared/sm12x/linear/q4/q4_pool.cuh"
 #include "ops/shared/sm12x/linear/q5/q5_pool.cuh"
 #include "ops/shared/sm12x/linear/q6/q6_pool.cuh"
+#include "ops/shared/sm12x/linear/epilogue/swiglu_packet.h"
 
 #include <algorithm>
 #include <bit>
@@ -908,7 +909,11 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
     std::uint32_t chosen_nvfp4_tag = kPktTagNvfp4Auto;
     auto can_omit_bf16 = [&](QuantKind qk) -> bool {
         if (opts.require_bf16 || !all_same_quant || qk == QuantKind::None) { return false; }
-        const std::int32_t probes[] = {min_tokens, max_tokens, 16, 32, 64, 128, 129, 256, 257};
+        const std::int32_t fast_probes[] = {
+            min_tokens, max_tokens, 1,   2,   4,   8,    9,    16,   17,   32,   33,
+            64,         65,         96,  97,  128, 129,  192,  193,  256,  257,  384,
+            385,        512,        513, 768, 769, 1024, 1025, 1536, 1537, 2048, 2049,
+            4096};
         bool nvfp4_layout_set = false;
         nvfp4::Nvfp4ScaleLayout uniform_nvfp4_layout = nvfp4::Nvfp4ScaleLayout::RowMajor;
         for (const auto& c : consumers) {
@@ -916,8 +921,7 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
             const auto pool = pool_for_qtype(cfg, c.weight_qtype, c.weight_layout);
             const auto eff_pol =
                 effective_policy_for_weight(c.weight_qtype, c.policy, c.activation_scale);
-            for (const std::int32_t t : probes) {
-                if (t < min_tokens || t > max_tokens) { continue; }
+            auto check_t = [&](std::int32_t t) -> bool {
                 const auto dec = resolve_route(cfg, LinearOpKind::Linear, c.weight_qtype,
                                                c.weight_layout, c.n, t, k, eff_pol, true, true);
                 const auto& d  = pool[dec.kernel_index];
@@ -930,8 +934,29 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
                     } else if (req_layout != uniform_nvfp4_layout) {
                         return false;
                     }
-                } else {
-                    if (d.act_path != common::ActivationPath::A8) { return false; }
+                    return true;
+                }
+                return d.act_path == common::ActivationPath::A8;
+            };
+            for (const std::int32_t t : fast_probes) {
+                if (t < min_tokens || t > max_tokens) { continue; }
+                if (!check_t(t)) { return false; }
+            }
+            if (max_tokens - min_tokens <= 4096) {
+                for (std::int32_t t = min_tokens + 1; t < max_tokens; ++t) {
+                    if (!check_t(t)) { return false; }
+                }
+            } else {
+                const std::int32_t head_end   = min_tokens + 512;
+                const std::int32_t tail_begin = max_tokens - 512;
+                for (std::int32_t t = min_tokens + 1; t <= head_end; ++t) {
+                    if (!check_t(t)) { return false; }
+                }
+                for (std::int32_t t = head_end + 16; t < tail_begin; t += 16) {
+                    if (!check_t(t)) { return false; }
+                }
+                for (std::int32_t t = tail_begin; t < max_tokens; ++t) {
+                    if (!check_t(t)) { return false; }
                 }
             }
         }
@@ -1290,6 +1315,690 @@ void sm12x_linear_split_packet(const TargetLinearConfig& cfg, const ActivationPa
         nullptr, 0, x.tokens, policy, workspace, exec);
 }
 
+namespace {
+
+SwiGluPacketKind packet_kind_from_runtime_tag(std::uint32_t rt_kind) noexcept {
+    if (rt_kind == kPktTagNvfp4RowMajor) return SwiGluPacketKind::Nvfp4RowMajor;
+    if (rt_kind == kPktTagNvfp4Tiled128) return SwiGluPacketKind::Nvfp4Tiled128;
+    if (rt_kind == kPktTagNvfp4Tiled256) return SwiGluPacketKind::Nvfp4Tiled256;
+    if (rt_kind == kPktTagMxfp8A8) return SwiGluPacketKind::Mxfp8;
+    return SwiGluPacketKind::None;
+}
+
+double swiglu_out_bytes_per_elem(SwiGluPacketKind pkind) noexcept {
+    switch (pkind) {
+    case SwiGluPacketKind::Nvfp4RowMajor:
+    case SwiGluPacketKind::Nvfp4Tiled128:
+    case SwiGluPacketKind::Nvfp4Tiled256: return 0.5 + 1.0 / 16.0;
+    case SwiGluPacketKind::Mxfp8: return 1.0 + 1.0 / 32.0;
+    default: return 2.0;
+    }
+}
+
+bool swiglu_qtype_allows_generic_split_k(QType qtype) noexcept {
+    // NVFP4 A4 TMA Split-K and FP8_ROW A8 TMA TailWave Split-K are encoded directly as
+    // fixed_split_k / internal_tail_split_k descriptors; BF16 supports fused Uniform & TailWave Split-K.
+    return qtype == QType::BF16;
+}
+
+bool swiglu_kernel_supports_fused(QType qtype, const common::KernelDescriptor& d,
+                                  std::int32_t gate_up_rows, std::int32_t k,
+                                  SwiGluPacketKind want_pkt) noexcept {
+    const std::int32_t half_n = gate_up_rows / 2;
+    (void)k;
+    if (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) {
+        if (d.id >= nvfp4::kNvfp4A4Tma_T128_R128_K256 &&
+            d.id <= nvfp4::kNvfp4A4Tma_T256_R128_K256_SK2) {
+            const int parts = nvfp4::nvfp4_tma_split_partitions(d.id);
+            if (parts > 1) {
+                return want_pkt == SwiGluPacketKind::None && (gate_up_rows % d.bm) == 0;
+            }
+            if ((half_n % 128) != 0) { return false; }
+            if (want_pkt == SwiGluPacketKind::None ||
+                want_pkt == SwiGluPacketKind::Nvfp4RowMajor ||
+                want_pkt == SwiGluPacketKind::Mxfp8) {
+                return true;
+            }
+            if (want_pkt == SwiGluPacketKind::Nvfp4Tiled128 ||
+                want_pkt == SwiGluPacketKind::Nvfp4Tiled256) {
+                return (half_n % 256) == 0;
+            }
+            return false;
+        }
+        if (d.act_path == common::ActivationPath::A4) {
+            if ((gate_up_rows % d.bm) != 0) { return false; }
+            if (want_pkt == SwiGluPacketKind::None ||
+                want_pkt == SwiGluPacketKind::Nvfp4RowMajor ||
+                want_pkt == SwiGluPacketKind::Mxfp8) {
+                return true;
+            }
+            if (want_pkt == SwiGluPacketKind::Nvfp4Tiled128 ||
+                want_pkt == SwiGluPacketKind::Nvfp4Tiled256) {
+                return (half_n % 256) == 0;
+            }
+            return false;
+        }
+        if (d.archetype == common::KernelArchetype::CpAsyncMma) {
+            if ((gate_up_rows % d.bm) != 0) { return false; }
+            if (want_pkt == SwiGluPacketKind::None) { return true; }
+            return want_pkt == SwiGluPacketKind::Nvfp4RowMajor && ((d.bm / 2) % 16) == 0;
+        }
+        if (want_pkt != SwiGluPacketKind::None) { return false; }
+        if (d.archetype == common::KernelArchetype::SlicedKMma) {
+            return (gate_up_rows % d.bm) == 0;
+        }
+        // GEMV / SIMT: StagedRaw schedules require half_n % 128 == 0; Direct schedules work for any align_m.
+        const bool is_staged =
+            d.id == nvfp4::kNvfp4A16Gemv_W4_R2_V16_Staged ||
+            d.id == nvfp4::kNvfp4A16Gemv_W8_R2_V16_Staged ||
+            d.id == nvfp4::kNvfp4A16Gemv_W8_R4_V16_Staged ||
+            d.id == nvfp4::kNvfp4A16Gemv_W8_R2_V16_Stream ||
+            d.id == nvfp4::kNvfp4A16Simt_T2_W8_R2_Shared ||
+            d.id == nvfp4::kNvfp4A16Simt_T2_R4_W2_Staged ||
+            d.id == nvfp4::kNvfp4A16Simt_T4_W8_R2_Shared;
+        return is_staged ? ((half_n % 128) == 0) : ((half_n % 8) == 0);
+    }
+    if (qtype == QType::FP8_E4M3FN_ROW_BF16) {
+        if (want_pkt != SwiGluPacketKind::None) { return false; }
+        return (gate_up_rows % d.bm) == 0;
+    }
+    if (qtype == QType::MXFP8) {
+        if ((gate_up_rows % d.bm) != 0) { return false; }
+        if (want_pkt == SwiGluPacketKind::None) { return true; }
+        if (d.act_path != common::ActivationPath::A8) { return false; }
+        if (want_pkt == SwiGluPacketKind::Mxfp8) { return ((d.bm / 2) % 32) == 0; }
+        if (want_pkt == SwiGluPacketKind::Nvfp4RowMajor) { return ((d.bm / 2) % 16) == 0; }
+        return false;
+    }
+    if (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32) {
+        if (want_pkt != SwiGluPacketKind::None) { return false; }
+        if (d.id == fp8_block::kFp8BlockA8Tma_192x96_K128_S2 ||
+            d.id == fp8_block::kFp8BlockA8Tma_192x128_K128_S2) {
+            return (gate_up_rows % d.bm) == 0 && (half_n % 32) == 0;
+        }
+        if (d.archetype == common::KernelArchetype::TmaMma) {
+            return (gate_up_rows % d.bm) == 0 && (gate_up_rows % 128) == 0 &&
+                   (half_n % (d.bm / 2)) == 0;
+        }
+        return (gate_up_rows % d.bm) == 0;
+    }
+    if (qtype == QType::Q8_G32_FP16) {
+        if (want_pkt != SwiGluPacketKind::None) { return false; }
+        if (d.id == q8::kQ8Grouped_T16_KW2 || d.id == q8::kQ8Grouped_T32_KW2) { return false; }
+        if (d.archetype == common::KernelArchetype::TmaMma) {
+            return (gate_up_rows % d.bm) == 0;
+        }
+        if (d.archetype == common::KernelArchetype::CpAsyncMma &&
+            d.id != q8::kQ8Mma_Fallback_Pred) {
+            return (gate_up_rows % d.bm) == 0;
+        }
+        return true;
+    }
+    if (qtype == QType::Q4_G64_FP16) {
+        if (want_pkt != SwiGluPacketKind::None) { return false; }
+        if (d.id == q4::kQ4Gemv_R1_W8) { return false; }
+        if (d.archetype == common::KernelArchetype::TmaMma ||
+            d.archetype == common::KernelArchetype::CpAsyncMma) {
+            return (gate_up_rows % d.bm) == 0;
+        }
+        return true;
+    }
+    if (qtype == QType::Q5_G64_FP16) {
+        if (want_pkt != SwiGluPacketKind::None) { return false; }
+        if (d.id >= q5::kQ5Direct_R1_T1_W4 && d.id <= q5::kQ5Direct_R1_T4_W2) { return false; }
+        if (d.archetype == common::KernelArchetype::TmaMma ||
+            d.archetype == common::KernelArchetype::CpAsyncMma) {
+            return (gate_up_rows % d.bm) == 0;
+        }
+        return true;
+    }
+    if (qtype == QType::Q6_G64_FP16) {
+        if (want_pkt != SwiGluPacketKind::None) { return false; }
+        if (d.archetype == common::KernelArchetype::TmaMma ||
+            d.archetype == common::KernelArchetype::CpAsyncMma) {
+            return (gate_up_rows % d.bm) == 0;
+        }
+        return true;
+    }
+    if (qtype == QType::BF16) {
+        if (want_pkt != SwiGluPacketKind::None) { return false; }
+        if (d.archetype == common::KernelArchetype::TmaMma ||
+            d.archetype == common::KernelArchetype::PersistentTmaMma ||
+            d.archetype == common::KernelArchetype::CpAsyncMma) {
+            return (gate_up_rows % d.bm) == 0;
+        }
+        return true;
+    }
+    return false;
+}
+
+std::size_t swiglu_route_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
+                                         const common::KernelDescriptor& desc,
+                                         const common::SplitKPlan& sk,
+                                         const common::RasterPlan& rast,
+                                         std::int32_t gate_up_rows, std::int32_t tokens,
+                                         std::int32_t k, bool prequantized) {
+    const common::SplitKPlan eff_sk =
+        swiglu_qtype_allows_generic_split_k(qtype) ? sk : common::SplitKPlan{};
+    return route_workspace_bytes(cfg, qtype, desc, eff_sk, rast, gate_up_rows, tokens, k,
+                                 prequantized);
+}
+
+template <class Pred>
+common::RouteDecision resolve_swiglu_route_pred(const TargetLinearConfig& cfg, QType qtype,
+                                                QuantLayout layout, std::int32_t gate_up_rows,
+                                                std::int32_t tokens, std::int32_t k,
+                                                ActivationPolicy policy, bool prequantized,
+                                                bool has_workspace, SwiGluPacketKind want_pkt,
+                                                Pred&& extra_pred) {
+    const auto pool = pool_for_qtype(cfg, qtype, layout);
+    common::ProblemDesc prob{
+        .qtype              = qtype,
+        .m                  = gate_up_rows,
+        .n                  = tokens,
+        .k                  = k,
+        .policy             = policy,
+        .prequantized       = prequantized,
+        .has_workspace      = has_workspace,
+        .allow_split_k      = has_workspace && swiglu_qtype_allows_generic_split_k(qtype),
+        .is_swiglu          = true,
+        .out_bytes_per_elem = swiglu_out_bytes_per_elem(want_pkt),
+    };
+
+    if (!common::tuning::is_tier3_only() && want_pkt == SwiGluPacketKind::None) {
+        const auto* t2 = lookup_tier2_route(cfg.tier2_routes, LinearOpKind::SwiGLU, qtype, policy,
+                                            gate_up_rows, k, tokens);
+        if (!t2) {
+            t2 = lookup_tier2_route(cfg.tier2_routes, LinearOpKind::Linear, qtype, policy,
+                                    gate_up_rows, k, tokens);
+        }
+        if (t2) {
+            if (const auto* desc = find_descriptor(pool, t2->kernel_id);
+                desc && swiglu_kernel_supports_fused(qtype, *desc, gate_up_rows, k, want_pkt) &&
+                extra_pred(*desc) && common::evaluate_kernel_cost(cfg.hw, *desc, prob).eligible) {
+                common::RouteDecision dec{};
+                dec.found        = true;
+                dec.kernel_index = static_cast<std::size_t>(desc - pool.data());
+                dec.kernel_id    = desc->id;
+                dec.raster       = common::RasterPlan{t2->rast, t2->rast_group};
+                return dec;
+            }
+        }
+    }
+
+    common::RouteDecision best{};
+    best.est_us = 1e30;
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+        const auto& d = pool[i];
+        if (!swiglu_kernel_supports_fused(qtype, d, gate_up_rows, k, want_pkt)) { continue; }
+        if (!extra_pred(d)) { continue; }
+        const auto ev = common::evaluate_kernel_cost(cfg.hw, d, prob);
+        if (!ev.eligible) { continue; }
+        if (ev.est_us < best.est_us) {
+            best.found        = true;
+            best.kernel_index = i;
+            best.kernel_id    = d.id;
+            best.est_us       = ev.est_us;
+            best.split_k      = swiglu_qtype_allows_generic_split_k(qtype) ? ev.split_k
+                                                                            : common::SplitKPlan{};
+            best.raster       = ev.raster;
+        }
+    }
+    return best;
+}
+
+bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const common::KernelDescriptor& desc,
+                                const common::SplitKPlan& sk, const common::RasterPlan& rast,
+                                const __nv_bfloat16* x_bf16, const ActivationPacket* in_pkt,
+                                const Weight& w, __nv_bfloat16* out_bf16, const __nv_bfloat16* bias,
+                                float clamp_limit, const SwiGluPacketDesc* out_pkt, std::int32_t t,
+                                WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto ws_scope = workspace.scope();
+    if (w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) {
+        const bool is_a4      = (desc.act_path == common::ActivationPath::A4);
+        const auto a4_layout  = nvfp4::nvfp4_required_scale_layout(desc.id);
+        const int split_parts = nvfp4::nvfp4_tma_split_partitions(desc.id);
+        const std::size_t psz = nvfp4::nvfp4_a4_split_k_partial_bytes(w.n, t, split_parts);
+        nvfp4::Nvfp4A4Workspace a4_ws{};
+        bool prequant = false;
+        if (is_a4) {
+            if (packet_matches_nvfp4_a4(in_pkt, w, a4_layout)) {
+                a4_ws    = nvfp4::bind_nvfp4_a4_packet_storage(in_pkt->opaque_storage, t, w.k,
+                                                               a4_layout);
+                prequant = true;
+                if (psz > 0) {
+                    a4_ws.partials      = reinterpret_cast<float*>(workspace.alloc_bytes(psz, 256).data);
+                    a4_ws.partial_bytes = psz;
+                }
+            } else {
+                a4_ws = nvfp4::allocate_nvfp4_a4_workspace(workspace, t, w.k, a4_layout, psz);
+            }
+        }
+        float alpha = 1.0F;
+        if (w.qtype == QType::NVFP4) {
+            alpha = is_a4 ? (1.0F / (w.input_scale * w.weight_scale)) : (1.0F / w.weight_scale);
+        } else {
+            alpha = is_a4 ? (w.weight_scale / w.input_scale) : w.weight_scale;
+        }
+        nvfp4::Nvfp4LaunchArgs args{
+            .x               = x_bf16,
+            .codes           = static_cast<const std::uint8_t*>(w.qdata),
+            .scales          = static_cast<const std::uint8_t*>(w.scales),
+            .out             = out_bf16,
+            .bias            = bias,
+            .a4_ws           = a4_ws,
+            .a4_layout       = a4_layout,
+            .a4_prequantized = prequant,
+            .alpha           = alpha,
+            .input_scale     = w.input_scale,
+            .m               = w.n,
+            .n               = t,
+            .k               = w.k,
+            .stream          = exec.stream(),
+            .raster          = rast,
+        };
+        return nvfp4::dispatch_nvfp4_swiglu(desc.id, args, clamp_limit, out_pkt);
+    }
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
+        const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
+        const std::size_t psz =
+            is_a8 ? fp8_row::fp8_row_tma_split_partial_bytes(desc.id, cfg.hw.sm_count) : 0ULL;
+        fp8_row::Fp8A8Workspace a8_ws{};
+        bool prequant = false;
+        if (is_a8) {
+            if (in_pkt && in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8RowA8) {
+                a8_ws    = fp8_row::bind_fp8_a8_packet_storage(in_pkt->opaque_storage, t, w.k);
+                prequant = true;
+                if (psz > 0) {
+                    a8_ws.partials =
+                        reinterpret_cast<float*>(workspace.alloc_bytes(psz, 256).data);
+                }
+            } else {
+                a8_ws = fp8_row::allocate_fp8_a8_workspace(workspace, t, w.k, psz);
+            }
+        }
+        fp8_row::Fp8RowLaunchArgs args{
+            .x               = x_bf16,
+            .codes           = static_cast<const std::uint8_t*>(w.qdata),
+            .scales          = static_cast<const __nv_bfloat16*>(w.scales),
+            .out             = out_bf16,
+            .bias            = bias,
+            .a8_ws           = a8_ws,
+            .a8_prequantized = prequant,
+            .m               = w.n,
+            .n               = t,
+            .k               = w.k,
+            .sm_count        = cfg.hw.sm_count,
+            .stream          = exec.stream(),
+            .raster          = rast,
+        };
+        return fp8_row::dispatch_fp8_row_swiglu(desc.id, args, clamp_limit, out_pkt);
+    }
+    if (w.qtype == QType::MXFP8) {
+        const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
+        mxfp8::Mxfp8A8Workspace a8_ws{};
+        bool prequant = false;
+        if (is_a8) {
+            if (in_pkt && in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagMxfp8A8) {
+                a8_ws    = mxfp8::bind_mxfp8_a8_packet_storage(in_pkt->opaque_storage, t, w.k);
+                prequant = true;
+            } else {
+                a8_ws = mxfp8::allocate_mxfp8_a8_workspace(workspace, t, w.k);
+            }
+        }
+        const auto sched = make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, {});
+        mxfp8::Mxfp8LaunchArgs args{
+            .x               = x_bf16,
+            .codes           = static_cast<const std::uint8_t*>(w.qdata),
+            .scales          = static_cast<const std::uint8_t*>(w.scales),
+            .out             = out_bf16,
+            .bias            = bias,
+            .a8_ws           = a8_ws,
+            .a8_prequantized = prequant,
+            .m               = w.n,
+            .n               = t,
+            .k               = w.k,
+            .stream          = exec.stream(),
+            .split_partials  = nullptr,
+            .sched           = sched,
+        };
+        return mxfp8::dispatch_mxfp8_swiglu(desc.id, args, clamp_limit, out_pkt);
+    }
+    if (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32) {
+        const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
+        fp8_block::Fp8BlockA8Workspace a8_ws{};
+        bool prequant = false;
+        if (is_a8) {
+            if (in_pkt && in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8BlockA8) {
+                a8_ws    = fp8_block::bind_fp8_block_a8_packet_storage(in_pkt->opaque_storage, t, w.k);
+                prequant = true;
+            } else {
+                a8_ws = fp8_block::allocate_fp8_block_a8_workspace(workspace, t, w.k);
+            }
+        }
+        const auto sched = make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, {});
+        fp8_block::Fp8BlockLaunchArgs args{
+            .x               = x_bf16,
+            .codes           = static_cast<const std::uint8_t*>(w.qdata),
+            .scales          = static_cast<const float*>(w.scales),
+            .out             = out_bf16,
+            .bias            = bias,
+            .m               = w.n,
+            .n               = t,
+            .k               = w.k,
+            .stream          = exec.stream(),
+            .a8_ws           = a8_ws,
+            .a8_prequantized = prequant,
+            .split_partials  = nullptr,
+            .sched           = sched,
+        };
+        return fp8_block::dispatch_fp8_block_swiglu(desc.id, args, clamp_limit, out_pkt);
+    }
+    if (w.qtype == QType::Q8_G32_FP16) {
+        const auto sched = make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, {});
+        q8::Q8LaunchArgs args{
+            .x              = x_bf16,
+            .codes          = static_cast<const std::uint8_t*>(w.qdata),
+            .scales         = static_cast<const std::uint8_t*>(w.scales),
+            .out            = out_bf16,
+            .bias           = bias,
+            .rows           = w.n,
+            .k              = w.k,
+            .padded_k       = w.padded_shape[1],
+            .tokens         = t,
+            .stream         = exec.stream(),
+            .raster         = rast,
+            .split_partials = nullptr,
+            .sched          = sched,
+        };
+        return q8::dispatch_q8_swiglu(desc.id, args, clamp_limit, out_pkt);
+    }
+    if (w.qtype == QType::Q4_G64_FP16) {
+        const auto sched =
+            make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, common::SplitKPlan{});
+        const q4::Q4LaunchArgs args{
+            .x              = x_bf16,
+            .codes          = static_cast<const std::uint8_t*>(w.qdata),
+            .scales         = static_cast<const std::uint8_t*>(w.scales),
+            .out            = out_bf16,
+            .bias           = bias,
+            .rows           = w.n,
+            .k              = w.k,
+            .padded_k       = w.padded_shape[1],
+            .tokens         = t,
+            .stream         = exec.stream(),
+            .raster         = rast,
+            .split_partials = nullptr,
+            .sched          = sched,
+        };
+        return q4::dispatch_q4_swiglu(desc.id, args, clamp_limit);
+    }
+    if (w.qtype == QType::Q5_G64_FP16) {
+        const auto sched =
+            make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, common::SplitKPlan{});
+        const q5::Q5LaunchArgs args{
+            .x              = x_bf16,
+            .codes          = static_cast<const std::uint8_t*>(w.qdata),
+            .high           = static_cast<const std::uint8_t*>(w.qhigh),
+            .scales         = static_cast<const std::uint8_t*>(w.scales),
+            .out            = out_bf16,
+            .bias           = bias,
+            .rows           = w.n,
+            .k              = w.k,
+            .padded_k       = w.padded_shape[1],
+            .tokens         = t,
+            .stream         = exec.stream(),
+            .raster         = rast,
+            .split_partials = nullptr,
+            .sched          = sched,
+        };
+        return q5::dispatch_q5_swiglu(desc.id, args, clamp_limit);
+    }
+    if (w.qtype == QType::Q6_G64_FP16) {
+        const auto sched =
+            make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, common::SplitKPlan{});
+        const q6::Q6LaunchArgs args{
+            .x              = x_bf16,
+            .codes          = static_cast<const std::uint8_t*>(w.qdata),
+            .high           = static_cast<const std::uint8_t*>(w.qhigh),
+            .scales         = static_cast<const std::uint8_t*>(w.scales),
+            .out            = out_bf16,
+            .bias           = bias,
+            .rows           = w.n,
+            .k              = w.k,
+            .padded_k       = w.padded_shape[1],
+            .tokens         = t,
+            .stream         = exec.stream(),
+            .raster         = rast,
+            .split_partials = nullptr,
+            .sched          = sched,
+        };
+        return q6::dispatch_q6_swiglu(desc.id, args, clamp_limit);
+    }
+    if (w.qtype == QType::BF16) {
+        const auto sched =
+            make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+        float* partials = nullptr;
+        if (sched.split_k_mode != common::SplitKMode::None) {
+            const std::size_t pbytes = split_k_partial_bytes(sched, w.n, t, desc.bm, desc.bn);
+            if (pbytes > 0) {
+                partials = reinterpret_cast<float*>(workspace.alloc_bytes(pbytes, 256).data);
+            }
+        }
+        const bf16::Bf16LaunchArgs args{
+            .x              = x_bf16,
+            .w              = static_cast<const __nv_bfloat16*>(w.qdata),
+            .out            = out_bf16,
+            .bias           = bias,
+            .split_partials = partials,
+            .m              = w.n,
+            .n              = t,
+            .k              = w.k,
+            .sched          = sched,
+            .sm_count       = cfg.hw.sm_count,
+            .stream         = exec.stream(),
+        };
+        return bf16::dispatch_bf16_swiglu_small(desc.id, args, clamp_limit) ||
+               bf16::dispatch_bf16_swiglu_tma_a(desc.id, args, clamp_limit) ||
+               bf16::dispatch_bf16_swiglu_tma_b(desc.id, args, clamp_limit);
+    }
+    (void)sk;
+    return false;
+}
+
+bool try_execute_fused_swiglu(const TargetLinearConfig& cfg, const __nv_bfloat16* x_bf16,
+                              const ActivationPacket* in_pkt, const Weight& gate_up_w,
+                              __nv_bfloat16* out_bf16, const SwiGluPacketDesc* out_pkt,
+                              std::int32_t t, ActivationPolicy policy, WorkspaceArena& workspace,
+                              const ExecutionView& exec, const Tensor* bias, float clamp_limit) {
+    const auto eff_pol = effective_policy_for_weight(gate_up_w.qtype, policy, gate_up_w.input_scale);
+    const auto pool    = pool_for_qtype(cfg, gate_up_w.qtype, gate_up_w.layout);
+    const bool has_ws  = workspace.remaining_bytes() > 0;
+    const SwiGluPacketKind want_pkt = out_pkt ? out_pkt->kind : SwiGluPacketKind::None;
+
+    bool pkt_has_quant = false;
+    if (in_pkt && in_pkt->opaque_storage.data && in_pkt->opaque_storage.bytes > 0) {
+        const auto kind = packet_tag_kind(in_pkt->opaque_encoding_tag);
+        if ((gate_up_w.qtype == QType::NVFP4 || gate_up_w.qtype == QType::NVFP4_MUL) &&
+            eff_pol == ActivationPolicy::AllowA4 && common::is_nvfp4_packet_kind(kind)) {
+            pkt_has_quant = (packet_tag_scale(in_pkt->opaque_encoding_tag) == gate_up_w.input_scale);
+        } else if (gate_up_w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                   common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
+                   kind == kPktTagFp8RowA8) {
+            pkt_has_quant = true;
+        } else if (gate_up_w.qtype == QType::MXFP8 &&
+                   common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
+                   kind == kPktTagMxfp8A8) {
+            pkt_has_quant = true;
+        } else if (gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+                   common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
+                   kind == kPktTagFp8BlockA8) {
+            pkt_has_quant = true;
+        }
+    }
+
+    auto desc_uses_in_packet = [&](const common::KernelDescriptor& d) noexcept {
+        return ((gate_up_w.qtype == QType::NVFP4 || gate_up_w.qtype == QType::NVFP4_MUL) &&
+                d.act_path == common::ActivationPath::A4 &&
+                packet_matches_nvfp4_a4(in_pkt, gate_up_w,
+                                        nvfp4::nvfp4_required_scale_layout(d.id))) ||
+               (gate_up_w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                d.act_path == common::ActivationPath::A8 && in_pkt &&
+                in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8RowA8) ||
+               (gate_up_w.qtype == QType::MXFP8 && d.act_path == common::ActivationPath::A8 &&
+                in_pkt && in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagMxfp8A8) ||
+               (gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 &&
+                d.act_path == common::ActivationPath::A8 && in_pkt &&
+                in_pkt->opaque_storage.data &&
+                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);
+    };
+
+    auto pred = [&](const common::KernelDescriptor& d) noexcept {
+        if (x_bf16 == nullptr && !desc_uses_in_packet(d)) { return false; }
+        return swiglu_route_workspace_bytes(cfg, gate_up_w.qtype, d, {}, {}, gate_up_w.n, t,
+                                            gate_up_w.k, desc_uses_in_packet(d)) <=
+               workspace.remaining_bytes();
+    };
+
+    auto dec = resolve_swiglu_route_pred(cfg, gate_up_w.qtype, gate_up_w.layout, gate_up_w.n, t,
+                                         gate_up_w.k, eff_pol, pkt_has_quant, has_ws, want_pkt,
+                                         pred);
+    if (!dec.found) { return false; }
+    return launch_fused_swiglu_kernel(
+        cfg, pool[dec.kernel_index], dec.split_k, dec.raster, x_bf16, in_pkt, gate_up_w, out_bf16,
+        bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr, clamp_limit, out_pkt, t,
+        workspace, exec);
+}
+
+void execute_linear_swiglu_to_packet_common(const TargetLinearConfig& cfg,
+                                            const __nv_bfloat16* x_bf16,
+                                            const ActivationPacket* in_pkt,
+                                            const Weight& gate_up_w,
+                                            const ActivationPacketPlan& out_plan,
+                                            ActivationPacket& out_packet, std::int32_t t,
+                                            ActivationPolicy policy, WorkspaceArena& workspace,
+                                            const ExecutionView& exec, const Tensor* bias,
+                                            float clamp_limit) {
+    const std::int32_t half_n     = gate_up_w.n / 2;
+    const std::uint32_t plan_kind = packet_tag_kind(out_plan.opaque_encoding_tag);
+    std::uint32_t rt_kind         = plan_kind;
+    float nvfp4_scale             = 1.0F;
+    if (common::is_nvfp4_packet_kind(plan_kind)) {
+        rt_kind     = common::resolve_runtime_nvfp4_packet_kind(plan_kind, t, half_n);
+        nvfp4_scale = packet_tag_scale(out_plan.opaque_encoding_tag);
+    }
+
+    const bool is_bf16_only =
+        (rt_kind == kPktTagBf16Alias || rt_kind == kPktTagBf16Copy);
+    const std::size_t bf16_bytes =
+        static_cast<std::size_t>(half_n) * static_cast<std::size_t>(t) * 2ULL;
+
+    if (is_bf16_only) {
+        Tensor dst{};
+        if (out_packet.bf16_view.data != nullptr) {
+            dst = out_packet.bf16_view;
+        } else if (out_packet.opaque_storage.data != nullptr &&
+                   out_packet.opaque_storage.bytes >= bf16_bytes) {
+            dst                  = Tensor(out_packet.opaque_storage.subspan(0, bf16_bytes),
+                                          DType::BF16, {half_n, t});
+            out_packet.bf16_view = dst;
+        } else {
+            throw std::invalid_argument(
+                "linear_swiglu_to_packet: BF16 packet requires bf16_view or opaque_storage");
+        }
+        out_packet.k                   = half_n;
+        out_packet.tokens              = t;
+        out_packet.opaque_encoding_tag = encode_packet_tag(rt_kind);
+        if (!try_execute_fused_swiglu(cfg, x_bf16, in_pkt, gate_up_w,
+                                      static_cast<__nv_bfloat16*>(dst.data), nullptr, t, policy,
+                                      workspace, exec, bias, clamp_limit)) {
+            auto ws_scope = workspace.scope();
+            Tensor tmp    = workspace.alloc_tensor(DType::BF16, {gate_up_w.n, t}, 256);
+            execute_linear_common(
+                cfg, LinearOpKind::Linear, x_bf16, in_pkt, gate_up_w,
+                static_cast<__nv_bfloat16*>(tmp.data), false, {},
+                bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr, nullptr, 0, t,
+                policy, workspace, exec);
+            bf16::launch_bf16_swiglu_post(static_cast<const __nv_bfloat16*>(tmp.data),
+                                          static_cast<__nv_bfloat16*>(dst.data), half_n, t,
+                                          clamp_limit, exec.stream());
+        }
+        return;
+    }
+
+    const auto sub = common::compute_packet_subbuffers(rt_kind, t, half_n);
+    if (!out_packet.opaque_storage.data || out_packet.opaque_storage.bytes < sub.quant_bytes) {
+        throw std::invalid_argument("linear_swiglu_to_packet: insufficient opaque_storage");
+    }
+
+    const SwiGluPacketKind pkind = packet_kind_from_runtime_tag(rt_kind);
+    if (pkind != SwiGluPacketKind::None) {
+        __nv_bfloat16* opt_bf16 = nullptr;
+        Tensor bound_bf16{};
+        if (out_plan.requires_bf16) {
+            if (out_packet.bf16_view.data != nullptr) {
+                opt_bf16   = static_cast<__nv_bfloat16*>(out_packet.bf16_view.data);
+                bound_bf16 = out_packet.bf16_view;
+            } else if (out_packet.opaque_storage.bytes >= sub.quant_bytes + bf16_bytes) {
+                auto bf16_span = out_packet.opaque_storage.subspan(sub.quant_bytes, bf16_bytes);
+                opt_bf16       = reinterpret_cast<__nv_bfloat16*>(bf16_span.data);
+                bound_bf16     = Tensor(bf16_span, DType::BF16, {half_n, t});
+            } else {
+                throw std::invalid_argument(
+                    "linear_swiglu_to_packet: requires_bf16 but storage lacks BF16 room");
+            }
+        }
+        const SwiGluPacketDesc pkt_desc{
+            .kind          = pkind,
+            .codes         = reinterpret_cast<std::uint8_t*>(out_packet.opaque_storage.data),
+            .scales        = reinterpret_cast<std::uint8_t*>(
+                out_packet.opaque_storage.subspan(sub.scale_offset, sub.scale_bytes).data),
+            .opt_bf16      = opt_bf16,
+            .half_rows     = half_n,
+            .tokens        = t,
+            .padded_tokens = sub.padded_tokens,
+            .input_scale   = nvfp4_scale,
+        };
+        if (try_execute_fused_swiglu(cfg, x_bf16, in_pkt, gate_up_w, nullptr, &pkt_desc, t, policy,
+                                     workspace, exec, bias, clamp_limit)) {
+            out_packet.k                   = half_n;
+            out_packet.tokens              = t;
+            out_packet.opaque_encoding_tag = common::is_nvfp4_packet_kind(rt_kind)
+                                                 ? encode_packet_tag(rt_kind, nvfp4_scale)
+                                                 : encode_packet_tag(rt_kind);
+            out_packet.bf16_view           = out_plan.requires_bf16 ? bound_bf16 : Tensor{};
+            return;
+        }
+    }
+
+    // Fallback: fused linear_swiglu -> mid BF16 + prepare_activation_packet
+    auto ws_scope = workspace.scope();
+    Tensor mid    = (out_plan.requires_bf16 && out_packet.bf16_view.data != nullptr)
+                        ? out_packet.bf16_view
+                        : workspace.alloc_tensor(DType::BF16, {half_n, t}, 256);
+    if (!try_execute_fused_swiglu(cfg, x_bf16, in_pkt, gate_up_w,
+                                  static_cast<__nv_bfloat16*>(mid.data), nullptr, t, policy,
+                                  workspace, exec, bias, clamp_limit)) {
+        Tensor tmp = workspace.alloc_tensor(DType::BF16, {gate_up_w.n, t}, 256);
+        execute_linear_common(
+            cfg, LinearOpKind::Linear, x_bf16, in_pkt, gate_up_w,
+            static_cast<__nv_bfloat16*>(tmp.data), false, {},
+            bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr, nullptr, 0, t, policy,
+            workspace, exec);
+        bf16::launch_bf16_swiglu_post(static_cast<const __nv_bfloat16*>(tmp.data),
+                                      static_cast<__nv_bfloat16*>(mid.data), half_n, t, clamp_limit,
+                                      exec.stream());
+    }
+    sm12x_prepare_activation_packet(cfg, mid, out_plan, out_packet, workspace, exec);
+}
+
+} // namespace
+
 std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
                                                 QuantLayout layout, std::int32_t gate_up_rows,
                                                 std::int32_t k, ActivationPolicy policy,
@@ -1299,11 +2008,54 @@ std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, Q
     if (gate_up_rows <= 0 || (gate_up_rows & 1) != 0 || k <= 0) {
         throw std::invalid_argument("linear_swiglu_workspace_capacity_bytes: invalid geometry");
     }
-    const std::size_t lin_ws = sm12x_linear_workspace_bytes(
-        cfg, qtype, layout, gate_up_rows, k, policy, min_tokens, max_tokens, has_bias, false);
-    const std::size_t tmp_out = common::align_up<256>(
-        static_cast<std::size_t>(gate_up_rows) * static_cast<std::size_t>(max_tokens) * 2ULL);
-    return lin_ws + tmp_out;
+    const auto pool = pool_for_qtype(cfg, qtype, layout);
+    const bool a4   = (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) &&
+                      policy == ActivationPolicy::AllowA4;
+    const bool a8   = (qtype == QType::FP8_E4M3FN_ROW_BF16 ||
+                       qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::MXFP8) &&
+                      common::policy_allows_path(policy, common::ActivationPath::A8);
+    const auto any_pred = [](const common::KernelDescriptor&) noexcept { return true; };
+
+    std::size_t peak      = 0;
+    bool needs_2pass_any  = false;
+    auto consider = [&](std::int64_t t64) {
+        if (t64 < min_tokens || t64 > max_tokens) { return; }
+        const auto t = static_cast<std::int32_t>(t64);
+        auto check_mode = [&](bool preq) {
+            const auto dec = resolve_swiglu_route_pred(
+                cfg, qtype, layout, gate_up_rows, t, k, policy, preq, true, SwiGluPacketKind::None,
+                any_pred);
+            if (!dec.found) {
+                needs_2pass_any = true;
+                return;
+            }
+            peak = std::max(peak, swiglu_route_workspace_bytes(
+                                      cfg, qtype, pool[dec.kernel_index], dec.split_k, dec.raster,
+                                      gate_up_rows, t, k, preq && !a4));
+        };
+        check_mode(false);
+        if (a4 || a8) { check_mode(true); }
+    };
+
+    if (max_tokens - min_tokens <= 1024) {
+        for (std::int64_t t = min_tokens; t <= max_tokens; ++t) { consider(t); }
+    } else {
+        for (std::int64_t t = min_tokens; t <= static_cast<std::int64_t>(min_tokens) + 512; ++t) {
+            consider(t);
+        }
+        for (std::int64_t t = max_tokens - 512; t <= max_tokens; ++t) { consider(t); }
+        const std::int32_t probes[] = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048};
+        for (std::int32_t t : probes) { consider(t); }
+    }
+
+    if (needs_2pass_any) {
+        const std::size_t lin_ws = sm12x_linear_workspace_bytes(
+            cfg, qtype, layout, gate_up_rows, k, policy, min_tokens, max_tokens, has_bias, false);
+        const std::size_t tmp_out = common::align_up<256>(
+            static_cast<std::size_t>(gate_up_rows) * static_cast<std::size_t>(max_tokens) * 2ULL);
+        return std::max(peak, lin_ws + tmp_out);
+    }
+    return peak;
 }
 
 void sm12x_linear_swiglu(const TargetLinearConfig& cfg, const Tensor& x, const Weight& gate_up_w,
@@ -1313,8 +2065,13 @@ void sm12x_linear_swiglu(const TargetLinearConfig& cfg, const Tensor& x, const W
     common::validate_linear_swiglu_operands(x, gate_up_w, out, bias, clamp_limit, exec.device_id());
     const std::int32_t t      = x.ne[1];
     const std::int32_t half_n = gate_up_w.n / 2;
-    auto ws_scope             = workspace.scope();
-    Tensor tmp                = workspace.alloc_tensor(DType::BF16, {gate_up_w.n, t}, 256);
+    if (try_execute_fused_swiglu(cfg, static_cast<const __nv_bfloat16*>(x.data), nullptr, gate_up_w,
+                                 static_cast<__nv_bfloat16*>(out.data), nullptr, t, policy,
+                                 workspace, exec, bias, clamp_limit)) {
+        return;
+    }
+    auto ws_scope = workspace.scope();
+    Tensor tmp    = workspace.alloc_tensor(DType::BF16, {gate_up_w.n, t}, 256);
     LinearEpilogue ep{.bias = bias, .residual = nullptr};
     sm12x_linear(cfg, x, gate_up_w, tmp, policy, workspace, exec, ep);
     bf16::launch_bf16_swiglu_post(static_cast<const __nv_bfloat16*>(tmp.data),
@@ -1331,13 +2088,121 @@ void sm12x_linear_swiglu_packet(const TargetLinearConfig& cfg, const ActivationP
                                                    exec.device_id());
     const std::int32_t t      = x.tokens;
     const std::int32_t half_n = gate_up_w.n / 2;
-    auto ws_scope             = workspace.scope();
-    Tensor tmp                = workspace.alloc_tensor(DType::BF16, {gate_up_w.n, t}, 256);
+    const auto* x_bf16 =
+        x.bf16_view.data ? static_cast<const __nv_bfloat16*>(x.bf16_view.data) : nullptr;
+    if (try_execute_fused_swiglu(cfg, x_bf16, &x, gate_up_w, static_cast<__nv_bfloat16*>(out.data),
+                                 nullptr, t, policy, workspace, exec, bias, clamp_limit)) {
+        return;
+    }
+    auto ws_scope = workspace.scope();
+    Tensor tmp    = workspace.alloc_tensor(DType::BF16, {gate_up_w.n, t}, 256);
     LinearEpilogue ep{.bias = bias, .residual = nullptr};
     sm12x_linear_packet(cfg, x, gate_up_w, tmp, policy, workspace, exec, ep);
     bf16::launch_bf16_swiglu_post(static_cast<const __nv_bfloat16*>(tmp.data),
                                   static_cast<__nv_bfloat16*>(out.data), half_n, t, clamp_limit,
                                   exec.stream());
+}
+
+std::size_t sm12x_linear_swiglu_to_packet_workspace_bytes(
+    const TargetLinearConfig& cfg, QType qtype, QuantLayout layout, std::int32_t gate_up_rows,
+    std::int32_t k, const ActivationPacketPlan& out_plan, ActivationPolicy policy,
+    std::int32_t min_tokens, std::int32_t max_tokens, bool has_bias) {
+    common::validate_token_range(min_tokens, max_tokens,
+                                 "linear_swiglu_to_packet_workspace_capacity_bytes");
+    if (gate_up_rows <= 0 || (gate_up_rows & 1) != 0 || k <= 0) {
+        throw std::invalid_argument(
+            "linear_swiglu_to_packet_workspace_capacity_bytes: invalid geometry");
+    }
+    const std::int32_t half_n     = gate_up_rows / 2;
+    const std::uint32_t plan_kind = packet_tag_kind(out_plan.opaque_encoding_tag);
+    if (plan_kind == kPktTagBf16Alias || plan_kind == kPktTagBf16Copy) {
+        return sm12x_linear_swiglu_workspace_bytes(cfg, qtype, layout, gate_up_rows, k, policy,
+                                                   min_tokens, max_tokens, has_bias);
+    }
+
+    const auto pool = pool_for_qtype(cfg, qtype, layout);
+    const bool a4   = (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) &&
+                      policy == ActivationPolicy::AllowA4;
+    const bool a8   = (qtype == QType::FP8_E4M3FN_ROW_BF16 ||
+                       qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::MXFP8) &&
+                      common::policy_allows_path(policy, common::ActivationPath::A8);
+    const auto any_pred = [](const common::KernelDescriptor&) noexcept { return true; };
+
+    std::size_t peak         = 0;
+    bool all_direct_packet   = true;
+    auto consider = [&](std::int64_t t64) {
+        if (t64 < min_tokens || t64 > max_tokens) { return; }
+        const auto t = static_cast<std::int32_t>(t64);
+        const std::uint32_t rt_kind =
+            common::is_nvfp4_packet_kind(plan_kind)
+                ? common::resolve_runtime_nvfp4_packet_kind(plan_kind, t, half_n)
+                : plan_kind;
+        const SwiGluPacketKind want_pkt = packet_kind_from_runtime_tag(rt_kind);
+        if (want_pkt == SwiGluPacketKind::None) {
+            all_direct_packet = false;
+            return;
+        }
+        auto check_mode = [&](bool preq) {
+            const auto dec = resolve_swiglu_route_pred(cfg, qtype, layout, gate_up_rows, t, k,
+                                                       policy, preq, true, want_pkt, any_pred);
+            if (!dec.found) {
+                all_direct_packet = false;
+                return;
+            }
+            peak = std::max(peak, swiglu_route_workspace_bytes(
+                                      cfg, qtype, pool[dec.kernel_index], dec.split_k, dec.raster,
+                                      gate_up_rows, t, k, preq && !a4));
+        };
+        check_mode(false);
+        if (a4 || a8) { check_mode(true); }
+    };
+
+    if (max_tokens - min_tokens <= 1024) {
+        for (std::int64_t t = min_tokens; t <= max_tokens; ++t) { consider(t); }
+    } else {
+        for (std::int64_t t = min_tokens; t <= static_cast<std::int64_t>(min_tokens) + 512; ++t) {
+            consider(t);
+        }
+        for (std::int64_t t = max_tokens - 512; t <= max_tokens; ++t) { consider(t); }
+        const std::int32_t probes[] = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048};
+        for (std::int32_t t : probes) { consider(t); }
+    }
+
+    if (all_direct_packet) { return peak; }
+
+    const std::size_t sw_ws = sm12x_linear_swiglu_workspace_bytes(
+        cfg, qtype, layout, gate_up_rows, k, policy, min_tokens, max_tokens, has_bias);
+    const std::size_t mid_bf16 = common::align_up<256>(
+        static_cast<std::size_t>(half_n) * static_cast<std::size_t>(max_tokens) * 2ULL);
+    return std::max(peak, sw_ws + mid_bf16 + out_plan.prepare_scratch_bytes);
+}
+
+void sm12x_linear_swiglu_to_packet(const TargetLinearConfig& cfg, const Tensor& x,
+                                   const Weight& gate_up_w, const ActivationPacketPlan& out_plan,
+                                   ActivationPacket& out_packet, ActivationPolicy policy,
+                                   WorkspaceArena& workspace, const ExecutionView& exec,
+                                   const Tensor* bias, float clamp_limit) {
+    if (!exec.valid()) { throw std::invalid_argument("linear_swiglu_to_packet: invalid ExecutionView"); }
+    common::validate_linear_swiglu_to_packet_operands(x, gate_up_w, out_plan, out_packet, bias,
+                                                      clamp_limit, exec.device_id());
+    execute_linear_swiglu_to_packet_common(cfg, static_cast<const __nv_bfloat16*>(x.data), nullptr,
+                                           gate_up_w, out_plan, out_packet, x.ne[1], policy,
+                                           workspace, exec, bias, clamp_limit);
+}
+
+void sm12x_linear_swiglu_packet_to_packet(const TargetLinearConfig& cfg, const ActivationPacket& x,
+                                          const Weight& gate_up_w,
+                                          const ActivationPacketPlan& out_plan,
+                                          ActivationPacket& out_packet, ActivationPolicy policy,
+                                          WorkspaceArena& workspace, const ExecutionView& exec,
+                                          const Tensor* bias, float clamp_limit) {
+    if (!exec.valid()) { throw std::invalid_argument("linear_swiglu_to_packet: invalid ExecutionView"); }
+    common::validate_linear_swiglu_packet_to_packet_operands(x, gate_up_w, out_plan, out_packet,
+                                                             bias, clamp_limit, exec.device_id());
+    const auto* x_bf16 =
+        x.bf16_view.data ? static_cast<const __nv_bfloat16*>(x.bf16_view.data) : nullptr;
+    execute_linear_swiglu_to_packet_common(cfg, x_bf16, &x, gate_up_w, out_plan, out_packet,
+                                           x.tokens, policy, workspace, exec, bias, clamp_limit);
 }
 
 std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,

@@ -60,7 +60,7 @@ void launch_q5_a16_simt(const Q5LinearOperands& operands, Output output, Epilogu
 }
 
 template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool Dependent = false,
-          class Output, class Epilogue>
+          bool Paired = false, class Output, class Epilogue>
 void launch_q5_a16_direct_simt(const Q5LinearOperands& operands, Output output, Epilogue epilogue,
                                cudaStream_t stream) {
     validate_q5_operands(operands);
@@ -75,7 +75,8 @@ void launch_q5_a16_direct_simt(const Q5LinearOperands& operands, Output output, 
     }
     common::for_each_token_slice(
         operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-            const dim3 grid(common::div_up(operands.rows, Schedule::kBlockRows),
+            const dim3 grid(Paired ? common::div_up(operands.rows / 2, Schedule::kBlockRows / 2)
+                                   : common::div_up(operands.rows, Schedule::kBlockRows),
                             common::div_up(count, Schedule::kBlockTokens));
             const dim3 block(Schedule::kThreads);
             const auto* x     = operands.x + std::int64_t(offset) * operands.k;
@@ -84,12 +85,12 @@ void launch_q5_a16_direct_simt(const Q5LinearOperands& operands, Output output, 
                     CUDA_CHECK(pdl::launch_dependent(
                         {grid, block, 0, stream},
                         q5_a16_direct_simt_kernel<Schedule, FullK, FullTokens, Output, Epilogue,
-                                                  TriggerPdl, JoinPdl>,
+                                                  TriggerPdl, JoinPdl, Paired>,
                         x, operands.codes, operands.high, operands.scales, output, epilogue,
                         operands.rows, operands.k, count, operands.padded_k, offset));
                 } else {
                     q5_a16_direct_simt_kernel<Schedule, FullK, FullTokens, Output, Epilogue,
-                                              TriggerPdl, JoinPdl><<<grid, block, 0, stream>>>(
+                                              TriggerPdl, JoinPdl, Paired><<<grid, block, 0, stream>>>(
                         x, operands.codes, operands.high, operands.scales, output, epilogue,
                         operands.rows, operands.k, count, operands.padded_k, offset);
                     CUDA_CHECK(cudaGetLastError());

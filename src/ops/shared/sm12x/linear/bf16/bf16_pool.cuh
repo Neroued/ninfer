@@ -362,6 +362,9 @@ bool dispatch_bf16_sliced_k(std::uint32_t id, const Bf16LaunchArgs& a);
 bool dispatch_bf16_cpasync(std::uint32_t id, const Bf16LaunchArgs& a);
 bool dispatch_bf16_tma_warpspec(std::uint32_t id, const Bf16LaunchArgs& a);
 bool dispatch_bf16_tma_regb_persist(std::uint32_t id, const Bf16LaunchArgs& a);
+bool dispatch_bf16_swiglu_small(std::uint32_t id, const Bf16LaunchArgs& a, float clamp_limit);
+bool dispatch_bf16_swiglu_tma_a(std::uint32_t id, const Bf16LaunchArgs& a, float clamp_limit);
+bool dispatch_bf16_swiglu_tma_b(std::uint32_t id, const Bf16LaunchArgs& a, float clamp_limit);
 
 void launch_bf16_swiglu_post(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
                              std::int32_t half_n, std::int32_t tokens, float clamp_limit,

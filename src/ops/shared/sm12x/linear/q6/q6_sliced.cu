@@ -6,7 +6,7 @@ bool dispatch_q6_sliced(std::uint32_t id, const Q6LaunchArgs& a) {
     const Q6LinearOperands ops{a.x, a.codes, a.high, a.scales, a.rows, a.k, a.tokens, a.padded_k};
     auto go = [&]<class S>() {
         with_q6_output_epilogue(a, [&](auto out, auto ep) {
-            launch_q6_a16_sliced_k_mma<S>(ops, out, ep, a.stream, a.split_partials, &a.sched);
+            launch_q6_a16_sliced_k_mma<S>(ops, out, ep, a.stream, {}, a.split_partials, &a.sched);
         });
         return true;
     };

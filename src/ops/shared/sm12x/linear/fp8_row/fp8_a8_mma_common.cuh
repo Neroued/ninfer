@@ -237,7 +237,11 @@ fp8_finish_mma_tile(Output output, Epilogue epilogue, RowPolicy row_policy,
             }
         }
     }
-    __syncthreads();
+    if constexpr (producers > 0) {
+        asm volatile("bar.sync 1, %0;" ::"r"(THREADS) : "memory");
+    } else {
+        __syncthreads();
+    }
 
     if constexpr (collective) {
         epilogue.template finish_tile<Schedule, FullTokens>(output, shared_raw, accumulators,

@@ -72,22 +72,24 @@ struct DirectSimtSchedule {
 };
 
 template <class Traits, class S, bool FullRows, bool FullTokens, bool FullK, class Output,
-          class Epilogue>
+          class Epilogue, bool Paired = false>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void row_split_direct_simt_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales, Output output,
     Epilogue epilogue, int rows, int k, int tokens, int padded_k, int token_begin) {
-    constexpr int R  = S::kBlockRows;
-    constexpr int T  = S::kBlockTokens;
-    constexpr int W  = S::kKWarps;
-    constexpr int BK = S::kBlockK;
+    constexpr int kOutR = Paired ? (S::kBlockRows == 1 ? 1 : S::kBlockRows / 2) : S::kBlockRows;
+    constexpr int R     = Paired ? (kOutR * 2) : S::kBlockRows;
+    constexpr int T     = S::kBlockTokens;
+    constexpr int W     = S::kKWarps;
+    constexpr int BK    = S::kBlockK;
 
     __shared__ float partial[R][W][T];
 
     const int warp          = static_cast<int>(threadIdx.x) >> 5;
     const int lane          = static_cast<int>(threadIdx.x) & 31;
     const int lane_in_group = lane & 7;
-    const int row0          = static_cast<int>(blockIdx.x) * R;
+    const int out_rows      = Paired ? (rows >> 1) : rows;
+    const int row0          = static_cast<int>(blockIdx.x) * kOutR;
     const int token0        = static_cast<int>(blockIdx.y) * T;
     const int active_tokens = FullTokens ? T : min(T, tokens - token0);
     const int groups_per_row = padded_k >> 6;
@@ -96,7 +98,14 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void row_split_dir
     std::int64_t row_group_base[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-        const int rr      = (FullRows || row0 + r < rows) ? (row0 + r) : 0;
+        int rr = 0;
+        if constexpr (Paired) {
+            const int lr     = (r < kOutR) ? r : (r - kOutR);
+            const int branch = (r < kOutR) ? 0 : out_rows;
+            rr               = (FullRows || row0 + lr < out_rows) ? (branch + row0 + lr) : 0;
+        } else {
+            rr = (FullRows || row0 + r < rows) ? (row0 + r) : 0;
+        }
         row_group_base[r] = static_cast<std::int64_t>(rr) * groups_per_row;
     }
 
@@ -211,40 +220,58 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void row_split_dir
 
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if (warp == 0) {
-        for (int idx = lane; idx < R * T; idx += 32) {
+        for (int idx = lane; idx < kOutR * T; idx += 32) {
             const int r = idx / T;
             const int t = idx - r * T;
-            if ((FullRows || row0 + r < rows) && (FullTokens || t < active_tokens)) {
-                float sum = partial[r][0][t];
-#pragma unroll
-                for (int w_idx = 1; w_idx < W; ++w_idx) { sum += partial[r][w_idx][t]; }
+            if ((FullRows || row0 + r < out_rows) && (FullTokens || t < active_tokens)) {
                 const int global_row = row0 + r;
                 const int global_tok = token_begin + token0 + t;
-                output.store(global_row, global_tok, epilogue.apply(global_row, global_tok, sum));
+                if constexpr (Paired) {
+                    float gate_sum = partial[r][0][t];
+                    float up_sum   = partial[r + kOutR][0][t];
+#pragma unroll
+                    for (int w_idx = 1; w_idx < W; ++w_idx) {
+                        gate_sum += partial[r][w_idx][t];
+                        up_sum   += partial[r + kOutR][w_idx][t];
+                    }
+                    output.store(global_row, global_tok,
+                                 epilogue.apply_pair(global_row, global_tok, gate_sum, up_sum));
+                } else {
+                    float sum = partial[r][0][t];
+#pragma unroll
+                    for (int w_idx = 1; w_idx < W; ++w_idx) { sum += partial[r][w_idx][t]; }
+                    output.store(global_row, global_tok,
+                                 epilogue.apply(global_row, global_tok, sum));
+                }
             }
         }
     }
 }
 
-template <class Traits, class Schedule, class Output, class Epilogue>
+template <class Traits, class Schedule, bool Paired = false, class Output, class Epilogue>
 void launch_row_split_direct_simt(const __nv_bfloat16* x, const std::uint8_t* codes,
                                   const std::uint8_t* high, const std::uint8_t* scales, int rows,
                                   int k, int tokens, int padded_k, Output output, Epilogue epilogue,
                                   cudaStream_t stream) {
+    constexpr int kOutR = Paired ? (Schedule::kBlockRows == 1 ? 1 : Schedule::kBlockRows / 2)
+                                 : Schedule::kBlockRows;
+    const int out_rows  = Paired ? (rows / 2) : rows;
     common::for_each_token_slice(tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-        const dim3 grid(common::div_up(rows, Schedule::kBlockRows),
+        const dim3 grid(common::div_up(out_rows, kOutR),
                         common::div_up(count, Schedule::kBlockTokens));
         const dim3 block(Schedule::kThreads);
         const auto* x_slice  = x + static_cast<std::int64_t>(offset) * k;
-        const bool full_rows = (rows % Schedule::kBlockRows) == 0;
+        const bool full_rows = (out_rows % kOutR) == 0;
         const bool full_toks = (count % Schedule::kBlockTokens) == 0;
         const bool full_k    = (k % Schedule::kBlockK) == 0;
         if (full_rows && full_toks && full_k) {
-            row_split_direct_simt_kernel<Traits, Schedule, true, true, true>
+            row_split_direct_simt_kernel<Traits, Schedule, true, true, true, Output, Epilogue,
+                                         Paired>
                 <<<grid, block, 0, stream>>>(x_slice, codes, high, scales, output, epilogue, rows,
                                              k, count, padded_k, offset);
         } else {
-            row_split_direct_simt_kernel<Traits, Schedule, false, false, false>
+            row_split_direct_simt_kernel<Traits, Schedule, false, false, false, Output, Epilogue,
+                                         Paired>
                 <<<grid, block, 0, stream>>>(x_slice, codes, high, scales, output, epilogue, rows,
                                              k, count, padded_k, offset);
         }

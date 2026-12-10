@@ -458,14 +458,20 @@ void launch_q8_a16_tma_k32(const Q8LinearOperands& operands, Output output, Epil
             }
         });
 
-    if (eff_splits >= 2) {
-        RuntimeTileSchedule eff_sched = *sched;
-        eff_sched.split_k_mode        = common::SplitKMode::Uniform;
-        eff_sched.uniform_splits      = eff_splits;
-        launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
-                              Schedule::kBlockRows, Schedule::kBlockTokens, output, scalar_epilogue,
-                              stream);
-        CUDA_CHECK(cudaGetLastError());
+    constexpr bool kRowPaired = []() constexpr {
+        if constexpr (requires { RowPolicy::kPaired; }) { return RowPolicy::kPaired; }
+        return false;
+    }();
+    if constexpr (!kRowPaired) {
+        if (eff_splits >= 2) {
+            RuntimeTileSchedule eff_sched = *sched;
+            eff_sched.split_k_mode        = common::SplitKMode::Uniform;
+            eff_sched.uniform_splits      = eff_splits;
+            launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
+                                  Schedule::kBlockRows, Schedule::kBlockTokens, output,
+                                  scalar_epilogue, stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 }
 

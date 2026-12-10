@@ -7,7 +7,7 @@
 
 namespace ninfer::ops::sm12x::q5 {
 template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool Dependent = false,
-          class Output, class Epilogue>
+          bool Paired = false, class Output, class Epilogue>
 void launch_q5_a16_gemv(const Q5LinearOperands& operands, Output output, Epilogue epilogue,
                         cudaStream_t stream) {
     validate_q5_operands(operands);
@@ -17,7 +17,7 @@ void launch_q5_a16_gemv(const Q5LinearOperands& operands, Output output, Epilogu
         if (operands.k != Schedule::kStaticK || operands.padded_k != Schedule::kStaticK)
             throw std::invalid_argument("Q5 GEMV static geometry requires K == padded K");
     }
-    const dim3 grid(common::div_up(operands.rows, Schedule::kBlockRows));
+    const dim3 grid(Paired ? common::div_up(operands.rows / 2, Schedule::kBlockRows / 2) : common::div_up(operands.rows, Schedule::kBlockRows));
     const dim3 block(Schedule::kThreads);
     const std::size_t shared_bytes = Schedule::kStageX ? std::size_t(operands.k) * 2 : 0;
     if (shared_bytes + Schedule::kSharedBytes > 99 * 1024)
@@ -31,12 +31,14 @@ void launch_q5_a16_gemv(const Q5LinearOperands& operands, Output output, Epilogu
         if constexpr (Dependent) {
             CUDA_CHECK(pdl::launch_dependent(
                 {grid, block, shared_bytes, stream},
-                q5_a16_gemv_kernel<Schedule, WideScales, Output, Epilogue, TriggerPdl, JoinPdl>,
+                q5_a16_gemv_kernel<Schedule, WideScales, Output, Epilogue, TriggerPdl, JoinPdl,
+                                   Paired>,
                 operands.x, operands.codes, operands.high, operands.scales, output, epilogue,
                 operands.rows, operands.k, operands.padded_k));
         } else {
             constexpr auto fn =
-                q5_a16_gemv_kernel<Schedule, WideScales, Output, Epilogue, TriggerPdl, JoinPdl>;
+                q5_a16_gemv_kernel<Schedule, WideScales, Output, Epilogue, TriggerPdl, JoinPdl,
+                                   Paired>;
             if (shared_bytes + Schedule::kSharedBytes > 48 * 1024) {
                 CUDA_CHECK(cudaFuncSetAttribute(
                     fn, cudaFuncAttributeMaxDynamicSharedMemorySize,

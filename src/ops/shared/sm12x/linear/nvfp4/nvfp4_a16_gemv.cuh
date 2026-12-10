@@ -96,6 +96,49 @@ __device__ __forceinline__ int nvfp4_physical_row(int block, int local) {
 }
 
 template <class Schedule>
+__device__ __forceinline__ int nvfp4_physical_row_half(int block, int local) {
+    constexpr int kOutBlockRows = Schedule::kBlockRows / 2;
+    const int flat = block * kOutBlockRows + local;
+    return (flat / 128) * 128 + ((flat & 127) >> 2) + (flat & 3) * 32;
+}
+
+template <class Schedule>
+__device__ __forceinline__ void stage_nvfp4_scales_paired_rt(
+    const std::uint8_t* __restrict__ scales, std::uint8_t* __restrict__ raw_scales,
+    int block, int half_rows, int k) {
+    if constexpr (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw) {
+        constexpr int kOutBlockRows   = Schedule::kBlockRows / 2;
+        constexpr int kQuartetsBranch = kOutBlockRows / 4;
+        constexpr int kCtasPerTile    = 128 / kOutBlockRows;
+        const int m_tile_g            = block / kCtasPerTile;
+        const int m_tile_u            = m_tile_g + (half_rows / 128);
+        const int rmod_base           = (block % kCtasPerTile) * kQuartetsBranch;
+        const int scale_tiles_per_row = k >> 6;
+        const int groups_per_row      = k >> 4;
+        const int tasks               = scale_tiles_per_row * kQuartetsBranch * 2;
+        for (int task = static_cast<int>(threadIdx.x); task < tasks; task += Schedule::kThreads) {
+            const int branch     = task & 1;
+            const int btask      = task >> 1;
+            const int scale_tile = btask / kQuartetsBranch;
+            const int quartet    = btask - scale_tile * kQuartetsBranch;
+            const int m_tile     = branch ? m_tile_u : m_tile_g;
+            const std::int64_t src =
+                static_cast<std::int64_t>(m_tile * scale_tiles_per_row + scale_tile) * 512 +
+                static_cast<std::int64_t>(rmod_base + quartet) * 16;
+            const uint4 packed           = common::load_vec<uint4>(scales + src);
+            const std::uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int local_row = branch * kOutBlockRows + quartet * 4 + q;
+                *reinterpret_cast<std::uint32_t*>(raw_scales + local_row * groups_per_row +
+                                                  scale_tile * 4) = words[q];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <class Schedule>
 __device__ __forceinline__ void
 load_nvfp4_coeffs_rt(const std::uint8_t* __restrict__ scales,
                      const std::uint8_t* __restrict__ raw_scales, int parent_row, int local_row,
@@ -131,27 +174,47 @@ load_nvfp4_coeffs_rt(const std::uint8_t* __restrict__ scales,
     }
 }
 
-template <class Schedule, class Output, class Epilogue>
+template <class Schedule, class Output, class Epilogue, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 nvfp4_a16_gemv_rt_kernel(const __nv_bfloat16* __restrict__ x,
                          const std::uint8_t* __restrict__ codes,
                          const std::uint8_t* __restrict__ scales, float alpha, Output output,
                          Epilogue epilogue, int rows, int k) {
     static_assert(Schedule::kBlockRows % 4 == 0 && 128 % Schedule::kBlockRows == 0);
+    static_assert(!Paired || (Schedule::kRowsPerWarp % 2 == 0 && Schedule::kBlockRows >= 8));
     extern __shared__ __align__(16) std::uint8_t raw_scales[];
-    const int block = static_cast<int>(blockIdx.x);
-    const int lane  = static_cast<int>(threadIdx.x) & 31;
-    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int block     = static_cast<int>(blockIdx.x);
+    const int lane      = static_cast<int>(threadIdx.x) & 31;
+    const int warp      = static_cast<int>(threadIdx.x) >> 5;
+    const int half_rows = rows >> 1;
 
-    constexpr int kCtasPerTile = 128 / Schedule::kBlockRows;
-    stage_nvfp4_scales_rt<Schedule>(scales, raw_scales, block / kCtasPerTile,
-                                    (block % kCtasPerTile) * (Schedule::kBlockRows / 4), k);
-
-    const int local0 = warp * Schedule::kRowsPerWarp;
     int parent[Schedule::kRowsPerWarp];
+    int local_idx[Schedule::kRowsPerWarp];
+    if constexpr (Paired) {
+        constexpr int kOutBlockRows   = Schedule::kBlockRows / 2;
+        constexpr int kOutRowsPerWarp = Schedule::kRowsPerWarp / 2;
+        stage_nvfp4_scales_paired_rt<Schedule>(scales, raw_scales, block, half_rows, k);
+        const int local0 = warp * kOutRowsPerWarp;
 #pragma unroll
-    for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
-        parent[r] = nvfp4_physical_row<Schedule>(block, local0 + r);
+        for (int r = 0; r < kOutRowsPerWarp; ++r) {
+            const int g = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
+                              ? nvfp4_physical_row_half<Schedule>(block, local0 + r)
+                              : (block * kOutBlockRows + local0 + r);
+            parent[r]                    = g;
+            parent[r + kOutRowsPerWarp]  = g + half_rows;
+            local_idx[r]                 = local0 + r;
+            local_idx[r + kOutRowsPerWarp] = kOutBlockRows + local0 + r;
+        }
+    } else {
+        constexpr int kCtasPerTile = 128 / Schedule::kBlockRows;
+        stage_nvfp4_scales_rt<Schedule>(scales, raw_scales, block / kCtasPerTile,
+                                        (block % kCtasPerTile) * (Schedule::kBlockRows / 4), k);
+        const int local0 = warp * Schedule::kRowsPerWarp;
+#pragma unroll
+        for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
+            parent[r]    = nvfp4_physical_row<Schedule>(block, local0 + r);
+            local_idx[r] = local0 + r;
+        }
     }
 
     constexpr int kValuesPerPhase = 32 * Schedule::kValuesPerLane;
@@ -166,7 +229,7 @@ nvfp4_a16_gemv_rt_kernel(const __nv_bfloat16* __restrict__ x,
         Nvfp4CodePack<Schedule::kValuesPerLane> rcodes[Schedule::kRowsPerWarp];
 #pragma unroll
         for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
-            load_nvfp4_coeffs_rt<Schedule>(scales, raw_scales, parent[r], local0 + r, phase, lane,
+            load_nvfp4_coeffs_rt<Schedule>(scales, raw_scales, parent[r], local_idx[r], phase, lane,
                                            alpha, k, coeffs[r]);
             rcodes[r] = load_nvfp4_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(
                 codes + static_cast<std::int64_t>(parent[r]) * code_bytes_per_row + (col0 >> 1));
@@ -211,16 +274,24 @@ nvfp4_a16_gemv_rt_kernel(const __nv_bfloat16* __restrict__ x,
     }
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if (lane == 0) {
+        if constexpr (Paired) {
+            constexpr int kOutRowsPerWarp = Schedule::kRowsPerWarp / 2;
 #pragma unroll
-        for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
-            const float v[1]{totals[r]};
-            linear_finish_row(output, epilogue, parent[r], 0, v, 1);
+            for (int r = 0; r < kOutRowsPerWarp; ++r) {
+                epilogue.apply_pair(output, parent[r], 0, totals[r], totals[r + kOutRowsPerWarp]);
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
+                const float v[1]{totals[r]};
+                linear_finish_row(output, epilogue, parent[r], 0, v, 1);
+            }
         }
     }
 }
 
 // Runtime-K NVFP4 A16 SIMT (T = 2..ActiveTokens, weight read ONCE across ActiveTokens!)
-template <class Schedule, int ActiveTokens, class Output, class Epilogue>
+template <class Schedule, int ActiveTokens, class Output, class Epilogue, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
                          const std::uint8_t* __restrict__ codes,
@@ -228,24 +299,45 @@ nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
                          Epilogue epilogue, int rows, int k, int tokens) {
     static_assert(Schedule::kBlockRows % 4 == 0 && 128 % Schedule::kBlockRows == 0);
     static_assert(Schedule::kWarpsPerRow == 1, "SIMT runtime kernel uses 1 warp/row group");
+    static_assert(!Paired || (Schedule::kRowsPerWarp % 2 == 0 && Schedule::kBlockRows >= 8));
     extern __shared__ __align__(16) std::uint8_t raw_scales[];
 
-    const int block    = static_cast<int>(blockIdx.x);
-    const int tok_base = static_cast<int>(blockIdx.y) * ActiveTokens;
-    const int active_t = min(ActiveTokens, tokens - tok_base);
+    const int block     = static_cast<int>(blockIdx.x);
+    const int tok_base  = static_cast<int>(blockIdx.y) * ActiveTokens;
+    const int active_t  = min(ActiveTokens, tokens - tok_base);
     if (active_t <= 0) { return; }
 
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    constexpr int kCtasPerTile = 128 / Schedule::kBlockRows;
-    stage_nvfp4_scales_rt<Schedule>(scales, raw_scales, block / kCtasPerTile,
-                                    (block % kCtasPerTile) * (Schedule::kBlockRows / 4), k);
+    const int lane      = static_cast<int>(threadIdx.x) & 31;
+    const int warp      = static_cast<int>(threadIdx.x) >> 5;
+    const int half_rows = rows >> 1;
 
-    const int local0 = warp * Schedule::kRowsPerWarp;
     int parent[Schedule::kRowsPerWarp];
+    int local_idx[Schedule::kRowsPerWarp];
+    if constexpr (Paired) {
+        constexpr int kOutBlockRows   = Schedule::kBlockRows / 2;
+        constexpr int kOutRowsPerWarp = Schedule::kRowsPerWarp / 2;
+        stage_nvfp4_scales_paired_rt<Schedule>(scales, raw_scales, block, half_rows, k);
+        const int local0 = warp * kOutRowsPerWarp;
 #pragma unroll
-    for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
-        parent[r] = nvfp4_physical_row<Schedule>(block, local0 + r);
+        for (int r = 0; r < kOutRowsPerWarp; ++r) {
+            const int g = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
+                              ? nvfp4_physical_row_half<Schedule>(block, local0 + r)
+                              : (block * kOutBlockRows + local0 + r);
+            parent[r]                      = g;
+            parent[r + kOutRowsPerWarp]    = g + half_rows;
+            local_idx[r]                   = local0 + r;
+            local_idx[r + kOutRowsPerWarp] = kOutBlockRows + local0 + r;
+        }
+    } else {
+        constexpr int kCtasPerTile = 128 / Schedule::kBlockRows;
+        stage_nvfp4_scales_rt<Schedule>(scales, raw_scales, block / kCtasPerTile,
+                                        (block % kCtasPerTile) * (Schedule::kBlockRows / 4), k);
+        const int local0 = warp * Schedule::kRowsPerWarp;
+#pragma unroll
+        for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
+            parent[r]    = nvfp4_physical_row<Schedule>(block, local0 + r);
+            local_idx[r] = local0 + r;
+        }
     }
 
     constexpr int kValuesPerPhase = 32 * Schedule::kValuesPerLane;
@@ -267,7 +359,7 @@ nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
         Nvfp4CodePack<Schedule::kValuesPerLane> rcodes[Schedule::kRowsPerWarp];
 #pragma unroll
         for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
-            load_nvfp4_coeffs_rt<Schedule>(scales, raw_scales, parent[r], local0 + r, phase, lane,
+            load_nvfp4_coeffs_rt<Schedule>(scales, raw_scales, parent[r], local_idx[r], phase, lane,
                                            alpha, k, coeffs[r]);
             rcodes[r] = load_nvfp4_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(
                 codes + static_cast<std::int64_t>(parent[r]) * code_bytes_per_row + (col0 >> 1));
@@ -326,14 +418,28 @@ nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
     }
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if (lane == 0) {
+        if constexpr (Paired) {
+            constexpr int kOutRowsPerWarp = Schedule::kRowsPerWarp / 2;
 #pragma unroll
-        for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
-            linear_finish_row(output, epilogue, parent[r], tok_base, totals[r], active_t);
+            for (int r = 0; r < kOutRowsPerWarp; ++r) {
+#pragma unroll
+                for (int t = 0; t < ActiveTokens; ++t) {
+                    if (t < active_t) {
+                        epilogue.apply_pair(output, parent[r], tok_base + t, totals[r][t],
+                                            totals[r + kOutRowsPerWarp][t]);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
+                linear_finish_row(output, epilogue, parent[r], tok_base, totals[r], active_t);
+            }
         }
     }
 }
 
-template <class Schedule, class Output, class Epilogue>
+template <class Schedule, bool Paired = false, class Output, class Epilogue>
 inline void launch_nvfp4_a16_gemv_rt(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
                                      cudaStream_t stream) {
     validate_nvfp4_operands<Schedule>(p);
@@ -341,21 +447,26 @@ inline void launch_nvfp4_a16_gemv_rt(const Nvfp4A16Operands& p, Output output, E
     if ((p.k % kValuesPerPhase) != 0) {
         throw std::invalid_argument("NVFP4 A16 GEMV requires K % (32*ValuesPerLane) == 0");
     }
+    if constexpr (Paired && Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw) {
+        if (((p.rows / 2) % 128) != 0) {
+            throw std::invalid_argument("NVFP4 paired StagedRaw GEMV requires half_rows % 128 == 0");
+        }
+    }
     const int smem = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
                          ? (Schedule::kBlockRows * (p.k / 16))
                          : 0;
     const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows), 1, 1);
     if (smem > 48 * 1024) {
-        CUDA_CHECK(cudaFuncSetAttribute(nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue>,
+        CUDA_CHECK(cudaFuncSetAttribute(nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue, Paired>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     }
-    nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue>
+    nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue, Paired>
         <<<grid, Schedule::kThreads, static_cast<std::size_t>(smem), stream>>>(
             p.x, p.codes, p.scales, p.alpha, output, epilogue, p.rows, p.k);
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class Schedule, int ActiveTokens, class Output, class Epilogue>
+template <class Schedule, int ActiveTokens, bool Paired = false, class Output, class Epilogue>
 inline void launch_nvfp4_a16_simt_rt(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
                                      cudaStream_t stream) {
     validate_nvfp4_operands<Schedule>(p);
@@ -363,17 +474,22 @@ inline void launch_nvfp4_a16_simt_rt(const Nvfp4A16Operands& p, Output output, E
     if ((p.k % kValuesPerPhase) != 0) {
         throw std::invalid_argument("NVFP4 A16 SIMT requires K % (32*ValuesPerLane) == 0");
     }
+    if constexpr (Paired && Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw) {
+        if (((p.rows / 2) % 128) != 0) {
+            throw std::invalid_argument("NVFP4 paired StagedRaw SIMT requires half_rows % 128 == 0");
+        }
+    }
     const int smem = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
                          ? (Schedule::kBlockRows * (p.k / 16))
                          : 0;
     const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows),
                     static_cast<unsigned>(common::div_up(p.tokens, ActiveTokens)), 1);
     if (smem > 48 * 1024) {
-        CUDA_CHECK(
-            cudaFuncSetAttribute(nvfp4_a16_simt_rt_kernel<Schedule, ActiveTokens, Output, Epilogue>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        CUDA_CHECK(cudaFuncSetAttribute(
+            nvfp4_a16_simt_rt_kernel<Schedule, ActiveTokens, Output, Epilogue, Paired>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     }
-    nvfp4_a16_simt_rt_kernel<Schedule, ActiveTokens, Output, Epilogue>
+    nvfp4_a16_simt_rt_kernel<Schedule, ActiveTokens, Output, Epilogue, Paired>
         <<<grid, Schedule::kThreads, static_cast<std::size_t>(smem), stream>>>(
             p.x, p.codes, p.scales, p.alpha, output, epilogue, p.rows, p.k, p.tokens);
     CUDA_CHECK(cudaGetLastError());

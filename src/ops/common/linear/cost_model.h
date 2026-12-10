@@ -113,6 +113,7 @@ struct KernelDescriptor {
     std::int32_t smem_bytes        = 0;
     std::int32_t align_m           = 1;
     std::int32_t align_k           = 1;
+    std::int32_t min_k             = 0;
     std::int32_t max_k             = std::numeric_limits<std::int32_t>::max();
     std::int32_t min_tokens        = 1;
     std::int32_t max_tokens        = std::numeric_limits<std::int32_t>::max();
@@ -131,8 +132,10 @@ struct ProblemDesc {
     std::int32_t k          = 0; // reduction dim K
     ActivationPolicy policy = ActivationPolicy::A16Only;
     bool prequantized       = false;
-    bool has_workspace      = true;
-    bool allow_split_k      = true;
+    bool has_workspace        = true;
+    bool allow_split_k        = true;
+    bool is_swiglu            = false;
+    double out_bytes_per_elem = 2.0; // 2.0 for BF16 linear, 1.0 for BF16 SwiGLU, <1.0 for packet SwiGLU
 };
 
 struct CostEvalResult {
@@ -307,7 +310,7 @@ inline constexpr std::int32_t kUniformSplitKParts[] = {2, 4, 8};
     if (p.n < d.min_tokens || p.n > d.max_tokens) { return best; }
     if (d.align_m > 1 && (p.m % d.align_m) != 0) { return best; }
     if (d.align_k > 1 && (p.k % d.align_k) != 0) { return best; }
-    if (p.k > d.max_k) { return best; }
+    if (p.k < d.min_k || p.k > d.max_k) { return best; }
     if (d.act_path != ActivationPath::A16 && !p.prequantized && !p.has_workspace) { return best; }
 
     const std::int32_t tiles_m    = div_up(p.m, d.bm);
@@ -321,7 +324,7 @@ inline constexpr std::int32_t kUniformSplitKParts[] = {2, 4, 8};
     const double ax_elem = act_bytes_per_elem(d.act_path);
     const double w_bytes = static_cast<double>(p.m) * static_cast<double>(p.k) * bw_elem;
     const double x_bytes = static_cast<double>(p.n) * static_cast<double>(p.k) * ax_elem;
-    const double y_bytes = static_cast<double>(p.m) * static_cast<double>(p.n) * 2.0;
+    const double y_bytes = static_cast<double>(p.m) * static_cast<double>(p.n) * p.out_bytes_per_elem;
 
     double quant_us = 0.0;
     if (d.act_path != ActivationPath::A16 && !p.prequantized) {

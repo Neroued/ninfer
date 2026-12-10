@@ -44,6 +44,19 @@ set(NINFER_SM12X_LINEAR_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q6/q6_sliced.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q6/q6_mma.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q6/q6_tma.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/nvfp4/nvfp4_a16_swiglu.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/nvfp4/nvfp4_a4_swiglu.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/fp8_row/fp8_row_swiglu.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/mxfp8/mxfp8_swiglu.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/mxfp8/mxfp8_tma_swiglu.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/fp8_block/fp8_block_swiglu.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q8/q8_swiglu.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q4/q4_swiglu.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q5/q5_swiglu.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/q6/q6_swiglu.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_swiglu_small.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_swiglu_tma_a.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_swiglu_tma_b.cu"
 )
 
 set(NINFER_SM12X_LINEAR_HOST_SOURCES

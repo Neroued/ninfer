@@ -30,7 +30,8 @@ struct Q8A16TmaPrefetchStorage {
     alignas(8) std::uint64_t ready[2], codes_ready[S::kCodeStages];
 };
 
-template <class Cfg, bool Full, class Output, class Epilogue, bool SplitK = false>
+template <class Cfg, bool Full, class Output, class Epilogue, bool SplitK = false,
+          class RowPolicy = Q8MmaIdentityRows<Cfg>>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tma_prefetch_kernel(
     Q8LinearOperands operands, const __grid_constant__ Q8A16TmaDescriptors maps, Output output,
     Epilogue epilogue, int token_begin, int token_count,
@@ -47,7 +48,8 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
     constexpr int MT                = Cfg::kMmaRows;
     constexpr int NT                = Cfg::kMmaTokens;
     constexpr int KSUB              = Cfg::kMmaKSteps;
-    constexpr int kOutputRowsPerCta = BM;
+    constexpr int kOutputRowsPerCta = RowPolicy::kOutputRowsPerCta;
+    const RowPolicy row_policy{};
 
     using Storage = Q8A16TmaPrefetchStorage<Cfg>;
     static_assert(sizeof(Storage) == Cfg::kSharedBytes);
@@ -132,12 +134,14 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
         }
     };
     auto prefetch_codes = [&](int group) {
-        if (group < part_groups) {
-            if (tid == 0)
+        if (group < part_groups && tid == 0) {
+#pragma unroll
+            for (int panel = 0; panel < BM / RowPolicy::kTmaRowsPerPanel; ++panel)
                 asm volatile(
                     "cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(
                         &maps.codes),
-                    "r"((k_tile_begin + group * Group) * BK), "r"(m0)
+                    "r"((k_tile_begin + group * Group) * BK),
+                    "r"(row_policy.weight_row(m0, panel * RowPolicy::kTmaRowsPerPanel, m))
                     : "memory");
         }
     };
@@ -147,8 +151,13 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
         if (tid == 0) {
             auto* barrier = &codes_ready[stage];
             common::cta_mbarrier_arrive_expect_tx(barrier, BM * BK * Group);
-            common::tma_load_2d(Cr[stage], &maps.codes, (k_tile_begin + group * Group) * BK, m0,
-                                barrier);
+#pragma unroll
+            for (int panel = 0; panel < BM / RowPolicy::kTmaRowsPerPanel; ++panel) {
+                constexpr int rows = RowPolicy::kTmaRowsPerPanel;
+                common::tma_load_2d(Cr[stage] + panel * rows * BK * Group, &maps.codes,
+                                    (k_tile_begin + group * Group) * BK,
+                                    row_policy.weight_row(m0, panel * rows, m), barrier);
+            }
         }
     };
 
@@ -160,7 +169,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
             const int item = tid + v * Cfg::kThreads;
             if (item < BM * (BK / 8)) {
                 const int row = item / (BK / 8), col = (item % (BK / 8)) * 8;
-                const int grow = m0 + row;
+                const int grow = row_policy.weight_row(m0, row, m);
                 scale_regs[Slot][v] =
                     k_tile_begin + kt < k / BK
                         ? common::load_ldg<std::uint16_t>(
@@ -306,7 +315,8 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
     }
 }
 
-template <class Schedule, class Output, class Epilogue, class ScalarEpilogue = Epilogue>
+template <class Schedule, class RowPolicy = Q8MmaIdentityRows<Schedule>, class Output,
+          class Epilogue, class ScalarEpilogue = Epilogue>
 void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                                 cudaStream_t stream, int raster_order = -1, int group_size = 1,
                                 float* split_partials = nullptr,
@@ -322,10 +332,11 @@ void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output,
         throw std::invalid_argument("Q8 A16 prefetched TMA requires complete row tiles");
     Q8A16TmaDescriptors maps;
     maps.x = q8_tma_activation_map<Schedule>(operands);
+    constexpr int ratio = Schedule::kBlockRows / RowPolicy::kOutputRowsPerCta;
     maps.codes =
         q8_a16_tensor_map(const_cast<std::uint8_t*>(operands.codes), CU_TENSOR_MAP_DATA_TYPE_UINT8,
                           operands.k, operands.rows, operands.k, 64 * Schedule::kCodeGroup,
-                          Schedule::kBlockRows, CU_TENSOR_MAP_SWIZZLE_NONE);
+                          RowPolicy::kTmaRowsPerPanel, CU_TENSOR_MAP_SWIZZLE_NONE);
 
     // Each split needs at least 2 code groups because prologue issues kCodeStages=2 groups and 2 X stages.
     const int total_groups = operands.k / (Schedule::kBlockK * Schedule::kCodeGroup);
@@ -338,7 +349,7 @@ void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output,
 
     common::for_each_token_slice(
         operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-            const dim3 grid(operands.rows / Schedule::kBlockRows,
+            const dim3 grid(operands.rows / ratio / RowPolicy::kOutputRowsPerCta,
                             common::div_up(count, Schedule::kBlockTokens),
                             static_cast<unsigned>(eff_splits));
             if (eff_splits >= 2) {
@@ -359,7 +370,7 @@ void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output,
             } else {
                 const auto launch = [&]<bool Full>() {
                     constexpr auto kernel =
-                        q8_a16_tma_prefetch_kernel<Schedule, Full, Output, Epilogue, false>;
+                        q8_a16_tma_prefetch_kernel<Schedule, Full, Output, Epilogue, false, RowPolicy>;
                     constexpr int bytes = linear_mma_shared_bytes<Schedule, Epilogue>;
                     static_assert(bytes >= sizeof(Q8A16TmaPrefetchStorage<Schedule>) &&
                                   bytes <= 99 * 1024);
@@ -373,14 +384,20 @@ void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output,
             }
         });
 
-    if (eff_splits >= 2) {
-        RuntimeTileSchedule eff_sched = *sched;
-        eff_sched.split_k_mode        = common::SplitKMode::Uniform;
-        eff_sched.uniform_splits      = eff_splits;
-        launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
-                              Schedule::kBlockRows, Schedule::kBlockTokens, output, scalar_epilogue,
-                              stream);
-        CUDA_CHECK(cudaGetLastError());
+    constexpr bool kRowPaired = []() constexpr {
+        if constexpr (requires { RowPolicy::kPaired; }) { return RowPolicy::kPaired; }
+        return false;
+    }();
+    if constexpr (!kRowPaired) {
+        if (eff_splits >= 2) {
+            RuntimeTileSchedule eff_sched = *sched;
+            eff_sched.split_k_mode        = common::SplitKMode::Uniform;
+            eff_sched.uniform_splits      = eff_splits;
+            launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
+                                  Schedule::kBlockRows, Schedule::kBlockTokens, output,
+                                  scalar_epilogue, stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 }
 } // namespace ninfer::ops::sm12x::q8

@@ -14,6 +14,8 @@
 #include <span>
 #include <stdexcept>
 
+namespace ninfer::ops::sm12x { struct SwiGluPacketDesc; }
+
 namespace ninfer::ops::sm12x::mxfp8 {
 
 struct Mxfp8A8Workspace {
@@ -149,6 +151,8 @@ void launch_mxfp8_a8_quantize_bf16(const __nv_bfloat16* x, std::int32_t k, std::
 bool dispatch_mxfp8_a16(std::uint32_t id, const Mxfp8LaunchArgs& a);
 bool dispatch_mxfp8_a8_mma(std::uint32_t id, const Mxfp8LaunchArgs& a);
 bool dispatch_mxfp8_a8_tma(std::uint32_t id, const Mxfp8LaunchArgs& a);
+bool dispatch_mxfp8_swiglu(std::uint32_t id, const Mxfp8LaunchArgs& a, float clamp_limit,
+                           const SwiGluPacketDesc* pkt);
 
 [[nodiscard]] std::span<const common::KernelDescriptor> default_mxfp8_descriptors() noexcept;
 

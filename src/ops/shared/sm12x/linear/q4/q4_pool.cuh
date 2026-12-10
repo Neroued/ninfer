@@ -92,6 +92,7 @@ bool dispatch_q4_small(std::uint32_t id, const Q4LaunchArgs& a);
 bool dispatch_q4_sliced(std::uint32_t id, const Q4LaunchArgs& a);
 bool dispatch_q4_mma(std::uint32_t id, const Q4LaunchArgs& a);
 bool dispatch_q4_tma(std::uint32_t id, const Q4LaunchArgs& a);
+bool dispatch_q4_swiglu(std::uint32_t id, const Q4LaunchArgs& a, float clamp_limit);
 
 [[nodiscard]] std::span<const common::KernelDescriptor> default_q4_descriptors() noexcept;
 

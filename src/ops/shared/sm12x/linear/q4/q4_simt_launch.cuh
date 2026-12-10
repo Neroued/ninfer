@@ -8,21 +8,22 @@
 
 namespace ninfer::ops::sm12x::q4 {
 template <class Schedule, bool Full, bool FullK, bool TriggerPdl, bool JoinPdl, bool Dependent,
-          class Output, class Epilogue>
+          bool Paired, class Output, class Epilogue>
 void launch_q4_a16_simt_slice(const Q4LinearOperands& operands, Output output, Epilogue epilogue,
                               int token_begin, int tokens, cudaStream_t stream) {
-    const dim3 grid(common::div_up(operands.rows, Schedule::kBlockRows),
+    const dim3 grid(Paired ? common::div_up(operands.rows / 2, Schedule::kBlockRows / 2)
+                           : common::div_up(operands.rows, Schedule::kBlockRows),
                     common::div_up(tokens, Schedule::kBlockTokens));
     const dim3 block(Schedule::kThreads);
     const auto* x = operands.x + static_cast<std::int64_t>(token_begin) * operands.k;
     if constexpr (Dependent) {
         CUDA_CHECK(pdl::launch_dependent(
             {grid, block, 0, stream},
-            q4_a16_simt_kernel<Schedule, Full, FullK, Output, Epilogue, TriggerPdl, JoinPdl>, x,
-            operands.codes, operands.scales, output, epilogue, operands.rows, operands.k, tokens,
+            q4_a16_simt_kernel<Schedule, Full, FullK, Output, Epilogue, TriggerPdl, JoinPdl, Paired>,
+            x, operands.codes, operands.scales, output, epilogue, operands.rows, operands.k, tokens,
             operands.padded_k, token_begin));
     } else {
-        q4_a16_simt_kernel<Schedule, Full, FullK, Output, Epilogue, TriggerPdl, JoinPdl>
+        q4_a16_simt_kernel<Schedule, Full, FullK, Output, Epilogue, TriggerPdl, JoinPdl, Paired>
             <<<grid, block, 0, stream>>>(x, operands.codes, operands.scales, output, epilogue,
                                          operands.rows, operands.k, tokens, operands.padded_k,
                                          token_begin);
@@ -31,7 +32,7 @@ void launch_q4_a16_simt_slice(const Q4LinearOperands& operands, Output output, E
 }
 
 template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool Dependent = false,
-          class Output, class Epilogue>
+          bool Paired = false, class Output, class Epilogue>
 void launch_q4_a16_simt(const Q4LinearOperands& operands, Output output, Epilogue epilogue,
                         cudaStream_t stream) {
     validate_q4_operands(operands);
@@ -43,16 +44,16 @@ void launch_q4_a16_simt(const Q4LinearOperands& operands, Output output, Epilogu
             const bool full = !Schedule::kPredicated && operands.rows % Schedule::kBlockRows == 0 &&
                               count % Schedule::kBlockTokens == 0;
             if (full && full_k)
-                launch_q4_a16_simt_slice<Schedule, true, true, TriggerPdl, JoinPdl, Dependent>(
+                launch_q4_a16_simt_slice<Schedule, true, true, TriggerPdl, JoinPdl, Dependent, Paired>(
                     operands, output, epilogue, offset, count, stream);
             else if (full)
-                launch_q4_a16_simt_slice<Schedule, true, false, TriggerPdl, JoinPdl, Dependent>(
+                launch_q4_a16_simt_slice<Schedule, true, false, TriggerPdl, JoinPdl, Dependent, Paired>(
                     operands, output, epilogue, offset, count, stream);
             else if (full_k)
-                launch_q4_a16_simt_slice<Schedule, false, true, TriggerPdl, JoinPdl, Dependent>(
+                launch_q4_a16_simt_slice<Schedule, false, true, TriggerPdl, JoinPdl, Dependent, Paired>(
                     operands, output, epilogue, offset, count, stream);
             else
-                launch_q4_a16_simt_slice<Schedule, false, false, TriggerPdl, JoinPdl, Dependent>(
+                launch_q4_a16_simt_slice<Schedule, false, false, TriggerPdl, JoinPdl, Dependent, Paired>(
                     operands, output, epilogue, offset, count, stream);
         });
 }

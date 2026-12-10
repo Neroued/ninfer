@@ -99,13 +99,15 @@ inline CUtensorMap row_split_a16_tensor_map(const char* label, void* address,
     return result;
 }
 
-template <class Traits, class Cfg, bool Full, bool SplitK, class Output, class Epilogue>
+template <class Traits, class Cfg, bool Full, bool SplitK, class Output, class Epilogue,
+          bool Paired = false>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void row_split_a16_tma_prefetch_kernel(
     typename Traits::Operands operands, const __grid_constant__ RowSplitA16TmaDescriptors maps,
     Output output, Epilogue epilogue, float* __restrict__ split_partials, int token_begin,
     int token_count) {
     const int m = operands.rows, k = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k,
               n                     = token_begin + token_count;
+    const int half_m                = m >> 1;
     constexpr int BM                = Cfg::kBlockRows;
     constexpr int BN                = Cfg::kBlockTokens;
     constexpr int BK                = Cfg::kBlockK;
@@ -114,7 +116,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void row_split
     constexpr int MT                = Cfg::kMmaRows;
     constexpr int NT                = Cfg::kMmaTokens;
     constexpr int KSUB              = Cfg::kMmaKSteps;
-    constexpr int kOutputRowsPerCta = BM;
+    constexpr int kOutputRowsPerCta = Paired ? (BM / 2) : BM;
 
     using Storage = RowSplitA16TmaPrefetchStorage<Cfg>;
     static_assert(sizeof(Storage) == Cfg::kSharedBytes);
@@ -216,12 +218,21 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void row_split
     };
     auto prefetch_codes = [&](int group) {
         if (group < slice_groups) {
-            if (tid == 0)
+            if (tid == 0) {
+                const int c_col = code_index(group) * Group * BK / 2;
                 asm volatile(
                     "cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(
                         &maps.codes),
-                    "r"(code_index(group) * Group * BK / 2), "r"(m0)
+                    "r"(c_col), "r"(m0)
                     : "memory");
+                if constexpr (Paired) {
+                    asm volatile(
+                        "cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(
+                            &maps.codes),
+                        "r"(c_col), "r"(m0 + half_m)
+                        : "memory");
+                }
+            }
         }
     };
     for (int group = 0; group < Cfg::kLookahead; ++group) prefetch_codes(group);
@@ -229,9 +240,15 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void row_split
         prefetch_codes(group + Cfg::kLookahead);
         if (tid == 0) {
             auto* barrier = &codes_ready[stage];
+            const int c_col = code_index(group) * Group * BK / 2;
             common::cta_mbarrier_arrive_expect_tx(barrier, BM * (BK / 2) * Group);
-            common::tma_load_2d(Cr[stage], &maps.codes, code_index(group) * Group * BK / 2, m0,
-                                barrier);
+            if constexpr (Paired) {
+                common::tma_load_2d(Cr[stage], &maps.codes, c_col, m0, barrier);
+                common::tma_load_2d(Cr[stage] + (BM / 2) * (BK / 2) * Group, &maps.codes, c_col,
+                                    m0 + half_m, barrier);
+            } else {
+                common::tma_load_2d(Cr[stage], &maps.codes, c_col, m0, barrier);
+            }
         }
     };
 
@@ -246,7 +263,10 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void row_split
             if (item < BM * (BK / 8)) {
                 const int row   = item / (BK / 8);
                 const int chunk = item - row * (BK / 8);
-                const int grow  = m0 + row;
+                const int grow  = Paired
+                                      ? ((row < BM / 2) ? (m0 + row)
+                                                        : (m0 + half_m + (row - BM / 2)))
+                                      : (m0 + row);
                 Traits::template stage_item<Slot, BK>(operands, state, v, grow, kg, k, k_tile,
                                                       chunk, valid);
             }
@@ -352,6 +372,8 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void row_split
                 store_partial(r0 + 8, c0 + 1, a[3]);
             }
         }
+    } else if constexpr (Paired) {
+        epilogue.template finish_tile<Cfg, Full>(output, scratch, acc, m0, n0, m, n);
     } else {
         const auto output_tile = linear_output_tile<kOutputRowsPerCta>(output, m0);
         if constexpr (requires {
@@ -381,7 +403,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void row_split
     }
 }
 
-template <class Traits, class Schedule, class Output, class Epilogue>
+template <class Traits, class Schedule, bool Paired = false, class Output, class Epilogue>
 void launch_row_split_a16_tma_prefetch(const typename Traits::Operands& operands, Output output,
                                        Epilogue epilogue, float* split_partials,
                                        const RuntimeTileSchedule& sched, cudaStream_t stream) {
@@ -403,50 +425,58 @@ void launch_row_split_a16_tma_prefetch(const typename Traits::Operands& operands
     maps.codes = row_split_a16_tensor_map(
         Traits::kLabel, const_cast<std::uint8_t*>(operands.codes), CU_TENSOR_MAP_DATA_TYPE_UINT8,
         operands.k / 2, operands.rows, operands.k / 2,
-        (Schedule::kBlockK / 2) * Schedule::kCodeGroup, Schedule::kBlockRows,
+        (Schedule::kBlockK / 2) * Schedule::kCodeGroup,
+        Paired ? (Schedule::kBlockRows / 2) : Schedule::kBlockRows,
         CU_TENSOR_MAP_SWIZZLE_NONE);
 
     int effective_splits = 1;
-    if (split_partials != nullptr && sched.split_k_mode == common::SplitKMode::Uniform &&
-        sched.uniform_splits > 1) {
-        const int total_groups = operands.k / (Schedule::kBlockK * Schedule::kCodeGroup);
-        constexpr int g_step   = (Schedule::kCodeGroup == 1) ? 2 : 1;
-        const int pair_units   = total_groups / g_step;
-        effective_splits       = std::min<int>(sched.uniform_splits, pair_units);
+    if constexpr (!Paired) {
+        if (split_partials != nullptr && sched.split_k_mode == common::SplitKMode::Uniform &&
+            sched.uniform_splits > 1) {
+            const int total_groups = operands.k / (Schedule::kBlockK * Schedule::kCodeGroup);
+            constexpr int g_step   = (Schedule::kCodeGroup == 1) ? 2 : 1;
+            const int pair_units   = total_groups / g_step;
+            effective_splits       = std::min<int>(sched.uniform_splits, pair_units);
+        }
     }
 
-    if (effective_splits >= 2) {
-        common::for_each_token_slice(
-            operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-                const dim3 grid(operands.rows / Schedule::kBlockRows,
-                                common::div_up(count, Schedule::kBlockTokens), effective_splits);
-                const auto launch = [&]<bool Full>(std::bool_constant<Full>) {
-                    constexpr auto kernel =
-                        row_split_a16_tma_prefetch_kernel<Traits, Schedule, Full, true, NullSplitKTag,
-                                                          NullSplitKTag>;
-                    constexpr int bytes = Schedule::kSharedBytes;
-                    static_assert(bytes == sizeof(RowSplitA16TmaPrefetchStorage<Schedule>) &&
-                                  bytes <= 99 * 1024);
-                    (void)common::prepare_shared<bytes, kernel>();
-                    kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
-                        operands, maps, NullSplitKTag{}, NullSplitKTag{}, split_partials, offset, count);
-                    CUDA_CHECK(cudaGetLastError());
-                };
-                if (count % Schedule::kBlockTokens == 0)
-                    launch(std::true_type{});
-                else
-                    launch(std::false_type{});
-            });
-        RuntimeTileSchedule eff_sched = sched;
-        eff_sched.split_k_mode        = common::SplitKMode::Uniform;
-        eff_sched.uniform_splits      = effective_splits;
-        launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
-                              Schedule::kBlockRows, Schedule::kBlockTokens, output, epilogue,
-                              stream);
-        CUDA_CHECK(cudaGetLastError());
-    } else {
-        auto warp_ep = make_cta_warp_store<true>(epilogue);
-        using WarpEp = decltype(warp_ep);
+    if constexpr (!Paired) {
+        if (effective_splits >= 2) {
+            common::for_each_token_slice(
+                operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
+                    const dim3 grid(operands.rows / Schedule::kBlockRows,
+                                    common::div_up(count, Schedule::kBlockTokens), effective_splits);
+                    const auto launch = [&]<bool Full>(std::bool_constant<Full>) {
+                        constexpr auto kernel =
+                            row_split_a16_tma_prefetch_kernel<Traits, Schedule, Full, true,
+                                                              NullSplitKTag, NullSplitKTag, false>;
+                        constexpr int bytes = Schedule::kSharedBytes;
+                        static_assert(bytes == sizeof(RowSplitA16TmaPrefetchStorage<Schedule>) &&
+                                      bytes <= 99 * 1024);
+                        (void)common::prepare_shared<bytes, kernel>();
+                        kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
+                            operands, maps, NullSplitKTag{}, NullSplitKTag{}, split_partials,
+                            offset, count);
+                        CUDA_CHECK(cudaGetLastError());
+                    };
+                    if (count % Schedule::kBlockTokens == 0)
+                        launch(std::true_type{});
+                    else
+                        launch(std::false_type{});
+                });
+            RuntimeTileSchedule eff_sched = sched;
+            eff_sched.split_k_mode        = common::SplitKMode::Uniform;
+            eff_sched.uniform_splits      = effective_splits;
+            launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
+                                  Schedule::kBlockRows, Schedule::kBlockTokens, output, epilogue,
+                                  stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+
+    auto dispatch = [&](auto active_ep) {
+        using ActiveEp = decltype(active_ep);
         common::for_each_token_slice(
             operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
                 const dim3 grid(operands.rows / Schedule::kBlockRows,
@@ -454,13 +484,22 @@ void launch_row_split_a16_tma_prefetch(const typename Traits::Operands& operands
                 const auto launch = [&]<bool Full>(std::bool_constant<Full>) {
                     constexpr auto kernel =
                         row_split_a16_tma_prefetch_kernel<Traits, Schedule, Full, false, Output,
-                                                          WarpEp>;
-                    constexpr int bytes = linear_mma_shared_bytes<Schedule, WarpEp>;
+                                                          ActiveEp, Paired>;
+                    constexpr int bytes = []() constexpr {
+                        if constexpr (Paired) {
+                            constexpr int s = Schedule::kSharedBytes;
+                            constexpr int e = ActiveEp::template kSharedBytes<Schedule>;
+                            constexpr int m = s > e ? s : e;
+                            return ((m + 1023) / 1024) * 1024;
+                        } else {
+                            return linear_mma_shared_bytes<Schedule, ActiveEp>;
+                        }
+                    }();
                     static_assert(bytes >= sizeof(RowSplitA16TmaPrefetchStorage<Schedule>) &&
                                   bytes <= 99 * 1024);
                     (void)common::prepare_shared<bytes, kernel>();
                     kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
-                        operands, maps, output, warp_ep, nullptr, offset, count);
+                        operands, maps, output, active_ep, nullptr, offset, count);
                     CUDA_CHECK(cudaGetLastError());
                 };
                 if (count % Schedule::kBlockTokens == 0)
@@ -468,6 +507,11 @@ void launch_row_split_a16_tma_prefetch(const typename Traits::Operands& operands
                 else
                     launch(std::false_type{});
             });
+    };
+    if constexpr (Paired) {
+        dispatch(epilogue);
+    } else {
+        dispatch(make_cta_warp_store<true>(epilogue));
     }
 }
 

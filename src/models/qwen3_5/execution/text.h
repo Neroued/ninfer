@@ -248,16 +248,37 @@ public:
     }
 
 private:
+    struct RegimePacketPlan {
+        struct Segment {
+            std::int32_t lo = 0;
+            std::int32_t hi = 0;
+            ops::ActivationPacketPlan plan{};
+        };
+
+        std::vector<Segment> segments{};
+        std::size_t max_packet_bytes = 0;
+
+        [[nodiscard]] const ops::ActivationPacketPlan* find(std::int32_t tokens) const noexcept {
+            for (const auto& s : segments) {
+                if (tokens >= s.lo && tokens <= s.hi) { return &s.plan; }
+            }
+            return nullptr;
+        }
+
+        [[nodiscard]] std::size_t max_bytes_up_to(std::int32_t max_t) const noexcept {
+            std::size_t peak = 0;
+            for (const auto& s : segments) {
+                if (s.lo <= max_t) { peak = std::max(peak, s.plan.packet_bytes); }
+            }
+            return peak;
+        }
+    };
+
     struct LayerPacketPlans {
-        ops::ActivationPacketPlan gdn_out_pkt{};
-        ops::ActivationPacketPlan attn_in_pkt{};
-        ops::ActivationPacketPlan dense_in_pkt{};
-        std::int32_t gdn_out_min_t  = 8;
-        std::int32_t attn_in_min_t  = 8;
-        std::int32_t dense_in_min_t = 8;
-        bool use_gdn_out_pkt        = false;
-        bool use_attn_in_pkt        = false;
-        bool use_dense_in_pkt       = false;
+        RegimePacketPlan gdn_out_pkt{};
+        RegimePacketPlan attn_in_pkt{};
+        RegimePacketPlan dense_in_pkt{};
+        RegimePacketPlan dense_mid_pkt{};
     };
 
     void run_layer_gdn_ragged(std::size_t local_idx, std::uint32_t gdn_ord, Tensor& residual,

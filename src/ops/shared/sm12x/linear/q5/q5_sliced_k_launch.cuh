@@ -27,11 +27,17 @@ void launch_q5_a16_sliced_k_mma(const Q5LinearOperands& operands, Output output,
         if (operands.k != Schedule::kStaticK || operands.padded_k != Schedule::kStaticK)
             throw std::invalid_argument("Q5 sliced-K static geometry requires K == padded K");
     }
+    constexpr bool kRowPaired = []() constexpr {
+        if constexpr (requires { RowPolicy::kPaired; }) return RowPolicy::kPaired;
+        else return false;
+    }();
     const int total_tiles = ((operands.k + 63) / 64 + Schedule::kKWarps - 1) / Schedule::kKWarps;
     int eff_splits        = 1;
-    if (split_partials != nullptr && sched != nullptr &&
-        sched->split_k_mode == common::SplitKMode::Uniform && sched->uniform_splits > 1) {
-        eff_splits = std::min<int>(sched->uniform_splits, total_tiles);
+    if constexpr (!kRowPaired) {
+        if (split_partials != nullptr && sched != nullptr &&
+            sched->split_k_mode == common::SplitKMode::Uniform && sched->uniform_splits > 1) {
+            eff_splits = std::min<int>(sched->uniform_splits, total_tiles);
+        }
     }
 
     common::for_each_token_slice(
@@ -77,14 +83,16 @@ void launch_q5_a16_sliced_k_mma(const Q5LinearOperands& operands, Output output,
             CUDA_CHECK(cudaGetLastError());
         });
 
-    if (eff_splits >= 2) {
-        RuntimeTileSchedule eff_sched = *sched;
-        eff_sched.split_k_mode        = common::SplitKMode::Uniform;
-        eff_sched.uniform_splits      = eff_splits;
-        launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
-                              Schedule::kBlockRows, Schedule::kTokenCapacity, output, epilogue,
-                              stream);
-        CUDA_CHECK(cudaGetLastError());
+    if constexpr (!kRowPaired) {
+        if (eff_splits >= 2) {
+            RuntimeTileSchedule eff_sched = *sched;
+            eff_sched.split_k_mode        = common::SplitKMode::Uniform;
+            eff_sched.uniform_splits      = eff_splits;
+            launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
+                                  Schedule::kBlockRows, Schedule::kTokenCapacity, output, epilogue,
+                                  stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 }
 } // namespace ninfer::ops::sm12x::q5

@@ -9,17 +9,23 @@
 #include "ops/shared/sm12x/linear/q8/q8_operands.cuh"
 
 namespace ninfer::ops::sm12x::q8 {
-template <class Schedule, bool FullRows, class Output, class Epilogue>
+template <class Schedule, bool FullRows, class Output, class Epilogue, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_gemv_kernel(
     Q8LinearOperands operands, Output output, Epilogue epilogue) {
     constexpr int R = Schedule::kBlockRows, W = Schedule::kWarpsPerRow;
-    const int k        = Schedule::kStaticK > 0 ? Schedule::kStaticK : operands.k;
-    const int padded_k = Schedule::kStaticK > 0 ? Schedule::kStaticK : operands.padded_k;
+    static_assert(!Paired || (R % 2 == 0));
+    constexpr int kHalfR = R / 2;
+    const int k          = Schedule::kStaticK > 0 ? Schedule::kStaticK : operands.k;
+    const int padded_k   = Schedule::kStaticK > 0 ? Schedule::kStaticK : operands.padded_k;
+    const int half_rows  = operands.rows >> 1;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int local_row = warp / W, split = warp % W;
-    const int row = blockIdx.x * R + local_row;
+    const int out_row = Paired ? (static_cast<int>(blockIdx.x) * kHalfR +
+                                  (local_row < kHalfR ? local_row : local_row - kHalfR))
+                               : (static_cast<int>(blockIdx.x) * R + local_row);
+    const int row = Paired ? (out_row + (local_row >= kHalfR ? half_rows : 0)) : out_row;
     float acc     = 0.0f;
-    if (FullRows || row < operands.rows) {
+    if (FullRows || (Paired ? (out_row < half_rows) : (row < operands.rows))) {
         const auto* code_row = operands.codes + static_cast<std::int64_t>(row) * padded_k;
         const auto* scale_row =
             operands.scales + static_cast<std::int64_t>(row) * (padded_k / 32) * 2;
@@ -49,7 +55,21 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
     }
     acc = common::warp_reduce_sum(acc);
-    if constexpr (W > 1) {
+    if constexpr (Paired) {
+        __shared__ float partial[R][W];
+        if (lane == 0) partial[local_row][split] = acc;
+        __syncthreads();
+        if (lane == 0 && split == 0 && local_row < kHalfR && (FullRows || out_row < half_rows)) {
+            float g = partial[local_row][0];
+            float u = partial[local_row + kHalfR][0];
+#pragma unroll
+            for (int i = 1; i < W; ++i) {
+                g += partial[local_row][i];
+                u += partial[local_row + kHalfR][i];
+            }
+            epilogue.apply_pair(output, out_row, 0, g, u);
+        }
+    } else if constexpr (W > 1) {
         __shared__ float partial[R][W];
         if (lane == 0) partial[local_row][split] = acc;
         __syncthreads();

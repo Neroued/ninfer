@@ -381,10 +381,6 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
         }
     }
 
-    // The epilogue reuses the tensor pipeline's shared-memory storage. All consumer
-    // warps must finish their final tensor reads before any warp starts overwriting it.
-    asm volatile("bar.sync 1, %0;" : : "r"(Schedule::kConsumerThreads) : "memory");
-
     constexpr bool collective = requires {
         epilogue.template finish_tile<Schedule, false>(
             output, shared_bytes, accumulators, row_begin, token_begin, output_rows, token_count);
@@ -400,6 +396,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_t
         epilogue.template finish_tile<Schedule, false>(
             output, shared_bytes, accumulators, row_begin, token_begin, output_rows, token_count);
     } else {
+        // The epilogue reuses the tensor pipeline's shared-memory storage. All consumer
+        // warps must finish their final tensor reads before any warp starts overwriting it.
+        asm volatile("bar.sync 1, %0;" : : "r"(Schedule::kConsumerThreads) : "memory");
         constexpr int stride = Schedule::kBlockRows + 8;
         auto* tile           = shared.scratch.output;
         const int ar = lane >> 2, ac = 2 * (lane & 3);

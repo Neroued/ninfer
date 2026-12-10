@@ -464,14 +464,6 @@ void GpuExecutionBackend::submit_decisions(const model::DecisionBatch& batch) {
             break;
         }
     }
-    if (target == nullptr) {
-        for (auto& f : flights_) {
-            if (f.active && f.command.step_id == batch.step_id) {
-                target = &f;
-                break;
-            }
-        }
-    }
     if (target == nullptr || target->is_empty_step || !target->awaiting_decision) { return; }
 
     const auto compute_view = device_ctx_.compute_view();

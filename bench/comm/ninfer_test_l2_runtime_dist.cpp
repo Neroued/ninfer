@@ -391,7 +391,10 @@ int main(int argc, char** argv) {
                                  t_tok_ref, t_prob_ref, ws_ref, compute_exec);
 
             DecodeGraphSuite suite;
-            const DecodeGraphKey gkey{static_cast<std::uint32_t>(B), 1U, true};
+            const DecodeGraphKey bkey{static_cast<std::uint32_t>(B), 1U,
+                                      SamplingPathKind::FastGreedy, GraphPhaseKind::SplitBody};
+            const DecodeGraphKey hkey{static_cast<std::uint32_t>(B), 1U,
+                                      SamplingPathKind::CandidateMasked, GraphPhaseKind::SplitHead};
             auto body_fn = [&]() {
                 // Lightweight body placeholder (e.g. token position ready)
             };
@@ -403,7 +406,8 @@ int main(int argc, char** argv) {
                     t_prob_dist, ws_dist, compute_exec);
             };
             for (unsigned r = 0; r < graph_rounds; ++r) {
-                suite.run_or_capture(gkey, compute_exec, body_fn, head_fn);
+                (void)suite.run_phase(bkey, compute_exec, body_fn);
+                (void)suite.run_phase(hkey, compute_exec, head_fn);
             }
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
             if (suite.body_hits() < graph_rounds - 1 || suite.head_hits() < graph_rounds - 1) {
@@ -440,8 +444,8 @@ int main(int argc, char** argv) {
                                  t_tok_ref, t_prob_ref, ws_ref, compute_exec);
             // Replay existing cached HeadDecisionGraph with mutated mask (ZERO recapture!)
             const auto misses_before = suite.head_misses();
-            suite.run_body(gkey, compute_exec, body_fn);
-            suite.run_head(gkey, compute_exec, head_fn);
+            (void)suite.run_phase(bkey, compute_exec, body_fn);
+            (void)suite.run_phase(hkey, compute_exec, head_fn);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
             if (suite.head_misses() != misses_before) {
                 throw std::runtime_error("DecodeGraphSuite recaptured unexpectedly");
@@ -472,9 +476,10 @@ int main(int argc, char** argv) {
                 t_drafts, t_ext, t_pos, t_valw, t_live, t_lt_ref, t_lc_ref, ws_ref, compute_exec);
 
             const DecodeGraphKey vkey{static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(W),
-                                      false};
+                                      SamplingPathKind::CandidateMasked,
+                                      GraphPhaseKind::SpecDecision};
             for (unsigned r = 0; r < graph_rounds; ++r) {
-                suite.run_or_capture(vkey, compute_exec, [&]() {
+                (void)suite.run_phase(vkey, compute_exec, [&]() {
                     dist_exec.verify_and_accept(
                         t_hw, w_lm_shard,
                         reinterpret_cast<const ops::SamplingConfig*>(d_cfg_shard.data()), t_drafts,

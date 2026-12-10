@@ -43,6 +43,11 @@ void append_str(std::vector<std::byte>& buf, std::string_view s) {
     buf.insert(buf.end(), p, p + s.size());
 }
 
+std::uint8_t read_u8(std::span<const std::byte> b, std::size_t& pos) {
+    if (pos + 1U > b.size()) throw std::runtime_error("execution_driver truncated u8");
+    return static_cast<std::uint8_t>(b[pos++]);
+}
+
 std::uint32_t read_u32(std::span<const std::byte> b, std::size_t& pos) {
     if (pos + 4U > b.size()) { throw std::runtime_error("distributed control frame truncated (u32)"); }
     std::uint32_t v = 0;
@@ -235,6 +240,15 @@ struct DistributedExecutionDriver::Impl {
     std::deque<std::pair<std::uint32_t, model::StepOutcome>> remote_outcomes;
     std::deque<model::StepOutcome> local_error_outcomes;
     std::deque<model::DecisionNeeded> remote_decisions;
+    struct RankMaskPlan {
+        bool reported             = false;
+        std::uint32_t dp_rank     = 0;
+        std::uint32_t word_begin  = 0;
+        std::uint32_t word_count  = 0;
+    };
+    std::vector<RankMaskPlan> rank_mask_plans;
+    std::uint32_t full_mask_words = 0;
+
     std::unordered_set<std::uint32_t> ready_ranks;
     std::string fatal_error;
     bool fatal_emitted = false;
@@ -242,9 +256,20 @@ struct DistributedExecutionDriver::Impl {
     void init_replica_counts() {
         const std::uint32_t dp_sz = std::max(1U, topo.config.dp_size);
         replica_member_counts.assign(dp_sz, 0U);
+        rank_mask_plans.assign(world_size, RankMaskPlan{});
         for (std::uint32_t r = 0; r < world_size; ++r) {
-            replica_member_counts[topo.rank(r).dp.rank] += 1U;
+            const auto& rid = topo.rank(r);
+            replica_member_counts[rid.dp.rank] += 1U;
+            rank_mask_plans[r].dp_rank = rid.dp.rank;
         }
+    }
+
+    [[nodiscard]] bool all_workers_reported_mask_plan() const noexcept {
+        if (worker_ranks.empty()) return false;
+        for (std::uint32_t r : worker_ranks) {
+            if (r >= rank_mask_plans.size() || !rank_mask_plans[r].reported) return false;
+        }
+        return true;
     }
 
     [[nodiscard]] bool is_token_authority(std::uint32_t rank,
@@ -437,8 +462,16 @@ struct DistributedExecutionDriver::Impl {
         try {
             // 4. Spawn local Node 0 sibling ranks over ShmControlBus
             if (!local_ranks.empty()) {
-                engine::ShmControlConfig scfg{};
-                scfg.rank_count = static_cast<std::uint32_t>(local_ranks.size());
+                const std::uint32_t max_w =
+                    std::max<std::uint32_t>(1U, cfg.rank0_options.draft_tokens + 1U);
+                const std::uint32_t eff_vtp_div =
+                    (topo.config.dp_size <= 1U && topo.config.vocab_tp_size > 1U)
+                        ? topo.config.vocab_tp_size
+                        : 1U;
+                const auto scfg = engine::recommended_shm_control_config(
+                    static_cast<std::uint32_t>(local_ranks.size()),
+                    std::max<std::uint32_t>(1U, cfg.rank0_options.max_batch_size), max_w, 262144U,
+                    eff_vtp_div);
                 owned_local_shm = std::make_unique<engine::ShmControlBus>(scfg);
                 const auto base_args = build_worker_model_args(
                     cfg.rank0_options, "127.0.0.1", actual_bp, cfg.connect_timeout_ms);
@@ -542,6 +575,8 @@ struct DistributedExecutionDriver::Impl {
                 throw std::runtime_error("DistributedExecutionDriver: model_loader returned null");
             }
             if (opt0.enable_warmup) {
+                // P1-5: World barrier after weight load so disk-load skew never pollutes warmup timing.
+                local_bootstrap.barrier(0x5741524DU, std::max(cfg.connect_timeout_ms, 120000));
                 const auto wrep =
                     owned_local_instance->warmup(model::ModelWarmupOptions{.enabled = true});
                 log::info("dist_driver",
@@ -555,6 +590,10 @@ struct DistributedExecutionDriver::Impl {
                               std::to_string(static_cast<std::int64_t>(wrep.vision_ms)) + " ms)");
             }
             local_backend = &owned_local_instance->execution_backend();
+            const auto& r0_desc = owned_local_instance->descriptor();
+            if (r0_desc.model_spec.vocab_size > 0U) {
+                full_mask_words = (r0_desc.model_spec.vocab_size + 31U) / 32U;
+            }
 
             // 7. Wait for WorkerAckOp::Ready from every worker rank (fail fast on error/death)
             const auto ready_deadline = std::chrono::steady_clock::now() +
@@ -647,9 +686,16 @@ struct DistributedExecutionDriver::Impl {
                                                          ack.payload.size() - 1U);
             try {
                 switch (op) {
-                    case WorkerAckOp::Ready:
+                    case WorkerAckOp::Ready: {
                         ready_ranks.insert(ack.rank);
+                        if (body.size() >= 8U && ack.rank < rank_mask_plans.size()) {
+                            std::size_t pos                     = 0;
+                            rank_mask_plans[ack.rank].word_begin = read_u32(body, pos);
+                            rank_mask_plans[ack.rank].word_count = read_u32(body, pos);
+                            rank_mask_plans[ack.rank].reported   = true;
+                        }
                         break;
+                    }
                     case WorkerAckOp::StepOutcome:
                         remote_outcomes.emplace_back(ack.rank, engine::decode_step_outcome(body));
                         break;
@@ -670,15 +716,41 @@ struct DistributedExecutionDriver::Impl {
         }
     }
 
-    bool try_broadcast_control(std::span<const std::byte> frame) {
+    bool try_broadcast_control(std::span<const std::byte> frame,
+                               std::span<const engine::RankDelta> deltas = {}) {
         check_liveness();
         if (!fatal_error.empty()) { return false; }
         try {
-            bus->broadcast_step(next_ctrl_seq++, frame, {});
+            bus->broadcast_step(next_ctrl_seq++, frame, deltas);
             return true;
         } catch (const std::exception& ex) {
             record_fatal(std::string("DistributedExecutionDriver broadcast failed: ") + ex.what());
             return false;
+        }
+    }
+
+    static void slice_mask_columns(std::span<const std::uint32_t> full_mask, std::uint32_t cols,
+                                   std::uint32_t fallback_col_words, std::uint32_t word_begin,
+                                   std::uint32_t word_count, std::vector<std::byte>& out) {
+        const std::size_t cols_u = std::max<std::size_t>(1U, cols);
+        const std::size_t src_col_words =
+            (full_mask.size() >= cols_u && (full_mask.size() % cols_u) == 0U)
+                ? (full_mask.size() / cols_u)
+                : static_cast<std::size_t>(fallback_col_words);
+        append_u32(out, word_begin);
+        append_u32(out, static_cast<std::uint32_t>(cols_u * word_count));
+        for (std::size_t c = 0; c < cols_u; ++c) {
+            const std::size_t col_beg = c * src_col_words;
+            const std::size_t col_end = std::min(full_mask.size(), col_beg + src_col_words);
+            const std::size_t src_off = col_beg + word_begin;
+            const std::size_t avail =
+                (src_off < col_end) ? std::min<std::size_t>(word_count, col_end - src_off) : 0U;
+            for (std::size_t k = 0; k < avail; ++k) {
+                append_u32(out, full_mask[src_off + k]);
+            }
+            for (std::size_t k = avail; k < word_count; ++k) {
+                append_u32(out, 0U);
+            }
         }
     }
 
@@ -738,7 +810,71 @@ DistributedExecutionDriver::DistributedExecutionDriver(model::ExecutionTopology 
 DistributedExecutionDriver::~DistributedExecutionDriver() = default;
 
 void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope& envelope) {
-    const auto enc = engine::encode_collective_envelope(envelope);
+    bool any_mask = false;
+    for (const auto& rc : envelope.replica_commands) {
+        for (const auto& w : rc.work) {
+            if (!w.grammar_mask.empty()) {
+                any_mask = true;
+                break;
+            }
+        }
+        if (any_mask) break;
+    }
+
+    std::vector<std::byte> enc;
+    std::vector<std::vector<std::byte>> delta_storage;
+    std::vector<engine::RankDelta> deltas;
+
+    if (any_mask && impl_->all_workers_reported_mask_plan()) {
+        // P0-4: Strip full-vocab grammar masks from shared broadcast; send exact sharded slices
+        // per worker rank (0 bytes to non-LM-head PP stages, 1/VTP to VTP ranks, DP-filtered).
+        model::CollectiveEnvelope stripped = envelope;
+        for (auto& rc : stripped.replica_commands) {
+            for (auto& w : rc.work) {
+                w.grammar_mask.clear();
+                w.grammar_mask_word_begin = 0;
+            }
+        }
+        enc = engine::encode_collective_envelope(stripped);
+
+        delta_storage.reserve(impl_->worker_ranks.size());
+        deltas.reserve(impl_->worker_ranks.size());
+        for (std::uint32_t r : impl_->worker_ranks) {
+            const auto& plan = impl_->rank_mask_plans[r];
+            if (plan.word_count == 0U) continue;
+            std::vector<std::byte> dbuf;
+            append_u8(dbuf, 1U); // tag 1 = Envelope grammar mask delta
+            const std::size_t count_off = dbuf.size();
+            append_u32(dbuf, 0U);
+            std::uint32_t entries = 0U;
+            for (std::uint32_t ci = 0; ci < envelope.replica_commands.size(); ++ci) {
+                const auto& rc = envelope.replica_commands[ci];
+                if (rc.replica_id != plan.dp_rank) continue;
+                const std::uint32_t w_cap = std::max<std::uint32_t>(1U, rc.verify_width);
+                for (std::uint32_t wi = 0; wi < rc.work.size(); ++wi) {
+                    const auto& w = rc.work[wi];
+                    if (w.grammar_mask.empty()) continue;
+                    const std::uint32_t cols =
+                        (rc.mode == model::StepMode::SpeculativeVerify)
+                            ? (1U + std::min<std::uint32_t>(w.draft_budget, w_cap - 1U))
+                            : 1U;
+                    append_u32(dbuf, ci);
+                    append_u32(dbuf, wi);
+                    Impl::slice_mask_columns(w.grammar_mask, cols, impl_->full_mask_words,
+                                             plan.word_begin, plan.word_count, dbuf);
+                    ++entries;
+                }
+            }
+            if (entries > 0U) {
+                std::memcpy(dbuf.data() + count_off, &entries, sizeof(entries));
+                delta_storage.push_back(std::move(dbuf));
+                deltas.push_back(engine::RankDelta{r, delta_storage.back()});
+            }
+        }
+    } else {
+        enc = engine::encode_collective_envelope(envelope);
+    }
+
     std::vector<std::byte> frame;
     frame.reserve(1U + enc.size());
     append_u8(frame, static_cast<std::uint8_t>(ControlOp::Envelope));
@@ -746,7 +882,7 @@ void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope
 
     // Fan out to local SHM + remote NodeProxy first so transit overlaps local Rank 0 CPU prep.
     // Never throw across EngineRuntime thread on peer death; emit async error StepOutcome instead.
-    if (!impl_->try_broadcast_control(frame)) {
+    if (!impl_->try_broadcast_control(frame, deltas)) {
         for (const auto& rc : envelope.replica_commands) {
             model::StepOutcome err{};
             err.step_id        = envelope.step_id;
@@ -784,13 +920,62 @@ DistributedExecutionDriver::poll_decisions(std::uint64_t now_ns) {
 }
 
 void DistributedExecutionDriver::submit_decisions(const model::DecisionBatch& batch) {
-    const auto enc = engine::encode_decision_batch(batch);
+    bool any_mask = false;
+    for (const auto& inp : batch.inputs) {
+        if (!inp.grammar_mask.empty()) {
+            any_mask = true;
+            break;
+        }
+    }
+
+    std::vector<std::byte> enc;
+    std::vector<std::vector<std::byte>> delta_storage;
+    std::vector<engine::RankDelta> deltas;
+
+    if (any_mask && impl_->all_workers_reported_mask_plan()) {
+        model::DecisionBatch stripped = batch;
+        for (auto& inp : stripped.inputs) {
+            inp.grammar_mask.clear();
+            inp.grammar_mask_word_begin = 0;
+        }
+        enc = engine::encode_decision_batch(stripped);
+
+        delta_storage.reserve(impl_->worker_ranks.size());
+        deltas.reserve(impl_->worker_ranks.size());
+        for (std::uint32_t r : impl_->worker_ranks) {
+            const auto& plan = impl_->rank_mask_plans[r];
+            if (plan.word_count == 0U || plan.dp_rank != batch.replica_id) continue;
+            std::vector<std::byte> dbuf;
+            append_u8(dbuf, 2U); // tag 2 = DecisionBatch grammar mask delta
+            const std::size_t count_off = dbuf.size();
+            append_u32(dbuf, 0U);
+            std::uint32_t entries = 0U;
+            for (std::uint32_t ii = 0; ii < batch.inputs.size(); ++ii) {
+                const auto& inp = batch.inputs[ii];
+                if (inp.grammar_mask.empty()) continue;
+                const std::uint32_t cols =
+                    static_cast<std::uint32_t>(inp.approved_drafts.size()) + 1U;
+                append_u32(dbuf, ii);
+                Impl::slice_mask_columns(inp.grammar_mask, cols, impl_->full_mask_words,
+                                         plan.word_begin, plan.word_count, dbuf);
+                ++entries;
+            }
+            if (entries > 0U) {
+                std::memcpy(dbuf.data() + count_off, &entries, sizeof(entries));
+                delta_storage.push_back(std::move(dbuf));
+                deltas.push_back(engine::RankDelta{r, delta_storage.back()});
+            }
+        }
+    } else {
+        enc = engine::encode_decision_batch(batch);
+    }
+
     std::vector<std::byte> frame;
     frame.reserve(1U + enc.size());
     append_u8(frame, static_cast<std::uint8_t>(ControlOp::DecisionBatch));
     frame.insert(frame.end(), enc.begin(), enc.end());
 
-    if (!impl_->try_broadcast_control(frame)) { return; }
+    if (!impl_->try_broadcast_control(frame, deltas)) { return; }
     impl_->local_backend->submit_decisions(batch);
 }
 
@@ -893,9 +1078,16 @@ void send_worker_startup_error(engine::ShmControlWorker& shm_worker, std::string
 }
 
 int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionBackend& backend,
-                         const std::atomic<bool>& stop_flag) {
-    // Announce readiness immediately so Leader unblocks once all W-1 workers are live.
-    const std::vector<std::byte> ready_msg{static_cast<std::byte>(WorkerAckOp::Ready)};
+                         const std::atomic<bool>& stop_flag,
+                         const model::ModelRuntimeDescriptor* descriptor) {
+    // Announce readiness immediately (+ local grammar mask shard range if descriptor is provided).
+    std::vector<std::byte> ready_msg;
+    ready_msg.reserve(9U);
+    append_u8(ready_msg, static_cast<std::uint8_t>(WorkerAckOp::Ready));
+    if (descriptor != nullptr) {
+        append_u32(ready_msg, descriptor->local_mask_word_begin);
+        append_u32(ready_msg, descriptor->local_mask_word_count);
+    }
     shm_worker.send_ack(0U, 0, ready_msg);
 
     std::uint64_t in_flight = 0;
@@ -908,13 +1100,55 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
         const auto body = std::span<const std::byte>(payload.data() + 1U, payload.size() - 1U);
         switch (op) {
             case ControlOp::Envelope: {
-                const auto env = engine::decode_collective_envelope(body);
+                auto env = engine::decode_collective_envelope(body);
+                if (!msg.rank_delta.empty()) {
+                    const std::span<const std::byte> db(msg.rank_delta);
+                    std::size_t pos = 0;
+                    const std::uint8_t tag = read_u8(db, pos);
+                    if (tag == 1U) {
+                        const std::uint32_t entries = read_u32(db, pos);
+                        for (std::uint32_t e = 0; e < entries; ++e) {
+                            const std::uint32_t ci = read_u32(db, pos);
+                            const std::uint32_t wi = read_u32(db, pos);
+                            const std::uint32_t wb = read_u32(db, pos);
+                            const std::uint32_t nw = read_u32(db, pos);
+                            std::vector<std::uint32_t> words(nw);
+                            for (std::uint32_t k = 0; k < nw; ++k) { words[k] = read_u32(db, pos); }
+                            if (ci < env.replica_commands.size() &&
+                                wi < env.replica_commands[ci].work.size()) {
+                                auto& w                   = env.replica_commands[ci].work[wi];
+                                w.grammar_mask_word_begin = wb;
+                                w.grammar_mask            = std::move(words);
+                            }
+                        }
+                    }
+                }
                 backend.submit_envelope(env);
                 ++in_flight;
                 break;
             }
             case ControlOp::DecisionBatch: {
-                const auto batch = engine::decode_decision_batch(body);
+                auto batch = engine::decode_decision_batch(body);
+                if (!msg.rank_delta.empty()) {
+                    const std::span<const std::byte> db(msg.rank_delta);
+                    std::size_t pos = 0;
+                    const std::uint8_t tag = read_u8(db, pos);
+                    if (tag == 2U) {
+                        const std::uint32_t entries = read_u32(db, pos);
+                        for (std::uint32_t e = 0; e < entries; ++e) {
+                            const std::uint32_t ii = read_u32(db, pos);
+                            const std::uint32_t wb = read_u32(db, pos);
+                            const std::uint32_t nw = read_u32(db, pos);
+                            std::vector<std::uint32_t> words(nw);
+                            for (std::uint32_t k = 0; k < nw; ++k) { words[k] = read_u32(db, pos); }
+                            if (ii < batch.inputs.size()) {
+                                auto& inp                   = batch.inputs[ii];
+                                inp.grammar_mask_word_begin = wb;
+                                inp.grammar_mask            = std::move(words);
+                            }
+                        }
+                    }
+                }
                 backend.submit_decisions(batch);
                 break;
             }

@@ -1041,6 +1041,7 @@ struct EngineCore::Impl {
                 }
             }
         }
+        flight_window.complete_pending_decision(batch.step_id);
         backend.submit_decisions(batch);
     }
 
@@ -1059,6 +1060,7 @@ struct EngineCore::Impl {
                 abort_batch.replica_id    = needed.replica_id;
                 abort_batch.stage         = needed.stage;
                 abort_batch.abort_discard = true;
+                flight_window.complete_pending_decision(abort_batch.step_id);
                 backend.submit_decisions(abort_batch);
                 flushed = true;
                 continue;
@@ -1090,6 +1092,7 @@ struct EngineCore::Impl {
                     abort_batch.replica_id    = needed.replica_id;
                     abort_batch.stage         = needed.stage;
                     abort_batch.abort_discard = true;
+                    flight_window.complete_pending_decision(abort_batch.step_id);
                     backend.submit_decisions(abort_batch);
                     continue;
                 }
@@ -1279,6 +1282,12 @@ struct EngineCore::Impl {
                             if (so_it != out_map.end() &&
                                 !so_it->second->generated_tokens.empty()) {
                                 const TokenId first_tok = so_it->second->generated_tokens.front();
+                                if (first_tok < 0) {
+                                    domain_batch_invalidated = true;
+                                    pending_finishes.push_back(
+                                        {req.id, FinishReason::Error, "EmptySamplingSupport"});
+                                    continue;
+                                }
                                 hit_eos = so_it->second->hit_eos ||
                                           is_eos_token(first_tok, config.model_spec, req.sampling);
                                 if (req.grammar) {
@@ -1305,6 +1314,12 @@ struct EngineCore::Impl {
                             if (so_it != out_map.end() &&
                                 !so_it->second->generated_tokens.empty()) {
                                 const TokenId tok = so_it->second->generated_tokens.front();
+                                if (tok < 0) {
+                                    domain_batch_invalidated = true;
+                                    pending_finishes.push_back(
+                                        {req.id, FinishReason::Error, "EmptySamplingSupport"});
+                                    continue;
+                                }
                                 const bool hit_eos =
                                     so_it->second->hit_eos ||
                                     is_eos_token(tok, config.model_spec, req.sampling);
@@ -1354,6 +1369,11 @@ struct EngineCore::Impl {
                 }
                 if (so_it == out_map.end()) continue;
                 const auto& so = *so_it->second;
+                if (so.generated_tokens.empty()) {
+                    domain_batch_invalidated = true;
+                    pending_finishes.push_back({req.id, FinishReason::Error, "EmptySamplingSupport"});
+                    continue;
+                }
 
                 stats.decode_rounds += 1;
                 const bool had_uncomputed_tail = (req.total_tokens() > req.kv_computed_tokens);
@@ -1382,8 +1402,13 @@ struct EngineCore::Impl {
                 bool hit_eos = so.hit_eos;
                 bool hit_len = false;
 
+                bool hit_empty_support = false;
                 for (std::size_t ti = 0; ti < so.generated_tokens.size(); ++ti) {
-                    const TokenId tok     = so.generated_tokens[ti];
+                    const TokenId tok = so.generated_tokens[ti];
+                    if (tok < 0) {
+                        hit_empty_support = true;
+                        break;
+                    }
                     const bool tok_is_eos = is_eos_token(tok, config.model_spec, req.sampling);
                     if (req.grammar) {
                         req.grammar->accept(tok);
@@ -1432,7 +1457,11 @@ struct EngineCore::Impl {
                     events.push_back(std::move(ev));
                 }
 
-                if (hit_eos) {
+                if (hit_empty_support) {
+                    domain_batch_invalidated = true;
+                    pending_finishes.push_back(
+                        {req.id, FinishReason::Error, "EmptySamplingSupport"});
+                } else if (hit_eos) {
                     domain_batch_invalidated = true;
                     pending_finishes.push_back({req.id, FinishReason::Eos, {}});
                 } else if (hit_len) {
@@ -1994,16 +2023,52 @@ struct EngineCore::Impl {
                 ? SpeculativeStage::TargetVerify
                 : SpeculativeStage::Idle;
 
+        const std::uint32_t pending_dec_cnt =
+            launch_as_maint ? 0U : count_envelope_pending_decisions(env);
         if (observer) observer->on_step_submitted(env);
         backend.submit_envelope(env);
         flight_window.register_submit(std::move(env), now_ns,
                                       launch_as_maint ? false : is_overlap_second,
-                                      launch_as_maint ? SpeculativeStage::Idle : spec_stage);
+                                      launch_as_maint ? SpeculativeStage::Idle : spec_stage,
+                                      pending_dec_cnt);
         return true;
+    }
+
+    [[nodiscard]] std::uint32_t count_envelope_pending_decisions(
+        const model::CollectiveEnvelope& env) const noexcept {
+        std::uint32_t count = 0U;
+        for (const auto& cmd : env.replica_commands) {
+            if (cmd.mode == model::StepMode::ZeroSource || cmd.mode == model::StepMode::Idle ||
+                cmd.work.empty()) {
+                continue;
+            }
+            if (cmd.split_head_decision) {
+                ++count;
+                continue;
+            }
+            if (cmd.mode == model::StepMode::SpeculativeVerify) {
+                for (const auto& w : cmd.work) {
+                    const auto it = requests.find(w.request_id);
+                    if (w.has_grammar_mask || (it != requests.end() && it->second.grammar != nullptr)) {
+                        ++count;
+                        break;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    [[nodiscard]] bool envelope_will_pause_for_decision(
+        const model::CollectiveEnvelope& env) const noexcept {
+        return count_envelope_pending_decisions(env) > 0U;
     }
 
     bool try_submit_next_step(std::uint64_t now_ns) {
         if (paused || !flight_window.has_free_slot()) return false;
+        // P0-3: Never overlap a new flight while an in-flight step holds shared GPU scratch/meta
+        // awaiting on_decision_batch (prevents PP>1 micro-batch clobbering under 4-stage grammar).
+        if (flight_window.has_pending_decision()) return false;
 
         const bool is_overlap_second = (flight_window.mode() == FlightMode::OverlapDepth1) &&
                                        (flight_window.in_flight_count() == 1);
@@ -2116,7 +2181,10 @@ struct EngineCore::Impl {
 
         // PipelineMicroBatch (pp_size > 1): partition work across up to free_slots() micro-batches
         // and submit ALL slices cleanly with incrementing step_id / flight_slot / microbatch_id!
-        if (flight_window.mode() == FlightMode::PipelineMicroBatch) {
+        // When a step requires an async decision pause (e.g. SpecVerify + grammar), serialize to 1
+        // slice so concurrent micro-batches cannot alias shared device meta/scratch buffers.
+        if (flight_window.mode() == FlightMode::PipelineMicroBatch &&
+            !envelope_will_pause_for_decision(*env_opt)) {
             std::uint32_t max_slices = 1;
             for (const auto& cmd : env_opt->replica_commands) {
                 if (cmd.work.size() > 1) {

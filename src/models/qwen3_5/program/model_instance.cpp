@@ -36,7 +36,8 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.vision_block_tokens           = vision_pool_plan.block_features;
     if (config.enable_graph) {
         runtime_desc.model_spec.graph_buckets =
-            common::make_fine_graph_buckets(config.max_batch_size);
+            offload_moe ? common::make_offload_graph_buckets(config.max_batch_size)
+                        : common::make_fine_graph_buckets(config.max_batch_size);
     }
 
     runtime_desc.weight_arena_bytes     = weights.device_weight_bytes();
@@ -49,6 +50,10 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.max_prefill_tokens     = config.max_prefill_tokens;
     runtime_desc.kv_capacity_tokens     = actual_kv_capacity_tokens;
     runtime_desc.owns_lm_head           = weights.owns_lm_head;
+    runtime_desc.local_mask_word_begin =
+        weights.owns_lm_head ? static_cast<std::uint32_t>(meta_layout.shard_word_begin) : 0U;
+    runtime_desc.local_mask_word_count =
+        weights.owns_lm_head ? static_cast<std::uint32_t>(meta_layout.shard_mask_words) : 0U;
     runtime_desc.graph_enabled          = config.enable_graph;
     runtime_desc.speculative_enabled =
         (config.speculative != model::SpeculativeKind::None && config.draft_tokens > 0U);
@@ -247,28 +252,39 @@ model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOpt
             return cmd;
         };
 
-        // Run eager Decode (greedy + stochastic) first so all CUDA modules & cuBLASLt handles
-        // finish lazy initialization OUTSIDE stream capture (and also warms --graph 0).
+        auto make_batched_lp = [&](bool is_spec, std::uint32_t bucket, bool use_graph) {
+            auto cmd = make_batched(is_spec, bucket, use_graph, true);
+            for (auto& w : cmd.work) {
+                w.sampling.return_logprobs = true;
+                w.sampling.top_logprobs    = 5U;
+            }
+            return cmd;
+        };
+
+        // Run eager Decode (greedy + stochastic/logprobs) ONCE so all CUDA modules & cuBLASLt
+        // handles finish lazy initialization OUTSIDE stream capture (and warms --graph 0).
         run_step(make_batched(false, 0U, false, false));
-        run_step(make_batched(false, 0U, false, true));
+        run_step(make_batched_lp(false, 0U, false));
 
         const bool warm_spec = (opts.speculative && runtime_desc.speculative_enabled);
         if (warm_spec) {
             run_step(make_batched(true, 0U, false, false));
-            run_step(make_batched(true, 0U, false, true));
+            run_step(make_batched_lp(true, 0U, false));
         }
 
+        // P1-5: Execute each bucket's heavy Trunk ONCE and capture all 3 lightweight Head variants
+        // (FastGreedy + CandidateMasked + CandidateLogprob) locally on owns_lm_head ranks!
         if (config.enable_graph && !runtime_desc.model_spec.graph_buckets.empty()) {
+            step_executor->warmup_capture_extra_heads = true;
             for (const std::uint32_t bucket : runtime_desc.model_spec.graph_buckets) {
                 step_executor->forced_adp_b_slot = (rid.adp.size > 1U) ? bucket : 0U;
                 run_step(make_batched(false, bucket, true, false));
-                run_step(make_batched(false, bucket, true, true));
                 if (warm_spec) {
                     run_step(make_batched(true, bucket, true, false));
-                    run_step(make_batched(true, bucket, true, true));
                 }
             }
-            step_executor->forced_adp_b_slot = 0U;
+            step_executor->warmup_capture_extra_heads = false;
+            step_executor->forced_adp_b_slot          = 0U;
         }
         report.decode_graph_ms = ms_since(t0);
     }

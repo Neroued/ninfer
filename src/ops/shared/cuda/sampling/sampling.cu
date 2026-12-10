@@ -210,7 +210,10 @@ __device__ __forceinline__ float sampling_penalized_logit(float raw, const Sampl
 
 __device__ inline void sampling_finalize_support_weights(const SamplingConfig& cfg, float* prob,
                                                          int* n_support, int n) {
-    if (n == 0) { asm volatile("trap;"); }
+    if (n <= 0) {
+        *n_support = 0;
+        return;
+    }
     float sum = 0.0F;
     for (int j = 0; j < n; ++j) { sum += prob[j]; }
     const float e0           = prob[0];
@@ -488,12 +491,15 @@ __device__ __forceinline__ void load_i32x8(const int* src, int avail, bool align
     }
 }
 
-// Supports both global mask (vocab_begin == 0) AND shard-local XGrammar bitset (vocab_begin == token_begin)
+// Supports both global mask (vocab_begin == 0) AND shard-local XGrammar bitset (vocab_begin == token_begin).
+// Always bounds-checked against mask_stride_words * 32 so out-of-shard reads can never occur.
 __device__ __forceinline__ unsigned int load_mask8(const std::uint32_t* mask_row, int first_token,
-                                                   int mask_vocab_begin, int avail) {
+                                                   int mask_vocab_begin, int mask_stride_words,
+                                                   int avail) {
     if (!mask_row) { return avail >= 8 ? 0xffU : ((1U << max(avail, 0)) - 1U); }
-    const int rel = first_token - mask_vocab_begin;
-    if (rel >= 0 && (rel & 7) == 0 && avail >= 8) {
+    const int rel      = first_token - mask_vocab_begin;
+    const int max_bits = mask_stride_words * 32;
+    if (rel >= 0 && (rel & 7) == 0 && avail >= 8 && (rel + 8) <= max_bits) {
         return (mask_row[rel >> 5] >> (rel & 24)) & 0xffU;
     }
     unsigned int bits = 0U;
@@ -501,7 +507,9 @@ __device__ __forceinline__ unsigned int load_mask8(const std::uint32_t* mask_row
     for (int j = 0; j < 8; ++j) {
         if (j < avail) {
             const int bit = rel + j;
-            if (bit >= 0 && ((mask_row[bit >> 5] >> (bit & 31)) & 1U)) { bits |= (1U << j); }
+            if (bit >= 0 && bit < max_bits && ((mask_row[bit >> 5] >> (bit & 31)) & 1U)) {
+                bits |= (1U << j);
+            }
         }
     }
     return bits;
@@ -557,7 +565,8 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
         (configs && cfg.mask.words)
             ? cfg.mask.words + static_cast<std::int64_t>(t) * cfg.mask.stride
             : nullptr;
-    const int mask_vb = configs ? cfg.mask.vocab_begin : 0;
+    const int mask_vb     = configs ? cfg.mask.vocab_begin : 0;
+    const int mask_stride = configs ? cfg.mask.stride : 0;
 
     using Selector = ThresholdSelection<kBlockThreads, Items>;
     using Compact  = ThresholdSelection<kBlockThreads, Items, unsigned int>;
@@ -583,7 +592,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                 if (avail > 0) {
                     __nv_bfloat16 vals[8];
                     load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
-                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, avail);
+                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (mb & (1U << j)) {
@@ -613,7 +622,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                 if (avail > 0) {
                     __nv_bfloat16 vals[8];
                     load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
-                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, avail);
+                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         const bool ok   = (mb & (1U << j)) != 0U;
@@ -655,7 +664,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
-                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, avail);
+                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (mb & (1U << j)) {
@@ -691,7 +700,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_bf16x8(row_ptr + chunk_base, avail, logits_aligned, vals);
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
-                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, avail);
+                    const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         if (mb & (1U << j)) {
@@ -778,7 +787,8 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
         (configs && cfg.mask.words)
             ? cfg.mask.words + static_cast<std::int64_t>(t) * cfg.mask.stride
             : nullptr;
-    const int mask_vb = configs ? cfg.mask.vocab_begin : 0;
+    const int mask_vb     = configs ? cfg.mask.vocab_begin : 0;
+    const int mask_stride = configs ? cfg.mask.stride : 0;
 
     using Selector = ThresholdSelection<kBlockThreads, Items>;
     __shared__ union {
@@ -809,7 +819,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
                 }
-                const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, avail);
+                const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     if (mb & (1U << j)) {
@@ -848,7 +858,7 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
                     load_i32x8(counts_ptr ? counts_ptr + chunk_base : nullptr, avail,
                                counts_aligned, cnts);
                 }
-                const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, avail);
+                const unsigned int mb = load_mask8(mask_row, origin + chunk_base, mask_vb, mask_stride, avail);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     if (mb & (1U << j)) {
@@ -1359,43 +1369,55 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
             }
         }
         if (lane == 0) {
-            if (!s.size) { asm volatile("trap;"); }
-            int terminal    = -1;
-            const int draft = col < extent ? drafts[row][col] : -1;
-            if (!(cfg.temperature > 0.0F)) {
-                if (col == extent || draft != s.ids[0]) { terminal = s.ids[0]; }
-            } else if (col < extent) {
-                float prob = 0.0F;
-                for (int j = 0; j < s.size; ++j) {
-                    if (s.ids[j] == draft) { prob = s.probabilities[j]; }
-                }
-                const float u = sampling_uniform(cfg.seed, old_length + col + 1,
-                                                 kSamplePurposeSpeculativeAccept, 0U);
-                if (!(u < prob)) {
-                    terminal = sampling_pick_from_support(
-                        s.ids, s.probabilities, s.size, draft,
-                        sampling_uniform(cfg.seed, old_length + col + 1,
-                                         kSamplePurposeSpeculativeCorrection, 0U));
-                }
+            constexpr int kEmptySupport = -2;
+            int terminal                = -1;
+            if (!s.size) {
+                terminal = kEmptySupport;
             } else {
-                terminal = sampling_pick_from_support(
-                    s.ids, s.probabilities, s.size, -1,
-                    sampling_uniform(cfg.seed, old_length + col + 1,
-                                     kSamplePurposeSpeculativeBonus, 0U));
+                const int draft = col < extent ? drafts[row][col] : -1;
+                if (!(cfg.temperature > 0.0F)) {
+                    if (col == extent || draft != s.ids[0]) { terminal = s.ids[0]; }
+                } else if (col < extent) {
+                    float prob = 0.0F;
+                    for (int j = 0; j < s.size; ++j) {
+                        if (s.ids[j] == draft) { prob = s.probabilities[j]; }
+                    }
+                    const float u = sampling_uniform(cfg.seed, old_length + col + 1,
+                                                     kSamplePurposeSpeculativeAccept, 0U);
+                    if (!(u < prob)) {
+                        terminal = sampling_pick_from_support(
+                            s.ids, s.probabilities, s.size, draft,
+                            sampling_uniform(cfg.seed, old_length + col + 1,
+                                             kSamplePurposeSpeculativeCorrection, 0U));
+                    }
+                } else {
+                    terminal = sampling_pick_from_support(
+                        s.ids, s.probabilities, s.size, -1,
+                        sampling_uniform(cfg.seed, old_length + col + 1,
+                                         kSamplePurposeSpeculativeBonus, 0U));
+                }
             }
             terminals[col] = terminal;
         }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        int accepted = 0;
-        while (accepted < extent && terminals[accepted] < 0) { ++accepted; }
-        int* row_tok = licensed + static_cast<std::int64_t>(row) * w;
+        constexpr int kEmptySupport = -2;
+        int accepted                = 0;
+        while (accepted < extent && terminals[accepted] == -1) { ++accepted; }
+        const bool empty_hit = (terminals[accepted] == kEmptySupport);
+        int* row_tok         = licensed + static_cast<std::int64_t>(row) * w;
         for (int i = 0; i <= drafts_count; ++i) {
-            row_tok[i] = i < accepted ? drafts[row][i] : (i == accepted ? terminals[accepted] : 0);
+            if (i < accepted) {
+                row_tok[i] = drafts[row][i];
+            } else if (i == accepted) {
+                row_tok[i] = empty_hit ? -1 : terminals[accepted];
+            } else {
+                row_tok[i] = 0;
+            }
         }
-        counts[row] = accepted + 1;
-        s_accepted  = accepted;
+        counts[row] = empty_hit ? accepted : (accepted + 1);
+        s_accepted  = empty_hit ? (accepted - 1) : accepted;
     }
     if constexpr (EmitLogprobs) {
         __syncthreads();
@@ -1447,69 +1469,77 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
                 col_lz = compute_unit_temp_log_z(keys, cap, w, batch, ranks, row, col, s.scores[0]);
             }
         }
-        if (!s.size) { asm volatile("trap;"); }
-        const int draft = col < extent ? drafts[row][col] : -1;
-        bool reject     = false;
-        int selected    = s.ids[0];
-        if (!(cfg.temperature > 0.0F)) {
-            reject = (col < extent && draft != selected);
+        if (!s.size) {
+            if (lane == 0) {
+                rejected[col] = 2;
+                terminal[col] = -1;
+            }
         } else {
-            const int token = lane < s.size ? s.ids[lane] : INT_MAX;
-            float weight    = lane < s.size ? s.probabilities[lane] : 0.0F;
-            if (col < extent) {
-                const float own_q = lane < 16 ? proposal.q.at(row, col)[lane] : 0.0F;
-                const int own_id  = own_q > 0.0F ? proposal.ids.at(row, col)[lane] : INT_MAX;
-                const float pd    = warp_sum(token == draft ? weight : 0.0F);
-                const float qd    = warp_sum(own_id == draft ? own_q : 0.0F);
-                const float u     = sampling_uniform(cfg.seed, position + col + 1,
-                                                     kSamplePurposeSpeculativeAccept, 0U);
-                reject            = !(pd >= qd || u * qd < pd);
-                if (reject) {
-                    float qt = 0.0F;
+            const int draft = col < extent ? drafts[row][col] : -1;
+            bool reject     = false;
+            int selected    = s.ids[0];
+            if (!(cfg.temperature > 0.0F)) {
+                reject = (col < extent && draft != selected);
+            } else {
+                const int token = lane < s.size ? s.ids[lane] : INT_MAX;
+                float weight    = lane < s.size ? s.probabilities[lane] : 0.0F;
+                if (col < extent) {
+                    const float own_q = lane < 16 ? proposal.q.at(row, col)[lane] : 0.0F;
+                    const int own_id  = own_q > 0.0F ? proposal.ids.at(row, col)[lane] : INT_MAX;
+                    const float pd    = warp_sum(token == draft ? weight : 0.0F);
+                    const float qd    = warp_sum(own_id == draft ? own_q : 0.0F);
+                    const float u     = sampling_uniform(cfg.seed, position + col + 1,
+                                                         kSamplePurposeSpeculativeAccept, 0U);
+                    reject            = !(pd >= qd || u * qd < pd);
+                    if (reject) {
+                        float qt = 0.0F;
 #pragma unroll
-                    for (int c = 0; c < 16; ++c) {
-                        const int id  = __shfl_sync(0xffffffffU, own_id, c);
-                        const float p = __shfl_sync(0xffffffffU, own_q, c);
-                        if (token == id) { qt = p; }
+                        for (int c = 0; c < 16; ++c) {
+                            const int id  = __shfl_sync(0xffffffffU, own_id, c);
+                            const float p = __shfl_sync(0xffffffffU, own_q, c);
+                            if (token == id) { qt = p; }
+                        }
+                        weight = fmaxf(weight - qt, 0.0F);
                     }
-                    weight = fmaxf(weight - qt, 0.0F);
+                }
+                if (reject || col == extent) {
+                    float cdf  = warp_inclusive_scan(weight);
+                    float mass = __shfl_sync(0xffffffffU, cdf, 31);
+                    if (!(mass > 0.0F)) {
+                        weight = lane < s.size ? s.probabilities[lane] : 0.0F;
+                        cdf    = warp_inclusive_scan(weight);
+                        mass   = __shfl_sync(0xffffffffU, cdf, 31);
+                    }
+                    const int purpose =
+                        reject ? kSamplePurposeSpeculativeCorrection : kSamplePurposeSpeculativeBonus;
+                    const float goal =
+                        sampling_uniform(cfg.seed, position + col + 1, purpose, 0U) * mass;
+                    const unsigned positive = __ballot_sync(0xffffffffU, weight > 0.0F);
+                    const unsigned hits     = __ballot_sync(0xffffffffU, weight > 0.0F && goal < cdf);
+                    const int pick          = hits ? (__ffs(static_cast<int>(hits)) - 1)
+                                                   : (31 - __clz(static_cast<int>(positive)));
+                    selected                = __shfl_sync(0xffffffffU, token, pick);
                 }
             }
-            if (reject || col == extent) {
-                float cdf  = warp_inclusive_scan(weight);
-                float mass = __shfl_sync(0xffffffffU, cdf, 31);
-                if (!(mass > 0.0F)) {
-                    weight = lane < s.size ? s.probabilities[lane] : 0.0F;
-                    cdf    = warp_inclusive_scan(weight);
-                    mass   = __shfl_sync(0xffffffffU, cdf, 31);
-                }
-                const int purpose =
-                    reject ? kSamplePurposeSpeculativeCorrection : kSamplePurposeSpeculativeBonus;
-                const float goal =
-                    sampling_uniform(cfg.seed, position + col + 1, purpose, 0U) * mass;
-                const unsigned positive = __ballot_sync(0xffffffffU, weight > 0.0F);
-                const unsigned hits     = __ballot_sync(0xffffffffU, weight > 0.0F && goal < cdf);
-                const int pick          = hits ? (__ffs(static_cast<int>(hits)) - 1)
-                                               : (31 - __clz(static_cast<int>(positive)));
-                selected                = __shfl_sync(0xffffffffU, token, pick);
+            if (lane == 0) {
+                rejected[col] = reject ? 1 : 0;
+                terminal[col] = selected;
             }
-        }
-        if (lane == 0) {
-            rejected[col] = reject ? 1 : 0;
-            terminal[col] = selected;
         }
     }
     __syncthreads();
     if (col == 0) {
         const unsigned failures = __ballot_sync(0xffffffffU, lane < extent && rejected[lane] != 0);
         const int accepted      = failures ? (__ffs(static_cast<int>(failures)) - 1) : extent;
+        const bool empty_hit    = (rejected[accepted] == 2);
         if (lane <= d) {
             licensed[static_cast<std::int64_t>(row) * w + lane] =
-                lane < accepted ? drafts[row][lane] : (lane == accepted ? terminal[accepted] : 0);
+                lane < accepted ? drafts[row][lane]
+                                : (lane == accepted ? (empty_hit ? -1 : terminal[accepted]) : 0);
         }
         if (lane == 0) {
-            counts[row] = accepted + 1;
-            s_accepted  = accepted;
+            counts[row] = empty_hit ? accepted : (accepted + 1);
+            s_accepted  = empty_hit ? (accepted - 1) : accepted;
         }
     }
     if constexpr (EmitLogprobs) {

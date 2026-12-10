@@ -55,6 +55,10 @@ struct DecodeGraphKeyHash {
 // Fine-grained decode batch buckets: 1..8 step 1, then 25%-octave steps (10,12,14,16, 20,24,28,32, ...) + max_batch.
 [[nodiscard]] std::vector<std::uint32_t> make_fine_graph_buckets(std::uint32_t max_batch);
 
+// Concise power-of-2 buckets {1, 2, 4, 8, 16, 32, 64, ...} for per-layer segmented Offload MoE
+// graphs so startup graph count, warmup time, and driver memory stay bounded (~3x smaller).
+[[nodiscard]] std::vector<std::uint32_t> make_offload_graph_buckets(std::uint32_t max_batch);
+
 // Fixed token buckets {64, 128, 256, 512, 1024} capped at max_prefill_tokens for RaggedBodyGraph.
 [[nodiscard]] std::vector<std::uint32_t> make_ragged_token_buckets(std::uint32_t max_prefill_tokens);
 

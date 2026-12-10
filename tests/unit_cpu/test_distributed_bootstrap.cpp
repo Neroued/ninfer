@@ -405,7 +405,7 @@ TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, re
     model::DecisionBatch db{};
     db.step_id = 1;
     db.stage   = model::DecisionStage::HeadSampling;
-    db.inputs.push_back({101U, 1U, true, false, {7}, {0xFFFFFFFFU}});
+    db.inputs.push_back({101U, 1U, true, false, {7}, 0U, {0xFFFFFFFFU}});
     driver.submit_decisions(db);
 
     bool saw_tokens  = false;

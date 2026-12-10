@@ -91,4 +91,7 @@ struct PrometheusMetricsSnapshot {
 
 [[nodiscard]] std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap);
 
+// Replaces malformed UTF-8 byte sequences with canonical U+FFFD (EF BF BD).
+[[nodiscard]] std::string sanitize_utf8_lossy(std::string_view raw);
+
 } // namespace ninfer::protocol

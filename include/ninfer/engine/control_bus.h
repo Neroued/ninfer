@@ -77,6 +77,12 @@ struct ShmControlConfig {
     std::uint32_t spin_iters          = 2000;
 };
 
+// Sizes SHM SPSC rings and broadcast slab dynamically from batch/verify/vocab geometry so
+// high-concurrency constrained decoding never trips hardcoded 2/4 MiB limits.
+[[nodiscard]] ShmControlConfig recommended_shm_control_config(
+    std::uint32_t rank_count, std::uint32_t max_batch_size, std::uint32_t max_verify_width,
+    std::uint32_t vocab_size = 262144U, std::uint32_t vtp_shard_divisor = 1U) noexcept;
+
 // Worker-side attachment to one rank's memfd SPSC ring + read-only Broadcast Slab.
 class ShmControlWorker {
 public:

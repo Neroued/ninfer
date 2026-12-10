@@ -1940,6 +1940,28 @@ TEST_CASE("Stage 3: SplitHead+Overlap rollback (abort_discard), penalty guard, 4
         CHECK(db2.step_id == 77U);
         CHECK(db2.abort_discard);
     }
+
+    SUBCASE("P0-3 FlightWindow pending_decision tracks pause until submit_decisions") {
+        FlightWindow fw(2 /*pp_size*/, true /*speculative*/, false);
+        CHECK(fw.mode() == FlightMode::PipelineMicroBatch);
+        CHECK_FALSE(fw.has_pending_decision());
+
+        CollectiveEnvelope env;
+        env.step_id     = 10;
+        env.flight_slot = 0;
+        StepCommand cmd;
+        cmd.step_id    = 10;
+        cmd.replica_id = 0;
+        cmd.mode       = StepMode::SpeculativeVerify;
+        env.replica_commands.push_back(cmd);
+
+        fw.register_submit(env, 1000, false, SpeculativeStage::Idle, 2U /*pending_decisions*/);
+        CHECK(fw.has_pending_decision());
+        fw.complete_pending_decision(10);
+        CHECK(fw.has_pending_decision());
+        fw.complete_pending_decision(10);
+        CHECK_FALSE(fw.has_pending_decision());
+    }
 }
 
 } // namespace

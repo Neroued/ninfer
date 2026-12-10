@@ -5,6 +5,7 @@
 #include "common/qwen/vision/encoder.h"
 #include "common/qwen/vision/preprocessor.h"
 #include "common/stage_program.h"
+#include "common/step_meta.h"
 #include "common/vision/output_pool.h"
 #include "qwen3_5/config.h"
 #include "qwen3_5/context_schema.h"
@@ -43,13 +44,18 @@
 
 namespace ninfer::models::qwen3_5 {
 
-inline constexpr std::size_t align_up(std::size_t n, std::size_t a) noexcept {
-    return (n + a - 1U) & ~(a - 1U);
-}
-
-inline constexpr std::int32_t kMaxGraphWidth    = 8;
-inline constexpr std::int32_t kMaxTopLogprobs   = ops::kSamplerCandidateCap; // 20
-inline constexpr std::int32_t kMaxAdpStackBatch = 512;
+using common::AdpSlotPlan;
+using common::align_up;
+using common::analyze_envelope_sync;
+using common::compute_adp_slot_plan;
+using common::EnvelopeSyncInfo;
+using common::is_ragged_step;
+using common::kMaxAdpStackBatch;
+using common::kMaxGraphWidth;
+using common::kMaxTopLogprobs;
+using common::OutputStagingLayout;
+using common::RaggedGraphMetaLayout;
+using common::StepMetaLayout;
 
 struct Qwen35InstanceState;
 
@@ -73,109 +79,6 @@ private:
     std::unordered_map<context::SequenceId, std::vector<std::uint64_t>> seq_handles_;
 };
 
-// Fixed per-step Device metadata layout.
-// Body-immutable fields precede `decision_begin_off`; decision-mutable fields
-// (live_rows, extents, valid_cols, sampling_cfgs, compact grammar_masks) sit contiguously
-// from `decision_begin_off` so Phase 2 (`on_decision_batch`) updates everything in 1 async DMA.
-struct StepMetaLayout {
-    std::size_t tokens_off          = 0;
-    std::size_t positions_off       = 0;
-    std::size_t prev_pos_off        = 0;
-    std::size_t table_rows_off      = 0;
-    std::size_t use_gpu_prev_off    = 0;
-    std::size_t state_src_off       = 0;
-    std::size_t state_dst_off       = 0;
-    std::size_t emb_enabled_off     = 0;
-    std::size_t decision_begin_off  = 0;
-    std::size_t live_rows_off       = 0;
-    std::size_t extents_off         = 0;
-    std::size_t valid_cols_off      = 0;
-    std::size_t sampling_cfgs_off   = 0;
-    std::size_t header_bytes        = 0;
-    std::size_t grammar_masks_off   = 0;
-    std::size_t total_bytes         = 0;
-    std::size_t decision_bytes      = 0; // total_bytes - decision_begin_off
-    std::int32_t max_batch          = 0;
-    std::int32_t max_w              = 0;
-    std::int32_t mask_words         = 0; // Full-vocab words: ceil(vocab / 32)
-    std::int32_t shard_word_begin   = 0; // vocab_shard_begin / 32
-    std::int32_t shard_mask_words   = 0; // Words covering local VTP shard
-    std::int32_t shard_vocab_origin = 0; // shard_word_begin * 32
-
-    static StepMetaLayout build(std::int32_t max_b, std::int32_t max_width,
-                                std::int32_t vocab_size, std::int32_t vocab_shard_begin,
-                                std::int32_t vocab_shard_rows);
-};
-
-// Fixed-offset region at offset 0 of `ragged_meta_dev` for RaggedBodyGraph captures.
-struct RaggedGraphMetaLayout {
-    std::int32_t max_tokens = 0;
-    std::int32_t max_seqs   = 2; // Always >= 2 so causal_paged_attention enters general ragged path
-    std::size_t p1d_off     = 0;
-    std::size_t p3d_off     = 0;
-    std::size_t cu_off      = 0;
-    std::size_t row_off     = 0;
-    std::size_t sst_off     = 0;
-    std::size_t dst_off     = 0;
-    std::size_t total_bytes = 0;
-
-    static RaggedGraphMetaLayout build(std::int32_t max_graph_tokens, std::int32_t max_b);
-};
-
-// Deterministic binary layout inside `output_staging` shared by execute_* and decode_outputs.
-struct OutputStagingLayout {
-    std::int32_t rows       = 0;
-    std::int32_t width      = 1;
-    std::int32_t top_lp_k   = 0;
-    bool has_counts         = false;
-    bool has_logprobs       = false;
-    std::size_t tok_off     = 0;
-    std::size_t tok_bytes   = 0;
-    std::size_t cnt_off     = 0;
-    std::size_t cnt_bytes   = 0;
-    std::size_t slp_off     = 0;
-    std::size_t slp_bytes   = 0;
-    std::size_t tid_off     = 0;
-    std::size_t tid_bytes   = 0;
-    std::size_t tlp_off     = 0;
-    std::size_t tlp_bytes   = 0;
-    std::size_t total_bytes = 0;
-
-    static OutputStagingLayout compute(std::int32_t rows, std::int32_t width, bool has_counts,
-                                       bool has_logprobs, std::int32_t top_lp_k) noexcept;
-};
-
-struct AdpSlotPlan {
-    std::int32_t adp_size  = 1;
-    std::int32_t adp_rank  = 0;
-    std::int32_t B_all     = 0;
-    std::int32_t B_slot    = 1;
-    std::int32_t B_all_pad = 1;
-    std::int32_t B_loc     = 0;
-    std::array<std::int32_t, 64> per_lane{};
-    std::array<std::int32_t, kMaxAdpStackBatch> work_to_slot{};
-};
-
-[[nodiscard]] bool is_ragged_step(const model::StepCommand& cmd) noexcept;
-
-[[nodiscard]] AdpSlotPlan compute_adp_slot_plan(const model::StepCommand& cmd,
-                                                std::uint32_t adp_size, std::uint32_t adp_rank,
-                                                bool use_graph,
-                                                std::span<const std::uint32_t> graph_buckets,
-                                                std::uint32_t forced_b_slot = 0U) noexcept;
-
-struct EnvelopeSyncInfo {
-    bool coupled               = false;
-    bool domain_is_spec        = false;
-    bool domain_any_ms         = false;
-    bool domain_any_lp         = false;
-    std::int32_t max_tokens    = 0;
-    std::int32_t max_batch     = 0;
-    std::int32_t verify_w      = 1;
-    std::int32_t max_samp      = 0;
-    std::int32_t max_mtp_pairs = 0;
-};
-
 struct VisionPrefillArtifacts {
     std::vector<std::int32_t> h_pos_3d;
     Tensor vis_feats_t{};
@@ -188,6 +91,7 @@ struct BatchedStepBinding {
     bool any_pen                = false;
     bool any_ms                 = false;
     bool any_lp                 = false;
+    std::int32_t max_top_lp_k   = 0;
     bool any_spec_grammar       = false;
     bool split_head_decision    = false;
     bool use_graph              = false;
@@ -292,12 +196,49 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     CompletionEvent pp_ctrl_ev_a;
     CompletionEvent pp_ctrl_ev_b;
     std::vector<bool> slot_had_output;
+    std::vector<OutputStagingLayout> slot_output_layout;
     std::vector<PendingDecisionState> pending_decisions;
     std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
                        common::DecodeGraphKeyHash>
         offload_stages;
-    bool suppress_ragged_graph     = false;
-    std::uint32_t forced_adp_b_slot = 0U;
+    bool suppress_ragged_graph       = false;
+    bool warmup_capture_extra_heads  = false;
+    std::uint32_t forced_adp_b_slot  = 0U;
+
+    // P1-1: Reusable host scratch buffers for execute_ragged (0 heap allocs per steady-state step).
+    struct RaggedHostScratch {
+        std::vector<std::size_t> active_indices;
+        std::vector<std::int32_t> adp_per_lane_n;
+        std::vector<std::int32_t> per_lane_s;
+        std::vector<std::int32_t> per_lane_mtp;
+        std::vector<std::size_t> global_samp_work_idx;
+        std::vector<std::int32_t> global_samp_owner;
+        std::vector<std::int32_t> global_samp_local_ord;
+        std::vector<std::int32_t> adp_gather_src_cols;
+        std::vector<std::int32_t> h_tokens;
+        std::vector<std::int32_t> h_pos_1d;
+        std::vector<std::int32_t> h_cu;
+        std::vector<std::int32_t> h_rows;
+        std::vector<std::int64_t> h_src_st;
+        std::vector<std::int64_t> h_dst_st;
+        std::vector<std::int32_t> h_sample_cols;
+        std::vector<std::int32_t> h_sample_rows;
+        std::vector<std::int32_t> h_sample_pos;
+        std::vector<std::int32_t> h_sample_live;
+        std::vector<std::size_t> h_sample_work_idx;
+        std::vector<std::int32_t> h_skip_first;
+        std::vector<std::int32_t> h_prev_active;
+        std::vector<std::int32_t> h_pair_cu;
+        std::vector<std::int32_t> h_mtp_ones;
+        std::vector<std::int32_t> g_rows;
+        std::vector<std::int32_t> g_pos;
+        std::vector<std::int32_t> g_live;
+        std::vector<std::int32_t> l_cu;
+        std::vector<std::int32_t> l_rows;
+        std::vector<std::int32_t> l_pos;
+        std::vector<std::int64_t> l_sst;
+        std::vector<std::int64_t> l_dst;
+    } ragged_scratch;
 
     explicit Qwen35StepExecutor(Qwen35InstanceState& state);
 
@@ -319,6 +260,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     // Builds per-row SamplingConfig (excluding compact grammar mask pointer, bound via pack_compact_grammar_masks).
     [[nodiscard]] ops::SamplingConfig build_row_sampling(const model::SequenceStepWork& w,
                                                          bool& any_pen, bool& any_ms, bool& any_lp,
+                                                         std::int32_t& max_top_lp_k,
                                                          const ExecutionView& exec);
 
     // G-02: Compact shard-local grammar mask packer.
@@ -327,12 +269,14 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     // Returns total uint32_t words written to dst_pinned_words (so H2D uploads ONLY words * 4 bytes!).
     [[nodiscard]] std::size_t pack_compact_grammar_mask_row(
         ops::SamplingConfig& scfg, std::span<const std::uint32_t> full_mask, std::int32_t active_cols,
-        std::uint32_t* dst_pinned_words, std::size_t& compact_words_cursor) const noexcept;
+        std::uint32_t* dst_pinned_words, std::size_t& compact_words_cursor,
+        std::uint32_t mask_word_begin = 0U) const;
 
-    [[nodiscard]] ops::LogprobOutputs make_batched_logprob_outputs(std::int32_t B, std::int32_t W,
-                                                                   bool enabled) const;
-    void enqueue_batched_output_d2h(const BatchedStepBinding& b, MemorySpan staging,
-                                    const ExecutionView& exec) const;
+    [[nodiscard]] ops::LogprobOutputs make_batched_logprob_outputs(
+        std::int32_t B, std::int32_t W, bool enabled,
+        std::int32_t top_lp_k = kMaxTopLogprobs) const;
+    void enqueue_batched_output_d2h(std::uint32_t flight_slot, const BatchedStepBinding& b,
+                                    MemorySpan staging, const ExecutionView& exec);
 
     void execute_zero_source_non_spec(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
     [[nodiscard]] VisionPrefillArtifacts
@@ -355,8 +299,11 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     void run_spec_target_stage(const model::StepCommand& cmd, const BatchedStepBinding& b,
                                WorkspaceArena& ws, const ExecutionView& exec);
     void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                 const ExecutionView& exec);
+                                 const ExecutionView& exec, bool capture_verify_head_only = false);
 
+    StepSubmitStatus run_batched_step_pipeline(const GpuStepContext& ctx,
+                                               const EnvelopeSyncInfo& si,
+                                               const BatchedStepBinding& b);
     StepSubmitStatus execute_batched_step(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
 
     // Slot-aligned zero-alloc ADP > 1 execution (Decode, SplitHead, MTP, DFlash, 4-stage Grammar, Graph).
@@ -370,7 +317,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     void run_adp_spec_target(const model::StepCommand& cmd, const BatchedStepBinding& b,
                              WorkspaceArena& ws, const ExecutionView& exec);
     void run_adp_spec_decision(const BatchedStepBinding& b, WorkspaceArena& ws,
-                               const ExecutionView& exec);
+                               const ExecutionView& exec, bool capture_verify_head_only = false);
     StepSubmitStatus execute_adp_batched_step(const GpuStepContext& ctx, bool is_spec);
 
     StepSubmitStatus execute_step(const GpuStepContext& ctx) override;

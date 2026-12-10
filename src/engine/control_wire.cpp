@@ -1,0 +1,576 @@
+#include "ninfer/engine/control_bus.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer::engine {
+
+// ---------- Binary Wire Codec for CollectiveEnvelope & StepOutcome ----------
+
+namespace {
+
+constexpr std::uint32_t kCtrlWireMagic   = 0x4E43544CU; // "NCTL"
+
+struct WireWriter {
+    std::vector<std::byte> buf;
+
+    void u8(std::uint8_t v) { buf.push_back(static_cast<std::byte>(v)); }
+    void u32(std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) buf.push_back(static_cast<std::byte>((v >> (i * 8)) & 0xFFU));
+    }
+    void i32(std::int32_t v) { u32(static_cast<std::uint32_t>(v)); }
+    void u64(std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) buf.push_back(static_cast<std::byte>((v >> (i * 8)) & 0xFFU));
+    }
+    void f32(float v) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        u32(bits);
+    }
+    void str(std::string_view s) {
+        u32(static_cast<std::uint32_t>(s.size()));
+        const auto* p = reinterpret_cast<const std::byte*>(s.data());
+        buf.insert(buf.end(), p, p + s.size());
+    }
+};
+
+struct WireReader {
+    std::span<const std::byte> data;
+    std::size_t off = 0;
+
+    void require(std::size_t n) const {
+        if (n > data.size() || off > data.size() - n) {
+            throw std::runtime_error("ControlBus wire decode truncated");
+        }
+    }
+    std::uint8_t u8() {
+        require(1);
+        return static_cast<std::uint8_t>(data[off++]);
+    }
+    std::uint32_t u32() {
+        require(4);
+        std::uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            v |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[off++])) << (i * 8);
+        }
+        return v;
+    }
+    std::int32_t i32() { return static_cast<std::int32_t>(u32()); }
+    std::uint64_t u64() {
+        require(8);
+        std::uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) {
+            v |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(data[off++])) << (i * 8);
+        }
+        return v;
+    }
+    float f32() {
+        const std::uint32_t bits = u32();
+        float v                  = 0.0f;
+        std::memcpy(&v, &bits, sizeof(v));
+        return v;
+    }
+    std::string str() {
+        const std::uint32_t n = u32();
+        require(n);
+        std::string s(reinterpret_cast<const char*>(data.data() + off), n);
+        off += n;
+        return s;
+    }
+};
+
+} // namespace
+
+std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelope& env) {
+    WireWriter w;
+    w.u32(kCtrlWireMagic);
+    w.u64(env.step_id);
+    w.u32(env.flight_slot);
+    w.u8(env.is_hybrid_step ? 1U : 0U);
+    w.u32(static_cast<std::uint32_t>(env.replica_commands.size()));
+    for (const auto& cmd : env.replica_commands) {
+        w.u64(cmd.step_id);
+        w.u32(cmd.flight_slot);
+        w.u32(cmd.replica_id);
+        w.u32(cmd.microbatch_id);
+        w.u32(cmd.pp_stage);
+        w.u8(static_cast<std::uint8_t>(cmd.mode));
+        w.u8(cmd.is_decode_step ? 1U : 0U);
+        w.u8(cmd.use_graph ? 1U : 0U);
+        w.u32(cmd.graph_bucket_rows);
+        w.u8(cmd.split_head_decision ? 1U : 0U);
+        w.u32(cmd.verify_width);
+        w.u32(cmd.collective.domain_max_tokens);
+        w.u32(cmd.collective.verify_width);
+        w.u32(cmd.collective.mtp_rounds);
+        w.u32(cmd.collective.mtp_max_tokens);
+        w.u32(cmd.collective.vocab_slot_cols);
+        w.u8(static_cast<std::uint8_t>(cmd.collective.vocab_mode));
+        w.u64(cmd.eplb_epoch);
+        w.u64(cmd.weight_epoch);
+        w.u32(static_cast<std::uint32_t>(cmd.work.size()));
+        for (const auto& sw : cmd.work) {
+            w.u64(sw.request_id);
+            w.u64(sw.seq_id);
+            w.u8(static_cast<std::uint8_t>(sw.kind));
+            w.u32(sw.token_offset);
+            w.u32(sw.token_count);
+            w.u32(sw.draft_budget);
+            w.u32(sw.table_row);
+            w.u64(sw.src_state_offset);
+            w.u64(sw.dst_state_offset);
+            w.u8(sw.zero_init_state ? 1U : 0U);
+            w.u8(sw.sample ? 1U : 0U);
+            w.u8(sw.use_gpu_prev_token ? 1U : 0U);
+            w.u8(sw.has_grammar_mask ? 1U : 0U);
+            w.f32(sw.sampling.temperature);
+            w.i32(sw.sampling.top_k);
+            w.f32(sw.sampling.top_p);
+            w.f32(sw.sampling.min_p);
+            w.f32(sw.sampling.presence_penalty);
+            w.f32(sw.sampling.frequency_penalty);
+            w.f32(sw.sampling.repetition_penalty);
+            w.u64(sw.sampling.seed);
+            w.u32(sw.sampling.sampling_position);
+            w.u8(sw.sampling.ignore_eos ? 1U : 0U);
+            w.u32(sw.sampling.min_tokens);
+            w.u8(sw.sampling.return_logprobs ? 1U : 0U);
+            w.u32(sw.sampling.top_logprobs);
+            w.u64(sw.lora_id);
+            w.u32(static_cast<std::uint32_t>(sw.input_tokens.size()));
+            for (TokenId t : sw.input_tokens) w.i32(t);
+            w.u32(static_cast<std::uint32_t>(sw.draft_tokens.size()));
+            for (TokenId t : sw.draft_tokens) w.i32(t);
+            w.u32(sw.grammar_mask_word_begin);
+            w.u32(static_cast<std::uint32_t>(sw.grammar_mask.size()));
+            for (std::uint32_t m : sw.grammar_mask) w.u32(m);
+            w.u32(static_cast<std::uint32_t>(sw.sampling.stop_token_ids.size()));
+            for (TokenId st : sw.sampling.stop_token_ids) w.i32(st);
+            w.u32(static_cast<std::uint32_t>(sw.multimodal_slices.size()));
+            for (const auto& mm : sw.multimodal_slices) {
+                w.u64(mm.media_handle);
+                w.u64(mm.cache_key.lo);
+                w.u64(mm.cache_key.hi);
+                w.u32(mm.temporal_index);
+                w.u32(mm.token_position);
+                w.u32(mm.token_count);
+                w.u32(mm.grid_t);
+                w.u32(mm.grid_h);
+                w.u32(mm.grid_w);
+            }
+            w.u8(sw.mrope.enabled ? 1U : 0U);
+            w.i32(sw.mrope.t_delta);
+            w.i32(sw.mrope.h_delta);
+            w.i32(sw.mrope.w_delta);
+            w.u32(static_cast<std::uint32_t>(sw.ple_token_ids.size()));
+            for (TokenId pt : sw.ple_token_ids) w.i32(pt);
+        }
+        const auto write_patch = [&](const context::ContextStepPatch& cp) {
+            w.u32(static_cast<std::uint32_t>(cp.device_page_writes.size()));
+            for (const auto& pw : cp.device_page_writes) {
+                w.u32(pw.track_id);
+                w.u32(pw.table_row);
+                w.u32(pw.logical_page);
+                w.u32(pw.offset.raw);
+            }
+            w.u32(static_cast<std::uint32_t>(cp.host_page_writes.size()));
+            for (const auto& hw : cp.host_page_writes) {
+                w.u32(hw.track_id);
+                w.u32(hw.table_row);
+                w.u32(hw.logical_page);
+                w.u64(hw.host_byte_offset);
+            }
+            w.u32(static_cast<std::uint32_t>(cp.state_bindings.size()));
+            for (const auto& sb : cp.state_bindings) {
+                w.u64(sb.seq_id);
+                w.u32(sb.table_row);
+                w.u64(sb.src_byte_offset);
+                w.u64(sb.dst_byte_offset);
+                w.u8(sb.zero_init_src ? 1U : 0U);
+            }
+            w.u32(static_cast<std::uint32_t>(cp.record_ops.size()));
+            for (const auto& op : cp.record_ops) {
+                w.u8(static_cast<std::uint8_t>(op.kind));
+                w.u8(static_cast<std::uint8_t>(op.src_tier));
+                w.u8(static_cast<std::uint8_t>(op.dst_tier));
+                w.u32(op.track_id);
+                w.u64(op.src_byte_offset);
+                w.u64(op.dst_byte_offset);
+                w.u64(static_cast<std::uint64_t>(op.bytes));
+            }
+        };
+        write_patch(cmd.context_patch);
+        w.u32(static_cast<std::uint32_t>(cmd.cp_context_patches.size()));
+        for (const auto& ccp : cmd.cp_context_patches) write_patch(ccp);
+        w.u32(static_cast<std::uint32_t>(cmd.released_vision_keys.size()));
+        for (const auto& vk : cmd.released_vision_keys) {
+            w.u64(vk.lo);
+            w.u64(vk.hi);
+        }
+    }
+    return std::move(w.buf);
+}
+
+model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> bytes) {
+    WireReader r{bytes, 0};
+    if (r.u32() != kCtrlWireMagic) {
+        throw std::runtime_error("decode_collective_envelope invalid header");
+    }
+    model::CollectiveEnvelope env;
+    env.step_id        = r.u64();
+    env.flight_slot    = r.u32();
+    env.is_hybrid_step = r.u8() != 0;
+    const std::uint32_t n_cmds = r.u32();
+    r.require(n_cmds); // Lower bound sanity before reserve
+    env.replica_commands.reserve(n_cmds);
+    for (std::uint32_t i = 0; i < n_cmds; ++i) {
+        model::StepCommand cmd;
+        cmd.step_id                      = r.u64();
+        cmd.flight_slot                  = r.u32();
+        cmd.replica_id                   = r.u32();
+        cmd.microbatch_id                = r.u32();
+        cmd.pp_stage                     = r.u32();
+        cmd.mode                         = static_cast<model::StepMode>(r.u8());
+        cmd.is_decode_step               = r.u8() != 0;
+        cmd.use_graph                    = r.u8() != 0;
+        cmd.graph_bucket_rows            = r.u32();
+        cmd.split_head_decision          = r.u8() != 0;
+        cmd.verify_width                 = r.u32();
+        cmd.collective.domain_max_tokens = r.u32();
+        cmd.collective.verify_width      = r.u32();
+        cmd.collective.mtp_rounds        = r.u32();
+        cmd.collective.mtp_max_tokens    = r.u32();
+        cmd.collective.vocab_slot_cols   = r.u32();
+        cmd.collective.vocab_mode        = static_cast<model::VocabMode>(r.u8());
+        cmd.eplb_epoch                   = r.u64();
+        cmd.weight_epoch                 = r.u64();
+        const std::uint32_t n_work       = r.u32();
+        r.require(n_work);
+        cmd.work.reserve(n_work);
+        for (std::uint32_t wi = 0; wi < n_work; ++wi) {
+            model::SequenceStepWork sw;
+            sw.request_id                  = r.u64();
+            sw.seq_id                      = r.u64();
+            sw.kind                        = static_cast<model::SequenceWorkKind>(r.u8());
+            sw.token_offset                = r.u32();
+            sw.token_count                 = r.u32();
+            sw.draft_budget                = r.u32();
+            sw.table_row                   = r.u32();
+            sw.src_state_offset            = r.u64();
+            sw.dst_state_offset            = r.u64();
+            sw.zero_init_state             = r.u8() != 0;
+            sw.sample                      = r.u8() != 0;
+            sw.use_gpu_prev_token          = r.u8() != 0;
+            sw.has_grammar_mask            = r.u8() != 0;
+            sw.sampling.temperature        = r.f32();
+            sw.sampling.top_k              = r.i32();
+            sw.sampling.top_p              = r.f32();
+            sw.sampling.min_p              = r.f32();
+            sw.sampling.presence_penalty   = r.f32();
+            sw.sampling.frequency_penalty  = r.f32();
+            sw.sampling.repetition_penalty = r.f32();
+            sw.sampling.seed               = r.u64();
+            sw.sampling.sampling_position  = r.u32();
+            sw.sampling.ignore_eos         = r.u8() != 0;
+            sw.sampling.min_tokens         = r.u32();
+            sw.sampling.return_logprobs    = r.u8() != 0;
+            sw.sampling.top_logprobs       = r.u32();
+            sw.lora_id                     = r.u64();
+            const std::uint32_t nin        = r.u32();
+            r.require(static_cast<std::size_t>(nin) * 4U);
+            sw.input_tokens.resize(nin);
+            for (std::uint32_t k = 0; k < nin; ++k) sw.input_tokens[k] = r.i32();
+            const std::uint32_t ndraft = r.u32();
+            r.require(static_cast<std::size_t>(ndraft) * 4U);
+            sw.draft_tokens.resize(ndraft);
+            for (std::uint32_t k = 0; k < ndraft; ++k) sw.draft_tokens[k] = r.i32();
+            sw.grammar_mask_word_begin = r.u32();
+            const std::uint32_t nmask  = r.u32();
+            r.require(static_cast<std::size_t>(nmask) * 4U);
+            sw.grammar_mask.resize(nmask);
+            for (std::uint32_t k = 0; k < nmask; ++k) sw.grammar_mask[k] = r.u32();
+            const std::uint32_t nstop = r.u32();
+            r.require(static_cast<std::size_t>(nstop) * 4U);
+            sw.sampling.stop_token_ids.resize(nstop);
+            for (std::uint32_t k = 0; k < nstop; ++k) sw.sampling.stop_token_ids[k] = r.i32();
+            const std::uint32_t nmm = r.u32();
+            r.require(static_cast<std::size_t>(nmm) * 48U);
+            sw.multimodal_slices.resize(nmm);
+            for (std::uint32_t k = 0; k < nmm; ++k) {
+                auto& mm          = sw.multimodal_slices[k];
+                mm.media_handle   = r.u64();
+                mm.cache_key.lo   = r.u64();
+                mm.cache_key.hi   = r.u64();
+                mm.temporal_index = r.u32();
+                mm.token_position = r.u32();
+                mm.token_count    = r.u32();
+                mm.grid_t         = r.u32();
+                mm.grid_h         = r.u32();
+                mm.grid_w         = r.u32();
+            }
+            sw.mrope.enabled = r.u8() != 0;
+            sw.mrope.t_delta = r.i32();
+            sw.mrope.h_delta = r.i32();
+            sw.mrope.w_delta = r.i32();
+            const std::uint32_t nple = r.u32();
+            r.require(static_cast<std::size_t>(nple) * 4U);
+            sw.ple_token_ids.resize(nple);
+            for (std::uint32_t k = 0; k < nple; ++k) sw.ple_token_ids[k] = r.i32();
+            cmd.work.push_back(std::move(sw));
+        }
+        const auto read_patch = [&](context::ContextStepPatch& cp) {
+            const std::uint32_t ndpw = r.u32();
+            r.require(static_cast<std::size_t>(ndpw) * 16U);
+            cp.device_page_writes.resize(ndpw);
+            for (std::uint32_t k = 0; k < ndpw; ++k) {
+                cp.device_page_writes[k].track_id     = r.u32();
+                cp.device_page_writes[k].table_row    = r.u32();
+                cp.device_page_writes[k].logical_page = r.u32();
+                cp.device_page_writes[k].offset.raw   = r.u32();
+            }
+            const std::uint32_t nhpw = r.u32();
+            r.require(static_cast<std::size_t>(nhpw) * 20U);
+            cp.host_page_writes.resize(nhpw);
+            for (std::uint32_t k = 0; k < nhpw; ++k) {
+                cp.host_page_writes[k].track_id         = r.u32();
+                cp.host_page_writes[k].table_row        = r.u32();
+                cp.host_page_writes[k].logical_page     = r.u32();
+                cp.host_page_writes[k].host_byte_offset = r.u64();
+            }
+            const std::uint32_t nsb = r.u32();
+            r.require(static_cast<std::size_t>(nsb) * 29U);
+            cp.state_bindings.resize(nsb);
+            for (std::uint32_t k = 0; k < nsb; ++k) {
+                cp.state_bindings[k].seq_id          = r.u64();
+                cp.state_bindings[k].table_row       = r.u32();
+                cp.state_bindings[k].src_byte_offset = r.u64();
+                cp.state_bindings[k].dst_byte_offset = r.u64();
+                cp.state_bindings[k].zero_init_src   = r.u8() != 0;
+            }
+            const std::uint32_t nop = r.u32();
+            r.require(static_cast<std::size_t>(nop) * 31U);
+            cp.record_ops.resize(nop);
+            for (std::uint32_t k = 0; k < nop; ++k) {
+                cp.record_ops[k].kind            = static_cast<context::RecordOp::Kind>(r.u8());
+                cp.record_ops[k].src_tier        = static_cast<context::StorageTier>(r.u8());
+                cp.record_ops[k].dst_tier        = static_cast<context::StorageTier>(r.u8());
+                cp.record_ops[k].track_id        = r.u32();
+                cp.record_ops[k].src_byte_offset = r.u64();
+                cp.record_ops[k].dst_byte_offset = r.u64();
+                cp.record_ops[k].bytes           = static_cast<std::size_t>(r.u64());
+            }
+        };
+        read_patch(cmd.context_patch);
+        const std::uint32_t nccp = r.u32();
+        r.require(static_cast<std::size_t>(nccp) * 16U);
+        cmd.cp_context_patches.resize(nccp);
+        for (std::uint32_t k = 0; k < nccp; ++k) read_patch(cmd.cp_context_patches[k]);
+        const std::uint32_t nrvk = r.u32();
+        r.require(static_cast<std::size_t>(nrvk) * 16U);
+        cmd.released_vision_keys.resize(nrvk);
+        for (std::uint32_t k = 0; k < nrvk; ++k) {
+            cmd.released_vision_keys[k].lo = r.u64();
+            cmd.released_vision_keys[k].hi = r.u64();
+        }
+        env.replica_commands.push_back(std::move(cmd));
+    }
+    return env;
+}
+
+std::vector<std::byte> encode_step_outcome(const model::StepOutcome& outcome) {
+    WireWriter w;
+    w.u32(kCtrlWireMagic);
+    w.u64(outcome.step_id);
+    w.u32(outcome.flight_slot);
+    w.u32(outcome.replica_id);
+    w.u64(outcome.completed_ns);
+    w.u8(outcome.tokens_ready ? 1U : 0U);
+    w.u8(outcome.device_retired ? 1U : 0U);
+    w.u64(outcome.completed_epochs.compute_epoch);
+    w.u64(outcome.completed_epochs.pipeline_epoch);
+    w.u64(outcome.completed_epochs.transfer_epoch);
+    w.str(outcome.error);
+    w.u32(static_cast<std::uint32_t>(outcome.outputs.size()));
+    for (const auto& so : outcome.outputs) {
+        w.u64(so.request_id);
+        w.u64(so.seq_id);
+        w.u32(so.proposed_drafts);
+        w.u32(so.accepted_drafts);
+        w.u8(so.hit_eos ? 1U : 0U);
+        w.u8(so.target_top1_prob.has_value() ? 1U : 0U);
+        if (so.target_top1_prob) w.f32(*so.target_top1_prob);
+        w.u32(static_cast<std::uint32_t>(so.generated_tokens.size()));
+        for (TokenId t : so.generated_tokens) w.i32(t);
+        w.u32(static_cast<std::uint32_t>(so.token_logprobs.size()));
+        for (const auto& tl : so.token_logprobs) {
+            w.i32(tl.token_id);
+            w.f32(tl.logprob);
+            w.u32(static_cast<std::uint32_t>(tl.top_logprobs.size()));
+            for (const auto& [tid, lp] : tl.top_logprobs) {
+                w.i32(tid);
+                w.f32(lp);
+            }
+        }
+    }
+    return std::move(w.buf);
+}
+
+model::StepOutcome decode_step_outcome(std::span<const std::byte> bytes) {
+    WireReader r{bytes, 0};
+    if (r.u32() != kCtrlWireMagic) {
+        throw std::runtime_error("decode_step_outcome invalid header");
+    }
+    model::StepOutcome out;
+    out.step_id                         = r.u64();
+    out.flight_slot                     = r.u32();
+    out.replica_id                      = r.u32();
+    out.completed_ns                    = r.u64();
+    out.tokens_ready                    = r.u8() != 0;
+    out.device_retired                  = r.u8() != 0;
+    out.completed_epochs.compute_epoch  = r.u64();
+    out.completed_epochs.pipeline_epoch = r.u64();
+    out.completed_epochs.transfer_epoch = r.u64();
+    out.error                           = r.str();
+    const std::uint32_t n_out           = r.u32();
+    r.require(n_out);
+    out.outputs.reserve(n_out);
+    for (std::uint32_t i = 0; i < n_out; ++i) {
+        model::SequenceStepOutput so;
+        so.request_id      = r.u64();
+        so.seq_id          = r.u64();
+        so.proposed_drafts = r.u32();
+        so.accepted_drafts = r.u32();
+        so.hit_eos         = r.u8() != 0;
+        if (r.u8() != 0) so.target_top1_prob = r.f32();
+        const std::uint32_t ntok = r.u32();
+        r.require(static_cast<std::size_t>(ntok) * 4U);
+        so.generated_tokens.resize(ntok);
+        for (std::uint32_t k = 0; k < ntok; ++k) so.generated_tokens[k] = r.i32();
+        const std::uint32_t ntl = r.u32();
+        r.require(static_cast<std::size_t>(ntl) * 12U);
+        so.token_logprobs.resize(ntl);
+        for (std::uint32_t j = 0; j < ntl; ++j) {
+            auto& tl     = so.token_logprobs[j];
+            tl.token_id  = r.i32();
+            tl.logprob   = r.f32();
+            const std::uint32_t ntop = r.u32();
+            r.require(static_cast<std::size_t>(ntop) * 8U);
+            tl.top_logprobs.resize(ntop);
+            for (std::uint32_t k = 0; k < ntop; ++k) {
+                const TokenId tid  = r.i32();
+                const float lp     = r.f32();
+                tl.top_logprobs[k] = {tid, lp};
+            }
+        }
+        out.outputs.push_back(std::move(so));
+    }
+    return out;
+}
+
+std::vector<std::byte> encode_decision_needed(const model::DecisionNeeded& dn) {
+    WireWriter w;
+    w.u32(kCtrlWireMagic);
+    w.u64(dn.step_id);
+    w.u32(dn.flight_slot);
+    w.u32(dn.replica_id);
+    w.u8(static_cast<std::uint8_t>(dn.stage));
+    w.u32(static_cast<std::uint32_t>(dn.requests.size()));
+    for (const auto& req : dn.requests) {
+        w.u64(req.request_id);
+        w.u64(req.seq_id);
+        w.u32(static_cast<std::uint32_t>(req.proposed_drafts.size()));
+        for (TokenId t : req.proposed_drafts) w.i32(t);
+    }
+    return std::move(w.buf);
+}
+
+model::DecisionNeeded decode_decision_needed(std::span<const std::byte> bytes) {
+    WireReader r{bytes, 0};
+    if (r.u32() != kCtrlWireMagic) {
+        throw std::runtime_error("decode_decision_needed invalid header");
+    }
+    model::DecisionNeeded dn{};
+    dn.step_id     = r.u64();
+    dn.flight_slot = r.u32();
+    dn.replica_id  = r.u32();
+    dn.stage       = static_cast<model::DecisionStage>(r.u8());
+    const std::uint32_t n_req = r.u32();
+    r.require(static_cast<std::size_t>(n_req) * 20U);
+    dn.requests.reserve(n_req);
+    for (std::uint32_t i = 0; i < n_req; ++i) {
+        model::SequenceDecisionRequest req{};
+        req.request_id = r.u64();
+        req.seq_id     = r.u64();
+        const std::uint32_t n_d = r.u32();
+        r.require(static_cast<std::size_t>(n_d) * 4U);
+        req.proposed_drafts.resize(n_d);
+        for (std::uint32_t k = 0; k < n_d; ++k) req.proposed_drafts[k] = r.i32();
+        dn.requests.push_back(std::move(req));
+    }
+    return dn;
+}
+
+std::vector<std::byte> encode_decision_batch(const model::DecisionBatch& batch) {
+    WireWriter w;
+    w.u32(kCtrlWireMagic);
+    w.u64(batch.step_id);
+    w.u32(batch.flight_slot);
+    w.u32(batch.replica_id);
+    w.u8(static_cast<std::uint8_t>(batch.stage));
+    w.u8(batch.abort_discard ? 1U : 0U);
+    w.u32(static_cast<std::uint32_t>(batch.inputs.size()));
+    for (const auto& inp : batch.inputs) {
+        w.u64(inp.request_id);
+        w.u64(inp.seq_id);
+        w.u8(inp.mask_active ? 1U : 0U);
+        w.u8(inp.dead_end ? 1U : 0U);
+        w.u32(static_cast<std::uint32_t>(inp.approved_drafts.size()));
+        for (TokenId t : inp.approved_drafts) w.i32(t);
+        w.u32(inp.grammar_mask_word_begin);
+        w.u32(static_cast<std::uint32_t>(inp.grammar_mask.size()));
+        for (std::uint32_t m : inp.grammar_mask) w.u32(m);
+    }
+    return std::move(w.buf);
+}
+
+model::DecisionBatch decode_decision_batch(std::span<const std::byte> bytes) {
+    WireReader r{bytes, 0};
+    if (r.u32() != kCtrlWireMagic) {
+        throw std::runtime_error("decode_decision_batch invalid header");
+    }
+    model::DecisionBatch batch{};
+    batch.step_id     = r.u64();
+    batch.flight_slot = r.u32();
+    batch.replica_id  = r.u32();
+    batch.stage         = static_cast<model::DecisionStage>(r.u8());
+    batch.abort_discard = r.u8() != 0;
+    const std::uint32_t n_inp = r.u32();
+    r.require(static_cast<std::size_t>(n_inp) * 26U);
+    batch.inputs.reserve(n_inp);
+    for (std::uint32_t i = 0; i < n_inp; ++i) {
+        model::SequenceDecisionInput inp{};
+        inp.request_id  = r.u64();
+        inp.seq_id      = r.u64();
+        inp.mask_active = r.u8() != 0;
+        inp.dead_end    = r.u8() != 0;
+        const std::uint32_t n_ad = r.u32();
+        r.require(static_cast<std::size_t>(n_ad) * 4U);
+        inp.approved_drafts.resize(n_ad);
+        for (std::uint32_t k = 0; k < n_ad; ++k) inp.approved_drafts[k] = r.i32();
+        inp.grammar_mask_word_begin = r.u32();
+        const std::uint32_t n_gm    = r.u32();
+        r.require(static_cast<std::size_t>(n_gm) * 4U);
+        inp.grammar_mask.resize(n_gm);
+        for (std::uint32_t k = 0; k < n_gm; ++k) inp.grammar_mask[k] = r.u32();
+        batch.inputs.push_back(std::move(inp));
+    }
+    return batch;
+}
+
+} // namespace ninfer::engine

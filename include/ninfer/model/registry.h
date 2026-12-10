@@ -102,6 +102,8 @@ struct ModelRuntimeDescriptor {
     std::uint32_t max_prefill_tokens    = 1024;
     std::uint32_t kv_capacity_tokens    = 0;
     bool owns_lm_head                   = true;
+    std::uint32_t local_mask_word_begin = 0;
+    std::uint32_t local_mask_word_count = 0;
     bool graph_enabled                  = false;
     bool speculative_enabled            = false;
     std::uint32_t draft_tokens          = 0;

@@ -1693,4 +1693,46 @@ std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
     return out;
 }
 
+std::string sanitize_utf8_lossy(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    std::size_t i = 0;
+    while (i < raw.size()) {
+        const auto b0 = static_cast<unsigned char>(raw[i]);
+        if (b0 < 0x80U) {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+            continue;
+        }
+        std::size_t need = 0;
+        if ((b0 & 0xE0U) == 0xC0U && b0 >= 0xC2U) {
+            need = 2;
+        } else if ((b0 & 0xF0U) == 0xE0U) {
+            need = 3;
+        } else if ((b0 & 0xF8U) == 0xF0U && b0 <= 0xF4U) {
+            need = 4;
+        }
+        bool valid = (need >= 2 && i + need <= raw.size());
+        if (valid) {
+            const auto b1 = static_cast<unsigned char>(raw[i + 1]);
+            // Reject overlong 3-byte, UTF-16 surrogates (U+D800..U+DFFF), and > U+10FFFF.
+            if (b0 == 0xE0U && b1 < 0xA0U) { valid = false; }
+            if (b0 == 0xEDU && b1 >= 0xA0U) { valid = false; }
+            if (b0 == 0xF0U && b1 < 0x90U) { valid = false; }
+            if (b0 == 0xF4U && b1 >= 0x90U) { valid = false; }
+        }
+        for (std::size_t k = 1; valid && k < need; ++k) {
+            if ((static_cast<unsigned char>(raw[i + k]) & 0xC0U) != 0x80U) { valid = false; }
+        }
+        if (valid) {
+            out.append(raw.data() + i, need);
+            i += need;
+        } else {
+            out.append("\xEF\xBF\xBD", 3);
+            ++i;
+        }
+    }
+    return out;
+}
+
 } // namespace ninfer::protocol

@@ -9,178 +9,6 @@
 
 namespace ninfer::models::qwen3_5 {
 
-StepMetaLayout StepMetaLayout::build(std::int32_t max_b, std::int32_t max_width,
-                                     std::int32_t vocab_size, std::int32_t vocab_shard_begin,
-                                     std::int32_t vocab_shard_rows) {
-    StepMetaLayout l{};
-    l.max_batch        = std::max<std::int32_t>(1, max_b);
-    l.max_w            = std::max<std::int32_t>(1, max_width);
-    l.mask_words       = (vocab_size + 31) / 32;
-    l.shard_word_begin = vocab_shard_begin / 32;
-    const std::int32_t shard_word_end =
-        (vocab_shard_begin + std::max<std::int32_t>(1, vocab_shard_rows) + 31) / 32;
-    l.shard_mask_words   = std::max<std::int32_t>(1, shard_word_end - l.shard_word_begin);
-    l.shard_vocab_origin = l.shard_word_begin * 32;
-
-    std::size_t cur = 0;
-    auto alloc      = [&](std::size_t bytes, std::size_t align = 64) {
-        cur             = align_up(cur, align);
-        std::size_t off = cur;
-        cur += bytes;
-        return off;
-    };
-    const auto b = static_cast<std::size_t>(l.max_batch);
-    const auto w = static_cast<std::size_t>(l.max_w);
-
-    // Body-immutable fields
-    l.tokens_off       = alloc(b * sizeof(std::int32_t));
-    l.positions_off    = alloc(b * sizeof(std::int32_t));
-    l.prev_pos_off     = alloc(b * sizeof(std::int32_t));
-    l.table_rows_off   = alloc(b * sizeof(std::int32_t));
-    l.use_gpu_prev_off = alloc(b * sizeof(std::int32_t));
-    l.state_src_off    = alloc(b * sizeof(std::int64_t));
-    l.state_dst_off    = alloc(b * sizeof(std::int64_t));
-    l.emb_enabled_off  = alloc(b * w * sizeof(std::int32_t));
-
-    // Decision-mutable contiguous suffix (updated in 1 async DMA during on_decision_batch)
-    cur                  = align_up(cur, 64);
-    l.decision_begin_off = cur;
-    l.live_rows_off      = alloc(b * sizeof(std::int32_t));
-    l.extents_off        = alloc(b * sizeof(std::int32_t));
-    l.valid_cols_off     = alloc(b * sizeof(std::int32_t));
-    l.sampling_cfgs_off  = alloc(b * sizeof(ops::SamplingConfig), alignof(ops::SamplingConfig));
-    l.header_bytes       = align_up(cur, 64);
-    l.grammar_masks_off  = alloc(b * w * static_cast<std::size_t>(l.shard_mask_words) *
-                                 sizeof(std::uint32_t));
-    l.total_bytes        = align_up(cur, 256);
-    l.decision_bytes     = l.total_bytes - l.decision_begin_off;
-    return l;
-}
-
-RaggedGraphMetaLayout RaggedGraphMetaLayout::build(std::int32_t max_graph_tokens,
-                                                   std::int32_t max_b) {
-    RaggedGraphMetaLayout l{};
-    l.max_tokens    = std::max<std::int32_t>(1, max_graph_tokens);
-    l.max_seqs      = std::max<std::int32_t>(2, max_b);
-    std::size_t cur = 0;
-    auto alloc      = [&](std::size_t bytes) {
-        cur             = align_up(cur, 64);
-        std::size_t off = cur;
-        cur += bytes;
-        return off;
-    };
-    const auto nt = static_cast<std::size_t>(l.max_tokens);
-    const auto ns = static_cast<std::size_t>(l.max_seqs);
-    l.p1d_off     = alloc(nt * sizeof(std::int32_t));
-    l.p3d_off     = alloc(nt * 3U * sizeof(std::int32_t));
-    l.cu_off      = alloc((ns + 1U) * sizeof(std::int32_t));
-    l.row_off     = alloc(ns * sizeof(std::int32_t));
-    l.sst_off     = alloc(ns * sizeof(std::int64_t));
-    l.dst_off     = alloc(ns * sizeof(std::int64_t));
-    l.total_bytes = align_up(cur, 256);
-    return l;
-}
-
-OutputStagingLayout OutputStagingLayout::compute(std::int32_t rows, std::int32_t width,
-                                                 bool has_counts, bool has_logprobs,
-                                                 std::int32_t top_lp_k) noexcept {
-    OutputStagingLayout l{};
-    l.rows         = std::max<std::int32_t>(0, rows);
-    l.width        = std::max<std::int32_t>(1, width);
-    l.has_counts   = has_counts;
-    l.has_logprobs = has_logprobs;
-    l.top_lp_k     = has_logprobs ? std::clamp(top_lp_k, 0, kMaxTopLogprobs) : 0;
-    if (l.rows <= 0) { return l; }
-
-    const std::size_t r = static_cast<std::size_t>(l.rows);
-    const std::size_t w = static_cast<std::size_t>(l.width);
-    std::size_t cur     = 0;
-
-    l.tok_off   = cur;
-    l.tok_bytes = r * w * sizeof(std::int32_t);
-    cur += l.tok_bytes;
-
-    if (has_counts) {
-        cur         = align_up(cur, 64);
-        l.cnt_off   = cur;
-        l.cnt_bytes = r * sizeof(std::int32_t);
-        cur += l.cnt_bytes;
-    }
-
-    if (has_logprobs) {
-        cur         = align_up(cur, 64);
-        l.slp_off   = cur;
-        l.slp_bytes = r * w * sizeof(float);
-        cur += l.slp_bytes;
-        if (l.top_lp_k > 0) {
-            const std::size_t k = static_cast<std::size_t>(l.top_lp_k);
-            cur                 = align_up(cur, 64);
-            l.tid_off           = cur;
-            l.tid_bytes         = r * w * k * sizeof(std::int32_t);
-            cur += l.tid_bytes;
-
-            cur         = align_up(cur, 64);
-            l.tlp_off   = cur;
-            l.tlp_bytes = r * w * k * sizeof(float);
-            cur += l.tlp_bytes;
-        }
-    }
-    l.total_bytes = align_up(cur, 64);
-    return l;
-}
-
-bool is_ragged_step(const model::StepCommand& cmd) noexcept {
-    if (cmd.mode == model::StepMode::Prefill) { return true; }
-    for (const auto& w : cmd.work) {
-        if (w.kind == model::SequenceWorkKind::Prefill) { return true; }
-    }
-    return false;
-}
-
-AdpSlotPlan compute_adp_slot_plan(const model::StepCommand& cmd, std::uint32_t adp_size,
-                                  std::uint32_t adp_rank, bool use_graph,
-                                  std::span<const std::uint32_t> graph_buckets,
-                                  std::uint32_t forced_b_slot) noexcept {
-    AdpSlotPlan plan{};
-    plan.adp_size = std::max<std::int32_t>(1, static_cast<std::int32_t>(adp_size));
-    plan.adp_rank = static_cast<std::int32_t>(adp_rank);
-    plan.B_all    = std::min<std::int32_t>(static_cast<std::int32_t>(cmd.work.size()),
-                                           kMaxAdpStackBatch);
-    std::array<std::int32_t, kMaxAdpStackBatch> owners{};
-    std::array<std::int32_t, kMaxAdpStackBatch> ords{};
-
-    for (std::int32_t i = 0; i < plan.B_all; ++i) {
-        const std::int32_t ow =
-            static_cast<std::int32_t>(cmd.work[static_cast<std::size_t>(i)].seq_id % adp_size);
-        owners[static_cast<std::size_t>(i)] = ow;
-        ords[static_cast<std::size_t>(i)]   = plan.per_lane[static_cast<std::size_t>(ow)]++;
-    }
-    plan.B_loc            = plan.per_lane[static_cast<std::size_t>(plan.adp_rank)];
-    std::int32_t max_lane = 1;
-    for (std::int32_t r = 0; r < plan.adp_size; ++r) {
-        max_lane = std::max(max_lane, plan.per_lane[static_cast<std::size_t>(r)]);
-    }
-
-    std::int32_t b_slot = max_lane;
-    if (forced_b_slot > 0U) {
-        b_slot = std::max(b_slot, static_cast<std::int32_t>(forced_b_slot));
-    } else if (use_graph && !graph_buckets.empty()) {
-        for (const std::uint32_t gb : graph_buckets) {
-            if (static_cast<std::int32_t>(gb) >= max_lane) {
-                b_slot = static_cast<std::int32_t>(gb);
-                break;
-            }
-        }
-    }
-    plan.B_slot    = std::max<std::int32_t>(1, b_slot);
-    plan.B_all_pad = plan.adp_size * plan.B_slot;
-    for (std::int32_t i = 0; i < plan.B_all; ++i) {
-        plan.work_to_slot[static_cast<std::size_t>(i)] =
-            owners[static_cast<std::size_t>(i)] * plan.B_slot + ords[static_cast<std::size_t>(i)];
-    }
-    return plan;
-}
-
 bool Qwen35StepExecutor::is_token_authority() const noexcept {
     const auto& rid = st.topo.rank(st.config.rank);
     return st.weights.owns_lm_head && rid.tp.rank == 0U && rid.pcp.rank == 0U &&
@@ -188,65 +16,11 @@ bool Qwen35StepExecutor::is_token_authority() const noexcept {
 }
 
 EnvelopeSyncInfo Qwen35StepExecutor::analyze_envelope(const GpuStepContext& ctx) const noexcept {
-    EnvelopeSyncInfo si{};
     const auto& rid = st.topo.rank(st.config.rank);
     const bool is_coupled_dp =
         (ctx.envelope != nullptr && ctx.envelope->replica_commands.size() > 1U &&
          (vtp_replicas > 1U || rid.ep.size > 1U));
-    if (!is_coupled_dp) { return si; }
-    si.coupled = true;
-    for (const auto& rc : ctx.envelope->replica_commands) {
-        if (rc.mode == model::StepMode::ZeroSource || rc.mode == model::StepMode::Idle ||
-            rc.work.empty()) {
-            continue;
-        }
-        if (rc.mode == model::StepMode::SpeculativeVerify) {
-            si.domain_is_spec = true;
-            si.verify_w       = std::max(si.verify_w, static_cast<std::int32_t>(rc.verify_width));
-        }
-        std::int32_t rc_toks = 0, rc_samp = 0, rc_pairs = 0;
-        const bool rc_ragged = is_ragged_step(rc);
-        const std::int32_t rc_w =
-            (rc.mode == model::StepMode::SpeculativeVerify)
-                ? static_cast<std::int32_t>(rc.verify_width)
-                : 1;
-        const std::int32_t rc_b =
-            (!rc_ragged && rc.use_graph && rc.graph_bucket_rows > 0U)
-                ? static_cast<std::int32_t>(rc.graph_bucket_rows)
-                : static_cast<std::int32_t>(rc.work.size());
-        if (!rc_ragged) { si.max_batch = std::max(si.max_batch, rc_b); }
-        for (const auto& w : rc.work) {
-            if (w.sampling.return_logprobs) {
-                si.domain_any_lp = true;
-                si.domain_any_ms = true;
-            }
-            if (w.sampling.temperature > 0.0F || w.sampling.presence_penalty != 0.0F ||
-                w.sampling.frequency_penalty != 0.0F || w.sampling.repetition_penalty != 1.0F ||
-                w.has_grammar_mask || !w.grammar_mask.empty()) {
-                si.domain_any_ms = true;
-            }
-            if (rc_ragged) {
-                const std::int32_t n =
-                    (w.kind == model::SequenceWorkKind::Prefill)
-                        ? static_cast<std::int32_t>(w.input_tokens.size())
-                        : 1;
-                rc_toks += n;
-                if (w.sample && n > 0) { ++rc_samp; }
-                rc_pairs += std::max(0, n - (w.token_offset == 0U ? 1 : 0));
-            }
-        }
-        if (!rc_ragged) {
-            rc_toks = rc_b * rc_w;
-            if (rc.mode == model::StepMode::Decode) {
-                rc_samp  = rc_b;
-                rc_pairs = rc_b;
-            }
-        }
-        si.max_tokens    = std::max(si.max_tokens, rc_toks);
-        si.max_samp      = std::max(si.max_samp, rc_samp);
-        si.max_mtp_pairs = std::max(si.max_mtp_pairs, rc_pairs);
-    }
-    return si;
+    return analyze_envelope_sync(ctx.envelope, is_coupled_dp);
 }
 
 void Qwen35StepExecutor::pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec) {
@@ -293,6 +67,7 @@ Qwen35StepExecutor::Qwen35StepExecutor(Qwen35InstanceState& state)
     local_cp_size   = rid.kv_cp.size;
     vtp_replicas    = st.topo.config.vocab_tp_size / std::max(1U, st.topo.config.tp_size);
     slot_had_output.assign(st.max_flight_slots, false);
+    slot_output_layout.assign(st.max_flight_slots, OutputStagingLayout{});
     pending_decisions.resize(st.max_flight_slots);
     bind_graph_scratch();
 }
@@ -465,6 +240,7 @@ ops::SamplingConfig Qwen35StepExecutor::build_row_sampling(const model::Sequence
                                                            bool& any_penalty,
                                                            bool& any_mask_or_stoch,
                                                            bool& any_logprobs,
+                                                           std::int32_t& max_top_lp_k,
                                                            const ExecutionView& exec) {
     ops::SamplingConfig sc{};
     sc.temperature       = w.sampling.temperature;
@@ -480,6 +256,7 @@ ops::SamplingConfig Qwen35StepExecutor::build_row_sampling(const model::Sequence
         sc.logprob_top_k = std::clamp<std::int32_t>(static_cast<std::int32_t>(w.sampling.top_logprobs),
                                                     0, kMaxTopLogprobs);
         any_logprobs     = true;
+        max_top_lp_k     = std::max(max_top_lp_k, sc.logprob_top_k);
     }
 
     const bool has_pen = (sc.presence_penalty != 0.0F || sc.frequency_penalty != 0.0F);
@@ -506,73 +283,48 @@ ops::SamplingConfig Qwen35StepExecutor::build_row_sampling(const model::Sequence
 
 std::size_t Qwen35StepExecutor::pack_compact_grammar_mask_row(
     ops::SamplingConfig& scfg, std::span<const std::uint32_t> full_mask, std::int32_t active_cols,
-    std::uint32_t* dst_pinned_words, std::size_t& compact_words_cursor) const noexcept {
-    if (full_mask.empty() || active_cols <= 0) {
-        scfg.mask = ops::SamplingMask{};
-        return compact_words_cursor;
-    }
-    const std::size_t cols_u = static_cast<std::size_t>(active_cols);
-    // Derive exact tokenizer-vocab column stride (may be smaller than padded model vocab_size!).
-    const std::size_t src_col_words =
-        (cols_u > 0U && (full_mask.size() % cols_u) == 0U && full_mask.size() >= cols_u)
-            ? (full_mask.size() / cols_u)
-            : static_cast<std::size_t>(st.meta_layout.mask_words);
-    const std::size_t sw_beg      = static_cast<std::size_t>(st.meta_layout.shard_word_begin);
-    const std::size_t sw_cnt      = static_cast<std::size_t>(st.meta_layout.shard_mask_words);
-    const std::size_t max_storage = static_cast<std::size_t>(st.meta_layout.max_batch) *
-                                    static_cast<std::size_t>(st.meta_layout.max_w) * sw_cnt;
-    if (compact_words_cursor + cols_u * sw_cnt > max_storage) {
-        scfg.mask = ops::SamplingMask{};
-        return compact_words_cursor;
-    }
-    const std::size_t row_start = compact_words_cursor;
-    for (std::size_t c = 0; c < cols_u; ++c) {
-        const std::size_t col_beg = c * src_col_words;
-        const std::size_t col_end = std::min(full_mask.size(), col_beg + src_col_words);
-        const std::size_t src_off = col_beg + sw_beg;
-        std::uint32_t* dst        = dst_pinned_words + compact_words_cursor;
-        const std::size_t avail   = (src_off < col_end) ? std::min(sw_cnt, col_end - src_off) : 0U;
-        if (avail > 0U) {
-            std::memcpy(dst, full_mask.data() + src_off, avail * sizeof(std::uint32_t));
-        }
-        if (avail < sw_cnt) {
-            std::memset(dst + avail, 0, (sw_cnt - avail) * sizeof(std::uint32_t));
-        }
-        compact_words_cursor += sw_cnt;
-    }
-    const auto* dev_base = reinterpret_cast<const std::uint32_t*>(
-        static_cast<const std::byte*>(st.fixed_meta_dev.data()) +
-        st.meta_layout.grammar_masks_off);
-    scfg.mask.words       = dev_base + row_start;
-    scfg.mask.stride      = static_cast<std::int32_t>(sw_cnt);
-    scfg.mask.vocab_begin = st.meta_layout.shard_vocab_origin;
-    return compact_words_cursor;
+    std::uint32_t* dst_pinned_words, std::size_t& compact_words_cursor,
+    std::uint32_t mask_word_begin) const {
+    return common::pack_compact_grammar_mask_row(
+        st.meta_layout, static_cast<const std::byte*>(st.fixed_meta_dev.data()), scfg, full_mask,
+        active_cols, dst_pinned_words, compact_words_cursor, mask_word_begin);
 }
 
 ops::LogprobOutputs Qwen35StepExecutor::make_batched_logprob_outputs(std::int32_t B, std::int32_t W,
-                                                                     bool enabled) const {
+                                                                     bool enabled,
+                                                                     std::int32_t top_lp_k) const {
     ops::LogprobOutputs lp{};
     if (!enabled || B <= 0 || W <= 0) { return lp; }
+    const std::int32_t k = std::clamp<std::int32_t>(top_lp_k, 0, kMaxTopLogprobs);
     if (W == 1) {
         lp.sampled_logprobs = Tensor(g_sampled_logprobs.memory_span(), DType::FP32, {B});
-        lp.top_token_ids    = Tensor(g_top_token_ids.memory_span(), DType::I32, {kMaxTopLogprobs, B});
-        lp.top_logprobs     = Tensor(g_top_logprobs.memory_span(), DType::FP32, {kMaxTopLogprobs, B});
+        if (k > 0) {
+            lp.top_token_ids = Tensor(g_top_token_ids.memory_span(), DType::I32, {k, B});
+            lp.top_logprobs  = Tensor(g_top_logprobs.memory_span(), DType::FP32, {k, B});
+        }
     } else {
         lp.sampled_logprobs = Tensor(g_sampled_logprobs.memory_span(), DType::FP32, {W, B});
-        lp.top_token_ids    = Tensor(g_top_token_ids.memory_span(), DType::I32,
-                                     {kMaxTopLogprobs, W, B});
-        lp.top_logprobs     = Tensor(g_top_logprobs.memory_span(), DType::FP32,
-                                     {kMaxTopLogprobs, W, B});
+        if (k > 0) {
+            lp.top_token_ids = Tensor(g_top_token_ids.memory_span(), DType::I32, {k, W, B});
+            lp.top_logprobs  = Tensor(g_top_logprobs.memory_span(), DType::FP32, {k, W, B});
+        }
     }
     return lp;
 }
 
-void Qwen35StepExecutor::enqueue_batched_output_d2h(const BatchedStepBinding& b, MemorySpan staging,
-                                                    const ExecutionView& exec) const {
+void Qwen35StepExecutor::enqueue_batched_output_d2h(std::uint32_t flight_slot,
+                                                    const BatchedStepBinding& b, MemorySpan staging,
+                                                    const ExecutionView& exec) {
     const std::int32_t rows = b.is_adp ? b.B : b.B_act;
-    if (!st.weights.owns_lm_head || rows <= 0) { return; }
-    const auto sl = OutputStagingLayout::compute(rows, b.W, b.is_spec, b.any_lp,
-                                                 b.any_lp ? kMaxTopLogprobs : 0);
+    if (!st.weights.owns_lm_head || rows <= 0) {
+        slot_output_layout[flight_slot] = OutputStagingLayout{};
+        return;
+    }
+    // P1-6: Skip [20, W, B] top_token_ids/top_logprobs D2H whenever max_top_lp_k == 0!
+    const std::int32_t staged_top_k =
+        (b.any_lp && b.max_top_lp_k > 0) ? kMaxTopLogprobs : 0;
+    const auto sl = OutputStagingLayout::compute(rows, b.W, b.is_spec, b.any_lp, staged_top_k);
+    slot_output_layout[flight_slot] = sl;
     if (!b.is_spec) {
         copy_bytes_async(staging.subspan(sl.tok_off, sl.tok_bytes),
                          g_out_tokens.const_memory_span().subspan(0, sl.tok_bytes), exec);
@@ -599,7 +351,8 @@ void Qwen35StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
     const auto& exec     = ctx.compute_stream;
     auto& ws             = ctx.workspace;
     const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
-    slot_had_output[ctx.command.flight_slot] = false;
+    slot_had_output[ctx.command.flight_slot]    = false;
+    slot_output_layout[ctx.command.flight_slot] = OutputStagingLayout{};
     if (si.max_tokens <= 0) { return; }
 
     RaggedTextStepInput rin{};
@@ -711,7 +464,8 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
     slot_pd.active          = false;
 
     if (ctx.batch.abort_discard) {
-        slot_had_output[ctx.flight_slot] = false;
+        slot_had_output[ctx.flight_slot]    = false;
+        slot_output_layout[ctx.flight_slot] = OutputStagingLayout{};
         return StepSubmitStatus::Completed;
     }
 
@@ -747,6 +501,7 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
     };
 
     bool any_pen = false, any_ms = false, any_lp = false;
+    std::int32_t max_top_lp_k = 0;
     std::size_t compact_words = 0;
     for (std::int32_t i = 0; i < b.B_act; ++i) {
         const auto& w             = cmd.work[static_cast<std::size_t>(i)];
@@ -771,19 +526,21 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
         }
         h_ext[slot_b]  = k_eff;
         h_vcol[slot_b] = 1 + k_eff;
-        h_scfg[slot_b] = build_row_sampling(w, any_pen, any_ms, any_lp, exec);
+        h_scfg[slot_b] = build_row_sampling(w, any_pen, any_ms, any_lp, max_top_lp_k, exec);
         if (dec != nullptr && dec->mask_active && !dec->grammar_mask.empty()) {
             (void)pack_compact_grammar_mask_row(h_scfg[slot_b], dec->grammar_mask, 1 + k_eff,
-                                                h_gmask, compact_words);
+                                                h_gmask, compact_words,
+                                                dec->grammar_mask_word_begin);
             any_ms = true;
         }
     }
 
     if (si.coupled && si.domain_any_lp) { any_lp = true; }
     if (si.coupled && si.domain_any_ms) { any_ms = true; }
-    b.any_pen = any_pen;
-    b.any_ms  = any_ms;
-    b.any_lp  = any_lp;
+    b.any_pen      = any_pen;
+    b.any_ms       = any_ms;
+    b.any_lp       = any_lp;
+    b.max_top_lp_k = max_top_lp_k;
     b.spath   = any_lp ? common::SamplingPathKind::CandidateLogprob
                        : (any_ms ? common::SamplingPathKind::CandidateMasked
                                  : common::SamplingPathKind::FastGreedy);
@@ -815,7 +572,7 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
     }
 
     slot_had_output[ctx.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);
-    enqueue_batched_output_d2h(b, ctx.output_staging, exec);
+    enqueue_batched_output_d2h(ctx.flight_slot, b, ctx.output_staging, exec);
     return StepSubmitStatus::Completed;
 }
 
@@ -827,43 +584,23 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
         return out;
     }
 
-    auto unpack_token_lp = [&](const model::SequenceStepWork& w, const OutputStagingLayout& sl,
+    auto unpack_token_lp = [&](const model::SequenceStepWork& w, const OutputStagingLayout& sl_in,
                                std::size_t flat_idx, TokenId tok_id) -> model::TokenLogprob {
-        model::TokenLogprob tlp{};
-        tlp.token_id = tok_id;
-        const auto* slps = reinterpret_cast<const float*>(staging.data + sl.slp_off);
-        tlp.logprob      = slps[flat_idx];
-        const std::int32_t want_k = std::clamp<std::int32_t>(
-            static_cast<std::int32_t>(w.sampling.top_logprobs), 0, sl.top_lp_k);
-        if (want_k > 0 && sl.tid_bytes > 0U) {
-            const auto* tids = reinterpret_cast<const std::int32_t*>(staging.data + sl.tid_off);
-            const auto* tlps = reinterpret_cast<const float*>(staging.data + sl.tlp_off);
-            const std::size_t base = flat_idx * static_cast<std::size_t>(sl.top_lp_k);
-            tlp.top_logprobs.reserve(static_cast<std::size_t>(want_k));
-            for (std::int32_t k = 0; k < want_k; ++k) {
-                const std::int32_t tid = tids[base + static_cast<std::size_t>(k)];
-                const float lp         = tlps[base + static_cast<std::size_t>(k)];
-                if (tid >= 0 && std::isfinite(lp)) {
-                    tlp.top_logprobs.emplace_back(static_cast<TokenId>(tid), lp);
-                }
-            }
-        }
-        return tlp;
+        return common::unpack_token_logprob(w, sl_in, staging, flat_idx, tok_id);
     };
+
+    const OutputStagingLayout& sl = slot_output_layout[cmd.flight_slot];
+    if (sl.rows <= 0) { return out; }
 
     if (is_ragged_step(cmd)) {
         std::int32_t B_samp = 0;
-        bool any_lp         = false;
         for (const auto& w : cmd.work) {
             const bool has_toks =
                 (w.kind == model::SequenceWorkKind::Prefill) ? !w.input_tokens.empty() : true;
             if (!w.sample || !has_toks) { continue; }
             ++B_samp;
-            if (w.sampling.return_logprobs) { any_lp = true; }
         }
         if (B_samp <= 0) { return out; }
-        const auto sl =
-            OutputStagingLayout::compute(B_samp, 1, false, any_lp, any_lp ? kMaxTopLogprobs : 0);
         const auto* toks = reinterpret_cast<const std::int32_t*>(staging.data + sl.tok_off);
         std::size_t idx  = 0;
         out.reserve(static_cast<std::size_t>(B_samp));
@@ -877,10 +614,7 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
             o.seq_id     = w.seq_id;
             o.generated_tokens.push_back(tok_id);
             if (w.sampling.return_logprobs && sl.has_logprobs) {
-                auto tlp          = unpack_token_lp(w, sl, idx, tok_id);
-                o.sampled_logprob = tlp.logprob;
-                o.top_logprobs    = tlp.top_logprobs;
-                o.token_logprobs.push_back(std::move(tlp));
+                o.token_logprobs.push_back(unpack_token_lp(w, sl, idx, tok_id));
             }
             out.push_back(std::move(o));
             ++idx;
@@ -898,16 +632,7 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
                                          forced_adp_b_slot);
     }
 
-    bool any_lp = false;
-    for (const auto& w : cmd.work) {
-        if (w.sampling.return_logprobs) { any_lp = true; }
-    }
-    const std::int32_t rows =
-        use_adp ? adp_plan.B_all_pad : static_cast<std::int32_t>(cmd.work.size());
-
     if (cmd.mode == model::StepMode::Decode) {
-        const auto sl =
-            OutputStagingLayout::compute(rows, 1, false, any_lp, any_lp ? kMaxTopLogprobs : 0);
         const auto* toks = reinterpret_cast<const std::int32_t*>(staging.data + sl.tok_off);
         out.reserve(cmd.work.size());
         for (std::size_t i = 0; i < cmd.work.size(); ++i) {
@@ -919,10 +644,7 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
             o.seq_id     = w.seq_id;
             o.generated_tokens.push_back(tok_id);
             if (w.sampling.return_logprobs && sl.has_logprobs) {
-                auto tlp          = unpack_token_lp(w, sl, slot, tok_id);
-                o.sampled_logprob = tlp.logprob;
-                o.top_logprobs    = tlp.top_logprobs;
-                o.token_logprobs.push_back(std::move(tlp));
+                o.token_logprobs.push_back(unpack_token_lp(w, sl, slot, tok_id));
             }
             out.push_back(std::move(o));
         }
@@ -930,9 +652,7 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
     }
 
     if (cmd.mode == model::StepMode::SpeculativeVerify) {
-        const std::int32_t W = static_cast<std::int32_t>(cmd.verify_width);
-        const auto sl =
-            OutputStagingLayout::compute(rows, W, true, any_lp, any_lp ? kMaxTopLogprobs : 0);
+        const std::int32_t W = sl.width;
         const auto* ltoks = reinterpret_cast<const std::int32_t*>(staging.data + sl.tok_off);
         const auto* lcnts = reinterpret_cast<const std::int32_t*>(staging.data + sl.cnt_off);
         out.reserve(cmd.work.size());
@@ -954,12 +674,7 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
                     const TokenId tok_id   = static_cast<TokenId>(ltoks[flat]);
                     o.generated_tokens.push_back(tok_id);
                     if (w.sampling.return_logprobs && sl.has_logprobs) {
-                        auto tlp = unpack_token_lp(w, sl, flat, tok_id);
-                        if (j == 0) {
-                            o.sampled_logprob = tlp.logprob;
-                            o.top_logprobs    = tlp.top_logprobs;
-                        }
-                        o.token_logprobs.push_back(std::move(tlp));
+                        o.token_logprobs.push_back(unpack_token_lp(w, sl, flat, tok_id));
                     }
                 }
             }

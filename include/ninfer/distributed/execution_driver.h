@@ -105,7 +105,8 @@ private:
 // Emits WorkerAckOp::Ready upon entry, services envelopes/decisions/control ops until Shutdown
 // or leader disconnect, and reports exceptions immediately via WorkerAckOp::WorkerError.
 int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionBackend& backend,
-                         const std::atomic<bool>& stop_flag);
+                         const std::atomic<bool>& stop_flag,
+                         const model::ModelRuntimeDescriptor* descriptor = nullptr);
 
 // Helper used by ninfer-worker to report a startup/initialization error before entering the loop.
 void send_worker_startup_error(engine::ShmControlWorker& shm_worker, std::string_view message);

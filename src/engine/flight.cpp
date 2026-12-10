@@ -41,7 +41,8 @@ std::uint32_t FlightWindow::allocate_slot() const {
 }
 
 void FlightWindow::register_submit(model::CollectiveEnvelope envelope, std::uint64_t submitted_ns,
-                                   bool optimistic, SpeculativeStage spec_stage) {
+                                   bool optimistic, SpeculativeStage spec_stage,
+                                   std::uint32_t pending_decisions) {
     if (!has_free_slot()) {
         throw std::runtime_error("FlightWindow::register_submit exceeds max_flights");
     }
@@ -52,9 +53,24 @@ void FlightWindow::register_submit(model::CollectiveEnvelope envelope, std::uint
     step.pending_replicas    = static_cast<std::uint32_t>(envelope.replica_commands.size());
     step.pending_retirements = step.pending_replicas;
     step.optimistic          = optimistic;
+    step.pending_decisions   = pending_decisions;
     step.spec_stage          = spec_stage;
     step.envelope            = std::move(envelope);
     flights_.push_back(std::move(step));
+}
+
+void FlightWindow::complete_pending_decision(model::StepId step_id) noexcept {
+    for (auto& f : flights_) {
+        if (f.step_id == step_id) {
+            if (f.pending_decisions > 0U) { --f.pending_decisions; }
+            return;
+        }
+    }
+}
+
+bool FlightWindow::has_pending_decision() const noexcept {
+    return std::ranges::any_of(
+        flights_, [](const InFlightStep& f) { return f.pending_decisions > 0U; });
 }
 
 model::StepId FlightWindow::highest_in_flight_step(std::uint32_t replica_id) const noexcept {

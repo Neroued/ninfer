@@ -68,6 +68,7 @@ public:
     [[nodiscard]] std::span<const std::byte> host_bytes(ObjectHandle handle) const;
     [[nodiscard]] bool has_device(ObjectHandle handle) const noexcept;
     [[nodiscard]] MappedHostView host_transfer_view(ObjectHandle handle) const;
+    [[nodiscard]] MappedHostView host_transfer_view(StorageId id) const;
     [[nodiscard]] const WeightParent& parent(StorageId id, MemoryKind memory_kind,
                                              std::int32_t device_id = -1) const;
 

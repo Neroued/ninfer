@@ -103,6 +103,97 @@ private:
 
 } // namespace
 
+
+struct StepTimingBucket {
+    std::uint64_t units               = 0;
+    std::uint64_t rows                = 0;
+    std::uint64_t input_tokens        = 0;
+    std::uint64_t scheduled_positions = 0;
+    std::uint64_t total_ns            = 0;
+    std::uint64_t busy_ns             = 0;
+    std::uint64_t last_done_ns        = 0;
+    std::uint64_t min_ns              = UINT64_MAX;
+    std::uint64_t max_ns              = 0;
+};
+
+struct ServeStepObserver final : public engine::StepObserver {
+    mutable std::mutex mu;
+    std::unordered_map<model::StepId, std::tuple<model::StepMode, std::uint32_t, std::uint32_t,
+                                                 std::uint32_t, std::uint64_t>>
+        in_flight;
+    StepTimingBucket prefill{};
+    StepTimingBucket decode{};
+    StepTimingBucket spec_verify{};
+    std::unordered_map<std::uint32_t, StepTimingBucket> decode_by_batch;
+
+    static std::uint64_t now_ns() noexcept {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+    }
+
+    void on_step_submitted(const model::CollectiveEnvelope& env) override {
+        model::StepMode mode = model::StepMode::Idle;
+        std::uint32_t rows   = 0;
+        std::uint32_t toks   = 0;
+        std::uint32_t pos    = 0;
+        for (const auto& cmd : env.replica_commands) {
+            if (cmd.mode == model::StepMode::Idle || cmd.mode == model::StepMode::ZeroSource) {
+                continue;
+            }
+            mode = cmd.mode;
+            rows += static_cast<std::uint32_t>(cmd.work.size());
+            for (const auto& w : cmd.work) {
+                if (w.kind == model::SequenceWorkKind::Prefill) {
+                    toks += w.token_count;
+                    pos += w.token_count;
+                } else {
+                    const std::uint32_t width =
+                        (cmd.mode == model::StepMode::SpeculativeVerify) ? cmd.verify_width : 1U;
+                    toks += width;
+                    pos += width;
+                }
+            }
+        }
+        std::lock_guard lk(mu);
+        in_flight[env.step_id] = {mode, rows, toks, pos, now_ns()};
+    }
+
+    void on_step_completed(const model::StepOutcome& outcome) override {
+        if (!outcome.tokens_ready) { return; }
+        std::lock_guard lk(mu);
+        const auto it = in_flight.find(outcome.step_id);
+        if (it == in_flight.end()) { return; }
+        const auto [mode, rows, toks, pos, start_ns] = it->second;
+        in_flight.erase(it);
+        const std::uint64_t done    = now_ns();
+        const std::uint64_t elapsed = (done >= start_ns) ? (done - start_ns) : 0ULL;
+        auto record = [&](StepTimingBucket& b) {
+            const std::uint64_t eff_start = std::max(start_ns, b.last_done_ns);
+            const std::uint64_t delta     = (done >= eff_start) ? (done - eff_start) : 0ULL;
+            b.last_done_ns                = std::max(b.last_done_ns, done);
+            b.units += 1;
+            b.rows += rows;
+            b.input_tokens += toks;
+            b.scheduled_positions += pos;
+            b.total_ns += elapsed;
+            b.busy_ns += delta;
+            b.min_ns = std::min(b.min_ns, elapsed);
+            b.max_ns = std::max(b.max_ns, elapsed);
+        };
+        if (mode == model::StepMode::Prefill) {
+            record(prefill);
+        } else if (mode == model::StepMode::SpeculativeVerify) {
+            record(spec_verify);
+            record(decode_by_batch[rows]);
+        } else if (mode == model::StepMode::Decode) {
+            record(decode);
+            record(decode_by_batch[rows]);
+        }
+    }
+};
+
 struct ServingRuntime::Impl {
     // Direct HTTP session driven strictly on delivery_thread (zero blocking of frontend/RT threads).
     struct DirectRequestSession {
@@ -180,6 +271,7 @@ struct ServingRuntime::Impl {
 
     ServingConfig config;
     std::unique_ptr<LoopbackTransferSubmitter> default_transfer;
+    ServeStepObserver step_observer;
     engine::EngineRuntime engine_rt;
     std::unique_ptr<frontend::TextFrontend> frontend;
     protocol::InMemoryResponseStore response_store;
@@ -235,7 +327,7 @@ struct ServingRuntime::Impl {
         : config(std::move(cfg)),
           default_transfer(transfer ? nullptr : std::make_unique<LoopbackTransferSubmitter>()),
           engine_rt(make_rt_config(config), backend, gc,
-                    transfer ? transfer : default_transfer.get()),
+                    transfer ? transfer : default_transfer.get(), &step_observer),
           frontend(std::move(fe)),
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
                                         std::max<std::size_t>(16, config.frontend_queue_capacity),
@@ -302,19 +394,21 @@ struct ServingRuntime::Impl {
         tel.host_avail_bytes       = snap.kv_pressure.total_host_direct_avail_bytes;
         tel.peak_kv_utilization    = snap.kv_pressure.peak_utilization;
         {
-            std::lock_guard lk(step_ewma_mu);
-            if (snap.engine_stats.steps_completed > last_step_count_sample &&
-                last_step_sample_ns != 0 && snap.snapshot_ns > last_step_sample_ns) {
-                const std::uint64_t dsteps =
-                    snap.engine_stats.steps_completed - last_step_count_sample;
-                const double dt_ms =
-                    static_cast<double>(snap.snapshot_ns - last_step_sample_ns) / 1'000'000.0;
-                const double sample_ms =
-                    std::clamp(dt_ms / static_cast<double>(dsteps), 0.1, 200.0);
-                observed_step_ms = 0.3 * sample_ms + 0.7 * observed_step_ms;
+            std::uint64_t dec_units = 0, dec_busy_ns = 0;
+            {
+                std::lock_guard slk(step_observer.mu);
+                dec_units   = step_observer.decode.units + step_observer.spec_verify.units;
+                dec_busy_ns = step_observer.decode.busy_ns + step_observer.spec_verify.busy_ns;
             }
-            last_step_count_sample = snap.engine_stats.steps_completed;
-            last_step_sample_ns    = snap.snapshot_ns;
+            std::lock_guard lk(step_ewma_mu);
+            if (dec_units > last_step_count_sample && dec_busy_ns >= last_step_sample_ns) {
+                const std::uint64_t du   = dec_units - last_step_count_sample;
+                const double busy_dt_ms  = static_cast<double>(dec_busy_ns - last_step_sample_ns) / 1'000'000.0;
+                const double sample_ms   = std::clamp(busy_dt_ms / static_cast<double>(du), 0.1, 200.0);
+                observed_step_ms         = 0.3 * sample_ms + 0.7 * observed_step_ms;
+            }
+            last_step_count_sample = dec_units;
+            last_step_sample_ns    = dec_busy_ns;
             tel.decode_step_ms     = observed_step_ms;
         }
         return tel;
@@ -329,8 +423,12 @@ struct ServingRuntime::Impl {
         h.model_id             = config.model_id;
         h.kv_abi_fingerprint   = engine_rt.context_schema().kv_abi_fingerprint;
         h.locality             = config.locality;
-        h.coupled_ep_domain_id = config.coupled_ep_domain_id;
-        h.block_tokens         = engine_rt.context_schema().block_tokens;
+        h.coupled_ep_domain_id  = config.coupled_ep_domain_id;
+        h.block_tokens          = engine_rt.context_schema().block_tokens;
+        h.tokenizer_json        = config.frontend_bootstrap.tokenizer_json;
+        h.tokenizer_config_json = config.frontend_bootstrap.tokenizer_config_json;
+        h.chat_template_jinja   = config.frontend_bootstrap.chat_template_jinja;
+        h.eos_token_ids         = config.frontend_bootstrap.eos_token_ids;
         return h;
     }
 
@@ -832,6 +930,98 @@ struct ServingRuntime::Impl {
                 protocol::render_prometheus_metrics(snap)});
             return;
         }
+        if (req.method == "GET" && (req.path == "/stats" || req.path == "/monitor/snapshot")) {
+            const auto esnap = engine_rt.snapshot();
+            const auto& es   = esnap.engine_stats;
+            const auto& kvp  = esnap.kv_pressure;
+            StepTimingBucket pf{}, dc{}, sv{};
+            std::vector<std::pair<std::uint32_t, StepTimingBucket>> by_b;
+            std::size_t in_flight_n = 0;
+            {
+                std::lock_guard lk(step_observer.mu);
+                pf          = step_observer.prefill;
+                dc          = step_observer.decode;
+                sv          = step_observer.spec_verify;
+                in_flight_n = step_observer.in_flight.size();
+                for (const auto& [b, tb] : step_observer.decode_by_batch) {
+                    by_b.push_back({b, tb});
+                }
+            }
+            std::sort(by_b.begin(), by_b.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            auto bucket_json = [](const StepTimingBucket& b) -> std::string {
+                const double mean_ms =
+                    b.units > 0 ? (static_cast<double>(b.total_ns) / 1.0e6 / b.units) : 0.0;
+                const std::uint64_t mn = b.units > 0 ? b.min_ns : 0;
+                return std::string("{\"units\":") + std::to_string(b.units) +
+                       ",\"rows\":" + std::to_string(b.rows) +
+                       ",\"input_tokens\":" + std::to_string(b.input_tokens) +
+                       ",\"scheduled_positions\":" + std::to_string(b.scheduled_positions) +
+                       ",\"latency_bins\":[0],\"result\":{\"total_ns\":" +
+                       std::to_string(b.total_ns) +
+                       "},\"resolution\":{\"total_ns\":0},\"retirement\":{\"total_ns\":0},"
+                       "\"total\":{\"total_ns\":" +
+                       std::to_string(b.total_ns) + ",\"min_ns\":" + std::to_string(mn) +
+                       ",\"max_ns\":" + std::to_string(b.max_ns) +
+                       "},\"mean_ms\":" + std::to_string(mean_ms) + "}";
+            };
+            const std::uint64_t req_tot = requests_total.load(std::memory_order_relaxed);
+            const std::uint64_t req_act = requests_active.load(std::memory_order_relaxed);
+            const std::uint64_t req_cmp = req_tot >= req_act ? (req_tot - req_act) : 0ULL;
+            const double prefill_ms     = static_cast<double>(pf.busy_ns) / 1.0e6;
+            const double decode_ms      = static_cast<double>(dc.busy_ns + sv.busy_ns) / 1.0e6;
+            const double spec_acc_rate =
+                es.speculative_drafts_proposed > 0
+                    ? static_cast<double>(es.speculative_drafts_accepted) /
+                          static_cast<double>(es.speculative_drafts_proposed)
+                    : 0.0;
+            std::string by_b_json = "[";
+            for (std::size_t i = 0; i < by_b.size(); ++i) {
+                if (i > 0) by_b_json += ",";
+                auto bj = bucket_json(by_b[i].second);
+                by_b_json += "{\"batch\":" + std::to_string(by_b[i].first) + "," + bj.substr(1);
+            }
+            by_b_json += "]";
+            std::string out =
+                std::string("{\"server_instance_id\":\"") + config.instance_id +
+                "\",\"model_id\":\"" + config.model_id +
+                "\",\"prefill_tokens\":" + std::to_string(es.computed_prefill_tokens) +
+                ",\"prefill_ms\":" + std::to_string(prefill_ms) +
+                ",\"decode_tokens\":" + std::to_string(es.committed_decode_tokens) +
+                ",\"decode_ms\":" + std::to_string(decode_ms) +
+                ",\"reused_prompt_tokens\":" + std::to_string(es.reused_prompt_tokens) +
+                ",\"spec_proposed\":" + std::to_string(es.speculative_drafts_proposed) +
+                ",\"spec_accepted\":" + std::to_string(es.speculative_drafts_accepted) +
+                ",\"spec_accept_rate\":" + std::to_string(spec_acc_rate) +
+                ",\"kv_utilization\":" + std::to_string(kvp.peak_utilization) +
+                ",\"requests_total\":" + std::to_string(req_tot) +
+                ",\"requests_active\":" + std::to_string(req_act) +
+                ",\"requests_completed\":" + std::to_string(req_cmp) +
+                ",\"engine\":{\"execution_latency_bounds_ns\":[1000000000],"
+                "\"in_flight\":" + std::string(in_flight_n > 0 ? "[{}]" : "[]") +
+                ",\"requests\":" + std::string(req_act > 0 ? "[{}]" : "[]") +
+                ",\"runtime\":{\"requests\":{\"total\":" + std::to_string(req_tot) +
+                ",\"active\":" + std::to_string(req_act) +
+                ",\"completed\":" + std::to_string(req_cmp) +
+                "},\"computed_prefill_tokens\":" + std::to_string(es.computed_prefill_tokens) +
+                ",\"committed_decode_tokens\":" + std::to_string(es.committed_decode_tokens) +
+                ",\"decode_rounds\":" + std::to_string(es.decode_rounds) +
+                ",\"decode_row_rounds\":" + std::to_string(dc.rows + sv.rows) +
+                ",\"reused_prompt_tokens\":" + std::to_string(es.reused_prompt_tokens) +
+                ",\"preemptions\":" + std::to_string(es.preemptions) +
+                ",\"snapshot_restores\":0,\"replay_restores\":0},"
+                "\"executions\":{\"prefill\":" + bucket_json(pf) +
+                ",\"decode\":" + bucket_json(dc) +
+                ",\"spec_verify\":" + bucket_json(sv) +
+                "},\"decode_by_batch\":" + by_b_json +
+                ",\"ranks\":[{\"rank\":0,\"gpu_intervals\":{\"total_ns\":0},"
+                "\"attention_work\":{\"total_ns\":0},"
+                "\"communication_eager\":{\"total_ns\":0},"
+                "\"communication_graph\":{\"total_ns\":0}}]}}";
+            stream->send_response(
+                net::HttpResponse{200, "application/json", trace_headers(req), std::move(out)});
+            return;
+        }
         if (req.method == "POST" && req.path == "/admin/drain") {
             draining.store(true, std::memory_order_release);
             http->begin_drain();
@@ -954,6 +1144,17 @@ struct ServingRuntime::Impl {
 
         engine::RequestSpec rspec;
         rspec.request_id        = eng_id;
+        if (prepared.has_multimodal() && config.multimodal_hook) {
+            try {
+                config.multimodal_hook(creq, prepared, rspec);
+            } catch (const std::exception& e) {
+                requests_active.fetch_sub(1, std::memory_order_relaxed);
+                stream->send_response(net::HttpResponse{
+                    400, "application/json", thdrs,
+                    protocol::encode_error_json(400, "invalid_request_error", e.what())});
+                return;
+            }
+        }
         rspec.namespace_id      = prepared.namespace_id;
         rspec.prompt_tokens     = std::move(prepared.token_ids);
         rspec.mm_tags           = std::move(prepared.mm_tags);
@@ -1134,7 +1335,38 @@ struct ServingRuntime::Impl {
             rspec.continuation      = std::move(preq.continuation);
             rspec.lora_id           = preq.lora_id;
             rspec.arrival_ns        = steady_now_ns();
-            (void)engine_rt.submit(std::move(rspec));
+            if (!preq.media_refs.empty() && config.multimodal_hook) {
+                auto prep = std::make_shared<frontend::PreparedPrompt>();
+                prep->rendered_prompt = std::move(preq.rendered_prompt);
+                prep->token_ids       = std::move(rspec.prompt_tokens);
+                prep->mm_tags         = std::move(rspec.mm_tags);
+                prep->media_refs      = std::move(preq.media_refs);
+                auto rsp              = std::make_shared<engine::RequestSpec>(std::move(rspec));
+                TaskPool::Task task   = [this, sess, sid, req_id, prep = std::move(prep),
+                                         rsp = std::move(rsp)]() mutable {
+                    try {
+                        protocol::CanonicalRequest dummy_req{};
+                        config.multimodal_hook(dummy_req, *prep, *rsp);
+                        rsp->prompt_tokens = std::move(prep->token_ids);
+                        rsp->mm_tags       = std::move(prep->mm_tags);
+                        (void)engine_rt.submit(std::move(*rsp));
+                    } catch (const std::exception& ex) {
+                        (void)sess->send_frame(
+                            sid, net::MuxTag::Error,
+                            encode_mux_error(MuxErrorPayload{400, "invalid_request", ex.what()}),
+                            net::kMuxFlagEndStream | net::kMuxFlagError);
+                        (void)req_id;
+                    }
+                };
+                if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
+                    (void)sess->send_frame(
+                        sid, net::MuxTag::Error,
+                        encode_mux_error(MuxErrorPayload{503, "overloaded", "multimodal queue full"}),
+                        net::kMuxFlagEndStream | net::kMuxFlagError);
+                }
+            } else {
+                (void)engine_rt.submit(std::move(rspec));
+            }
             return;
         }
 
@@ -1199,6 +1431,34 @@ struct ServingRuntime::Impl {
                     std::move(rspec),
                     context::PeerId{dreq.prefill_instance_id, dreq.prefill_epoch},
                     dreq.export_lease_id, {});
+            } else if (!dreq.media_refs.empty() && config.multimodal_hook) {
+                auto prep = std::make_shared<frontend::PreparedPrompt>();
+                prep->rendered_prompt = std::move(dreq.rendered_prompt);
+                prep->token_ids       = std::move(rspec.prompt_tokens);
+                prep->mm_tags         = std::move(rspec.mm_tags);
+                prep->media_refs      = std::move(dreq.media_refs);
+                auto rsp              = std::make_shared<engine::RequestSpec>(std::move(rspec));
+                TaskPool::Task task   = [this, sess, sid, prep = std::move(prep),
+                                         rsp = std::move(rsp)]() mutable {
+                    try {
+                        protocol::CanonicalRequest dummy_req{};
+                        config.multimodal_hook(dummy_req, *prep, *rsp);
+                        rsp->prompt_tokens = std::move(prep->token_ids);
+                        rsp->mm_tags       = std::move(prep->mm_tags);
+                        (void)engine_rt.submit(std::move(*rsp));
+                    } catch (const std::exception& ex) {
+                        (void)sess->send_frame(
+                            sid, net::MuxTag::Error,
+                            encode_mux_error(MuxErrorPayload{400, "invalid_request", ex.what()}),
+                            net::kMuxFlagEndStream | net::kMuxFlagError);
+                    }
+                };
+                if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted) {
+                    (void)sess->send_frame(
+                        sid, net::MuxTag::Error,
+                        encode_mux_error(MuxErrorPayload{503, "overloaded", "multimodal queue full"}),
+                        net::kMuxFlagEndStream | net::kMuxFlagError);
+                }
             } else {
                 (void)engine_rt.submit(std::move(rspec));
             }

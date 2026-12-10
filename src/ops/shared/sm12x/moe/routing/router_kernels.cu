@@ -84,10 +84,12 @@ __global__ void router_token_tile_kernel(const __nv_bfloat16* __restrict__ x,
     __shared__ float s_part[kWarps][MaxT];
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 
-    const int row  = blockIdx.x;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    if (row >= ctrl_rows) { return; }
+    const int row   = blockIdx.x;
+    const int t0    = static_cast<int>(blockIdx.y) * MaxT;
+    const int t_cnt = min(MaxT, tokens - t0);
+    const int warp  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    if (row >= ctrl_rows || t_cnt <= 0) { return; }
 
     const __nv_bfloat16* wrow = control + static_cast<std::int64_t>(row) * hidden;
     float acc[MaxT];
@@ -102,9 +104,9 @@ __global__ void router_token_tile_kernel(const __nv_bfloat16* __restrict__ x,
         const float2 w3 = common::bf16x2_bits_to_float2(wv.w);
 #pragma unroll
         for (int t = 0; t < MaxT; ++t) {
-            if (t < tokens) {
+            if (t < t_cnt) {
                 const uint4 xv =
-                    common::load_vec<uint4>(x + static_cast<std::int64_t>(t) * hidden + k);
+                    common::load_vec<uint4>(x + static_cast<std::int64_t>(t0 + t) * hidden + k);
                 const float2 x0 = common::bf16x2_bits_to_float2(xv.x);
                 const float2 x1 = common::bf16x2_bits_to_float2(xv.y);
                 const float2 x2 = common::bf16x2_bits_to_float2(xv.z);
@@ -128,11 +130,11 @@ __global__ void router_token_tile_kernel(const __nv_bfloat16* __restrict__ x,
         if (lane == 0) { s_part[warp][t] = s; }
     }
     __syncthreads();
-    if (warp == 0 && lane < tokens) {
+    if (warp == 0 && lane < t_cnt) {
         float s = 0.0F;
 #pragma unroll
         for (int w = 0; w < kWarps; ++w) { s += s_part[w][lane]; }
-        scores[static_cast<std::int64_t>(lane) * padded_rows + row] = s;
+        scores[static_cast<std::int64_t>(t0 + lane) * padded_rows + row] = s;
     }
 }
 
@@ -522,6 +524,10 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
     } else if (tokens <= 4) {
         router_token_tile_kernel<4><<<ctrl_rows, 256, 0, stream>>>(
             x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
+    } else if (tokens <= 32) {
+        const dim3 grid(ctrl_rows, (tokens + 7) / 8);
+        router_token_tile_kernel<8><<<grid, 256, 0, stream>>>(
+            x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens);
     } else if (tokens <= 512 &&
                ((ctrl_rows + 63) / 64) * ((tokens + 63) / 64) < sm_count) {
         // High-SM-utilization BM=16, BN=64, BK=64 Tensor Core MMA when 64x64 underfills SMs
@@ -539,7 +545,7 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
     // Stage 2: PDL-chained Warp-Per-Token TopK Selection (4 tokens/CTA, zero barriers)
     const dim3 sel_grid((tokens + 3) / 4);
     auto launch_topk = [&]<MoeRoutingKind K>() {
-        if (tokens <= 4) {
+        if (tokens <= 32) {
             CUDA_CHECK(pdl::launch_dependent(
                 pdl::LaunchConfig{sel_grid, dim3(128), 0, stream}, topk_select_warp_kernel<K>,
                 scratch_scores, correction_bias, out_ids, out_weights, out_shared_gate, spec.experts,

@@ -111,6 +111,7 @@ struct FixedAuxPoolSpec {
     context::CompiledContextSchema schema;
     std::uint32_t max_active_seqs   = 0;
     std::uint32_t max_logical_pages = 0;
+    std::uint32_t cp_size           = 1;
     std::vector<RowAuxSlotSpec> row_slots;
     std::vector<GlobalAuxSlotSpec> global_slots;
 };
@@ -132,7 +133,9 @@ struct PlannedGlobalAuxSlot {
 struct FixedAuxPoolPlan {
     std::uint32_t max_active_seqs   = 0;
     std::uint32_t max_logical_pages = 0;
+    std::uint32_t cp_size           = 1;
     std::size_t device_bytes        = 0;
+    std::vector<std::uint32_t> track_swa_blocks;
     std::size_t host_bytes          = 0;
     // Indexed by track_id. Empty region (bytes==0) when track resides on the opposite tier.
     std::vector<LayoutRegion> device_page_tables;

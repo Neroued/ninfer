@@ -1354,9 +1354,10 @@ std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cf
     const std::size_t logits = common::align_up<256>(
         static_cast<std::size_t>(n) * static_cast<std::size_t>(max_tokens) * 2ULL);
     std::size_t topk_ws = 0;
-    if (spec.kind == CandidateKind::TopK && n > 4096) {
+    if ((spec.kind == CandidateKind::TopK || spec.kind == CandidateKind::Top1) && n > 4096) {
         const std::size_t chunks = static_cast<std::size_t>((n + 2047) / 2048);
-        topk_ws = common::align_up<256>(chunks * static_cast<std::size_t>(spec.k) *
+        const std::size_t eff_k  = (spec.kind == CandidateKind::Top1) ? 1ULL : static_cast<std::size_t>(spec.k);
+        topk_ws = common::align_up<256>(chunks * eff_k *
                                         static_cast<std::size_t>(max_tokens) * sizeof(std::int64_t));
     }
     return logits + std::max(lin_ws, topk_ws);
@@ -1374,9 +1375,10 @@ void sm12x_linear_candidates(const TargetLinearConfig& cfg, const Tensor& x, con
     LinearEpilogue ep{.bias = bias, .residual = nullptr};
     sm12x_linear(cfg, x, w, logits_tmp, policy, workspace, exec, ep);
     std::int64_t* partials = nullptr;
-    if (spec.kind == CandidateKind::TopK && w.n > 4096) {
+    if ((spec.kind == CandidateKind::TopK || spec.kind == CandidateKind::Top1) && w.n > 4096) {
         const std::size_t chunks = static_cast<std::size_t>((w.n + 2047) / 2048);
-        const std::size_t pbytes = chunks * static_cast<std::size_t>(spec.k) *
+        const std::size_t eff_k  = (spec.kind == CandidateKind::Top1) ? 1ULL : static_cast<std::size_t>(spec.k);
+        const std::size_t pbytes = chunks * eff_k *
                                    static_cast<std::size_t>(t) * sizeof(std::int64_t);
         partials = reinterpret_cast<std::int64_t*>(workspace.alloc_bytes(pbytes, 256).data);
     }
@@ -1398,9 +1400,10 @@ void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const Activat
     LinearEpilogue ep{.bias = bias, .residual = nullptr};
     sm12x_linear_packet(cfg, x, w, logits_tmp, policy, workspace, exec, ep);
     std::int64_t* partials = nullptr;
-    if (spec.kind == CandidateKind::TopK && w.n > 4096) {
+    if ((spec.kind == CandidateKind::TopK || spec.kind == CandidateKind::Top1) && w.n > 4096) {
         const std::size_t chunks = static_cast<std::size_t>((w.n + 2047) / 2048);
-        const std::size_t pbytes = chunks * static_cast<std::size_t>(spec.k) *
+        const std::size_t eff_k  = (spec.kind == CandidateKind::Top1) ? 1ULL : static_cast<std::size_t>(spec.k);
+        const std::size_t pbytes = chunks * eff_k *
                                    static_cast<std::size_t>(t) * sizeof(std::int64_t);
         partials = reinterpret_cast<std::int64_t*>(workspace.alloc_bytes(pbytes, 256).data);
     }

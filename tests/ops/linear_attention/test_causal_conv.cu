@@ -288,4 +288,100 @@ TEST_CASE("causal_conv1d_silu negative validation checks") {
         std::invalid_argument);
 }
 
+
+TEST_CASE("dynamic_grouped_conv side 0/1, residual in/out-of-place, valid_columns, PDL + Graph") {
+    DeviceContext dev(0);
+    auto exec = dev.compute_view();
+
+    auto run_case = [&](int H, int W, int B, int group_size, int side, bool combined_delta,
+                        bool with_res, bool inplace_res, bool with_valid, bool pdl_dep,
+                        bool use_graph) {
+        const int G = H / group_size;
+        const std::uint64_t seed =
+            77000ULL + H * 7ULL + W * 13ULL + B * 29ULL + side * 101ULL + (with_res ? 3 : 0);
+        auto hx    = make_host_bf16(static_cast<std::size_t>(H) * W * B, seed + 1, 0.5F);
+        auto hbase = make_host_bf16(static_cast<std::size_t>(H) * 2 * 2, seed + 2, 0.5F);
+        const int d_rows = combined_delta ? (4 * G) : (2 * G);
+        auto hdel  = make_host_bf16(static_cast<std::size_t>(d_rows) * W * B, seed + 3, 0.3F);
+        auto hres  = make_host_bf16(static_cast<std::size_t>(H) * W * B, seed + 4, 0.5F);
+        std::vector<std::int32_t> hvalid(B);
+        for (int b = 0; b < B; ++b) { hvalid[b] = std::max(1, W - (b % W)); }
+
+        // CPU fp64 reference
+        std::vector<double> ref(static_cast<std::size_t>(H) * W * B, 0.0);
+        for (int b = 0; b < B; ++b) {
+            for (int i = 0; i < W; ++i) {
+                const std::size_t col = static_cast<std::size_t>(b) * W + i;
+                if (with_valid && i >= hvalid[b]) {
+                    for (int h = 0; h < H; ++h) {
+                        ref[col * H + h] = with_res ? common::bf16_bits_to_float(hres[col * H + h]) : 0.0;
+                    }
+                    continue;
+                }
+                const std::size_t b0_off = static_cast<std::size_t>(side) * 2 * H;
+                const std::size_t b1_off = b0_off + H;
+                const std::size_t d_off  = col * d_rows + (combined_delta ? (side * 2 * G) : 0);
+                for (int h = 0; h < H; ++h) {
+                    const int g = h / group_size;
+                    const double w0 = common::bf16_bits_to_float(hbase[b0_off + h]) +
+                                      common::bf16_bits_to_float(hdel[d_off + g]);
+                    double acc = w0 * common::bf16_bits_to_float(hx[col * H + h]);
+                    if (i > 0) {
+                        const double w1 = common::bf16_bits_to_float(hbase[b1_off + h]) +
+                                          common::bf16_bits_to_float(hdel[d_off + G + g]);
+                        acc += w1 * common::bf16_bits_to_float(hx[(col - 1) * H + h]);
+                    }
+                    if (with_res) { acc += common::bf16_bits_to_float(hres[col * H + h]); }
+                    ref[col * H + h] = acc;
+                }
+            }
+        }
+
+        auto dx    = upload_bf16(dev, {H, W, B}, hx);
+        auto dbase = upload_bf16(dev, {H, 2, 2}, hbase);
+        auto ddel  = upload_bf16(dev, {d_rows, W, B}, hdel);
+        auto dres  = upload_bf16(dev, {H, W, B}, hres);
+        auto dout  = alloc_tensor(dev, DType::BF16, {H, W, B});
+        auto dval  = alloc_tensor(dev, DType::I32, {B});
+        CUDA_CHECK(cudaMemcpy(dval.tensor.data, hvalid.data(),
+                              static_cast<std::size_t>(B) * sizeof(std::int32_t),
+                              cudaMemcpyHostToDevice));
+
+        Tensor& out_ref = (with_res && inplace_res) ? dres.tensor : dout.tensor;
+        DynamicGroupedConvOptions opts{};
+        opts.group_size    = group_size;
+        opts.side          = side;
+        opts.residual      = with_res ? &dres.tensor : nullptr;
+        opts.valid_columns = with_valid ? &dval.tensor : nullptr;
+        opts.pdl_dependent = pdl_dep;
+
+        if (use_graph) {
+            cudaGraph_t graph{};
+            cudaGraphExec_t graph_exec{};
+            CUDA_CHECK(cudaStreamBeginCapture(exec.stream(), cudaStreamCaptureModeGlobal));
+            dynamic_grouped_conv(dx.tensor, dbase.tensor, ddel.tensor, out_ref, exec, opts);
+            CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphLaunch(graph_exec, exec.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+            CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+        } else {
+            dynamic_grouped_conv(dx.tensor, dbase.tensor, ddel.tensor, out_ref, exec, opts);
+            CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        }
+
+        auto got = download_vec<std::uint16_t>(out_ref.data, static_cast<std::size_t>(H) * W * B);
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 5.0e-3);
+    };
+
+    // Real DFlash2 Qwen3.8-27B geometry (H=5120, W=8, B=4, group_size=16)
+    run_case(5120, 8, 4, 16, 0, true, false, false, false, false, false);
+    run_case(5120, 8, 4, 16, 1, true, true, false, false, true, false);
+    run_case(5120, 8, 4, 16, 1, false, true, true, true, true, true);
+    // Non-aligned / small group_size scalar & non-8-group path
+    run_case(60, 4, 3, 4, 0, true, false, false, true, false, false);
+    run_case(64, 5, 2, 4, 1, false, true, true, false, false, false);
+}
+
 } // TEST_SUITE

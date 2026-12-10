@@ -77,7 +77,7 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, float epsilon,
 void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
                            const Tensor& embedding_weight, const Tensor& hidden_weight,
                            const Tensor& embedding_enabled, float epsilon, Tensor& out,
-                           const ExecutionView& exec);
+                           const ExecutionView& exec, bool unit_offset = false);
 
 // RMSNorm directly over rank-major all-gather layout without intermediate concat:
 //   x[r * D_local + d, m] = gathered[d, m, r]

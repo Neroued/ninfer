@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/core/pdl.cuh"
+
 // Shared zero-SMEM direct-LDG decode GEMV/SIMT kernel for row-split Q4/Q5/Q6-G64-FP16.
 // Key properties:
 // - Zero SMEM staging in K-loop (tiny R*W*T partial buffer only for final warp reduction).
@@ -207,6 +209,7 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void row_split_dir
     }
     __syncthreads();
 
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if (warp == 0) {
         for (int idx = lane; idx < R * T; idx += 32) {
             const int r = idx / T;

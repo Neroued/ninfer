@@ -1409,6 +1409,44 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         }
     }
 
+    // Fallback for pure-Unified clusters when no P->D pair exists and decode_step_ms > decode_itl_slo_ms
+    // (preserves strict SLO backoff to P->D whenever disaggregated pairs are available!).
+    if (sc.candidates.empty()) {
+        for (const auto& u : snap->replicas) {
+            if (u.endpoint.role != ServingRole::Unified) continue;
+            if (!matches_basics(u)) continue;
+            const std::uint32_t u_dev    = sc.dev_hits[u.slot_id];
+            const std::uint32_t u_host   = sc.host_hits[u.slot_id];
+            const std::uint32_t u_cached = u_dev + u_host;
+            if (!decode_kv_feasible(u)) continue;
+            if (!prefill_feasible(u, u_cached)) continue;
+            const auto rs = load_res(u.slot_id);
+            const std::uint32_t cached_toks =
+                std::min(req.prompt_tokens, u_cached * req.block_tokens);
+            const std::uint32_t uncached = req.prompt_tokens - cached_toks;
+            double cost =
+                static_cast<double>(uncached) * impl_->config.prefill_ms_per_token +
+                static_cast<double>(u.telemetry.queued_prefill_tokens + rs.prefill_tokens) *
+                    impl_->config.prefill_ms_per_token +
+                static_cast<double>(u_host) * impl_->config.host_promote_ms_per_block +
+                static_cast<double>(u.telemetry.active_requests + rs.prefill_active) *
+                    impl_->config.decode_active_load_weight_ms +
+                u.telemetry.decode_step_ms + ep_skew_penalty(u);
+            if (sc.mm_hits[u.slot_id] > 0) cost -= impl_->config.mm_hash_affinity_bonus_ms;
+            cost = std::max(0.0, cost);
+            RouteDecision dec;
+            dec.mode                  = RouteMode::DirectUnified;
+            dec.prefill_slot          = u.slot_id;
+            dec.decode_slot           = u.slot_id;
+            dec.prefill_instance_id   = u.endpoint.instance_id;
+            dec.decode_instance_id    = u.endpoint.instance_id;
+            dec.prefill_cached_blocks = u_cached;
+            dec.decode_cached_blocks  = u_cached;
+            dec.estimated_cost_ms     = cost;
+            sc.candidates.push_back(RouteScratch::Candidate{std::move(dec), cost});
+        }
+    }
+
     if (sc.candidates.empty()) {
         return RouteDecision{RouteMode::Rejected,
                              0,

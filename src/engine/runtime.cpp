@@ -661,14 +661,16 @@ struct EngineRuntime::Impl {
             publish_snapshot(now_ns);
 
             if (!progressed && !stop_flag.load(std::memory_order_acquire)) {
-                const auto wait_dur =
-                    core.has_in_flight()
-                        ? std::min(config.idle_wait, std::chrono::microseconds(100))
-                        : config.idle_wait;
-                std::unique_lock lk(cmd_mu);
-                cmd_cv.wait_for(lk, wait_dur, [this]() {
-                    return stop_flag.load(std::memory_order_acquire) || !cmd_queue.empty();
-                });
+                if (core.has_in_flight()) {
+                    // Active GPU step in flight: yield without kernel timer slack (~150 us)
+                    // so Overlap=1 and speculative steps launch within microseconds of completion.
+                    std::this_thread::yield();
+                } else {
+                    std::unique_lock lk(cmd_mu);
+                    cmd_cv.wait_for(lk, config.idle_wait, [this]() {
+                        return stop_flag.load(std::memory_order_acquire) || !cmd_queue.empty();
+                    });
+                }
             }
         }
 

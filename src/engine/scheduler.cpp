@@ -128,7 +128,9 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
         }
     }
 
-    const bool pure_decode = (cmd.mode == model::StepMode::Decode) && (cmd.work.size() == limit);
+    const bool pure_decode =
+        (cmd.mode == model::StepMode::Decode || cmd.mode == model::StepMode::SpeculativeVerify) &&
+        (cmd.work.size() == limit);
     if (pure_decode && !force_eager) {
         const std::uint32_t bucket =
             forced_graph_bucket > 0

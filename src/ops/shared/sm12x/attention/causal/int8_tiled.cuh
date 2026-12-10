@@ -204,11 +204,12 @@ __global__ __maxnreg__(128) void causal_int8_tiled_mma_kernel(CausalBatchedLaunc
     const std::size_t kv_stride  = static_cast<std::size_t>(kv_head) * blk_toks;
 
     auto issue_kv_tile = [&](int k0) {
-        const std::uint32_t lp  = static_cast<std::uint32_t>(k0) >> args.paged.page_shift;
-        const std::uint32_t tip = static_cast<std::uint32_t>(k0) & args.paged.page_mask;
+        const std::uint32_t lp       = static_cast<std::uint32_t>(k0) >> args.paged.page_shift;
+        const std::uint32_t local_lp = (args.paged.cp_size > 1U) ? (lp / args.paged.cp_size) : lp;
+        const std::uint32_t tip      = static_cast<std::uint32_t>(k0) & args.paged.page_mask;
         const std::uint64_t poff =
-            paged_swa ? resolve_local_page_offset<false, true>(args.paged, table_row, lp)
-                      : resolve_local_page_offset<false, false>(args.paged, table_row, lp);
+            paged_swa ? resolve_local_page_offset<false, true>(args.paged, table_row, local_lp)
+                      : resolve_local_page_offset<false, false>(args.paged, table_row, local_lp);
         const std::uint8_t* page_ptr = args.paged.arena_base + poff;
         const std::int8_t* kp =
             reinterpret_cast<const std::int8_t*>(page_ptr + args.paged.k_data_off) +
@@ -256,8 +257,18 @@ __global__ __maxnreg__(128) void causal_int8_tiled_mma_kernel(CausalBatchedLaunc
         common::cp_commit();
     };
 
-    if (key_blocks > 0) {
-        issue_kv_tile(split_k0);
+    auto next_owned_kb = [&](int start_kb) -> int {
+        if (args.paged.cp_size <= 1U) { return start_kb; }
+        for (int kb = start_kb; kb < key_blocks; ++kb) {
+            const std::uint32_t lp =
+                static_cast<std::uint32_t>(split_k0 + kb * Bc) >> args.paged.page_shift;
+            if ((lp % args.paged.cp_size) == args.paged.cp_rank) { return kb; }
+        }
+        return key_blocks;
+    };
+    const int first_kb = next_owned_kb(0);
+    if (first_kb < key_blocks) {
+        issue_kv_tile(split_k0 + first_kb * Bc);
         common::cp_wait<0>();
         __syncthreads();
     }
@@ -269,7 +280,7 @@ __global__ __maxnreg__(128) void causal_int8_tiled_mma_kernel(CausalBatchedLaunc
     }
     OnlineSoftmaxRow state0, state1;
 
-    const auto run_tile = [&]<bool FullTile>(int kb) {
+    const auto run_tile = [&]<bool FullTile>(int kb, int next_kb) {
         const int k0 = split_k0 + kb * Bc;
 
         if (warp < ProducerWarps) {
@@ -421,7 +432,7 @@ __global__ __maxnreg__(128) void causal_int8_tiled_mma_kernel(CausalBatchedLaunc
         __syncthreads();
 
         // Issue NEXT K/V tile NOW (overlapped 100% with 16-warp D-split PV MMA!)
-        if (kb + 1 < key_blocks) { issue_kv_tile(k0 + Bc); }
+        if (next_kb < key_blocks) { issue_kv_tile(split_k0 + next_kb * Bc); }
 
         const float a0 = alpha_s[c_row_base + gid];
         const float a1 = alpha_s[c_row_base + gid + 8];
@@ -461,7 +472,7 @@ __global__ __maxnreg__(128) void causal_int8_tiled_mma_kernel(CausalBatchedLaunc
             }
         }
 
-        if (kb + 1 < key_blocks) {
+        if (next_kb < key_blocks) {
             common::cp_wait<0>();
             __syncthreads();
         }
@@ -473,8 +484,15 @@ __global__ __maxnreg__(128) void causal_int8_tiled_mma_kernel(CausalBatchedLaunc
         (all_valid_rows && no_swa && min_query_abs >= split_k0)
             ? min(key_blocks, (min_query_abs + 1 - split_k0) / Bc)
             : 0;
-    for (int kb = 0; kb < full_blocks; ++kb) { run_tile.template operator()<true>(kb); }
-    for (int kb = full_blocks; kb < key_blocks; ++kb) { run_tile.template operator()<false>(kb); }
+    for (int kb = first_kb; kb < key_blocks;) {
+        const int next_kb = next_owned_kb(kb + 1);
+        if (kb < full_blocks) {
+            run_tile.template operator()<true>(kb, next_kb);
+        } else {
+            run_tile.template operator()<false>(kb, next_kb);
+        }
+        kb = next_kb;
+    }
 
     // 3. Epilogue: Direct BF16 when DirectOut || active_splits == 1; else FP32 partials + PDL!
     const bool direct_write = DirectOut || (active_splits == 1);

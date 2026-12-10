@@ -41,11 +41,13 @@ public:
               MemoryKind target_memory, std::int32_t device_id,
               const ExecutionView* upload_exec = nullptr,
               artifact::HostAccess host_access = artifact::HostAccess::CpuOnly,
-              const artifact::MaterializeOptions& options = {});
+              const artifact::MaterializeOptions& options = {},
+              const artifact::CompositeBindingMap* composite_bindings = nullptr);
 
     [[nodiscard]] bool owns(std::string_view name) const noexcept;
     [[nodiscard]] const model::RankWeightAssignment& assignment(std::string_view name) const;
     [[nodiscard]] const WeightParent& parent(std::string_view name) const;
+    [[nodiscard]] MappedHostView host_transfer_view(std::string_view param_name) const;
     [[nodiscard]] bool has_device(std::string_view name) const noexcept;
 
     // Binds the full local weight (2D/3D) as ninfer::Weight.

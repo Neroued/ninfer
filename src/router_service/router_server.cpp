@@ -182,7 +182,9 @@ struct RouterRuntime::Impl {
     };
 
     RouterServerConfig config;
-    std::unique_ptr<frontend::TextFrontend> frontend;
+    std::shared_ptr<frontend::TextFrontend> frontend;
+    std::string frontend_family;
+    bool frontend_bootstrapped = false;
     router::ReplicaRouter replica_router;
     protocol::InMemoryResponseStore response_store;
     std::unique_ptr<net::MuxClient> mux_client;
@@ -222,6 +224,7 @@ struct RouterRuntime::Impl {
     Impl(RouterServerConfig cfg, std::unique_ptr<frontend::TextFrontend> fe)
         : config(std::move(cfg)),
           frontend(std::move(fe)),
+          frontend_family(frontend ? std::string(frontend->family_name()) : std::string("qwen")),
           replica_router(config.routing),
           mux_client(std::make_unique<net::MuxClient>(2)),
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
@@ -278,6 +281,7 @@ struct RouterRuntime::Impl {
                 if (h.kv_abi_fingerprint != Hash128{}) {
                     replica_router.update_endpoint_abi(peer->ep.instance_id, h.kv_abi_fingerprint);
                 }
+                bool need_tok_boot = false;
                 {
                     std::lock_guard lk(meta_mu);
                     if (h.kv_abi_fingerprint != Hash128{}) {
@@ -285,6 +289,41 @@ struct RouterRuntime::Impl {
                         learned_kv_abi           = h.kv_abi_fingerprint;
                     }
                     if (h.block_tokens > 0) learned_block_tokens = h.block_tokens;
+                    if (!frontend_bootstrapped && !h.tokenizer_json.empty()) {
+                        need_tok_boot = true;
+                    }
+                }
+                if (need_tok_boot) {
+                    try {
+                        text::TokenizerResources tres{};
+                        tres.tokenizer_json        = h.tokenizer_json;
+                        tres.tokenizer_config_json = h.tokenizer_config_json;
+                        auto tok = std::make_shared<text::Tokenizer>(tres);
+                        frontend::TextFrontendConfig fcfg{};
+                        fcfg.model_id             = !h.model_id.empty() ? h.model_id : config.model_id;
+                        fcfg.tokenizer            = std::move(tok);
+                        fcfg.chat_template_source = h.chat_template_jinja;
+                        fcfg.block_tokens         = h.block_tokens > 0 ? h.block_tokens : 64U;
+                        fcfg.eos_token_ids        = h.eos_token_ids;
+                        std::shared_ptr<frontend::TextFrontend> new_fe =
+                            (frontend_family == "qwen")
+                                ? std::shared_ptr<frontend::TextFrontend>(
+                                      frontend::make_qwen_text_frontend(std::move(fcfg)))
+                                : std::shared_ptr<frontend::TextFrontend>(
+                                      frontend::make_generic_text_frontend(std::move(fcfg)));
+                        std::lock_guard lk(meta_mu);
+                        if (!frontend_bootstrapped) {
+                            frontend              = std::move(new_fe);
+                            frontend_bootstrapped = true;
+                            ninfer::log::info("router",
+                                              "bootstrapped pure-CPU BPE frontend from worker " +
+                                                  peer->ep.instance_id + " (model=" + h.model_id + ")");
+                        }
+                    } catch (const std::exception& ex) {
+                        ninfer::log::warn("router",
+                                          std::string("failed to bootstrap BPE frontend from MuxHello: ") +
+                                              ex.what());
+                    }
                 }
             } catch (...) {}
             return;
@@ -686,6 +725,10 @@ struct RouterRuntime::Impl {
         dreq.sampling          = to_sampling_config(s->creq.sampling);
         dreq.constraint        = s->prepared.constraint;
         dreq.mm_tags           = s->prepared.mm_tags;
+        if (!s->prepared.media_refs.empty()) {
+            dreq.media_refs      = s->prepared.media_refs;
+            dreq.rendered_prompt = s->prepared.rendered_prompt;
+        }
         dreq.reasoning_close   = s->prepared.reasoning_close;
         dreq.continuation      = s->prepared.continuation;
         dreq.exported_node_ids = s->manifest.exported_node_ids;
@@ -1299,11 +1342,16 @@ struct RouterRuntime::Impl {
         }
         if (creq.model.empty()) creq.model = config.model_id;
 
+        std::shared_ptr<frontend::TextFrontend> fe_local;
+        {
+            std::lock_guard lk(meta_mu);
+            fe_local = frontend;
+        }
         frontend::PreparedPrompt prepared;
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         try {
-            prepared = frontend->prepare_prompt(creq);
-            decoder  = frontend->create_output_decoder(creq);
+            prepared = fe_local->prepare_prompt(creq);
+            decoder  = fe_local->create_output_decoder(creq);
         } catch (const std::exception& e) {
             stream->send_response(net::HttpResponse{
                 400, "application/json", thdrs,

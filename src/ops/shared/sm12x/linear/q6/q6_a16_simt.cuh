@@ -1,4 +1,6 @@
 #pragma once
+
+#include "ninfer/core/pdl.cuh"
 #include "ops/shared/sm12x/primitives/pipeline.cuh"
 
 #include "ops/shared/cuda/primitives/memory.cuh"
@@ -216,6 +218,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         common::cp_wait<0>();
         __syncthreads(); // All staged reads and asynchronous writes finish before reuse.
     }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 #pragma unroll
     for (int token = 0; token < T; ++token) {
         const float sum = common::warp_reduce_sum(acc[token]);

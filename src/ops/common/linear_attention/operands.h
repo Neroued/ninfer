@@ -104,6 +104,7 @@ struct ValidatedGdnControlProj {
     std::int32_t tokens      = 0;
     bool with_norm           = false;
     bool unit_offset         = true;
+    bool has_residual        = false;
     float epsilon            = 0.0F;
 };
 
@@ -208,6 +209,7 @@ validate_gdn_control_proj(const Tensor& x, const Tensor* norm_weight, float epsi
                           const Tensor& a_weight, const Tensor& b_weight, const Tensor& a_log,
                           const Tensor& dt_bias, const Tensor* normalized_out,
                           const GdnControlOutputs& out, bool unit_offset, std::int32_t exec_device,
-                          const char* op_name);
+                          const char* op_name, const Tensor* residual = nullptr,
+                          const Tensor* residual_out = nullptr);
 
 } // namespace ninfer::ops::common

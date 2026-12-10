@@ -17,3 +17,17 @@
       ninfer_ops_moe
       ninfer_ops_weight_preparer)
   ninfer_apply_warnings(ninfer_models_common)
+
+add_library(ninfer_qwen_vision STATIC
+  common/qwen/vision/preprocessor.cpp
+  common/qwen/vision/encoder.cpp)
+target_include_directories(ninfer_qwen_vision
+  PUBLIC "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(ninfer_qwen_vision
+  PUBLIC
+    ninfer_models_common
+    ninfer_media
+    ninfer_ops_attention)
+ninfer_apply_warnings(ninfer_qwen_vision)
+
+add_subdirectory(qwen3_5)

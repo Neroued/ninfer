@@ -110,6 +110,8 @@ struct GpuStepContext {
     MemorySpan output_staging;
     // Executor may record tokens_event early once output_staging D2H completes before post-step work.
     CompletionEvent* tokens_event = nullptr;
+    // Full collective envelope across coupled replicas (non-null inside submit_envelope).
+    const model::CollectiveEnvelope* envelope = nullptr;
 };
 
 // Narrow GPU model execution plugin driven by GpuExecutionBackend.
@@ -144,6 +146,9 @@ struct GpuExecutionBackendConfig {
     std::size_t output_staging_bytes      = std::size_t{64} * 1024;
     std::size_t scatter_capacity_per_slot = 8192;
     std::size_t state_image_bytes         = 0;
+    std::uint32_t local_replica_id        = 0;
+    std::uint32_t local_cp_rank           = 0;
+    bool execute_zero_source              = false;
 };
 
 struct GpuBackendStats {

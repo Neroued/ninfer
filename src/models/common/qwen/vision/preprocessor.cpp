@@ -1,0 +1,443 @@
+#include "models/common/qwen/vision/preprocessor.h"
+
+#include "ninfer/media/image_transform.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace ninfer::models::qwen::vision {
+namespace {
+
+std::uint16_t float_to_bf16_rne(float value) noexcept {
+    std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+    bits += 0x7FFFU + ((bits >> 16U) & 1U);
+    return static_cast<std::uint16_t>(bits >> 16U);
+}
+
+const std::array<std::uint16_t, 256>& norm_lut() {
+    static const std::array<std::uint16_t, 256> kLut = [] {
+        std::array<std::uint16_t, 256> out{};
+        for (std::size_t v = 0; v < out.size(); ++v) {
+            out[v] = float_to_bf16_rne(static_cast<float>(v) / 127.5F - 1.0F);
+        }
+        return out;
+    }();
+    return kLut;
+}
+
+int round_even(double v) noexcept { return static_cast<int>(std::nearbyint(v)); }
+
+struct ResizedDims {
+    int h = 0;
+    int w = 0;
+};
+
+ResizedDims smart_resize_image(int height, int width, int factor, std::uint64_t min_pixels,
+                               std::uint64_t max_pixels) {
+    if (height <= 0 || width <= 0 || factor <= 0 || min_pixels == 0 || min_pixels > max_pixels) {
+        throw std::invalid_argument("invalid image smart_resize arguments");
+    }
+    if (static_cast<double>(std::max(height, width)) / std::min(height, width) > 200.0) {
+        throw std::invalid_argument("image aspect ratio exceeds 200");
+    }
+    int h = std::max(factor, round_even(static_cast<double>(height) / factor) * factor);
+    int w = std::max(factor, round_even(static_cast<double>(width) / factor) * factor);
+    const std::uint64_t area = static_cast<std::uint64_t>(h) * static_cast<std::uint64_t>(w);
+    if (area > max_pixels) {
+        const double beta =
+            std::sqrt(static_cast<double>(height) * static_cast<double>(width) / max_pixels);
+        h = std::max(factor, static_cast<int>(std::floor(height / beta / factor)) * factor);
+        w = std::max(factor, static_cast<int>(std::floor(width / beta / factor)) * factor);
+    } else if (area < min_pixels) {
+        const double beta =
+            std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(height) * width));
+        h = static_cast<int>(std::ceil(height * beta / factor)) * factor;
+        w = static_cast<int>(std::ceil(width * beta / factor)) * factor;
+    }
+    return {h, w};
+}
+
+ResizedDims smart_resize_video(int frames, int height, int width, int factor, int temporal_patch,
+                               std::uint64_t min_pixels, std::uint64_t max_pixels) {
+    if (frames <= 0 || height <= 0 || width <= 0 || factor <= 0 || temporal_patch <= 0 ||
+        min_pixels == 0 || min_pixels > max_pixels) {
+        throw std::invalid_argument("invalid video smart_resize arguments");
+    }
+    if (static_cast<double>(std::max(height, width)) / std::min(height, width) > 200.0) {
+        throw std::invalid_argument("video aspect ratio exceeds 200");
+    }
+    const int padded_frames = ((frames + temporal_patch - 1) / temporal_patch) * temporal_patch;
+    int h = std::max(factor, round_even(static_cast<double>(height) / factor) * factor);
+    int w = std::max(factor, round_even(static_cast<double>(width) / factor) * factor);
+    const std::uint64_t vol = static_cast<std::uint64_t>(padded_frames) *
+                              static_cast<std::uint64_t>(h) * static_cast<std::uint64_t>(w);
+    if (vol > max_pixels) {
+        const double beta = std::sqrt(static_cast<double>(frames) * height * width / max_pixels);
+        h = std::max(factor, static_cast<int>(std::floor(height / beta / factor)) * factor);
+        w = std::max(factor, static_cast<int>(std::floor(width / beta / factor)) * factor);
+    } else if (vol < min_pixels) {
+        const double beta = std::sqrt(static_cast<double>(min_pixels) /
+                                      (static_cast<double>(frames) * height * width));
+        h = static_cast<int>(std::ceil(height * beta / factor)) * factor;
+        w = static_cast<int>(std::ceil(width * beta / factor)) * factor;
+    }
+    return {h, w};
+}
+
+void append_patch(const std::vector<const media::decode::Image*>& frames, int grid_y, int grid_x,
+                  int patch_size, int temporal_patch, std::span<std::uint16_t> out,
+                  std::size_t& cursor) {
+    const auto& lut            = norm_lut();
+    std::uint16_t* destination = out.data() + cursor;
+    std::size_t local          = 0;
+    for (int channel = 0; channel < 3; ++channel) {
+        for (int temporal = 0; temporal < temporal_patch; ++temporal) {
+            const media::decode::Image& frame = *frames[static_cast<std::size_t>(temporal)];
+            for (int y = 0; y < patch_size; ++y) {
+                const std::uint8_t* src =
+                    frame.rgb.data() +
+                    (static_cast<std::size_t>(grid_y * patch_size + y) * frame.width +
+                     static_cast<std::size_t>(grid_x * patch_size)) *
+                        3 +
+                    static_cast<std::size_t>(channel);
+                for (int x = 0; x < patch_size; ++x) {
+                    destination[local++] = lut[src[static_cast<std::size_t>(x) * 3]];
+                }
+            }
+        }
+    }
+    cursor += local;
+}
+
+float interp_coord(std::int32_t pos, std::int32_t size, std::int32_t side) noexcept {
+    if (size <= 1 || side <= 1) { return 0.0F; }
+    return static_cast<float>(pos) * static_cast<float>(side - 1) / static_cast<float>(size - 1);
+}
+
+std::vector<std::uint8_t> decode_base64(std::string_view input, std::size_t max_bytes) {
+    static constexpr std::array<std::int8_t, 256> kTable = [] {
+        std::array<std::int8_t, 256> t{};
+        t.fill(-1);
+        for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - 'A');
+        for (int c = 'a'; c <= 'z'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - 'a' + 26);
+        for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::int8_t>(c - '0' + 52);
+        t[static_cast<std::size_t>('+')] = 62;
+        t[static_cast<std::size_t>('/')] = 63;
+        t[static_cast<std::size_t>('-')] = 62;
+        t[static_cast<std::size_t>('_')] = 63;
+        return t;
+    }();
+    std::vector<std::uint8_t> out;
+    out.reserve((input.size() * 3) / 4);
+    std::uint32_t val = 0;
+    int valb          = -8;
+    for (unsigned char c : input) {
+        if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') { continue; }
+        const std::int8_t d = kTable[c];
+        if (d < 0) { throw std::invalid_argument("invalid base64 character in media URI"); }
+        val = (val << 6U) | static_cast<std::uint32_t>(d);
+        valb += 6;
+        if (valb >= 0) {
+            if (out.size() >= max_bytes) {
+                throw std::runtime_error("decoded base64 media exceeds max_bytes");
+            }
+            out.push_back(static_cast<std::uint8_t>((val >> static_cast<unsigned>(valb)) & 0xFFU));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::vector<std::uint8_t> decode_media_uri(std::string_view uri, std::size_t max_bytes) {
+    if (uri.starts_with("data:")) {
+        const auto comma = uri.find(',');
+        if (comma == std::string_view::npos) {
+            throw std::invalid_argument("malformed data: URI (missing comma)");
+        }
+        const auto header  = uri.substr(0, comma);
+        const auto payload = uri.substr(comma + 1);
+        if (header.find(";base64") != std::string_view::npos) {
+            return decode_base64(payload, max_bytes);
+        }
+        if (payload.size() > max_bytes) {
+            throw std::runtime_error("data: URI payload exceeds max_bytes");
+        }
+        return std::vector<std::uint8_t>(payload.begin(), payload.end());
+    }
+    std::string path(uri);
+    if (uri.starts_with("file://")) { path = std::string(uri.substr(7)); }
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) { throw std::runtime_error("failed to open media file: " + path); }
+    const auto sz = file.tellg();
+    if (sz <= 0 || static_cast<std::size_t>(sz) > max_bytes) {
+        throw std::runtime_error("media file size out of allowed bounds: " + path);
+    }
+    file.seekg(0, std::ios::beg);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+        throw std::runtime_error("failed reading media file: " + path);
+    }
+    return bytes;
+}
+
+PreparedVisionItem preprocess_image_bytes(std::span<const std::uint8_t> bytes,
+                                          const VisionConfig& cfg,
+                                          const VisionPreprocessorOptions& opts,
+                                          const media::decode::Policy& policy) {
+    media::decode::Image image = media::decode::decode_image(bytes, policy);
+    const int patch            = static_cast<int>(cfg.patch_size);
+    const int merge            = static_cast<int>(cfg.spatial_merge_size);
+    const int tpatch           = static_cast<int>(cfg.temporal_patch_size);
+    const int factor           = patch * merge;
+
+    const ResizedDims dims =
+        smart_resize_image(image.height, image.width, factor, opts.image_min_pixels,
+                           opts.image_max_pixels);
+    media::resize_bicubic(image, dims.h, dims.w, policy.checkpoint);
+
+    const int gh = dims.h / patch;
+    const int gw = dims.w / patch;
+    PreparedVisionItem item{};
+    item.modality           = MediaModality::Image;
+    item.grid               = {1, gh, gw};
+    item.patch_count        = static_cast<std::uint32_t>(gh * gw);
+    item.feature_count      = item.patch_count / static_cast<std::uint32_t>(merge * merge);
+    item.features_per_patch = static_cast<std::uint32_t>(cfg.patch_width());
+    item.patches_bf16.resize(static_cast<std::size_t>(item.patch_count) * item.features_per_patch);
+
+    std::vector<const media::decode::Image*> frames(static_cast<std::size_t>(tpatch), &image);
+    std::size_t cursor = 0;
+    for (int by = 0; by < gh / merge; ++by) {
+        for (int bx = 0; bx < gw / merge; ++bx) {
+            for (int my = 0; my < merge; ++my) {
+                for (int mx = 0; mx < merge; ++mx) {
+                    append_patch(frames, by * merge + my, bx * merge + mx, patch, tpatch,
+                                 item.patches_bf16, cursor);
+                }
+            }
+        }
+    }
+    return item;
+}
+
+PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
+                                          const VisionConfig& cfg,
+                                          const VisionPreprocessorOptions& opts,
+                                          const media::decode::Policy& policy) {
+    const media::decode::VideoSource src = media::decode::probe_video(bytes, policy);
+    const int tpatch                     = static_cast<int>(cfg.temporal_patch_size);
+    const int patch                      = static_cast<int>(cfg.patch_size);
+    const int merge                      = static_cast<int>(cfg.spatial_merge_size);
+    const int factor                     = patch * merge;
+
+    int target_frames = static_cast<int>(std::llround(src.duration * opts.video_fps));
+    target_frames     = std::clamp(target_frames, static_cast<int>(opts.video_min_frames),
+                                   std::min(static_cast<int>(opts.video_max_frames),
+                                            std::max(1, src.total_frames)));
+    if (target_frames > 1 && (target_frames % tpatch) != 0) {
+        target_frames = std::max(tpatch, (target_frames / tpatch) * tpatch);
+    }
+    media::decode::VideoSelection sel{};
+    sel.source         = src;
+    sel.minimum_frames = 1;
+    if (src.total_frames <= 1 || target_frames <= 1) {
+        sel.indices = {0};
+    } else {
+        sel.indices.reserve(static_cast<std::size_t>(target_frames));
+        for (int i = 0; i < target_frames; ++i) {
+            const int idx = static_cast<int>(
+                std::llround(static_cast<double>(i) * (src.total_frames - 1) / (target_frames - 1)));
+            if (sel.indices.empty() || sel.indices.back() != idx) { sel.indices.push_back(idx); }
+        }
+    }
+
+    media::decode::Video video = media::decode::decode_video(bytes, policy, sel);
+    if (video.frames.empty()) { throw std::runtime_error("decoded video contains zero frames"); }
+    // Pad temporal tail to a multiple of temporal_patch_size by duplicating the last frame.
+    while (static_cast<int>(video.frames.size()) % tpatch != 0) {
+        video.frames.push_back(video.frames.back());
+    }
+    const int num_frames = static_cast<int>(video.frames.size());
+    const ResizedDims dims =
+        smart_resize_video(num_frames, video.frames[0].height, video.frames[0].width, factor,
+                           tpatch, opts.video_min_pixels, opts.video_max_pixels);
+    for (auto& fr : video.frames) { media::resize_bicubic(fr, dims.h, dims.w, policy.checkpoint); }
+
+    const int gt = num_frames / tpatch;
+    const int gh = dims.h / patch;
+    const int gw = dims.w / patch;
+    PreparedVisionItem item{};
+    item.modality           = MediaModality::Video;
+    item.grid               = {gt, gh, gw};
+    item.patch_count        = static_cast<std::uint32_t>(gt * gh * gw);
+    item.feature_count      = item.patch_count / static_cast<std::uint32_t>(merge * merge);
+    item.features_per_patch = static_cast<std::uint32_t>(cfg.patch_width());
+    item.patches_bf16.resize(static_cast<std::size_t>(item.patch_count) * item.features_per_patch);
+
+    std::size_t cursor = 0;
+    std::vector<const media::decode::Image*> group(static_cast<std::size_t>(tpatch));
+    for (int t = 0; t < gt; ++t) {
+        for (int k = 0; k < tpatch; ++k) {
+            group[static_cast<std::size_t>(k)] =
+                &video.frames[static_cast<std::size_t>(t * tpatch + k)];
+        }
+        for (int by = 0; by < gh / merge; ++by) {
+            for (int bx = 0; bx < gw / merge; ++bx) {
+                for (int my = 0; my < merge; ++my) {
+                    for (int mx = 0; mx < merge; ++mx) {
+                        append_patch(group, by * merge + my, bx * merge + mx, patch, tpatch,
+                                     item.patches_bf16, cursor);
+                    }
+                }
+            }
+        }
+    }
+    return item;
+}
+
+std::vector<VisionEncoderBatch>
+build_encoder_batches(std::span<const PreparedVisionItem> items, const VisionConfig& cfg,
+                      std::uint32_t max_features_per_batch) {
+    if (max_features_per_batch == 0) {
+        throw std::invalid_argument("max_features_per_batch must be positive");
+    }
+    const auto merge = static_cast<std::int32_t>(cfg.spatial_merge_size);
+    const auto side  = static_cast<std::int32_t>(cfg.position_grid_side);
+    const auto m2    = static_cast<std::uint32_t>(merge * merge);
+
+    std::vector<VisionEncoderBatch> batches;
+    VisionEncoderBatch cur{};
+    std::vector<std::int32_t> cur_x;
+    cur.cu_seqlens.push_back(0);
+
+    auto flush = [&]() {
+        if (cur.features == 0) { return; }
+        cur.positions.insert(cur.positions.end(), cur_x.begin(), cur_x.end());
+        batches.push_back(std::move(cur));
+        cur = VisionEncoderBatch{};
+        cur.cu_seqlens.push_back(0);
+        cur_x.clear();
+    };
+
+    for (const auto& item : items) {
+        const std::uint32_t frame_patches  = item.grid.patches_per_frame();
+        const std::uint32_t frame_features = frame_patches / m2;
+        if (frame_features == 0 || frame_patches % m2 != 0) {
+            throw std::invalid_argument("VisionItem grid is incompatible with spatial_merge_size");
+        }
+        if (frame_features > max_features_per_batch) {
+            throw std::invalid_argument("single vision frame exceeds max_features_per_batch");
+        }
+        const std::int32_t h = item.grid.height;
+        const std::int32_t w = item.grid.width;
+        for (std::int32_t t = 0; t < item.grid.temporal; ++t) {
+            if (cur.features > 0 && cur.features + frame_features > max_features_per_batch) {
+                flush();
+            }
+            const std::size_t src_off =
+                static_cast<std::size_t>(t) * frame_patches * item.features_per_patch;
+            const std::size_t src_cnt =
+                static_cast<std::size_t>(frame_patches) * item.features_per_patch;
+            cur.patches_bf16.insert(cur.patches_bf16.end(),
+                                    item.patches_bf16.begin() + static_cast<std::ptrdiff_t>(src_off),
+                                    item.patches_bf16.begin() +
+                                        static_cast<std::ptrdiff_t>(src_off + src_cnt));
+            for (std::int32_t by = 0; by < h / merge; ++by) {
+                for (std::int32_t bx = 0; bx < w / merge; ++bx) {
+                    for (std::int32_t iy = 0; iy < merge; ++iy) {
+                        for (std::int32_t ix = 0; ix < merge; ++ix) {
+                            const std::int32_t y = by * merge + iy;
+                            const std::int32_t x = bx * merge + ix;
+                            cur.positions.push_back(y);
+                            cur_x.push_back(x);
+                            const float yf        = interp_coord(y, h, side);
+                            const float xf        = interp_coord(x, w, side);
+                            const std::int32_t y0 = static_cast<std::int32_t>(yf);
+                            const std::int32_t x0 = static_cast<std::int32_t>(xf);
+                            const std::int32_t y1 = std::min(y0 + 1, side - 1);
+                            const std::int32_t x1 = std::min(x0 + 1, side - 1);
+                            const float wy        = yf - static_cast<float>(y0);
+                            const float wx        = xf - static_cast<float>(x0);
+                            cur.position_indices.insert(
+                                cur.position_indices.end(),
+                                {y0 * side + x0, y0 * side + x1, y1 * side + x0, y1 * side + x1});
+                            cur.position_weights.insert(
+                                cur.position_weights.end(),
+                                {(1.0F - wy) * (1.0F - wx), (1.0F - wy) * wx,
+                                 wy * (1.0F - wx), wy * wx});
+                        }
+                    }
+                }
+            }
+            cur.patches += frame_patches;
+            cur.features += frame_features;
+            cur.cu_seqlens.push_back(static_cast<std::int32_t>(cur.patches));
+        }
+    }
+    flush();
+    return batches;
+}
+
+MropePositions compute_mrope_positions(std::uint32_t seq_len,
+                                       std::span<const PreparedVisionItem> items,
+                                       std::span<const MediaTokenRun> runs,
+                                       const VisionConfig& cfg) {
+    MropePositions out{};
+    out.positions.assign(static_cast<std::size_t>(seq_len) * 3U, 0);
+    auto set = [&](int axis, std::size_t idx, std::int32_t val) {
+        out.positions[static_cast<std::size_t>(axis) * seq_len + idx] = val;
+    };
+
+    const std::int32_t merge = static_cast<std::int32_t>(cfg.spatial_merge_size);
+    std::int32_t current     = 0;
+    std::int32_t maximum     = -1;
+    std::uint32_t cursor     = 0;
+
+    auto assign_text = [&](std::uint32_t begin, std::uint32_t end) {
+        for (std::uint32_t i = begin; i < end; ++i) {
+            set(0, i, current);
+            set(1, i, current);
+            set(2, i, current);
+            maximum = std::max(maximum, current);
+            ++current;
+        }
+    };
+
+    for (const auto& run : runs) {
+        if (run.token_begin < cursor || run.token_begin + run.token_count > seq_len) {
+            throw std::invalid_argument("compute_mrope_positions: unsorted or out-of-range run");
+        }
+        assign_text(cursor, run.token_begin);
+        if (run.item_index >= items.size()) { throw std::out_of_range("compute_mrope_positions: item_index out of range"); }
+        const auto& item   = items[run.item_index];
+        const std::int32_t gh = item.grid.height / merge;
+        const std::int32_t gw = item.grid.width / merge;
+        if (run.token_count != static_cast<std::uint32_t>(gh * gw)) {
+            throw std::invalid_argument("compute_mrope_positions: run length mismatch vs grid");
+        }
+        std::uint32_t idx = run.token_begin;
+        for (std::int32_t y = 0; y < gh; ++y) {
+            for (std::int32_t x = 0; x < gw; ++x, ++idx) {
+                set(0, idx, current);
+                set(1, idx, current + y);
+                set(2, idx, current + x);
+                maximum = std::max({maximum, current, current + y, current + x});
+            }
+        }
+        current += std::max(gh, gw);
+        cursor = run.token_begin + run.token_count;
+    }
+    assign_text(cursor, seq_len);
+    out.rope_delta = maximum + 1 - static_cast<std::int32_t>(seq_len);
+    return out;
+}
+
+} // namespace ninfer::models::qwen::vision

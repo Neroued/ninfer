@@ -587,6 +587,256 @@ __launch_bounds__(256, 2) __global__ void rmsnorm_to_packet_kernel(
     }
 }
 
+
+template <int PktMode, int GateMode, int HeadVecs>
+__launch_bounds__(256, 2) __global__ void head_rmsnorm_to_packet_kernel(
+    const uint4* __restrict__ x, const void* __restrict__ weight, const uint4* __restrict__ gate,
+    std::uint8_t* __restrict__ codes, void* __restrict__ scales, uint4* __restrict__ bf16_out,
+    int k, int tokens, float eps, float nvfp4_input_scale, bool unit_offset, bool fp32_weight) {
+    __shared__ float warp_sums[8];
+    __shared__ float token_scale_shared;
+
+    const int token                 = static_cast<int>(blockIdx.x);
+    const int tid                   = static_cast<int>(threadIdx.x);
+    const int lane                  = tid & 31;
+    const int warp                  = tid >> 5;
+    const int vecs_per_row          = k >> 3;
+    const int total_iter            = (vecs_per_row + 255) / 256;
+    const std::int64_t row_vec_base = static_cast<std::int64_t>(token) * vecs_per_row;
+    constexpr float kInvHeadDim     = 1.0F / static_cast<float>(HeadVecs * 8);
+
+    auto compute_head_vec8 = [&](int v, bool valid, float (&vals)[8]) {
+        float f[8]{};
+        float ss = 0.0F;
+        if (valid) {
+            const uint4 xv  = x[row_vec_base + v];
+            const float2 f0 = common::bf16x2_bits_to_float2(xv.x);
+            const float2 f1 = common::bf16x2_bits_to_float2(xv.y);
+            const float2 f2 = common::bf16x2_bits_to_float2(xv.z);
+            const float2 f3 = common::bf16x2_bits_to_float2(xv.w);
+            f[0] = f0.x; f[1] = f0.y; f[2] = f1.x; f[3] = f1.y;
+            f[4] = f2.x; f[5] = f2.y; f[6] = f3.x; f[7] = f3.y;
+            ss = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, ss));
+            ss = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, ss));
+            ss = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, ss));
+            ss = fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, ss));
+        }
+        if constexpr (HeadVecs >= 32) { ss += __shfl_xor_sync(0xffffffffU, ss, 16, HeadVecs); }
+        if constexpr (HeadVecs >= 16) { ss += __shfl_xor_sync(0xffffffffU, ss, 8, HeadVecs); }
+        if constexpr (HeadVecs >= 8) { ss += __shfl_xor_sync(0xffffffffU, ss, 4, HeadVecs); }
+        ss += __shfl_xor_sync(0xffffffffU, ss, 2, HeadVecs);
+        ss += __shfl_xor_sync(0xffffffffU, ss, 1, HeadVecs);
+        if (valid) {
+            const float inv = rsqrtf(ss * kInvHeadDim + eps);
+            float w[8];
+            if (fp32_weight) { load_weight_vec8<true>(weight, v & (HeadVecs - 1), w); }
+            else { load_weight_vec8<false>(weight, v & (HeadVecs - 1), w); }
+            float g[8]{};
+            if constexpr (GateMode != 0) {
+                const uint4 gv  = gate[row_vec_base + v];
+                const float2 g0 = common::bf16x2_bits_to_float2(gv.x);
+                const float2 g1 = common::bf16x2_bits_to_float2(gv.y);
+                const float2 g2 = common::bf16x2_bits_to_float2(gv.z);
+                const float2 g3 = common::bf16x2_bits_to_float2(gv.w);
+                g[0] = g0.x; g[1] = g0.y; g[2] = g1.x; g[3] = g1.y;
+                g[4] = g2.x; g[5] = g2.y; g[6] = g3.x; g[7] = g3.y;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                vals[j] = unit_offset ? apply_norm_epilogue<true, GateMode>(f[j], inv, w[j], g[j])
+                                      : apply_norm_epilogue<false, GateMode>(f[j], inv, w[j], g[j]);
+            }
+        }
+    };
+
+    if constexpr (PktMode == 0) {
+        float amax = 0.0F;
+        for (int iter = 0; iter < total_iter; ++iter) {
+            const int v      = iter * 256 + tid;
+            const bool valid = v < vecs_per_row;
+            float vals[8]{};
+            compute_head_vec8(v, valid, vals);
+            if (valid) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { amax = fmaxf(amax, fabsf(vals[j])); }
+                if (bf16_out != nullptr) {
+                    bf16_out[row_vec_base + v] = make_uint4(
+                        common::pack_bf16x2(vals[0], vals[1]), common::pack_bf16x2(vals[2], vals[3]),
+                        common::pack_bf16x2(vals[4], vals[5]), common::pack_bf16x2(vals[6], vals[7]));
+                }
+            }
+        }
+        amax = common::warp_max(amax);
+        if (lane == 0) { warp_sums[warp] = amax; }
+        __syncthreads();
+        if (warp == 0) {
+            amax = lane < 8 ? warp_sums[lane] : 0.0F;
+            amax = common::warp_max(amax);
+            if (lane == 0) {
+                token_scale_shared = amax > 0.0F ? fmaxf(amax / 448.0F, 1.0e-30F) : 0.0F;
+            }
+        }
+        __syncthreads();
+        const float sc     = token_scale_shared;
+        const float inv_sc = sc > 0.0F ? 1.0F / sc : 0.0F;
+        auto* c_vec        = reinterpret_cast<uint2*>(codes + static_cast<std::int64_t>(token) * k);
+        for (int iter = 0; iter < total_iter; ++iter) {
+            const int v      = iter * 256 + tid;
+            const bool valid = v < vecs_per_row;
+            float vals[8]{};
+            compute_head_vec8(v, valid, vals);
+            if (valid) {
+                const std::uint32_t q0 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[0] * inv_sc, vals[1] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                const std::uint32_t q1 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[2] * inv_sc, vals[3] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                const std::uint32_t q2 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[4] * inv_sc, vals[5] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                const std::uint32_t q3 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[6] * inv_sc, vals[7] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                c_vec[v] = make_uint2(q0 | (q1 << 16), q2 | (q3 << 16));
+            }
+        }
+        if (tid == 0) { static_cast<float*>(scales)[token] = sc; }
+    } else if constexpr (PktMode == 1) {
+        const int part = tid & 3;
+        auto* c_vec    = reinterpret_cast<uint2*>(codes + static_cast<std::int64_t>(token) * k);
+        auto* s_out =
+            static_cast<std::uint8_t*>(scales) + static_cast<std::int64_t>(token) * (k / 32);
+        for (int iter = 0; iter < total_iter; ++iter) {
+            const int v      = iter * 256 + tid;
+            const bool valid = v < vecs_per_row;
+            float vals[8]{};
+            compute_head_vec8(v, valid, vals);
+            float amax = 0.0F;
+            if (valid) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { amax = fmaxf(amax, fabsf(vals[j])); }
+                if (bf16_out != nullptr) {
+                    bf16_out[row_vec_base + v] = make_uint4(
+                        common::pack_bf16x2(vals[0], vals[1]), common::pack_bf16x2(vals[2], vals[3]),
+                        common::pack_bf16x2(vals[4], vals[5]), common::pack_bf16x2(vals[6], vals[7]));
+                }
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 2, 4));
+            if (valid) {
+                const auto sc = common::fp8_ue8m0_scale(amax);
+                unsigned q[4];
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    q[p] = common::fp8_quant_code2(vals[2 * p], vals[2 * p + 1], sc.inverse_scale);
+                }
+                c_vec[v] = make_uint2(q[0] | (q[1] << 16), q[2] | (q[3] << 16));
+                if (part == 0) { s_out[v >> 2] = sc.scale; }
+            }
+        }
+    } else if constexpr (PktMode == 2) {
+        const int sublane = tid & 15;
+        auto* c_vec       = reinterpret_cast<uint2*>(codes + static_cast<std::int64_t>(token) * k);
+        auto* s_out       = static_cast<float*>(scales);
+        for (int iter = 0; iter < total_iter; ++iter) {
+            const int v      = iter * 256 + tid;
+            const bool valid = v < vecs_per_row;
+            float vals[8]{};
+            compute_head_vec8(v, valid, vals);
+            float amax = 0.0F;
+            if (valid) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { amax = fmaxf(amax, fabsf(vals[j])); }
+                if (bf16_out != nullptr) {
+                    bf16_out[row_vec_base + v] = make_uint4(
+                        common::pack_bf16x2(vals[0], vals[1]), common::pack_bf16x2(vals[2], vals[3]),
+                        common::pack_bf16x2(vals[4], vals[5]), common::pack_bf16x2(vals[6], vals[7]));
+                }
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 8, 16));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 4, 16));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 2, 16));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1, 16));
+            if (valid) {
+                const float sc     = amax > 0.0F ? fmaxf(amax / 448.0F, 1.0e-30F) : 0.0F;
+                const float inv_sc = sc > 0.0F ? 1.0F / sc : 0.0F;
+                const std::uint32_t q0 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[0] * inv_sc, vals[1] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                const std::uint32_t q1 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[2] * inv_sc, vals[3] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                const std::uint32_t q2 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[4] * inv_sc, vals[5] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                const std::uint32_t q3 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(vals[6] * inv_sc, vals[7] * inv_sc), __NV_SATFINITE, __NV_E4M3);
+                c_vec[v] = make_uint2(q0 | (q1 << 16), q2 | (q3 << 16));
+                if (sublane == 0) {
+                    const int kb = v >> 4;
+                    s_out[static_cast<std::int64_t>(kb) * tokens + token] = sc;
+                }
+            }
+        }
+    } else {
+        const int half           = tid & 1;
+        const int groups_per_row = k >> 4;
+        auto* c_u32 = reinterpret_cast<std::uint32_t*>(
+            codes + static_cast<std::int64_t>(token) * (k >> 1));
+        auto* s_out = static_cast<std::uint8_t*>(scales);
+        for (int iter = 0; iter < total_iter; ++iter) {
+            const int v      = iter * 256 + tid;
+            const bool valid = v < vecs_per_row;
+            float vals[8]{};
+            compute_head_vec8(v, valid, vals);
+            float amax = 0.0F;
+            if (valid) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { amax = fmaxf(amax, fabsf(vals[j])); }
+                if (bf16_out != nullptr) {
+                    bf16_out[row_vec_base + v] = make_uint4(
+                        common::pack_bf16x2(vals[0], vals[1]), common::pack_bf16x2(vals[2], vals[3]),
+                        common::pack_bf16x2(vals[4], vals[5]), common::pack_bf16x2(vals[6], vals[7]));
+                }
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1, 2));
+            if (valid) {
+                const std::uint8_t sc = common::nvfp4_activation_scale(amax, nvfp4_input_scale);
+                std::uint32_t packed  = 0;
+                if (sc != 0) {
+                    const float dec = common::decode_e4m3(sc);
+                    const std::uint8_t b0 = __nv_cvt_float2_to_fp4x2(
+                        common::nvfp4_activation_values(make_float2(vals[0], vals[1]),
+                                                        nvfp4_input_scale, dec),
+                        __NV_E2M1, cudaRoundNearest);
+                    const std::uint8_t b1 = __nv_cvt_float2_to_fp4x2(
+                        common::nvfp4_activation_values(make_float2(vals[2], vals[3]),
+                                                        nvfp4_input_scale, dec),
+                        __NV_E2M1, cudaRoundNearest);
+                    const std::uint8_t b2 = __nv_cvt_float2_to_fp4x2(
+                        common::nvfp4_activation_values(make_float2(vals[4], vals[5]),
+                                                        nvfp4_input_scale, dec),
+                        __NV_E2M1, cudaRoundNearest);
+                    const std::uint8_t b3 = __nv_cvt_float2_to_fp4x2(
+                        common::nvfp4_activation_values(make_float2(vals[6], vals[7]),
+                                                        nvfp4_input_scale, dec),
+                        __NV_E2M1, cudaRoundNearest);
+                    packed = static_cast<std::uint32_t>(b0) | (static_cast<std::uint32_t>(b1) << 8) |
+                             (static_cast<std::uint32_t>(b2) << 16) |
+                             (static_cast<std::uint32_t>(b3) << 24);
+                }
+                c_u32[v] = packed;
+                if (half == 0) {
+                    const int group = v >> 1;
+                    if constexpr (PktMode == 4) {
+                        s_out[cuda_detail::nvfp4_tiled_scale_offset<128>(token, group,
+                                                                         groups_per_row)] = sc;
+                    } else if constexpr (PktMode == 5) {
+                        s_out[cuda_detail::nvfp4_tiled_scale_offset<256>(token, group,
+                                                                         groups_per_row)] = sc;
+                    } else {
+                        s_out[static_cast<std::int64_t>(token) * groups_per_row + group] = sc;
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <int GateMode>
 void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor* gate,
                             const ActivationPacketPlan& plan, ActivationPacket& out_packet,
@@ -594,19 +844,27 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
                             const char* op_name) {
     if (!exec.valid()) { throw std::invalid_argument(std::string(op_name) + ": invalid ExecutionView"); }
     common::validate_rmsnorm(x, weight, nullptr, gate, opts, exec.device_id(), op_name);
-    if (x.ne[2] != 1 || x.ne[3] != 1) {
-        throw std::invalid_argument(std::string(op_name) + ": x must be 2D [K, T]");
+    if (x.ne[3] != 1) {
+        throw std::invalid_argument(std::string(op_name) + ": x must be [K, T] or [D_head, H, T]");
     }
-    const int k      = x.ne[0];
-    const int tokens = x.ne[1];
-    const auto tgt   = cuda_detail::bind_fused_packet_target(
+    const bool is_head_norm = (x.ne[0] != out_packet.k && x.ne[0] * x.ne[1] == out_packet.k) ||
+                              (x.ne[2] > 1 && x.ne[0] * x.ne[1] == out_packet.k);
+    if (!is_head_norm && x.ne[2] != 1) {
+        throw std::invalid_argument(std::string(op_name) + ": x must be 2D [K, T] or 3D [D_head, H, T]");
+    }
+    const int head_dim = is_head_norm ? x.ne[0] : 0;
+    const int k        = is_head_norm ? (x.ne[0] * x.ne[1]) : x.ne[0];
+    const int tokens   = is_head_norm ? x.ne[2] : x.ne[1];
+    const auto tgt     = cuda_detail::bind_fused_packet_target(
         plan, out_packet, k, tokens, opts.write_bf16, exec.device_id(), op_name);
 
     if (tgt.runtime_kind == common::kPktTagBf16Alias || tgt.runtime_kind == common::kPktTagBf16Copy) {
+        Tensor bf16_target =
+            is_head_norm ? out_packet.bf16_view.view({x.ne[0], x.ne[1], tokens}) : out_packet.bf16_view;
         if constexpr (GateMode == 0) {
-            rmsnorm(x, weight, out_packet.bf16_view, exec, opts);
+            rmsnorm(x, weight, bf16_target, exec, opts);
         } else {
-            gated_rmsnorm(x, weight, *gate, out_packet.bf16_view,
+            gated_rmsnorm(x, weight, *gate, bf16_target,
                           GateMode == 1 ? NormGateKind::SiLU : NormGateKind::Sigmoid, exec, opts);
         }
         return;
@@ -625,6 +883,47 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
     const bool fp32_w     = weight.dtype == DType::FP32;
     const bool has_res    = opts.residual != nullptr;
     const bool save_inv   = opts.inv_rms_out != nullptr;
+
+    if (is_head_norm) {
+        if (opts.residual != nullptr || opts.inv_rms_out != nullptr) {
+            throw std::invalid_argument(std::string(op_name) +
+                                        ": per-head 3D mode does not support residual or inv_rms_out");
+        }
+        if (head_dim != 64 && head_dim != 128 && head_dim != 256) {
+            throw std::invalid_argument(std::string(op_name) +
+                                        ": per-head 3D mode requires head_dim in {64, 128, 256}");
+        }
+        const bool fp32_w = weight.dtype == DType::FP32;
+        auto launch_h = [&]<int PM, int HV>() {
+            head_rmsnorm_to_packet_kernel<PM, GateMode, HV>
+                <<<static_cast<unsigned>(tokens), 256, 0, exec.stream()>>>(
+                    static_cast<const uint4*>(x.data), weight.data,
+                    GateMode != 0 ? static_cast<const uint4*>(gate->data) : nullptr, tgt.codes,
+                    tgt.scales, reinterpret_cast<uint4*>(tgt.bf16_out), k, tokens, opts.epsilon,
+                    tgt.nvfp4_input_scale, opts.unit_offset, fp32_w);
+        };
+        auto dh = [&]<int PM>() {
+            if (head_dim == 64) launch_h.template operator()<PM, 8>();
+            else if (head_dim == 128) launch_h.template operator()<PM, 16>();
+            else launch_h.template operator()<PM, 32>();
+        };
+        switch (pkt_mode) {
+        case 0: dh.template operator()<0>(); break;
+        case 1: dh.template operator()<1>(); break;
+        case 2: dh.template operator()<2>(); break;
+        case 3: dh.template operator()<3>(); break;
+        case 4: dh.template operator()<4>(); break;
+        case 5: dh.template operator()<5>(); break;
+        default: break;
+        }
+        if (common::is_nvfp4_packet_kind(tgt.runtime_kind)) {
+            cuda_detail::zero_nvfp4_pad_scales(tgt.runtime_kind,
+                                               static_cast<std::uint8_t*>(tgt.scales), tokens,
+                                               tgt.padded_tokens, k, exec.stream());
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     auto launch = [&]<int PM, bool WB, bool UO, bool FW, bool HR, bool SI>() {
         rmsnorm_to_packet_kernel<PM, WB, UO, FW, HR, GateMode, SI>
@@ -824,7 +1123,7 @@ __global__ void rmsnorm_pack_tail_kernel(const __nv_bfloat16* __restrict__ input
     }
 }
 
-template <bool Fp32EW, bool Fp32HW>
+template <bool Fp32EW, bool Fp32HW, bool UnitOffset>
 __global__ void paired_rmsnorm_concat_kernel(const __nv_bfloat16* __restrict__ emb,
                                              const __nv_bfloat16* __restrict__ hid,
                                              const void* __restrict__ emb_w,
@@ -857,8 +1156,9 @@ __global__ void paired_rmsnorm_concat_kernel(const __nv_bfloat16* __restrict__ e
         __syncthreads();
         const float inv = inv_s;
         for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
-            const float wf = is_emb ? load_weight_scalar<Fp32EW>(emb_w, i)
-                                    : load_weight_scalar<Fp32HW>(hid_w, i);
+            const float raw_w = is_emb ? load_weight_scalar<Fp32EW>(emb_w, i)
+                                       : load_weight_scalar<Fp32HW>(hid_w, i);
+            const float wf    = UnitOffset ? (1.0F + raw_w) : raw_w;
             dst[i]         = __float2bfloat16_rn(__bfloat162float(src[i]) * inv * wf);
         }
         if (idx + gridDim.x < total_halves) { __syncthreads(); }
@@ -1148,7 +1448,7 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, float epsilon,
 void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
                            const Tensor& embedding_weight, const Tensor& hidden_weight,
                            const Tensor& embedding_enabled, float epsilon, Tensor& out,
-                           const ExecutionView& exec) {
+                           const ExecutionView& exec, bool unit_offset) {
     if (!exec.valid()) {
         throw std::invalid_argument("paired_rmsnorm_concat: invalid ExecutionView");
     }
@@ -1187,31 +1487,25 @@ void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
     const unsigned grid = static_cast<unsigned>(std::min<std::int64_t>(static_cast<std::int64_t>(m) * 2, 65535));
     const bool ew_f32   = embedding_weight.dtype == DType::FP32;
     const bool hw_f32   = hidden_weight.dtype == DType::FP32;
-    if (ew_f32 && hw_f32) {
-        paired_rmsnorm_concat_kernel<true, true><<<grid, 256, 0, exec.stream()>>>(
-            static_cast<const __nv_bfloat16*>(embedding.data),
-            static_cast<const __nv_bfloat16*>(hidden.data), embedding_weight.data,
-            hidden_weight.data, static_cast<const std::int32_t*>(embedding_enabled.data),
-            static_cast<__nv_bfloat16*>(out.data), d, m, epsilon);
-    } else if (ew_f32) {
-        paired_rmsnorm_concat_kernel<true, false><<<grid, 256, 0, exec.stream()>>>(
-            static_cast<const __nv_bfloat16*>(embedding.data),
-            static_cast<const __nv_bfloat16*>(hidden.data), embedding_weight.data,
-            hidden_weight.data, static_cast<const std::int32_t*>(embedding_enabled.data),
-            static_cast<__nv_bfloat16*>(out.data), d, m, epsilon);
-    } else if (hw_f32) {
-        paired_rmsnorm_concat_kernel<false, true><<<grid, 256, 0, exec.stream()>>>(
-            static_cast<const __nv_bfloat16*>(embedding.data),
-            static_cast<const __nv_bfloat16*>(hidden.data), embedding_weight.data,
-            hidden_weight.data, static_cast<const std::int32_t*>(embedding_enabled.data),
-            static_cast<__nv_bfloat16*>(out.data), d, m, epsilon);
-    } else {
-        paired_rmsnorm_concat_kernel<false, false><<<grid, 256, 0, exec.stream()>>>(
-            static_cast<const __nv_bfloat16*>(embedding.data),
-            static_cast<const __nv_bfloat16*>(hidden.data), embedding_weight.data,
-            hidden_weight.data, static_cast<const std::int32_t*>(embedding_enabled.data),
-            static_cast<__nv_bfloat16*>(out.data), d, m, epsilon);
-    }
+    auto run = [&]<bool Fp32EW, bool Fp32HW>() {
+        if (unit_offset) {
+            paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, true><<<grid, 256, 0, exec.stream()>>>(
+                static_cast<const __nv_bfloat16*>(embedding.data),
+                static_cast<const __nv_bfloat16*>(hidden.data), embedding_weight.data,
+                hidden_weight.data, static_cast<const std::int32_t*>(embedding_enabled.data),
+                static_cast<__nv_bfloat16*>(out.data), d, m, epsilon);
+        } else {
+            paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, false><<<grid, 256, 0, exec.stream()>>>(
+                static_cast<const __nv_bfloat16*>(embedding.data),
+                static_cast<const __nv_bfloat16*>(hidden.data), embedding_weight.data,
+                hidden_weight.data, static_cast<const std::int32_t*>(embedding_enabled.data),
+                static_cast<__nv_bfloat16*>(out.data), d, m, epsilon);
+        }
+    };
+    if (ew_f32 && hw_f32) { run.template operator()<true, true>(); }
+    else if (ew_f32) { run.template operator()<true, false>(); }
+    else if (hw_f32) { run.template operator()<false, true>(); }
+    else { run.template operator()<false, false>(); }
     CUDA_CHECK(cudaGetLastError());
 }
 

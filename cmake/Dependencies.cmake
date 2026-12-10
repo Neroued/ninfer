@@ -65,3 +65,7 @@ target_link_libraries(ninfer_internal_containers INTERFACE ninfer::unordered_den
 if(NINFER_GPU_BACKEND STREQUAL "CUDA")
   find_package(CUDAToolkit REQUIRED)
 endif()
+
+find_package(JPEG REQUIRED)
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
+  libavformat libavcodec libavutil libswscale)

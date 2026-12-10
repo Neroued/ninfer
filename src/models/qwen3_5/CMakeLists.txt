@@ -1,0 +1,30 @@
+add_library(ninfer_qwen3_5 STATIC
+  config.cpp
+  sharding.cpp
+  context_schema.cpp
+  weights.cpp
+  execution/text.cpp
+  execution/mtp.cpp
+  execution/dflash.cpp
+  program/backend.cpp
+  program/distributed_backend.cpp
+)
+target_include_directories(ninfer_qwen3_5
+  PUBLIC "${PROJECT_SOURCE_DIR}/src"
+)
+target_link_libraries(ninfer_qwen3_5
+  PUBLIC
+    ninfer_models_common
+    ninfer_qwen_vision
+    ninfer_ops_base
+    ninfer_ops_linear
+    ninfer_ops_attention
+    ninfer_ops_linear_attention
+    ninfer_ops_moe
+    ninfer_comm
+    ninfer_engine
+    ninfer_frontends
+    ninfer_distributed
+    ninfer_grammar
+)
+ninfer_apply_warnings(ninfer_qwen3_5)

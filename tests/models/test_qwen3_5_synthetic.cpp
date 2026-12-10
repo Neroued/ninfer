@@ -1,0 +1,569 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest.h>
+
+#include "models/common/coupled_vocab.h"
+#include "models/qwen3_5/config.h"
+#include "models/qwen3_5/context_schema.h"
+#include "models/qwen3_5/execution/dflash.h"
+#include "models/qwen3_5/execution/mtp.h"
+#include "models/qwen3_5/execution/text.h"
+#include "models/qwen3_5/weights.h"
+#include "ninfer/artifact/reader.h"
+#include "ninfer/artifact/schema.h"
+#include "ninfer/comm/moe.h"
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/context_bridge.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/core/transfer.h"
+#include "ninfer/model/topology.h"
+#include "ninfer/ops/indexing.h"
+#include "ninfer/ops/linear_attention/types.h"
+#include "ninfer/ops/sequence.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+using namespace ninfer;
+using namespace ninfer::models;
+using namespace ninfer::models::qwen3_5;
+
+std::uint16_t f32_to_bf16(float f) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    return static_cast<std::uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+void write_u64_le(std::byte* dst, std::uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) {
+        dst[i] = static_cast<std::byte>((v >> (8 * i)) & 0xffu);
+    }
+}
+
+struct SynthBuilder {
+    struct Obj {
+        std::string id;
+        std::vector<std::uint64_t> shape;
+        std::string format;
+        std::uint64_t offset = 0;
+        std::uint64_t bytes  = 0;
+    };
+    std::vector<Obj> objs;
+    std::vector<std::pair<std::string, std::string>> bindings;
+    std::vector<std::byte> payload;
+
+    void add_bf16(const std::string& bind_name, std::vector<std::uint64_t> shape, float val = 0.02F) {
+        std::uint64_t elems = 1;
+        for (auto d : shape) { elems *= d; }
+        const std::uint64_t off = artifact::align_up(payload.size(), 256, "off");
+        const std::uint64_t sz  = elems * 2U;
+        payload.resize(static_cast<std::size_t>(off + sz), std::byte{0});
+        auto* p = reinterpret_cast<std::uint16_t*>(payload.data() + off);
+        for (std::uint64_t i = 0; i < elems; ++i) {
+            const float sign = ((i * 1315423911ULL) & 1ULL) ? -1.0F : 1.0F;
+            const float v    = (val == 0.0F) ? 0.0F : (sign * val * (0.5F + 0.5F * float(i % 7) / 7.0F));
+            p[i]             = f32_to_bf16(v);
+        }
+        const std::string oid = "obj/" + bind_name;
+        objs.push_back(Obj{oid, std::move(shape), "bf16", off, sz});
+        bindings.emplace_back(bind_name, oid);
+    }
+
+    void add_fp32(const std::string& bind_name, std::vector<std::uint64_t> shape, float val = 0.01F) {
+        std::uint64_t elems = 1;
+        for (auto d : shape) { elems *= d; }
+        const std::uint64_t off = artifact::align_up(payload.size(), 256, "off");
+        const std::uint64_t sz  = elems * 4U;
+        payload.resize(static_cast<std::size_t>(off + sz), std::byte{0});
+        auto* p = reinterpret_cast<float*>(payload.data() + off);
+        for (std::uint64_t i = 0; i < elems; ++i) { p[i] = val; }
+        const std::string oid = "obj/" + bind_name;
+        objs.push_back(Obj{oid, std::move(shape), "fp32", off, sz});
+        bindings.emplace_back(bind_name, oid);
+    }
+
+    void add_i32_seq(const std::string& bind_name, std::uint64_t n) {
+        const std::uint64_t off = artifact::align_up(payload.size(), 256, "off");
+        const std::uint64_t sz  = n * 4U;
+        payload.resize(static_cast<std::size_t>(off + sz), std::byte{0});
+        auto* p = reinterpret_cast<std::int32_t*>(payload.data() + off);
+        for (std::uint64_t i = 0; i < n; ++i) { p[i] = static_cast<std::int32_t>(i); }
+        const std::string oid = "obj/" + bind_name;
+        objs.push_back(Obj{oid, {n}, "int32", off, sz});
+        bindings.emplace_back(bind_name, oid);
+    }
+
+    void add_full_attn(const std::string& pref, std::uint64_t H, std::uint64_t HqD,
+                       std::uint64_t HkD, std::uint64_t D) {
+        add_bf16(pref + "attention/query", {HqD, H});
+        add_bf16(pref + "attention/key", {HkD, H});
+        add_bf16(pref + "attention/gate", {HqD, H});
+        add_bf16(pref + "attention/value", {HkD, H});
+        add_bf16(pref + "attention/query_norm", {D}, 0.0F);
+        add_bf16(pref + "attention/key_norm", {D}, 0.0F);
+        add_bf16(pref + "attention/output", {H, HqD});
+    }
+
+    void add_dense_mlp(const std::string& pref, std::uint64_t H, std::uint64_t I) {
+        add_bf16(pref + "mlp/gate", {I, H});
+        add_bf16(pref + "mlp/up", {I, H});
+        add_bf16(pref + "mlp/down", {H, I});
+    }
+
+    void add_moe_ffn(const std::string& pref, std::uint64_t H, std::uint64_t E, std::uint64_t Ir,
+                     std::uint64_t Is) {
+        add_bf16(pref + "moe/router", {E, H});
+        add_bf16(pref + "moe/shared_score", {1, H});
+        add_bf16(pref + "moe/shared/gate", {Is, H});
+        add_bf16(pref + "moe/shared/up", {Is, H});
+        add_bf16(pref + "moe/shared/down", {H, Is});
+        for (std::uint64_t e = 0; e < E; ++e) {
+            const std::string ep = pref + "moe/experts/" + std::to_string(e) + "/";
+            add_bf16(ep + "gate", {Ir, H});
+            add_bf16(ep + "up", {Ir, H});
+            add_bf16(ep + "down", {H, Ir});
+        }
+    }
+
+    void write_to(const std::filesystem::path& path, const std::string& components_json) {
+        const std::uint64_t payload_total = artifact::align_up(payload.size(), 4096, "total");
+        payload.resize(static_cast<std::size_t>(payload_total), std::byte{0});
+
+        std::string json = "{";
+        json += R"("files":[{"path":null,"payload_bytes":)" + std::to_string(payload_total) + "}],";
+        json += R"("objects":[)";
+        for (std::size_t i = 0; i < objs.size(); ++i) {
+            if (i > 0) { json += ","; }
+            const auto& o = objs[i];
+            json += R"({"id":")" + o.id + R"(","kind":"tensor","shape":[)";
+            for (std::size_t j = 0; j < o.shape.size(); ++j) {
+                if (j > 0) { json += ","; }
+                json += std::to_string(o.shape[j]);
+            }
+            json += R"(],"format":")" + o.format + R"(","layout":"contiguous_le_v1","offset":)" +
+                    std::to_string(o.offset) + R"(,"bytes":)" + std::to_string(o.bytes) + "}";
+        }
+        json += "],";
+        json += R"("components":{)" + components_json + "},";
+        json += R"("bindings":{)";
+        for (std::size_t i = 0; i < bindings.size(); ++i) {
+            if (i > 0) { json += ","; }
+            json += R"(")" + bindings[i].first + R"(":{"object":")" + bindings[i].second + R"("})";
+        }
+        json += R"(},"uses":[],"metadata":{"name":"synthetic-qwen3_5"}})";
+
+        std::array<std::byte, 32> header{};
+        std::copy(artifact::kEntryMagic.begin(), artifact::kEntryMagic.end(), header.begin());
+        write_u64_le(header.data() + 8, json.size());
+        const auto payload_start = artifact::align_up(32 + json.size(), artifact::kPayloadAlignment, "ps");
+        std::vector<std::byte> file_buf(static_cast<std::size_t>(payload_start + payload_total), std::byte{0});
+        std::memcpy(file_buf.data(), header.data(), 32);
+        std::memcpy(file_buf.data() + 32, json.data(), json.size());
+        std::memcpy(file_buf.data() + payload_start, payload.data(), payload.size());
+
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(file_buf.data()),
+                  static_cast<std::streamsize>(file_buf.size()));
+    }
+};
+
+std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2) {
+    const std::filesystem::path p =
+        std::filesystem::temp_directory_path() /
+        ("synth_qwen35_" + std::string(is_moe ? "moe_" : "dense_") +
+         std::string(dflash_v2 ? "df2_" : "df1_") + std::to_string(::getpid()) + ".ninfer");
+
+    constexpr std::uint64_t H   = 512;
+    constexpr std::uint64_t V   = 512;
+    constexpr std::uint64_t Hq  = 4;
+    constexpr std::uint64_t Hk  = 2;
+    constexpr std::uint64_t D   = 256;
+    constexpr std::uint64_t HqD = Hq * D;
+    constexpr std::uint64_t HkD = Hk * D;
+    constexpr std::uint64_t Gqk = 4;
+    constexpr std::uint64_t Gdk = 128;
+    constexpr std::uint64_t Gv  = 8;
+    constexpr std::uint64_t Gdv = 128;
+    constexpr std::uint64_t Kq  = Gqk * Gdk;
+    constexpr std::uint64_t Kv  = Gv * Gdv;
+    constexpr std::uint64_t Cc  = 2 * Kq + Kv;
+    constexpr std::uint64_t I   = 1024;
+    constexpr std::uint64_t E   = 8;
+    constexpr std::uint64_t Ir  = 256;
+    constexpr std::uint64_t Is  = 256;
+
+    SynthBuilder b;
+    b.add_bf16("text/token_embedding", {V, H});
+    b.add_bf16("text/final_norm", {H}, 0.0F);
+    b.add_bf16("text/output_head", {V, H});
+    b.add_bf16("proposal/head", {256, H});
+    b.add_i32_seq("proposal/token_ids", 256);
+
+    // Layer 0: GDN, Layer 1: FullAttention
+    for (std::uint32_t l = 0; l < 2; ++l) {
+        const std::string lp = "text/layers/" + std::to_string(l) + "/";
+        b.add_bf16(lp + "input_norm", {H}, 0.0F);
+        b.add_bf16(lp + "post_attention_norm", {H}, 0.0F);
+        if (l == 0) {
+            b.add_bf16(lp + "gdn/query", {Kq, H});
+            b.add_bf16(lp + "gdn/key", {Kq, H});
+            b.add_bf16(lp + "gdn/value", {Kv, H});
+            b.add_bf16(lp + "gdn/z", {Kv, H});
+            b.add_bf16(lp + "gdn/a_projection", {Gv, H});
+            b.add_bf16(lp + "gdn/b_projection", {Gv, H});
+            b.add_fp32(lp + "gdn/a_log", {Gv}, -1.0F);
+            b.add_fp32(lp + "gdn/dt_bias", {Gv}, 0.0F);
+            b.add_bf16(lp + "gdn/convolution", {4, Cc});
+            b.add_bf16(lp + "gdn/norm", {Gdv}, 1.0F);
+            b.add_bf16(lp + "gdn/output", {H, Kv});
+        } else {
+            b.add_full_attn(lp, H, HqD, HkD, D);
+        }
+        if (is_moe) {
+            b.add_moe_ffn(lp, H, E, Ir, Is);
+        } else {
+            b.add_dense_mlp(lp, H, I);
+        }
+    }
+
+    // MTP 1-layer
+    b.add_bf16("mtp/embedding_norm", {H}, 0.0F);
+    b.add_bf16("mtp/hidden_norm", {H}, 0.0F);
+    b.add_bf16("mtp/input_projection", {H, 2 * H});
+    b.add_bf16("mtp/final_norm", {H}, 0.0F);
+    b.add_bf16("mtp/layers/0/input_norm", {H}, 0.0F);
+    b.add_bf16("mtp/layers/0/post_attention_norm", {H}, 0.0F);
+    b.add_full_attn("mtp/layers/0/", H, HqD, HkD, D);
+    if (is_moe) {
+        b.add_moe_ffn("mtp/layers/0/", H, E, Ir, Is);
+    } else {
+        b.add_dense_mlp("mtp/layers/0/", H, I);
+    }
+
+    // DFlash1 (2 layers: 1 SWA + 1 Full) or DFlash2 (1 layer SWA + dynamic_grouped_conv + candidate_selector)
+    const std::string dfp = dflash_v2 ? "dflash2" : "dflash";
+    const std::uint32_t df_layers = dflash_v2 ? 1U : 2U;
+    b.add_bf16(dfp + "/feature_projection", {H, 2 * H});
+    b.add_bf16(dfp + "/context_norm", {H}, 1.0F);
+    b.add_bf16(dfp + "/final_norm", {H}, 1.0F);
+    for (std::uint32_t l = 0; l < df_layers; ++l) {
+        const std::string lp = dfp + "/layers/" + std::to_string(l) + "/";
+        b.add_bf16(lp + "input_norm", {H}, 1.0F);
+        b.add_bf16(lp + "post_attention_norm", {H}, 1.0F);
+        b.add_bf16(lp + "attention/query", {HqD, H});
+        b.add_bf16(lp + "attention/key", {HkD, H});
+        b.add_bf16(lp + "attention/value", {HkD, H});
+        b.add_bf16(lp + "attention/query_norm", {D}, 1.0F);
+        b.add_bf16(lp + "attention/key_norm", {D}, 1.0F);
+        b.add_bf16(lp + "attention/output", {H, HqD});
+        b.add_dense_mlp(lp, H, I);
+        if (dflash_v2) {
+            const std::uint64_t G = H / 16;
+            b.add_bf16(lp + "attention_conv/base_kernel", {2, 2, H});
+            b.add_bf16(lp + "attention_conv/kernel_projection", {4 * G, H});
+            b.add_bf16(lp + "mlp_conv/base_kernel", {2, 2, H});
+            b.add_bf16(lp + "mlp_conv/kernel_projection", {4 * G, H});
+        }
+    }
+    if (dflash_v2) {
+        b.add_bf16(dfp + "/candidate_selector/hidden_projection", {256, H});
+        b.add_bf16(dfp + "/candidate_selector/predecessor_codebook", {V, 256});
+        b.add_bf16(dfp + "/candidate_selector/successor_codebook", {V, 256});
+    }
+
+    std::string text_cfg =
+        std::string(R"("model_type":")") + (is_moe ? "qwen3_5_moe_text" : "qwen3_5_text") +
+        R"(","hidden_size":512,"vocab_size":512,"num_hidden_layers":2,"max_position_embeddings":4096,"tie_word_embeddings":false,"rms_norm_eps":1e-6,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,"rope_parameters":{"rope_theta":10000000.0,"partial_rotary_factor":0.25,"mrope_section":[11,11,10]},"linear_num_key_heads":4,"linear_key_head_dim":128,"linear_num_value_heads":8,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"layer_types":["linear_attention","full_attention"],)" +
+        (is_moe ? R"("num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":256,"shared_expert_intermediate_size":256)"
+                : R"("intermediate_size":1024)");
+
+    std::string df_cfg =
+        dflash_v2
+            ? R"("dflash2":{"config":{"num_hidden_layers":1,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,"sliding_window":64,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention"],"dflash_config":{"target_layer_ids":[0,1],"mask_token_id":500,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}}})"
+            : R"("dflash":{"config":{"num_hidden_layers":2,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":256,"sliding_window":64,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0},"layer_types":["sliding_attention","full_attention"],"dflash_config":{"target_layer_ids":[0,1],"mask_token_id":500}}})";
+
+    std::string comps = R"("text":{"config":{)" + text_cfg + R"(}},"mtp":{"config":{}},)" + df_cfg;
+    b.write_to(p, comps);
+    return p;
+}
+
+void run_fullstack_exercise(bool is_moe, bool dflash_v2, KvQuantMode kv_mode) {
+    const auto path = build_synthetic_qwen35(is_moe, dflash_v2);
+    struct Guard {
+        std::filesystem::path p;
+        ~Guard() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } g{path};
+
+    DeviceContext dev(0);
+    auto exec = dev.compute_view();
+
+    artifact::Reader reader(path.string());
+    REQUIRE(is_qwen3_5_artifact(reader));
+    const auto cfg = parse_config(reader);
+
+    model::ParallelConfig pcfg{};
+    const auto topo = model::build_topology(pcfg);
+    const auto& rid = topo.rank(0);
+
+    Qwen35LoadOptions lopts{};
+    lopts.load_vision   = false;
+    lopts.load_mtp      = true;
+    lopts.load_dflash   = true;
+    lopts.load_proposal = true;
+    auto weights        = load_weights(reader, cfg, topo, 0, 0, exec, lopts);
+    dev.synchronize(StreamDomain::Compute);
+
+    ContextBuildOptions copts{};
+    copts.kv_quant      = kv_mode;
+    copts.block_tokens  = 64;
+    copts.enable_mtp    = true;
+    copts.enable_dflash = true;
+    const auto ctx_layout = build_context_layout(cfg, topo, 0, copts);
+
+    ParallelCommBindings comm{};
+    std::unique_ptr<comm::MoeBackend> moe_be;
+    if (is_moe) {
+        const auto mspec = make_qwen35_moe_topology_spec(cfg, weights.layers[0].moe, rid, comm, 64);
+        auto plug        = comm::MoeBackendRegistry::instance().select(mspec);
+        REQUIRE(plug != nullptr);
+        moe_be = plug->create(mspec);
+        moe_be->prepare(mspec);
+        comm.moe_backend = moe_be.get();
+    }
+
+    Qwen35TextExecutor text_exec(cfg, ctx_layout, weights, topo, 0, comm, 64, 4);
+    Qwen35MtpExecutor mtp_exec(cfg, ctx_layout, weights, topo, 0, comm, 64, 4);
+    Qwen35DFlashExecutor dflash_exec(cfg, ctx_layout, weights, topo, 0, comm, 64, 4);
+
+    common::CoupledVocabConfig vcfg{};
+    vcfg.vocab_size     = static_cast<std::int32_t>(cfg.text.vocab_size);
+    vcfg.shard_begin    = 0;
+    vcfg.shard_rows     = static_cast<std::int32_t>(cfg.text.vocab_size);
+    vcfg.hidden_size    = static_cast<std::int32_t>(cfg.text.hidden_size);
+    vcfg.max_batch      = 4;
+    vcfg.max_width      = 8;
+    vcfg.lm_head_qtype  = weights.output_head.weight.qtype;
+    vcfg.lm_head_layout = weights.output_head.weight.layout;
+    vcfg.policy         = weights.output_head.policy;
+    common::CoupledVocabExecutor vocab_exec(vcfg);
+
+    const std::size_t ws_bytes =
+        std::max({text_exec.workspace_bytes(64, 4), mtp_exec.workspace_bytes(64, 4),
+                  dflash_exec.workspace_bytes(64, 4), common::CoupledVocabExecutor::workspace_bytes(vcfg)}) +
+        (std::size_t{4} << 20);
+    DeviceBuffer ws_dev(0, ws_bytes);
+    WorkspaceArena ws(ws_dev.span());
+
+    FixedAuxPoolSpec aux_spec{};
+    aux_spec.schema            = ctx_layout.compiled;
+    aux_spec.max_active_seqs   = 4;
+    aux_spec.max_logical_pages = 4;
+    const auto aux_plan        = plan_fixed_aux_pool(aux_spec);
+    DeviceBuffer aux_dev(0, aux_plan.device_bytes);
+    FixedAuxPool aux_pool(aux_plan, aux_dev.span());
+    DeviceBuffer arena_dev(0, std::size_t{16} << 20);
+    zero_device_bytes_kernel_async(arena_dev.span(), exec);
+
+    // Populate page table: seq 0 -> page 0 on all tracks
+    for (std::uint32_t tr = 0; tr < ctx_layout.compiled.paged_tracks.size(); ++tr) {
+        std::int32_t zero_off = static_cast<std::int32_t>(tr * (std::size_t{2} << 20) / 256);
+        auto pt = aux_pool.device_page_table_span(tr);
+        copy_bytes(pt.subspan(0, 4),
+                   ConstMemorySpan(reinterpret_cast<const std::byte*>(&zero_off), 4, MemoryKind::Cpu),
+                   exec);
+    }
+
+    const std::int32_t H = static_cast<std::int32_t>(cfg.text.hidden_size);
+    const std::int32_t N = 12;
+    std::vector<std::int32_t> h_ids(N), h_pos(N);
+    for (std::int32_t i = 0; i < N; ++i) { h_ids[i] = 10 + i; h_pos[i] = i; }
+    std::array<std::int32_t, 2> h_cu{0, N};
+    std::int32_t h_row = 0;
+    std::int64_t h_src = static_cast<std::int64_t>(context::kInvalidByteOffset);
+    std::int64_t h_dst = static_cast<std::int64_t>(std::size_t{8} << 20);
+
+    DeviceBuffer d_ids(0, N * 4), d_pos(0, N * 4), d_cu(0, 8), d_row(0, 4), d_sst(0, 8), d_dst(0, 8);
+    copy_bytes(d_ids.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(h_ids.data()), N * 4, MemoryKind::Cpu), exec);
+    copy_bytes(d_pos.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(h_pos.data()), N * 4, MemoryKind::Cpu), exec);
+    copy_bytes(d_cu.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(h_cu.data()), 8, MemoryKind::Cpu), exec);
+    copy_bytes(d_row.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_row), 4, MemoryKind::Cpu), exec);
+    copy_bytes(d_sst.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_src), 8, MemoryKind::Cpu), exec);
+    copy_bytes(d_dst.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_dst), 8, MemoryKind::Cpu), exec);
+
+    ops::StateImageBatchView sv{arena_dev.span(), Tensor(d_sst.span(), DType::I64, {1}),
+                                Tensor(d_dst.span(), DType::I64, {1}),
+                                ctx_layout.compiled.device_state_bytes, 1};
+    auto main_kv = ctx_layout.bind_paged_track(ctx_layout.main_kv_track_id, arena_dev.span(), aux_pool);
+    auto mtp_kv  = ctx_layout.bind_paged_track(ctx_layout.mtp_kv_track_id, arena_dev.span(), aux_pool);
+    ops::PagedKvTrackView df_full{};
+    const ops::PagedKvTrackView* df_full_ptr = nullptr;
+    if (ctx_layout.dflash_full_kv_track_id != UINT32_MAX) {
+        df_full     = ctx_layout.bind_paged_track(ctx_layout.dflash_full_kv_track_id, arena_dev.span(), aux_pool);
+        df_full_ptr = &df_full;
+    }
+
+    // 1. Ragged Prefill + DFlash capture + Sample
+    {
+        auto sc = ws.scope();
+        RaggedTextStepInput rin{};
+        rin.token_ids          = Tensor(d_ids.span(), DType::I32, {N});
+        rin.positions          = Tensor(d_pos.span(), DType::I32, {N});
+        rin.batch.cu_seqlens   = Tensor(d_cu.span(), DType::I32, {2});
+        rin.batch.table_rows   = Tensor(d_row.span(), DType::I32, {1});
+        rin.batch.positions    = Tensor(d_pos.span(), DType::I32, {N});
+        rin.batch.num_seqs     = 1;
+        rin.batch.total_tokens = N;
+        rin.batch.max_seqlen   = N;
+        rin.main_kv            = main_kv;
+        rin.state              = sv;
+        rin.dflash_captures    = ws.alloc_tensor(DType::BF16, {2 * H, N});
+        Tensor norm_h          = ws.alloc_tensor(DType::BF16, {H, N});
+        Tensor raw_h           = ws.alloc_tensor(DType::BF16, {H, N});
+        text_exec.forward_ragged(rin, norm_h, &raw_h, ws, exec);
+        dflash_exec.materialize_ragged(rin.dflash_captures, rin.batch, sv, df_full_ptr, ws, exec);
+
+        Tensor last_h(norm_h.memory_span().subspan(static_cast<std::size_t>(N - 1) * H * 2U, H * 2U),
+                      DType::BF16, {H, 1});
+        Tensor out_tok = ws.alloc_tensor(DType::I32, {1});
+        Tensor live1   = ws.alloc_tensor(DType::I32, {1});
+        std::int32_t one = 1;
+        copy_bytes(live1.memory_span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&one), 4, MemoryKind::Cpu), exec);
+        vocab_exec.sample_step(last_h, weights.output_head.weight, nullptr, Tensor{}, live1,
+                               Tensor{}, Tensor{}, true, ops::kSamplePurposePrefill, out_tok,
+                               Tensor{}, ws, exec);
+        std::int32_t tok0 = -1;
+        copy_bytes(MemorySpan(reinterpret_cast<std::byte*>(&tok0), 4, MemoryKind::Cpu),
+                   out_tok.const_memory_span(), exec);
+        dev.synchronize(StreamDomain::Compute);
+        CHECK(tok0 >= 0);
+        CHECK(tok0 < 512);
+    }
+
+    // 2. SpecVerify (W=4) with MTP propose + ReplaySSM record/fold + DFlash propose!
+    {
+        auto sc = ws.scope();
+        copy_bytes(d_sst.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_dst), 8, MemoryKind::Cpu), exec);
+        const std::int32_t W = 4, K = 3;
+        std::int32_t h_anc = 42, h_p = N, h_ext = K, h_vc = W, h_lv = 1;
+        Tensor d_anc = ws.alloc_tensor(DType::I32, {1});
+        Tensor d_fp  = ws.alloc_tensor(DType::I32, {1});
+        Tensor d_ext = ws.alloc_tensor(DType::I32, {1});
+        Tensor d_vc  = ws.alloc_tensor(DType::I32, {1});
+        Tensor d_lv  = ws.alloc_tensor(DType::I32, {1});
+        copy_bytes(d_anc.memory_span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_anc), 4, MemoryKind::Cpu), exec);
+        copy_bytes(d_fp.memory_span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_p), 4, MemoryKind::Cpu), exec);
+        copy_bytes(d_ext.memory_span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_ext), 4, MemoryKind::Cpu), exec);
+        copy_bytes(d_vc.memory_span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_vc), 4, MemoryKind::Cpu), exec);
+        copy_bytes(d_lv.memory_span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_lv), 4, MemoryKind::Cpu), exec);
+
+        // MTP propose 1 draft token via indexed proposal head
+        Tensor cond_h = ws.alloc_tensor(DType::BF16, {H, 1});
+        ops::gather_state_field(sv, ctx_layout.state_field(ctx_layout.continuation_field_idx), 0, d_lv, cond_h, exec);
+        Tensor mtp_norm = ws.alloc_tensor(DType::BF16, {H, 1});
+        MtpStepInput min{};
+        min.token_ids         = d_anc.view({1, 1});
+        min.conditioning      = cond_h;
+        min.embedding_enabled = d_lv;
+        min.positions         = d_fp.view({1, 1});
+        min.valid_columns     = d_lv;
+        min.table_rows        = Tensor(d_row.span(), DType::I32, {1});
+        min.mtp_kv            = mtp_kv;
+        mtp_exec.forward_batched(min, mtp_norm, nullptr, ws, exec);
+        Tensor mtp_tok = ws.alloc_tensor(DType::I32, {1});
+        mtp_exec.propose_top1(mtp_norm, vocab_exec, d_fp, d_lv, true, mtp_tok, ws, exec);
+
+        // DFlash1/DFlash2 propose K=3 block
+        Tensor drafts_kb = ws.alloc_tensor(DType::I32, {K, 1});
+        DFlashProposeInput din{};
+        din.anchors              = d_anc;
+        din.frontiers            = d_fp;
+        din.valid_columns        = d_vc;
+        din.table_rows           = Tensor(d_row.span(), DType::I32, {1});
+        din.live_rows            = d_lv;
+        din.state                = sv;
+        if (df_full_ptr != nullptr) { din.full_kv = df_full; }
+        ops::SamplingConfig h_sc{};
+        h_sc.temperature = 0.0F;
+        DeviceBuffer d_sc(0, sizeof(ops::SamplingConfig));
+        copy_bytes(d_sc.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_sc), sizeof(h_sc), MemoryKind::Cpu), exec);
+        const auto* d_sc_ptr = reinterpret_cast<const ops::SamplingConfig*>(d_sc.data());
+        din.block_width          = W;
+        din.use_indexed_proposal = true;
+        din.sampling_configs     = d_sc_ptr;
+        DFlashProposeOutputs dout{};
+        dout.drafts = drafts_kb;
+        Tensor cids{}, pq{}, conf{};
+        if (dflash_v2) {
+            cids               = ws.alloc_tensor(DType::I32, {16, K, 1});
+            pq                 = ws.alloc_tensor(DType::FP32, {16, K, 1});
+            conf               = ws.alloc_tensor(DType::FP32, {K, 1});
+            dout.candidate_ids = cids;
+            dout.proposal_q    = pq;
+            dout.confidence    = conf;
+        }
+        dflash_exec.propose_block(din, vocab_exec, dout, ws, exec);
+
+        // Target SpecVerify with ReplaySSM record + Verify/Accept + ReplaySSM Fold!
+        ops::LinearReplayRecordSpec rspec{};
+        rspec.layers          = static_cast<std::int32_t>(ctx_layout.local_gdn_layers);
+        rspec.record_capacity = 4;
+        rspec.width           = W;
+        rspec.conv_channels   = static_cast<std::int32_t>(ctx_layout.local_gdn_conv_ch);
+        rspec.geometry        = ops::LinearAttentionGeometry{128, 128, 4, 8};
+        rspec.normalize_qk    = true;
+        const auto rlay       = ops::plan_linear_replay_records(rspec);
+        DeviceBuffer rbuf(0, rlay.total_bytes);
+        auto rview = ops::bind_linear_replay_records(rbuf.span(), rlay);
+
+        Tensor v_ids = ws.alloc_tensor(DType::I32, {W, 1});
+        Tensor v_pos = ws.alloc_tensor(DType::I32, {W, 1});
+        ops::prepare_verify_inputs(d_anc, drafts_kb, d_fp, d_ext, v_ids, v_pos, exec);
+
+        Tensor norm_wb = ws.alloc_tensor(DType::BF16, {H, W});
+        BatchedTextStepInput bin{};
+        bin.token_ids      = v_ids;
+        bin.positions      = v_pos;
+        bin.valid_columns  = d_vc;
+        bin.table_rows     = Tensor(d_row.span(), DType::I32, {1});
+        bin.main_kv        = main_kv;
+        bin.state          = sv;
+        bin.replay_records = &rview;
+        text_exec.forward_batched(bin, norm_wb, ws, exec);
+
+        Tensor lic_tok = ws.alloc_tensor(DType::I32, {W, 1});
+        Tensor lic_cnt = ws.alloc_tensor(DType::I32, {1});
+        vocab_exec.verify_and_accept(norm_wb, weights.output_head.weight, d_sc_ptr, drafts_kb, d_ext,
+                                     d_fp, d_vc, d_lv, lic_tok, lic_cnt, ws, exec,
+                                     dflash_v2 ? &cids : nullptr, dflash_v2 ? &pq : nullptr,
+                                     !dflash_v2);
+        text_exec.fold_speculative_state(rview, sv, lic_cnt, exec);
+        dev.synchronize(StreamDomain::Compute);
+
+        std::int32_t cnt = 0;
+        copy_bytes(MemorySpan(reinterpret_cast<std::byte*>(&cnt), 4, MemoryKind::Cpu),
+                   lic_cnt.const_memory_span(), exec);
+        CHECK(cnt >= 1);
+        CHECK(cnt <= W);
+    }
+}
+
+} // namespace
+
+TEST_CASE("Synthetic Qwen3.5 Dense + FP8 KV + MTP + DFlash2 full-stack") {
+    run_fullstack_exercise(/*is_moe=*/false, /*dflash_v2=*/true, KvQuantMode::Fp8G128);
+}
+
+TEST_CASE("Synthetic Qwen3.5 MoE + INT8 KV + MTP + DFlash1 full-stack") {
+    run_fullstack_exercise(/*is_moe=*/true, /*dflash_v2=*/false, KvQuantMode::Int8G64);
+}

@@ -1,3 +1,4 @@
+#include <cuda_bf16.h>
 #include "ninfer/ops/linear_attention/causal_conv.h"
 #include "ninfer/ops/linear_attention/gdn.h"
 #include "test_helpers.cuh"
@@ -642,6 +643,92 @@ TEST_CASE("GDN negative error checks (D!=128 fail-fast, dtype, geometry)") {
     CHECK_THROWS_AS((void)gdn_workspace_capacity_bytes({128, 128, 3, 8}, 1, 64), std::invalid_argument);
     CHECK_THROWS_AS((void)gdn_workspace_capacity_bytes({128, 128, 4, 8}, 1, 64, DType::FP16),
                     std::invalid_argument);
+}
+
+
+TEST_CASE("GDN norm_control_proj fused pre-residual (out-of-place, in-place, null residual_out)") {
+    DeviceContext dev(0);
+    auto exec = dev.compute_view();
+    constexpr float eps = 1.0e-6F;
+    constexpr int H     = 16;
+    constexpr int K     = 2048;
+
+    for (int M : {1, 4, 16, 48, 128}) {
+        for (bool unit_off : {false, true}) {
+            for (int mode = 0; mode < 3; ++mode) { // 0=out-of-place, 1=in-place, 2=null res_out
+                const std::uint64_t seed = 91000ULL + M * 31ULL + (unit_off ? 7 : 0) + mode;
+                auto hx    = make_host_bf16(static_cast<std::size_t>(K) * M, seed + 1, 0.4F);
+                auto hres  = make_host_bf16(static_cast<std::size_t>(K) * M, seed + 2, 0.4F);
+                auto hnw   = make_host_bf16(K, seed + 3, 0.3F);
+                auto haw   = make_host_bf16(static_cast<std::size_t>(K) * H, seed + 4, 0.2F);
+                auto hbw   = make_host_bf16(static_cast<std::size_t>(K) * H, seed + 5, 0.2F);
+                auto halog = make_host_f32(H, seed + 6, 0.5F);
+                auto hdt   = make_host_f32(H, seed + 7, 0.5F);
+
+                // Compute exact BF16 residual sum reference
+                std::vector<std::uint16_t> hsum(static_cast<std::size_t>(K) * M);
+                for (std::size_t i = 0; i < hsum.size(); ++i) {
+                    const float s = common::bf16_bits_to_float(hx[i]) + common::bf16_bits_to_float(hres[i]);
+                    hsum[i]       = __bfloat16_as_ushort(__float2bfloat16_rn(s));
+                }
+                std::vector<double> ref_norm(static_cast<std::size_t>(K) * M);
+                std::vector<double> ref_g(static_cast<std::size_t>(H) * M);
+                std::vector<double> ref_b(static_cast<std::size_t>(H) * M);
+                for (int t = 0; t < M; ++t) {
+                    double ss = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        const double v = common::bf16_bits_to_float(hsum[static_cast<std::size_t>(t) * K + k]);
+                        ss += v * v;
+                    }
+                    const double inv = 1.0 / std::sqrt(ss / K + eps);
+                    for (int k = 0; k < K; ++k) {
+                        const double v = common::bf16_bits_to_float(hsum[static_cast<std::size_t>(t) * K + k]);
+                        const double w = common::bf16_bits_to_float(hnw[k]);
+                        ref_norm[static_cast<std::size_t>(t) * K + k] =
+                            v * inv * (unit_off ? (1.0 + w) : w);
+                    }
+                    for (int h = 0; h < H; ++h) {
+                        double a = 0.0, b = 0.0;
+                        for (int k = 0; k < K; ++k) {
+                            const double nv = ref_norm[static_cast<std::size_t>(t) * K + k];
+                            a += nv * common::bf16_bits_to_float(haw[static_cast<std::size_t>(h) * K + k]);
+                            b += nv * common::bf16_bits_to_float(hbw[static_cast<std::size_t>(h) * K + k]);
+                        }
+                        const double sp = std::log1p(std::exp(a + halog[h] * 0.0 + hdt[h]));
+                        ref_g[static_cast<std::size_t>(t) * H + h] = -std::exp(static_cast<double>(halog[h])) * sp;
+                        ref_b[static_cast<std::size_t>(t) * H + h] = 1.0 / (1.0 + std::exp(-b));
+                    }
+                }
+
+                auto dx   = upload_bf16(dev, {K, M}, hx);
+                auto dres = upload_bf16(dev, {K, M}, hres);
+                auto dro  = alloc_tensor(dev, DType::BF16, {K, M});
+                auto dnw  = upload_bf16(dev, {K}, hnw);
+                std::vector<std::uint16_t> hab = haw;
+                hab.insert(hab.end(), hbw.begin(), hbw.end());
+                auto dabw = upload_bf16(dev, {K, 2 * H}, hab);
+                auto dal  = upload_f32(dev, {H}, halog);
+                auto ddt  = upload_f32(dev, {H}, hdt);
+                auto dno  = alloc_tensor(dev, DType::BF16, {K, M});
+                auto dg   = alloc_tensor(dev, DType::FP32, {H, M});
+                auto dbe  = alloc_tensor(dev, DType::FP32, {H, M});
+                WorkspaceArena ws{};
+
+                Tensor* res_out_ptr = (mode == 0) ? &dro.tensor : (mode == 1 ? &dres.tensor : nullptr);
+                gdn_norm_control_proj(dx.tensor, dnw.tensor, eps, dabw.tensor, dal.tensor,
+                                      ddt.tensor, dno.tensor, {dg.tensor, dbe.tensor}, ws, exec,
+                                      unit_off, &dres.tensor, res_out_ptr);
+                CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+                CHECK(compare_f32_vs_f64(download_vec<float>(dg.tensor.data, H * M), ref_g).rel_l2 < 8.0e-3);
+                CHECK(compare_f32_vs_f64(download_vec<float>(dbe.tensor.data, H * M), ref_b).rel_l2 < 8.0e-3);
+                CHECK(compare_bf16_vs_f64(download_vec<std::uint16_t>(dno.tensor.data, K * M), ref_norm).rel_l2 < 5.0e-3);
+                if (res_out_ptr != nullptr) {
+                    auto got_res = download_vec<std::uint16_t>(res_out_ptr->data, static_cast<std::size_t>(K) * M);
+                    CHECK(got_res == hsum);
+                }
+            }
+        }
+    }
 }
 
 } // TEST_SUITE

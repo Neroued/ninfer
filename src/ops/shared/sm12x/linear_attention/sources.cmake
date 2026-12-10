@@ -13,4 +13,5 @@ set(NINFER_SM12X_LINEAR_ATTENTION_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/kda/chunked_recurrence.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/kda/replay_record.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/kda/replay_fold.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/linear_attention/dynamic_grouped_conv.cu"
 )

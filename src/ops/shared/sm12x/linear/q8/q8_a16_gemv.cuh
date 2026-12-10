@@ -5,6 +5,7 @@
 #include "ops/shared/cuda/primitives/convert.cuh"
 #include "ops/shared/sm12x/linear/epilogue/compat.cuh"
 #include "ops/shared/sm12x/linear/q8/q8_schedule.cuh"
+#include "ninfer/core/pdl.cuh"
 #include "ops/shared/sm12x/linear/q8/q8_operands.cuh"
 
 namespace ninfer::ops::sm12x::q8 {
@@ -64,6 +65,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         linear_finish_row(linear_output_tile<R>(output, blockIdx.x * R), epilogue, row, 0, values,
                           1);
     }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 }
 
 // Reuse each decoded FP32 weight across a bounded group of input vectors.

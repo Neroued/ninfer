@@ -600,4 +600,46 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         }
         CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
     }
+
+    // Stage 3-1: paired_rmsnorm_concat with unit_offset=true (Qwen3.5/3.6/3.8 MTP stem)
+    for (bool unit_off : {false, true}) {
+        constexpr int d = 256, m = 7;
+        auto ha  = make_host_bf16(d * m, 3401ULL + (unit_off ? 10 : 0));
+        auto hb  = make_host_bf16(d * m, 3402ULL + (unit_off ? 10 : 0));
+        auto hwa = make_host_bf16(d, 3403ULL);
+        auto hwb = make_host_bf16(d, 3404ULL);
+        DeviceBuffer da(dev0, ha.size() * 2), db(dev0, hb.size() * 2),
+            dwa(dev0, hwa.size() * 2), dwb(dev0, hwb.size() * 2);
+        CanaryDeviceBuffer dout(dev0, 2 * d * m * 2);
+        h2d_sync(da.data(), ha.data(), ha.size() * 2);
+        h2d_sync(db.data(), hb.data(), hb.size() * 2);
+        h2d_sync(dwa.data(), hwa.data(), hwa.size() * 2);
+        h2d_sync(dwb.data(), hwb.data(), hwb.size() * 2);
+        std::vector<std::int32_t> hen = {1, 0, 1, 1, 0, 1, 1};
+        DeviceBuffer den(dev0, hen.size() * sizeof(std::int32_t));
+        h2d_sync(den.data(), hen.data(), hen.size() * sizeof(std::int32_t));
+        Tensor ta(da.span(), DType::BF16, {d, m}), tb(db.span(), DType::BF16, {d, m}),
+            twa(dwa.span(), DType::BF16, {d}), twb(dwb.span(), DType::BF16, {d}),
+            ten(den.span(), DType::I32, {m}), tout(dout.span(), DType::BF16, {2 * d, m});
+        paired_rmsnorm_concat(ta, tb, twa, twb, ten, 1e-6F, tout, exec, unit_off);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+        CHECK(dout.verify_guards());
+        std::vector<std::uint16_t> got(2 * d * m);
+        CUDA_CHECK(cudaMemcpy(got.data(), tout.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<double> wa_d(d), wb_d(d), ref_a, ref_b;
+        for (int i = 0; i < d; ++i) {
+            wa_d[i] = bf16_bits_to_float(hwa[i]);
+            wb_d[i] = bf16_bits_to_float(hwb[i]);
+        }
+        reference_rmsnorm_f64(ha, wa_d, d, m, 1e-6F, unit_off, {}, {}, false, NormGateKind::SiLU, ref_a);
+        reference_rmsnorm_f64(hb, wb_d, d, m, 1e-6F, unit_off, {}, {}, false, NormGateKind::SiLU, ref_b);
+        std::vector<double> ref(2 * d * m);
+        for (int col = 0; col < m; ++col) {
+            for (int i = 0; i < d; ++i) {
+                ref[col * (2 * d) + i]     = hen[col] ? ref_a[col * d + i] : 0.0;
+                ref[col * (2 * d) + d + i] = ref_b[col * d + i];
+            }
+        }
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
+    }
 }

@@ -1,3 +1,7 @@
+#include "common/qwen/vision/media_cache.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
@@ -566,4 +570,69 @@ TEST_CASE("Synthetic Qwen3.5 Dense + FP8 KV + MTP + DFlash2 full-stack") {
 
 TEST_CASE("Synthetic Qwen3.5 MoE + INT8 KV + MTP + DFlash1 full-stack") {
     run_fullstack_exercise(/*is_moe=*/true, /*dflash_v2=*/false, KvQuantMode::Int8G64);
+}
+
+TEST_CASE("MediaPreprocessCache enforces bounded LRU eviction and concurrent singleflight") {
+    using namespace ninfer::models::qwen::vision;
+    auto make_item = [](std::size_t elems, std::uint16_t fill) {
+        PreparedVisionItem item{};
+        item.modality           = MediaModality::Image;
+        item.feature_count      = 4;
+        item.patch_count        = 16;
+        item.features_per_patch = 1536;
+        item.patches_bf16.assign(elems, fill);
+        return item;
+    };
+
+    // 1. Concurrent 8-thread singleflight builds the same key strictly once.
+    {
+        MediaPreprocessCache cache(std::size_t{4} << 20);
+        const MediaCacheKey key{ninfer::Hash128{11, 22}, MediaModality::Image, ninfer::Hash128{1, 2}};
+        std::atomic<int> builds{0};
+        std::vector<std::shared_ptr<const PreparedVisionItem>> outs(8);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&, t]() {
+                outs[static_cast<std::size_t>(t)] = cache.get_or_build(key, [&]() {
+                    builds.fetch_add(1, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    return make_item(256, 7);
+                });
+            });
+        }
+        for (auto& th : threads) th.join();
+        CHECK(builds.load() == 1);
+        for (int t = 1; t < 8; ++t) {
+            CHECK(outs[static_cast<std::size_t>(t)].get() == outs[0].get());
+        }
+        const auto st = cache.stats();
+        CHECK(st.misses == 1);
+        CHECK(st.singleflight_waits + st.hits == 7);
+    }
+
+    // 2. Bounded LRU evicts oldest entries when capacity is exceeded.
+    {
+        // Each item ~ sizeof(PreparedVisionItem) + 2048 bytes. Capacity holds 2 items, not 3.
+        const std::size_t one = sizeof(PreparedVisionItem) + 1024 * sizeof(std::uint16_t);
+        MediaPreprocessCache cache(one * 2 + 64);
+        const MediaCacheKey k1{ninfer::Hash128{1, 0}, MediaModality::Image, {}};
+        const MediaCacheKey k2{ninfer::Hash128{2, 0}, MediaModality::Image, {}};
+        const MediaCacheKey k3{ninfer::Hash128{3, 0}, MediaModality::Image, {}};
+        (void)cache.get_or_build(k1, [&] { return make_item(1024, 1); });
+        (void)cache.get_or_build(k2, [&] { return make_item(1024, 2); });
+        // Touch k1 so k2 becomes LRU victim.
+        (void)cache.get_or_build(k1, [&] { return make_item(1024, 99); });
+        (void)cache.get_or_build(k3, [&] { return make_item(1024, 3); });
+        const auto st = cache.stats();
+        CHECK(st.entries == 2);
+        CHECK(st.evictions == 1);
+        CHECK(st.hits == 1);
+        // k1 still hits; k2 was evicted and rebuilds.
+        int rebuilt_k1 = 0;
+        int rebuilt_k2 = 0;
+        (void)cache.get_or_build(k1, [&] { ++rebuilt_k1; return make_item(1024, 1); });
+        (void)cache.get_or_build(k2, [&] { ++rebuilt_k2; return make_item(1024, 2); });
+        CHECK(rebuilt_k1 == 0);
+        CHECK(rebuilt_k2 == 1);
+    }
 }

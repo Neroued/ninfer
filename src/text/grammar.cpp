@@ -1,4 +1,5 @@
 #include "ninfer/text/grammar.h"
+#include "grammar_xgrammar_bridge.h"
 #include "json_schema_internal.h"
 #include <atomic>
 #include <condition_variable>
@@ -573,4 +574,23 @@ void GrammarSession::discard() {
     impl_->tentative = 0;
     if (impl_->state) impl_->state->discard();
 }
+
+struct CompiledGrammarSpecBridge {
+    static CompiledGrammarSpec wrap(xgrammar::Grammar g) {
+        return CompiledGrammarSpec(std::make_unique<CompiledGrammarSpec::Impl>(std::move(g)));
+    }
+};
+
+namespace detail {
+
+CompiledGrammarSpec wrap_xgrammar(xgrammar::Grammar g) {
+    return CompiledGrammarSpecBridge::wrap(std::move(g));
+}
+
+xgrammar::Grammar build_json_xgrammar(const OutputConstraint& constraint) {
+    return build_json_grammar(constraint);
+}
+
+} // namespace detail
+
 } // namespace ninfer::text

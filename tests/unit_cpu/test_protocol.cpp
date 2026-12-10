@@ -75,8 +75,8 @@ TEST_CASE("Protocol parsers handle OpenAI Chat, Completions, Responses chaining,
         rec.model                = "qwen4";
         rec.compact_json_utf8    = json_bytes;
         rec.conversation_history = {
-            ChatMessage{"user", "Capital of France?", {}, {}, {}, {}},
-            ChatMessage{"assistant", "Paris", {}, {}, {}, {}},
+            ChatMessage{.role = "user", .content = "Capital of France?"},
+            ChatMessage{.role = "assistant", .content = "Paris"},
         };
         store.put(std::move(rec));
         CHECK(store.size() == 1);
@@ -247,7 +247,10 @@ TEST_CASE("Protocol SDK compliance: Anthropic SSE lifecycle, OpenAI multi-turn t
                 {"role": "tool", "tool_call_id": "c1", "content": "Sunny"}
             ]
         })");
-        CHECK(req.tool_choice == "function:weather");
+        CHECK(req.tool_choice.mode == ToolChoiceMode::Required);
+        REQUIRE(req.tool_choice.allowed_names.has_value());
+        CHECK(*req.tool_choice.allowed_names == std::vector<std::string>{"weather"});
+        CHECK_FALSE(req.tool_choice.parallel);
         REQUIRE(req.messages[1].tool_calls.size() == 1);
         CHECK(req.messages[1].tool_calls[0].id == "c1");
 
@@ -272,7 +275,7 @@ TEST_CASE("Protocol SDK compliance: Anthropic SSE lifecycle, OpenAI multi-turn t
     // 3. Responses API function_call_output + no duplicate system on chaining + Prometheus escaping.
     {
         InMemoryResponseStore store(2, 1024 * 1024, std::chrono::seconds{60});
-        store.put({"r1", "m", "{}", {{"system", "old_sys", {}, {}, {}, {}}, {"user", "u1", {}, {}, {}, {}}}});
+        store.put({"r1", "m", "{}", {ChatMessage{.role = "system", .content = "old_sys"}, ChatMessage{.role = "user", .content = "u1"}}});
         store.put({"r2", "m", "{}", {}});
         // True LRU: touching r1 makes r2 the LRU victim when r3 is inserted!
         REQUIRE(store.get("r1").has_value());
@@ -390,6 +393,114 @@ TEST_CASE("Protocol preserves raw json_schema numbers, splits Anthropic parallel
         CHECK(out.find("\"choices\":[],\"usage\":{") != std::string::npos);
         CHECK(out.find("\"total_tokens\":15") != std::string::npos);
         CHECK(out.find("data: [DONE]\n\n") != std::string::npos);
+    }
+}
+
+
+TEST_CASE("Stage 2 Protocol: orthogonal ToolChoice, strict, reasoning_effort, template kwargs, "
+          "ContentPart ordering, and non-streaming tool_calls finish_reason") {
+    // 1. OpenAI Chat: allowed_tools + strict + parallel_tool_calls + reasoning_content + parts order.
+    {
+        const auto req = parse_openai_chat_request(R"({
+            "model": "qwen3.5",
+            "reasoning_effort": "medium",
+            "preserve_thinking": true,
+            "parallel_tool_calls": false,
+            "chat_template_kwargs": {"preserve_thinking": true, "custom_flag": 1},
+            "messages": [
+                {"role": "assistant", "reasoning_content": "prior thought", "content": "ok"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "before "},
+                    {"type": "image_url", "image_url": {"url": "file:///a.png"}},
+                    {"type": "text", "text": " middle "},
+                    {"type": "video_url", "video_url": {"url": "file:///b.mp4"}},
+                    {"type": "text", "text": " after"}
+                ]}
+            ],
+            "tools": [
+                {"type": "function", "function": {"name": "a", "strict": true, "parameters": {"type": "object", "additionalProperties": false}}},
+                {"type": "function", "function": {"name": "b", "parameters": {"type": "object"}}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "a"}}]}}
+        })");
+        CHECK(req.reasoning_effort == "medium");
+        CHECK(req.preserve_thinking == true);
+        CHECK_FALSE(req.enable_thinking.has_value());
+        REQUIRE(req.tools.size() == 2);
+        CHECK(req.tools[0].strict);
+        CHECK_FALSE(req.tools[1].strict);
+        CHECK(req.tool_choice.mode == ToolChoiceMode::Required);
+        CHECK_FALSE(req.tool_choice.parallel);
+        REQUIRE(req.tool_choice.allowed_names.has_value());
+        CHECK(*req.tool_choice.allowed_names == std::vector<std::string>{"a"});
+        REQUIRE(req.messages.size() == 2);
+        CHECK(req.messages[0].reasoning_content == "prior thought");
+        REQUIRE(req.messages[1].media.size() == 2);
+        REQUIRE(req.messages[1].parts.size() == 5);
+        CHECK(req.messages[1].parts[0].kind == ContentPart::Kind::Text);
+        CHECK(req.messages[1].parts[1].kind == ContentPart::Kind::Media);
+        CHECK(req.messages[1].parts[1].media_index == 0);
+        CHECK(req.messages[1].parts[2].text == " middle ");
+        CHECK(req.messages[1].parts[3].kind == ContentPart::Kind::Media);
+        CHECK(req.messages[1].parts[3].media_index == 1);
+        CHECK(req.messages[1].parts[4].text == " after");
+    }
+
+    // 2. Conflicting enable_thinking / reasoning_effort / continue_final_message -> HTTP 400.
+    CHECK_THROWS(parse_openai_chat_request(R"({
+        "model": "q", "enable_thinking": true, "reasoning_effort": "none",
+        "messages": [{"role": "user", "content": "hi"}]
+    })"));
+    CHECK_THROWS(parse_openai_chat_request(R"({
+        "model": "q", "enable_thinking": false, "chat_template_kwargs": {"enable_thinking": true},
+        "messages": [{"role": "user", "content": "hi"}]
+    })"));
+    CHECK_THROWS(parse_openai_chat_request(R"({
+        "model": "q", "reasoning_effort": "ultra",
+        "messages": [{"role": "user", "content": "hi"}]
+    })"));
+    CHECK_THROWS(parse_openai_chat_request(R"({
+        "model": "q", "continue_final_message": true, "add_generation_prompt": true,
+        "messages": [{"role": "assistant", "content": "hi"}]
+    })"));
+
+    // 3. Anthropic Messages: thinking block -> reasoning_content, is_error, tool_choice any/tool + disable_parallel_tool_use.
+    {
+        const auto req = parse_anthropic_messages_request(R"({
+            "model": "qwen3.5",
+            "thinking": {"type": "disabled"},
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "internal"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "f", "input": {"k": 1}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "is_error": true, "content": [{"type": "text", "text": "boom"}]}
+                ]}
+            ],
+            "tools": [{"name": "f", "strict": true, "input_schema": {"type": "object", "additionalProperties": false}}],
+            "tool_choice": {"type": "any", "disable_parallel_tool_use": true}
+        })");
+        CHECK(req.enable_thinking == false);
+        CHECK(req.tool_choice.mode == ToolChoiceMode::Required);
+        CHECK_FALSE(req.tool_choice.parallel);
+        REQUIRE(req.messages.size() == 2);
+        CHECK(req.messages[0].reasoning_content == "internal");
+        CHECK(req.messages[0].content.empty());
+        CHECK(req.messages[1].role == "tool");
+        CHECK(req.messages[1].tool_result_is_error);
+        CHECK(req.messages[1].content == "boom");
+    }
+
+    // 4. Non-streaming OpenAI Chat response promotes finish_reason "stop" -> "tool_calls" when tool_calls present.
+    {
+        CanonicalCompletion comp;
+        comp.response_id   = "chatcmpl-1";
+        comp.model         = "qwen3.5";
+        comp.finish_reason = "stop";
+        comp.tool_calls.push_back(ToolCallRecord{"call_abc", "weather", R"({"city":"SH"})"});
+        const std::string body = encode_openai_chat_response(comp);
+        CHECK(body.find(R"("finish_reason":"tool_calls")") != std::string::npos);
     }
 }
 

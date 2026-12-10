@@ -36,11 +36,17 @@ struct EngineRuntimeOverrides {
 build_engine_config(const model::ModelRuntimeDescriptor& desc,
                     const EngineRuntimeOverrides& overrides = {});
 
+struct FrontendRuntimeOptions {
+    std::string default_chat_template_kwargs_json{};
+    protocol::ToolStrictLevel tool_strict_level = protocol::ToolStrictLevel::Auto;
+};
+
 // Builds pure-CPU L5 TextFrontend from pure-L2 ModelRuntimeDescriptor.
 [[nodiscard]] std::unique_ptr<frontend::TextFrontend>
 build_text_frontend(const model::ModelRuntimeDescriptor& desc,
                     std::string_view model_id_override = {},
-                    std::string_view family_override   = {});
+                    std::string_view family_override   = {},
+                    const FrontendRuntimeOptions& opts = {});
 
 // Builds XGrammar GrammarCompiler from pure-L2 ModelRuntimeDescriptor tokenizer resources.
 [[nodiscard]] std::unique_ptr<text::GrammarCompiler>

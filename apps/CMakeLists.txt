@@ -35,6 +35,7 @@ ninfer_apply_warnings(ninfer-router)
 # Compile-time architectural guardrail: pure-CPU ninfer-router must never link engine/grammar/serve/runtime/GPU layers.
 ninfer_assert_no_link_dependency(ninfer-router
   ninfer_engine
+  ninfer_frontend_grammar
   ninfer_grammar
   ninfer_xgrammar
   ninfer_serve

@@ -1,4 +1,5 @@
 #include "ninfer/serve/server.h"
+#include "ninfer/frontend/grammar.h"
 #include "flat_map.h"
 
 #include "ninfer/core/log.h"
@@ -274,6 +275,7 @@ struct ServingRuntime::Impl {
     ServeStepObserver step_observer;
     engine::EngineRuntime engine_rt;
     std::unique_ptr<frontend::TextFrontend> frontend;
+    text::GrammarCompiler* grammar_compiler = nullptr;
     protocol::InMemoryResponseStore response_store;
     TaskPool frontend_pool;
     std::unique_ptr<net::HttpServer> http;
@@ -329,6 +331,7 @@ struct ServingRuntime::Impl {
           engine_rt(make_rt_config(config), backend, gc,
                     transfer ? transfer : default_transfer.get(), &step_observer),
           frontend(std::move(fe)),
+          grammar_compiler(gc),
           frontend_pool(TaskPoolOptions{std::max(1U, config.frontend_threads),
                                         std::max<std::size_t>(16, config.frontend_queue_capacity),
                                         {},
@@ -634,7 +637,7 @@ struct ServingRuntime::Impl {
             rec.compact_json_utf8    = protocol::encode_openai_responses_response(comp);
             rec.conversation_history = sess->creq.messages;
             rec.conversation_history.push_back(
-                protocol::ChatMessage{"assistant", comp.content, {}, {}, {}, comp.tool_calls});
+                protocol::ChatMessage{.role = "assistant", .content = comp.content, .reasoning_content = comp.reasoning, .tool_calls = comp.tool_calls});
             response_store.put(std::move(rec));
         }
 
@@ -1120,9 +1123,16 @@ struct ServingRuntime::Impl {
         if (creq.model.empty()) creq.model = config.model_id;
         frontend::PreparedPrompt prepared;
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
+        std::unique_ptr<text::GrammarSession> grammar_session;
         try {
-            prepared = frontend->prepare_prompt(creq);
-            decoder  = frontend->create_output_decoder(creq);
+            const frontend::PrepareOptions prep_opts{
+                .defer_multimodal_tokenization = static_cast<bool>(config.multimodal_hook),
+            };
+            prepared = frontend->prepare_prompt(creq, prep_opts);
+            decoder  = frontend->create_output_decoder(creq, &prepared);
+            if (grammar_compiler != nullptr) {
+                grammar_session = frontend::compile_frontend_grammar(*grammar_compiler, prepared);
+            }
         } catch (const std::exception& e) {
             stream->send_response(net::HttpResponse{
                 400, "application/json", thdrs,
@@ -1139,11 +1149,10 @@ struct ServingRuntime::Impl {
         const std::string resp_id =
             (creq.api == protocol::ApiFormat::OpenAiResponses ? "resp_" : "chatcmpl-") +
             std::to_string(next_resp_id.fetch_add(1, std::memory_order_relaxed));
-        const std::int64_t now_ts    = static_cast<std::int64_t>(std::time(nullptr));
-        const std::uint32_t prompt_n = static_cast<std::uint32_t>(prepared.token_ids.size());
+        const std::int64_t now_ts = static_cast<std::int64_t>(std::time(nullptr));
 
         engine::RequestSpec rspec;
-        rspec.request_id        = eng_id;
+        rspec.request_id = eng_id;
         if (prepared.has_multimodal() && config.multimodal_hook) {
             try {
                 config.multimodal_hook(creq, prepared, rspec);
@@ -1155,6 +1164,8 @@ struct ServingRuntime::Impl {
                 return;
             }
         }
+        // Compute prompt_n AFTER multimodal expansion so usage.prompt_tokens reflects true expanded tokens.
+        const std::uint32_t prompt_n = static_cast<std::uint32_t>(prepared.token_ids.size());
         rspec.namespace_id      = prepared.namespace_id;
         rspec.prompt_tokens     = std::move(prepared.token_ids);
         rspec.mm_tags           = std::move(prepared.mm_tags);
@@ -1163,6 +1174,7 @@ struct ServingRuntime::Impl {
         rspec.constraint        = std::move(prepared.constraint);
         rspec.reasoning_close   = std::move(prepared.reasoning_close);
         rspec.continuation      = std::move(prepared.continuation);
+        rspec.grammar_session   = std::move(grammar_session);
         rspec.arrival_ns        = steady_now_ns();
 
         auto sess = std::make_shared<DirectRequestSession>(
@@ -1341,6 +1353,15 @@ struct ServingRuntime::Impl {
                 prep->token_ids       = std::move(rspec.prompt_tokens);
                 prep->mm_tags         = std::move(rspec.mm_tags);
                 prep->media_refs      = std::move(preq.media_refs);
+                prep->literal_spans   = std::move(preq.literal_spans);
+                prep->media_placeholders.reserve(preq.media_placeholders.size());
+                for (const auto& mp : preq.media_placeholders) {
+                    prep->media_placeholders.push_back(frontend::MediaPlaceholderSpan{
+                        static_cast<std::size_t>(mp.byte_begin),
+                        static_cast<std::size_t>(mp.byte_end),
+                        static_cast<std::size_t>(mp.media_index),
+                        mp.is_video});
+                }
                 auto rsp              = std::make_shared<engine::RequestSpec>(std::move(rspec));
                 TaskPool::Task task   = [this, sess, sid, req_id, prep = std::move(prep),
                                          rsp = std::move(rsp)]() mutable {
@@ -1437,6 +1458,15 @@ struct ServingRuntime::Impl {
                 prep->token_ids       = std::move(rspec.prompt_tokens);
                 prep->mm_tags         = std::move(rspec.mm_tags);
                 prep->media_refs      = std::move(dreq.media_refs);
+                prep->literal_spans   = std::move(dreq.literal_spans);
+                prep->media_placeholders.reserve(dreq.media_placeholders.size());
+                for (const auto& mp : dreq.media_placeholders) {
+                    prep->media_placeholders.push_back(frontend::MediaPlaceholderSpan{
+                        static_cast<std::size_t>(mp.byte_begin),
+                        static_cast<std::size_t>(mp.byte_end),
+                        static_cast<std::size_t>(mp.media_index),
+                        mp.is_video});
+                }
                 auto rsp              = std::make_shared<engine::RequestSpec>(std::move(rspec));
                 TaskPool::Task task   = [this, sess, sid, prep = std::move(prep),
                                          rsp = std::move(rsp)]() mutable {

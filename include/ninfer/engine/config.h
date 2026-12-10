@@ -4,6 +4,7 @@
 #include "ninfer/model/contract.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/text/constraint.h"
+#include "ninfer/text/grammar.h"
 #include "ninfer/core/small_vector.h"
 #include "ninfer/types.h"
 
@@ -79,6 +80,8 @@ struct RequestSpec {
     std::optional<OutputConstraint> constraint{};
     std::string reasoning_close{};
     std::string continuation{};
+    // Optional pre-compiled GrammarSession from frontend_pool (zero duplicate compilation).
+    std::unique_ptr<text::GrammarSession> grammar_session{};
     std::optional<std::uint32_t> target_replica_id{};
     std::uint64_t arrival_ns = 0;
     bool imported_from_pd               = false;

@@ -36,6 +36,7 @@ ninfer_assert_no_link_dependency(ninfer_models_common
 
 add_library(ninfer_qwen_vision STATIC
   common/qwen/vision/preprocessor.cpp
+  common/qwen/vision/media_cache.cpp
   common/qwen/vision/encoder.cpp)
 target_include_directories(ninfer_qwen_vision
   PUBLIC "${PROJECT_SOURCE_DIR}/src/models")

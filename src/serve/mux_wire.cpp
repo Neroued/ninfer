@@ -82,6 +82,22 @@ public:
         u32(static_cast<std::uint32_t>(c->choices.size()));
         for (const auto& ch : c->choices) str(ch);
     }
+    void literal_spans(std::span<const text::ByteSpan> spans) {
+        u32(static_cast<std::uint32_t>(spans.size()));
+        for (const auto& sp : spans) {
+            u64(static_cast<std::uint64_t>(sp.begin));
+            u64(static_cast<std::uint64_t>(sp.end));
+        }
+    }
+    void media_placeholders(std::span<const MuxMediaPlaceholder> phs) {
+        u32(static_cast<std::uint32_t>(phs.size()));
+        for (const auto& ph : phs) {
+            u64(ph.byte_begin);
+            u64(ph.byte_end);
+            u64(ph.media_index);
+            u8(ph.is_video ? 1U : 0U);
+        }
+    }
     void media_refs(std::span<const protocol::MediaRef> v) {
         u32(static_cast<std::uint32_t>(v.size()));
         for (const auto& m : v) {
@@ -160,6 +176,33 @@ public:
         return out;
     }
     [[nodiscard]] bool has_more() const noexcept { return pos_ < data_.size(); }
+    std::vector<text::ByteSpan> literal_spans() {
+        const std::uint32_t n = u32();
+        require_array(n, 16);
+        std::vector<text::ByteSpan> out;
+        out.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const std::size_t b = static_cast<std::size_t>(u64());
+            const std::size_t e = static_cast<std::size_t>(u64());
+            out.push_back(text::ByteSpan{b, e});
+        }
+        return out;
+    }
+    std::vector<MuxMediaPlaceholder> media_placeholders() {
+        const std::uint32_t n = u32();
+        require_array(n, 25);
+        std::vector<MuxMediaPlaceholder> out;
+        out.reserve(n);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            MuxMediaPlaceholder ph;
+            ph.byte_begin  = u64();
+            ph.byte_end    = u64();
+            ph.media_index = u64();
+            ph.is_video    = (u8() != 0);
+            out.push_back(ph);
+        }
+        return out;
+    }
     std::vector<protocol::MediaRef> media_refs() {
         const std::uint32_t n = u32();
         require_array(n, 8);
@@ -250,6 +293,8 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     w.u64(m.decode_epoch);
     w.media_refs(m.media_refs);
     w.str(m.rendered_prompt);
+    w.literal_spans(m.literal_spans);
+    w.media_placeholders(m.media_placeholders);
     return w.take();
 }
 
@@ -271,6 +316,10 @@ MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
     if (r.has_more()) {
         m.media_refs      = r.media_refs();
         m.rendered_prompt = r.str();
+        if (r.has_more()) {
+            m.literal_spans      = r.literal_spans();
+            m.media_placeholders = r.media_placeholders();
+        }
     }
     return m;
 }
@@ -324,6 +373,8 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     if (m.first_token.has_value()) w.i32(*m.first_token);
     w.media_refs(m.media_refs);
     w.str(m.rendered_prompt);
+    w.literal_spans(m.literal_spans);
+    w.media_placeholders(m.media_placeholders);
     return w.take();
 }
 
@@ -349,6 +400,10 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
     if (r.has_more()) {
         m.media_refs      = r.media_refs();
         m.rendered_prompt = r.str();
+        if (r.has_more()) {
+            m.literal_spans      = r.literal_spans();
+            m.media_placeholders = r.media_placeholders();
+        }
     }
     return m;
 }

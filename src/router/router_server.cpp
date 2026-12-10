@@ -728,6 +728,12 @@ struct RouterRuntime::Impl {
         if (!s->prepared.media_refs.empty()) {
             dreq.media_refs      = s->prepared.media_refs;
             dreq.rendered_prompt = s->prepared.rendered_prompt;
+            dreq.literal_spans   = s->prepared.literal_spans;
+            dreq.media_placeholders.reserve(s->prepared.media_placeholders.size());
+            for (const auto& mp : s->prepared.media_placeholders) {
+                dreq.media_placeholders.push_back(serve::MuxMediaPlaceholder{
+                    mp.byte_begin, mp.byte_end, mp.media_index, mp.is_video});
+            }
         }
         dreq.reasoning_close   = s->prepared.reasoning_close;
         dreq.continuation      = s->prepared.continuation;
@@ -798,6 +804,16 @@ struct RouterRuntime::Impl {
         preq.mm_tags           = s->prepared.mm_tags;
         preq.reasoning_close   = s->prepared.reasoning_close;
         preq.continuation      = s->prepared.continuation;
+        if (!s->prepared.media_refs.empty()) {
+            preq.media_refs      = s->prepared.media_refs;
+            preq.rendered_prompt = s->prepared.rendered_prompt;
+            preq.literal_spans   = s->prepared.literal_spans;
+            preq.media_placeholders.reserve(s->prepared.media_placeholders.size());
+            for (const auto& mp : s->prepared.media_placeholders) {
+                preq.media_placeholders.push_back(serve::MuxMediaPlaceholder{
+                    mp.byte_begin, mp.byte_end, mp.media_index, mp.is_video});
+            }
+        }
         if (s->decode_peer) {
             preq.decode_instance_id =
                 s->decode_peer->hello_received.load(std::memory_order_acquire)
@@ -1042,7 +1058,7 @@ struct RouterRuntime::Impl {
                 rec.compact_json_utf8    = protocol::encode_openai_responses_response(comp);
                 rec.conversation_history = s->creq.messages;
                 rec.conversation_history.push_back(
-                    protocol::ChatMessage{"assistant", comp.content, {}, {}, {}, comp.tool_calls});
+                    protocol::ChatMessage{.role = "assistant", .content = comp.content, .reasoning_content = comp.reasoning, .tool_calls = comp.tool_calls});
                 response_store.put(std::move(rec));
             }
 
@@ -1351,7 +1367,7 @@ struct RouterRuntime::Impl {
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         try {
             prepared = fe_local->prepare_prompt(creq);
-            decoder  = fe_local->create_output_decoder(creq);
+            decoder  = fe_local->create_output_decoder(creq, &prepared);
         } catch (const std::exception& e) {
             stream->send_response(net::HttpResponse{
                 400, "application/json", thdrs,

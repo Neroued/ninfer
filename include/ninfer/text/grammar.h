@@ -34,6 +34,7 @@ private:
     std::unique_ptr<Impl> impl_;
     explicit CompiledGrammarSpec(std::unique_ptr<Impl> impl) noexcept;
     friend class GrammarCompiler;
+    friend struct CompiledGrammarSpecBridge;
 };
 
 // Shared raw token bytes and lazily built byte indexes. A session may outlive its compiler.

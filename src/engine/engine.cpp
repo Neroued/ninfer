@@ -1952,7 +1952,9 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     rec.spec_state.reset(std::min(impl_->config.scheduler.speculative.max_draft_tokens,
                                   impl_->config.model_spec.max_draft_tokens));
 
-    if (spec.constraint.has_value()) {
+    if (spec.grammar_session != nullptr) {
+        rec.grammar = std::move(spec.grammar_session);
+    } else if (spec.constraint.has_value()) {
         if (!impl_->grammar_compiler) {
             throw std::invalid_argument(
                 "EngineCore::submit request has OutputConstraint but GrammarCompiler is null");

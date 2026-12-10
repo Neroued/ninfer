@@ -21,6 +21,28 @@ enum class ApiFormat : std::uint8_t {
     AnthropicMessages,
 };
 
+enum class ToolChoiceMode : std::uint8_t {
+    Auto,
+    None,
+    Required,
+};
+
+enum class ToolStrictLevel : std::uint8_t {
+    Auto,
+    Function,
+    Parameter,
+};
+
+struct ToolChoice {
+    ToolChoiceMode mode = ToolChoiceMode::Auto;
+    // When set, restricts callable tools to this subset (Specific=[name], allowed_tools=[...]).
+    std::optional<std::vector<std::string>> allowed_names{};
+    // False when parallel_tool_calls=false, Anthropic disable_parallel_tool_use=true, or specific tool.
+    bool parallel = true;
+
+    [[nodiscard]] bool operator==(const ToolChoice&) const = default;
+};
+
 struct MediaRef {
     std::string kind; // "image", "video", "audio"
     std::string uri;  // URL or data: URI (hashed only in pure-CPU frontends; never decoded)
@@ -32,33 +54,48 @@ struct ToolCallRecord {
     std::string arguments_json;
 };
 
+struct ContentPart {
+    enum class Kind : std::uint8_t { Text, Media };
+    Kind kind = Kind::Text;
+    std::string text;
+    std::size_t media_index = 0; // Index into ChatMessage::media when kind == Media
+
+    [[nodiscard]] bool operator==(const ContentPart&) const = default;
+};
+
 struct ChatMessage {
-    std::string role;
-    std::string content;
+    std::string role{};
+    std::string content{};
+    std::string reasoning_content{};
     std::vector<MediaRef> media{};
-    std::string tool_call_id;
-    std::string name;
+    std::vector<ContentPart> parts{};
+    std::string tool_call_id{};
+    std::string name{};
     std::vector<ToolCallRecord> tool_calls{};
+    bool tool_result_is_error = false;
+
+    [[nodiscard]] bool has_media() const noexcept { return !media.empty(); }
 };
 
 struct ToolDefinition {
     std::string name;
     std::string description;
     std::string parameters_json;
+    bool strict = false;
 };
 
 struct SamplingParams {
-    float temperature        = 0.0f;
-    std::int32_t top_k       = 0;
-    float top_p              = 1.0f;
-    float min_p              = 0.0f;
-    float presence_penalty   = 0.0f;
-    float frequency_penalty  = 0.0f;
-    float repetition_penalty = 1.0f;
-    std::uint32_t max_tokens = 256;
-    std::uint32_t min_tokens = 0;
-    bool ignore_eos          = false;
-    bool return_logprobs     = false;
+    float temperature          = 0.0f;
+    std::int32_t top_k         = 0;
+    float top_p                = 1.0f;
+    float min_p                = 0.0f;
+    float presence_penalty     = 0.0f;
+    float frequency_penalty    = 0.0f;
+    float repetition_penalty   = 1.0f;
+    std::uint32_t max_tokens   = 256;
+    std::uint32_t min_tokens   = 0;
+    bool ignore_eos            = false;
+    bool return_logprobs       = false;
     std::uint32_t top_logprobs = 0;
     std::optional<std::int64_t> seed{};
     std::vector<std::string> stop_strings{};
@@ -68,15 +105,20 @@ struct CanonicalRequest {
     ApiFormat api = ApiFormat::OpenAiChat;
     std::string model;
     std::string request_id;
-    bool stream          = false;
-    bool include_usage   = false;
+    bool stream        = false;
+    bool include_usage = false;
     std::optional<bool> enable_thinking{};
-    bool store_response  = true;
+    std::optional<bool> preserve_thinking{};
+    std::optional<std::string> reasoning_effort{};
+    std::string chat_template_kwargs_json{};
+    bool continue_final_message = false;
+    std::optional<bool> add_generation_prompt{};
+    bool store_response = true;
     std::vector<ChatMessage> messages{};
     std::string raw_prompt;
     std::vector<TokenId> raw_prompt_tokens{};
     std::vector<ToolDefinition> tools{};
-    std::string tool_choice;
+    ToolChoice tool_choice{};
     std::optional<OutputConstraint> constraint{};
     SamplingParams sampling{};
     std::optional<std::string> previous_response_id{};

@@ -753,9 +753,12 @@ bool EngineRuntime::running() const noexcept {
 }
 
 model::RequestId EngineRuntime::submit(RequestSpec spec) {
-    // A09: Pre-compile cold OutputConstraint off the RT thread on caller/frontend pool!
-    if (spec.constraint.has_value() && impl_->grammar_compiler != nullptr) {
-        (void)impl_->grammar_compiler->compile(*spec.constraint, spec.reasoning_close, spec.continuation);
+    // Compile OutputConstraint off the RT thread directly into spec.grammar_session (zero duplicate compile).
+    if (spec.grammar_session == nullptr && spec.constraint.has_value() &&
+        impl_->grammar_compiler != nullptr) {
+        spec.grammar_session =
+            impl_->grammar_compiler->compile(*spec.constraint, spec.reasoning_close,
+                                             spec.continuation);
     }
     if (spec.request_id == 0) {
         spec.request_id = impl_->next_req_id.fetch_add(1, std::memory_order_relaxed);

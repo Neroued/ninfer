@@ -38,6 +38,15 @@ void concat_features(const Tensor& first, const Tensor& second, Tensor& out,
 void split_features(const Tensor& source, std::span<const Tensor> outputs,
                     const ExecutionView& exec);
 
+// dst[r * Chunk + d, t] = src[d, t, r]. Contiguous [Chunk, T, R] -> [Chunk * R, T].
+// Single-launch layout transpose used by DCP head AllGather and outer-to-inner merges.
+void concat_outer_to_inner(const Tensor& source, Tensor& destination, const ExecutionView& exec);
+
+// dst[d, t, c] = src[inner_offset + d, t, c]. Contiguous [Full, T, C] -> [Chunk, T, C].
+// Single-launch strided inner slice used by DCP/CP head extraction.
+void extract_inner_slice(const Tensor& source, std::int32_t inner_offset, Tensor& destination,
+                         const ExecutionView& exec);
+
 // out[:, b] = source[:, selectors[b], b]. Contiguous [D, T, B] -> [D, B].
 void gather_batch_columns(const Tensor& source, const Tensor& selectors, Tensor& out,
                           const ExecutionView& exec);

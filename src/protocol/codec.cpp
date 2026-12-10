@@ -501,7 +501,13 @@ void parse_common_sampling(Val root, SamplingParams& sp) {
         sp.min_tokens = static_cast<std::uint32_t>(*mt);
     }
     if (const auto ie = root.find("ignore_eos").try_bool()) sp.ignore_eos = *ie;
-    if (const auto lp = root.find("logprobs").try_bool()) sp.return_logprobs = *lp;
+    if (const Val lp_v = root.find("logprobs"); lp_v.is_bool()) {
+        sp.return_logprobs = lp_v.as_bool();
+    } else if (const auto lp_n = lp_v.try_u64()) {
+        if (*lp_n > 20) bad_request("logprobs must be <= 20", "/logprobs");
+        sp.return_logprobs = true;
+        sp.top_logprobs    = static_cast<std::uint32_t>(*lp_n);
+    }
     if (const auto tlp = root.find("top_logprobs").try_u64()) {
         if (*tlp > 20) bad_request("top_logprobs must be <= 20", "/top_logprobs");
         sp.top_logprobs    = static_cast<std::uint32_t>(*tlp);
@@ -509,6 +515,80 @@ void parse_common_sampling(Val root, SamplingParams& sp) {
     }
     if (const auto sd = root.find("seed").try_i64()) sp.seed = *sd;
     parse_stop_strings(root.find("stop"), sp.stop_strings);
+}
+
+void write_logprob_float(Writer& w, float v) {
+    if (std::isfinite(v)) {
+        w.val_f64(static_cast<double>(v));
+    } else {
+        w.val_null();
+    }
+}
+
+void write_logprob_bytes(Writer& w, const std::vector<std::uint8_t>& bytes) {
+    w.key("bytes");
+    w.begin_arr();
+    for (std::uint8_t b : bytes) { w.val_u64(b); }
+    w.end_arr();
+}
+
+void write_openai_chat_logprobs(Writer& w, const std::vector<TokenLogprobEntry>& entries) {
+    w.key("logprobs");
+    w.begin_obj();
+    w.key("content");
+    w.begin_arr();
+    for (const auto& e : entries) {
+        w.begin_obj();
+        w.key("token");
+        w.val_str(e.token);
+        w.key("logprob");
+        write_logprob_float(w, e.logprob);
+        write_logprob_bytes(w, e.bytes);
+        w.key("top_logprobs");
+        w.begin_arr();
+        for (const auto& top : e.top_logprobs) {
+            w.begin_obj();
+            w.key("token");
+            w.val_str(top.token);
+            w.key("logprob");
+            write_logprob_float(w, top.logprob);
+            write_logprob_bytes(w, top.bytes);
+            w.end_obj();
+        }
+        w.end_arr();
+        w.end_obj();
+    }
+    w.end_arr();
+    w.end_obj();
+}
+
+void write_openai_completions_logprobs(Writer& w, const std::vector<TokenLogprobEntry>& entries) {
+    w.key("logprobs");
+    w.begin_obj();
+    w.key("tokens");
+    w.begin_arr();
+    for (const auto& e : entries) { w.val_str(e.token); }
+    w.end_arr();
+    w.key("token_logprobs");
+    w.begin_arr();
+    for (const auto& e : entries) { write_logprob_float(w, e.logprob); }
+    w.end_arr();
+    w.key("top_logprobs");
+    w.begin_arr();
+    for (const auto& e : entries) {
+        if (e.top_logprobs.empty()) {
+            w.val_null();
+        } else {
+            w.begin_obj();
+            for (const auto& top : e.top_logprobs) {
+                w.key(top.token);
+                write_logprob_float(w, top.logprob);
+            }
+            w.end_obj();
+        }
+    }
+    w.end_arr();
+    w.end_obj();
 }
 
 void write_usage_object(Writer& w, const UsageStats& u, bool anthropic_style = false) {
@@ -939,6 +1019,7 @@ void append_openai_chat_sse_chunk(std::string& out, std::string_view response_id
         w.end_arr();
     }
     w.end_obj();
+    if (!delta.logprobs.empty()) { write_openai_chat_logprobs(w, delta.logprobs); }
     w.key("finish_reason");
     if (delta.finish_reason.has_value()) {
         w.val_str(*delta.finish_reason);
@@ -978,6 +1059,7 @@ void append_openai_completions_sse_chunk(std::string& out, std::string_view resp
     w.val_u64(0);
     w.key("text");
     w.val_str(delta.content_delta);
+    if (!delta.logprobs.empty()) { write_openai_completions_logprobs(w, delta.logprobs); }
     w.key("finish_reason");
     if (delta.finish_reason.has_value()) {
         w.val_str(*delta.finish_reason);
@@ -1309,6 +1391,7 @@ std::string encode_openai_chat_response(const CanonicalCompletion& comp) {
         w.end_arr();
     }
     w.end_obj();
+    if (!comp.logprobs.empty()) { write_openai_chat_logprobs(w, comp.logprobs); }
     w.key("finish_reason");
     const std::string_view fr =
         (!comp.tool_calls.empty() && comp.finish_reason == "stop")
@@ -1343,6 +1426,7 @@ std::string encode_openai_completions_response(const CanonicalCompletion& comp) 
     w.val_u64(0);
     w.key("text");
     w.val_str(comp.content);
+    if (!comp.logprobs.empty()) { write_openai_completions_logprobs(w, comp.logprobs); }
     w.key("finish_reason");
     const std::string_view eff_finish =
         (!comp.tool_calls.empty() && comp.finish_reason == "stop")

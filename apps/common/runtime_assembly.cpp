@@ -156,12 +156,18 @@ engine::EngineConfig build_engine_config(const model::ModelRuntimeDescriptor& de
     eng.context_config.cp_rank                = rid.kv_cp.rank;
     eng.context_config.cp_size                = rid.kv_cp.size;
 
+    eng.scheduler.batch_shape                      = overrides.batch_shape;
     eng.scheduler.max_prefill_tokens_per_step      = desc.max_prefill_tokens;
     eng.scheduler.max_batch_size                   = desc.model_spec.max_batch_size;
     eng.scheduler.speculative.enabled              = desc.speculative_enabled;
     eng.scheduler.speculative.max_draft_tokens     = desc.draft_tokens;
-    eng.scheduler.speculative.min_accept_to_expand = 0.0;
-    eng.scheduler.speculative.max_accept_to_shrink = -1.0;
+    if (overrides.spec_adaptive) {
+        eng.scheduler.speculative.min_accept_to_expand = overrides.spec_min_accept_to_expand;
+        eng.scheduler.speculative.max_accept_to_shrink = overrides.spec_max_accept_to_shrink;
+    } else {
+        eng.scheduler.speculative.min_accept_to_expand = 0.0;
+        eng.scheduler.speculative.max_accept_to_shrink = -1.0;
+    }
     return eng;
 }
 
@@ -412,6 +418,54 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
     }
     if (arg == "--vocab-tp") {
         opt.parallel.vocab_tp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        return true;
+    }
+    if (arg == "--ranks-per-node") {
+        opt.parallel.ranks_per_node = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        return true;
+    }
+    if (arg == "--ranks-per-clique") {
+        opt.parallel.ranks_per_clique = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        return true;
+    }
+    if (arg == "--rank-localities") {
+        opt.parallel.rank_localities.clear();
+        const std::string_view spec = next();
+        std::size_t pos             = 0;
+        while (pos < spec.size()) {
+            auto comma = spec.find(',', pos);
+            if (comma == std::string_view::npos) { comma = spec.size(); }
+            const auto item = spec.substr(pos, comma - pos);
+            std::uint32_t vals[4]{0, 0, 0, 0};
+            std::size_t ipos = 0;
+            for (int k = 0; k < 4; ++k) {
+                auto colon = item.find(':', ipos);
+                if (colon == std::string_view::npos) { colon = item.size(); }
+                if (ipos < colon) {
+                    vals[k] = static_cast<std::uint32_t>(
+                        std::stoul(std::string(item.substr(ipos, colon - ipos))));
+                }
+                ipos = (colon < item.size()) ? (colon + 1) : item.size();
+            }
+            opt.parallel.rank_localities.push_back(
+                Locality{vals[0], vals[1], vals[2], vals[3]});
+            pos = (comma < spec.size()) ? (comma + 1) : spec.size();
+        }
+        return true;
+    }
+    if (arg == "--rank-device-ids") {
+        opt.parallel.rank_device_ids.clear();
+        const std::string_view spec = next();
+        std::size_t pos             = 0;
+        while (pos < spec.size()) {
+            auto comma = spec.find(',', pos);
+            if (comma == std::string_view::npos) { comma = spec.size(); }
+            if (pos < comma) {
+                opt.parallel.rank_device_ids.push_back(static_cast<std::uint32_t>(
+                    std::stoul(std::string(spec.substr(pos, comma - pos)))));
+            }
+            pos = (comma < spec.size()) ? (comma + 1) : spec.size();
+        }
         return true;
     }
     if (arg == "--stage-layers") {

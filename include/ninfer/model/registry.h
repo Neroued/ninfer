@@ -5,6 +5,7 @@
 #include "ninfer/model/topology.h"
 #include "ninfer/types.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -63,6 +64,7 @@ struct ModelLoadOptions {
     bool enable_prefix_cache           = true;
     bool enable_decode_overlap         = true;
     std::size_t expert_cache_bytes     = 0;
+    std::atomic<bool>* host_offload_busy = nullptr;
     std::size_t max_zone3_device_bytes = 0;
     std::size_t host_arena_bytes       = 0;
     std::string comm_backend           = "auto";

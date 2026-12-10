@@ -172,6 +172,21 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     push("--ep", std::to_string(p.ep_size));
     push("--etp", std::to_string(p.etp_size));
     push("--vocab-tp", std::to_string(p.vocab_tp_size));
+    push("--ranks-per-node", std::to_string(p.ranks_per_node));
+    push("--ranks-per-clique", std::to_string(p.ranks_per_clique));
+    if (!p.rank_localities.empty()) {
+        std::ostringstream rl;
+        for (std::size_t i = 0; i < p.rank_localities.size(); ++i) {
+            if (i > 0U) { rl << ','; }
+            const auto& loc = p.rank_localities[i];
+            rl << loc.node_id << ':' << loc.domain_id << ':' << loc.clique_id << ':'
+               << loc.numa_node;
+        }
+        push("--rank-localities", rl.str());
+    }
+    if (!p.rank_device_ids.empty()) {
+        push("--rank-device-ids", join_u32_csv(p.rank_device_ids));
+    }
     if (!p.stage_layers.empty()) {
         std::ostringstream sl;
         for (std::size_t i = 0; i < p.stage_layers.size(); ++i) {
@@ -236,7 +251,7 @@ struct DistributedExecutionDriver::Impl {
                                           std::uint32_t replica_id) const noexcept {
         const auto& rid = topo.rank(rank);
         return rid.dp.rank == replica_id && (rid.pp.rank + 1U == rid.pp.size) &&
-               rid.tp.rank == 0U && rid.pcp.rank == 0U;
+               rid.tp.rank == 0U && rid.pcp.rank == 0U && rid.adp.rank == 0U;
     }
 
     // Injected-bus constructor (for pure-CPU / ASan unit tests).
@@ -270,6 +285,9 @@ struct DistributedExecutionDriver::Impl {
             }
             topo                  = build_deployment_topology(dcfg);
             cfg.rank0_options.parallel = topo.config;
+            if (cfg.rank0_options.comm_backend.empty() && !dcfg.comm_policy.backend_name.empty()) {
+                cfg.rank0_options.comm_backend = dcfg.comm_policy.backend_name;
+            }
             if (!dcfg.master_host.empty()) { cfg.bootstrap_host = dcfg.master_host; }
             if (dcfg.bootstrap_port != 0U) { cfg.bootstrap_port = dcfg.bootstrap_port; }
             if (dcfg.control_mux_port != 0U) { cfg.control_mux_port = dcfg.control_mux_port; }

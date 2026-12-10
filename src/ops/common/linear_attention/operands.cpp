@@ -287,7 +287,7 @@ float resolve_linear_scale(LinearAttentionGeometry geom, float requested_scale,
 
 void validate_linear_ragged_batch(const RaggedBatchView& batch, std::int32_t exec_device,
                                   const char* op_name) {
-    if (batch.num_seqs <= 0 || batch.total_tokens <= 0 || batch.max_seqlen <= 0 ||
+    if (batch.num_seqs <= 0 || batch.total_tokens <= 0 || batch.max_seqlen < 0 ||
         batch.max_seqlen > batch.total_tokens) {
         throw std::invalid_argument(std::string(op_name) + ": invalid RaggedBatchView counts");
     }

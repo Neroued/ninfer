@@ -444,11 +444,13 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
             if (run_end == seg_end) {
                 if constexpr (PublishState) {
                     const std::int64_t dst_off = dst_offsets[seg];
-                    auto* st_out = reinterpret_cast<__nv_bfloat16*>(
-                        const_cast<std::byte*>(arena_base) + dst_off + state_field_offset);
-                    common::store_vec(st_out + c_base, b0);
-                    common::store_vec(st_out + C64 + c_base, b1);
-                    common::store_vec(st_out + 2 * C64 + c_base, b2);
+                    if (is_valid_state_offset(dst_off)) {
+                        auto* st_out = reinterpret_cast<__nv_bfloat16*>(
+                            const_cast<std::byte*>(arena_base) + dst_off + state_field_offset);
+                        common::store_vec(st_out + c_base, b0);
+                        common::store_vec(st_out + C64 + c_base, b1);
+                        common::store_vec(st_out + 2 * C64 + c_base, b2);
+                    }
                 }
                 ++seg;
             }
@@ -458,6 +460,7 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
                 if (cu_seqlens[s] == cu_seqlens[s + 1]) {
                     const std::int64_t src_off = src_offsets[s];
                     const std::int64_t dst_off = dst_offsets[s];
+                    if (!is_valid_state_offset(dst_off)) { continue; }
                     const bool valid_src       = is_valid_state_offset(src_off);
                     if (!valid_src || src_off != dst_off) {
                         auto* st_out = reinterpret_cast<__nv_bfloat16*>(
@@ -535,11 +538,13 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
             if (run_end == seg_end) {
                 if constexpr (PublishState) {
                     const std::int64_t dst_off = dst_offsets[seg];
-                    auto* st_out = reinterpret_cast<__nv_bfloat16*>(
-                        const_cast<std::byte*>(arena_base) + dst_off + state_field_offset);
-                    st_out[c]           = b0;
-                    st_out[C64 + c]     = b1;
-                    st_out[2 * C64 + c] = b2;
+                    if (is_valid_state_offset(dst_off)) {
+                        auto* st_out = reinterpret_cast<__nv_bfloat16*>(
+                            const_cast<std::byte*>(arena_base) + dst_off + state_field_offset);
+                        st_out[c]           = b0;
+                        st_out[C64 + c]     = b1;
+                        st_out[2 * C64 + c] = b2;
+                    }
                 }
                 ++seg;
             }
@@ -549,6 +554,7 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_kernel(
                 if (cu_seqlens[s] == cu_seqlens[s + 1]) {
                     const std::int64_t src_off = src_offsets[s];
                     const std::int64_t dst_off = dst_offsets[s];
+                    if (!is_valid_state_offset(dst_off)) { continue; }
                     const bool valid_src       = is_valid_state_offset(src_off);
                     if (!valid_src || src_off != dst_off) {
                         auto* st_out = reinterpret_cast<__nv_bfloat16*>(
@@ -589,6 +595,7 @@ __global__ __launch_bounds__(128, 8) void causal_conv_ragged_publish_state_kerne
     const std::int32_t len       = seg_end - seg_start;
     const std::int64_t src_off   = src_offsets[s];
     const std::int64_t dst_off   = dst_offsets[s];
+    if (!is_valid_state_offset(dst_off)) { return; }
     const bool valid_src         = is_valid_state_offset(src_off);
     if (len == 0 && valid_src && src_off == dst_off) { return; }
 

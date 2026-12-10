@@ -47,7 +47,6 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
 
     bool any_spec           = false;
     std::uint32_t max_draft = 0;
-    bool any_grammar        = false;
 
     cmd.work.reserve(limit);
     for (std::uint32_t i = 0; i < limit; ++i) {
@@ -88,7 +87,6 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
             any_spec       = true;
             max_draft      = std::max(max_draft, eff_draft);
         }
-        if (s.has_grammar) any_grammar = true;
         cmd.work.push_back(std::move(w));
     }
 
@@ -142,9 +140,7 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
             cmd.graph_bucket_rows = bucket;
         }
     }
-    if (!any_spec && any_grammar && offer.decode_overlap_enabled) {
-        cmd.split_head_decision = true;
-    }
+    // split_head_decision is set by EngineCore::prepare_and_launch_envelope on optimistic Overlap k+1 steps.
     return cmd;
 }
 

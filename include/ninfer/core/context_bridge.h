@@ -97,6 +97,13 @@ private:
     ContextPatchStats stats_{};
 };
 
+// Submission lifecycle status returned by GpuStepExecutor::execute_step / on_decision_batch.
+enum class StepSubmitStatus : std::uint8_t {
+    Completed,           // Full step submitted; GpuExecutionBackend records tokens_event & retire_event.
+    TokensRecordedEarly, // Executor already recorded tokens_event; backend records retire_event.
+    AwaitingDecision,    // Phase 1 submitted; defer events until on_decision_batch() completes.
+};
+
 // Context handed to a concrete GPU model step executor inside GpuExecutionBackend::submit_envelope.
 struct GpuStepContext {
     const model::StepCommand& command;
@@ -114,15 +121,28 @@ struct GpuStepContext {
     const model::CollectiveEnvelope* envelope = nullptr;
 };
 
+// Context handed to GpuStepExecutor::on_decision_batch for Phase 2 completion (SplitHead / SpecDecision).
+struct GpuDecisionContext {
+    const model::DecisionBatch& batch;
+    const model::StepCommand& command;
+    std::uint32_t flight_slot = 0;
+    ExecutionView compute_stream;
+    const ArenaBacking& device_arena;
+    const ArenaBacking* host_arena = nullptr;
+    FixedAuxPool& aux_pool;
+    WorkspaceArena& workspace;
+    MemorySpan output_staging;
+    CompletionEvent* tokens_event             = nullptr;
+    const model::CollectiveEnvelope* envelope = nullptr;
+};
+
 // Narrow GPU model execution plugin driven by GpuExecutionBackend.
 class GpuStepExecutor {
 public:
     virtual ~GpuStepExecutor() = default;
 
     // Submits step GPU work asynchronously on ctx.compute_stream (zero host sync).
-    // Return true if the executor explicitly recorded ctx.tokens_event; return false to have
-    // GpuExecutionBackend record tokens_event immediately after execute_step() returns.
-    virtual bool execute_step(const GpuStepContext& ctx) = 0;
+    virtual StepSubmitStatus execute_step(const GpuStepContext& ctx) = 0;
 
     // Reads sampled outputs from ctx.output_staging after tokens_event is ready.
     virtual std::vector<model::SequenceStepOutput>
@@ -133,8 +153,9 @@ public:
     poll_decision(const model::StepCommand& /*command*/, std::uint64_t /*now_ns*/) {
         return std::nullopt;
     }
-    virtual void on_decision_batch(const model::DecisionBatch& /*batch*/,
-                                   ExecutionView /*compute_stream*/) {}
+    virtual StepSubmitStatus on_decision_batch(const GpuDecisionContext& /*ctx*/) {
+        return StepSubmitStatus::Completed;
+    }
     virtual void on_refit_weights(std::uint64_t /*new_weight_epoch*/) {}
     virtual void on_eplb_update(std::uint64_t /*new_eplb_epoch*/,
                                 std::span<const std::vector<std::uint32_t>> /*expert_to_ranks*/) {}
@@ -200,9 +221,11 @@ private:
         PinnedHostBuffer output_staging;
         std::vector<ResolvedStateBinding> resolved_states;
         model::StepCommand command{};
+        model::CollectiveEnvelope envelope{};
         std::uint64_t submit_seq = 0;
         bool active              = false;
         bool is_empty_step       = false;
+        bool awaiting_decision   = false;
         bool tokens_emitted      = false;
         bool retired_emitted     = false;
         bool decision_emitted    = false;

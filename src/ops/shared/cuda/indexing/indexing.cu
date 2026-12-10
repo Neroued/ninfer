@@ -249,11 +249,38 @@ __global__ void scatter_ragged_last_columns_kernel(const std::uint8_t* __restric
                                                    std::size_t field_off, std::size_t row_bytes,
                                                    int num_seqs) {
     for (int s = static_cast<int>(blockIdx.x); s < num_seqs; s += static_cast<int>(gridDim.x)) {
-        const int last_tok          = cu_seqlens[s + 1] - 1;
+        const int seg_beg           = cu_seqlens[s];
+        const int seg_end           = cu_seqlens[s + 1];
         const std::uint64_t rec_off = static_cast<std::uint64_t>(dst_offs[s]);
-        if (last_tok < 0 || rec_off == context::kInvalidByteOffset) { continue; }
+        if (seg_end <= seg_beg || rec_off == context::kInvalidByteOffset) { continue; }
         copy_row_bytes(arena_base + rec_off + field_off,
-                       src + static_cast<std::size_t>(last_tok) * src_stride, row_bytes);
+                       src + static_cast<std::size_t>(seg_end - 1) * src_stride, row_bytes);
+    }
+}
+
+__global__ void concat_outer_to_inner_kernel(const std::uint8_t* __restrict__ src,
+                                             std::uint8_t* __restrict__ dst,
+                                             std::size_t chunk_bytes, int tokens, int ranks) {
+    const std::int64_t total_jobs = static_cast<std::int64_t>(tokens) * ranks;
+    const std::size_t full_bytes  = chunk_bytes * static_cast<std::size_t>(ranks);
+    const std::size_t rank_bytes  = chunk_bytes * static_cast<std::size_t>(tokens);
+    for (std::int64_t job = blockIdx.x; job < total_jobs; job += gridDim.x) {
+        const int r = static_cast<int>(job / tokens);
+        const int t = static_cast<int>(job - static_cast<std::int64_t>(r) * tokens);
+        copy_row_bytes(
+            dst + static_cast<std::size_t>(t) * full_bytes + static_cast<std::size_t>(r) * chunk_bytes,
+            src + static_cast<std::size_t>(r) * rank_bytes + static_cast<std::size_t>(t) * chunk_bytes,
+            chunk_bytes);
+    }
+}
+
+__global__ void extract_inner_slice_kernel(const std::uint8_t* __restrict__ src,
+                                           std::uint8_t* __restrict__ dst,
+                                           std::size_t src_stride, std::size_t dst_stride,
+                                           std::size_t off_bytes, std::int64_t total_cols) {
+    for (std::int64_t col = blockIdx.x; col < total_cols; col += gridDim.x) {
+        copy_row_bytes(dst + static_cast<std::size_t>(col) * dst_stride,
+                       src + static_cast<std::size_t>(col) * src_stride + off_bytes, dst_stride);
     }
 }
 
@@ -699,6 +726,62 @@ void scatter_ragged_last_columns(const Tensor& source, const RaggedBatchView& ra
         reinterpret_cast<std::uint8_t*>(state.arena_base.data),
         static_cast<const std::int64_t*>(state.dst_offsets.data), field_off, row_bytes,
         ragged.num_seqs);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void concat_outer_to_inner(const Tensor& source, Tensor& destination, const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("concat_outer_to_inner: invalid ExecutionView"); }
+    if (!common::is_indexing_dtype(source.dtype) || source.dtype != destination.dtype) {
+        throw std::invalid_argument("concat_outer_to_inner: unsupported or mismatched dtype");
+    }
+    common::check_contiguous_dtype(source, source.dtype, "source", exec.device_id(),
+                                   "concat_outer_to_inner", false);
+    common::check_contiguous_dtype(destination, destination.dtype, "destination", exec.device_id(),
+                                   "concat_outer_to_inner", false);
+    const int chunk  = source.ne[0];
+    const int tokens = source.ne[1];
+    const int ranks  = source.ne[2];
+    if (source.ne[3] != 1 || destination.ne[2] != 1 || destination.ne[3] != 1 || chunk < 1 ||
+        tokens < 1 || ranks < 1 || destination.ne[0] != chunk * ranks ||
+        destination.ne[1] != tokens) {
+        throw std::invalid_argument("concat_outer_to_inner: shape mismatch");
+    }
+    common::check_disjoint(source, destination, "source and destination", "concat_outer_to_inner");
+    const std::size_t chunk_bytes = static_cast<std::size_t>(chunk) * dtype_size(source.dtype);
+    const std::int64_t jobs       = static_cast<std::int64_t>(tokens) * ranks;
+    const unsigned blocks         = static_cast<unsigned>(std::min<std::int64_t>(jobs, 65535));
+    concat_outer_to_inner_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
+        static_cast<const std::uint8_t*>(source.data), static_cast<std::uint8_t*>(destination.data),
+        chunk_bytes, tokens, ranks);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void extract_inner_slice(const Tensor& source, std::int32_t inner_offset, Tensor& destination,
+                         const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("extract_inner_slice: invalid ExecutionView"); }
+    if (!common::is_indexing_dtype(source.dtype) || source.dtype != destination.dtype) {
+        throw std::invalid_argument("extract_inner_slice: unsupported or mismatched dtype");
+    }
+    common::check_contiguous_dtype(source, source.dtype, "source", exec.device_id(),
+                                   "extract_inner_slice", false);
+    common::check_contiguous_dtype(destination, destination.dtype, "destination", exec.device_id(),
+                                   "extract_inner_slice", false);
+    if (source.ne[3] != 1 || destination.ne[3] != 1 || source.ne[1] != destination.ne[1] ||
+        source.ne[2] != destination.ne[2] || inner_offset < 0 || destination.ne[0] < 1 ||
+        inner_offset + destination.ne[0] > source.ne[0]) {
+        throw std::invalid_argument("extract_inner_slice: invalid geometry or inner_offset");
+    }
+    common::check_disjoint(source, destination, "source and destination", "extract_inner_slice");
+    const std::size_t es         = dtype_size(source.dtype);
+    const std::size_t src_stride = static_cast<std::size_t>(source.ne[0]) * es;
+    const std::size_t dst_stride = static_cast<std::size_t>(destination.ne[0]) * es;
+    const std::size_t off_bytes  = static_cast<std::size_t>(inner_offset) * es;
+    const std::int64_t total_cols =
+        static_cast<std::int64_t>(destination.ne[1]) * destination.ne[2];
+    const unsigned blocks = static_cast<unsigned>(std::min<std::int64_t>(total_cols, 65535));
+    extract_inner_slice_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
+        static_cast<const std::uint8_t*>(source.data), static_cast<std::uint8_t*>(destination.data),
+        src_stride, dst_stride, off_bytes, total_cols);
     CUDA_CHECK(cudaGetLastError());
 }
 

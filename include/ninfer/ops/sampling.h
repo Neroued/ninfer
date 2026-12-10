@@ -49,14 +49,40 @@ struct SamplingConfig {
     unsigned long long seed          = 0;
     const std::int32_t* token_counts = nullptr;
     SamplingMask mask{};
+    std::int32_t logprob_top_k       = 0; // [0, kSamplerCandidateCap], active with KeysWithLogprobLse
 };
 
 // Candidate records use views.h pack_candidate_order_key (I64 storage, unsigned 64-bit order).
 // KeysWithLse appends 1 trailing I64 word per column holding the FP32 bits of
 // log(sum exp((adjusted_score - shard_max) / tau)) in its low 32 bits (high 32 bits zero).
+// KeysWithLogprobLse computes the trailing relative LSE at unit temperature (tau = 1.0F) over
+// the full allowed vocabulary and retains max(sampling_cap, logprob_top_k) sorted candidates.
 enum class CandidateFormat : std::uint8_t {
     Keys,
     KeysWithLse,
+    KeysWithLogprobLse,
+};
+
+// Optional GPU logprob outputs (OpenAI / vLLM standard tau = 1.0 full-vocabulary log-softmax).
+// Leave all tensors empty to disable. Requires CandidateFormat::KeysWithLogprobLse candidates.
+// Shapes:
+//   sample_vocabulary_candidates:
+//     sampled_logprobs: Device FP32 [B]
+//     top_token_ids:    optional Device I32  [K_lp, B] (K_lp in [1, kSamplerCandidateCap])
+//     top_logprobs:     optional Device FP32 [K_lp, B]
+//   accept_vocabulary_candidates / accept_vocabulary_candidates_sparse (W = D + 1):
+//     sampled_logprobs: Device FP32 [W, B]
+//     top_token_ids:    optional Device I32  [K_lp, W, B]
+//     top_logprobs:     optional Device FP32 [K_lp, W, B]
+struct LogprobOutputs {
+    Tensor sampled_logprobs{};
+    Tensor top_token_ids{};
+    Tensor top_logprobs{};
+
+    [[nodiscard]] bool enabled() const noexcept {
+        return sampled_logprobs.data != nullptr || top_token_ids.data != nullptr ||
+               top_logprobs.data != nullptr;
+    }
 };
 
 [[nodiscard]] std::size_t vocabulary_candidates_workspace_capacity_bytes(
@@ -83,12 +109,23 @@ void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig
                                   Tensor& output, Tensor top1_probabilities,
                                   const Tensor& live_rows, const ExecutionView& exec);
 
+void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig* configs,
+                                  const Tensor& logical_positions, std::int32_t purpose,
+                                  Tensor& output, const LogprobOutputs& logprobs,
+                                  const Tensor& live_rows, const ExecutionView& exec);
+
 // Greedy-draft speculative acceptance from gathered keys I64 [K, W, B, R] (W=2..32, R=1..16).
 void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* configs,
                                   const Tensor& drafts, const Tensor& current_extents,
                                   const Tensor& base_positions, Tensor& licensed_tokens,
                                   Tensor& licensed_counts, const Tensor& live_rows,
                                   const ExecutionView& exec);
+
+void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* configs,
+                                  const Tensor& drafts, const Tensor& current_extents,
+                                  const Tensor& base_positions, Tensor& licensed_tokens,
+                                  Tensor& licensed_counts, const LogprobOutputs& logprobs,
+                                  const Tensor& live_rows, const ExecutionView& exec);
 
 // Sparse-proposal speculative acceptance (DFlash2 / top-16 conditional proposal q).
 void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfig* configs,
@@ -97,6 +134,13 @@ void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfi
                                          const Tensor& base_positions, Tensor& licensed_tokens,
                                          Tensor& licensed_counts, const Tensor& live_rows,
                                          const ExecutionView& exec);
+
+void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfig* configs,
+                                         const Tensor& drafts, const Tensor& candidate_ids,
+                                         const Tensor& proposal_q, const Tensor& current_extents,
+                                         const Tensor& base_positions, Tensor& licensed_tokens,
+                                         Tensor& licensed_counts, const LogprobOutputs& logprobs,
+                                         const Tensor& live_rows, const ExecutionView& exec);
 
 // DFlash2 conditional path reranker + sampler (16 candidates x K steps).
 enum class CandidateSelectorInput : std::uint8_t {

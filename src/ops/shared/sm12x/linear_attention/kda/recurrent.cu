@@ -91,6 +91,18 @@ void kda_recurrent_kernel(const __grid_constant__ KdaKernelArgs args,
     } else {
         const std::int64_t soff = args.src_offsets[seq_id];
         const std::int64_t doff = args.dst_offsets[seq_id];
+        if (!is_valid_state_offset(doff)) {
+            if constexpr (Mode == KdaRecMode::Batched) {
+                auto* out_p = static_cast<__nv_bfloat16*>(args.out);
+                if (slane < RowsPerSub) {
+                    for (int t = 0; t < total_width; ++t) {
+                        const std::int64_t vo      = ((tok_col + t) * args.value_heads + head) * 128;
+                        out_p[vo + dv_row + slane] = __float2bfloat16(0.0F);
+                    }
+                }
+            }
+            return;
+        }
         valid_src               = is_valid_state_offset(soff);
         src_ptr = valid_src ? (reinterpret_cast<const StateT*>(
                                    static_cast<const std::byte*>(args.state_in) + soff) +

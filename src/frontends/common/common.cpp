@@ -138,6 +138,14 @@ public:
     std::string_view family_name() const noexcept override { return "generic"; }
     std::string_view model_id() const noexcept override { return cfg_.model_id; }
 
+    std::string decode_token_bytes(TokenId id) const override {
+        if (cfg_.tokenizer) {
+            return std::string(cfg_.tokenizer->decode_token_bytes(id, /*skip_special_tokens=*/false));
+        }
+        if (id >= 0 && id < 256) { return std::string(1, static_cast<char>(id)); }
+        return {};
+    }
+
     PreparedPrompt prepare_prompt(const protocol::CanonicalRequest& request,
                                   const PrepareOptions& /*options*/) const override {
         PreparedPrompt pp;

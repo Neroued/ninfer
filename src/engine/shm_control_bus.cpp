@@ -1645,6 +1645,16 @@ std::vector<std::byte> encode_step_outcome(const model::StepOutcome& outcome) {
             w.i32(tid);
             w.f32(lp);
         }
+        w.u32(static_cast<std::uint32_t>(so.token_logprobs.size()));
+        for (const auto& tl : so.token_logprobs) {
+            w.i32(tl.token_id);
+            w.f32(tl.logprob);
+            w.u32(static_cast<std::uint32_t>(tl.top_logprobs.size()));
+            for (const auto& [tid, lp] : tl.top_logprobs) {
+                w.i32(tid);
+                w.f32(lp);
+            }
+        }
     }
     return std::move(w.buf);
 }
@@ -1688,6 +1698,22 @@ model::StepOutcome decode_step_outcome(std::span<const std::byte> bytes) {
             const TokenId tid  = r.i32();
             const float lp     = r.f32();
             so.top_logprobs[k] = {tid, lp};
+        }
+        const std::uint32_t ntl = r.u32();
+        r.require(static_cast<std::size_t>(ntl) * 12U);
+        so.token_logprobs.resize(ntl);
+        for (std::uint32_t j = 0; j < ntl; ++j) {
+            auto& tl     = so.token_logprobs[j];
+            tl.token_id  = r.i32();
+            tl.logprob   = r.f32();
+            const std::uint32_t ntop = r.u32();
+            r.require(static_cast<std::size_t>(ntop) * 8U);
+            tl.top_logprobs.resize(ntop);
+            for (std::uint32_t k = 0; k < ntop; ++k) {
+                const TokenId tid  = r.i32();
+                const float lp     = r.f32();
+                tl.top_logprobs[k] = {tid, lp};
+            }
         }
         out.outputs.push_back(std::move(so));
     }
@@ -1744,6 +1770,7 @@ std::vector<std::byte> encode_decision_batch(const model::DecisionBatch& batch) 
     w.u32(batch.flight_slot);
     w.u32(batch.replica_id);
     w.u8(static_cast<std::uint8_t>(batch.stage));
+    w.u8(batch.abort_discard ? 1U : 0U);
     w.u32(static_cast<std::uint32_t>(batch.inputs.size()));
     for (const auto& inp : batch.inputs) {
         w.u64(inp.request_id);
@@ -1767,7 +1794,8 @@ model::DecisionBatch decode_decision_batch(std::span<const std::byte> bytes) {
     batch.step_id     = r.u64();
     batch.flight_slot = r.u32();
     batch.replica_id  = r.u32();
-    batch.stage       = static_cast<model::DecisionStage>(r.u8());
+    batch.stage         = static_cast<model::DecisionStage>(r.u8());
+    batch.abort_discard = r.u8() != 0;
     const std::uint32_t n_inp = r.u32();
     r.require(static_cast<std::size_t>(n_inp) * 26U);
     batch.inputs.reserve(n_inp);

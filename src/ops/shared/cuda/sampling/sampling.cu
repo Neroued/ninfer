@@ -508,23 +508,25 @@ __device__ __forceinline__ unsigned int load_mask8(const std::uint32_t* mask_row
 }
 
 // BF16 high-throughput tiled selection kernel (compact 32-bit tile keys when !penalties)
-template <int Items, bool RelativeLse, int MinBlocks>
+template <int Items, CandidateFormat Format, int MinBlocks>
 __launch_bounds__(kBlockThreads, MinBlocks) __global__
     void threshold_partial_bf16(const __nv_bfloat16* logits, int rows, int begin, int domain,
                                 const SamplingConfig* configs, const int* valid, TokenRows drafts,
                                 int tokens, std::int64_t column_offset, unsigned long long* output,
                                 int partials, int capacity) {
     static_assert(Items % 8 == 0);
-    constexpr int kTile     = kBlockThreads * Items;
-    constexpr int kVecCount = Items / 8;
-    const int tid           = static_cast<int>(threadIdx.x);
-    const auto column       = column_offset + static_cast<std::int64_t>(blockIdx.y);
-    const int b             = static_cast<int>(column / tokens);
-    const int t             = static_cast<int>(column % tokens);
-    const int partial       = static_cast<int>(blockIdx.x);
-    const int record_width  = capacity + (RelativeLse ? 1 : 0);
-    auto* result            = output + (static_cast<std::int64_t>(blockIdx.y) * partials + partial) *
-                                record_width;
+    constexpr bool RelativeLse  = (Format != CandidateFormat::Keys);
+    constexpr bool UnitTempLse  = (Format == CandidateFormat::KeysWithLogprobLse);
+    constexpr int kTile         = kBlockThreads * Items;
+    constexpr int kVecCount     = Items / 8;
+    const int tid               = static_cast<int>(threadIdx.x);
+    const auto column           = column_offset + static_cast<std::int64_t>(blockIdx.y);
+    const int b                 = static_cast<int>(column / tokens);
+    const int t                 = static_cast<int>(column % tokens);
+    const int partial           = static_cast<int>(blockIdx.x);
+    const int record_width      = capacity + (RelativeLse ? 1 : 0);
+    auto* result                = output + (static_cast<std::int64_t>(blockIdx.y) * partials + partial) *
+                                    record_width;
     if (valid && t >= valid[b]) {
         if (tid < record_width) { result[tid] = 0ULL; }
         return;
@@ -542,10 +544,15 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     if (configs) { cfg = configs[b]; }
     const bool penalties =
         configs != nullptr && (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F);
-    const int cap = (capacity == 1 || !configs || !(cfg.temperature > 0.0F))
-                        ? 1
-                        : sampling_candidate_cap(cfg, domain);
-    const float temperature = (configs && cfg.temperature > 0.0F) ? cfg.temperature : 1.0F;
+    const int sampling_cap = (capacity == 1 || !configs || !(cfg.temperature > 0.0F))
+                                 ? 1
+                                 : sampling_candidate_cap(cfg, domain);
+    const int lp_cap = (UnitTempLse && capacity > 1 && configs && cfg.logprob_top_k > 0)
+                           ? min(min(cfg.logprob_top_k, capacity), domain)
+                           : 1;
+    const int cap = max(sampling_cap, lp_cap);
+    const float temperature =
+        UnitTempLse ? 1.0F : ((configs && cfg.temperature > 0.0F) ? cfg.temperature : 1.0F);
     const std::uint32_t* mask_row =
         (configs && cfg.mask.words)
             ? cfg.mask.words + static_cast<std::int64_t>(t) * cfg.mask.stride
@@ -722,23 +729,25 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
 }
 
 // FP32 logits tiled selection kernel (64-bit exact FP32 score keys)
-template <int Items, bool RelativeLse, int MinBlocks>
+template <int Items, CandidateFormat Format, int MinBlocks>
 __launch_bounds__(kBlockThreads, MinBlocks) __global__
     void threshold_partial_f32(const float* logits, int rows, int begin, int domain,
                                const SamplingConfig* configs, const int* valid, TokenRows drafts,
                                int tokens, std::int64_t column_offset, unsigned long long* output,
                                int partials, int capacity) {
     static_assert(Items % 8 == 0);
-    constexpr int kTile     = kBlockThreads * Items;
-    constexpr int kVecCount = Items / 8;
-    const int tid           = static_cast<int>(threadIdx.x);
-    const auto column       = column_offset + static_cast<std::int64_t>(blockIdx.y);
-    const int b             = static_cast<int>(column / tokens);
-    const int t             = static_cast<int>(column % tokens);
-    const int partial       = static_cast<int>(blockIdx.x);
-    const int record_width  = capacity + (RelativeLse ? 1 : 0);
-    auto* result            = output + (static_cast<std::int64_t>(blockIdx.y) * partials + partial) *
-                                record_width;
+    constexpr bool RelativeLse = (Format != CandidateFormat::Keys);
+    constexpr bool UnitTempLse = (Format == CandidateFormat::KeysWithLogprobLse);
+    constexpr int kTile        = kBlockThreads * Items;
+    constexpr int kVecCount    = Items / 8;
+    const int tid              = static_cast<int>(threadIdx.x);
+    const auto column          = column_offset + static_cast<std::int64_t>(blockIdx.y);
+    const int b                = static_cast<int>(column / tokens);
+    const int t                = static_cast<int>(column % tokens);
+    const int partial          = static_cast<int>(blockIdx.x);
+    const int record_width     = capacity + (RelativeLse ? 1 : 0);
+    auto* result               = output + (static_cast<std::int64_t>(blockIdx.y) * partials + partial) *
+                                   record_width;
     if (valid && t >= valid[b]) {
         if (tid < record_width) { result[tid] = 0ULL; }
         return;
@@ -756,10 +765,15 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     if (configs) { cfg = configs[b]; }
     const bool penalties =
         configs != nullptr && (cfg.presence_penalty != 0.0F || cfg.frequency_penalty != 0.0F);
-    const int cap = (capacity == 1 || !configs || !(cfg.temperature > 0.0F))
-                        ? 1
-                        : sampling_candidate_cap(cfg, domain);
-    const float temperature = (configs && cfg.temperature > 0.0F) ? cfg.temperature : 1.0F;
+    const int sampling_cap = (capacity == 1 || !configs || !(cfg.temperature > 0.0F))
+                                 ? 1
+                                 : sampling_candidate_cap(cfg, domain);
+    const int lp_cap = (UnitTempLse && capacity > 1 && configs && cfg.logprob_top_k > 0)
+                           ? min(min(cfg.logprob_top_k, capacity), domain)
+                           : 1;
+    const int cap = max(sampling_cap, lp_cap);
+    const float temperature =
+        UnitTempLse ? 1.0F : ((configs && cfg.temperature > 0.0F) ? cfg.temperature : 1.0F);
     const std::uint32_t* mask_row =
         (configs && cfg.mask.words)
             ? cfg.mask.words + static_cast<std::int64_t>(t) * cfg.mask.stride
@@ -871,15 +885,17 @@ __launch_bounds__(kBlockThreads, MinBlocks) __global__
     }
 }
 
-template <bool RelativeLse>
+template <CandidateFormat Format>
 __global__ void merge_greedy(const unsigned long long* input, unsigned long long* output,
                              int partials, const SamplingConfig* configs, const int* valid,
                              int tokens, std::int64_t column_offset) {
-    constexpr int width = 1 + (RelativeLse ? 1 : 0);
-    const auto* records = input + static_cast<std::int64_t>(blockIdx.x) * partials * width;
-    auto* result        = output + static_cast<std::int64_t>(blockIdx.x) * width;
-    float temperature   = 1.0F;
-    if (valid || (RelativeLse && configs)) {
+    constexpr bool RelativeLse = (Format != CandidateFormat::Keys);
+    constexpr bool UnitTempLse = (Format == CandidateFormat::KeysWithLogprobLse);
+    constexpr int width        = 1 + (RelativeLse ? 1 : 0);
+    const auto* records        = input + static_cast<std::int64_t>(blockIdx.x) * partials * width;
+    auto* result               = output + static_cast<std::int64_t>(blockIdx.x) * width;
+    float temperature          = 1.0F;
+    if (valid || (RelativeLse && !UnitTempLse && configs)) {
         const auto column = column_offset + static_cast<std::int64_t>(blockIdx.x);
         const int b       = static_cast<int>(column / tokens);
         const int t       = static_cast<int>(column % tokens);
@@ -887,7 +903,7 @@ __global__ void merge_greedy(const unsigned long long* input, unsigned long long
             if (static_cast<int>(threadIdx.x) < width) { result[threadIdx.x] = 0ULL; }
             return;
         }
-        if constexpr (RelativeLse) {
+        if constexpr (RelativeLse && !UnitTempLse) {
             if (configs && configs[b].temperature > 0.0F) { temperature = configs[b].temperature; }
         }
     }
@@ -907,26 +923,33 @@ __global__ void merge_greedy(const unsigned long long* input, unsigned long long
     }
 }
 
-template <int MergeItems, bool RelativeLse>
+template <int MergeItems, CandidateFormat Format>
 __launch_bounds__(kBlockThreads, 3) __global__
     void merge_topk(const unsigned long long* input, unsigned long long* output, int lists,
                     int groups, const SamplingConfig* configs, int tokens,
                     std::int64_t column_offset, const int* valid) {
-    constexpr int kFanIn = (kBlockThreads * MergeItems) / kSamplerCandidateCap;
-    constexpr int width  = kSamplerCandidateCap + (RelativeLse ? 1 : 0);
-    const int tid        = static_cast<int>(threadIdx.x);
-    const auto column    = column_offset + static_cast<std::int64_t>(blockIdx.y);
-    const int b          = static_cast<int>(column / tokens);
-    auto* result         = output + (static_cast<std::int64_t>(blockIdx.y) * groups + blockIdx.x) * width;
+    constexpr bool RelativeLse = (Format != CandidateFormat::Keys);
+    constexpr bool UnitTempLse = (Format == CandidateFormat::KeysWithLogprobLse);
+    constexpr int kFanIn       = (kBlockThreads * MergeItems) / kSamplerCandidateCap;
+    constexpr int width        = kSamplerCandidateCap + (RelativeLse ? 1 : 0);
+    const int tid              = static_cast<int>(threadIdx.x);
+    const auto column          = column_offset + static_cast<std::int64_t>(blockIdx.y);
+    const int b                = static_cast<int>(column / tokens);
+    auto* result               = output + (static_cast<std::int64_t>(blockIdx.y) * groups + blockIdx.x) * width;
     if (valid && static_cast<int>(column % tokens) >= valid[b]) {
         if (tid < width) { result[tid] = 0ULL; }
         return;
     }
 
-    const int begin         = static_cast<int>(blockIdx.x) * kFanIn;
-    const auto cfg          = configs[b];
-    const int cap           = cfg.temperature > 0.0F ? sampling_candidate_cap(cfg, kSamplerCandidateCap) : 1;
-    const float temperature = cfg.temperature > 0.0F ? cfg.temperature : 1.0F;
+    const int begin        = static_cast<int>(blockIdx.x) * kFanIn;
+    const SamplingConfig cfg = configs ? configs[b] : SamplingConfig{};
+    const int sampling_cap =
+        cfg.temperature > 0.0F ? sampling_candidate_cap(cfg, kSamplerCandidateCap) : 1;
+    const int lp_cap = (UnitTempLse && cfg.logprob_top_k > 0)
+                           ? min(cfg.logprob_top_k, kSamplerCandidateCap)
+                           : 1;
+    const int cap           = max(sampling_cap, lp_cap);
+    const float temperature = UnitTempLse ? 1.0F : (cfg.temperature > 0.0F ? cfg.temperature : 1.0F);
     const auto* records     = input + (static_cast<std::int64_t>(blockIdx.y) * lists + begin) * width;
     const int count         = min(lists - begin, kFanIn);
 
@@ -989,6 +1012,14 @@ struct Support {
     float probabilities[kSamplerCandidateCap];
     int ids[kSamplerCandidateCap];
     int size;
+    int raw_size;
+};
+
+struct DeviceLogprobView {
+    float* sampled_logprobs = nullptr;
+    int* top_token_ids      = nullptr;
+    float* top_logprobs     = nullptr;
+    int k_lp                = 0;
 };
 
 __device__ __forceinline__ unsigned long long warp_max_key_16(unsigned long long key) {
@@ -1000,14 +1031,83 @@ __device__ __forceinline__ unsigned long long warp_max_key_16(unsigned long long
     return key;
 }
 
-template <bool RelativeLse = false>
+__device__ __forceinline__ float compute_unit_temp_log_z(const unsigned long long* keys, int cap,
+                                                         int tokens, int batch, int ranks, int row,
+                                                         int col, float global_max) {
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int width   = cap + 1;
+    const auto* first = keys + (static_cast<std::int64_t>(row) * tokens + col) * width;
+    if (ranks == 1) {
+        const float rel_lse = __uint_as_float(static_cast<unsigned int>(first[cap]));
+        return global_max + rel_lse;
+    }
+    float mass = 0.0F;
+    if (lane < ranks) {
+        const auto* rec = first + static_cast<std::int64_t>(lane) * batch * tokens * width;
+        if (rec[0]) {
+            const float shard_max = score_from_order_key(rec[0]);
+            const float rel_lse   = __uint_as_float(static_cast<unsigned int>(rec[cap]));
+            mass = expf((shard_max - global_max) + rel_lse);
+        }
+    }
+    mass = warp_reduce_sum(mass);
+    return __shfl_sync(0xffffffffU, global_max + logf(mass), 0);
+}
+
+__device__ __forceinline__ void clear_column_logprobs(int lane, const DeviceLogprobView& lp,
+                                                      std::int64_t col_idx) {
+    if (lane == 0 && lp.sampled_logprobs) { lp.sampled_logprobs[col_idx] = -CUDART_INF_F; }
+    if (lp.top_token_ids && lane < lp.k_lp) {
+        const std::int64_t off    = col_idx * lp.k_lp + lane;
+        lp.top_token_ids[off]     = -1;
+        lp.top_logprobs[off]      = -CUDART_INF_F;
+    }
+}
+
+__device__ __forceinline__ void write_column_logprobs(int lane, const Support& s, int picked_tok,
+                                                      float log_z, int cfg_lp_k,
+                                                      const DeviceLogprobView& lp,
+                                                      std::int64_t col_idx) {
+    if (lane == 0 && lp.sampled_logprobs) {
+        float picked_lp = -CUDART_INF_F;
+        if (picked_tok >= 0 && s.raw_size > 0) {
+            for (int j = 0; j < s.raw_size; ++j) {
+                if (s.ids[j] == picked_tok) {
+                    picked_lp = s.scores[j] - log_z;
+                    break;
+                }
+            }
+        }
+        lp.sampled_logprobs[col_idx] = picked_lp;
+    }
+    if (lp.top_token_ids && lane < lp.k_lp) {
+        const int valid_k      = min(min(max(cfg_lp_k, 0), lp.k_lp), s.raw_size);
+        const std::int64_t off = col_idx * lp.k_lp + lane;
+        if (lane < valid_k) {
+            lp.top_token_ids[off] = s.ids[lane];
+            lp.top_logprobs[off]  = s.scores[lane] - log_z;
+        } else {
+            lp.top_token_ids[off] = -1;
+            lp.top_logprobs[off]  = -CUDART_INF_F;
+        }
+    }
+}
+
+template <bool RelativeLse = false, bool KeepTopLogprobs = false>
 __device__ void build_distribution(const unsigned long long* input, int cap, int tokens, int batch,
                                    int ranks, int row, int col, const SamplingConfig& cfg,
                                    Support& s) {
     const int lane    = static_cast<int>(threadIdx.x) & 31;
     const int width   = cap + (RelativeLse ? 1 : 0);
     const auto* first = input + (static_cast<std::int64_t>(row) * tokens + col) * width;
-    if (!(cfg.temperature > 0.0F)) {
+
+    const bool greedy        = !(cfg.temperature > 0.0F);
+    const int sampling_limit = greedy ? 1 : sampling_candidate_cap(cfg, kSamplerCandidateCap);
+    const int lp_limit =
+        (KeepTopLogprobs && cfg.logprob_top_k > 0) ? min(cfg.logprob_top_k, cap) : 1;
+    const int limit = min(max(sampling_limit, lp_limit), cap);
+
+    if (limit <= 1) {
         unsigned long long best = 0ULL;
         if (ranks == 1) {
             best = first[0];
@@ -1020,26 +1120,27 @@ __device__ void build_distribution(const unsigned long long* input, int cap, int
         if (lane == 0) {
             if (best) {
                 s.size             = 1;
+                s.raw_size         = 1;
                 s.scores[0]        = score_from_order_key(best);
                 s.ids[0]           = id_from_order_key(best);
                 s.probabilities[0] = 1.0F;
             } else {
-                s.size = 0;
+                s.size     = 0;
+                s.raw_size = 0;
             }
         }
         __syncwarp();
         return;
     }
 
-    const int limit             = sampling_candidate_cap(cfg, kSamplerCandidateCap);
     unsigned long long lane_key = 0ULL;
     int count                   = 0;
     if (ranks <= 2) {
         auto key = lane < cap ? first[lane] : 0ULL;
         if (ranks == 2) {
-            const int rev   = 31 - lane;
-            const auto oth  = rev < cap ? first[static_cast<std::int64_t>(batch) * tokens * width + rev] : 0ULL;
-            key             = key > oth ? key : oth;
+            const int rev  = 31 - lane;
+            const auto oth = rev < cap ? first[static_cast<std::int64_t>(batch) * tokens * width + rev] : 0ULL;
+            key            = key > oth ? key : oth;
 #pragma unroll
             for (int dist = 16; dist > 0; dist >>= 1) {
                 const auto val = __shfl_xor_sync(0xffffffffU, key, dist);
@@ -1053,7 +1154,10 @@ __device__ void build_distribution(const unsigned long long* input, int cap, int
             s.scores[lane] = score_from_order_key(key);
             s.ids[lane]    = id_from_order_key(key);
         }
-        if (lane == 0) { s.size = count; }
+        if (lane == 0) {
+            s.raw_size = count;
+            s.size     = count;
+        }
     } else {
         const auto* list = lane < ranks
                                ? input + ((static_cast<std::int64_t>(lane) * batch + row) * tokens + col) * width
@@ -1074,39 +1178,79 @@ __device__ void build_distribution(const unsigned long long* input, int cap, int
                 s.ids[count]    = id_from_order_key(best);
             }
         }
-        if (lane == 0) { s.size = count; }
+        if (lane == 0) {
+            s.raw_size = count;
+            s.size     = count;
+        }
         __syncwarp();
-        count = s.size;
+        count = s.raw_size;
     }
     __syncwarp();
     if (!count) { return; }
 
-    const float inv_temp = 1.0F / cfg.temperature;
-    const float max_s    = ranks <= 2
-                               ? __shfl_sync(0xffffffffU,
-                                             lane == 0 ? score_from_order_key(lane_key) : 0.0F, 0)
-                               : s.scores[0];
-    const float m        = max_s * inv_temp;
-    if (lane < count) {
+    if (greedy) {
+        if (lane == 0) {
+            s.size             = 1;
+            s.probabilities[0] = 1.0F;
+        }
+        __syncwarp();
+        return;
+    }
+
+    const int sampling_count = min(count, sampling_limit);
+    const float inv_temp     = 1.0F / cfg.temperature;
+    const float max_s        = ranks <= 2
+                                   ? __shfl_sync(0xffffffffU,
+                                                 lane == 0 ? score_from_order_key(lane_key) : 0.0F, 0)
+                                   : s.scores[0];
+    const float m            = max_s * inv_temp;
+    if (lane < sampling_count) {
         const float score     = ranks <= 2 ? score_from_order_key(lane_key) : s.scores[lane];
         s.probabilities[lane] = __expf(score * inv_temp - m);
     }
     __syncwarp();
-    if (lane == 0) { sampling_finalize_support_weights(cfg, s.probabilities, &s.size, count); }
+    if (lane == 0) { sampling_finalize_support_weights(cfg, s.probabilities, &s.size, sampling_count); }
     __syncwarp();
 }
 
-template <bool RelativeLse>
+// LseMode: 0 = Keys, 1 = KeysWithLse (top1_probabilities), 2 = KeysWithLogprobLse (DeviceLogprobView)
+template <int LseMode>
 __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch, int ranks,
                               const SamplingConfig* configs, const int* positions, int purpose,
-                              int* output, const int* live, float* probabilities) {
-    const int row  = static_cast<int>(blockIdx.x);
-    const int lane = static_cast<int>(threadIdx.x);
+                              int* output, const int* live, float* probabilities,
+                              DeviceLogprobView lp) {
+    constexpr bool RelativeLse = (LseMode != 0);
+    const int row              = static_cast<int>(blockIdx.x);
+    const int lane             = static_cast<int>(threadIdx.x);
     if (live && !live[row]) {
         if (lane == 0) {
             output[row] = 0;
-            if constexpr (RelativeLse) { probabilities[row] = 0.0F; }
+            if constexpr (LseMode == 1) { probabilities[row] = 0.0F; }
         }
+        if constexpr (LseMode == 2) { clear_column_logprobs(lane, lp, row); }
+        return;
+    }
+
+    if constexpr (LseMode == 2) {
+        __shared__ Support s;
+        const SamplingConfig cfg = configs ? configs[row] : SamplingConfig{};
+        build_distribution<true, true>(keys, cap, 1, batch, ranks, row, 0, cfg, s);
+        const float log_z =
+            s.raw_size > 0 ? compute_unit_temp_log_z(keys, cap, 1, batch, ranks, row, 0, s.scores[0])
+                           : 0.0F;
+        int picked = -1;
+        if (lane == 0) {
+            if (s.size > 0) {
+                picked = !(cfg.temperature > 0.0F)
+                             ? s.ids[0]
+                             : sampling_pick_from_support(
+                                   s.ids, s.probabilities, s.size, -1,
+                                   sampling_uniform(cfg.seed, positions[row], purpose, 0U));
+            }
+            output[row] = picked;
+        }
+        picked = __shfl_sync(0xffffffffU, picked, 0);
+        write_column_logprobs(lane, s, picked, log_z, cfg.logprob_top_k, lp, row);
         return;
     }
 
@@ -1118,7 +1262,7 @@ __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch
                 const auto* rec = keys + static_cast<std::int64_t>(row) * width;
                 const auto best = rec[0];
                 output[row]     = best ? id_from_order_key(best) : -1;
-                if constexpr (RelativeLse) {
+                if constexpr (LseMode == 1) {
                     probabilities[row] =
                         best ? 1.0F / __expf(__uint_as_float(static_cast<unsigned int>(rec[cap])))
                              : 0.0F;
@@ -1130,7 +1274,7 @@ __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch
             lane < ranks ? keys + (static_cast<std::int64_t>(lane) * batch + row) * width : nullptr;
         const auto rank_key = rec ? rec[0] : 0ULL;
         const auto best     = warp_max_key_16(rank_key);
-        if constexpr (RelativeLse) {
+        if constexpr (LseMode == 1) {
             float mass = 0.0F;
             if (best && rank_key) {
                 const float offset = scaled_score_difference(score_from_order_key(rank_key),
@@ -1146,8 +1290,8 @@ __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch
 
     __shared__ Support s;
     const auto cfg = configs[row];
-    build_distribution<RelativeLse>(keys, cap, 1, batch, ranks, row, 0, cfg, s);
-    if constexpr (RelativeLse) {
+    build_distribution<RelativeLse, false>(keys, cap, 1, batch, ranks, row, 0, cfg, s);
+    if constexpr (LseMode == 1) {
         float mass = 0.0F;
         if (s.size && lane < ranks) {
             const auto* rec = keys + (static_cast<std::int64_t>(lane) * batch + row) * width;
@@ -1178,18 +1322,25 @@ __device__ __forceinline__ float warp_inclusive_scan(float weight) {
     return weight;
 }
 
+template <bool EmitLogprobs>
 __global__ void accept_kernel(const unsigned long long* keys, int cap, int drafts_count, int batch,
                               int ranks, const SamplingConfig* configs, TokenRows drafts,
                               const int* extents, const int* positions, int* licensed, int* counts,
-                              const int* live) {
+                              const int* live, DeviceLogprobView lp) {
     const int row  = static_cast<int>(blockIdx.x);
     const int col  = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int w    = drafts_count + 1;
     if (live && !live[row]) {
         for (int c = static_cast<int>(threadIdx.x); c <= drafts_count; c += static_cast<int>(blockDim.x)) {
-            licensed[static_cast<std::int64_t>(row) * (drafts_count + 1) + c] = 0;
+            licensed[static_cast<std::int64_t>(row) * w + c] = 0;
         }
         if (threadIdx.x == 0) { counts[row] = 0; }
+        if constexpr (EmitLogprobs) {
+            if (col < w) {
+                clear_column_logprobs(lane, lp, static_cast<std::int64_t>(row) * w + col);
+            }
+        }
         return;
     }
     const int extent     = drafts.extent(extents[row], drafts_count);
@@ -1197,9 +1348,16 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
     const auto cfg       = configs[row];
     __shared__ Support supports[kMaxVerifyWarps];
     __shared__ int terminals[kMaxVerifyWarps];
-    auto& s = supports[col];
+    __shared__ int s_accepted;
+    auto& s       = supports[col];
+    float col_lz  = 0.0F;
     if (col <= extent) {
-        build_distribution(keys, cap, drafts_count + 1, batch, ranks, row, col, cfg, s);
+        build_distribution<EmitLogprobs, EmitLogprobs>(keys, cap, w, batch, ranks, row, col, cfg, s);
+        if constexpr (EmitLogprobs) {
+            if (s.raw_size > 0) {
+                col_lz = compute_unit_temp_log_z(keys, cap, w, batch, ranks, row, col, s.scores[0]);
+            }
+        }
         if (lane == 0) {
             if (!s.size) { asm volatile("trap;"); }
             int terminal    = -1;
@@ -1232,27 +1390,46 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
     if (threadIdx.x == 0) {
         int accepted = 0;
         while (accepted < extent && terminals[accepted] < 0) { ++accepted; }
-        int* row_tok = licensed + static_cast<std::int64_t>(row) * (drafts_count + 1);
+        int* row_tok = licensed + static_cast<std::int64_t>(row) * w;
         for (int i = 0; i <= drafts_count; ++i) {
             row_tok[i] = i < accepted ? drafts[row][i] : (i == accepted ? terminals[accepted] : 0);
         }
         counts[row] = accepted + 1;
+        s_accepted  = accepted;
+    }
+    if constexpr (EmitLogprobs) {
+        __syncthreads();
+        const int accepted       = s_accepted;
+        const std::int64_t c_idx = static_cast<std::int64_t>(row) * w + col;
+        if (col <= accepted) {
+            const int picked = licensed[c_idx];
+            write_column_logprobs(lane, s, picked, col_lz, cfg.logprob_top_k, lp, c_idx);
+        } else if (col < w) {
+            clear_column_logprobs(lane, lp, c_idx);
+        }
     }
 }
 
+template <bool EmitLogprobs>
 __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, int d, int batch,
                                      int ranks, const SamplingConfig* configs, TokenRows drafts,
                                      SparseProposalView proposal, const int* extents,
                                      const int* positions, int* licensed, int* counts,
-                                     const int* live) {
+                                     const int* live, DeviceLogprobView lp) {
     const int row  = static_cast<int>(blockIdx.x);
     const int col  = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int w    = d + 1;
     if (live && !live[row]) {
         for (int i = static_cast<int>(threadIdx.x); i <= d; i += static_cast<int>(blockDim.x)) {
-            licensed[static_cast<std::int64_t>(row) * (d + 1) + i] = 0;
+            licensed[static_cast<std::int64_t>(row) * w + i] = 0;
         }
         if (threadIdx.x == 0) { counts[row] = 0; }
+        if constexpr (EmitLogprobs) {
+            if (col < w) {
+                clear_column_logprobs(lane, lp, static_cast<std::int64_t>(row) * w + col);
+            }
+        }
         return;
     }
     const int extent   = drafts.extent(extents[row], d);
@@ -1260,9 +1437,16 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
     const auto cfg     = configs[row];
     __shared__ Support supports[kMaxVerifyWarps];
     __shared__ int rejected[kMaxVerifyWarps], terminal[kMaxVerifyWarps];
+    __shared__ int s_accepted;
+    float col_lz = 0.0F;
     if (col <= extent) {
         auto& s = supports[col];
-        build_distribution(keys, cap, d + 1, batch, ranks, row, col, cfg, s);
+        build_distribution<EmitLogprobs, EmitLogprobs>(keys, cap, w, batch, ranks, row, col, cfg, s);
+        if constexpr (EmitLogprobs) {
+            if (s.raw_size > 0) {
+                col_lz = compute_unit_temp_log_z(keys, cap, w, batch, ranks, row, col, s.scores[0]);
+            }
+        }
         if (!s.size) { asm volatile("trap;"); }
         const int draft = col < extent ? drafts[row][col] : -1;
         bool reject     = false;
@@ -1284,7 +1468,7 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
                     float qt = 0.0F;
 #pragma unroll
                     for (int c = 0; c < 16; ++c) {
-                        const int id = __shfl_sync(0xffffffffU, own_id, c);
+                        const int id  = __shfl_sync(0xffffffffU, own_id, c);
                         const float p = __shfl_sync(0xffffffffU, own_q, c);
                         if (token == id) { qt = p; }
                     }
@@ -1320,10 +1504,24 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
         const unsigned failures = __ballot_sync(0xffffffffU, lane < extent && rejected[lane] != 0);
         const int accepted      = failures ? (__ffs(static_cast<int>(failures)) - 1) : extent;
         if (lane <= d) {
-            licensed[static_cast<std::int64_t>(row) * (d + 1) + lane] =
+            licensed[static_cast<std::int64_t>(row) * w + lane] =
                 lane < accepted ? drafts[row][lane] : (lane == accepted ? terminal[accepted] : 0);
         }
-        if (lane == 0) { counts[row] = accepted + 1; }
+        if (lane == 0) {
+            counts[row] = accepted + 1;
+            s_accepted  = accepted;
+        }
+    }
+    if constexpr (EmitLogprobs) {
+        __syncthreads();
+        const int accepted       = s_accepted;
+        const std::int64_t c_idx = static_cast<std::int64_t>(row) * w + col;
+        if (col <= accepted) {
+            const int picked = licensed[c_idx];
+            write_column_logprobs(lane, supports[col], picked, col_lz, cfg.logprob_top_k, lp, c_idx);
+        } else if (col < w) {
+            clear_column_logprobs(lane, lp, c_idx);
+        }
     }
 }
 
@@ -1573,12 +1771,56 @@ void check_live_rows(const Tensor& live, int batch, std::int32_t dev, const char
     }
 }
 
-template <bool RelativeLse>
+DeviceLogprobView validate_logprob_outputs(const LogprobOutputs& lp, int tokens, int batch,
+                                           std::int32_t dev, const char* op) {
+    DeviceLogprobView v{};
+    if (!lp.enabled()) { return v; }
+    if (lp.sampled_logprobs.data != nullptr) {
+        check_contiguous_dtype(lp.sampled_logprobs, DType::FP32, "sampled_logprobs", dev, op, false);
+        const bool ok = (tokens == 1)
+                            ? (lp.sampled_logprobs.ne[0] == batch && lp.sampled_logprobs.ne[1] == 1)
+                            : (lp.sampled_logprobs.ne[0] == tokens && lp.sampled_logprobs.ne[1] == batch &&
+                               lp.sampled_logprobs.ne[2] == 1);
+        if (!ok) { throw std::invalid_argument(std::string(op) + ": sampled_logprobs shape mismatch"); }
+        v.sampled_logprobs = static_cast<float*>(lp.sampled_logprobs.data);
+    }
+    const bool has_ids = (lp.top_token_ids.data != nullptr);
+    const bool has_lps = (lp.top_logprobs.data != nullptr);
+    if (has_ids != has_lps) {
+        throw std::invalid_argument(
+            std::string(op) + ": top_token_ids and top_logprobs must be both provided or both empty");
+    }
+    if (has_ids) {
+        check_contiguous_dtype(lp.top_token_ids, DType::I32, "top_token_ids", dev, op, false);
+        check_contiguous_dtype(lp.top_logprobs, DType::FP32, "top_logprobs", dev, op, false);
+        const int k_lp = lp.top_token_ids.ne[0];
+        if (k_lp < 1 || k_lp > kSamplerCandidateCap) {
+            throw std::invalid_argument(std::string(op) + ": top_logprobs K out of [1, 20]");
+        }
+        const bool ok =
+            (tokens == 1)
+                ? (lp.top_token_ids.ne[1] == batch && lp.top_token_ids.ne[2] == 1 &&
+                   lp.top_logprobs.ne[0] == k_lp && lp.top_logprobs.ne[1] == batch &&
+                   lp.top_logprobs.ne[2] == 1)
+                : (lp.top_token_ids.ne[1] == tokens && lp.top_token_ids.ne[2] == batch &&
+                   lp.top_token_ids.ne[3] == 1 && lp.top_logprobs.ne[0] == k_lp &&
+                   lp.top_logprobs.ne[1] == tokens && lp.top_logprobs.ne[2] == batch &&
+                   lp.top_logprobs.ne[3] == 1);
+        if (!ok) { throw std::invalid_argument(std::string(op) + ": top_logprobs shape mismatch"); }
+        v.top_token_ids = static_cast<int*>(lp.top_token_ids.data);
+        v.top_logprobs  = static_cast<float*>(lp.top_logprobs.data);
+        v.k_lp          = k_lp;
+    }
+    return v;
+}
+
+template <CandidateFormat Format>
 void select_candidates_impl(const Tensor& logits, int token_begin, int token_domain,
                             const SamplingConfig* configs, const Tensor& valid_columns,
                             const Tensor& drafts, Tensor& out, WorkspaceArena& workspace,
                             const ExecutionView& exec) {
-    constexpr const char* kOp = "vocabulary_candidates";
+    constexpr bool RelativeLse = (Format != CandidateFormat::Keys);
+    constexpr const char* kOp  = "vocabulary_candidates";
     if (!exec.valid()) { throw std::invalid_argument("vocabulary_candidates: invalid ExecutionView"); }
     if (logits.dtype != DType::BF16 && logits.dtype != DType::FP32) {
         throw std::invalid_argument("vocabulary_candidates: logits must be BF16 or FP32");
@@ -1653,21 +1895,21 @@ void select_candidates_impl(const Tensor& logits, int token_begin, int token_dom
         const dim3 grid(static_cast<unsigned>(selected.partials), static_cast<unsigned>(width));
         if (!fp32) {
             if (selected.tile == kWideTile) {
-                threshold_partial_bf16<16, RelativeLse, 3><<<grid, kBlockThreads, 0, stream>>>(
+                threshold_partial_bf16<16, Format, 3><<<grid, kBlockThreads, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(logits.data), rows, token_begin, token_domain,
                     configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap);
             } else {
-                threshold_partial_bf16<8, RelativeLse, 4><<<grid, kBlockThreads, 0, stream>>>(
+                threshold_partial_bf16<8, Format, 4><<<grid, kBlockThreads, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(logits.data), rows, token_begin, token_domain,
                     configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap);
             }
         } else {
             if (selected.tile == kWideTile) {
-                threshold_partial_f32<16, RelativeLse, 3><<<grid, kBlockThreads, 0, stream>>>(
+                threshold_partial_f32<16, Format, 3><<<grid, kBlockThreads, 0, stream>>>(
                     static_cast<const float*>(logits.data), rows, token_begin, token_domain,
                     configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap);
             } else {
-                threshold_partial_f32<8, RelativeLse, 4><<<grid, kBlockThreads, 0, stream>>>(
+                threshold_partial_f32<8, Format, 4><<<grid, kBlockThreads, 0, stream>>>(
                     static_cast<const float*>(logits.data), rows, token_begin, token_domain,
                     configs, valid_ptr, draft_r, tokens, offset, partial, selected.partials, cap);
             }
@@ -1675,21 +1917,21 @@ void select_candidates_impl(const Tensor& logits, int token_begin, int token_dom
 
         if (cap == 1) {
             if (selected.partials > 1) {
-                merge_greedy<RelativeLse><<<static_cast<unsigned>(width), 128, 0, stream>>>(
+                merge_greedy<Format><<<static_cast<unsigned>(width), 128, 0, stream>>>(
                     partial, result, selected.partials, configs, valid_ptr, tokens, offset);
             }
         } else {
             auto* next = second;
             for (int lists = selected.partials; lists > 1;) {
                 if (lists <= kMergeFanInSmall) {
-                    merge_topk<8, RelativeLse>
+                    merge_topk<8, Format>
                         <<<dim3(1, static_cast<unsigned>(width)), kBlockThreads, 0, stream>>>(
                             partial, result, lists, 1, configs, tokens, offset, valid_ptr);
                     break;
                 }
                 const int groups  = div_up(lists, kMergeFanInLarge);
                 auto* destination = (groups == 1) ? result : next;
-                merge_topk<16, RelativeLse>
+                merge_topk<16, Format>
                     <<<dim3(static_cast<unsigned>(groups), static_cast<unsigned>(width)),
                        kBlockThreads, 0, stream>>>(partial, destination, lists, groups, configs,
                                                    tokens, offset, valid_ptr);
@@ -1794,7 +2036,7 @@ std::size_t vocabulary_candidates_workspace_capacity_bytes(std::int32_t physical
                                                            std::int64_t max_columns,
                                                            std::int32_t candidates,
                                                            CandidateFormat format) {
-    const bool rel_lse = format == CandidateFormat::KeysWithLse;
+    const bool rel_lse = (format != CandidateFormat::Keys);
     return std::max(
         plan_selection(physical_rows, max_columns, candidates, rel_lse).bytes(),
         plan_selection(physical_rows, std::min<std::int64_t>(max_columns, kWideTileColumns - 1),
@@ -1807,12 +2049,15 @@ void vocabulary_candidates(const Tensor& logits, std::int32_t token_begin,
                            const Tensor& valid_columns, const Tensor& drafts,
                            CandidateFormat format, Tensor& out, WorkspaceArena& workspace,
                            const ExecutionView& exec) {
-    if (format == CandidateFormat::KeysWithLse) {
-        select_candidates_impl<true>(logits, token_begin, token_domain, configs, valid_columns,
-                                     drafts, out, workspace, exec);
+    if (format == CandidateFormat::KeysWithLogprobLse) {
+        select_candidates_impl<CandidateFormat::KeysWithLogprobLse>(
+            logits, token_begin, token_domain, configs, valid_columns, drafts, out, workspace, exec);
+    } else if (format == CandidateFormat::KeysWithLse) {
+        select_candidates_impl<CandidateFormat::KeysWithLse>(
+            logits, token_begin, token_domain, configs, valid_columns, drafts, out, workspace, exec);
     } else {
-        select_candidates_impl<false>(logits, token_begin, token_domain, configs, valid_columns,
-                                      drafts, out, workspace, exec);
+        select_candidates_impl<CandidateFormat::Keys>(
+            logits, token_begin, token_domain, configs, valid_columns, drafts, out, workspace, exec);
     }
 }
 
@@ -1854,32 +2099,80 @@ void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig
     check_live_rows(live_rows, batch, dev, kOp);
 
     if (has_lse) {
-        sample_kernel<true><<<static_cast<unsigned>(batch), 32, 0, cuda_stream_of(exec)>>>(
+        sample_kernel<1><<<static_cast<unsigned>(batch), 32, 0, cuda_stream_of(exec)>>>(
             static_cast<const unsigned long long*>(candidates.data), cap, batch, ranks, configs,
             static_cast<const int*>(logical_positions.data), purpose, static_cast<int*>(output.data),
-            static_cast<const int*>(live_rows.data), static_cast<float*>(top1_probabilities.data));
+            static_cast<const int*>(live_rows.data), static_cast<float*>(top1_probabilities.data),
+            DeviceLogprobView{});
     } else {
-        sample_kernel<false><<<static_cast<unsigned>(batch), 32, 0, cuda_stream_of(exec)>>>(
+        sample_kernel<0><<<static_cast<unsigned>(batch), 32, 0, cuda_stream_of(exec)>>>(
             static_cast<const unsigned long long*>(candidates.data), cap, batch, ranks, configs,
             static_cast<const int*>(logical_positions.data), purpose, static_cast<int*>(output.data),
-            static_cast<const int*>(live_rows.data), nullptr);
+            static_cast<const int*>(live_rows.data), nullptr, DeviceLogprobView{});
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig* configs,
+                                  const Tensor& logical_positions, std::int32_t purpose,
+                                  Tensor& output, const LogprobOutputs& logprobs,
+                                  const Tensor& live_rows, const ExecutionView& exec) {
+    if (!logprobs.enabled()) {
+        sample_vocabulary_candidates(candidates, configs, logical_positions, purpose, output,
+                                     Tensor{}, live_rows, exec);
+        return;
+    }
+    constexpr const char* kOp = "sample_vocabulary_candidates(logprobs)";
+    if (!exec.valid()) { throw std::invalid_argument(std::string(kOp) + ": invalid ExecutionView"); }
+    const auto dev = exec.device_id();
+    check_contiguous_dtype(candidates, DType::I64, "candidates", dev, kOp, false);
+    const int cap   = candidates.ne[0] - 1;
+    const int batch = candidates.ne[2];
+    const int ranks = candidates.ne[3];
+    if ((cap != 1 && cap != kSamplerCandidateCap) || candidates.ne[1] != 1 || batch < 1 ||
+        ranks < 1 || ranks > 16) {
+        throw std::invalid_argument(std::string(kOp) + ": invalid KeysWithLogprobLse shape");
+    }
+    if (!configs && cap != 1) {
+        throw std::invalid_argument(std::string(kOp) + ": null configs requires K=1");
+    }
+    check_contiguous_dtype(output, DType::I32, "output", dev, kOp, false);
+    if (output.ne[0] != batch || output.ne[1] != 1) {
+        throw std::invalid_argument(std::string(kOp) + ": output shape mismatch");
+    }
+    if (configs) {
+        check_contiguous_dtype(logical_positions, DType::I32, "logical_positions", dev, kOp, false);
+        if (logical_positions.ne[0] != batch || logical_positions.ne[1] != 1) {
+            throw std::invalid_argument(std::string(kOp) + ": logical_positions mismatch");
+        }
+    }
+    const DeviceLogprobView lp_view = validate_logprob_outputs(logprobs, 1, batch, dev, kOp);
+    check_live_rows(live_rows, batch, dev, kOp);
+
+    sample_kernel<2><<<static_cast<unsigned>(batch), 32, 0, cuda_stream_of(exec)>>>(
+        static_cast<const unsigned long long*>(candidates.data), cap, batch, ranks, configs,
+        static_cast<const int*>(logical_positions.data), purpose, static_cast<int*>(output.data),
+        static_cast<const int*>(live_rows.data), nullptr, lp_view);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* configs,
                                   const Tensor& drafts, const Tensor& current_extents,
                                   const Tensor& base_positions, Tensor& licensed_tokens,
-                                  Tensor& licensed_counts, const Tensor& live_rows,
-                                  const ExecutionView& exec) {
+                                  Tensor& licensed_counts, const LogprobOutputs& logprobs,
+                                  const Tensor& live_rows, const ExecutionView& exec) {
     constexpr const char* kOp = "accept_vocabulary_candidates";
     if (!exec.valid() || !configs) {
         throw std::invalid_argument("accept_vocabulary_candidates: invalid exec or null configs");
     }
-    const auto dev = exec.device_id();
+    const auto dev      = exec.device_id();
+    const bool has_lps  = logprobs.enabled();
     check_contiguous_dtype(keys, DType::I64, "keys", dev, kOp, false);
-    const int cap = keys.ne[0], w = keys.ne[1], batch = keys.ne[2], ranks = keys.ne[3];
-    const int d = w - 1;
+    const int cap   = keys.ne[0] - (has_lps ? 1 : 0);
+    const int w     = keys.ne[1];
+    const int batch = keys.ne[2];
+    const int ranks = keys.ne[3];
+    const int d     = w - 1;
     if ((cap != 1 && cap != kSamplerCandidateCap) || w < 2 || w > kMaxVerifyWarps || batch < 1 ||
         ranks < 1 || ranks > 16) {
         throw std::invalid_argument("accept_vocabulary_candidates: invalid keys shape");
@@ -1898,30 +2191,56 @@ void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* conf
         licensed_counts.ne[0] != batch) {
         throw std::invalid_argument("accept_vocabulary_candidates: shape mismatch");
     }
+    const DeviceLogprobView lp_view = validate_logprob_outputs(logprobs, w, batch, dev, kOp);
     check_live_rows(live_rows, batch, dev, kOp);
 
-    accept_kernel<<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0, cuda_stream_of(exec)>>>(
-        static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
-        make_token_rows(drafts), static_cast<const int*>(current_extents.data),
-        static_cast<const int*>(base_positions.data), static_cast<int*>(licensed_tokens.data),
-        static_cast<int*>(licensed_counts.data), static_cast<const int*>(live_rows.data));
+    if (has_lps) {
+        accept_kernel<true><<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0,
+                              cuda_stream_of(exec)>>>(
+            static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
+            make_token_rows(drafts), static_cast<const int*>(current_extents.data),
+            static_cast<const int*>(base_positions.data), static_cast<int*>(licensed_tokens.data),
+            static_cast<int*>(licensed_counts.data), static_cast<const int*>(live_rows.data),
+            lp_view);
+    } else {
+        accept_kernel<false><<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0,
+                               cuda_stream_of(exec)>>>(
+            static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
+            make_token_rows(drafts), static_cast<const int*>(current_extents.data),
+            static_cast<const int*>(base_positions.data), static_cast<int*>(licensed_tokens.data),
+            static_cast<int*>(licensed_counts.data), static_cast<const int*>(live_rows.data),
+            DeviceLogprobView{});
+    }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* configs,
+                                  const Tensor& drafts, const Tensor& current_extents,
+                                  const Tensor& base_positions, Tensor& licensed_tokens,
+                                  Tensor& licensed_counts, const Tensor& live_rows,
+                                  const ExecutionView& exec) {
+    accept_vocabulary_candidates(keys, configs, drafts, current_extents, base_positions,
+                                 licensed_tokens, licensed_counts, LogprobOutputs{}, live_rows, exec);
 }
 
 void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfig* configs,
                                          const Tensor& drafts, const Tensor& candidate_ids,
                                          const Tensor& proposal_q, const Tensor& current_extents,
                                          const Tensor& base_positions, Tensor& licensed_tokens,
-                                         Tensor& licensed_counts, const Tensor& live_rows,
-                                         const ExecutionView& exec) {
+                                         Tensor& licensed_counts, const LogprobOutputs& logprobs,
+                                         const Tensor& live_rows, const ExecutionView& exec) {
     constexpr const char* kOp = "accept_vocabulary_candidates_sparse";
     if (!exec.valid() || !configs) {
         throw std::invalid_argument("accept_vocabulary_candidates_sparse: invalid exec/configs");
     }
-    const auto dev = exec.device_id();
+    const auto dev     = exec.device_id();
+    const bool has_lps = logprobs.enabled();
     check_contiguous_dtype(keys, DType::I64, "keys", dev, kOp, false);
-    const int cap = keys.ne[0], w = keys.ne[1], batch = keys.ne[2], ranks = keys.ne[3];
-    const int d = w - 1;
+    const int cap   = keys.ne[0] - (has_lps ? 1 : 0);
+    const int w     = keys.ne[1];
+    const int batch = keys.ne[2];
+    const int ranks = keys.ne[3];
+    const int d     = w - 1;
     if ((cap != 1 && cap != kSamplerCandidateCap) || w < 2 || w > kMaxVerifyWarps || batch < 1 ||
         ranks < 1 || ranks > 16) {
         throw std::invalid_argument("accept_vocabulary_candidates_sparse: invalid keys shape");
@@ -1946,16 +2265,38 @@ void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfi
         licensed_counts.ne[0] != batch) {
         throw std::invalid_argument("accept_vocabulary_candidates_sparse: shape mismatch");
     }
+    const DeviceLogprobView lp_view = validate_logprob_outputs(logprobs, w, batch, dev, kOp);
     check_live_rows(live_rows, batch, dev, kOp);
 
-    accept_sparse_kernel<<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0,
-                           cuda_stream_of(exec)>>>(
-        static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
-        make_token_rows(drafts), make_sparse_proposal(candidate_ids, proposal_q),
-        static_cast<const int*>(current_extents.data), static_cast<const int*>(base_positions.data),
-        static_cast<int*>(licensed_tokens.data), static_cast<int*>(licensed_counts.data),
-        static_cast<const int*>(live_rows.data));
+    if (has_lps) {
+        accept_sparse_kernel<true><<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0,
+                                     cuda_stream_of(exec)>>>(
+            static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
+            make_token_rows(drafts), make_sparse_proposal(candidate_ids, proposal_q),
+            static_cast<const int*>(current_extents.data), static_cast<const int*>(base_positions.data),
+            static_cast<int*>(licensed_tokens.data), static_cast<int*>(licensed_counts.data),
+            static_cast<const int*>(live_rows.data), lp_view);
+    } else {
+        accept_sparse_kernel<false><<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0,
+                                      cuda_stream_of(exec)>>>(
+            static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
+            make_token_rows(drafts), make_sparse_proposal(candidate_ids, proposal_q),
+            static_cast<const int*>(current_extents.data), static_cast<const int*>(base_positions.data),
+            static_cast<int*>(licensed_tokens.data), static_cast<int*>(licensed_counts.data),
+            static_cast<const int*>(live_rows.data), DeviceLogprobView{});
+    }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfig* configs,
+                                         const Tensor& drafts, const Tensor& candidate_ids,
+                                         const Tensor& proposal_q, const Tensor& current_extents,
+                                         const Tensor& base_positions, Tensor& licensed_tokens,
+                                         Tensor& licensed_counts, const Tensor& live_rows,
+                                         const ExecutionView& exec) {
+    accept_vocabulary_candidates_sparse(keys, configs, drafts, candidate_ids, proposal_q,
+                                        current_extents, base_positions, licensed_tokens,
+                                        licensed_counts, LogprobOutputs{}, live_rows, exec);
 }
 
 std::size_t candidate_selector_path_workspace_capacity_bytes(CandidateSelectorInput,

@@ -36,6 +36,59 @@ std::uint64_t steady_now_ns() noexcept {
                                           .count());
 }
 
+std::string sanitize_utf8_lossy(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    std::size_t i = 0;
+    while (i < raw.size()) {
+        const auto b0 = static_cast<unsigned char>(raw[i]);
+        if (b0 < 0x80U) {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+            continue;
+        }
+        std::size_t need = 0;
+        if ((b0 & 0xE0U) == 0xC0U && b0 >= 0xC2U) {
+            need = 2;
+        } else if ((b0 & 0xF0U) == 0xE0U) {
+            need = 3;
+        } else if ((b0 & 0xF8U) == 0xF0U && b0 <= 0xF4U) {
+            need = 4;
+        }
+        bool valid = (need >= 2 && i + need <= raw.size());
+        for (std::size_t k = 1; valid && k < need; ++k) {
+            if ((static_cast<unsigned char>(raw[i + k]) & 0xC0U) != 0x80U) { valid = false; }
+        }
+        if (valid) {
+            out.append(raw.data() + i, need);
+            i += need;
+        } else {
+            out.append("ï¿½", 3);
+            ++i;
+        }
+    }
+    return out;
+}
+
+protocol::TokenLogprobEntry materialize_token_logprob(const frontend::TextFrontend& fe,
+                                                      const model::TokenLogprob& src) {
+    protocol::TokenLogprobEntry e{};
+    const std::string raw = fe.decode_token_bytes(src.token_id);
+    e.token               = sanitize_utf8_lossy(raw);
+    e.logprob             = src.logprob;
+    e.bytes.assign(raw.begin(), raw.end());
+    e.top_logprobs.reserve(src.top_logprobs.size());
+    for (const auto& [tid, lp] : src.top_logprobs) {
+        protocol::TopLogprobEntry top{};
+        const std::string traw = fe.decode_token_bytes(tid);
+        top.token              = sanitize_utf8_lossy(traw);
+        top.logprob            = lp;
+        top.bytes.assign(traw.begin(), traw.end());
+        e.top_logprobs.push_back(std::move(top));
+    }
+    return e;
+}
+
 std::string finish_reason_str(engine::FinishReason r) {
     switch (r) {
     case engine::FinishReason::Eos: return "stop";
@@ -208,6 +261,8 @@ struct ServingRuntime::Impl {
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         protocol::SseStreamEmitter emitter;
         std::vector<net::HttpHeader> thdrs;
+        std::vector<protocol::TokenLogprobEntry> token_logprobs;
+        std::vector<protocol::TokenLogprobEntry> pending_stream_logprobs;
         std::deque<std::string> pending_writes;
         std::size_t pending_bytes          = 0;
         std::uint64_t backpressure_since_ns = 0;
@@ -319,6 +374,7 @@ struct ServingRuntime::Impl {
     static engine::EngineRuntimeConfig make_rt_config(const ServingConfig& cfg) {
         engine::EngineRuntimeConfig rc;
         rc.engine    = cfg.engine;
+        rc.pacer     = cfg.pacer;
         rc.idle_wait = std::chrono::microseconds{200};
         return rc;
     }
@@ -547,6 +603,15 @@ struct ServingRuntime::Impl {
                 finish_direct_session(sess->req_id);
                 return;
             }
+            if (sess->creq.sampling.return_logprobs && !ev.token_logprobs.empty()) {
+                for (const auto& tlp : ev.token_logprobs) {
+                    auto entry = materialize_token_logprob(*frontend, tlp);
+                    if (sess->creq.stream) {
+                        sess->pending_stream_logprobs.push_back(entry);
+                    }
+                    sess->token_logprobs.push_back(std::move(entry));
+                }
+            }
             if (sess->creq.stream) {
                 if (!sess->headers_written) {
                     sess->headers_written = true;
@@ -554,6 +619,10 @@ struct ServingRuntime::Impl {
                     std::string start_buf;
                     sess->emitter.emit_start(start_buf, sess->prompt_tokens);
                     enqueue_sse_bytes(sess, std::move(start_buf));
+                }
+                if (!sess->pending_stream_logprobs.empty() && !deltas.empty()) {
+                    deltas.back().logprobs = std::move(sess->pending_stream_logprobs);
+                    sess->pending_stream_logprobs.clear();
                 }
                 for (const auto& d : deltas) {
                     std::string chunk;
@@ -608,6 +677,16 @@ struct ServingRuntime::Impl {
                 sess->emitter.emit_start(start_buf, sess->prompt_tokens);
                 enqueue_sse_bytes(sess, std::move(start_buf));
             }
+            if (!sess->pending_stream_logprobs.empty()) {
+                if (!tail.empty()) {
+                    tail.back().logprobs = std::move(sess->pending_stream_logprobs);
+                } else {
+                    protocol::CanonicalStreamDelta lp_tail{};
+                    lp_tail.logprobs = std::move(sess->pending_stream_logprobs);
+                    tail.push_back(std::move(lp_tail));
+                }
+                sess->pending_stream_logprobs.clear();
+            }
             for (const auto& d : tail) {
                 std::string chunk;
                 sess->emitter.emit_delta(chunk, d);
@@ -622,6 +701,7 @@ struct ServingRuntime::Impl {
         comp.content       = sess->decoder->accumulated_content();
         comp.reasoning     = sess->decoder->accumulated_reasoning();
         comp.tool_calls    = sess->decoder->completed_tool_calls();
+        comp.logprobs      = std::move(sess->token_logprobs);
         comp.finish_reason = sess->decoder->stopped_by_stop_string()
                                  ? "stop"
                                  : finish_reason_str(ev.finish_reason);

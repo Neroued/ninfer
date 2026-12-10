@@ -95,6 +95,10 @@ void print_usage() {
                  "  --warmup <0|1>               Enable startup Prefill/Graph/Vision warmup (default: 1)\n"
                  "  --prefix-reuse <0|1>         Enable L3 prefix cache reuse (default: 1)\n"
                  "  --overlap <0|1>              Enable Overlap=1 decode pipeline (default: 1)\n"
+                 "  --batch-shape <policy>       graph-bucket | mixed-packed (default: graph-bucket)\n"
+                 "  --spec-adaptive <0|1>        Enable adaptive speculative budget (default: 1)\n"
+                 "  --spec-min-expand <f>        Adaptive spec expand EWMA threshold (default: 0.45)\n"
+                 "  --spec-max-shrink <f>        Adaptive spec shrink EWMA threshold (default: 0.20)\n"
                  "  --expert-cache-bytes <B>     Enable MoE host offload with GPU cache size\n"
                  "  --comm-backend <name>        auto | roce_verbs | nccl | noop\n"
                  "  --moe-backend <name>         auto | local_resident | ep_varlen_a2a | ep_dense_agrs\n"
@@ -128,6 +132,7 @@ int main(int argc, char** argv) {
 
     ninfer::distributed::DistributedDriverConfig dcfg{};
     dcfg.rank0_options.max_batch_size = 16;
+    ninfer::runtime::EngineRuntimeOverrides eng_overrides{};
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -187,6 +192,21 @@ int main(int argc, char** argv) {
                 cfg.instance_id = std::string(next());
             } else if (arg == "--log-level") {
                 log_level = std::string(next());
+            } else if (arg == "--batch-shape") {
+                const auto v = next();
+                if (v == "graph-bucket" || v == "graph_bucket") {
+                    eng_overrides.batch_shape = ninfer::engine::BatchShapePolicy::GraphBucketFirst;
+                } else if (v == "mixed-packed" || v == "mixed_packed") {
+                    eng_overrides.batch_shape = ninfer::engine::BatchShapePolicy::MixedPacked;
+                } else {
+                    throw std::invalid_argument("invalid --batch-shape: " + std::string(v));
+                }
+            } else if (arg == "--spec-adaptive") {
+                eng_overrides.spec_adaptive = (std::stoi(std::string(next())) != 0);
+            } else if (arg == "--spec-min-expand") {
+                eng_overrides.spec_min_accept_to_expand = std::stod(std::string(next()));
+            } else if (arg == "--spec-max-shrink") {
+                eng_overrides.spec_max_accept_to_shrink = std::stod(std::string(next()));
             } else if (arg == "--local-devices") {
                 dcfg.local_device_ids = parse_u32_csv(next());
             } else if (arg == "--deployment") {
@@ -255,6 +275,14 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
 
+        // Shared atomic offload busy signal wired from L1 LocalOffloadMoeBackend -> L4 HostTransferPacer.
+        std::atomic<bool> host_offload_busy{false};
+        if (dcfg.rank0_options.expert_cache_bytes > 0U) {
+            dcfg.rank0_options.host_offload_busy = &host_offload_busy;
+            cfg.pacer.enabled                    = true;
+            cfg.pacer.external_l2_offload_busy   = &host_offload_busy;
+        }
+
         std::unique_ptr<ninfer::model::ModelInstance> single_instance;
         std::unique_ptr<ninfer::distributed::DistributedExecutionDriver> dist_driver;
         ninfer::model::ExecutionBackend* exec_backend = nullptr;
@@ -289,8 +317,8 @@ int main(int argc, char** argv) {
         }
 
         const auto& desc = local_inst->descriptor();
-        cfg.engine       = ninfer::runtime::build_engine_config(
-            desc, ninfer::runtime::EngineRuntimeOverrides{initial_role});
+        eng_overrides.initial_role = initial_role;
+        cfg.engine                 = ninfer::runtime::build_engine_config(desc, eng_overrides);
         if (dcfg.rank0_options.enable_vision) {
             cfg.multimodal_hook = ninfer::runtime::build_multimodal_hook(*local_inst);
         }

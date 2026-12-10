@@ -90,6 +90,7 @@ private:
     std::uint32_t ep_size_  = 1;
     std::uint32_t etp_size_ = 1;
     std::uint32_t adp_size_ = 1;
+    std::uint32_t adp_rank_ = 0;
     std::uint32_t sp_size_  = 1;
     std::size_t moe_ws_bytes_ = 0;
 };

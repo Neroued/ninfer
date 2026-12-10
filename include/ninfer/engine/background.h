@@ -20,9 +20,10 @@ namespace ninfer::engine {
 using ninfer::SpscRing;
 
 struct HostTransferPacerConfig {
-    bool enabled                    = false;
-    std::size_t max_bytes_per_tick  = std::size_t{4} * 1024 * 1024;
-    std::size_t max_in_flight_bytes = std::size_t{16} * 1024 * 1024;
+    bool enabled                              = false;
+    std::size_t max_bytes_per_tick            = std::size_t{4} * 1024 * 1024;
+    std::size_t max_in_flight_bytes           = std::size_t{16} * 1024 * 1024;
+    std::atomic<bool>* external_l2_offload_busy = nullptr;
 };
 
 class HostTransferPacer {
@@ -37,7 +38,9 @@ public:
     }
 
     [[nodiscard]] bool l2_offload_busy() const noexcept {
-        return l2_offload_busy_.load(std::memory_order_acquire);
+        return l2_offload_busy_.load(std::memory_order_acquire) ||
+               (config_.external_l2_offload_busy != nullptr &&
+                config_.external_l2_offload_busy->load(std::memory_order_acquire));
     }
 
     [[nodiscard]] bool try_acquire(std::size_t bytes) noexcept;

@@ -183,6 +183,7 @@ struct EngineCore::Impl {
         bool high_priority_recovery        = false;
         bool cancel_requested              = false;
         bool imported_from_pd              = false;
+        bool pending_constraint_dead_end   = false;
         RequestPhase phase                 = RequestPhase::Queued;
         FinishReason finish_reason         = FinishReason::None;
         std::unique_ptr<text::GrammarSession> grammar;
@@ -229,6 +230,7 @@ struct EngineCore::Impl {
     model::ExecutionBackend& backend;
     text::GrammarCompiler* grammar_compiler = nullptr;
     StepObserver* observer                  = nullptr;
+    TaskPool* grammar_pool                  = nullptr;
     StepScheduler scheduler;
     DomainPlanner domain_planner;
     FlightWindow flight_window;
@@ -259,12 +261,14 @@ struct EngineCore::Impl {
     FlatMap<model::RequestId, RequestStatusView> completed_history;
     FlatMap<model::RequestId, const model::SequenceStepOutput*> scratch_out_map;
 
+    std::deque<model::DecisionNeeded> pending_head_decisions;
     std::vector<RequestDeltaEvent> events;
     EngineStats stats{};
 
     Impl(EngineConfig cfg, model::ExecutionBackend& be, text::GrammarCompiler* gc,
-         StepObserver* obs)
+         StepObserver* obs, TaskPool* gp)
         : config(std::move(cfg)), backend(be), grammar_compiler(gc), observer(obs),
+          grammar_pool(gp),
           scheduler(config.scheduler),
           flight_window(resolve_pp_size(config),
                         config.scheduler.speculative.enabled &&
@@ -968,55 +972,134 @@ struct EngineCore::Impl {
         }
     }
 
+    void dispatch_decision_batch(const model::DecisionNeeded& needed) {
+        model::DecisionBatch batch;
+        batch.step_id     = needed.step_id;
+        batch.flight_slot = needed.flight_slot;
+        batch.replica_id  = needed.replica_id;
+        batch.stage       = needed.stage;
+        batch.inputs.resize(needed.requests.size());
+
+        std::vector<text::GrammarBatchItem> batch_items;
+        std::vector<std::size_t> item_indices;
+        std::vector<model::RequestId> item_req_ids;
+        batch_items.reserve(needed.requests.size());
+        item_indices.reserve(needed.requests.size());
+        item_req_ids.reserve(needed.requests.size());
+
+        for (std::size_t i = 0; i < needed.requests.size(); ++i) {
+            const auto& dreq = needed.requests[i];
+            auto& in         = batch.inputs[i];
+            in.request_id      = dreq.request_id;
+            in.seq_id          = dreq.seq_id;
+            in.approved_drafts = dreq.proposed_drafts;
+
+            const auto rit = requests.find(dreq.request_id);
+            if (rit != requests.end() && rit->second.grammar) {
+                auto& gs              = *rit->second.grammar;
+                const std::size_t pos = in.approved_drafts.size() + 1;
+                in.grammar_mask.assign(pos * gs.mask_words(), 0U);
+                text::GrammarBatchItem gi;
+                gi.session = &gs;
+                gi.drafts  = in.approved_drafts;
+                gi.words   = in.grammar_mask;
+                batch_items.push_back(gi);
+                item_indices.push_back(i);
+                item_req_ids.push_back(dreq.request_id);
+            }
+        }
+
+        if (!batch_items.empty()) {
+            const auto results = text::fill_grammar_masks_batch(batch_items, grammar_pool);
+            for (std::size_t k = 0; k < results.size(); ++k) {
+                auto& in             = batch.inputs[item_indices[k]];
+                const bool base_dead = (results[k].dead_mask & 1U) != 0U;
+                if (base_dead) {
+                    in.dead_end    = true;
+                    in.mask_active = false;
+                    in.approved_drafts.clear();
+                    in.grammar_mask.clear();
+                    if (const auto rit = requests.find(item_req_ids[k]); rit != requests.end()) {
+                        rit->second.pending_constraint_dead_end = true;
+                    }
+                    continue;
+                }
+                in.dead_end = false;
+                // G-01: Clamp approved drafts to longest valid/reachable prefix so GPU never sees
+                // an all-zero or unreachable tail column (prevents asm("trap") & trims H2D bytes).
+                const std::uint32_t eff_k = std::min<std::uint32_t>(
+                    results[k].valid_drafts, static_cast<std::uint32_t>(in.approved_drafts.size()));
+                in.approved_drafts.resize(eff_k);
+                const std::uint32_t active_bits =
+                    (eff_k + 1U >= 32U) ? ~0U : ((1U << (eff_k + 1U)) - 1U);
+                in.mask_active = (results[k].active_mask & active_bits) != 0U;
+                if (!in.mask_active) {
+                    in.grammar_mask.clear();
+                } else {
+                    const std::size_t mw = batch_items[k].session->mask_words();
+                    in.grammar_mask.resize(static_cast<std::size_t>(eff_k + 1U) * mw);
+                }
+            }
+        }
+        backend.submit_decisions(batch);
+    }
+
+    bool flush_pending_head_decisions() {
+        bool flushed = false;
+        std::deque<model::DecisionNeeded> remaining;
+        while (!pending_head_decisions.empty()) {
+            auto needed = std::move(pending_head_decisions.front());
+            pending_head_decisions.pop_front();
+            const auto* fl = flight_window.find(needed.step_id);
+            if (!fl) { continue; }
+            if (fl->discard_on_complete) {
+                model::DecisionBatch abort_batch;
+                abort_batch.step_id       = needed.step_id;
+                abort_batch.flight_slot   = needed.flight_slot;
+                abort_batch.replica_id    = needed.replica_id;
+                abort_batch.stage         = needed.stage;
+                abort_batch.abort_discard = true;
+                backend.submit_decisions(abort_batch);
+                flushed = true;
+                continue;
+            }
+            if (fl->optimistic) {
+                remaining.push_back(std::move(needed));
+                continue;
+            }
+            dispatch_decision_batch(needed);
+            flushed = true;
+        }
+        pending_head_decisions = std::move(remaining);
+        return flushed;
+    }
+
     bool poll_and_process_outcomes(std::uint64_t now_ns) {
-        bool progressed = false;
+        bool progressed = flush_pending_head_decisions();
 
         // 1a. Pump two-phase async CPU decisions (speculative draft masks & split head sampling).
         for (auto& needed : backend.poll_decisions(now_ns)) {
             progressed = true;
-            model::DecisionBatch batch;
-            batch.step_id     = needed.step_id;
-            batch.flight_slot = needed.flight_slot;
-            batch.replica_id  = needed.replica_id;
-            batch.stage       = needed.stage;
-            batch.inputs.resize(needed.requests.size());
-
-            std::vector<text::GrammarBatchItem> batch_items;
-            std::vector<std::size_t> item_indices;
-            batch_items.reserve(needed.requests.size());
-            item_indices.reserve(needed.requests.size());
-
-            for (std::size_t i = 0; i < needed.requests.size(); ++i) {
-                const auto& dreq = needed.requests[i];
-                auto& in         = batch.inputs[i];
-                in.request_id      = dreq.request_id;
-                in.seq_id          = dreq.seq_id;
-                in.approved_drafts = dreq.proposed_drafts;
-
-                const auto rit = requests.find(dreq.request_id);
-                if (rit != requests.end() && rit->second.grammar) {
-                    auto& gs              = *rit->second.grammar;
-                    const std::size_t pos = in.approved_drafts.size() + 1;
-                    in.grammar_mask.assign(pos * gs.mask_words(), 0U);
-                    text::GrammarBatchItem gi;
-                    gi.session = &gs;
-                    gi.drafts  = in.approved_drafts;
-                    gi.words   = in.grammar_mask;
-                    batch_items.push_back(gi);
-                    item_indices.push_back(i);
+            if (needed.stage == model::DecisionStage::HeadSampling) {
+                const auto* fl = flight_window.find(needed.step_id);
+                if (!fl) { continue; }
+                if (fl->discard_on_complete) {
+                    model::DecisionBatch abort_batch;
+                    abort_batch.step_id       = needed.step_id;
+                    abort_batch.flight_slot   = needed.flight_slot;
+                    abort_batch.replica_id    = needed.replica_id;
+                    abort_batch.stage         = needed.stage;
+                    abort_batch.abort_discard = true;
+                    backend.submit_decisions(abort_batch);
+                    continue;
+                }
+                if (fl->optimistic) {
+                    // Hold until step k commits & promotes this flight (grammar must advance on tok_k first).
+                    pending_head_decisions.push_back(std::move(needed));
+                    continue;
                 }
             }
-
-            if (!batch_items.empty()) {
-                const auto results = text::fill_grammar_masks_batch(batch_items);
-                for (std::size_t k = 0; k < results.size(); ++k) {
-                    auto& in       = batch.inputs[item_indices[k]];
-                    in.mask_active = results[k].active_mask != 0;
-                    in.dead_end    = results[k].dead_mask != 0;
-                    if (!in.mask_active && !in.dead_end) in.grammar_mask.clear();
-                }
-            }
-            backend.submit_decisions(batch);
+            dispatch_decision_batch(needed);
         }
 
         // 1b. Poll completed replica outcomes from ExecutionBackend.
@@ -1078,6 +1161,7 @@ struct EngineCore::Impl {
                 if (req_it == requests.end()) continue;
                 auto& req = req_it->second;
                 if (req.in_flight_count > 0) --req.in_flight_count;
+                req.pending_constraint_dead_end = false;
 
                 if (req.phase == RequestPhase::Completed || req.phase == RequestPhase::Cancelled ||
                     req.phase == RequestPhase::Failed) {
@@ -1206,6 +1290,9 @@ struct EngineCore::Impl {
                                     RequestDeltaEvent ev;
                                     ev.request_id = req.id;
                                     ev.new_tokens.push_back(first_tok);
+                                    if (!so_it->second->token_logprobs.empty()) {
+                                        ev.token_logprobs.push_back(so_it->second->token_logprobs.front());
+                                    }
                                     events.push_back(std::move(ev));
                                 }
                             }
@@ -1231,7 +1318,12 @@ struct EngineCore::Impl {
                                 }
                                 RequestDeltaEvent ev;
                                 ev.request_id = req.id;
-                                if (!hit_eos) ev.new_tokens.push_back(tok);
+                                if (!hit_eos) {
+                                    ev.new_tokens.push_back(tok);
+                                    if (!so_it->second->token_logprobs.empty()) {
+                                        ev.token_logprobs.push_back(so_it->second->token_logprobs.front());
+                                    }
+                                }
                                 if (!ev.new_tokens.empty()) events.push_back(std::move(ev));
 
                                 const bool grammar_done =
@@ -1254,6 +1346,12 @@ struct EngineCore::Impl {
                 }
 
                 // Decode or SpecVerify completion.
+                if (req.pending_constraint_dead_end) {
+                    req.pending_constraint_dead_end = false;
+                    domain_batch_invalidated        = true;
+                    pending_finishes.push_back({req.id, FinishReason::Error, "ConstraintDeadEnd"});
+                    continue;
+                }
                 if (so_it == out_map.end()) continue;
                 const auto& so = *so_it->second;
 
@@ -1277,10 +1375,15 @@ struct EngineCore::Impl {
                                             req.total_tokens() + so.accepted_drafts);
 
                 SmallVector<TokenId, 8> committed_tokens;
+                std::vector<model::TokenLogprob> committed_logprobs;
+                if (!so.token_logprobs.empty()) {
+                    committed_logprobs.reserve(so.token_logprobs.size());
+                }
                 bool hit_eos = so.hit_eos;
                 bool hit_len = false;
 
-                for (TokenId tok : so.generated_tokens) {
+                for (std::size_t ti = 0; ti < so.generated_tokens.size(); ++ti) {
+                    const TokenId tok     = so.generated_tokens[ti];
                     const bool tok_is_eos = is_eos_token(tok, config.model_spec, req.sampling);
                     if (req.grammar) {
                         req.grammar->accept(tok);
@@ -1292,6 +1395,9 @@ struct EngineCore::Impl {
                     }
                     req.tokens.push_back(tok);
                     committed_tokens.push_back(tok);
+                    if (ti < so.token_logprobs.size()) {
+                        committed_logprobs.push_back(so.token_logprobs[ti]);
+                    }
 
                     if (req.grammar && req.grammar->observation().terminated) {
                         hit_eos = true;
@@ -1320,8 +1426,9 @@ struct EngineCore::Impl {
                 stats.committed_decode_tokens += committed_tokens.size();
                 if (!committed_tokens.empty()) {
                     RequestDeltaEvent ev;
-                    ev.request_id = req.id;
-                    ev.new_tokens = std::move(committed_tokens);
+                    ev.request_id     = req.id;
+                    ev.new_tokens     = std::move(committed_tokens);
+                    ev.token_logprobs = std::move(committed_logprobs);
                     events.push_back(std::move(ev));
                 }
 
@@ -1344,6 +1451,8 @@ struct EngineCore::Impl {
         } else {
             flight_window.promote_oldest_optimistic_domain();
         }
+        // Immediately drain any held SplitHead DecisionNeeded(k+1) in the same tick!
+        (void)flush_pending_head_decisions();
 
         // Pass 3: Execute finishes using max(completed_epoch, domain_discard_step, highest_in_flight).
         for (auto& pf : pending_finishes) {
@@ -1530,18 +1639,41 @@ struct EngineCore::Impl {
             if (cmd.work.empty()) { cmd.mode = model::StepMode::ZeroSource; }
         }
 
-        // Batch-fill XGrammar bitmasks for Decode AND Prefill final chunks (when sample == true).
-        // SpecVerify masks are computed asynchronously via poll_decisions(DraftProposal).
+        // Bind microbatch_id 1-to-1 to active flight_slot so PP P+2 slots never alias across ticks.
+        for (auto& cmd : env.replica_commands) {
+            cmd.microbatch_id = cmd.flight_slot;
+        }
+
+        // Batch-fill XGrammar bitmasks for non-split Decode AND Prefill final chunks (when sample == true).
+        // Optimistic Overlap k+1 Decode sets split_head_decision=true (masks computed in HeadSampling
+        // after step k commits); SpecVerify masks are computed asynchronously via DraftProposal.
         std::vector<GrammarJobRef> gjobs;
         std::vector<text::GrammarBatchItem> gitems;
         for (std::size_t ci = 0; ci < env.replica_commands.size(); ++ci) {
             auto& cmd = env.replica_commands[ci];
             if (cmd.mode == model::StepMode::ZeroSource || cmd.mode == model::StepMode::Idle) {
+                cmd.split_head_decision = false;
                 continue;
             }
+            bool any_decode_grammar = false;
+            bool all_decode_work    = (cmd.mode == model::StepMode::Decode && !cmd.work.empty());
+            for (const auto& w : cmd.work) {
+                if (w.kind != model::SequenceWorkKind::Decode) { all_decode_work = false; }
+                const auto& req = requests.at(w.request_id);
+                if (req.grammar != nullptr) { any_decode_grammar = true; }
+            }
+            cmd.split_head_decision =
+                (is_overlap_second && all_decode_work && any_decode_grammar &&
+                 config.enable_decode_overlap);
+
             for (std::size_t wi = 0; wi < cmd.work.size(); ++wi) {
                 auto& w   = cmd.work[wi];
                 auto& req = requests.at(w.request_id);
+                if (cmd.split_head_decision || w.kind == model::SequenceWorkKind::SpecVerify) {
+                    w.has_grammar_mask = (req.grammar != nullptr);
+                    w.grammar_mask.clear();
+                    continue;
+                }
                 const bool needs_sync_mask =
                     (req.grammar != nullptr) &&
                     (w.kind == model::SequenceWorkKind::Decode ||
@@ -1561,7 +1693,7 @@ struct EngineCore::Impl {
         }
 
         if (!gitems.empty()) {
-            const auto results = text::fill_grammar_masks_batch(gitems);
+            const auto results = text::fill_grammar_masks_batch(gitems, grammar_pool);
             for (std::size_t k = 0; k < results.size(); ++k) {
                 auto& w = env.replica_commands[gjobs[k].cmd_idx].work[gjobs[k].work_idx];
                 if (results[k].dead_mask != 0) {
@@ -1884,9 +2016,14 @@ struct EngineCore::Impl {
                     cmd.mode != model::StepMode::ZeroSource) {
                     return false;
                 }
-                if (cmd.split_head_decision) return false;
                 for (const auto& w : cmd.work) {
                     if (w.kind != model::SequenceWorkKind::Decode) return false;
+                    // P-02 rollback safety: skip optimistic k+1 when token-count penalties are active
+                    // so discarding k+1 cannot double-count surviving rows' token_counts_dev.
+                    if (w.sampling.presence_penalty != 0.0f ||
+                        w.sampling.frequency_penalty != 0.0f) {
+                        return false;
+                    }
                 }
             }
         }
@@ -2007,11 +2144,22 @@ struct EngineCore::Impl {
                         auto& cmd         = mb_env.replica_commands[ci];
                         cmd.step_id       = mb_env.step_id;
                         cmd.flight_slot   = mb_env.flight_slot;
-                        cmd.microbatch_id = mb;
+                        cmd.microbatch_id = mb_env.flight_slot;
                         if (mb < per_cmd_slices[ci].size()) {
                             cmd.work = std::move(per_cmd_slices[ci][mb]);
+                            if ((cmd.mode == model::StepMode::Decode ||
+                                 cmd.mode == model::StepMode::SpeculativeVerify) &&
+                                !cmd.work.empty() && !config.model_spec.graph_buckets.empty()) {
+                                const std::uint32_t mb_bucket = StepScheduler::select_graph_bucket(
+                                    static_cast<std::uint32_t>(cmd.work.size()),
+                                    config.model_spec.graph_buckets);
+                                cmd.use_graph         = (mb_bucket > 0);
+                                cmd.graph_bucket_rows = mb_bucket;
+                            }
                         } else {
                             cmd.work.clear();
+                            cmd.use_graph         = false;
+                            cmd.graph_bucket_rows = 0;
                             if (cmd.mode != model::StepMode::Idle) {
                                 cmd.mode = model::StepMode::ZeroSource;
                             }
@@ -2030,8 +2178,10 @@ struct EngineCore::Impl {
 };
 
 EngineCore::EngineCore(EngineConfig config, model::ExecutionBackend& backend,
-                       text::GrammarCompiler* grammar_compiler, StepObserver* observer)
-    : impl_(std::make_unique<Impl>(std::move(config), backend, grammar_compiler, observer)) {}
+                       text::GrammarCompiler* grammar_compiler, StepObserver* observer,
+                       TaskPool* grammar_pool)
+    : impl_(std::make_unique<Impl>(std::move(config), backend, grammar_compiler, observer,
+                                   grammar_pool)) {}
 
 EngineCore::~EngineCore()                                = default;
 EngineCore::EngineCore(EngineCore&&) noexcept            = default;

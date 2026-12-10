@@ -9,12 +9,14 @@
 #include "ninfer/ops/moe/types.h"
 #include "ninfer/types.h"
 
+#include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,6 +63,8 @@ struct MoeTopologySpec {
     const DeviceContext* device_context = nullptr; // Optional: enables aux overlap stream & events
     ExpertCache* expert_cache          = nullptr; // Required when host_offload_enabled == true
     ops::CpuExecutionView cpu_exec{};             // Optional CPU thread pool for offload misses
+    // Optional atomic busy signal wired from L4 HostTransferPacer (keeps L1 independent of L4).
+    std::atomic<bool>* host_offload_busy = nullptr;
 };
 
 // Group-consistent overflow indicator across all EP participants.
@@ -134,6 +138,32 @@ public:
     [[nodiscard]] virtual MoeOverflowResult
     check_last_overflow(const ExecutionView& /*exec*/) const {
         return {};
+    }
+
+    // Two-phase host-offload segmented graph state & hooks (implemented by LocalOffloadMoeBackend):
+    //   Phase 1 (enqueue_route_and_stage): pure GPU route + async D2H, capturable inside LayerPreMoeGraph.
+    //   Phase 2 (execute_routed_after_sync): host sync + ExpertCache paging + GPU/CPU routed MoE.
+    struct OffloadStageState {
+        ops::ExpertRoutes routes{};
+        Tensor shared_coeff{};
+        std::uint32_t local_tokens       = 0;
+        std::size_t workspace_used_bytes = 0;
+        bool hybrid_cpu                  = false;
+    };
+
+    virtual OffloadStageState enqueue_route_and_stage(const MoeDispatchInput& /*input*/,
+                                                      MemorySpan /*workspace*/,
+                                                      const ExecutionView& /*exec*/) {
+        throw std::logic_error(
+            "MoeBackend::enqueue_route_and_stage is only supported by host-offload backends");
+    }
+
+    virtual MoeOverflowResult execute_routed_after_sync(const MoeDispatchInput& /*input*/,
+                                                        const OffloadStageState& /*stage*/,
+                                                        Tensor /*output*/, MemorySpan /*workspace*/,
+                                                        const ExecutionView& /*exec*/) {
+        throw std::logic_error(
+            "MoeBackend::execute_routed_after_sync is only supported by host-offload backends");
     }
 };
 

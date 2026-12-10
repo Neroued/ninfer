@@ -27,6 +27,7 @@ struct ServingConfig {
     std::uint32_t telemetry_interval_ms   = 200;
     net::HttpServerConfig http{};
     engine::EngineConfig engine{};
+    engine::HostTransferPacerConfig pacer{};
     // Optional pure-CPU tokenizer/template metadata announced to ninfer-router in MuxHello.
     struct FrontendBootstrap {
         std::string tokenizer_json;

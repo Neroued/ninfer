@@ -215,8 +215,9 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     out.mtp_kv              = mtp_kv;
     out.df_full_kv          = df_full_kv;
     out.df_full_ptr         = df_full_ptr;
-    out.ltok_t              = ltok_t;
-    out.tcnt_t              = tcnt_t;
+    out.ltok_t               = ltok_t;
+    out.tcnt_t               = tcnt_t;
+    out.spec_capture_targets = cmd.spec_capture_targets;
     return out;
 }
 

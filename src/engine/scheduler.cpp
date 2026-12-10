@@ -103,7 +103,11 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
         std::uint32_t budget = cap > limit ? cap - limit : 0;
         for (const auto& s : offer.prefill_candidates) {
             if (budget == 0 || cmd.work.size() >= max_batch) break;
-            const std::uint32_t chunk = std::min(budget, s.remaining_prefill());
+            std::uint32_t chunk = std::min(budget, s.remaining_prefill());
+            if (s.replay_tokens == 0 && s.next_capture_token > s.computed_tokens &&
+                s.next_capture_token < s.total_tokens) {
+                chunk = std::min(chunk, s.next_capture_token - s.computed_tokens);
+            }
             if (chunk == 0) continue;
             model::SequenceStepWork w;
             w.request_id = s.request_id;
@@ -164,7 +168,11 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
     std::uint32_t budget = std::min(offer.prefill_budget, token_cap);
     for (const auto& s : offer.prefill_candidates) {
         if (budget == 0 || cmd.work.size() >= max_batch) break;
-        const std::uint32_t chunk = std::min(budget, s.remaining_prefill());
+        std::uint32_t chunk = std::min(budget, s.remaining_prefill());
+        if (s.replay_tokens == 0 && s.next_capture_token > s.computed_tokens &&
+            s.next_capture_token < s.total_tokens) {
+            chunk = std::min(chunk, s.next_capture_token - s.computed_tokens);
+        }
         if (chunk == 0) continue;
         model::SequenceStepWork w;
         w.request_id = s.request_id;

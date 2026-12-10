@@ -4,6 +4,7 @@
 #include "ninfer/ops/attention/sliding_window.h"
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/embedding.h"
+#include "ninfer/ops/indexing.h"
 #include "ninfer/ops/kv_cache.h"
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_candidates.h"
@@ -121,6 +122,25 @@ void Qwen35DFlashExecutor::materialize_ragged(const Tensor& captured_features,
         .rotary_dim = D,
         .theta      = df.rope_theta,
     };
+    // CoW-safe cyclic ring copy: when a sequence forks from a prefix checkpoint or CoW-freezes
+    // its state slab (src_offsets[b] != dst_offsets[b]), copy the prior 2048-slot SWA K/V ring
+    // before appending new tokens. Zero-work no-op on normal in-place decode steps (Graph-safe!).
+    if (ctx_.dflash_swa_k_field_idx != UINT32_MAX && ctx_.dflash_swa_v_field_idx != UINT32_MAX &&
+        state.src_offsets.data != nullptr) {
+        const std::size_t k_bytes =
+            static_cast<std::size_t>(k_field.layers) * k_field.layer_stride_bytes;
+        const std::size_t v_bytes =
+            static_cast<std::size_t>(v_field.layers) * v_field.layer_stride_bytes;
+        if (v_field.offset_bytes >= k_field.offset_bytes &&
+            v_field.offset_bytes + v_bytes <= state.image_bytes) {
+            ops::copy_state_region_if_cow(
+                state, k_field.offset_bytes,
+                (v_field.offset_bytes - k_field.offset_bytes) + v_bytes, exec);
+        } else {
+            ops::copy_state_region_if_cow(state, k_field.offset_bytes, k_bytes, exec);
+            ops::copy_state_region_if_cow(state, v_field.offset_bytes, v_bytes, exec);
+        }
+    }
 
     for (const auto& dl : w_.dflash.layers) {
         if (dl.kind == DraftLayerKind::SlidingAttention || full_kv != nullptr) {
@@ -181,6 +201,25 @@ void Qwen35DFlashExecutor::materialize_prefix(const Tensor& captured_features,
         .rotary_dim = D,
         .theta      = df.rope_theta,
     };
+    // CoW-safe cyclic ring copy: when a sequence forks from a prefix checkpoint or CoW-freezes
+    // its state slab (src_offsets[b] != dst_offsets[b]), copy the prior 2048-slot SWA K/V ring
+    // before appending new tokens. Zero-work no-op on normal in-place decode steps (Graph-safe!).
+    if (ctx_.dflash_swa_k_field_idx != UINT32_MAX && ctx_.dflash_swa_v_field_idx != UINT32_MAX &&
+        state.src_offsets.data != nullptr) {
+        const std::size_t k_bytes =
+            static_cast<std::size_t>(k_field.layers) * k_field.layer_stride_bytes;
+        const std::size_t v_bytes =
+            static_cast<std::size_t>(v_field.layers) * v_field.layer_stride_bytes;
+        if (v_field.offset_bytes >= k_field.offset_bytes &&
+            v_field.offset_bytes + v_bytes <= state.image_bytes) {
+            ops::copy_state_region_if_cow(
+                state, k_field.offset_bytes,
+                (v_field.offset_bytes - k_field.offset_bytes) + v_bytes, exec);
+        } else {
+            ops::copy_state_region_if_cow(state, k_field.offset_bytes, k_bytes, exec);
+            ops::copy_state_region_if_cow(state, v_field.offset_bytes, v_bytes, exec);
+        }
+    }
 
     for (const auto& dl : w_.dflash.layers) {
         if (dl.kind == DraftLayerKind::SlidingAttention || full_kv != nullptr) {

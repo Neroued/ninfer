@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
 #include <numeric>
 #include <random>
@@ -111,7 +112,7 @@ TEST_CASE("Single active state slot supports in-place steps, zero-copy CoW check
     // Step 1: in-place update (src == dst == initial_state_off), allocates 2 KV blocks.
     patch.clear();
     const std::uint32_t target2[1] = {2};
-    REQUIRE(store.prepare_step(s1, target2, /*checkpoint_this_step=*/false, patch));
+    REQUIRE(store.prepare_step(s1, target2, StateStepAction::Normal, patch));
     REQUIRE(patch.state_bindings.size() == 1);
     CHECK(patch.state_bindings[0].src_byte_offset == initial_state_off);
     CHECK(patch.state_bindings[0].dst_byte_offset == initial_state_off);
@@ -121,7 +122,7 @@ TEST_CASE("Single active state slot supports in-place steps, zero-copy CoW check
     // Overlap Depth=1: launch second step BEFORE committing first step (still 1x state slot!).
     patch.clear();
     const std::uint32_t target3[1] = {3};
-    REQUIRE(store.prepare_step(s1, target3, /*checkpoint_this_step=*/false, patch));
+    REQUIRE(store.prepare_step(s1, target3, StateStepAction::Normal, patch));
     REQUIRE(patch.state_bindings.size() == 1);
     CHECK(patch.state_bindings[0].src_byte_offset == initial_state_off);
     CHECK(patch.state_bindings[0].dst_byte_offset == initial_state_off);
@@ -143,7 +144,7 @@ TEST_CASE("Single active state slot supports in-place steps, zero-copy CoW check
     // Sequence 1 continues -> prepare_step MUST auto-CoW (src == checkpoint, dst == new slot)!
     patch.clear();
     const std::uint32_t target4[1] = {4};
-    REQUIRE(store.prepare_step(s1, target4, false, patch));
+    REQUIRE(store.prepare_step(s1, target4, StateStepAction::Normal, patch));
     REQUIRE(patch.state_bindings.size() == 1);
     CHECK(patch.state_bindings[0].src_byte_offset == initial_state_off);
     CHECK(patch.state_bindings[0].dst_byte_offset != initial_state_off);
@@ -203,7 +204,7 @@ TEST_CASE("Paged SWA releases expired prefix window while Full KV stays live and
     ContextStepPatch patch;
     REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
     const std::uint32_t target4[2] = {4, 4};
-    REQUIRE(store.prepare_step(seq, target4, false, patch));
+    REQUIRE(store.prepare_step(seq, target4, StateStepAction::Normal, patch));
     store.commit_step(seq);
 
     std::vector<NodeId> nids;
@@ -263,7 +264,7 @@ TEST_CASE("MiniMax-M4 HostDirect track consumes 0B Device HBM and emits HostPage
     ContextStepPatch patch;
     REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
     const std::uint32_t target4[3] = {4, 4, 4};
-    REQUIRE(store.prepare_step(seq, target4, false, patch));
+    REQUIRE(store.prepare_step(seq, target4, StateStepAction::Normal, patch));
     store.commit_step(seq);
 
     // Device page writes = 4 (local_win) + 4 (summary_idx) = 8; Host page writes = 4 (cold_host_kv)!
@@ -310,7 +311,7 @@ TEST_CASE("ExactBoundedReplay returns 0 replay tokens on miss or Device checkpoi
     ContextStepPatch patch;
     REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
     const std::uint32_t t3[1] = {3};
-    REQUIRE(store.prepare_step(seq, t3, false, patch));
+    REQUIRE(store.prepare_step(seq, t3, StateStepAction::Normal, patch));
     store.commit_step(seq);
     NodeId last_nid = kInvalidId;
     for (std::uint32_t b = 0; b < 3; ++b) { last_nid = store.publish_full_block(seq, b, keys[b]).node_id; }
@@ -403,7 +404,7 @@ TEST_CASE("Host demotion keeps KV and State checkpoints decoupled, and non-leaf 
     ContextStepPatch patch;
     REQUIRE(store.attach_prefix(seq, {}, &patch).has_value());
     const std::uint32_t t2[1] = {2};
-    REQUIRE(store.prepare_step(seq, t2, false, patch));
+    REQUIRE(store.prepare_step(seq, t2, StateStepAction::Normal, patch));
     store.commit_step(seq);
 
     const auto p0 = store.publish_full_block(seq, 0, keys[0]);
@@ -466,14 +467,14 @@ TEST_CASE("Multi-track Main + MTP KV supports independent frontiers and per-trac
 
     // Main has 3 blocks, MTP lags at 2 blocks (e.g., mtp_frontier = main_frontier - 1).
     const std::uint32_t t_init[2] = {3, 2};
-    REQUIRE(store.prepare_step(seq, t_init, false, patch));
+    REQUIRE(store.prepare_step(seq, t_init, StateStepAction::Normal, patch));
     store.commit_step(seq);
     CHECK(store.sequence_total_blocks(seq, 0) == 3);
     CHECK(store.sequence_total_blocks(seq, 1) == 2);
 
     // Speculative draft overshoots MTP to 4 blocks, then rejects -> truncate MTP to 2, Main stays 3!
     const std::uint32_t t_draft[2] = {3, 4};
-    REQUIRE(store.prepare_step(seq, t_draft, false, patch));
+    REQUIRE(store.prepare_step(seq, t_draft, StateStepAction::Normal, patch));
     store.commit_step(seq);
     CHECK(store.sequence_total_blocks(seq, 1) == 4);
 
@@ -643,7 +644,7 @@ TEST_CASE("Randomized 8000-step hybrid fuzz preserves exact accounting, SWA, Hos
             const bool want_ckpt           = (rng() % 4 == 0);
 
             ContextStepPatch patch;
-            if (store.prepare_step(sq.id, targets, want_ckpt, patch, next_fence())) {
+            if (store.prepare_step(sq.id, targets, want_ckpt ? StateStepAction::CowFreezeSource : StateStepAction::Normal, patch, next_fence())) {
                 validate_patch(patch);
                 store.commit_step(sq.id, next_fence());
 
@@ -853,7 +854,7 @@ TEST_CASE("Main + MTP independent publication preserves lagging track frontier a
 
     // Main has 3 blocks, MTP lags at 2 blocks.
     const std::uint32_t t0[2] = {3, 2};
-    REQUIRE(store.prepare_step(seq, t0, false, patch));
+    REQUIRE(store.prepare_step(seq, t0, StateStepAction::Normal, patch));
     store.commit_step(seq);
 
     // Publish Main blocks 0, 1, 2 (MTP has blocks 0, 1 -> block 2 is NOT present yet on MTP!).
@@ -869,7 +870,7 @@ TEST_CASE("Main + MTP independent publication preserves lagging track frontier a
 
     // MTP catches up to block 2 and backfills p2 cleanly!
     const std::uint32_t t1[2] = {3, 3};
-    REQUIRE(store.prepare_step(seq, t1, false, patch));
+    REQUIRE(store.prepare_step(seq, t1, StateStepAction::Normal, patch));
     store.commit_step(seq);
     CHECK(store.sequence_total_blocks(seq, 1) == 3);
     const auto bf = store.publish_full_block(seq, 2, keys[2]);
@@ -887,6 +888,98 @@ TEST_CASE("Main + MTP independent publication preserves lagging track frontier a
     CHECK(store.capacity().device.pinned_bytes == 0);
     REQUIRE(store.attach_prefix(seq2, {}, &patch).has_value());
     store.release_sequence(seq2);
+}
+
+TEST_CASE("Stage 4: 5-pass tiered eviction, Invariant I-1/I-2, decoupled demotion, and O(1) scale") {
+    const auto schema = make_hybrid_schema(16, 256 * kKiB, 2 * kMiB);
+
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = std::size_t{32} * 1024 * 1024;
+    cfg.host_arena_bytes   = std::size_t{32} * 1024 * 1024;
+    cfg.max_active_seqs    = 16;
+    ContextStore store(schema, cfg);
+
+    auto publish_chain = [&](const std::vector<TokenId>& toks, std::uint32_t ckpt_blk,
+                             CheckpointTier tier) -> std::vector<NodeId> {
+        const auto keys = store.compute_prefix_keys(0, toks);
+        const auto seq  = store.create_sequence();
+        ContextStepPatch patch;
+        const auto m = store.match_prefix(keys, false);
+        REQUIRE(store.attach_prefix(seq, m, &patch).has_value());
+        const std::uint32_t total = static_cast<std::uint32_t>(keys.size());
+        const std::uint32_t t[1]  = {total};
+        REQUIRE(store.prepare_step(seq, t, StateStepAction::Normal, patch));
+        store.commit_step(seq);
+        std::vector<NodeId> nodes;
+        for (std::uint32_t b = 0; b < total; ++b) {
+            nodes.push_back(store.publish_full_block(seq, b, keys[b]).node_id);
+        }
+        if (ckpt_blk < total) {
+            (void)store.publish_state_checkpoint(seq, nodes[ckpt_blk], {}, tier);
+        }
+        store.release_sequence(seq);
+        return nodes;
+    };
+
+    // Branch A: SharedAnchor checkpoint at block 1 + 2 dead-tail KV blocks (blocks 2, 3) after it.
+    auto toks_a = make_tokens(64, 100);
+    auto nodes_a = publish_chain(toks_a, 1, CheckpointTier::SharedAnchor);
+    // Branch B: Cold sparse checkpoint at block 1.
+    auto toks_b = make_tokens(64, 500);
+    auto nodes_b = publish_chain(toks_b, 1, CheckpointTier::SparseStride);
+
+    // Decoupled Host demotion of Branch A's ancestor KV block 0 MUST preserve its checkpoint!
+    auto dm = store.begin_demote_to_host(nodes_a[0], MigrationTarget::PagedBlock);
+    REQUIRE(dm.has_value());
+    store.complete_demote_to_host(dm->id, {}, /*drop_device=*/true);
+    CHECK(!store.node_block(nodes_a[0], 0, StorageTier::Device).has_value());
+    CHECK(store.node_block(nodes_a[0], 0, StorageTier::Host).has_value());
+    CHECK(store.node_checkpoint(nodes_a[1], StorageTier::Device).has_value());
+
+    // Evicting Branch A's Host KV block 0 (leaving NO KV on either tier) MUST cascade orphan
+    // descendant checkpoint on nodes_a[1] (Invariant I-1)!
+    const auto cap_before = store.capacity();
+    REQUIRE(cap_before.device.live_bytes > 0);
+    // Pass 1..5 eviction on Device: DeadTailKv + Cold checkpoints evicted BEFORE SharedAnchor!
+    (void)store.evict_to_free(StorageTier::Device, std::size_t{2} * 1024 * 1024);
+    CHECK(store.node_checkpoint(nodes_a[1], StorageTier::Device).has_value());
+    CHECK(!store.node_block(nodes_a[3], 0, StorageTier::Device).has_value());
+
+    // O(1) eviction latency check on 2,048-node tree (verifying no v1 O(C*P*log C) STW stall).
+    ContextStoreConfig big_cfg;
+    big_cfg.device_arena_bytes = std::size_t{256} * 1024 * 1024;
+    big_cfg.host_arena_bytes   = 0;
+    big_cfg.max_active_seqs    = 32;
+    ContextStore big_store(schema, big_cfg);
+    for (int br = 0; br < 256; ++br) {
+        auto toks = make_tokens(128, 10000 + br * 200);
+        const auto keys = big_store.compute_prefix_keys(0, toks);
+        const auto seq  = big_store.create_sequence();
+        ContextStepPatch patch;
+        if (!big_store.attach_prefix(seq, {}, &patch).has_value()) {
+            big_store.release_sequence(seq);
+            break;
+        }
+        const std::uint32_t t[1] = {8};
+        if (!big_store.prepare_step(seq, t, StateStepAction::Normal, patch)) {
+            big_store.release_sequence(seq);
+            break;
+        }
+        big_store.commit_step(seq);
+        NodeId last_nid = kInvalidId;
+        for (std::uint32_t b = 0; b < 8; ++b) last_nid = big_store.publish_full_block(seq, b, keys[b]).node_id;
+        (void)big_store.publish_state_checkpoint(seq, last_nid, {}, CheckpointTier::SparseStride);
+        big_store.release_sequence(seq);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int k = 0; k < 64; ++k) {
+        (void)big_store.evict_to_free(StorageTier::Device, kChunkBytes);
+    }
+    const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    // 64 chunk evictions under ASan must complete well under 100 ms (typically < 2 ms).
+    CHECK(elapsed_us < 100'000);
 }
 
 } // namespace

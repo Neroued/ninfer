@@ -206,6 +206,16 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             }
         };
         write_patch(cmd.context_patch);
+        w.u32(static_cast<std::uint32_t>(cmd.spec_capture_targets.size()));
+        for (const auto& sc : cmd.spec_capture_targets) {
+            w.u32(sc.work_index);
+            w.u32(sc.cap_cols);
+            w.u64(sc.src_state_offset);
+            w.u64(sc.live_state_offset);
+            w.u64(sc.dst_state_offset);
+            w.u32(sc.target_block_index);
+            w.u8(static_cast<std::uint8_t>(sc.tier));
+        }
         w.u32(static_cast<std::uint32_t>(cmd.cp_context_patches.size()));
         for (const auto& ccp : cmd.cp_context_patches) write_patch(ccp);
         w.u32(static_cast<std::uint32_t>(cmd.released_vision_keys.size()));
@@ -367,6 +377,20 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
             }
         };
         read_patch(cmd.context_patch);
+        const std::uint32_t n_sc = r.u32();
+        r.require(static_cast<std::size_t>(n_sc) * 29U);
+        cmd.spec_capture_targets.reserve(n_sc);
+        for (std::uint32_t si = 0; si < n_sc; ++si) {
+            model::SpecCaptureTarget sc;
+            sc.work_index         = r.u32();
+            sc.cap_cols           = r.u32();
+            sc.src_state_offset   = r.u64();
+            sc.live_state_offset  = r.u64();
+            sc.dst_state_offset   = r.u64();
+            sc.target_block_index = r.u32();
+            sc.tier               = static_cast<context::CheckpointTier>(r.u8());
+            cmd.spec_capture_targets.push_back(sc);
+        }
         const std::uint32_t nccp = r.u32();
         r.require(static_cast<std::size_t>(nccp) * 16U);
         cmd.cp_context_patches.resize(nccp);

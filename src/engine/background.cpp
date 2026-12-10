@@ -312,78 +312,96 @@ void AsyncBackgroundPlane::flush_pending_events() {
     }
 }
 
-void AsyncBackgroundPlane::on_transfer_completed(std::uint64_t done_id) {
+void AsyncBackgroundPlane::on_transfer_completed(std::uint64_t done_id, std::uint64_t now_ns) {
     const auto it = in_flight_io_.find(done_id);
     if (it == in_flight_io_.end()) return;
     const auto job = std::move(it->second);
     in_flight_io_.erase(it);
     pacer_.on_complete(job.total_bytes);
+    const std::uint64_t elapsed_ns =
+        (now_ns > job.started_ns && job.started_ns > 0U) ? (now_ns - job.started_ns) : 0U;
     push_event(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id, job.replica_idx,
-                       job.migration_id, job.node_id, job.total_bytes, true});
+                       job.migration_id, job.node_id, job.total_bytes, elapsed_ns, true});
 }
 
-bool AsyncBackgroundPlane::try_execute_job(const BgTransferJob& job) {
+bool AsyncBackgroundPlane::try_execute_job(const BgTransferJob& job, std::uint64_t now_ns) {
     std::size_t bytes = job.total_bytes;
     if (bytes == 0) {
         for (const auto& c : job.copies) bytes += c.bytes;
     }
     if (!pacer_.try_acquire(bytes)) {
         push_event(BgEvent{BgEventKind::TransferDeferred, job.kind, job.job_id, job.replica_idx,
-                           job.migration_id, job.node_id, 0, true});
+                           job.migration_id, job.node_id, 0, 0, true});
         return false;
     }
 
     if (io_submitter_ != nullptr) {
-        if (!io_submitter_->submit_copies(job.job_id, job.copies)) {
+        if (!io_submitter_->submit_copies_for_replica(job.job_id, job.replica_idx, job.copies)) {
             pacer_.on_complete(bytes);
             push_event(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id,
-                               job.replica_idx, job.migration_id, job.node_id, 0, false});
+                               job.replica_idx, job.migration_id, job.node_id, 0, 0, false});
             return true;
         }
         auto copy        = job;
         copy.total_bytes = bytes;
+        copy.started_ns  = now_ns;
         in_flight_io_.emplace(job.job_id, std::move(copy));
         return true;
     }
 
     pacer_.on_complete(bytes);
     push_event(BgEvent{BgEventKind::TransferCompleted, job.kind, job.job_id, job.replica_idx,
-                       job.migration_id, job.node_id, bytes, true});
+                       job.migration_id, job.node_id, bytes, 0, true});
     return true;
 }
 
-std::size_t AsyncBackgroundPlane::pump_once(std::uint64_t /*now_ns*/, bool poll_submitter) {
+std::size_t AsyncBackgroundPlane::pump_once(std::uint64_t now_ns, bool poll_submitter) {
     pacer_.refill_tick();
     flush_pending_events();
     std::size_t processed = 0;
 
+    // 1. Poll DMA completions first so pacer releases in-flight budget immediately.
     if (poll_submitter && io_submitter_ != nullptr && !in_flight_io_.empty()) {
         for (std::uint64_t done_id : io_submitter_->poll_completed()) {
             const std::size_t before = in_flight_io_.size();
-            on_transfer_completed(done_id);
+            on_transfer_completed(done_id, now_ns);
             if (in_flight_io_.size() < before) ++processed;
         }
     }
 
-    // 2. Retry previously paced/deferred transfers.
-    const std::size_t deferred_n = deferred_jobs_.size();
-    for (std::size_t i = 0; i < deferred_n; ++i) {
-        BgTransferJob job = std::move(deferred_jobs_.front());
-        deferred_jobs_.pop_front();
-        if (try_execute_job(job)) {
-            ++processed;
+    // 2. Drain lock-free job ring into strict priority queues (PromoteCopy > DemoteCopy).
+    BgTransferJob incoming;
+    while (rt_to_bg_.try_pop(incoming)) {
+        if (incoming.kind == BgJobKind::PromoteCopy) {
+            deferred_promotes_.push_back(std::move(incoming));
         } else {
-            deferred_jobs_.push_back(std::move(job));
+            deferred_demotes_.push_back(std::move(incoming));
         }
     }
 
-    // 3. Drain lock-free job ring from RT plane.
-    BgTransferJob job;
-    while (rt_to_bg_.try_pop(job)) {
-        if (try_execute_job(job)) {
+    // 3. Dispatch waiting request PromoteCopy jobs strictly ahead of background DemoteCopy jobs.
+    const std::size_t promo_n = deferred_promotes_.size();
+    for (std::size_t i = 0; i < promo_n; ++i) {
+        BgTransferJob job = std::move(deferred_promotes_.front());
+        deferred_promotes_.pop_front();
+        if (try_execute_job(job, now_ns)) {
             ++processed;
         } else {
-            deferred_jobs_.push_back(std::move(job));
+            deferred_promotes_.push_back(std::move(job));
+        }
+    }
+
+    // 4. Only dispatch cold background DemoteCopy when no PromoteCopy is waiting for budget.
+    if (deferred_promotes_.empty()) {
+        const std::size_t demo_n = deferred_demotes_.size();
+        for (std::size_t i = 0; i < demo_n; ++i) {
+            BgTransferJob job = std::move(deferred_demotes_.front());
+            deferred_demotes_.pop_front();
+            if (try_execute_job(job, now_ns)) {
+                ++processed;
+            } else {
+                deferred_demotes_.push_back(std::move(job));
+            }
         }
     }
     return processed;

@@ -26,6 +26,11 @@ struct MuxMediaPlaceholder {
     bool is_video             = false;
 };
 
+struct MuxSemanticBoundary {
+    std::uint32_t token_offset = 0;
+    bool is_system_or_tools_end = false;
+};
+
 struct MuxPrefillRequest {
     std::vector<TokenId> tokens{};
     std::uint64_t namespace_id      = 0;
@@ -43,6 +48,8 @@ struct MuxPrefillRequest {
     std::string rendered_prompt;
     std::vector<text::ByteSpan> literal_spans{};
     std::vector<MuxMediaPlaceholder> media_placeholders{};
+    std::vector<MuxSemanticBoundary> semantic_boundaries{};
+    std::optional<std::uint32_t> rewrite_recovery_frontier{};
 };
 
 struct MuxPrefillManifest {
@@ -52,8 +59,9 @@ struct MuxPrefillManifest {
     std::uint64_t prefill_epoch       = 0;
     std::vector<std::uint64_t> exported_node_ids{};
     std::optional<TokenId> first_token{};
-    double prefill_ms = 0.0;
-    bool hit_eos      = false;
+    double prefill_ms                  = 0.0;
+    bool hit_eos                       = false;
+    std::uint32_t cached_prompt_tokens = 0;
 };
 
 struct MuxDecodeRequest {
@@ -77,6 +85,8 @@ struct MuxDecodeRequest {
     std::string rendered_prompt;
     std::vector<text::ByteSpan> literal_spans{};
     std::vector<MuxMediaPlaceholder> media_placeholders{};
+    std::vector<MuxSemanticBoundary> semantic_boundaries{};
+    std::optional<std::uint32_t> rewrite_recovery_frontier{};
 };
 
 struct MuxTokenChunk {
@@ -85,8 +95,9 @@ struct MuxTokenChunk {
 
 struct MuxStreamEnd {
     std::string finish_reason;
-    std::uint32_t prompt_tokens     = 0;
-    std::uint32_t completion_tokens = 0;
+    std::uint32_t prompt_tokens        = 0;
+    std::uint32_t completion_tokens    = 0;
+    std::uint32_t cached_prompt_tokens = 0;
 };
 
 struct MuxErrorPayload {

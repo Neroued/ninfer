@@ -17,6 +17,16 @@ namespace ninfer::engine {
 // Deterministic, zero-lock L4 real-time engine core for one coupled ExecutionDomain.
 // Owns one ContextStore per replica in the domain, request registry, scheduler, domain planner,
 // FlightWindow, and StallWatchdog. Driven via tick(now_ns) from either tests or EngineRuntime.
+struct PendingHostTransfer {
+    std::uint64_t transfer_id    = 0;
+    bool is_promote              = false; // true = H2D Promote (high prio); false = D2H Demote
+    std::uint32_t replica_idx    = 0;
+    std::vector<context::MigrationId> migration_ids{};
+    std::vector<context::TransferCopy> copies{};
+    std::size_t total_bytes      = 0;
+    bool drop_device_on_complete = false;
+};
+
 class EngineCore {
 public:
     EngineCore(EngineConfig config, model::ExecutionBackend& backend,
@@ -33,6 +43,12 @@ public:
     [[nodiscard]] model::RequestId submit(RequestSpec spec);
     bool cancel(model::RequestId request_id);
     [[nodiscard]] std::vector<RequestDeltaEvent> poll_events();
+
+    // Deterministic Host Tier transfer interface (driven asynchronously by EngineRuntime /
+    // AsyncBackgroundPlane in production, or directly in pure-CPU unit tests).
+    [[nodiscard]] std::vector<PendingHostTransfer> poll_pending_host_transfers();
+    void on_host_transfer_completed(std::uint64_t transfer_id, bool ok,
+                                    std::uint64_t elapsed_ns = 0);
     [[nodiscard]] std::optional<RequestStatusView> request_status(model::RequestId id) const;
 
     // Deterministic single-step real-time advance. Returns true if progress was made.

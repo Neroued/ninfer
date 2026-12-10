@@ -1574,4 +1574,21 @@ void Qwen35TextExecutor::fold_speculative_state(const ops::LinearReplayRecordVie
     ops::gated_delta_net_replay_fold(records, all_st, commit_columns, exec);
 }
 
+void Qwen35TextExecutor::fold_speculative_state_rows(
+    const ops::LinearReplayRecordView& records, MemorySpan arena_base,
+    std::span<const ops::LinearReplayFoldRow> rows, const ExecutionView& exec,
+    std::int32_t record_row_begin) const {
+    if (ctx_.local_gdn_layers == 0U || rows.empty()) { return; }
+    ops::StateImageBatchView st_view{};
+    st_view.arena_base  = arena_base;
+    st_view.image_bytes = ctx_.compiled.device_state_bytes;
+    st_view.num_seqs    = static_cast<std::int32_t>(rows.size());
+    const ops::LinearStateAllLayersView all_st{
+        st_view,
+        ctx_.state_field(ctx_.gdn_conv_field_idx),
+        ctx_.state_field(ctx_.gdn_recurrent_field_idx),
+    };
+    ops::gated_delta_net_replay_fold(records, all_st, rows, exec, record_row_begin);
+}
+
 } // namespace ninfer::models::qwen3_5

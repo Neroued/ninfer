@@ -17,7 +17,8 @@ public:
                      std::int64_t created_ts, bool include_usage = false);
 
     // Emits initial stream framing (Anthropic message_start, Responses response.created, etc.).
-    void emit_start(std::string& out, std::uint32_t prompt_tokens);
+    void emit_start(std::string& out, std::uint32_t prompt_tokens,
+                    std::uint32_t cached_tokens = 0);
 
     // Emits one incremental content / reasoning / tool delta.
     void emit_delta(std::string& out, const CanonicalStreamDelta& delta);

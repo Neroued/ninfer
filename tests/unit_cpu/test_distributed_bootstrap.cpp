@@ -331,6 +331,26 @@ TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, re
             last_released_seq = sid;
         }
 
+        bool submit_arena_transfer(std::uint64_t transfer_id,
+                                   std::span<const context::TransferCopy> copies,
+                                   std::uint32_t) override {
+            std::lock_guard lk(tx_mu);
+            last_transfer_copies = copies.size();
+            pending_transfers.push_back(transfer_id);
+            return true;
+        }
+
+        std::vector<std::uint64_t> poll_arena_transfers() override {
+            std::lock_guard lk(tx_mu);
+            std::vector<std::uint64_t> out;
+            if (!hold_transfers) { out.swap(pending_transfers); }
+            return out;
+        }
+
+        std::mutex tx_mu;
+        bool hold_transfers = false;
+        std::size_t last_transfer_copies = 0;
+        std::vector<std::uint64_t> pending_transfers;
         std::uint64_t last_refit_epoch = 0;
         context::SequenceId last_released_seq = 0;
         std::vector<model::DecisionBatch> received_decisions;
@@ -427,6 +447,30 @@ TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, re
     }
     CHECK(saw_tokens);
     CHECK(saw_retired);
+
+    // Symmetric multi-rank ArenaTransfer: Rank 0 MUST wait until Rank 1 completes DMA!
+    {
+        std::lock_guard lk(rank1_backend.tx_mu);
+        rank1_backend.hold_transfers = true;
+    }
+    const context::TransferCopy tx_copy{context::StorageTier::Device, context::StorageTier::Host,
+                                        0U, 0ULL, 0ULL, 4096U};
+    REQUIRE(driver.submit_arena_transfer(555U, std::span(&tx_copy, 1), 0U));
+    CHECK(driver.poll_arena_transfers().empty()); // Rank 0 done, Rank 1 still holding!
+    {
+        std::lock_guard lk(rank1_backend.tx_mu);
+        rank1_backend.hold_transfers = false;
+    }
+    bool saw_tx_done = false;
+    const auto dl_tx = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!saw_tx_done && std::chrono::steady_clock::now() < dl_tx) {
+        for (std::uint64_t tid : driver.poll_arena_transfers()) {
+            if (tid == 555U) saw_tx_done = true;
+        }
+        if (!saw_tx_done) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(saw_tx_done);
+    CHECK(rank1_backend.last_transfer_copies == 1U);
 
     // Control broadcast forwarding
     driver.on_refit_weights(77U);

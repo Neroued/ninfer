@@ -37,7 +37,8 @@ void append_openai_responses_sse_completed(std::string& out, const CanonicalComp
 // Full Anthropic Messages SSE lifecycle (message_start -> content_block_start/delta/stop ->
 // message_delta -> message_stop).
 void append_anthropic_sse_start(std::string& out, std::string_view response_id,
-                                std::string_view model, std::uint32_t input_tokens);
+                                std::string_view model, std::uint32_t input_tokens,
+                                std::uint32_t cached_tokens = 0);
 void append_anthropic_sse_block_start(std::string& out, std::uint32_t block_index,
                                       std::string_view block_type,
                                       std::string_view tool_id   = {},

@@ -131,6 +131,16 @@ struct CollectiveGeometry {
     friend constexpr bool operator==(CollectiveGeometry, CollectiveGeometry) noexcept = default;
 };
 
+struct SpecCaptureTarget {
+    std::uint32_t work_index         = 0; // Index into StepCommand::work[]
+    std::uint32_t cap_cols           = 0; // ReplaySSM fold width in [1, W - 1]
+    std::uint64_t src_state_offset   = context::kInvalidByteOffset;
+    std::uint64_t live_state_offset  = context::kInvalidByteOffset; // Post-step live dst state offset
+    std::uint64_t dst_state_offset   = context::kInvalidByteOffset;
+    std::uint32_t target_block_index = 0; // Logical block index being captured
+    context::CheckpointTier tier     = context::CheckpointTier::TurnAnchor;
+};
+
 struct StepCommand {
     StepId step_id            = 0;
     std::uint32_t flight_slot = 0;
@@ -150,6 +160,8 @@ struct StepCommand {
     std::uint64_t weight_epoch = 0;
     std::vector<SequenceStepWork> work;
     context::ContextStepPatch context_patch{};
+    // Optional ReplaySSM cross-boundary checkpoint fold targets (empty on >99% of steps).
+    std::vector<SpecCaptureTarget> spec_capture_targets{};
     // Per-CP-rank ContextStepPatch when cp_size > 1 (empty for cp_size == 1; index 0 mirrors context_patch).
     std::vector<context::ContextStepPatch> cp_context_patches{};
     // Multimodal unit cache keys unpinned by EngineCore (refcount 1->0); processed before step work.
@@ -273,6 +285,20 @@ public:
         (void)replica_id;
         (void)seq_id;
     }
+
+    // Non-blocking Device <-> HostPinned arena DMA on an independent transfer stream.
+    // Multi-GPU drivers fan out symmetrically to all ranks and report completion only
+    // once every rank finishes DMA. Returns false if no host arena / DMA lane is available.
+    [[nodiscard]] virtual bool submit_arena_transfer(std::uint64_t transfer_id,
+                                                     std::span<const context::TransferCopy> copies,
+                                                     std::uint32_t replica_id = 0) {
+        (void)transfer_id;
+        (void)copies;
+        (void)replica_id;
+        return false;
+    }
+
+    [[nodiscard]] virtual std::vector<std::uint64_t> poll_arena_transfers() { return {}; }
 };
 
 } // namespace ninfer::model

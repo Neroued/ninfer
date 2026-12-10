@@ -82,6 +82,17 @@ enum class StatePersistence : std::uint8_t {
     ExactBoundedReplay, // Small exact receptive field; may skip cold persistence and replay tail tokens.
 };
 
+enum class CheckpointTier : std::uint8_t {
+    SparseStride = 0, // Periodic long-context anchor (lowest retention priority)
+    TurnAnchor   = 1, // Turn tail / multi-turn boundary (promotes to warm on hit)
+    SharedAnchor = 2, // System/Tools boundary or confirmed Radix fork/reuse hotspot (highest)
+};
+
+enum class StateStepAction : std::uint8_t {
+    Normal          = 0, // In-place private update (or auto-CoW from shared immutable borrow)
+    CowFreezeSource = 1, // Allocate fresh dst and freeze pre-step private src for step-k publish
+};
+
 struct ChunkRange {
     std::uint32_t start = kInvalidIndex;
     std::uint32_t count = 0;
@@ -308,6 +319,11 @@ struct ContextStoreConfig {
     std::size_t delta_ring_capacity         = 4096;
     std::size_t waterline_cushion_bytes     = 0; // 0 = automatic cushion based on state/arena size
     std::uint32_t fork_checkpoint_threshold = 2;
+    // Soft guardrail limiting *evictable cached* Device StateImage bytes vs effective Device Arena.
+    // Never caps active running sequences.
+    double state_cache_soft_ratio            = 0.40;
+    // Logical-clock age bonus protecting hit-confirmed TurnAnchor checkpoints in Pass 3 eviction.
+    std::uint64_t warm_state_age_bonus_ticks = 64;
 };
 
 // Stateless incremental prefix key computation (single source of truth shared by L3, L4, L5).

@@ -255,6 +255,12 @@ public:
                                 const ops::StateImageBatchView& state, const Tensor& commit_columns,
                                 const ExecutionView& exec) const;
 
+    void fold_speculative_state_rows(const ops::LinearReplayRecordView& records,
+                                     MemorySpan arena_base,
+                                     std::span<const ops::LinearReplayFoldRow> rows,
+                                     const ExecutionView& exec,
+                                     std::int32_t record_row_begin) const;
+
     [[nodiscard]] std::int32_t local_attn_q_heads() const noexcept {
         return static_cast<std::int32_t>(cfg_.text.num_attention_heads / attn_tp_);
     }

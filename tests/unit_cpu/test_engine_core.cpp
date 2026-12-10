@@ -1337,20 +1337,20 @@ TEST_CASE("Overlap=1 rollback restores StateImage and CP>1 populates per-CP patc
     const std::uint32_t tb[1] = {1};
 
     ContextStepPatch p1;
-    REQUIRE(store.prepare_step(seq, tb, false, p1, {}, 1, false));
+    REQUIRE(store.prepare_step(seq, tb, ninfer::context::StateStepAction::Normal, p1, {}, 1, false));
     REQUIRE(p1.state_bindings.size() == 1);
     const std::uint64_t slot_after_step1 = p1.state_bindings[0].dst_byte_offset;
     store.commit_step(seq, {}, 1);
 
     ContextStepPatch p2;
-    REQUIRE(store.prepare_step(seq, tb, false, p2, {}, 2, true));
+    REQUIRE(store.prepare_step(seq, tb, ninfer::context::StateStepAction::Normal, p2, {}, 2, true));
     REQUIRE(p2.state_bindings.size() == 1);
     CHECK(p2.state_bindings[0].src_byte_offset == slot_after_step1);
     CHECK(p2.state_bindings[0].dst_byte_offset != slot_after_step1);
 
     CHECK(store.rollback_step(seq, {}, 2));
     ContextStepPatch p3;
-    REQUIRE(store.prepare_step(seq, tb, false, p3, {}, 3, false));
+    REQUIRE(store.prepare_step(seq, tb, ninfer::context::StateStepAction::Normal, p3, {}, 3, false));
     REQUIRE(p3.state_bindings.size() == 1);
     CHECK(p3.state_bindings[0].src_byte_offset == slot_after_step1);
     store.commit_step(seq, {}, 3);
@@ -1448,6 +1448,8 @@ TEST_CASE("Tight hybrid StateImage arena uses ZeroSource maintenance and preempt
     ecfg.context_config.host_arena_bytes       = std::size_t{32} * 1024 * 1024;
     ecfg.context_config.max_active_seqs        = 32;
     ecfg.scheduler.max_prefill_tokens_per_step = 256;
+    ecfg.cache_policy.min_host_promote_tokens  = 32;
+    ecfg.cache_policy.promote_benefit_margin   = 10.0;
 
     MockExecutionBackend backend;
     EngineCore engine(ecfg, backend);
@@ -1521,20 +1523,37 @@ TEST_CASE("Tight hybrid StateImage arena uses ZeroSource maintenance and preempt
     for (int j = 0; j < 16; ++j) r2.prompt_tokens.push_back(static_cast<TokenId>('a' + j));
     const RequestId id2          = engine.submit(std::move(r2));
     bool id2_done                = false;
+    std::size_t async_promote_tx = 0;
+    std::size_t async_promote_cp = 0;
+    std::uint32_t r2_cached      = 0;
     for (int step = 0; step < 500 && !id2_done; ++step) {
         (void)engine.tick(20'000'000ULL + static_cast<std::uint64_t>(step) * 1000ULL);
+        for (const auto& tx : engine.poll_pending_host_transfers()) {
+            if (tx.is_promote) {
+                ++async_promote_tx;
+                async_promote_cp += tx.copies.size();
+            }
+            engine.on_host_transfer_completed(tx.transfer_id, true, 50'000ULL);
+        }
         for (const auto& ev : engine.poll_events()) {
-            if (ev.request_id == id2 && ev.finished) id2_done = true;
+            if (ev.request_id == id2) {
+                if (ev.cached_prompt_tokens > 0U) r2_cached = ev.cached_prompt_tokens;
+                if (ev.finished) id2_done = true;
+            }
         }
     }
     REQUIRE(id2_done);
-    std::size_t promote_ops = 0;
+    // Async RequestPhase::Promoting executes DMA on transfer lane with ZERO sync PromoteH2D on compute!
+    CHECK(async_promote_tx >= 1U);
+    CHECK(async_promote_cp >= 2U);
+    CHECK(r2_cached == 64U);
+    std::size_t sync_promote_ops = 0;
     for (std::size_t e = env_before; e < backend.submitted_envelopes.size(); ++e) {
         for (const auto& op : backend.submitted_envelopes[e].replica_commands[0].context_patch.record_ops) {
-            if (op.kind == RecordOp::Kind::PromoteH2D) ++promote_ops;
+            if (op.kind == RecordOp::Kind::PromoteH2D) ++sync_promote_ops;
         }
     }
-    CHECK(promote_ops >= 2);
+    CHECK(sync_promote_ops == 0U);
 }
 
 TEST_CASE("Single request exceeding StateImage CoW capacity fails cleanly instead of livelocking") {
@@ -1961,6 +1980,265 @@ TEST_CASE("Stage 3: SplitHead+Overlap rollback (abort_discard), penalty guard, 4
         CHECK(fw.has_pending_decision());
         fw.complete_pending_decision(10);
         CHECK_FALSE(fw.has_pending_decision());
+    }
+}
+
+TEST_CASE("Stage 4: CapturePlan semantic anchor, Overlap CowFreeze, SpecCaptureTarget, and Async Promote coalescing") {
+    auto pump_engine = [](EngineCore& eng, std::uint64_t& now_ns, int max_steps,
+                          bool complete_host_tx = true) {
+        std::vector<RequestDeltaEvent> all_evs;
+        for (int s = 0; s < max_steps; ++s) {
+            now_ns += 1000ULL;
+            const bool prog = eng.tick(now_ns);
+            bool completed_tx = false;
+            if (complete_host_tx) {
+                for (const auto& tx : eng.poll_pending_host_transfers()) {
+                    eng.on_host_transfer_completed(tx.transfer_id, true, 100'000ULL);
+                    completed_tx = true;
+                }
+            }
+            auto evs = eng.poll_events();
+            const bool got_ev = !evs.empty();
+            for (auto& e : evs) all_evs.push_back(std::move(e));
+            if (!prog && !completed_tx && !got_ev && !eng.has_in_flight()) break;
+        }
+        return all_evs;
+    };
+
+    SUBCASE("SharedAnchor System/Tools boundary + cached_prompt_tokens + zero cold short-tail split") {
+        EngineConfig ecfg;
+        ecfg.topology                              = build_topology(ParallelConfig{});
+        ecfg.enable_prefix_cache                   = true;
+        ecfg.enable_decode_overlap                 = false;
+        ecfg.checkpoint_interval_blocks            = 0; // Smart physical-ratio default
+        ecfg.model_spec.context_schema             = make_hybrid_schema(16, 64 * 1024, 512 * 1024);
+        ecfg.model_spec.vocab_size                 = 512;
+        ecfg.model_spec.eos_token_ids              = {kByteEos};
+        ecfg.model_spec.max_context_tokens         = 512;
+        ecfg.model_spec.max_batch_size             = 8;
+        ecfg.context_config.device_arena_bytes     = std::size_t{32} * 1024 * 1024;
+        ecfg.context_config.host_arena_bytes       = 0;
+        ecfg.context_config.max_active_seqs        = 8;
+        ecfg.scheduler.max_prefill_tokens_per_step = 256;
+
+        MockExecutionBackend backend;
+        EngineCore eng(ecfg, backend);
+        std::uint64_t now_ns = 1'000'000ULL;
+
+        // 32-tok System Prompt + 20-tok User prompt = 52 tokens.
+        // Should align prefill at System boundary (32), then finish remaining 20 in 1 step (NO cold tail split!).
+        std::vector<TokenId> sys_toks(32);
+        for (int i = 0; i < 32; ++i) sys_toks[static_cast<std::size_t>(i)] = 100 + i;
+        RequestSpec r1;
+        r1.prompt_tokens = sys_toks;
+        for (int i = 0; i < 20; ++i) r1.prompt_tokens.push_back(200 + i);
+        r1.max_output_tokens   = 2;
+        r1.semantic_boundaries = {SemanticCacheBoundary{32, true}};
+        (void)eng.submit(std::move(r1));
+        auto ev1 = pump_engine(eng, now_ns, 200);
+        CHECK(eng.stats().checkpoints_published >= 1U);
+
+        // Second user sharing the exact 32-tok System Prompt hits all 32 tokens!
+        RequestSpec r2;
+        r2.prompt_tokens = sys_toks;
+        for (int i = 0; i < 16; ++i) r2.prompt_tokens.push_back(300 + i);
+        r2.max_output_tokens   = 2;
+        r2.semantic_boundaries = {SemanticCacheBoundary{32, true}};
+        const RequestId id2    = eng.submit(std::move(r2));
+        auto ev2               = pump_engine(eng, now_ns, 200);
+        std::uint32_t hit_toks = 0;
+        for (const auto& e : ev2) {
+            if (e.request_id == id2 && e.cached_prompt_tokens > 0U) hit_toks = e.cached_prompt_tokens;
+        }
+        CHECK(hit_toks == 32U);
+        CHECK(eng.context_store(0).capacity().device.pinned_bytes == 0U);
+    }
+
+    SUBCASE("Overlap=1 CowFreezeSource commits checkpoint and leaves zero leaked slabs on EOS") {
+        EngineConfig ecfg;
+        ecfg.topology                              = build_topology(ParallelConfig{});
+        ecfg.enable_prefix_cache                   = true;
+        ecfg.enable_decode_overlap                 = true;
+        ecfg.checkpoint_interval_blocks            = 2;
+        ecfg.cache_policy.rolling_tail_blocks      = 2;
+        ecfg.model_spec.context_schema             = make_hybrid_schema(16, 64 * 1024, 512 * 1024);
+        ecfg.model_spec.vocab_size                 = 512;
+        ecfg.model_spec.eos_token_ids              = {kByteEos};
+        ecfg.model_spec.max_context_tokens         = 512;
+        ecfg.model_spec.max_batch_size             = 4;
+        ecfg.context_config.device_arena_bytes     = std::size_t{32} * 1024 * 1024;
+        ecfg.context_config.host_arena_bytes       = 0;
+        ecfg.context_config.max_active_seqs        = 4;
+        ecfg.scheduler.max_prefill_tokens_per_step = 128;
+
+        MockExecutionBackend backend;
+        backend.completion_delay_polls = 2; // Keep step k in flight while step k+1 overlaps!
+        EngineCore eng(ecfg, backend);
+        std::uint64_t now_ns = 1'000'000ULL;
+
+        RequestSpec r1;
+        r1.prompt_tokens.resize(24, 77);
+        r1.max_output_tokens = 48; // Crosses multiple 16-tok block boundaries during Overlap=1 decode!
+        (void)eng.submit(std::move(r1));
+        (void)pump_engine(eng, now_ns, 400);
+        CHECK(eng.stats().overlap_checkpoints_captured >= 1U);
+        CHECK(eng.context_store(0).capacity().device.pinned_bytes == 0U);
+    }
+
+    SUBCASE("ReplaySSM SpecCaptureTarget emits cross-boundary fold and commits/releases cleanly") {
+        EngineConfig ecfg;
+        ecfg.topology                               = build_topology(ParallelConfig{});
+        ecfg.enable_prefix_cache                    = true;
+        ecfg.enable_decode_overlap                  = false;
+        ecfg.checkpoint_interval_blocks             = 1;
+        ecfg.cache_policy.rolling_tail_blocks       = 1;
+        ecfg.scheduler.speculative.enabled          = true;
+        ecfg.scheduler.speculative.max_draft_tokens = 3;
+        ecfg.model_spec.max_draft_tokens            = 3;
+        ecfg.model_spec.context_schema              = make_hybrid_schema(16, 64 * 1024, 512 * 1024);
+        ecfg.model_spec.vocab_size                  = 512;
+        ecfg.model_spec.eos_token_ids               = {kByteEos};
+        ecfg.model_spec.max_context_tokens          = 512;
+        ecfg.model_spec.max_batch_size              = 4;
+        ecfg.context_config.device_arena_bytes      = std::size_t{32} * 1024 * 1024;
+        ecfg.context_config.host_arena_bytes        = 0;
+        ecfg.context_config.max_active_seqs         = 4;
+        ecfg.scheduler.max_prefill_tokens_per_step  = 128;
+
+        MockExecutionBackend backend;
+        EngineCore eng(ecfg, backend);
+        std::uint64_t now_ns = 1'000'000ULL;
+
+        RequestSpec r1;
+        r1.prompt_tokens.resize(14, 55); // 14 + 4 = 18 crosses block boundary 16!
+        r1.max_output_tokens = 24;
+        const RequestId rid1 = eng.submit(std::move(r1));
+        backend.scripted_tokens[rid1] = std::vector<TokenId>(32, 66);
+        backend.scripted_drafts[rid1] = {66, 66, 66};
+        (void)pump_engine(eng, now_ns, 200);
+        CHECK(eng.stats().spec_checkpoints_captured >= 1U);
+        CHECK(eng.context_store(0).capacity().device.pinned_bytes == 0U);
+    }
+
+    SUBCASE("Async Promoting coalesces concurrent waiters and handles cancel-during-promote safely") {
+        EngineConfig ecfg;
+        ecfg.topology                              = build_topology(ParallelConfig{});
+        ecfg.enable_prefix_cache                   = true;
+        ecfg.enable_decode_overlap                 = false;
+        ecfg.checkpoint_interval_blocks            = 2;
+        ecfg.model_spec.context_schema             = make_hybrid_schema(16, 64 * 1024, 512 * 1024);
+        ecfg.model_spec.vocab_size                 = 512;
+        ecfg.model_spec.eos_token_ids              = {kByteEos};
+        ecfg.model_spec.max_context_tokens         = 512;
+        ecfg.model_spec.max_batch_size             = 8;
+        ecfg.context_config.device_arena_bytes     = std::size_t{32} * 1024 * 1024;
+        ecfg.context_config.host_arena_bytes       = std::size_t{32} * 1024 * 1024;
+        ecfg.context_config.max_active_seqs        = 8;
+        ecfg.scheduler.max_prefill_tokens_per_step = 128;
+        ecfg.cache_policy.min_host_promote_tokens  = 32;
+        ecfg.cache_policy.promote_benefit_margin   = 10.0;
+
+        MockExecutionBackend backend;
+        EngineCore eng(ecfg, backend);
+        std::uint64_t now_ns = 1'000'000ULL;
+
+        std::vector<TokenId> base(64);
+        for (int i = 0; i < 64; ++i) base[static_cast<std::size_t>(i)] = 10 + i;
+        RequestSpec r1;
+        r1.prompt_tokens     = base;
+        r1.max_output_tokens = 2;
+        (void)eng.submit(std::move(r1));
+        (void)pump_engine(eng, now_ns, 200);
+
+        // Demote all 4 blocks + checkpoint to Host.
+        auto& store   = eng.context_store(0);
+        const auto ns = derive_prefix_namespace(0, 0, 0);
+        const auto ks = store.compute_prefix_keys(ns, base, {});
+        const auto m  = store.match_prefix(ks, false);
+        REQUIRE(m.matched_blocks == 4U);
+        for (std::size_t i = m.node_ids.size(); i-- > 0;) {
+            if (auto dp = store.begin_demote_to_host(m.node_ids[i], MigrationTarget::PagedBlock)) {
+                store.complete_demote_to_host(dp->id, {}, true);
+            }
+        }
+        if (m.checkpoint_node.has_value()) {
+            if (auto sp = store.begin_demote_to_host(*m.checkpoint_node,
+                                                     MigrationTarget::StateCheckpoint)) {
+                store.complete_demote_to_host(sp->id, {}, true);
+            }
+        }
+
+        // Submit 2 concurrent requests on the SAME Host-resident prefix!
+        RequestSpec ra;
+        ra.prompt_tokens     = base;
+        ra.prompt_tokens.push_back(201);
+        ra.max_output_tokens = 2;
+        RequestSpec rb;
+        rb.prompt_tokens     = base;
+        rb.prompt_tokens.push_back(202);
+        rb.max_output_tokens = 2;
+        const RequestId ida  = eng.submit(std::move(ra));
+        const RequestId idb  = eng.submit(std::move(rb));
+
+        // Tick once without completing DMA: both enter Promoting and coalesce!
+        now_ns += 1000ULL;
+        (void)eng.tick(now_ns);
+        auto txs = eng.poll_pending_host_transfers();
+        REQUIRE(txs.size() == 1U);
+        CHECK(eng.stats().host_promotions_coalesced >= 1U);
+
+        // Cancel Request A mid-transfer, then complete DMA: A cancels cleanly, B hits full 64 tok!
+        eng.cancel(ida);
+        eng.on_host_transfer_completed(txs[0].transfer_id, true, 50'000ULL);
+        auto evs = pump_engine(eng, now_ns, 200);
+        bool a_cancelled = false, b_finished = false;
+        std::uint32_t b_cached = 0;
+        for (const auto& e : evs) {
+            if (e.request_id == ida && e.finished && e.finish_reason == FinishReason::Cancelled) {
+                a_cancelled = true;
+            }
+            if (e.request_id == idb) {
+                if (e.cached_prompt_tokens > 0U) b_cached = e.cached_prompt_tokens;
+                if (e.finished && e.finish_reason != FinishReason::Error) b_finished = true;
+            }
+        }
+        CHECK(a_cancelled);
+        CHECK(b_finished);
+        CHECK(b_cached == 64U);
+        CHECK(store.capacity().device.pinned_bytes == 0U);
+    }
+
+    SUBCASE("AsyncBackgroundPlane dispatches PromoteCopy strictly ahead of DemoteCopy") {
+        struct RecordingSubmitter final : public TransferSubmitter {
+            std::vector<std::uint64_t> order;
+            bool submit_copies(std::uint64_t id, std::span<const TransferCopy>) override {
+                order.push_back(id);
+                return true;
+            }
+            std::vector<std::uint64_t> poll_completed() override { return order; }
+            bool request_release_export_lease(PeerId, std::uint64_t) override { return true; }
+        };
+        RecordingSubmitter sub;
+        HostTransferPacerConfig pcfg;
+        pcfg.enabled             = true;
+        pcfg.max_bytes_per_tick  = 1024;
+        pcfg.max_in_flight_bytes = 1024;
+        AsyncBackgroundPlane bg(pcfg, &sub);
+
+        BgTransferJob demo;
+        demo.kind        = BgJobKind::DemoteCopy;
+        demo.job_id      = 10;
+        demo.total_bytes = 1024;
+        BgTransferJob promo;
+        promo.kind        = BgJobKind::PromoteCopy;
+        promo.job_id      = 20;
+        promo.total_bytes = 1024;
+
+        REQUIRE(bg.enqueue(demo));
+        REQUIRE(bg.enqueue(promo));
+        (void)bg.pump_once(1000, false);
+        REQUIRE(sub.order.size() == 1U);
+        CHECK(sub.order[0] == 20U); // Promote jumped ahead of Demote!
     }
 }
 

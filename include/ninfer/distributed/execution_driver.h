@@ -24,6 +24,7 @@ enum class ControlOp : std::uint8_t {
     RefitWeights    = 0x03,
     EplbUpdate      = 0x04,
     ReleaseSequence = 0x05,
+    ArenaTransfer   = 0x06,
     Shutdown        = 0xFF,
 };
 
@@ -32,6 +33,7 @@ enum class WorkerAckOp : std::uint8_t {
     DecisionNeeded = 0x02,
     WorkerError    = 0x03,
     Ready          = 0x04,
+    TransferDone   = 0x05,
 };
 
 struct ExternalNodeProxySpec {
@@ -101,6 +103,10 @@ public:
     void on_eplb_update(std::uint64_t new_eplb_epoch,
                         std::span<const std::vector<std::uint32_t>> expert_to_ranks) override;
     void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
+    [[nodiscard]] bool submit_arena_transfer(std::uint64_t transfer_id,
+                                             std::span<const context::TransferCopy> copies,
+                                             std::uint32_t replica_id = 0) override;
+    [[nodiscard]] std::vector<std::uint64_t> poll_arena_transfers() override;
 
     [[nodiscard]] model::ModelInstance* local_instance() noexcept;
     [[nodiscard]] const model::ModelInstance* local_instance() const noexcept;

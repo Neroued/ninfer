@@ -596,6 +596,8 @@ void write_usage_object(Writer& w, const UsageStats& u, bool anthropic_style = f
     if (anthropic_style) {
         w.key("input_tokens");
         w.val_u64(u.prompt_tokens);
+        w.key("cache_read_input_tokens");
+        w.val_u64(u.cached_tokens);
         w.key("output_tokens");
         w.val_u64(u.completion_tokens);
     } else {
@@ -605,6 +607,18 @@ void write_usage_object(Writer& w, const UsageStats& u, bool anthropic_style = f
         w.val_u64(u.completion_tokens);
         w.key("total_tokens");
         w.val_u64(static_cast<std::uint64_t>(u.prompt_tokens) + u.completion_tokens);
+        w.key("prompt_tokens_details");
+        w.begin_obj();
+        w.key("cached_tokens");
+        w.val_u64(u.cached_tokens);
+        w.end_obj();
+        if (u.reasoning_tokens > 0U) {
+            w.key("completion_tokens_details");
+            w.begin_obj();
+            w.key("reasoning_tokens");
+            w.val_u64(u.reasoning_tokens);
+            w.end_obj();
+        }
     }
     w.end_obj();
 }
@@ -1165,7 +1179,8 @@ void append_openai_responses_sse_completed(std::string& out, const CanonicalComp
 }
 
 void append_anthropic_sse_start(std::string& out, std::string_view response_id,
-                                std::string_view model, std::uint32_t input_tokens) {
+                                std::string_view model, std::uint32_t input_tokens,
+                                std::uint32_t cached_tokens) {
     out.append("event: message_start\ndata: ");
     Writer w(out);
     w.begin_obj();
@@ -1192,6 +1207,8 @@ void append_anthropic_sse_start(std::string& out, std::string_view response_id,
     w.begin_obj();
     w.key("input_tokens");
     w.val_u64(input_tokens);
+    w.key("cache_read_input_tokens");
+    w.val_u64(cached_tokens);
     w.key("output_tokens");
     w.val_u64(0);
     w.end_obj();
@@ -1515,6 +1532,11 @@ std::string encode_openai_responses_response(const CanonicalCompletion& comp) {
     w.begin_obj();
     w.key("input_tokens");
     w.val_u64(comp.usage.prompt_tokens);
+    w.key("input_tokens_details");
+    w.begin_obj();
+    w.key("cached_tokens");
+    w.val_u64(comp.usage.cached_tokens);
+    w.end_obj();
     w.key("output_tokens");
     w.val_u64(comp.usage.completion_tokens);
     w.key("total_tokens");

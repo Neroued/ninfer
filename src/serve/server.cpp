@@ -97,28 +97,43 @@ struct MuxStreamKeyHash {
     }
 };
 
-// Default CPU loopback TransferSubmitter (Stage II binds real DMA / IXLink / RDMA).
-class LoopbackTransferSubmitter final : public engine::TransferSubmitter {
+// Routes local/symmetric Device<->HostPinned arena DMA to ExecutionBackend::submit_arena_transfer,
+// while preserving deterministic loopback completion for CPU-mock PD disaggregation tests.
+class BackendTransferAdapter final : public engine::TransferSubmitter {
 public:
+    explicit BackendTransferAdapter(model::ExecutionBackend& backend) noexcept : backend_(backend) {}
+
     bool submit_copies(std::uint64_t transfer_id,
-                       std::span<const context::TransferCopy>) override {
-        std::lock_guard lk(mu_);
-        completed_.push_back(transfer_id);
-        return true;
+                       std::span<const context::TransferCopy> copies) override {
+        return submit_copies_for_replica(transfer_id, 0U, copies);
+    }
+
+    bool submit_copies_for_replica(std::uint64_t transfer_id, std::uint32_t replica_idx,
+                                   std::span<const context::TransferCopy> copies) override {
+        if ((transfer_id & engine::PdCoordinator::kPdTransferIdBit) != 0ULL) {
+            std::lock_guard lk(mu_);
+            loopback_done_.push_back(transfer_id);
+            return true;
+        }
+        return backend_.submit_arena_transfer(transfer_id, copies, replica_idx);
     }
 
     std::vector<std::uint64_t> poll_completed() override {
+        auto done = backend_.poll_arena_transfers();
         std::lock_guard lk(mu_);
-        std::vector<std::uint64_t> out;
-        out.swap(completed_);
-        return out;
+        if (!loopback_done_.empty()) {
+            done.insert(done.end(), loopback_done_.begin(), loopback_done_.end());
+            loopback_done_.clear();
+        }
+        return done;
     }
 
     bool request_release_export_lease(context::PeerId, std::uint64_t) override { return true; }
 
 private:
+    model::ExecutionBackend& backend_;
     std::mutex mu_;
-    std::vector<std::uint64_t> completed_;
+    std::vector<std::uint64_t> loopback_done_;
 };
 
 } // namespace
@@ -220,9 +235,10 @@ struct ServingRuntime::Impl {
         model::RequestId req_id = 0;
         protocol::CanonicalRequest creq;
         std::string resp_id;
-        std::int64_t created_ts      = 0;
-        std::uint32_t prompt_tokens  = 0;
-        std::uint32_t completion_toks = 0;
+        std::int64_t created_ts            = 0;
+        std::uint32_t prompt_tokens        = 0;
+        std::uint32_t completion_toks      = 0;
+        std::uint32_t cached_prompt_tokens = 0;
         std::shared_ptr<net::ResponseStream> stream;
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         protocol::SseStreamEmitter emitter;
@@ -266,7 +282,8 @@ struct ServingRuntime::Impl {
         context::PeerId decode_peer{};
         std::chrono::steady_clock::time_point started_at;
         std::optional<TokenId> first_token{};
-        std::uint32_t completion_toks = 0;
+        std::uint32_t completion_toks      = 0;
+        std::uint32_t cached_prompt_tokens = 0;
     };
 
     struct DeliveryItem {
@@ -292,7 +309,7 @@ struct ServingRuntime::Impl {
     };
 
     ServingConfig config;
-    std::unique_ptr<LoopbackTransferSubmitter> default_transfer;
+    std::unique_ptr<BackendTransferAdapter> default_transfer;
     ServeStepObserver step_observer;
     engine::EngineRuntime engine_rt;
     std::unique_ptr<frontend::TextFrontend> frontend;
@@ -349,7 +366,7 @@ struct ServingRuntime::Impl {
          std::unique_ptr<frontend::TextFrontend> fe, text::GrammarCompiler* gc,
          engine::TransferSubmitter* transfer)
         : config(std::move(cfg)),
-          default_transfer(transfer ? nullptr : std::make_unique<LoopbackTransferSubmitter>()),
+          default_transfer(transfer ? nullptr : std::make_unique<BackendTransferAdapter>(backend)),
           engine_rt(make_rt_config(config), backend, gc,
                     transfer ? transfer : default_transfer.get(), &step_observer),
           frontend(std::move(fe)),
@@ -546,6 +563,9 @@ struct ServingRuntime::Impl {
 
     void handle_direct_delta(const std::shared_ptr<DirectRequestSession>& sess,
                              const engine::RequestDeltaEvent& ev, std::uint64_t now_ns) {
+        if (ev.cached_prompt_tokens > 0U) {
+            sess->cached_prompt_tokens = ev.cached_prompt_tokens;
+        }
         if (sess->stream->is_cancelled()) {
             if (!ev.finished) engine_rt.cancel(sess->req_id);
             finish_direct_session(sess->req_id);
@@ -584,7 +604,8 @@ struct ServingRuntime::Impl {
                     sess->headers_written = true;
                     sess->stream->write_headers(200, "text/event-stream", sess->thdrs);
                     std::string start_buf;
-                    sess->emitter.emit_start(start_buf, sess->prompt_tokens);
+                    sess->emitter.emit_start(start_buf, sess->prompt_tokens,
+                                             sess->cached_prompt_tokens);
                     enqueue_sse_bytes(sess, std::move(start_buf));
                 }
                 if (!sess->pending_stream_logprobs.empty() && !deltas.empty()) {
@@ -641,7 +662,8 @@ struct ServingRuntime::Impl {
                 sess->headers_written = true;
                 sess->stream->write_headers(200, "text/event-stream", sess->thdrs);
                 std::string start_buf;
-                sess->emitter.emit_start(start_buf, sess->prompt_tokens);
+                sess->emitter.emit_start(start_buf, sess->prompt_tokens,
+                                         sess->cached_prompt_tokens);
                 enqueue_sse_bytes(sess, std::move(start_buf));
             }
             if (!sess->pending_stream_logprobs.empty()) {
@@ -675,7 +697,7 @@ struct ServingRuntime::Impl {
         if (sess->decoder->stopped_by_stop_string()) {
             comp.stop_sequence = sess->decoder->matched_stop_string();
         }
-        comp.usage = {sess->prompt_tokens, sess->completion_toks, 0, 0};
+        comp.usage = {sess->prompt_tokens, sess->completion_toks, 0, sess->cached_prompt_tokens};
 
         if (sess->creq.api == protocol::ApiFormat::OpenAiResponses && sess->creq.store_response) {
             protocol::StoredResponseRecord rec;
@@ -710,6 +732,9 @@ struct ServingRuntime::Impl {
 
     void handle_mux_delta(const std::shared_ptr<MuxRequestSession>& ms,
                           const engine::RequestDeltaEvent& ev) {
+        if (ev.cached_prompt_tokens > 0U) {
+            ms->cached_prompt_tokens = ev.cached_prompt_tokens;
+        }
         if (ms->mode == MuxRequestSession::Mode::Prefill) {
             if (!ev.new_tokens.empty() && !ms->first_token.has_value()) {
                 ms->first_token = ev.new_tokens.front();
@@ -743,15 +768,17 @@ struct ServingRuntime::Impl {
                 ms->namespace_id, ms->prompt_tokens, ms->mm_tags, target_decode_peer,
                 30'000'000'000ULL,
                 [this, sess = ms->sess, sid = ms->stream_id, t0 = ms->started_at,
-                 ft = ms->first_token, hit_eos](engine::ExportedPrefixLease lease) {
+                 ft = ms->first_token, hit_eos,
+                 cached_toks = ms->cached_prompt_tokens](engine::ExportedPrefixLease lease) {
                     MuxPrefillManifest mf;
-                    mf.export_lease_id     = lease.lease_id;
-                    mf.expires_in_ms       = 30000;
-                    mf.prefill_instance_id = config.numeric_instance_id;
-                    mf.prefill_epoch       = config.incarnation_epoch;
-                    mf.exported_node_ids   = std::move(lease.node_ids);
-                    mf.first_token         = ft;
-                    mf.hit_eos             = hit_eos;
+                    mf.export_lease_id      = lease.lease_id;
+                    mf.expires_in_ms        = 30000;
+                    mf.prefill_instance_id  = config.numeric_instance_id;
+                    mf.prefill_epoch        = config.incarnation_epoch;
+                    mf.exported_node_ids    = std::move(lease.node_ids);
+                    mf.first_token          = ft;
+                    mf.hit_eos              = hit_eos;
+                    mf.cached_prompt_tokens = cached_toks;
                     mf.prefill_ms =
                         std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0)
@@ -801,7 +828,8 @@ struct ServingRuntime::Impl {
                 ms->stream_id, net::MuxTag::StreamEnd,
                 encode_mux_stream_end(MuxStreamEnd{
                     finish_reason_str(ev.finish_reason),
-                    static_cast<std::uint32_t>(ms->prompt_tokens.size()), ms->completion_toks}),
+                    static_cast<std::uint32_t>(ms->prompt_tokens.size()), ms->completion_toks,
+                    ms->cached_prompt_tokens}),
                 net::kMuxFlagEndStream);
         }
     }
@@ -1059,6 +1087,16 @@ struct ServingRuntime::Impl {
                 ",\"decode_row_rounds\":" + std::to_string(dc.rows + sv.rows) +
                 ",\"reused_prompt_tokens\":" + std::to_string(es.reused_prompt_tokens) +
                 ",\"preemptions\":" + std::to_string(es.preemptions) +
+                ",\"checkpoints_published\":" + std::to_string(es.checkpoints_published) +
+                ",\"overlap_checkpoints_captured\":" + std::to_string(es.overlap_checkpoints_captured) +
+                ",\"spec_checkpoints_captured\":" + std::to_string(es.spec_checkpoints_captured) +
+                ",\"rolling_tail_captures\":" + std::to_string(es.rolling_tail_captures) +
+                ",\"host_demotions_started\":" + std::to_string(es.host_demotions_started) +
+                ",\"host_demotions_completed\":" + std::to_string(es.host_demotions_completed) +
+                ",\"host_promotions_started\":" + std::to_string(es.host_promotions_started) +
+                ",\"host_promotions_completed\":" + std::to_string(es.host_promotions_completed) +
+                ",\"host_promotions_coalesced\":" + std::to_string(es.host_promotions_coalesced) +
+                ",\"host_promotions_skipped_cost\":" + std::to_string(es.host_promotions_skipped_cost) +
                 ",\"snapshot_restores\":0,\"replay_restores\":0},"
                 "\"executions\":{\"prefill\":" + bucket_json(pf) +
                 ",\"decode\":" + bucket_json(dc) +
@@ -1222,6 +1260,19 @@ struct ServingRuntime::Impl {
         rspec.reasoning_close   = std::move(prepared.reasoning_close);
         rspec.continuation      = std::move(prepared.continuation);
         rspec.grammar_session   = std::move(grammar_session);
+        if (!prepared.has_multimodal()) {
+            rspec.semantic_boundaries.reserve(prepared.semantic_boundaries.size());
+            for (const auto& sb : prepared.semantic_boundaries) {
+                if (sb.token_offset <= prompt_n) {
+                    rspec.semantic_boundaries.push_back(engine::SemanticCacheBoundary{
+                        sb.token_offset, sb.is_system_or_tools_end});
+                }
+            }
+            if (prepared.rewrite_recovery_frontier.has_value() &&
+                *prepared.rewrite_recovery_frontier <= prompt_n) {
+                rspec.rewrite_recovery_frontier = prepared.rewrite_recovery_frontier;
+            }
+        }
         rspec.arrival_ns        = steady_now_ns();
 
         auto sess = std::make_shared<DirectRequestSession>(
@@ -1393,6 +1444,19 @@ struct ServingRuntime::Impl {
             rspec.reasoning_close   = std::move(preq.reasoning_close);
             rspec.continuation      = std::move(preq.continuation);
             rspec.lora_id           = preq.lora_id;
+            if (preq.media_refs.empty()) {
+                rspec.semantic_boundaries.reserve(preq.semantic_boundaries.size());
+                for (const auto& sb : preq.semantic_boundaries) {
+                    if (sb.token_offset <= rspec.prompt_tokens.size()) {
+                        rspec.semantic_boundaries.push_back(engine::SemanticCacheBoundary{
+                            sb.token_offset, sb.is_system_or_tools_end});
+                    }
+                }
+                if (preq.rewrite_recovery_frontier.has_value() &&
+                    *preq.rewrite_recovery_frontier <= rspec.prompt_tokens.size()) {
+                    rspec.rewrite_recovery_frontier = preq.rewrite_recovery_frontier;
+                }
+            }
             rspec.arrival_ns        = steady_now_ns();
             if (!preq.media_refs.empty() && config.multimodal_hook) {
                 auto prep = std::make_shared<frontend::PreparedPrompt>();
@@ -1492,6 +1556,19 @@ struct ServingRuntime::Impl {
             rspec.imported_from_pd  = !dreq.is_unified_direct;
             rspec.pd_imported_nodes = std::move(dreq.exported_node_ids);
             rspec.pd_first_token    = dreq.first_token;
+            if (dreq.media_refs.empty()) {
+                rspec.semantic_boundaries.reserve(dreq.semantic_boundaries.size());
+                for (const auto& sb : dreq.semantic_boundaries) {
+                    if (sb.token_offset <= rspec.prompt_tokens.size()) {
+                        rspec.semantic_boundaries.push_back(engine::SemanticCacheBoundary{
+                            sb.token_offset, sb.is_system_or_tools_end});
+                    }
+                }
+                if (dreq.rewrite_recovery_frontier.has_value() &&
+                    *dreq.rewrite_recovery_frontier <= rspec.prompt_tokens.size()) {
+                    rspec.rewrite_recovery_frontier = dreq.rewrite_recovery_frontier;
+                }
+            }
             rspec.arrival_ns        = steady_now_ns();
 
             if (!dreq.is_unified_direct) {

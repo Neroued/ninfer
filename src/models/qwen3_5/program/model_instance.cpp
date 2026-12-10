@@ -44,7 +44,7 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.workspace_arena_bytes  = ws_dev.size();
     runtime_desc.vision_output_bytes    = vision_output_dev.size();
     runtime_desc.zone3_device_bytes     = mem_budget.zone3_device_bytes;
-    runtime_desc.zone3_host_bytes       = 0;
+    runtime_desc.zone3_host_bytes       = zone3_host_arena ? zone3_host_arena->size() : 0U;
     runtime_desc.shared_physical_memory = dev_ctx.properties().shared_physical_memory;
     runtime_desc.max_active_seqs        = max_seqs;
     runtime_desc.max_prefill_tokens     = config.max_prefill_tokens;
@@ -396,7 +396,9 @@ public:
         return state_->mm_preprocessor.get();
     }
     ArenaBacking* device_arena() noexcept override { return &state_->zone3_device_arena; }
-    ArenaBacking* host_arena() noexcept override { return nullptr; }
+    ArenaBacking* host_arena() noexcept override {
+        return state_->zone3_host_arena ? &*state_->zone3_host_arena : nullptr;
+    }
     model::ModelWarmupReport warmup(const model::ModelWarmupOptions& opts) override {
         return state_->warmup(opts);
     }

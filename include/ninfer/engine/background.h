@@ -68,6 +68,11 @@ public:
 
     [[nodiscard]] virtual bool submit_copies(std::uint64_t transfer_id,
                                              std::span<const context::TransferCopy> copies) = 0;
+    [[nodiscard]] virtual bool
+    submit_copies_for_replica(std::uint64_t transfer_id, std::uint32_t /*replica_idx*/,
+                              std::span<const context::TransferCopy> copies) {
+        return submit_copies(transfer_id, copies);
+    }
     [[nodiscard]] virtual std::vector<std::uint64_t> poll_completed()                       = 0;
 
     [[nodiscard]] virtual bool request_release_export_lease(context::PeerId prefill_peer,
@@ -213,7 +218,8 @@ struct BgTransferJob {
     context::MigrationId migration_id  = context::kInvalidId;
     context::NodeId node_id            = context::kInvalidId;
     std::vector<context::TransferCopy> copies;
-    std::size_t total_bytes = 0;
+    std::size_t total_bytes  = 0;
+    std::uint64_t started_ns = 0;
 };
 
 enum class BgEventKind : std::uint8_t {
@@ -229,6 +235,7 @@ struct BgEvent {
     context::MigrationId migration_id = context::kInvalidId;
     context::NodeId node_id           = context::kInvalidId;
     std::size_t bytes_moved           = 0;
+    std::uint64_t elapsed_ns          = 0;
     bool ok                           = true;
 };
 
@@ -248,7 +255,7 @@ public:
     [[nodiscard]] bool poll_event(BgEvent& out);
 
     // Deterministic single pump for CPU unit tests (zero threads / zero sleep).
-    void on_transfer_completed(std::uint64_t job_id);
+    void on_transfer_completed(std::uint64_t job_id, std::uint64_t now_ns = 0);
     std::size_t pump_once(std::uint64_t now_ns, bool poll_submitter = true);
 
     void start();
@@ -258,7 +265,7 @@ public:
     [[nodiscard]] const HostTransferPacer& pacer() const noexcept { return pacer_; }
 
 private:
-    bool try_execute_job(const BgTransferJob& job);
+    bool try_execute_job(const BgTransferJob& job, std::uint64_t now_ns);
 
     HostTransferPacer pacer_;
     TransferSubmitter* io_submitter_ = nullptr;
@@ -267,7 +274,8 @@ private:
     void push_event(BgEvent ev);
     void flush_pending_events();
 
-    std::deque<BgTransferJob> deferred_jobs_;
+    std::deque<BgTransferJob> deferred_promotes_;
+    std::deque<BgTransferJob> deferred_demotes_;
     std::deque<BgEvent> pending_events_;
     std::unordered_map<std::uint64_t, BgTransferJob> in_flight_io_;
     std::atomic<bool> stop_{false};

@@ -138,6 +138,7 @@ struct BatchedStepBinding {
     Tensor d_ldst;
     Tensor d_lemben;
     ops::StateImageBatchView state_view_loc{};
+    std::vector<model::SpecCaptureTarget> spec_capture_targets{};
 };
 
 struct PendingDecisionState {
@@ -391,6 +392,7 @@ struct Qwen35InstanceState {
     DeviceBuffer ragged_meta_dev;
     std::vector<PinnedHostBuffer> slot_ragged_meta_pinned;
     ArenaBacking zone3_device_arena;
+    std::optional<ArenaBacking> zone3_host_arena;
     ThreeZoneMemoryBudget mem_budget{};
 
     std::unique_ptr<Qwen35StepExecutor> step_executor;

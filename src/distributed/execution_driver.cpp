@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -384,6 +385,13 @@ struct DistributedExecutionDriver::Impl {
     };
     std::vector<RankMaskPlan> rank_mask_plans;
     std::uint32_t full_mask_words = 0;
+
+    struct PendingArenaTx {
+        bool local_done = false;
+        std::unordered_set<std::uint32_t> pending_ranks;
+    };
+    std::mutex bus_mu;
+    std::unordered_map<std::uint64_t, PendingArenaTx> pending_arena_txs;
 
     std::unordered_set<std::uint32_t> ready_ranks;
     std::string fatal_error;
@@ -993,6 +1001,14 @@ struct DistributedExecutionDriver::Impl {
                         record_fatal("worker rank " + std::to_string(ack.rank) + " error: " + emsg);
                         break;
                     }
+                    case WorkerAckOp::TransferDone: {
+                        std::size_t pos        = 0;
+                        const std::uint64_t tid = read_u64(body, pos);
+                        if (auto it = pending_arena_txs.find(tid); it != pending_arena_txs.end()) {
+                            it->second.pending_ranks.erase(ack.rank);
+                        }
+                        break;
+                    }
                 }
             } catch (const std::exception& ex) {
                 record_fatal("decode ack from rank " + std::to_string(ack.rank) +
@@ -1001,8 +1017,8 @@ struct DistributedExecutionDriver::Impl {
         }
     }
 
-    bool try_broadcast_control(std::span<const std::byte> frame,
-                               std::span<const engine::RankDelta> deltas = {}) {
+    bool try_broadcast_control_locked(std::span<const std::byte> frame,
+                                      std::span<const engine::RankDelta> deltas = {}) {
         check_liveness();
         if (!fatal_error.empty()) { return false; }
         try {
@@ -1012,6 +1028,12 @@ struct DistributedExecutionDriver::Impl {
             record_fatal(std::string("DistributedExecutionDriver broadcast failed: ") + ex.what());
             return false;
         }
+    }
+
+    bool try_broadcast_control(std::span<const std::byte> frame,
+                               std::span<const engine::RankDelta> deltas = {}) {
+        std::lock_guard lk(bus_mu);
+        return try_broadcast_control_locked(frame, deltas);
     }
 
     static void slice_mask_columns(std::span<const std::uint32_t> full_mask, std::uint32_t cols,
@@ -1195,8 +1217,9 @@ void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope
 
 std::vector<model::DecisionNeeded>
 DistributedExecutionDriver::poll_decisions(std::uint64_t now_ns) {
-    impl_->drain_bus_acks();
     auto out = impl_->local_backend->poll_decisions(now_ns);
+    std::lock_guard lk(impl_->bus_mu);
+    impl_->drain_bus_acks();
     while (!impl_->remote_decisions.empty()) {
         out.push_back(std::move(impl_->remote_decisions.front()));
         impl_->remote_decisions.pop_front();
@@ -1265,18 +1288,17 @@ void DistributedExecutionDriver::submit_decisions(const model::DecisionBatch& ba
 }
 
 std::vector<model::StepOutcome> DistributedExecutionDriver::poll_outcomes(std::uint64_t now_ns) {
-    impl_->drain_bus_acks();
-    impl_->check_liveness();
-
     std::vector<model::StepOutcome> emit;
     auto loc = impl_->local_backend->poll_outcomes(now_ns);
-    for (auto& o : loc) { impl_->process_outcome(0U, std::move(o), emit); }
-
-    while (!impl_->remote_outcomes.empty()) {
-        auto [rk, o] = std::move(impl_->remote_outcomes.front());
-        impl_->remote_outcomes.pop_front();
-        impl_->process_outcome(rk, std::move(o), emit);
+    std::deque<std::pair<std::uint32_t, model::StepOutcome>> rem;
+    {
+        std::lock_guard lk(impl_->bus_mu);
+        impl_->drain_bus_acks();
+        impl_->check_liveness();
+        rem.swap(impl_->remote_outcomes);
     }
+    for (auto& o : loc) { impl_->process_outcome(0U, std::move(o), emit); }
+    for (auto& [rk, o] : rem) { impl_->process_outcome(rk, std::move(o), emit); }
 
     while (!impl_->local_error_outcomes.empty()) {
         emit.push_back(std::move(impl_->local_error_outcomes.front()));
@@ -1342,6 +1364,71 @@ void DistributedExecutionDriver::on_release_sequence(std::uint32_t replica_id,
     impl_->local_backend->on_release_sequence(replica_id, seq_id);
 }
 
+bool DistributedExecutionDriver::submit_arena_transfer(
+    std::uint64_t transfer_id, std::span<const context::TransferCopy> copies,
+    std::uint32_t replica_id) {
+    const bool rank0_in_replica = (impl_->topo.rank(0U).dp.rank == replica_id);
+    if (rank0_in_replica) {
+        if (!impl_->local_backend->submit_arena_transfer(transfer_id, copies, replica_id)) {
+            return false;
+        }
+    }
+
+    std::unordered_set<std::uint32_t> target_workers;
+    for (std::uint32_t r : impl_->worker_ranks) {
+        if (impl_->topo.rank(r).dp.rank == replica_id) { target_workers.insert(r); }
+    }
+
+    std::vector<std::byte> frame;
+    frame.reserve(17U + copies.size() * 30U);
+    append_u8(frame, static_cast<std::uint8_t>(ControlOp::ArenaTransfer));
+    append_u64(frame, transfer_id);
+    append_u32(frame, replica_id);
+    append_u32(frame, static_cast<std::uint32_t>(copies.size()));
+    for (const auto& c : copies) {
+        append_u8(frame, static_cast<std::uint8_t>(c.src_tier));
+        append_u8(frame, static_cast<std::uint8_t>(c.dst_tier));
+        append_u32(frame, c.track_id);
+        append_u64(frame, c.src_offset);
+        append_u64(frame, c.dst_offset);
+        append_u64(frame, static_cast<std::uint64_t>(c.bytes));
+    }
+
+    std::lock_guard lk(impl_->bus_mu);
+    Impl::PendingArenaTx tx{};
+    tx.local_done    = !rank0_in_replica;
+    tx.pending_ranks = std::move(target_workers);
+    impl_->pending_arena_txs[transfer_id] = std::move(tx);
+    if (!impl_->pending_arena_txs[transfer_id].pending_ranks.empty()) {
+        if (!impl_->try_broadcast_control_locked(frame)) {
+            impl_->pending_arena_txs.erase(transfer_id);
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<std::uint64_t> DistributedExecutionDriver::poll_arena_transfers() {
+    auto local_done = impl_->local_backend->poll_arena_transfers();
+    std::vector<std::uint64_t> completed;
+    std::lock_guard lk(impl_->bus_mu);
+    impl_->drain_bus_acks();
+    for (std::uint64_t tid : local_done) {
+        if (auto it = impl_->pending_arena_txs.find(tid); it != impl_->pending_arena_txs.end()) {
+            it->second.local_done = true;
+        }
+    }
+    for (auto it = impl_->pending_arena_txs.begin(); it != impl_->pending_arena_txs.end();) {
+        if (it->second.local_done && it->second.pending_ranks.empty()) {
+            completed.push_back(it->first);
+            it = impl_->pending_arena_txs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return completed;
+}
+
 model::ModelInstance* DistributedExecutionDriver::local_instance() noexcept {
     return impl_->owned_local_instance.get();
 }
@@ -1375,8 +1462,11 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
     }
     shm_worker.send_ack(0U, 0, ready_msg);
 
-    std::uint64_t in_flight = 0;
-    bool shutdown_rx        = false;
+    std::uint64_t in_flight          = 0;
+    std::uint64_t in_flight_transfers = 0;
+    bool shutdown_rx                 = false;
+    const std::uint32_t my_dp_rank =
+        (descriptor != nullptr) ? descriptor->topology.rank(descriptor->rank).dp.rank : 0U;
 
     auto dispatch_msg = [&](const engine::BroadcastMessage& msg) {
         const auto& payload = msg.shared_payload;
@@ -1462,6 +1552,33 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                 backend.on_eplb_update(epoch, table);
                 break;
             }
+            case ControlOp::ArenaTransfer: {
+                std::size_t pos           = 0;
+                const std::uint64_t tid   = read_u64(body, pos);
+                const std::uint32_t rep   = read_u32(body, pos);
+                const std::uint32_t count = read_u32(body, pos);
+                std::vector<context::TransferCopy> copies;
+                copies.reserve(count);
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    context::TransferCopy c{};
+                    c.src_tier        = static_cast<context::StorageTier>(read_u8(body, pos));
+                    c.dst_tier        = static_cast<context::StorageTier>(read_u8(body, pos));
+                    c.track_id        = read_u32(body, pos);
+                    c.src_offset = read_u64(body, pos);
+                    c.dst_offset = read_u64(body, pos);
+                    c.bytes           = static_cast<std::size_t>(read_u64(body, pos));
+                    copies.push_back(c);
+                }
+                if (descriptor == nullptr || my_dp_rank == rep) {
+                    if (backend.submit_arena_transfer(tid, copies, rep)) {
+                        ++in_flight_transfers;
+                    } else {
+                        send_worker_startup_error(
+                            shm_worker, "rank failed to submit symmetric ArenaTransfer");
+                    }
+                }
+                break;
+            }
             case ControlOp::Shutdown:
                 shutdown_rx = true;
                 break;
@@ -1471,8 +1588,9 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
     try {
         while (!stop_flag.load(std::memory_order_acquire) && shm_worker.leader_alive() &&
                !shutdown_rx) {
-            const auto wait_us = (in_flight > 0U) ? std::chrono::microseconds(100)
-                                                  : std::chrono::microseconds(2000);
+            const auto wait_us = (in_flight > 0U || in_flight_transfers > 0U)
+                                     ? std::chrono::microseconds(100)
+                                     : std::chrono::microseconds(2000);
             if (auto msg = shm_worker.wait_broadcast_with_fds(wait_us, {})) {
                 dispatch_msg(*msg);
                 while (!shutdown_rx) {
@@ -1503,6 +1621,17 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                 append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::StepOutcome));
                 ack.insert(ack.end(), enc.begin(), enc.end());
                 shm_worker.send_ack(o.step_id, o.ok() ? 0 : -1, ack);
+            }
+
+            if (in_flight_transfers > 0U) {
+                for (std::uint64_t tid : backend.poll_arena_transfers()) {
+                    if (in_flight_transfers > 0U) { --in_flight_transfers; }
+                    std::vector<std::byte> ack;
+                    ack.reserve(9U);
+                    append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::TransferDone));
+                    append_u64(ack, tid);
+                    shm_worker.send_ack(tid, 0, ack);
+                }
             }
         }
         return 0;

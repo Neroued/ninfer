@@ -2,8 +2,11 @@
 #include "qwen3_5/program/register.h"
 
 #include "ninfer/artifact/reader.h"
+#include "ninfer/core/transfer.h"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -28,6 +31,9 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.model_spec.max_batch_size                = config.max_batch_size;
     runtime_desc.model_spec.speculative_grammar_decisions = false;
     runtime_desc.model_spec.max_draft_tokens              = config.draft_tokens;
+    runtime_desc.model_spec.max_vision_unit_tokens        = vision_pool_plan.max_unit_features;
+    runtime_desc.model_spec.vision_window_tokens          = vision_pool_plan.pool_tokens;
+    runtime_desc.model_spec.vision_block_tokens           = vision_pool_plan.block_features;
     if (config.enable_graph) {
         const std::array<std::uint32_t, 7> base_buckets{1, 2, 4, 8, 16, 32, 64};
         for (auto b : base_buckets) {
@@ -40,6 +46,7 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
 
     runtime_desc.weight_arena_bytes     = weights.device_weight_bytes();
     runtime_desc.workspace_arena_bytes  = ws_dev.size();
+    runtime_desc.vision_output_bytes    = vision_output_dev.size();
     runtime_desc.zone3_device_bytes     = mem_budget.zone3_device_bytes;
     runtime_desc.zone3_host_bytes       = 0;
     runtime_desc.shared_physical_memory = dev_ctx.properties().shared_physical_memory;
@@ -61,10 +68,251 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.text_resources.chat_template_jinja   = weights.resources.chat_template_jinja;
     runtime_desc.text_resources.eos_token_ids         = model_cfg.eos_token_ids;
 
-    if (model_cfg.vision.has_value()) {
+    if (config.enable_vision && model_cfg.vision.has_value()) {
         mm_preprocessor = make_qwen35_multimodal_preprocessor(
-            model_cfg, ctx_layout, tok, vision_store, config.media_cache_bytes);
+            model_cfg, ctx_layout, tok, vision_store, config.media_cache_bytes,
+            vision_pool_plan.max_unit_features);
     }
+}
+
+model::ModelWarmupReport Qwen35InstanceState::warmup(const model::ModelWarmupOptions& opts) {
+    model::ModelWarmupReport report{};
+    if (!opts.enabled) { return report; }
+
+    using Clock       = std::chrono::steady_clock;
+    const auto t_all0 = Clock::now();
+    auto ms_since     = [](Clock::time_point t0) -> double {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    };
+
+    const auto& rid                = topo.rank(config.rank);
+    const std::uint32_t warm_seqs  = std::max<std::uint32_t>(1U, rid.adp.size);
+    const std::size_t state_stride = align_up(ctx_layout.compiled.device_state_bytes, 256U);
+    const std::uint32_t blk_toks   = std::max<std::uint32_t>(1U, ctx_layout.compiled.block_tokens);
+    // Cover small (4), medium MMA (64), and large TMA (min(256, max_prefill)) Prefill tile regimes.
+    const std::uint32_t max_warm_prefill =
+        std::min<std::uint32_t>(config.max_prefill_tokens,
+                                std::min<std::uint32_t>(config.max_context_tokens, 256U));
+    const std::uint32_t warm_pages =
+        std::max<std::uint32_t>(1U, (max_warm_prefill + blk_toks - 1U) / blk_toks);
+
+    // Prepare deterministic Zone-3 scratch mappings (pages 0..warm_pages-1 + state 0..warm_seqs-1).
+    context::ContextStepPatch init_patch{};
+    std::size_t cur_off = align_up(static_cast<std::size_t>(warm_seqs) * state_stride, 256U);
+    for (std::uint32_t tid = 0U; tid < ctx_layout.compiled.paged_tracks.size(); ++tid) {
+        const std::size_t rec_bytes = ctx_layout.compiled.paged_tracks[tid].record_bytes;
+        if (rec_bytes == 0U) { continue; }
+        for (std::uint32_t s = 0U; s < warm_seqs; ++s) {
+            for (std::uint32_t pg = 0U; pg < warm_pages; ++pg) {
+                if (cur_off + rec_bytes > zone3_device_arena.size()) {
+                    throw std::runtime_error("Qwen35 warmup: Zone 3 arena too small for warmup scratch");
+                }
+                init_patch.device_page_writes.push_back(context::PageTableWrite{
+                    .track_id     = tid,
+                    .table_row    = s,
+                    .logical_page = pg,
+                    .offset       = context::PageOffset256::from_bytes(cur_off),
+                });
+                cur_off = align_up(cur_off + rec_bytes, 256U);
+            }
+        }
+    }
+    const std::size_t touched_zone3_bytes =
+        std::min(zone3_device_arena.size(), align_up(cur_off, 256U));
+
+    model::StepId next_step_id = 1U;
+    bool patch_applied         = false;
+    auto run_step              = [&](model::StepCommand cmd) {
+        cmd.step_id     = next_step_id++;
+        cmd.flight_slot = 0U;
+        if (!patch_applied) {
+            cmd.context_patch = init_patch;
+            patch_applied     = true;
+        }
+        model::CollectiveEnvelope env{};
+        env.step_id     = cmd.step_id;
+        env.flight_slot = 0U;
+        const std::uint32_t n_dp = std::max<std::uint32_t>(1U, rid.dp.size);
+        env.replica_commands.reserve(n_dp);
+        for (std::uint32_t r = 0U; r < n_dp; ++r) {
+            model::StepCommand rc = cmd;
+            rc.replica_id         = r;
+            env.replica_commands.push_back(std::move(rc));
+        }
+        gpu_backend->submit_envelope(env);
+        dev_ctx.synchronize(StreamDomain::Compute);
+        for (int tries = 0; tries < 8; ++tries) {
+            const auto outs = gpu_backend->poll_outcomes(0U);
+            bool retired    = false;
+            for (const auto& o : outs) {
+                if (o.device_retired) { retired = true; }
+            }
+            if (retired) { break; }
+            dev_ctx.synchronize(StreamDomain::Compute);
+        }
+    };
+
+    // 1. Text Prefill warmup across small/medium/large-TMA tile regimes (+ 3D M-RoPE when multimodal).
+    if (opts.prefill) {
+        const auto t0 = Clock::now();
+        auto run_prefill_len = [&](std::uint32_t tok_n, bool enable_mrope) {
+            model::StepCommand cmd{};
+            cmd.mode = model::StepMode::Prefill;
+            cmd.work.reserve(warm_seqs);
+            for (std::uint32_t s = 0U; s < warm_seqs; ++s) {
+                model::SequenceStepWork w{};
+                w.request_id       = static_cast<model::RequestId>(s + 1U);
+                w.seq_id           = static_cast<context::SequenceId>(s);
+                w.table_row        = s;
+                w.token_offset     = 0U;
+                w.token_count      = tok_n;
+                w.input_tokens.assign(tok_n, 0);
+                w.zero_init_state  = true;
+                w.src_state_offset = context::kInvalidByteOffset;
+                w.dst_state_offset = static_cast<std::uint64_t>(s) * state_stride;
+                w.mrope.enabled    = enable_mrope;
+                w.sample           = true;
+                cmd.work.push_back(std::move(w));
+            }
+            run_step(std::move(cmd));
+        };
+        const bool has_vis = (config.enable_vision && model_cfg.vision.has_value());
+        if (max_warm_prefill >= 256U) { run_prefill_len(256U, false); }
+        if (max_warm_prefill >= 64U) { run_prefill_len(64U, has_vis); }
+        // Finish on tok_n=4 so subsequent Decode warmup at token_offset=4 has valid continuation state.
+        run_prefill_len(std::min<std::uint32_t>(4U, max_warm_prefill), false);
+        report.prefill_ms = ms_since(t0);
+    }
+
+    // 2. Decode & SpecVerify warmup + full-bucket CUDA/CoreX Graph pre-capture.
+    if (opts.decode_graphs) {
+        const auto t0      = Clock::now();
+        auto make_batched  = [&](bool is_spec, std::uint32_t bucket, bool use_graph,
+                                 bool stochastic) -> model::StepCommand {
+            model::StepCommand cmd{};
+            cmd.mode              = is_spec ? model::StepMode::SpeculativeVerify
+                                            : model::StepMode::Decode;
+            cmd.use_graph         = use_graph;
+            cmd.graph_bucket_rows = use_graph ? bucket : 0U;
+            cmd.verify_width      = is_spec ? (config.draft_tokens + 1U) : 1U;
+            cmd.work.reserve(warm_seqs);
+            for (std::uint32_t s = 0U; s < warm_seqs; ++s) {
+                model::SequenceStepWork w{};
+                w.request_id         = static_cast<model::RequestId>(s + 1U);
+                w.seq_id             = static_cast<context::SequenceId>(s);
+                w.table_row          = s;
+                w.token_offset       = 4U;
+                w.token_count        = 1U;
+                w.input_tokens       = {0};
+                w.use_gpu_prev_token = true;
+                w.zero_init_state    = false;
+                w.src_state_offset   = static_cast<std::uint64_t>(s) * state_stride;
+                w.dst_state_offset   = static_cast<std::uint64_t>(s) * state_stride;
+                w.draft_budget       = is_spec ? config.draft_tokens : 0U;
+                w.sample             = true;
+                if (stochastic) {
+                    w.sampling.temperature = 0.7F;
+                    w.sampling.top_p       = 0.9F;
+                }
+                cmd.work.push_back(std::move(w));
+            }
+            return cmd;
+        };
+
+        // Run eager Decode (greedy + stochastic) first so all CUDA modules & cuBLASLt handles
+        // finish lazy initialization OUTSIDE stream capture (and also warms --graph 0 / PP / ADP).
+        run_step(make_batched(false, 0U, false, false));
+        run_step(make_batched(false, 0U, false, true));
+
+        const bool warm_spec = (opts.speculative && runtime_desc.speculative_enabled);
+        if (warm_spec) {
+            run_step(make_batched(true, 0U, false, false));
+            run_step(make_batched(true, 0U, false, true));
+        }
+
+        if (config.enable_graph && !runtime_desc.model_spec.graph_buckets.empty()) {
+            const std::size_t before = graph_suite.cached_entries();
+            for (const std::uint32_t bucket : runtime_desc.model_spec.graph_buckets) {
+                run_step(make_batched(false, bucket, true, false));
+                run_step(make_batched(false, bucket, true, true));
+                if (warm_spec) {
+                    run_step(make_batched(true, bucket, true, false));
+                    run_step(make_batched(true, bucket, true, true));
+                }
+            }
+            report.graphs_captured =
+                static_cast<std::uint32_t>(graph_suite.cached_entries() - before);
+        }
+        report.decode_graph_ms = ms_since(t0);
+    }
+
+    // 3. Stage-0 producer local Vision warmup across small/medium/large-TMA BF16 GEMM + packed-attn regimes.
+    if (opts.vision && vision_encoder != nullptr && vision_output_pool.has_value() &&
+        model_cfg.vision.has_value()) {
+        const auto t0        = Clock::now();
+        const auto& vcfg     = *model_cfg.vision;
+        const std::int32_t m = static_cast<std::int32_t>(vcfg.spatial_merge_size);
+        const std::uint32_t max_u = std::max<std::uint32_t>(1U, vision_pool_plan.max_unit_features);
+        // Feature side lengths (in merged tokens): 8x8=64 feats (256 patches) and 16x16=256 feats (1024 patches)
+        // trigger all BF16 TMA/MMA linear tiles and packed attention paths without exceeding max_unit_features.
+        std::vector<std::uint32_t> feat_sides;
+        for (std::uint32_t side : {std::uint32_t{8U}, std::uint32_t{16U}}) {
+            if (side * side <= max_u) { feat_sides.push_back(side); }
+        }
+        if (feat_sides.empty()) { feat_sides.push_back(1U); }
+
+        for (const std::uint32_t fside : feat_sides) {
+            const std::int32_t pside    = static_cast<std::int32_t>(fside) * m;
+            const std::uint32_t feats   = fside * fside;
+            const std::uint32_t patches = static_cast<std::uint32_t>(pside * pside);
+            qwen::vision::PreparedVisionItem dummy{};
+            dummy.modality           = qwen::vision::MediaModality::Image;
+            dummy.grid               = qwen::vision::VisionGrid{1, pside, pside};
+            dummy.patch_count        = patches;
+            dummy.feature_count      = feats;
+            dummy.features_per_patch = static_cast<std::uint32_t>(vcfg.patch_width());
+            dummy.patches_bf16.assign(
+                static_cast<std::size_t>(patches) * dummy.features_per_patch, 0U);
+            const auto vb               = qwen::vision::build_unit_encoder_batch(dummy, 0U, vcfg);
+            const std::size_t req_stage = vision_encoder->staging_bytes(vb.patches, 1U);
+            if (slot_vision_staging_pinned.empty() ||
+                slot_vision_staging_pinned[0].size() < req_stage) {
+                if (slot_vision_staging_pinned.empty()) {
+                    slot_vision_staging_pinned.emplace_back(req_stage);
+                } else {
+                    slot_vision_staging_pinned[0] = PinnedHostBuffer(req_stage);
+                }
+            }
+            auto vsc         = ws_arena.scope();
+            Tensor dummy_out = ws_arena.alloc_tensor(
+                DType::BF16,
+                {static_cast<std::int32_t>(model_cfg.text.hidden_size), static_cast<std::int32_t>(feats)});
+            vision_encoder->encode(
+                vb, dummy_out, ws_arena,
+                slot_vision_staging_pinned[0].span().subspan(0U, req_stage),
+                dev_ctx.compute_view());
+        }
+        dev_ctx.synchronize(StreamDomain::Compute);
+        report.vision_ms = ms_since(t0);
+    }
+
+    // 4. Zero-pollution cleanup of all warmup-touched state, aux tables, Zone-3 head, and Vision pool.
+    {
+        auto reset_exec = dev_ctx.compute_view();
+        initialize_fixed_aux_page_tables(aux_pool, reset_exec);
+        if (touched_zone3_bytes > 0U) {
+            zero_device_bytes_kernel_async(
+                zone3_device_arena.span().subspan(0U, touched_zone3_bytes), reset_exec);
+        }
+        zero_device_bytes_kernel_async(last_tokens_dev.span(), reset_exec);
+        zero_device_bytes_kernel_async(token_counts_dev.span(), reset_exec);
+        std::fill(row_penalties_zeroed.begin(), row_penalties_zeroed.end(), true);
+        if (vision_output_pool.has_value()) { vision_output_pool->reset_all(); }
+        dev_ctx.synchronize(StreamDomain::Compute);
+    }
+
+    report.total_ms = ms_since(t_all0);
+    return report;
 }
 
 void normalize_qwen35_parallel_config(const std::string& artifact_path,
@@ -105,6 +353,9 @@ public:
     }
     ArenaBacking* device_arena() noexcept override { return &state_->zone3_device_arena; }
     ArenaBacking* host_arena() noexcept override { return nullptr; }
+    model::ModelWarmupReport warmup(const model::ModelWarmupOptions& opts) override {
+        return state_->warmup(opts);
+    }
     std::uint64_t graph_body_hits() const noexcept override {
         return state_->graph_suite.body_hits();
     }

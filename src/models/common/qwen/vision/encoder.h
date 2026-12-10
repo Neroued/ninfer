@@ -70,10 +70,15 @@ public:
 
     [[nodiscard]] std::size_t workspace_bytes(std::uint32_t max_features) const;
 
+    // Required pinned host staging bytes for zero-sync async H2D uploads in `encode()`.
+    [[nodiscard]] std::size_t staging_bytes(std::uint32_t max_patches,
+                                            std::uint32_t max_segments = 1) const noexcept;
+
     // Encodes one VisionEncoderBatch into Device BF16 `output` [output_hidden_size, batch.features].
-    // Uses `workspace` (must have >= workspace_bytes(batch.features) free bytes).
+    // Uses `workspace` (>= workspace_bytes(batch.features)) and `pinned_staging`
+    // (MemoryKind::HostPinned with >= staging_bytes(batch.patches, segs)) for 100% async H2D.
     void encode(const VisionEncoderBatch& batch, Tensor& output, WorkspaceArena& workspace,
-                const ExecutionView& exec) const;
+                MemorySpan pinned_staging, const ExecutionView& exec) const;
 
     [[nodiscard]] const VisionConfig& config() const noexcept { return config_; }
 

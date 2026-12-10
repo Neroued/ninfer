@@ -7,6 +7,7 @@
 #include "qwen3_5/program/register.h"
 #endif
 
+#include <cctype>
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
@@ -19,6 +20,34 @@ namespace {
 
 bool parse_bool_flag(std::string_view v) {
     return v == "1" || v == "true" || v == "on" || v == "yes";
+}
+
+std::size_t parse_byte_size(std::string_view v) {
+    if (v.empty() || v == "auto" || v == "0") { return 0U; }
+    std::size_t idx = 0U;
+    while (idx < v.size() && std::isdigit(static_cast<unsigned char>(v[idx])) != 0) { ++idx; }
+    if (idx == 0U) {
+        throw std::invalid_argument("invalid byte size: " + std::string(v));
+    }
+    const std::uint64_t num = std::stoull(std::string(v.substr(0U, idx)));
+    std::string suf;
+    suf.reserve(v.size() - idx);
+    for (std::size_t j = idx; j < v.size(); ++j) {
+        suf.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(v[j]))));
+    }
+    std::uint64_t mul = 1ULL;
+    if (suf.empty() || suf == "b") {
+        mul = 1ULL;
+    } else if (suf == "k" || suf == "kb" || suf == "kib") {
+        mul = 1ULL << 10U;
+    } else if (suf == "m" || suf == "mb" || suf == "mib") {
+        mul = 1ULL << 20U;
+    } else if (suf == "g" || suf == "gb" || suf == "gib") {
+        mul = 1ULL << 30U;
+    } else {
+        throw std::invalid_argument("unknown byte size suffix in: " + std::string(v));
+    }
+    return static_cast<std::size_t>(num * mul);
 }
 
 std::vector<model::StageLayerRange> parse_stage_layers(std::string_view s) {
@@ -305,8 +334,16 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.media_cache_bytes = mb << 20U;
         return true;
     }
+    if (arg == "--vision-memory-budget") {
+        opt.vision_memory_budget_bytes = parse_byte_size(next());
+        return true;
+    }
     if (arg == "--graph" || arg == "--cuda-graph") {
         opt.enable_graph = parse_bool_flag(next());
+        return true;
+    }
+    if (arg == "--warmup") {
+        opt.enable_warmup = parse_bool_flag(next());
         return true;
     }
     if (arg == "--prefix-reuse" || arg == "--prefix-cache") {

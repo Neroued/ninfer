@@ -1,5 +1,6 @@
 #include "ninfer/media/decode.h"
 #include "media/decode/jpeg.h"
+#include "media/decode/png.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -50,6 +51,11 @@ void validate_input(std::span<const std::uint8_t> bytes, const Policy& policy) {
 
 bool is_jpeg(std::span<const std::uint8_t> bytes) {
     return bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8;
+}
+
+bool is_png(std::span<const std::uint8_t> bytes) {
+    static constexpr std::array<std::uint8_t, 8> kPngSig{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+    return bytes.size() >= kPngSig.size() && std::memcmp(bytes.data(), kPngSig.data(), kPngSig.size()) == 0;
 }
 
 int exif_orientation(std::span<const std::uint8_t> bytes) {
@@ -582,6 +588,7 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
         }
         return result;
     }
+    if (is_png(bytes)) { return detail::inspect_png(bytes, policy); }
     Decoder decoder(bytes, policy.max_decoded_pixels);
     const int orientation =
         options.apply_exif_orientation ? orientation_from_rotation(rotation_of(decoder.stream())) : 1;
@@ -634,6 +641,7 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy,
         const int orient    = options.apply_exif_orientation ? exif_orientation(view) : 1;
         return apply_orientation(detail::decode_jpeg(view, policy), orient);
     }
+    if (is_png(bytes)) { return detail::decode_png(bytes, policy, options.alpha); }
     Decoder decoder(bytes, policy.max_decoded_pixels);
     const int orientation =
         options.apply_exif_orientation ? orientation_from_rotation(rotation_of(decoder.stream())) : 1;

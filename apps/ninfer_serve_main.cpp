@@ -88,9 +88,11 @@ void print_usage() {
                  "  --proposal-head <mode>       full | optimized (default: optimized)\n"
                  "  --vision <0|1>               Enable multimodal vision encoder (default: 1)\n"
                  "  --media-cache-mb <N>         CPU media preprocess LRU cache in MiB (default: 512, 0=off)\n"
+                 "  --vision-memory-budget <SZ>  Vision GPU budget (e.g. 64MiB/2GiB, default: auto)\n"
                  "  --default-chat-template-kwargs <json>  Default JSON kwargs for chat template\n"
                  "  --tool-strict-level <lvl>    auto | function | parameter (default: auto)\n"
                  "  --graph <0|1>                Enable CUDA/CoreX Graph decode/verify (default: 1)\n"
+                 "  --warmup <0|1>               Enable startup Prefill/Graph/Vision warmup (default: 1)\n"
                  "  --prefix-reuse <0|1>         Enable L3 prefix cache reuse (default: 1)\n"
                  "  --overlap <0|1>              Enable Overlap=1 decode pipeline (default: 1)\n"
                  "  --expert-cache-bytes <B>     Enable MoE host offload with GPU cache size\n"
@@ -267,6 +269,21 @@ int main(int argc, char** argv) {
             local_inst   = dist_driver->local_instance();
         } else {
             single_instance = ninfer::runtime::load_model_instance(dcfg.rank0_options);
+            if (dcfg.rank0_options.enable_warmup) {
+                const auto wrep =
+                    single_instance->warmup(ninfer::model::ModelWarmupOptions{.enabled = true});
+                ninfer::log::info("ninfer-serve",
+                                  "startup warmup completed in " +
+                                      std::to_string(static_cast<std::int64_t>(wrep.total_ms)) +
+                                      " ms (prefill=" +
+                                      std::to_string(static_cast<std::int64_t>(wrep.prefill_ms)) +
+                                      " ms, graphs=" + std::to_string(wrep.graphs_captured) + "/" +
+                                      std::to_string(
+                                          static_cast<std::int64_t>(wrep.decode_graph_ms)) +
+                                      " ms, vision=" +
+                                      std::to_string(static_cast<std::int64_t>(wrep.vision_ms)) +
+                                      " ms)");
+            }
             exec_backend    = &single_instance->execution_backend();
             local_inst      = single_instance.get();
         }

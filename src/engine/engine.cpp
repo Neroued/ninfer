@@ -1,4 +1,5 @@
 #include "ninfer/engine/engine.h"
+#include "ninfer/error.h"
 #include "flat_map.h"
 
 #include "ninfer/core/log.h"
@@ -18,6 +19,17 @@ constexpr std::size_t kMaxCompletedHistory = 4096;
 std::uint32_t ceil_blocks(std::uint32_t tokens, std::uint32_t block_tokens) noexcept {
     if (block_tokens == 0 || tokens == 0) return 0;
     return (tokens + block_tokens - 1U) / block_tokens;
+}
+
+std::uint32_t align_vision_tokens(std::uint32_t tokens, std::uint32_t block_tokens) noexcept {
+    if (tokens == 0) return 0;
+    const std::uint32_t bt = std::max<std::uint32_t>(1U, block_tokens);
+    return ((tokens + bt - 1U) / bt) * bt;
+}
+
+Hash128 slice_vision_key(const model::MultimodalSliceRef& sl) noexcept {
+    if (sl.cache_key.lo != 0 || sl.cache_key.hi != 0) return sl.cache_key;
+    return Hash128{sl.media_handle, static_cast<std::uint64_t>(sl.temporal_index)};
 }
 
 bool is_eos_token(TokenId tok, const model::ModelSpec& spec,
@@ -151,6 +163,7 @@ struct EngineCore::Impl {
         std::uint32_t prompt_len = 0;
         std::vector<context::MultimodalTag> mm_tags;
         std::vector<model::MultimodalSliceRef> multimodal_slices;
+        FlatMap<std::size_t, Hash128> pinned_vision_slices;
         model::MRopeDelta mrope{};
         std::uint32_t max_output_tokens = 0;
         model::SamplingConfig sampling{};
@@ -202,6 +215,13 @@ struct EngineCore::Impl {
         std::deque<model::RequestId> recovery_queue;
         std::deque<model::RequestId> pending_queue;
         std::vector<model::RequestId> active_ids;
+        struct ActiveVisionPin {
+            std::uint32_t refcount       = 0;
+            std::uint32_t aligned_tokens = 0;
+        };
+        FlatMap<Hash128, ActiveVisionPin> active_vision_pins;
+        std::uint32_t active_vision_tokens = 0;
+        std::vector<Hash128> pending_vision_releases;
         bool prefill_frozen = false;
     };
 
@@ -357,6 +377,51 @@ struct EngineCore::Impl {
         }
     }
 
+    void release_req_vision_slice(ReplicaState& rep, RequestRecord& req, std::size_t slice_idx,
+                                  bool emit_release) {
+        const auto it = req.pinned_vision_slices.find(slice_idx);
+        if (it == req.pinned_vision_slices.end()) return;
+        const Hash128 key = it->second;
+        req.pinned_vision_slices.erase(it);
+        const auto pit = rep.active_vision_pins.find(key);
+        if (pit == rep.active_vision_pins.end()) return;
+        if (pit->second.refcount > 1U) {
+            --pit->second.refcount;
+            return;
+        }
+        rep.active_vision_tokens = rep.active_vision_tokens >= pit->second.aligned_tokens
+                                       ? (rep.active_vision_tokens - pit->second.aligned_tokens)
+                                       : 0U;
+        rep.active_vision_pins.erase(pit);
+        if (emit_release) { rep.pending_vision_releases.push_back(key); }
+    }
+
+    void release_all_req_vision_pins(ReplicaState& rep, RequestRecord& req, bool emit_release = true) {
+        if (req.pinned_vision_slices.empty()) return;
+        std::vector<std::size_t> idxs;
+        idxs.reserve(req.pinned_vision_slices.size());
+        for (const auto& [si, key] : req.pinned_vision_slices) {
+            (void)key;
+            idxs.push_back(si);
+        }
+        for (std::size_t si : idxs) { release_req_vision_slice(rep, req, si, emit_release); }
+    }
+
+    void release_consumed_req_vision_pins(ReplicaState& rep, RequestRecord& req) {
+        if (req.pinned_vision_slices.empty()) return;
+        std::vector<std::size_t> done;
+        for (const auto& [si, key] : req.pinned_vision_slices) {
+            (void)key;
+            if (si < req.multimodal_slices.size()) {
+                const auto& sl = req.multimodal_slices[si];
+                if (sl.token_position + sl.token_count <= req.kv_computed_tokens) {
+                    done.push_back(si);
+                }
+            }
+        }
+        for (std::size_t si : done) { release_req_vision_slice(rep, req, si, /*emit_release=*/true); }
+    }
+
     void finalize_deferred_sequence_release(ReplicaState& rep, RequestRecord& req) {
         const model::StepId fence_step =
             std::max(req.deferred_release_fence, safe_fence_for_replica(rep.replica_id));
@@ -386,6 +451,7 @@ struct EngineCore::Impl {
             std::max(release_fence_step, safe_fence_for_replica(rep.replica_id));
         req.deferred_release_fence = std::max(req.deferred_release_fence, safe_fence);
 
+        release_all_req_vision_pins(rep, req, /*emit_release=*/true);
         remove_active_id(rep, req.id);
         std::erase(rep.pending_queue, req.id);
         std::erase(rep.recovery_queue, req.id);
@@ -562,6 +628,7 @@ struct EngineCore::Impl {
 
         remove_active_id(rep, victim_id);
         const auto rel_fence = current_compute_fence(fence_step);
+        release_all_req_vision_pins(rep, *victim, /*emit_release=*/true);
         if (victim->seq_id != context::kInvalidId) {
             const context::SequenceId old_seq = victim->seq_id;
             rep.store->release_sequence(old_seq, rel_fence);
@@ -1118,6 +1185,7 @@ struct EngineCore::Impl {
                         std::min<std::uint32_t>(req.total_tokens(), w.token_offset + w.token_count);
                     req.kv_computed_tokens =
                         std::max(req.kv_computed_tokens, target_prefill_end);
+                    release_consumed_req_vision_pins(rep, req);
                     publish_completed_blocks(rep, req);
 
                     if (req.kv_computed_tokens >= req.total_tokens()) {
@@ -1382,8 +1450,60 @@ struct EngineCore::Impl {
                 if (w_cur.kind == model::SequenceWorkKind::Prefill) {
                     const std::uint32_t begin =
                         std::min<std::uint32_t>(w_cur.token_offset, req_cur.total_tokens());
-                    const std::uint32_t end =
+                    std::uint32_t end =
                         std::min<std::uint32_t>(begin + w_cur.token_count, req_cur.total_tokens());
+
+                    // Model-agnostic Stage-0 vision windowing & backpressure (when vision_window_tokens > 0).
+                    const std::uint32_t win_cap = config.model_spec.vision_window_tokens;
+                    if (win_cap > 0U && !req_cur.multimodal_slices.empty()) {
+                        std::vector<std::size_t> newly_pinned;
+                        bool backpressured = false;
+                        for (std::size_t si = 0; si < req_cur.multimodal_slices.size(); ++si) {
+                            const auto& sl             = req_cur.multimodal_slices[si];
+                            const std::uint32_t sl_end = sl.token_position + sl.token_count;
+                            if (sl_end <= begin) continue;
+                            if (sl.token_position >= end) break;
+                            if (req_cur.pinned_vision_slices.contains(si)) continue;
+
+                            const Hash128 key = slice_vision_key(sl);
+                            const std::uint32_t aligned = align_vision_tokens(
+                                sl.token_count, config.model_spec.vision_block_tokens);
+                            auto pit = rep.active_vision_pins.find(key);
+                            if (pit != rep.active_vision_pins.end()) {
+                                ++pit->second.refcount;
+                                req_cur.pinned_vision_slices.emplace(si, key);
+                                newly_pinned.push_back(si);
+                            } else if (rep.active_vision_tokens + aligned <= win_cap) {
+                                rep.active_vision_pins.emplace(
+                                    key, ReplicaState::ActiveVisionPin{1U, aligned});
+                                rep.active_vision_tokens += aligned;
+                                req_cur.pinned_vision_slices.emplace(si, key);
+                                newly_pinned.push_back(si);
+                            } else if (sl.token_position > begin) {
+                                // Window truncation: run [begin, sl.token_position) now and stream next unit later.
+                                end              = sl.token_position;
+                                w_cur.token_count = end - begin;
+                                w_cur.sample     = false;
+                                break;
+                            } else {
+                                // First unit at `begin` does not fit yet: rollback and defer this request.
+                                for (std::size_t r_si : newly_pinned) {
+                                    release_req_vision_slice(rep, req_cur, r_si, /*emit_release=*/false);
+                                }
+                                backpressured = true;
+                                break;
+                            }
+                        }
+                        if (backpressured) {
+                            if (rep.active_ids.size() <= 1 && flight_window.empty() &&
+                                rep.active_vision_tokens == 0U) {
+                                oom_fail_ids.push_back(rid);
+                            }
+                            cmd.work.erase(cmd.work.begin() + static_cast<std::ptrdiff_t>(wi));
+                            continue;
+                        }
+                    }
+
                     w_cur.input_tokens.assign(req_cur.tokens.begin() + begin,
                                               req_cur.tokens.begin() + end);
                     w_cur.multimodal_slices.clear();
@@ -1516,6 +1636,10 @@ struct EngineCore::Impl {
 
         for (auto& cmd : env.replica_commands) {
             auto& rep = replicas[replica_id_to_local.at(cmd.replica_id)];
+            if (!rep.pending_vision_releases.empty()) {
+                cmd.released_vision_keys = std::move(rep.pending_vision_releases);
+                rep.pending_vision_releases.clear();
+            }
             if (!rep.pending_patch.empty()) {
                 cmd.context_patch = std::move(rep.pending_patch);
                 rep.pending_patch.clear();
@@ -1939,6 +2063,29 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     rec.arrival_ns        = spec.arrival_ns;
     rec.prompt_len        = static_cast<std::uint32_t>(spec.prompt_tokens.size());
     rec.tokens            = std::move(spec.prompt_tokens);
+    if (!spec.multimodal_slices.empty()) {
+        const std::uint32_t max_u = impl_->config.model_spec.max_vision_unit_tokens;
+        const std::uint32_t win_c = impl_->config.model_spec.vision_window_tokens;
+        const std::uint32_t blk_t = impl_->config.model_spec.vision_block_tokens;
+        for (const auto& sl : spec.multimodal_slices) {
+            if (max_u > 0U && sl.token_count > max_u) {
+                throw RequestError(
+                    RequestErrorKind::MediaBudgetExceeded,
+                    "MediaBudgetExceeded: multimodal unit requires " +
+                        std::to_string(sl.token_count) +
+                        " tokens, exceeding max_vision_unit_tokens=" + std::to_string(max_u),
+                    {}, RequestErrorSource::Engine);
+            }
+            if (win_c > 0U && align_vision_tokens(sl.token_count, blk_t) > win_c) {
+                throw RequestError(
+                    RequestErrorKind::MediaBudgetExceeded,
+                    "MediaBudgetExceeded: multimodal unit requires " +
+                        std::to_string(align_vision_tokens(sl.token_count, blk_t)) +
+                        " aligned tokens, exceeding vision_window_tokens=" + std::to_string(win_c),
+                    {}, RequestErrorSource::Engine);
+            }
+        }
+    }
     rec.mm_tags           = std::move(spec.mm_tags);
     rec.multimodal_slices = std::move(spec.multimodal_slices);
     rec.mrope             = spec.mrope;

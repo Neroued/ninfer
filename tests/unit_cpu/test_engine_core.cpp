@@ -1,6 +1,7 @@
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/runtime.h"
 #include "ninfer/engine/engine.h"
+#include "ninfer/error.h"
 #include "ninfer/text/grammar.h"
 
 #include <doctest.h>
@@ -1521,6 +1522,163 @@ TEST_CASE("Single request exceeding StateImage CoW capacity fails cleanly instea
     }
     REQUIRE(reason.has_value());
     CHECK(*reason == FinishReason::Error);
+}
+
+TEST_CASE("EngineCore vision windowing: fail-fast MediaBudgetExceeded, multi-image streaming, dedup, backpressure & cancel") {
+    using ninfer::Hash128;
+    using ninfer::RequestError;
+    using ninfer::RequestErrorKind;
+    EngineConfig ecfg;
+    ecfg.topology                              = build_topology(ParallelConfig{});
+    ecfg.enable_prefix_cache                   = false;
+    ecfg.enable_decode_overlap                 = false;
+    ecfg.model_spec.context_schema             = make_hybrid_schema(16, 4096, 4096);
+    ecfg.model_spec.vocab_size                 = 512;
+    ecfg.model_spec.eos_token_ids              = {kByteEos};
+    ecfg.model_spec.max_context_tokens         = 512;
+    ecfg.model_spec.max_batch_size             = 4;
+    ecfg.model_spec.max_vision_unit_tokens     = 64;
+    ecfg.model_spec.vision_window_tokens       = 64; // Fits 1 unit (64 tok) at a time
+    ecfg.model_spec.vision_block_tokens        = 64;
+    ecfg.context_config.device_arena_bytes     = std::size_t{16} * 1024 * 1024;
+    ecfg.context_config.max_active_seqs        = 8;
+    ecfg.scheduler.max_prefill_tokens_per_step = 256; // Prefill budget > vision_window_tokens
+
+    MockExecutionBackend backend;
+    EngineCore engine(ecfg, backend);
+
+    // 1. Oversized single unit fails fast with RequestError(MediaBudgetExceeded)
+    {
+        RequestSpec bad;
+        bad.prompt_tokens     = std::vector<TokenId>(100, 7);
+        bad.max_output_tokens = 2;
+        bad.multimodal_slices.push_back(MultimodalSliceRef{
+            .media_handle   = 1,
+            .cache_key      = Hash128{999, 1},
+            .temporal_index = 0,
+            .token_position = 4,
+            .token_count    = 80, // > max_vision_unit_tokens (64)
+        });
+        bool caught_budget = false;
+        try {
+            (void)engine.submit(std::move(bad));
+        } catch (const RequestError& ex) {
+            caught_budget = (ex.kind() == RequestErrorKind::MediaBudgetExceeded);
+        }
+        CHECK(caught_budget);
+    }
+
+    // 2. Single prompt with TWO 64-token images (imgA at [4,68), imgB at [72,136)) under 64-token window:
+    //    MUST stream imgA in chunk 1 ([0,72)), emit released_vision_keys(imgA), then run imgB in chunk 2 ([72,140))!
+    const Hash128 keyA{101, 1};
+    const Hash128 keyB{202, 2};
+    {
+        RequestSpec r;
+        r.prompt_tokens     = std::vector<TokenId>(140, 11);
+        r.max_output_tokens = 2;
+        r.multimodal_slices.push_back(MultimodalSliceRef{1, keyA, 0, 4, 64, 1, 16, 16});
+        r.multimodal_slices.push_back(MultimodalSliceRef{2, keyB, 0, 72, 64, 1, 16, 16});
+        const RequestId rid = engine.submit(std::move(r));
+
+        bool done = false;
+        std::size_t prefill_steps = 0;
+        bool saw_release_A        = false;
+        bool saw_release_B        = false;
+        std::size_t env_seen      = backend.submitted_envelopes.size();
+        for (int step = 0; step < 50 && !done; ++step) {
+            (void)engine.tick(static_cast<std::uint64_t>(step + 1) * 1000ULL);
+            for (; env_seen < backend.submitted_envelopes.size(); ++env_seen) {
+                const auto& cmd = backend.submitted_envelopes[env_seen].replica_commands[0];
+                if (cmd.mode == StepMode::Prefill) { ++prefill_steps; }
+                for (const Hash128 k : cmd.released_vision_keys) {
+                    if (k == keyA) saw_release_A = true;
+                    if (k == keyB) saw_release_B = true;
+                }
+            }
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.request_id == rid && ev.finished) { done = true; }
+            }
+        }
+        CHECK(done);
+        CHECK(prefill_steps >= 2U); // Truncated at imgB boundary
+        CHECK(saw_release_A);
+        CHECK(saw_release_B);
+    }
+
+    // 3. Concurrent same-image dedup (2 requests sharing keyC) + 3rd request with different keyD (backpressure, no deadlock)
+    const Hash128 keyC{303, 3};
+    const Hash128 keyD{404, 4};
+    {
+        auto make_req = [](Hash128 k, std::uint64_t mh) {
+            RequestSpec r;
+            r.prompt_tokens     = std::vector<TokenId>(70, 21);
+            r.max_output_tokens = 2;
+            r.multimodal_slices.push_back(MultimodalSliceRef{mh, k, 0, 2, 64, 1, 16, 16});
+            return r;
+        };
+        const RequestId id1 = engine.submit(make_req(keyC, 10));
+        const RequestId id2 = engine.submit(make_req(keyC, 11)); // same keyC -> deduplicated!
+        const RequestId id3 = engine.submit(make_req(keyD, 12)); // distinct keyD -> backpressured until keyC released!
+
+        int done_cnt = 0;
+        for (int step = 0; step < 80 && done_cnt < 3; ++step) {
+            (void)engine.tick(100'000ULL + static_cast<std::uint64_t>(step + 1) * 1000ULL);
+            for (const auto& ev : engine.poll_events()) {
+                if ((ev.request_id == id1 || ev.request_id == id2 || ev.request_id == id3) &&
+                    ev.finished) {
+                    CHECK(ev.finish_reason != FinishReason::Error);
+                    ++done_cnt;
+                }
+            }
+        }
+        CHECK(done_cnt == 3);
+    }
+
+    // 4. Cancel mid-prefill releases active vision pin cleanly (emitted on subsequent step)
+    const Hash128 keyE{505, 5};
+    {
+        // Window is 64 tokens; prompt has 80 tokens with slice at [4,68), prefill chunk limited via 2-step cancel
+        EngineConfig ccfg                           = ecfg;
+        ccfg.scheduler.max_prefill_tokens_per_step  = 32; // Slice spans 2 chunks -> pinned after chunk 1!
+        MockExecutionBackend cbackend;
+        EngineCore cengine(ccfg, cbackend);
+
+        RequestSpec r;
+        r.prompt_tokens     = std::vector<TokenId>(80, 31);
+        r.max_output_tokens = 2;
+        r.multimodal_slices.push_back(MultimodalSliceRef{20, keyE, 0, 4, 64, 1, 16, 16});
+        const RequestId cid = cengine.submit(std::move(r));
+        (void)cengine.tick(1000ULL); // Chunk 1 pins keyE
+        (void)cengine.tick(2000ULL); // Retire chunk 1
+        CHECK(cengine.cancel(cid));  // Cancels request -> queues release of keyE!
+
+        // Submit another request with keyF (64 tok): can ONLY run if cancelled keyE released the window!
+        const Hash128 keyF{606, 6};
+        RequestSpec r2;
+        r2.prompt_tokens     = std::vector<TokenId>(70, 32);
+        r2.max_output_tokens = 2;
+        r2.multimodal_slices.push_back(MultimodalSliceRef{21, keyF, 0, 2, 64, 1, 16, 16});
+        const RequestId fid = cengine.submit(std::move(r2));
+
+        bool f_done        = false;
+        bool saw_release_E = false;
+        for (int step = 0; step < 50 && !f_done; ++step) {
+            (void)cengine.tick(10'000ULL + static_cast<std::uint64_t>(step + 1) * 1000ULL);
+            for (const auto& ev : cengine.poll_events()) {
+                if (ev.request_id == fid && ev.finished) {
+                    CHECK(ev.finish_reason != FinishReason::Error);
+                    f_done = true;
+                }
+            }
+        }
+        for (const auto& env : cbackend.submitted_envelopes) {
+            for (const Hash128 k : env.replica_commands[0].released_vision_keys) {
+                if (k == keyE) saw_release_E = true;
+            }
+        }
+        CHECK(f_done);
+        CHECK(saw_release_E);
+    }
 }
 
 } // namespace

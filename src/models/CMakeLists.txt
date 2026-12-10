@@ -2,7 +2,8 @@ add_library(ninfer_models_common STATIC
   common/parallel_weights.cpp
   common/decode_graph_suite.cpp
   common/coupled_vocab.cpp
-  common/stage_program.cpp)
+  common/stage_program.cpp
+  common/vision/output_pool.cpp)
 target_include_directories(ninfer_models_common
   PUBLIC "${PROJECT_SOURCE_DIR}/src/models")
 target_link_libraries(ninfer_models_common

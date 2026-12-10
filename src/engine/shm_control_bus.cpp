@@ -1387,6 +1387,9 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             w.u32(static_cast<std::uint32_t>(sw.multimodal_slices.size()));
             for (const auto& mm : sw.multimodal_slices) {
                 w.u64(mm.media_handle);
+                w.u64(mm.cache_key.lo);
+                w.u64(mm.cache_key.hi);
+                w.u32(mm.temporal_index);
                 w.u32(mm.token_position);
                 w.u32(mm.token_count);
                 w.u32(mm.grid_t);
@@ -1437,6 +1440,11 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
         write_patch(cmd.context_patch);
         w.u32(static_cast<std::uint32_t>(cmd.cp_context_patches.size()));
         for (const auto& ccp : cmd.cp_context_patches) write_patch(ccp);
+        w.u32(static_cast<std::uint32_t>(cmd.released_vision_keys.size()));
+        for (const auto& vk : cmd.released_vision_keys) {
+            w.u64(vk.lo);
+            w.u64(vk.hi);
+        }
     }
     return std::move(w.buf);
 }
@@ -1523,11 +1531,14 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
             sw.sampling.stop_token_ids.resize(nstop);
             for (std::uint32_t k = 0; k < nstop; ++k) sw.sampling.stop_token_ids[k] = r.i32();
             const std::uint32_t nmm = r.u32();
-            r.require(static_cast<std::size_t>(nmm) * 28U);
+            r.require(static_cast<std::size_t>(nmm) * 48U);
             sw.multimodal_slices.resize(nmm);
             for (std::uint32_t k = 0; k < nmm; ++k) {
                 auto& mm          = sw.multimodal_slices[k];
                 mm.media_handle   = r.u64();
+                mm.cache_key.lo   = r.u64();
+                mm.cache_key.hi   = r.u64();
+                mm.temporal_index = r.u32();
                 mm.token_position = r.u32();
                 mm.token_count    = r.u32();
                 mm.grid_t         = r.u32();
@@ -1591,6 +1602,13 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
         r.require(static_cast<std::size_t>(nccp) * 16U);
         cmd.cp_context_patches.resize(nccp);
         for (std::uint32_t k = 0; k < nccp; ++k) read_patch(cmd.cp_context_patches[k]);
+        const std::uint32_t nrvk = r.u32();
+        r.require(static_cast<std::size_t>(nrvk) * 16U);
+        cmd.released_vision_keys.resize(nrvk);
+        for (std::uint32_t k = 0; k < nrvk; ++k) {
+            cmd.released_vision_keys[k].lo = r.u64();
+            cmd.released_vision_keys[k].hi = r.u64();
+        }
         env.replica_commands.push_back(std::move(cmd));
     }
     return env;

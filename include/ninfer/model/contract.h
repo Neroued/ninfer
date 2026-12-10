@@ -3,6 +3,7 @@
 #include "ninfer/context/schema.h"
 #include "ninfer/context/types.h"
 #include "ninfer/core/small_vector.h"
+#include "ninfer/hash.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -57,6 +58,8 @@ struct SamplingConfig {
 
 struct MultimodalSliceRef {
     std::uint64_t media_handle   = 0;
+    Hash128 cache_key{};             // Content+modality+options+temporal key for Stage-0 VisionOutputPool
+    std::uint32_t temporal_index = 0; // Frame-pair index inside multi-frame video item
     std::uint32_t token_position = 0;
     std::uint32_t token_count    = 0;
     std::uint32_t grid_t         = 0;
@@ -85,6 +88,10 @@ struct ModelSpec {
     std::uint32_t max_draft_tokens   = 0;
     // Sorted ascending CUDA/CoreX graph batch buckets (empty = eager only).
     std::vector<std::uint32_t> graph_buckets;
+    // Stage-0 multimodal execution window contract (0 = text-only / unbounded).
+    std::uint32_t max_vision_unit_tokens = 0;
+    std::uint32_t vision_window_tokens   = 0;
+    std::uint32_t vision_block_tokens    = 64;
 };
 
 struct SequenceStepWork {
@@ -144,6 +151,8 @@ struct StepCommand {
     context::ContextStepPatch context_patch{};
     // Per-CP-rank ContextStepPatch when cp_size > 1 (empty for cp_size == 1; index 0 mirrors context_patch).
     std::vector<context::ContextStepPatch> cp_context_patches{};
+    // Multimodal unit cache keys unpinned by EngineCore (refcount 1->0); processed before step work.
+    std::vector<Hash128> released_vision_keys{};
 };
 
 // Synchronized collective step payload for one ExecutionDomain (1..M coupled replicas).

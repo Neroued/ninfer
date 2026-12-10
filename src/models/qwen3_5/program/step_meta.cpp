@@ -146,6 +146,7 @@ Qwen35StepExecutor::Qwen35StepExecutor(Qwen35InstanceState& state)
     local_cp_rank   = rid.kv_cp.rank;
     local_cp_size   = rid.kv_cp.size;
     vtp_replicas    = st.topo.config.vocab_tp_size / std::max(1U, st.topo.config.tp_size);
+    slot_had_output.assign(st.max_flight_slots, false);
     bind_graph_scratch();
 }
 
@@ -416,6 +417,11 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
     return out;
 }
 
+
+void Qwen35StepExecutor::on_release_vision_keys(std::span<const Hash128> keys) {
+    if (!st.vision_output_pool.has_value()) { return; }
+    for (const Hash128 key : keys) { st.vision_output_pool->release_pin(key); }
+}
 
 void Qwen35StepExecutor::on_release_sequence(std::uint32_t /*replica_id*/, context::SequenceId seq_id) {
     st.vision_store.release_sequence(seq_id);

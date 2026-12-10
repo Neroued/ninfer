@@ -5,6 +5,7 @@
 #include "common/qwen/vision/encoder.h"
 #include "common/qwen/vision/preprocessor.h"
 #include "common/stage_program.h"
+#include "common/vision/output_pool.h"
 #include "qwen3_5/config.h"
 #include "qwen3_5/context_schema.h"
 #include "qwen3_5/execution/dflash.h"
@@ -46,30 +47,27 @@ inline constexpr std::size_t align_up(std::size_t n, std::size_t a) noexcept {
     return (n + a - 1U) & ~(a - 1U);
 }
 
-inline constexpr std::uint32_t kMaxFlightSlots = 4;
-inline constexpr std::int32_t kMaxGraphWidth   = 8;
+inline constexpr std::int32_t kMaxGraphWidth = 8;
 
 struct Qwen35InstanceState;
 
-struct VisionEncodedCacheEntry {
+struct VisionHostEntry {
     std::shared_ptr<const qwen::vision::PreparedVisionItem> item;
     std::vector<std::int32_t> mrope_positions; // Axis-major [3, seq_len] (attached to first handle)
     std::uint32_t seq_len = 0;
-    DeviceBuffer gpu_features;                 // Lazy encoded [H, feature_count] BF16
-    bool encoded = false;
 };
 
 class VisionItemStore {
 public:
-    std::uint64_t insert(VisionEncodedCacheEntry entry);
-    VisionEncodedCacheEntry* find(std::uint64_t handle);
+    std::uint64_t insert(VisionHostEntry entry);
+    VisionHostEntry* find(std::uint64_t handle);
     void associate_sequence(context::SequenceId seq_id, std::uint64_t handle);
     void release_sequence(context::SequenceId seq_id);
 
 private:
     std::mutex mu_;
     std::uint64_t next_handle_ = 1;
-    std::unordered_map<std::uint64_t, VisionEncodedCacheEntry> entries_;
+    std::unordered_map<std::uint64_t, VisionHostEntry> entries_;
     std::unordered_map<context::SequenceId, std::vector<std::uint64_t>> seq_handles_;
 };
 
@@ -111,7 +109,7 @@ struct EnvelopeSyncInfo {
 struct VisionPrefillArtifacts {
     std::vector<std::int32_t> h_pos_3d;
     Tensor vis_feats_t{};
-    Tensor vis_cols_t{};
+    std::vector<std::int32_t> h_vis_cols;
 };
 
 struct BatchedStepBinding {
@@ -178,7 +176,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     std::int32_t max_active_seqs = 0;
     CompletionEvent pp_ctrl_ev_a;
     CompletionEvent pp_ctrl_ev_b;
-    std::array<bool, kMaxFlightSlots> slot_had_output{};
+    std::vector<bool> slot_had_output;
 
     explicit Qwen35StepExecutor(Qwen35InstanceState& state);
 
@@ -218,6 +216,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     bool execute_step(const GpuStepContext& ctx) override;
     std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand& cmd,
                                                           ConstMemorySpan staging) override;
+    void on_release_vision_keys(std::span<const Hash128> keys) override;
     void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
 };
 
@@ -252,8 +251,13 @@ struct Qwen35InstanceState {
     std::unique_ptr<common::CoupledVocabExecutor> vocab_exec;
     std::unique_ptr<qwen::vision::QwenVisionEncoder> vision_encoder;
     VisionItemStore vision_store;
+    vision::VisionPoolPlan vision_pool_plan{};
+    DeviceBuffer vision_output_dev;
+    std::optional<vision::VisionOutputPool> vision_output_pool;
+    std::vector<PinnedHostBuffer> slot_vision_staging_pinned;
     common::DecodeGraphSuite graph_suite;
 
+    std::uint32_t max_flight_slots = 4U;
     DeviceBuffer aux_dev;
     FixedAuxPool aux_pool;
     DeviceBuffer ws_dev;
@@ -285,6 +289,7 @@ struct Qwen35InstanceState {
     void init_expert_cache();
     void init_moe_backends(std::int32_t max_tok, bool offload_moe);
     void build_runtime_descriptor(std::uint32_t max_seqs);
+    [[nodiscard]] model::ModelWarmupReport warmup(const model::ModelWarmupOptions& opts);
 };
 
 [[nodiscard]] std::unique_ptr<model::MultimodalPreprocessor>
@@ -292,6 +297,7 @@ make_qwen35_multimodal_preprocessor(const Qwen35Config& model_cfg,
                                     const Qwen35ContextLayout& ctx_layout,
                                     std::shared_ptr<const text::Tokenizer> tok,
                                     VisionItemStore& vision_store,
-                                    std::size_t media_cache_bytes = std::size_t{512} << 20);
+                                    std::size_t media_cache_bytes       = std::size_t{512} << 20,
+                                    std::uint32_t max_vision_unit_tokens = 0U);
 
 } // namespace ninfer::models::qwen3_5

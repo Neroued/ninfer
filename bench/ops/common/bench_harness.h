@@ -70,6 +70,10 @@ static __global__ void l2_flush_read_kernel(const uint4* __restrict__ buf, std::
     if (threadIdx.x == 0) { sink[blockIdx.x] = sm_buf[0]; }
 }
 
+static __global__ void graph_gap_noop_kernel(std::uint32_t* __restrict__ sink, std::uint32_t val) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) { *sink = val; }
+}
+
 struct TimingStats {
     double median_us = 0.0;
     double min_us    = 0.0;
@@ -192,13 +196,15 @@ inline TimingStats measure_op(const DeviceContext& dev, bool use_graph, bool col
     return s;
 }
 
-template <class LaunchFn>
-inline TimingStats measure_op_body(const DeviceContext& dev, bool use_graph, bool cold_cache,
-                                   int warmup, int repeat, std::size_t flush_bytes,
-                                   std::uint64_t* flush_buf, LaunchFn&& fn) {
+template <class IndexedLaunchFn>
+inline TimingStats measure_op_body_indexed(const DeviceContext& dev, bool use_graph, bool cold_cache,
+                                           int warmup, int repeat, std::size_t flush_bytes,
+                                           std::uint64_t* flush_buf, int graph_batch,
+                                           IndexedLaunchFn&& fn) {
+    const int batch = std::max(1, graph_batch);
     if (!use_graph) {
         return measure_op(dev, false, cold_cache, warmup, repeat, flush_bytes, flush_buf,
-                          std::forward<LaunchFn>(fn));
+                          [&]() { fn(0); });
     }
     const auto stream          = ninfer::cuda_stream_of(dev.compute_view());
     cudaEvent_t ev_start       = nullptr;
@@ -209,24 +215,30 @@ inline TimingStats measure_op_body(const DeviceContext& dev, bool use_graph, boo
     CUDA_CHECK(cudaEventCreate(&ev_stop));
 
     // One uncaptured warmup run so any lazy driver/plan init is done before capture.
-    fn();
+    fn(0);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     CUDA_CHECK(cudaEventRecordWithFlags(ev_start, stream, cudaEventRecordExternal));
-    fn();
+    for (int b = 0; b < batch; ++b) { fn(b); }
     CUDA_CHECK(cudaEventRecordWithFlags(ev_stop, stream, cudaEventRecordExternal));
     CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
 
     auto flush_l2 = [&]() {
-        if (!cold_cache || !flush_buf || flush_bytes <= 1024ULL * sizeof(uint4)) { return; }
+        if (!cold_cache || !flush_buf || flush_bytes < 64) { return; }
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        if (const auto _l2_err = cudaCtxResetPersistingL2Cache(); _l2_err != cudaSuccess && _l2_err != cudaErrorNotSupported) { CUDA_CHECK(_l2_err); } else if (_l2_err == cudaErrorNotSupported) { (void)cudaGetLastError(); }
+        if (const auto _l2_err = cudaCtxResetPersistingL2Cache();
+            _l2_err != cudaSuccess && _l2_err != cudaErrorNotSupported) {
+            CUDA_CHECK(_l2_err);
+        } else if (_l2_err == cudaErrorNotSupported) {
+            (void)cudaGetLastError();
+        }
         constexpr std::size_t kSinkVecs = 1024;
-        const auto* vec_base            = reinterpret_cast<const uint4*>(flush_buf) + kSinkVecs;
-        auto* sink                      = reinterpret_cast<uint4*>(flush_buf);
-        const std::size_t vecs          = (flush_bytes / sizeof(uint4)) - kSinkVecs;
+        if (flush_bytes <= kSinkVecs * sizeof(uint4)) { return; }
+        const auto* vec_base   = reinterpret_cast<const uint4*>(flush_buf) + kSinkVecs;
+        auto* sink             = reinterpret_cast<uint4*>(flush_buf);
+        const std::size_t vecs = (flush_bytes / sizeof(uint4)) - kSinkVecs;
         l2_flush_read_kernel<<<1024, 256, 0, stream>>>(vec_base, vecs, sink);
     };
 
@@ -241,10 +253,10 @@ inline TimingStats measure_op_body(const DeviceContext& dev, bool use_graph, boo
     for (int i = 0; i < repeat; ++i) {
         flush_l2();
         CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaEventSynchronize(ev_stop));
         float ms = 0.0F;
         CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
-        samples.push_back(static_cast<double>(ms) * 1000.0);
+        samples.push_back((static_cast<double>(ms) * 1000.0) / static_cast<double>(batch));
     }
 
     CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
@@ -258,6 +270,25 @@ inline TimingStats measure_op_body(const DeviceContext& dev, bool use_graph, boo
     s.median_us = samples[samples.size() / 2];
     s.p95_us    = samples[std::min(samples.size() - 1, (samples.size() * 95) / 100)];
     return s;
+}
+
+template <class LaunchFn>
+inline TimingStats measure_op_body(const DeviceContext& dev, bool use_graph, bool cold_cache,
+                                   int warmup, int repeat, std::size_t flush_bytes,
+                                   std::uint64_t* flush_buf, LaunchFn&& fn,
+                                   int graph_batch = 1) {
+    return measure_op_body_indexed(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
+                                   flush_buf, graph_batch, [&](int) { fn(); });
+}
+
+inline double measure_graph_kernel_gap_us(const DeviceContext& dev, int chain_len = 256) {
+    DeviceBuffer sink_buf(dev.device_id(), sizeof(std::uint32_t));
+    auto* sink = reinterpret_cast<std::uint32_t*>(sink_buf.data());
+    const auto stream = ninfer::cuda_stream_of(dev.compute_view());
+    const auto st = measure_op_body_indexed(
+        dev, true, false, 5, 20, 0, nullptr, chain_len,
+        [&](int b) { graph_gap_noop_kernel<<<1, 32, 0, stream>>>(sink, static_cast<std::uint32_t>(b)); });
+    return st.median_us;
 }
 
 inline std::vector<std::int32_t> parse_tokens(const std::string& s) {

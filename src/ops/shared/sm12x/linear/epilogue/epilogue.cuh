@@ -1,6 +1,8 @@
 #include "cuda_bridge.h"
 #pragma once
 
+#include "pdl.cuh"
+#include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
 #include "shared/sm12x/linear/core/tile_scheduler.cuh"
@@ -413,10 +415,96 @@ finish_mma_tile_vectorized(const Output& output, const Epilogue& epilogue, unsig
 // ============================================================================
 // Unified Split-K Reduce Kernels (Uniform + TailWave)
 // ============================================================================
+template <class Epilogue>
+__device__ __forceinline__ void apply_epilogue_vec8(const Epilogue& epilogue, int r0, int tok,
+                                                    float4& a, float4& b) {
+    if constexpr (Epilogue::kHasBias) {
+        const uint4 bv = common::load_vec<uint4>(epilogue.bias + r0);
+        const float2 b0 = common::bf16x2_bits_to_float2(bv.x);
+        const float2 b1 = common::bf16x2_bits_to_float2(bv.y);
+        const float2 b2 = common::bf16x2_bits_to_float2(bv.z);
+        const float2 b3 = common::bf16x2_bits_to_float2(bv.w);
+        a.x += b0.x; a.y += b0.y; a.z += b1.x; a.w += b1.y;
+        b.x += b2.x; b.y += b2.y; b.z += b3.x; b.w += b3.y;
+    }
+    if constexpr (Epilogue::kHasResidual) {
+        const __nv_bfloat16* rptr = epilogue.residual + static_cast<std::int64_t>(tok) * epilogue.ld + r0;
+        if ((epilogue.ld & 7) == 0) {
+            const uint4 rv = common::load_vec<uint4>(rptr);
+            const float2 r01 = common::bf16x2_bits_to_float2(rv.x);
+            const float2 r23 = common::bf16x2_bits_to_float2(rv.y);
+            const float2 r45 = common::bf16x2_bits_to_float2(rv.z);
+            const float2 r67 = common::bf16x2_bits_to_float2(rv.w);
+            a.x += r01.x; a.y += r01.y; a.z += r23.x; a.w += r23.y;
+            b.x += r45.x; b.y += r45.y; b.z += r67.x; b.w += r67.y;
+        } else {
+            a.x += __bfloat162float(rptr[0]); a.y += __bfloat162float(rptr[1]);
+            a.z += __bfloat162float(rptr[2]); a.w += __bfloat162float(rptr[3]);
+            b.x += __bfloat162float(rptr[4]); b.y += __bfloat162float(rptr[5]);
+            b.z += __bfloat162float(rptr[6]); b.w += __bfloat162float(rptr[7]);
+        }
+    }
+}
+
+__device__ __forceinline__ uint4 pack_float4x2_to_bf16_vec8(float4 a, float4 b) {
+    uint4 out;
+    auto* o2 = reinterpret_cast<__nv_bfloat162*>(&out);
+    o2[0] = __floats2bfloat162_rn(a.x, a.y);
+    o2[1] = __floats2bfloat162_rn(a.z, a.w);
+    o2[2] = __floats2bfloat162_rn(b.x, b.y);
+    o2[3] = __floats2bfloat162_rn(b.z, b.w);
+    return out;
+}
+
+template <int FixedSplits, class Epilogue>
+__global__ void uniform_split_k_reduce_vec8_kernel(const float* __restrict__ partials,
+                                                   ContiguousBf16Output output, Epilogue epilogue,
+                                                   std::int32_t vec_rows,
+                                                   common::FastDivisorU31 vec_rows_div,
+                                                   std::int32_t tokens,
+                                                   std::int32_t runtime_splits) {
+    pdl::wait_for_dependencies();
+    const std::int64_t total_vecs = static_cast<std::int64_t>(vec_rows) * tokens;
+    const std::int64_t stride_v4  = total_vecs * 2LL;
+    const auto* p_v4              = reinterpret_cast<const float4*>(partials);
+    const int splits              = FixedSplits > 0 ? FixedSplits : runtime_splits;
+
+    for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total_vecs; idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        const std::int64_t base = idx * 2LL;
+        float4 a = p_v4[base];
+        float4 b = p_v4[base + 1];
+        if constexpr (FixedSplits > 0) {
+#pragma unroll
+            for (int s = 1; s < FixedSplits; ++s) {
+                const float4 sa = p_v4[static_cast<std::int64_t>(s) * stride_v4 + base];
+                const float4 sb = p_v4[static_cast<std::int64_t>(s) * stride_v4 + base + 1];
+                a.x += sa.x; a.y += sa.y; a.z += sa.z; a.w += sa.w;
+                b.x += sb.x; b.y += sb.y; b.z += sb.z; b.w += sb.w;
+            }
+        } else {
+            for (int s = 1; s < splits; ++s) {
+                const float4 sa = p_v4[static_cast<std::int64_t>(s) * stride_v4 + base];
+                const float4 sb = p_v4[static_cast<std::int64_t>(s) * stride_v4 + base + 1];
+                a.x += sa.x; a.y += sa.y; a.z += sa.z; a.w += sa.w;
+                b.x += sb.x; b.y += sb.y; b.z += sb.z; b.w += sb.w;
+            }
+        }
+        const int tok = static_cast<int>(vec_rows_div.divide(static_cast<std::uint32_t>(idx)));
+        const int vr  = static_cast<int>(idx) - tok * vec_rows;
+        const int r0  = vr << 3;
+        apply_epilogue_vec8(epilogue, r0, tok, a, b);
+        output.store_vector(r0, tok, pack_float4x2_to_bf16_vec8(a, b));
+    }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+}
+
 template <int FixedSplits, class Output, class Epilogue>
 __global__ void uniform_split_k_reduce_kernel(const float* __restrict__ partials, Output output,
                                               Epilogue epilogue, std::int32_t rows,
-                                              std::int32_t tokens, std::int32_t runtime_splits) {
+                                              common::FastDivisorU31 rows_div, std::int32_t tokens,
+                                              std::int32_t runtime_splits) {
+    pdl::wait_for_dependencies();
     const std::int64_t elems = static_cast<std::int64_t>(rows) * tokens;
     const int splits         = FixedSplits > 0 ? FixedSplits : runtime_splits;
     for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -428,10 +516,58 @@ __global__ void uniform_split_k_reduce_kernel(const float* __restrict__ partials
         } else {
             for (int s = 1; s < splits; ++s) { sum += partials[s * elems + idx]; }
         }
-        const int token = static_cast<int>(idx / rows);
-        const int row   = static_cast<int>(idx - static_cast<std::int64_t>(token) * rows);
+        const int token = (idx <= 0x7fffffffLL)
+                              ? static_cast<int>(rows_div.divide(static_cast<std::uint32_t>(idx)))
+                              : static_cast<int>(idx / rows);
+        const int row = static_cast<int>(idx - static_cast<std::int64_t>(token) * rows);
         output.store(row, token, epilogue.apply(row, token, sum));
     }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+}
+
+template <class Epilogue>
+__global__ void tail_wave_split_k_reduce_vec8_kernel(
+    const float* __restrict__ tail_partials, RuntimeTileSchedule sched, std::int32_t bm,
+    std::int32_t bn, std::int32_t rows, std::int32_t tokens, ContiguousBf16Output output,
+    Epilogue epilogue) {
+    pdl::wait_for_dependencies();
+    const int tail_idx = static_cast<int>(blockIdx.x);
+    if (tail_idx >= sched.tail_tiles) { return; }
+    int tile_m = 0, tile_n = 0;
+    decode_raster_coords(sched, sched.full_tiles + tail_idx, tile_m, tile_n);
+    const int row0       = tile_m * bm;
+    const int token0     = tile_n * bn;
+    const int first_slot = tail_wave_first_slot_for_tile(sched, tail_idx);
+    const int parts      = tail_wave_parts_for_tile(sched, tail_idx);
+    const int vec_bm     = bm >> 3;
+    const int tile_vecs  = vec_bm * bn;
+    const std::int64_t tile_v4 = static_cast<std::int64_t>(tile_vecs) * 2LL;
+    const auto* p_v4     = reinterpret_cast<const float4*>(tail_partials);
+
+    const int vec_idx = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) +
+                        static_cast<int>(threadIdx.x);
+    if (vec_idx < tile_vecs) {
+        const int lt = vec_idx / vec_bm;
+        const int vr = vec_idx - lt * vec_bm;
+        const int gr = row0 + (vr << 3);
+        const int gt = token0 + lt;
+        if (gr + 8 <= rows && gt < tokens) {
+            const std::int64_t local_v4 = static_cast<std::int64_t>(vec_idx) * 2LL;
+            float4 a = p_v4[static_cast<std::int64_t>(first_slot) * tile_v4 + local_v4];
+            float4 b = p_v4[static_cast<std::int64_t>(first_slot) * tile_v4 + local_v4 + 1];
+            for (int p = 1; p < parts; ++p) {
+                const std::int64_t off =
+                    static_cast<std::int64_t>(first_slot + p) * tile_v4 + local_v4;
+                const float4 sa = p_v4[off];
+                const float4 sb = p_v4[off + 1];
+                a.x += sa.x; a.y += sa.y; a.z += sa.z; a.w += sa.w;
+                b.x += sb.x; b.y += sb.y; b.z += sb.z; b.w += sb.w;
+            }
+            apply_epilogue_vec8(epilogue, gr, gt, a, b);
+            output.store_vector(gr, gt, pack_float4x2_to_bf16_vec8(a, b));
+        }
+    }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 }
 
 template <class Output, class Epilogue>
@@ -440,6 +576,7 @@ __global__ void tail_wave_split_k_reduce_kernel(const float* __restrict__ tail_p
                                                 std::int32_t bn, std::int32_t rows,
                                                 std::int32_t tokens, Output output,
                                                 Epilogue epilogue) {
+    pdl::wait_for_dependencies();
     const int tail_idx = static_cast<int>(blockIdx.x);
     if (tail_idx >= sched.tail_tiles) { return; }
     int tile_m = 0, tile_n = 0;
@@ -450,8 +587,9 @@ __global__ void tail_wave_split_k_reduce_kernel(const float* __restrict__ tail_p
     const int parts      = tail_wave_parts_for_tile(sched, tail_idx);
     const std::int64_t tile_elems = static_cast<std::int64_t>(bm) * bn;
 
-    for (int elem = static_cast<int>(threadIdx.x); elem < bm * bn;
-         elem += static_cast<int>(blockDim.x)) {
+    const int elem = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) +
+                     static_cast<int>(threadIdx.x);
+    if (elem < bm * bn) {
         const int lt = elem / bm;
         const int lr = elem - lt * bm;
         const int gr = row0 + lr;
@@ -464,6 +602,7 @@ __global__ void tail_wave_split_k_reduce_kernel(const float* __restrict__ tail_p
             output.store(gr, gt, epilogue.apply(gr, gt, sum));
         }
     }
+    if (threadIdx.x == 0) { pdl::trigger_dependents(); }
 }
 
 template <class Output, class Epilogue>
@@ -472,25 +611,69 @@ inline void launch_split_k_reduce(const RuntimeTileSchedule& sched, const float*
                                   std::int32_t bn, Output output, Epilogue epilogue,
                                   cudaStream_t stream) {
     if (sched.split_k_mode == common::SplitKMode::Uniform) {
+        const bool can_vec8 = std::is_same_v<Output, ContiguousBf16Output> && ((m & 7) == 0);
+        if constexpr (std::is_same_v<Output, ContiguousBf16Output>) {
+            if (can_vec8 && ((output.ld & 7) == 0) &&
+                static_cast<std::int64_t>(m >> 3) * n <= 0x7fffffffLL) {
+                const std::int32_t vec_rows   = m >> 3;
+                const std::int64_t total_vecs = static_cast<std::int64_t>(vec_rows) * n;
+                const auto vr_div = common::FastDivisorU31::make(static_cast<std::uint32_t>(vec_rows));
+                const unsigned blocks =
+                    static_cast<unsigned>(std::min<std::int64_t>((total_vecs + 255) / 256, 65535));
+                const pdl::LaunchConfig lcfg{dim3(blocks), dim3(256), 0, stream};
+                auto run_v8 = [&]<int Fixed>() {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        lcfg, uniform_split_k_reduce_vec8_kernel<Fixed, Epilogue>, partials, output,
+                        epilogue, vec_rows, vr_div, n, sched.uniform_splits));
+                };
+                switch (sched.uniform_splits) {
+                case 2: run_v8.template operator()<2>(); return;
+                case 3: run_v8.template operator()<3>(); return;
+                case 4: run_v8.template operator()<4>(); return;
+                case 5: run_v8.template operator()<5>(); return;
+                case 6: run_v8.template operator()<6>(); return;
+                case 8: run_v8.template operator()<8>(); return;
+                default: run_v8.template operator()<0>(); return;
+                }
+            }
+        }
         const std::int64_t elems = static_cast<std::int64_t>(m) * n;
+        const auto rows_div      = common::FastDivisorU31::make(static_cast<std::uint32_t>(m));
         const unsigned blocks =
             static_cast<unsigned>(std::min<std::int64_t>((elems + 255) / 256, 65535));
-        if (sched.uniform_splits == 2) {
-            uniform_split_k_reduce_kernel<2><<<blocks, 256, 0, stream>>>(partials, output, epilogue,
-                                                                         m, n, 2);
-        } else if (sched.uniform_splits == 4) {
-            uniform_split_k_reduce_kernel<4><<<blocks, 256, 0, stream>>>(partials, output, epilogue,
-                                                                         m, n, 4);
-        } else if (sched.uniform_splits == 8) {
-            uniform_split_k_reduce_kernel<8><<<blocks, 256, 0, stream>>>(partials, output, epilogue,
-                                                                         m, n, 8);
-        } else {
-            uniform_split_k_reduce_kernel<0><<<blocks, 256, 0, stream>>>(
-                partials, output, epilogue, m, n, sched.uniform_splits);
+        const pdl::LaunchConfig lcfg{dim3(blocks), dim3(256), 0, stream};
+        auto run_s = [&]<int Fixed>() {
+            CUDA_CHECK(pdl::launch_dependent(lcfg, uniform_split_k_reduce_kernel<Fixed, Output, Epilogue>, partials, output, epilogue, m, rows_div, n,
+                                             sched.uniform_splits));
+        };
+        switch (sched.uniform_splits) {
+        case 2: run_s.template operator()<2>(); break;
+        case 3: run_s.template operator()<3>(); break;
+        case 4: run_s.template operator()<4>(); break;
+        case 5: run_s.template operator()<5>(); break;
+        case 6: run_s.template operator()<6>(); break;
+        case 8: run_s.template operator()<8>(); break;
+        default: run_s.template operator()<0>(); break;
         }
     } else if (sched.split_k_mode == common::SplitKMode::TailWave) {
-        tail_wave_split_k_reduce_kernel<<<static_cast<unsigned>(sched.tail_tiles), 256, 0, stream>>>(
-            partials, sched, bm, bn, m, n, output, epilogue);
+        if constexpr (std::is_same_v<Output, ContiguousBf16Output>) {
+            if (((bm & 7) == 0) && ((m & 7) == 0) && ((output.ld & 7) == 0)) {
+                const int tile_vecs = (bm >> 3) * bn;
+                const int chunks    = (tile_vecs + 127) / 128;
+                const pdl::LaunchConfig lcfg{
+                    dim3(static_cast<unsigned>(sched.tail_tiles), static_cast<unsigned>(chunks)),
+                    dim3(128), 0, stream};
+                CUDA_CHECK(pdl::launch_dependent(lcfg, tail_wave_split_k_reduce_vec8_kernel<Epilogue>, partials, sched, bm, bn, m, n, output,
+                                                 epilogue));
+                return;
+            }
+        }
+        const int chunks = (bm * bn + 255) / 256;
+        const pdl::LaunchConfig lcfg{
+            dim3(static_cast<unsigned>(sched.tail_tiles), static_cast<unsigned>(chunks)),
+            dim3(256), 0, stream};
+        CUDA_CHECK(pdl::launch_dependent(lcfg, tail_wave_split_k_reduce_kernel<Output, Epilogue>,
+                                         partials, sched, bm, bn, m, n, output, epilogue));
     }
 }
 

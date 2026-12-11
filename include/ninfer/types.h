@@ -108,6 +108,7 @@ enum class QuantLayout : std::uint16_t {
     Csf32                      = 8,
     RowGroupScale              = 9,
     Ix30KMajorPack32           = 10,
+    RowPagedG32_4K             = 11,
 };
 
 enum class MatrixScaleOperation : std::uint8_t { None, Divide, Multiply };

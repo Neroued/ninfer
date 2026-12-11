@@ -645,4 +645,267 @@ void reference_combine_cp_ranks_f64(std::span<const std::vector<double>> rank_ou
     }
 }
 
+
+namespace {
+
+void apply_offset_rmsnorm_f64(std::span<const std::uint16_t> x_bf16,
+                              std::span<const std::uint16_t> w_bf16, float eps,
+                              std::vector<double>& out) {
+    const std::size_t D = x_bf16.size();
+    out.resize(D);
+    double ss = 0.0;
+    for (std::size_t d = 0; d < D; ++d) {
+        const double v = static_cast<double>(bf16_bits_to_float(x_bf16[d]));
+        ss += v * v;
+    }
+    const double inv = 1.0 / std::sqrt(ss / static_cast<double>(D) + static_cast<double>(eps));
+    for (std::size_t d = 0; d < D; ++d) {
+        const double v = static_cast<double>(bf16_bits_to_float(x_bf16[d]));
+        const double w = static_cast<double>(bf16_bits_to_float(w_bf16[d]));
+        out[d]         = v * (1.0 + w) * inv;
+    }
+}
+
+void apply_mrope_interleaved_64_f64(double* vec, const std::int32_t rho[3], float theta) {
+    for (int i = 0; i < 32; ++i) {
+        const int axis      = i % 3; // sections [11, 11, 10] interleaved
+        const double freq   = std::pow(static_cast<double>(theta), -2.0 * static_cast<double>(i) / 64.0);
+        const double angle  = static_cast<double>(rho[axis]) * freq;
+        const double c      = std::cos(angle);
+        const double s      = std::sin(angle);
+        const double a      = vec[i];
+        const double b      = vec[i + 32];
+        vec[i]              = a * c - b * s;
+        vec[i + 32]         = b * c + a * s;
+    }
+}
+
+} // namespace
+
+void reference_sparse_block_indexer_f64(std::span<const std::uint16_t> index_query_bf16,
+                                        std::span<const double> head_weights_f64,
+                                        std::span<const double> index_keys_f64,
+                                        std::int32_t position, SparseBlockIndexerGeometry geometry,
+                                        std::vector<std::int32_t>& block_ids_out,
+                                        std::int32_t& block_count_out) {
+    const std::int32_t C = (position >= 0) ? ((position + 1) / geometry.block_tokens) : 0;
+    block_count_out      = std::min<std::int32_t>(geometry.top_k, C);
+    block_ids_out.assign(static_cast<std::size_t>(block_count_out), 0);
+    if (C <= geometry.top_k) {
+        for (std::int32_t g = 0; g < C; ++g) { block_ids_out[static_cast<std::size_t>(g)] = g; }
+        return;
+    }
+    struct Cand {
+        double score;
+        std::int32_t g;
+    };
+    std::vector<Cand> cands(static_cast<std::size_t>(C));
+    const std::int32_t D  = geometry.head_dim;
+    const std::int32_t HI = geometry.index_heads;
+    for (std::int32_t g = 0; g < C; ++g) {
+        const double* kvec = index_keys_f64.data() + static_cast<std::size_t>(g) * D;
+        double sum         = 0.0;
+        for (std::int32_t h = 0; h < HI; ++h) {
+            const std::uint16_t* qvec = index_query_bf16.data() + static_cast<std::size_t>(h) * D;
+            double dot                = 0.0;
+            for (std::int32_t d = 0; d < D; ++d) {
+                dot += static_cast<double>(bf16_bits_to_float(qvec[d])) * kvec[d];
+            }
+            const double w = (geometry.weighted && !head_weights_f64.empty())
+                                 ? head_weights_f64[static_cast<std::size_t>(h)]
+                                 : 1.0;
+            if (dot > 0.0) { sum += w * dot; }
+        }
+        cands[static_cast<std::size_t>(g)] = {sum, g};
+    }
+    std::partial_sort(cands.begin(), cands.begin() + block_count_out, cands.end(),
+                      [](const Cand& a, const Cand& b) {
+                          if (a.score != b.score) { return a.score > b.score; }
+                          return a.g < b.g;
+                      });
+    for (std::int32_t i = 0; i < block_count_out; ++i) {
+        block_ids_out[static_cast<std::size_t>(i)] = cands[static_cast<std::size_t>(i)].g;
+    }
+}
+
+void reference_qsa_prepare_sequence_f64(
+    std::span<const std::uint16_t> proj_q_bf16, std::span<const std::uint16_t> proj_k_bf16,
+    std::span<const std::uint16_t> proj_v_bf16, std::span<const std::uint16_t> proj_iq_bf16,
+    std::span<const std::uint16_t> proj_ik_bf16, std::span<const std::uint16_t> q_norm_bf16,
+    std::span<const std::uint16_t> k_norm_bf16, std::span<const std::uint16_t> iq_norm_bf16,
+    std::span<const std::uint16_t> ik_norm_bf16, std::span<const std::int32_t> rope_pos_3d,
+    std::span<const std::uint16_t> tail_raw_keys, std::span<const std::int32_t> tail_first_rope,
+    std::int32_t F0, std::int32_t T, std::int32_t Hq, std::int32_t Hkv, float rms_epsilon,
+    float rope_theta, std::vector<double>& q_out_f64, std::vector<double>& k_out_f64,
+    std::vector<double>& iq_out_f64, std::vector<double>& completed_ik_f64) {
+    (void)proj_v_bf16;
+    q_out_f64.resize(static_cast<std::size_t>(kQsaHeadDim) * Hq * T);
+    k_out_f64.resize(static_cast<std::size_t>(kQsaHeadDim) * Hkv * T);
+    iq_out_f64.resize(static_cast<std::size_t>(kQsaIndexHeadDim) * kQsaIndexHeads * T);
+
+    std::vector<double> tmp;
+    for (std::int32_t t = 0; t < T; ++t) {
+        const std::int32_t rho[3] = {rope_pos_3d[t * 3 + 0], rope_pos_3d[t * 3 + 1],
+                                     rope_pos_3d[t * 3 + 2]};
+        for (std::int32_t h = 0; h < Hq; ++h) {
+            const std::size_t off = (static_cast<std::size_t>(t) * Hq + h) * kQsaHeadDim;
+            apply_offset_rmsnorm_f64(proj_q_bf16.subspan(off, kQsaHeadDim), q_norm_bf16,
+                                     rms_epsilon, tmp);
+            apply_mrope_interleaved_64_f64(tmp.data(), rho, rope_theta);
+            std::copy(tmp.begin(), tmp.end(), q_out_f64.begin() + static_cast<std::ptrdiff_t>(off));
+        }
+        for (std::int32_t h = 0; h < Hkv; ++h) {
+            const std::size_t off = (static_cast<std::size_t>(t) * Hkv + h) * kQsaHeadDim;
+            apply_offset_rmsnorm_f64(proj_k_bf16.subspan(off, kQsaHeadDim), k_norm_bf16,
+                                     rms_epsilon, tmp);
+            apply_mrope_interleaved_64_f64(tmp.data(), rho, rope_theta);
+            std::copy(tmp.begin(), tmp.end(), k_out_f64.begin() + static_cast<std::ptrdiff_t>(off));
+        }
+        for (std::int32_t h = 0; h < kQsaIndexHeads; ++h) {
+            const std::size_t off =
+                (static_cast<std::size_t>(t) * kQsaIndexHeads + h) * kQsaIndexHeadDim;
+            apply_offset_rmsnorm_f64(proj_iq_bf16.subspan(off, kQsaIndexHeadDim), iq_norm_bf16,
+                                     rms_epsilon, tmp);
+            apply_mrope_interleaved_64_f64(tmp.data(), rho, rope_theta);
+            std::copy(tmp.begin(), tmp.end(),
+                      iq_out_f64.begin() + static_cast<std::ptrdiff_t>(off));
+        }
+    }
+
+    const std::int32_t g_begin = F0 / 4;
+    const std::int32_t g_end   = (F0 + T) / 4;
+    const std::int32_t nb      = std::max<std::int32_t>(0, g_end - g_begin);
+    completed_ik_f64.resize(static_cast<std::size_t>(nb) * kQsaIndexHeadDim);
+    std::vector<std::uint16_t> mean_bf16(kQsaIndexHeadDim);
+    for (std::int32_t bi = 0; bi < nb; ++bi) {
+        const std::int32_t g  = g_begin + bi;
+        const std::int32_t p0 = g * 4;
+        const std::int32_t rho[3] = {
+            (p0 < F0) ? tail_first_rope[0] : rope_pos_3d[(p0 - F0) * 3 + 0],
+            (p0 < F0) ? tail_first_rope[1] : rope_pos_3d[(p0 - F0) * 3 + 1],
+            (p0 < F0) ? tail_first_rope[2] : rope_pos_3d[(p0 - F0) * 3 + 2],
+        };
+        for (std::int32_t d = 0; d < kQsaIndexHeadDim; ++d) {
+            double acc = 0.0;
+            for (std::int32_t j = 0; j < 4; ++j) {
+                const std::int32_t p = p0 + j;
+                const std::uint16_t w =
+                    (p < F0)
+                        ? tail_raw_keys[static_cast<std::size_t>(p - (F0 - (F0 % 4))) *
+                                            kQsaIndexHeadDim + d]
+                        : proj_ik_bf16[static_cast<std::size_t>(p - F0) * kQsaIndexHeadDim + d];
+                acc += static_cast<double>(bf16_bits_to_float(w));
+            }
+            mean_bf16[static_cast<std::size_t>(d)] =
+                float_to_bf16_bits_rn(static_cast<float>(acc * 0.25));
+        }
+        apply_offset_rmsnorm_f64(mean_bf16, ik_norm_bf16, rms_epsilon, tmp);
+        apply_mrope_interleaved_64_f64(tmp.data(), rho, rope_theta);
+        std::copy(tmp.begin(), tmp.end(),
+                  completed_ik_f64.begin() + static_cast<std::ptrdiff_t>(bi) * kQsaIndexHeadDim);
+    }
+}
+
+void reference_qsa_tail_extract(std::span<const std::uint16_t> before_raw_keys,
+                                std::span<const std::int32_t> before_first_rope,
+                                std::span<const std::uint16_t> rec_raw_keys,
+                                std::span<const std::int32_t> rec_rope_pos, std::int32_t F0,
+                                std::int32_t accepted,
+                                std::vector<std::uint16_t>& after_raw_keys_out,
+                                std::array<std::int32_t, 3>& after_first_rope_out) {
+    after_raw_keys_out.assign(kQsaIndexHeadDim * kQsaTailTokens, 0);
+    after_first_rope_out = {0, 0, 0};
+    const std::int32_t F1 = F0 + accepted;
+    const std::int32_t r  = F1 % 4;
+    const std::int32_t s  = F1 - r;
+    if (r == 0) { return; }
+    if (s < F0) {
+        after_first_rope_out = {before_first_rope[0], before_first_rope[1], before_first_rope[2]};
+    } else {
+        const std::int32_t col = s - F0;
+        after_first_rope_out   = {rec_rope_pos[col * 3 + 0], rec_rope_pos[col * 3 + 1],
+                                  rec_rope_pos[col * 3 + 2]};
+    }
+    const std::int32_t before_base = F0 - (F0 % 4);
+    for (std::int32_t j = 0; j < r; ++j) {
+        const std::int32_t p = s + j;
+        const std::uint16_t* src =
+            (p < F0)
+                ? (before_raw_keys.data() + static_cast<std::size_t>(p - before_base) * kQsaIndexHeadDim)
+                : (rec_raw_keys.data() + static_cast<std::size_t>(p - F0) * kQsaIndexHeadDim);
+        std::copy(src, src + kQsaIndexHeadDim,
+                  after_raw_keys_out.begin() + static_cast<std::ptrdiff_t>(j) * kQsaIndexHeadDim);
+    }
+}
+
+void reference_qsa_sparse_gqa_query_f64(std::span<const std::uint16_t> q_bf16,
+                                        std::span<const std::uint16_t> gate_bf16,
+                                        std::span<const double> hist_k_f64,
+                                        std::span<const double> hist_v_f64, std::int32_t position,
+                                        std::span<const std::int32_t> block_ids,
+                                        AttentionHeadGeometry geometry, bool hadamard_k,
+                                        bool hadamard_v, std::vector<double>& out_f64) {
+    const std::int32_t D   = geometry.head_dim;
+    const std::int32_t Hq  = geometry.query_heads;
+    const std::int32_t Hkv = geometry.kv_heads;
+    const std::int32_t G   = Hq / Hkv;
+    out_f64.assign(static_cast<std::size_t>(D) * Hq, 0.0);
+    if (position < 0) { return; }
+
+    std::vector<std::int32_t> tokens;
+    tokens.reserve(block_ids.size() * 4 + 3);
+    for (std::int32_t g : block_ids) {
+        for (int j = 0; j < 4; ++j) { tokens.push_back(g * 4 + j); }
+    }
+    const std::int32_t C = (position + 1) / 4;
+    for (std::int32_t p = 4 * C; p <= position; ++p) { tokens.push_back(p); }
+    if (tokens.empty()) { return; }
+
+    const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+    std::vector<double> q_vec(static_cast<std::size_t>(D));
+    std::vector<double> logits(tokens.size());
+    std::vector<double> acc(static_cast<std::size_t>(D));
+
+    for (std::int32_t h = 0; h < Hq; ++h) {
+        const std::int32_t kvh = h / G;
+        for (std::int32_t d = 0; d < D; ++d) {
+            q_vec[static_cast<std::size_t>(d)] =
+                static_cast<double>(bf16_bits_to_float(q_bf16[static_cast<std::size_t>(h) * D + d]));
+        }
+        if (hadamard_k && D == 256) { reference_hadamard_d256_f64(q_vec.data()); }
+
+        double max_s = -std::numeric_limits<double>::infinity();
+        for (std::size_t ti = 0; ti < tokens.size(); ++ti) {
+            const std::size_t koff =
+                (static_cast<std::size_t>(tokens[ti]) * Hkv + static_cast<std::size_t>(kvh)) * D;
+            double dot = 0.0;
+            for (std::int32_t d = 0; d < D; ++d) {
+                dot += q_vec[static_cast<std::size_t>(d)] * hist_k_f64[koff + d];
+            }
+            logits[ti] = dot * scale;
+            max_s      = std::max(max_s, logits[ti]);
+        }
+        double denom = 0.0;
+        std::fill(acc.begin(), acc.end(), 0.0);
+        for (std::size_t ti = 0; ti < tokens.size(); ++ti) {
+            const double w = std::exp(logits[ti] - max_s);
+            denom += w;
+            const std::size_t voff =
+                (static_cast<std::size_t>(tokens[ti]) * Hkv + static_cast<std::size_t>(kvh)) * D;
+            for (std::int32_t d = 0; d < D; ++d) {
+                acc[static_cast<std::size_t>(d)] += w * hist_v_f64[voff + d];
+            }
+        }
+        const double inv = (denom > 0.0) ? (1.0 / denom) : 0.0;
+        for (std::int32_t d = 0; d < D; ++d) { acc[static_cast<std::size_t>(d)] *= inv; }
+        if (hadamard_v && D == 256) { reference_hadamard_d256_f64(acc.data()); }
+        for (std::int32_t d = 0; d < D; ++d) {
+            const double g_val = static_cast<double>(
+                bf16_bits_to_float(gate_bf16[static_cast<std::size_t>(h) * D + d]));
+            const double sig = 1.0 / (1.0 + std::exp(-g_val));
+            out_f64[static_cast<std::size_t>(h) * D + d] = acc[static_cast<std::size_t>(d)] * sig;
+        }
+    }
+}
+
 } // namespace ninfer::ops::common

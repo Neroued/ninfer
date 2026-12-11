@@ -155,6 +155,25 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
         out.bytes               = add(out.matrix_scale_offset, 4);
         return out;
     }
+    if (layout == QuantLayout::RowPagedG32_4K) {
+        if (format != QType::Q8_G32_FP16 || k % 32)
+            throw std::invalid_argument("paged Q8 requires Q8_G32_FP16 and K%32=0");
+        out.alignment          = 4096;
+        out.group_size         = 32;
+        out.code_bytes_per_row = k;
+        out.scale_row_bytes    = mul(k / 32, 2);
+        out.scale_word_bytes   = 2;
+        out.row_bytes          = add(out.code_bytes_per_row, out.scale_row_bytes);
+        out.rows_per_page      = 4096 / out.row_bytes;
+        if (!out.rows_per_page) throw std::invalid_argument("Q8 paged row exceeds 4K page");
+        out.page_count          = add(n, out.rows_per_page - 1) / out.rows_per_page;
+        out.code_bytes          = mul(n, out.code_bytes_per_row);
+        out.scale_bytes         = mul(n, out.scale_row_bytes);
+        out.matrix_scale_offset = 0;
+        out.matrix_scale_count  = 0;
+        out.bytes               = mul(out.page_count, 4096);
+        return out;
+    }
     if (layout == QuantLayout::RowSplit) {
         std::uint64_t high_per_group = 0;
         switch (format) {
@@ -388,7 +407,9 @@ bool is_complete_weight(const WeightView& view) {
 }
 
 std::uint64_t weight_paged_row_offset(const WeightGeometry& geometry, std::uint64_t row) {
-    if (geometry.layout != QuantLayout::RowPagedG16_4K || geometry.shape.size() != 2 ||
+    if ((geometry.layout != QuantLayout::RowPagedG16_4K &&
+         geometry.layout != QuantLayout::RowPagedG32_4K) ||
+        geometry.shape.size() != 2 ||
         !geometry.rows_per_page || row >= geometry.shape[0])
         throw std::invalid_argument("invalid paged weight row");
     return row / geometry.rows_per_page * 4096 + row % geometry.rows_per_page * geometry.row_bytes;
@@ -400,8 +421,10 @@ std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t 
         row >= geometry.elements / geometry.shape.back() ||
         group >= geometry.padded_columns / geometry.group_size)
         throw std::invalid_argument("weight scale coordinate exceeds its parent");
-    if (geometry.layout == QuantLayout::RowPagedG16_4K)
-        return weight_paged_row_offset(geometry, row) + geometry.code_bytes_per_row + group;
+    if (geometry.layout == QuantLayout::RowPagedG16_4K ||
+        geometry.layout == QuantLayout::RowPagedG32_4K)
+        return weight_paged_row_offset(geometry, row) + geometry.code_bytes_per_row +
+               group * geometry.scale_word_bytes;
     if (geometry.layout == QuantLayout::Csf32)
         throw std::invalid_argument("compressed scales require CSF block addressing");
     if (geometry.layout == QuantLayout::Ix30KMajorPack32) {
@@ -433,7 +456,8 @@ WeightRowPlanes weight_row_planes(const WeightRegion& region) {
     validate_region(region);
     const auto& parent = *region.parent;
     const auto& g      = parent.geometry;
-    if (g.layout == QuantLayout::RowPagedG16_4K || g.layout == QuantLayout::Csf32 ||
+    if (g.layout == QuantLayout::RowPagedG16_4K || g.layout == QuantLayout::RowPagedG32_4K ||
+        g.layout == QuantLayout::Csf32 ||
         g.layout == QuantLayout::Ix30KMajorPack32)
         throw std::invalid_argument("encoded weight layout requires its native addressing");
     if (!parent.data || g.shape.size() < 2 || region.begin % g.shape.back() ||

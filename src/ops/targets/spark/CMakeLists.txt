@@ -4,6 +4,7 @@ include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/sources.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/sources.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear_attention/sources.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/sources.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/sources.cmake")
 
 ninfer_init_ops_target(
   HW_PROFILE_SOURCE hw_profile.cpp)
@@ -33,6 +34,15 @@ ninfer_add_ops_domain(
   HOST_SOURCES moe/entry.cpp)
 target_link_libraries(ninfer_ops_moe PUBLIC ninfer_ops_moe_cpu)
 
+ninfer_add_ops_domain(
+  NAME residual
+  NON_RDC_SOURCES ${NINFER_SM12X_RESIDUAL_NON_RDC_SOURCES}
+  HOST_SOURCES residual/entry.cpp)
+target_link_libraries(ninfer_ops_residual PRIVATE ninfer_ops_linear)
+
+# L1 Domain Boundary Guard: linear_attention MUST NEVER depend on linear.
+ninfer_assert_no_link_dependency(ninfer_ops_linear_attention ninfer_ops_linear)
+
 ninfer_finalize_ops_target(
-  DOMAINS ninfer_ops_base ninfer_ops_linear ninfer_ops_attention ninfer_ops_linear_attention ninfer_ops_moe
+  DOMAINS ninfer_ops_base ninfer_ops_linear ninfer_ops_attention ninfer_ops_linear_attention ninfer_ops_moe ninfer_ops_residual
   WEIGHT_PREPARER_SOURCE weight_preparer.cpp)

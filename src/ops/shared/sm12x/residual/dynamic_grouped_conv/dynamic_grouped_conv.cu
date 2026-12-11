@@ -1,4 +1,4 @@
-#include "ninfer/ops/linear_attention/causal_conv.h"
+#include "ninfer/ops/residual/dynamic_grouped_conv.h"
 
 #include "cuda_bridge.h"
 #include "pdl.cuh"

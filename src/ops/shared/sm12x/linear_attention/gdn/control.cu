@@ -1017,7 +1017,8 @@ void launch_gdn_control_proj(const void* x, const void* norm_weight, const void*
                              const void* b_weight, const float* a_log, const float* dt_bias,
                              void* normalized_out, float* g_out, float* beta_out,
                              const common::ValidatedGdnControlProj& v_in, const TargetPolicy& policy,
-                             cudaStream_t stream, const void* residual, void* residual_out) {
+                             cudaStream_t stream, const void* residual, void* residual_out, bool pdl_dependent) {
+    (void)pdl_dependent;
     auto v           = v_in;
     const auto* x_p  = static_cast<const __nv_bfloat16*>(x);
     const auto* nw_p = static_cast<const __nv_bfloat16*>(norm_weight);

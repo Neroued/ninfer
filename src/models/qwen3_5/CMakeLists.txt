@@ -29,6 +29,7 @@ target_link_libraries(ninfer_qwen3_5
     ninfer_ops_attention
     ninfer_ops_linear_attention
     ninfer_ops_moe
+    ninfer_ops_residual
     ninfer_comm
     ninfer_text
 )

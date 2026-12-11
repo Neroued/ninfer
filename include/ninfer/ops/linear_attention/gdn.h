@@ -118,15 +118,20 @@ void gdn_control(const Tensor& a, const Tensor& b, const Tensor& a_log, const Te
                                                                     std::int32_t min_tokens,
                                                                     std::int32_t max_tokens);
 
+struct GdnControlProjOptions {
+    bool pdl_dependent = false;
+};
+
 // Paired weights: a_weight, b_weight BF16 [K, Hv] (K contiguous); x BF16 [K, M].
 void gdn_control_proj(const Tensor& x, const Tensor& a_weight, const Tensor& b_weight,
                       const Tensor& a_log, const Tensor& dt_bias, GdnControlOutputs out,
-                      WorkspaceArena& workspace, const ExecutionView& exec);
+                      WorkspaceArena& workspace, const ExecutionView& exec,
+                      GdnControlProjOptions opts = {});
 
 // Combined weight: ab_weight BF16 [K, 2*Hv] (K contiguous; cols [0, Hv) = Wa, [Hv, 2*Hv) = Wb).
 void gdn_control_proj(const Tensor& x, const Tensor& ab_weight, const Tensor& a_log,
                       const Tensor& dt_bias, GdnControlOutputs out, WorkspaceArena& workspace,
-                      const ExecutionView& exec);
+                      const ExecutionView& exec, GdnControlProjOptions opts = {});
 
 // Fused Input RMSNorm + GDN Control Projection (single read of x, emits both normalized_out & g/beta):
 //   n[k, m] = x[k, m] * rsqrt(mean(x[:, m]^2) + epsilon) * ((unit_offset ? 1 : 0) + norm_weight[k])

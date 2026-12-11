@@ -49,8 +49,8 @@ EncodedTensor slice_tensor(const Reader& reader, std::span<const std::uint64_t> 
     EncodedTensor out;
     out.geometry  = weight_geometry(format, layout, shape);
     const auto& d = out.geometry;
-    if (layout == QuantLayout::RowPagedG16_4K) {
-        throw ArtifactError("paged NF4 selection requires complete source shards");
+    if (layout == QuantLayout::RowPagedG16_4K || layout == QuantLayout::RowPagedG32_4K) {
+        throw ArtifactError("paged row-quantized selection requires complete source shards");
     }
     const auto dk         = columns(d);
     const auto dn         = d.elements / dk;

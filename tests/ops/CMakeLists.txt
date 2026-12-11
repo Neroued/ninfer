@@ -52,6 +52,11 @@ if(TARGET ninfer_ops_linear_attention)
     LIBS ninfer_ops_linear_attention)
 endif()
 
+if(TARGET ninfer_ops_residual)
+  ninfer_add_ops_test(test_ops_residual_dynamic_grouped_conv residual/test_dynamic_grouped_conv.cu
+    LIBS ninfer_ops_residual)
+endif()
+
 if(TARGET ninfer_ops_moe)
   ninfer_add_ops_test(test_ops_moe_routing moe/test_moe_routing.cu
     LIBS ninfer_ops_moe)

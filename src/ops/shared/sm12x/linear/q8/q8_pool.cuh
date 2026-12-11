@@ -1,7 +1,7 @@
 #include "cuda_bridge.h"
 #pragma once
 
-#include "common/linear/cost_model.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 #include "common/linear/split_plan.h"
 #include "shared/sm12x/linear/core/tile_scheduler.cuh"
 
@@ -100,6 +100,6 @@ bool dispatch_q8_tma_k32_pref(std::uint32_t id, const Q8LaunchArgs& a);
 bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_limit,
                         const SwiGluPacketDesc* pkt);
 
-[[nodiscard]] std::span<const common::KernelDescriptor> default_q8_descriptors() noexcept;
+[[nodiscard]] std::span<const sm12x::KernelDescriptor> default_q8_descriptors() noexcept;
 
 } // namespace ninfer::ops::sm12x::q8

@@ -281,7 +281,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
     constexpr int S               = Spec.pipe.stages;
     constexpr int kProdThreads    = Spec.producer_warps() * 32;
     constexpr int kConsumerWarps  = Spec.consumer_warps();
-    constexpr bool kIsPersistent  = (Spec.archetype == common::KernelArchetype::PersistentTmaMma);
+    constexpr bool kIsPersistent  = (Spec.archetype == sm12x::KernelArchetype::PersistentTmaMma);
     constexpr bool kUseDirectWarpStore =
         !Paired && std::is_same_v<Output, ContiguousBf16Output> && !PredicatedRows;
     static_assert(kProdThreads == 32);
@@ -935,7 +935,7 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
         (!full_toks) && (n > Spec.tile.n) && (sched.split_k_mode != common::SplitKMode::TailWave);
 
     const unsigned grid_x =
-        (Spec.archetype == common::KernelArchetype::PersistentTmaMma &&
+        (Spec.archetype == sm12x::KernelArchetype::PersistentTmaMma &&
          sched.split_k_mode == common::SplitKMode::None)
             ? static_cast<unsigned>(std::min<int>(sched.grid_ctas, sm_count * Spec.pipe.min_blocks))
             : static_cast<unsigned>(sched.grid_ctas);

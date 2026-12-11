@@ -874,9 +874,9 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
     if (tgt.runtime_kind == common::kPktTagFp8RowA8) pkt_mode = 0;
     else if (tgt.runtime_kind == common::kPktTagMxfp8A8) pkt_mode = 1;
     else if (tgt.runtime_kind == common::kPktTagFp8BlockA8) pkt_mode = 2;
-    else if (tgt.runtime_kind == common::kPktTagNvfp4RowMajor) pkt_mode = 3;
-    else if (tgt.runtime_kind == common::kPktTagNvfp4Tiled128) pkt_mode = 4;
-    else if (tgt.runtime_kind == common::kPktTagNvfp4Tiled256) pkt_mode = 5;
+    else if (tgt.runtime_kind == cuda_detail::kPktTagNvfp4RowMajor) pkt_mode = 3;
+    else if (tgt.runtime_kind == cuda_detail::kPktTagNvfp4Tiled128) pkt_mode = 4;
+    else if (tgt.runtime_kind == cuda_detail::kPktTagNvfp4Tiled256) pkt_mode = 5;
     else throw std::invalid_argument(std::string(op_name) + ": unsupported packet encoding tag");
 
     const bool write_bf16 = tgt.bf16_out != nullptr;
@@ -916,7 +916,7 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
         case 5: dh.template operator()<5>(); break;
         default: break;
         }
-        if (common::is_nvfp4_packet_kind(tgt.runtime_kind)) {
+        if (cuda_detail::is_nvfp4_packet_kind(tgt.runtime_kind)) {
             cuda_detail::zero_nvfp4_pad_scales(tgt.runtime_kind,
                                                static_cast<std::uint8_t*>(tgt.scales), tokens,
                                                tgt.padded_tokens, k, cuda_stream_of(exec));
@@ -970,7 +970,7 @@ void rmsnorm_to_packet_impl(const Tensor& x, const Tensor& weight, const Tensor*
     case 5: dispatch_flags.template operator()<5>(); break;
     default: break;
     }
-    if (common::is_nvfp4_packet_kind(tgt.runtime_kind)) {
+    if (cuda_detail::is_nvfp4_packet_kind(tgt.runtime_kind)) {
         cuda_detail::zero_nvfp4_pad_scales(tgt.runtime_kind, static_cast<std::uint8_t*>(tgt.scales),
                                            tokens, tgt.padded_tokens, k, cuda_stream_of(exec));
     }

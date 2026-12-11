@@ -89,6 +89,10 @@ enum class QType : std::uint16_t {
     FP8_E4M3FN_BLOCK128X128_FP32 = 14,
     FP4_E2M1_G256_FP32           = 15,
     MXFP4                        = 16,
+    INT8_ROW_FP32                = 17,
+    INT4_ROW_FP32                = 18,
+    INT4_G128_FP32               = 19,
+    INT4_G256_FP32               = 20,
 };
 
 // On-disk v3 .ninfer tensor layout descriptors (pure runtime kernel repacks stay private in L1).

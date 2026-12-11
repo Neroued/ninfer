@@ -2,7 +2,7 @@
 #pragma once
 
 #include "ninfer/core/execution_arena.h"
-#include "common/linear/cost_model.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 #include "common/linear/split_plan.h"
 #include "common/numeric/math.h"
 
@@ -158,6 +158,6 @@ bool dispatch_fp8_row_a8_tma(std::uint32_t id, const Fp8RowLaunchArgs& a);
 bool dispatch_fp8_row_swiglu(std::uint32_t id, const Fp8RowLaunchArgs& a, float clamp_limit,
                              const SwiGluPacketDesc* pkt);
 
-[[nodiscard]] std::span<const common::KernelDescriptor> default_fp8_row_descriptors() noexcept;
+[[nodiscard]] std::span<const sm12x::KernelDescriptor> default_fp8_row_descriptors() noexcept;
 
 } // namespace ninfer::ops::sm12x::fp8_row

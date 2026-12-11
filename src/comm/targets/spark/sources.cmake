@@ -23,6 +23,8 @@ set(NINFER_COMM_TARGET_SOURCES
   targets/spark/register.cpp
 )
 set(NINFER_COMM_TARGET_LIBS
+  ninfer_ops_moe
+  ninfer_ops_base
   ${NINFER_NCCL_LIBRARY}
   ${NINFER_IBVERBS_LIBRARY}
   ${CMAKE_DL_LIBS}

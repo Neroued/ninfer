@@ -1,7 +1,7 @@
 #include "cuda_bridge.h"
 #pragma once
 
-#include "common/linear/cost_model.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 #include "common/linear/split_plan.h"
 #include "shared/sm12x/linear/core/tile_scheduler.cuh"
 
@@ -86,6 +86,6 @@ bool dispatch_q5_mma(std::uint32_t id, const Q5LaunchArgs& a);
 bool dispatch_q5_tma(std::uint32_t id, const Q5LaunchArgs& a);
 bool dispatch_q5_swiglu(std::uint32_t id, const Q5LaunchArgs& a, float clamp_limit);
 
-[[nodiscard]] std::span<const common::KernelDescriptor> default_q5_descriptors() noexcept;
+[[nodiscard]] std::span<const sm12x::KernelDescriptor> default_q5_descriptors() noexcept;
 
 } // namespace ninfer::ops::sm12x::q5

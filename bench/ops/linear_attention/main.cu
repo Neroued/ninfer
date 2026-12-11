@@ -7,7 +7,7 @@
 #include "ninfer/ops/linear_attention/gdn.h"
 #include "ninfer/ops/linear_attention/kda.h"
 #include "ninfer/ops/weight_preparer.h"
-#include "shared/cuda/testing/linear_weight_factory.h"
+#include "common/testing/linear/weight_factory.h"
 #include "../common/bench_harness.h"
 
 #include <cuda_runtime.h>

@@ -1,7 +1,8 @@
 #include "cuda_bridge.h"
 #include "../common/test_support.h"
-#include "shared/cuda/testing/linear_weight_factory.h"
+#include "common/testing/linear/weight_factory.h"
 #include "common/linear/pool_diagnostics.h"
+#include "common/target_hardware.h"
 
 using namespace ninfer;
 using namespace ninfer::ops;
@@ -60,16 +61,17 @@ TEST_CASE("BF16 EVERY generic pool kernel + Uniform Split-K + TailWave Split-K m
         }
     }
 
-    // Explicitly force Uniform Split-K (splits=4) AND TailWave Split-K on TMA 64x64
+    // Explicitly force Uniform Split-K (splits=4) AND TailWave Split-K on any eligible BF16 kernel
     {
         const std::int32_t n = 512, k = 1024, t = 128;
         const auto cands = tuning::inspect_linear_pool(
             QType::BF16, QuantLayout::Contiguous, n, k, t, ActivationPolicy::A16Only);
-        const auto candidate = std::find_if(cands.begin(), cands.end(), [](const auto& c) {
-            return c.archetype == KernelArchetype::TmaMma && c.bm == 64 && c.bn == 64 &&
-                   c.split_k_cap == SplitKCapability::Both;
+        const auto candidate = std::find_if(cands.begin(), cands.end(), [&](const auto& c) {
+            return c.split_k_cap == SplitKCapability::Both && c.bm > 0 && c.bn > 0 &&
+                   (n % c.bm) == 0 && (t % c.bn) == 0 &&
+                   ((n / c.bm) * (t / c.bn)) >= 4;
         });
-        if (candidate == cands.end()) { return; }
+        REQUIRE(candidate != cands.end());
         auto wb  = make_test_weight(dev, QType::BF16, n, k, 0x777ULL);
         auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x888ULL);
         auto h_b = make_host_bf16(static_cast<std::size_t>(n), 0x999ULL);
@@ -102,16 +104,18 @@ TEST_CASE("BF16 EVERY generic pool kernel + Uniform Split-K + TailWave Split-K m
                                   cudaMemcpyDeviceToHost));
             CHECK(compare_bf16_vs_f64(h_got, ref).rel_l2 < 1.5e-2);
         }
-        // TailWave Split-K (16 total 64x64 tiles: 12 full + 4 tail -> 16 split CTAs)
+        // TailWave Split-K (split trailing 1/4 of tiles into 4x CTAs)
         {
+            const std::int32_t total_tiles = (n / candidate->bm) * (t / candidate->bn);
+            const std::int32_t tail_tiles  = std::max<std::int32_t>(1, std::min<std::int32_t>(4, total_tiles / 4));
             CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
             Tensor out_t(d_out.span(), DType::BF16, {n, t});
             DeviceBuffer ws_buf(dev.device_id(), 8ULL << 20);
             WorkspaceArena ws(ws_buf.span());
             common::SplitKPlan sk{.mode = common::SplitKMode::TailWave,
-                                  .full_tiles = 12,
-                                  .tail_tiles = 4,
-                                  .split_ctas = 16};
+                                  .full_tiles = total_tiles - tail_tiles,
+                                  .tail_tiles = tail_tiles,
+                                  .split_ctas = tail_tiles * 4};
             common::RasterPlan rast{.order = common::RasterOrder::TokenFast, .group_size = 1};
             tuning::launch_linear_pool_candidate(
                 candidate->kernel_id, sk, rast, x_t, wb.weight, out_t, ActivationPolicy::A16Only, ws, exec,
@@ -129,15 +133,17 @@ TEST_CASE("BF16 EVERY generic pool kernel + Uniform Split-K + TailWave Split-K m
 
 namespace {
 
-void verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, ActivationPolicy policy,
+bool verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, ActivationPolicy policy,
                  double a16_tol, double quantized_tol, int uniform_splits = 0) {
+    if (!common::target_capabilities().supports_linear_qtype(qtype)) { return false; }
     const auto exec = dev.compute_view();
     auto wb = make_test_weight(dev, qtype, n, k, 0x555ULL ^ t);
     if (qtype == QType::NVFP4_MUL && policy == ActivationPolicy::AllowA4) {
         wb.weight.input_scale = 16.0F;
     }
+    prepare_test_weight(wb, exec);
     const auto candidates = tuning::inspect_linear_pool(qtype, wb.weight.layout, n, k, t, policy);
-    if (candidates.empty()) { return; }
+    if (candidates.empty()) { return false; }
 
     const auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x666ULL ^ t);
     DeviceBuffer d_x(dev.device_id(), h_x.size() * sizeof(h_x[0]));
@@ -175,6 +181,7 @@ void verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, Activatio
         const auto tolerance = candidate.act_path == ActivationPath::A16 ? a16_tol : quantized_tol;
         CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < tolerance);
     }
+    return true;
 }
 
 } // namespace
@@ -184,34 +191,43 @@ TEST_CASE("Quantized linear pool candidates match the FP64 reference") {
     constexpr auto a16 = ActivationPolicy::A16Only;
     constexpr auto a8 = ActivationPolicy::AllowA8;
     constexpr auto a4 = ActivationPolicy::AllowA4;
+    int covered = 0;
     for (int t : {1, 2, 4, 8, 16, 33, 64, 129}) {
-        verify_pool(dev, QType::Q8_G32_FP16, 256, 1024, t, a16, 1.5e-2, 0.0);
-        verify_pool(dev, QType::FP8_E4M3FN_ROW_BF16, 256, 1024, t, a8, 2.0e-2, 8.0e-2);
-        verify_pool(dev, QType::MXFP8, 256, 1024, t, a8, 2.0e-2, 8.0e-2);
-        verify_pool(dev, QType::FP8_E4M3FN_BLOCK128X128_FP32, 256, 1024, t, a8, 6.0e-2, 6.0e-2);
+        covered += verify_pool(dev, QType::Q8_G32_FP16, 256, 1024, t, a16, 1.5e-2, 0.0) ? 1 : 0;
+        covered += verify_pool(dev, QType::FP8_E4M3FN_ROW_BF16, 256, 1024, t, a8, 2.0e-2, 8.0e-2) ? 1 : 0;
+        covered += verify_pool(dev, QType::MXFP8, 256, 1024, t, a8, 2.0e-2, 8.0e-2) ? 1 : 0;
+        covered += verify_pool(dev, QType::FP8_E4M3FN_BLOCK128X128_FP32, 256, 1024, t, a8, 6.0e-2, 6.0e-2) ? 1 : 0;
+        covered += verify_pool(dev, QType::FP8_E4M3FN_BLOCK128X128_BF16, 256, 1024, t, a8, 6.0e-2, 6.0e-2) ? 1 : 0;
+        covered += verify_pool(dev, QType::FP4_E2M1_G256_FP32, 256, 1024, t, a8, 2.5e-2, 8.0e-2) ? 1 : 0;
+        covered += verify_pool(dev, QType::INT8_ROW_FP32, 256, 1024, t, a8, 2.0e-2, 8.0e-2) ? 1 : 0;
+        covered += verify_pool(dev, QType::INT4_ROW_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
+        covered += verify_pool(dev, QType::INT4_G128_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
+        covered += verify_pool(dev, QType::INT4_G256_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
     }
-    verify_pool(dev, QType::FP8_E4M3FN_BLOCK128X128_FP32, 192, 128, 129, a16, 2.0e-2, 0.0);
-    verify_pool(dev, QType::MXFP8, 128, 128, 33, a16, 2.0e-2, 0.0);
+    (void)verify_pool(dev, QType::FP8_E4M3FN_BLOCK128X128_FP32, 192, 128, 129, a16, 2.0e-2, 0.0);
+    (void)verify_pool(dev, QType::MXFP8, 128, 128, 33, a16, 2.0e-2, 0.0);
     for (int t : {1, 3, 17, 65}) {
-        verify_pool(dev, QType::Q8_G32_FP16, 96, 192, t, a16, 1.5e-2, 0.0);
+        (void)verify_pool(dev, QType::Q8_G32_FP16, 96, 192, t, a16, 1.5e-2, 0.0);
     }
     for (auto qt : {QType::Q4_G64_FP16, QType::Q5_G64_FP16, QType::Q6_G64_FP16}) {
         for (int t : {1, 2, 3, 4, 8, 16, 33, 64, 129}) {
-            verify_pool(dev, qt, 256, 1024, t, a16, 1.5e-2, 0.0);
+            covered += verify_pool(dev, qt, 256, 1024, t, a16, 1.5e-2, 0.0) ? 1 : 0;
         }
     }
     for (int t : {1, 4, 33}) {
-        verify_pool(dev, QType::NVFP4, 256, 1024, t, a16, 2.0e-2, 0.0);
+        covered += verify_pool(dev, QType::NVFP4, 256, 1024, t, a16, 2.0e-2, 0.0) ? 1 : 0;
     }
     for (int t : {17, 129, 260}) {
-        verify_pool(dev, QType::NVFP4, 256, 1024, t, a4, 2.0e-2, 1.2e-1);
+        covered += verify_pool(dev, QType::NVFP4, 256, 1024, t, a4, 2.0e-2, 1.2e-1) ? 1 : 0;
     }
-    verify_pool(dev, QType::NVFP4, 256, 320, 32, a4, 2.0e-2, 1.2e-1);
-    verify_pool(dev, QType::NVFP4_MUL, 256, 1024, 1, a16, 2.0e-2, 0.0);
-    verify_pool(dev, QType::NVFP4_MUL, 256, 1024, 65, a4, 2.0e-2, 1.2e-1);
+    (void)verify_pool(dev, QType::NVFP4, 256, 320, 32, a4, 2.0e-2, 1.2e-1);
+    (void)verify_pool(dev, QType::NVFP4_MUL, 256, 1024, 1, a16, 2.0e-2, 0.0);
+    (void)verify_pool(dev, QType::NVFP4_MUL, 256, 1024, 65, a4, 2.0e-2, 1.2e-1);
+    CHECK(covered >= 16);
 }
 
 TEST_CASE("Q8 uniform Split-K handles odd prefetch tile counts") {
+    if (!common::target_capabilities().supports_linear_qtype(QType::Q8_G32_FP16)) { return; }
     DeviceContext dev(0);
-    verify_pool(dev, QType::Q8_G32_FP16, 128, 2816, 1024, ActivationPolicy::A16Only, 1.5e-2, 0.0, 4);
+    CHECK(verify_pool(dev, QType::Q8_G32_FP16, 128, 2816, 1024, ActivationPolicy::A16Only, 1.5e-2, 0.0, 4));
 }

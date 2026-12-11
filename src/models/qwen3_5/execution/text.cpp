@@ -34,26 +34,19 @@ ops::ActivationConsumerDesc consumer_of(const ProjWeight& p) {
 }
 
 bool wants_packet(const ProjWeight& p) noexcept {
-    return (p.policy == ops::ActivationPolicy::AllowA4 &&
-            (p.weight.qtype == QType::NVFP4 || p.weight.qtype == QType::NVFP4_MUL)) ||
-           (p.policy == ops::ActivationPolicy::AllowA8 &&
-            (p.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 || p.weight.qtype == QType::MXFP8));
-}
-
-bool wants_block_scaled_packet(const ProjWeight& p) noexcept {
-    return (p.policy == ops::ActivationPolicy::AllowA4 &&
-            (p.weight.qtype == QType::NVFP4 || p.weight.qtype == QType::NVFP4_MUL)) ||
-           (p.policy == ops::ActivationPolicy::AllowA8 && p.weight.qtype == QType::MXFP8);
+    return p.weight.qdata != nullptr && p.policy != ops::ActivationPolicy::A16Only;
 }
 
 template <class RegimePlanT>
 RegimePlanT build_regime_packet_plan(std::span<const ops::ActivationConsumerDesc> consumers,
-                                     std::int32_t min_t, std::int32_t max_t) {
+                                     std::int32_t min_t, std::int32_t max_t,
+                                     bool require_direct_epilogue = false) {
     RegimePlanT out{};
     if (consumers.empty() || min_t > max_t || max_t <= 0) { return out; }
 
-    auto is_ready = [](const ops::ActivationPacketPlan& p) noexcept {
-        return !p.requires_bf16 && p.packet_bytes > 0U;
+    auto is_ready = [require_direct_epilogue](const ops::ActivationPacketPlan& p) noexcept {
+        return !p.requires_bf16 && p.packet_bytes > 0U &&
+               (!require_direct_epilogue || p.supports_direct_epilogue);
     };
     auto single_ready = [&](std::int32_t t) {
         return is_ready(ops::plan_activation_packet(consumers, t, t));
@@ -237,9 +230,10 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
                 const std::array<ops::ActivationConsumerDesc, 1> c{consumer_of(lw.dense.gate_up)};
                 pp.dense_in_pkt = build_regime_packet_plan<RegimePacketPlan>(c, 1, max_t_ag);
             }
-            if (wants_block_scaled_packet(lw.dense.down) && max_t_ag >= 1) {
+            if (wants_packet(lw.dense.down) && max_t_ag >= 1) {
                 const std::array<ops::ActivationConsumerDesc, 1> c{consumer_of(lw.dense.down)};
-                pp.dense_mid_pkt = build_regime_packet_plan<RegimePacketPlan>(c, 1, max_t_ag);
+                pp.dense_mid_pkt = build_regime_packet_plan<RegimePacketPlan>(
+                    c, 1, max_t_ag, /*require_direct_epilogue=*/true);
             }
         }
     }

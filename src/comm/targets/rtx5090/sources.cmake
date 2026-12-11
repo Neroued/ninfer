@@ -11,7 +11,7 @@ set(NINFER_COMM_TARGET_SOURCES
   moe/ep_dense_agrs.cpp
   targets/rtx5090/register.cpp
 )
-set(NINFER_COMM_TARGET_LIBS "")
+set(NINFER_COMM_TARGET_LIBS ninfer_ops_moe ninfer_ops_base)
 set(NINFER_COMM_TARGET_INCLUDES "")
 set(NINFER_COMM_TARGET_DEFS "")
 

@@ -3,7 +3,7 @@
 #include "ninfer/artifact/reader.h"
 #include "ninfer/text/tokenizer.h"
 
-#ifdef NINFER_RUNTIME_HAS_GPU
+#ifdef NINFER_HAS_MODEL_QWEN3_5
 #include "qwen3_5/program/register.h"
 #endif
 
@@ -52,7 +52,7 @@ std::vector<model::StageLayerRange> parse_stage_layers(std::string_view s) {
 void register_builtin_models() {
     static std::once_flag once;
     std::call_once(once, []() {
-#ifdef NINFER_RUNTIME_HAS_GPU
+#ifdef NINFER_HAS_MODEL_QWEN3_5
         models::qwen3_5::register_qwen3_5_model();
 #endif
     });

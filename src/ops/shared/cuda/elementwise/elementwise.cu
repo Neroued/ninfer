@@ -845,7 +845,7 @@ void silu_mul_to_packet(const Tensor& gate, const Tensor& up, const ActivationPa
                     k, tokens, offset, opts.clamp_limit);
             }
         });
-    } else if (common::is_nvfp4_packet_kind(tgt.runtime_kind)) {
+    } else if (cuda_detail::is_nvfp4_packet_kind(tgt.runtime_kind)) {
         const std::int64_t tasks = static_cast<std::int64_t>(tokens) * (k / 16);
         const unsigned blocks    = static_cast<unsigned>((tasks + 255) / 256);
         auto launch_nvfp4        = [&]<int TileT>() {
@@ -859,8 +859,8 @@ void silu_mul_to_packet(const Tensor& gate, const Tensor& up, const ActivationPa
                     k, tokens, tgt.nvfp4_input_scale, opts.clamp_limit);
             }
         };
-        if (tgt.runtime_kind == common::kPktTagNvfp4Tiled128) launch_nvfp4.template operator()<128>();
-        else if (tgt.runtime_kind == common::kPktTagNvfp4Tiled256) launch_nvfp4.template operator()<256>();
+        if (tgt.runtime_kind == cuda_detail::kPktTagNvfp4Tiled128) launch_nvfp4.template operator()<128>();
+        else if (tgt.runtime_kind == cuda_detail::kPktTagNvfp4Tiled256) launch_nvfp4.template operator()<256>();
         else launch_nvfp4.template operator()<1>();
         cuda_detail::zero_nvfp4_pad_scales(tgt.runtime_kind, static_cast<std::uint8_t*>(tgt.scales),
                                            tokens, tgt.padded_tokens, k, cuda_stream_of(exec));

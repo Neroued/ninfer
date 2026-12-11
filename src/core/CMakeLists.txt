@@ -34,11 +34,11 @@ target_link_libraries(ninfer_weight_meta
 ninfer_apply_warnings(ninfer_weight_meta)
 
 if(NINFER_HAS_GPU)
-  # L1-internal CUDA bridge interface: linked strictly PRIVATE by L1 GPU targets and low-level
-  # GPU tests/benches. Never exposed to L2 models, L3 context, L4 engine, or L5 serve/router.
-  add_library(ninfer_cuda_internal INTERFACE)
-  target_link_libraries(ninfer_cuda_internal INTERFACE CUDA::cudart)
-  target_include_directories(ninfer_cuda_internal INTERFACE "${PROJECT_SOURCE_DIR}/src/core/device")
+  # L1-internal GPU runtime bridge interface: linked strictly PRIVATE by L1 GPU targets and
+  # low-level GPU tests/benches. Never exposed to L2 models, L3 context, L4 engine, or L5 serve/router.
+  add_library(ninfer_gpu_internal INTERFACE)
+  target_link_libraries(ninfer_gpu_internal INTERFACE ninfer_gpu_runtime)
+  target_include_directories(ninfer_gpu_internal INTERFACE "${PROJECT_SOURCE_DIR}/src/core/device")
 
   add_library(ninfer_device STATIC
     device/device.cu
@@ -53,8 +53,8 @@ if(NINFER_HAS_GPU)
     device/context_bridge.cu)
   target_link_libraries(ninfer_device
     PUBLIC ninfer_weight_meta ninfer_model_contract
-    PRIVATE ninfer_cuda_internal)
-  ninfer_cuda_library(ninfer_device)
+    PRIVATE ninfer_gpu_internal)
+  ninfer_gpu_library(ninfer_device)
   ninfer_apply_target_private_defines(ninfer_device)
   ninfer_apply_warnings(ninfer_device)
 endif()

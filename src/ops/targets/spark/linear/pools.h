@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common/linear/cost_model.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 
 #include <array>
 #include <cstdint>
@@ -399,10 +399,10 @@ inline constexpr std::array kCalibrations = std::to_array<KernelCalibration>({
 });
 
 template <std::uint32_t Tag>
-inline std::span<const common::KernelDescriptor>
-calibrated_pool(std::span<const common::KernelDescriptor> base) {
-    static const std::vector<common::KernelDescriptor> kPool = [&]() {
-        std::vector<common::KernelDescriptor> out(base.begin(), base.end());
+inline std::span<const sm12x::KernelDescriptor>
+calibrated_pool(std::span<const sm12x::KernelDescriptor> base) {
+    static const std::vector<sm12x::KernelDescriptor> kPool = [&]() {
+        std::vector<sm12x::KernelDescriptor> out(base.begin(), base.end());
         for (auto& d : out) {
             for (const auto& c : kCalibrations) {
                 if (d.id == c.id) {

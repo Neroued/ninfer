@@ -3,7 +3,7 @@
 #include "cuda_bridge.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/ops/activation_packet.h"
-#include "common/activation_packet_encoding.h"
+#include "shared/cuda/primitives/packet_encoding.h"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/fp8.cuh"
@@ -53,11 +53,11 @@ inline BoundPacketTarget bind_fused_packet_target(const ActivationPacketPlan& pl
     const std::uint32_t plan_kind = common::packet_tag_kind(plan.opaque_encoding_tag);
     std::uint32_t rt_kind         = plan_kind;
     float nvfp4_scale             = 1.0F;
-    if (common::is_nvfp4_packet_kind(plan_kind)) {
+    if (cuda_detail::is_nvfp4_packet_kind(plan_kind)) {
         if ((k % 64) != 0) {
             throw std::invalid_argument(std::string(op_name) + ": NVFP4 packet requires K % 64 == 0");
         }
-        rt_kind     = common::resolve_runtime_nvfp4_packet_kind(plan_kind, tokens, k);
+        rt_kind     = cuda_detail::resolve_runtime_nvfp4_packet_kind(plan_kind, tokens, k);
         nvfp4_scale = common::packet_tag_scale(plan.opaque_encoding_tag);
     } else if (plan_kind == common::kPktTagFp8RowA8 || plan_kind == common::kPktTagMxfp8A8) {
         if ((k % 32) != 0) {
@@ -72,7 +72,7 @@ inline BoundPacketTarget bind_fused_packet_target(const ActivationPacketPlan& pl
     const bool is_bf16_only =
         (rt_kind == common::kPktTagBf16Alias || rt_kind == common::kPktTagBf16Copy);
     const bool need_bf16 = is_bf16_only || plan.requires_bf16 || force_write_bf16;
-    const auto sub       = common::compute_packet_subbuffers(rt_kind, tokens, k);
+    const auto sub       = cuda_detail::compute_cuda_packet_subbuffers(rt_kind, tokens, k);
     const std::size_t bf16_bytes =
         static_cast<std::size_t>(k) * static_cast<std::size_t>(tokens) * 2ULL;
 
@@ -120,7 +120,7 @@ inline BoundPacketTarget bind_fused_packet_target(const ActivationPacketPlan& pl
 
     out_packet.k                   = k;
     out_packet.tokens              = tokens;
-    out_packet.opaque_encoding_tag = common::is_nvfp4_packet_kind(rt_kind)
+    out_packet.opaque_encoding_tag = cuda_detail::is_nvfp4_packet_kind(rt_kind)
                                          ? common::encode_packet_tag(rt_kind, nvfp4_scale)
                                          : common::encode_packet_tag(rt_kind);
     return target;
@@ -165,10 +165,10 @@ inline void zero_nvfp4_pad_scales(std::uint32_t rt_kind, std::uint8_t* scales, i
     const int groups_per_row = k / 16;
     const std::int64_t total = static_cast<std::int64_t>(padded_tokens - tokens) * groups_per_row;
     const unsigned blocks    = static_cast<unsigned>(std::min<std::int64_t>((total + 255) / 256, 65535));
-    if (rt_kind == common::kPktTagNvfp4Tiled128) {
+    if (rt_kind == cuda_detail::kPktTagNvfp4Tiled128) {
         zero_nvfp4_pad_scales_kernel<128><<<blocks, 256, 0, stream>>>(scales, tokens, padded_tokens,
                                                                       groups_per_row);
-    } else if (rt_kind == common::kPktTagNvfp4Tiled256) {
+    } else if (rt_kind == cuda_detail::kPktTagNvfp4Tiled256) {
         zero_nvfp4_pad_scales_kernel<256><<<blocks, 256, 0, stream>>>(scales, tokens, padded_tokens,
                                                                       groups_per_row);
     }

@@ -5,7 +5,7 @@
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
 #include "shared/cuda/primitives/memory.cuh"
-#include "common/linear/cost_model.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 #include "common/linear/split_plan.h"
 #include "common/numeric/math.h"
 
@@ -224,6 +224,6 @@ bool dispatch_nvfp4_a4_tma(std::uint32_t id, const Nvfp4LaunchArgs& a);
 bool dispatch_nvfp4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float clamp_limit,
                            const SwiGluPacketDesc* pkt);
 
-[[nodiscard]] std::span<const common::KernelDescriptor> default_nvfp4_descriptors() noexcept;
+[[nodiscard]] std::span<const sm12x::KernelDescriptor> default_nvfp4_descriptors() noexcept;
 
 } // namespace ninfer::ops::sm12x::nvfp4

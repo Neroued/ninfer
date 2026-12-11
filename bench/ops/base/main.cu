@@ -12,7 +12,7 @@
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sequence.h"
-#include "shared/cuda/testing/linear_weight_factory.h"
+#include "common/testing/linear/weight_factory.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -124,14 +124,27 @@ int main(int argc, char** argv) {
         Tensor tx(dx.span(), DType::BF16, {d, t}), ty(dy.span(), DType::BF16, {d, t}),
             tw(dw.span(), DType::BF16, {d});
 
-        for (QType qt : {QType::FP8_E4M3FN_ROW_BF16, QType::NVFP4}) {
-            const bool is_nv4 = qt == QType::NVFP4;
+        struct PktBenchCase {
+            const char* tag;
+            QType qtype;
+            QuantLayout layout;
+            ActivationPolicy policy;
+            float act_scale;
+        };
+        const PktBenchCase pkt_cases[] = {
+            {"FP8_ROW", QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, ActivationPolicy::AllowA8, 1.0F},
+            {"NVFP4", QType::NVFP4, QuantLayout::BlockScaleK16M128x4, ActivationPolicy::AllowA4, 16.0F},
+            {"INT8_ROW", QType::INT8_ROW_FP32, QuantLayout::RowScale, ActivationPolicy::AllowA8, 1.0F},
+        };
+        const auto& caps = common::target_capabilities();
+        for (const auto& pc : pkt_cases) {
+            if (!caps.supports_linear(pc.qtype, pc.layout)) { continue; }
             const ActivationConsumerDesc cons[1] = {{
-                .weight_qtype     = qt,
-                .weight_layout    = is_nv4 ? QuantLayout::BlockScaleK16M128x4 : QuantLayout::RowScale,
-                .policy           = is_nv4 ? ActivationPolicy::AllowA4 : ActivationPolicy::AllowA8,
+                .weight_qtype     = pc.qtype,
+                .weight_layout    = pc.layout,
+                .policy           = pc.policy,
                 .k                = d,
-                .activation_scale = is_nv4 ? 16.0F : 1.0F,
+                .activation_scale = pc.act_scale,
                 .n                = n_out,
             }};
             const auto plan = plan_activation_packet(cons, t, t, {.allow_alias_bf16 = false, .require_bf16 = false});
@@ -142,7 +155,7 @@ int main(int argc, char** argv) {
             pkt.opaque_storage = pkt_buf.span();
             const double bytes_sep   = double(n * 2 + d * 2 + n * 2 + n * 2 + plan.packet_bytes);
             const double bytes_fused = double(n * 2 + d * 2 + plan.packet_bytes);
-            const char* tag          = is_nv4 ? "NVFP4" : "FP8_ROW";
+            const char* tag          = pc.tag;
             char n_sep[64], n_fus[64];
             std::snprintf(n_sep, sizeof(n_sep), "rmsnorm+prep_pkt(%s)", tag);
             std::snprintf(n_fus, sizeof(n_fus), "rmsnorm_to_packet(%s)", tag);
@@ -179,30 +192,50 @@ int main(int argc, char** argv) {
         run_case("elementwise", "silu_mul", "D=14336,T=1024", double(n * 6),
                  [&]() { silu_mul(ta, tb, tc, exec); });
 
-        const ActivationConsumerDesc cons[1] = {{
-            .weight_qtype     = QType::NVFP4,
-            .weight_layout    = QuantLayout::BlockScaleK16M128x4,
-            .policy           = ActivationPolicy::AllowA4,
-            .k                = d,
-            .activation_scale = 16.0F,
-            .n                = 4096,
-        }};
-        const auto plan = plan_activation_packet(cons, t, t, {.allow_alias_bf16 = false, .require_bf16 = false});
-        DeviceBuffer pkt_buf(dev0, std::max<std::size_t>(plan.packet_bytes, 256));
-        DeviceBuffer scratch_buf(dev0, std::max<std::size_t>(plan.prepare_scratch_bytes, 256));
-        WorkspaceArena scratch_ws(scratch_buf.span());
-        ActivationPacket pkt{};
-        pkt.opaque_storage = pkt_buf.span();
-        run_case("elementwise", "silu_mul+prep_pkt(NVFP4)", "D=14336,T=1024",
-                 double(n * 8 + plan.packet_bytes), [&]() {
-                     silu_mul(ta, tb, tc, exec);
-                     prepare_activation_packet(tc, plan, pkt, scratch_ws, exec);
-                 });
-        run_case("elementwise", "silu_mul_to_packet(NVFP4)", "D=14336,T=1024",
-                 double(n * 4 + plan.packet_bytes), [&]() {
-                     silu_mul_to_packet(ta, tb, plan, pkt, exec,
-                                        {.clamp_limit = 0.0F, .write_bf16 = false});
-                 });
+        struct SiluPktCase {
+            const char* tag;
+            QType qtype;
+            QuantLayout layout;
+            ActivationPolicy policy;
+            float act_scale;
+        };
+        const SiluPktCase silu_cases[] = {
+            {"NVFP4", QType::NVFP4, QuantLayout::BlockScaleK16M128x4, ActivationPolicy::AllowA4, 16.0F},
+            {"FP8_ROW", QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, ActivationPolicy::AllowA8, 1.0F},
+            {"INT8_ROW", QType::INT8_ROW_FP32, QuantLayout::RowScale, ActivationPolicy::AllowA8, 1.0F},
+        };
+        const auto& caps = common::target_capabilities();
+        for (const auto& sc : silu_cases) {
+            if (!caps.supports_linear(sc.qtype, sc.layout)) { continue; }
+            const ActivationConsumerDesc cons[1] = {{
+                .weight_qtype     = sc.qtype,
+                .weight_layout    = sc.layout,
+                .policy           = sc.policy,
+                .k                = d,
+                .activation_scale = sc.act_scale,
+                .n                = 4096,
+            }};
+            const auto plan = plan_activation_packet(cons, t, t, {.allow_alias_bf16 = false, .require_bf16 = false});
+            DeviceBuffer pkt_buf(dev0, std::max<std::size_t>(plan.packet_bytes, 256));
+            DeviceBuffer scratch_buf(dev0, std::max<std::size_t>(plan.prepare_scratch_bytes, 256));
+            WorkspaceArena scratch_ws(scratch_buf.span());
+            ActivationPacket pkt{};
+            pkt.opaque_storage = pkt_buf.span();
+            char n_sep[64], n_fus[64];
+            std::snprintf(n_sep, sizeof(n_sep), "silu_mul+prep_pkt(%s)", sc.tag);
+            std::snprintf(n_fus, sizeof(n_fus), "silu_mul_to_packet(%s)", sc.tag);
+            run_case("elementwise", n_sep, "D=14336,T=1024",
+                     double(n * 8 + plan.packet_bytes), [&]() {
+                         silu_mul(ta, tb, tc, exec);
+                         prepare_activation_packet(tc, plan, pkt, scratch_ws, exec);
+                     });
+            run_case("elementwise", n_fus, "D=14336,T=1024",
+                     double(n * 4 + plan.packet_bytes), [&]() {
+                         silu_mul_to_packet(ta, tb, plan, pkt, exec,
+                                            {.clamp_limit = 0.0F, .write_bf16 = false});
+                     });
+            break;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -220,10 +253,18 @@ int main(int argc, char** argv) {
         run_case("embedding", "embedding(BF16)", "V=16K,D=4096,T=1024", double(std::size_t(d) * t * 4),
                  [&]() { embedding(tids, w_bf16.weight, tout, exec); });
 
-        auto w_q8 = make_test_weight(dev, QType::Q8_G32_FP16, vocab, d, 32, 0.2F, false);
-        run_case("embedding", "embedding(Q8_G32_FP16)", "V=16K,D=4096,T=1024",
-                 double(std::size_t(d) * t * (1.0625 + 2.0)),
-                 [&]() { embedding(tids, w_q8.weight, tout, exec); });
+        const auto& caps = common::target_capabilities();
+        if (caps.supports_embedding(QType::Q8_G32_FP16)) {
+            auto w_q8 = make_test_weight(dev, QType::Q8_G32_FP16, vocab, d, 32, 0.2F, false);
+            run_case("embedding", "embedding(Q8_G32_FP16)", "V=16K,D=4096,T=1024",
+                     double(std::size_t(d) * t * (1.0625 + 2.0)),
+                     [&]() { embedding(tids, w_q8.weight, tout, exec); });
+        } else if (caps.supports_embedding(QType::FP8_E4M3FN_ROW_BF16)) {
+            auto w_fp8 = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, vocab, d, 32, 0.2F, false);
+            run_case("embedding", "embedding(FP8_ROW)", "V=16K,D=4096,T=1024",
+                     double(std::size_t(d) * t * 3.0),
+                     [&]() { embedding(tids, w_fp8.weight, tout, exec); });
+        }
     }
 
     // -------------------------------------------------------------------------

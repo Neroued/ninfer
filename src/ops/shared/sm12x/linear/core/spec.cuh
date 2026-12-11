@@ -1,7 +1,7 @@
 #pragma once
 
 #include "shared/cuda/primitives/memory.cuh"
-#include "common/linear/cost_model.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 #include "common/numeric/math.h"
 
 #include <cstdint>
@@ -49,7 +49,7 @@ enum class TmaPipeMode : std::uint8_t {
 // Unified C++20 NTTP specification for every SM12x Linear kernel archetype.
 // Coordinates are strictly (m = output rows, n = tokens, k = reduction).
 struct GemmKernelSpec {
-    common::KernelArchetype archetype = common::KernelArchetype::TmaMma;
+    sm12x::KernelArchetype archetype = sm12x::KernelArchetype::TmaMma;
     common::ActivationPath act_path   = common::ActivationPath::A16;
     common::SplitKCapability split_k  = common::SplitKCapability::None;
     TmaPipeMode tma_pipe              = TmaPipeMode::WarpSpecialized;
@@ -78,34 +78,34 @@ struct GemmKernelSpec {
     }
 
     [[nodiscard]] SM12X_HD constexpr int warps_m() const noexcept {
-        return (archetype == common::KernelArchetype::Gemv ||
-                archetype == common::KernelArchetype::Simt)
+        return (archetype == sm12x::KernelArchetype::Gemv ||
+                archetype == sm12x::KernelArchetype::Simt)
                    ? (tile.m / rows_per_warp)
                    : (tile.m / warp.m);
     }
 
     [[nodiscard]] SM12X_HD constexpr int warps_n() const noexcept {
-        return (archetype == common::KernelArchetype::Gemv ||
-                archetype == common::KernelArchetype::Simt ||
-                archetype == common::KernelArchetype::SlicedKMma)
+        return (archetype == sm12x::KernelArchetype::Gemv ||
+                archetype == sm12x::KernelArchetype::Simt ||
+                archetype == sm12x::KernelArchetype::SlicedKMma)
                    ? 1
                    : (tile.n / warp.n);
     }
 
     [[nodiscard]] SM12X_HD constexpr int consumer_warps() const noexcept {
-        if (archetype == common::KernelArchetype::Gemv ||
-            archetype == common::KernelArchetype::Simt) {
+        if (archetype == sm12x::KernelArchetype::Gemv ||
+            archetype == sm12x::KernelArchetype::Simt) {
             return warps_m() * warp.k_warps;
         }
-        if (archetype == common::KernelArchetype::SlicedKMma) {
+        if (archetype == sm12x::KernelArchetype::SlicedKMma) {
             return warp.k_warps * token_groups;
         }
         return warps_m() * warps_n();
     }
 
     [[nodiscard]] SM12X_HD constexpr int producer_warps() const noexcept {
-        if ((archetype == common::KernelArchetype::TmaMma ||
-             archetype == common::KernelArchetype::PersistentTmaMma) &&
+        if ((archetype == sm12x::KernelArchetype::TmaMma ||
+             archetype == sm12x::KernelArchetype::PersistentTmaMma) &&
             tma_pipe == TmaPipeMode::WarpSpecialized) {
             return 1;
         }
@@ -120,11 +120,11 @@ struct GemmKernelSpec {
     [[nodiscard]] SM12X_HD constexpr int mma_n() const noexcept { return warp.n / 8; }
 };
 
-constexpr common::KernelDescriptor
+constexpr sm12x::KernelDescriptor
 make_kernel_descriptor(std::uint32_t id, const char* name, const GemmKernelSpec& spec,
                        int smem_bytes, int align_m, int align_k, int min_tokens, int max_tokens,
                        double bw_eff, double mma_eff, double fixed_us = 1.0) noexcept {
-    return common::KernelDescriptor{
+    return sm12x::KernelDescriptor{
         .id                = id,
         .name              = name,
         .archetype         = spec.archetype,

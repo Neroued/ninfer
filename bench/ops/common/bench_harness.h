@@ -2,6 +2,7 @@
 
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
+#include "common/target_hardware.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -15,7 +16,7 @@
 
 namespace ninfer::ops::bench {
 
-__global__ inline void fill_bf16_uniform_kernel(__nv_bfloat16* __restrict__ dst, std::size_t n,
+static __global__ void fill_bf16_uniform_kernel(__nv_bfloat16* __restrict__ dst, std::size_t n,
                                                 std::uint64_t seed, float lo, float hi) {
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
@@ -28,7 +29,7 @@ __global__ inline void fill_bf16_uniform_kernel(__nv_bfloat16* __restrict__ dst,
     }
 }
 
-__global__ inline void fill_f32_uniform_kernel(float* __restrict__ dst, std::size_t n,
+static __global__ void fill_f32_uniform_kernel(float* __restrict__ dst, std::size_t n,
                                                std::uint64_t seed, float lo, float hi) {
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
@@ -41,7 +42,7 @@ __global__ inline void fill_f32_uniform_kernel(float* __restrict__ dst, std::siz
     }
 }
 
-__global__ inline void l2_flush_read_kernel(const uint4* __restrict__ buf, std::size_t n,
+static __global__ void l2_flush_read_kernel(const uint4* __restrict__ buf, std::size_t n,
                                             uint4* __restrict__ sink) {
     uint4 acc{0, 0, 0, 0};
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
@@ -52,25 +53,21 @@ __global__ inline void l2_flush_read_kernel(const uint4* __restrict__ buf, std::
         acc.z ^= v.z;
         acc.w ^= v.w;
     }
-    for (int off = 16; off > 0; off >>= 1) {
-        acc.x ^= __shfl_xor_sync(0xffffffffU, acc.x, off);
-        acc.y ^= __shfl_xor_sync(0xffffffffU, acc.y, off);
-        acc.z ^= __shfl_xor_sync(0xffffffffU, acc.z, off);
-        acc.w ^= __shfl_xor_sync(0xffffffffU, acc.w, off);
-    }
-    __shared__ uint4 sm_warps[8];
-    if ((threadIdx.x & 31) == 0) { sm_warps[threadIdx.x >> 5] = acc; }
+    // Warp-size agnostic block XOR reduction (portable across 32-lane and 64-lane GPUs).
+    __shared__ uint4 sm_buf[256];
+    sm_buf[threadIdx.x] = acc;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        uint4 tot{0, 0, 0, 0};
-        for (int w = 0; w < 8; ++w) {
-            tot.x ^= sm_warps[w].x;
-            tot.y ^= sm_warps[w].y;
-            tot.z ^= sm_warps[w].z;
-            tot.w ^= sm_warps[w].w;
+    for (unsigned stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            const uint4 o = sm_buf[threadIdx.x + stride];
+            sm_buf[threadIdx.x].x ^= o.x;
+            sm_buf[threadIdx.x].y ^= o.y;
+            sm_buf[threadIdx.x].z ^= o.z;
+            sm_buf[threadIdx.x].w ^= o.w;
         }
-        sink[blockIdx.x] = tot;
+        __syncthreads();
     }
+    if (threadIdx.x == 0) { sink[blockIdx.x] = sm_buf[0]; }
 }
 
 struct TimingStats {
@@ -88,17 +85,22 @@ struct HardwareRoofline {
     double fp8_f32_tflops     = 0.0;
     double mxfp8_f32_tflops   = 0.0;
     double nvfp4_f32_tflops   = 0.0;
+    double int8_tflops        = 0.0;
 };
 
 inline HardwareRoofline detect_roofline(const DeviceContext& dev) {
-    const auto& prop = dev.properties();
-    if (prop.compute_capability_major == 12 && prop.compute_capability_minor == 1) {
-        return {"dgx_spark", 273.0, 257.42, 125.89, 250.80, 249.75, 249.52, 499.02};
-    }
-    if (prop.compute_capability_major == 12 && prop.compute_capability_minor == 0) {
-        return {"rtx5090", 1792.0, 1674.5, 209.5, 838.0, 838.0, 838.0, 1676.0};
-    }
-    return {};
+    const auto& hw = common::target_chip_profile(dev.device_id());
+    return HardwareRoofline{
+        .name               = hw.name,
+        .dram_spec_gbs      = hw.dram_spec_gbps > 0.0 ? hw.dram_spec_gbps : hw.hbm_bw_gbps,
+        .sustained_read_gbs = hw.hbm_bw_gbps,
+        .bf16_f32_tflops    = hw.bf16_tflops,
+        .fp8_f16_tflops     = hw.fp8_tflops,
+        .fp8_f32_tflops     = hw.fp8_tflops,
+        .mxfp8_f32_tflops   = hw.mxfp8_tflops,
+        .nvfp4_f32_tflops   = hw.fp4_tflops,
+        .int8_tflops        = hw.int8_tflops,
+    };
 }
 
 inline void wake_gpu_clocks(const DeviceContext& dev, std::uint64_t* flush_ptr,
@@ -145,7 +147,7 @@ inline TimingStats measure_op(const DeviceContext& dev, bool use_graph, bool col
     auto flush_l2 = [&]() {
         if (!cold_cache || !flush_buf || flush_bytes < 64) { return; }
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaCtxResetPersistingL2Cache());
+        if (const auto _l2_err = cudaCtxResetPersistingL2Cache(); _l2_err != cudaSuccess && _l2_err != cudaErrorNotSupported) { CUDA_CHECK(_l2_err); } else if (_l2_err == cudaErrorNotSupported) { (void)cudaGetLastError(); }
         constexpr std::size_t kSinkVecs = 1024;
         if (flush_bytes <= kSinkVecs * sizeof(uint4)) { return; }
         const auto* vec_base   = reinterpret_cast<const uint4*>(flush_buf) + kSinkVecs;
@@ -220,7 +222,7 @@ inline TimingStats measure_op_body(const DeviceContext& dev, bool use_graph, boo
     auto flush_l2 = [&]() {
         if (!cold_cache || !flush_buf || flush_bytes <= 1024ULL * sizeof(uint4)) { return; }
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaCtxResetPersistingL2Cache());
+        if (const auto _l2_err = cudaCtxResetPersistingL2Cache(); _l2_err != cudaSuccess && _l2_err != cudaErrorNotSupported) { CUDA_CHECK(_l2_err); } else if (_l2_err == cudaErrorNotSupported) { (void)cudaGetLastError(); }
         constexpr std::size_t kSinkVecs = 1024;
         const auto* vec_base            = reinterpret_cast<const uint4*>(flush_buf) + kSinkVecs;
         auto* sink                      = reinterpret_cast<uint4*>(flush_buf);

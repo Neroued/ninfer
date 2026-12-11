@@ -117,6 +117,34 @@ void validate_device_weight_2d(const Weight& w, const char* op_name) {
             throw std::invalid_argument(std::string(op_name) + ": MXFP8 weight requires RowGroupScale layout and scales");
         }
         break;
+    case QType::FP4_E2M1_G256_FP32:
+        if ((w.layout != QuantLayout::RowGroupScale && w.layout != QuantLayout::Ix30KMajorPack32) ||
+            !w.scales || (w.k % 256) != 0) {
+            throw std::invalid_argument(
+                std::string(op_name) +
+                ": FP4_E2M1_G256_FP32 weight requires RowGroupScale or Ix30KMajorPack32 layout, scales, and K%256==0");
+        }
+        break;
+    case QType::INT8_ROW_FP32:
+        if (w.layout != QuantLayout::RowScale || !w.scales) {
+            throw std::invalid_argument(std::string(op_name) + ": INT8_ROW_FP32 weight requires RowScale layout and scales");
+        }
+        break;
+    case QType::INT4_ROW_FP32:
+        if (w.layout != QuantLayout::RowScale || !w.scales || (w.k % 2) != 0) {
+            throw std::invalid_argument(std::string(op_name) + ": INT4_ROW_FP32 weight requires RowScale layout, scales, and K%2==0");
+        }
+        break;
+    case QType::INT4_G128_FP32:
+        if (w.layout != QuantLayout::RowGroupScale || !w.scales || (w.k % 128) != 0) {
+            throw std::invalid_argument(std::string(op_name) + ": INT4_G128_FP32 weight requires RowGroupScale layout, scales, and K%128==0");
+        }
+        break;
+    case QType::INT4_G256_FP32:
+        if (w.layout != QuantLayout::RowGroupScale || !w.scales || (w.k % 256) != 0) {
+            throw std::invalid_argument(std::string(op_name) + ": INT4_G256_FP32 weight requires RowGroupScale layout, scales, and K%256==0");
+        }
+        break;
     case QType::NVFP4:
     case QType::NVFP4_MUL:
         if (w.layout != QuantLayout::BlockScaleK16M128x4 || !w.scales) {
@@ -454,6 +482,11 @@ double qtype_weight_bytes_per_elem(QType qtype) noexcept {
     case QType::FP8_E4M3FN_BLOCK128X128_FP32:
     case QType::FP8_E4M3FN_BLOCK128X128_BF16: return 1.0 + 4.0 / 16384.0;
     case QType::MXFP8: return 1.0 + 1.0 / 32.0;
+    case QType::FP4_E2M1_G256_FP32: return 0.5 + 4.0 / 256.0;
+    case QType::INT8_ROW_FP32: return 1.0;
+    case QType::INT4_ROW_FP32: return 0.5;
+    case QType::INT4_G128_FP32: return 0.5 + 4.0 / 128.0;
+    case QType::INT4_G256_FP32: return 0.5 + 4.0 / 256.0;
     case QType::NVFP4:
     case QType::NVFP4_MUL: return 0.5 + 1.0 / 16.0;
     default: return 2.0;

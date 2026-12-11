@@ -126,13 +126,23 @@ EncodedTensor slice_tensor(const Reader& reader, std::span<const std::uint64_t> 
             continue;
         }
         if (layout == QuantLayout::RowScale) {
-            copy(s.row * sk + s.column, s.destination_row * dk + s.destination_column, s.columns,
-                 s.rows, sk, dk);
+            const bool is_4bit = (g.format == QType::INT4_ROW_FP32);
+            if (is_4bit && ((s.column % 2) != 0 || (s.columns % 2) != 0 ||
+                            (s.destination_column % 2) != 0)) {
+                throw ArtifactError("4-bit row-scaled selection requires even column boundaries");
+            }
+            const auto src_col = is_4bit ? (s.column / 2) : s.column;
+            const auto dst_col = is_4bit ? (s.destination_column / 2) : s.destination_column;
+            const auto cols_b  = is_4bit ? (s.columns / 2) : s.columns;
+            copy(s.row * g.code_bytes_per_row + src_col,
+                 s.destination_row * d.code_bytes_per_row + dst_col, cols_b, s.rows,
+                 g.code_bytes_per_row, d.code_bytes_per_row);
             if (s.destination_column != 0 || s.columns != dk) {
                 throw ArtifactError("row-scaled assembly requires complete destination rows");
             }
-            copy(g.scale_offset + s.row * 2, d.scale_offset + s.destination_row * 2, s.rows * 2, 1,
-                 0, 0);
+            const auto sw = g.scale_word_bytes;
+            copy(g.scale_offset + s.row * sw, d.scale_offset + s.destination_row * sw, s.rows * sw,
+                 1, 0, 0);
             continue;
         }
         const auto group = d.group_size;

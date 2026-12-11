@@ -35,8 +35,8 @@ target_link_libraries(ninfer_qwen3_5
 ninfer_apply_warnings(ninfer_qwen3_5)
 
 ninfer_assert_no_compile_dependency(ninfer_qwen3_5
-  CUDA::cudart
-  ninfer_cuda_internal
+  ninfer_gpu_runtime
+  ninfer_gpu_internal
 )
 
 ninfer_assert_no_link_dependency(ninfer_qwen3_5

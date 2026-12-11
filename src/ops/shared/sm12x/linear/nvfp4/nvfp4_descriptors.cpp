@@ -6,8 +6,8 @@ namespace ninfer::ops::sm12x::nvfp4 {
 namespace {
 
 using common::ActivationPath;
-using common::KernelArchetype;
-using common::KernelDescriptor;
+using sm12x::KernelArchetype;
+using sm12x::KernelDescriptor;
 
 constexpr KernelDescriptor mk(std::uint32_t id, const char* name, KernelArchetype arch,
                               ActivationPath path, std::int32_t bm, std::int32_t bn,
@@ -99,7 +99,7 @@ constexpr std::array kDefaultNvfp4Descriptors = std::to_array<KernelDescriptor>(
 
 } // namespace
 
-std::span<const common::KernelDescriptor> default_nvfp4_descriptors() noexcept {
+std::span<const sm12x::KernelDescriptor> default_nvfp4_descriptors() noexcept {
     return kDefaultNvfp4Descriptors;
 }
 

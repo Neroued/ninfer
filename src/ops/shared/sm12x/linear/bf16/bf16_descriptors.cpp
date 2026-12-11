@@ -8,7 +8,7 @@ namespace {
 
 constexpr std::int32_t kMaxT = std::numeric_limits<std::int32_t>::max();
 
-inline constexpr auto kDefaultBf16Descriptors = std::to_array<common::KernelDescriptor>({
+inline constexpr auto kDefaultBf16Descriptors = std::to_array<sm12x::KernelDescriptor>({
     // GEMV (T=1 template specialization)
     make_kernel_descriptor(kBf16Gemv_R16_RPW4_KW1, "bf16_gemv_r16_rpw4_kw1", kSpecGemv_R16_RPW4_KW1, 0, 1, 8, 1, 1, 0.96, 0.25, 0.4),
     make_kernel_descriptor(kBf16Gemv_R16_RPW8_KW1, "bf16_gemv_r16_rpw8_kw1", kSpecGemv_R16_RPW8_KW1, 0, 1, 8, 1, 1, 0.96, 0.25, 0.4),
@@ -64,7 +64,7 @@ inline constexpr auto kDefaultBf16Descriptors = std::to_array<common::KernelDesc
 });
 } // namespace
 
-std::span<const common::KernelDescriptor> default_bf16_descriptors() noexcept {
+std::span<const sm12x::KernelDescriptor> default_bf16_descriptors() noexcept {
     return kDefaultBf16Descriptors;
 }
 

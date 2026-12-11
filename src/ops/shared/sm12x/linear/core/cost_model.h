@@ -3,6 +3,7 @@
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/types.h"
 #include "common/linear/operands.h"
+#include "common/linear/routing_types.h"
 #include "common/numeric/math.h"
 #include "common/target_hardware.h"
 
@@ -13,7 +14,19 @@
 #include <limits>
 #include <span>
 
-namespace ninfer::ops::common {
+namespace ninfer::ops::sm12x {
+
+using common::ActivationPath;
+using common::ChipHardwareProfile;
+using common::RasterOrder;
+using common::RasterPlan;
+using common::RouteDecision;
+using common::SplitKCapability;
+using common::SplitKMode;
+using common::SplitKPlan;
+using common::div_up;
+using common::policy_allows_path;
+using common::qtype_weight_bytes_per_elem;
 
 enum class KernelArchetype : std::uint8_t {
     Gemv             = 0,
@@ -24,31 +37,17 @@ enum class KernelArchetype : std::uint8_t {
     PersistentTmaMma = 5,
 };
 
-enum class SplitKCapability : std::uint8_t {
-    None     = 0,
-    Uniform  = 1,
-    TailWave = 2,
-    Both     = 3,
-};
-
-enum class SplitKMode : std::uint8_t {
-    None     = 0,
-    Uniform  = 1,
-    TailWave = 2,
-};
-
-enum class ActivationPath : std::uint8_t {
-    A16 = 0,
-    A8  = 1,
-    A4  = 2,
-};
-
-enum class RasterOrder : std::uint8_t {
-    RowFast       = 0,
-    TokenFast     = 1,
-    GroupedRows   = 2,
-    GroupedTokens = 3,
-};
+[[nodiscard]] inline const char* kernel_archetype_name(KernelArchetype a) noexcept {
+    switch (a) {
+    case KernelArchetype::Gemv: return "gemv";
+    case KernelArchetype::Simt: return "simt";
+    case KernelArchetype::SlicedKMma: return "sliced_k";
+    case KernelArchetype::CpAsyncMma: return "cpasync_mma";
+    case KernelArchetype::TmaMma: return "tma_mma";
+    case KernelArchetype::PersistentTmaMma: return "persistent_tma";
+    }
+    return "unknown";
+}
 
 struct TargetHardwareProfile {
     int sm_count                  = 1;
@@ -85,19 +84,6 @@ make_linear_hardware_profile(const ChipHardwareProfile& chip, double quant_bw_ef
         .reduce_bw_efficiency = reduce_bw_efficiency,
     };
 }
-
-struct SplitKPlan {
-    SplitKMode mode         = SplitKMode::None;
-    std::int32_t splits     = 1; // Uniform split count
-    std::int32_t full_tiles = 0; // TailWave: non-split leading tiles
-    std::int32_t tail_tiles = 0; // TailWave: tail tiles that split K
-    std::int32_t split_ctas = 0; // TailWave: total CTAs launched for tail_tiles
-};
-
-struct RasterPlan {
-    RasterOrder order       = RasterOrder::TokenFast;
-    std::int32_t group_size = 1;
-};
 
 struct KernelDescriptor {
     std::uint32_t id               = 0;
@@ -144,26 +130,6 @@ struct CostEvalResult {
     SplitKPlan split_k{};
     RasterPlan raster{};
 };
-
-struct RouteDecision {
-    bool found               = false;
-    std::size_t kernel_index = 0;
-    std::uint32_t kernel_id  = 0;
-    double est_us            = std::numeric_limits<double>::infinity();
-    SplitKPlan split_k{};
-    RasterPlan raster{};
-};
-
-[[nodiscard]] inline bool policy_allows_path(ActivationPolicy policy,
-                                             ActivationPath path) noexcept {
-    switch (path) {
-    case ActivationPath::A16: return true;
-    case ActivationPath::A8:
-        return policy == ActivationPolicy::AllowA8 || policy == ActivationPolicy::AllowA4;
-    case ActivationPath::A4: return policy == ActivationPolicy::AllowA4;
-    }
-    return false;
-}
 
 [[nodiscard]] inline double peak_tflops_for_path(const TargetHardwareProfile& hw,
                                                  QType qtype,
@@ -537,4 +503,4 @@ select_best_generic_kernel(const TargetHardwareProfile& hw,
     return best;
 }
 
-} // namespace ninfer::ops::common
+} // namespace ninfer::ops::sm12x

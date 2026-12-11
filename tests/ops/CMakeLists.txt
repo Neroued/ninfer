@@ -1,8 +1,8 @@
 function(ninfer_add_ops_test target source)
   cmake_parse_arguments(ARG "" "" "LIBS" ${ARGN})
   add_executable(${target} ../unit_cpu/main.cpp ${source})
-  target_link_libraries(${target} PRIVATE ${ARG_LIBS} ninfer_ops_test_support ninfer_cuda_internal ninfer::doctest)
-  ninfer_cuda_library(${target})
+  target_link_libraries(${target} PRIVATE ${ARG_LIBS} ninfer_ops_test_support ninfer_gpu_internal ninfer::doctest)
+  ninfer_gpu_library(${target})
   ninfer_apply_warnings(${target})
   add_test(NAME ${target} COMMAND ${target})
   set_tests_properties(${target} PROPERTIES TIMEOUT 300)
@@ -12,21 +12,21 @@ if(TARGET ninfer_ops_linear)
   ninfer_add_ops_test(test_ops_linear linear/test_linear.cu
     LIBS ninfer_ops_linear ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_linear_pool linear/test_linear_pool.cu
-    LIBS ninfer_ops_linear)
+    LIBS ninfer_ops_linear ninfer_ops_weight_preparer)
 endif()
 
 if(TARGET ninfer_ops_base)
   ninfer_add_ops_test(test_ops_base base/test_base_wave1a.cu
-    LIBS ninfer_ops_base)
+    LIBS ninfer_ops_base ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_base_rope_kv base/test_base_wave1b.cu
-    LIBS ninfer_ops_base)
+    LIBS ninfer_ops_base ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_base_decode base/test_base_wave1c.cu
     LIBS ninfer_ops_base)
 endif()
 
 if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear)
   ninfer_add_ops_test(test_ops_base_packet base/test_base_packet_interop.cu
-    LIBS ninfer_ops_base ninfer_ops_linear)
+    LIBS ninfer_ops_base ninfer_ops_linear ninfer_ops_weight_preparer)
 endif()
 
 if(TARGET ninfer_ops_attention)

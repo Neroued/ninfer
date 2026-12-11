@@ -11,7 +11,8 @@
 #include "common/testing/linear/reference.h"
 #include "../common/test_support.h"
 #include "ninfer/ops/weight_preparer.h"
-#include "shared/cuda/testing/linear_weight_factory.h"
+#include "common/target_hardware.h"
+#include "common/testing/linear/weight_factory.h"
 
 #include <doctest.h>
 
@@ -350,6 +351,7 @@ TEST_CASE("Negative validation throws on bad arguments and unsupported QTypes") 
 
 
 TEST_CASE("NVFP4 and NVFP4_MUL cover A16Only, AllowA4, all 4 epilogues, Split, SwiGLU, Candidates, ActivationPacket 1->N, and CUDA Graph") {
+    if (!common::target_capabilities().supports_linear_qtype(QType::NVFP4)) { return; }
     auto& dev = gpu();
     auto exec = dev.compute_view();
 
@@ -506,6 +508,7 @@ TEST_CASE("NVFP4 and NVFP4_MUL cover A16Only, AllowA4, all 4 epilogues, Split, S
 }
 
 TEST_CASE("Q8_G32_FP16 linear engine: epilogues, odd shapes, split, swiglu, graph") {
+    if (!common::target_capabilities().supports_linear_qtype(QType::Q8_G32_FP16)) { return; }
     DeviceContext dev(0);
     auto exec = dev.execution_view();
 
@@ -756,6 +759,7 @@ TEST_CASE("FP8_E4M3FN_ROW_BF16 linear engine: A16 & A8, ActivationPacket 1->N, S
 }
 
 TEST_CASE("MXFP8 linear engine: A16 & A8, ActivationPacket 1->N, Split, SwiGLU, Graph") {
+    if (!common::target_capabilities().supports_linear_qtype(QType::MXFP8)) { return; }
     DeviceContext dev(0);
     auto exec = dev.execution_view();
     const int n = 256, k = 1024;
@@ -957,6 +961,7 @@ TEST_CASE("FP8_E4M3FN_BLOCK128X128_FP32 linear engine: epilogues, Split, SwiGLU,
 }
 
 TEST_CASE("Q4_G64_FP16, Q5_G64_FP16, Q6_G64_FP16 independent engines: epilogues, Split, SwiGLU, Graph") {
+    if (!common::target_capabilities().supports_linear_qtype(QType::Q4_G64_FP16)) { return; }
     DeviceContext dev(0);
     auto exec = dev.execution_view();
     const int n = 256, k = 1024;
@@ -1080,7 +1085,7 @@ TEST_CASE("linear_candidates 2-stage parallel TopK (N=8192 > 4096, K=16 and K=64
         Tensor logits_t(d_logits.span(), DType::BF16, {n, t});
         linear(x_t, wb.weight, logits_t, ActivationPolicy::A16Only, lws, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-        std::vector<__nv_bfloat16> h_logits(static_cast<std::size_t>(n) * t);
+        std::vector<std::uint16_t> h_logits(static_cast<std::size_t>(n) * t);
         CUDA_CHECK(cudaMemcpy(h_logits.data(), d_logits.data(), h_logits.size() * 2,
                               cudaMemcpyDeviceToHost));
 
@@ -1101,7 +1106,7 @@ TEST_CASE("linear_candidates 2-stage parallel TopK (N=8192 > 4096, K=16 and K=64
                 std::vector<std::uint64_t> ref;
                 ref.reserve(static_cast<std::size_t>(n));
                 for (int r = 0; r < n; ++r) {
-                    const float v = __bfloat162float(h_logits[static_cast<std::size_t>(ti) * n + r]);
+                    const float v = bf16_bits_to_float(h_logits[static_cast<std::size_t>(ti) * n + r]);
                     ref.push_back(pack_candidate_order_key(v, r));
                 }
                 std::partial_sort(ref.begin(), ref.begin() + topk, ref.end(), std::greater<>{});
@@ -1132,7 +1137,11 @@ TEST_CASE("Linear handles odd dimensions and executes within its queried workspa
         {QType::FP8_E4M3FN_BLOCK128X128_FP32, 192, 128, 2048, 2048, a16, 2.0e-2},
         {QType::FP8_E4M3FN_BLOCK128X128_FP32, 128, 8192, 249, 256, a8, 6.0e-2},
     };
+    const auto& caps = common::target_capabilities();
+    int tested = 0;
     for (const auto& sc : cases) {
+        if (!caps.supports_linear_qtype(sc.qtype)) { continue; }
+        ++tested;
         CAPTURE(sc.n);
         CAPTURE(sc.k);
         CAPTURE(sc.tokens);
@@ -1174,31 +1183,37 @@ TEST_CASE("Linear handles odd dimensions and executes within its queried workspa
         reference_linear_f64(wb.host_view, h_x.data(), sc.tokens, nullptr, nullptr, {}, ref);
         CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < sc.tolerance);
     }
+    CHECK(tested >= 2);
 }
 
 TEST_CASE("Linear planning rejects unsupported block scale types and MXFP8 geometry") {
+    const auto& caps      = common::target_capabilities();
     constexpr auto policy = ActivationPolicy::A16Only;
-    CHECK_THROWS_WITH_AS(
-        (void)linear_workspace_capacity_bytes(QType::FP8_E4M3FN_BLOCK128X128_BF16,
-                                             QuantLayout::BlockScaleM128K128, 128, 128, policy, 1, 8),
-        doctest::Contains("unsupported QType"), std::invalid_argument);
-
-    auto& dev = gpu();
-    const auto exec = dev.compute_view();
-    auto wb = make_test_weight(dev, QType::MXFP8, 128, 32, 0x1223ULL);
-    DeviceBuffer d_x(dev.device_id(), 32 * sizeof(std::uint16_t));
-    DeviceBuffer d_out(dev.device_id(), 128 * sizeof(std::uint16_t));
-    Tensor x(d_x.span(), DType::BF16, {32, 1});
-    Tensor out(d_out.span(), DType::BF16, {128, 1});
-    WorkspaceArena ws;
-    const auto no_kernel = doctest::Contains("no eligible kernel");
-    CHECK_THROWS_WITH_AS(
-        (void)linear_workspace_capacity_bytes(wb.weight.qtype, wb.weight.layout, 128, 32, policy, 1, 1),
-        no_kernel, std::invalid_argument);
-    CHECK_THROWS_WITH_AS(linear(x, wb.weight, out, policy, ws, exec), no_kernel, std::invalid_argument);
+    if (!caps.supports_linear(QType::FP8_E4M3FN_BLOCK128X128_BF16, QuantLayout::BlockScaleM128K128)) {
+        CHECK_THROWS_WITH_AS(
+            (void)linear_workspace_capacity_bytes(QType::FP8_E4M3FN_BLOCK128X128_BF16,
+                                                 QuantLayout::BlockScaleM128K128, 128, 128, policy, 1, 8),
+            doctest::Contains("unsupported QType"), std::invalid_argument);
+    }
+    if (caps.supports_linear(QType::MXFP8, QuantLayout::RowGroupScale)) {
+        auto& dev = gpu();
+        const auto exec = dev.compute_view();
+        auto wb = make_test_weight(dev, QType::MXFP8, 128, 32, 0x1223ULL);
+        DeviceBuffer d_x(dev.device_id(), 32 * sizeof(std::uint16_t));
+        DeviceBuffer d_out(dev.device_id(), 128 * sizeof(std::uint16_t));
+        Tensor x(d_x.span(), DType::BF16, {32, 1});
+        Tensor out(d_out.span(), DType::BF16, {128, 1});
+        WorkspaceArena ws;
+        const auto no_kernel = doctest::Contains("no eligible kernel");
+        CHECK_THROWS_WITH_AS(
+            (void)linear_workspace_capacity_bytes(wb.weight.qtype, wb.weight.layout, 128, 32, policy, 1, 1),
+            no_kernel, std::invalid_argument);
+        CHECK_THROWS_WITH_AS(linear(x, wb.weight, out, policy, ws, exec), no_kernel, std::invalid_argument);
+    }
 }
 
 TEST_CASE("NVFP4 requantizes packets when the activation scales differ") {
+    if (!common::target_capabilities().supports_linear_qtype(QType::NVFP4)) { return; }
     auto& dev = gpu();
     const auto exec = dev.compute_view();
     constexpr int n = 1024, k = 1024, t = 128;
@@ -1318,23 +1333,31 @@ TEST_CASE("ActivationPacket requires_bf16=false executes cleanly with empty bf16
     constexpr std::int32_t n = 1024;
     constexpr std::int32_t t = 256;
 
-    auto wb  = make_test_weight(dev, QType::MXFP8, n, k, 0x7711ULL, 0.08F);
+    const auto& caps          = common::target_capabilities();
+    const bool use_mxfp8      = caps.supports_linear(QType::MXFP8, QuantLayout::RowGroupScale);
+    const QType pkt_qt        = use_mxfp8 ? QType::MXFP8 : QType::FP8_E4M3FN_ROW_BF16;
+    const QuantLayout pkt_lay = use_mxfp8 ? QuantLayout::RowGroupScale : QuantLayout::RowScale;
+    REQUIRE(caps.supports_linear(pkt_qt, pkt_lay));
+
+    auto wb  = make_test_weight(dev, pkt_qt, n, k, 0x7711ULL, 0.08F);
     auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x7722ULL, 0.4F);
     DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
     CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
     Tensor x_t(d_x.span(), DType::BF16, {k, t});
 
     const ActivationConsumerDesc cons[] = {{
-        .weight_qtype  = QType::MXFP8,
-        .weight_layout = QuantLayout::RowGroupScale,
+        .weight_qtype  = pkt_qt,
+        .weight_layout = pkt_lay,
         .policy        = ActivationPolicy::AllowA8,
         .k             = k,
         .n             = n,
     }};
-    // Decode T=1 routes to A16 GEMV -> must keep BF16 available
-    const auto plan_decode = plan_activation_packet(
-        cons, 1, 1, ActivationPacketPlanOptions{.allow_alias_bf16 = false, .require_bf16 = false});
-    CHECK(plan_decode.requires_bf16);
+    if (use_mxfp8) {
+        // Decode T=1 routes to A16 GEMV -> must keep BF16 available
+        const auto plan_decode = plan_activation_packet(
+            cons, 1, 1, ActivationPacketPlanOptions{.allow_alias_bf16 = false, .require_bf16 = false});
+        CHECK(plan_decode.requires_bf16);
+    }
 
     // Compute-bound T=256 routes strictly to A8 -> can omit BF16 writeback completely
     const auto plan_no_bf16 = plan_activation_packet(
@@ -1349,7 +1372,7 @@ TEST_CASE("ActivationPacket requires_bf16=false executes cleanly with empty bf16
     DeviceBuffer d_pkt(dev.device_id(), std::max<std::size_t>(plan_no_bf16.packet_bytes, 4096));
     const std::size_t ws_cap = std::max(
         plan_no_bf16.prepare_scratch_bytes,
-        linear_workspace_capacity_bytes(QType::MXFP8, QuantLayout::RowGroupScale, n, k,
+        linear_workspace_capacity_bytes(pkt_qt, pkt_lay, n, k,
                                         ActivationPolicy::AllowA8, t, t));
     DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
     WorkspaceArena ws(d_ws.span());
@@ -1412,13 +1435,24 @@ TEST_CASE("Fused linear_swiglu covers all 10 QTypes, odd fallback, Split-K, and 
         {QType::FP8_E4M3FN_BLOCK128X128_FP32, ActivationPolicy::AllowA8, 256, 512, 0.055, false},
         {QType::NVFP4, ActivationPolicy::AllowA4, 512, 512, 0.18, false},
         {QType::NVFP4_MUL, ActivationPolicy::AllowA4, 512, 512, 0.18, false},
+        {QType::FP8_E4M3FN_BLOCK128X128_BF16, ActivationPolicy::AllowA8, 256, 512, 0.065, false},
+        {QType::FP4_E2M1_G256_FP32, ActivationPolicy::AllowA8, 256, 512, 0.085, false},
+        {QType::INT8_ROW_FP32, ActivationPolicy::AllowA8, 256, 512, 0.065, false},
+        {QType::INT4_ROW_FP32, ActivationPolicy::AllowA8, 256, 512, 0.080, false},
+        {QType::INT4_G128_FP32, ActivationPolicy::AllowA8, 256, 512, 0.080, false},
+        {QType::INT4_G256_FP32, ActivationPolicy::AllowA8, 256, 512, 0.080, false},
     };
+    const auto& caps = common::target_capabilities();
+    int tested_swiglu = 0;
     const std::int32_t sample_rows[] = {0, 1, 15, 63, 127, 255};
 
     for (const auto& sp : specs) {
+        if (!caps.supports_linear_qtype(sp.qtype)) { continue; }
+        ++tested_swiglu;
         const std::int32_t n = sp.half_n * 2;
         auto wb = make_test_weight(dev, sp.qtype, n, sp.k,
                                    0x5100ULL ^ static_cast<std::uint64_t>(sp.qtype), 0.12F);
+        prepare_test_weight(wb, exec);
         auto h_b = make_host_bf16(static_cast<std::size_t>(n), 0x5200ULL, 0.25F);
         DeviceBuffer d_b(dev.device_id(), h_b.size() * 2);
         CUDA_CHECK(cudaMemcpy(d_b.data(), h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice));
@@ -1465,6 +1499,7 @@ TEST_CASE("Fused linear_swiglu covers all 10 QTypes, odd fallback, Split-K, and 
         if (sp.check_odd) {
             constexpr std::int32_t oh = 13, on = 26, ok = 256, ot = 17;
             auto wbo = make_test_weight(dev, sp.qtype, on, ok, 0x5400ULL, 0.12F);
+            prepare_test_weight(wbo, exec);
             auto hxo = make_host_bf16(static_cast<std::size_t>(ok) * ot, 0x5401ULL, 0.35F);
             DeviceBuffer dxo(dev.device_id(), hxo.size() * 2);
             CUDA_CHECK(cudaMemcpy(dxo.data(), hxo.data(), hxo.size() * 2, cudaMemcpyHostToDevice));
@@ -1514,9 +1549,12 @@ TEST_CASE("Fused linear_swiglu covers all 10 QTypes, odd fallback, Split-K, and 
         reference_linear_swiglu_f64(wb.host_view, h_x.data(), t, nullptr, 0.0F, {}, ref);
         CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 0.02);
 
-        CHECK(linear_swiglu_workspace_capacity_bytes(QType::NVFP4, QuantLayout::BlockScaleK16M128x4,
-                                                     34816, 5120, ActivationPolicy::AllowA4, 1,
-                                                     1024) < (34816ULL * 1024ULL * 2ULL) / 4ULL);
+        CHECK(tested_swiglu >= 2);
+        if (caps.supports_linear(QType::NVFP4, QuantLayout::BlockScaleK16M128x4)) {
+            CHECK(linear_swiglu_workspace_capacity_bytes(QType::NVFP4, QuantLayout::BlockScaleK16M128x4,
+                                                         34816, 5120, ActivationPolicy::AllowA4, 1,
+                                                         1024) < (34816ULL * 1024ULL * 2ULL) / 4ULL);
+        }
         CHECK(linear_swiglu_workspace_capacity_bytes(QType::BF16, QuantLayout::Contiguous, 20480,
                                                      4096, ActivationPolicy::A16Only, 1, 2048) <
               (20480ULL * 2048ULL * 2ULL) / 4ULL);
@@ -1532,6 +1570,8 @@ TEST_CASE("linear_swiglu_to_packet covers NVFP4 cross-layout, MXFP8, BF16, 2-hop
         constexpr std::int32_t k = 512, out_n = 512;
         auto wb_gu = make_test_weight(dev, qtype, half_n * 2, k, 0x6100ULL ^ t, 0.12F);
         auto wb_dn = make_test_weight(dev, qtype, out_n, half_n, 0x6200ULL ^ t, 0.12F);
+        prepare_test_weight(wb_gu, exec);
+        prepare_test_weight(wb_dn, exec);
         auto h_x   = make_host_bf16(static_cast<std::size_t>(k) * t, 0x6300ULL ^ t, 0.35F);
         auto h_b   = make_host_bf16(static_cast<std::size_t>(half_n * 2), 0x6400ULL ^ t, 0.20F);
         DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
@@ -1634,9 +1674,83 @@ TEST_CASE("linear_swiglu_to_packet covers NVFP4 cross-layout, MXFP8, BF16, 2-hop
         CHECK(compare_bf16_vs_f64(got_sub, ref_out).rel_l2 < tol);
     };
 
-    check_chain(QType::NVFP4, ActivationPolicy::AllowA4, 512, 1, false, false, 0.20, false);
-    check_chain(QType::NVFP4, ActivationPolicy::AllowA4, 512, 137, true, false, 0.20, true);
-    check_chain(QType::NVFP4, ActivationPolicy::AllowA4, 512, 300, true, true, 0.20, true);
-    check_chain(QType::MXFP8, ActivationPolicy::AllowA8, 512, 137, true, true, 0.08, false);
+    const auto& caps = common::target_capabilities();
+    if (caps.supports_linear_qtype(QType::NVFP4)) {
+        check_chain(QType::NVFP4, ActivationPolicy::AllowA4, 512, 1, false, false, 0.20, false);
+        check_chain(QType::NVFP4, ActivationPolicy::AllowA4, 512, 137, true, false, 0.20, true);
+        check_chain(QType::NVFP4, ActivationPolicy::AllowA4, 512, 300, true, true, 0.20, true);
+    }
+    if (caps.supports_linear_qtype(QType::MXFP8)) {
+        check_chain(QType::MXFP8, ActivationPolicy::AllowA8, 512, 137, true, true, 0.08, false);
+    }
+    if (caps.supports_linear_qtype(QType::FP8_E4M3FN_ROW_BF16)) {
+        check_chain(QType::FP8_E4M3FN_ROW_BF16, ActivationPolicy::AllowA8, 512, 137, true, true, 0.08, true);
+    }
+    if (caps.supports_linear_qtype(QType::INT8_ROW_FP32)) {
+        check_chain(QType::INT8_ROW_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.08, false);
+    }
     check_chain(QType::BF16, ActivationPolicy::A16Only, 256, 33, false, true, 0.025, false);
+}
+
+TEST_CASE("Standard INT8/INT4 and FP4_E2M1_G256 linear engines: accuracy and prepared weight layout") {
+    const auto& caps = common::target_capabilities();
+    struct QuantSpec {
+        QType qtype;
+        ActivationPolicy policy;
+        double max_rel_l2;
+    };
+    const QuantSpec specs[] = {
+        {QType::FP8_E4M3FN_BLOCK128X128_BF16, ActivationPolicy::AllowA8, 0.065},
+        {QType::FP4_E2M1_G256_FP32, ActivationPolicy::AllowA8, 0.090},
+        {QType::INT8_ROW_FP32, ActivationPolicy::AllowA8, 0.065},
+        {QType::INT4_ROW_FP32, ActivationPolicy::AllowA8, 0.085},
+        {QType::INT4_G128_FP32, ActivationPolicy::AllowA8, 0.085},
+        {QType::INT4_G256_FP32, ActivationPolicy::AllowA8, 0.085},
+    };
+    auto& dev = gpu();
+    auto exec = dev.compute_view();
+    constexpr std::int32_t n = 512;
+    constexpr std::int32_t k = 512;
+    const std::int32_t sample_rows[] = {0, 1, 17, 127, 255, 511};
+
+    for (const auto& sp : specs) {
+        if (!caps.supports_linear_qtype(sp.qtype)) { continue; }
+        auto wb = make_test_weight(dev, sp.qtype, n, k,
+                                   0x8800ULL ^ static_cast<std::uint64_t>(sp.qtype), 0.12F);
+        prepare_test_weight(wb, exec);
+
+        for (const std::int32_t t : {1, 33, 137}) {
+            auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x8900ULL ^ t, 0.35F);
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2);
+            CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+            Tensor x_t(d_x.span(), DType::BF16, {k, t});
+
+            CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
+            Tensor out_t(d_out.span(), DType::BF16, {n, t});
+            const std::size_t ws_cap = std::max<std::size_t>(
+                linear_workspace_capacity_bytes(sp.qtype, wb.weight.layout, n, k, sp.policy, t, t),
+                4096);
+            CanaryDeviceBuffer d_ws(dev.device_id(), ws_cap);
+            WorkspaceArena ws(d_ws.span());
+
+            linear(x_t, wb.weight, out_t, sp.policy, ws, exec);
+            dev.synchronize();
+            CHECK(d_out.verify_guards());
+            CHECK(d_ws.verify_guards());
+
+            std::vector<std::uint16_t> got_full(static_cast<std::size_t>(n) * t);
+            CUDA_CHECK(cudaMemcpy(got_full.data(), out_t.data, got_full.size() * 2,
+                                  cudaMemcpyDeviceToHost));
+            std::vector<std::uint16_t> got_sub(std::size(sample_rows) * static_cast<std::size_t>(t));
+            for (std::int32_t ti = 0; ti < t; ++ti) {
+                for (std::size_t ri = 0; ri < std::size(sample_rows); ++ri) {
+                    got_sub[static_cast<std::size_t>(ti) * std::size(sample_rows) + ri] =
+                        got_full[static_cast<std::size_t>(ti) * n + sample_rows[ri]];
+                }
+            }
+            std::vector<double> ref;
+            reference_linear_f64(wb.host_view, h_x.data(), t, nullptr, nullptr, sample_rows, ref);
+            CHECK(compare_bf16_vs_f64(got_sub, ref).rel_l2 < sp.max_rel_l2);
+        }
+    }
 }

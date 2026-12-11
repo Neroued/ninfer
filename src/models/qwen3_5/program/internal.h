@@ -256,7 +256,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] bool is_token_authority() const noexcept;
     [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) const noexcept;
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
-    void pp_ctrl_broadcast_forward(Tensor& t, const ExecutionView& compute_exec);
 
     // Builds per-row SamplingConfig (excluding compact grammar mask pointer, bound via pack_compact_grammar_masks).
     [[nodiscard]] ops::SamplingConfig build_row_sampling(const model::SequenceStepWork& w,

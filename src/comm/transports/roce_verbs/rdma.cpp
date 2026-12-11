@@ -1033,6 +1033,7 @@ struct Link::Impl {
             ++direct_next_seq;
             direct_active = false;
             release(control->direct_done[slot], done_seq);
+            std::atomic_ref(control->direct_done_flag.value).store(1U, std::memory_order_release);
         }
     }
 
@@ -1216,7 +1217,8 @@ bool Link::pending() const noexcept { return !impl_->is_idle(); }
 void Link::signal_abort() noexcept {
     std::uint64_t expected = 0;
     std::atomic_ref(impl_->control->abort.value)
-        .compare_exchange_strong(expected, 1ULL, std::memory_order_release);
+        .compare_exchange_strong(expected, 1ULL, std::memory_order_seq_cst);
+    std::atomic_ref(impl_->control->direct_done_flag.value).store(1U, std::memory_order_release);
 }
 
 void Link::close() noexcept { impl_->close_all(); }

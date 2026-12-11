@@ -114,6 +114,8 @@ struct EngineCore::Impl {
         model::SamplingConfig sampling{};
         std::uint64_t lora_id               = 0;
         std::uint32_t kv_computed_tokens    = 0;
+        // Launch frontier (always >= kv_computed_tokens; advances ahead on PP > 1 multi-chunk prefill).
+        std::uint32_t kv_scheduled_tokens   = 0;
         std::uint32_t replay_tokens_pending = 0;
         std::uint32_t published_blocks      = 0;
         context::PrefixKey last_prefix_key{};
@@ -138,7 +140,7 @@ struct EngineCore::Impl {
         std::size_t next_capture_idx        = 0;
         std::uint32_t last_ckpt_blocks      = 0; // Block count (1-based) of most recent checkpoint
         context::NodeId rolling_tail_node   = context::kInvalidId;
-        std::optional<PendingOverlapFreeze> pending_overlap_freeze{};
+        SmallVector<PendingOverlapFreeze, 4> pending_state_freezes{};
         std::optional<PendingSpecCapture> pending_spec_capture{};
 
         // Async Host Promoting wait set (non-empty only while phase == RequestPhase::Promoting).
@@ -274,7 +276,7 @@ struct EngineCore::Impl {
     count_envelope_pending_decisions(const model::CollectiveEnvelope& env) const noexcept;
     [[nodiscard]] bool
     envelope_will_pause_for_decision(const model::CollectiveEnvelope& env) const noexcept;
-    bool try_submit_next_step(std::uint64_t now_ns);
+    bool try_submit_next_step(std::uint64_t now_ns, bool* out_pure_prefill = nullptr);
 
     // Admission, vision pins, preemption & promoting (engine_admission.cpp):
     void release_req_vision_slice(ReplicaState& rep, RequestRecord& req, std::size_t slice_idx,
@@ -303,7 +305,11 @@ struct EngineCore::Impl {
     [[nodiscard]] std::uint32_t effective_sparse_stride_blocks(const ReplicaState& rep) const noexcept;
     void build_capture_plan(const ReplicaState& rep, RequestRecord& req,
                             const context::PrefixMatch& match) const;
-    [[nodiscard]] std::uint32_t next_prefill_capture_token(const RequestRecord& req) const noexcept;
+    [[nodiscard]] std::uint32_t
+    next_prefill_capture_token(const RequestRecord& req, std::uint32_t from_tokens) const noexcept;
+    [[nodiscard]] std::optional<context::CheckpointTier>
+    planned_capture_tier_at_token(const RequestRecord& req,
+                                  std::uint32_t token_boundary) const noexcept;
     [[nodiscard]] std::optional<std::pair<context::CheckpointTier, bool>>
     should_capture_decode_block(const ReplicaState& rep, const RequestRecord& req,
                                 std::uint32_t block_index) const noexcept;

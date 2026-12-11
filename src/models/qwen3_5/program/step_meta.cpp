@@ -40,22 +40,6 @@ void Qwen35StepExecutor::pp_ctrl_broadcast_backward(Tensor& t, const ExecutionVi
     pp_ctrl_ev_b.wait(compute_exec);
 }
 
-void Qwen35StepExecutor::pp_ctrl_broadcast_forward(Tensor& t, const ExecutionView& compute_exec) {
-    const auto& rid = st.topo.rank(st.config.rank);
-    if (rid.pp.size <= 1U) { return; }
-    const ExecutionView& p_exec =
-        st.comm_bindings.pipeline_exec ? *st.comm_bindings.pipeline_exec : compute_exec;
-    pp_ctrl_ev_a.record(compute_exec);
-    pp_ctrl_ev_a.wait(p_exec);
-    if (rid.pp.rank > 0U && st.comm_bindings.pp_prev_group != nullptr) {
-        group_broadcast(st.comm_bindings.pp_prev_group, t, 0U, p_exec);
-    }
-    if (rid.pp.rank + 1U < rid.pp.size && st.comm_bindings.pp_next_group != nullptr) {
-        group_broadcast(st.comm_bindings.pp_next_group, t, 0U, p_exec);
-    }
-    pp_ctrl_ev_b.record(p_exec);
-    pp_ctrl_ev_b.wait(compute_exec);
-}
 
 Qwen35StepExecutor::Qwen35StepExecutor(Qwen35InstanceState& state)
     : st(state),

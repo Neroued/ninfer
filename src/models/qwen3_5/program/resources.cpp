@@ -650,8 +650,10 @@ void Qwen35InstanceState::init_comm_groups() {
             config.max_prefill_tokens,
             static_cast<std::size_t>(max_graph_batch) *
                 static_cast<std::size_t>(std::max<std::uint32_t>(8U, config.draft_tokens + 1U)));
-        const std::size_t slot_bytes = align_up(
-            static_cast<std::size_t>(model_cfg.text.hidden_size) * pp_max_toks * 2U, 4096U);
+        const std::size_t mrope_bytes = pp_max_toks * 3U * sizeof(std::int32_t);
+        const std::size_t slot_bytes  = align_up(
+            static_cast<std::size_t>(model_cfg.text.hidden_size) * pp_max_toks * 2U + mrope_bytes,
+            4096U);
         if (pp_prev_grp != nullptr) {
             pp_prev_link = std::make_unique<comm::PpStageLink>(
                 *pp_prev_grp, 0U, slot_bytes, max_flight_slots, &dev_ctx);

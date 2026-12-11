@@ -3,6 +3,7 @@
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 
+#include <cuda.h>
 #include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -393,6 +394,60 @@ __global__ void bulk_transfer_kernel(Operation op) {
 // C3: Direct Zero-Copy Symmetric Window Kernel (0 GPU Bounce Copies!)
 // ============================================================================
 template <bool Pdl>
+__global__ void direct_post_kernel(DirectOperation op) {
+    if constexpr (Pdl) { ninfer::pdl::wait_for_dependencies(); }
+    // Dekker-ordered reset against Link::signal_abort() so cuStreamWaitValue32 can never deadlock.
+    cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>(op.control->direct_done_flag.value)
+        .store(0U, cuda::memory_order_release);
+    __threadfence_system();
+    if (is_aborted(*op.control)) {
+        cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>(
+            op.control->direct_done_flag.value)
+            .store(1U, cuda::memory_order_release);
+        if constexpr (Pdl) { ninfer::pdl::trigger_dependents(); }
+        return;
+    }
+    const std::uint64_t seq = op.state->direct_seq + 1ULL;
+    op.state->direct_seq    = seq;
+    const unsigned slot     = static_cast<unsigned>(seq & (kDirectSlots - 1U));
+    auto& req               = op.control->direct_req[slot];
+    req.sequence            = seq;
+    req.send_offset         = op.send_offset;
+    req.recv_offset         = op.recv_offset;
+    req.send_bytes          = op.send_bytes;
+    req.recv_bytes          = op.recv_bytes;
+    req.src_win_id          = op.src_win_id;
+    req.dst_win_id          = op.dst_win_id;
+    req.flags               = op.flags;
+    req.pad                 = 0U;
+    release_sys(op.control->direct_ready[slot], seq);
+    if constexpr (Pdl) { ninfer::pdl::trigger_dependents(); }
+}
+
+bool device_supports_stream_mem_ops(int device_id, bool& out_can_flush) noexcept {
+    static int cached_dev    = -2;
+    static bool cached_ops   = false;
+    static bool cached_flush = false;
+    if (cached_dev == device_id) {
+        out_can_flush = cached_flush;
+        return cached_ops;
+    }
+    CUdevice cudev = 0;
+    int ops_val    = 0;
+    int flush_val  = 0;
+    if (cuDeviceGet(&cudev, device_id) == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&ops_val, CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1, cudev) ==
+            CUDA_SUCCESS) {
+        (void)cuDeviceGetAttribute(&flush_val, CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES, cudev);
+    }
+    cached_dev    = device_id;
+    cached_ops    = (ops_val != 0);
+    cached_flush  = (flush_val != 0);
+    out_can_flush = cached_flush;
+    return cached_ops;
+}
+
+template <bool Pdl>
 __global__ void direct_transfer_kernel(DirectOperation op) {
     if constexpr (Pdl) { ninfer::pdl::wait_for_dependencies(); }
 
@@ -724,7 +779,33 @@ void launch_bulk(const Operation& op, const ExecutionView& exec) {
 }
 
 void launch_direct(const DirectOperation& op, const ExecutionView& exec) {
-    const unsigned grid_x  = (op.local_dst != nullptr && op.local_copy_bytes > 0U) ? 16U : 1U;
+    const bool has_local_copy = (op.local_dst != nullptr && op.local_copy_bytes > 0U);
+    bool can_flush            = false;
+    if (!has_local_copy && device_supports_stream_mem_ops(exec.device_id(), can_flush)) {
+        cudaStream_t stream = cuda_stream_of(exec);
+        if (op.pdl_dependent) {
+            const ninfer::pdl::LaunchConfig cfg{dim3(1U), dim3(1U), 0, stream};
+            CUDA_CHECK(ninfer::pdl::launch_dependent(cfg, direct_post_kernel<true>, op));
+        } else {
+            direct_post_kernel<false><<<1U, 1U, 0, stream>>>(op);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        const unsigned wait_flags =
+            static_cast<unsigned>(CU_STREAM_WAIT_VALUE_EQ) |
+            (can_flush ? static_cast<unsigned>(CU_STREAM_WAIT_VALUE_FLUSH) : 0U);
+        const CUresult cu_rc = cuStreamWaitValue32(
+            reinterpret_cast<CUstream>(stream),
+            reinterpret_cast<CUdeviceptr>(&op.control->direct_done_flag.value), 1U, wait_flags);
+        if (cu_rc != CUDA_SUCCESS) {
+            const char* err_str = nullptr;
+            (void)cuGetErrorString(cu_rc, &err_str);
+            throw std::runtime_error(std::string("roce_verbs: cuStreamWaitValue32 failed: ") +
+                                     (err_str ? err_str : "unknown error"));
+        }
+        return;
+    }
+
+    const unsigned grid_x  = has_local_copy ? 16U : 1U;
     const unsigned threads = grid_x > 1U ? 512U : 256U;
     if (op.pdl_dependent) {
         const ninfer::pdl::LaunchConfig cfg{dim3(grid_x), dim3(threads), 0, cuda_stream_of(exec)};

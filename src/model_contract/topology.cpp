@@ -699,4 +699,84 @@ ExecutionTopology build_topology(const ParallelConfig& raw_cfg, StandardGroupOpt
     return topo;
 }
 
+
+std::vector<StageLayerRange>
+plan_balanced_stage_layers(std::span<const double> layer_costs, double embed_cost,
+                           double head_cost, std::uint32_t pp_size) {
+    const std::uint32_t L = static_cast<std::uint32_t>(layer_costs.size());
+    std::vector<StageLayerRange> out;
+    if (pp_size == 0U || L == 0U) { return out; }
+    if (pp_size == 1U) {
+        out.push_back(StageLayerRange{0U, L});
+        return out;
+    }
+
+    bool any_positive = false;
+    for (double c : layer_costs) {
+        if (c > 0.0) {
+            any_positive = true;
+            break;
+        }
+    }
+    if (L < pp_size || !any_positive) {
+        out.reserve(pp_size);
+        std::uint32_t cur = 0U;
+        for (std::uint32_t st = 0U; st < pp_size; ++st) {
+            const std::uint32_t cnt = (L / pp_size) + (st < (L % pp_size) ? 1U : 0U);
+            out.push_back(StageLayerRange{cur, cur + cnt});
+            cur += cnt;
+        }
+        return out;
+    }
+
+    const double ec = std::max(0.0, embed_cost);
+    const double hc = std::max(0.0, head_cost);
+    std::vector<double> pref(static_cast<std::size_t>(L) + 1U, 0.0);
+    for (std::uint32_t i = 0U; i < L; ++i) {
+        pref[static_cast<std::size_t>(i) + 1U] =
+            pref[static_cast<std::size_t>(i)] + std::max(0.0, layer_costs[i]);
+    }
+
+    const auto seg_cost = [&](std::uint32_t st, std::uint32_t b, std::uint32_t e) noexcept {
+        double c = pref[e] - pref[b];
+        if (st == 0U) { c += ec; }
+        if (st + 1U == pp_size) { c += hc; }
+        return c;
+    };
+
+    const double kInf    = 1e300;
+    const std::size_t cols = static_cast<std::size_t>(L) + 1U;
+    std::vector<double> dp((static_cast<std::size_t>(pp_size) + 1U) * cols, kInf);
+    std::vector<std::uint32_t> par((static_cast<std::size_t>(pp_size) + 1U) * cols, 0U);
+    dp[0U] = 0.0;
+
+    for (std::uint32_t s = 1U; s <= pp_size; ++s) {
+        const std::uint32_t e_min = s;
+        const std::uint32_t e_max = L - (pp_size - s);
+        for (std::uint32_t e = e_min; e <= e_max; ++e) {
+            double best          = kInf;
+            std::uint32_t best_b = s - 1U;
+            for (std::uint32_t b = s - 1U; b < e; ++b) {
+                const double prev = dp[static_cast<std::size_t>(s - 1U) * cols + b];
+                const double cand = std::max(prev, seg_cost(s - 1U, b, e));
+                if (cand < best - 1e-9) {
+                    best   = cand;
+                    best_b = b;
+                }
+            }
+            dp[static_cast<std::size_t>(s) * cols + e]  = best;
+            par[static_cast<std::size_t>(s) * cols + e] = best_b;
+        }
+    }
+
+    out.resize(pp_size);
+    std::uint32_t cur = L;
+    for (std::uint32_t s = pp_size; s > 0U; --s) {
+        const std::uint32_t b = par[static_cast<std::size_t>(s) * cols + cur];
+        out[s - 1U]           = StageLayerRange{b, cur};
+        cur                   = b;
+    }
+    return out;
+}
+
 } // namespace ninfer::model

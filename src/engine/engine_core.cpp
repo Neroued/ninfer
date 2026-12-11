@@ -286,11 +286,10 @@ void EngineCore::Impl::finalize_deferred_sequence_release(ReplicaState& rep, Req
         } else {
             clear_rolling_tail_on_release(rep, req, /*preserve_as_durable=*/false, fence);
         }
-        if (req.pending_overlap_freeze.has_value()) {
-            rep.store->discard_frozen_checkpoint(req.seq_id,
-                                                 req.pending_overlap_freeze->freeze_step_id, fence);
-            req.pending_overlap_freeze.reset();
+        for (const auto& fr : req.pending_state_freezes) {
+            rep.store->discard_frozen_checkpoint(req.seq_id, fr.freeze_step_id, fence);
         }
+        req.pending_state_freezes.clear();
         if (req.pending_spec_capture.has_value()) {
             rep.store->release_spec_checkpoint_slot(req.seq_id,
                                                     req.pending_spec_capture->step_id, fence);
@@ -605,9 +604,14 @@ void EngineCore::Impl::handle_discarded_flight(const InFlightStep& flight) {
 
                 if (req.seq_id != context::kInvalidId) {
                     // E5: Roll back tentative StateImage CoW slot instead of keeping mutated state!
-                    if (req.pending_overlap_freeze.has_value() &&
-                        req.pending_overlap_freeze->freeze_step_id == flight.step_id) {
-                        req.pending_overlap_freeze.reset();
+                    for (std::size_t fi = 0; fi < req.pending_state_freezes.size();) {
+                        if (req.pending_state_freezes[fi].freeze_step_id == flight.step_id) {
+                            req.pending_state_freezes.erase(
+                                req.pending_state_freezes.begin() +
+                                static_cast<std::ptrdiff_t>(fi));
+                        } else {
+                            ++fi;
+                        }
                     }
                     if (req.pending_spec_capture.has_value() &&
                         req.pending_spec_capture->step_id == flight.step_id) {
@@ -645,6 +649,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
         // to promote or discard an optimistic step k+1 (prevents multi-DP premature promote UAF!).
         bool domain_batch_invalidated = false;
         std::vector<PendingFinish> pending_finishes;
+        std::vector<model::RequestId> deferred_terminal_erases;
 
         for (const auto& out : flight.collected_outcomes) {
             const auto local_it = replica_id_to_local.find(out.replica_id);
@@ -676,6 +681,14 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                     rep.store->commit_step(
                         req.seq_id,
                         current_compute_fence(out.completed_epochs.compute_epoch), flight.step_id);
+                }
+
+                if (req.phase == RequestPhase::Completed || req.phase == RequestPhase::Cancelled ||
+                    req.phase == RequestPhase::Failed) {
+                    if (req.in_flight_count == 0) {
+                        deferred_terminal_erases.push_back(req.id);
+                    }
+                    continue;
                 }
 
                 if (!out.ok()) {
@@ -710,6 +723,8 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                         std::min<std::uint32_t>(req.total_tokens(), w.token_offset + w.token_count);
                     req.kv_computed_tokens =
                         std::max(req.kv_computed_tokens, target_prefill_end);
+                    req.kv_scheduled_tokens =
+                        std::max(req.kv_scheduled_tokens, req.kv_computed_tokens);
                     release_consumed_req_vision_pins(rep, req);
                     publish_completed_blocks(rep, req, flight.step_id);
 
@@ -831,6 +846,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
                 req.kv_computed_tokens =
                     std::min<std::uint32_t>(req.kv_computed_tokens + newly_kv_computed,
                                             req.total_tokens() + so.accepted_drafts);
+                req.kv_scheduled_tokens = req.kv_computed_tokens;
 
                 SmallVector<TokenId, 8> committed_tokens;
                 std::vector<model::TokenLogprob> committed_logprobs;
@@ -927,6 +943,13 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight) {
             finish_request_by_id(pf.id, pf.reason,
                                  std::max(completed_epochs.compute_epoch, domain_discard_step),
                                  std::move(pf.error));
+        }
+        for (model::RequestId id : deferred_terminal_erases) {
+            const auto it = requests.find(id);
+            if (it == requests.end() || it->second.in_flight_count != 0) continue;
+            auto& rep = replicas[it->second.local_replica_idx];
+            finalize_deferred_sequence_release(rep, it->second);
+            requests.erase(it);
         }
 
         for (auto& rep : replicas) {
@@ -1308,16 +1331,58 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     std::optional<PendingOverlapFreeze> candidate_freeze;
                     if (is_overlap_second && has_durable_fixed_state && block_tokens > 0 &&
                         req_it->second.phase == RequestPhase::Decoding &&
-                        req_it->second.in_flight_count == 1U &&
-                        !req_it->second.pending_overlap_freeze.has_value()) {
+                        req_it->second.in_flight_count == 1U) {
                         const std::uint32_t step_k_end = req_it->second.kv_computed_tokens + 1U;
                         if ((step_k_end % block_tokens) == 0U) {
                             const std::uint32_t cap_blk = (step_k_end / block_tokens) - 1U;
-                            if (const auto dec =
-                                    should_capture_decode_block(rep, req_it->second, cap_blk)) {
+                            const bool already_staged = std::ranges::any_of(
+                                req_it->second.pending_state_freezes,
+                                [cap_blk](const PendingOverlapFreeze& f) {
+                                    return f.target_block == cap_blk;
+                                });
+                            if (!already_staged) {
+                                if (const auto dec =
+                                        should_capture_decode_block(rep, req_it->second, cap_blk)) {
+                                    state_action     = context::StateStepAction::CowFreezeSource;
+                                    candidate_freeze = PendingOverlapFreeze{
+                                        env.step_id, cap_blk, dec->first, dec->second};
+                                }
+                            }
+                        }
+                    } else if (!is_overlap_second && has_durable_fixed_state && block_tokens > 0 &&
+                               cmd.work[wi].kind == model::SequenceWorkKind::Prefill &&
+                               req_it->second.replay_tokens_pending == 0 &&
+                               req_it->second.in_flight_count > 0 &&
+                               cmd.work[wi].token_offset > 0 &&
+                               (cmd.work[wi].token_offset % block_tokens) == 0U) {
+                        if (const auto tier = planned_capture_tier_at_token(
+                                req_it->second, cmd.work[wi].token_offset)) {
+                            const std::uint32_t cap_blk =
+                                (cmd.work[wi].token_offset / block_tokens) - 1U;
+                            const bool already_staged = std::ranges::any_of(
+                                req_it->second.pending_state_freezes,
+                                [cap_blk](const PendingOverlapFreeze& f) {
+                                    return f.target_block == cap_blk;
+                                });
+                            if (!already_staged) {
+                                // Mandatory SharedAnchor: if HBM cannot allocate a freeze slot,
+                                // defer this lookahead chunk so the prior chunk retires at exact
+                                // frontier instead of dropping the anchor or failing OOM.
+                                if (*tier == context::CheckpointTier::SharedAnchor &&
+                                    store_schema.has_state_image()) {
+                                    const auto cap = rep.store->capacity().device;
+                                    if (cap.state.free_slots == 0 &&
+                                        cap.waterline_gap_bytes <
+                                            store_schema.state_image->slab_bytes) {
+                                        cmd.work.erase(cmd.work.begin() +
+                                                       static_cast<std::ptrdiff_t>(wi));
+                                        any_prep_pruned = true;
+                                        continue;
+                                    }
+                                }
                                 state_action     = context::StateStepAction::CowFreezeSource;
                                 candidate_freeze = PendingOverlapFreeze{
-                                    env.step_id, cap_blk, dec->first, dec->second};
+                                    env.step_id, cap_blk, *tier, false};
                             }
                         }
                     }
@@ -1404,7 +1469,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     }
                     w_ok.table_row = rep.store->table_row(req_ok.seq_id);
                     if (froze_src && candidate_freeze.has_value()) {
-                        req_ok.pending_overlap_freeze = *candidate_freeze;
+                        req_ok.pending_state_freezes.push_back(*candidate_freeze);
                     }
                     if (cmd.context_patch.state_bindings.size() > sb_idx) {
                         const auto& sb        = cmd.context_patch.state_bindings.back();
@@ -1442,10 +1507,22 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     }
                     prep_kept_ids.insert(rid);
                     ++req_ok.in_flight_count;
+                    if (w_ok.kind == model::SequenceWorkKind::Prefill &&
+                        req_ok.replay_tokens_pending == 0) {
+                        req_ok.kv_scheduled_tokens = std::max(
+                            req_ok.kv_scheduled_tokens, w_ok.token_offset + w_ok.token_count);
+                    }
                     ++wi;
                 } else {
                     prep_kept_ids.insert(rid);
                     ++req_it->second.in_flight_count;
+                    const auto& w_no_seq = cmd.work[wi];
+                    if (w_no_seq.kind == model::SequenceWorkKind::Prefill &&
+                        req_it->second.replay_tokens_pending == 0) {
+                        req_it->second.kv_scheduled_tokens =
+                            std::max(req_it->second.kv_scheduled_tokens,
+                                     w_no_seq.token_offset + w_no_seq.token_count);
+                    }
                     ++wi;
                 }
             }
@@ -1553,7 +1630,8 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         return count_envelope_pending_decisions(env) > 0U;
     }
 
-bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns) {
+bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure_prefill) {
+        if (out_pure_prefill) *out_pure_prefill = false;
         if (paused || !flight_window.has_free_slot()) return false;
         // P0-3: Never overlap a new flight while an in-flight step holds shared GPU scratch/meta
         // awaiting on_decision_batch (prevents PP>1 micro-batch clobbering under 4-stage grammar).
@@ -1585,19 +1663,67 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns) {
         std::vector<ReplicaOffer> offers;
         offers.reserve(replicas.size());
 
+        const bool is_pp_pipeline = (flight_window.mode() == FlightMode::PipelineMicroBatch);
+        bool has_in_flight_decode = false;
+        SmallVector<std::uint64_t, 8> rep_in_flight_prefill_toks(replicas.size(), 0ULL);
+        if (is_pp_pipeline) {
+            for (const auto& fl : flight_window.active_flights()) {
+                for (const auto& cmd : fl.envelope.replica_commands) {
+                    if (cmd.mode == model::StepMode::Decode ||
+                        cmd.mode == model::StepMode::SpeculativeVerify) {
+                        if (!cmd.work.empty()) has_in_flight_decode = true;
+                    }
+                    const auto lit = replica_id_to_local.find(cmd.replica_id);
+                    if (lit == replica_id_to_local.end()) continue;
+                    for (const auto& w : cmd.work) {
+                        if (w.kind == model::SequenceWorkKind::Prefill) {
+                            rep_in_flight_prefill_toks[lit->second] += w.token_count;
+                        }
+                    }
+                }
+            }
+        }
+        bool has_active_decoding = false;
+        if (is_pp_pipeline && has_in_flight_decode) {
+            for (const auto& rep : replicas) {
+                for (model::RequestId id : rep.active_ids) {
+                    const auto& r = requests.at(id);
+                    if (!r.cancel_requested && r.phase == RequestPhase::Decoding) {
+                        has_active_decoding = true;
+                        break;
+                    }
+                }
+                if (has_active_decoding) break;
+            }
+        }
+        // PP Prefill depth cap = P + 1 (P active stages + 1 Stage-0 lookahead, leaving 1 slot
+        // in P+2 for async turnover). Also preserve max_prefill_wait_steps fairness when a
+        // Decode wave is already in flight on Unified role.
+        const bool pp_prefill_allowed =
+            !is_pp_pipeline ||
+            ((flight_window.in_flight_count() < pp_size + 1U) &&
+             !(has_in_flight_decode && has_active_decoding &&
+               domain_planner.prefill_wait_steps() < config.scheduler.max_prefill_wait_steps));
+
         const std::uint32_t free_slots = flight_window.free_slots();
-        for (auto& rep : replicas) {
+        for (std::size_t ri = 0; ri < replicas.size(); ++ri) {
+            auto& rep = replicas[ri];
             std::vector<SchedulableSeq> candidates;
             candidates.reserve(rep.active_ids.size());
 
             for (model::RequestId id : rep.active_ids) {
                 const auto& req = requests.at(id);
                 if (req.cancel_requested) continue;
-                const bool needs_prefill = (req.phase == RequestPhase::Prefilling) &&
-                                           (req.kv_computed_tokens < req.total_tokens());
+                const bool is_prefill_phase = (req.phase == RequestPhase::Prefilling);
+                const bool has_unscheduled_prefill =
+                    is_prefill_phase && (req.kv_scheduled_tokens < req.total_tokens());
                 if (is_overlap_second) {
-                    if (req.in_flight_count != 1 || needs_prefill) continue;
+                    if (req.in_flight_count != 1 || is_prefill_phase) continue;
+                } else if (is_pp_pipeline && has_unscheduled_prefill &&
+                           req.replay_tokens_pending == 0) {
+                    if (req.in_flight_count >= pp_size + 1U) continue;
                 } else {
+                    // Decode, ExactBoundedReplay, or a Prefill whose final chunk is in flight.
                     if (req.in_flight_count > 0) continue;
                 }
 
@@ -1605,17 +1731,21 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns) {
                 s.request_id    = req.id;
                 s.seq_id        = req.seq_id;
                 s.arrival_ns    = req.arrival_ns;
-                s.replay_tokens      = req.replay_tokens_pending;
-                s.next_capture_token = next_prefill_capture_token(req);
-                if (needs_prefill || req.replay_tokens_pending > 0) {
-                    s.is_decode_ready = false;
-                    s.computed_tokens = req.kv_computed_tokens;
-                    s.total_tokens    = req.total_tokens();
+                s.replay_tokens = req.replay_tokens_pending;
+                if (has_unscheduled_prefill || req.replay_tokens_pending > 0) {
+                    const std::uint32_t frontier =
+                        (req.replay_tokens_pending > 0) ? req.kv_computed_tokens
+                                                        : req.kv_scheduled_tokens;
+                    s.is_decode_ready    = false;
+                    s.computed_tokens    = frontier;
+                    s.total_tokens       = req.total_tokens();
+                    s.next_capture_token = next_prefill_capture_token(req, frontier);
                 } else {
                     // E1: computed_tokens is the TRUE 0-based KV write offset for the next token!
-                    s.is_decode_ready = true;
-                    s.computed_tokens = req.kv_computed_tokens + (is_overlap_second ? 1U : 0U);
-                    s.total_tokens    = req.total_tokens();
+                    s.is_decode_ready    = true;
+                    s.computed_tokens    = req.kv_computed_tokens + (is_overlap_second ? 1U : 0U);
+                    s.total_tokens       = req.total_tokens();
+                    s.next_capture_token = 0U;
                 }
                 s.max_output_tokens      = req.max_output_tokens;
                 s.generated_tokens       = req.generated_count();
@@ -1628,9 +1758,10 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns) {
                 candidates.push_back(s);
             }
 
-            offers.push_back(scheduler.build_offer(rep.replica_id, free_slots, role,
-                                                   is_overlap_second, config.enable_decode_overlap,
-                                                   candidates, config.model_spec, now_ns));
+            offers.push_back(scheduler.build_offer(
+                rep.replica_id, free_slots, role, is_overlap_second || !pp_prefill_allowed,
+                config.enable_decode_overlap, candidates, config.model_spec, now_ns, pp_size,
+                block_tokens, rep_in_flight_prefill_toks[ri]));
         }
 
         const model::StepId base_step_id = next_step_id;
@@ -1673,13 +1804,23 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns) {
         // free_slots()) micro-batches so every PP stage stays saturated without shredding Decode
         // batches into extra weight-read passes (leaving the +2 headroom in P+2 for inter-wave
         // overlap). Recompute aligned graph buckets & CollectiveGeometry for every slice.
-        if (flight_window.mode() == FlightMode::PipelineMicroBatch &&
+        // PipelineMicroBatch Decode/SpecVerify wave splitter: Prefill steps are ALREADY sized
+        // to one adaptive quantum Q per micro-batch and pipelined via EngineCore::tick().
+        const bool has_splittable_decode = std::ranges::any_of(
+            env_opt->replica_commands, [](const model::StepCommand& c) {
+                return (c.mode == model::StepMode::Decode ||
+                        c.mode == model::StepMode::SpeculativeVerify) &&
+                       c.work.size() > 1;
+            });
+        if (is_pp_pipeline && has_splittable_decode &&
             !envelope_will_pause_for_decision(*env_opt)) {
             const std::uint32_t wave_cap =
                 std::min<std::uint32_t>(pp_size, flight_window.free_slots());
             std::uint32_t max_slices = 1;
             for (const auto& cmd : env_opt->replica_commands) {
-                if (cmd.work.size() > 1) {
+                if ((cmd.mode == model::StepMode::Decode ||
+                     cmd.mode == model::StepMode::SpeculativeVerify) &&
+                    cmd.work.size() > 1) {
                     const auto s = static_cast<std::uint32_t>(
                         std::min<std::size_t>(cmd.work.size(), wave_cap));
                     max_slices = std::max(max_slices, s);
@@ -1765,7 +1906,22 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns) {
             }
         }
 
-        return prepare_and_launch_envelope(std::move(*env_opt), is_overlap_second, now_ns);
+        bool any_prefill_cmd = false;
+        bool any_decode_cmd  = false;
+        for (const auto& c : env_opt->replica_commands) {
+            if (c.work.empty()) continue;
+            if (c.mode == model::StepMode::Prefill) any_prefill_cmd = true;
+            if (c.mode == model::StepMode::Decode ||
+                c.mode == model::StepMode::SpeculativeVerify) {
+                any_decode_cmd = true;
+            }
+        }
+        const bool launched =
+            prepare_and_launch_envelope(std::move(*env_opt), is_overlap_second, now_ns);
+        if (launched && out_pure_prefill) {
+            *out_pure_prefill = (is_pp_pipeline && any_prefill_cmd && !any_decode_cmd);
+        }
+        return launched;
     }
 
 
@@ -1878,9 +2034,12 @@ bool EngineCore::cancel(model::RequestId request_id) {
         return true;
     }
 
-    const auto [discard_step, count] = impl_->flight_window.mark_optimistic_discard_for_domain();
-    (void)discard_step;
-    impl_->stats.optimistic_rollbacks += count;
+    if (impl_->flight_window.mode() == FlightMode::OverlapDepth1) {
+        const auto [discard_step, count] =
+            impl_->flight_window.mark_optimistic_discard_for_domain();
+        (void)discard_step;
+        impl_->stats.optimistic_rollbacks += count;
+    }
     return true;
 }
 
@@ -1923,7 +2082,16 @@ bool EngineCore::tick(std::uint64_t now_ns) {
     impl_->maybe_complete_role_switch();
     impl_->admit_requests();
 
-    if (impl_->try_submit_next_step(now_ns)) progressed = true;
+    const std::uint32_t max_submits =
+        (impl_->flight_window.mode() == FlightMode::PipelineMicroBatch)
+            ? (impl_->pp_size + 1U)
+            : 1U;
+    for (std::uint32_t s = 0; s < max_submits; ++s) {
+        bool pure_prefill = false;
+        if (!impl_->try_submit_next_step(now_ns, &pure_prefill)) break;
+        progressed = true;
+        if (!pure_prefill) break;
+    }
     impl_->maybe_schedule_host_demotions();
 
     return progressed;
@@ -1970,6 +2138,7 @@ void EngineCore::refit_weights(std::uint64_t new_weight_epoch) {
                 impl_->backend.on_release_sequence(rep.replica_id, old_seq);
             }
             req.kv_computed_tokens     = 0;
+            req.kv_scheduled_tokens    = 0;
             req.published_blocks       = 0;
             req.replay_tokens_pending  = 0;
             req.high_priority_recovery = true;

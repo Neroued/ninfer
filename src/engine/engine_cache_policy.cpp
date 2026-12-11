@@ -143,17 +143,37 @@ void EngineCore::Impl::build_capture_plan(const ReplicaState& rep, RequestRecord
 }
 
 std::uint32_t
-EngineCore::Impl::next_prefill_capture_token(const RequestRecord& req) const noexcept {
+EngineCore::Impl::next_prefill_capture_token(const RequestRecord& req,
+                                             std::uint32_t from_tokens) const noexcept {
     if (!config.enable_prefix_cache || !has_durable_fixed_state || block_tokens == 0) return 0U;
     std::size_t idx = req.next_capture_idx;
     while (idx < req.capture_plan.size()) {
         const std::uint32_t cap_tok = (req.capture_plan[idx].block_index + 1U) * block_tokens;
-        if (cap_tok > req.kv_computed_tokens) {
+        if (cap_tok > from_tokens) {
             return cap_tok < req.prompt_len ? cap_tok : 0U;
         }
         ++idx;
     }
     return 0U;
+}
+
+std::optional<context::CheckpointTier>
+EngineCore::Impl::planned_capture_tier_at_token(const RequestRecord& req,
+                                                std::uint32_t token_boundary) const noexcept {
+    if (!config.enable_prefix_cache || !has_durable_fixed_state || block_tokens == 0) {
+        return std::nullopt;
+    }
+    if (token_boundary < block_tokens || (token_boundary % block_tokens) != 0U) {
+        return std::nullopt;
+    }
+    const std::uint32_t target_blk = (token_boundary / block_tokens) - 1U;
+    for (std::size_t idx = req.next_capture_idx; idx < req.capture_plan.size(); ++idx) {
+        if (req.capture_plan[idx].block_index == target_blk) {
+            return req.capture_plan[idx].tier;
+        }
+        if (req.capture_plan[idx].block_index > target_blk) break;
+    }
+    return std::nullopt;
 }
 
 std::optional<std::pair<context::CheckpointTier, bool>>
@@ -286,19 +306,26 @@ void EngineCore::Impl::publish_completed_blocks(ReplicaState& rep, RequestRecord
                     }
                 }
 
-                // Path 2: Overlap=1 zero-copy CowFreezeSource capture (step k+1 froze step k's src!).
+                // Path 2: Zero-copy CowFreezeSource capture (Overlap=1 Decode or multi-chunk PP Prefill).
                 if (!published_ckpt_here && has_durable_fixed_state &&
-                    req.pending_overlap_freeze.has_value() &&
-                    req.pending_overlap_freeze->target_block == b) {
-                    const auto fr = *req.pending_overlap_freeze;
-                    req.pending_overlap_freeze.reset();
-                    if (rep.store->publish_frozen_checkpoint(req.seq_id, fr.freeze_step_id,
-                                                             pub.node_id, fence, fr.tier)) {
-                        published_ckpt_here = true;
-                        ckpt_tier           = fr.tier;
-                        ckpt_is_rolling     = fr.is_rolling;
-                        ++stats.overlap_checkpoints_captured;
-                        record_checkpoint_published(rep, req, pub.node_id, b, fr.is_rolling, fence);
+                    !req.pending_state_freezes.empty()) {
+                    for (std::size_t fi = 0; fi < req.pending_state_freezes.size(); ++fi) {
+                        if (req.pending_state_freezes[fi].target_block == b) {
+                            const auto fr = req.pending_state_freezes[fi];
+                            req.pending_state_freezes.erase(
+                                req.pending_state_freezes.begin() +
+                                static_cast<std::ptrdiff_t>(fi));
+                            if (rep.store->publish_frozen_checkpoint(
+                                    req.seq_id, fr.freeze_step_id, pub.node_id, fence, fr.tier)) {
+                                published_ckpt_here = true;
+                                ckpt_tier           = fr.tier;
+                                ckpt_is_rolling     = fr.is_rolling;
+                                ++stats.overlap_checkpoints_captured;
+                                record_checkpoint_published(rep, req, pub.node_id, b,
+                                                            fr.is_rolling, fence);
+                            }
+                            break;
+                        }
                     }
                 }
 

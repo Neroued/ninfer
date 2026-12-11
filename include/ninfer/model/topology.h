@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -249,5 +250,12 @@ struct ExecutionTopology {
 
 [[nodiscard]] ExecutionTopology build_topology(const ParallelConfig& config,
                                                StandardGroupOptions group_opts = {});
+
+// Model-agnostic exact minimax DP stage-layer partitioner for Pipeline Parallelism.
+// Minimizes max_s(stage_cost[s]) across contiguous non-empty partitions of [0, L),
+// where stage 0 adds `embed_cost` and stage pp_size-1 adds `head_cost`.
+[[nodiscard]] std::vector<StageLayerRange>
+plan_balanced_stage_layers(std::span<const double> layer_costs, double embed_cost,
+                           double head_cost, std::uint32_t pp_size);
 
 } // namespace ninfer::model

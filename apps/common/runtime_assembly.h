@@ -32,6 +32,7 @@ load_model_instance(const model::ModelLoadOptions& options);
 struct EngineRuntimeOverrides {
     ServingRole initial_role               = ServingRole::Unified;
     engine::BatchShapePolicy batch_shape   = engine::BatchShapePolicy::GraphBucketFirst;
+    std::uint32_t min_pp_chunk_tokens      = 512;
     bool spec_adaptive                     = true;
     double spec_min_accept_to_expand       = 0.45;
     double spec_max_accept_to_shrink       = 0.20;

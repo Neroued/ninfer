@@ -45,6 +45,8 @@ struct SchedulerPolicy {
     BatchShapePolicy batch_shape = BatchShapePolicy::GraphBucketFirst;
     SpeculativePolicy speculative{};
     std::uint32_t max_prefill_tokens_per_step   = 4096;
+    // Minimum adaptive PP Prefill micro-batch quantum (block-aligned; 0 disables down-sizing).
+    std::uint32_t min_pp_chunk_tokens           = 512;
     std::uint32_t itl_prefill_chunk_cap         = 512;
     std::uint32_t domain_hybrid_prefill_cap     = 1024;
     std::uint32_t max_batch_size                = 64;

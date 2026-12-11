@@ -245,11 +245,16 @@ ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t 
                                         bool enable_decode_overlap,
                                         std::span<const SchedulableSeq> active_seqs,
                                         const model::ModelSpec& model_spec,
-                                        std::uint64_t now_ns) const {
+                                        std::uint64_t now_ns, std::uint32_t pp_size,
+                                        std::uint32_t block_tokens,
+                                        std::uint64_t in_flight_prefill_tokens) const {
     ReplicaOffer offer;
-    offer.replica_id             = replica_id;
-    offer.free_flight_slots      = free_flight_slots;
-    offer.can_accept_decode      = (role != ServingRole::PrefillOnly);
+    offer.replica_id               = replica_id;
+    offer.free_flight_slots        = free_flight_slots;
+    offer.pp_size                  = std::max<std::uint32_t>(1U, pp_size);
+    offer.block_tokens             = std::max<std::uint32_t>(1U, block_tokens);
+    offer.in_flight_prefill_tokens = in_flight_prefill_tokens;
+    offer.can_accept_decode        = (role != ServingRole::PrefillOnly);
     offer.speculative_enabled    = policy_.speculative.enabled &&
                                    policy_.speculative.max_draft_tokens > 0 &&
                                    model_spec.max_draft_tokens > 0;
@@ -296,6 +301,24 @@ ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t 
             budget = std::min(budget, policy_.itl_prefill_chunk_cap);
         }
         break;
+    }
+    // Adaptive PP prefill quantum:
+    //   Q = min(C_max, max(Q_min, align_up(ceil(T_wave / P), block_tokens)))
+    // where T_wave = unscheduled_prefill + in_flight_prefill is time-invariant across
+    // micro-batches of a wave (parallelizes medium bursts without shredding long tails).
+    if (offer.pp_size > 1U && policy_.min_pp_chunk_tokens > 0U &&
+        !offer.prefill_candidates.empty()) {
+        std::uint64_t total_wave = offer.in_flight_prefill_tokens;
+        for (const auto& s : offer.prefill_candidates) {
+            total_wave += s.remaining_prefill();
+        }
+        const std::uint64_t per_stage = (total_wave + offer.pp_size - 1U) / offer.pp_size;
+        const std::uint64_t align     = offer.block_tokens;
+        const std::uint64_t aligned   = ((per_stage + align - 1U) / align) * align;
+        const std::uint32_t q_min     = std::min(budget, policy_.min_pp_chunk_tokens);
+        const std::uint64_t q = std::min<std::uint64_t>(
+            budget, std::max<std::uint64_t>(q_min, aligned));
+        budget = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(q));
     }
     offer.prefill_budget = budget;
     return offer;

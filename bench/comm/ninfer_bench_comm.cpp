@@ -292,28 +292,64 @@ void verify_all_ops(DeviceContext& dev, CollectiveGroup& group, std::uint32_t ra
         }
     }
 
-    // 3. PpStageLink direct & packed send/recv (rank 0 -> rank 1 across Compute <-> Pipeline streams)
+    // 3. PpStageLink multi-slot 2 MiB eager + CUDA Graph replay (exercises one-sided zero-copy + 0-SM wait!)
     {
-        const std::size_t slot_b = 262144;
+        const std::size_t slot_b = 2U << 20;
+        DeviceBuffer pp_src(dev.device_id(), slot_b);
+        DeviceBuffer pp_dst(dev.device_id(), slot_b);
         PpStageLink pplink(group, 1U - rank, slot_b, 4, &dev);
         const std::size_t n = slot_b / 4;
         std::vector<float> h_in(n), h_out(n, 0.0F);
-        for (std::size_t i = 0; i < n; ++i) { h_in[i] = static_cast<float>(i % 1021U) * 0.25F; }
-        d_src.copy_from_host(h_in.data(), slot_b);
-        d_dst.fill(0);
+        for (unsigned slot = 0; slot < 4U; ++slot) {
+            for (std::size_t i = 0; i < n; ++i) {
+                h_in[i] = static_cast<float>((i + slot * 17U) % 1021U) * 0.25F;
+            }
+            pp_src.copy_from_host(h_in.data(), slot_b);
+            pp_dst.fill(0);
+            if (rank == 0) {
+                const ConstMemorySpan f = pp_src.span().subspan(0, slot_b);
+                pplink.send_packed(slot, std::span<const ConstMemorySpan>{&f, 1}, exec, pipe);
+            } else {
+                const MemorySpan f{pp_dst.span().subspan(0, slot_b)};
+                pplink.receive_packed(slot, std::span<const MemorySpan>{&f, 1}, pipe, exec);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(pipe)));
+            if (rank == 1) {
+                pp_dst.copy_to_host(h_out.data(), slot_b);
+                check_eq(h_out, h_in, "PpStageLink-2MiB");
+            }
+        }
+        // Also verify one-sided exchange() inside CUDA Graph capture + multi-round replay!
+        const std::size_t g_b = 262144;
+        const std::size_t g_n = g_b / 4;
+        std::vector<float> gh_in(g_n), gh_out(g_n, 0.0F);
+        for (std::size_t i = 0; i < g_n; ++i) { gh_in[i] = static_cast<float>(i % 733U) * 0.5F; }
+        pp_src.copy_from_host(gh_in.data(), g_b);
+        pp_dst.fill(0);
+        cudaGraph_t pgraph     = nullptr;
+        cudaGraphExec_t pgexec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(pipe), cudaStreamCaptureModeRelaxed));
         if (rank == 0) {
-            const ConstMemorySpan f = d_src.span().subspan(0, slot_b);
-            pplink.send_packed(0, std::span<const ConstMemorySpan>{&f, 1}, exec, pipe);
+            const ConstMemorySpan f = pp_src.span().subspan(0, g_b);
+            pplink.send_packed(0, std::span<const ConstMemorySpan>{&f, 1}, pipe, pipe);
         } else {
-            const MemorySpan f{d_dst.span().subspan(0, slot_b)};
-            pplink.receive_packed(0, std::span<const MemorySpan>{&f, 1}, pipe, exec);
+            const MemorySpan f{pp_dst.span().subspan(0, g_b)};
+            pplink.receive_packed(0, std::span<const MemorySpan>{&f, 1}, pipe, pipe);
         }
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(pipe)));
-        if (rank == 1) {
-            d_dst.copy_to_host(h_out.data(), slot_b);
-            check_eq(h_out, h_in, "PpStageLink");
+        CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(pipe), &pgraph));
+        CUDA_CHECK(cudaGraphInstantiate(&pgexec, pgraph, nullptr, nullptr, 0));
+        for (unsigned r = 0; r < graph_rounds; ++r) {
+            if (rank == 1) { pp_dst.fill(0); }
+            CUDA_CHECK(cudaGraphLaunch(pgexec, cuda_stream_of(pipe)));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(pipe)));
+            if (rank == 1) {
+                pp_dst.copy_to_host(gh_out.data(), g_b);
+                check_eq(gh_out, gh_in, "PpStageLink-Graph");
+            }
         }
+        CUDA_CHECK(cudaGraphExecDestroy(pgexec));
+        CUDA_CHECK(cudaGraphDestroy(pgraph));
     }
 
     // 4. Device-driven Variable All-to-All (including ZeroSource asymmetric 0B <-> 8192B!)

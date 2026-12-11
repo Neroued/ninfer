@@ -114,9 +114,11 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
             const auto pool = pool_for_qtype(cfg, c.weight_qtype, c.weight_layout);
             const auto eff_pol =
                 effective_policy_for_weight(c.weight_qtype, c.policy, c.activation_scale);
+            const bool amortized_quant = (consumers.size() > 1);
             auto check_t = [&](std::int32_t t) -> bool {
                 const auto dec = resolve_route(cfg, c.weight_qtype,
-                                               c.weight_layout, c.n, t, k, eff_pol, true, true);
+                                               c.weight_layout, c.n, t, k, eff_pol, amortized_quant,
+                                               true);
                 const auto& d  = pool[dec.kernel_index];
                 if (qk == QuantKind::Nvfp4A4) {
                     if (d.act_path != common::ActivationPath::A4) { return false; }

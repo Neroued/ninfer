@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "pdl.cuh"
 
 #include "cuda_bridge.h"
@@ -253,6 +254,11 @@ inline void launch_bf16_sliced_k_mma(const __nv_bfloat16* x, const __nv_bfloat16
                                      cudaStream_t stream) {
     constexpr int kBlockK  = Spec.tile.k * Spec.warp.k_warps;
     constexpr int kSmem    = bf16_sliced_k_smem_bytes<Spec>();
+    if (sm12x::maybe_capture_occ(
+            bf16_sliced_k_mma_kernel<Spec, true, true, true, Output, Epilogue, Paired>,
+            Spec.threads(), kSmem)) {
+        return;
+    }
     const bool full_m      = (m % Spec.tile.m) == 0;
     const bool full_n      = (n % Spec.tile.n) == 0;
     const bool full_k      = (k % kBlockK) == 0;

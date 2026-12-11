@@ -743,6 +743,64 @@ std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cf
     return std::max(fused_ws, logits + std::max(lin_ws, topk_ws));
 }
 
+std::vector<common::tuning::PoolDescriptorInfo>
+sm12x_dump_linear_pool_descriptors(const TargetLinearConfig& cfg) {
+    struct Entry {
+        const char* label;
+        QType qtype;
+        std::span<const sm12x::KernelDescriptor> pool;
+    };
+    const Entry entries[] = {
+        {"BF16", QType::BF16, cfg.bf16_pool},
+        {"FP8", QType::FP8_E4M3FN_ROW_BF16, cfg.fp8_row_pool},
+        {"NVFP4", QType::NVFP4, cfg.nvfp4_pool},
+        {"MXFP8", QType::MXFP8, cfg.mxfp8_pool},
+        {"FP8_BLOCK_FP32", QType::FP8_E4M3FN_BLOCK128X128_FP32, cfg.fp8_block_pool},
+        {"Q8", QType::Q8_G32_FP16, cfg.q8_pool},
+        {"Q4", QType::Q4_G64_FP16, cfg.q4_pool},
+        {"Q5", QType::Q5_G64_FP16, cfg.q5_pool},
+        {"Q6", QType::Q6_G64_FP16, cfg.q6_pool},
+    };
+    std::vector<common::tuning::PoolDescriptorInfo> out;
+    for (const auto& e : entries) {
+        for (const auto& d : e.pool) {
+            common::tuning::PoolDescriptorInfo info{};
+            info.qtype_name            = e.label;
+            info.kernel_id             = d.id;
+            info.name                  = d.name;
+            info.archetype             = kernel_archetype_name(d.archetype);
+            info.act_path              = d.act_path;
+            info.bm                    = d.bm;
+            info.bn                    = d.bn;
+            info.bk                    = d.bk;
+            info.k_warps               = d.k_warps;
+            info.min_blocks            = d.min_blocks_per_sm;
+            info.warps_per_cta         = d.warps_per_cta;
+            info.align_m               = d.align_m;
+            info.align_k               = d.align_k;
+            info.min_k                 = d.min_k;
+            info.max_k                 = d.max_k;
+            info.min_tokens            = d.min_tokens;
+            info.max_tokens            = d.max_tokens;
+            info.split_k_cap           = d.split_k_cap;
+            info.internal_tail_split_k = d.internal_tail_split_k;
+            info.fixed_split_k         = d.fixed_split_k;
+            info.fused_quantize        = d.fused_quantize;
+            info.single_k_step         = d.single_k_step;
+            // Probe SwiGLU & SwiGLU-packet eligibility on a standard aligned geometry (10240x4096)
+            info.supports_swiglu =
+                swiglu_kernel_supports_fused(e.qtype, d, 10240, 4096, SwiGluPacketKind::None);
+            info.supports_swiglu_pkt =
+                swiglu_kernel_supports_fused(e.qtype, d, 10240, 4096, SwiGluPacketKind::Nvfp4RowMajor) ||
+                swiglu_kernel_supports_fused(e.qtype, d, 10240, 4096, SwiGluPacketKind::Nvfp4Tiled128) ||
+                swiglu_kernel_supports_fused(e.qtype, d, 10240, 4096, SwiGluPacketKind::Nvfp4Tiled256) ||
+                swiglu_kernel_supports_fused(e.qtype, d, 10240, 4096, SwiGluPacketKind::Mxfp8);
+            out.push_back(std::move(info));
+        }
+    }
+    return out;
+}
+
 std::vector<common::tuning::PoolCandidateInfo>
 sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
                           std::int32_t n, std::int32_t k, std::int32_t tokens,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/cuda/primitives/launch.h"
 #include "common/numeric/math.h"
 
@@ -13,6 +14,11 @@ namespace ninfer::ops::sm12x::q4 {
 template <class Schedule, bool Paired = false, class Output, class Epilogue = IdentityEpilogue>
 void launch_q4_a16_mma(const Q4LinearOperands& operands, Output output, Epilogue epilogue,
                        cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            q4_a16_mma_kernel<Schedule, true, Output, Epilogue, false, Paired>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     validate_q4_operands(operands);
     if (operands.padded_k % Schedule::kBlockK != 0) {
         throw std::invalid_argument("Q4 MMA padded K must contain complete K tiles");

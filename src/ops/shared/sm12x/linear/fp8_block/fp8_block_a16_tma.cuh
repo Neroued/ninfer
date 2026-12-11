@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -244,6 +245,11 @@ inline constexpr int fp8_block_a16_tma_bytes =
 template <class S, bool PairedRows = false, class O, class E>
 void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilogue,
                               cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            fp8_block_a16_tma_kernel<S, true, O, E, PairedRows>,
+            S::kThreads, fp8_block_a16_tma_bytes<S, E>)) {
+        return;
+    }
     const auto maps     = fp8_block_a16_tma_descriptors<S, PairedRows>(p);
     constexpr int bytes = fp8_block_a16_tma_bytes<S, E>;
     static_assert(bytes <= 99 * 1024);

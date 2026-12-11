@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/launch.h"
 #include "common/numeric/math.h"
@@ -10,6 +11,11 @@ namespace {
 template <class Schedule, class Output, class Epilogue>
 void launch_sliced_k(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                      cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            q8_a16_sliced_k_mma_kernel<Schedule, true, Output, Epilogue, Q8SlicedKIdentityRows>,
+            Schedule::kThreads, Schedule::kSharedBytes)) {
+        return;
+    }
     validate_q8_operands(operands);
     if (operands.k % 8 != 0) {
         throw std::invalid_argument("Q8 sliced-K MMA requires K aligned to 8");
@@ -39,6 +45,11 @@ void launch_sliced_k(const Q8LinearOperands& operands, Output output, Epilogue e
 template <class Schedule, class Output, class Epilogue>
 void launch_grouped_sliced_k(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                              cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            q8_a16_grouped_sliced_k_mma_kernel<Schedule, true, Output, Epilogue>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     validate_q8_operands(operands);
     if (operands.k % 8 != 0) {
         throw std::invalid_argument("Q8 grouped sliced-K MMA requires K aligned to 8");

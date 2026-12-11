@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #pragma once
@@ -455,6 +456,11 @@ template <class Schedule, class Output, class Epilogue, class Rows = Nvfp4Identi
 void launch_nvfp4_a4_tma_mma(const Nvfp4A4Operands& p, Output output, Epilogue epilogue,
                              cudaStream_t stream, int raster_order = 1, int group_size = 1,
                              Rows = {}, bool join_pdl = false) {
+    if (sm12x::maybe_capture_occ(
+            nvfp4_a4_tma_kernel<Schedule, Epilogue, Output, Rows, Nvfp4A4TmaDescriptors, false, false>,
+            Schedule::kThreads, static_cast<int>(sizeof(Nvfp4A4TmaSharedStorage<Schedule, Rows, Epilogue>)))) {
+        return;
+    }
     static_assert(nvfp4_tma_k_partitions<Schedule> == 1,
                   "partitioned TMA schedules require the split-K launcher");
     validate_nvfp4_operands<Schedule>(p);

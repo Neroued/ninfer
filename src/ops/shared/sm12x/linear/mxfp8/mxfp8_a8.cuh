@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -230,6 +231,11 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_mma_
 template <class S, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_mxfp8_a8_mma(const Mxfp8A8Operands& p, Output output, Epilogue epilogue,
                          cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
+    if (sm12x::maybe_capture_occ(
+            mxfp8_a8_mma_kernel<S, true, Output, Epilogue, Rows>,
+            S::kThreads, Mxfp8A8Storage<S, Epilogue>::kBytes)) {
+        return;
+    }
     validate_native_fp8<S>(p);
     if (!p.x_scales || p.k % S::kBlockK || p.k / S::kBlockK < S::kStages)
         throw std::invalid_argument("MXFP8 MMA requires complete K tiles and activation scales");

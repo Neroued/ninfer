@@ -228,8 +228,8 @@ TEST_CASE("SM12x CostModel v2: 3-Roofline, Resident-Wave tail, L2 Split-K, RowFa
     CHECK(ev_router.split_k.splits >= 8);
 
     // 3. Resident-Wave memory integral penalizes 4-CTA tail wave (344 = 2*170+4) vs 340
-    const auto wf_full = detail::compute_resident_wave_factors(k5090, tma_bf16, SplitKPlan{}, 1, 340);
-    const auto wf_tail = detail::compute_resident_wave_factors(k5090, tma_bf16, SplitKPlan{}, 1, 344);
+    const auto wf_full = detail::compute_resident_wave_factors(k5090, tma_bf16, SplitKPlan{}, detail::SplitKOverhead{}, 1, 340);
+    const auto wf_tail = detail::compute_resident_wave_factors(k5090, tma_bf16, SplitKPlan{}, detail::SplitKOverhead{}, 1, 344);
     CHECK(wf_tail.mem_wave_factor > wf_full.mem_wave_factor + 0.05);
     CHECK(wf_tail.comp_wave_factor > wf_full.comp_wave_factor + 0.40);
 

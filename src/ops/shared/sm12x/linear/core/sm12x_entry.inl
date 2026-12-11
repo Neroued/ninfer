@@ -23,18 +23,26 @@ namespace ninfer::ops {
 namespace {
 
 const sm12x::TargetLinearConfig& target_config() noexcept {
-    static const sm12x::TargetLinearConfig kCfg{
-        .hw              = target_linear::kHardwareProfile,
-        .bf16_pool       = target_linear::calibrated_pool<1>(sm12x::bf16::default_bf16_descriptors()),
-        .nvfp4_pool      = target_linear::calibrated_pool<2>(sm12x::nvfp4::default_nvfp4_descriptors()),
-        .q8_pool         = target_linear::calibrated_pool<3>(sm12x::q8::default_q8_descriptors()),
-        .fp8_row_pool    = target_linear::calibrated_pool<4>(sm12x::fp8_row::default_fp8_row_descriptors()),
-        .q4_pool         = target_linear::calibrated_pool<5>(sm12x::q4::default_q4_descriptors()),
-        .q5_pool         = target_linear::calibrated_pool<6>(sm12x::q5::default_q5_descriptors()),
-        .q6_pool         = target_linear::calibrated_pool<7>(sm12x::q6::default_q6_descriptors()),
-        .mxfp8_pool      = target_linear::calibrated_pool<8>(sm12x::mxfp8::default_mxfp8_descriptors()),
-        .fp8_block_pool  = target_linear::calibrated_pool<9>(sm12x::fp8_block::default_fp8_block_descriptors()),
-    };
+    static const sm12x::TargetLinearConfig kCfg = []() {
+        const int sms = target_linear::kHardwareProfile.sm_count;
+        auto probe    = [sms](QType qt) {
+            return [qt, sms](std::span<sm12x::KernelDescriptor> pool) {
+                sm12x::sm12x_populate_pool_hw_occ(qt, pool, sms);
+            };
+        };
+        return sm12x::TargetLinearConfig{
+            .hw             = target_linear::kHardwareProfile,
+            .bf16_pool      = target_linear::calibrated_pool<1>(sm12x::bf16::default_bf16_descriptors(), probe(QType::BF16)),
+            .nvfp4_pool     = target_linear::calibrated_pool<2>(sm12x::nvfp4::default_nvfp4_descriptors(), probe(QType::NVFP4)),
+            .q8_pool        = target_linear::calibrated_pool<3>(sm12x::q8::default_q8_descriptors(), probe(QType::Q8_G32_FP16)),
+            .fp8_row_pool   = target_linear::calibrated_pool<4>(sm12x::fp8_row::default_fp8_row_descriptors(), probe(QType::FP8_E4M3FN_ROW_BF16)),
+            .q4_pool        = target_linear::calibrated_pool<5>(sm12x::q4::default_q4_descriptors(), probe(QType::Q4_G64_FP16)),
+            .q5_pool        = target_linear::calibrated_pool<6>(sm12x::q5::default_q5_descriptors(), probe(QType::Q5_G64_FP16)),
+            .q6_pool        = target_linear::calibrated_pool<7>(sm12x::q6::default_q6_descriptors(), probe(QType::Q6_G64_FP16)),
+            .mxfp8_pool     = target_linear::calibrated_pool<8>(sm12x::mxfp8::default_mxfp8_descriptors(), probe(QType::MXFP8)),
+            .fp8_block_pool = target_linear::calibrated_pool<9>(sm12x::fp8_block::default_fp8_block_descriptors(), probe(QType::FP8_E4M3FN_BLOCK128X128_FP32)),
+        };
+    }();
     return kCfg;
 }
 
@@ -165,6 +173,10 @@ void linear_candidates(const ActivationPacket& x, const Weight& w, Tensor& out_k
 }
 
 namespace common::tuning {
+
+std::vector<PoolDescriptorInfo> dump_linear_pool_descriptors() {
+    return sm12x::sm12x_dump_linear_pool_descriptors(target_config());
+}
 
 std::vector<PoolCandidateInfo> inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n,
                                                    std::int32_t k, std::int32_t tokens,

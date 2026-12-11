@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/launch.h"
 #include "common/numeric/math.h"
@@ -9,6 +10,12 @@ namespace {
 template <class Schedule, class Output, class Epilogue>
 void launch_mma(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                 cudaStream_t stream) {
+    using RowPolicy = Q8MmaIdentityRows<Schedule>;
+    if (sm12x::maybe_capture_occ(
+            q8_a16_mma_kernel<Schedule, true, true, Output, Epilogue, RowPolicy>,
+            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+        return;
+    }
     validate_q8_operands(operands);
     if (operands.k % 8 != 0 || operands.padded_k % Schedule::kBlockK != 0) {
         throw std::invalid_argument("Q8 MMA requires K % 8 == 0 and padded K % BlockK == 0");

@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -386,6 +387,11 @@ void launch_q8_a16_tma_k32(const Q8LinearOperands& operands, Output output, Epil
                            float* split_partials = nullptr,
                            const RuntimeTileSchedule* sched = nullptr,
                            ScalarEpilogue scalar_epilogue = {}) {
+    if (sm12x::maybe_capture_occ(
+            q8_a16_tma_k32_kernel<Schedule, true, Output, Epilogue, RowPolicy, false>,
+            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+        return;
+    }
     validate_q8_operands(operands);
     if (operands.rows % Schedule::kBlockRows != 0)
         throw std::invalid_argument("Q8 A16 K32 TMA requires complete row tiles");

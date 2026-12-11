@@ -113,6 +113,7 @@ struct KernelDescriptor {
     double cta_lat_ns_per_k        = 0.0;
     bool fused_quantize            = false;
     bool single_k_step             = false;
+    bool supports_raster           = true;
 };
 
 struct ProblemDesc {
@@ -185,7 +186,8 @@ struct CostEvalResult {
     const std::int32_t tiles_m = div_up(p.m, d.bm);
     const std::int32_t tiles_n = div_up(p.n, d.bn);
     if (tiles_m <= 1 || tiles_n <= 1) { return {RasterOrder::RowFast, 1}; }
-    if (d.archetype == KernelArchetype::Gemv || d.archetype == KernelArchetype::Simt) {
+    if (!d.supports_raster || d.archetype == KernelArchetype::Gemv ||
+        d.archetype == KernelArchetype::Simt) {
         return {RasterOrder::RowFast, 1};
     }
     const double wt_elem        = qtype_weight_bytes_per_elem(p.qtype);
@@ -261,15 +263,20 @@ struct CostEvalResult {
 [[nodiscard]] inline SplitKPlan compute_tail_wave_plan(std::int32_t base_tiles,
                                                        std::int32_t wave_slots,
                                                        std::int32_t k_tiles,
-                                                       std::int32_t max_parts = 24) noexcept {
+                                                       std::int32_t max_parts = 24,
+                                                       std::int32_t max_split_ctas = 0) noexcept {
     SplitKPlan plan{};
-    if (wave_slots <= 1 || base_tiles <= 0 || k_tiles < 2) { return plan; }
+    if (wave_slots <= 1 || base_tiles <= wave_slots || base_tiles > 3 * wave_slots || k_tiles < 12) {
+        return plan;
+    }
     const std::int32_t tail = base_tiles % wave_slots;
     if (tail == 0 || tail > wave_slots / 2) { return plan; }
     const std::int32_t k_cap       = k_tiles >= 4 ? (k_tiles / 2) : k_tiles;
     const std::int32_t avail_parts = std::min<std::int32_t>(max_parts, k_cap);
     if (avail_parts < 2) { return plan; }
-    const std::int32_t split_ctas = std::min<std::int32_t>(wave_slots, tail * avail_parts);
+    const std::int32_t cta_cap =
+        (max_split_ctas > 0) ? std::min(wave_slots, max_split_ctas) : wave_slots;
+    const std::int32_t split_ctas = std::min<std::int32_t>(cta_cap, tail * avail_parts);
     if (split_ctas <= tail) { return plan; }
     plan.mode       = SplitKMode::TailWave;
     plan.full_tiles = base_tiles - tail;
@@ -293,41 +300,96 @@ compute_l2_traffic_multipliers(const TargetHardwareProfile& hw, const KernelDesc
                                std::int32_t tiles_m, std::int32_t tiles_n, double w_bytes,
                                double x_bytes, double bw_elem, double ax_elem) noexcept {
     const double l2_f           = static_cast<double>(hw.l2_bytes);
+    const double sm_f           = static_cast<double>(std::max(1, hw.sm_count));
     const double row_tile_bytes = static_cast<double>(d.bm) * static_cast<double>(p.k) * bw_elem;
+    const double tok_tile_bytes = static_cast<double>(d.bn) * static_cast<double>(p.k) * ax_elem;
     L2TrafficMults out{};
     if (raster.order == RasterOrder::TokenFast || raster.order == RasterOrder::GroupedRows) {
-        const double sm_f   = static_cast<double>(std::max(1, hw.sm_count));
         const double g_rows = (raster.order == RasterOrder::GroupedRows)
                                   ? static_cast<double>(raster.group_size)
                                   : std::max(1.0, sm_f / std::max(1.0, static_cast<double>(tiles_n)));
-        const double active_w =
-            (raster.order == RasterOrder::GroupedRows) ? (g_rows * row_tile_bytes) : row_tile_bytes;
-        const double w_spill = std::clamp(
-            (active_w + std::min(x_bytes, 0.25 * l2_f) - 0.75 * l2_f) / (0.50 * l2_f), 0.0, 1.0);
-        const double n_waves_per_row = std::max(1.0, static_cast<double>(tiles_n) / sm_f);
-        out.w_read_mult = 1.0 + (n_waves_per_row - 1.0) * 0.65 +
-                          static_cast<double>(tiles_n - 1) * (0.03 + 0.60 * w_spill);
-        const double x_spill  = std::clamp((x_bytes - 0.55 * l2_f) / (0.50 * l2_f), 0.0, 1.0);
+        const double conc_n = std::min(static_cast<double>(tiles_n), std::max(1.0, sm_f / std::max(1.0, g_rows)));
+        const double wave_l2 = g_rows * row_tile_bytes + conc_n * tok_tile_bytes;
+        const double w_spill = std::clamp((wave_l2 - 0.70 * l2_f) / (0.45 * l2_f), 0.0, 1.0);
+        const double n_waves = std::max(1.0, static_cast<double>(tiles_n) / conc_n);
+        out.w_read_mult      = 1.0 + (n_waves - 1.0) * (0.05 + 0.80 * w_spill);
+        const double x_spill  = std::clamp((x_bytes - 0.60 * l2_f) / (0.45 * l2_f), 0.0, 1.0);
         const double m_groups = std::max(1.0, static_cast<double>(tiles_m) / g_rows);
-        out.x_read_mult       = 1.0 + (m_groups - 1.0) * (0.04 + 0.75 * x_spill);
+        out.x_read_mult       = 1.0 + (m_groups - 1.0) * (0.008 + 0.75 * x_spill);
     } else if (raster.order == RasterOrder::GroupedTokens) {
-        const double sm_f           = static_cast<double>(std::max(1, hw.sm_count));
-        const double g_toks         = static_cast<double>(std::max<std::int32_t>(1, raster.group_size));
-        const double tok_tile_bytes = static_cast<double>(d.bn) * static_cast<double>(p.k) * ax_elem;
-        const double active_x       = g_toks * tok_tile_bytes;
-        const double x_spill        = std::clamp(
-            (active_x + std::min(w_bytes, 0.25 * l2_f) - 0.75 * l2_f) / (0.50 * l2_f), 0.0, 1.0);
-        const double m_waves_per_tok = std::max(1.0, static_cast<double>(tiles_m) / sm_f);
-        out.x_read_mult = 1.0 + (m_waves_per_tok - 1.0) * 0.65 +
-                          static_cast<double>(tiles_m - 1) * (0.03 + 0.60 * x_spill);
-        const double w_spill  = std::clamp((w_bytes - 0.55 * l2_f) / (0.50 * l2_f), 0.0, 1.0);
+        const double g_toks  = static_cast<double>(std::max<std::int32_t>(1, raster.group_size));
+        const double conc_m  = std::min(static_cast<double>(tiles_m), std::max(1.0, sm_f / std::max(1.0, g_toks)));
+        const double wave_l2 = g_toks * tok_tile_bytes + conc_m * row_tile_bytes;
+        const double x_spill = std::clamp((wave_l2 - 0.70 * l2_f) / (0.45 * l2_f), 0.0, 1.0);
+        const double m_waves = std::max(1.0, static_cast<double>(tiles_m) / conc_m);
+        out.x_read_mult      = 1.0 + (m_waves - 1.0) * (0.05 + 0.80 * x_spill);
+        const double w_spill  = std::clamp((w_bytes - 0.60 * l2_f) / (0.45 * l2_f), 0.0, 1.0);
         const double n_groups = std::max(1.0, static_cast<double>(tiles_n) / g_toks);
-        out.w_read_mult       = 1.0 + (n_groups - 1.0) * (0.04 + 0.75 * w_spill);
+        out.w_read_mult       = 1.0 + (n_groups - 1.0) * (0.008 + 0.75 * w_spill);
     } else {
-        const double w_spill = std::clamp((w_bytes - 0.60 * l2_f) / (0.50 * l2_f), 0.0, 1.0);
-        const double x_spill = std::clamp((x_bytes - 0.55 * l2_f) / (0.50 * l2_f), 0.0, 1.0);
-        out.w_read_mult      = 1.0 + static_cast<double>(tiles_n - 1) * (0.08 + 0.85 * w_spill);
-        out.x_read_mult      = 1.0 + static_cast<double>(tiles_m - 1) * (0.02 + 0.65 * x_spill);
+        const double w_spill    = std::clamp((w_bytes - 0.45 * l2_f) / (0.35 * l2_f), 0.0, 1.0);
+        const double conc_w_rf  = std::min(w_bytes, sm_f * row_tile_bytes);
+        const double x_spill    = std::clamp((tok_tile_bytes + conc_w_rf - 0.70 * l2_f) / (0.45 * l2_f), 0.0, 1.0);
+        const double m_waves_rf = std::max(1.0, static_cast<double>(tiles_m) / sm_f);
+        out.w_read_mult         = 1.0 + static_cast<double>(tiles_n - 1) * (0.02 + 0.96 * w_spill);
+        out.x_read_mult         = 1.0 + (m_waves_rf - 1.0) * (0.04 + 0.70 * x_spill);
+    }
+    return out;
+}
+
+struct SplitKOverhead {
+    double active_blocks = 1.0;
+    double extra_mem_us  = 0.0;
+    double reduce_us     = 0.0;
+    bool tw_valid        = false;
+    double tw_wave_mult  = 1.0;
+};
+
+[[nodiscard]] inline SplitKOverhead
+compute_splitk_overhead(const TargetHardwareProfile& hw, const KernelDescriptor& d,
+                        const ProblemDesc& p, const SplitKPlan& sk, std::int32_t base_tiles,
+                        std::int32_t wave_slots, std::int32_t k_tiles, double w_bytes,
+                        double x_bytes, double y_bytes) noexcept {
+    SplitKOverhead out{};
+    out.active_blocks = static_cast<double>(base_tiles);
+    if (sk.mode == SplitKMode::None) { return out; }
+
+    const double l2_f      = static_cast<double>(hw.l2_bytes);
+    const double wx_l2_occ = std::min(w_bytes + x_bytes, 0.85 * l2_f);
+    const double red_eff   = std::max(0.10, hw.reduce_bw_efficiency);
+
+    auto apply_partials = [&](double partial_bytes, double out_write_bytes) noexcept {
+        const double l2_used = partial_bytes + wx_l2_occ;
+        const double l2_miss = std::clamp((l2_used - 0.72 * l2_f) / (0.35 * l2_f), 0.0, 1.0);
+        const double sk_bw   = hw.l2_bw_gbps * (1.0 - l2_miss) + hw.hbm_bw_gbps * l2_miss;
+        const double evicted_wx =
+            std::max(0.0, std::min(w_bytes + x_bytes, l2_used - 0.90 * l2_f));
+        out.extra_mem_us = (partial_bytes / (sk_bw * 1e3 * red_eff)) +
+                           (evicted_wx / (hw.hbm_bw_gbps * 1e3));
+        out.reduce_us = hw.launch_overhead_us + 0.60 +
+                        partial_bytes / (sk_bw * 1e3 * red_eff) +
+                        out_write_bytes / (hw.hbm_bw_gbps * 1e3 * red_eff);
+    };
+
+    if (sk.mode == SplitKMode::Uniform && sk.splits > 1) {
+        out.active_blocks = static_cast<double>(base_tiles) * static_cast<double>(sk.splits);
+        const double partial_bytes =
+            static_cast<double>(p.m) * static_cast<double>(p.n) * static_cast<double>(sk.splits) * 4.0;
+        apply_partials(partial_bytes, y_bytes);
+    } else if (sk.mode == SplitKMode::TailWave && sk.tail_tiles > 0 && sk.split_ctas > sk.tail_tiles) {
+        out.tw_valid = true;
+        const double avg_parts =
+            static_cast<double>(sk.split_ctas) / static_cast<double>(sk.tail_tiles);
+        const double tail_elems    = static_cast<double>(sk.tail_tiles) * d.bm * d.bn;
+        const double partial_bytes = tail_elems * avg_parts * 4.0;
+        apply_partials(partial_bytes, tail_elems * p.out_bytes_per_elem);
+        const double k_per_tail_split = std::max(1.0, static_cast<double>(k_tiles) / avg_parts);
+        const double tail_k_frac =
+            (static_cast<double>(sk.tail_tiles) / static_cast<double>(sk.split_ctas)) *
+            (1.0 + 1.2 / k_per_tail_split) * 1.06;
+        out.tw_wave_mult =
+            (static_cast<double>(sk.full_tiles) + static_cast<double>(wave_slots) * tail_k_frac) /
+            static_cast<double>(std::max(1, base_tiles));
     }
     return out;
 }
@@ -340,7 +402,7 @@ struct ResidentWaveFactors {
 
 [[nodiscard]] inline ResidentWaveFactors
 compute_resident_wave_factors(const TargetHardwareProfile& hw, const KernelDescriptor& d,
-                              const SplitKPlan& sk, std::int32_t occ,
+                              const SplitKPlan& sk, const SplitKOverhead& sko, std::int32_t occ,
                               std::int32_t active_i) noexcept {
     const std::int32_t sm_i      = std::max<std::int32_t>(1, hw.sm_count);
     const double sm_f            = static_cast<double>(sm_i);
@@ -362,16 +424,15 @@ compute_resident_wave_factors(const TargetHardwareProfile& hw, const KernelDescr
     if ((d.archetype == KernelArchetype::PersistentTmaMma || d.internal_tail_split_k) &&
         sk.mode == SplitKMode::None) {
         comp_wave_factor = 1.0 + 0.20 * (raw_res_wave - 1.0);
-    } else if (sk.mode == SplitKMode::TailWave) {
-        comp_wave_factor = 1.0 + 0.15 * (raw_res_wave - 1.0);
+    } else if (sko.tw_valid) {
+        comp_wave_factor = sko.tw_wave_mult;
     }
 
     // Unified Resident-Wave Memory Integral:
-    // Integrates full resident waves (full_rw * res_slots at 1.0 eff) + remainder wave
-    // (full-SM layers with occupancy latency-hiding factor + partial-SM tail bounded by
-    //  physical per-SM miss bandwidth ceiling tail / bw_sat).
     double mem_wave_factor = 1.03;
-    if (sk.mode != SplitKMode::TailWave && !d.internal_tail_split_k) {
+    if (sko.tw_valid) {
+        mem_wave_factor = std::max(1.03, sko.tw_wave_mult);
+    } else if (!d.internal_tail_split_k) {
         const double bw_sat = std::max(1.0, sm_f * hw.bw_sat_fraction);
         double equiv_ctas   = static_cast<double>(full_rw) * static_cast<double>(res_slots);
         if (rem_rw > 0) {
@@ -403,83 +464,51 @@ compute_resident_wave_factors(const TargetHardwareProfile& hw, const KernelDescr
     };
 }
 
-struct SplitKOverhead {
-    double active_blocks = 1.0;
-    double extra_mem_us  = 0.0;
-    double reduce_us     = 0.0;
-};
-
-[[nodiscard]] inline SplitKOverhead
-compute_splitk_overhead(const TargetHardwareProfile& hw, const KernelDescriptor& d,
-                        const ProblemDesc& p, const SplitKPlan& sk, std::int32_t base_tiles,
-                        double y_bytes) noexcept {
-    SplitKOverhead out{};
-    out.active_blocks = static_cast<double>(base_tiles);
-    if (sk.mode == SplitKMode::None) { return out; }
-
-    const double l2_f = static_cast<double>(hw.l2_bytes);
-    auto blended_sk_bw_gbps = [&](double partial_bytes) noexcept {
-        // Partials fitting within ~35% of L2 stay L2-resident across GEMM write -> reduce read;
-        // smoothly transition toward HBM bandwidth as partial_bytes approaches 75% of L2.
-        const double l2_miss =
-            std::clamp((partial_bytes - 0.35 * l2_f) / (0.40 * l2_f), 0.0, 1.0);
-        return hw.l2_bw_gbps * (1.0 - l2_miss) + hw.hbm_bw_gbps * l2_miss;
-    };
-
-    const double red_eff = std::max(0.10, hw.reduce_bw_efficiency);
-    if (sk.mode == SplitKMode::Uniform) {
-        out.active_blocks = static_cast<double>(base_tiles) * static_cast<double>(sk.splits);
-        const double partial_bytes =
-            static_cast<double>(p.m) * static_cast<double>(p.n) * static_cast<double>(sk.splits) * 4.0;
-        const double sk_bw = blended_sk_bw_gbps(partial_bytes);
-        out.extra_mem_us   = partial_bytes / (sk_bw * 1e3 * red_eff);
-        out.reduce_us      = hw.launch_overhead_us +
-                        partial_bytes / (sk_bw * 1e3 * red_eff) +
-                        y_bytes / (hw.hbm_bw_gbps * 1e3 * red_eff);
-    } else if (sk.mode == SplitKMode::TailWave) {
-        const double avg_parts =
-            static_cast<double>(sk.split_ctas) / static_cast<double>(sk.tail_tiles);
-        const double tail_elems    = static_cast<double>(sk.tail_tiles) * d.bm * d.bn;
-        const double partial_bytes = tail_elems * avg_parts * 4.0;
-        const double sk_bw         = blended_sk_bw_gbps(partial_bytes);
-        out.extra_mem_us           = partial_bytes / (sk_bw * 1e3 * red_eff);
-        out.reduce_us              = hw.launch_overhead_us +
-                        partial_bytes / (sk_bw * 1e3 * red_eff) +
-                        (tail_elems * p.out_bytes_per_elem) / (hw.hbm_bw_gbps * 1e3 * red_eff);
-    }
-    return out;
-}
-
 [[nodiscard]] inline double
 compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor& d,
                          const ProblemDesc& p, const SplitKPlan& sk,
                          const ResidentWaveFactors& wave, const SplitKOverhead& sko,
-                         std::int32_t tiles_m, std::int32_t tiles_n, double w_bytes, double x_bytes,
-                         double y_bytes, double ax_elem, double w_read_mult, double x_read_mult,
-                         double base_comp_us, double quant_us) noexcept {
-    const double split_eff =
-        (sk.mode == SplitKMode::Uniform) ? (1.0 + 0.035 * static_cast<double>(sk.splits - 1)) : 1.0;
+                         std::int32_t tiles_m, std::int32_t tiles_n, std::int32_t k_tiles,
+                         double w_bytes, double x_bytes, double y_bytes, double ax_elem,
+                         double w_read_mult, double x_read_mult, double base_comp_us,
+                         double quant_us) noexcept {
+    double sk_pipe_mult = 1.0;
+    if (sk.mode == SplitKMode::Uniform && sk.splits > 1) {
+        const double k_per_split =
+            std::max(1.0, static_cast<double>(k_tiles) / static_cast<double>(sk.splits));
+        sk_pipe_mult =
+            (1.0 + 0.02 * static_cast<double>(sk.splits - 1)) * (1.0 + 0.75 / k_per_split);
+    }
 
-    const double hbm_bytes = w_bytes * w_read_mult + x_bytes * x_read_mult + y_bytes;
+    const double hbm_bytes = w_bytes * w_read_mult + x_bytes * x_read_mult + 1.15 * y_bytes;
     const double l2_traffic =
-        w_bytes * static_cast<double>(tiles_n) + x_bytes * static_cast<double>(tiles_m) + y_bytes;
+        w_bytes * static_cast<double>(tiles_n) + x_bytes * static_cast<double>(tiles_m) + 1.15 * y_bytes;
     const double eff_bw = std::max(0.05, d.bw_efficiency);
     const double hbm_us = hbm_bytes / (hw.hbm_bw_gbps * 1e3 * eff_bw);
     const double l2_us  = l2_traffic / (hw.l2_bw_gbps * 1e3 * eff_bw);
-    const double mem_us =
-        (std::max(hbm_us, l2_us) + 0.12 * std::min(hbm_us, l2_us)) * wave.mem_wave_factor +
-        sko.extra_mem_us;
-    const double comp_us = base_comp_us * split_eff * wave.comp_wave_factor;
 
-    // 3rd Roofline: serial single-CTA K-loop latency lower bound scaled by resident wave count.
+    double short_k_mult = 1.0;
+    if ((d.archetype == KernelArchetype::TmaMma ||
+         d.archetype == KernelArchetype::PersistentTmaMma ||
+         d.archetype == KernelArchetype::CpAsyncMma) &&
+        k_tiles <= 2 && sk.mode == SplitKMode::None) {
+        short_k_mult = 1.0 + 0.25 / static_cast<double>(std::max<std::int32_t>(1, k_tiles));
+    } else if (d.archetype == KernelArchetype::SlicedKMma && p.k <= 512) {
+        short_k_mult = 1.0 + 0.25 * (512.0 / static_cast<double>(std::max<std::int32_t>(64, p.k)));
+    }
+
+    const double mem_us = std::max(hbm_us, l2_us) * wave.mem_wave_factor * short_k_mult *
+                              (1.0 + 0.35 * (sk_pipe_mult - 1.0)) +
+                          sko.extra_mem_us;
+    const double comp_us = base_comp_us * sk_pipe_mult * wave.comp_wave_factor * short_k_mult;
+
+    // 3rd Roofline: pure single-CTA serial K-loop latency lower bound.
     const double k_per_cta =
-        (sk.mode == SplitKMode::Uniform)
-            ? (static_cast<double>(p.k) / static_cast<double>(std::max<std::int32_t>(1, sk.splits)))
+        (sk.mode == SplitKMode::Uniform && sk.splits > 1)
+            ? (static_cast<double>(p.k) / static_cast<double>(sk.splits))
             : static_cast<double>(p.k);
     const double cta_lat_us =
-        (d.cta_lat_ns_per_k > 0.0)
-            ? (wave.eff_waves * k_per_cta * d.cta_lat_ns_per_k * 1e-3)
-            : 0.0;
+        (d.cta_lat_ns_per_k > 0.0) ? (k_per_cta * d.cta_lat_ns_per_k * 1e-3) : 0.0;
 
     double tma_oob_mult = 1.0;
     if (d.archetype == KernelArchetype::TmaMma ||
@@ -498,7 +527,7 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
     }
 
     const double core_us = std::max({mem_us, comp_us, cta_lat_us});
-    const double body_us = (core_us + 0.15 * std::min(mem_us, comp_us)) * tma_oob_mult;
+    const double body_us = (core_us + 0.06 * std::min(mem_us, comp_us)) * tma_oob_mult;
     return body_us + sko.reduce_us + quant_us + d.fixed_us + hw.launch_overhead_us;
 }
 
@@ -539,7 +568,9 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
         const double l2_f = static_cast<double>(hw.l2_bytes);
         const double q_l2_miss = std::clamp((q_bytes - 0.30 * l2_f) / (0.40 * l2_f), 0.0, 1.0);
         const double q_bw = hw.l2_bw_gbps * (1.0 - q_l2_miss) + hw.hbm_bw_gbps * q_l2_miss;
-        quant_us = hw.launch_overhead_us + (q_bytes / (q_bw * 1e3 * hw.quant_bw_efficiency));
+        const double q_cta_floor_us = (d.act_path == ActivationPath::A4) ? 1.45 : 0.95;
+        quant_us = hw.launch_overhead_us + q_cta_floor_us +
+                   (q_bytes / (q_bw * 1e3 * hw.quant_bw_efficiency));
     }
 
     const RasterPlan raster = choose_raster_plan(hw, d, p);
@@ -554,12 +585,13 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
     const double base_comp_us = flops / (peak_tf * std::max(0.002, d.mma_efficiency) * 1e6);
 
     auto score_variant = [&](const SplitKPlan& sk) {
-        const auto sko = detail::compute_splitk_overhead(hw, d, p, sk, base_tiles, y_bytes);
+        const auto sko = detail::compute_splitk_overhead(
+            hw, d, p, sk, base_tiles, wave_slots, k_tiles, w_bytes, x_bytes, y_bytes);
         const std::int32_t active_i =
             std::max<std::int32_t>(1, static_cast<std::int32_t>(std::llround(sko.active_blocks)));
-        const auto wave = detail::compute_resident_wave_factors(hw, d, sk, occ, active_i);
+        const auto wave = detail::compute_resident_wave_factors(hw, d, sk, sko, occ, active_i);
         const double total_us = detail::compute_roofline_latency(
-            hw, d, p, sk, wave, sko, tiles_m, tiles_n, w_bytes, x_bytes, y_bytes, ax_elem,
+            hw, d, p, sk, wave, sko, tiles_m, tiles_n, k_tiles, w_bytes, x_bytes, y_bytes, ax_elem,
             l2_mult.w_read_mult, l2_mult.x_read_mult, base_comp_us, quant_us);
 
         if (!best.eligible || total_us < best.est_us) {
@@ -607,7 +639,8 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
                           (d.split_k_cap == SplitKCapability::TailWave ||
                            d.split_k_cap == SplitKCapability::Both);
     if (can_tail && base_tiles > wave_slots) {
-        const SplitKPlan tw = compute_tail_wave_plan(base_tiles, wave_slots, k_tiles, 8);
+        const SplitKPlan tw =
+            compute_tail_wave_plan(base_tiles, wave_slots, k_tiles, 8, hw.sm_count);
         if (tw.mode == SplitKMode::TailWave) { score_variant(tw); }
     }
 

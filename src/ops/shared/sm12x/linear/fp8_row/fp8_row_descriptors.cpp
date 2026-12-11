@@ -43,8 +43,6 @@ constexpr KernelDescriptor mk(std::uint32_t id, const char* name, KernelArchetyp
 
 constexpr std::array kDefaultFp8RowDescriptors = std::to_array<KernelDescriptor>({
     // A16 GEMV (T=1)
-    mk(kFp8RowA16Gemv_W8_R2_V8,  "fp8_row_a16_gemv_w8r2_v8",  KernelArchetype::Gemv, ActivationPath::A16, 16, 1, 256, 8, 2, 0, 16, 256, 1, 1, 0.91, 0.01, 0.5),
-    mk(kFp8RowA16Gemv_W4_R4_V16, "fp8_row_a16_gemv_w4r4_v16", KernelArchetype::Gemv, ActivationPath::A16, 16, 1, 512, 4, 1, 0, 16, 512, 1, 1, 0.91, 0.01, 0.5),
     mk(kFp8RowA16Gemv_W4_R2_V8,  "fp8_row_a16_gemv_w4r2_v8",  KernelArchetype::Gemv, ActivationPath::A16, 8,  1, 256, 4, 2, 0, 8,  256, 1, 1, 0.90, 0.01, 0.5),
     // A16 SIMT (T=2..4)
     mk(kFp8RowA16Simt_T2_W4, "fp8_row_a16_simt_t2_w4", KernelArchetype::Simt, ActivationPath::A16, 8, 2, 512, 4, 1, 4096, 8, 512, 2, 2, 0.90, 0.04, 0.6),
@@ -71,15 +69,11 @@ constexpr std::array kDefaultFp8RowDescriptors = std::to_array<KernelDescriptor>
     mk(kFp8RowA16Mma_128x64_K64, "fp8_row_a16_mma_128x64_k64", KernelArchetype::CpAsyncMma, ActivationPath::A16, 128, 64,  64,  1, 2, 40960, 128, 64,  1, kMaxT, 0.91, 0.84, 1.0),
     // A8 MMA (FP8 Tensor Core)
     mk(kFp8RowA8Mma_T32_R64_K64,    "fp8_row_a8_mma_t32_r64_k64",   KernelArchetype::CpAsyncMma, ActivationPath::A8, 64,  32,  64,  1, 2, 16384, 64,  128, 1, kMaxT, 0.86, 0.58, 1.1),
-    mk(kFp8RowA8Mma_T32_R64_K128,   "fp8_row_a8_mma_t32_r64_k128",  KernelArchetype::CpAsyncMma, ActivationPath::A8, 64,  32,  128, 1, 2, 24576, 64,  256, 1, kMaxT, 0.88, 0.65, 1.1),
     mk(kFp8RowA8Mma_T64_R128_K128,  "fp8_row_a8_mma_t64_r128_k128", KernelArchetype::CpAsyncMma, ActivationPath::A8, 128, 64,  128, 1, 1, 49152, 128, 256, 1, kMaxT, 0.90, 0.78, 1.1),
-    mk(kFp8RowA8Mma_T128_R128_K128, "fp8_row_a8_mma_t128_r128_k128",KernelArchetype::CpAsyncMma, ActivationPath::A8, 128, 128, 128, 1, 1, 65536, 128, 256, 1, kMaxT, 0.91, 0.84, 1.1),
     // A8 TMA MMA (FP8 Tensor Core, generic Uniform + TailWave Split-K)
     []() constexpr { auto d = mk(kFp8RowA8Tma_T32_R64_K128,     "fp8_row_a8_tma_t32_r64_k128",    KernelArchetype::TmaMma, ActivationPath::A8, 64,  32,  128, 1, 2, 36864, 64,  128, 1, kMaxT, 0.91, 0.74, 1.2); d.split_k_cap = SplitKCapability::Uniform; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA8Tma_T64_R128_K128_S2, "fp8_row_a8_tma_t64_r128_k128_s2",KernelArchetype::TmaMma, ActivationPath::A8, 128, 64,  128, 1, 1, 49152, 128, 128, 1, kMaxT, 0.92, 0.84, 1.2); d.split_k_cap = SplitKCapability::Both; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA8Tma_T64_R128_K128_S3, "fp8_row_a8_tma_t64_r128_k128_s3",KernelArchetype::TmaMma, ActivationPath::A8, 128, 64,  128, 1, 1, 73728, 128, 128, 1, kMaxT, 0.93, 0.86, 1.2); d.split_k_cap = SplitKCapability::Both; return d; }(),
-    []() constexpr { auto d = mk(kFp8RowA8Tma_T64_R256_K128,    "fp8_row_a8_tma_t64_r256_k128",   KernelArchetype::TmaMma, ActivationPath::A8, 256, 64,  128, 1, 1, 81920, 256, 128, 1, kMaxT, 0.93, 0.88, 1.2); d.split_k_cap = SplitKCapability::Both; return d; }(),
-    []() constexpr { auto d = mk(kFp8RowA8Tma_T96_R256_K128,    "fp8_row_a8_tma_t96_r256_k128",   KernelArchetype::TmaMma, ActivationPath::A8, 256, 96,  128, 1, 1, 90112, 256, 128, 1, kMaxT, 0.93, 0.89, 1.2); d.split_k_cap = SplitKCapability::Both; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA8Tma_T128_R128_K128,   "fp8_row_a8_tma_t128_r128_k128",  KernelArchetype::TmaMma, ActivationPath::A8, 128, 128, 128, 1, 1, 98304, 128, 128, 1, kMaxT, 0.94, 0.92, 1.3); d.split_k_cap = SplitKCapability::Both; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA8Tma_T128_R256_K128,   "fp8_row_a8_tma_t128_r256_k128",  KernelArchetype::TmaMma, ActivationPath::A8, 256, 128, 128, 1, 1, 98304, 256, 128, 1, kMaxT, 0.94, 0.93, 1.3); d.split_k_cap = SplitKCapability::Both; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA8Tma_T192_R128_K128,   "fp8_row_a8_tma_t192_r128_k128",  KernelArchetype::TmaMma, ActivationPath::A8, 128, 192, 128, 1, 1, 81920, 128, 128, 1, kMaxT, 0.94, 0.93, 1.3); d.split_k_cap = SplitKCapability::Both; return d; }(),

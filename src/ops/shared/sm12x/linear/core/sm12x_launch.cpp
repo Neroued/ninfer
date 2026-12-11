@@ -15,6 +15,7 @@
 #include "shared/sm12x/linear/q5/q5_pool.cuh"
 #include "shared/sm12x/linear/q6/q6_pool.cuh"
 #include "shared/sm12x/linear/epilogue/swiglu_packet.h"
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/sm12x/linear/core/sm12x_launch.h"
 
 #include <algorithm>
@@ -1116,6 +1117,165 @@ void execute_linear_swiglu_to_packet_common(const TargetLinearConfig& cfg,
 }
 
 } // namespace detail
+
+
+HwOccInfo*& tls_occ_probe() noexcept {
+    static thread_local HwOccInfo* g_probe = nullptr;
+    return g_probe;
+}
+
+void sm12x_populate_pool_hw_occ(QType qtype, std::span<KernelDescriptor> pool,
+                                int sm_count) noexcept {
+    alignas(256) static const std::uint8_t kDummy[512]{};
+    const auto* dummy_bf16 = reinterpret_cast<const __nv_bfloat16*>(kDummy);
+    auto* dummy_out        = const_cast<__nv_bfloat16*>(dummy_bf16);
+    const auto* dummy_u8   = kDummy;
+    const auto* dummy_f32  = reinterpret_cast<const float*>(kDummy);
+    const auto* dummy_u16  = reinterpret_cast<const std::uint16_t*>(kDummy);
+
+    for (auto& d : pool) {
+        if (d.archetype == KernelArchetype::Gemv || d.archetype == KernelArchetype::Simt) {
+            d.supports_raster = false;
+        } else if (qtype == QType::BF16) {
+            d.supports_raster = true;
+        } else if (qtype == QType::FP8_E4M3FN_ROW_BF16 || qtype == QType::MXFP8 ||
+                   qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 ||
+                   qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) {
+            d.supports_raster = (d.archetype == KernelArchetype::TmaMma ||
+                                 d.archetype == KernelArchetype::PersistentTmaMma) &&
+                                d.act_path == common::ActivationPath::A8;
+        } else if (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) {
+            d.supports_raster = (d.archetype == KernelArchetype::TmaMma ||
+                                 d.archetype == KernelArchetype::PersistentTmaMma) &&
+                                d.act_path == common::ActivationPath::A4;
+        } else if (qtype == QType::Q8_G32_FP16 || qtype == QType::Q4_G64_FP16) {
+            d.supports_raster = (d.archetype == KernelArchetype::TmaMma ||
+                                 d.archetype == KernelArchetype::PersistentTmaMma);
+        } else {
+            d.supports_raster = (d.archetype == KernelArchetype::CpAsyncMma ||
+                                 d.archetype == KernelArchetype::TmaMma ||
+                                 d.archetype == KernelArchetype::PersistentTmaMma);
+        }
+        HwOccInfo info{};
+        OccProbeScope scope(&info);
+        try {
+            const std::int32_t m = std::max<std::int32_t>(256, std::max(d.bm, d.align_m) * 2);
+            const std::int32_t k = std::clamp<std::int32_t>(
+                std::max<std::int32_t>(1024, d.align_k), d.min_k > 0 ? d.min_k : 256,
+                d.max_k < 1000000 ? d.max_k : 4096);
+            const std::int32_t n = std::clamp<std::int32_t>(
+                1, d.min_tokens, std::max(d.min_tokens, d.max_tokens));
+            const auto sched = make_runtime_schedule(
+                m, n, k, std::max(1, d.bm), std::max(1, d.bn), std::max(1, d.bk),
+                common::RasterPlan{}, common::SplitKPlan{});
+
+            switch (qtype) {
+            case QType::BF16: {
+                bf16::Bf16LaunchArgs a{
+                    .x = dummy_bf16, .w = dummy_bf16, .out = dummy_out,
+                    .m = m, .n = n, .k = k, .sched = sched, .sm_count = sm_count,
+                };
+                (void)(bf16::dispatch_bf16_gemv(d.id, a) || bf16::dispatch_bf16_simt(d.id, a) ||
+                       bf16::dispatch_bf16_sliced_k(d.id, a) || bf16::dispatch_bf16_cpasync(d.id, a) ||
+                       bf16::dispatch_bf16_tma_warpspec(d.id, a) ||
+                       bf16::dispatch_bf16_tma_regb_persist(d.id, a));
+                break;
+            }
+            case QType::NVFP4:
+            case QType::NVFP4_MUL: {
+                nvfp4::Nvfp4LaunchArgs a{};
+                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_u8; a.out = dummy_out;
+                a.m = m; a.n = n; a.k = k; a.a4_prequantized = true;
+                a.a4_ws.codes = const_cast<std::uint8_t*>(dummy_u8); a.a4_ws.scales = const_cast<std::uint8_t*>(dummy_u8);
+                (void)(nvfp4::dispatch_nvfp4_a16_small(d.id, a) ||
+                       nvfp4::dispatch_nvfp4_a16_mma(d.id, a) ||
+                       nvfp4::dispatch_nvfp4_a4_mma(d.id, a) ||
+                       nvfp4::dispatch_nvfp4_a4_tma(d.id, a));
+                break;
+            }
+            case QType::Q8_G32_FP16: {
+                q8::Q8LaunchArgs a{};
+                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_u8; a.out = dummy_out;
+                a.rows = m; a.k = k; a.padded_k = k; a.tokens = n; a.sched = sched;
+                (void)(q8::dispatch_q8_small(d.id, a) || q8::dispatch_q8_sliced(d.id, a) ||
+                       q8::dispatch_q8_mma(d.id, a) || q8::dispatch_q8_tma(d.id, a) ||
+                       q8::dispatch_q8_tma_k32_pref(d.id, a));
+                break;
+            }
+            case QType::FP8_E4M3FN_ROW_BF16: {
+                fp8_row::Fp8RowLaunchArgs a{};
+                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_bf16; a.out = dummy_out;
+                a.m = m; a.n = n; a.k = k; a.a8_prequantized = true;
+                a.a8_ws = {const_cast<std::uint8_t*>(dummy_u8), const_cast<float*>(dummy_f32), nullptr};
+                a.sched = sched; a.sm_count = sm_count;
+                (void)(fp8_row::dispatch_fp8_row_a16_small(d.id, a) ||
+                       fp8_row::dispatch_fp8_row_a16_mma(d.id, a) ||
+                       fp8_row::dispatch_fp8_row_a8_mma(d.id, a) ||
+                       fp8_row::dispatch_fp8_row_a8_tma(d.id, a));
+                break;
+            }
+            case QType::MXFP8: {
+                mxfp8::Mxfp8LaunchArgs a{};
+                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_u8; a.out = dummy_out;
+                a.m = m; a.n = n; a.k = k; a.a8_prequantized = true;
+                a.a8_ws = {const_cast<std::uint8_t*>(dummy_u8), const_cast<std::uint8_t*>(dummy_u8)};
+                a.sched = sched;
+                (void)(mxfp8::dispatch_mxfp8_a16(d.id, a) || mxfp8::dispatch_mxfp8_a8_mma(d.id, a) ||
+                       mxfp8::dispatch_mxfp8_a8_tma(d.id, a));
+                break;
+            }
+            case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+            case QType::FP8_E4M3FN_BLOCK128X128_BF16: {
+                fp8_block::Fp8BlockLaunchArgs a{};
+                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_f32; a.out = dummy_out;
+                a.m = m; a.n = n; a.k = k; a.a8_prequantized = true;
+                a.a8_ws = {const_cast<std::uint8_t*>(dummy_u8), const_cast<float*>(dummy_f32)};
+                a.sched = sched;
+                (void)(fp8_block::dispatch_fp8_block_a16(d.id, a) ||
+                       fp8_block::dispatch_fp8_block_tma(d.id, a) ||
+                       fp8_block::dispatch_fp8_block_a8_tma(d.id, a));
+                break;
+            }
+            case QType::Q4_G64_FP16: {
+                q4::Q4LaunchArgs a{
+                    .x = dummy_bf16, .codes = dummy_u8, .scales = dummy_u8, .out = dummy_out,
+                    .rows = m, .k = k, .padded_k = k, .tokens = n, .sched = sched,
+                };
+                (void)(q4::dispatch_q4_small(d.id, a) || q4::dispatch_q4_sliced(d.id, a) ||
+                       q4::dispatch_q4_mma(d.id, a) || q4::dispatch_q4_tma(d.id, a));
+                break;
+            }
+            case QType::Q5_G64_FP16: {
+                q5::Q5LaunchArgs a{
+                    .x = dummy_bf16, .codes = dummy_u8, .high = dummy_u8, .scales = dummy_u8,
+                    .out = dummy_out, .rows = m, .k = k, .padded_k = k, .tokens = n, .sched = sched,
+                };
+                (void)(q5::dispatch_q5_small(d.id, a) || q5::dispatch_q5_sliced(d.id, a) ||
+                       q5::dispatch_q5_mma(d.id, a) || q5::dispatch_q5_tma(d.id, a));
+                break;
+            }
+            case QType::Q6_G64_FP16: {
+                q6::Q6LaunchArgs a{
+                    .x = dummy_bf16, .codes = dummy_u8, .high = dummy_u8, .scales = dummy_u8,
+                    .out = dummy_out, .rows = m, .k = k, .padded_k = k, .tokens = n, .sched = sched,
+                };
+                (void)(q6::dispatch_q6_small(d.id, a) || q6::dispatch_q6_sliced(d.id, a) ||
+                       q6::dispatch_q6_mma(d.id, a) || q6::dispatch_q6_tma(d.id, a));
+                break;
+            }
+            default: break;
+            }
+        } catch (...) {
+            // Keep static fallback if any descriptor constraint rejected dummy shape.
+        }
+        (void)dummy_u16;
+        if (info.probed) {
+            d.min_blocks_per_sm = info.max_blocks_per_sm;
+            d.warps_per_cta     = info.warps_per_cta;
+            if (info.dynamic_smem > 0) { d.smem_bytes = info.dynamic_smem; }
+        }
+    }
+}
 
 void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint32_t kernel_id,
                                         const common::SplitKPlan& split_k,

@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
@@ -49,6 +50,13 @@ struct Nvfp4A4PartialStore {
 template <class Schedule, class Output, class Epilogue>
 void launch_a4_tma_runtime_split(const Nvfp4LaunchArgs& a, int splits, Output output,
                                  Epilogue epilogue) {
+    if (sm12x::maybe_capture_occ(
+            nvfp4_a4_tma_kernel<Schedule, Nvfp4A4PartialStore, Nvfp4A4PartialOutput,
+                                Nvfp4IdentityRows, Nvfp4A4TmaDescriptors, false, true>,
+            Schedule::kThreads,
+            static_cast<int>(sizeof(Nvfp4A4TmaSharedStorage<Schedule, Nvfp4IdentityRows, Nvfp4A4PartialStore>)))) {
+        return;
+    }
     const bool use_pdl = !a.a4_prequantized;
     if (use_pdl) {
         launch_nvfp4_a4_quantize(a.x, a.n, a.k, a.input_scale, a.a4_ws, Schedule::kScaleLayout,

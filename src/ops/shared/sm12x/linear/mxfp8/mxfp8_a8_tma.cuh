@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -545,6 +546,15 @@ template <class S, bool PaddedCodes = false, class Output, class Epilogue,
 void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilogue,
                          float* split_partials, const RuntimeTileSchedule& sched,
                          cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        if constexpr (!Rows::kPaired) {
+            constexpr int bytes = Mxfp8TmaStorage<S, false>::kSharedBytes;
+            (void)sm12x::maybe_capture_occ(
+                mxfp8_a8_tma_kernel<S, true, false, 0, Output, Epilogue, Rows>,
+                S::kThreads, bytes);
+        }
+        return;
+    }
     constexpr int panel = mxfp8_tma_panel_rows<S, Rows>;
     static_assert(panel > 0 && panel % 8 == 0 && S::kBlockRows % panel == 0);
     validate_native_fp8<S>(p);

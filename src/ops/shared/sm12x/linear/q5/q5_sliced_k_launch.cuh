@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/cuda/primitives/launch.h"
 #include "common/numeric/math.h"
 #include "cuda_bridge.h"
@@ -21,6 +22,11 @@ void launch_q5_a16_sliced_k_mma(const Q5LinearOperands& operands, Output output,
                                 cudaStream_t stream, RowPolicy row_policy = {},
                                 float* split_partials = nullptr,
                                 const RuntimeTileSchedule* sched = nullptr) {
+    if (sm12x::maybe_capture_occ(
+            q5_a16_sliced_k_mma_kernel<Schedule, true, true, Output, Epilogue, RowPolicy, false>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     validate_q5_operands(operands);
     if (operands.k % 8 != 0) throw std::invalid_argument("Q5 MMA requires K aligned to 8");
     if constexpr (Schedule::kStaticK > 0) {

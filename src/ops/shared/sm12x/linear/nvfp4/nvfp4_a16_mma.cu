@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/launch.h"
 #include "shared/sm12x/linear/nvfp4/nvfp4_a16_mma.cuh"
@@ -8,6 +9,11 @@ namespace {
 template <class Schedule, class Output, class Epilogue>
 void launch_a16_mma(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
                     cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            nvfp4_a16_mma_kernel<Schedule, true, Output, Epilogue, Nvfp4IdentityRows>,
+            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+        return;
+    }
     validate_nvfp4_operands<Schedule>(p);
     if ((p.rows % Schedule::kBlockRows) != 0 || (p.k % Schedule::kBlockK) != 0) {
         throw std::invalid_argument("NVFP4 A16 MMA requires aligned rows and K");

@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -408,6 +409,15 @@ template <class Traits, class Schedule, bool Paired = false, class Output, class
 void launch_row_split_a16_tma_prefetch(const typename Traits::Operands& operands, Output output,
                                        Epilogue epilogue, float* split_partials,
                                        const RuntimeTileSchedule& sched, cudaStream_t stream) {
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        if constexpr (!Paired) {
+            constexpr int bytes = linear_mma_shared_bytes<Schedule, Epilogue>;
+            (void)sm12x::maybe_capture_occ(
+                row_split_a16_tma_prefetch_kernel<Traits, Schedule, true, false, Output, Epilogue, false>,
+                Schedule::kThreads, bytes);
+        }
+        return;
+    }
     Traits::validate(operands);
     if ((Schedule::kStaticK > 0 && operands.k != Schedule::kStaticK) ||
         operands.padded_k != operands.k || operands.k < 256 ||

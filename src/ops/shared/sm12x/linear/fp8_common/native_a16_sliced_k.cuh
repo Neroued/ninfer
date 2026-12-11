@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -395,6 +396,11 @@ void launch_native_fp8_a16_sliced_k(const Operands& p, Output output, Epilogue e
         "native FP8 sliced-K requires BF16 or FP32 input storage");
     using Input = typename Operands::InputType;
     using Scale = typename Operands::ScaleType;
+    if (sm12x::maybe_capture_occ(
+            native_fp8_a16_sliced_k_kernel<S, Input, Scale, Output, Epilogue, Rows>,
+            S::kThreads, NativeFp8SlicedKStorage<S, Input, Scale>::kBytes)) {
+        return;
+    }
     static_assert(std::is_same_v<Input, __nv_bfloat16> || std::is_same_v<Input, float>);
     static_assert(std::is_same_v<Scale, std::uint8_t> || std::is_same_v<Scale, float>);
     bool scale_is_bf16 = false;

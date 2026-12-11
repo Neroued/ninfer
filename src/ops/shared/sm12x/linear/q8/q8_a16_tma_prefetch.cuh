@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "cuda_bridge.h"
 #pragma once
 
@@ -323,6 +324,11 @@ void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output,
                                 float* split_partials = nullptr,
                                 const RuntimeTileSchedule* sched = nullptr,
                                 ScalarEpilogue scalar_epilogue = {}) {
+    if (sm12x::maybe_capture_occ(
+            q8_a16_tma_prefetch_kernel<Schedule, true, Output, Epilogue, false, RowPolicy>,
+            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+        return;
+    }
     validate_q8_operands(operands);
     if ((Schedule::kStaticK > 0 && operands.k != Schedule::kStaticK) ||
         operands.padded_k != operands.k || operands.k < 256 ||

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/cuda/primitives/launch.h"
 #include "common/numeric/math.h"
 #include "cuda_bridge.h"
@@ -35,6 +36,11 @@ template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool De
           class Output, class Epilogue>
 void launch_q5_a16_simt(const Q5LinearOperands& operands, Output output, Epilogue epilogue,
                         cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            q5_a16_simt_kernel<Schedule, false, false, Output, Epilogue, TriggerPdl, JoinPdl>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     validate_q5_operands(operands);
     constexpr int W   = Schedule::kWarpsPerRow;
     const bool full_k = !Schedule::kPredicated && operands.k % 128 == 0 &&
@@ -63,6 +69,11 @@ template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool De
           bool Paired = false, class Output, class Epilogue>
 void launch_q5_a16_direct_simt(const Q5LinearOperands& operands, Output output, Epilogue epilogue,
                                cudaStream_t stream) {
+    if (sm12x::maybe_capture_occ(
+            q5_a16_direct_simt_kernel<Schedule, true, true, Output, Epilogue, TriggerPdl, JoinPdl, Paired>,
+            Schedule::kThreads, 0)) {
+        return;
+    }
     validate_q5_operands(operands);
     if (operands.k % 8 != 0) throw std::invalid_argument("Q5 direct SIMT requires K aligned to 8");
     if constexpr (Schedule::kStaticK > 0) {

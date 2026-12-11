@@ -153,7 +153,7 @@ __launch_bounds__(256) __global__
     }
 
     __shared__ int s_info[2]; // {num_splits, partial_base}
-    if (eff_batch == 1) {
+    if (eff_batch == 1 && args.split.uses_partials) {
         if (tid == 0) {
             const int tt = causal_seq_visible_tiles(args, 0);
             int ns       = 0;

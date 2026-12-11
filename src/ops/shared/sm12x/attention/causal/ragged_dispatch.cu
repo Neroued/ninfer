@@ -5,6 +5,7 @@
 #include "shared/sm12x/attention/core/kv_codec.cuh"
 #include "shared/sm12x/attention/core/page_accessor.cuh"
 #include "shared/sm12x/attention/core/softmax.cuh"
+#include "shared/sm12x/attention/core/split_pool_dev.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -280,8 +281,12 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
     if (tier1_ok && batch.max_seqlen == 1 && batch.total_tokens == batch.num_seqs) {
         const auto plan = common::plan_causal_grouped_schedule(policy, geom, v_ops.kv.codec,
                                                                batch.num_seqs, 1, sms);
-        auto partials   = slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes,
-                                         geom.head_dim, geom.query_heads, 1, plan.split.pool_splits);
+        auto partials   = plan.split.uses_partials
+                              ? slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes,
+                                               geom.head_dim, geom.query_heads, 1,
+                                               plan.split.pool_splits)
+                              : CausalPartialView{};
+        const bool use_p = plan.split.uses_partials && partials.acc != nullptr;
         CausalBatchedLaunchArgs args{
             .q        = q_ptr,
             .k_in     = k_ptr,
@@ -294,9 +299,8 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             .width    = 1,
             .batch    = batch.num_seqs,
             .codec    = v_ops.kv.codec,
-            .split    = partials.acc != nullptr
-                            ? plan.split
-                            : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
+            .split    = use_p ? plan.split
+                              : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
             .paged    = paged,
             .partials = partials,
             .mod      = mod,
@@ -313,9 +317,12 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
         if (w <= grouped_max_width) {
             const auto plan =
                 common::plan_causal_grouped_schedule(policy, geom, v_ops.kv.codec, 1, w, sms);
-            auto partials = slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes,
-                                           geom.head_dim, geom.query_heads, w,
-                                           plan.split.pool_splits);
+            auto partials = plan.split.uses_partials
+                                ? slice_partials(static_cast<std::uint8_t*>(ws_ptr), ws_bytes,
+                                                 geom.head_dim, geom.query_heads, w,
+                                                 plan.split.pool_splits)
+                                : CausalPartialView{};
+            const bool use_p = plan.split.uses_partials && partials.acc != nullptr;
             CausalBatchedLaunchArgs args{
                 .q        = q_ptr,
                 .k_in     = k_ptr,
@@ -328,9 +335,8 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
                 .width    = w,
                 .batch    = 1,
                 .codec    = v_ops.kv.codec,
-                .split    = partials.acc != nullptr
-                                ? plan.split
-                                : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
+                .split    = use_p ? plan.split
+                                  : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
                 .paged    = paged,
                 .partials = partials,
                 .mod      = mod,
@@ -424,11 +430,26 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
         } else if (has_long && batch.max_seqlen > 0 && batch.num_seqs >= 2) {
             max_short_w = std::clamp(max_other_seq, 1, kRaggedShortCap);
         }
-        const int eff_short_b = has_long ? std::max(1, batch.num_seqs - 1) : batch.num_seqs;
-        const auto plan = common::plan_causal_grouped_schedule(policy, geom, v_ops.kv.codec,
-                                                               eff_short_b, max_short_w, sms);
-        auto partials   = slice_partials(p_raw, p_avail, geom.head_dim, geom.query_heads,
-                                         max_short_w, plan.split.pool_splits);
+        const int max_possible_short = std::min(batch.num_seqs, batch.total_tokens);
+        const int eff_short_b =
+            (has_long && batch.max_seqlen > 0)
+                ? std::max(1, std::min(batch.num_seqs - 1, max_possible_short))
+                : std::max(1, max_possible_short);
+        auto plan = common::plan_causal_grouped_schedule(policy, geom, v_ops.kv.codec,
+                                                         eff_short_b, max_short_w, sms);
+        // In graph-capture ragged mode (max_seqlen == 0), batch.num_seqs is S_graph capacity while
+        // live ragged_hdr[0] can be 1 (e.g. a single long-context tail chunk). Keep dynamic Split-KV
+        // enabled when pool_splits covers eff_short_b <= kMaxDynamicPoolBatch and partials fit.
+        if (batch.max_seqlen == 0 && !plan.split.uses_partials &&
+            eff_short_b <= kMaxDynamicPoolBatch && plan.split.max_splits_per_seq > 1 &&
+            plan.split.pool_splits > 1) {
+            plan.split.uses_partials = true;
+        }
+        auto partials = plan.split.uses_partials
+                            ? slice_partials(p_raw, p_avail, geom.head_dim, geom.query_heads,
+                                             max_short_w, plan.split.pool_splits)
+                            : CausalPartialView{};
+        const bool use_p = plan.split.uses_partials && partials.acc != nullptr;
         CausalBatchedLaunchArgs sargs{
             .q            = q_ptr,
             .k_in         = nullptr,
@@ -441,9 +462,8 @@ void launch_causal_ragged_attention(const Tensor& q, const Tensor& k, const Tens
             .width        = max_short_w,
             .batch        = batch.num_seqs,
             .codec        = v_ops.kv.codec,
-            .split        = partials.acc != nullptr
-                                ? plan.split
-                                : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
+            .split        = use_p ? plan.split
+                                  : common::PersistentSplitConfig{1, 1, 1, plan.key_tile, false},
             .paged        = paged,
             .partials     = partials,
             .mod          = mod,
